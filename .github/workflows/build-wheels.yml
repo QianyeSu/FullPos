@@ -1,24 +1,25 @@
-name: Build wheels (Private Release)
+name: Build and publish wheels (Binary-Only PyPI + GitHub Release)
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE*"
   workflow_dispatch:
     inputs:
-      target_os:
-        description: "Target OS runners ('linux-only' for 1x billing, 'all' for Linux + macOS + Windows)"
-        type: choice
-        options:
-          - linux-only
-          - all
-        default: linux-only
       full_matrix:
-        description: "Build full cp39-cp314 matrix (otherwise cp312 only)"
+        description: "Build full cp39-cp315 matrix (otherwise cp312 smoke test)"
         type: boolean
         default: false
+  release:
+    types: [published]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -26,41 +27,103 @@ permissions:
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
-  FULL_MATRIX: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
+  FULL_MATRIX: ${{ github.event_name == 'push' || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
 
 jobs:
-  build_linux:
-    name: Build Linux wheels (manylinux2014 x86_64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  preflight:
+    name: Preflight version & tag check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Build wheels in manylinux2014 container (CentOS 7 / glibc 2.17 compatible)
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os, pathlib, re, tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          assert re.match(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", cargo_ver), f"Invalid Cargo.toml SemVer: {cargo_ver!r}"
+
+          pyproj = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert "version" in pyproj["project"].get("dynamic", []), "pyproject.toml must use dynamic = ['version']"
+          assert "version" not in pyproj["project"], "pyproject.toml must not hardcode version"
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_val = os.environ.get("GITHUB_REF_VALUE", "")
+          if event_name == "release" or ref_val.startswith("refs/tags/v"):
+              tag = os.environ["RELEASE_TAG"]
+              assert re.match(r"^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", tag), f"Invalid release tag: {tag!r}"
+              tag_ver = tag[1:]
+              assert cargo_ver == tag_ver, f"Cargo.toml version {cargo_ver!r} != release tag {tag!r}"
+              print(f"PREFLIGHT_TAG_MATCH_OK tag={tag} version={cargo_ver}")
+          else:
+              print(f"PREFLIGHT_NON_RELEASE_OK version={cargo_ver}")
+          PY
+
+  build_linux:
+    name: Build Linux wheels (manylinux2014 x86_64)
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build wheels in manylinux2014 container (CentOS 7 / glibc 2.17)
         shell: bash
         run: |
           set -euo pipefail
           IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
-          docker pull "$IMAGE"
+          for attempt in 1 2 3; do
+            if docker pull "$IMAGE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
             -e CARGO_TARGET_DIR="/tmp/cargo-target" \
-            -v "$PWD:/io" -w /io "$IMAGE" \
+            -e CARGO_TERM_COLOR="always" \
+            -v "$PWD:/io" \
+            -w /io \
+            "$IMAGE" \
             bash -euxo pipefail -c '
               curl --tlsv1.2 -sSf --retry 5 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --profile minimal
               export PATH="$HOME/.cargo/bin:$PATH"
+              rustc --version
+              cargo --version
               /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
+              /opt/python/cp312-cp312/bin/maturin --version
               if [ "$FULL_MATRIX" = "true" ]; then
-                TAGS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314"
+                TAGS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
               else
                 TAGS="cp312-cp312"
               fi
               INTERPS=()
               for tag in $TAGS; do
-                if [ -x "/opt/python/${tag}/bin/python" ]; then
-                  INTERPS+=("/opt/python/${tag}/bin/python")
+                py="/opt/python/${tag}/bin/python"
+                if [ -x "$py" ]; then
+                  INTERPS+=("$py")
+                elif [ "$tag" = "cp312-cp312" ]; then
+                  echo "Missing required interpreter $py" >&2
+                  ls -la /opt/python >&2
+                  exit 1
+                else
+                  echo "Skipping unavailable container ABI: $tag" >&2
                 fi
               done
               test "${#INTERPS[@]}" -gt 0
@@ -68,11 +131,11 @@ jobs:
               chmod -R a+rX dist
             '
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Smoke test Linux wheel & verify zero external Fortran/BLAS linkage
+      - name: Smoke test Linux wheel, real kernel call & zero external Fortran/BLAS linkage
         shell: bash
         run: |
           set -euo pipefail
@@ -80,44 +143,50 @@ jobs:
           "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
           WHL=$(find dist -name 'fullpos-*-cp312-*manylinux*.whl' | head -n 1)
           test -n "$WHL"
-          echo "Verifying wheel: $WHL"
+          echo "Testing $WHL"
           "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
-          "$RUNNER_TEMP/verify-venv/bin/python" -B -c "
-          import pathlib, subprocess, fullpos
+          "$RUNNER_TEMP/verify-venv/bin/python" -B - <<'PY'
+          import pathlib, subprocess
+          import numpy as np
+          import fullpos
           import fullpos._fullpos_rs as rs
-          info = rs.backend_info()
-          print('version:', fullpos.__version__, 'backend_info:', info)
-          assert info['backend'] == 'rust' and info['standalone'] is True, info
-          so_path = pathlib.Path(rs.__file__)
-          ldd_out = subprocess.check_output(['ldd', str(so_path)], text=True)
-          print(ldd_out)
-          for forbidden in ('libgfortran', 'libopenblas', 'libtrans', 'libfiat'):
-              assert forbidden not in ldd_out, f'unexpected runtime dependency: {forbidden}'
-          "
 
-      - uses: actions/upload-artifact@v4
+          info = rs.backend_info()
+          print("version:", fullpos.__version__, "backend_info:", info)
+          assert info["backend"] == "rust" and info["standalone"] is True, info
+
+          lats = fullpos.grid_latitudes("N32")
+          assert len(lats) == 64 and abs(float(lats[0]) + float(lats[-1])) < 1e-12
+          lats_rs = rs.gaussian_latitudes_ecmwf(32)
+          assert len(lats_rs) == 32 and abs(float(lats_rs[0]) + float(lats_rs[-1])) < 1e-12
+          out = fullpos.regrid_values(np.ones((32, 64), dtype=np.float64), source_grid="F16", target_grid="O16")
+          assert np.allclose(out, 1.0, atol=1e-12)
+
+          so_path = pathlib.Path(rs.__file__)
+          ldd_out = subprocess.check_output(["ldd", str(so_path)], text=True)
+          print(ldd_out)
+          for forbidden in ("libgfortran", "libopenblas", "libtrans", "libfiat"):
+              assert forbidden not in ldd_out, f"unexpected runtime dependency: {forbidden}"
+          print("LINUX_WHEEL_SMOKE_OK")
+          PY
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: wheels-linux-x86_64
+          name: wheels-linux
           path: dist/*.whl
           if-no-files-found: error
 
   build_macos:
     name: Build macOS wheels (${{ matrix.target }})
-    if: github.event_name == 'push' || inputs.target_os == 'all'
-    runs-on: ${{ matrix.runs-on }}
+    needs: preflight
+    runs-on: macos-15
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runs-on: macos-15
-            target: aarch64-apple-darwin
-            deployment-target: "14.0"
-          - runs-on: macos-15-intel
-            target: x86_64-apple-darwin
-            deployment-target: "14.0"
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -125,55 +194,131 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - uses: astral-sh/setup-uv@v5
+      - name: Setup Python 3.12 (PR smoke)
+        if: ${{ env.FULL_MATRIX != 'true' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
 
-      - name: Build macOS wheels (cp312 or full cp39-cp314 matrix)
+      - name: Setup Python 3.9-3.15 (Full matrix)
+        if: ${{ env.FULL_MATRIX == 'true' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: |
+            3.9
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
+            3.15
+
+      - name: Resolve Python interpreter paths
+        id: py
         shell: bash
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment-target }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
-            VERSIONS=(3.9 3.10 3.11 3.12 3.13 3.14)
+            VERS=(3.9 3.10 3.11 3.12 3.13 3.14 3.15)
           else
-            VERSIONS=(3.12)
+            VERS=(3.12)
           fi
-          uv python install "${VERSIONS[@]}"
           INTERPS=()
-          for v in "${VERSIONS[@]}"; do
-            INTERPS+=("$(uv python find "$v")")
+          for v in "${VERS[@]}"; do
+            matches=("$RUNNER_TOOL_CACHE/Python/${v}."*/*/bin/"python${v}")
+            found=""
+            for p in "${matches[@]}"; do
+              if [ -x "$p" ]; then
+                found="$p"
+              fi
+            done
+            if [ -z "$found" ]; then
+              echo "Missing Python $v under $RUNNER_TOOL_CACHE/Python" >&2
+              ls -la "$RUNNER_TOOL_CACHE/Python" >&2 || true
+              exit 1
+            fi
+            INTERPS+=("$found")
           done
-          uv tool run --from "maturin>=1.0,<2.0" maturin build \
-            --profile dist \
-            --out dist \
-            --target "${{ matrix.target }}" \
-            -i "${INTERPS[@]}"
+          interps="${INTERPS[*]}"
+          echo "Resolved interpreters: $interps"
+          echo "interps=$interps" >> "$GITHUB_OUTPUT"
 
-      - name: Smoke test macOS wheel & verify zero external Fortran/BLAS linkage
+      - name: Build wheels with maturin-action (macOS 11+)
+        uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --profile dist --out dist -i ${{ steps.py.outputs.interps }}
+
+      - name: Verify macOS wheels
         shell: bash
         run: |
           set -euo pipefail
-          PY312="$(uv python find 3.12)"
-          "$PY312" -m venv "$RUNNER_TEMP/verify-venv"
-          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
-          WHL=$(find dist -name 'fullpos-*-cp312-*macosx*.whl' | head -n 1)
-          test -n "$WHL"
-          echo "Verifying wheel: $WHL"
-          "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
-          "$RUNNER_TEMP/verify-venv/bin/python" -B -c "
-          import pathlib, subprocess, fullpos
+          ls -lh dist/*.whl
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            shopt -s nullglob
+            matches=("$RUNNER_TOOL_CACHE"/Python/3.12.*/*/bin/python3.12)
+            PY312="${matches[${#matches[@]}-1]}"
+            test -x "$PY312"
+            "$PY312" -m venv "$RUNNER_TEMP/verify-venv"
+            "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
+            WHL=$(find dist -name 'fullpos-*-cp312-*arm64.whl' | head -n 1)
+            test -n "$WHL"
+            echo "Testing $WHL"
+            "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+            "$RUNNER_TEMP/verify-venv/bin/python" -B - <<'PY'
+          import pathlib, subprocess
+          import numpy as np
+          import fullpos
           import fullpos._fullpos_rs as rs
-          info = rs.backend_info()
-          print('version:', fullpos.__version__, 'backend_info:', info)
-          assert info['backend'] == 'rust' and info['standalone'] is True, info
-          so_path = pathlib.Path(rs.__file__)
-          otool_out = subprocess.check_output(['otool', '-L', str(so_path)], text=True)
-          print(otool_out)
-          for forbidden in ('libgfortran', 'libopenblas', 'libtrans', 'libfiat'):
-              assert forbidden not in otool_out, f'unexpected runtime dependency: {forbidden}'
-          "
 
-      - uses: actions/upload-artifact@v4
+          info = rs.backend_info()
+          print("version:", fullpos.__version__, "backend_info:", info)
+          assert info["backend"] == "rust" and info["standalone"] is True, info
+
+          lats = fullpos.grid_latitudes("N32")
+          assert len(lats) == 64 and abs(float(lats[0]) + float(lats[-1])) < 1e-12
+          lats_rs = rs.gaussian_latitudes_ecmwf(32)
+          assert len(lats_rs) == 32 and abs(float(lats_rs[0]) + float(lats_rs[-1])) < 1e-12
+          out = fullpos.regrid_values(np.ones((32, 64), dtype=np.float64), source_grid="F16", target_grid="O16")
+          assert np.allclose(out, 1.0, atol=1e-12)
+
+          so_path = pathlib.Path(rs.__file__)
+          otool_out = subprocess.check_output(["otool", "-L", str(so_path)], text=True)
+          print(otool_out)
+          for forbidden in ("libgfortran", "libopenblas", "libtrans", "libfiat"):
+              assert forbidden not in otool_out, f"unexpected runtime dependency: {forbidden}"
+          print("MACOS_ARM64_WHEEL_SMOKE_OK")
+          PY
+          else
+            WHL=$(find dist -name 'fullpos-*-cp312-*x86_64.whl' | head -n 1)
+            test -f "$WHL"
+            python3 -B - <<'PY'
+          import glob, os, pathlib, subprocess, zipfile
+
+          whls = sorted(glob.glob("dist/*x86_64.whl"))
+          assert whls, "Missing x86_64 wheels"
+          check_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "x86_64-check"
+          check_dir.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(whls[0]) as zf:
+              sos = [n for n in zf.namelist() if n.endswith(".so")]
+              assert sos, f"Missing compiled extension in {whls[0]}"
+              extracted = pathlib.Path(zf.extract(sos[0], path=check_dir))
+          file_out = subprocess.check_output(["file", str(extracted)], text=True)
+          print(file_out.strip())
+          assert "x86_64" in file_out, f"Expected x86_64 Mach-O binary, got: {file_out}"
+          otool_out = subprocess.check_output(["otool", "-L", str(extracted)], text=True)
+          print(otool_out)
+          for forbidden in ("libgfortran", "libopenblas", "libtrans", "libfiat"):
+              assert forbidden not in otool_out, f"unexpected runtime dependency: {forbidden}"
+          print(f"MACOS_X86_64_WHEELS_VERIFIED count={len(whls)}")
+          PY
+          fi
+
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-macos-${{ matrix.target }}
           path: dist/*.whl
@@ -181,89 +326,191 @@ jobs:
 
   build_windows:
     name: Build Windows wheels (win_amd64)
-    if: github.event_name == 'push' || inputs.target_os == 'all'
-    runs-on: windows-latest
+    needs: preflight
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.12 (PR smoke)
+        if: ${{ env.FULL_MATRIX != 'true' }}
+        uses: actions/setup-python@v6
         with:
-          targets: x86_64-pc-windows-msvc
+          python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@v5
+      - name: Setup Python 3.9-3.15 (Full matrix)
+        if: ${{ env.FULL_MATRIX == 'true' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: |
+            3.9
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
+            3.15
 
-      - name: Build Windows wheels (cp312 or full cp39-cp314 matrix)
+      - name: Resolve Python interpreter paths
+        id: py
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          if ($env:FULL_MATRIX -eq "true") {
-            $versions = @("3.9", "3.10", "3.11", "3.12", "3.13", "3.14")
-          } else {
-            $versions = @("3.12")
+          $vers = if ($env:FULL_MATRIX -eq 'true') { @('3.9','3.10','3.11','3.12','3.13','3.14','3.15') } else { @('3.12') }
+          $list = @()
+          foreach ($v in $vers) {
+            $p = (Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\$v.*\x64\python.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName
+            if (-not $p) { throw "Missing Python $v under $env:RUNNER_TOOL_CACHE\Python" }
+            $list += $p
           }
-          uv python install @versions
-          $interps = @()
-          foreach ($v in $versions) {
-            $interps += (uv python find $v).Trim()
-          }
-          uv tool run --from "maturin>=1.0,<2.0" maturin build --profile dist --out dist --target x86_64-pc-windows-msvc -i @interps
+          $interps = $list -join ' '
+          Write-Host "Resolved interpreters: $interps"
+          "interps=$interps" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Smoke test Windows wheel
+      - name: Build wheels with maturin-action
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: x86_64-pc-windows-msvc
+          args: --profile dist --out dist -i ${{ steps.py.outputs.interps }}
+
+      - name: Smoke test Windows wheel & real kernel call
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $py312 = (uv python find 3.12).Trim()
+          $py312 = (Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\3.12.*\x64\python.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
           & $py312 -m venv "$env:RUNNER_TEMP\verify-venv"
           $vpy = "$env:RUNNER_TEMP\verify-venv\Scripts\python.exe"
           & $vpy -m pip install --upgrade pip numpy xarray
-          $whl = (Get-ChildItem dist\fullpos-*-cp312-*.whl | Select-Object -First 1).FullName
-          Write-Host "Verifying wheel: $whl"
+          $whl = (Get-ChildItem dist\fullpos-*-cp312-*win_amd64.whl | Select-Object -First 1).FullName
+          Write-Host "Testing $whl"
           & $vpy -B -m pip install --no-deps --force-reinstall --no-cache-dir $whl
-          & $vpy -B -c "import fullpos, fullpos._fullpos_rs as rs; info = rs.backend_info(); print('version:', fullpos.__version__, 'backend_info:', info); assert info['backend'] == 'rust' and info['standalone'] is True"
+          $smoke = @'
+          import numpy as np
+          import fullpos
+          import fullpos._fullpos_rs as rs
 
-      - uses: actions/upload-artifact@v4
+          info = rs.backend_info()
+          print("version:", fullpos.__version__, "backend_info:", info)
+          assert info["backend"] == "rust" and info["standalone"] is True, info
+
+          lats = fullpos.grid_latitudes("N32")
+          assert len(lats) == 64 and abs(float(lats[0]) + float(lats[-1])) < 1e-12
+          lats_rs = rs.gaussian_latitudes_ecmwf(32)
+          assert len(lats_rs) == 32 and abs(float(lats_rs[0]) + float(lats_rs[-1])) < 1e-12
+          out = fullpos.regrid_values(np.ones((32, 64), dtype=np.float64), source_grid="F16", target_grid="O16")
+          assert np.allclose(out, 1.0, atol=1e-12)
+          print("WINDOWS_WHEEL_SMOKE_OK")
+          '@
+          $smoke | & $vpy -B -
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: wheels-windows-amd64
+          name: wheels-windows
           path: dist/*.whl
           if-no-files-found: error
 
-  release:
-    name: Create Private GitHub Release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build_linux, build_macos, build_windows]
-    runs-on: ubuntu-24.04
+  publish:
+    name: Verify binary-only wheels, create GitHub Release & publish to PyPI
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    needs: [preflight, build_linux, build_macos, build_windows]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
+      id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          pattern: "wheels-*"
+          path: dist-wheels
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Strict binary-only & source-leak guard
         shell: bash
         run: |
           set -euo pipefail
-          (cd artifacts && sha256sum *.whl > SHA256SUMS.txt)
-          cat artifacts/SHA256SUMS.txt
+          python3 -B - <<'PY'
+          import fnmatch
+          import pathlib
+          import zipfile
 
-      - name: Upload wheels & SHA256SUMS.txt to Private GitHub Release
-        uses: softprops/action-gh-release@v2
+          dist_dir = pathlib.Path("dist-wheels")
+          files = sorted(p for p in dist_dir.rglob("*") if p.is_file())
+          assert files, "No distribution files found in dist-wheels/"
+
+          non_wheels = [str(p) for p in files if not p.name.endswith(".whl")]
+          assert not non_wheels, f"Forbidden non-wheel / sdist files present: {non_wheels}"
+
+          names = [p.name for p in files]
+          required_globs = [
+              "*manylinux2014_x86_64.whl",
+              "*macosx_*_arm64.whl",
+              "*macosx_*_x86_64.whl",
+              "*win_amd64.whl",
+          ]
+          for pat in required_globs:
+              matched = [n for n in names if fnmatch.fnmatch(n, pat)]
+              assert matched, f"Missing required target wheels matching {pat!r}; found: {names}"
+
+          forbidden_dirs = {"extern", "legacy", "tools"}
+          forbidden_basenames = {"Cargo.toml", "VALIDATION.md"}
+          forbidden_meta_tokens = [
+              "gdou_sugon",
+              "CargoRAM",
+              "/" + "Users/",
+              "/" + "Volumes/",
+              "ERA5_Mass_Adjustment",
+          ]
+
+          for whl in files:
+              with zipfile.ZipFile(whl, "r") as zf:
+                  members = zf.namelist()
+                  bad_entries = []
+                  meta_members = []
+                  for member in members:
+                      pure = pathlib.PurePosixPath(member)
+                      if (
+                          member.endswith(".rs")
+                          or pure.name in forbidden_basenames
+                          or any(part in forbidden_dirs for part in pure.parts)
+                      ):
+                          bad_entries.append(member)
+                      if len(pure.parts) == 2 and pure.parts[0].endswith(".dist-info") and pure.parts[1] == "METADATA":
+                          meta_members.append(member)
+                  assert not bad_entries, f"Source/internal files leaked into {whl.name}: {bad_entries}"
+                  assert len(meta_members) == 1, f"Expected single METADATA in {whl.name}, got {meta_members}"
+                  metadata = zf.read(meta_members[0]).decode("utf-8")
+                  leaked_tokens = [tok for tok in forbidden_meta_tokens if tok in metadata]
+                  assert not leaked_tokens, f"Forbidden strings leaked into {whl.name} METADATA: {leaked_tokens}"
+
+          print(f"BINARY_ONLY_SOURCE_GUARD_OK wheels={len(files)}")
+          PY
+
+      - name: Stage GitHub Release assets with SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist
+          cp dist-wheels/*.whl release-dist/
+          (cd release-dist && sha256sum *.whl > SHA256SUMS.txt)
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Upload binary wheels & SHA256SUMS.txt to GitHub Release
+        uses: softprops/action-gh-release@v3
         with:
-          files: |
-            artifacts/*.whl
-            artifacts/SHA256SUMS.txt
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
+          files: release-dist/*
+          overwrite_files: true
+          generate_release_notes: true
 
-      # PyPI publishing is intentionally disabled while this repository is private.
-      # When the repository becomes public (with Trusted Publishing configured and
-      # `id-token: write` permission enabled), uncomment the step below:
-      # - name: Publish wheels to PyPI
-      #   uses: pypa/gh-action-pypi-publish@release/v1
-      #   with:
-      #     packages-dir: artifacts
-      #     skip-existing: true
+      - name: Publish binary wheels only to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels
+          skip-existing: true

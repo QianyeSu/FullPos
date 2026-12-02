@@ -25,7 +25,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -45,6 +45,7 @@ jobs:
           import fnmatch, sys
           files = [l.strip() for l in sys.argv[1].splitlines() if l.strip()]
           doc_globs = [
+              "docs/*",
               "docs/**",
               "README.md",
               "*.md",
@@ -110,7 +111,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -127,13 +128,17 @@ jobs:
         run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness
 
   rust-test:
-    name: Rust workspace release tests
+    name: Rust workspace release tests (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -147,13 +152,27 @@ jobs:
         run: cargo test --release --workspace --exclude fullpos-py
 
   python-test:
-    name: Python 3.12 wheel build, ldd guard & pytest
+    name: Python ${{ matrix.python-version }} wheel & pytest (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.10"
+          - os: ubuntu-24.04
+            python-version: "3.12"
+          - os: ubuntu-24.04
+            python-version: "3.14"
+          - os: macos-15
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -161,9 +180,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Build release wheel, check size (<= 6 MiB) & zero external Fortran/BLAS linkage
@@ -171,18 +190,25 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy xarray pytest
-          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
-          WHL=$(find "$RUNNER_TEMP/wheels" -name 'fullpos-*.whl' | head -n 1)
+          PY_EXE="$(python -B -c 'import sys; print(sys.executable)')"
+          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
+          WHL="$(python -B -c 'import os, pathlib; print(next(pathlib.Path(os.environ["RUNNER_TEMP"], "wheels").glob("fullpos-*.whl")))')"
           test -n "$WHL"
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
           test "$SIZE" -le 6291456
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           SO=$(python -B -c 'import fullpos._fullpos_rs as m; info = m.backend_info(); assert info["backend"] == "rust" and info["standalone"] is True, info; print(m.__file__)')
-          ldd "$SO"
-          ! ldd "$SO" | grep -E "libgfortran|libopenblas|libtrans|libfiat"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ldd "$SO"
+            ! ldd "$SO" | grep -E "libgfortran|libopenblas|libtrans|libfiat"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            otool -L "$SO"
+            ! otool -L "$SO" | grep -E "libgfortran|libopenblas|libtrans|libfiat"
+          fi
 
       - name: Run pytest suite
+        shell: bash
         run: python -B -m pytest --noconftest -p no:cacheprovider -q tests/
 
   hygiene-check:
@@ -190,7 +216,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 

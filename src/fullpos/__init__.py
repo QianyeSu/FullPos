@@ -13,7 +13,7 @@ from typing import Any
 try:
     __version__ = version("fullpos")
 except PackageNotFoundError:  # pragma: no cover - local source tree fallback
-    __version__ = "0.2.0a0"
+    __version__ = "0.2.0"
 
 _OBJECT_EXPORTS = {
     "ProjectedGrid": ("fullpos.grids", "ProjectedGrid"),
