@@ -1356,7 +1356,7 @@ fn validate_pp_inputs(
 // High-level batch dispatchers matching `_vertical_native` PyO3 endpoints
 // ---------------------------------------------------------------------------
 
-fn validate_batch_common(
+pub(crate) fn validate_batch_common(
     ncol: usize,
     nlev: usize,
     nout: usize,

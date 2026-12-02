@@ -5,10 +5,12 @@ import xarray as xr
 
 from ..grids import (
     GaussianGrid,
+    ProjectedGrid,
     RegularLatLonGrid,
     gaussian_latitudes,
     grid_latitudes,
     grid_longitudes,
+    is_projected_grid,
     is_regular_latlon_grid,
     parse_grid,
     regular_longitudes,
@@ -21,6 +23,8 @@ from .kernels import (
     horizontal_masked_regular_kernel_batch,
     horizontal_regular_kernel,
     horizontal_regular_kernel_batch,
+    rotate_tensor_field_kernel,
+    rotate_vector_field_kernel,
 )
 
 
@@ -31,9 +35,10 @@ def horizontal_interpolate(
     source_pl=None,
     target_lats=None,
     target_lons=None,
-    target_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
+    target_grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | None = None,
     method: str = "bilinear",
     shape_preserving: bool = False,
+    polar_mode: str = "legacy",
     axis: int | tuple[int, int] | None = None,
     missing_value=None,
     source_mask=None,
@@ -48,22 +53,21 @@ def horizontal_interpolate(
     """Interpolate horizontal fields with the native Pure-Rust OpenIFS CY49R1 FULLPOS path.
 
     Supports all OpenIFS/FULLPOS horizontal routines (``FPINT4``, ``FPINT12``,
-    ``FPINT4X``/``SUHOWLSM``, ``FPNEAR``, ``FPAVG``, ``SLEXTPOL``) across:
+    ``FPINT4X``/``SUHOWLSM``, ``LAQMLIMITER`` ``"cubic_qm"``, ``LAITRI_WENO`` ``"weno"``,
+    ``FPNEAR``, ``FPAVG``, ``SLEXTPOL``) across:
 
     * regular Gaussian (``F*``) and regular latitude/longitude (``LL*``) grids
       (ascending or descending latitudes, ``0..360`` or ``-180..180`` longitudes,
       cell-centered or pole-inclusive ``±90°``);
     * packed reduced/octahedral Gaussian grids (``O*``, classic ``N*`` with ``pl``)
-      as either ``source_grid`` or ``target_grid``.
+      as either ``source_grid`` or ``target_grid``;
+    * regional map-projection grids (:class:`~fullpos.grids.ProjectedGrid` —
+      Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon) as ``target_grid``.
 
-    ``source_mask`` and ``target_mask`` are supported across all four methods
-    (``"bilinear"``, ``"quadratic12"``, ``"average"``, ``"nearest"``) via authentic
-    OpenIFS ``SUHOWLSM``/``FPINT4X`` mask renormalization and optional nearest-valid
-    ``fallback_radius`` when all primary stencil corners are masked.
-
-    ``shape_preserving=True`` exposes the native OpenIFS/FULLPOS ``FPINT12``
-    monotonic branch. It is only valid together with ``method="quadratic12"``
-    or the explicit alias ``method="quadratic12_monotonic"``.
+    ``polar_mode="slextpol"`` enables smooth across-pole ``SLEXTPOL`` virtual rows for
+    ``"bilinear"`` and ``"quadratic12"`` (while default ``polar_mode="legacy"`` keeps
+    100% backward compatibility with Phase 2/3). ``"cubic_qm"`` and ``"weno"`` always use
+    full across-pole ``SLEXTPOL`` virtual rows.
     """
     resolved_target = _resolve_target(
         target_lats=target_lats,
@@ -78,6 +82,7 @@ def horizontal_interpolate(
         target_lons=resolved_target["lons"],
         method=method,
         shape_preserving=shape_preserving,
+        polar_mode=polar_mode,
         axis=axis,
         chunks=chunks,
         variables=variables,
@@ -100,6 +105,7 @@ def horizontal_interpolate(
             average_radius=average_radius,
             fallback_radius=int(fallback_radius),
             shape_preserving=shape_preserving,
+            polar_mode=polar_mode,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
             source_mask=source_mask,
@@ -120,6 +126,7 @@ def horizontal_interpolate(
             average_radius=average_radius,
             fallback_radius=int(fallback_radius),
             shape_preserving=shape_preserving,
+            polar_mode=polar_mode,
             source_mask=source_mask,
             target_mask=target_mask,
             missing_value=missing_value,
@@ -132,6 +139,7 @@ def horizontal_interpolate(
         target_lons=resolved_target["lons"],
         method=method,
         shape_preserving=shape_preserving,
+        polar_mode=polar_mode,
         axis=axis,
         average_radius=average_radius,
         fallback_radius=int(fallback_radius),
@@ -179,6 +187,7 @@ def average_interpolate(values, **kwargs) -> np.ndarray:
 
 def _should_use_masked_engine(
     *,
+    method: str,
     source_mask,
     target_mask,
     missing_value,
@@ -187,6 +196,14 @@ def _should_use_masked_engine(
     src_lats=None,
     attrs=None,
 ) -> bool:
+    normalized = _normalize_method(method)
+    if normalized in {"cubic_qm", "weno"}:
+        if source_mask is not None or missing_value is not None or int(fallback_radius) > 0:
+            raise ValueError(
+                f"source_mask/missing_value/fallback_radius are not supported with method={method!r}; "
+                "use 'bilinear', 'quadratic12', 'average', or 'nearest' for masked interpolation"
+            )
+        return False
     if (
         source_mask is not None
         or target_mask is not None
@@ -230,6 +247,7 @@ def _horizontal_interpolate_numpy(
     target_lons,
     method: str,
     shape_preserving: bool,
+    polar_mode: str,
     axis: int | tuple[int, int] | None,
     average_radius: int,
     fallback_radius: int,
@@ -262,6 +280,7 @@ def _horizontal_interpolate_numpy(
     )
     out_dtype = np.float32 if arr.dtype == np.float32 else np.float64
     use_masked = _should_use_masked_engine(
+        method=method,
         source_mask=source_mask,
         target_mask=target_mask,
         missing_value=missing_value,
@@ -335,7 +354,7 @@ def _horizontal_interpolate_numpy(
             target_lats=tgt_lats,
             target_lons=tgt_lons,
             method=normalized_method,
-            **_regular_kwargs(method, shape_preserving),
+            **_regular_kwargs(method, shape_preserving, polar_mode),
             **_halo_kwargs(method, average_radius),
         ).reshape((1,) + tgt_lats.shape)
     else:
@@ -349,9 +368,11 @@ def _horizontal_interpolate_numpy(
             target_lats=tgt_lats,
             target_lons=tgt_lons,
             method=normalized_method,
-            **_regular_kwargs(method, shape_preserving),
+            **_regular_kwargs(method, shape_preserving, polar_mode),
             **_halo_kwargs(method, average_radius),
         )
+    if not use_masked and tgt_mask_arr is not None:
+        out = np.where(tgt_mask_arr.reshape((1,) + tgt_lats.shape), out, out_dtype(np.nan))
     if out.dtype != out_dtype:
         out = np.asarray(out, dtype=out_dtype)
     result = out.reshape(leading_shape + tgt_lats.shape)
@@ -365,7 +386,7 @@ def _horizontal_interpolate_data_array(
     *,
     target_lats,
     target_lons,
-    target_grid: GaussianGrid | RegularLatLonGrid | None,
+    target_grid: GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
     method: str,
     source_grid: str | GaussianGrid | RegularLatLonGrid | None,
     source_pl,
@@ -374,6 +395,7 @@ def _horizontal_interpolate_data_array(
     average_radius: int = 1,
     fallback_radius: int = 0,
     shape_preserving: bool = False,
+    polar_mode: str = "legacy",
     source_mask=None,
     target_mask=None,
     missing_value=None,
@@ -396,6 +418,7 @@ def _horizontal_interpolate_data_array(
     out_shape = transposed.shape[: len(leading_dims)] + tgt_lats.shape
     out_dtype = np.float32 if transposed.dtype == np.float32 else np.float64
     use_masked = _should_use_masked_engine(
+        method=method,
         source_mask=source_mask,
         target_mask=target_mask,
         missing_value=missing_value,
@@ -446,9 +469,11 @@ def _horizontal_interpolate_data_array(
                 target_lats=tgt_lats,
                 target_lons=tgt_lons,
                 method=normalized_method,
-                **_regular_kwargs(method, shape_preserving),
+                **_regular_kwargs(method, shape_preserving, polar_mode),
                 **_halo_kwargs(method, average_radius),
             )
+            if tgt_mask_arr is not None:
+                out_values = np.where(tgt_mask_arr, out_values, out_dtype(np.nan))
     else:
         kernel = _select_horizontal_kernel(method)
         batch_kernel = _select_horizontal_batch_kernel(method)
@@ -512,7 +537,7 @@ def _horizontal_interpolate_data_array(
                     target_lats=tgt_lats,
                     target_lons=tgt_lons,
                     method=normalized_method,
-                    **_regular_kwargs(method, shape_preserving),
+                    **_regular_kwargs(method, shape_preserving, polar_mode),
                     **_halo_kwargs(method, average_radius),
                 ).reshape((1,) + tgt_lats.shape)
             else:
@@ -524,8 +549,12 @@ def _horizontal_interpolate_data_array(
                     target_lats=tgt_lats,
                     target_lons=tgt_lons,
                     method=normalized_method,
-                    **_regular_kwargs(method, shape_preserving),
+                    **_regular_kwargs(method, shape_preserving, polar_mode),
                     **_halo_kwargs(method, average_radius),
+                )
+            if not use_masked and tgt_mask_arr is not None:
+                block_out = np.where(
+                    tgt_mask_arr.reshape((1,) + tgt_lats.shape), block_out, out_dtype(np.nan)
                 )
             reshaped = block_out.reshape(block.shape[: -len(source["dims"])] + tgt_lats.shape)
             if single_chunk:
@@ -558,7 +587,7 @@ def _horizontal_interpolate_dataset(
     *,
     target_lats,
     target_lons,
-    target_grid: GaussianGrid | RegularLatLonGrid | None,
+    target_grid: GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
     method: str,
     source_grid: str | GaussianGrid | RegularLatLonGrid | None,
     source_pl,
@@ -567,6 +596,7 @@ def _horizontal_interpolate_dataset(
     average_radius: int,
     fallback_radius: int,
     shape_preserving: bool,
+    polar_mode: str,
     variables,
     skip_non_horizontal: bool,
     source_mask,
@@ -599,6 +629,7 @@ def _horizontal_interpolate_dataset(
             average_radius=average_radius,
             fallback_radius=fallback_radius,
             shape_preserving=shape_preserving,
+            polar_mode=polar_mode,
             source_mask=source_mask,
             target_mask=target_mask,
             missing_value=missing_value,
@@ -610,7 +641,7 @@ def _resolve_target(
     *,
     target_lats,
     target_lons,
-    target_grid: str | GaussianGrid | RegularLatLonGrid | None,
+    target_grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
 ) -> dict:
     if target_grid is None:
         if target_lats is None or target_lons is None:
@@ -624,9 +655,12 @@ def _resolve_target(
         raise ValueError("pass either target_grid or target_lats/target_lons, not both")
     grid = (
         target_grid
-        if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid))
+        if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid, ProjectedGrid))
         else parse_grid(target_grid)
     )
+    if isinstance(grid, ProjectedGrid):
+        lats_2d, lons_2d, _, _, _ = grid.latlon_and_rotation()
+        return {"lats": lats_2d, "lons": lons_2d, "grid": grid}
     if isinstance(grid, RegularLatLonGrid):
         lats = grid.lat_values()
         lons = grid.lon_values()
@@ -659,6 +693,12 @@ def _normalize_method(method: str) -> str:
         "monotonic12": "quadratic12",
         "quadratic12_monotonic": "quadratic12",
         "quadratic": "quadratic12",
+        "bicubic_qm": "cubic_qm",
+        "laqmlimiter": "cubic_qm",
+        "cubic": "cubic_qm",
+        "bicubic": "cubic_qm",
+        "laitri_weno": "weno",
+        "cubic_weno": "weno",
         "nearest_neighbour": "nearest",
         "nearest_neighbor": "nearest",
         "fpnear": "nearest",
@@ -667,8 +707,10 @@ def _normalize_method(method: str) -> str:
         "masked_average": "average",
     }
     normalized = aliases.get(normalized, normalized)
-    if normalized not in {"nearest", "bilinear", "quadratic12", "average"}:
-        raise ValueError("method must be 'nearest', 'bilinear', 'quadratic12', or 'average'")
+    if normalized not in {"nearest", "bilinear", "quadratic12", "cubic_qm", "weno", "average"}:
+        raise ValueError(
+            "method must be 'nearest', 'bilinear', 'quadratic12', 'cubic_qm', 'weno', or 'average'"
+        )
     return normalized
 
 
@@ -711,10 +753,14 @@ def _halo_kwargs(method: str, average_radius: int) -> dict:
     return {"kslwide": radius}
 
 
-def _regular_kwargs(method: str, shape_preserving: bool) -> dict:
-    if _normalize_method(method) != "quadratic12":
+def _regular_kwargs(method: str, shape_preserving: bool, polar_mode: str = "legacy") -> dict:
+    normalized = _normalize_method(method)
+    if normalized in {"nearest", "average"}:
         return {}
-    return {"monotonic": bool(shape_preserving or _method_implies_shape_preserving(method))}
+    kwargs: dict = {"polar_mode": polar_mode}
+    if normalized == "quadratic12":
+        kwargs["monotonic"] = bool(shape_preserving or _method_implies_shape_preserving(method))
+    return kwargs
 
 
 def _resolve_pundef(missing_value) -> float:
@@ -880,15 +926,27 @@ def _validate_horizontal_request(
     target_lons,
     method: str,
     shape_preserving: bool,
+    polar_mode: str = "legacy",
     axis: int | tuple[int, int],
     chunks: dict[str, int] | None,
     variables,
     skip_non_horizontal: bool,
 ) -> None:
-    _normalize_method(method)
+    norm_method = _normalize_method(method)
     resolved_shape_preserving = bool(shape_preserving or _method_implies_shape_preserving(method))
-    if resolved_shape_preserving and _normalize_method(method) != "quadratic12":
-        raise ValueError("shape_preserving=True is only supported with method='quadratic12'")
+    if resolved_shape_preserving and norm_method not in {"quadratic12", "cubic_qm", "weno"}:
+        raise ValueError(
+            "shape_preserving=True is only supported with method='quadratic12', 'cubic_qm', or 'weno'"
+        )
+    if str(polar_mode).strip().lower().replace("-", "_") not in {
+        "legacy",
+        "guard",
+        "default",
+        "slextpol",
+        "across_pole",
+        "polar",
+    }:
+        raise ValueError(f"polar_mode must be 'legacy' or 'slextpol', got {polar_mode!r}")
     target_lats_arr = np.asarray(target_lats)
     target_lons_arr = np.asarray(target_lons)
     if target_lats_arr.shape != target_lons_arr.shape:
@@ -1026,7 +1084,7 @@ def _target_dims_and_coords(
     leading_dims: list[str],
     target_lats: np.ndarray,
     target_lons: np.ndarray,
-    target_grid: GaussianGrid | RegularLatLonGrid | None,
+    target_grid: GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
 ) -> tuple[tuple[str, ...], dict]:
     coords = {}
     leading_set = set(leading_dims)
@@ -1034,6 +1092,13 @@ def _target_dims_and_coords(
         if set(coord.dims).issubset(leading_set):
             coords[name] = coord
     if target_grid is not None:
+        if isinstance(target_grid, ProjectedGrid):
+            dims = tuple(leading_dims) + ("y", "x")
+            coords["y"] = target_grid.y_values()
+            coords["x"] = target_grid.x_values()
+            coords["latitude"] = (("y", "x"), target_lats)
+            coords["longitude"] = (("y", "x"), target_lons)
+            return dims, coords
         if isinstance(target_grid, RegularLatLonGrid):
             dims = tuple(leading_dims) + ("latitude", "longitude")
             coords["latitude"] = target_grid.lat_values()
@@ -1070,7 +1135,7 @@ def _output_attrs(
     attrs,
     *,
     source_grid,
-    target_grid: GaussianGrid | RegularLatLonGrid | None,
+    target_grid: GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
     method: str,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
@@ -1078,7 +1143,12 @@ def _output_attrs(
     out = dict(attrs) if keep_attrs else {}
     if target_grid is None:
         return out
-    if isinstance(target_grid, RegularLatLonGrid):
+    if isinstance(target_grid, ProjectedGrid):
+        out.update(target_grid.to_grib_attrs())
+        out.pop("GRIB_pl", None)
+        out.pop("GRIB_N", None)
+        target_label = target_grid.display_name
+    elif isinstance(target_grid, RegularLatLonGrid):
         lats = target_grid.lat_values()
         lons = target_grid.lon_values()
         out["GRIB_gridType"] = "regular_ll"
@@ -1091,22 +1161,25 @@ def _output_attrs(
         )
         out.pop("GRIB_pl", None)
         out.pop("GRIB_N", None)
+        target_label = target_grid
     elif target_grid.is_reduced:
         assert target_grid.pl is not None
         out["GRIB_N"] = target_grid.n
         out["GRIB_gridType"] = "reduced_gg"
         out["GRIB_numberOfPoints"] = target_grid.size
         out["GRIB_pl"] = np.asarray(target_grid.pl, dtype=np.int64)
+        target_label = target_grid
     else:
         out["GRIB_N"] = target_grid.n
         out["GRIB_gridType"] = "regular_gg"
         out["GRIB_numberOfPoints"] = target_grid.size
         out.pop("GRIB_pl", None)
+        target_label = target_grid
     return append_history(
         out,
         format_regrid_history(
             source_grid=source_grid or "inferred",
-            target_grid=target_grid,
+            target_grid=target_label,
             method=method,
             chunk_size=chunks,
         ),
@@ -1308,3 +1381,55 @@ def _move_horizontal_from_end(
     for kind, value in desired_labels:
         output_order.append(target_result_axes[value] if kind == "target" else result_axis_by_label[value])
     return np.transpose(arr, output_order)
+
+
+def rotate_vector_field(u, v, cos_alpha, sin_alpha, *, inverse: bool = False):
+    """Rotate horizontal vector components ``(u, v)`` via OpenIFS ``FPGEO``/``FPTENSOR``.
+
+    Accepts NumPy arrays or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
+    """
+    is_xr = isinstance(u, xr.DataArray) and isinstance(v, xr.DataArray)
+    u_arr = u.values if isinstance(u, xr.DataArray) else np.asarray(u)
+    v_arr = v.values if isinstance(v, xr.DataArray) else np.asarray(v)
+    c_arr = cos_alpha.values if isinstance(cos_alpha, xr.DataArray) else np.asarray(cos_alpha)
+    s_arr = sin_alpha.values if isinstance(sin_alpha, xr.DataArray) else np.asarray(sin_alpha)
+    u_rot, v_rot = rotate_vector_field_kernel(u_arr, v_arr, c_arr, s_arr, inverse=inverse)
+    if is_xr:
+        return (
+            xr.DataArray(u_rot, dims=u.dims, coords=u.coords, name=u.name, attrs=dict(u.attrs)),
+            xr.DataArray(v_rot, dims=v.dims, coords=v.coords, name=v.name, attrs=dict(v.attrs)),
+        )
+    return u_rot, v_rot
+
+
+def rotate_tensor_field(t11, t12, t22, cos_alpha, sin_alpha, *, inverse: bool = False):
+    """Rotate symmetric 2nd-order horizontal tensor ``(t11, t12, t22)`` via OpenIFS ``FPTENSOR``.
+
+    Accepts NumPy arrays or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
+    """
+    is_xr = (
+        isinstance(t11, xr.DataArray)
+        and isinstance(t12, xr.DataArray)
+        and isinstance(t22, xr.DataArray)
+    )
+    a11 = t11.values if isinstance(t11, xr.DataArray) else np.asarray(t11)
+    a12 = t12.values if isinstance(t12, xr.DataArray) else np.asarray(t12)
+    a22 = t22.values if isinstance(t22, xr.DataArray) else np.asarray(t22)
+    c_arr = cos_alpha.values if isinstance(cos_alpha, xr.DataArray) else np.asarray(cos_alpha)
+    s_arr = sin_alpha.values if isinstance(sin_alpha, xr.DataArray) else np.asarray(sin_alpha)
+    r11, r12, r22 = rotate_tensor_field_kernel(a11, a12, a22, c_arr, s_arr, inverse=inverse)
+    if is_xr:
+        return (
+            xr.DataArray(r11, dims=t11.dims, coords=t11.coords, name=t11.name, attrs=dict(t11.attrs)),
+            xr.DataArray(r12, dims=t12.dims, coords=t12.coords, name=t12.name, attrs=dict(t12.attrs)),
+            xr.DataArray(r22, dims=t22.dims, coords=t22.coords, name=t22.name, attrs=dict(t22.attrs)),
+        )
+    return r11, r12, r22
+
+
+def rotate_winds_to_grid(u, v, target_grid: ProjectedGrid, *, inverse: bool = False):
+    """Rotate geographic winds ``(u, v)`` into (or back from) a regional :class:`ProjectedGrid` basis."""
+    if not is_projected_grid(target_grid):
+        raise TypeError("target_grid must be a ProjectedGrid")
+    cos_alpha, sin_alpha = target_grid.rotation_angles()
+    return rotate_vector_field(u, v, cos_alpha, sin_alpha, inverse=inverse)

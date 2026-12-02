@@ -22,3 +22,11 @@ cy49r1_synced_files:
 - ifs-source/arpifs/adiab/gpgeo.F90 -> extern/fullpos/upstream/arpifs/adiab/gpgeo.F90
 - ifs-source/arpifs/adiab/gprcp.F90 -> extern/fullpos/upstream/arpifs/adiab/gprcp.F90
 - ifs-source/arpifs/adiab/gppvo.F90 -> extern/fullpos/upstream/arpifs/adiab/gppvo.F90
+- ifs-source/arpifs/pp_obs/ppthpw.F90 -> extern/fullpos/upstream/arpifs/pp_obs/ppthpw.F90
+- ifs-source/arpifs/fullpos/fpcincape.F90 -> extern/fullpos/upstream/arpifs/fullpos/fpcincape.F90
+- ifs-source/arpifs/fullpos/fpcica.F90 -> extern/fullpos/upstream/arpifs/fullpos/fpcica.F90
+- ifs-source/arpifs/fullpos/fpstrmm.F90 -> extern/fullpos/upstream/arpifs/fullpos/fpstrmm.F90
+- ifs-source/arpifs/fullpos/fpcorphy.F90 -> extern/fullpos/upstream/arpifs/fullpos/fpcorphy.F90
+- ifs-source/arpifs/fullpos/fpcliphy.F90 -> extern/fullpos/upstream/arpifs/fullpos/fpcliphy.F90
+- ifs-source/arpifs/fullpos/fpcordyn.F90 -> extern/fullpos/upstream/arpifs/fullpos/fpcordyn.F90
+- ifs-source/arpifs/fullpos/fpachmt.F90 -> extern/fullpos/upstream/arpifs/fullpos/fpachmt.F90

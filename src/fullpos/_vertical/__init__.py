@@ -7,16 +7,30 @@ from .diagnostics import (
     diagnose_potential_vorticity,
     diagnose_relative_humidity,
 )
+from .diagnostics_phase4 import (
+    diagnose_cape_cin,
+    diagnose_seapre,
+    diagnose_srh,
+    diagnose_tropopause,
+    diagnose_vertical_velocity,
+    diagnose_wet_bulb_potential_temperature,
+)
 from .pos import dispatch_vertical_interpolate, get_vertical_target_plan, iter_vertical_target_plans
 
 __all__ = [
     "PotentialVorticityDiagnostic",
     "SUPPORTED_VERTICAL_TARGETS",
     "dispatch_vertical_interpolate",
+    "diagnose_cape_cin",
     "diagnose_geopotential",
     "diagnose_msl",
     "diagnose_potential_vorticity",
     "diagnose_relative_humidity",
+    "diagnose_seapre",
+    "diagnose_srh",
+    "diagnose_tropopause",
+    "diagnose_vertical_velocity",
+    "diagnose_wet_bulb_potential_temperature",
     "get_vertical_target_plan",
     "iter_vertical_target_plans",
     "vertical_capabilities",

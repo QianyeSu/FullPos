@@ -1,14 +1,18 @@
 //! Pure-Rust ECMWF OpenIFS CY49R1 FULLPOS horizontal interpolation crate.
 //!
 //! Mirrors the authentic OpenIFS horizontal interpolation pipeline:
-//! - [`suhow`]: Stencil address & weight computation (`SUHOW1`, `SUHOW2`, `SUHOWLSM`, `SUHOX1`, `SLEXTPOL`).
+//! - [`suhow`]: Stencil address & weight computation (`SUHOW1`, `SUHOW2`, `SUHOWLSM`, `SUHOX1`, `SLEXTPOL`, `LASCAW_CLO`, `SUHSLMER`, `LAITRI_WENO`).
 //! - [`kernels`]: Low-level point/halo kernels (`FPINT4`, `FPINT12`, `FPINT4X`, `FPAVG`, `FPNEAR`).
-//! - [`plan`]: Reusable plans ([`RegularHorizontalPlan`], [`HaloHorizontalPlan`]) and bounded LRU cache API.
+//! - [`plan`]: Reusable plans ([`RegularHorizontalPlan`], [`HaloHorizontalPlan`]) and bounded LRU cache API (`FPINT4`, `FPINT12`, `LAQMLIMITER` `cubic_qm`, `LAITRI_WENO` `weno`).
 //! - [`masked`]: Mask-aware surface/SST interpolation ([`MaskedHorizontalPlan`], `SUHOWLSM`/`FPINT4X` + nearest-valid fallback).
+//! - [`physical`]: Orography-difference surface corrections (`FPCORPHY`/`FPPS`/`FPSATURCAP`), physical bounds clipping (`FPCLIPHY`/`FPCORDYN`/`FPHOR12`), and screen-level Monin–Obukhov diagnostics (`FPACHMT`).
+//! - [`projection`]: Vector & 2nd-order tensor rotation (`FPTENSOR`/`FPGEO`) and regional map projection grids (Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon).
 
 pub mod kernels;
 pub mod masked;
+pub mod physical;
 pub mod plan;
+pub mod projection;
 pub mod suhow;
 
 #[cfg(test)]
@@ -22,19 +26,32 @@ pub use masked::{
     clear_masked_caches, global_masked_cache, horizontal_masked_kernel_batch_field_major_for_grid,
     horizontal_masked_kernel_for_grid, MaskedApplyOptions, MaskedHorizontalPlan, MaskedPlanCache,
 };
+pub use physical::{
+    clip_physical_field, correct_surface_orography, diagnose_surface_achmt, foealfa, fphor12_clip,
+    relative_humidity_from_q, saturation_specific_humidity, saturation_vapor_pressure,
+    specific_humidity_from_rh, AchmtDiagnostics, AchmtOptions, ClipFieldOptions, Fphor12Mode,
+    OrographyCorrectionOptions, OrographyCorrectionOutput, PhysicalFieldKind, DEFAULT_SMASK,
+};
 pub use plan::{
     clear_caches, global_horizontal_cache, horizontal_halo_kernel, horizontal_halo_kernel_batch,
     horizontal_halo_kernel_batch_for_grid, horizontal_halo_kernel_for_grid,
     horizontal_regular_kernel, horizontal_regular_kernel_batch,
     horizontal_regular_kernel_batch_field_major,
-    horizontal_regular_kernel_batch_field_major_for_grid, horizontal_regular_kernel_batch_for_grid,
-    horizontal_regular_kernel_for_grid, is_regular_stencil_safe_lat, HaloHorizontalPlan,
-    HaloPlanKey, HorizontalPlanCache, RegularHorizontalPlan, RegularPlanKey, DEFAULT_PUNDEF,
-    MAX_CACHED_PLANS,
+    horizontal_regular_kernel_batch_field_major_for_grid,
+    horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode,
+    horizontal_regular_kernel_batch_for_grid,
+    horizontal_regular_kernel_batch_for_grid_with_polar_mode, horizontal_regular_kernel_for_grid,
+    horizontal_regular_kernel_for_grid_with_polar_mode, is_regular_stencil_safe_lat,
+    HaloHorizontalPlan, HaloPlanKey, HorizontalPlanCache, RegularHorizontalPlan, RegularPlanKey,
+    DEFAULT_PUNDEF, MAX_CACHED_PLANS,
+};
+pub use projection::{
+    rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor, ProjectedGridGeometry,
+    ProjectionSpec,
 };
 pub use suhow::{
     suhow1, suhow1_for_grid, suhow1_raw, suhow2, suhow2_raw, suhowlsm_bilinear_16_patterns,
     suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1, suhox1_for_grid,
-    InterpolationMethod, MonotonicMode, SourceRowGrid, Suhow1Raw, Suhow1Weights, Suhow2Raw,
-    Suhow2Weights, Suhox1Halo,
+    InterpolationMethod, MonotonicMode, PolarMode, SourceRowGrid, Suhow1Raw, Suhow1Weights,
+    Suhow2Raw, Suhow2Weights, Suhox1Halo,
 };

@@ -207,6 +207,32 @@ GIL-released, Rayon parallel):
    msl = diagnose_msl(ds, surface_pressure=surface_ds["sp"], orography_geopotential=orog)
    rh = diagnose_relative_humidity(ds, surface_pressure=surface_ds["sp"])
 
+Phase 4A — Thermodynamic & Severe-Weather Diagnostics (``TROPLEV``, ``PPVVEL``, ``PPTHPW``, ``FPCINCAPE``, ``FPSRH``, ``SEAPRE``)
+----------------------------------------------------------------------------------------------------------------------------------
+
+All Phase 4A vertical diagnostics run in 256-column cache-resident tiles with
+native ``f32``/``f64`` support, GIL release, and Rayon parallelism:
+
+* **``diagnose_tropopause``** (PyO3 ``diagnose_tropopause_pressure``): WMO
+  thermal tropopause (``TROPLEV``) returning pressure, temperature, and
+  optional geopotential/height, plus optional dynamical PV tropopause.
+* **``diagnose_vertical_velocity``** (PyO3 ``pressure_ppvvel``,
+  ``column_pressure_ppvvel``, ``convert_vertical_velocity``): OpenIFS ``PPVVEL``
+  pressure vertical velocity interpolation and hydrostatic
+  ``omega <-> w = -omega / (rho * g)`` conversion.
+* **``diagnose_wet_bulb_potential_temperature``** (PyO3
+  ``diagnose_wet_bulb_potential_temperature``): CY49R1 ``PPTHPW`` moist-adiabatic
+  wet-bulb potential temperature ``theta_w``.
+* **``diagnose_cape_cin``** (PyO3 ``diagnose_cape_cin``): CY49R1
+  ``FPCINCAPE`` / ``FPCICA`` convective available potential energy (CAPE),
+  convective inhibition (CIN), and LCL/LFC/LNB levels (surface, mixed-layer,
+  and most-unstable parcel modes).
+* **``diagnose_srh``** (PyO3 ``diagnose_srh``): OpenIFS ``FPSRH`` + CY49R1
+  ``FPSTRMM`` storm-relative helicity over arbitrary AGL layers with automatic
+  Bunkers/mean-wind or explicit storm motion.
+* **``diagnose_seapre``** (PyO3 ``seapre_level_search``): OpenIFS ``SEAPRE``
+  standard-atmosphere level lookup and sea-level pressure reduction.
+
 Validation Helpers
 ------------------
 

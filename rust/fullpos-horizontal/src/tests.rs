@@ -1739,3 +1739,742 @@ fn masked_separable_vs_unstructured_and_per_field_mask_missing_sentinel() {
         }
     }
 }
+
+// ===========================================================================
+// Phase 4C Tests: Physical Corrections, Vector/Tensor Rotation, CubicQM/WENO,
+// SLEXTPOL Opt-In, and Regional Projection Grids
+// ===========================================================================
+
+#[test]
+fn phase4c_correct_surface_orography_identity_lapse_hydrostatic_and_rh_preservation() {
+    use fullpos_core::constants::{RDTDZ1, RG};
+    use crate::{
+        correct_surface_orography, relative_humidity_from_q, saturation_specific_humidity,
+        OrographyCorrectionOptions,
+    };
+
+    // 1. Exact identity when target_orography == source_orography (delta_z == 0)
+    let phi_src = vec![0.0_f64, 5_000.0, 15_000.0, 30_000.0];
+    let sp = vec![101_325.0_f64, 95_000.0, 84_000.0, 70_000.0];
+    let t2m = vec![290.0_f64, 285.0, 278.0, 268.0];
+    let ts = vec![292.0_f64, 286.0, 277.0, 266.0];
+    let q2m = vec![0.010_f64, 0.007, 0.004, 0.002];
+    let rh2m = vec![0.75_f64, 0.65, 0.55, 0.45];
+
+    let id_out = correct_surface_orography(
+        &phi_src,
+        &phi_src,
+        Some(&sp),
+        Some(&t2m),
+        Some(&ts),
+        Some(&q2m),
+        Some(&rh2m),
+        OrographyCorrectionOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(id_out.sp.unwrap(), sp);
+    assert_eq!(id_out.t2m.unwrap(), t2m);
+    assert_eq!(id_out.ts.unwrap(), ts);
+    assert_eq!(id_out.q2m.unwrap(), q2m);
+    assert_eq!(id_out.rh2m.unwrap(), rh2m);
+
+    // 2. Non-zero delta_z: exact RDTDZ1 lapse rate, hydrostatic pressure, RH preservation, invertibility
+    let dz = vec![500.0_f64, -400.0, 1_200.0, -800.0];
+    let phi_tgt: Vec<f64> = phi_src
+        .iter()
+        .zip(&dz)
+        .map(|(&p, &d)| p + RG * d)
+        .collect();
+    let rh0: Vec<f64> = (0..4)
+        .map(|i| relative_humidity_from_q(t2m[i], q2m[i], sp[i], false))
+        .collect();
+
+    let adj = correct_surface_orography(
+        &phi_src,
+        &phi_tgt,
+        Some(&sp),
+        Some(&t2m),
+        Some(&ts),
+        Some(&q2m),
+        None,
+        OrographyCorrectionOptions::default(),
+    )
+    .unwrap();
+    let sp_a = adj.sp.unwrap();
+    let t2m_a = adj.t2m.unwrap();
+    let ts_a = adj.ts.unwrap();
+    let q2m_a = adj.q2m.unwrap();
+
+    for i in 0..4 {
+        assert!((t2m_a[i] - (t2m[i] + RDTDZ1 * dz[i])).abs() < 1.0e-12);
+        assert!((ts_a[i] - (ts[i] + RDTDZ1 * dz[i])).abs() < 1.0e-12);
+        if dz[i] > 0.0 {
+            assert!(sp_a[i] < sp[i]);
+            assert!(t2m_a[i] < t2m[i]);
+        } else {
+            assert!(sp_a[i] > sp[i]);
+            assert!(t2m_a[i] > t2m[i]);
+        }
+        let rh_new = relative_humidity_from_q(t2m_a[i], q2m_a[i], sp_a[i], false);
+        assert!(
+            (rh_new - rh0[i]).abs() < 1.0e-13,
+            "RH not preserved at i={i}: {rh_new} vs {}",
+            rh0[i]
+        );
+        let qsat = saturation_specific_humidity(t2m_a[i], sp_a[i], false);
+        assert!(q2m_a[i] >= 0.0 && q2m_a[i] <= qsat + 1.0e-15);
+    }
+
+    // Exact inverse round-trip (phi_tgt -> phi_src)
+    let back = correct_surface_orography(
+        &phi_tgt,
+        &phi_src,
+        Some(&sp_a),
+        Some(&t2m_a),
+        Some(&ts_a),
+        Some(&q2m_a),
+        None,
+        OrographyCorrectionOptions::default(),
+    )
+    .unwrap();
+    for i in 0..4 {
+        assert!((back.sp.as_ref().unwrap()[i] - sp[i]).abs() < 1.0e-10);
+        assert!((back.t2m.as_ref().unwrap()[i] - t2m[i]).abs() < 1.0e-12);
+        assert!((back.ts.as_ref().unwrap()[i] - ts[i]).abs() < 1.0e-12);
+        assert!((back.q2m.as_ref().unwrap()[i] - q2m[i]).abs() < 1.0e-14);
+    }
+
+    // 3. f32 vs f64 parity & parallel threshold path
+    let n_par = 20_000_usize;
+    let p_src_f64: Vec<f64> = (0..n_par).map(|i| ((i % 100) as f64) * 100.0).collect();
+    let p_tgt_f64: Vec<f64> = (0..n_par).map(|i| (((i + 37) % 100) as f64) * 100.0).collect();
+    let sp_f64: Vec<f64> = (0..n_par).map(|i| 95_000.0 + ((i % 50) as f64) * 120.0).collect();
+    let t_f64: Vec<f64> = (0..n_par).map(|i| 275.0 + ((i % 30) as f64) * 0.7).collect();
+    let p_src_f32: Vec<f32> = p_src_f64.iter().map(|&v| v as f32).collect();
+    let p_tgt_f32: Vec<f32> = p_tgt_f64.iter().map(|&v| v as f32).collect();
+    let sp_f32: Vec<f32> = sp_f64.iter().map(|&v| v as f32).collect();
+    let t_f32: Vec<f32> = t_f64.iter().map(|&v| v as f32).collect();
+
+    let res64 = correct_surface_orography(
+        &p_src_f64,
+        &p_tgt_f64,
+        Some(&sp_f64),
+        Some(&t_f64),
+        None,
+        None,
+        None,
+        OrographyCorrectionOptions::default(),
+    )
+    .unwrap();
+    let res32 = correct_surface_orography(
+        &p_src_f32,
+        &p_tgt_f32,
+        Some(&sp_f32),
+        Some(&t_f32),
+        None,
+        None,
+        None,
+        OrographyCorrectionOptions::default(),
+    )
+    .unwrap();
+    for i in (0..n_par).step_by(97) {
+        let rel_sp =
+            (res64.sp.as_ref().unwrap()[i] - f64::from(res32.sp.as_ref().unwrap()[i])).abs()
+                / res64.sp.as_ref().unwrap()[i];
+        assert!(rel_sp < 1.0e-6, "f32 sp parity failed at i={i}: {rel_sp}");
+        let abs_t =
+            (res64.t2m.as_ref().unwrap()[i] - f64::from(res32.t2m.as_ref().unwrap()[i])).abs();
+        assert!(abs_t < 1.0e-4, "f32 t2m parity failed at i={i}: {abs_t}");
+    }
+}
+
+#[test]
+fn phase4c_clip_physical_fields_and_fphor12_modes() {
+    use crate::{
+        clip_physical_field, fphor12_clip, ClipFieldOptions, Fphor12Mode, PhysicalFieldKind,
+    };
+
+    // q >= 0, rh in [0, 1], cloud fraction in [0, 1], lsm binary {0, 1}
+    let q_in = vec![-1.0e-4_f64, 0.0, 0.012, f64::NAN];
+    let q_out = clip_physical_field(&q_in, PhysicalFieldKind::NonNegative, ClipFieldOptions::default())
+        .unwrap();
+    assert_eq!(q_out[0], 0.0);
+    assert_eq!(q_out[2], 0.012);
+    assert!(q_out[3].is_nan());
+
+    let rh_in = vec![-0.15_f64, 0.42, 1.18];
+    let rh_out =
+        clip_physical_field(&rh_in, PhysicalFieldKind::RelativeHumidity, ClipFieldOptions::default())
+            .unwrap();
+    assert_eq!(rh_out, vec![0.0, 0.42, 1.0]);
+
+    let lsm_raw = vec![-0.1_f64, 0.49, 0.50, 0.99, 1.2];
+    let lsm_bin =
+        clip_physical_field(&lsm_raw, PhysicalFieldKind::LandSeaMask, ClipFieldOptions::default())
+            .unwrap();
+    assert_eq!(lsm_bin, vec![0.0, 0.0, 1.0, 1.0, 1.0]);
+
+    // Snow over land/sea with critical melting temperature RTT = 273.16 K (KORR = 2)
+    let snow = vec![-0.02_f64, 0.15, 0.20, 0.30];
+    let lsm = vec![1.0_f64, 0.0, 1.0, 1.0];
+    let ts = vec![265.0_f64, 265.0, 280.0, 270.0];
+    let snow_out = clip_physical_field(
+        &snow,
+        PhysicalFieldKind::Snow,
+        ClipFieldOptions {
+            lsm: Some(&lsm),
+            surface_temperature: Some(&ts),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(snow_out, vec![0.0, 0.0, 0.0, 0.30]);
+
+    // Soil moisture with land/sea mask: clamped [0, 1] over land, 1.0 over sea (KORR = 3)
+    let sw = vec![-0.2_f64, 0.5, 1.4, 0.3];
+    let sw_out = clip_physical_field(
+        &sw,
+        PhysicalFieldKind::SoilMoisture,
+        ClipFieldOptions {
+            lsm: Some(&lsm),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sw_out, vec![0.0, 1.0, 1.0, 0.3]);
+
+    // Direct FPHOR12 KORR=1 (land min + sea fixed)
+    let korr1 = fphor12_clip(
+        &[-0.5_f64, 0.8, 0.3],
+        Fphor12Mode::LandMinSeaFixed,
+        Some(&[1.0, 0.0, 0.5]),
+        None,
+        None,
+        None,
+        None,
+        None,
+        1.0,
+        2.0,
+        0.0,
+        10.0,
+        1.0,
+        0.0,
+    )
+    .unwrap();
+    assert!((korr1[0] - 0.0).abs() < 1.0e-15);
+    assert!((korr1[1] - 2.0).abs() < 1.0e-15);
+    assert!((korr1[2] - 1.15).abs() < 1.0e-15);
+}
+
+#[test]
+fn phase4c_diagnose_surface_achmt_neutral_stable_unstable_and_f32_parity() {
+    use crate::{diagnose_surface_achmt, AchmtOptions};
+
+    // Three regimes: [0]=neutral, [1]=stable (cold surface), [2]=unstable (warm surface)
+    let t_low = vec![288.0_f64, 288.0, 288.0];
+    let q_low = vec![0.006_f64, 0.005, 0.006];
+    let u_low = vec![6.0_f64, 4.0, 5.0];
+    let v_low = vec![-3.0_f64, 2.0, 2.0];
+    let ts = vec![288.195_f64, 282.0, 296.0];
+    let qs = vec![0.006_f64, 0.004, 0.012];
+    let z0m = vec![0.05_f64, 0.05, 0.05];
+    let z0h = vec![0.005_f64, 0.005, 0.005];
+    let z_low = vec![20.0_f64, 20.0, 20.0];
+
+    let diag = diagnose_surface_achmt(
+        &t_low,
+        &q_low,
+        &u_low,
+        &v_low,
+        &ts,
+        &qs,
+        &z0m,
+        &z0h,
+        Some(&z_low),
+        None,
+        AchmtOptions::default(),
+    )
+    .unwrap();
+
+    for i in 0..3 {
+        assert!(diag.t2m[i].is_finite());
+        assert!(diag.q2m[i] >= 0.0);
+        assert!((0.0..=1.0).contains(&diag.rh2m[i]));
+        assert!((diag.wind_speed_10m[i] - diag.u10m[i].hypot(diag.v10m[i])).abs() < 1.0e-14);
+        assert!(diag.wind_speed_10m[i] <= u_low[i].hypot(v_low[i]) + 1.0e-12);
+    }
+    // Stable: T2m between Ts (282) and T_low (288); Unstable: T2m between T_low (288) and Ts (296)
+    assert!(diag.t2m[1] > ts[1] && diag.t2m[1] < t_low[1]);
+    assert!(diag.t2m[2] > t_low[2] && diag.t2m[2] < ts[2]);
+    // At z_u == z_low (10 m == 10 m), wind must recover (u_low, v_low) exactly!
+    let diag_at_low = diagnose_surface_achmt(
+        &t_low,
+        &q_low,
+        &u_low,
+        &v_low,
+        &ts,
+        &qs,
+        &z0m,
+        &z0h,
+        Some(&[10.0, 10.0, 10.0]),
+        None,
+        AchmtOptions::default(),
+    )
+    .unwrap();
+    for i in 0..3 {
+        assert!((diag_at_low.u10m[i] - u_low[i]).abs() < 1.0e-13);
+        assert!((diag_at_low.v10m[i] - v_low[i]).abs() < 1.0e-13);
+    }
+
+    // f32 parity
+    let to_f32 = |s: &[f64]| s.iter().map(|&v| v as f32).collect::<Vec<f32>>();
+    let diag32 = diagnose_surface_achmt(
+        &to_f32(&t_low),
+        &to_f32(&q_low),
+        &to_f32(&u_low),
+        &to_f32(&v_low),
+        &to_f32(&ts),
+        &to_f32(&qs),
+        &to_f32(&z0m),
+        &to_f32(&z0h),
+        Some(&to_f32(&z_low)),
+        None,
+        AchmtOptions::default(),
+    )
+    .unwrap();
+    for i in 0..3 {
+        assert!((diag.t2m[i] - f64::from(diag32.t2m[i])).abs() < 1.0e-4);
+        assert!((diag.u10m[i] - f64::from(diag32.u10m[i])).abs() < 1.0e-5);
+    }
+}
+
+#[test]
+fn phase4c_rotate_vector_and_tensor_orthogonality_inverse_and_fptensor_scaling() {
+    use crate::{rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor};
+
+    let n = 64_usize;
+    let angles: Vec<f64> = (0..n).map(|i| -PI + 2.0 * PI * (i as f64) / (n as f64)).collect();
+    let cos_a: Vec<f64> = angles.iter().map(|a| a.cos()).collect();
+    let sin_a: Vec<f64> = angles.iter().map(|a| a.sin()).collect();
+
+    let u: Vec<f64> = (0..n).map(|i| 12.0 * ((i as f64) * 0.17).sin() - 3.5).collect();
+    let v: Vec<f64> = (0..n).map(|i| -8.5 * ((i as f64) * 0.23).cos() + 4.2).collect();
+
+    // 1. Vector orthogonality + exact inverse < 1e-14
+    let (ur, vr) = rotate_vector_field(&u, &v, &cos_a, &sin_a, false).unwrap();
+    let (ub, vb) = rotate_vector_field(&ur, &vr, &cos_a, &sin_a, true).unwrap();
+    for i in 0..n {
+        let mag0 = u[i].hypot(v[i]);
+        let mag1 = ur[i].hypot(vr[i]);
+        assert!((mag0 - mag1).abs() < 1.0e-13);
+        assert!((ub[i] - u[i]).abs() < 1.0e-14);
+        assert!((vb[i] - v[i]).abs() < 1.0e-14);
+    }
+
+    // 2. Tensor invariants (trace, det, Frobenius norm), rank-1 outer product consistency, inverse < 1e-14
+    let t11: Vec<f64> = (0..n).map(|i| u[i] * u[i] + 2.0).collect();
+    let t12: Vec<f64> = (0..n).map(|i| u[i] * v[i] - 0.5).collect();
+    let t22: Vec<f64> = (0..n).map(|i| v[i] * v[i] + 5.0).collect();
+
+    let (r11, r12, r22) = rotate_tensor_field(&t11, &t12, &t22, &cos_a, &sin_a, false).unwrap();
+    let (b11, b12, b22) = rotate_tensor_field(&r11, &r12, &r22, &cos_a, &sin_a, true).unwrap();
+    for i in 0..n {
+        let tr0 = t11[i] + t22[i];
+        let tr1 = r11[i] + r22[i];
+        let det0 = t11[i] * t22[i] - t12[i] * t12[i];
+        let det1 = r11[i] * r22[i] - r12[i] * r12[i];
+        assert!((tr0 - tr1).abs() < 1.0e-12);
+        assert!((det0 - det1).abs() < 1.0e-10);
+        assert!((b11[i] - t11[i]).abs() < 1.0e-13);
+        assert!((b12[i] - t12[i]).abs() < 1.0e-13);
+        assert!((b22[i] - t22[i]).abs() < 1.0e-13);
+    }
+
+    // Rank-1 outer product T = v v^T -> T' == v' (v')^T
+    let o11: Vec<f64> = (0..n).map(|i| u[i] * u[i]).collect();
+    let o12: Vec<f64> = (0..n).map(|i| u[i] * v[i]).collect();
+    let o22: Vec<f64> = (0..n).map(|i| v[i] * v[i]).collect();
+    let (ro11, ro12, ro22) = rotate_tensor_field(&o11, &o12, &o22, &cos_a, &sin_a, false).unwrap();
+    for i in 0..n {
+        assert!((ro11[i] - ur[i] * ur[i]).abs() < 1.0e-12);
+        assert!((ro12[i] - ur[i] * vr[i]).abs() < 1.0e-12);
+        assert!((ro22[i] - vr[i] * vr[i]).abs() < 1.0e-12);
+    }
+
+    // 3. FPTENSOR map-factor scaling & parity
+    let gm = vec![1.25_f64; n];
+    let (s1, p1) = scale_tensor_by_map_factor(&u, &gm, 1).unwrap();
+    let (s2, p2) = scale_tensor_by_map_factor(&u, &gm, 2).unwrap();
+    assert_eq!(p1, -1.0);
+    assert_eq!(p2, 1.0);
+    assert!((s1[0] - u[0] * 1.25).abs() < 1.0e-14);
+    assert!((s2[0] - u[0] * 1.5625).abs() < 1.0e-14);
+}
+
+#[test]
+fn phase4c_cubic_qm_and_weno_exact_cubic_reproduction_and_zero_step_overshoot() {
+    let _cache_guard = lock_global_cache_shared();
+    use crate::{horizontal_regular_kernel_for_grid_with_polar_mode, PolarMode};
+
+    let nlat = 20_usize;
+    let nlon = 40_usize;
+    let grid = SourceRowGrid::from_nloen(vec![nlon; nlat]).unwrap();
+    let src_lats = nonuniform_desc_lats_rad(nlat);
+    let src_lons = regular_lons_rad(nlon);
+
+    // 1. Strictly monotone degree-3 bicubic polynomial in interior (away from 0/2pi seam)
+    let p_cubic = |lat: f64, lon: f64| {
+        let x = lon - 1.5;
+        let y = lat + 0.5;
+        280.0
+            + 4.0 * x
+            + 0.3 * x * x
+            + 0.15 * x * x * x
+            + 5.0 * y
+            + 0.4 * y * y
+            + 0.2 * y * y * y
+            + 0.25 * x * y
+            + 0.05 * x * x * y
+    };
+    let mut cubic_field = Vec::with_capacity(grid.npoints);
+    for &lat in &src_lats {
+        for &lon in &src_lons {
+            cubic_field.push(p_cubic(lat, lon));
+        }
+    }
+
+    // Interior target grid strictly inside the cubic polynomial support (rows 4..nlat-4, lons [1.2, 4.8])
+    let t_lats_1d: Vec<f64> = (0..13)
+        .map(|k| src_lats[nlat - 5] + (k as f64 / 12.0) * (src_lats[4] - src_lats[nlat - 5]))
+        .collect();
+    let t_lons_1d: Vec<f64> = (0..15)
+        .map(|k| 1.2 + (k as f64 / 14.0) * 3.6)
+        .collect();
+    let (tlats, tlons) = meshgrid(&t_lats_1d, &t_lons_1d);
+
+    // Unstructured copy (extra point appended) to verify separable vs unstructured bit-exact parity
+    let mut tlats_u = tlats.clone();
+    let mut tlons_u = tlons.clone();
+    tlats_u.push(tlats[0]);
+    tlons_u.push(tlons[0]);
+
+    for method in [InterpolationMethod::CubicQm, InterpolationMethod::Weno] {
+        let sep_plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            grid.clone(),
+            &src_lats,
+            &tlats,
+            &tlons,
+            method,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        )
+        .unwrap();
+        let unstruct_plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            grid.clone(),
+            &src_lats,
+            &tlats_u,
+            &tlons_u,
+            method,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        )
+        .unwrap();
+        assert!(sep_plan.is_separable());
+        assert!(!unstruct_plan.is_separable());
+
+        let out_sep = sep_plan.apply_single(&cubic_field).unwrap();
+        let out_u = unstruct_plan.apply_single(&cubic_field).unwrap();
+        let mut max_err = 0.0_f64;
+        for (j, (&lat, &lon)) in tlats.iter().zip(&tlons).enumerate() {
+            let err = (out_sep[j] - p_cubic(lat, lon)).abs();
+            max_err = max_err.max(err);
+            assert!(
+                (out_sep[j] - out_u[j]).abs() < 1.0e-12,
+                "{method:?} sep vs unstruct mismatch at j={j}: {} vs {}",
+                out_sep[j],
+                out_u[j]
+            );
+        }
+        assert!(
+            max_err < 1.0e-11,
+            "{method:?} failed exact cubic reproduction: max_err={max_err}"
+        );
+    }
+
+    // 2. Sharp 2D step front (0.0 -> 1.0): BOTH cubic_qm and weno must have strictly ZERO overshoot!
+    let mut step_field = Vec::with_capacity(grid.npoints);
+    for &lat in &src_lats {
+        for &lon in &src_lons {
+            step_field.push(if lat >= 0.0 && lon >= PI { 1.0_f64 } else { 0.0_f64 });
+        }
+    }
+    let full_lats = synthetic_desc_lats_rad(32);
+    let full_lons = regular_lons_rad(64);
+    let (fl, flo) = meshgrid(&full_lats, &full_lons);
+
+    for method in [InterpolationMethod::CubicQm, InterpolationMethod::Weno] {
+        let out_f64 = horizontal_regular_kernel_for_grid_with_polar_mode(
+            &step_field,
+            grid.clone(),
+            &src_lats,
+            &fl,
+            &flo,
+            method,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        )
+        .unwrap();
+        let min_v = out_f64.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_v = out_f64.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            min_v >= -1.0e-15 && max_v <= 1.0 + 1.0e-15,
+            "{method:?} overshot step front: [{min_v}, {max_v}]"
+        );
+
+        // f32 parity on step front
+        let step_f32: Vec<f32> = step_field.iter().map(|&v| v as f32).collect();
+        let out_f32 = horizontal_regular_kernel_for_grid_with_polar_mode(
+            &step_f32,
+            grid.clone(),
+            &src_lats,
+            &fl,
+            &flo,
+            method,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        )
+        .unwrap();
+        let max_diff = out_f64
+            .iter()
+            .zip(&out_f32)
+            .map(|(&a, &b)| (a - f64::from(b)).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_diff < 1.0e-5, "{method:?} f32 parity mismatch: {max_diff}");
+    }
+}
+
+#[test]
+fn phase4c_slextpol_opt_in_smooth_polar_cap_and_legacy_backward_compat() {
+    let _cache_guard = lock_global_cache_shared();
+    use crate::{horizontal_regular_kernel_for_grid_with_polar_mode, PolarMode};
+
+    let spec = GaussianGridSpec::octahedral(24).unwrap();
+    let grid = SourceRowGrid::from(spec);
+    let src_lats = nonuniform_desc_lats_rad(24);
+
+    // Smooth dipole field f(lat, lon) = 280 + 10*sin(lat) + 5*cos(lat)*cos(lon)
+    let f = |lat: f64, lon: f64| 280.0 + 10.0 * lat.sin() + 5.0 * lat.cos() * lon.cos();
+    let mut vals = Vec::with_capacity(grid.npoints);
+    for (r, &n) in grid.nloen.iter().enumerate() {
+        let lat = src_lats[r];
+        for c in 0..n {
+            let lon = (c as f64) * (2.0 * PI / (n as f64));
+            vals.push(f(lat, lon));
+        }
+    }
+
+    // Target ring right at North Pole (+90 deg) and near-pole (+88 deg)
+    let pole_lats = [
+        90.0_f64.to_radians(),
+        88.0_f64.to_radians(),
+        (-88.0_f64).to_radians(),
+        (-90.0_f64).to_radians(),
+    ];
+    let pole_lons = regular_lons_rad(16);
+    let (tlats, tlons) = meshgrid(&pole_lats, &pole_lons);
+
+    let out_slext = horizontal_regular_kernel_for_grid_with_polar_mode(
+        &vals,
+        grid.clone(),
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Quadratic12,
+        MonotonicMode::Off,
+        PolarMode::Slextpol,
+    )
+    .unwrap();
+    let out_legacy = horizontal_regular_kernel_for_grid_with_polar_mode(
+        &vals,
+        grid,
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Quadratic12,
+        MonotonicMode::Off,
+        PolarMode::Legacy,
+    )
+    .unwrap();
+
+    // At North Pole (+90 deg, true value 290.0), SLEXTPOL must be much more accurate than legacy nearest row!
+    let err_slext_np = out_slext[..16]
+        .iter()
+        .map(|&v| (v - 290.0).abs())
+        .fold(0.0_f64, f64::max);
+    let err_legacy_np = out_legacy[..16]
+        .iter()
+        .map(|&v| (v - 290.0).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        err_slext_np < 0.05 && err_slext_np < err_legacy_np * 0.2,
+        "SLEXTPOL North Pole error ({err_slext_np}) should be << legacy ({err_legacy_np})"
+    );
+}
+
+#[test]
+fn phase4c_regional_projections_roundtrip_and_tangent_rotation_verification() {
+    use fullpos_core::constants::{DEG2RAD, RA};
+    use crate::ProjectionSpec;
+
+    let specs = [
+        (
+            "lambert_nh",
+            ProjectionSpec::LambertConformal {
+                lat1_deg: 30.0,
+                lat2_deg: 60.0,
+                lat0_deg: 45.0,
+                lon0_deg: 10.0,
+                nx: 9,
+                ny: 7,
+                dx: 50_000.0,
+                dy: 50_000.0,
+                x0: -200_000.0,
+                y0: -150_000.0,
+                earth_radius: RA,
+            },
+        ),
+        (
+            "lambert_sh",
+            ProjectionSpec::LambertConformal {
+                lat1_deg: -30.0,
+                lat2_deg: -55.0,
+                lat0_deg: -42.0,
+                lon0_deg: 140.0,
+                nx: 7,
+                ny: 7,
+                dx: 50_000.0,
+                dy: 50_000.0,
+                x0: -150_000.0,
+                y0: -150_000.0,
+                earth_radius: RA,
+            },
+        ),
+        (
+            "mercator",
+            ProjectionSpec::Mercator {
+                lat_ts_deg: 15.0,
+                lat0_deg: 10.0,
+                lon0_deg: 115.0,
+                nx: 9,
+                ny: 7,
+                dx: 40_000.0,
+                dy: 40_000.0,
+                x0: -160_000.0,
+                y0: -120_000.0,
+                earth_radius: RA,
+            },
+        ),
+        (
+            "polar_nh",
+            ProjectionSpec::PolarStereographic {
+                north_pole: true,
+                lat_ts_deg: 60.0,
+                lon0_deg: -15.0,
+                nx: 9,
+                ny: 9,
+                dx: 60_000.0,
+                dy: 60_000.0,
+                x0: -240_000.0,
+                y0: -240_000.0,
+                earth_radius: RA,
+            },
+        ),
+        (
+            "polar_sh",
+            ProjectionSpec::PolarStereographic {
+                north_pole: false,
+                lat_ts_deg: -70.0,
+                lon0_deg: 30.0,
+                nx: 7,
+                ny: 7,
+                dx: 60_000.0,
+                dy: 60_000.0,
+                x0: -180_000.0,
+                y0: -180_000.0,
+                earth_radius: RA,
+            },
+        ),
+        (
+            "rotated_ll",
+            ProjectionSpec::RotatedLatLon {
+                south_pole_lat_deg: -39.25,
+                south_pole_lon_deg: 18.0,
+                angle_of_rotation_deg: 5.0,
+                rlat_start_deg: -6.0,
+                rlon_start_deg: -8.0,
+                dlat_deg: 2.0,
+                dlon_deg: 2.0,
+                nx: 9,
+                ny: 7,
+            },
+        ),
+    ];
+
+    for (name, spec) in specs {
+        let geom = spec.grid_latlon_and_rotation().unwrap();
+        let (xs, ys) = spec.forward(&geom.lats_deg, &geom.lons_deg).unwrap();
+        let (lats_rt, lons_rt) = spec.inverse(&xs, &ys).unwrap();
+
+        for idx in 0..(geom.ny * geom.nx) {
+            assert!(
+                (lats_rt[idx] - geom.lats_deg[idx]).abs() < 1.0e-12,
+                "{name} lat round-trip failed at {idx}: {} vs {}",
+                lats_rt[idx],
+                geom.lats_deg[idx]
+            );
+            let mut dlon = (lons_rt[idx] - geom.lons_deg[idx]).abs();
+            if dlon > 180.0 {
+                dlon = 360.0 - dlon;
+            }
+            if geom.lats_deg[idx].abs() < 89.9999 {
+                assert!(
+                    dlon < 1.0e-12,
+                    "{name} lon round-trip failed at {idx}: {} vs {}",
+                    lons_rt[idx],
+                    geom.lons_deg[idx]
+                );
+            }
+            // Rotation cosine orthogonality < 1e-14
+            let norm_err = (geom.cos_alpha[idx].hypot(geom.sin_alpha[idx]) - 1.0).abs();
+            assert!(norm_err < 1.0e-14, "{name} non-unit rotation at {idx}");
+            assert!(geom.map_factor[idx] > 0.0 && geom.map_factor[idx].is_finite());
+
+            // Finite-difference geometric verification of (cos_alpha, sin_alpha)
+            // against local +x grid tangent vector on the sphere!
+            if geom.lats_deg[idx].abs() < 89.0 {
+                let eps = if name == "rotated_ll" { 1.0e-5 } else { 1.0 };
+                let (lp, lop) = spec.inverse(&[xs[idx] + eps], &[ys[idx]]).unwrap();
+                let (lm, lom) = spec.inverse(&[xs[idx] - eps], &[ys[idx]]).unwrap();
+                let mut dl = (lop[0] - lom[0]) * DEG2RAD;
+                if dl > PI {
+                    dl -= 2.0 * PI;
+                } else if dl < -PI {
+                    dl += 2.0 * PI;
+                }
+                let dp = (lp[0] - lm[0]) * DEG2RAD;
+                let east = dl * (geom.lats_deg[idx] * DEG2RAD).cos();
+                let north = dp;
+                let mag = east.hypot(north);
+                let num_cos = east / mag;
+                let num_sin = north / mag;
+                assert!(
+                    (num_cos - geom.cos_alpha[idx]).abs() < 1.0e-6
+                        && (num_sin - geom.sin_alpha[idx]).abs() < 1.0e-6,
+                    "{name} rotation tangent mismatch at {idx}: analytic=({}, {}), numeric=({num_cos}, {num_sin})",
+                    geom.cos_alpha[idx],
+                    geom.sin_alpha[idx]
+                );
+            }
+        }
+    }
+}

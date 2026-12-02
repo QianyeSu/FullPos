@@ -37,12 +37,14 @@ Measured on `gdou_sugon` `compute13` (40 cores, `OMP_NUM_THREADS=28`,
 | `vert_apache_f32` (`542,080x137L->37P`, native `f32`) | `t`: `1.53e-5 K` (`4.84e-8`), `u`: `7.55e-6`, `v`: `3.81e-6`, `q`: `9.31e-10`, `True` | `50.70s -> 0.835s` (**60.7x**) | `32,113.2 -> 1,677.6 MiB` (**-94.8%**) |
 | `vert_targets_f64` (`542,080x137L`, `P/theta/H/PV`) | `p_t`: `1.71e-13 K`; `p_q,p_u,p_v,hao_p,has_p,pv_p`: **`0.0` bit-exact**; `th_p`: `RKAPPA=2/7` fix, `True` | `85.53s -> 1.609s` (**53.2x**) [`P` 38x, `theta` 42x, `H` 96x, `PV` **293x**] | `13,879.3 -> 3,682.0 MiB` (**-73.5%**) |
 
-**Verification Gates (Phase 2 + Phase 3 Verified on `compute13`)**:
-- Pure-Rust workspace offline release unit tests: **62/62 PASS**, 0 warnings (`5 core + 19 horizontal + 18 spectral + 20 vertical`).
-- Full Python suite (`pytest --noconftest -v tests/`): **230 passed, 0 failed, 12 skipped** (`35.31 s`; 47 PyO3 + 17 Phase 3A–3D top-level exports verified).
+**Verification Gates (Phases 1–4 Verified on `compute13`)**:
+- Standalone Pure-Rust wheel: **`2.333 MiB` compressed / `8.077 MiB` uncompressed** (`LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1` — zero Fortran/BLAS/LAPACK/FFTW/ecTrans/FIAT/MPI dependencies; `70` PyO3 exports: `_ectrans=40`, `_vertical_native=30`).
+- Pure-Rust workspace offline release unit tests (40-core parallel): **80/80 PASS**, 0 warnings (`5 core + 26 horizontal + 22 spectral + 27 vertical`).
+- Full Python suite (`pytest --noconftest tests/`): **262 passed, 0 failed, 12 skipped** (`46.63 s`; 10 fresh-subprocess submodule imports, 0 circular imports).
 - Differential parity audits:
   - 270-array Phase 2 Fortran/`ecTrans` golden audit: **`UNEXPECTED_F64_OUTLIERS=0`**, **`GOLDEN_AUDIT_PASS=1`**.
-  - Phase 3A/3C/3D unmodified CY49R1 Fortran oracle (`fpint4x`, `fpfilter`, `pppmer`, `gprh`, `ppgeop`): **`PHASE3_FORTRAN_PARITY_PASS=1`** (`<= 2.22e-16` relative; `fpint4x`/`fpfilter`/`pppmer` **bit-exact `0.0`**).
+  - Phase 3A/3C/3D unmodified CY49R1 Fortran oracle (`fpint4x`, `fpfilter`, `pppmer`, `gprh`, `ppgeop`): **`PHASE3_FORTRAN_PARITY_PASS=1`** (`<= 2.22e-16` relative).
+  - Phase 4A/4B/4C unmodified CY49R1 Fortran oracle (`seapre`, `troplev`, `ppvvel`, `ppthpw`, `fpcincape`, `fpcica`, `fpstrmm`+`fpsrh`, `fpuv2kp`/`fptensor`/`specnorm`, `laqmlimiter`): **83/83 PASS (`PHASE4_FORTRAN_PARITY_PASS=1`, `0.000e+00 .. 2.73e-13`)**.
 - **Real End-to-End `ERA5_Mass_Adjustment_N320_FullPos.py` Benchmark (`compute13`, 2 consecutive 1979-01 hours `03:00` & `04:00`, `single` precision, `F480`/`T639`, `Hadley_MSF=1`)**:
   - **`rust_w0`** (1 proc, `RAYON=28`): **`54.63 s/hr` warm (`1,582 h/day`)**, `59.80 s` cold, `128.25 s` total, **`21,081.1 MiB` (`20.6 GiB`)**, zero `libgomp` fork deadlocks.
   - vs `fortran_w0` (1 proc, `OMP=28`): `113.32 s/hr` warm (`762 h/day`), `24,489.9 MiB` -> **2.26x faster overall** (FullPos stages **6.34x** warm, `q` regrid **42.2x**), **-13.9% peak RAM**.
@@ -218,6 +220,20 @@ All Phase 3 domains are implemented natively in Rust and re-exported at top leve
   - PyO3 (`fullpos._vertical_native`): `pressure_ppgeop`, `column_pressure_ppgeop`, `diagnose_msl_pressure`, `diagnose_relative_humidity`.
   - Python (`fullpos` / `fullpos.vertical`): `diagnose_geopotential`, `diagnose_msl`, `diagnose_relative_humidity`, plus seamless derived `"z"`/`"gh"` (`PPGEOP` + `CTSTAR`) and `"r"`/`"rh"` (`GPRH` `YOETHF` `FOEEWM`/`FOEEWMO` saturation) inside `vertical_interpolate(...)`.
 - **Phase 3E — Standalone Cross-Platform `maturin` CI**: `.github/workflows/build_wheels.yml` builds zero-Fortran/zero-OpenBLAS wheels for Linux `manylinux2014` (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), Windows (`x64`), and `sdist`.
+
+## Phase 4 Completed OpenIFS CY49R1 Scientific Suite (4A–4C)
+
+All Phase 4 domains are implemented natively in Pure Rust (`80/80` workspace unit tests, `70` PyO3 bindings across `_ectrans` = 40 & `_vertical_native` = 30) and re-exported at top level (`fullpos` & `fullpos.api`):
+
+- **Phase 4A — Vertical Thermodynamic & Severe-Weather Diagnostics** (`fullpos-vertical`):
+  - PyO3 (`fullpos._vertical_native`): `seapre_level_search`, `diagnose_tropopause_pressure`, `pressure_ppvvel`, `column_pressure_ppvvel`, `convert_vertical_velocity`, `diagnose_wet_bulb_potential_temperature`, `diagnose_cape_cin`, `diagnose_srh`.
+  - Python (`fullpos` / `fullpos.vertical`): `diagnose_seapre` (`SEAPRE`), `diagnose_tropopause` (`TROPLEV` WMO thermal + dynamical PV tropopause), `diagnose_vertical_velocity` (`PPVVEL` + hydrostatic $\omega \leftrightarrow w$), `diagnose_wet_bulb_potential_temperature` (CY49R1 `PPTHPW`), `diagnose_cape_cin` (CY49R1 `FPCINCAPE`/`FPCICA` surface/ML/MU CAPE/CIN/LCL/LFC/LNB), `diagnose_srh` (`FPSRH` + CY49R1 `FPSTRMM` storm-relative helicity).
+- **Phase 4B — Spectral Helmholtz, Wind-Potential & Spectral-Norm Diagnostics** (`fullpos-spectral`):
+  - PyO3 (`fullpos._ectrans`): `uv_to_vordiv`, `fpuv2kp_spectral`, `streamfunction_velocity_potential`, `helmholtz_decomposition`, `fpuv2kp_grid`, `spectral_norms`, `stretched_map_factor`.
+  - Python (`fullpos` / `fullpos.spectral`): `spectral_vordiv`, `spectral_streamfunction_velocity_potential`, `helmholtz_decomposition`, `fpuv2kp` (`FPUV2KP`), `spectral_norms` (`SPECNORM`/`FPSPNORMS`), `stretched_map_factor` (`HPOS_DYN` conformal `GM`/`RSTRET` scaling).
+- **Phase 4C — Physical Surface Corrections, Vector/Tensor Rotation, 16-Point Bicubic QM / 2D WENO & Projected Grids** (`fullpos-horizontal`):
+  - PyO3 (`fullpos._ectrans`): `correct_surface_orography`, `clip_physical_field`, `fphor12_clip`, `diagnose_surface_achmt`, `rotate_vector_field`, `rotate_tensor_field`, `projected_grid_latlon_and_rotation`, `projected_grid_forward` (plus `polar_mode="legacy"|"slextpol"` on `horizontal_regular_kernel*`).
+  - Python (`fullpos` / `fullpos.grids` / `fullpos.surface` / `fullpos.interpolation`): `ProjectedGrid`, `is_projected_grid`, `lambert_conformal_grid`, `mercator_grid`, `polar_stereographic_grid`, `rotated_latlon_grid`; `correct_surface_orography` (`FPCORPHY`/`FPPS`), `clip_physical_fields` (`FPCLIPHY`/`FPCORDYN`/`FPHOR12`), `diagnose_surface_achmt` (Louis/Geleyn `FPACHMT` 2m/10m); `rotate_vector_field` (`FPGEO`), `rotate_tensor_field` (`FPTENSOR`), `rotate_winds_to_grid`; plus `method="cubic_qm"` (`LAITRI_QM`), `method="weno"` (`LAITRI_WENO`), and `polar_mode="slextpol"`.
 
 ---
 

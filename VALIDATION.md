@@ -171,6 +171,52 @@ Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
 
 ---
 
+## Phase 4 Verification — Final OpenIFS CY49R1 Scientific Suite (`compute13`, `2026-12-02` — 100% GREEN)
+
+### 1. Build, Standalone Wheel Footprint, `ldd` & Export Gates
+
+- **Offline Pure-Rust Release Workspace Tests** (`RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py --offline`, 40-core parallel): **`80/80 PASS, 0 warnings`** (`5 core + 26 horizontal + 22 spectral + 27 vertical`).
+- **Standalone Pure-Rust Wheel**: **`2,446,789 B` (`2.333 MiB`) compressed** / **`8,469,775 B` (`8.077 MiB`) uncompressed** (`_fullpos_rs.cpython-312-x86_64-linux-gnu.so`: `2.165 MiB` compressed / `7.246 MiB` uncompressed).
+- **`ldd` Audit**: **`LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1`** (links only `linux-vdso`, `libgcc_s`, `libpthread`, `libm`, `libdl`, `libc`, `ld-linux` — zero Fortran/BLAS/LAPACK/FFTW/ecTrans/FIAT/MPI dependencies).
+- **Exports & Isolation**: **`ALL_70_PYO3_AND_24_PHASE4_EXPORTS_OK=1`** (`_ectrans=40`, `_vertical_native=30`, all 24 Phase 4 Python APIs), **`FRESH_SUBMODULE_IMPORTS_OK=1`** (10 submodules, 0 circular imports), **`PROD_PY312_100PCT_UNTOUCHED=1`**.
+- **Full `pytest --noconftest tests/`**: **`262 passed, 0 failed, 12 skipped`** (`46.63 s`; all Phase 2 + 3 + 4 tests green).
+
+### 2. Differential Accuracy Parity (Regressions + 83/83 Unmodified OpenIFS CY49R1 Fortran Oracle)
+
+- **Phase 2 Regression (270-array golden)**: `UNEXPECTED_F64_OUTLIERS=0`, `GOLDEN_AUDIT_PASS=1`.
+- **Phase 3 Regression (Fortran parity)**: `PHASE3_FORTRAN_PARITY_PASS=1`.
+- **Phase 4 Unmodified Upstream CY49R1 Fortran (`gfortran 4.8.5` in node `/tmp`, deleted on exit) + Analytic Checks**: **`83/83 PASS, 0 FAILURES` (`PHASE4_FORTRAN_PARITY_PASS=1`)**:
+  - `4A SEAPRE` (`seapre.F90`): **`0.000e+00` bit-exact**.
+  - `4A TROPLEV` thermal & humidity (`troplev.F90`): **`0.000e+00`** (`klev`/`pres`/`temp` bit-exact; `f32` `3.83e-08` rel).
+  - `4A PPVVEL` (`ppvvel.F90`): `omega` `1.11e-16` (`1.55e-16` rel), `omega_over_p` **`0.000e+00`**, `f32` `6.24e-08` rel.
+  - `4A PPTHPW` (`ppthpw.F90`, `lneige=T/F` + cloud `ql`/`qi`): `5.68e-14 .. 1.71e-13` (`1.72e-16 .. 5.16e-16` rel; `f32` `7.59e-08` rel).
+  - `4A FPCINCAPE` (`fpcincape.F90`, SB/ML/UnifEnt/`LADAE` x `cape`/`cin`/`lcl`/`fcl`/`el`, 20 checks): **`0.000e+00` bit-exact**.
+  - `4A FPCICA` (`fpcica.F90`, `KCAPETYPE` 1/2/3/5/6 x `cape`/`cin`/`tcvs`/`mlcape`, 16 checks): **`0.000e+00` bit-exact** (`f32` MUCAPE `5.36e-07` rel).
+  - `4A FPSTRMM + FPSRH` (`fpstrmm.F90` + `fpsrh.F90`): `storm_u`/`storm_v`/`srh` **`0.000e+00` bit-exact** (`f32` `8.14e-08` rel).
+  - `4B FPUV2KP / Helmholtz / FPTENSOR / SPECNORM`: `fpuv2kp_spectral` **`0.000e+00`**; `O32` Helmholtz reconstruction `u = 1.52e-13` / `v = 2.73e-13` / `psi = 9.22e-15` / `chi = 1.10e-14` rel (`f32` `7.51e-08` rel); stretched `fptensor.F90` (`rstret=1.8`) `vo = 6.50e-14` / `u_recon = 5.80e-15` rel; `SPECNORM` Parseval `4.92e-16` rel.
+  - `4C LAQMLIMITER / WENO / Projections / Orography`: `cubic_qm` vs `laqmlimiter.F90` `3.04e-15` (`2.64e-15` rel; `f32` `7.94e-08` rel); `weno` step overshoot **`0.000e+00`**; Lambert/Mercator/PolarStereo/RotatedLL round-trip `2.49e-15 .. 1.40e-14` rel & wind rotation `0.000e+00 .. 4.44e-15`; `correct_surface_orography` round-trip `sp = 1.44e-16` rel / `t2m = 0.000e+00`.
+
+### 3. Real 1979-01 ERA5-Scale Phase 4 Benchmarks (`compute13`, 28 Threads, Fresh-Subprocess `VmHWM`)
+
+| Phase 4 Workload (Real 1979-01 ERA5 137L / `F480` / `542k` cols) | `f64` Wall (`VmHWM`) | `f32` Wall (`VmHWM`) | `f32/f64` Rel & Key Invariants |
+|---|---:|---:|---|
+| 4A `diagnose_tropopause` WMO (`542kx137L`) | `0.34 s` (`1,508 MiB`) | `0.29 s` (`665 MiB`) | `0.00e+00` |
+| 4A `diagnose_tropopause` TROPLEV (`542kx137L`) | `0.25 s` (`1,504 MiB`) | `0.16 s` (`659 MiB`) | `0.00e+00` |
+| 4A `pressure_ppvvel` (`542kx137L->37P`) | `0.34 s` (`937 MiB`) | `0.29 s` (`445 MiB`) | `3.47e-08` |
+| 4A `diagnose_wet_bulb_potential_temperature` (`542kx137L`) | `6.87 s` (`1,788 MiB`) | `6.80 s` (`938 MiB`) | `4.39e-08` |
+| 4A `diagnose_cape_cin` SBCAPE (`542kx137L`) | `4.06 s` (`1,504 MiB`) | `3.92 s` (`679 MiB`) | `3.82e-08` |
+| 4A `diagnose_cape_cin` MUCAPE (`542kx137L`) | `113.98 s` (`1,504 MiB`) | `113.82 s` (`683 MiB`) | `3.82e-08` |
+| 4A `diagnose_srh` FPSTRMM (`542kx137L`) | `0.20 s` (`2,641 MiB`) | `0.25 s` (`1,235 MiB`) | `3.00e-08` |
+| 4B `helmholtz_decomposition` (`T639/F480 137L`) | `16.00 s` (`20.48 GiB`) | `12.10 s` (`12.60 GiB`) | `3.95e-08`; **`u_rot+u_div==u` `7.07e-13`, `v` `9.56e-13`** |
+| 4B `streamfunction_velocity_potential` (`T639/F480 137L`) | `6.03 s` (`9.34 GiB`) | `5.39 s` (`5.17 GiB`) | `3.95e-08` |
+| 4B `spectral_norms` (`T639 137L vo,d,t`) | `0.08 s` (`1,584 MiB`) | `0.03 s` (`736 MiB`) | `0.00e+00` |
+| 4C `cubic_qm` (`N320->F480 137L q`) | `0.57 s` cold / `0.50 s` warm (`2,634 MiB`) | `0.61 s` / `0.49 s` (`1,386 MiB`) | `4.43e-08`; `0` overshoot |
+| 4C `weno` (`N320->F480 137L q`) | `4.01 s` cold / `3.97 s` warm (`2,635 MiB`) | `4.00 s` / `3.96 s` (`1,385 MiB`) | `4.44e-08`; `0` overshoot |
+| 4C `F480->Lambert 500x500 137L` + `rotate` | `0.27 s` total (`rot 0.066 s`, `6,083 MiB`) | `0.21 s` (`rot 0.031 s`, `3,635 MiB`) | `1.14e-07`; speed invariance `2.13e-16` |
+| 4C `correct_surface_orography` (`F480`) | `0.03 s` (`208 MiB`) | `0.04 s` (`153 MiB`) | `7.49e-08` |
+
+---
+
 ## Historical v0.1.0a0 Baseline Notes (Legacy Meson / Fortran Archive)
 
 The sections below are preserved verbatim as historical context from the pre-Rust

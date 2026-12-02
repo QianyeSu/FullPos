@@ -131,3 +131,26 @@ Phase 3A & 3B — Masked Surface/SST (``SUHOWLSM``/``FPINT4X``) & Regular Lat/Lo
   Grid helpers exported at top level: ``RegularLatLonGrid``,
   ``regular_latlon_grid``, ``parse_regular_latlon_grid``,
   ``is_regular_latlon_grid``, ``grid_latitudes``, ``grid_longitudes``.
+
+Phase 4C — Physical Corrections, Rotation, Bicubic QM / WENO & Projected Grids
+------------------------------------------------------------------------------
+
+* **16-Point Bicubic QM, 2D WENO & ``SLEXTPOL``**: ``horizontal_interpolate``
+  adds ``method="cubic_qm"`` (OpenIFS ``lascaw_clo`` + ``LAQMLIMITER``),
+  ``method="weno"`` (``LAITRI_WENO``), and opt-in ``polar_mode="slextpol"``
+  (smooth across-pole virtual rows up to +/-90 deg; default ``"legacy"``
+  preserves exact Phase-2 parity).
+* **Regional Projected Grids (``ProjectedGrid``)**:
+  ``lambert_conformal_grid``, ``mercator_grid``, ``polar_stereographic_grid``,
+  and ``rotated_latlon_grid`` (with ``is_projected_grid``) are accepted as
+  ``target_grid`` in ``horizontal_interpolate`` and ``regrid``, returning
+  ``("y", "x")`` arrays with 2D ``latitude``/``longitude`` coordinates and
+  CF/GRIB projection metadata.
+* **Vector & Tensor Rotation**: ``rotate_vector_field`` (``FPGEO``),
+  ``rotate_tensor_field`` (``FPTENSOR``), and ``rotate_winds_to_grid`` align
+  geographic winds and 2x2 tensors to projected grid axes.
+* **Physical Surface Orography Correction, Clipping & ``FPACHMT``**:
+  ``correct_surface_orography`` (``FPCORPHY``/``FPPS``/``FPSATURCAP``),
+  ``clip_physical_fields`` (``FPCLIPHY``/``FPCORDYN``/``FPHOR12``), and
+  ``diagnose_surface_achmt`` (Louis 1979 / Geleyn 1988 ``FPACHMT`` 2m/10m
+  surface diagnostics).

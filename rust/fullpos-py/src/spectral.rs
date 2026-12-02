@@ -7,7 +7,9 @@
 
 use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec};
 use fullpos_spectral::{
-    global_spectral_cache, global_stretched_filter_cache, FilterKind, StretchedFilterMatrix,
+    fpuv2kp_spectral_into, global_spectral_cache, global_stretched_filter_cache, is_unit_stretch,
+    spectral_norms as rs_spectral_norms, stretched_map_factor_grid, stretched_map_factor_per_lat,
+    sugaw, FilterKind, HelmholtzOutputs, MapFactor, SpectralPlan, StretchedFilterMatrix,
 };
 use numpy::{
     dtype, Element, IntoPyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn,
@@ -1068,7 +1070,697 @@ fn stretched_filter_fused<'py>(
     }
 }
 
-/// Register all spectral `_ectrans` & `FPFILTER` functions onto `fullpos._fullpos_rs`.
+/// Owned validated conformal map-factor buffer safe to send across `py.detach`.
+enum OwnedMapFactor {
+    Uniform,
+    PerLat(Vec<f64>),
+    PerPoint(Vec<f64>),
+}
+
+impl OwnedMapFactor {
+    fn as_map_factor(&self) -> MapFactor<'_> {
+        match self {
+            Self::Uniform => MapFactor::Uniform,
+            Self::PerLat(v) => MapFactor::PerLat(v),
+            Self::PerPoint(v) => MapFactor::PerPoint(v),
+        }
+    }
+}
+
+/// Resolve optional `gm` (1D/2D map factor array) or `rstret` (`>= 1.0`) into an [`OwnedMapFactor`].
+fn resolve_map_factor<'py>(
+    py: Python<'py>,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+    plan: &SpectralPlan,
+) -> PyResult<OwnedMapFactor> {
+    if gm.is_some() && rstret.is_some() {
+        return Err(PyValueError::new_err(
+            "pass at most one of gm or rstret, not both",
+        ));
+    }
+    if let Some(gm_obj) = gm {
+        let (gm_arr, _ndim, _rows, _cols) = extract_1d_or_2d::<f64>(
+            py,
+            gm_obj,
+            "float64",
+            "gm must be a 1D (nlat or npoints) or 2D (nlat, nlon) float64 array",
+        )?;
+        let ro = gm_arr.readonly();
+        let slice = borrow_c_slice(&gm_arr, &ro, "gm")?;
+        let nlat = plan.geometry.grid.nlat;
+        let npoints = plan.geometry.grid.npoints;
+        return match MapFactor::from_slice(slice, nlat, npoints).map_err(error_to_py)? {
+            MapFactor::Uniform => Ok(OwnedMapFactor::Uniform),
+            MapFactor::PerLat(s) => Ok(OwnedMapFactor::PerLat(s.to_vec())),
+            MapFactor::PerPoint(s) => Ok(OwnedMapFactor::PerPoint(s.to_vec())),
+        };
+    }
+    if let Some(c) = rstret {
+        let per_lat = stretched_map_factor_per_lat(&plan.quadrature, c).map_err(error_to_py)?;
+        if is_unit_stretch(c) {
+            return Ok(OwnedMapFactor::Uniform);
+        }
+        return Ok(OwnedMapFactor::PerLat(per_lat));
+    }
+    Ok(OwnedMapFactor::Uniform)
+}
+
+/// Allocate a C-contiguous 1D `(cols,)` or 2D `(nfld, cols)` `PyArrayDyn<T>` output buffer.
+fn alloc_c_output_dyn<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    ndim: usize,
+    nfld: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
+    let shape: Vec<usize> = if ndim == 1 {
+        vec![cols]
+    } else {
+        vec![nfld, cols]
+    };
+    let arr = PyArrayDyn::<T>::zeros(py, shape.as_slice(), false);
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err("output buffer must be C-contiguous"));
+    }
+    Ok(arr)
+}
+
+fn uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    trunc: usize,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+    dtype_name: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let (u_arr, u_ndim, nfld, input_points) = extract_1d_or_2d::<T>(
+        py,
+        u,
+        dtype_name,
+        "u/v must be 1D or 2D arrays; pl must be a 1D array",
+    )?;
+    let (v_arr, v_ndim, v_nfld, v_points) = extract_1d_or_2d::<T>(
+        py,
+        v,
+        dtype_name,
+        "u/v must be 1D or 2D arrays; pl must be a 1D array",
+    )?;
+    if u_ndim != v_ndim || nfld != v_nfld || input_points != v_points {
+        return Err(PyValueError::new_err("v must have the same shape as u"));
+    }
+    if input_points != grid.npoints {
+        return Err(PyValueError::new_err(format!(
+            "u/v have {input_points} points per field, grid expects {}",
+            grid.npoints
+        )));
+    }
+    let plan = py
+        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+        .map_err(error_to_py)?;
+    let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
+    let nspec2 = plan.geometry.nspec2;
+
+    let u_ro = u_arr.readonly();
+    let v_ro = v_arr.readonly();
+    let u_slice = borrow_c_slice(&u_arr, &u_ro, "u")?;
+    let v_slice = borrow_c_slice(&v_arr, &v_ro, "v")?;
+
+    let vor_out = alloc_c_output_dyn::<T>(py, u_ndim, nfld, nspec2)?;
+    let div_out = alloc_c_output_dyn::<T>(py, u_ndim, nfld, nspec2)?;
+    {
+        let mut vor_rw = vor_out.readwrite();
+        let mut div_rw = div_out.readwrite();
+        let vor_s = vor_rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("vorticity output error: {e}")))?;
+        let div_s = div_rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("divergence output error: {e}")))?;
+        py.detach(|| {
+            plan.uv_to_vordiv_spectral_into(
+                u_slice,
+                v_slice,
+                nfld,
+                map_factor.as_map_factor(),
+                vor_s,
+                div_s,
+            )
+        })
+        .map_err(error_to_py)?;
+    }
+    Ok((vor_out.into_any(), div_out.into_any()))
+}
+
+/// Transform grid-point horizontal wind `(u, v)` to spectral `(vorticity, divergence)` via `UVTVD`.
+#[pyfunction]
+#[pyo3(signature = (u, v, pl, trunc, *, gm=None, rstret=None))]
+fn uv_to_vordiv<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
+        uv_to_vordiv_typed::<f32>(py, u, v, grid, trunc, gm, rstret, "float32")
+    } else {
+        uv_to_vordiv_typed::<f64>(py, u, v, grid, trunc, gm, rstret, "float64")
+    }
+}
+
+fn fpuv2kp_spectral_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    trunc: usize,
+    dtype_name: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let (vor_arr, vor_ndim, nfld, vor_cols) = extract_1d_or_2d::<T>(
+        py,
+        vorticity,
+        dtype_name,
+        "vorticity/divergence must be 1D or 2D spectral arrays",
+    )?;
+    let (div_arr, div_ndim, div_nfld, div_cols) = extract_1d_or_2d::<T>(
+        py,
+        divergence,
+        dtype_name,
+        "vorticity/divergence must be 1D or 2D spectral arrays",
+    )?;
+    if vor_ndim != div_ndim || nfld != div_nfld || vor_cols != div_cols {
+        return Err(PyValueError::new_err(
+            "divergence must have the same shape as vorticity",
+        ));
+    }
+    let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if vor_cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "vorticity/divergence have {vor_cols} values per field, truncation T{trunc} expects {nspec2}"
+        )));
+    }
+    let vor_ro = vor_arr.readonly();
+    let div_ro = div_arr.readonly();
+    let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
+    let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
+
+    let psi_out = alloc_c_output_dyn::<T>(py, vor_ndim, nfld, nspec2)?;
+    let chi_out = alloc_c_output_dyn::<T>(py, vor_ndim, nfld, nspec2)?;
+    {
+        let mut psi_rw = psi_out.readwrite();
+        let mut chi_rw = chi_out.readwrite();
+        let psi_s = psi_rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("psi output error: {e}")))?;
+        let chi_s = chi_rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("chi output error: {e}")))?;
+        py.detach(|| fpuv2kp_spectral_into(vor_s, div_s, nfld, trunc, psi_s, chi_s))
+            .map_err(error_to_py)?;
+    }
+    Ok((psi_out.into_any(), chi_out.into_any()))
+}
+
+/// Convert spectral `(vorticity, divergence)` to spectral `(psi, chi)` via `FPUV2KP` (`* RLAPIN`).
+#[pyfunction]
+#[pyo3(signature = (vorticity, divergence, trunc))]
+fn fpuv2kp_spectral<'py>(
+    py: Python<'py>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    trunc: i64,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = parse_trunc(trunc)?;
+    if is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence) {
+        fpuv2kp_spectral_typed::<f32>(py, vorticity, divergence, trunc, "float32")
+    } else {
+        fpuv2kp_spectral_typed::<f64>(py, vorticity, divergence, trunc, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn helmholtz_dict_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    trunc: usize,
+    want_psi_chi: bool,
+    want_winds: bool,
+    want_vordiv: bool,
+    want_ke: bool,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (u_arr, u_ndim, nfld, input_points) = extract_1d_or_2d::<T>(
+        py,
+        u,
+        dtype_name,
+        "u/v must be 1D or 2D arrays; pl must be a 1D array",
+    )?;
+    let (v_arr, v_ndim, v_nfld, v_points) = extract_1d_or_2d::<T>(
+        py,
+        v,
+        dtype_name,
+        "u/v must be 1D or 2D arrays; pl must be a 1D array",
+    )?;
+    if u_ndim != v_ndim || nfld != v_nfld || input_points != v_points {
+        return Err(PyValueError::new_err("v must have the same shape as u"));
+    }
+    if input_points != grid.npoints {
+        return Err(PyValueError::new_err(format!(
+            "u/v have {input_points} points per field, grid expects {}",
+            grid.npoints
+        )));
+    }
+    let plan = py
+        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+        .map_err(error_to_py)?;
+    let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
+    let npoints = plan.geometry.grid.npoints;
+
+    let u_ro = u_arr.readonly();
+    let v_ro = v_arr.readonly();
+    let u_slice = borrow_c_slice(&u_arr, &u_ro, "u")?;
+    let v_slice = borrow_c_slice(&v_arr, &v_ro, "v")?;
+
+    let psi_arr = if want_psi_chi {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+    let chi_arr = if want_psi_chi {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+    let u_rot_arr = if want_winds {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+    let v_rot_arr = if want_winds {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+    let u_div_arr = if want_winds {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+    let v_div_arr = if want_winds {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+    let vo_arr = if want_vordiv {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+    let div_arr = if want_vordiv {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+    let ke_arr = if want_ke {
+        Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
+    } else {
+        None
+    };
+
+    {
+        let mut psi_rw = psi_arr.as_ref().map(|a| a.readwrite());
+        let mut chi_rw = chi_arr.as_ref().map(|a| a.readwrite());
+        let mut u_rot_rw = u_rot_arr.as_ref().map(|a| a.readwrite());
+        let mut v_rot_rw = v_rot_arr.as_ref().map(|a| a.readwrite());
+        let mut u_div_rw = u_div_arr.as_ref().map(|a| a.readwrite());
+        let mut v_div_rw = v_div_arr.as_ref().map(|a| a.readwrite());
+        let mut vo_rw = vo_arr.as_ref().map(|a| a.readwrite());
+        let mut div_rw = div_arr.as_ref().map(|a| a.readwrite());
+        let mut ke_rw = ke_arr.as_ref().map(|a| a.readwrite());
+
+        let outputs = HelmholtzOutputs {
+            psi: psi_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("psi output error: {e}")))?,
+            chi: chi_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("chi output error: {e}")))?,
+            u_rot: u_rot_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("u_rot output error: {e}")))?,
+            v_rot: v_rot_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("v_rot output error: {e}")))?,
+            u_div: u_div_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("u_div output error: {e}")))?,
+            v_div: v_div_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("v_div output error: {e}")))?,
+            vo: vo_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("vo output error: {e}")))?,
+            div: div_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("div output error: {e}")))?,
+            ke: ke_rw
+                .as_mut()
+                .map(|rw| rw.as_slice_mut())
+                .transpose()
+                .map_err(|e| PyValueError::new_err(format!("ke output error: {e}")))?,
+        };
+
+        py.detach(|| {
+            plan.helmholtz_decompose_into(u_slice, v_slice, nfld, map_factor.as_map_factor(), outputs)
+        })
+        .map_err(error_to_py)?;
+    }
+
+    let dict = PyDict::new(py);
+    if let Some(a) = u_rot_arr {
+        dict.set_item("u_rot", a)?;
+    }
+    if let Some(a) = v_rot_arr {
+        dict.set_item("v_rot", a)?;
+    }
+    if let Some(a) = u_div_arr {
+        dict.set_item("u_div", a)?;
+    }
+    if let Some(a) = v_div_arr {
+        dict.set_item("v_div", a)?;
+    }
+    if let Some(a) = psi_arr {
+        dict.set_item("psi", a)?;
+    }
+    if let Some(a) = chi_arr {
+        dict.set_item("chi", a)?;
+    }
+    if let Some(a) = vo_arr {
+        dict.set_item("vo", a)?;
+    }
+    if let Some(a) = div_arr {
+        dict.set_item("div", a)?;
+    }
+    if let Some(a) = ke_arr {
+        dict.set_item("ke", a)?;
+    }
+    Ok(dict)
+}
+
+/// Compute grid-point streamfunction and velocity potential `(psi, chi)` from `(u, v)` in one pass.
+#[pyfunction]
+#[pyo3(signature = (u, v, pl, trunc, *, gm=None, rstret=None))]
+fn streamfunction_velocity_potential<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    let dict = if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
+        helmholtz_dict_typed::<f32>(
+            py, u, v, grid, trunc, true, false, false, false, gm, rstret, "float32",
+        )?
+    } else {
+        helmholtz_dict_typed::<f64>(
+            py, u, v, grid, trunc, true, false, false, false, gm, rstret, "float64",
+        )?
+    };
+    let psi = dict
+        .get_item("psi")?
+        .ok_or_else(|| PyValueError::new_err("missing psi output"))?;
+    let chi = dict
+        .get_item("chi")?
+        .ok_or_else(|| PyValueError::new_err("missing chi output"))?;
+    Ok((psi, chi))
+}
+
+/// Single-pass spectral Helmholtz decomposition returning `u_rot`, `v_rot`, `u_div`, `v_div`,
+/// and optionally `psi`, `chi`, `vo`, `div`, `ke`.
+#[pyfunction]
+#[pyo3(signature = (
+    u,
+    v,
+    pl,
+    trunc,
+    *,
+    include_potentials=true,
+    include_vordiv=false,
+    include_ke=false,
+    gm=None,
+    rstret=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn helmholtz_decomposition<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    include_potentials: bool,
+    include_vordiv: bool,
+    include_ke: bool,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
+        helmholtz_dict_typed::<f32>(
+            py,
+            u,
+            v,
+            grid,
+            trunc,
+            include_potentials,
+            true,
+            include_vordiv,
+            include_ke,
+            gm,
+            rstret,
+            "float32",
+        )
+    } else {
+        helmholtz_dict_typed::<f64>(
+            py,
+            u,
+            v,
+            grid,
+            trunc,
+            include_potentials,
+            true,
+            include_vordiv,
+            include_ke,
+            gm,
+            rstret,
+            "float64",
+        )
+    }
+}
+
+/// Grid-point `FPUV2KP` diagnostic bundle converting `(u, v)` to `psi`, `chi`, and optionally
+/// `vo`, `div`, `ke` in a single bounded-chunk pass.
+#[pyfunction]
+#[pyo3(signature = (
+    u,
+    v,
+    pl,
+    trunc,
+    *,
+    include_vordiv=true,
+    include_ke=true,
+    gm=None,
+    rstret=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn fpuv2kp_grid<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    include_vordiv: bool,
+    include_ke: bool,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
+        helmholtz_dict_typed::<f32>(
+            py,
+            u,
+            v,
+            grid,
+            trunc,
+            true,
+            false,
+            include_vordiv,
+            include_ke,
+            gm,
+            rstret,
+            "float32",
+        )
+    } else {
+        helmholtz_dict_typed::<f64>(
+            py,
+            u,
+            v,
+            grid,
+            trunc,
+            true,
+            false,
+            include_vordiv,
+            include_ke,
+            gm,
+            rstret,
+            "float64",
+        )
+    }
+}
+
+fn spectral_norms_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    trunc: usize,
+    metric: Option<&Bound<'py, PyAny>>,
+    zero_below_eps: bool,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "coefficients must be 1D or 2D with shape (nfield, nspec2)",
+    )?;
+    let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients has {cols} values per field, truncation T{trunc} expects {nspec2}"
+        )));
+    }
+    let metric_vec = match metric {
+        None => None,
+        Some(m_obj) => {
+            let m_arr = extract_1d_f64(py, m_obj, "metric")?;
+            let m_ro = m_arr.readonly();
+            let m_s = borrow_c_slice(&m_arr, &m_ro, "metric")?;
+            Some(m_s.to_vec())
+        }
+    };
+
+    let ro = arr.readonly();
+    let slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let res = py
+        .detach(|| rs_spectral_norms(slice, nfld, trunc, metric_vec.as_deref(), zero_below_eps))
+        .map_err(error_to_py)?;
+
+    let stride = trunc + 1;
+    let dict = PyDict::new(py);
+    if ndim == 1 {
+        dict.set_item("rms", res.rms[0])?;
+        dict.set_item("total_energy", res.total_energy[0])?;
+        dict.set_item("energy_by_n", res.energy_by_n.into_pyarray(py))?;
+        dict.set_item("rms_by_n", res.rms_by_n.into_pyarray(py))?;
+        dict.set_item("energy_by_m", res.energy_by_m.into_pyarray(py))?;
+    } else {
+        let e_n = PyArray2::<f64>::from_vec2(
+            py,
+            &res.energy_by_n
+                .chunks_exact(stride)
+                .map(|r| r.to_vec())
+                .collect::<Vec<_>>(),
+        )?;
+        let r_n = PyArray2::<f64>::from_vec2(
+            py,
+            &res.rms_by_n
+                .chunks_exact(stride)
+                .map(|r| r.to_vec())
+                .collect::<Vec<_>>(),
+        )?;
+        let e_m = PyArray2::<f64>::from_vec2(
+            py,
+            &res.energy_by_m
+                .chunks_exact(stride)
+                .map(|r| r.to_vec())
+                .collect::<Vec<_>>(),
+        )?;
+        dict.set_item("rms", res.rms.into_pyarray(py))?;
+        dict.set_item("total_energy", res.total_energy.into_pyarray(py))?;
+        dict.set_item("energy_by_n", e_n)?;
+        dict.set_item("rms_by_n", r_n)?;
+        dict.set_item("energy_by_m", e_m)?;
+    }
+    Ok(dict)
+}
+
+/// Compute exact OpenIFS `SPECNORM` / `FPSPNORMS` total & per-wavenumber spectral norms.
+#[pyfunction]
+#[pyo3(signature = (coefficients, trunc, *, metric=None, zero_below_eps=false))]
+fn spectral_norms<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    trunc: i64,
+    metric: Option<&Bound<'py, PyAny>>,
+    zero_below_eps: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = parse_trunc(trunc)?;
+    if is_f32_ndarray(py, coefficients) {
+        spectral_norms_typed::<f32>(py, coefficients, trunc, metric, zero_below_eps, "float32")
+    } else {
+        spectral_norms_typed::<f64>(py, coefficients, trunc, metric, zero_below_eps, "float64")
+    }
+}
+
+/// Return computational-sphere Schmidt conformal map factor `M(mu')` expanded across all grid points.
+#[pyfunction]
+#[pyo3(signature = (pl, rstret))]
+fn stretched_map_factor<'py>(
+    py: Python<'py>,
+    pl: &Bound<'py, PyAny>,
+    rstret: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    let gm = py
+        .detach(|| {
+            let quad = sugaw(grid.nlat)?;
+            stretched_map_factor_grid(&quad, &grid, rstret)
+        })
+        .map_err(error_to_py)?;
+    Ok(gm.into_pyarray(py))
+}
+
+/// Register all spectral `_ectrans`, `FPFILTER`, and Phase 4B Helmholtz/`FPUV2KP`/`SPECNORM`
+/// functions onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit, m)?)?;
     m.add_function(wrap_pyfunction!(synthesis, m)?)?;
@@ -1081,5 +1773,12 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(apply_stretched_filter_spectral, m)?)?;
     m.add_function(wrap_pyfunction!(apply_stretched_filter_grid, m)?)?;
     m.add_function(wrap_pyfunction!(stretched_filter_fused, m)?)?;
+    m.add_function(wrap_pyfunction!(uv_to_vordiv, m)?)?;
+    m.add_function(wrap_pyfunction!(fpuv2kp_spectral, m)?)?;
+    m.add_function(wrap_pyfunction!(streamfunction_velocity_potential, m)?)?;
+    m.add_function(wrap_pyfunction!(helmholtz_decomposition, m)?)?;
+    m.add_function(wrap_pyfunction!(fpuv2kp_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(spectral_norms, m)?)?;
+    m.add_function(wrap_pyfunction!(stretched_map_factor, m)?)?;
     Ok(())
 }

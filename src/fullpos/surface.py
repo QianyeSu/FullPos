@@ -425,3 +425,196 @@ def _output_attrs(
         ),
     )
     return out
+
+
+def _as_numpy_or_none(val):
+    if val is None:
+        return None
+    return val.values if isinstance(val, xr.DataArray) else np.asarray(val)
+
+
+def _wrap_like_xarray(arr: np.ndarray, template, name: str | None = None):
+    if isinstance(template, xr.DataArray):
+        return xr.DataArray(
+            arr,
+            dims=template.dims,
+            coords=template.coords,
+            name=name or template.name,
+            attrs=dict(template.attrs),
+        )
+    return arr
+
+
+def correct_surface_orography(
+    source_orography,
+    target_orography,
+    *,
+    sp=None,
+    t2m=None,
+    ts=None,
+    q2m=None,
+    rh2m=None,
+    lapse_rate: float = -0.0065,
+    orography_is_geopotential: bool = True,
+    water_only: bool = False,
+    clip_humidity: bool = True,
+    rh_percent: bool = False,
+):
+    """Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections.
+
+    Adjusts any supplied combination of ``sp`` (hydrostatic surface pressure),
+    ``t2m`` / ``ts`` (lapse-rate adjustment ``RDTDZ1 * delta_z``), and ``q2m`` / ``rh2m``
+    (RH-preserving moisture adjustment under ``FOEEWM`` saturation cap).
+
+    Accepts NumPy arrays or xarray DataArrays (returns matching array/DataArray entries
+    in a ``dict``; exact identity when ``target_orography == source_orography``).
+    """
+    from .interpolation.kernels import correct_surface_orography_kernel
+
+    raw = correct_surface_orography_kernel(
+        _as_numpy_or_none(source_orography),
+        _as_numpy_or_none(target_orography),
+        sp=_as_numpy_or_none(sp),
+        t2m=_as_numpy_or_none(t2m),
+        ts=_as_numpy_or_none(ts),
+        q2m=_as_numpy_or_none(q2m),
+        rh2m=_as_numpy_or_none(rh2m),
+        lapse_rate=lapse_rate,
+        orography_is_geopotential=orography_is_geopotential,
+        water_only=water_only,
+        clip_humidity=clip_humidity,
+        rh_percent=rh_percent,
+    )
+    templates = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
+    return {k: _wrap_like_xarray(v, templates.get(k), name=k) for k, v in raw.items()}
+
+
+def clip_physical_fields(
+    fields,
+    field_kind: str | None = None,
+    *,
+    lsm=None,
+    surface_temperature=None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    sea_val: float | None = None,
+    threshold: float | None = None,
+    field_kinds: dict[str, str] | None = None,
+):
+    """Apply authentic OpenIFS CY49R1 physical bounds & land/sea consistency clipping.
+
+    Supports:
+    - Single NumPy array or ``xarray.DataArray`` with ``field_kind`` (e.g. ``"q"``,
+      ``"rh"``, ``"cloud_fraction"``, ``"snow"``, ``"albedo"``, ``"soil_moisture"``,
+      ``"lsm"``, ``"tke"``, ``"custom"``);
+    - Mapping ``dict[str, array]`` or ``xarray.Dataset`` where each variable name (or
+      explicit ``field_kinds[name]``) selects its physical clipping rule.
+    """
+    from .interpolation.kernels import clip_physical_field_kernel
+
+    lsm_arr = _as_numpy_or_none(lsm)
+    ts_arr = _as_numpy_or_none(surface_temperature)
+
+    if isinstance(fields, xr.Dataset):
+        out_ds = xr.Dataset(attrs=dict(fields.attrs))
+        for name, da in fields.data_vars.items():
+            kind = (field_kinds or {}).get(name, field_kind or str(name))
+            clipped = clip_physical_field_kernel(
+                da.values,
+                kind,
+                lsm=lsm_arr,
+                surface_temperature=ts_arr,
+                min_val=min_val,
+                max_val=max_val,
+                sea_val=sea_val,
+                threshold=threshold,
+            )
+            out_ds[name] = _wrap_like_xarray(clipped, da, name=str(name))
+        return out_ds
+
+    if isinstance(fields, dict):
+        out_dict = {}
+        for name, val in fields.items():
+            kind = (field_kinds or {}).get(name, field_kind or str(name))
+            clipped = clip_physical_field_kernel(
+                _as_numpy_or_none(val),
+                kind,
+                lsm=lsm_arr,
+                surface_temperature=ts_arr,
+                min_val=min_val,
+                max_val=max_val,
+                sea_val=sea_val,
+                threshold=threshold,
+            )
+            out_dict[name] = _wrap_like_xarray(clipped, val, name=str(name))
+        return out_dict
+
+    if field_kind is None:
+        if isinstance(fields, xr.DataArray) and fields.name:
+            field_kind = str(fields.name)
+        else:
+            raise ValueError("field_kind is required when clipping a single array")
+    clipped = clip_physical_field_kernel(
+        _as_numpy_or_none(fields),
+        field_kind,
+        lsm=lsm_arr,
+        surface_temperature=ts_arr,
+        min_val=min_val,
+        max_val=max_val,
+        sea_val=sea_val,
+        threshold=threshold,
+    )
+    return _wrap_like_xarray(clipped, fields)
+
+
+def diagnose_surface_achmt(
+    t_low,
+    q_low,
+    u_low,
+    v_low,
+    ts,
+    qs,
+    z0m,
+    z0h,
+    *,
+    z_low=None,
+    p_surf=None,
+    screen_height_t: float = 2.0,
+    screen_height_u: float = 10.0,
+    default_z_low: float = 10.0,
+    default_p_surf: float = 101325.0,
+    water_only: bool = False,
+):
+    """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
+    ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
+
+    Accepts NumPy arrays or xarray DataArrays (returning a ``dict`` of arrays or an
+    ``xarray.Dataset`` when ``t_low`` is an ``xarray.DataArray``).
+    """
+    from .interpolation.kernels import diagnose_surface_achmt_kernel
+
+    raw = diagnose_surface_achmt_kernel(
+        _as_numpy_or_none(t_low),
+        _as_numpy_or_none(q_low),
+        _as_numpy_or_none(u_low),
+        _as_numpy_or_none(v_low),
+        _as_numpy_or_none(ts),
+        _as_numpy_or_none(qs),
+        _as_numpy_or_none(z0m),
+        _as_numpy_or_none(z0h),
+        z_low=_as_numpy_or_none(z_low),
+        p_surf=_as_numpy_or_none(p_surf),
+        screen_height_t=screen_height_t,
+        screen_height_u=screen_height_u,
+        default_z_low=default_z_low,
+        default_p_surf=default_p_surf,
+        water_only=water_only,
+    )
+    if isinstance(t_low, xr.DataArray):
+        return xr.Dataset(
+            {
+                name: xr.DataArray(arr, dims=t_low.dims, coords=t_low.coords, name=name)
+                for name, arr in raw.items()
+            }
+        )
+    return raw

@@ -5,8 +5,10 @@ import xarray as xr
 
 from ..grids import (
     GaussianGrid,
+    ProjectedGrid,
     RegularLatLonGrid,
     gaussian_latitudes,
+    is_projected_grid,
     is_regular_latlon_grid,
     parse_grid,
     parse_regular_latlon_grid,
@@ -26,6 +28,7 @@ def regrid(
     source_grid=None,
     target_grid=None,
     method="linear",
+    polar_mode="legacy",
     variables=None,
     missing_value=None,
     ntrunc=None,
@@ -35,7 +38,7 @@ def regrid(
     keep_attrs=True,
     skip_non_horizontal=True,
 ):
-    """Regrid xarray data between supported ECMWF Gaussian grids.
+    """Regrid xarray data between supported ECMWF Gaussian, regular lat/lon, and regional projection grids.
 
     Parameters
     ----------
@@ -44,16 +47,16 @@ def regrid(
         are inferred from GRIB metadata when possible, or from explicit
         ``source_grid``.
     source_grid, target_grid:
-        Grid names such as ``"O320"``, ``"O480"``, ``"F320"``, or parsed grid
-        objects. ``N*`` regular Gaussian names are accepted as compatibility
-        aliases, but ``F*`` is the preferred public spelling.
+        Grid names such as ``"O320"``, ``"O480"``, ``"F320"``, ``"LL0.25"``,
+        or parsed grid objects including regional :class:`~fullpos.grids.ProjectedGrid`
+        targets (Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon).
     method:
-        ``"linear"``/``"spectral"`` uses the native ECTRANS spectral path.
+        ``"linear"``/``"spectral"`` uses the native ECTRANS spectral path for Gaussian pairs.
         ``"masked"`` uses the NaN-aware surface helper for fields with bitmaps.
-        For regular latitude/longitude targets, ``"linear"`` maps to native
-        FULLPOS bilinear horizontal interpolation, and the native horizontal
-        methods ``"nearest"``, ``"bilinear"``, ``"quadratic12"``, and
-        ``"average"`` are also accepted.
+        Native horizontal methods ``"nearest"``, ``"bilinear"``, ``"quadratic12"``,
+        ``"cubic_qm"``, ``"weno"``, and ``"average"`` are supported directly.
+    polar_mode:
+        ``"legacy"`` (default) or ``"slextpol"`` for smooth across-pole virtual rows.
     variables:
         Optional dataset variable subset. Non-horizontal variables are skipped
         by default when ``variables`` is not explicit.
@@ -68,11 +71,31 @@ def regrid(
     Returns
     -------
     xarray.DataArray or xarray.Dataset
-        Regridded object with updated Gaussian-grid metadata and appended
-        ``history``.
+        Regridded object with updated grid metadata and appended ``history``.
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
+    if is_projected_grid(target_grid):
+        normalized = str(method).lower().replace("-", "_")
+        if normalized == "spectral":
+            raise ValueError(
+                "regional ProjectedGrid targets use native FULLPOS horizontal methods, not method='spectral'"
+            )
+        horiz_method = "bilinear" if normalized in {"linear", "masked"} else method
+        return horizontal_interpolate(
+            obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=horiz_method,
+            polar_mode=polar_mode,
+            missing_value=missing_value
+            if normalized != "masked"
+            else (missing_value if missing_value is not None else float("nan")),
+            variables=variables,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+        )
     regular_ll = _parse_regular_latlon_target(target_grid)
     if regular_ll is not None:
         return _regrid_regular_latlon(
@@ -80,6 +103,7 @@ def regrid(
             source_grid=source_grid,
             target=regular_ll,
             method=method,
+            polar_mode=polar_mode,
             variables=variables,
             missing_value=missing_value,
             ntrunc=ntrunc,
@@ -96,14 +120,28 @@ def regrid(
             source_grid=ll_source,
             target_grid=target_grid,
             method=method,
+            polar_mode=polar_mode,
             variables=variables,
             missing_value=missing_value,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
         )
+    if str(method).lower().replace("-", "_") in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno"}:
+        return horizontal_interpolate(
+            obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=method,
+            polar_mode=polar_mode,
+            missing_value=missing_value,
+            variables=variables,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+        )
     if method not in {"linear", "spectral", "masked"}:
-        raise ValueError("method must be 'linear', 'spectral', or 'masked'")
+        raise ValueError("method must be 'linear', 'spectral', 'masked', 'cubic_qm', or 'weno'")
 
     if isinstance(obj, xr.DataArray):
         regridder = Regridder.from_dataarray(
@@ -187,17 +225,35 @@ def regrid_values(
     chunk_size=DEFAULT_CHUNK_SIZE,
     missing_policy="error",
     method="linear",
+    polar_mode="legacy",
     missing_value=None,
 ):
-    """Regrid NumPy-like values between supported ECMWF Gaussian and regular lat/lon grids.
+    """Regrid NumPy-like values between supported ECMWF Gaussian, regular lat/lon, and regional projection grids.
 
     ``axis`` identifies the horizontal dimension(s): a single packed reduced
     dimension for O-grids, or ``(lat_axis, lon_axis)`` for regular F/LL grids.
     Leading dimensions are treated as independent fields and processed in
     chunks.
     """
+    normalized = str(method).lower().replace("-", "_")
+    if is_projected_grid(target_grid):
+        if normalized == "spectral":
+            raise ValueError(
+                "regional ProjectedGrid targets use native FULLPOS horizontal methods, not method='spectral'"
+            )
+        horiz_method = "bilinear" if normalized in {"linear", "masked"} else method
+        return horizontal_interpolate(
+            values,
+            source_grid=parse_grid(source_grid),
+            target_grid=target_grid,
+            method=horiz_method,
+            polar_mode=polar_mode,
+            axis=axis,
+            missing_value=missing_value
+            if normalized != "masked"
+            else (missing_value if missing_value is not None else float("nan")),
+        )
     if is_regular_latlon_grid(source_grid) or is_regular_latlon_grid(target_grid):
-        normalized = str(method).lower().replace("-", "_")
         if normalized == "spectral":
             raise ValueError(
                 "regular latitude/longitude grids use native FULLPOS horizontal "
@@ -220,11 +276,22 @@ def regrid_values(
             source_grid=src_parsed,
             target_grid=tgt_parsed,
             method=horiz_method,
+            polar_mode=polar_mode,
+            axis=axis,
+            missing_value=missing_value,
+        )
+    if normalized in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno"}:
+        return horizontal_interpolate(
+            values,
+            source_grid=parse_grid(source_grid),
+            target_grid=parse_grid(target_grid),
+            method=method,
+            polar_mode=polar_mode,
             axis=axis,
             missing_value=missing_value,
         )
     if method not in {"linear", "spectral", "masked"}:
-        raise ValueError("method must be 'linear', 'spectral', or 'masked'")
+        raise ValueError("method must be 'linear', 'spectral', 'masked', 'cubic_qm', or 'weno'")
     regridder = Regridder(
         source_grid,
         target_grid,
@@ -255,17 +322,19 @@ def spectral_interpolate(
     This is the explicit spectral-interpolation spelling for the Gaussian
     ``O*``/``F*``/``N*`` path. It is equivalent to ``regrid(...,
     method="spectral")`` for Gaussian targets, but rejects regular
-    latitude/longitude targets such as ``"LL1.0"`` because those are handled by
-    native FULLPOS horizontal interpolation through ``regrid``.
+    latitude/longitude and regional projection targets.
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
-    if _parse_regular_latlon_target(target_grid) is not None or (
-        source_grid is not None and is_regular_latlon_grid(source_grid)
+    if (
+        is_projected_grid(target_grid)
+        or (source_grid is not None and is_projected_grid(source_grid))
+        or _parse_regular_latlon_target(target_grid) is not None
+        or (source_grid is not None and is_regular_latlon_grid(source_grid))
     ):
         raise ValueError(
             "spectral_interpolate only supports Gaussian O*/F*/N* grids; "
-            "use regrid(...) or horizontal_interpolate(...) for regular latitude/longitude LL grids"
+            "use regrid(...) or horizontal_interpolate(...) for LL or regional ProjectedGrid targets"
         )
     return regrid(
         obj,
@@ -326,8 +395,11 @@ def spectral_interpolate_values(
     missing_value=None,
 ):
     """Interpolate NumPy-like values between Gaussian grids with ECTRANS."""
-    if _parse_regular_latlon_target(target_grid) is not None or (
-        source_grid is not None and is_regular_latlon_grid(source_grid)
+    if (
+        is_projected_grid(target_grid)
+        or (source_grid is not None and is_projected_grid(source_grid))
+        or _parse_regular_latlon_target(target_grid) is not None
+        or (source_grid is not None and is_regular_latlon_grid(source_grid))
     ):
         raise ValueError(
             "spectral_interpolate_values only supports Gaussian O*/F*/N* grids"
@@ -397,6 +469,7 @@ def _regrid_from_regular_latlon(
     source_grid: RegularLatLonGrid,
     target_grid,
     method: str,
+    polar_mode: str = "legacy",
     variables,
     missing_value,
     chunks: dict[str, int] | None,
@@ -413,7 +486,7 @@ def _regrid_from_regular_latlon(
         raise TypeError("obj must be an xarray DataArray or Dataset")
     resolved_target = (
         target_grid
-        if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid))
+        if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid, ProjectedGrid))
         else parse_grid(target_grid)
     )
     if normalized == "masked":
@@ -422,16 +495,14 @@ def _regrid_from_regular_latlon(
             source_grid=source_grid,
             target_grid=resolved_target,
             method="bilinear",
+            polar_mode=polar_mode,
             missing_value=missing_value,
             variables=variables,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
         )
-        if isinstance(out, xr.DataArray):
-            out.attrs["fullpos_regrid_method"] = "masked"
-        else:
-            out.attrs["fullpos_regrid_method"] = "masked"
+        out.attrs["fullpos_regrid_method"] = "masked"
         return out
     horizontal_method = "bilinear" if normalized == "linear" else method
     return horizontal_interpolate(
@@ -439,6 +510,7 @@ def _regrid_from_regular_latlon(
         source_grid=source_grid,
         target_grid=resolved_target,
         method=horizontal_method,
+        polar_mode=polar_mode,
         missing_value=missing_value,
         variables=variables,
         chunks=chunks,
@@ -453,6 +525,7 @@ def _regrid_regular_latlon(
     source_grid,
     target: dict,
     method: str,
+    polar_mode: str = "legacy",
     variables,
     missing_value=None,
     ntrunc=None,
@@ -498,7 +571,12 @@ def _regrid_regular_latlon(
             if not isinstance(resolved_source_grid, (GaussianGrid, RegularLatLonGrid)):
                 resolved_source_grid = parse_grid(resolved_source_grid)
 
-    if not is_masked and isinstance(resolved_source_grid, GaussianGrid):
+    if (
+        not is_masked
+        and str(polar_mode).lower() == "legacy"
+        and horizontal_method not in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno"}
+        and isinstance(resolved_source_grid, GaussianGrid)
+    ):
         obj, resolved_source_grid = _promote_source_if_regular_ll_needs_polar_coverage(
             obj,
             source_grid=resolved_source_grid,
@@ -517,6 +595,7 @@ def _regrid_regular_latlon(
         target_lats=target_lats,
         target_lons=target_lons,
         method=horizontal_method,
+        polar_mode=polar_mode,
         missing_value=missing_value if not is_masked else (missing_value if missing_value is not None else float("nan")),
         variables=variables,
         chunks=chunks,

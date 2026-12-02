@@ -22,9 +22,11 @@ use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result, PAR_WOR
 use rayon::prelude::*;
 
 use crate::suhow::{
-    compute_bilinear_point, compute_halo_point_rows, compute_quadratic12_point,
-    fpnear_spiral_coords, normalize_lon_rad, InterpolationMethod, MonotonicMode,
-    PolarExtendedRows, SourceRowGrid,
+    compute_bilinear_point, compute_cubic_qm_point, compute_halo_point_rows,
+    compute_quadratic12_point, cubic_lagrange_nonuniform_weights, cubic_lagrange_uniform_weights,
+    eval_weno_1d_nonuniform, eval_weno_1d_uniform, fpnear_spiral_coords, normalize_lon_rad,
+    weno_nonuniform_lat_weights, InterpolationMethod, MonotonicMode, PolarExtendedRows, PolarMode,
+    SourceRowGrid,
 };
 
 /// Default OpenIFS missing/undefined fill value (`PUNDEF = 1.0e20`).
@@ -377,15 +379,48 @@ enum SeparableRowKind {
     },
 }
 
+/// One target latitude row in a compact separable 6-row OpenIFS `LAITRI_WENO` mesh plan.
+#[derive(Debug, Clone)]
+struct SeparableWenoLatRow {
+    /// Starting flat source index of each of the 6 bracketing latitude rings.
+    src_off: [usize; 6],
+    /// Longitude count `NLOEN` of each of the 6 bracketing latitude rings.
+    src_n: [usize; 6],
+    /// Index into `ring_tables` for each of the 6 bracketing latitude rings.
+    ring_idx: [u32; 6],
+    /// Exact OpenIFS `SUHSLMER` 4-point non-uniform cubic weights for the 3 overlapping meridional stencils.
+    w_sub: [[f64; 4]; 3],
+    /// Exact OpenIFS `SUVSLETA`/`LASCAW` ideal linear WENO weights `PCW[0..3]`.
+    pcw: [f64; 3],
+}
+
+/// Compact unstructured target-point descriptor for 2D tensor-product OpenIFS `LAITRI_WENO`.
+#[derive(Debug, Clone)]
+struct UnstructuredWenoPoint {
+    src_off: [u32; 6],
+    src_n: [u32; 6],
+    col_base: [u32; 6],
+    zdlo: [f64; 6],
+    w_sub: [[f64; 4]; 3],
+    pcw: [f64; 3],
+}
+
 /// Internal storage backend for [`RegularHorizontalPlan`].
 #[derive(Debug, Clone)]
 enum RegularPlanKernel {
-    /// Compact separable mesh plan (e.g. `N320 -> F480`: ~4 MB total instead of ~265 MB).
+    /// Compact separable mesh plan (e.g. `N320 -> F480`: ~4 MB total instead of ~265 MB)
+    /// supporting `Bilinear`, `Quadratic12`, and 16-point `CubicQm`.
     Separable {
         n_tlon: usize,
         rows: Vec<SeparableRowKind>,
         ring_tables: Vec<RingLonTable>,
         polar_lon_tables: Vec<Vec<u32>>,
+    },
+    /// Compact separable 2D tensor-product OpenIFS `LAITRI_WENO` mesh plan.
+    SeparableWeno {
+        n_tlon: usize,
+        rows: Vec<SeparableWenoLatRow>,
+        ring_tables: Vec<RingLonTable>,
     },
     /// General unstructured / scattered / reduced-target 4-point bilinear stencil.
     UnstructuredBilinear {
@@ -397,20 +432,29 @@ enum RegularPlanKernel {
         indices: Vec<[u32; 12]>,
         weights: Vec<[f64; 12]>,
     },
+    /// General unstructured / scattered / regional-projection 16-point `CubicQm` (`LAQMLIMITER`).
+    UnstructuredCubicQm {
+        indices: Vec<[u32; 16]>,
+        weights: Vec<[f64; 16]>,
+    },
+    /// General unstructured / scattered / regional-projection 2D `LAITRI_WENO`.
+    UnstructuredWeno { points: Vec<UnstructuredWenoPoint> },
 }
 
 /// Precomputed horizontal interpolation plan for regular/reduced Gaussian and lat-lon grids
-/// (`SUHOW1` + `SUHOW2` + `FPINT4`/`FPINT12` with native polar guard rows).
+/// (`SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`/`LAQMLIMITER`/`LAITRI_WENO` with optional `SLEXTPOL`).
 #[derive(Debug, Clone)]
 pub struct RegularHorizontalPlan {
     /// Source row-packed grid geometry.
     pub source_grid: SourceRowGrid,
     /// Target point count.
     pub n_targets: usize,
-    /// Regular interpolation method (`Bilinear` or `Quadratic12`).
+    /// Regular/high-order interpolation method (`Bilinear`, `Quadratic12`, `CubicQm`, or `Weno`).
     pub method: InterpolationMethod,
-    /// Monotonicity clamping mode (valid only with `Quadratic12`).
+    /// Monotonicity clamping mode (`Clamp4Point` for `Quadratic12`; implicit for `CubicQm`/`Weno`).
     pub monotonic: MonotonicMode,
+    /// Polar treatment policy (`Legacy` guard rows vs `Slextpol` across-pole virtual rows).
+    pub polar_mode: PolarMode,
     /// Compact execution table (separable when target is a 2D mesh, compact unstructured otherwise).
     kernel: RegularPlanKernel,
 }
@@ -425,13 +469,14 @@ impl RegularHorizontalPlan {
         method: InterpolationMethod,
         monotonic: MonotonicMode,
     ) -> Result<Self> {
-        Self::build_for_grid(
+        Self::build_for_grid_with_polar_mode(
             SourceRowGrid::from(source_spec),
             source_lats,
             target_lats,
             target_lons,
             method,
             monotonic,
+            PolarMode::Legacy,
         )
     }
 
@@ -444,6 +489,27 @@ impl RegularHorizontalPlan {
         method: InterpolationMethod,
         monotonic: MonotonicMode,
     ) -> Result<Self> {
+        Self::build_for_grid_with_polar_mode(
+            source_grid,
+            source_lats,
+            target_lats,
+            target_lons,
+            method,
+            monotonic,
+            PolarMode::Legacy,
+        )
+    }
+
+    /// Build a [`RegularHorizontalPlan`] from any [`SourceRowGrid`] with explicit [`PolarMode`].
+    pub fn build_for_grid_with_polar_mode(
+        source_grid: SourceRowGrid,
+        source_lats: &[f64],
+        target_lats: &[f64],
+        target_lons: &[f64],
+        method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        polar_mode: PolarMode,
+    ) -> Result<Self> {
         let separable = detect_separable_mesh(target_lats, target_lons);
         Self::build_for_grid_with_hint(
             source_grid,
@@ -452,10 +518,12 @@ impl RegularHorizontalPlan {
             target_lons,
             method,
             monotonic,
+            polar_mode,
             separable,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_for_grid_with_hint(
         source_grid: SourceRowGrid,
         source_lats: &[f64],
@@ -463,19 +531,25 @@ impl RegularHorizontalPlan {
         target_lons: &[f64],
         method: InterpolationMethod,
         monotonic: MonotonicMode,
+        polar_mode: PolarMode,
         separable: Option<(usize, usize)>,
     ) -> Result<Self> {
         if !matches!(
             method,
-            InterpolationMethod::Bilinear | InterpolationMethod::Quadratic12
+            InterpolationMethod::Bilinear
+                | InterpolationMethod::Quadratic12
+                | InterpolationMethod::CubicQm
+                | InterpolationMethod::Weno
         ) {
             return Err(FullposError::InvalidArgument(
-                "RegularHorizontalPlan requires Bilinear or Quadratic12 method".to_string(),
+                "RegularHorizontalPlan requires Bilinear, Quadratic12, CubicQm, or Weno method"
+                    .to_string(),
             ));
         }
-        if monotonic == MonotonicMode::Clamp4Point && method != InterpolationMethod::Quadratic12 {
+        if monotonic == MonotonicMode::Clamp4Point && method == InterpolationMethod::Bilinear {
             return Err(FullposError::InvalidArgument(
-                "monotonic=True is only supported with method='quadratic12'".to_string(),
+                "monotonic=True is only supported with method='quadratic12', 'cubic_qm', or 'weno'"
+                    .to_string(),
             ));
         }
         if source_lats.len() != source_grid.nlat {
@@ -496,23 +570,45 @@ impl RegularHorizontalPlan {
             ));
         }
 
-        let ext = PolarExtendedRows::build(&source_grid, source_lats)?;
+        // High-order CubicQm/Weno always use full across-pole SLEXTPOL virtual rows.
+        let eff_polar_mode = match method {
+            InterpolationMethod::CubicQm | InterpolationMethod::Weno => PolarMode::Slextpol,
+            _ => polar_mode,
+        };
+        let pad = if method == InterpolationMethod::Weno {
+            3
+        } else {
+            2
+        };
+        let ext = PolarExtendedRows::build_with_pad(&source_grid, source_lats, pad)?;
         let n_targets = target_lats.len();
         let p4jp = (source_grid.nlat as f64) / core::f64::consts::PI;
 
         let kernel = if let Some((n_tlat, n_tlon)) = separable {
-            Self::build_separable_kernel(
-                &source_grid,
-                source_lats,
-                &ext,
-                target_lats,
-                target_lons,
-                n_tlat,
-                n_tlon,
-                p4jp,
-                method,
-                monotonic,
-            )
+            if method == InterpolationMethod::Weno {
+                Self::build_separable_weno_kernel(
+                    &ext,
+                    target_lats,
+                    target_lons,
+                    n_tlat,
+                    n_tlon,
+                    p4jp,
+                )
+            } else {
+                Self::build_separable_kernel(
+                    &source_grid,
+                    source_lats,
+                    &ext,
+                    target_lats,
+                    target_lons,
+                    n_tlat,
+                    n_tlon,
+                    p4jp,
+                    method,
+                    monotonic,
+                    eff_polar_mode,
+                )
+            }
         } else {
             Self::build_unstructured_kernel(
                 &source_grid,
@@ -523,6 +619,7 @@ impl RegularHorizontalPlan {
                 p4jp,
                 method,
                 monotonic,
+                eff_polar_mode,
             )
         };
 
@@ -531,6 +628,7 @@ impl RegularHorizontalPlan {
             n_targets,
             method,
             monotonic,
+            polar_mode: eff_polar_mode,
             kernel,
         })
     }
@@ -547,23 +645,24 @@ impl RegularHorizontalPlan {
         p4jp: f64,
         method: InterpolationMethod,
         monotonic: MonotonicMode,
+        polar_mode: PolarMode,
     ) -> RegularPlanKernel {
         let unique_lons = &target_lons[..n_tlon];
         let norm_lons: Vec<f64> = unique_lons.iter().map(|&l| normalize_lon_rad(l)).collect();
 
-        let mut ring_map: HashMap<usize, u32> = HashMap::new();
-        let mut ring_keys: Vec<usize> = Vec::new();
+        let mut ring_map: HashMap<(usize, bool), u32> = HashMap::new();
+        let mut ring_keys: Vec<(usize, bool)> = Vec::new();
         let mut polar_map: HashMap<(usize, usize), u32> = HashMap::new();
         let mut polar_keys: Vec<(usize, usize)> = Vec::new();
         let mut rows = Vec::with_capacity(n_tlat);
 
-        let mut get_ring_idx = |nloen: usize| -> u32 {
-            if let Some(&idx) = ring_map.get(&nloen) {
+        let mut get_ring_idx = |nloen: usize, shift_pi: bool| -> u32 {
+            if let Some(&idx) = ring_map.get(&(nloen, shift_pi)) {
                 idx
             } else {
                 let idx = ring_keys.len() as u32;
-                ring_map.insert(nloen, idx);
-                ring_keys.push(nloen);
+                ring_map.insert((nloen, shift_pi), idx);
+                ring_keys.push((nloen, shift_pi));
                 idx
             }
         };
@@ -581,7 +680,7 @@ impl RegularHorizontalPlan {
 
         for ty in 0..n_tlat {
             let plat = target_lats[ty * n_tlon];
-            if !is_regular_stencil_safe_lat(plat, source_lats) {
+            if polar_mode == PolarMode::Legacy && !is_regular_stencil_safe_lat(plat, source_lats) {
                 let (src_off, polar_lon_table_idx) = if monotonic == MonotonicMode::Clamp4Point {
                     let r = nearest_row_index(plat, source_lats);
                     let n = source_grid.nloen[r];
@@ -627,19 +726,22 @@ impl RegularHorizontalPlan {
                     let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
                     [zwy0, zwy1, zwy2, zwy3]
                 }
+                InterpolationMethod::CubicQm => {
+                    cubic_lagrange_nonuniform_weights(plat, lat0, lat1, lat2, lat3)
+                }
                 _ => unreachable!(),
             };
 
             let (i0, i1, i2, i3) = if method == InterpolationMethod::Bilinear {
-                let ri1 = get_ring_idx(ext.nloen[r1]);
-                let ri2 = get_ring_idx(ext.nloen[r2]);
+                let ri1 = get_ring_idx(ext.nloen[r1], ext.lon_shift_pi[r1]);
+                let ri2 = get_ring_idx(ext.nloen[r2], ext.lon_shift_pi[r2]);
                 (ri1, ri1, ri2, ri2)
             } else {
                 (
-                    get_ring_idx(ext.nloen[r0]),
-                    get_ring_idx(ext.nloen[r1]),
-                    get_ring_idx(ext.nloen[r2]),
-                    get_ring_idx(ext.nloen[r3]),
+                    get_ring_idx(ext.nloen[r0], ext.lon_shift_pi[r0]),
+                    get_ring_idx(ext.nloen[r1], ext.lon_shift_pi[r1]),
+                    get_ring_idx(ext.nloen[r2], ext.lon_shift_pi[r2]),
+                    get_ring_idx(ext.nloen[r3], ext.lon_shift_pi[r3]),
                 )
             };
 
@@ -656,11 +758,21 @@ impl RegularHorizontalPlan {
             }));
         }
 
-        let build_ring = |&nloen: &usize| -> RingLonTable {
+        let build_ring = |&(nloen, shift_pi): &(usize, bool)| -> RingLonTable {
             let zlsdepi = (nloen as f64) / TWO_PI;
             let mut col_base = Vec::with_capacity(n_tlon);
             let mut zdlo = Vec::with_capacity(n_tlon);
-            for &zloo in &norm_lons {
+            for &zloo_base in &norm_lons {
+                let zloo = if shift_pi {
+                    let s = zloo_base + core::f64::consts::PI;
+                    if s >= TWO_PI {
+                        s - TWO_PI
+                    } else {
+                        s
+                    }
+                } else {
+                    zloo_base
+                };
                 let zlo = zloo * zlsdepi;
                 let ilo = zlo as usize;
                 col_base.push((ilo % nloen) as u32);
@@ -703,6 +815,109 @@ impl RegularHorizontalPlan {
         }
     }
 
+    fn build_separable_weno_kernel(
+        ext: &PolarExtendedRows,
+        target_lats: &[f64],
+        target_lons: &[f64],
+        n_tlat: usize,
+        n_tlon: usize,
+        p4jp: f64,
+    ) -> RegularPlanKernel {
+        let norm_lons: Vec<f64> = target_lons[..n_tlon]
+            .iter()
+            .map(|&l| normalize_lon_rad(l))
+            .collect();
+
+        let mut ring_map: HashMap<(usize, bool), u32> = HashMap::new();
+        let mut ring_keys: Vec<(usize, bool)> = Vec::new();
+        let mut rows = Vec::with_capacity(n_tlat);
+
+        let mut get_ring_idx = |nloen: usize, shift_pi: bool| -> u32 {
+            if let Some(&idx) = ring_map.get(&(nloen, shift_pi)) {
+                idx
+            } else {
+                let idx = ring_keys.len() as u32;
+                ring_map.insert((nloen, shift_pi), idx);
+                ring_keys.push((nloen, shift_pi));
+                idx
+            }
+        };
+
+        for ty in 0..n_tlat {
+            let plat = target_lats[ty * n_tlon];
+            let v_kla = ext.locate_vkla(plat, p4jp);
+            let r = [
+                v_kla - 2,
+                v_kla - 1,
+                v_kla,
+                v_kla + 1,
+                v_kla + 2,
+                v_kla + 3,
+            ];
+            let ys = [
+                ext.vlat[r[0]],
+                ext.vlat[r[1]],
+                ext.vlat[r[2]],
+                ext.vlat[r[3]],
+                ext.vlat[r[4]],
+                ext.vlat[r[5]],
+            ];
+            let (w_sub, pcw) = weno_nonuniform_lat_weights(plat, ys);
+            let mut src_off = [0_usize; 6];
+            let mut src_n = [0_usize; 6];
+            let mut ring_idx = [0_u32; 6];
+            for m in 0..6 {
+                let vr = r[m];
+                src_off[m] = ext.row_offsets[vr];
+                src_n[m] = ext.nloen[vr];
+                ring_idx[m] = get_ring_idx(ext.nloen[vr], ext.lon_shift_pi[vr]);
+            }
+            rows.push(SeparableWenoLatRow {
+                src_off,
+                src_n,
+                ring_idx,
+                w_sub,
+                pcw,
+            });
+        }
+
+        let build_ring = |&(nloen, shift_pi): &(usize, bool)| -> RingLonTable {
+            let zlsdepi = (nloen as f64) / TWO_PI;
+            let mut col_base = Vec::with_capacity(n_tlon);
+            let mut zdlo = Vec::with_capacity(n_tlon);
+            for &zloo_base in &norm_lons {
+                let zloo = if shift_pi {
+                    let s = zloo_base + core::f64::consts::PI;
+                    if s >= TWO_PI {
+                        s - TWO_PI
+                    } else {
+                        s
+                    }
+                } else {
+                    zloo_base
+                };
+                let zlo = zloo * zlsdepi;
+                let ilo = zlo as usize;
+                col_base.push((ilo % nloen) as u32);
+                zdlo.push(zlo - (ilo as f64));
+            }
+            RingLonTable { col_base, zdlo }
+        };
+
+        let ring_tables: Vec<RingLonTable> =
+            if should_parallelize(ring_keys.len().saturating_mul(n_tlon)) {
+                ring_keys.par_iter().map(build_ring).collect()
+            } else {
+                ring_keys.iter().map(build_ring).collect()
+            };
+
+        RegularPlanKernel::SeparableWeno {
+            n_tlon,
+            rows,
+            ring_tables,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_unstructured_kernel(
         source_grid: &SourceRowGrid,
@@ -713,6 +928,7 @@ impl RegularHorizontalPlan {
         p4jp: f64,
         method: InterpolationMethod,
         monotonic: MonotonicMode,
+        polar_mode: PolarMode,
     ) -> RegularPlanKernel {
         let n_targets = target_lats.len();
         let use_par = should_parallelize(n_targets);
@@ -723,11 +939,19 @@ impl RegularHorizontalPlan {
                 let fill_pt = |j: usize| -> ([u32; 4], [f64; 4]) {
                     let plat = target_lats[j];
                     let plon = target_lons[j];
-                    if is_regular_stencil_safe_lat(plat, source_lats) {
+                    if polar_mode == PolarMode::Slextpol
+                        || is_regular_stencil_safe_lat(plat, source_lats)
+                    {
                         compute_bilinear_point(ext, plat, plon, p4jp)
                     } else {
-                        let idx =
-                            polar_guard_flat_index(source_grid, source_lats, plat, plon, p4jp, monotonic);
+                        let idx = polar_guard_flat_index(
+                            source_grid,
+                            source_lats,
+                            plat,
+                            plon,
+                            p4jp,
+                            monotonic,
+                        );
                         ([idx, idx, idx, idx], [1.0, 0.0, 0.0, 0.0])
                     }
                 };
@@ -759,11 +983,19 @@ impl RegularHorizontalPlan {
                 let fill_pt = |j: usize| -> ([u32; 12], [f64; 12]) {
                     let plat = target_lats[j];
                     let plon = target_lons[j];
-                    if is_regular_stencil_safe_lat(plat, source_lats) {
+                    if polar_mode == PolarMode::Slextpol
+                        || is_regular_stencil_safe_lat(plat, source_lats)
+                    {
                         compute_quadratic12_point(ext, plat, plon, p4jp)
                     } else {
-                        let idx =
-                            polar_guard_flat_index(source_grid, source_lats, plat, plon, p4jp, monotonic);
+                        let idx = polar_guard_flat_index(
+                            source_grid,
+                            source_lats,
+                            plat,
+                            plon,
+                            p4jp,
+                            monotonic,
+                        );
                         let mut w = [0.0_f64; 12];
                         w[0] = 1.0;
                         ([idx; 12], w)
@@ -791,6 +1023,87 @@ impl RegularHorizontalPlan {
                 }
                 RegularPlanKernel::UnstructuredQuadratic12 { indices, weights }
             }
+            InterpolationMethod::CubicQm => {
+                let mut indices = vec![[0_u32; 16]; n_targets];
+                let mut weights = vec![[0.0_f64; 16]; n_targets];
+                let fill_pt = |j: usize| -> ([u32; 16], [f64; 16]) {
+                    compute_cubic_qm_point(ext, target_lats[j], target_lons[j], p4jp)
+                };
+                if use_par {
+                    indices
+                        .par_chunks_mut(TARGET_TILE_SIZE)
+                        .zip(weights.par_chunks_mut(TARGET_TILE_SIZE))
+                        .enumerate()
+                        .for_each(|(chunk_idx, (idx_c, w_c))| {
+                            let base = chunk_idx * TARGET_TILE_SIZE;
+                            for k in 0..idx_c.len() {
+                                let (idx, w) = fill_pt(base + k);
+                                idx_c[k] = idx;
+                                w_c[k] = w;
+                            }
+                        });
+                } else {
+                    for j in 0..n_targets {
+                        let (idx, w) = fill_pt(j);
+                        indices[j] = idx;
+                        weights[j] = w;
+                    }
+                }
+                RegularPlanKernel::UnstructuredCubicQm { indices, weights }
+            }
+            InterpolationMethod::Weno => {
+                let build_pt = |j: usize| -> UnstructuredWenoPoint {
+                    let plat = target_lats[j];
+                    let zloo_base = normalize_lon_rad(target_lons[j]);
+                    let v_kla = ext.locate_vkla(plat, p4jp);
+                    let r = [
+                        v_kla - 2,
+                        v_kla - 1,
+                        v_kla,
+                        v_kla + 1,
+                        v_kla + 2,
+                        v_kla + 3,
+                    ];
+                    let ys = [
+                        ext.vlat[r[0]],
+                        ext.vlat[r[1]],
+                        ext.vlat[r[2]],
+                        ext.vlat[r[3]],
+                        ext.vlat[r[4]],
+                        ext.vlat[r[5]],
+                    ];
+                    let (w_sub, pcw) = weno_nonuniform_lat_weights(plat, ys);
+                    let mut src_off = [0_u32; 6];
+                    let mut src_n = [0_u32; 6];
+                    let mut col_base = [0_u32; 6];
+                    let mut zdlo = [0.0_f64; 6];
+                    for m in 0..6 {
+                        let vr = r[m];
+                        let n = ext.nloen[vr];
+                        src_off[m] = ext.row_offsets[vr] as u32;
+                        src_n[m] = n as u32;
+                        let zloo = ext.row_zloo(vr, zloo_base);
+                        let zlo = zloo * ext.zlsdepi[vr];
+                        let ilo = zlo as usize;
+                        col_base[m] = (ilo % n) as u32;
+                        zdlo[m] = zlo - (ilo as f64);
+                    }
+                    UnstructuredWenoPoint {
+                        src_off,
+                        src_n,
+                        col_base,
+                        zdlo,
+                        w_sub,
+                        pcw,
+                    }
+                };
+                let points: Vec<UnstructuredWenoPoint> = if use_par {
+                    (0..n_targets).into_par_iter().map(build_pt).collect()
+                } else {
+                    (0..n_targets).map(build_pt).collect()
+                };
+                RegularPlanKernel::UnstructuredWeno { points }
+            }
             _ => unreachable!(),
         }
     }
@@ -798,7 +1111,10 @@ impl RegularHorizontalPlan {
     /// Return `true` when this plan uses the ultra-compact separable 2D mesh representation.
     #[inline]
     pub fn is_separable(&self) -> bool {
-        matches!(self.kernel, RegularPlanKernel::Separable { .. })
+        matches!(
+            self.kernel,
+            RegularPlanKernel::Separable { .. } | RegularPlanKernel::SeparableWeno { .. }
+        )
     }
 
     /// Apply this plan to a single contiguous source field (`len == source_grid.npoints`),
@@ -837,8 +1153,30 @@ impl RegularHorizontalPlan {
                         InterpolationMethod::Quadratic12 => {
                             eval_separable_quadratic12_row(src, row, ring_tables, mono, out_row);
                         }
+                        InterpolationMethod::CubicQm => {
+                            eval_separable_cubic_qm_row(src, row, ring_tables, out_row);
+                        }
                         _ => unreachable!(),
                     },
+                };
+                if parallelize_inner && should_parallelize(self.n_targets) {
+                    out.par_chunks_mut(n_tlon)
+                        .enumerate()
+                        .for_each(|(ty, out_row)| eval_row(ty, out_row));
+                } else {
+                    for (ty, out_row) in out.chunks_mut(n_tlon).enumerate() {
+                        eval_row(ty, out_row);
+                    }
+                }
+            }
+            RegularPlanKernel::SeparableWeno {
+                n_tlon,
+                rows,
+                ring_tables,
+            } => {
+                let n_tlon = *n_tlon;
+                let eval_row = |ty: usize, out_row: &mut [T]| {
+                    eval_separable_weno_row(src, &rows[ty], ring_tables, out_row);
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     out.par_chunks_mut(n_tlon)
@@ -879,6 +1217,37 @@ impl RegularHorizontalPlan {
                 } else {
                     for j in 0..self.n_targets {
                         out[j] = eval_quadratic12_stencil(src, &indices[j], &weights[j], mono);
+                    }
+                }
+            }
+            RegularPlanKernel::UnstructuredCubicQm { indices, weights } => {
+                if parallelize_inner && should_parallelize(self.n_targets) {
+                    out.par_chunks_mut(TARGET_TILE_SIZE)
+                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
+                        .zip(weights.par_chunks(TARGET_TILE_SIZE))
+                        .for_each(|((o_c, i_c), w_c)| {
+                            for k in 0..o_c.len() {
+                                o_c[k] = eval_cubic_qm_stencil(src, &i_c[k], &w_c[k]);
+                            }
+                        });
+                } else {
+                    for j in 0..self.n_targets {
+                        out[j] = eval_cubic_qm_stencil(src, &indices[j], &weights[j]);
+                    }
+                }
+            }
+            RegularPlanKernel::UnstructuredWeno { points } => {
+                if parallelize_inner && should_parallelize(self.n_targets) {
+                    out.par_chunks_mut(TARGET_TILE_SIZE)
+                        .zip(points.par_chunks(TARGET_TILE_SIZE))
+                        .for_each(|(o_c, p_c)| {
+                            for k in 0..o_c.len() {
+                                o_c[k] = eval_unstructured_weno_point(src, &p_c[k]);
+                            }
+                        });
+                } else {
+                    for j in 0..self.n_targets {
+                        out[j] = eval_unstructured_weno_point(src, &points[j]);
                     }
                 }
             }
@@ -1075,6 +1444,157 @@ pub(crate) fn clamp_fpint12_mono<T: FullposFloat>(
     } else {
         val
     }
+}
+
+#[inline]
+fn eval_cubic_qm_stencil<T: FullposFloat>(src: &[T], idx: &[u32; 16], w: &[f64; 16]) -> T {
+    let mut sum = 0.0_f64;
+    for k in 0..16 {
+        sum += w[k] * src[idx[k] as usize].to_f64();
+    }
+    // OpenIFS LAQMLIMITER (Bermejo & Staniforth MWR 1992): clamp to the 4 inner cell corners
+    // (row 1 cols 1..2 -> slots 5, 6; row 2 cols 1..2 -> slots 9, 10)
+    let f11 = src[idx[5] as usize].to_f64();
+    let f21 = src[idx[6] as usize].to_f64();
+    let f12 = src[idx[9] as usize].to_f64();
+    let f22 = src[idx[10] as usize].to_f64();
+    let zmin = f11.min(f21).min(f12).min(f22);
+    let zmax = f11.max(f21).max(f12).max(f22);
+    T::from_f64(sum.clamp(zmin, zmax))
+}
+
+/// Inner hot loop for one target latitude row in separable 16-point `CubicQm` (`LAQMLIMITER`) mode.
+#[inline]
+fn eval_separable_cubic_qm_row<T: FullposFloat>(
+    src: &[T],
+    row: &SeparableLatRow,
+    ring_tables: &[RingLonTable],
+    out_row: &mut [T],
+) {
+    let n0 = row.src_n[0];
+    let n1 = row.src_n[1];
+    let n2 = row.src_n[2];
+    let n3 = row.src_n[3];
+    let s0 = &src[row.src_off[0]..row.src_off[0] + n0];
+    let s1 = &src[row.src_off[1]..row.src_off[1] + n1];
+    let s2 = &src[row.src_off[2]..row.src_off[2] + n2];
+    let s3 = &src[row.src_off[3]..row.src_off[3] + n3];
+
+    let t0 = &ring_tables[row.ring_idx[0] as usize];
+    let t1 = &ring_tables[row.ring_idx[1] as usize];
+    let t2 = &ring_tables[row.ring_idx[2] as usize];
+    let t3 = &ring_tables[row.ring_idx[3] as usize];
+
+    let wy0 = row.zwy[0];
+    let wy1 = row.zwy[1];
+    let wy2 = row.zwy[2];
+    let wy3 = row.zwy[3];
+
+    for (tx, out_val) in out_row.iter_mut().enumerate() {
+        let c0 = t0.col_base[tx] as usize;
+        let wx0 = cubic_lagrange_uniform_weights(t0.zdlo[tx]);
+        let z0 = wx0[0] * s0[wrap_prev(c0, n0)].to_f64()
+            + wx0[1] * s0[c0].to_f64()
+            + wx0[2] * s0[wrap_next(c0, n0)].to_f64()
+            + wx0[3] * s0[wrap_plus2(c0, n0)].to_f64();
+
+        let c1 = t1.col_base[tx] as usize;
+        let wx1 = cubic_lagrange_uniform_weights(t1.zdlo[tx]);
+        let f11 = s1[c1].to_f64();
+        let f21 = s1[wrap_next(c1, n1)].to_f64();
+        let z1 = wx1[0] * s1[wrap_prev(c1, n1)].to_f64()
+            + wx1[1] * f11
+            + wx1[2] * f21
+            + wx1[3] * s1[wrap_plus2(c1, n1)].to_f64();
+
+        let c2 = t2.col_base[tx] as usize;
+        let wx2 = cubic_lagrange_uniform_weights(t2.zdlo[tx]);
+        let f12 = s2[c2].to_f64();
+        let f22 = s2[wrap_next(c2, n2)].to_f64();
+        let z2 = wx2[0] * s2[wrap_prev(c2, n2)].to_f64()
+            + wx2[1] * f12
+            + wx2[2] * f22
+            + wx2[3] * s2[wrap_plus2(c2, n2)].to_f64();
+
+        let c3 = t3.col_base[tx] as usize;
+        let wx3 = cubic_lagrange_uniform_weights(t3.zdlo[tx]);
+        let z3 = wx3[0] * s3[wrap_prev(c3, n3)].to_f64()
+            + wx3[1] * s3[c3].to_f64()
+            + wx3[2] * s3[wrap_next(c3, n3)].to_f64()
+            + wx3[3] * s3[wrap_plus2(c3, n3)].to_f64();
+
+        let z_cubic = wy0 * z0 + wy1 * z1 + wy2 * z2 + wy3 * z3;
+        let zmin = f11.min(f21).min(f12).min(f22);
+        let zmax = f11.max(f21).max(f12).max(f22);
+        *out_val = T::from_f64(z_cubic.clamp(zmin, zmax));
+    }
+}
+
+#[inline]
+fn gather_6_periodic<T: FullposFloat>(ring: &[T], c: usize, n: usize) -> [f64; 6] {
+    let i1 = wrap_prev(c, n);
+    let i0 = wrap_prev(i1, n);
+    let i2 = c;
+    let i3 = wrap_next(c, n);
+    let i4 = wrap_next(i3, n);
+    let i5 = wrap_next(i4, n);
+    [
+        ring[i0].to_f64(),
+        ring[i1].to_f64(),
+        ring[i2].to_f64(),
+        ring[i3].to_f64(),
+        ring[i4].to_f64(),
+        ring[i5].to_f64(),
+    ]
+}
+
+/// Inner hot loop for one target latitude row in separable 2D tensor-product `LAITRI_WENO` mode.
+#[inline]
+fn eval_separable_weno_row<T: FullposFloat>(
+    src: &[T],
+    row: &SeparableWenoLatRow,
+    ring_tables: &[RingLonTable],
+    out_row: &mut [T],
+) {
+    let s: [&[T]; 6] = [
+        &src[row.src_off[0]..row.src_off[0] + row.src_n[0]],
+        &src[row.src_off[1]..row.src_off[1] + row.src_n[1]],
+        &src[row.src_off[2]..row.src_off[2] + row.src_n[2]],
+        &src[row.src_off[3]..row.src_off[3] + row.src_n[3]],
+        &src[row.src_off[4]..row.src_off[4] + row.src_n[4]],
+        &src[row.src_off[5]..row.src_off[5] + row.src_n[5]],
+    ];
+    let t: [&RingLonTable; 6] = [
+        &ring_tables[row.ring_idx[0] as usize],
+        &ring_tables[row.ring_idx[1] as usize],
+        &ring_tables[row.ring_idx[2] as usize],
+        &ring_tables[row.ring_idx[3] as usize],
+        &ring_tables[row.ring_idx[4] as usize],
+        &ring_tables[row.ring_idx[5] as usize],
+    ];
+
+    for (tx, out_val) in out_row.iter_mut().enumerate() {
+        let mut z_lat = [0.0_f64; 6];
+        for m in 0..6 {
+            let u = gather_6_periodic(s[m], t[m].col_base[tx] as usize, row.src_n[m]);
+            z_lat[m] = eval_weno_1d_uniform(u, t[m].zdlo[tx]);
+        }
+        let val = eval_weno_1d_nonuniform(z_lat, &row.w_sub, &row.pcw);
+        *out_val = T::from_f64(val);
+    }
+}
+
+#[inline]
+fn eval_unstructured_weno_point<T: FullposFloat>(src: &[T], pt: &UnstructuredWenoPoint) -> T {
+    let mut z_lat = [0.0_f64; 6];
+    for m in 0..6 {
+        let off = pt.src_off[m] as usize;
+        let n = pt.src_n[m] as usize;
+        let ring = &src[off..off + n];
+        let u = gather_6_periodic(ring, pt.col_base[m] as usize, n);
+        z_lat[m] = eval_weno_1d_uniform(u, pt.zdlo[m]);
+    }
+    T::from_f64(eval_weno_1d_nonuniform(z_lat, &pt.w_sub, &pt.pcw))
 }
 
 #[inline]
@@ -1720,6 +2240,7 @@ struct CachedRegularEntry {
     target_key: CompactTargetKey,
     method: InterpolationMethod,
     monotonic: MonotonicMode,
+    polar_mode: PolarMode,
     last_used: u64,
     plan: Arc<RegularHorizontalPlan>,
 }
@@ -1794,12 +2315,39 @@ impl HorizontalPlanCache {
         method: InterpolationMethod,
         monotonic: MonotonicMode,
     ) -> Result<Arc<RegularHorizontalPlan>> {
+        self.get_or_build_regular_for_grid_with_polar_mode(
+            source_grid,
+            source_lats,
+            target_lats,
+            target_lons,
+            method,
+            monotonic,
+            PolarMode::Legacy,
+        )
+    }
+
+    /// Retrieve a cached [`RegularHorizontalPlan`] or build and insert a new one with explicit [`PolarMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_build_regular_for_grid_with_polar_mode(
+        &self,
+        source_grid: SourceRowGrid,
+        source_lats: &[f64],
+        target_lats: &[f64],
+        target_lons: &[f64],
+        method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        polar_mode: PolarMode,
+    ) -> Result<Arc<RegularHorizontalPlan>> {
+        let eff_polar_mode = match method {
+            InterpolationMethod::CubicQm | InterpolationMethod::Weno => PolarMode::Slextpol,
+            _ => polar_mode,
+        };
         let fp = fingerprint_inputs(
             &source_grid.nloen,
             source_lats,
             target_lats,
             target_lons,
-            method as u64,
+            (method as u64) | ((eff_polar_mode as u64) << 8),
             monotonic as u64,
         );
 
@@ -1811,6 +2359,7 @@ impl HorizontalPlanCache {
                 if entry.fingerprint == fp
                     && entry.method == method
                     && entry.monotonic == monotonic
+                    && entry.polar_mode == eff_polar_mode
                     && entry.nloen == source_grid.nloen
                     && entry.source_lats_bits.len() == source_lats.len()
                     && entry
@@ -1841,6 +2390,7 @@ impl HorizontalPlanCache {
             target_lons,
             method,
             monotonic,
+            eff_polar_mode,
             separable,
         )?);
 
@@ -1851,6 +2401,7 @@ impl HorizontalPlanCache {
             target_key: CompactTargetKey::from_slices(target_lats, target_lons, separable),
             method,
             monotonic,
+            polar_mode: eff_polar_mode,
             last_used: 0,
             plan: Arc::clone(&plan),
         };
@@ -1862,6 +2413,7 @@ impl HorizontalPlanCache {
                 e.fingerprint == fp
                     && e.method == method
                     && e.monotonic == monotonic
+                    && e.polar_mode == eff_polar_mode
                     && e.nloen == entry.nloen
                     && e.source_lats_bits == entry.source_lats_bits
                     && e.target_key.matches(target_lats, target_lons)
@@ -2063,13 +2615,38 @@ pub fn horizontal_regular_kernel_for_grid<T: FullposFloat>(
     method: InterpolationMethod,
     monotonic: MonotonicMode,
 ) -> Result<Vec<T>> {
-    let plan = global_horizontal_cache().get_or_build_regular_for_grid(
+    horizontal_regular_kernel_for_grid_with_polar_mode(
+        values,
         source_grid,
         source_lats,
         target_lats,
         target_lons,
         method,
         monotonic,
+        PolarMode::Legacy,
+    )
+}
+
+/// High-level single-field regular/high-order horizontal interpolation with explicit [`PolarMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_regular_kernel_for_grid_with_polar_mode<T: FullposFloat>(
+    values: &[T],
+    source_grid: SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
+    monotonic: MonotonicMode,
+    polar_mode: PolarMode,
+) -> Result<Vec<T>> {
+    let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
+        source_grid,
+        source_lats,
+        target_lats,
+        target_lons,
+        method,
+        monotonic,
+        polar_mode,
     )?;
     plan.apply_single(values)
 }
@@ -2110,13 +2687,40 @@ pub fn horizontal_regular_kernel_batch_for_grid<T: FullposFloat>(
     method: InterpolationMethod,
     monotonic: MonotonicMode,
 ) -> Result<Vec<T>> {
-    let plan = global_horizontal_cache().get_or_build_regular_for_grid(
+    horizontal_regular_kernel_batch_for_grid_with_polar_mode(
+        values,
+        nfields,
         source_grid,
         source_lats,
         target_lats,
         target_lons,
         method,
         monotonic,
+        PolarMode::Legacy,
+    )
+}
+
+/// High-level point-major batch regular/high-order horizontal interpolation with explicit [`PolarMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_regular_kernel_batch_for_grid_with_polar_mode<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    source_grid: SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
+    monotonic: MonotonicMode,
+    polar_mode: PolarMode,
+) -> Result<Vec<T>> {
+    let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
+        source_grid,
+        source_lats,
+        target_lats,
+        target_lons,
+        method,
+        monotonic,
+        polar_mode,
     )?;
     plan.apply_batch(values, nfields)
 }
@@ -2157,13 +2761,40 @@ pub fn horizontal_regular_kernel_batch_field_major_for_grid<T: FullposFloat>(
     method: InterpolationMethod,
     monotonic: MonotonicMode,
 ) -> Result<Vec<T>> {
-    let plan = global_horizontal_cache().get_or_build_regular_for_grid(
+    horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
+        values,
+        nfields,
         source_grid,
         source_lats,
         target_lats,
         target_lons,
         method,
         monotonic,
+        PolarMode::Legacy,
+    )
+}
+
+/// High-level C-contiguous field-major batch regular/high-order horizontal interpolation with explicit [`PolarMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    source_grid: SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
+    monotonic: MonotonicMode,
+    polar_mode: PolarMode,
+) -> Result<Vec<T>> {
+    let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
+        source_grid,
+        source_lats,
+        target_lats,
+        target_lons,
+        method,
+        monotonic,
+        polar_mode,
     )?;
     plan.apply_batch_field_major(values, nfields)
 }

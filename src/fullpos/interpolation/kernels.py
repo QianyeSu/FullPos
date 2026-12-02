@@ -349,20 +349,23 @@ def horizontal_regular_kernel(
     target_lons,
     method: str = "bilinear",
     monotonic: bool = False,
+    polar_mode: str = "legacy",
 ) -> np.ndarray:
-    """Call native FULLPOS ``SUHOW1/SUHOW2`` plus ``FPINT4``/``FPINT12``.
+    """Call native FULLPOS ``SUHOW1/SUHOW2`` plus ``FPINT4``/``FPINT12``/``LAQMLIMITER``/``LAITRI_WENO``.
 
     The source can be a rectangular regular-row field (regular Gaussian ``F*``
     or regular lat/lon ``LL*`` with ``source_lats``/``source_lons`` or
     ``source_grid``), or a packed reduced Gaussian field with
     ``source_pl``/``source_grid``. Coordinates are in degrees.
 
-    ``monotonic=True`` enables the native ``FPINT12`` monotonic clamp and is
-    only valid together with ``method="quadratic12"``. Polar guard latitudes are
-    handled natively inside the Rust kernel in a single pass.
+    ``method`` supports ``"bilinear"``, ``"quadratic12"``, ``"cubic_qm"`` (16-point
+    bicubic Lagrange with OpenIFS ``LAQMLIMITER``), and ``"weno"`` (2D tensor-product
+    OpenIFS ``LAITRI_WENO``). ``polar_mode="slextpol"`` opts into smooth across-pole
+    ``SLEXTPOL`` virtual rows for ``bilinear``/``quadratic12`` while keeping
+    ``polar_mode="legacy"`` 100% backward-compatible.
     """
     add_native_runtime_dir()
-    _ectrans = _load_ectrans()
+    fn = _load_native_fn("horizontal_regular_kernel")
 
     field, nloen, src_lats, lon0, _ = _prepare_horizontal_rows_ext(
         values,
@@ -376,13 +379,16 @@ def horizontal_regular_kernel(
     if tgt_lats.shape != tgt_lons.shape:
         raise ValueError("target_lats and target_lons must have matching shapes")
     normalized_method = _normalize_regular_method(method)
-    if monotonic and normalized_method != "quadratic12":
-        raise ValueError("monotonic=True is only supported with method='quadratic12'")
+    if monotonic and normalized_method == "bilinear":
+        raise ValueError(
+            "monotonic=True is only supported with method='quadratic12', 'cubic_qm', or 'weno'"
+        )
+    normalized_polar = _normalize_polar_mode(polar_mode)
 
     eff_tgt_lons = np.mod(tgt_lons - lon0, 360.0) if lon0 != 0.0 else tgt_lons
     flat_tgt_lats = np.ascontiguousarray(np.deg2rad(tgt_lats.reshape(-1)), dtype=np.float64)
     flat_tgt_lons = np.ascontiguousarray(np.deg2rad(eff_tgt_lons.reshape(-1)), dtype=np.float64)
-    out = _ectrans.horizontal_regular_kernel(
+    out = fn(
         field,
         np.ascontiguousarray(nloen, dtype=np.int32),
         np.ascontiguousarray(np.deg2rad(src_lats), dtype=np.float64),
@@ -390,6 +396,7 @@ def horizontal_regular_kernel(
         flat_tgt_lons,
         normalized_method,
         int(bool(monotonic)),
+        normalized_polar,
     )
     return np.asarray(out, dtype=field.dtype).reshape(tgt_lats.shape)
 
@@ -405,10 +412,11 @@ def horizontal_regular_kernel_batch(
     target_lons,
     method: str = "bilinear",
     monotonic: bool = False,
+    polar_mode: str = "legacy",
 ) -> np.ndarray:
-    """Call native FULLPOS regular interpolation for multiple fields in a single zero-copy pass."""
+    """Call native FULLPOS regular/high-order interpolation for multiple fields in a single zero-copy pass."""
     add_native_runtime_dir()
-    _ectrans = _load_ectrans()
+    fn = _load_native_fn("horizontal_regular_kernel_batch_field_major")
 
     fields, nloen, src_lats, lon0, _ = _prepare_horizontal_row_batch_ext(
         values,
@@ -422,13 +430,16 @@ def horizontal_regular_kernel_batch(
     if tgt_lats.shape != tgt_lons.shape:
         raise ValueError("target_lats and target_lons must have matching shapes")
     normalized_method = _normalize_regular_method(method)
-    if monotonic and normalized_method != "quadratic12":
-        raise ValueError("monotonic=True is only supported with method='quadratic12'")
+    if monotonic and normalized_method == "bilinear":
+        raise ValueError(
+            "monotonic=True is only supported with method='quadratic12', 'cubic_qm', or 'weno'"
+        )
+    normalized_polar = _normalize_polar_mode(polar_mode)
 
     eff_tgt_lons = np.mod(tgt_lons - lon0, 360.0) if lon0 != 0.0 else tgt_lons
     flat_tgt_lats = np.ascontiguousarray(np.deg2rad(tgt_lats.reshape(-1)), dtype=np.float64)
     flat_tgt_lons = np.ascontiguousarray(np.deg2rad(eff_tgt_lons.reshape(-1)), dtype=np.float64)
-    out = _ectrans.horizontal_regular_kernel_batch_field_major(
+    out = fn(
         fields,
         np.ascontiguousarray(nloen, dtype=np.int32),
         np.ascontiguousarray(np.deg2rad(src_lats), dtype=np.float64),
@@ -436,6 +447,7 @@ def horizontal_regular_kernel_batch(
         flat_tgt_lons,
         normalized_method,
         int(bool(monotonic)),
+        normalized_polar,
     )
     return np.asarray(out, dtype=fields.dtype).reshape((fields.shape[0],) + tgt_lats.shape)
 
@@ -863,11 +875,209 @@ def _normalize_regular_method(method: str) -> str:
         "12": "quadratic12",
         "quadratic": "quadratic12",
         "fpint12": "quadratic12",
+        "bicubic_qm": "cubic_qm",
+        "laqmlimiter": "cubic_qm",
+        "cubic": "cubic_qm",
+        "bicubic": "cubic_qm",
+        "laitri_weno": "weno",
+        "cubic_weno": "weno",
     }
     normalized = aliases.get(normalized, normalized)
-    if normalized not in {"bilinear", "quadratic12"}:
-        raise ValueError("method must be 'bilinear'/'fpint4' or 'quadratic12'/'fpint12'")
+    if normalized not in {"bilinear", "quadratic12", "cubic_qm", "weno"}:
+        raise ValueError(
+            "method must be 'bilinear'/'fpint4', 'quadratic12'/'fpint12', 'cubic_qm', or 'weno'"
+        )
     return normalized
+
+
+def _normalize_polar_mode(polar_mode: str) -> str:
+    normalized = str(polar_mode).strip().lower().replace("-", "_")
+    aliases = {"guard": "legacy", "default": "legacy", "across_pole": "slextpol", "polar": "slextpol"}
+    normalized = aliases.get(normalized, normalized)
+    if normalized not in {"legacy", "slextpol"}:
+        raise ValueError(f"polar_mode must be 'legacy' or 'slextpol', got {polar_mode!r}")
+    return normalized
+
+
+def correct_surface_orography_kernel(
+    source_orography,
+    target_orography,
+    *,
+    sp=None,
+    t2m=None,
+    ts=None,
+    q2m=None,
+    rh2m=None,
+    lapse_rate: float = -0.0065,
+    orography_is_geopotential: bool = True,
+    water_only: bool = False,
+    clip_humidity: bool = True,
+    rh_percent: bool = False,
+) -> dict[str, np.ndarray]:
+    """Call native Pure-Rust OpenIFS CY49R1 surface orography-difference corrections."""
+    add_native_runtime_dir()
+    fn = _load_native_fn("correct_surface_orography")
+    return fn(
+        source_orography,
+        target_orography,
+        sp=sp,
+        t2m=t2m,
+        ts=ts,
+        q2m=q2m,
+        rh2m=rh2m,
+        lapse_rate=float(lapse_rate),
+        orography_is_geopotential=bool(orography_is_geopotential),
+        water_only=bool(water_only),
+        clip_humidity=bool(clip_humidity),
+        rh_percent=bool(rh_percent),
+    )
+
+
+def clip_physical_field_kernel(
+    values,
+    field_kind: str,
+    *,
+    lsm=None,
+    surface_temperature=None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    sea_val: float | None = None,
+    threshold: float | None = None,
+) -> np.ndarray:
+    """Call native Pure-Rust OpenIFS CY49R1 physical bounds & land/sea clipping."""
+    add_native_runtime_dir()
+    fn = _load_native_fn("clip_physical_field")
+    return fn(
+        values,
+        str(field_kind),
+        lsm=lsm,
+        surface_temperature=surface_temperature,
+        min_val=min_val,
+        max_val=max_val,
+        sea_val=sea_val,
+        threshold=threshold,
+    )
+
+
+def fphor12_clip_kernel(
+    values,
+    korr: int,
+    *,
+    lsm=None,
+    psea=None,
+    pmin=None,
+    pmax=None,
+    pscal=None,
+    ptt=None,
+    default_lsm: float = 1.0,
+    default_sea: float = 0.0,
+    default_min: float = 0.0,
+    default_max: float = float("inf"),
+    default_scale: float = 1.0,
+    default_threshold: float = 0.0,
+) -> np.ndarray:
+    """Call native Pure-Rust OpenIFS CY49R1 ``FPHOR12`` corrector (``KORR=1..7``)."""
+    add_native_runtime_dir()
+    fn = _load_native_fn("fphor12_clip")
+    return fn(
+        values,
+        int(korr),
+        lsm=lsm,
+        psea=psea,
+        pmin=pmin,
+        pmax=pmax,
+        pscal=pscal,
+        ptt=ptt,
+        default_lsm=float(default_lsm),
+        default_sea=float(default_sea),
+        default_min=float(default_min),
+        default_max=float(default_max),
+        default_scale=float(default_scale),
+        default_threshold=float(default_threshold),
+    )
+
+
+def diagnose_surface_achmt_kernel(
+    t_low,
+    q_low,
+    u_low,
+    v_low,
+    ts,
+    qs,
+    z0m,
+    z0h,
+    *,
+    z_low=None,
+    p_surf=None,
+    screen_height_t: float = 2.0,
+    screen_height_u: float = 10.0,
+    default_z_low: float = 10.0,
+    default_p_surf: float = 101325.0,
+    water_only: bool = False,
+) -> dict[str, np.ndarray]:
+    """Call native Pure-Rust OpenIFS ``FPACHMT`` screen-level 2 m / 10 m diagnostics."""
+    add_native_runtime_dir()
+    fn = _load_native_fn("diagnose_surface_achmt")
+    return fn(
+        t_low,
+        q_low,
+        u_low,
+        v_low,
+        ts,
+        qs,
+        z0m,
+        z0h,
+        z_low=z_low,
+        p_surf=p_surf,
+        screen_height_t=float(screen_height_t),
+        screen_height_u=float(screen_height_u),
+        default_z_low=float(default_z_low),
+        default_p_surf=float(default_p_surf),
+        water_only=bool(water_only),
+    )
+
+
+def rotate_vector_field_kernel(
+    u,
+    v,
+    cos_alpha,
+    sin_alpha,
+    *,
+    inverse: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Call native Pure-Rust OpenIFS ``FPGEO``/``FPTENSOR`` vector field rotation."""
+    add_native_runtime_dir()
+    fn = _load_native_fn("rotate_vector_field")
+    return fn(u, v, cos_alpha, sin_alpha, inverse=bool(inverse))
+
+
+def rotate_tensor_field_kernel(
+    t11,
+    t12,
+    t22,
+    cos_alpha,
+    sin_alpha,
+    *,
+    inverse: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Call native Pure-Rust OpenIFS ``FPTENSOR`` 2nd-order symmetric tensor rotation."""
+    add_native_runtime_dir()
+    fn = _load_native_fn("rotate_tensor_field")
+    return fn(t11, t12, t22, cos_alpha, sin_alpha, inverse=bool(inverse))
+
+
+def projected_grid_latlon_and_rotation_kernel(*args, **kwargs):
+    """Call native Pure-Rust regional projection geometry & meridian rotation evaluator."""
+    add_native_runtime_dir()
+    fn = _load_native_fn("projected_grid_latlon_and_rotation")
+    return fn(*args, **kwargs)
+
+
+def projected_grid_forward_kernel(*args, **kwargs):
+    """Call native Pure-Rust regional projection forward coordinate mapper."""
+    add_native_runtime_dir()
+    fn = _load_native_fn("projected_grid_forward")
+    return fn(*args, **kwargs)
 
 
 def _normalize_halo_method(method: str) -> str:

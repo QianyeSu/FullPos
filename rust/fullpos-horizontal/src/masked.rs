@@ -280,6 +280,11 @@ impl MaskedHorizontalPlan {
                     separable,
                 )
             }
+            InterpolationMethod::CubicQm | InterpolationMethod::Weno => {
+                return Err(FullposError::InvalidArgument(
+                    "MaskedHorizontalPlan supports 'bilinear', 'quadratic12', 'nearest', or 'average' (use horizontal_regular_kernel for 'cubic_qm'/'weno')".to_string(),
+                ));
+            }
         };
 
         Ok(Self {

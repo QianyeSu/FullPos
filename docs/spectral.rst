@@ -107,3 +107,29 @@ Missing Values
 Global spectral transforms require finite input by default
 (``missing_policy="error"``). Bitmap fields such as SST over land should use
 masked horizontal surface interpolation instead.
+
+Phase 4B — Helmholtz Decomposition, Wind Potentials (``FPUV2KP``) & Spectral Norms
+----------------------------------------------------------------------------------
+
+``fullpos-spectral`` provides single-pass, bounded-memory (``<= 96 MiB``
+intermediate Fourier scratch), native ``f32``/``f64`` OpenIFS CY49R1 spectral
+wind-potential and diagnostic transforms:
+
+* **``spectral_vordiv``** (PyO3 ``uv_to_vordiv``): convert grid-point ``(u, v)``
+  directly to spectral vorticity and divergence (supporting optional stretched
+  map-factor ``GM`` / ``RSTRET`` scaling).
+* **``spectral_streamfunction_velocity_potential``** & **``fpuv2kp``** (PyO3
+  ``fpuv2kp_spectral``, ``streamfunction_velocity_potential``,
+  ``fpuv2kp_grid``): invert the spherical Laplacian via
+  ``RLAPIN[n] = -RA^2 / (n*(n+1))`` (``RA = 6,371,229.0 m``) to obtain
+  streamfunction ``psi`` and velocity potential ``chi``.
+* **``helmholtz_decomposition``** (PyO3 ``helmholtz_decomposition``): single-pass
+  decomposition of ``(u, v)`` into requested subsets of rotational wind
+  ``(u_rot, v_rot)``, divergent wind ``(u_div, v_div)``, ``psi``, ``chi``,
+  ``vo``, ``div``, and kinetic energy ``ke``.
+* **``spectral_norms``** (PyO3 ``spectral_norms``): ECMWF ``SPECNORM`` /
+  ``FPSPNORMS`` total RMS, total energy, per-total-wavenumber ``n`` and
+  per-zonal-wavenumber ``m`` spectra (with optional KE / Laplacian metric).
+* **``stretched_map_factor``** (PyO3 ``stretched_map_factor``): cancellation-free
+  conformal Schmidt map factor ``M(mu') = 0.5 * (c*(1+mu') + (1-mu')/c)`` for
+  ``RSTRET >= 1.0`` (``HPOS_DYN``).

@@ -13,6 +13,7 @@ use crate::fft::RingFftTable;
 use crate::filter::{global_stretched_filter_cache, StretchedFilterMatrix};
 use crate::gauss::{sugaw, GaussianQuadrature};
 use crate::geometry::{spnsde_m, uvtvd_m, vdtuv_m, SpectralGeometry};
+use crate::helmholtz::MapFactor;
 use crate::legendre::{suleg_for_geometry, LegendreTable};
 
 /// Maximum number of [`SpectralPlan`] instances retained in the global LRU cache.
@@ -95,7 +96,7 @@ impl SpectralPlan {
     }
 
     /// Choose a bounded field chunk size keeping scratch memory within `TARGET_FOURIER_SCRATCH_BYTES`.
-    fn choose_field_chunk(&self, nfld: usize, factor: usize) -> usize {
+    pub(crate) fn choose_field_chunk(&self, nfld: usize, factor: usize) -> usize {
         let per_unit = self.fourier_bytes_per_field().saturating_mul(factor.max(1));
         let max_by_mem = (TARGET_FOURIER_SCRATCH_BYTES / per_unit.max(1)).max(1);
         let cap = (MAX_FIELDS_PER_CHUNK / factor.max(1)).max(1);
@@ -104,10 +105,21 @@ impl SpectralPlan {
 
     /// Direct zonal FFT (`FTDIR`) for a chunk of `chunk_nfld` fields in `values`, returning
     /// per-latitude Fourier buffers `[jgl][f * (nmen[jgl] + 1) + m]`.
-    fn ftdir_chunk<T: FullposFloat>(
+    pub(crate) fn ftdir_chunk<T: FullposFloat>(
         &self,
         values: &[T],
         chunk_nfld: usize,
+    ) -> Result<Vec<Vec<Complex64>>> {
+        self.ftdir_chunk_with_inv_gm(values, chunk_nfld, MapFactor::Uniform)
+    }
+
+    /// Direct zonal FFT (`FTDIR`) dividing each input point by conformal map factor `gm`
+    /// on-the-fly (`u_red = u / gm`, `v_red = v / gm`) with zero extra full-grid allocation.
+    pub(crate) fn ftdir_chunk_with_inv_gm<T: FullposFloat>(
+        &self,
+        values: &[T],
+        chunk_nfld: usize,
+        gm: MapFactor<'_>,
     ) -> Result<Vec<Vec<Complex64>>> {
         let grid = &self.geometry.grid;
         let nlat = grid.nlat;
@@ -127,8 +139,26 @@ impl SpectralPlan {
 
             for f in 0..chunk_nfld {
                 let src = &values[f * npoints + row_start..f * npoints + row_start + nloen];
-                for (dst_v, &src_v) in ring_f64.iter_mut().zip(src) {
-                    *dst_v = src_v.to_f64();
+                match gm {
+                    MapFactor::Uniform => {
+                        for (dst_v, &src_v) in ring_f64.iter_mut().zip(src) {
+                            *dst_v = src_v.to_f64();
+                        }
+                    }
+                    MapFactor::PerLat(gm_lat) => {
+                        let g = gm_lat[jgl];
+                        for (dst_v, &src_v) in ring_f64.iter_mut().zip(src) {
+                            *dst_v = src_v.to_f64() / g;
+                        }
+                    }
+                    MapFactor::PerPoint(gm_pt) => {
+                        let gm_row = &gm_pt[row_start..row_start + nloen];
+                        for ((dst_v, &src_v), &g) in
+                            ring_f64.iter_mut().zip(src).zip(gm_row)
+                        {
+                            *dst_v = src_v.to_f64() / g;
+                        }
+                    }
                 }
                 self.fft.forward_ring(
                     &ring_f64,
@@ -386,7 +416,7 @@ impl SpectralPlan {
 
     /// Execute `FTINV` (with optional `FSC` scaling or E-W differentiation) from `fourier_by_m`
     /// directly into `out_gp` `(chunk_nfld, npoints)` in parallel across `(field, ring)`.
-    fn ftinv_from_m_chunk<T: FullposFloat>(
+    pub(crate) fn ftinv_from_m_chunk<T: FullposFloat>(
         &self,
         fourier_by_m: &[Vec<Complex64>],
         field_offset: usize,
@@ -1895,7 +1925,7 @@ impl SpectralPlan {
 
 /// Fourier-space post-processing mode applied before `FTINV`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FscMode {
+pub(crate) enum FscMode {
     /// No Fourier-space scaling (scalars, vorticity, divergence).
     None,
     /// Multiply by `racthe = 1 / (RA * cos(lat))` (`U`, `V`, `scalar_ns`).

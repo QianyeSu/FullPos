@@ -12,14 +12,19 @@
 use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RDTDZ1, RETV, RG, RHYDR0, RKAPPA, RTT, RV};
 use fullpos_vertical::{
     apache_column_pressure_tuvq, column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt,
-    column_pressure_ppuv, ctstar_point, diagnose_msl, diagnose_potential_vorticity, eta_pressures,
-    foealfa, fpps_raw, fpview, fpview_weights, gpgeo, gphpre, gphpre_with_laprxpk,
+    column_pressure_ppuv, column_pressure_ppvvel, convert_vertical_velocity,
+    convert_vertical_velocity_hybrid, ctstar_point, diagnose_msl, diagnose_potential_vorticity,
+    diagnose_srh_geopotential, diagnose_srh_hybrid, diagnose_tropopause_hybrid,
+    diagnose_tropopause_pressure, eta_pressures, foealfa, foew, folh, foqs, fpcica, fpcica_hybrid,
+    fpps_raw, fpsrh, fpstrmm, fpview, fpview_weights, gpgeo, gphpre, gphpre_with_laprxpk,
     gppvo_with_gradients, gprcp, gprcp_kappa, gprh, gprh_hybrid, gptet,
     height_above_orography_pressures, height_above_sea_pressures, hybrid_pressure_ppq,
     hybrid_pressure_ppt, hybrid_pressure_ppuv, is_identity_hybrid_grid, isrchflt, lescale,
     model_level, potential_vorticity_pressures, pp2dint, ppflev, ppgeop, ppinit, ppleta, pplteta,
-    ppltp_full, ppltw, pppmer, pppmer_batch, ppsta_full, ppt_old, pressure_ppgeop, pressure_ppq,
-    pressure_ppt, pressure_ppuv, saturation_vapor_pressure, temperature_pressures, theta_pressures,
+    ppltp_full, ppltw, pppmer, pppmer_batch, ppsta_full, ppt_old, ppthpw, ppthpw_hybrid,
+    ppthpw_point, pressure_ppgeop, pressure_ppq, pressure_ppt, pressure_ppuv, pressure_ppvvel,
+    saturation_vapor_pressure, seapre, seapre_batch, seapre_hybrid, temperature_pressures,
+    theta_pressures, troplev, CapeConfig, StormMotionMode,
 };
 
 fn assert_close(actual: f64, expected: f64, tol: f64, ctx: &str) {
@@ -1496,5 +1501,955 @@ fn test_phase3d_parallel_tiled_determinism() {
     for &j in &[0usize, 255, 256, 2047, 4096, 4999] {
         let m1 = diagnose_msl(&ps_m[j..=j], &orog_m[j..=j], &ts_m[j..=j], None, None, false).unwrap();
         assert_eq!(msl_par[j], m1[0], "PPPMER tile determinism col {j}");
+    }
+}
+
+// ===========================================================================
+// 7. Phase 4A: OpenIFS CY49R1 Vertical Thermodynamic & Dynamic Diagnostics
+//    (`SEAPRE`, `TROPLEV`/WMO, `PPVVEL`, `PPTHPW`, `FPCINCAPE`/`FPCICA`,
+//     `FPSTRMM`/`FPSRH`/Bunkers)
+// ===========================================================================
+
+#[test]
+fn test_phase4a_seapre_standard_level_search() {
+    // Verbatim OpenIFS CY49R1 pp_obs/seapre.F90:
+    //   KPARA = KLEV; DO JLEV = KLEV, 1, -1; IF (PARA <= PSTPRE(JLEV)) KPARA = JLEV
+    let pstpre = [1000.0, 10000.0, 25000.0, 50000.0, 75000.0, 100000.0];
+    assert_eq!(seapre(500.0, &pstpre).unwrap(), 1, "below top -> 1");
+    assert_eq!(seapre(1000.0, &pstpre).unwrap(), 1, "exact level 1 -> 1 (PARA <= PSTPRE(1))");
+    assert_eq!(seapre(15000.0, &pstpre).unwrap(), 3, "between 100 and 250 hPa -> 3");
+    assert_eq!(seapre(65000.0, &pstpre).unwrap(), 5, "between 500 and 750 hPa -> 5");
+    assert_eq!(seapre(100000.0, &pstpre).unwrap(), 6, "exact bottom -> nlev");
+    assert_eq!(seapre(105000.0, &pstpre).unwrap(), 6, "above bottom -> nlev");
+
+    let batch = seapre_batch(&[500.0, 1000.0, 15000.0, 65000.0, 105000.0], &pstpre).unwrap();
+    assert_eq!(batch, vec![1, 1, 3, 5, 6]);
+
+    // Hybrid standard-atmosphere level search matches seapre_batch(gphpre(ps_ref).presf)
+    let (ak, bk) = ifs_like_ab(30);
+    let ps_ref = RATM;
+    let h = gphpre(&ak, &bk, &[ps_ref]).unwrap();
+    let targets = [0.65 * ps_ref, 0.50 * ps_ref, 0.20 * ps_ref];
+    let hyb_idx = seapre_hybrid(&targets, &ak, &bk, Some(ps_ref)).unwrap();
+    let ref_idx = seapre_batch(&targets, &h.presf).unwrap();
+    assert_eq!(hyb_idx, ref_idx, "seapre_hybrid matches seapre_batch on standard GPHPRE presf");
+}
+
+#[test]
+fn test_phase4a_troplev_and_wmo_tropopause() {
+    // Construct an exact ICAO standard atmosphere on an L64 hybrid grid:
+    //   Troposphere z <= 11 km: T(z) = 288.15 - 0.0065 * z  (6.5 K/km lapse rate)
+    //   Stratosphere z > 11 km: T(z) = 216.65 K (isothermal, 0 K/km lapse rate)
+    //   Exact WMO tropopause: z = 11,000 m, p = 226.32 hPa, T = 216.65 K.
+    let nlev = 64;
+    let (ak, bk) = ifs_like_ab(nlev);
+    let ps = [101325.0_f64, 100000.0_f64];
+    let orog = [0.0_f64, 150.0 * RG];
+    let h = gphpre(&ak, &bk, &ps).unwrap();
+
+    let mut temp = vec![0.0_f64; 2 * nlev];
+    let mut q = vec![0.0_f64; 2 * nlev];
+    for j in 0..2 {
+        for k in 0..nlev {
+            let p = h.presf[j * nlev + k];
+            let (t_icao, z_icao) = if p >= 22632.06 {
+                let t = 288.15 * (p / 101325.0).powf(RD * 0.0065 / RG);
+                let z = (288.15 - t) / 0.0065;
+                (t, z)
+            } else {
+                let z = 11000.0 + (RD * 216.65 / RG) * (22632.06 / p).ln();
+                (216.65, z)
+            };
+            temp[j * nlev + k] = t_icao;
+            // Stratospheric dry air (q ~ 1e-6) transitioning to humid troposphere below 250 hPa
+            q[j * nlev + k] = if z_icao > 11000.0 {
+                1.5e-6
+            } else {
+                1.0e-5 + 0.012 * ((11000.0 - z_icao) / 11000.0).powi(3)
+            };
+        }
+    }
+
+    // 1. WMO (1957) 2 K/km thermal tropopause (mode = 2)
+    let wmo = diagnose_tropopause_hybrid(
+        &temp,
+        None,
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        Some(&orog),
+        2,
+    )
+    .unwrap();
+    for j in 0..2 {
+        assert_close(wmo.pressure[j], 22632.06, 1200.0, "ICAO WMO tropopause pressure");
+        assert_close(wmo.temperature[j], 216.65, 2.5, "ICAO WMO tropopause temperature");
+        let z_trop = wmo.geopotential.as_ref().unwrap()[j] / RG;
+        assert!(
+            (z_trop - 11000.0).abs() < 600.0,
+            "ICAO WMO tropopause height near 11 km: got {z_trop:.1} m"
+        );
+    }
+
+    // 2. OpenIFS CY49R1 TROPLEV thermal mode (mode = 0)
+    let tl_th = diagnose_tropopause_hybrid(
+        &temp,
+        None,
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        Some(&orog),
+        0,
+    )
+    .unwrap();
+    let kltrop_direct = troplev(&temp, None, &h.presf, 2, nlev, false, false).unwrap();
+    assert_eq!(
+        tl_th.level_index, kltrop_direct,
+        "diagnose_tropopause_hybrid(mode=0) level_index matches direct troplev()"
+    );
+    for j in 0..2 {
+        assert!(
+            tl_th.pressure[j] > 18000.0 && tl_th.pressure[j] < 29000.0,
+            "OpenIFS TROPLEV thermal pressure near 226 hPa: got {:.1} Pa",
+            tl_th.pressure[j]
+        );
+    }
+
+    // 3. OpenIFS CY49R1 TROPLEV humidity mode (mode = 1)
+    let tl_q = diagnose_tropopause_hybrid(
+        &temp,
+        Some(&q),
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        None,
+        1,
+    )
+    .unwrap();
+    assert!(tl_q.geopotential.is_none());
+    let kltrop_q = troplev(&temp, Some(&q), &h.presf, 2, nlev, false, true).unwrap();
+    assert_eq!(tl_q.level_index, kltrop_q);
+    for j in 0..2 {
+        assert!(
+            tl_q.pressure[j] > 18000.0 && tl_q.pressure[j] < 30000.0,
+            "OpenIFS TROPLEV humidity pressure near 226 hPa: got {:.1} Pa",
+            tl_q.pressure[j]
+        );
+    }
+
+    // 4. Explicit pressure-level diagnosis (1D & 2D) + f32/f64 parity
+    let p_1d: Vec<f64> = (0..nlev).map(|k| h.presf[k]).collect();
+    let t_col0 = &temp[0..nlev];
+    let wmo_p1d =
+        diagnose_tropopause_pressure(t_col0, None, &p_1d, None, 1, nlev, true, 2).unwrap();
+    let wmo_p2d =
+        diagnose_tropopause_pressure(t_col0, None, &p_1d, None, 1, nlev, false, 2).unwrap();
+    assert_eq!(wmo_p1d.pressure, wmo_p2d.pressure, "1D vs 2D pressure WMO identical");
+    assert_close(wmo_p1d.pressure[0], wmo.pressure[0], 50.0, "pressure-level WMO matches hybrid");
+
+    let temp32: Vec<f32> = temp.iter().map(|&x| x as f32).collect();
+    let wmo32 =
+        diagnose_tropopause_hybrid(&temp32, None, 2, nlev, &ak, &bk, &ps, Some(&orog), 2).unwrap();
+    for j in 0..2 {
+        assert_close(wmo32.pressure[j] as f64, wmo.pressure[j], 1.0, "WMO f32/f64 parity p");
+        assert_close(wmo32.temperature[j] as f64, wmo.temperature[j], 1e-3, "WMO f32/f64 parity T");
+    }
+}
+
+#[test]
+fn test_phase4a_ppvvel_and_omega_w_conversion() {
+    let nlev = 12;
+    let (ak, bk) = ifs_like_ab(nlev);
+    let ps = [101325.0_f64, 92000.0_f64];
+    let h = gphpre(&ak, &bk, &ps).unwrap();
+
+    // Exact linear-in-P profile: omega(p) = a * p (which satisfies omega(0) = 0 at TOA!).
+    // PPVVEL sets ZVVEL(0) = 0 and interpolates linearly in P -> EXACT recovery above lowest full level!
+    let slope = -2.5e-5_f64;
+    let mut omega = vec![0.0_f64; 2 * nlev];
+    let mut temp = vec![0.0_f64; 2 * nlev];
+    let mut q = vec![0.0_f64; 2 * nlev];
+    for j in 0..2 {
+        for k in 0..nlev {
+            let p = h.presf[j * nlev + k];
+            omega[j * nlev + k] = slope * p;
+            temp[j * nlev + k] = 215.0 + 75.0 * (p / ps[j]);
+            q[j * nlev + k] = 0.012 * (p / ps[j]).powi(3);
+        }
+    }
+
+    // Target pressures: very near TOA (above level 1), interior, and below lowest full level
+    let p_top_half = 0.4 * h.presf[0];
+    let p_targets = [p_top_half, 25000.0, 50000.0, 80000.0, 105000.0];
+    let out_vv = pressure_ppvvel(&omega, 2, nlev, &ak, &bk, &ps, &p_targets, false).unwrap();
+
+    // Col 0: PPVVEL sets ZVVEL(0)=0 at PPINIT top pressure 0.1 Pa (PP_PRESSURE_FLOOR = 0.1 Pa),
+    // recovering exact linear-in-P at TOA and interior, and constant below lowest full level!
+    let p_f0_pp = 0.5 * (0.1 + h.presh[1]);
+    let expected_toa = omega[0] * (p_top_half - 0.1) / (p_f0_pp - 0.1);
+    assert_close(out_vv[0], expected_toa, 1e-12, "PPVVEL TOA linear toward omega(0)=0 at 0.1 Pa");
+    assert_close(out_vv[1], slope * 25000.0, 1e-12, "PPVVEL interior 250 hPa exact");
+    assert_close(out_vv[2], slope * 50000.0, 1e-12, "PPVVEL interior 500 hPa exact");
+    assert_close(out_vv[3], slope * 80000.0, 1e-12, "PPVVEL interior 800 hPa exact");
+    assert_close(out_vv[4], omega[nlev - 1], 1e-12, "PPVVEL below lowest full level constant");
+
+    // Verify PPVVEL differs from PPQ above level 1 (PPQ clamps to level 1; PPVVEL goes to 0 at p=0)
+    let out_ppq = pressure_ppq(&omega, 2, nlev, &ak, &bk, &ps, &[p_top_half]).unwrap();
+    assert_close(out_ppq[0], omega[0], 1e-12, "PPQ clamps above level 1");
+    assert!(
+        (out_vv[0] - out_ppq[0]).abs() > 1e-3,
+        "PPVVEL must go toward 0 at TOA unlike PPQ clamping"
+    );
+
+    // omega_over_p = true: input is omega/p = slope (constant), so PPVVEL multiplies by presf_pp[k] ->
+    // exact match to < 1e-12 in interior & bottom, and exact p_f0_pp scaling at TOA!
+    let omega_over_p_in = vec![slope; 2 * nlev];
+    let out_oop =
+        pressure_ppvvel(&omega_over_p_in, 2, nlev, &ak, &bk, &ps, &p_targets, true).unwrap();
+    assert_close(
+        out_oop[0],
+        slope * p_f0_pp * (p_top_half - 0.1) / (p_f0_pp - 0.1),
+        1e-12,
+        "PPVVEL omega_over_p TOA exact",
+    );
+    for i in 1..5 {
+        assert_close(out_oop[i], out_vv[i], 1e-12, "PPVVEL omega_over_p interior/bottom exact");
+    }
+
+    // column_pressure_ppvvel == pressure_ppvvel bit-for-bit
+    let tiled_p: Vec<f64> = (0..2).flat_map(|_| p_targets.iter().copied()).collect();
+    let out_col =
+        column_pressure_ppvvel(&omega, 2, nlev, p_targets.len(), &ak, &bk, &ps, &tiled_p, false)
+            .unwrap();
+    assert_eq!(out_vv, out_col, "column_pressure_ppvvel == pressure_ppvvel bit-for-bit");
+
+    // Hydrostatic omega <-> w round-trip (dry & moist, 2D pressure & hybrid)
+    let w_hyb_moist =
+        convert_vertical_velocity_hybrid(&omega, &temp, Some(&q), 2, nlev, &ak, &bk, &ps, true)
+            .unwrap();
+    let w_p2d_moist =
+        convert_vertical_velocity(&omega, &temp, Some(&q), &h.presf, 2, nlev, false, true).unwrap();
+    assert_eq!(w_hyb_moist, w_p2d_moist, "hybrid vs 2D presf omega->w bit-for-bit");
+
+    // Rising motion (omega < 0) gives positive geometric w > 0, and moist w > dry w slightly
+    let w_hyb_dry =
+        convert_vertical_velocity_hybrid(&omega, &temp, None, 2, nlev, &ak, &bk, &ps, true)
+            .unwrap();
+    for i in 0..omega.len() {
+        assert!(w_hyb_moist[i] > 0.0, "omega < 0 implies upward w > 0");
+        assert!(w_hyb_moist[i] > w_hyb_dry[i], "moist virtual temperature slightly boosts |w|");
+    }
+
+    // Exact inverse w -> omega round-trip
+    let omega_rt = convert_vertical_velocity_hybrid(
+        &w_hyb_moist,
+        &temp,
+        Some(&q),
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        false,
+    )
+    .unwrap();
+    for i in 0..omega.len() {
+        assert_close(omega_rt[i], omega[i], 1e-13, "omega -> w -> omega exact round-trip");
+    }
+
+    // f32 parity
+    let omega32: Vec<f32> = omega.iter().map(|&x| x as f32).collect();
+    let temp32: Vec<f32> = temp.iter().map(|&x| x as f32).collect();
+    let q32: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+    let out32 = pressure_ppvvel(&omega32, 2, nlev, &ak, &bk, &ps, &p_targets, false).unwrap();
+    let w32 = convert_vertical_velocity_hybrid(
+        &omega32,
+        &temp32,
+        Some(&q32),
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        true,
+    )
+    .unwrap();
+    for i in 0..out_vv.len() {
+        assert_close(out32[i] as f64, out_vv[i], 1e-5, "PPVVEL f32/f64 parity");
+    }
+    for i in 0..w_hyb_moist.len() {
+        assert_close(w32[i] as f64, w_hyb_moist[i], 1e-5, "omega->w f32/f64 parity");
+    }
+}
+
+#[test]
+fn test_phase4a_ppthpw_wet_bulb_potential_temperature() {
+    // 1. Exact fixed-point identity: for saturated air at P = RATM (1000 hPa),
+    //    the wet-bulb potential temperature equals T identically!
+    for &t in &[250.0_f64, 265.0, 273.16, 285.0, 300.0] {
+        for &lneige in &[false, true] {
+            let delta = if lneige && t < RTT { 1.0 } else { 0.0 };
+            let qs = foqs(foew(t, delta) / RATM);
+            let thw = ppthpw_point(RATM, t, qs, 0.0, 0.0, lneige, 5);
+            assert_close(
+                thw,
+                t,
+                1e-7,
+                &format!("saturated air at 1000 hPa: theta_w == T (T={t}, lneige={lneige})"),
+            );
+        }
+    }
+
+    // 2. Physical bounds: for moist air at p <= 1000 hPa, theta_w <= theta_e (equivalent potential temp),
+    //    and theta_w increases strictly with T and with q_v!
+    let test_states = [
+        (100000.0_f64, 300.0_f64, 0.016_f64), // warm humid tropics
+        (85000.0, 285.0, 0.008),              // midlatitude lower trop
+        (50000.0, 255.0, 0.0012),             // mid-troposphere
+    ];
+    for &(p, t, qv) in &test_states {
+        let thw = ppthpw_point(p, t, qv, 0.0, 0.0, true, 5);
+        let theta = t * (RATM / p).powf(RKAPPA);
+        let lv = folh(t, 0.0);
+        let theta_e_approx = theta * (lv * qv / (RCPD * t)).exp();
+        assert!(
+            thw < theta_e_approx,
+            "theta_w ({thw:.2} K) must be < theta_e ({theta_e_approx:.2} K) at p={p}, T={t}, q={qv}"
+        );
+        assert!(thw > 220.0 && thw < 340.0, "theta_w in physical range: {thw:.2} K");
+
+        // Monotonicity in T and qv
+        let thw_warmer = ppthpw_point(p, t + 1.0, qv, 0.0, 0.0, true, 5);
+        let thw_moister = ppthpw_point(p, t, qv + 0.001, 0.0, 0.0, true, 5);
+        assert!(thw_warmer > thw + 0.1, "theta_w must strictly increase with T");
+        assert!(thw_moister > thw + 0.2, "theta_w must strictly increase with qv");
+    }
+
+    // 3. Ice phase switch below freezing (T = 260 K) & cloud condensate effect
+    let thw_ice = ppthpw_point(70000.0, 260.0, 0.0015, 0.0, 0.0, true, 5);
+    let thw_liq = ppthpw_point(70000.0, 260.0, 0.0015, 0.0, 0.0, false, 5);
+    assert!(
+        (thw_ice - thw_liq).abs() > 1e-3,
+        "lneige=true vs false must differ below freezing"
+    );
+    let thw_cloud = ppthpw_point(70000.0, 260.0, 0.0015, 0.001, 0.0005, true, 5);
+    assert!(thw_cloud.is_finite() && (thw_cloud - thw_ice).abs() > 1e-3);
+
+    // 4. Batched ppthpw_hybrid == ppthpw(gphpre.presf) bit-for-bit, + 1D pressure broadcast + f32
+    let (ak, bk) = ifs_like_ab(6);
+    let ps = [101325.0_f64, 90000.0];
+    let h = gphpre(&ak, &bk, &ps).unwrap();
+    let t = [
+        220.0, 238.0, 255.0, 272.0, 286.0, 298.0, 218.0, 235.0, 252.0, 268.0, 280.0, 291.0,
+    ];
+    let qv = [
+        1e-5, 1e-4, 8e-4, 3e-3, 9e-3, 1.5e-2, 1e-5, 8e-5, 6e-4, 2.5e-3, 7e-3, 1.2e-2,
+    ];
+    let thw_hyb = ppthpw_hybrid(&t, &qv, None, None, 2, 6, &ak, &bk, &ps, true, 5).unwrap();
+    let thw_p2d = ppthpw(&t, &qv, None, None, &h.presf, 2, 6, false, true, 5).unwrap();
+    assert_eq!(thw_hyb, thw_p2d, "ppthpw_hybrid matches ppthpw(gphpre.presf) bit-for-bit");
+
+    let t32: Vec<f32> = t.iter().map(|&x| x as f32).collect();
+    let q32: Vec<f32> = qv.iter().map(|&x| x as f32).collect();
+    let thw32 = ppthpw_hybrid(&t32, &q32, None, None, 2, 6, &ak, &bk, &ps, true, 5).unwrap();
+    for i in 0..thw_hyb.len() {
+        assert_close(thw32[i] as f64, thw_hyb[i], 1e-4, "ppthpw f32/f64 parity");
+    }
+}
+
+#[test]
+fn test_phase4a_fpcincape_and_fpcica_cape_cin() {
+    let nlev = 50;
+    let (ak, bk) = ifs_like_ab(nlev);
+    let ps = [101325.0_f64];
+    let h = gphpre(&ak, &bk, &ps).unwrap();
+
+    // 1. Stable isothermal dry profile -> CAPE == 0, LFC == -1, EL == -1, CIN == gmiscinv
+    let t_stable = vec![260.0_f64; nlev];
+    let q_stable = vec![1e-4_f64; nlev];
+    let mut cfg_sb = CapeConfig {
+        cape_type: 1,
+        gmiscinv: -999.0,
+        ..CapeConfig::default()
+    };
+    let res_stable =
+        fpcica_hybrid(&t_stable, &q_stable, 1, nlev, &ak, &bk, &ps, None, &cfg_sb).unwrap();
+    assert_eq!(res_stable.cape[0], 0.0, "isothermal dry atmosphere has zero CAPE");
+    assert_eq!(res_stable.cin[0], -999.0, "no LFC -> CIN takes gmiscinv");
+    assert_eq!(res_stable.lfc_level[0], -1);
+    assert_eq!(res_stable.el_level[0], -1);
+    assert!(res_stable.lfc_pressure[0].is_nan());
+    assert!(res_stable.el_pressure[0].is_nan());
+
+    // 2. Classic conditionally unstable convective sounding:
+    //    Warm moist surface (T = 302 K, q = 0.0185 kg/kg), steep lapse ~7.5 K/km to 200 hPa,
+    //    isothermal 210 K stratosphere above 200 hPa.
+    let mut t_unst = vec![0.0_f64; nlev];
+    let mut q_unst = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        let p = h.presf[k];
+        if p >= 20000.0 {
+            let z_approx = 8000.0 * (101325.0 / p).ln();
+            t_unst[k] = (302.0 - 0.0075 * z_approx).max(210.0);
+        } else {
+            t_unst[k] = 210.0;
+        }
+        // Moist boundary layer below ~850 hPa, drier aloft
+        if p >= 85000.0 {
+            q_unst[k] = 0.0185;
+        } else if p >= 50000.0 {
+            let frac = (p - 50000.0) / 35000.0;
+            q_unst[k] = 0.002 + 0.012 * frac;
+        } else {
+            q_unst[k] = 2e-4;
+        }
+    }
+
+    // SBCAPE (KCAPETYPE = 1)
+    cfg_sb.gmiscinv = 0.0;
+    let res_sb = fpcica_hybrid(&t_unst, &q_unst, 1, nlev, &ak, &bk, &ps, None, &cfg_sb).unwrap();
+    assert!(
+        res_sb.cape[0] > 1500.0 && res_sb.cape[0] < 7000.0,
+        "unstable convective SBCAPE expected > 1500 J/kg, got {:.1}",
+        res_sb.cape[0]
+    );
+    assert!(res_sb.cin[0] <= 0.0, "CIN must be <= 0, got {}", res_sb.cin[0]);
+    assert!(res_sb.lcl_level[0] >= 1 && res_sb.lfc_level[0] >= 1 && res_sb.el_level[0] >= 1);
+    assert!(
+        res_sb.lcl_pressure[0] >= res_sb.lfc_pressure[0]
+            && res_sb.lfc_pressure[0] > res_sb.el_pressure[0],
+        "LCL >= LFC > EL in pressure: LCL={:.0}, LFC={:.0}, EL={:.0}",
+        res_sb.lcl_pressure[0],
+        res_sb.lfc_pressure[0],
+        res_sb.el_pressure[0]
+    );
+
+    // MUCAPE (KCAPETYPE = 2) >= SBCAPE; also test elevated warm/moist nose -> MUCAPE > SBCAPE!
+    let cfg_mu = CapeConfig {
+        cape_type: 2,
+        ..CapeConfig::default()
+    };
+    let res_mu = fpcica_hybrid(&t_unst, &q_unst, 1, nlev, &ak, &bk, &ps, None, &cfg_mu).unwrap();
+    assert!(
+        res_mu.cape[0] + 1e-6 >= res_sb.cape[0],
+        "MUCAPE ({:.1}) >= SBCAPE ({:.1})",
+        res_mu.cape[0],
+        res_sb.cape[0]
+    );
+    let mut t_elev = t_unst.clone();
+    let mut q_elev = q_unst.clone();
+    // Cool & dry the surface slightly to create elevated instability
+    t_elev[nlev - 1] = 290.0;
+    q_elev[nlev - 1] = 0.008;
+    let res_elev_sb =
+        fpcica_hybrid(&t_elev, &q_elev, 1, nlev, &ak, &bk, &ps, None, &cfg_sb).unwrap();
+    let res_elev_mu =
+        fpcica_hybrid(&t_elev, &q_elev, 1, nlev, &ak, &bk, &ps, None, &cfg_mu).unwrap();
+    assert!(
+        res_elev_mu.cape[0] > res_elev_sb.cape[0] + 500.0,
+        "elevated instability: MUCAPE ({:.1}) >> SBCAPE ({:.1})",
+        res_elev_mu.cape[0],
+        res_elev_sb.cape[0]
+    );
+
+    // MLCAPE (KCAPETYPE = 6, ldmul = false) & MUMLCAPE (KCAPETYPE = 6, ldmul = true)
+    let cfg_ml = CapeConfig {
+        cape_type: 6,
+        ldmul: false,
+        pmldep: 5000.0,
+        ..CapeConfig::default()
+    };
+    let cfg_muml = CapeConfig {
+        cape_type: 6,
+        ldmul: true,
+        pmldep: 5000.0,
+        ..CapeConfig::default()
+    };
+    let res_ml = fpcica_hybrid(&t_unst, &q_unst, 1, nlev, &ak, &bk, &ps, None, &cfg_ml).unwrap();
+    let res_muml =
+        fpcica_hybrid(&t_unst, &q_unst, 1, nlev, &ak, &bk, &ps, None, &cfg_muml).unwrap();
+    assert!(res_ml.cape[0] > 1000.0, "MLCAPE positive: {:.1}", res_ml.cape[0]);
+    assert_close(res_ml.mlcape[0], res_ml.cape[0], 1e-9, "ldmul=false: mlcape == cape");
+    assert!(
+        res_muml.cape[0] + 1e-6 >= res_ml.cape[0],
+        "MUMLCAPE ({:.1}) >= MLCAPE ({:.1})",
+        res_muml.cape[0],
+        res_ml.cape[0]
+    );
+
+    // CLS (KCAPETYPE = 3) & MU+CLS (KCAPETYPE = 5) with 2m screen inputs
+    let t2m = [303.0_f64];
+    let rh2m = [0.75_f64];
+    let cfg_cls = CapeConfig {
+        cape_type: 3,
+        ..CapeConfig::default()
+    };
+    let cfg_mucls = CapeConfig {
+        cape_type: 5,
+        ..CapeConfig::default()
+    };
+    let res_cls = fpcica_hybrid(
+        &t_unst,
+        &q_unst,
+        1,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        Some((&t2m, &ps, &rh2m)),
+        &cfg_cls,
+    )
+    .unwrap();
+    let res_mucls = fpcica_hybrid(
+        &t_unst,
+        &q_unst,
+        1,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        Some((&t2m, &ps, &rh2m)),
+        &cfg_mucls,
+    )
+    .unwrap();
+    assert!(res_cls.cape[0] > 1500.0, "CLS CAPE positive: {:.1}", res_cls.cape[0]);
+    assert!(res_cls.tcvs[0] > 280.0, "CLS convective temperature TCVS populated: {:.1}", res_cls.tcvs[0]);
+    assert!(res_mucls.cape[0] + 1e-6 >= res_cls.cape[0].max(res_mu.cape[0]) - 1e-3);
+
+    // Positive entrainment reduces CAPE; Tiedtke-Bechtold LADAE adaptive entrainment
+    // tapers entrainment aloft by (q_sat_env / q_sat_lcl)^3 so CAPE_uniform < CAPE_ladae < CAPE_undiluted
+    // (on a dry-adiabatic BL / dry mid-troposphere profile where below-LCL mixing doesn't warm the parcel).
+    let mut t_drybl = t_unst.clone();
+    let mut q_drybl = q_unst.clone();
+    for k in 0..nlev {
+        let p = h.presf[k];
+        if p > 90000.0 {
+            t_drybl[k] = 302.0 * (p / h.presf[nlev - 1]).powf(RKAPPA);
+            q_drybl[k] = 0.0185;
+        } else if p > 50000.0 {
+            q_drybl[k] = 0.0025; // dry lower/mid-troposphere triggers strong RH-dependent entrainment
+        }
+    }
+    let res_drybl_0 =
+        fpcica_hybrid(&t_drybl, &q_drybl, 1, nlev, &ak, &bk, &ps, None, &cfg_sb).unwrap();
+    let cfg_ent = CapeConfig {
+        cape_type: 1,
+        pentra: 2.0e-4,
+        ladae: false,
+        ..CapeConfig::default()
+    };
+    let cfg_adae = CapeConfig {
+        cape_type: 1,
+        pentra: 2.0e-4,
+        ladae: true,
+        ..CapeConfig::default()
+    };
+    let res_ent =
+        fpcica_hybrid(&t_drybl, &q_drybl, 1, nlev, &ak, &bk, &ps, None, &cfg_ent).unwrap();
+    let res_adae =
+        fpcica_hybrid(&t_drybl, &q_drybl, 1, nlev, &ak, &bk, &ps, None, &cfg_adae).unwrap();
+    assert!(
+        res_ent.cape[0] < res_adae.cape[0] && res_adae.cape[0] < res_drybl_0.cape[0],
+        "entrainment ordering expected CAPE_uniform ({:.1}) < CAPE_ladae ({:.1}) < CAPE_undiluted ({:.1})",
+        res_ent.cape[0],
+        res_adae.cape[0],
+        res_drybl_0.cape[0]
+    );
+
+    // fpcica_hybrid matches fpcica(gphpre.presf) bit-for-bit, + f32 parity
+    let res_p2d =
+        fpcica(&t_unst, &q_unst, &h.presf, 1, nlev, false, None, &cfg_mu).unwrap();
+    assert_eq!(res_mu.cape, res_p2d.cape, "fpcica_hybrid == fpcica(presf) bit-for-bit");
+    assert_eq!(res_mu.cin, res_p2d.cin);
+    let t32: Vec<f32> = t_unst.iter().map(|&x| x as f32).collect();
+    let q32: Vec<f32> = q_unst.iter().map(|&x| x as f32).collect();
+    let res32 = fpcica_hybrid(&t32, &q32, 1, nlev, &ak, &bk, &ps, None, &cfg_mu).unwrap();
+    assert_close(res32.cape[0] as f64, res_mu.cape[0], 2.0, "FPCICA f32/f64 parity");
+}
+
+#[test]
+fn test_phase4a_fpstrmm_fpsrh_and_bunkers() {
+    // 1. Exact analytic quarter-circle clockwise-veering wind hodograph:
+    //      u(z) = V * sin(pi/2 * z / H),  v(z) = V * cos(pi/2 * z / H),  z in [0, H]
+    //    For storm_motion = (0, 0):
+    //      SRH = int_0^H (v * du/dz - u * dv/dz) dz
+    //          = int_0^H V^2 * (pi / (2H)) dz = (pi / 2) * V^2!
+    let nlev = 200;
+    let h_top = 3000.0_f64;
+    let v_mag = 20.0_f64;
+    let orog = [500.0 * RG];
+    let mut geop = vec![0.0_f64; nlev];
+    let mut u_cw = vec![0.0_f64; nlev];
+    let mut v_cw = vec![0.0_f64; nlev];
+    let mut u_ccw = vec![0.0_f64; nlev];
+    let mut v_ccw = vec![0.0_f64; nlev];
+    let mut presf = vec![0.0_f64; nlev];
+    let mut delp_neg = vec![0.0_f64; nlev];
+
+    // Top-to-bottom ordering: k=0 at z=8000 m, k=nlev-1 at z=0 m
+    for k in 0..nlev {
+        let z = 8000.0 * ((nlev - 1 - k) as f64) / ((nlev - 1) as f64);
+        geop[k] = orog[0] + z * RG;
+        presf[k] = 101325.0 * (-z / 8000.0).exp();
+        let dz = 8000.0 / ((nlev - 1) as f64);
+        delp_neg[k] = -presf[k] * (dz / 8000.0); // negative matching endpos.F90:623
+        let theta = std::f64::consts::FRAC_PI_2 * (z / h_top);
+        // Clockwise veering with height (southerly -> westerly): positive helicity!
+        u_cw[k] = v_mag * theta.sin();
+        v_cw[k] = v_mag * theta.cos();
+        // Counterclockwise backing with height: negative helicity!
+        u_ccw[k] = -v_mag * theta.sin();
+        v_ccw[k] = v_mag * theta.cos();
+    }
+
+    let analytic_srh = std::f64::consts::FRAC_PI_2 * v_mag * v_mag; // ~628.3185 m2 s-2
+    let srh_cw = fpsrh(&u_cw, &v_cw, &orog, &geop, &[0.0], &[0.0], 1, nlev, h_top).unwrap();
+    let srh_ccw = fpsrh(&u_ccw, &v_ccw, &orog, &geop, &[0.0], &[0.0], 1, nlev, h_top).unwrap();
+    assert_close(
+        srh_cw[0],
+        analytic_srh,
+        8.0,
+        "analytic quarter-circle CW spiral SRH == (pi/2)*V^2",
+    );
+    assert_close(
+        srh_ccw[0],
+        -analytic_srh,
+        8.0,
+        "reversed CCW spiral flips SRH sign identically",
+    );
+    assert_close(srh_cw[0] + srh_ccw[0], 0.0, 1e-11, "exact CW/CCW antisymmetry");
+
+    // 2. Uniform wind (u0, v0): FPSTRMM recovers (u0, v0) with exact fpstrmm.F90 delp normalization,
+    //    and SRH == 0 identically!
+    let u_const = vec![12.5_f64; nlev];
+    let v_const = vec![-7.25_f64; nlev];
+    let (cu, cv) =
+        fpstrmm(&u_const, &v_const, &delp_neg, &presf, &orog, &geop, 1, nlev, 6000.0).unwrap();
+    assert_close(cu[0], 12.5, 0.05, "FPSTRMM recovers uniform u within half-layer end discretization");
+    assert_close(cv[0], -7.25, 0.05, "FPSTRMM recovers uniform v within half-layer end discretization");
+    // Exact telescopic delp_neg[k] = -(presf[k] - presf[k-1]) matches ZOVERDP = presf[KLEV] - presf[ITLEV] to 1e-12!
+    let mut delp_exact = vec![0.0_f64; nlev];
+    for k in 1..nlev {
+        delp_exact[k] = -(presf[k] - presf[k - 1]);
+    }
+    let (cu_ex, cv_ex) =
+        fpstrmm(&u_const, &v_const, &delp_exact, &presf, &orog, &geop, 1, nlev, 6000.0).unwrap();
+    assert_close(cu_ex[0], 12.5, 1e-12, "FPSTRMM exact telescopic uniform u");
+    assert_close(cv_ex[0], -7.25, 1e-12, "FPSTRMM exact telescopic uniform v");
+    let srh_zero = fpsrh(&u_const, &v_const, &orog, &geop, &cu, &cv, 1, nlev, 3000.0).unwrap();
+    assert_close(srh_zero[0], 0.0, 1e-12, "uniform wind has zero SRH");
+
+    // 3. Integrated diagnose_srh_geopotential: Bunkers Right vs Bunkers Left on CW-veering wind
+    let res_br = diagnose_srh_geopotential(
+        &u_cw,
+        &v_cw,
+        &geop,
+        &orog,
+        None,
+        None,
+        1,
+        nlev,
+        3000.0,
+        StormMotionMode::BunkersRight,
+        None,
+        None,
+    )
+    .unwrap();
+    let res_bl = diagnose_srh_geopotential(
+        &u_cw,
+        &v_cw,
+        &geop,
+        &orog,
+        None,
+        None,
+        1,
+        nlev,
+        3000.0,
+        StormMotionMode::BunkersLeft,
+        None,
+        None,
+    )
+    .unwrap();
+    // Distance between Bunkers right and left storm vectors is 2 * 7.5 = 15.0 m/s!
+    let du = res_br.storm_u[0] - res_bl.storm_u[0];
+    let dv = res_br.storm_v[0] - res_bl.storm_v[0];
+    assert_close((du * du + dv * dv).sqrt(), 15.0, 1e-10, "|c_right - c_left| == 15.0 m/s");
+    assert!(
+        res_br.srh[0] > res_bl.srh[0],
+        "CW-veering shear favors right-mover: right={:.1} vs left={:.1}",
+        res_br.srh[0],
+        res_bl.srh[0]
+    );
+
+    // 4. Integrated diagnose_srh_hybrid (0-1 km vs 0-3 km) + FPSTRMM default + f32 parity
+    let nh = 40;
+    let (ak, bk) = ifs_like_ab(nh);
+    let ps_h = [101325.0_f64];
+    let orog_h = [200.0 * RG];
+    let h_hyb = gphpre(&ak, &bk, &ps_h).unwrap();
+    let t_h = vec![280.0_f64; nh];
+    let q_h = vec![0.008_f64; nh];
+    let mut u_h = vec![0.0_f64; nh];
+    let mut v_h = vec![0.0_f64; nh];
+    for k in 0..nh {
+        let p = h_hyb.presf[k];
+        let z = 8000.0 * (101325.0 / p).ln();
+        let theta = std::f64::consts::FRAC_PI_2 * (z / 3000.0).min(1.5);
+        u_h[k] = 18.0 * theta.sin();
+        v_h[k] = 18.0 * theta.cos();
+    }
+    let srh_1km = diagnose_srh_hybrid(
+        &u_h,
+        &v_h,
+        &t_h,
+        Some(&q_h),
+        1,
+        nh,
+        &ak,
+        &bk,
+        &ps_h,
+        &orog_h,
+        1000.0,
+        StormMotionMode::Explicit,
+        Some(&[0.0]),
+        Some(&[0.0]),
+    )
+    .unwrap();
+    let srh_3km = diagnose_srh_hybrid(
+        &u_h,
+        &v_h,
+        &t_h,
+        Some(&q_h),
+        1,
+        nh,
+        &ak,
+        &bk,
+        &ps_h,
+        &orog_h,
+        3000.0,
+        StormMotionMode::Explicit,
+        Some(&[0.0]),
+        Some(&[0.0]),
+    )
+    .unwrap();
+    assert!(
+        srh_3km.srh[0] > srh_1km.srh[0] && srh_1km.srh[0] > 0.0,
+        "0-3 km SRH ({:.1}) > 0-1 km SRH ({:.1}) > 0",
+        srh_3km.srh[0],
+        srh_1km.srh[0]
+    );
+
+    let srh_fpstrmm = diagnose_srh_hybrid(
+        &u_h,
+        &v_h,
+        &t_h,
+        Some(&q_h),
+        1,
+        nh,
+        &ak,
+        &bk,
+        &ps_h,
+        &orog_h,
+        3000.0,
+        StormMotionMode::Fpstrmm { top_height_m: 6000.0 },
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(srh_fpstrmm.srh[0].is_finite() && srh_fpstrmm.storm_u[0].is_finite());
+
+    let u32: Vec<f32> = u_h.iter().map(|&x| x as f32).collect();
+    let v32: Vec<f32> = v_h.iter().map(|&x| x as f32).collect();
+    let t32: Vec<f32> = t_h.iter().map(|&x| x as f32).collect();
+    let q32: Vec<f32> = q_h.iter().map(|&x| x as f32).collect();
+    let srh32 = diagnose_srh_hybrid(
+        &u32,
+        &v32,
+        &t32,
+        Some(&q32),
+        1,
+        nh,
+        &ak,
+        &bk,
+        &ps_h,
+        &orog_h,
+        3000.0,
+        StormMotionMode::Fpstrmm { top_height_m: 6000.0 },
+        None,
+        None,
+    )
+    .unwrap();
+    assert_close(srh32.srh[0] as f64, srh_fpstrmm.srh[0], 1e-3, "SRH f32/f64 parity");
+    assert_close(srh32.storm_u[0] as f64, srh_fpstrmm.storm_u[0], 1e-4, "FPSTRMM u f32/f64");
+    assert_close(srh32.storm_v[0] as f64, srh_fpstrmm.storm_v[0], 1e-4, "FPSTRMM v f32/f64");
+}
+
+#[test]
+fn test_phase4a_parallel_tiled_determinism() {
+    // 600 cols * 16 levels = 9600 >= PAR_WORK_THRESHOLD (4096) -> exercises Rayon 256-col tiles!
+    let ncol = 600;
+    let nlev = 16;
+    let (ak, bk) = ifs_like_ab(nlev);
+
+    let mut ps = vec![0.0_f64; ncol];
+    let mut orog = vec![0.0_f64; ncol];
+    let mut t = vec![0.0_f64; ncol * nlev];
+    let mut q = vec![0.0_f64; ncol * nlev];
+    let mut u = vec![0.0_f64; ncol * nlev];
+    let mut v = vec![0.0_f64; ncol * nlev];
+    let mut omega = vec![0.0_f64; ncol * nlev];
+
+    for j in 0..ncol {
+        let phase = (j as f64) * 0.039;
+        ps[j] = 86000.0 + 16000.0 * (0.5 + 0.5 * phase.sin());
+        orog[j] = (101325.0 - ps[j]).max(0.0) * 0.8;
+        for k in 0..nlev {
+            let frac = (k as f64) / ((nlev - 1) as f64);
+            let idx = j * nlev + k;
+            t[idx] = 212.0 + 90.0 * frac + 2.0 * (phase + frac).sin();
+            q[idx] = 1e-6 + 0.017 * frac.powi(3);
+            u[idx] = 25.0 * (1.0 - frac) + 4.0 * phase.cos();
+            v[idx] = 15.0 * frac + 3.0 * phase.sin();
+            omega[idx] = -0.4 * (frac * (1.0 - frac)) + 0.05 * phase.cos();
+        }
+    }
+
+    let p_levels = [20000.0, 50000.0, 85000.0];
+    let nout = p_levels.len();
+    let cfg_cape = CapeConfig {
+        cape_type: 2,
+        ..CapeConfig::default()
+    };
+
+    let trop_wmo_par =
+        diagnose_tropopause_hybrid(&t, None, ncol, nlev, &ak, &bk, &ps, Some(&orog), 2).unwrap();
+    let trop_tl_par =
+        diagnose_tropopause_hybrid(&t, None, ncol, nlev, &ak, &bk, &ps, Some(&orog), 0).unwrap();
+    let vv_par = pressure_ppvvel(&omega, ncol, nlev, &ak, &bk, &ps, &p_levels, false).unwrap();
+    let w_par =
+        convert_vertical_velocity_hybrid(&omega, &t, Some(&q), ncol, nlev, &ak, &bk, &ps, true)
+            .unwrap();
+    let thw_par = ppthpw_hybrid(&t, &q, None, None, ncol, nlev, &ak, &bk, &ps, true, 5).unwrap();
+    let cape_par = fpcica_hybrid(&t, &q, ncol, nlev, &ak, &bk, &ps, None, &cfg_cape).unwrap();
+    let srh_par = diagnose_srh_hybrid(
+        &u,
+        &v,
+        &t,
+        Some(&q),
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        3000.0,
+        StormMotionMode::Fpstrmm { top_height_m: 6000.0 },
+        None,
+        None,
+    )
+    .unwrap();
+
+    for &j in &[0usize, 255, 256, 511, 599] {
+        let r = j * nlev..(j + 1) * nlev;
+        let ro = j * nout..(j + 1) * nout;
+        let tw1 = diagnose_tropopause_hybrid(
+            &t[r.clone()],
+            None,
+            1,
+            nlev,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            Some(&orog[j..=j]),
+            2,
+        )
+        .unwrap();
+        let tl1 = diagnose_tropopause_hybrid(
+            &t[r.clone()],
+            None,
+            1,
+            nlev,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            Some(&orog[j..=j]),
+            0,
+        )
+        .unwrap();
+        let vv1 =
+            pressure_ppvvel(&omega[r.clone()], 1, nlev, &ak, &bk, &ps[j..=j], &p_levels, false)
+                .unwrap();
+        let w1 = convert_vertical_velocity_hybrid(
+            &omega[r.clone()],
+            &t[r.clone()],
+            Some(&q[r.clone()]),
+            1,
+            nlev,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            true,
+        )
+        .unwrap();
+        let thw1 = ppthpw_hybrid(
+            &t[r.clone()],
+            &q[r.clone()],
+            None,
+            None,
+            1,
+            nlev,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            true,
+            5,
+        )
+        .unwrap();
+        let c1 = fpcica_hybrid(
+            &t[r.clone()],
+            &q[r.clone()],
+            1,
+            nlev,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            None,
+            &cfg_cape,
+        )
+        .unwrap();
+        let s1 = diagnose_srh_hybrid(
+            &u[r.clone()],
+            &v[r.clone()],
+            &t[r.clone()],
+            Some(&q[r.clone()]),
+            1,
+            nlev,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            &orog[j..=j],
+            3000.0,
+            StormMotionMode::Fpstrmm { top_height_m: 6000.0 },
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(trop_wmo_par.pressure[j], tw1.pressure[0], "WMO tile col {j}");
+        assert_eq!(trop_tl_par.level_index[j], tl1.level_index[0], "TROPLEV tile col {j}");
+        assert_eq!(&vv_par[ro], &vv1[..], "PPVVEL tile col {j}");
+        assert_eq!(&w_par[r.clone()], &w1[..], "omega->w tile col {j}");
+        assert_eq!(&thw_par[r], &thw1[..], "PPTHPW tile col {j}");
+        assert_eq!(cape_par.cape[j], c1.cape[0], "FPCICA cape tile col {j}");
+        assert_eq!(cape_par.cin[j], c1.cin[0], "FPCICA cin tile col {j}");
+        assert_eq!(srh_par.srh[j], s1.srh[0], "SRH tile col {j}");
+        assert_eq!(srh_par.storm_u[j], s1.storm_u[0], "FPSTRMM u tile col {j}");
+        assert_eq!(srh_par.storm_v[j], s1.storm_v[0], "FPSTRMM v tile col {j}");
     }
 }

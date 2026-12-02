@@ -5,7 +5,15 @@ import sys
 
 import numpy as np
 
-from .spectral import native_backend_status
+from .spectral import (
+    fpuv2kp,
+    helmholtz_decomposition,
+    native_backend_status,
+    spectral_norms,
+    spectral_streamfunction_velocity_potential,
+    spectral_vordiv,
+    stretched_map_factor,
+)
 from .regridder import Regridder
 from .vertical import vertical_capabilities
 
@@ -32,6 +40,10 @@ def capabilities() -> dict:
             "regrid": "native",
             "fit": "native",
             "synthesis": "native",
+            "helmholtz_decomposition": "native",
+            "streamfunction_velocity_potential": "native",
+            "fpuv2kp": "native",
+            "spectral_norms": "native",
         },
         "filtering": {
             "spectral_filter": "native",

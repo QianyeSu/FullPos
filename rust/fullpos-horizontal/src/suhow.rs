@@ -131,6 +131,10 @@ pub enum InterpolationMethod {
     Bilinear,
     /// 12-point bi-quadratic interpolation (`KBINL = 12`, OpenIFS `FPINT12`).
     Quadratic12,
+    /// 16-point (4x4) bicubic Lagrange with OpenIFS `LAQMLIMITER` quasi-monotonic limiter.
+    CubicQm,
+    /// 2D tensor-product OpenIFS `LAITRI_WENO` (3 overlapping cubic stencils + `KQM=2` bound).
+    Weno,
     /// Nearest-neighbour halo interpolation (OpenIFS `FPNEAR`).
     Nearest,
     /// Halo average interpolation (OpenIFS `FPAVG`).
@@ -138,20 +142,25 @@ pub enum InterpolationMethod {
 }
 
 impl InterpolationMethod {
-    /// Parse a regular interpolation method string (`"bilinear"`, `"fpint4"`, `"quadratic12"`, `"fpint12"`).
+    /// Parse a regular/high-order interpolation method string (`"bilinear"`, `"fpint4"`,
+    /// `"quadratic12"`, `"fpint12"`, `"cubic_qm"`, `"bicubic_qm"`, `"weno"`, `"laitri_weno"`).
     pub fn parse_regular(method: &str) -> Result<Self> {
-        match method {
+        let lower = method.trim().to_ascii_lowercase().replace('-', "_");
+        match lower.as_str() {
             "bilinear" | "fpint4" => Ok(Self::Bilinear),
             "quadratic12" | "fpint12" => Ok(Self::Quadratic12),
+            "cubic_qm" | "bicubic_qm" | "laqmlimiter" | "cubic" | "bicubic" => Ok(Self::CubicQm),
+            "weno" | "laitri_weno" | "cubic_weno" => Ok(Self::Weno),
             _ => Err(FullposError::InvalidArgument(format!(
-                "method must be 'bilinear'/'fpint4' or 'quadratic12'/'fpint12', got '{method}'"
+                "method must be 'bilinear'/'fpint4', 'quadratic12'/'fpint12', 'cubic_qm', or 'weno', got '{method}'"
             ))),
         }
     }
 
     /// Parse a halo interpolation method string (`"nearest"`, `"fpnear"`, `"average"`, `"fpavg"`).
     pub fn parse_halo(method: &str) -> Result<Self> {
-        match method {
+        let lower = method.trim().to_ascii_lowercase().replace('-', "_");
+        match lower.as_str() {
             "nearest" | "fpnear" => Ok(Self::Nearest),
             "average" | "fpavg" => Ok(Self::Average),
             _ => Err(FullposError::InvalidArgument(format!(
@@ -162,15 +171,43 @@ impl InterpolationMethod {
 
     /// Parse any supported horizontal interpolation method string
     /// (`"bilinear"`, `"fpint4"`, `"fpint4x"`, `"quadratic12"`, `"fpint12"`,
-    /// `"nearest"`, `"fpnear"`, `"average"`, `"fpavg"`).
+    /// `"cubic_qm"`, `"weno"`, `"nearest"`, `"fpnear"`, `"average"`, `"fpavg"`).
     pub fn parse_any(method: &str) -> Result<Self> {
-        match method {
+        let lower = method.trim().to_ascii_lowercase().replace('-', "_");
+        match lower.as_str() {
             "bilinear" | "fpint4" | "fpint4x" | "linear" => Ok(Self::Bilinear),
             "quadratic12" | "fpint12" | "quadratic" => Ok(Self::Quadratic12),
+            "cubic_qm" | "bicubic_qm" | "laqmlimiter" | "cubic" | "bicubic" => Ok(Self::CubicQm),
+            "weno" | "laitri_weno" | "cubic_weno" => Ok(Self::Weno),
             "nearest" | "fpnear" => Ok(Self::Nearest),
             "average" | "fpavg" | "avg" => Ok(Self::Average),
             _ => Err(FullposError::InvalidArgument(format!(
-                "method must be 'bilinear', 'quadratic12', 'nearest', or 'average', got '{method}'"
+                "method must be 'bilinear', 'quadratic12', 'cubic_qm', 'weno', 'nearest', or 'average', got '{method}'"
+            ))),
+        }
+    }
+}
+
+/// Polar row treatment policy for regular horizontal interpolation (`SLEXTPOL` opt-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PolarMode {
+    /// Phase-2 backward-compatible polar guard rows (`~safe` rows fall back to nearest halo/row).
+    #[default]
+    Legacy,
+    /// Authentic OpenIFS `SLEXTPOL` across-pole virtual mirror rows (+pi longitude shift)
+    /// for seamless smooth interpolation across North and South Poles.
+    Slextpol,
+}
+
+impl PolarMode {
+    /// Parse a polar mode string (`"legacy"` or `"slextpol"`).
+    pub fn parse(mode: &str) -> Result<Self> {
+        let lower = mode.trim().to_ascii_lowercase().replace('-', "_");
+        match lower.as_str() {
+            "legacy" | "guard" | "default" => Ok(Self::Legacy),
+            "slextpol" | "across_pole" | "polar" => Ok(Self::Slextpol),
+            _ => Err(FullposError::InvalidArgument(format!(
+                "polar_mode must be 'legacy' or 'slextpol', got '{mode}'"
             ))),
         }
     }
@@ -281,22 +318,35 @@ pub struct Suhox1Halo {
 /// right up to and including `±90°` without crashing or falling back to slow Python loops.
 #[derive(Debug, Clone)]
 pub(crate) struct PolarExtendedRows {
-    /// Virtual latitudes in radians, strictly decreasing (`len == nlat + 4`).
+    /// Virtual latitudes in radians, strictly decreasing (`len == nlat + 2 * pad`).
     pub vlat: Vec<f64>,
     /// Whether this virtual row crosses a pole (requiring longitude shift by `+pi`).
     pub lon_shift_pi: Vec<bool>,
-    /// `nloen[src_row[v]] / (2 * pi)` for each virtual row (`len == nlat + 4`).
+    /// `nloen[src_row[v]] / (2 * pi)` for each virtual row (`len == nlat + 2 * pad`).
     pub zlsdepi: Vec<f64>,
-    /// `nloen[src_row[v]]` for each virtual row (`len == nlat + 4`).
+    /// `nloen[src_row[v]]` for each virtual row (`len == nlat + 2 * pad`).
     pub nloen: Vec<usize>,
-    /// `row_offsets[src_row[v]]` for each virtual row (`len == nlat + 4`).
+    /// `row_offsets[src_row[v]]` for each virtual row (`len == nlat + 2 * pad`).
     pub row_offsets: Vec<usize>,
     /// Number of real source latitude rows.
     pub nlat: usize,
+    /// Number of virtual padding rows at each pole (`2` for 4-row stencils, `3` for 6-row WENO).
+    pub pad: usize,
 }
 
 impl PolarExtendedRows {
+    /// Build standard 2-row polar extension (`len == nlat + 4`, OpenIFS `SLEXTPOL` `NSTENCILWIDE=2`).
     pub(crate) fn build(grid: &SourceRowGrid, source_lats: &[f64]) -> Result<Self> {
+        Self::build_with_pad(grid, source_lats, 2)
+    }
+
+    /// Build `pad`-row polar extension (`pad >= 2`, `len == nlat + 2 * pad`, OpenIFS `SLEXTPOL`).
+    pub(crate) fn build_with_pad(
+        grid: &SourceRowGrid,
+        source_lats: &[f64],
+        pad: usize,
+    ) -> Result<Self> {
+        let pad = pad.max(2);
         if source_lats.len() != grid.nlat {
             return Err(FullposError::dim_mismatch(
                 format!("{} source latitudes", grid.nlat),
@@ -324,66 +374,52 @@ impl PolarExtendedRows {
         }
 
         let nlat = grid.nlat;
-        let vlen = nlat + 4;
+        let vlen = nlat + 2 * pad;
         let mut vlat = vec![0.0_f64; vlen];
         let mut src_row = vec![0_usize; vlen];
         let mut lon_shift_pi = vec![false; vlen];
 
         for r in 0..nlat {
-            vlat[r + 2] = source_lats[r];
-            src_row[r + 2] = r;
-            lon_shift_pi[r + 2] = false;
+            vlat[r + pad] = source_lats[r];
+            src_row[r + pad] = r;
+            lon_shift_pi[r + pad] = false;
         }
 
         if nlat == 1 {
-            // Single latitude band: replicate row 0 with synthetic spacing so weights stay well-defined.
             let lat0 = source_lats[0];
-            vlat[0] = lat0 + 2.0;
-            vlat[1] = lat0 + 1.0;
-            vlat[3] = lat0 - 1.0;
-            vlat[4] = lat0 - 2.0;
+            for k in 1..=pad {
+                vlat[pad - k] = lat0 + (k as f64);
+                src_row[pad - k] = 0;
+                lon_shift_pi[pad - k] = false;
+
+                vlat[pad + k] = lat0 - (k as f64);
+                src_row[pad + k] = 0;
+                lon_shift_pi[pad + k] = false;
+            }
         } else {
             let dlat_north = source_lats[0] - source_lats[1];
             let north_gap = FRAC_PI_2 - source_lats[0];
             let near_north_pole = north_gap <= 1.5 * dlat_north || (nlat == 2 && source_lats[0] > 0.0);
 
-            if near_north_pole {
-                if north_gap > 1.0e-12 {
-                    // Gaussian / cell-centered grid: row 0 is strictly south of +pi/2.
-                    // Mirror row 0 and row 1 across the North Pole (SLEXTPOL).
-                    vlat[1] = PI - source_lats[0];
-                    src_row[1] = 0;
-                    lon_shift_pi[1] = true;
-
-                    vlat[0] = PI - source_lats[1];
-                    src_row[0] = 1;
-                    lon_shift_pi[0] = true;
-                } else {
-                    // Pole-inclusive grid (source_lats[0] == +pi/2): stepping across the pole
-                    // lands on row 1, then row 2 (avoiding zero-spacing duplicate at +pi/2).
-                    vlat[1] = PI - source_lats[1];
-                    src_row[1] = 1;
-                    lon_shift_pi[1] = true;
-
-                    if nlat >= 3 {
-                        vlat[0] = PI - source_lats[2];
-                        src_row[0] = 2;
-                        lon_shift_pi[0] = true;
+            for k in 1..=pad {
+                let dst = pad - k;
+                if near_north_pole {
+                    let mirror_r = if north_gap > 1.0e-12 { k - 1 } else { k };
+                    if mirror_r < nlat {
+                        vlat[dst] = PI - source_lats[mirror_r];
+                        src_row[dst] = mirror_r;
+                        lon_shift_pi[dst] = true;
                     } else {
-                        vlat[0] = vlat[1] + (vlat[1] - source_lats[0]);
-                        src_row[0] = 0;
-                        lon_shift_pi[0] = false;
+                        let step = vlat[dst + 1] - vlat[dst + 2];
+                        vlat[dst] = vlat[dst + 1] + step.max(dlat_north);
+                        src_row[dst] = nlat - 1;
+                        lon_shift_pi[dst] = north_gap > 1.0e-12;
                     }
+                } else {
+                    vlat[dst] = source_lats[0] + (k as f64) * dlat_north;
+                    src_row[dst] = 0;
+                    lon_shift_pi[dst] = false;
                 }
-            } else {
-                // Limited-area band far from the North Pole: clamp values to northernmost row.
-                vlat[1] = source_lats[0] + dlat_north;
-                src_row[1] = 0;
-                lon_shift_pi[1] = false;
-
-                vlat[0] = source_lats[0] + 2.0 * dlat_north;
-                src_row[0] = 0;
-                lon_shift_pi[0] = false;
             }
 
             let dlat_south = source_lats[nlat - 2] - source_lats[nlat - 1];
@@ -391,38 +427,26 @@ impl PolarExtendedRows {
             let near_south_pole =
                 south_gap <= 1.5 * dlat_south || (nlat == 2 && source_lats[nlat - 1] < 0.0);
 
-            if near_south_pole {
-                if south_gap > 1.0e-12 {
-                    vlat[nlat + 2] = -PI - source_lats[nlat - 1];
-                    src_row[nlat + 2] = nlat - 1;
-                    lon_shift_pi[nlat + 2] = true;
-
-                    vlat[nlat + 3] = -PI - source_lats[nlat - 2];
-                    src_row[nlat + 3] = nlat - 2;
-                    lon_shift_pi[nlat + 3] = true;
-                } else {
-                    vlat[nlat + 2] = -PI - source_lats[nlat - 2];
-                    src_row[nlat + 2] = nlat - 2;
-                    lon_shift_pi[nlat + 2] = true;
-
-                    if nlat >= 3 {
-                        vlat[nlat + 3] = -PI - source_lats[nlat - 3];
-                        src_row[nlat + 3] = nlat - 3;
-                        lon_shift_pi[nlat + 3] = true;
+            for k in 1..=pad {
+                let dst = pad + nlat - 1 + k;
+                if near_south_pole {
+                    let offset = if south_gap > 1.0e-12 { k } else { k + 1 };
+                    if offset <= nlat {
+                        let mirror_r = nlat - offset;
+                        vlat[dst] = -PI - source_lats[mirror_r];
+                        src_row[dst] = mirror_r;
+                        lon_shift_pi[dst] = true;
                     } else {
-                        vlat[nlat + 3] = vlat[nlat + 2] - (source_lats[nlat - 1] - vlat[nlat + 2]);
-                        src_row[nlat + 3] = nlat - 1;
-                        lon_shift_pi[nlat + 3] = false;
+                        let step = vlat[dst - 2] - vlat[dst - 1];
+                        vlat[dst] = vlat[dst - 1] - step.max(dlat_south);
+                        src_row[dst] = 0;
+                        lon_shift_pi[dst] = south_gap > 1.0e-12;
                     }
+                } else {
+                    vlat[dst] = source_lats[nlat - 1] - (k as f64) * dlat_south;
+                    src_row[dst] = nlat - 1;
+                    lon_shift_pi[dst] = false;
                 }
-            } else {
-                vlat[nlat + 2] = source_lats[nlat - 1] - dlat_south;
-                src_row[nlat + 2] = nlat - 1;
-                lon_shift_pi[nlat + 2] = false;
-
-                vlat[nlat + 3] = source_lats[nlat - 1] - 2.0 * dlat_south;
-                src_row[nlat + 3] = nlat - 1;
-                lon_shift_pi[nlat + 3] = false;
             }
         }
 
@@ -443,30 +467,32 @@ impl PolarExtendedRows {
             nloen,
             row_offsets,
             nlat,
+            pad,
         })
     }
 
-    /// Locate virtual latitude index `v_kla in 1..=nlat+1` such that
+    /// Locate virtual latitude index `v_kla in (pad-1)..=(pad+nlat-1)` such that
     /// `vlat[v_kla] >= plat > vlat[v_kla + 1]`, using the O(1) OpenIFS `SUHOW1`
     /// `P4JP` estimate first and falling back to binary search on strongly non-uniform grids.
     #[inline]
     pub(crate) fn locate_vkla(&self, plat: f64, p4jp: f64) -> usize {
-        let max_vkla = self.nlat + 1;
+        let min_vkla = self.pad - 1;
+        let max_vkla = self.pad + self.nlat - 1;
         if self.nlat == 1 {
-            return 2;
+            return self.pad;
         }
         // Fast O(1) OpenIFS SUHOW1 guess:
         // IZLAT = INT(P4JP * (0.5 * PI - PLAT) + 0.75)
-        // Virtual index for 1-based IZLAT is IZLAT + 1.
+        // Virtual index for 1-based IZLAT is IZLAT + (pad - 1).
         let izlat_1based = (p4jp * (FRAC_PI_2 - plat) + 0.75) as isize;
-        let v_izlat = (izlat_1based + 1).clamp(1, (self.nlat + 2) as isize) as usize;
-        // Exact OpenIFS SIGN(0.5, PLATIN(IZLAT) - PLAT) - 1.5 -> -1 if >= 0 else -2
+        let v_izlat = (izlat_1based + (min_vkla as isize))
+            .clamp(min_vkla as isize, (max_vkla + 1) as isize) as usize;
         let v_kla_guess = if self.vlat[v_izlat] >= plat {
             v_izlat
         } else {
             v_izlat.saturating_sub(1)
         };
-        if v_kla_guess >= 1
+        if v_kla_guess >= min_vkla
             && v_kla_guess <= max_vkla
             && self.vlat[v_kla_guess] >= plat
             && plat > self.vlat[v_kla_guess + 1]
@@ -475,14 +501,14 @@ impl PolarExtendedRows {
         }
 
         // Exact fallback for non-uniform or extreme polar latitudes:
-        if plat >= self.vlat[1] {
-            return 1;
+        if plat >= self.vlat[min_vkla] {
+            return min_vkla;
         }
         if plat <= self.vlat[max_vkla + 1] {
             return max_vkla;
         }
-        // Binary search in vlat[1..=max_vkla+1] (strictly decreasing).
-        let mut lo = 1_usize;
+        // Binary search in vlat[min_vkla..=max_vkla+1] (strictly decreasing).
+        let mut lo = min_vkla;
         let mut hi = max_vkla;
         while lo < hi {
             let mid = lo + (hi - lo + 1) / 2;
@@ -1595,4 +1621,258 @@ pub fn suhowlsm_quadratic12_weights(
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// OpenIFS CY49R1 High-Order Cubic Lagrange (`LASCAW_CLO`/`SUHSLMER`/`LAQMLIMITER`)
+// & 2D Tensor-Product WENO (`LAITRI_WENO`/`SUVSLETA`/`LASCAW`)
+// ---------------------------------------------------------------------------
+
+/// Verbatim OpenIFS `LAITRI_WENO` `NEDER = 1` (`D1 + D2 + D3`) smoothness-indicator
+/// quadratic-form coefficients `ZC(1..3, 1..10)` (`laitri_weno.F90:211-222`).
+const WENO_ZC: [[f64; 10]; 3] = [
+    // JJ = 1 (central stencil [u1, u2, u3, u4])
+    [
+        61.0 / 45.0,
+        331.0 / 30.0,
+        331.0 / 30.0,
+        61.0 / 45.0,
+        -141.0 / 20.0,
+        179.0 / 30.0,
+        -293.0 / 180.0,
+        -1259.0 / 60.0,
+        179.0 / 30.0,
+        -141.0 / 20.0,
+    ],
+    // JJ = 2 (lower/right stencil [u2, u3, u4, u5])
+    [
+        61.0 / 45.0,
+        248.0 / 15.0,
+        721.0 / 30.0,
+        407.0 / 90.0,
+        -553.0 / 60.0,
+        103.0 / 10.0,
+        -683.0 / 180.0,
+        -2309.0 / 60.0,
+        439.0 / 30.0,
+        -1193.0 / 60.0,
+    ],
+    // JJ = 3 (upper/left stencil [u0, u1, u2, u3])
+    [
+        407.0 / 90.0,
+        721.0 / 30.0,
+        248.0 / 15.0,
+        61.0 / 45.0,
+        -1193.0 / 60.0,
+        439.0 / 30.0,
+        -683.0 / 180.0,
+        -2309.0 / 60.0,
+        103.0 / 10.0,
+        -553.0 / 60.0,
+    ],
+];
+
+/// OpenIFS `LAITRI_WENO` smoothness denominator floor (`ZEPS = 1e-6`, `laitri_weno.F90:178`).
+const WENO_EPS: f64 = 1.0e-6;
+/// OpenIFS `LAITRI_WENO` safe denominator floor (`ZEPS_MAX = 100 * eps`, `laitri_weno.F90:179`).
+const WENO_EPS_MAX: f64 = 100.0 * f64::EPSILON;
+
+/// Verbatim OpenIFS `LASCAW_CLO` 4-point uniform cubic Lagrange weights for nodes `{-1, 0, 1, 2}`
+/// evaluated at `d` (`lascaw_clo.F90:124-126`).
+#[inline]
+pub(crate) fn cubic_lagrange_uniform_weights(d: f64) -> [f64; 4] {
+    let w1 = 0.5 * (d + 1.0) * (d - 1.0) * (d - 2.0);
+    let w2 = -0.5 * (d + 1.0) * d * (d - 2.0);
+    let w3 = (1.0 / 6.0) * (d + 1.0) * d * (d - 1.0);
+    let w0 = 1.0 - w1 - w2 - w3;
+    [w0, w1, w2, w3]
+}
+
+/// Verbatim OpenIFS `SUHSLMER` / `LASCAW_VINTW` 4-point non-uniform cubic Lagrange weights
+/// for strictly monotone nodes `(y0, y1, y2, y3)` evaluated at `y` (`suhslmer.F90:164-173`).
+#[inline]
+pub(crate) fn cubic_lagrange_nonuniform_weights(
+    y: f64,
+    y0: f64,
+    y1: f64,
+    y2: f64,
+    y3: f64,
+) -> [f64; 4] {
+    let d1 = y0 - y1;
+    let d2 = y0 - y2;
+    let d3 = y0 - y3;
+    let d4 = y1 - y2;
+    let d5 = y1 - y3;
+    let d6 = y2 - y3;
+
+    let ripi1 = -1.0 / (d1 * d4 * d5);
+    let ripi2 = 1.0 / (d2 * d4 * d6);
+    let ripi3 = -1.0 / (d3 * d5 * d6);
+
+    let g0 = y - y0;
+    let g1 = y - y1;
+    let g2 = y - y2;
+    let g3 = y - y3;
+
+    let w1 = g0 * g2 * g3 * ripi1;
+    let w2 = g0 * g1 * g3 * ripi2;
+    let w3 = g0 * g1 * g2 * ripi3;
+    let w0 = 1.0 - w1 - w2 - w3;
+    [w0, w1, w2, w3]
+}
+
+/// Compute the 3 overlapping 4-point cubic sub-stencil weight sets and OpenIFS `SUVSLETA`/`LASCAW`
+/// ideal linear WENO weights `PCW[0..3]` for 6 strictly monotone nodes `ys = [y0..y5]` at `y in [y2, y3]`.
+#[inline]
+pub(crate) fn weno_nonuniform_lat_weights(y: f64, ys: [f64; 6]) -> ([[f64; 4]; 3], [f64; 3]) {
+    // Sub-stencil 0 (JJ=1, central): [y1, y2, y3, y4]
+    let w_central = cubic_lagrange_nonuniform_weights(y, ys[1], ys[2], ys[3], ys[4]);
+    // Sub-stencil 1 (JJ=2, lower/south): [y2, y3, y4, y5]
+    let w_lower = cubic_lagrange_nonuniform_weights(y, ys[2], ys[3], ys[4], ys[5]);
+    // Sub-stencil 2 (JJ=3, upper/north): [y0, y1, y2, y3]
+    let w_upper = cubic_lagrange_nonuniform_weights(y, ys[0], ys[1], ys[2], ys[3]);
+
+    // Verbatim OpenIFS SUVSLETA (suvsleta.F90:461-473) + LASCAW (lascaw.F90:948-953)
+    let zd1 = ys[0] - ys[4];
+    let zd2 = ys[0] - ys[5];
+    let zd3 = ys[1] - ys[4];
+    let zd4 = ys[1] - ys[5];
+    let zd5 = ys[1] - ys[0];
+
+    let gamma3 = 1.0 / (zd1 * zd2);
+    let gamma2 = 1.0 / (zd2 * zd4);
+    let gamma1 = (1.0 - (zd3 * zd4) / (zd1 * zd2)) / (zd5 * zd4);
+
+    let c1 = gamma1 * (y - ys[0]) * (y - ys[5]);
+    let c2 = gamma2 * (y - ys[0]) * (y - ys[1]);
+    let c3 = gamma3 * (y - ys[4]) * (y - ys[5]);
+
+    ([w_central, w_lower, w_upper], [c1, c2, c3])
+}
+
+/// Evaluate OpenIFS `LAITRI_WENO` smoothness indicator `ZBETA(k)` (`laitri_weno.F90:506-510`)
+/// for 4-point sub-stencil `(y0, y1, y2, y3)`.
+#[inline]
+fn weno_smoothness_beta(k: usize, y0: f64, y1: f64, y2: f64, y3: f64) -> f64 {
+    let c = &WENO_ZC[k];
+    (c[0] * y3 * y3
+        + c[1] * y2 * y2
+        + c[2] * y1 * y1
+        + c[3] * y0 * y0
+        + c[4] * y3 * y2
+        + c[5] * y3 * y1
+        + c[6] * y3 * y0
+        + c[7] * y2 * y1
+        + c[8] * y2 * y0
+        + c[9] * y1 * y0)
+        .max(0.0)
+}
+
+/// Combine 3 overlapping cubic sub-stencils via verbatim OpenIFS `LAITRI_WENO` (`laitri_weno.F90:512-540`)
+/// with `alpha = 2.0` (`(beta + ZEPS)^2`) and `KQM = 2` monotonicity bound `[min(u2, u3), max(u2, u3)]`.
+#[inline]
+fn weno_combine(u: [f64; 6], p: [f64; 3], pcw: [f64; 3]) -> f64 {
+    let b0 = weno_smoothness_beta(0, u[1], u[2], u[3], u[4]);
+    let b1 = weno_smoothness_beta(1, u[2], u[3], u[4], u[5]);
+    let b2 = weno_smoothness_beta(2, u[0], u[1], u[2], u[3]);
+
+    let d0 = ((b0 + WENO_EPS) * (b0 + WENO_EPS)).max(WENO_EPS_MAX);
+    let d1 = ((b1 + WENO_EPS) * (b1 + WENO_EPS)).max(WENO_EPS_MAX);
+    let d2 = ((b2 + WENO_EPS) * (b2 + WENO_EPS)).max(WENO_EPS_MAX);
+
+    let ww0 = pcw[0] / d0;
+    let ww1 = pcw[1] / d1;
+    let ww2 = pcw[2] / d2;
+    let sum_w = ww0 + ww1 + ww2;
+    let inv_s = 1.0 / sum_w;
+    let w0 = ww0 * inv_s;
+    let w1 = ww1 * inv_s;
+
+    let val = w0 * (p[0] - p[2]) + w1 * (p[1] - p[2]) + p[2];
+    // OpenIFS LAITRI_WENO KQM = 2 monotonicity safeguard (laitri_weno.F90:535-540)
+    let lo = u[2].min(u[3]);
+    let hi = u[2].max(u[3]);
+    val.clamp(lo, hi)
+}
+
+/// 1D uniform-spacing OpenIFS `LAITRI_WENO` evaluation on 6 consecutive values `u[0..6]`
+/// at fractional coordinate `d in [0, 1]` between `u[2]` and `u[3]`.
+#[inline]
+pub(crate) fn eval_weno_1d_uniform(u: [f64; 6], d: f64) -> f64 {
+    let wc = cubic_lagrange_uniform_weights(d);
+    let wl = cubic_lagrange_uniform_weights(d - 1.0);
+    let wu = cubic_lagrange_uniform_weights(d + 1.0);
+
+    let p0 = wc[0] * u[1] + wc[1] * u[2] + wc[2] * u[3] + wc[3] * u[4];
+    let p1 = wl[0] * u[2] + wl[1] * u[3] + wl[2] * u[4] + wl[3] * u[5];
+    let p2 = wu[0] * u[0] + wu[1] * u[1] + wu[2] * u[2] + wu[3] * u[3];
+
+    // Verbatim OpenIFS LASCAW regular-mesh PCW (lascaw.F90:937-939)
+    let pcw = [
+        0.10 * (2.0 + d) * (3.0 - d),
+        0.05 * (2.0 + d) * (1.0 + d),
+        0.05 * (2.0 - d) * (3.0 - d),
+    ];
+    weno_combine(u, [p0, p1, p2], pcw)
+}
+
+/// 1D non-uniform-spacing OpenIFS `LAITRI_WENO` evaluation on 6 values `u[0..6]` using
+/// precomputed sub-stencil weights `w_sub` and `pcw` from [`weno_nonuniform_lat_weights`].
+#[inline]
+pub(crate) fn eval_weno_1d_nonuniform(u: [f64; 6], w_sub: &[[f64; 4]; 3], pcw: &[f64; 3]) -> f64 {
+    let p0 = w_sub[0][0] * u[1] + w_sub[0][1] * u[2] + w_sub[0][2] * u[3] + w_sub[0][3] * u[4];
+    let p1 = w_sub[1][0] * u[2] + w_sub[1][1] * u[3] + w_sub[1][2] * u[4] + w_sub[1][3] * u[5];
+    let p2 = w_sub[2][0] * u[0] + w_sub[2][1] * u[1] + w_sub[2][2] * u[2] + w_sub[2][3] * u[3];
+    weno_combine(u, [p0, p1, p2], *pcw)
+}
+
+/// Compute direct 16-point bicubic stencil `(indices, weights)` for one target point `(plat, plon)`
+/// using `PolarExtendedRows` (`SLEXTPOL` across-pole virtual rows), `LASCAW_CLO`, and `SUHSLMER`.
+///
+/// Layout: `indices[4 * m + c]` for latitude row `m in 0..4` and longitude slot `c in 0..4`.
+/// The 4 inner enclosing cell corners for `LAQMLIMITER` are at positions `5, 6, 9, 10`.
+#[inline]
+pub(crate) fn compute_cubic_qm_point(
+    ext: &PolarExtendedRows,
+    plat: f64,
+    plon: f64,
+    p4jp: f64,
+) -> ([u32; 16], [f64; 16]) {
+    let v_kla = ext.locate_vkla(plat, p4jp);
+    let r = [v_kla - 1, v_kla, v_kla + 1, v_kla + 2];
+    let zwy = cubic_lagrange_nonuniform_weights(
+        plat,
+        ext.vlat[r[0]],
+        ext.vlat[r[1]],
+        ext.vlat[r[2]],
+        ext.vlat[r[3]],
+    );
+    let zloo_base = normalize_lon_rad(plon);
+    let mut indices = [0_u32; 16];
+    let mut weights = [0.0_f64; 16];
+    for m in 0..4 {
+        let vr = r[m];
+        let n = ext.nloen[vr];
+        let off = ext.row_offsets[vr];
+        let zloo = ext.row_zloo(vr, zloo_base);
+        let zlo = zloo * ext.zlsdepi[vr];
+        let ilo = zlo as usize;
+        let d = zlo - (ilo as f64);
+        let i1 = ilo % n;
+        let i0 = if i1 == 0 { n - 1 } else { i1 - 1 };
+        let i2 = if i1 + 1 == n { 0 } else { i1 + 1 };
+        let i3 = (i1 + 2) % n;
+        let wx = cubic_lagrange_uniform_weights(d);
+        let wy = zwy[m];
+        let base = 4 * m;
+        indices[base] = (off + i0) as u32;
+        indices[base + 1] = (off + i1) as u32;
+        indices[base + 2] = (off + i2) as u32;
+        indices[base + 3] = (off + i3) as u32;
+        weights[base] = wx[0] * wy;
+        weights[base + 1] = wx[1] * wy;
+        weights[base + 2] = wx[2] * wy;
+        weights[base + 3] = wx[3] * wy;
+    }
+    (indices, weights)
 }

@@ -629,3 +629,448 @@ def _default_ntrunc(
     if ntrunc < 0 or ntrunc > max_ntrunc:
         raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
     return int(ntrunc)
+
+
+def _import_helmholtz_backend():
+    """Return the native Pure-Rust module exposing Phase 4B Helmholtz/`FPUV2KP`/`SPECNORM` kernels."""
+    add_native_runtime_dir()
+    try:
+        from . import _ectrans
+
+        if hasattr(_ectrans, "helmholtz_decomposition"):
+            return _ectrans
+    except Exception:
+        pass
+    try:
+        from . import _fullpos_rs
+
+        return _fullpos_rs
+    except Exception as exc:
+        raise FullposBackendError(
+            "native FULLPOS/ECTRANS spectral Helmholtz backend could not be imported"
+        ) from exc
+
+
+def _move_horizontal_with_inverse(
+    arr: np.ndarray,
+    expected_shape: tuple[int, ...],
+    axis: int | tuple[int, ...],
+) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
+    horizontal_ndim = len(expected_shape)
+    if horizontal_ndim == 1:
+        axes = (int(axis),)
+    else:
+        if not isinstance(axis, tuple):
+            if int(axis) != -1:
+                raise ValueError(
+                    "regular Gaussian input uses two horizontal dimensions; "
+                    "pass axis=(lat_axis, lon_axis)"
+                )
+            axes = tuple(range(arr.ndim - horizontal_ndim, arr.ndim))
+        else:
+            axes = tuple(int(v) for v in axis)
+    axes = tuple(a + arr.ndim if a < 0 else a for a in axes)
+    if len(axes) != horizontal_ndim or len(set(axes)) != horizontal_ndim:
+        raise ValueError(f"axis must identify {horizontal_ndim} horizontal dimension(s)")
+    if any(a < 0 or a >= arr.ndim for a in axes):
+        raise ValueError("axis is out of bounds")
+    actual_shape = tuple(arr.shape[a] for a in axes)
+    if actual_shape != expected_shape:
+        raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
+    leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
+    perm = leading_axes + axes
+    if perm == tuple(range(arr.ndim)):
+        return arr, arr.shape[: len(leading_axes)], None
+    moved = np.transpose(arr, perm)
+    inv_perm = tuple(int(v) for v in np.argsort(perm))
+    return moved, moved.shape[: len(leading_axes)], inv_perm
+
+
+def _prepare_gm_arg(gm, grid: GaussianGrid) -> np.ndarray | None:
+    if gm is None:
+        return None
+    arr = np.ascontiguousarray(gm, dtype=np.float64)
+    if arr.ndim == 2 and not grid.is_reduced and arr.shape == (grid.nlat, grid.work_nlon):
+        return arr.reshape(-1)
+    if arr.ndim == 1 and arr.size in {grid.nlat, grid.size}:
+        return arr
+    raise ValueError(
+        f"gm must have shape ({grid.nlat},), ({grid.size},), or regular ({grid.nlat}, {grid.work_nlon}); "
+        f"got {arr.shape}"
+    )
+
+
+def _prepare_wind_pair(
+    u,
+    v,
+    *,
+    grid: GaussianGrid,
+    axis: int | tuple[int, ...],
+    missing_policy: str,
+) -> tuple[np.ndarray, np.ndarray, tuple[int, ...], tuple[int, ...] | None, np.dtype]:
+    u_arr = np.asarray(u)
+    v_arr = np.asarray(v)
+    if u_arr.shape != v_arr.shape:
+        raise ValueError(f"v shape {v_arr.shape} must match u shape {u_arr.shape}")
+    expected_shape = _horizontal_shape(grid)
+    u_moved, leading_shape, inv_perm = _move_horizontal_with_inverse(u_arr, expected_shape, axis)
+    v_moved, _, _ = _move_horizontal_with_inverse(v_arr, expected_shape, axis)
+    u_flat = u_moved.reshape((-1, grid.size))
+    v_flat = v_moved.reshape((-1, grid.size))
+    if u_flat.shape[0] == 0:
+        raise ValueError("cannot process an empty wind batch")
+    _validate_batch(u_flat, grid, missing_policy=missing_policy)
+    _validate_batch(v_flat, grid, missing_policy=missing_policy)
+    work_dtype = (
+        np.dtype(np.float32)
+        if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    return u_flat, v_flat, leading_shape, inv_perm, work_dtype
+
+
+def stretched_map_factor(grid: str | GaussianGrid, rstret: float) -> np.ndarray:
+    """Return computational-sphere Schmidt conformal map factor ``M(mu')`` on ``grid``.
+
+    Returns shape ``(nlat, nlon)`` for regular Gaussian grids and ``(npoints,)``
+    for reduced/octahedral grids. Equals ``1.0`` identically when ``rstret == 1.0``.
+    """
+    source_grid = _ensure_grid(grid)
+    backend = _import_helmholtz_backend()
+    gm = np.asarray(backend.stretched_map_factor(_native_pl(source_grid), float(rstret)), dtype=np.float64)
+    if source_grid.is_reduced:
+        return gm
+    return gm.reshape((source_grid.nlat, source_grid.work_nlon))
+
+
+def spectral_vordiv(
+    u: np.ndarray,
+    v: np.ndarray,
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    missing_policy: str = "error",
+    gm: np.ndarray | None = None,
+    rstret: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Transform grid-point horizontal wind ``(u, v)`` to spectral ``(vorticity, divergence)``.
+
+    Supports arbitrary leading dimensions, regular (``F*``) and reduced (``O*``/``N*``)
+    Gaussian grids, native ``float32``/``float64`` I/O, and optional conformal map-factor
+    scaling (``gm`` or ``rstret >= 1.0``).
+    """
+    source_grid = _ensure_grid(grid)
+    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+    u_flat, v_flat, leading_shape, _inv_perm, work_dtype = _prepare_wind_pair(
+        u, v, grid=source_grid, axis=axis, missing_policy=missing_policy
+    )
+    gm_arg = _prepare_gm_arg(gm, source_grid)
+    pl = _native_pl(source_grid)
+    backend = _import_helmholtz_backend()
+
+    vor_chunks = []
+    div_chunks = []
+    for start, stop in _chunk_slices(u_flat.shape[0], chunk_size):
+        u_c = np.ascontiguousarray(u_flat[start:stop], dtype=work_dtype)
+        v_c = np.ascontiguousarray(v_flat[start:stop], dtype=work_dtype)
+        vor_c, div_c = backend.uv_to_vordiv(
+            u_c,
+            v_c,
+            pl,
+            int(resolved_ntrunc),
+            gm=gm_arg,
+            rstret=None if rstret is None else float(rstret),
+        )
+        vor_chunks.append(np.asarray(vor_c, dtype=work_dtype))
+        div_chunks.append(np.asarray(div_c, dtype=work_dtype))
+
+    vor_all = vor_chunks[0] if len(vor_chunks) == 1 else np.concatenate(vor_chunks, axis=0)
+    div_all = div_chunks[0] if len(div_chunks) == 1 else np.concatenate(div_chunks, axis=0)
+    out_shape = leading_shape + (vor_all.shape[-1],)
+    return vor_all.reshape(out_shape), div_all.reshape(out_shape)
+
+
+def spectral_streamfunction_velocity_potential(
+    u_or_vor: np.ndarray,
+    v_or_div: np.ndarray,
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    missing_policy: str = "error",
+    gm: np.ndarray | None = None,
+    rstret: float | None = None,
+    spectral_input: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute streamfunction ``psi`` and velocity potential ``chi`` via OpenIFS ``FPUV2KP``.
+
+    - When ``grid`` is provided and ``spectral_input=False``: transforms grid-point
+      ``(u, v)`` directly to grid-point ``(psi, chi)`` in a single bounded-chunk Rust pass.
+    - When ``grid is None`` or ``spectral_input=True``: transforms spectral
+      ``(vorticity, divergence)`` to spectral ``(psi, chi)`` using ``RLAPIN[n] = -RA^2/(n(n+1))``.
+    """
+    backend = _import_helmholtz_backend()
+    if spectral_input or grid is None:
+        vor_arr = np.asarray(u_or_vor)
+        div_arr = np.asarray(v_or_div)
+        if vor_arr.ndim == 0 or vor_arr.shape != div_arr.shape:
+            raise ValueError("spectral vorticity and divergence must have identical non-scalar shapes")
+        if isinstance(axis, tuple):
+            raise ValueError("spectral axis must be an integer")
+        coeff_axis = int(axis) + vor_arr.ndim if int(axis) < 0 else int(axis)
+        if coeff_axis < 0 or coeff_axis >= vor_arr.ndim:
+            raise ValueError("axis is out of bounds")
+        nspec2 = vor_arr.shape[coeff_axis]
+        resolved_ntrunc = _default_coefficient_ntrunc(ntrunc, nspec2)
+        work_dtype = (
+            np.dtype(np.float32)
+            if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32)
+            else np.dtype(np.float64)
+        )
+        vor_moved = np.moveaxis(vor_arr, coeff_axis, -1)
+        div_moved = np.moveaxis(div_arr, coeff_axis, -1)
+        leading_shape = vor_moved.shape[:-1]
+        psi_flat, chi_flat = backend.fpuv2kp_spectral(
+            np.ascontiguousarray(vor_moved.reshape((-1, nspec2)), dtype=work_dtype),
+            np.ascontiguousarray(div_moved.reshape((-1, nspec2)), dtype=work_dtype),
+            int(resolved_ntrunc),
+        )
+        psi_out = np.asarray(psi_flat, dtype=work_dtype).reshape(leading_shape + (nspec2,))
+        chi_out = np.asarray(chi_flat, dtype=work_dtype).reshape(leading_shape + (nspec2,))
+        return np.moveaxis(psi_out, -1, coeff_axis), np.moveaxis(chi_out, -1, coeff_axis)
+
+    source_grid = _ensure_grid(grid)
+    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+    u_flat, v_flat, leading_shape, inv_perm, work_dtype = _prepare_wind_pair(
+        u_or_vor, v_or_div, grid=source_grid, axis=axis, missing_policy=missing_policy
+    )
+    gm_arg = _prepare_gm_arg(gm, source_grid)
+    pl = _native_pl(source_grid)
+    expected_shape = _horizontal_shape(source_grid)
+
+    psi_chunks = []
+    chi_chunks = []
+    for start, stop in _chunk_slices(u_flat.shape[0], chunk_size):
+        u_c = np.ascontiguousarray(u_flat[start:stop], dtype=work_dtype)
+        v_c = np.ascontiguousarray(v_flat[start:stop], dtype=work_dtype)
+        psi_c, chi_c = backend.streamfunction_velocity_potential(
+            u_c,
+            v_c,
+            pl,
+            int(resolved_ntrunc),
+            gm=gm_arg,
+            rstret=None if rstret is None else float(rstret),
+        )
+        psi_chunks.append(np.asarray(psi_c, dtype=work_dtype))
+        chi_chunks.append(np.asarray(chi_c, dtype=work_dtype))
+
+    psi_all = psi_chunks[0] if len(psi_chunks) == 1 else np.concatenate(psi_chunks, axis=0)
+    chi_all = chi_chunks[0] if len(chi_chunks) == 1 else np.concatenate(chi_chunks, axis=0)
+    psi_res = psi_all.reshape(leading_shape + expected_shape)
+    chi_res = chi_all.reshape(leading_shape + expected_shape)
+    if inv_perm is not None:
+        psi_res = np.transpose(psi_res, inv_perm)
+        chi_res = np.transpose(chi_res, inv_perm)
+    return psi_res, chi_res
+
+
+def helmholtz_decomposition(
+    u: np.ndarray,
+    v: np.ndarray,
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None = None,
+    include_potentials: bool = True,
+    include_vordiv: bool = False,
+    include_ke: bool = False,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    missing_policy: str = "error",
+    gm: np.ndarray | None = None,
+    rstret: float | None = None,
+) -> dict[str, np.ndarray]:
+    """Decompose horizontal wind ``(u, v)`` into rotational and divergent components.
+
+    Executes ``UVTVD -> RLAPIN / VDTUV -> LEINV -> FTINV`` in a single bounded-chunk
+    Pure-Rust pass returning a dict with keys ``"u_rot"``, ``"v_rot"``, ``"u_div"``,
+    ``"v_div"``, and optionally ``"psi"``, ``"chi"``, ``"vo"``, ``"div"``, ``"ke"``.
+    Satisfies ``u_rot + u_div == u`` and ``v_rot + v_div == v`` to ``< 1e-13`` on
+    band-limited fields.
+    """
+    source_grid = _ensure_grid(grid)
+    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+    u_flat, v_flat, leading_shape, inv_perm, work_dtype = _prepare_wind_pair(
+        u, v, grid=source_grid, axis=axis, missing_policy=missing_policy
+    )
+    gm_arg = _prepare_gm_arg(gm, source_grid)
+    pl = _native_pl(source_grid)
+    expected_shape = _horizontal_shape(source_grid)
+    backend = _import_helmholtz_backend()
+
+    accum: dict[str, list[np.ndarray]] = {}
+    for start, stop in _chunk_slices(u_flat.shape[0], chunk_size):
+        u_c = np.ascontiguousarray(u_flat[start:stop], dtype=work_dtype)
+        v_c = np.ascontiguousarray(v_flat[start:stop], dtype=work_dtype)
+        raw = backend.helmholtz_decomposition(
+            u_c,
+            v_c,
+            pl,
+            int(resolved_ntrunc),
+            include_potentials=bool(include_potentials),
+            include_vordiv=bool(include_vordiv),
+            include_ke=bool(include_ke),
+            gm=gm_arg,
+            rstret=None if rstret is None else float(rstret),
+        )
+        for key, arr_c in raw.items():
+            accum.setdefault(key, []).append(np.asarray(arr_c, dtype=work_dtype))
+
+    out: dict[str, np.ndarray] = {}
+    for key, parts in accum.items():
+        merged = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+        reshaped = merged.reshape(leading_shape + expected_shape)
+        if inv_perm is not None:
+            reshaped = np.transpose(reshaped, inv_perm)
+        out[key] = reshaped
+    return out
+
+
+def fpuv2kp(
+    u_or_vor: np.ndarray,
+    v_or_div: np.ndarray,
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    include_vordiv: bool = True,
+    include_ke: bool = True,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    missing_policy: str = "error",
+    gm: np.ndarray | None = None,
+    rstret: float | None = None,
+) -> dict[str, np.ndarray]:
+    """OpenIFS ``FPUV2KP`` conversion between ``(u, v)`` and ``(psi, chi, vo, div, ke)``.
+
+    - When ``grid is None``: transforms spectral ``(vorticity, divergence)`` into
+      ``{"psi": psi_spec, "chi": chi_spec}`` via ``RLAPIN[n] = -RA^2 / (n*(n+1))``.
+    - When ``grid`` is provided: transforms grid-point ``(u, v)`` into grid-point
+      ``{"psi", "chi", "vo", "div", "ke"}`` (with optional ``vo``/``div``/``ke`` toggles
+      and stretched map-factor ``gm``/``rstret`` scaling) in a single fused Rust pass.
+    """
+    if grid is None:
+        psi_s, chi_s = spectral_streamfunction_velocity_potential(
+            u_or_vor,
+            v_or_div,
+            grid=None,
+            ntrunc=ntrunc,
+            axis=axis,
+            spectral_input=True,
+        )
+        return {"psi": psi_s, "chi": chi_s}
+
+    source_grid = _ensure_grid(grid)
+    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+    u_flat, v_flat, leading_shape, inv_perm, work_dtype = _prepare_wind_pair(
+        u_or_vor, v_or_div, grid=source_grid, axis=axis, missing_policy=missing_policy
+    )
+    gm_arg = _prepare_gm_arg(gm, source_grid)
+    pl = _native_pl(source_grid)
+    expected_shape = _horizontal_shape(source_grid)
+    backend = _import_helmholtz_backend()
+
+    accum: dict[str, list[np.ndarray]] = {}
+    for start, stop in _chunk_slices(u_flat.shape[0], chunk_size):
+        u_c = np.ascontiguousarray(u_flat[start:stop], dtype=work_dtype)
+        v_c = np.ascontiguousarray(v_flat[start:stop], dtype=work_dtype)
+        raw = backend.fpuv2kp_grid(
+            u_c,
+            v_c,
+            pl,
+            int(resolved_ntrunc),
+            include_vordiv=bool(include_vordiv),
+            include_ke=bool(include_ke),
+            gm=gm_arg,
+            rstret=None if rstret is None else float(rstret),
+        )
+        for key, arr_c in raw.items():
+            accum.setdefault(key, []).append(np.asarray(arr_c, dtype=work_dtype))
+
+    out: dict[str, np.ndarray] = {}
+    for key, parts in accum.items():
+        merged = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+        reshaped = merged.reshape(leading_shape + expected_shape)
+        if inv_perm is not None:
+            reshaped = np.transpose(reshaped, inv_perm)
+        out[key] = reshaped
+    return out
+
+
+def spectral_norms(
+    coefficients: np.ndarray,
+    *,
+    ntrunc: int | None = None,
+    axis: int = -1,
+    metric: np.ndarray | None = None,
+    zero_below_eps: bool = False,
+) -> dict[str, np.ndarray | float]:
+    """Compute exact OpenIFS ``SPECNORM`` / ``FPSPNORMS`` total and per-wavenumber norms.
+
+    Returns a dictionary containing ``"rms"``, ``"total_energy"``, ``"energy_by_n"``,
+    ``"rms_by_n"``, and ``"energy_by_m"`` in ``float64``. Under IFS normalization with
+    default unit metric, ``rms`` equals the exact global area-weighted RMS of the
+    synthesized grid-point field (Parseval's theorem).
+    """
+    arr = np.asarray(coefficients)
+    if arr.ndim == 0:
+        raise ValueError("coefficients must have at least one dimension")
+    coeff_axis = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
+    if coeff_axis < 0 or coeff_axis >= arr.ndim:
+        raise ValueError("axis is out of bounds")
+    nspec2 = arr.shape[coeff_axis]
+    resolved_ntrunc = _default_coefficient_ntrunc(ntrunc, nspec2)
+    metric_arg = None if metric is None else np.ascontiguousarray(metric, dtype=np.float64)
+    backend = _import_helmholtz_backend()
+
+    moved = np.moveaxis(arr, coeff_axis, -1)
+    leading_shape = moved.shape[:-1]
+    work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+
+    if arr.ndim == 1:
+        raw = backend.spectral_norms(
+            np.ascontiguousarray(moved, dtype=work_dtype),
+            int(resolved_ntrunc),
+            metric=metric_arg,
+            zero_below_eps=bool(zero_below_eps),
+        )
+        return {
+            "rms": float(raw["rms"]),
+            "total_energy": float(raw["total_energy"]),
+            "energy_by_n": np.asarray(raw["energy_by_n"], dtype=np.float64),
+            "rms_by_n": np.asarray(raw["rms_by_n"], dtype=np.float64),
+            "energy_by_m": np.asarray(raw["energy_by_m"], dtype=np.float64),
+        }
+
+    flat = np.ascontiguousarray(moved.reshape((-1, nspec2)), dtype=work_dtype)
+    raw = backend.spectral_norms(
+        flat,
+        int(resolved_ntrunc),
+        metric=metric_arg,
+        zero_below_eps=bool(zero_below_eps),
+    )
+    stride = resolved_ntrunc + 1
+    return {
+        "rms": np.asarray(raw["rms"], dtype=np.float64).reshape(leading_shape),
+        "total_energy": np.asarray(raw["total_energy"], dtype=np.float64).reshape(leading_shape),
+        "energy_by_n": np.asarray(raw["energy_by_n"], dtype=np.float64).reshape(
+            leading_shape + (stride,)
+        ),
+        "rms_by_n": np.asarray(raw["rms_by_n"], dtype=np.float64).reshape(
+            leading_shape + (stride,)
+        ),
+        "energy_by_m": np.asarray(raw["energy_by_m"], dtype=np.float64).reshape(
+            leading_shape + (stride,)
+        ),
+    }

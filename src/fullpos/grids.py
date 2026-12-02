@@ -1,9 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import lru_cache
+from importlib import import_module
 
 import numpy as np
+
+EARTH_RADIUS_ECMWF = 6_371_229.0
 
 
 @dataclass(frozen=True)
@@ -302,9 +306,11 @@ def regular_longitudes(nlon: int) -> np.ndarray:
     return np.arange(nlon, dtype=np.float64) * (360.0 / nlon)
 
 
-def parse_grid(name: str | GaussianGrid | RegularLatLonGrid | Mapping) -> GaussianGrid | RegularLatLonGrid:
-    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, or ``LL0.25``."""
-    if isinstance(name, (GaussianGrid, RegularLatLonGrid)):
+def parse_grid(
+    name: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | Mapping,
+) -> GaussianGrid | RegularLatLonGrid | ProjectedGrid:
+    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, or pass through a ``ProjectedGrid``."""
+    if isinstance(name, (GaussianGrid, RegularLatLonGrid, ProjectedGrid)):
         return name
     if isinstance(name, Mapping):
         return parse_regular_latlon_grid(name)
@@ -512,3 +518,369 @@ def _first_attr(attrs: Mapping, *names: str):
         if name in attrs:
             return attrs[name]
     return None
+
+
+@dataclass(frozen=True)
+class ProjectedGrid:
+    """Regional meteorological map-projection grid specification.
+
+    Supports four spherical regional projections backed by Pure-Rust exact
+    forward/inverse mappings and local meridian rotation angles:
+
+    - ``"lambert_conformal"`` (Lambert Conformal Conic — tangent or secant)
+    - ``"mercator"`` (Spherical Mercator)
+    - ``"polar_stereographic"`` (North or South Polar Stereographic)
+    - ``"rotated_latlon"`` (WMO GRIB2 / COSMO / HARMONIE Rotated Lat-Lon)
+    """
+
+    projection: str
+    nx: int
+    ny: int
+    dx: float = 0.0
+    dy: float = 0.0
+    x0: float = 0.0
+    y0: float = 0.0
+    lat1: float | None = None
+    lat2: float | None = None
+    lat0: float = 0.0
+    lon0: float = 0.0
+    lat_ts: float = 0.0
+    north_pole: bool = True
+    south_pole_lat: float = -90.0
+    south_pole_lon: float = 0.0
+    angle_of_rotation: float = 0.0
+    rlat_start: float = 0.0
+    rlon_start: float = 0.0
+    dlat: float = 0.0
+    dlon: float = 0.0
+    earth_radius: float = EARTH_RADIUS_ECMWF
+    name: str | None = None
+
+    def __post_init__(self) -> None:
+        if int(self.nx) <= 0 or int(self.ny) <= 0:
+            raise ValueError("ProjectedGrid nx and ny must be positive integers")
+        if self.projection not in {
+            "lambert_conformal",
+            "mercator",
+            "polar_stereographic",
+            "rotated_latlon",
+        }:
+            raise ValueError(f"unsupported projection: {self.projection!r}")
+
+    @property
+    def is_reduced(self) -> bool:
+        return False
+
+    @property
+    def is_regular_ll(self) -> bool:
+        return False
+
+    @property
+    def is_projected(self) -> bool:
+        return True
+
+    @property
+    def kind(self) -> str:
+        return self.projection
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (int(self.ny), int(self.nx))
+
+    @property
+    def size(self) -> int:
+        return int(self.ny) * int(self.nx)
+
+    @property
+    def display_name(self) -> str:
+        if self.name:
+            return self.name
+        return f"{self.projection}({self.ny}x{self.nx})"
+
+    def x_values(self) -> np.ndarray:
+        """Return 1D grid x-coordinates (meters, or rotated longitude degrees for ``rotated_latlon``)."""
+        if self.projection == "rotated_latlon":
+            return self.rlon_start + np.arange(self.nx, dtype=np.float64) * self.dlon
+        return self.x0 + np.arange(self.nx, dtype=np.float64) * self.dx
+
+    def y_values(self) -> np.ndarray:
+        """Return 1D grid y-coordinates (meters, or rotated latitude degrees for ``rotated_latlon``)."""
+        if self.projection == "rotated_latlon":
+            return self.rlat_start + np.arange(self.ny, dtype=np.float64) * self.dlat
+        return self.y0 + np.arange(self.ny, dtype=np.float64) * self.dy
+
+    def latlon_and_rotation(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return cached ``(lats_deg, lons_deg, cos_alpha, sin_alpha, map_factor)`` of shape ``(ny, nx)``."""
+        return _cached_projected_geometry(self)
+
+    def lat_values(self) -> np.ndarray:
+        """Return 2D geographic latitudes in degrees of shape ``(ny, nx)``."""
+        return self.latlon_and_rotation()[0].copy()
+
+    def lon_values(self) -> np.ndarray:
+        """Return 2D geographic longitudes in degrees ``[0, 360)`` of shape ``(ny, nx)``."""
+        return self.latlon_and_rotation()[1].copy()
+
+    def rotation_angles(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return 2D ``(cos_alpha, sin_alpha)`` wind-rotation cosines of shape ``(ny, nx)``."""
+        _, _, ca, sa, _ = self.latlon_and_rotation()
+        return ca.copy(), sa.copy()
+
+    def map_factor(self) -> np.ndarray:
+        """Return 2D conformal map scale factor of shape ``(ny, nx)``."""
+        return self.latlon_and_rotation()[4].copy()
+
+    def forward(self, lats_deg, lons_deg) -> tuple[np.ndarray, np.ndarray]:
+        """Forward map geographic ``(lats_deg, lons_deg)`` to projection ``(x, y)``."""
+        fn = _load_projection_fn("projected_grid_forward")
+        return fn(
+            self.projection,
+            np.asarray(lats_deg, dtype=np.float64),
+            np.asarray(lons_deg, dtype=np.float64),
+            int(self.nx),
+            int(self.ny),
+            float(self.dx),
+            float(self.dy),
+            float(self.x0),
+            float(self.y0),
+            self.lat1,
+            self.lat2,
+            float(self.lat0),
+            float(self.lon0),
+            float(self.lat_ts),
+            bool(self.north_pole),
+            float(self.south_pole_lat),
+            float(self.south_pole_lon),
+            float(self.angle_of_rotation),
+            float(self.rlat_start),
+            float(self.rlon_start),
+            float(self.dlat),
+            float(self.dlon),
+            float(self.earth_radius),
+        )
+
+    def to_grib_attrs(self) -> dict[str, object]:
+        """Return GRIB2/CF-style projection metadata attributes for xarray outputs."""
+        grib_type = {
+            "lambert_conformal": "lambert",
+            "mercator": "mercator",
+            "polar_stereographic": "polar_stereographic",
+            "rotated_latlon": "rotated_ll",
+        }[self.projection]
+        attrs: dict[str, object] = {
+            "GRIB_gridType": grib_type,
+            "GRIB_Nx": int(self.nx),
+            "GRIB_Ny": int(self.ny),
+            "GRIB_numberOfPoints": int(self.size),
+            "fullpos_projection": self.projection,
+        }
+        if self.projection == "lambert_conformal":
+            attrs["GRIB_Latin1InDegrees"] = float(self.lat1 if self.lat1 is not None else self.lat0)
+            attrs["GRIB_Latin2InDegrees"] = float(
+                self.lat2 if self.lat2 is not None else (self.lat1 if self.lat1 is not None else self.lat0)
+            )
+            attrs["GRIB_LoVInDegrees"] = float(self.lon0)
+            attrs["GRIB_DxInMetres"] = float(self.dx)
+            attrs["GRIB_DyInMetres"] = float(self.dy)
+        elif self.projection == "mercator":
+            attrs["GRIB_LaDInDegrees"] = float(self.lat_ts)
+            attrs["GRIB_LoVInDegrees"] = float(self.lon0)
+            attrs["GRIB_DiInMetres"] = float(self.dx)
+            attrs["GRIB_DjInMetres"] = float(self.dy)
+        elif self.projection == "polar_stereographic":
+            attrs["GRIB_LaDInDegrees"] = float(self.lat_ts)
+            attrs["GRIB_orientationOfTheGridInDegrees"] = float(self.lon0)
+            attrs["GRIB_projectionCentreFlag"] = 0 if self.north_pole else 128
+            attrs["GRIB_DxInMetres"] = float(self.dx)
+            attrs["GRIB_DyInMetres"] = float(self.dy)
+        elif self.projection == "rotated_latlon":
+            attrs["GRIB_latitudeOfSouthernPoleInDegrees"] = float(self.south_pole_lat)
+            attrs["GRIB_longitudeOfSouthernPoleInDegrees"] = float(self.south_pole_lon)
+            attrs["GRIB_angleOfRotationInDegrees"] = float(self.angle_of_rotation)
+            attrs["GRIB_iDirectionIncrementInDegrees"] = float(abs(self.dlon))
+            attrs["GRIB_jDirectionIncrementInDegrees"] = float(abs(self.dlat))
+        return attrs
+
+
+def _load_projection_fn(name: str):
+    try:
+        mod = import_module("fullpos._ectrans")
+        fn = getattr(mod, name, None)
+        if fn is not None:
+            return fn
+    except Exception:
+        pass
+    mod = import_module("fullpos._fullpos_rs")
+    return getattr(mod, name)
+
+
+@lru_cache(maxsize=16)
+def _cached_projected_geometry(
+    grid: ProjectedGrid,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    fn = _load_projection_fn("projected_grid_latlon_and_rotation")
+    return fn(
+        grid.projection,
+        int(grid.nx),
+        int(grid.ny),
+        float(grid.dx),
+        float(grid.dy),
+        float(grid.x0),
+        float(grid.y0),
+        grid.lat1,
+        grid.lat2,
+        float(grid.lat0),
+        float(grid.lon0),
+        float(grid.lat_ts),
+        bool(grid.north_pole),
+        float(grid.south_pole_lat),
+        float(grid.south_pole_lon),
+        float(grid.angle_of_rotation),
+        float(grid.rlat_start),
+        float(grid.rlon_start),
+        float(grid.dlat),
+        float(grid.dlon),
+        float(grid.earth_radius),
+    )
+
+
+def is_projected_grid(grid: object) -> bool:
+    """Return ``True`` when ``grid`` is a regional :class:`ProjectedGrid`."""
+    return isinstance(grid, ProjectedGrid)
+
+
+def lambert_conformal_grid(
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    lat1: float,
+    lat2: float | None = None,
+    lat0: float | None = None,
+    lon0: float = 0.0,
+    x0: float | None = None,
+    y0: float | None = None,
+    earth_radius: float = EARTH_RADIUS_ECMWF,
+    name: str | None = None,
+) -> ProjectedGrid:
+    """Construct a regional spherical Lambert Conformal Conic :class:`ProjectedGrid`."""
+    eff_lat2 = float(lat1) if lat2 is None else float(lat2)
+    eff_lat0 = 0.5 * (float(lat1) + eff_lat2) if lat0 is None else float(lat0)
+    eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
+    eff_y0 = -0.5 * (int(ny) - 1) * float(dy) if y0 is None else float(y0)
+    return ProjectedGrid(
+        projection="lambert_conformal",
+        nx=int(nx),
+        ny=int(ny),
+        dx=float(dx),
+        dy=float(dy),
+        x0=eff_x0,
+        y0=eff_y0,
+        lat1=float(lat1),
+        lat2=eff_lat2,
+        lat0=eff_lat0,
+        lon0=float(lon0),
+        earth_radius=float(earth_radius),
+        name=name,
+    )
+
+
+def mercator_grid(
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    lat_ts: float = 0.0,
+    lat0: float = 0.0,
+    lon0: float = 0.0,
+    x0: float | None = None,
+    y0: float | None = None,
+    earth_radius: float = EARTH_RADIUS_ECMWF,
+    name: str | None = None,
+) -> ProjectedGrid:
+    """Construct a regional spherical Mercator :class:`ProjectedGrid`."""
+    eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
+    eff_y0 = -0.5 * (int(ny) - 1) * float(dy) if y0 is None else float(y0)
+    return ProjectedGrid(
+        projection="mercator",
+        nx=int(nx),
+        ny=int(ny),
+        dx=float(dx),
+        dy=float(dy),
+        x0=eff_x0,
+        y0=eff_y0,
+        lat_ts=float(lat_ts),
+        lat0=float(lat0),
+        lon0=float(lon0),
+        earth_radius=float(earth_radius),
+        name=name,
+    )
+
+
+def polar_stereographic_grid(
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    north_pole: bool = True,
+    lat_ts: float | None = None,
+    lon0: float = 0.0,
+    x0: float | None = None,
+    y0: float | None = None,
+    earth_radius: float = EARTH_RADIUS_ECMWF,
+    name: str | None = None,
+) -> ProjectedGrid:
+    """Construct a regional spherical Polar Stereographic :class:`ProjectedGrid`."""
+    eff_lat_ts = (60.0 if north_pole else -60.0) if lat_ts is None else float(lat_ts)
+    eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
+    eff_y0 = -0.5 * (int(ny) - 1) * float(dy) if y0 is None else float(y0)
+    return ProjectedGrid(
+        projection="polar_stereographic",
+        nx=int(nx),
+        ny=int(ny),
+        dx=float(dx),
+        dy=float(dy),
+        x0=eff_x0,
+        y0=eff_y0,
+        north_pole=bool(north_pole),
+        lat_ts=eff_lat_ts,
+        lon0=float(lon0),
+        earth_radius=float(earth_radius),
+        name=name,
+    )
+
+
+def rotated_latlon_grid(
+    *,
+    nx: int,
+    ny: int,
+    dlat: float,
+    dlon: float,
+    south_pole_lat: float = -90.0,
+    south_pole_lon: float = 0.0,
+    angle_of_rotation: float = 0.0,
+    rlat_start: float | None = None,
+    rlon_start: float | None = None,
+    name: str | None = None,
+) -> ProjectedGrid:
+    """Construct a regional WMO GRIB2 / COSMO / HARMONIE Rotated Lat-Lon :class:`ProjectedGrid`."""
+    eff_rlat_start = -0.5 * (int(ny) - 1) * float(dlat) if rlat_start is None else float(rlat_start)
+    eff_rlon_start = -0.5 * (int(nx) - 1) * float(dlon) if rlon_start is None else float(rlon_start)
+    return ProjectedGrid(
+        projection="rotated_latlon",
+        nx=int(nx),
+        ny=int(ny),
+        south_pole_lat=float(south_pole_lat),
+        south_pole_lon=float(south_pole_lon),
+        angle_of_rotation=float(angle_of_rotation),
+        rlat_start=eff_rlat_start,
+        rlon_start=eff_rlon_start,
+        dlat=float(dlat),
+        dlon=float(dlon),
+        name=name,
+    )

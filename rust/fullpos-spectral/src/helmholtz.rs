@@ -1,0 +1,1770 @@
+//! Authentic OpenIFS CY49R1 spectral Helmholtz decomposition, wind-potential transforms
+//! (`FPUV2KP`), stretched-geometry map-factor scaling (`HPOS_DYN` / `FPTENSOR`), and
+//! spectral energy/RMS norms (`ecTrans` `SPECNORM` / `FPSPNORMS`).
+//!
+//! Reference upstream routines:
+//! - `extern/fullpos/upstream/arpifs/fullpos/fpuv2kp.F90` (`PSI/KHI = VOR/DIV * RLAPIN`)
+//! - `extern/fullpos/upstream/arpifs/fullpos/fptsa_dir.F90` (wind -> vorticity/divergence -> `FPUV2KP`)
+//! - `extern/fullpos/upstream/arpifs/fullpos/hpos_dyn.F90` (`GM` map-factor reduced/physical scaling)
+//! - `extern/fullpos/upstream/arpifs/fullpos/fpspnorms.F90` (`SPECNORM` reporting)
+//! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/spnormd_mod.F90`
+//! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/spnorm_ctl_mod.F90`
+
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, Par};
+use fullpos_core::constants::RA;
+use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec, Result};
+use num_complex::Complex64;
+use rayon::prelude::*;
+
+use crate::engine::{should_parallelize, FscMode, SpectralPlan};
+use crate::filter::is_unit_stretch;
+use crate::gauss::GaussianQuadrature;
+use crate::geometry::{uvtvd_m, vdtuv_m};
+
+/// Conformal map factor `GM` layout for stretched-geometry wind/potential diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub enum MapFactor<'a> {
+    /// Unstretched global sphere (`GM == 1.0` everywhere, zero scaling overhead).
+    Uniform,
+    /// Axisymmetric per-latitude map factor `GM[jgl]` (length `nlat`, north-to-south).
+    PerLat(&'a [f64]),
+    /// General per-gridpoint map factor `GM[ip]` (length `npoints`, supports tilted poles).
+    PerPoint(&'a [f64]),
+}
+
+impl<'a> MapFactor<'a> {
+    /// Validate a caller-supplied map factor slice of length `nlat` or `npoints`.
+    pub fn from_slice(gm: &'a [f64], nlat: usize, npoints: usize) -> Result<Self> {
+        if gm.iter().any(|&v| !v.is_finite() || v <= 0.0_f64) {
+            return Err(FullposError::InvalidArgument(
+                "map factor gm must contain strictly positive finite values".to_string(),
+            ));
+        }
+        if gm.len() == npoints {
+            Ok(Self::PerPoint(gm))
+        } else if gm.len() == nlat {
+            Ok(Self::PerLat(gm))
+        } else {
+            Err(FullposError::dim_mismatch(
+                format!("gm length {nlat} (per-latitude) or {npoints} (per-point)"),
+                format!("gm length {}", gm.len()),
+            ))
+        }
+    }
+}
+
+/// Compute the computational-sphere Schmidt conformal map factor per Gaussian latitude ring
+/// (`M(mu') = 0.5 * (c * (1 + mu') + (1 - mu') / c)`, Courtier & Geleyn 1988).
+///
+/// At `RSTRET = 1.0`, every entry is identically `1.0`. At North Pole (`mu' -> +1`), `M -> c`;
+/// at South Pole (`mu' -> -1`), `M -> 1 / c`.
+pub fn stretched_map_factor_per_lat(quad: &GaussianQuadrature, rstret: f64) -> Result<Vec<f64>> {
+    if !rstret.is_finite() || rstret < 1.0_f64 {
+        return Err(FullposError::InvalidArgument(format!(
+            "rstret must be finite and >= 1.0, got {rstret}"
+        )));
+    }
+    if is_unit_stretch(rstret) {
+        return Ok(vec![1.0_f64; quad.nlat]);
+    }
+    let inv_c = 1.0_f64 / rstret;
+    let mut gm = Vec::with_capacity(quad.nlat);
+    for &mu_comp in &quad.mu {
+        let one_p = (1.0_f64 + mu_comp).max(0.0_f64);
+        let one_m = (1.0_f64 - mu_comp).max(0.0_f64);
+        gm.push(0.5_f64 * (rstret * one_p + inv_c * one_m));
+    }
+    Ok(gm)
+}
+
+/// Expand the computational-sphere Schmidt conformal map factor across all `grid.npoints`.
+pub fn stretched_map_factor_grid(
+    quad: &GaussianQuadrature,
+    grid: &GaussianGridSpec,
+    rstret: f64,
+) -> Result<Vec<f64>> {
+    if quad.nlat != grid.nlat {
+        return Err(FullposError::dim_mismatch(
+            format!("{} latitudes", grid.nlat),
+            format!("{} latitudes", quad.nlat),
+        ));
+    }
+    let per_lat = stretched_map_factor_per_lat(quad, rstret)?;
+    let mut out = Vec::with_capacity(grid.npoints);
+    for (jgl, &nlon) in grid.nloen.iter().enumerate() {
+        let val = per_lat[jgl];
+        out.resize(out.len() + nlon, val);
+    }
+    Ok(out)
+}
+
+/// Apply the exact OpenIFS inverse Laplacian eigenvalue `RLAPIN[n] = -RA^2 / (n * (n + 1))`
+/// (`0.0` at `n = 0`) to spectral coefficients `(nfld, nspec2)` (`fpuv2kp.F90:113`).
+pub fn apply_inverse_laplacian_into<T: FullposFloat>(
+    coeffs: &[T],
+    nfld: usize,
+    trunc: usize,
+    out: &mut [T],
+) -> Result<()> {
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    if coeffs.len() != nfld * nspec2 || out.len() != nfld * nspec2 {
+        return Err(FullposError::dim_mismatch(
+            format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+            format!("in={}, out={}", coeffs.len(), out.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(());
+    }
+
+    let ra2 = RA * RA;
+    let mut rlapin = vec![0.0_f64; trunc + 1];
+    for (n, slot) in rlapin.iter_mut().enumerate().skip(1) {
+        let nf = n as f64;
+        *slot = -ra2 / (nf * (nf + 1.0_f64));
+    }
+
+    let apply_field = |(src, dst): (&[T], &mut [T])| {
+        let mut pos = 0_usize;
+        for m in 0..=trunc {
+            for n in m..=trunc {
+                let scale = rlapin[n];
+                dst[pos] = T::from_f64(src[pos].to_f64() * scale);
+                dst[pos + 1] = if m == 0 {
+                    T::ZERO
+                } else {
+                    T::from_f64(src[pos + 1].to_f64() * scale)
+                };
+                pos += 2;
+            }
+        }
+    };
+
+    if should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1 {
+        coeffs
+            .par_chunks_exact(nspec2)
+            .zip(out.par_chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    } else {
+        coeffs
+            .chunks_exact(nspec2)
+            .zip(out.chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    }
+    Ok(())
+}
+
+/// Apply the exact OpenIFS forward Laplacian eigenvalue `RLAPDI[n] = -n * (n + 1) / RA^2`
+/// (`0.0` at `n = 0`) to spectral coefficients `(nfld, nspec2)`.
+pub fn apply_laplacian_into<T: FullposFloat>(
+    coeffs: &[T],
+    nfld: usize,
+    trunc: usize,
+    out: &mut [T],
+) -> Result<()> {
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    if coeffs.len() != nfld * nspec2 || out.len() != nfld * nspec2 {
+        return Err(FullposError::dim_mismatch(
+            format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+            format!("in={}, out={}", coeffs.len(), out.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(());
+    }
+
+    let inv_ra2 = 1.0_f64 / (RA * RA);
+    let mut rlapdi = vec![0.0_f64; trunc + 1];
+    for (n, slot) in rlapdi.iter_mut().enumerate().skip(1) {
+        let nf = n as f64;
+        *slot = -(nf * (nf + 1.0_f64)) * inv_ra2;
+    }
+
+    let apply_field = |(src, dst): (&[T], &mut [T])| {
+        let mut pos = 0_usize;
+        for m in 0..=trunc {
+            for n in m..=trunc {
+                let scale = rlapdi[n];
+                dst[pos] = T::from_f64(src[pos].to_f64() * scale);
+                dst[pos + 1] = if m == 0 {
+                    T::ZERO
+                } else {
+                    T::from_f64(src[pos + 1].to_f64() * scale)
+                };
+                pos += 2;
+            }
+        }
+    };
+
+    if should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1 {
+        coeffs
+            .par_chunks_exact(nspec2)
+            .zip(out.par_chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    } else {
+        coeffs
+            .chunks_exact(nspec2)
+            .zip(out.chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    }
+    Ok(())
+}
+
+/// Convert spectral `(vorticity, divergence)` to spectral `(streamfunction, velocity_potential)`
+/// matching OpenIFS `FPUV2KP` (`fpuv2kp.F90:113`):
+/// `\psi_n^m = RLAPIN[n] * \zeta_n^m`, `\chi_n^m = RLAPIN[n] * D_n^m`.
+pub fn fpuv2kp_spectral_into<T: FullposFloat>(
+    vorticity: &[T],
+    divergence: &[T],
+    nfld: usize,
+    trunc: usize,
+    out_psi: &mut [T],
+    out_chi: &mut [T],
+) -> Result<()> {
+    apply_inverse_laplacian_into(vorticity, nfld, trunc, out_psi)?;
+    apply_inverse_laplacian_into(divergence, nfld, trunc, out_chi)?;
+    Ok(())
+}
+
+/// Convert spectral `(vorticity, divergence)` to newly allocated spectral `(psi, chi)`.
+pub fn fpuv2kp_spectral<T: FullposFloat>(
+    vorticity: &[T],
+    divergence: &[T],
+    nfld: usize,
+    trunc: usize,
+) -> Result<(Vec<T>, Vec<T>)> {
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    let mut psi = vec![T::ZERO; nfld * nspec2];
+    let mut chi = vec![T::ZERO; nfld * nspec2];
+    fpuv2kp_spectral_into(vorticity, divergence, nfld, trunc, &mut psi, &mut chi)?;
+    Ok((psi, chi))
+}
+
+/// Output bundle of exact OpenIFS `SPECNORM` / `FPSPNORMS` spectral energy and RMS norms.
+#[derive(Debug, Clone)]
+pub struct SpectralNorms {
+    /// Number of spectral fields.
+    pub nfld: usize,
+    /// Triangular truncation `NSMAX`.
+    pub trunc: usize,
+    /// Total RMS spectral norm per field (`PNORM` in `SPNORM_CTL`), length `nfld`.
+    pub rms: Vec<f64>,
+    /// Total spectral mean-square energy per field (`sum_n energy_by_n`), length `nfld`.
+    pub total_energy: Vec<f64>,
+    /// Per-total-wavenumber `n` spectral energy, flat row-major `(nfld, trunc + 1)`.
+    pub energy_by_n: Vec<f64>,
+    /// Per-total-wavenumber `n` RMS (`sqrt(energy_by_n)`), flat row-major `(nfld, trunc + 1)`.
+    pub rms_by_n: Vec<f64>,
+    /// Per-zonal-wavenumber `m` spectral energy (`PSM` in `SPNORMD`), flat row-major `(nfld, trunc + 1)`.
+    pub energy_by_m: Vec<f64>,
+}
+
+/// Compute exact OpenIFS `ecTrans` `SPECNORM` / `FPSPNORMS` spectral norms in `f64`
+/// (`spnormd_mod.F90:38-53`, `spnorm_ctl_mod.F90:45-58`, `fpspnorms.F90:104`).
+///
+/// Under IFS associated Legendre normalization (`0.5 * integral_{-1}^1 [P_n^m]^2 dmu = 1`),
+/// with default unit metric `metric = None`, `rms^2 == total_energy` equals the global
+/// area-weighted mean square of the synthesized grid-point field (Parseval's theorem).
+pub fn spectral_norms<T: FullposFloat>(
+    coefficients: &[T],
+    nfld: usize,
+    trunc: usize,
+    metric: Option<&[f64]>,
+    zero_below_eps: bool,
+) -> Result<SpectralNorms> {
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    if coefficients.len() != nfld * nspec2 {
+        return Err(FullposError::dim_mismatch(
+            format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+            format!("{} spectral values", coefficients.len()),
+        ));
+    }
+    let stride = trunc + 1;
+    if let Some(met) = metric {
+        if met.len() != stride {
+            return Err(FullposError::dim_mismatch(
+                format!("{stride} metric weights (0..={trunc})"),
+                format!("{} metric weights", met.len()),
+            ));
+        }
+        if met.iter().any(|&v| !v.is_finite() || v < 0.0_f64) {
+            return Err(FullposError::InvalidArgument(
+                "spectral norm metric weights must be finite and non-negative".to_string(),
+            ));
+        }
+    }
+
+    let mut rms = vec![0.0_f64; nfld];
+    let mut total_energy = vec![0.0_f64; nfld];
+    let mut energy_by_n = vec![0.0_f64; nfld * stride];
+    let mut rms_by_n = vec![0.0_f64; nfld * stride];
+    let mut energy_by_m = vec![0.0_f64; nfld * stride];
+
+    if nfld == 0 {
+        return Ok(SpectralNorms {
+            nfld,
+            trunc,
+            rms,
+            total_energy,
+            energy_by_n,
+            rms_by_n,
+            energy_by_m,
+        });
+    }
+
+    let compute_field = |f: usize| -> (f64, f64, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let src = &coefficients[f * nspec2..(f + 1) * nspec2];
+        let mut en = vec![0.0_f64; stride];
+        let mut em = vec![0.0_f64; stride];
+
+        // m = 0 (spnormd_mod.F90 lines 38-44): weight 1.0, real part only.
+        let mut pos = 0_usize;
+        let mut sum_m0 = 0.0_f64;
+        for n in 0..=trunc {
+            let re = src[pos].to_f64();
+            let w = metric.map_or(1.0_f64, |met| met[n]);
+            let contrib = w * re * re;
+            en[n] += contrib;
+            sum_m0 += contrib;
+            pos += 2;
+        }
+        em[0] = sum_m0;
+
+        // m > 0 (spnormd_mod.F90 lines 46-52): factor 2.0 * pmet[n] * (re^2 + im^2).
+        for m in 1..=trunc {
+            let mut sum_m = 0.0_f64;
+            for n in m..=trunc {
+                let re = src[pos].to_f64();
+                let im = src[pos + 1].to_f64();
+                let w = metric.map_or(1.0_f64, |met| met[n]);
+                let contrib = 2.0_f64 * w * (re * re + im * im);
+                en[n] += contrib;
+                sum_m += contrib;
+                pos += 2;
+            }
+            em[m] = sum_m;
+        }
+
+        let tot: f64 = em.iter().sum();
+        let mut r = tot.max(0.0_f64).sqrt();
+        if zero_below_eps && r < f64::EPSILON {
+            r = 0.0_f64;
+        }
+        let rn: Vec<f64> = en
+            .iter()
+            .map(|&v| {
+                let rv = v.max(0.0_f64).sqrt();
+                if zero_below_eps && rv < f64::EPSILON {
+                    0.0_f64
+                } else {
+                    rv
+                }
+            })
+            .collect();
+        (r, tot, en, rn, em)
+    };
+
+    let per_field: Vec<_> = if should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1 {
+        (0..nfld).into_par_iter().map(compute_field).collect()
+    } else {
+        (0..nfld).map(compute_field).collect()
+    };
+
+    for (f, (r, tot, en, rn, em)) in per_field.into_iter().enumerate() {
+        rms[f] = r;
+        total_energy[f] = tot;
+        energy_by_n[f * stride..(f + 1) * stride].copy_from_slice(&en);
+        rms_by_n[f * stride..(f + 1) * stride].copy_from_slice(&rn);
+        energy_by_m[f * stride..(f + 1) * stride].copy_from_slice(&em);
+    }
+
+    Ok(SpectralNorms {
+        nfld,
+        trunc,
+        rms,
+        total_energy,
+        energy_by_n,
+        rms_by_n,
+        energy_by_m,
+    })
+}
+
+/// Optional mutable output slice targets for [`SpectralPlan::helmholtz_decompose_into`].
+///
+/// Only the fields whose slot is `Some(...)` are synthesized, avoiding wasted `LEINV` / `FTINV`
+/// work and memory allocations.
+pub struct HelmholtzOutputs<'a, T: FullposFloat> {
+    /// Grid-point streamfunction `\psi` (`\nabla^2 \psi = \zeta`), shape `(nfld, npoints)`.
+    pub psi: Option<&'a mut [T]>,
+    /// Grid-point velocity potential `\chi` (`\nabla^2 \chi = D`), shape `(nfld, npoints)`.
+    pub chi: Option<&'a mut [T]>,
+    /// Rotational zonal wind `u_rot` (`-\partial_\phi \psi / RA`), shape `(nfld, npoints)`.
+    pub u_rot: Option<&'a mut [T]>,
+    /// Rotational meridional wind `v_rot` (`\partial_\lambda \psi / (RA \cos\phi)`), shape `(nfld, npoints)`.
+    pub v_rot: Option<&'a mut [T]>,
+    /// Divergent zonal wind `u_div` (`\partial_\lambda \chi / (RA \cos\phi)`), shape `(nfld, npoints)`.
+    pub u_div: Option<&'a mut [T]>,
+    /// Divergent meridional wind `v_div` (`\partial_\phi \chi / RA`), shape `(nfld, npoints)`.
+    pub v_div: Option<&'a mut [T]>,
+    /// Grid-point relative vorticity `\zeta` (physical `GM^2 * \zeta_red` when stretched), shape `(nfld, npoints)`.
+    pub vo: Option<&'a mut [T]>,
+    /// Grid-point horizontal divergence `D` (physical `GM^2 * D_red` when stretched), shape `(nfld, npoints)`.
+    pub div: Option<&'a mut [T]>,
+    /// Grid-point kinetic energy `0.5 * (u^2 + v^2)`, shape `(nfld, npoints)`.
+    pub ke: Option<&'a mut [T]>,
+}
+
+/// Scale a `(cnt, npoints)` chunk in-place by `gm^power` (`power = 1` for winds, `2` for vor/div).
+fn scale_chunk_by_gm<T: FullposFloat>(
+    buf: &mut [T],
+    cnt: usize,
+    grid: &GaussianGridSpec,
+    gm: MapFactor<'_>,
+    power: u8,
+) {
+    let npoints = grid.npoints;
+    match gm {
+        MapFactor::Uniform => {}
+        MapFactor::PerLat(gm_lat) => {
+            for field in buf.chunks_exact_mut(npoints).take(cnt) {
+                for (jgl, &nlon) in grid.nloen.iter().enumerate() {
+                    let row_start = grid.row_offsets[jgl];
+                    let g = gm_lat[jgl];
+                    let factor = if power == 2 { g * g } else { g };
+                    for v in &mut field[row_start..row_start + nlon] {
+                        *v = T::from_f64(v.to_f64() * factor);
+                    }
+                }
+            }
+        }
+        MapFactor::PerPoint(gm_pt) => {
+            for field in buf.chunks_exact_mut(npoints).take(cnt) {
+                if power == 2 {
+                    for (v, &g) in field.iter_mut().zip(gm_pt) {
+                        *v = T::from_f64(v.to_f64() * g * g);
+                    }
+                } else {
+                    for (v, &g) in field.iter_mut().zip(gm_pt) {
+                        *v = T::from_f64(v.to_f64() * g);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl SpectralPlan {
+    /// Compute exact global area-weighted RMS `\sqrt{\sum_j (w_j / nloen_j) \sum_i g_{j,i}^2}`
+    /// per field (Gaussian quadrature partner to Parseval's identity in [`spectral_norms`]).
+    pub fn grid_area_rms<T: FullposFloat>(&self, values: &[T], nfld: usize) -> Result<Vec<f64>> {
+        let grid = &self.geometry.grid;
+        let npoints = grid.npoints;
+        if values.len() != nfld * npoints {
+            return Err(FullposError::dim_mismatch(
+                format!("{} grid points ({nfld} x {npoints})", nfld * npoints),
+                format!("{} grid points", values.len()),
+            ));
+        }
+        let mut out = Vec::with_capacity(nfld);
+        for field in values.chunks_exact(npoints) {
+            let mut sum = 0.0_f64;
+            for (jgl, &nlon) in grid.nloen.iter().enumerate() {
+                let row_start = grid.row_offsets[jgl];
+                let ring_w = self.quadrature.weights[jgl] / (nlon as f64);
+                let mut ring_sq = 0.0_f64;
+                for &v in &field[row_start..row_start + nlon] {
+                    let x = v.to_f64();
+                    ring_sq += x * x;
+                }
+                sum += ring_w * ring_sq;
+            }
+            out.push(sum.max(0.0_f64).sqrt());
+        }
+        Ok(out)
+    }
+
+    /// Transform grid-point horizontal wind `(u, v)` `(nfld, npoints)` to spectral
+    /// `(vorticity, divergence)` `(nfld, nspec2)` via `FTDIR -> LDFOU2 -> LEDIR -> UVTVD`.
+    ///
+    /// When `gm` is non-uniform, divides `(u, v)` by `gm` on-the-fly (`u_red = u / gm`)
+    /// matching OpenIFS stretched-sphere reduced-wind transforms (`hpos_dyn.F90`).
+    pub fn uv_to_vordiv_spectral_into<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        nfld: usize,
+        gm: MapFactor<'_>,
+        out_vor: &mut [T],
+        out_div: &mut [T],
+    ) -> Result<()> {
+        let npoints = self.geometry.grid.npoints;
+        let nlat = self.geometry.grid.nlat;
+        let trunc = self.geometry.trunc;
+        let nspec2 = self.geometry.nspec2;
+
+        if u.len() != nfld * npoints || v.len() != nfld * npoints {
+            return Err(FullposError::dim_mismatch(
+                format!("{} wind grid points ({nfld} x {npoints})", nfld * npoints),
+                format!("u={}, v={}", u.len(), v.len()),
+            ));
+        }
+        if out_vor.len() != nfld * nspec2 || out_div.len() != nfld * nspec2 {
+            return Err(FullposError::dim_mismatch(
+                format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+                format!("vor={}, div={}", out_vor.len(), out_div.len()),
+            ));
+        }
+        if nfld == 0 {
+            return Ok(());
+        }
+
+        let pair_chunk = self.choose_field_chunk(nfld, 2);
+        let mut p0 = 0_usize;
+        while p0 < nfld {
+            let p1 = (p0 + pair_chunk).min(nfld);
+            let cnt = p1 - p0;
+            let nfld_uv = 2 * cnt;
+
+            let fourier_u =
+                self.ftdir_chunk_with_inv_gm(&u[p0 * npoints..p1 * npoints], cnt, gm)?;
+            let fourier_v =
+                self.ftdir_chunk_with_inv_gm(&v[p0 * npoints..p1 * npoints], cnt, gm)?;
+
+            let use_par = should_parallelize(
+                nfld_uv
+                    .saturating_mul(nspec2)
+                    .saturating_mul(self.legendre.ndgnh),
+            );
+
+            let compute_m = |m: usize| -> (Vec<f64>, Vec<f64>) {
+                let n_deg = trunc + 1 - m;
+                let std_len = 2 * n_deg;
+                let mut vor_all = vec![0.0_f64; cnt * std_len];
+                let mut div_all = vec![0.0_f64; cnt * std_len];
+                let idglu = self.geometry.ndglu[m];
+                if idglu == 0 {
+                    return (vor_all, div_all);
+                }
+                let isl = self.geometry.lat_starts[m];
+                let n_sym_ext = self.legendre.n_sym_ext(m);
+                let n_asym_ext = self.legendre.n_asym_ext(m);
+                let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
+
+                let mut b_sym = Mat::<f64>::zeros(idglu, kifc);
+                let mut b_asym = Mat::<f64>::zeros(idglu, kifc);
+                for j in 0..idglu {
+                    let jgl_n = isl + j;
+                    let jgl_s = nlat - 1 - jgl_n;
+                    let rw = self.quadrature.racthe[jgl_n] * self.quadrature.weights[jgl_n];
+                    let stride_n = self.geometry.nmen[jgl_n] + 1;
+                    let stride_s = self.geometry.nmen[jgl_s] + 1;
+                    let un = &fourier_u[jgl_n];
+                    let us = &fourier_u[jgl_s];
+                    let vn = &fourier_v[jgl_n];
+                    let vs = &fourier_v[jgl_s];
+
+                    if m == 0 {
+                        for lp in 0..cnt {
+                            let fu = lp;
+                            let fv = cnt + lp;
+                            let unr = un[lp * stride_n].re;
+                            let usr = us[lp * stride_s].re;
+                            let vnr = vn[lp * stride_n].re;
+                            let vsr = vs[lp * stride_s].re;
+                            b_sym[(j, fu)] = (unr + usr) * rw;
+                            b_asym[(j, fu)] = (unr - usr) * rw;
+                            b_sym[(j, fv)] = (vnr + vsr) * rw;
+                            b_asym[(j, fv)] = (vnr - vsr) * rw;
+                        }
+                    } else {
+                        for lp in 0..cnt {
+                            let fu = lp;
+                            let fv = cnt + lp;
+                            let unc = un[lp * stride_n + m];
+                            let usc = us[lp * stride_s + m];
+                            let vnc = vn[lp * stride_n + m];
+                            let vsc = vs[lp * stride_s + m];
+                            b_sym[(j, 2 * fu)] = (unc.re + usc.re) * rw;
+                            b_sym[(j, 2 * fu + 1)] = (unc.im + usc.im) * rw;
+                            b_asym[(j, 2 * fu)] = (unc.re - usc.re) * rw;
+                            b_asym[(j, 2 * fu + 1)] = (unc.im - usc.im) * rw;
+                            b_sym[(j, 2 * fv)] = (vnc.re + vsc.re) * rw;
+                            b_sym[(j, 2 * fv + 1)] = (vnc.im + vsc.im) * rw;
+                            b_asym[(j, 2 * fv)] = (vnc.re - vsc.re) * rw;
+                            b_asym[(j, 2 * fv + 1)] = (vnc.im - vsc.im) * rw;
+                        }
+                    }
+                }
+
+                let mut u_v_sym = Mat::<f64>::zeros(n_sym_ext, kifc);
+                let mut u_v_asym = Mat::<f64>::zeros(n_asym_ext, kifc);
+                matmul(
+                    u_v_sym.as_mut(),
+                    Accum::Replace,
+                    self.legendre.sym_blocks[m].as_ref().transpose(),
+                    b_sym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                matmul(
+                    u_v_asym.as_mut(),
+                    Accum::Replace,
+                    self.legendre.asym_blocks[m].as_ref().transpose(),
+                    b_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+
+                let ext_len = 2 * (trunc + 2 - m);
+                let mut u_m = vec![0.0_f64; ext_len];
+                let mut v_m = vec![0.0_f64; ext_len];
+                for lp in 0..cnt {
+                    let fu = lp;
+                    let fv = cnt + lp;
+                    if m == 0 {
+                        for k in 0..n_sym_ext {
+                            u_m[4 * k] = u_v_sym[(k, fu)];
+                            u_m[4 * k + 1] = 0.0_f64;
+                            v_m[4 * k] = u_v_sym[(k, fv)];
+                            v_m[4 * k + 1] = 0.0_f64;
+                        }
+                        for k in 0..n_asym_ext {
+                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, fu)];
+                            u_m[2 * (2 * k + 1) + 1] = 0.0_f64;
+                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, fv)];
+                            v_m[2 * (2 * k + 1) + 1] = 0.0_f64;
+                        }
+                    } else {
+                        for k in 0..n_sym_ext {
+                            u_m[4 * k] = u_v_sym[(k, 2 * fu)];
+                            u_m[4 * k + 1] = u_v_sym[(k, 2 * fu + 1)];
+                            v_m[4 * k] = u_v_sym[(k, 2 * fv)];
+                            v_m[4 * k + 1] = u_v_sym[(k, 2 * fv + 1)];
+                        }
+                        for k in 0..n_asym_ext {
+                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fu)];
+                            u_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fu + 1)];
+                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fv)];
+                            v_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fv + 1)];
+                        }
+                    }
+                    uvtvd_m(
+                        &self.geometry,
+                        m,
+                        &u_m,
+                        &v_m,
+                        trunc + 1,
+                        &mut vor_all[lp * std_len..(lp + 1) * std_len],
+                        &mut div_all[lp * std_len..(lp + 1) * std_len],
+                    );
+                }
+                (vor_all, div_all)
+            };
+
+            let per_m: Vec<(Vec<f64>, Vec<f64>)> = if use_par {
+                (0..=trunc).into_par_iter().map(compute_m).collect()
+            } else {
+                (0..=trunc).map(compute_m).collect()
+            };
+            drop(fourier_u);
+            drop(fourier_v);
+
+            let vor_chunk = &mut out_vor[p0 * nspec2..p1 * nspec2];
+            let div_chunk = &mut out_div[p0 * nspec2..p1 * nspec2];
+            for lp in 0..cnt {
+                let dst_v = &mut vor_chunk[lp * nspec2..(lp + 1) * nspec2];
+                let dst_d = &mut div_chunk[lp * nspec2..(lp + 1) * nspec2];
+                for m in 0..=trunc {
+                    let std_len = 2 * (trunc + 1 - m);
+                    let m_off = self.geometry.m_offsets[m];
+                    let src_v = &per_m[m].0[lp * std_len..(lp + 1) * std_len];
+                    let src_d = &per_m[m].1[lp * std_len..(lp + 1) * std_len];
+                    for i in 0..std_len {
+                        dst_v[m_off + i] = T::from_f64(src_v[i]);
+                        dst_d[m_off + i] = T::from_f64(src_d[i]);
+                    }
+                }
+            }
+
+            p0 = p1;
+        }
+        Ok(())
+    }
+
+    /// Single-pass bounded-chunk spectral Helmholtz decomposition & `FPUV2KP` gridpoint
+    /// diagnostic kernel (`<= 96 MiB` Fourier scratch, zero intermediate full-3D spectral arrays).
+    ///
+    /// Transforms `(u, v) -> (\zeta, D)` via `UVTVD` (dividing by `gm` on-the-fly if stretched),
+    /// solves `\nabla^2 \psi = \zeta` and `\nabla^2 \chi = D` via `RLAPIN[n] = -RA^2 / (n*(n+1))`,
+    /// and synthesizes ONLY the outputs requested in `out` while the Legendre blocks stay cache-hot!
+    pub fn helmholtz_decompose_into<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        nfld: usize,
+        gm: MapFactor<'_>,
+        mut out: HelmholtzOutputs<'_, T>,
+    ) -> Result<()> {
+        let grid = &self.geometry.grid;
+        let npoints = grid.npoints;
+        let nlat = grid.nlat;
+        let trunc = self.geometry.trunc;
+        let nspec2 = self.geometry.nspec2;
+        let expected = nfld * npoints;
+
+        if u.len() != expected || v.len() != expected {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected} wind grid points ({nfld} x {npoints})"),
+                format!("u={}, v={}", u.len(), v.len()),
+            ));
+        }
+
+        let check_opt = |opt: &Option<&mut [T]>, name: &str| -> Result<()> {
+            if let Some(buf) = opt {
+                if buf.len() != expected {
+                    return Err(FullposError::dim_mismatch(
+                        format!("{expected} grid points for {name}"),
+                        format!("{} points", buf.len()),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check_opt(&out.psi, "psi")?;
+        check_opt(&out.chi, "chi")?;
+        check_opt(&out.u_rot, "u_rot")?;
+        check_opt(&out.v_rot, "v_rot")?;
+        check_opt(&out.u_div, "u_div")?;
+        check_opt(&out.v_div, "v_div")?;
+        check_opt(&out.vo, "vo")?;
+        check_opt(&out.div, "div")?;
+        check_opt(&out.ke, "ke")?;
+
+        if nfld == 0 {
+            return Ok(());
+        }
+
+        // Kinetic energy `KE = 0.5 * (u^2 + v^2)` directly on physical gridpoint wind.
+        if let Some(ke_buf) = out.ke.as_deref_mut() {
+            let compute_ke = |((u_f, v_f), ke_f): ((&[T], &[T]), &mut [T])| {
+                for ((&ui, &vi), dst) in u_f.iter().zip(v_f).zip(ke_f.iter_mut()) {
+                    let uf = ui.to_f64();
+                    let vf = vi.to_f64();
+                    *dst = T::from_f64(0.5_f64 * (uf * uf + vf * vf));
+                }
+            };
+            if should_parallelize(expected) && nfld > 1 {
+                u.par_chunks_exact(npoints)
+                    .zip(v.par_chunks_exact(npoints))
+                    .zip(ke_buf.par_chunks_exact_mut(npoints))
+                    .for_each(compute_ke);
+            } else {
+                u.chunks_exact(npoints)
+                    .zip(v.chunks_exact(npoints))
+                    .zip(ke_buf.chunks_exact_mut(npoints))
+                    .for_each(compute_ke);
+            }
+        }
+
+        // Assign compact slot indices for requested scalar (no FSC) and vector (FSC * racthe) groups.
+        let mut sc_slots = 0_usize;
+        let slot_psi = if out.psi.is_some() {
+            let s = sc_slots;
+            sc_slots += 1;
+            Some(s)
+        } else {
+            None
+        };
+        let slot_chi = if out.chi.is_some() {
+            let s = sc_slots;
+            sc_slots += 1;
+            Some(s)
+        } else {
+            None
+        };
+        let slot_vo = if out.vo.is_some() {
+            let s = sc_slots;
+            sc_slots += 1;
+            Some(s)
+        } else {
+            None
+        };
+        let slot_div = if out.div.is_some() {
+            let s = sc_slots;
+            sc_slots += 1;
+            Some(s)
+        } else {
+            None
+        };
+
+        let mut uv_slots = 0_usize;
+        let need_rot = out.u_rot.is_some() || out.v_rot.is_some();
+        let slot_u_rot = if out.u_rot.is_some() {
+            let s = uv_slots;
+            uv_slots += 1;
+            Some(s)
+        } else {
+            None
+        };
+        let slot_v_rot = if out.v_rot.is_some() {
+            let s = uv_slots;
+            uv_slots += 1;
+            Some(s)
+        } else {
+            None
+        };
+        let need_div = out.u_div.is_some() || out.v_div.is_some();
+        let slot_u_div = if out.u_div.is_some() {
+            let s = uv_slots;
+            uv_slots += 1;
+            Some(s)
+        } else {
+            None
+        };
+        let slot_v_div = if out.v_div.is_some() {
+            let s = uv_slots;
+            uv_slots += 1;
+            Some(s)
+        } else {
+            None
+        };
+
+        let total_out_slots = sc_slots + uv_slots;
+        if total_out_slots == 0 {
+            return Ok(());
+        }
+
+        // Bound Fourier scratch <= 96 MiB accounting for input (2) + active output slots.
+        let pair_chunk = self.choose_field_chunk(nfld, (2 + total_out_slots).max(2));
+        let mut p0 = 0_usize;
+        while p0 < nfld {
+            let p1 = (p0 + pair_chunk).min(nfld);
+            let cnt = p1 - p0;
+            let nfld_uv_in = 2 * cnt;
+            let nfld_sc_out = sc_slots * cnt;
+            let nfld_uv_out = uv_slots * cnt;
+
+            let fourier_u =
+                self.ftdir_chunk_with_inv_gm(&u[p0 * npoints..p1 * npoints], cnt, gm)?;
+            let fourier_v =
+                self.ftdir_chunk_with_inv_gm(&v[p0 * npoints..p1 * npoints], cnt, gm)?;
+
+            let use_par = should_parallelize(
+                (nfld_uv_in + nfld_sc_out + nfld_uv_out)
+                    .saturating_mul(nspec2)
+                    .saturating_mul(self.legendre.ndgnh),
+            );
+
+            // Per-wavenumber fused LEDIR -> UVTVD -> FPUV2KP/VDTUV -> LEINV.
+            let compute_m = |m: usize| -> (Vec<Complex64>, Vec<Complex64>) {
+                let idglu = self.geometry.ndglu[m];
+                if idglu == 0 {
+                    return (Vec::new(), Vec::new());
+                }
+                let isl = self.geometry.lat_starts[m];
+                let n_sym_ext = self.legendre.n_sym_ext(m);
+                let n_asym_ext = self.legendre.n_asym_ext(m);
+                let n_sym_sc = self.legendre.n_sym_scalar(m);
+                let n_asym_sc = self.legendre.n_asym_scalar(m);
+                let kifc_in = if m == 0 { nfld_uv_in } else { 2 * nfld_uv_in };
+
+                // 1. Fold N/S Fourier inputs with racthe * w -> LEDIR (n <= trunc + 1).
+                let mut b_sym = Mat::<f64>::zeros(idglu, kifc_in);
+                let mut b_asym = Mat::<f64>::zeros(idglu, kifc_in);
+                for j in 0..idglu {
+                    let jgl_n = isl + j;
+                    let jgl_s = nlat - 1 - jgl_n;
+                    let rw = self.quadrature.racthe[jgl_n] * self.quadrature.weights[jgl_n];
+                    let stride_n = self.geometry.nmen[jgl_n] + 1;
+                    let stride_s = self.geometry.nmen[jgl_s] + 1;
+                    let un = &fourier_u[jgl_n];
+                    let us = &fourier_u[jgl_s];
+                    let vn = &fourier_v[jgl_n];
+                    let vs = &fourier_v[jgl_s];
+
+                    if m == 0 {
+                        for lp in 0..cnt {
+                            let fu = lp;
+                            let fv = cnt + lp;
+                            let unr = un[lp * stride_n].re;
+                            let usr = us[lp * stride_s].re;
+                            let vnr = vn[lp * stride_n].re;
+                            let vsr = vs[lp * stride_s].re;
+                            b_sym[(j, fu)] = (unr + usr) * rw;
+                            b_asym[(j, fu)] = (unr - usr) * rw;
+                            b_sym[(j, fv)] = (vnr + vsr) * rw;
+                            b_asym[(j, fv)] = (vnr - vsr) * rw;
+                        }
+                    } else {
+                        for lp in 0..cnt {
+                            let fu = lp;
+                            let fv = cnt + lp;
+                            let unc = un[lp * stride_n + m];
+                            let usc = us[lp * stride_s + m];
+                            let vnc = vn[lp * stride_n + m];
+                            let vsc = vs[lp * stride_s + m];
+                            b_sym[(j, 2 * fu)] = (unc.re + usc.re) * rw;
+                            b_sym[(j, 2 * fu + 1)] = (unc.im + usc.im) * rw;
+                            b_asym[(j, 2 * fu)] = (unc.re - usc.re) * rw;
+                            b_asym[(j, 2 * fu + 1)] = (unc.im - usc.im) * rw;
+                            b_sym[(j, 2 * fv)] = (vnc.re + vsc.re) * rw;
+                            b_sym[(j, 2 * fv + 1)] = (vnc.im + vsc.im) * rw;
+                            b_asym[(j, 2 * fv)] = (vnc.re - vsc.re) * rw;
+                            b_asym[(j, 2 * fv + 1)] = (vnc.im - vsc.im) * rw;
+                        }
+                    }
+                }
+
+                let mut u_v_sym = Mat::<f64>::zeros(n_sym_ext, kifc_in);
+                let mut u_v_asym = Mat::<f64>::zeros(n_asym_ext, kifc_in);
+                matmul(
+                    u_v_sym.as_mut(),
+                    Accum::Replace,
+                    self.legendre.sym_blocks[m].as_ref().transpose(),
+                    b_sym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                matmul(
+                    u_v_asym.as_mut(),
+                    Accum::Replace,
+                    self.legendre.asym_blocks[m].as_ref().transpose(),
+                    b_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+
+                // 2. UVTVD -> pack requested scalar & vector spectral outputs.
+                let ext_len = 2 * (trunc + 2 - m);
+                let std_len = 2 * (trunc + 1 - m);
+                let mut u_m = vec![0.0_f64; ext_len];
+                let mut v_m = vec![0.0_f64; ext_len];
+                let mut vor_m = vec![0.0_f64; std_len];
+                let mut div_m = vec![0.0_f64; std_len];
+                let zero_m = vec![0.0_f64; std_len];
+                let mut u_tmp = if uv_slots > 0 {
+                    vec![0.0_f64; ext_len]
+                } else {
+                    Vec::new()
+                };
+                let mut v_tmp = if uv_slots > 0 {
+                    vec![0.0_f64; ext_len]
+                } else {
+                    Vec::new()
+                };
+
+                let kifc_sc = if m == 0 { nfld_sc_out } else { 2 * nfld_sc_out };
+                let kifc_uv = if m == 0 { nfld_uv_out } else { 2 * nfld_uv_out };
+                let mut sc_sym = if sc_slots > 0 {
+                    Mat::<f64>::zeros(n_sym_sc, kifc_sc)
+                } else {
+                    Mat::<f64>::zeros(0, 0)
+                };
+                let mut sc_asym = if sc_slots > 0 && n_asym_sc > 0 {
+                    Mat::<f64>::zeros(n_asym_sc, kifc_sc)
+                } else {
+                    Mat::<f64>::zeros(0, 0)
+                };
+                let mut uv_sym = if uv_slots > 0 {
+                    Mat::<f64>::zeros(n_sym_ext, kifc_uv)
+                } else {
+                    Mat::<f64>::zeros(0, 0)
+                };
+                let mut uv_asym = if uv_slots > 0 {
+                    Mat::<f64>::zeros(n_asym_ext, kifc_uv)
+                } else {
+                    Mat::<f64>::zeros(0, 0)
+                };
+
+                for lp in 0..cnt {
+                    let fu = lp;
+                    let fv = cnt + lp;
+                    if m == 0 {
+                        for k in 0..n_sym_ext {
+                            u_m[4 * k] = u_v_sym[(k, fu)];
+                            u_m[4 * k + 1] = 0.0_f64;
+                            v_m[4 * k] = u_v_sym[(k, fv)];
+                            v_m[4 * k + 1] = 0.0_f64;
+                        }
+                        for k in 0..n_asym_ext {
+                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, fu)];
+                            u_m[2 * (2 * k + 1) + 1] = 0.0_f64;
+                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, fv)];
+                            v_m[2 * (2 * k + 1) + 1] = 0.0_f64;
+                        }
+                    } else {
+                        for k in 0..n_sym_ext {
+                            u_m[4 * k] = u_v_sym[(k, 2 * fu)];
+                            u_m[4 * k + 1] = u_v_sym[(k, 2 * fu + 1)];
+                            v_m[4 * k] = u_v_sym[(k, 2 * fv)];
+                            v_m[4 * k + 1] = u_v_sym[(k, 2 * fv + 1)];
+                        }
+                        for k in 0..n_asym_ext {
+                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fu)];
+                            u_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fu + 1)];
+                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fv)];
+                            v_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fv + 1)];
+                        }
+                    }
+
+                    uvtvd_m(
+                        &self.geometry,
+                        m,
+                        &u_m,
+                        &v_m,
+                        trunc + 1,
+                        &mut vor_m,
+                        &mut div_m,
+                    );
+
+                    // Pack scalar outputs (`psi`, `chi`, `vo`, `div`).
+                    let mut pack_scalar = |slot: usize, coeffs: &[f64], apply_rlapin: bool| {
+                        let f_slot = slot * cnt + lp;
+                        if m == 0 {
+                            for k in 0..n_sym_sc {
+                                let n = 2 * k;
+                                let s = if apply_rlapin {
+                                    self.geometry.rlapin[n]
+                                } else {
+                                    1.0_f64
+                                };
+                                sc_sym[(k, f_slot)] = coeffs[4 * k] * s;
+                            }
+                            for k in 0..n_asym_sc {
+                                let n = 2 * k + 1;
+                                let s = if apply_rlapin {
+                                    self.geometry.rlapin[n]
+                                } else {
+                                    1.0_f64
+                                };
+                                sc_asym[(k, f_slot)] = coeffs[2 * (2 * k + 1)] * s;
+                            }
+                        } else {
+                            for k in 0..n_sym_sc {
+                                let n = m + 2 * k;
+                                let s = if apply_rlapin {
+                                    self.geometry.rlapin[n]
+                                } else {
+                                    1.0_f64
+                                };
+                                sc_sym[(k, 2 * f_slot)] = coeffs[4 * k] * s;
+                                sc_sym[(k, 2 * f_slot + 1)] = coeffs[4 * k + 1] * s;
+                            }
+                            for k in 0..n_asym_sc {
+                                let n = m + 1 + 2 * k;
+                                let s = if apply_rlapin {
+                                    self.geometry.rlapin[n]
+                                } else {
+                                    1.0_f64
+                                };
+                                sc_asym[(k, 2 * f_slot)] = coeffs[2 * (2 * k + 1)] * s;
+                                sc_asym[(k, 2 * f_slot + 1)] = coeffs[2 * (2 * k + 1) + 1] * s;
+                            }
+                        }
+                    };
+
+                    if let Some(s) = slot_psi {
+                        pack_scalar(s, &vor_m, true);
+                    }
+                    if let Some(s) = slot_chi {
+                        pack_scalar(s, &div_m, true);
+                    }
+                    if let Some(s) = slot_vo {
+                        pack_scalar(s, &vor_m, false);
+                    }
+                    if let Some(s) = slot_div {
+                        pack_scalar(s, &div_m, false);
+                    }
+
+                    // Pack rotational wind `(u_rot, v_rot)` via `VDTUV(vor, 0)`.
+                    let mut pack_ext_wind = |slot: usize, vec_m: &[f64]| {
+                        let f_slot = slot * cnt + lp;
+                        if m == 0 {
+                            for k in 0..n_sym_ext {
+                                uv_sym[(k, f_slot)] = vec_m[4 * k];
+                            }
+                            for k in 0..n_asym_ext {
+                                uv_asym[(k, f_slot)] = vec_m[2 * (2 * k + 1)];
+                            }
+                        } else {
+                            for k in 0..n_sym_ext {
+                                uv_sym[(k, 2 * f_slot)] = vec_m[4 * k];
+                                uv_sym[(k, 2 * f_slot + 1)] = vec_m[4 * k + 1];
+                            }
+                            for k in 0..n_asym_ext {
+                                uv_asym[(k, 2 * f_slot)] = vec_m[2 * (2 * k + 1)];
+                                uv_asym[(k, 2 * f_slot + 1)] = vec_m[2 * (2 * k + 1) + 1];
+                            }
+                        }
+                    };
+
+                    if need_rot {
+                        vdtuv_m(
+                            &self.geometry,
+                            m,
+                            &vor_m,
+                            &zero_m,
+                            &mut u_tmp,
+                            &mut v_tmp,
+                            trunc + 1,
+                        );
+                        if let Some(s) = slot_u_rot {
+                            pack_ext_wind(s, &u_tmp);
+                        }
+                        if let Some(s) = slot_v_rot {
+                            pack_ext_wind(s, &v_tmp);
+                        }
+                    }
+
+                    // Pack divergent wind `(u_div, v_div)` via `VDTUV(0, div)`.
+                    if need_div {
+                        vdtuv_m(
+                            &self.geometry,
+                            m,
+                            &zero_m,
+                            &div_m,
+                            &mut u_tmp,
+                            &mut v_tmp,
+                            trunc + 1,
+                        );
+                        if let Some(s) = slot_u_div {
+                            pack_ext_wind(s, &u_tmp);
+                        }
+                        if let Some(s) = slot_v_div {
+                            pack_ext_wind(s, &v_tmp);
+                        }
+                    }
+                }
+
+                // 3. Inverse Legendre DGEMMs while `sym_blocks[m]` / `asym_blocks[m]` stay hot.
+                let fourier_sc = if sc_slots > 0 {
+                    let mut c_sym = Mat::<f64>::zeros(idglu, kifc_sc);
+                    let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym_sc);
+                    matmul(
+                        c_sym.as_mut(),
+                        Accum::Replace,
+                        p_sym,
+                        sc_sym.as_ref(),
+                        1.0_f64,
+                        Par::Seq,
+                    );
+                    let mut c_asym = Mat::<f64>::zeros(idglu, kifc_sc);
+                    if n_asym_sc > 0 {
+                        let p_asym = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym_sc);
+                        matmul(
+                            c_asym.as_mut(),
+                            Accum::Replace,
+                            p_asym,
+                            sc_asym.as_ref(),
+                            1.0_f64,
+                            Par::Seq,
+                        );
+                    }
+                    let mut fm = vec![Complex64::new(0.0_f64, 0.0_f64); nfld_sc_out * 2 * idglu];
+                    for f in 0..nfld_sc_out {
+                        let nh_base = f * 2 * idglu;
+                        let sh_base = nh_base + idglu;
+                        if m == 0 {
+                            for j in 0..idglu {
+                                let s = c_sym[(j, f)];
+                                let a = c_asym[(j, f)];
+                                fm[nh_base + j] = Complex64::new(s + a, 0.0_f64);
+                                fm[sh_base + j] = Complex64::new(s - a, 0.0_f64);
+                            }
+                        } else {
+                            for j in 0..idglu {
+                                let sr = c_sym[(j, 2 * f)];
+                                let si = c_sym[(j, 2 * f + 1)];
+                                let ar = c_asym[(j, 2 * f)];
+                                let ai = c_asym[(j, 2 * f + 1)];
+                                fm[nh_base + j] = Complex64::new(sr + ar, si + ai);
+                                fm[sh_base + j] = Complex64::new(sr - ar, si - ai);
+                            }
+                        }
+                    }
+                    fm
+                } else {
+                    Vec::new()
+                };
+
+                let fourier_uv = if uv_slots > 0 {
+                    let mut c_sym = Mat::<f64>::zeros(idglu, kifc_uv);
+                    let mut c_asym = Mat::<f64>::zeros(idglu, kifc_uv);
+                    matmul(
+                        c_sym.as_mut(),
+                        Accum::Replace,
+                        self.legendre.sym_blocks[m].as_ref(),
+                        uv_sym.as_ref(),
+                        1.0_f64,
+                        Par::Seq,
+                    );
+                    matmul(
+                        c_asym.as_mut(),
+                        Accum::Replace,
+                        self.legendre.asym_blocks[m].as_ref(),
+                        uv_asym.as_ref(),
+                        1.0_f64,
+                        Par::Seq,
+                    );
+                    let mut fm = vec![Complex64::new(0.0_f64, 0.0_f64); nfld_uv_out * 2 * idglu];
+                    for f in 0..nfld_uv_out {
+                        let nh_base = f * 2 * idglu;
+                        let sh_base = nh_base + idglu;
+                        if m == 0 {
+                            for j in 0..idglu {
+                                let s = c_sym[(j, f)];
+                                let a = c_asym[(j, f)];
+                                fm[nh_base + j] = Complex64::new(s + a, 0.0_f64);
+                                fm[sh_base + j] = Complex64::new(s - a, 0.0_f64);
+                            }
+                        } else {
+                            for j in 0..idglu {
+                                let sr = c_sym[(j, 2 * f)];
+                                let si = c_sym[(j, 2 * f + 1)];
+                                let ar = c_asym[(j, 2 * f)];
+                                let ai = c_asym[(j, 2 * f + 1)];
+                                fm[nh_base + j] = Complex64::new(sr + ar, si + ai);
+                                fm[sh_base + j] = Complex64::new(sr - ar, si - ai);
+                            }
+                        }
+                    }
+                    fm
+                } else {
+                    Vec::new()
+                };
+
+                (fourier_sc, fourier_uv)
+            };
+
+            let per_m: Vec<(Vec<Complex64>, Vec<Complex64>)> = if use_par {
+                (0..=trunc).into_par_iter().map(compute_m).collect()
+            } else {
+                (0..=trunc).map(compute_m).collect()
+            };
+            drop(fourier_u);
+            drop(fourier_v);
+
+            let (fourier_sc_by_m, fourier_uv_by_m): (Vec<Vec<Complex64>>, Vec<Vec<Complex64>>) =
+                per_m.into_iter().unzip();
+
+            let range = p0 * npoints..p1 * npoints;
+
+            if let (Some(s), Some(buf)) = (slot_psi, out.psi.as_deref_mut()) {
+                self.ftinv_from_m_chunk(
+                    &fourier_sc_by_m,
+                    s * cnt,
+                    cnt,
+                    FscMode::None,
+                    &mut buf[range.clone()],
+                )?;
+            }
+            if let (Some(s), Some(buf)) = (slot_chi, out.chi.as_deref_mut()) {
+                self.ftinv_from_m_chunk(
+                    &fourier_sc_by_m,
+                    s * cnt,
+                    cnt,
+                    FscMode::None,
+                    &mut buf[range.clone()],
+                )?;
+            }
+            if let (Some(s), Some(buf)) = (slot_vo, out.vo.as_deref_mut()) {
+                let slice = &mut buf[range.clone()];
+                self.ftinv_from_m_chunk(&fourier_sc_by_m, s * cnt, cnt, FscMode::None, slice)?;
+                scale_chunk_by_gm(slice, cnt, grid, gm, 2);
+            }
+            if let (Some(s), Some(buf)) = (slot_div, out.div.as_deref_mut()) {
+                let slice = &mut buf[range.clone()];
+                self.ftinv_from_m_chunk(&fourier_sc_by_m, s * cnt, cnt, FscMode::None, slice)?;
+                scale_chunk_by_gm(slice, cnt, grid, gm, 2);
+            }
+            if let (Some(s), Some(buf)) = (slot_u_rot, out.u_rot.as_deref_mut()) {
+                let slice = &mut buf[range.clone()];
+                self.ftinv_from_m_chunk(
+                    &fourier_uv_by_m,
+                    s * cnt,
+                    cnt,
+                    FscMode::ScaleRacthe,
+                    slice,
+                )?;
+                scale_chunk_by_gm(slice, cnt, grid, gm, 1);
+            }
+            if let (Some(s), Some(buf)) = (slot_v_rot, out.v_rot.as_deref_mut()) {
+                let slice = &mut buf[range.clone()];
+                self.ftinv_from_m_chunk(
+                    &fourier_uv_by_m,
+                    s * cnt,
+                    cnt,
+                    FscMode::ScaleRacthe,
+                    slice,
+                )?;
+                scale_chunk_by_gm(slice, cnt, grid, gm, 1);
+            }
+            if let (Some(s), Some(buf)) = (slot_u_div, out.u_div.as_deref_mut()) {
+                let slice = &mut buf[range.clone()];
+                self.ftinv_from_m_chunk(
+                    &fourier_uv_by_m,
+                    s * cnt,
+                    cnt,
+                    FscMode::ScaleRacthe,
+                    slice,
+                )?;
+                scale_chunk_by_gm(slice, cnt, grid, gm, 1);
+            }
+            if let (Some(s), Some(buf)) = (slot_v_div, out.v_div.as_deref_mut()) {
+                let slice = &mut buf[range.clone()];
+                self.ftinv_from_m_chunk(
+                    &fourier_uv_by_m,
+                    s * cnt,
+                    cnt,
+                    FscMode::ScaleRacthe,
+                    slice,
+                )?;
+                scale_chunk_by_gm(slice, cnt, grid, gm, 1);
+            }
+
+            p0 = p1;
+        }
+
+        Ok(())
+    }
+
+    /// Single-pass grid-point streamfunction and velocity potential `(psi, chi)` from `(u, v)`.
+    pub fn streamfunction_velocity_potential_into<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        nfld: usize,
+        gm: MapFactor<'_>,
+        out_psi: &mut [T],
+        out_chi: &mut [T],
+    ) -> Result<()> {
+        self.helmholtz_decompose_into(
+            u,
+            v,
+            nfld,
+            gm,
+            HelmholtzOutputs {
+                psi: Some(out_psi),
+                chi: Some(out_chi),
+                u_rot: None,
+                v_rot: None,
+                u_div: None,
+                v_div: None,
+                vo: None,
+                div: None,
+                ke: None,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::PI;
+
+    use super::*;
+
+    fn synthetic_bandlimited_vordiv(trunc: usize, nfld: usize) -> (Vec<f64>, Vec<f64>) {
+        let nspec2 = nspec2_for_truncation(trunc).unwrap();
+        let mut vor = vec![0.0_f64; nfld * nspec2];
+        let mut div = vec![0.0_f64; nfld * nspec2];
+        for f in 0..nfld {
+            let mut pos = 0_usize;
+            for m in 0..=trunc {
+                for n in m..=trunc {
+                    if n >= 1 {
+                        let scale = 1.0e-5 / ((n as f64) * (n as f64) + 1.0);
+                        let phase = (f as f64 + 1.0) * 0.73 + (m as f64) * 0.41 + (n as f64) * 0.19;
+                        vor[f * nspec2 + pos] = scale * phase.sin();
+                        div[f * nspec2 + pos] = 0.6 * scale * (1.3 * phase).cos();
+                        if m > 0 {
+                            vor[f * nspec2 + pos + 1] = scale * (0.9 * phase).cos();
+                            div[f * nspec2 + pos + 1] = 0.6 * scale * (1.1 * phase).sin();
+                        }
+                    }
+                    pos += 2;
+                }
+            }
+        }
+        (vor, div)
+    }
+
+    #[test]
+    fn helmholtz_identity_and_pure_modes_exact_on_regular_and_octahedral() {
+        let cases = [
+            (GaussianGridSpec::regular(32, 64).unwrap(), 15_usize),
+            (GaussianGridSpec::octahedral(32).unwrap(), 15_usize),
+            (GaussianGridSpec::octahedral(64).unwrap(), 31_usize),
+        ];
+
+        for (grid, trunc) in cases {
+            let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+            let npoints = grid.npoints;
+            let nspec2 = plan.geometry.nspec2;
+            let nfld = 3_usize;
+            let (vor_spec, div_spec) = synthetic_bandlimited_vordiv(trunc, nfld);
+            let uv = plan.vordiv_synthesis(&vor_spec, &div_spec, nfld).unwrap();
+            let u = &uv[..nfld * npoints];
+            let v = &uv[nfld * npoints..];
+
+            let mut psi = vec![0.0_f64; nfld * npoints];
+            let mut chi = vec![0.0_f64; nfld * npoints];
+            let mut u_rot = vec![0.0_f64; nfld * npoints];
+            let mut v_rot = vec![0.0_f64; nfld * npoints];
+            let mut u_div = vec![0.0_f64; nfld * npoints];
+            let mut v_div = vec![0.0_f64; nfld * npoints];
+            let mut vo = vec![0.0_f64; nfld * npoints];
+            let mut div = vec![0.0_f64; nfld * npoints];
+            let mut ke = vec![0.0_f64; nfld * npoints];
+
+            plan.helmholtz_decompose_into(
+                u,
+                v,
+                nfld,
+                MapFactor::Uniform,
+                HelmholtzOutputs {
+                    psi: Some(&mut psi),
+                    chi: Some(&mut chi),
+                    u_rot: Some(&mut u_rot),
+                    v_rot: Some(&mut v_rot),
+                    u_div: Some(&mut u_div),
+                    v_div: Some(&mut v_div),
+                    vo: Some(&mut vo),
+                    div: Some(&mut div),
+                    ke: Some(&mut ke),
+                },
+            )
+            .unwrap();
+
+            // 1. Exact Helmholtz identity: u_rot + u_div == u, v_rot + v_div == v (< 1e-12 rel).
+            let max_u = u.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            let max_v = v.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            let err_u = u
+                .iter()
+                .zip(u_rot.iter().zip(&u_div))
+                .map(|(&ui, (&ur, &ud))| (ui - (ur + ud)).abs())
+                .fold(0.0_f64, f64::max);
+            let err_v = v
+                .iter()
+                .zip(v_rot.iter().zip(&v_div))
+                .map(|(&vi, (&vr, &vd))| (vi - (vr + vd)).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                err_u / max_u < 1e-12 && err_v / max_v < 1e-12,
+                "npoints={npoints} T{trunc}: rel err_u={:e}, err_v={:e}",
+                err_u / max_u,
+                err_v / max_v
+            );
+
+            // 2. Compare psi & chi against direct fpuv2kp_spectral -> synthesis (< 1e-12 rel).
+            let (psi_s, chi_s) = fpuv2kp_spectral(&vor_spec, &div_spec, nfld, trunc).unwrap();
+            let psi_ref = plan.synthesis(&psi_s, nfld).unwrap();
+            let chi_ref = plan.synthesis(&chi_s, nfld).unwrap();
+            let max_psi = psi_ref.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            let max_chi = chi_ref.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            let err_psi = psi
+                .iter()
+                .zip(&psi_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let err_chi = chi
+                .iter()
+                .zip(&chi_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                err_psi / max_psi < 1e-12 && err_chi / max_chi < 1e-12,
+                "npoints={npoints}: rel psi={:e}, chi={:e}",
+                err_psi / max_psi,
+                err_chi / max_chi
+            );
+
+            // 3. Kinetic energy exact identity.
+            let err_ke = ke
+                .iter()
+                .zip(u.iter().zip(v))
+                .map(|(&k, (&ui, &vi))| (k - 0.5 * (ui * ui + vi * vi)).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(err_ke < 1e-14);
+
+            // 4. Pure rotational wind has chi == 0, div == 0, u_div == 0, v_div == 0 (< 1e-12).
+            let zero_spec = vec![0.0_f64; nfld * nspec2];
+            let uv_pure_rot = plan.vordiv_synthesis(&vor_spec, &zero_spec, nfld).unwrap();
+            let mut pr_chi = vec![0.0_f64; nfld * npoints];
+            let mut pr_div = vec![0.0_f64; nfld * npoints];
+            let mut pr_udiv = vec![0.0_f64; nfld * npoints];
+            let mut pr_vdiv = vec![0.0_f64; nfld * npoints];
+            plan.helmholtz_decompose_into(
+                &uv_pure_rot[..nfld * npoints],
+                &uv_pure_rot[nfld * npoints..],
+                nfld,
+                MapFactor::Uniform,
+                HelmholtzOutputs {
+                    psi: None,
+                    chi: Some(&mut pr_chi),
+                    u_rot: None,
+                    v_rot: None,
+                    u_div: Some(&mut pr_udiv),
+                    v_div: Some(&mut pr_vdiv),
+                    vo: None,
+                    div: Some(&mut pr_div),
+                    ke: None,
+                },
+            )
+            .unwrap();
+            assert!(pr_udiv.iter().map(|x| x.abs()).fold(0.0, f64::max) / max_u < 1e-12);
+            assert!(pr_vdiv.iter().map(|x| x.abs()).fold(0.0, f64::max) / max_v < 1e-12);
+            assert!(pr_chi.iter().map(|x| x.abs()).fold(0.0, f64::max) / max_psi < 1e-12);
+            assert!(pr_div.iter().map(|x| x.abs()).fold(0.0, f64::max) < 1e-16);
+
+            // 5. Pure divergent wind has psi == 0, vo == 0, u_rot == 0, v_rot == 0 (< 1e-12).
+            let uv_pure_div = plan.vordiv_synthesis(&zero_spec, &div_spec, nfld).unwrap();
+            let mut pd_psi = vec![0.0_f64; nfld * npoints];
+            let mut pd_vo = vec![0.0_f64; nfld * npoints];
+            let mut pd_urot = vec![0.0_f64; nfld * npoints];
+            let mut pd_vrot = vec![0.0_f64; nfld * npoints];
+            plan.helmholtz_decompose_into(
+                &uv_pure_div[..nfld * npoints],
+                &uv_pure_div[nfld * npoints..],
+                nfld,
+                MapFactor::Uniform,
+                HelmholtzOutputs {
+                    psi: Some(&mut pd_psi),
+                    chi: None,
+                    u_rot: Some(&mut pd_urot),
+                    v_rot: Some(&mut pd_vrot),
+                    u_div: None,
+                    v_div: None,
+                    vo: Some(&mut pd_vo),
+                    div: None,
+                    ke: None,
+                },
+            )
+            .unwrap();
+            assert!(pd_urot.iter().map(|x| x.abs()).fold(0.0, f64::max) / max_u < 1e-12);
+            assert!(pd_vrot.iter().map(|x| x.abs()).fold(0.0, f64::max) / max_v < 1e-12);
+            assert!(pd_psi.iter().map(|x| x.abs()).fold(0.0, f64::max) / max_chi < 1e-12);
+            assert!(pd_vo.iter().map(|x| x.abs()).fold(0.0, f64::max) < 1e-16);
+        }
+    }
+
+    #[test]
+    fn analytic_solid_body_rotation_and_dipole_potentials_match_to_1e_13() {
+        let grid = GaussianGridSpec::regular(32, 64).unwrap();
+        let plan = SpectralPlan::build(grid.clone(), 15).unwrap();
+        let npoints = grid.npoints;
+        let u0 = 25.0_f64;
+        let chi0 = 1.5e7_f64;
+
+        // Combined solid-body rotation (psi = -u0 * RA * sin(lat)) + meridional dipole (chi = chi0 * sin(lat)):
+        // u = u0 * cos(lat), v = (chi0 / RA) * cos(lat)
+        let mut u = Vec::with_capacity(npoints);
+        let mut v = Vec::with_capacity(npoints);
+        let mut expected_psi = Vec::with_capacity(npoints);
+        let mut expected_chi = Vec::with_capacity(npoints);
+        let mut expected_vo = Vec::with_capacity(npoints);
+        let mut expected_div = Vec::with_capacity(npoints);
+        for (jgl, &nlon) in grid.nloen.iter().enumerate() {
+            let mu = plan.quadrature.mu[jgl];
+            let cos_lat = (1.0 - mu * mu).sqrt();
+            for _ in 0..nlon {
+                u.push(u0 * cos_lat);
+                v.push((chi0 / RA) * cos_lat);
+                expected_psi.push(-u0 * RA * mu);
+                expected_chi.push(chi0 * mu);
+                expected_vo.push(2.0 * u0 * mu / RA);
+                expected_div.push(-2.0 * chi0 * mu / (RA * RA));
+            }
+        }
+
+        let mut psi = vec![0.0_f64; npoints];
+        let mut chi = vec![0.0_f64; npoints];
+        let mut u_rot = vec![0.0_f64; npoints];
+        let mut v_rot = vec![0.0_f64; npoints];
+        let mut u_div = vec![0.0_f64; npoints];
+        let mut v_div = vec![0.0_f64; npoints];
+        let mut vo = vec![0.0_f64; npoints];
+        let mut div = vec![0.0_f64; npoints];
+
+        plan.helmholtz_decompose_into(
+            &u,
+            &v,
+            1,
+            MapFactor::Uniform,
+            HelmholtzOutputs {
+                psi: Some(&mut psi),
+                chi: Some(&mut chi),
+                u_rot: Some(&mut u_rot),
+                v_rot: Some(&mut v_rot),
+                u_div: Some(&mut u_div),
+                v_div: Some(&mut v_div),
+                vo: Some(&mut vo),
+                div: Some(&mut div),
+                ke: None,
+            },
+        )
+        .unwrap();
+
+        let rel_err = |got: &[f64], exp: &[f64]| {
+            let scale = exp.iter().map(|x| x.abs()).fold(0.0_f64, f64::max).max(1.0);
+            got.iter()
+                .zip(exp)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max)
+                / scale
+        };
+
+        assert!(rel_err(&psi, &expected_psi) < 1e-13);
+        assert!(rel_err(&chi, &expected_chi) < 1e-13);
+        assert!(rel_err(&u_rot, &u) < 1e-13);
+        assert!(v_rot.iter().map(|x| x.abs()).fold(0.0, f64::max) < 1e-13);
+        assert!(u_div.iter().map(|x| x.abs()).fold(0.0, f64::max) < 1e-13);
+        assert!(rel_err(&v_div, &v) < 1e-13);
+        assert!(rel_err(&vo, &expected_vo) < 1e-13);
+        assert!(rel_err(&div, &expected_div) < 1e-13);
+    }
+
+    #[test]
+    fn stretched_map_factor_helmholtz_preserves_identity_and_physical_scaling() {
+        let grid = GaussianGridSpec::regular(32, 64).unwrap();
+        let plan = SpectralPlan::build(grid.clone(), 15).unwrap();
+        let npoints = grid.npoints;
+        let gm_lat = stretched_map_factor_per_lat(&plan.quadrature, 1.8).unwrap();
+        let gm_grid = stretched_map_factor_grid(&plan.quadrature, &grid, 1.8).unwrap();
+
+        // Construct reduced band-limited wind `(u_red, v_red)` and physical wind `(gm * u_red, gm * v_red)`.
+        let (vor_red_spec, div_red_spec) = synthetic_bandlimited_vordiv(15, 2);
+        let uv_red = plan
+            .vordiv_synthesis(&vor_red_spec, &div_red_spec, 2)
+            .unwrap();
+        let mut u_phys = vec![0.0_f64; 2 * npoints];
+        let mut v_phys = vec![0.0_f64; 2 * npoints];
+        for f in 0..2 {
+            for i in 0..npoints {
+                u_phys[f * npoints + i] = uv_red[f * npoints + i] * gm_grid[i];
+                v_phys[f * npoints + i] = uv_red[(2 + f) * npoints + i] * gm_grid[i];
+            }
+        }
+
+        let mut psi = vec![0.0_f64; 2 * npoints];
+        let mut chi = vec![0.0_f64; 2 * npoints];
+        let mut u_rot = vec![0.0_f64; 2 * npoints];
+        let mut v_rot = vec![0.0_f64; 2 * npoints];
+        let mut u_div = vec![0.0_f64; 2 * npoints];
+        let mut v_div = vec![0.0_f64; 2 * npoints];
+        let mut vo_phys = vec![0.0_f64; 2 * npoints];
+        let mut div_phys = vec![0.0_f64; 2 * npoints];
+
+        plan.helmholtz_decompose_into(
+            &u_phys,
+            &v_phys,
+            2,
+            MapFactor::PerLat(&gm_lat),
+            HelmholtzOutputs {
+                psi: Some(&mut psi),
+                chi: Some(&mut chi),
+                u_rot: Some(&mut u_rot),
+                v_rot: Some(&mut v_rot),
+                u_div: Some(&mut u_div),
+                v_div: Some(&mut v_div),
+                vo: Some(&mut vo_phys),
+                div: Some(&mut div_phys),
+                ke: None,
+            },
+        )
+        .unwrap();
+
+        // u_rot + u_div == u_phys, v_rot + v_div == v_phys, and vo_phys == gm^2 * vo_red.
+        let max_u = u_phys.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        let err_u = u_phys
+            .iter()
+            .zip(u_rot.iter().zip(&u_div))
+            .map(|(&u, (&ur, &ud))| (u - (ur + ud)).abs())
+            .fold(0.0_f64, f64::max);
+        let err_v = v_phys
+            .iter()
+            .zip(v_rot.iter().zip(&v_div))
+            .map(|(&v, (&vr, &vd))| (v - (vr + vd)).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(err_u / max_u < 1e-13 && err_v / max_u < 1e-13);
+
+        let vo_red_grid = plan.synthesis(&vor_red_spec, 2).unwrap();
+        let max_vo = vo_phys.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        let mut err_vo = 0.0_f64;
+        for f in 0..2 {
+            for i in 0..npoints {
+                let expected = vo_red_grid[f * npoints + i] * gm_grid[i] * gm_grid[i];
+                err_vo = err_vo.max((vo_phys[f * npoints + i] - expected).abs());
+            }
+        }
+        assert!(err_vo / max_vo < 1e-13);
+    }
+
+    #[test]
+    fn spectral_norms_satisfy_parseval_and_ke_identities() {
+        let grid = GaussianGridSpec::regular(32, 64).unwrap();
+        let trunc = 15_usize;
+        let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+        let nspec2 = plan.geometry.nspec2;
+        let nfld = 3_usize;
+
+        // 1. Scalar Parseval identity: spec_rms == grid_area_rms (< 1e-13).
+        let mut coeffs = vec![0.0_f64; nfld * nspec2];
+        for f in 0..nfld {
+            let mut pos = 0_usize;
+            for m in 0..=trunc {
+                for n in m..=trunc {
+                    let arg = 0.27 * (n as f64) + 0.53 * (m as f64) + (f as f64 + 1.0) * PI * 0.2;
+                    coeffs[f * nspec2 + pos] = arg.cos() / ((n + 1) as f64);
+                    if m > 0 {
+                        coeffs[f * nspec2 + pos + 1] = arg.sin() / ((n + 1) as f64);
+                    }
+                    pos += 2;
+                }
+            }
+        }
+
+        let grid_vals = plan.synthesis(&coeffs, nfld).unwrap();
+        let gp_rms = plan.grid_area_rms(&grid_vals, nfld).unwrap();
+        let norms = spectral_norms(&coeffs, nfld, trunc, None, false).unwrap();
+
+        for f in 0..nfld {
+            assert!(
+                (norms.rms[f] - gp_rms[f]).abs() / gp_rms[f] < 1e-13,
+                "field {f}: spec_rms={}, gp_rms={}",
+                norms.rms[f],
+                gp_rms[f]
+            );
+            let sum_n: f64 = norms.energy_by_n[f * (trunc + 1)..(f + 1) * (trunc + 1)]
+                .iter()
+                .sum();
+            let sum_m: f64 = norms.energy_by_m[f * (trunc + 1)..(f + 1) * (trunc + 1)]
+                .iter()
+                .sum();
+            assert!((sum_n - norms.total_energy[f]).abs() < 1e-14);
+            assert!((sum_m - norms.total_energy[f]).abs() < 1e-14);
+        }
+
+        // 2. Kinetic energy spectral norm via metric `-rlapin[n]` == 2 * area_mean(KE).
+        let (vor_s, div_s) = synthetic_bandlimited_vordiv(trunc, 2);
+        let uv = plan.vordiv_synthesis(&vor_s, &div_s, 2).unwrap();
+        let npoints = grid.npoints;
+        let u_rms = plan.grid_area_rms(&uv[..2 * npoints], 2).unwrap();
+        let v_rms = plan.grid_area_rms(&uv[2 * npoints..], 2).unwrap();
+
+        let ke_metric: Vec<f64> = (0..=trunc)
+            .map(|n| -plan.geometry.rlapin[n])
+            .collect();
+        let vor_ke = spectral_norms(&vor_s, 2, trunc, Some(&ke_metric), false).unwrap();
+        let div_ke = spectral_norms(&div_s, 2, trunc, Some(&ke_metric), false).unwrap();
+        for f in 0..2 {
+            let gp_mean_speed_sq = u_rms[f] * u_rms[f] + v_rms[f] * v_rms[f];
+            let spec_mean_speed_sq = vor_ke.total_energy[f] + div_ke.total_energy[f];
+            assert!(
+                (spec_mean_speed_sq - gp_mean_speed_sq).abs() / gp_mean_speed_sq < 1e-13,
+                "field {f}: spec={spec_mean_speed_sq:e}, gp={gp_mean_speed_sq:e}"
+            );
+        }
+    }
+}

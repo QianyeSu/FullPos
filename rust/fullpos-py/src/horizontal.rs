@@ -7,24 +7,33 @@
 //! - Native `f32` fast paths (never upcasting 137-level `f32` stacks to `f64`).
 //! - GIL release (`py.detach`) + Rayon parallelism + compact cached plans.
 
+use fullpos_core::constants::{RA, RDTDZ1};
 use fullpos_core::FullposError;
 use fullpos_horizontal::{
-    fpavg_kernel as rs_fpavg_kernel, fpint12_kernel as rs_fpint12_kernel,
+    clip_physical_field as rs_clip_physical_field,
+    correct_surface_orography as rs_correct_surface_orography,
+    diagnose_surface_achmt as rs_diagnose_surface_achmt, fpavg_kernel as rs_fpavg_kernel,
+    fphor12_clip as rs_fphor12_clip, fpint12_kernel as rs_fpint12_kernel,
     fpint4_kernel as rs_fpint4_kernel, fpint4x_kernel as rs_fpint4x_kernel,
     fpnear_kernel as rs_fpnear_kernel, horizontal_halo_kernel_batch_for_grid,
     horizontal_halo_kernel_for_grid, horizontal_masked_kernel_batch_field_major_for_grid,
-    horizontal_masked_kernel_for_grid, horizontal_regular_kernel_batch_field_major_for_grid,
-    horizontal_regular_kernel_batch_for_grid, horizontal_regular_kernel_for_grid, Fpint12Inputs,
-    Fpint4Inputs, Fpint4xInputs, HaloKernelInputs, InterpolationMethod, MaskedApplyOptions,
-    MonotonicMode, SourceRowGrid,
+    horizontal_masked_kernel_for_grid,
+    horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode,
+    horizontal_regular_kernel_batch_for_grid_with_polar_mode,
+    horizontal_regular_kernel_for_grid_with_polar_mode,
+    rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
+    AchmtOptions, ClipFieldOptions, Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs,
+    HaloKernelInputs, InterpolationMethod, MaskedApplyOptions, MonotonicMode,
+    OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SourceRowGrid,
 };
-use numpy::ndarray::{Array2, ShapeBuilder};
+use numpy::ndarray::{Array2, ArrayD, IxDyn, ShapeBuilder};
 use numpy::{
     Element, IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
-    PyUntypedArrayMethods,
+    PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::{error_to_py, extract_truthy};
 
@@ -730,20 +739,23 @@ fn fpnear_kernel<'py>(
 fn parse_regular_options(
     method: &str,
     monotonic: Option<&Bound<'_, PyAny>>,
-) -> PyResult<(InterpolationMethod, MonotonicMode)> {
+    polar_mode: &str,
+) -> PyResult<(InterpolationMethod, MonotonicMode, PolarMode)> {
     let parsed_method = InterpolationMethod::parse_regular(method).map_err(error_to_py)?;
     let mono = MonotonicMode::from(extract_truthy(monotonic, false)?);
-    if mono == MonotonicMode::Clamp4Point && parsed_method != InterpolationMethod::Quadratic12 {
+    if mono == MonotonicMode::Clamp4Point && parsed_method == InterpolationMethod::Bilinear {
         return Err(error_to_py(FullposError::InvalidArgument(
-            "monotonic=True is only supported with method='quadratic12'".to_string(),
+            "monotonic=True is only supported with method='quadratic12', 'cubic_qm', or 'weno'"
+                .to_string(),
         )));
     }
-    Ok((parsed_method, mono))
+    let parsed_polar = PolarMode::parse(polar_mode).map_err(error_to_py)?;
+    Ok((parsed_method, mono, parsed_polar))
 }
 
-/// Call OpenIFS/FULLPOS `SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12` for a single global field.
+/// Call OpenIFS/FULLPOS `SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`/`LAQMLIMITER`/`LAITRI_WENO` for a single global field.
 #[pyfunction]
-#[pyo3(signature = (values, nloen, source_lats, target_lats, target_lons, method="bilinear", monotonic=None))]
+#[pyo3(signature = (values, nloen, source_lats, target_lats, target_lons, method="bilinear", monotonic=None, polar_mode="legacy"))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_regular_kernel<'py>(
     py: Python<'py>,
@@ -754,8 +766,10 @@ fn horizontal_regular_kernel<'py>(
     target_lons: &Bound<'py, PyAny>,
     method: &str,
     monotonic: Option<&Bound<'py, PyAny>>,
+    polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (parsed_method, mono) = parse_regular_options(method, monotonic)?;
+    let (parsed_method, mono, parsed_polar) =
+        parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
     let src_lats = src_lats_b.as_slice();
@@ -767,7 +781,7 @@ fn horizontal_regular_kernel<'py>(
         let vals = vals_b.as_slice();
         let out = py
             .detach(move || {
-                horizontal_regular_kernel_for_grid(
+                horizontal_regular_kernel_for_grid_with_polar_mode(
                     vals,
                     grid,
                     src_lats,
@@ -775,6 +789,7 @@ fn horizontal_regular_kernel<'py>(
                     tgt_lons,
                     parsed_method,
                     mono,
+                    parsed_polar,
                 )
             })
             .map_err(error_to_py)?;
@@ -784,7 +799,7 @@ fn horizontal_regular_kernel<'py>(
         let vals = vals_b.as_slice();
         let out = py
             .detach(move || {
-                horizontal_regular_kernel_for_grid(
+                horizontal_regular_kernel_for_grid_with_polar_mode(
                     vals,
                     grid,
                     src_lats,
@@ -792,6 +807,7 @@ fn horizontal_regular_kernel<'py>(
                     tgt_lons,
                     parsed_method,
                     mono,
+                    parsed_polar,
                 )
             })
             .map_err(error_to_py)?;
@@ -799,9 +815,9 @@ fn horizontal_regular_kernel<'py>(
     }
 }
 
-/// Call OpenIFS/FULLPOS `SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12` for a point-major batch `(nsrc, nfields)`.
+/// Call OpenIFS/FULLPOS regular/high-order kernel for a point-major batch `(nsrc, nfields)`.
 #[pyfunction]
-#[pyo3(signature = (values, nloen, source_lats, target_lats, target_lons, method="bilinear", monotonic=None))]
+#[pyo3(signature = (values, nloen, source_lats, target_lats, target_lons, method="bilinear", monotonic=None, polar_mode="legacy"))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_regular_kernel_batch<'py>(
     py: Python<'py>,
@@ -812,8 +828,10 @@ fn horizontal_regular_kernel_batch<'py>(
     target_lons: &Bound<'py, PyAny>,
     method: &str,
     monotonic: Option<&Bound<'py, PyAny>>,
+    polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (parsed_method, mono) = parse_regular_options(method, monotonic)?;
+    let (parsed_method, mono, parsed_polar) =
+        parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
     let src_lats = src_lats_b.as_slice();
@@ -833,7 +851,7 @@ fn horizontal_regular_kernel_batch<'py>(
         let vals = vals_b.as_col_major_slice();
         let out = py
             .detach(move || {
-                horizontal_regular_kernel_batch_for_grid(
+                horizontal_regular_kernel_batch_for_grid_with_polar_mode(
                     vals,
                     nfields,
                     grid,
@@ -842,6 +860,7 @@ fn horizontal_regular_kernel_batch<'py>(
                     tgt_lons,
                     parsed_method,
                     mono,
+                    parsed_polar,
                 )
             })
             .map_err(error_to_py)?;
@@ -858,7 +877,7 @@ fn horizontal_regular_kernel_batch<'py>(
         let vals = vals_b.as_col_major_slice();
         let out = py
             .detach(move || {
-                horizontal_regular_kernel_batch_for_grid(
+                horizontal_regular_kernel_batch_for_grid_with_polar_mode(
                     vals,
                     nfields,
                     grid,
@@ -867,6 +886,7 @@ fn horizontal_regular_kernel_batch<'py>(
                     tgt_lons,
                     parsed_method,
                     mono,
+                    parsed_polar,
                 )
             })
             .map_err(error_to_py)?;
@@ -874,9 +894,9 @@ fn horizontal_regular_kernel_batch<'py>(
     }
 }
 
-/// Call OpenIFS/FULLPOS `SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12` for a C-contiguous field-major batch `(nfields, nsrc)`.
+/// Call OpenIFS/FULLPOS regular/high-order kernel for a C-contiguous field-major batch `(nfields, nsrc)`.
 #[pyfunction]
-#[pyo3(signature = (values, nloen, source_lats, target_lats, target_lons, method="bilinear", monotonic=None))]
+#[pyo3(signature = (values, nloen, source_lats, target_lats, target_lons, method="bilinear", monotonic=None, polar_mode="legacy"))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_regular_kernel_batch_field_major<'py>(
     py: Python<'py>,
@@ -887,8 +907,10 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
     target_lons: &Bound<'py, PyAny>,
     method: &str,
     monotonic: Option<&Bound<'py, PyAny>>,
+    polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (parsed_method, mono) = parse_regular_options(method, monotonic)?;
+    let (parsed_method, mono, parsed_polar) =
+        parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
     let src_lats = src_lats_b.as_slice();
@@ -908,7 +930,7 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
         let vals = vals_b.as_row_major_slice();
         let out = py
             .detach(move || {
-                horizontal_regular_kernel_batch_field_major_for_grid(
+                horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
                     vals,
                     nfields,
                     grid,
@@ -917,6 +939,7 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
                     tgt_lons,
                     parsed_method,
                     mono,
+                    parsed_polar,
                 )
             })
             .map_err(error_to_py)?;
@@ -933,7 +956,7 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
         let vals = vals_b.as_row_major_slice();
         let out = py
             .detach(move || {
-                horizontal_regular_kernel_batch_field_major_for_grid(
+                horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
                     vals,
                     nfields,
                     grid,
@@ -942,6 +965,7 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
                     tgt_lons,
                     parsed_method,
                     mono,
+                    parsed_polar,
                 )
             })
             .map_err(error_to_py)?;
@@ -1683,7 +1707,910 @@ fn horizontal_masked_regular_kernel_batch<'py>(
     }
 }
 
-/// Register all 12 horizontal interpolation functions onto `fullpos._fullpos_rs`.
+/// Borrow an arbitrary-dimension NumPy array in C-contiguous flat order with zero copy
+/// when already C-contiguous of exact element type `T`.
+enum BorrowedNdC<'py, T: Element> {
+    ZeroCopy {
+        arr: PyReadonlyArrayDyn<'py, T>,
+        shape: Vec<usize>,
+    },
+    Owned {
+        data: Vec<T>,
+        shape: Vec<usize>,
+    },
+}
+
+impl<'py, T: Element + Copy> BorrowedNdC<'py, T> {
+    fn shape(&self) -> &[usize] {
+        match self {
+            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => shape.as_slice(),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::ZeroCopy { arr, .. } => arr
+                .as_slice()
+                .expect("ZeroCopy NdC variant verified C-contiguous"),
+            Self::Owned { data, .. } => data.as_slice(),
+        }
+    }
+}
+
+fn borrow_nd_c<'py, T: Element + Copy>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    dtype_name: &str,
+) -> PyResult<BorrowedNdC<'py, T>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, T>>() {
+        let shape = arr.shape().to_vec();
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok(BorrowedNdC::ZeroCopy { arr, shape });
+        }
+        let data: Vec<T> = arr.as_array().iter().copied().collect();
+        return Ok(BorrowedNdC::Owned { data, shape });
+    }
+    let np = py.import("numpy")?;
+    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
+    let arr = coerced.extract::<PyReadonlyArrayDyn<'py, T>>()?;
+    let shape = arr.shape().to_vec();
+    let data = if arr.is_c_contiguous() {
+        arr.as_slice()
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|_| arr.as_array().iter().copied().collect())
+    } else {
+        arr.as_array().iter().copied().collect()
+    };
+    Ok(BorrowedNdC::Owned { data, shape })
+}
+
+fn borrow_opt_nd_c<'py, T: Element + Copy>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    dtype_name: &str,
+) -> PyResult<Option<BorrowedNdC<'py, T>>> {
+    match obj {
+        Some(v) if !v.is_none() => Ok(Some(borrow_nd_c::<T>(py, v, dtype_name)?)),
+        _ => Ok(None),
+    }
+}
+
+fn is_f32_nd(obj: &Bound<'_, PyAny>) -> bool {
+    obj.extract::<PyReadonlyArrayDyn<'_, f32>>().is_ok()
+}
+
+fn into_c_pyarray_nd<'py, T: Element>(
+    py: Python<'py>,
+    data: Vec<T>,
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyAny>> {
+    let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
+        .map_err(|e| PyValueError::new_err(format!("failed to reshape output array: {e}")))?;
+    Ok(arr.into_pyarray(py).into_any())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_projection_spec(
+    projection: &str,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    x0: f64,
+    y0: f64,
+    lat1: Option<f64>,
+    lat2: Option<f64>,
+    lat0: f64,
+    lon0: f64,
+    lat_ts: f64,
+    north_pole: bool,
+    south_pole_lat: f64,
+    south_pole_lon: f64,
+    angle_of_rotation: f64,
+    rlat_start: f64,
+    rlon_start: f64,
+    dlat: f64,
+    dlon: f64,
+    earth_radius: f64,
+) -> PyResult<ProjectionSpec> {
+    let lower = projection.trim().to_ascii_lowercase().replace('-', "_");
+    match lower.as_str() {
+        "lambert" | "lambert_conformal" | "lcc" => {
+            let l1 = lat1.unwrap_or(lat0);
+            let l2 = lat2.unwrap_or(l1);
+            Ok(ProjectionSpec::LambertConformal {
+                lat1_deg: l1,
+                lat2_deg: l2,
+                lat0_deg: lat0,
+                lon0_deg: lon0,
+                nx,
+                ny,
+                dx,
+                dy,
+                x0,
+                y0,
+                earth_radius,
+            })
+        }
+        "mercator" | "merc" => Ok(ProjectionSpec::Mercator {
+            lat_ts_deg: lat_ts,
+            lat0_deg: lat0,
+            lon0_deg: lon0,
+            nx,
+            ny,
+            dx,
+            dy,
+            x0,
+            y0,
+            earth_radius,
+        }),
+        "polar_stereographic" | "polar" | "stereographic" | "ps" => {
+            Ok(ProjectionSpec::PolarStereographic {
+                north_pole,
+                lat_ts_deg: lat_ts,
+                lon0_deg: lon0,
+                nx,
+                ny,
+                dx,
+                dy,
+                x0,
+                y0,
+                earth_radius,
+            })
+        }
+        "rotated_latlon" | "rotated_ll" | "rotated" => Ok(ProjectionSpec::RotatedLatLon {
+            south_pole_lat_deg: south_pole_lat,
+            south_pole_lon_deg: south_pole_lon,
+            angle_of_rotation_deg: angle_of_rotation,
+            rlat_start_deg: rlat_start,
+            rlon_start_deg: rlon_start,
+            dlat_deg: dlat,
+            dlon_deg: dlon,
+            nx,
+            ny,
+        }),
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported projection '{projection}' (expected 'lambert_conformal', 'mercator', 'polar_stereographic', or 'rotated_latlon')"
+        ))),
+    }
+}
+
+/// Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections (`fpcorphy`/`fpps`/`fpsaturcap`).
+#[pyfunction]
+#[pyo3(signature = (
+    source_orography,
+    target_orography,
+    sp=None,
+    t2m=None,
+    ts=None,
+    q2m=None,
+    rh2m=None,
+    lapse_rate=RDTDZ1,
+    orography_is_geopotential=true,
+    water_only=false,
+    clip_humidity=true,
+    rh_percent=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn correct_surface_orography<'py>(
+    py: Python<'py>,
+    source_orography: &Bound<'py, PyAny>,
+    target_orography: &Bound<'py, PyAny>,
+    sp: Option<&Bound<'py, PyAny>>,
+    t2m: Option<&Bound<'py, PyAny>>,
+    ts: Option<&Bound<'py, PyAny>>,
+    q2m: Option<&Bound<'py, PyAny>>,
+    rh2m: Option<&Bound<'py, PyAny>>,
+    lapse_rate: f64,
+    orography_is_geopotential: bool,
+    water_only: bool,
+    clip_humidity: bool,
+    rh_percent: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let opts = OrographyCorrectionOptions {
+        lapse_rate,
+        orography_is_geopotential,
+        water_only,
+        clip_humidity,
+        rh_percent,
+    };
+
+    let use_f32 = sp
+        .filter(|v| !v.is_none())
+        .or_else(|| t2m.filter(|v| !v.is_none()))
+        .or_else(|| ts.filter(|v| !v.is_none()))
+        .or_else(|| q2m.filter(|v| !v.is_none()))
+        .or_else(|| rh2m.filter(|v| !v.is_none()))
+        .map(is_f32_nd)
+        .unwrap_or_else(|| is_f32_nd(source_orography));
+
+    let dict = PyDict::new(py);
+    if use_f32 {
+        let src_b = borrow_nd_c::<f32>(py, source_orography, "float32")?;
+        let tgt_b = borrow_nd_c::<f32>(py, target_orography, "float32")?;
+        let shape = src_b.shape().to_vec();
+        let sp_b = borrow_opt_nd_c::<f32>(py, sp, "float32")?;
+        let t2m_b = borrow_opt_nd_c::<f32>(py, t2m, "float32")?;
+        let ts_b = borrow_opt_nd_c::<f32>(py, ts, "float32")?;
+        let q2m_b = borrow_opt_nd_c::<f32>(py, q2m, "float32")?;
+        let rh2m_b = borrow_opt_nd_c::<f32>(py, rh2m, "float32")?;
+
+        let src_s = src_b.as_slice();
+        let tgt_s = tgt_b.as_slice();
+        let sp_s = sp_b.as_ref().map(|b| b.as_slice());
+        let t2m_s = t2m_b.as_ref().map(|b| b.as_slice());
+        let ts_s = ts_b.as_ref().map(|b| b.as_slice());
+        let q2m_s = q2m_b.as_ref().map(|b| b.as_slice());
+        let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
+
+        let out = py
+            .detach(move || {
+                rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
+            })
+            .map_err(error_to_py)?;
+
+        if let Some(v) = out.sp {
+            dict.set_item("sp", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+        if let Some(v) = out.t2m {
+            dict.set_item("t2m", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+        if let Some(v) = out.ts {
+            dict.set_item("ts", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+        if let Some(v) = out.q2m {
+            dict.set_item("q2m", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+        if let Some(v) = out.rh2m {
+            dict.set_item("rh2m", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+    } else {
+        let src_b = borrow_nd_c::<f64>(py, source_orography, "float64")?;
+        let tgt_b = borrow_nd_c::<f64>(py, target_orography, "float64")?;
+        let shape = src_b.shape().to_vec();
+        let sp_b = borrow_opt_nd_c::<f64>(py, sp, "float64")?;
+        let t2m_b = borrow_opt_nd_c::<f64>(py, t2m, "float64")?;
+        let ts_b = borrow_opt_nd_c::<f64>(py, ts, "float64")?;
+        let q2m_b = borrow_opt_nd_c::<f64>(py, q2m, "float64")?;
+        let rh2m_b = borrow_opt_nd_c::<f64>(py, rh2m, "float64")?;
+
+        let src_s = src_b.as_slice();
+        let tgt_s = tgt_b.as_slice();
+        let sp_s = sp_b.as_ref().map(|b| b.as_slice());
+        let t2m_s = t2m_b.as_ref().map(|b| b.as_slice());
+        let ts_s = ts_b.as_ref().map(|b| b.as_slice());
+        let q2m_s = q2m_b.as_ref().map(|b| b.as_slice());
+        let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
+
+        let out = py
+            .detach(move || {
+                rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
+            })
+            .map_err(error_to_py)?;
+
+        if let Some(v) = out.sp {
+            dict.set_item("sp", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+        if let Some(v) = out.t2m {
+            dict.set_item("t2m", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+        if let Some(v) = out.ts {
+            dict.set_item("ts", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+        if let Some(v) = out.q2m {
+            dict.set_item("q2m", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+        if let Some(v) = out.rh2m {
+            dict.set_item("rh2m", into_c_pyarray_nd(py, v, &shape)?)?;
+        }
+    }
+    Ok(dict)
+}
+
+/// Apply authentic OpenIFS CY49R1 physical bounds & land/sea consistency clipping (`fpcordyn`/`fpcorphy`/`fphor12`).
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    field_kind,
+    lsm=None,
+    surface_temperature=None,
+    min_val=None,
+    max_val=None,
+    sea_val=None,
+    threshold=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn clip_physical_field<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    field_kind: &str,
+    lsm: Option<&Bound<'py, PyAny>>,
+    surface_temperature: Option<&Bound<'py, PyAny>>,
+    min_val: Option<f64>,
+    max_val: Option<f64>,
+    sea_val: Option<f64>,
+    threshold: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let kind = PhysicalFieldKind::parse(field_kind).map_err(error_to_py)?;
+    if is_f32_nd(values) {
+        let vals_b = borrow_nd_c::<f32>(py, values, "float32")?;
+        let shape = vals_b.shape().to_vec();
+        let lsm_b = borrow_opt_nd_c::<f32>(py, lsm, "float32")?;
+        let ts_b = borrow_opt_nd_c::<f32>(py, surface_temperature, "float32")?;
+        let vals_s = vals_b.as_slice();
+        let opts = ClipFieldOptions {
+            lsm: lsm_b.as_ref().map(|b| b.as_slice()),
+            surface_temperature: ts_b.as_ref().map(|b| b.as_slice()),
+            min_val,
+            max_val,
+            sea_val,
+            threshold,
+        };
+        let out = py
+            .detach(move || rs_clip_physical_field(vals_s, kind, opts))
+            .map_err(error_to_py)?;
+        into_c_pyarray_nd(py, out, &shape)
+    } else {
+        let vals_b = borrow_nd_c::<f64>(py, values, "float64")?;
+        let shape = vals_b.shape().to_vec();
+        let lsm_b = borrow_opt_nd_c::<f64>(py, lsm, "float64")?;
+        let ts_b = borrow_opt_nd_c::<f64>(py, surface_temperature, "float64")?;
+        let vals_s = vals_b.as_slice();
+        let opts = ClipFieldOptions {
+            lsm: lsm_b.as_ref().map(|b| b.as_slice()),
+            surface_temperature: ts_b.as_ref().map(|b| b.as_slice()),
+            min_val,
+            max_val,
+            sea_val,
+            threshold,
+        };
+        let out = py
+            .detach(move || rs_clip_physical_field(vals_s, kind, opts))
+            .map_err(error_to_py)?;
+        into_c_pyarray_nd(py, out, &shape)
+    }
+}
+
+/// Direct OpenIFS CY49R1 `FPHOR12` corrector (`KORR = 1..7`, `fphor12.F90`).
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    korr,
+    lsm=None,
+    psea=None,
+    pmin=None,
+    pmax=None,
+    pscal=None,
+    ptt=None,
+    default_lsm=1.0,
+    default_sea=0.0,
+    default_min=0.0,
+    default_max=f64::INFINITY,
+    default_scale=1.0,
+    default_threshold=0.0
+))]
+#[allow(clippy::too_many_arguments)]
+fn fphor12_clip<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    korr: i32,
+    lsm: Option<&Bound<'py, PyAny>>,
+    psea: Option<&Bound<'py, PyAny>>,
+    pmin: Option<&Bound<'py, PyAny>>,
+    pmax: Option<&Bound<'py, PyAny>>,
+    pscal: Option<&Bound<'py, PyAny>>,
+    ptt: Option<&Bound<'py, PyAny>>,
+    default_lsm: f64,
+    default_sea: f64,
+    default_min: f64,
+    default_max: f64,
+    default_scale: f64,
+    default_threshold: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let mode = Fphor12Mode::from_korr(korr).map_err(error_to_py)?;
+    if is_f32_nd(values) {
+        let vals_b = borrow_nd_c::<f32>(py, values, "float32")?;
+        let shape = vals_b.shape().to_vec();
+        let lsm_b = borrow_opt_nd_c::<f32>(py, lsm, "float32")?;
+        let sea_b = borrow_opt_nd_c::<f32>(py, psea, "float32")?;
+        let min_b = borrow_opt_nd_c::<f32>(py, pmin, "float32")?;
+        let max_b = borrow_opt_nd_c::<f32>(py, pmax, "float32")?;
+        let sc_b = borrow_opt_nd_c::<f32>(py, pscal, "float32")?;
+        let tt_b = borrow_opt_nd_c::<f32>(py, ptt, "float32")?;
+        let vals_s = vals_b.as_slice();
+        let lsm_s = lsm_b.as_ref().map(|b| b.as_slice());
+        let sea_s = sea_b.as_ref().map(|b| b.as_slice());
+        let min_s = min_b.as_ref().map(|b| b.as_slice());
+        let max_s = max_b.as_ref().map(|b| b.as_slice());
+        let sc_s = sc_b.as_ref().map(|b| b.as_slice());
+        let tt_s = tt_b.as_ref().map(|b| b.as_slice());
+        let out = py
+            .detach(move || {
+                rs_fphor12_clip(
+                    vals_s,
+                    mode,
+                    lsm_s,
+                    sea_s,
+                    min_s,
+                    max_s,
+                    sc_s,
+                    tt_s,
+                    default_lsm,
+                    default_sea,
+                    default_min,
+                    default_max,
+                    default_scale,
+                    default_threshold,
+                )
+            })
+            .map_err(error_to_py)?;
+        into_c_pyarray_nd(py, out, &shape)
+    } else {
+        let vals_b = borrow_nd_c::<f64>(py, values, "float64")?;
+        let shape = vals_b.shape().to_vec();
+        let lsm_b = borrow_opt_nd_c::<f64>(py, lsm, "float64")?;
+        let sea_b = borrow_opt_nd_c::<f64>(py, psea, "float64")?;
+        let min_b = borrow_opt_nd_c::<f64>(py, pmin, "float64")?;
+        let max_b = borrow_opt_nd_c::<f64>(py, pmax, "float64")?;
+        let sc_b = borrow_opt_nd_c::<f64>(py, pscal, "float64")?;
+        let tt_b = borrow_opt_nd_c::<f64>(py, ptt, "float64")?;
+        let vals_s = vals_b.as_slice();
+        let lsm_s = lsm_b.as_ref().map(|b| b.as_slice());
+        let sea_s = sea_b.as_ref().map(|b| b.as_slice());
+        let min_s = min_b.as_ref().map(|b| b.as_slice());
+        let max_s = max_b.as_ref().map(|b| b.as_slice());
+        let sc_s = sc_b.as_ref().map(|b| b.as_slice());
+        let tt_s = tt_b.as_ref().map(|b| b.as_slice());
+        let out = py
+            .detach(move || {
+                rs_fphor12_clip(
+                    vals_s,
+                    mode,
+                    lsm_s,
+                    sea_s,
+                    min_s,
+                    max_s,
+                    sc_s,
+                    tt_s,
+                    default_lsm,
+                    default_sea,
+                    default_min,
+                    default_max,
+                    default_scale,
+                    default_threshold,
+                )
+            })
+            .map_err(error_to_py)?;
+        into_c_pyarray_nd(py, out, &shape)
+    }
+}
+
+/// Diagnose screen-level 2 m (`t2m`, `q2m`, `rh2m`) and 10 m (`u10m`, `v10m`, `wind_speed_10m`)
+/// via OpenIFS/ARPEGE `FPACHMT` Louis–Geleyn–Monin–Obukhov surface-layer similarity.
+#[pyfunction]
+#[pyo3(signature = (
+    t_low,
+    q_low,
+    u_low,
+    v_low,
+    ts,
+    qs,
+    z0m,
+    z0h,
+    z_low=None,
+    p_surf=None,
+    screen_height_t=2.0,
+    screen_height_u=10.0,
+    default_z_low=10.0,
+    default_p_surf=101325.0,
+    water_only=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn diagnose_surface_achmt<'py>(
+    py: Python<'py>,
+    t_low: &Bound<'py, PyAny>,
+    q_low: &Bound<'py, PyAny>,
+    u_low: &Bound<'py, PyAny>,
+    v_low: &Bound<'py, PyAny>,
+    ts: &Bound<'py, PyAny>,
+    qs: &Bound<'py, PyAny>,
+    z0m: &Bound<'py, PyAny>,
+    z0h: &Bound<'py, PyAny>,
+    z_low: Option<&Bound<'py, PyAny>>,
+    p_surf: Option<&Bound<'py, PyAny>>,
+    screen_height_t: f64,
+    screen_height_u: f64,
+    default_z_low: f64,
+    default_p_surf: f64,
+    water_only: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let opts = AchmtOptions {
+        screen_height_t,
+        screen_height_u,
+        default_z_low,
+        default_p_surf,
+        water_only,
+    };
+    let dict = PyDict::new(py);
+    if is_f32_nd(t_low) {
+        let tl_b = borrow_nd_c::<f32>(py, t_low, "float32")?;
+        let shape = tl_b.shape().to_vec();
+        let ql_b = borrow_nd_c::<f32>(py, q_low, "float32")?;
+        let ul_b = borrow_nd_c::<f32>(py, u_low, "float32")?;
+        let vl_b = borrow_nd_c::<f32>(py, v_low, "float32")?;
+        let ts_b = borrow_nd_c::<f32>(py, ts, "float32")?;
+        let qs_b = borrow_nd_c::<f32>(py, qs, "float32")?;
+        let zm_b = borrow_nd_c::<f32>(py, z0m, "float32")?;
+        let zh_b = borrow_nd_c::<f32>(py, z0h, "float32")?;
+        let zl_b = borrow_opt_nd_c::<f32>(py, z_low, "float32")?;
+        let ps_b = borrow_opt_nd_c::<f32>(py, p_surf, "float32")?;
+
+        let (tl_s, ql_s, ul_s, vl_s) = (
+            tl_b.as_slice(),
+            ql_b.as_slice(),
+            ul_b.as_slice(),
+            vl_b.as_slice(),
+        );
+        let (ts_s, qs_s, zm_s, zh_s) = (
+            ts_b.as_slice(),
+            qs_b.as_slice(),
+            zm_b.as_slice(),
+            zh_b.as_slice(),
+        );
+        let zl_s = zl_b.as_ref().map(|b| b.as_slice());
+        let ps_s = ps_b.as_ref().map(|b| b.as_slice());
+
+        let out = py
+            .detach(move || {
+                rs_diagnose_surface_achmt(
+                    tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
+                )
+            })
+            .map_err(error_to_py)?;
+
+        dict.set_item("t2m", into_c_pyarray_nd(py, out.t2m, &shape)?)?;
+        dict.set_item("q2m", into_c_pyarray_nd(py, out.q2m, &shape)?)?;
+        dict.set_item("rh2m", into_c_pyarray_nd(py, out.rh2m, &shape)?)?;
+        dict.set_item("u10m", into_c_pyarray_nd(py, out.u10m, &shape)?)?;
+        dict.set_item("v10m", into_c_pyarray_nd(py, out.v10m, &shape)?)?;
+        dict.set_item(
+            "wind_speed_10m",
+            into_c_pyarray_nd(py, out.wind_speed_10m, &shape)?,
+        )?;
+    } else {
+        let tl_b = borrow_nd_c::<f64>(py, t_low, "float64")?;
+        let shape = tl_b.shape().to_vec();
+        let ql_b = borrow_nd_c::<f64>(py, q_low, "float64")?;
+        let ul_b = borrow_nd_c::<f64>(py, u_low, "float64")?;
+        let vl_b = borrow_nd_c::<f64>(py, v_low, "float64")?;
+        let ts_b = borrow_nd_c::<f64>(py, ts, "float64")?;
+        let qs_b = borrow_nd_c::<f64>(py, qs, "float64")?;
+        let zm_b = borrow_nd_c::<f64>(py, z0m, "float64")?;
+        let zh_b = borrow_nd_c::<f64>(py, z0h, "float64")?;
+        let zl_b = borrow_opt_nd_c::<f64>(py, z_low, "float64")?;
+        let ps_b = borrow_opt_nd_c::<f64>(py, p_surf, "float64")?;
+
+        let (tl_s, ql_s, ul_s, vl_s) = (
+            tl_b.as_slice(),
+            ql_b.as_slice(),
+            ul_b.as_slice(),
+            vl_b.as_slice(),
+        );
+        let (ts_s, qs_s, zm_s, zh_s) = (
+            ts_b.as_slice(),
+            qs_b.as_slice(),
+            zm_b.as_slice(),
+            zh_b.as_slice(),
+        );
+        let zl_s = zl_b.as_ref().map(|b| b.as_slice());
+        let ps_s = ps_b.as_ref().map(|b| b.as_slice());
+
+        let out = py
+            .detach(move || {
+                rs_diagnose_surface_achmt(
+                    tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
+                )
+            })
+            .map_err(error_to_py)?;
+
+        dict.set_item("t2m", into_c_pyarray_nd(py, out.t2m, &shape)?)?;
+        dict.set_item("q2m", into_c_pyarray_nd(py, out.q2m, &shape)?)?;
+        dict.set_item("rh2m", into_c_pyarray_nd(py, out.rh2m, &shape)?)?;
+        dict.set_item("u10m", into_c_pyarray_nd(py, out.u10m, &shape)?)?;
+        dict.set_item("v10m", into_c_pyarray_nd(py, out.v10m, &shape)?)?;
+        dict.set_item(
+            "wind_speed_10m",
+            into_c_pyarray_nd(py, out.wind_speed_10m, &shape)?,
+        )?;
+    }
+    Ok(dict)
+}
+
+/// Rotate horizontal vector components `(u, v)` using OpenIFS `FPGEO`/`FPTENSOR` rotation cosines.
+#[pyfunction]
+#[pyo3(signature = (u, v, cos_alpha, sin_alpha, inverse=false))]
+fn rotate_vector_field<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    cos_alpha: &Bound<'py, PyAny>,
+    sin_alpha: &Bound<'py, PyAny>,
+    inverse: bool,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    if is_f32_nd(u) {
+        let u_b = borrow_nd_c::<f32>(py, u, "float32")?;
+        let v_b = borrow_nd_c::<f32>(py, v, "float32")?;
+        let c_b = borrow_nd_c::<f32>(py, cos_alpha, "float32")?;
+        let s_b = borrow_nd_c::<f32>(py, sin_alpha, "float32")?;
+        let shape = u_b.shape().to_vec();
+        let (us, vs, cs, ss) = (u_b.as_slice(), v_b.as_slice(), c_b.as_slice(), s_b.as_slice());
+        let (uo, vo) = py
+            .detach(move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
+            .map_err(error_to_py)?;
+        Ok((
+            into_c_pyarray_nd(py, uo, &shape)?,
+            into_c_pyarray_nd(py, vo, &shape)?,
+        ))
+    } else {
+        let u_b = borrow_nd_c::<f64>(py, u, "float64")?;
+        let v_b = borrow_nd_c::<f64>(py, v, "float64")?;
+        let c_b = borrow_nd_c::<f64>(py, cos_alpha, "float64")?;
+        let s_b = borrow_nd_c::<f64>(py, sin_alpha, "float64")?;
+        let shape = u_b.shape().to_vec();
+        let (us, vs, cs, ss) = (u_b.as_slice(), v_b.as_slice(), c_b.as_slice(), s_b.as_slice());
+        let (uo, vo) = py
+            .detach(move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
+            .map_err(error_to_py)?;
+        Ok((
+            into_c_pyarray_nd(py, uo, &shape)?,
+            into_c_pyarray_nd(py, vo, &shape)?,
+        ))
+    }
+}
+
+/// Rotate symmetric 2nd-order horizontal tensor `(t11, t12, t22)` via `T' = R T R^T` (`FPTENSOR`).
+#[pyfunction]
+#[pyo3(signature = (t11, t12, t22, cos_alpha, sin_alpha, inverse=false))]
+fn rotate_tensor_field<'py>(
+    py: Python<'py>,
+    t11: &Bound<'py, PyAny>,
+    t12: &Bound<'py, PyAny>,
+    t22: &Bound<'py, PyAny>,
+    cos_alpha: &Bound<'py, PyAny>,
+    sin_alpha: &Bound<'py, PyAny>,
+    inverse: bool,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    if is_f32_nd(t11) {
+        let a_b = borrow_nd_c::<f32>(py, t11, "float32")?;
+        let b_b = borrow_nd_c::<f32>(py, t12, "float32")?;
+        let d_b = borrow_nd_c::<f32>(py, t22, "float32")?;
+        let c_b = borrow_nd_c::<f32>(py, cos_alpha, "float32")?;
+        let s_b = borrow_nd_c::<f32>(py, sin_alpha, "float32")?;
+        let shape = a_b.shape().to_vec();
+        let (as_, bs_, ds_, cs, ss) = (
+            a_b.as_slice(),
+            b_b.as_slice(),
+            d_b.as_slice(),
+            c_b.as_slice(),
+            s_b.as_slice(),
+        );
+        let (o11, o12, o22) = py
+            .detach(move || rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse))
+            .map_err(error_to_py)?;
+        Ok((
+            into_c_pyarray_nd(py, o11, &shape)?,
+            into_c_pyarray_nd(py, o12, &shape)?,
+            into_c_pyarray_nd(py, o22, &shape)?,
+        ))
+    } else {
+        let a_b = borrow_nd_c::<f64>(py, t11, "float64")?;
+        let b_b = borrow_nd_c::<f64>(py, t12, "float64")?;
+        let d_b = borrow_nd_c::<f64>(py, t22, "float64")?;
+        let c_b = borrow_nd_c::<f64>(py, cos_alpha, "float64")?;
+        let s_b = borrow_nd_c::<f64>(py, sin_alpha, "float64")?;
+        let shape = a_b.shape().to_vec();
+        let (as_, bs_, ds_, cs, ss) = (
+            a_b.as_slice(),
+            b_b.as_slice(),
+            d_b.as_slice(),
+            c_b.as_slice(),
+            s_b.as_slice(),
+        );
+        let (o11, o12, o22) = py
+            .detach(move || rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse))
+            .map_err(error_to_py)?;
+        Ok((
+            into_c_pyarray_nd(py, o11, &shape)?,
+            into_c_pyarray_nd(py, o12, &shape)?,
+            into_c_pyarray_nd(py, o22, &shape)?,
+        ))
+    }
+}
+
+/// Evaluate 2D `(ny, nx)` geographic coordinates `(lats_deg, lons_deg)`, local rotation cosines
+/// `(cos_alpha, sin_alpha)`, and conformal `map_factor` for a regional projection grid.
+#[pyfunction]
+#[pyo3(signature = (
+    projection,
+    nx,
+    ny,
+    dx=0.0,
+    dy=0.0,
+    x0=0.0,
+    y0=0.0,
+    lat1=None,
+    lat2=None,
+    lat0=0.0,
+    lon0=0.0,
+    lat_ts=0.0,
+    north_pole=true,
+    south_pole_lat=-90.0,
+    south_pole_lon=0.0,
+    angle_of_rotation=0.0,
+    rlat_start=0.0,
+    rlon_start=0.0,
+    dlat=0.0,
+    dlon=0.0,
+    earth_radius=RA
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn projected_grid_latlon_and_rotation<'py>(
+    py: Python<'py>,
+    projection: &str,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    x0: f64,
+    y0: f64,
+    lat1: Option<f64>,
+    lat2: Option<f64>,
+    lat0: f64,
+    lon0: f64,
+    lat_ts: f64,
+    north_pole: bool,
+    south_pole_lat: f64,
+    south_pole_lon: f64,
+    angle_of_rotation: f64,
+    rlat_start: f64,
+    rlon_start: f64,
+    dlat: f64,
+    dlon: f64,
+    earth_radius: f64,
+) -> PyResult<(
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+)> {
+    let spec = build_projection_spec(
+        projection,
+        nx,
+        ny,
+        dx,
+        dy,
+        x0,
+        y0,
+        lat1,
+        lat2,
+        lat0,
+        lon0,
+        lat_ts,
+        north_pole,
+        south_pole_lat,
+        south_pole_lon,
+        angle_of_rotation,
+        rlat_start,
+        rlon_start,
+        dlat,
+        dlon,
+        earth_radius,
+    )?;
+    let geom = py
+        .detach(move || spec.grid_latlon_and_rotation())
+        .map_err(error_to_py)?;
+    Ok((
+        into_c_pyarray2(py, geom.lats_deg, geom.ny, geom.nx)?,
+        into_c_pyarray2(py, geom.lons_deg, geom.ny, geom.nx)?,
+        into_c_pyarray2(py, geom.cos_alpha, geom.ny, geom.nx)?,
+        into_c_pyarray2(py, geom.sin_alpha, geom.ny, geom.nx)?,
+        into_c_pyarray2(py, geom.map_factor, geom.ny, geom.nx)?,
+    ))
+}
+
+/// Forward map geographic `(lats_deg, lons_deg)` to regional projection coordinates `(x, y)`.
+#[pyfunction]
+#[pyo3(signature = (
+    projection,
+    lats_deg,
+    lons_deg,
+    nx=1,
+    ny=1,
+    dx=0.0,
+    dy=0.0,
+    x0=0.0,
+    y0=0.0,
+    lat1=None,
+    lat2=None,
+    lat0=0.0,
+    lon0=0.0,
+    lat_ts=0.0,
+    north_pole=true,
+    south_pole_lat=-90.0,
+    south_pole_lon=0.0,
+    angle_of_rotation=0.0,
+    rlat_start=0.0,
+    rlon_start=0.0,
+    dlat=0.0,
+    dlon=0.0,
+    earth_radius=RA
+))]
+#[allow(clippy::too_many_arguments)]
+fn projected_grid_forward<'py>(
+    py: Python<'py>,
+    projection: &str,
+    lats_deg: &Bound<'py, PyAny>,
+    lons_deg: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    x0: f64,
+    y0: f64,
+    lat1: Option<f64>,
+    lat2: Option<f64>,
+    lat0: f64,
+    lon0: f64,
+    lat_ts: f64,
+    north_pole: bool,
+    south_pole_lat: f64,
+    south_pole_lon: f64,
+    angle_of_rotation: f64,
+    rlat_start: f64,
+    rlon_start: f64,
+    dlat: f64,
+    dlon: f64,
+    earth_radius: f64,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let spec = build_projection_spec(
+        projection,
+        nx,
+        ny,
+        dx,
+        dy,
+        x0,
+        y0,
+        lat1,
+        lat2,
+        lat0,
+        lon0,
+        lat_ts,
+        north_pole,
+        south_pole_lat,
+        south_pole_lon,
+        angle_of_rotation,
+        rlat_start,
+        rlon_start,
+        dlat,
+        dlon,
+        earth_radius,
+    )?;
+    let lat_b = borrow_nd_c::<f64>(py, lats_deg, "float64")?;
+    let lon_b = borrow_nd_c::<f64>(py, lons_deg, "float64")?;
+    let shape = lat_b.shape().to_vec();
+    let lat_s = lat_b.as_slice();
+    let lon_s = lon_b.as_slice();
+    let (xs, ys) = py
+        .detach(move || spec.forward(lat_s, lon_s))
+        .map_err(error_to_py)?;
+    Ok((
+        into_c_pyarray_nd(py, xs, &shape)?,
+        into_c_pyarray_nd(py, ys, &shape)?,
+    ))
+}
+
+/// Register all 20 horizontal interpolation, physical-correction, and projection functions onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fpint4_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(fpint12_kernel, m)?)?;
@@ -1697,5 +2624,13 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(horizontal_halo_kernel_batch, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_masked_regular_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_masked_regular_kernel_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(correct_surface_orography, m)?)?;
+    m.add_function(wrap_pyfunction!(clip_physical_field, m)?)?;
+    m.add_function(wrap_pyfunction!(fphor12_clip, m)?)?;
+    m.add_function(wrap_pyfunction!(diagnose_surface_achmt, m)?)?;
+    m.add_function(wrap_pyfunction!(rotate_vector_field, m)?)?;
+    m.add_function(wrap_pyfunction!(rotate_tensor_field, m)?)?;
+    m.add_function(wrap_pyfunction!(projected_grid_latlon_and_rotation, m)?)?;
+    m.add_function(wrap_pyfunction!(projected_grid_forward, m)?)?;
     Ok(())
 }

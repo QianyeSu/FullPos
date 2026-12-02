@@ -1,0 +1,1279 @@
+from __future__ import annotations
+
+import numpy as np
+import xarray as xr
+
+from ..grids import GaussianGrid
+from ..metadata import append_history
+from .diagnostics import (
+    _PRESSURE_DIM_NAMES,
+    _align_orography_field,
+    _flatten_vertical_columns_typed,
+    _native_vertical_fn,
+    _normalize_diagnostic_pressure_levels,
+    _pressure_coord_in_pa,
+    _unflatten_vertical_columns_typed,
+)
+from .pressure import (
+    _find_hybrid_dim,
+    _flatten_surface_columns,
+    _leading_chunk_selections,
+    _output_selection,
+    _resolve_hybrid_coefficients,
+    _resolve_surface_pressure,
+    _select_hybrid_coefficients_for_levels,
+    _surface_block,
+    _validate_pressure_data_array,
+    _validate_same_coords,
+)
+
+_RG = 9.80665
+
+
+def _surface_coords_and_dims(
+    template: xr.DataArray, vertical_dim: str
+) -> tuple[tuple[str, ...], tuple[int, ...], dict[str, np.ndarray]]:
+    """Build surface output `(dims, shape, coords)` after collapsing `vertical_dim`."""
+    dims = tuple(d for d in template.dims if d != vertical_dim)
+    shape = tuple(template.sizes[d] for d in dims)
+    coords = {
+        d: template.coords[d].values
+        for d in dims
+        if d in template.coords and template.coords[d].ndim == 1
+    }
+    return dims, shape, coords
+
+
+def _surface_chunk_idx(selection: dict[str, slice], surface_dims: tuple[str, ...]) -> tuple:
+    """Convert a leading chunk selection to a tuple indexer for a surface output array."""
+    return tuple(selection.get(d, slice(None)) for d in surface_dims)
+
+
+def _resolve_vertical_axis_and_pressure(
+    reference: xr.DataArray,
+    *,
+    pressure: xr.DataArray | np.ndarray | None,
+    surface_pressure: xr.DataArray | None,
+    hybrid_coefficients,
+    chunks: dict[str, int] | None,
+    fn_name: str,
+):
+    """Resolve vertical coordinate mode: explicit pressure (1D/ND), hybrid (ak, bk, ps), or pressure coord."""
+    if chunks is not None:
+        unknown = set(chunks) - set(reference.dims)
+        if unknown:
+            raise ValueError(f"chunks contains dimensions not present in input: {sorted(unknown)}")
+        for size in chunks.values():
+            if int(size) <= 0:
+                raise ValueError("chunk sizes must be positive")
+
+    hybrid_dim = _find_hybrid_dim(reference)
+    pressure_dim = next((d for d in _PRESSURE_DIM_NAMES if d in reference.dims), None)
+
+    if pressure is not None:
+        if isinstance(pressure, xr.DataArray):
+            if pressure.dims == reference.dims and pressure.shape == reference.shape:
+                vert_dim = hybrid_dim or pressure_dim or reference.dims[0]
+                return ("pressure_nd", vert_dim, pressure, None, None, None)
+            if pressure.ndim == 1 and pressure.dims[0] in reference.dims:
+                vert_dim = pressure.dims[0]
+                return ("pressure_1d", vert_dim, _pressure_coord_in_pa(pressure, vert_dim), None, None, None)
+            raise ValueError(
+                "pressure DataArray must match input dims/shape or be 1-D along an input dimension"
+            )
+        p_arr = np.asarray(pressure, dtype=np.float64)
+        if p_arr.ndim == 1:
+            vert_dim = pressure_dim or hybrid_dim or reference.dims[0]
+            if p_arr.size != reference.sizes[vert_dim]:
+                raise ValueError(
+                    f"1-D pressure length ({p_arr.size}) does not match vertical dimension "
+                    f"{vert_dim!r} ({reference.sizes[vert_dim]})"
+                )
+            return ("pressure_1d", vert_dim, np.ascontiguousarray(p_arr, dtype=np.float64), None, None, None)
+        if p_arr.shape == reference.shape:
+            vert_dim = hybrid_dim or pressure_dim or reference.dims[0]
+            p_da = xr.DataArray(p_arr, dims=reference.dims, coords=reference.coords)
+            return ("pressure_nd", vert_dim, p_da, None, None, None)
+        raise ValueError(f"pressure array shape {p_arr.shape} must be 1-D or match input shape {reference.shape}")
+
+    if hybrid_dim is not None:
+        ak, bk = _resolve_hybrid_coefficients(reference, hybrid_coefficients=hybrid_coefficients)
+        expected_half = reference.sizes[hybrid_dim] + 1
+        ak, bk = _select_hybrid_coefficients_for_levels(
+            reference,
+            hybrid_dim=hybrid_dim,
+            ak=ak,
+            bk=bk,
+            expected_half_levels=expected_half,
+        )
+        if ak.size != expected_half or bk.size != expected_half:
+            raise ValueError(
+                "hybrid coefficients do not match the input hybrid dimension: "
+                f"expected {expected_half} half levels, got {ak.size} A and {bk.size} B values"
+            )
+        ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
+        return ("hybrid", hybrid_dim, None, ak, bk, ps)
+
+    if pressure_dim is not None:
+        if pressure_dim not in reference.coords:
+            raise ValueError(f"pressure dimension {pressure_dim!r} has no coordinate values; pass pressure=...")
+        p_1d = _pressure_coord_in_pa(reference.coords[pressure_dim], pressure_dim)
+        return ("pressure_1d", pressure_dim, p_1d, None, None, None)
+
+    raise ValueError(
+        f"{fn_name} requires either a hybrid dimension (with surface_pressure), "
+        "a pressure coordinate ('pressure'/'plev'/'isobaricInhPa'), or explicit pressure=..."
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. `SEAPRE` (`pp_obs/seapre.F90`) — Standard-Atmosphere Pressure Level Search
+# ---------------------------------------------------------------------------
+
+
+def diagnose_seapre(
+    target_pressures,
+    *,
+    standard_pressures=None,
+    hybrid_coefficients=None,
+    reference_surface_pressure: float | None = None,
+) -> np.ndarray:
+    """Search 1-based model level index(es) matching target pressure(s) via OpenIFS CY49R1 ``SEAPRE``.
+
+    Ported verbatim from ``arpifs/pp_obs/seapre.F90``: finds the topmost 1-based model
+    level ``KPARA`` whose standard-atmosphere full-level pressure ``PSTPRE(KPARA)``
+    satisfies ``PARA <= PSTPRE(KPARA)``.
+
+    Provide either explicit 1-D ``standard_pressures`` [Pa] OR ``hybrid_coefficients``
+    (``(ak, bk)`` tuple, Dataset, or path; evaluated at ``reference_surface_pressure``,
+    default ``VP00 = 100000 Pa``).
+    """
+    para = np.ascontiguousarray(np.atleast_1d(np.asarray(target_pressures, dtype=np.float64)).reshape(-1))
+    fn = _native_vertical_fn("seapre_level_search")
+    if standard_pressures is not None:
+        if hybrid_coefficients is not None:
+            raise ValueError("diagnose_seapre accepts either standard_pressures or hybrid_coefficients, not both")
+        pstpre = np.ascontiguousarray(np.asarray(standard_pressures, dtype=np.float64).reshape(-1))
+        return np.asarray(fn(para, pstpre, None, None, None), dtype=np.int32)
+    if hybrid_coefficients is None:
+        raise ValueError("diagnose_seapre requires either standard_pressures=... or hybrid_coefficients=...")
+    from .pressure import _coefficients_from_source
+
+    ak, bk = _coefficients_from_source(hybrid_coefficients)
+    return np.asarray(fn(para, None, ak, bk, reference_surface_pressure), dtype=np.int32)
+
+
+# ---------------------------------------------------------------------------
+# 2. `TROPLEV` (`pp_obs/troplev.F90`) + WMO (1957) + Dynamical PV Tropopause
+# ---------------------------------------------------------------------------
+
+
+def diagnose_tropopause(
+    temperature: xr.DataArray,
+    *,
+    surface_pressure: xr.DataArray | None = None,
+    pressure: xr.DataArray | np.ndarray | None = None,
+    specific_humidity: xr.DataArray | None = None,
+    orography_geopotential: xr.DataArray | None = None,
+    geopotential: xr.DataArray | None = None,
+    hybrid_coefficients=None,
+    method: str = "wmo",
+    potential_vorticity: xr.DataArray | None = None,
+    coriolis: xr.DataArray | None = None,
+    pv_threshold: float = 2.0e-6,
+    source_grid: str | GaussianGrid | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+) -> xr.Dataset:
+    """Diagnose tropopause pressure, temperature, and optional geopotential/height.
+
+    Supported ``method`` values:
+    - ``"wmo"`` (default): WMO (1957) 2 K/km thermal tropopause with continuous ``ln(p)`` crossing.
+    - ``"troplev"`` / ``"simmons"``: Verbatim OpenIFS CY49R1 ``TROPLEV`` ($N^2 = 2.5 \\times 10^{-4}$).
+    - ``"humidity"``: Verbatim OpenIFS CY49R1 ``TROPLEV`` humidity tropopause (``LDTROPHUM=.TRUE.``).
+    - ``"pv"`` / ``"dynamical"``: Dynamical PV tropopause via native OpenIFS ``PPLTP`` at ``pv_threshold``
+      (default ``2.0e-6`` = 2 PVU), returning tropopause pressure, temperature, and optional geopotential/height.
+    """
+    if not isinstance(temperature, xr.DataArray):
+        raise TypeError("temperature must be an xarray.DataArray")
+    norm_method = method.strip().lower()
+    if norm_method in {"pv", "dynamical"}:
+        return _diagnose_pv_tropopause(
+            temperature,
+            surface_pressure=surface_pressure,
+            specific_humidity=specific_humidity,
+            orography_geopotential=orography_geopotential,
+            hybrid_coefficients=hybrid_coefficients,
+            potential_vorticity=potential_vorticity,
+            coriolis=coriolis,
+            pv_threshold=pv_threshold,
+            source_grid=source_grid,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    mode_map = {"troplev": 0, "simmons": 0, "humidity": 1, "wmo": 2}
+    if norm_method not in mode_map:
+        raise ValueError(
+            f"unsupported tropopause method {method!r}; expected 'wmo', 'troplev', 'humidity', or 'pv'"
+        )
+    mode = mode_map[norm_method]
+
+    if specific_humidity is not None:
+        if not isinstance(specific_humidity, xr.DataArray):
+            raise TypeError("specific_humidity must be an xarray.DataArray")
+        if specific_humidity.dims != temperature.dims or specific_humidity.shape != temperature.shape:
+            raise ValueError("specific_humidity must match temperature dimensions and shape")
+        _validate_same_coords(temperature, specific_humidity)
+
+    coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
+        temperature,
+        pressure=pressure,
+        surface_pressure=surface_pressure,
+        hybrid_coefficients=hybrid_coefficients,
+        chunks=chunks,
+        fn_name="diagnose_tropopause",
+    )
+
+    orog = None
+    if orography_geopotential is not None:
+        if coord_mode != "hybrid":
+            raise ValueError("orography_geopotential is only used with hybrid model-level inputs; pass geopotential=... for pressure levels")
+        orog = _align_orography_field(temperature, orography_geopotential, hybrid_dim=vert_dim)
+    if geopotential is not None:
+        if not isinstance(geopotential, xr.DataArray):
+            raise TypeError("geopotential must be an xarray.DataArray")
+        if geopotential.dims != temperature.dims or geopotential.shape != temperature.shape:
+            raise ValueError("geopotential must match temperature dimensions and shape")
+        _validate_same_coords(temperature, geopotential)
+
+    use_f32 = temperature.dtype == np.float32 and (
+        specific_humidity is None or specific_humidity.dtype == np.float32
+    )
+    out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
+    surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(temperature, vert_dim)
+
+    lvl_out = np.empty(surf_shape, dtype=np.int32)
+    p_out = np.empty(surf_shape, dtype=out_dtype)
+    t_out = np.empty(surf_shape, dtype=out_dtype)
+    want_geop = orog is not None or geopotential is not None
+    z_out = np.empty(surf_shape, dtype=out_dtype) if want_geop else None
+
+    fn = _native_vertical_fn("diagnose_tropopause_pressure")
+    for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+        t_block = temperature.isel(selection) if selection else temperature
+        q_block = (
+            specific_humidity.isel(selection)
+            if (specific_humidity is not None and selection)
+            else specific_humidity
+        )
+        t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+        q_flat = None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+        block_surf_shape = tuple(t_block.sizes[d] for d in surf_dims)
+
+        if coord_mode == "hybrid":
+            assert ps is not None
+            ps_block = _surface_block(ps, selection)
+            orog_block = None if orog is None else _surface_block(orog, selection)
+            lvls, pr, tp, gp = fn(
+                t_flat,
+                None,
+                ak,
+                bk,
+                _flatten_surface_columns(ps_block),
+                q_flat,
+                None if orog_block is None else _flatten_surface_columns(orog_block),
+                None,
+                mode,
+            )
+        else:
+            p_arg = (
+                p_resolved
+                if coord_mode == "pressure_1d"
+                else _flatten_vertical_columns_typed(
+                    p_resolved.isel(selection) if selection else p_resolved,
+                    vert_dim,
+                    np.dtype(np.float64),
+                )
+            )
+            g_block = (
+                geopotential.isel(selection)
+                if (geopotential is not None and selection)
+                else geopotential
+            )
+            g_flat = (
+                None
+                if g_block is None
+                else _flatten_vertical_columns_typed(g_block, vert_dim, np.dtype(np.float64))
+            )
+            lvls, pr, tp, gp = fn(t_flat, p_arg, None, None, None, q_flat, None, g_flat, mode)
+
+        idx = _surface_chunk_idx(selection, surf_dims)
+        lvl_out[idx] = np.asarray(lvls, dtype=np.int32).reshape(block_surf_shape)
+        p_out[idx] = np.asarray(pr, dtype=out_dtype).reshape(block_surf_shape)
+        t_out[idx] = np.asarray(tp, dtype=out_dtype).reshape(block_surf_shape)
+        if z_out is not None and gp is not None:
+            z_out[idx] = np.asarray(gp, dtype=out_dtype).reshape(block_surf_shape)
+
+    native_path = "WMO_TROPOPAUSE" if mode == 2 else "TROPLEV"
+    data_vars: dict[str, xr.DataArray] = {
+        "pressure": xr.DataArray(
+            p_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "Pa", "long_name": "tropopause pressure", "vertical_native_path": native_path},
+        ),
+        "temperature": xr.DataArray(
+            t_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "K", "long_name": "tropopause temperature", "vertical_native_path": native_path},
+        ),
+        "level_index": xr.DataArray(
+            lvl_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"long_name": "1-based tropopause model level index", "vertical_native_path": native_path},
+        ),
+    }
+    if z_out is not None:
+        data_vars["geopotential"] = xr.DataArray(
+            z_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "m**2 s**-2", "long_name": "tropopause geopotential", "vertical_native_path": native_path},
+        )
+        data_vars["height"] = xr.DataArray(
+            (z_out / np.asarray(_RG, dtype=out_dtype)).astype(out_dtype),
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "m", "long_name": "tropopause geopotential height", "vertical_native_path": native_path},
+        )
+
+    attrs = dict(temperature.attrs) if keep_attrs else {}
+    attrs["vertical_backend"] = "FULLPOS"
+    attrs["vertical_native_path"] = native_path
+    attrs["tropopause_method"] = norm_method
+    if keep_attrs:
+        attrs = append_history(attrs, f"fullpos diagnose_tropopause method={norm_method}")
+    return xr.Dataset(data_vars, attrs=attrs)
+
+
+def _diagnose_pv_tropopause(
+    temperature: xr.DataArray,
+    *,
+    surface_pressure: xr.DataArray | None,
+    specific_humidity: xr.DataArray | None,
+    orography_geopotential: xr.DataArray | None,
+    hybrid_coefficients,
+    potential_vorticity: xr.DataArray | None,
+    coriolis: xr.DataArray | None,
+    pv_threshold: float,
+    source_grid: str | GaussianGrid | None,
+    chunks: dict[str, int] | None,
+    keep_attrs: bool,
+) -> xr.Dataset:
+    """Dynamical PV tropopause via native OpenIFS CY49R1 ``PPLTP`` + ``PPT`` + optional ``PPGEOP``."""
+    if potential_vorticity is None:
+        raise ValueError("method='pv' requires potential_vorticity=... on hybrid model levels")
+    if not isinstance(potential_vorticity, xr.DataArray):
+        raise TypeError("potential_vorticity must be an xarray.DataArray")
+    _validate_pressure_data_array(temperature, chunks=chunks, variable_name="temperature")
+    _validate_pressure_data_array(potential_vorticity, chunks=chunks, variable_name="potential_vorticity")
+    if potential_vorticity.dims != temperature.dims or potential_vorticity.shape != temperature.shape:
+        raise ValueError("potential_vorticity must match temperature dimensions and shape")
+    _validate_same_coords(temperature, potential_vorticity)
+    if pv_threshold <= 0.0 or not np.isfinite(pv_threshold):
+        raise ValueError(f"pv_threshold must be positive and finite, got {pv_threshold}")
+
+    from .potential_vorticity import _resolve_coriolis
+
+    hybrid_dim = _find_hybrid_dim(temperature)
+    assert hybrid_dim is not None
+    ak, bk = _resolve_hybrid_coefficients(temperature, hybrid_coefficients=hybrid_coefficients)
+    expected_half = temperature.sizes[hybrid_dim] + 1
+    ak, bk = _select_hybrid_coefficients_for_levels(
+        temperature, hybrid_dim=hybrid_dim, ak=ak, bk=bk, expected_half_levels=expected_half
+    )
+    ps = _resolve_surface_pressure(temperature, surface_pressure=surface_pressure)
+    corio = _resolve_coriolis(temperature, hybrid_dim=hybrid_dim, coriolis=coriolis, source_grid=source_grid)
+    orog = (
+        None
+        if orography_geopotential is None
+        else _align_orography_field(temperature, orography_geopotential, hybrid_dim=hybrid_dim)
+    )
+
+    surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(temperature, hybrid_dim)
+    p_out = np.empty(surf_shape, dtype=np.float64)
+    t_out = np.empty(surf_shape, dtype=np.float64)
+    z_out = np.empty(surf_shape, dtype=np.float64) if orog is not None else None
+
+    pv_p_fn = _native_vertical_fn("potential_vorticity_pressures")
+    col_ppt = _native_vertical_fn("column_pressure_ppt")
+    col_ppgeop = _native_vertical_fn("column_pressure_ppgeop") if orog is not None else None
+    pv_lvl = np.array([float(pv_threshold)], dtype=np.float64)
+
+    for selection in _leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks):
+        t_block = temperature.isel(selection) if selection else temperature
+        pv_block = potential_vorticity.isel(selection) if selection else potential_vorticity
+        q_block = (
+            specific_humidity.isel(selection)
+            if (specific_humidity is not None and selection)
+            else specific_humidity
+        )
+        ps_block = _surface_block(ps, selection)
+        cor_block = _surface_block(corio, selection)
+        block_surf_shape = tuple(t_block.sizes[d] for d in surf_dims)
+
+        t_flat = _flatten_vertical_columns_typed(t_block, hybrid_dim, np.dtype(np.float64))
+        pv_flat = _flatten_vertical_columns_typed(pv_block, hybrid_dim, np.dtype(np.float64))
+        ps_flat = _flatten_surface_columns(ps_block)
+        cor_flat = _flatten_surface_columns(cor_block)
+
+        tgt_p = np.ascontiguousarray(pv_p_fn(pv_flat, ak, bk, ps_flat, cor_flat, pv_lvl), dtype=np.float64)
+        t_tr = np.asarray(col_ppt(t_flat, ak, bk, ps_flat, tgt_p), dtype=np.float64)
+
+        idx = _surface_chunk_idx(selection, surf_dims)
+        p_out[idx] = tgt_p[:, 0].reshape(block_surf_shape)
+        t_out[idx] = t_tr[:, 0].reshape(block_surf_shape)
+        if z_out is not None and orog is not None and col_ppgeop is not None:
+            orog_flat = _flatten_surface_columns(_surface_block(orog, selection))
+            q_flat = (
+                None
+                if q_block is None
+                else _flatten_vertical_columns_typed(q_block, hybrid_dim, np.dtype(np.float64))
+            )
+            z_tr = np.asarray(
+                col_ppgeop(t_flat, ak, bk, ps_flat, orog_flat, tgt_p, q_flat, False),
+                dtype=np.float64,
+            )
+            z_out[idx] = z_tr[:, 0].reshape(block_surf_shape)
+
+    data_vars: dict[str, xr.DataArray] = {
+        "pressure": xr.DataArray(
+            p_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "Pa", "long_name": "dynamical PV tropopause pressure", "vertical_native_path": "PPLTP"},
+        ),
+        "temperature": xr.DataArray(
+            t_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "K", "long_name": "dynamical PV tropopause temperature", "vertical_native_path": "PPLTP + PPT"},
+        ),
+    }
+    if z_out is not None:
+        data_vars["geopotential"] = xr.DataArray(
+            z_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "m**2 s**-2", "long_name": "dynamical PV tropopause geopotential", "vertical_native_path": "PPLTP + PPGEOP"},
+        )
+        data_vars["height"] = xr.DataArray(
+            z_out / _RG,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "m", "long_name": "dynamical PV tropopause geopotential height", "vertical_native_path": "PPLTP + PPGEOP"},
+        )
+
+    attrs = dict(temperature.attrs) if keep_attrs else {}
+    attrs["vertical_backend"] = "FULLPOS"
+    attrs["vertical_native_path"] = "PPLTP"
+    attrs["tropopause_method"] = "pv"
+    attrs["pv_threshold"] = float(pv_threshold)
+    if keep_attrs:
+        attrs = append_history(attrs, f"fullpos diagnose_tropopause method=pv threshold={pv_threshold:g}")
+    return xr.Dataset(data_vars, attrs=attrs)
+
+
+# ---------------------------------------------------------------------------
+# 3. `PPVVEL` (`pp_obs/ppvvel.F90`) + Hydrostatic `omega <-> w`
+# ---------------------------------------------------------------------------
+
+
+def diagnose_vertical_velocity(
+    vertical_velocity: xr.DataArray,
+    *,
+    levels=None,
+    temperature: xr.DataArray | None = None,
+    specific_humidity: xr.DataArray | None = None,
+    surface_pressure: xr.DataArray | None = None,
+    pressure: xr.DataArray | np.ndarray | None = None,
+    hybrid_coefficients=None,
+    omega_over_p: bool = False,
+    output: str = "omega",
+    input_kind: str = "omega",
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+) -> xr.DataArray:
+    """Interpolate pressure vertical velocity ``omega`` with OpenIFS CY49R1 ``PPVVEL`` and/or convert ``omega <-> w``.
+
+    - When ``levels`` is provided (Pa), interpolates hybrid model-level ``omega`` (or ``omega/p``
+      when ``omega_over_p=True``) to constant pressure levels via native ``PPVVEL`` (top boundary
+      ``omega(0) = 0``, linear in ``P``, constant below lowest full model level). If ``output="w"``,
+      also converts to geometric vertical velocity ``w = -omega / (rho * g)`` [m s-1].
+    - When ``levels is None``, converts directly in place between ``omega`` [Pa s-1] and
+      ``w`` [m s-1] via hydrostatic ``-omega / (rho * g)`` on hybrid levels, pressure levels,
+      or explicit ``pressure``.
+    """
+    if not isinstance(vertical_velocity, xr.DataArray):
+        raise TypeError("vertical_velocity must be an xarray.DataArray")
+    out_kind = output.strip().lower()
+    in_kind = input_kind.strip().lower()
+    if out_kind not in {"omega", "w"}:
+        raise ValueError(f"unsupported output {output!r}; expected 'omega' or 'w'")
+    if in_kind not in {"omega", "w"}:
+        raise ValueError(f"unsupported input_kind {input_kind!r}; expected 'omega' or 'w'")
+
+    # Branch A: interpolate hybrid vertical velocity to pressure levels via PPVVEL
+    if levels is not None:
+        if in_kind != "omega":
+            raise ValueError("vertical level interpolation via PPVVEL expects input_kind='omega'")
+        _validate_pressure_data_array(vertical_velocity, chunks=chunks, variable_name="vertical_velocity")
+        hybrid_dim = _find_hybrid_dim(vertical_velocity)
+        assert hybrid_dim is not None
+        norm_levels = _normalize_diagnostic_pressure_levels(levels)
+        ak, bk = _resolve_hybrid_coefficients(vertical_velocity, hybrid_coefficients=hybrid_coefficients)
+        expected_half = vertical_velocity.sizes[hybrid_dim] + 1
+        ak, bk = _select_hybrid_coefficients_for_levels(
+            vertical_velocity, hybrid_dim=hybrid_dim, ak=ak, bk=bk, expected_half_levels=expected_half
+        )
+        if ak.size != expected_half or bk.size != expected_half:
+            raise ValueError(
+                f"hybrid coefficients do not match input hybrid dimension: expected {expected_half}, got {ak.size}"
+            )
+        ps = _resolve_surface_pressure(vertical_velocity, surface_pressure=surface_pressure)
+        out_dtype = np.dtype(np.float32 if vertical_velocity.dtype == np.float32 else np.float64)
+        out_dims = tuple("pressure" if d == hybrid_dim else d for d in vertical_velocity.dims)
+        out_shape = tuple(
+            norm_levels.size if d == hybrid_dim else vertical_velocity.sizes[d]
+            for d in vertical_velocity.dims
+        )
+        out_vals = np.empty(out_shape, dtype=out_dtype)
+        ppvvel_fn = _native_vertical_fn("pressure_ppvvel")
+
+        for selection in _leading_chunk_selections(vertical_velocity, hybrid_dim=hybrid_dim, chunks=chunks):
+            block = vertical_velocity.isel(selection) if selection else vertical_velocity
+            ps_block = _surface_block(ps, selection)
+            native = ppvvel_fn(
+                _flatten_vertical_columns_typed(block, hybrid_dim, out_dtype),
+                ak,
+                bk,
+                _flatten_surface_columns(ps_block),
+                norm_levels,
+                bool(omega_over_p),
+            )
+            target = _output_selection(selection, vertical_velocity, hybrid_dim=hybrid_dim, nlevels=norm_levels.size)
+            out_vals[target] = _unflatten_vertical_columns_typed(
+                native, block, hybrid_dim, "pressure", norm_levels.size, out_dtype
+            )
+
+        coords = {}
+        for old_d, new_d in zip(vertical_velocity.dims, out_dims):
+            if new_d == "pressure":
+                coords[new_d] = norm_levels
+            elif old_d in vertical_velocity.coords and vertical_velocity.coords[old_d].ndim == 1:
+                coords[new_d] = vertical_velocity.coords[old_d].values
+        attrs = dict(vertical_velocity.attrs) if keep_attrs else {}
+        attrs["vertical_backend"] = "FULLPOS"
+        attrs["vertical_target"] = "pressure"
+        attrs["vertical_native_path"] = "PPVVEL"
+        attrs["pressure_units"] = "Pa"
+        attrs["units"] = "Pa s**-1"
+        attrs["long_name"] = "vertical velocity in pressure coordinates"
+        if keep_attrs:
+            attrs = append_history(attrs, "fullpos diagnose_vertical_velocity path=PPVVEL")
+        omega_pl = xr.DataArray(out_vals, dims=out_dims, coords=coords, attrs=attrs, name="omega")
+        if out_kind == "omega":
+            return omega_pl
+
+        # Optional hydrostatic omega -> w conversion on the target pressure levels
+        if temperature is None:
+            raise ValueError("output='w' requires temperature=... for hydrostatic -omega/(rho*g) conversion")
+        if _find_hybrid_dim(temperature) is not None:
+            from .pressure import interpolate_to_pressure
+
+            t_pl = interpolate_to_pressure(
+                temperature,
+                levels=norm_levels,
+                surface_pressure=ps,
+                hybrid_coefficients=(ak, bk),
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+            )
+            q_pl = (
+                None
+                if specific_humidity is None
+                else interpolate_to_pressure(
+                    specific_humidity,
+                    levels=norm_levels,
+                    surface_pressure=ps,
+                    hybrid_coefficients=(ak, bk),
+                    chunks=chunks,
+                    keep_attrs=keep_attrs,
+                )
+            )
+        else:
+            t_pl = temperature
+            q_pl = specific_humidity
+        return diagnose_vertical_velocity(
+            omega_pl,
+            temperature=t_pl,
+            specific_humidity=q_pl,
+            pressure=norm_levels,
+            output="w",
+            input_kind="omega",
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    # Branch B: direct in-place hydrostatic conversion omega <-> w
+    if in_kind == out_kind:
+        return vertical_velocity.copy()
+    if temperature is None:
+        raise ValueError("hydrostatic omega <-> w conversion requires temperature=...")
+    if not isinstance(temperature, xr.DataArray):
+        raise TypeError("temperature must be an xarray.DataArray")
+    if temperature.dims != vertical_velocity.dims or temperature.shape != vertical_velocity.shape:
+        raise ValueError("temperature must match vertical_velocity dimensions and shape")
+    _validate_same_coords(vertical_velocity, temperature)
+    if specific_humidity is not None:
+        if not isinstance(specific_humidity, xr.DataArray):
+            raise TypeError("specific_humidity must be an xarray.DataArray")
+        if specific_humidity.dims != vertical_velocity.dims or specific_humidity.shape != vertical_velocity.shape:
+            raise ValueError("specific_humidity must match vertical_velocity dimensions and shape")
+        _validate_same_coords(vertical_velocity, specific_humidity)
+
+    coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
+        vertical_velocity,
+        pressure=pressure,
+        surface_pressure=surface_pressure,
+        hybrid_coefficients=hybrid_coefficients,
+        chunks=chunks,
+        fn_name="diagnose_vertical_velocity",
+    )
+    use_f32 = (
+        vertical_velocity.dtype == np.float32
+        and temperature.dtype == np.float32
+        and (specific_humidity is None or specific_humidity.dtype == np.float32)
+    )
+    out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
+    out_vals = np.empty(vertical_velocity.shape, dtype=out_dtype)
+    conv_fn = _native_vertical_fn("convert_vertical_velocity")
+    to_w = out_kind == "w"
+
+    for selection in _leading_chunk_selections(vertical_velocity, hybrid_dim=vert_dim, chunks=chunks):
+        v_block = vertical_velocity.isel(selection) if selection else vertical_velocity
+        t_block = temperature.isel(selection) if selection else temperature
+        q_block = (
+            specific_humidity.isel(selection)
+            if (specific_humidity is not None and selection)
+            else specific_humidity
+        )
+        v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
+        t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+        q_flat = None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+
+        if coord_mode == "hybrid":
+            assert ps is not None
+            ps_block = _surface_block(ps, selection)
+            native = conv_fn(v_flat, t_flat, q_flat, None, ak, bk, _flatten_surface_columns(ps_block), to_w)
+        else:
+            p_arg = (
+                p_resolved
+                if coord_mode == "pressure_1d"
+                else _flatten_vertical_columns_typed(
+                    p_resolved.isel(selection) if selection else p_resolved,
+                    vert_dim,
+                    np.dtype(np.float64),
+                )
+            )
+            native = conv_fn(v_flat, t_flat, q_flat, p_arg, None, None, None, to_w)
+        target = _output_selection(selection, vertical_velocity, hybrid_dim=vert_dim, nlevels=vertical_velocity.sizes[vert_dim])
+        out_vals[target] = _unflatten_vertical_columns_typed(
+            native, v_block, vert_dim, vert_dim, vertical_velocity.sizes[vert_dim], out_dtype
+        )
+
+    coords = {
+        d: vertical_velocity.coords[d].values
+        for d in vertical_velocity.dims
+        if d in vertical_velocity.coords and vertical_velocity.coords[d].ndim == 1
+    }
+    attrs = dict(vertical_velocity.attrs) if keep_attrs else {}
+    attrs["vertical_backend"] = "FULLPOS"
+    attrs["vertical_native_path"] = "PPVVEL_HYDROSTATIC"
+    attrs["units"] = "m s**-1" if to_w else "Pa s**-1"
+    attrs["long_name"] = "geometric vertical velocity" if to_w else "vertical velocity in pressure coordinates"
+    if keep_attrs:
+        attrs = append_history(attrs, f"fullpos diagnose_vertical_velocity convert={in_kind}_to_{out_kind}")
+    return xr.DataArray(out_vals, dims=vertical_velocity.dims, coords=coords, attrs=attrs, name="w" if to_w else "omega")
+
+
+# ---------------------------------------------------------------------------
+# 4. `PPTHPW` (`pp_obs/ppthpw.F90`, CY49R1) — Wet-Bulb Potential Temperature
+# ---------------------------------------------------------------------------
+
+
+def diagnose_wet_bulb_potential_temperature(
+    temperature: xr.DataArray,
+    specific_humidity: xr.DataArray,
+    *,
+    pressure: xr.DataArray | np.ndarray | None = None,
+    surface_pressure: xr.DataArray | None = None,
+    hybrid_coefficients=None,
+    ql: xr.DataArray | None = None,
+    qi: xr.DataArray | None = None,
+    lneige: bool = True,
+    nbiter: int = 5,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+) -> xr.DataArray:
+    """Diagnose wet-bulb potential temperature ``theta_w`` [K] via OpenIFS CY49R1 ``PPTHPW``.
+
+    Exact 3-stage Newton-Raphson Geleyn/Marquet irreversible moist-adiabatic solver supporting
+    hybrid model levels (zero 3-D pressure copy), pressure-level DataArrays (Pa or hPa),
+    or explicit 1-D/N-D ``pressure``, with optional cloud liquid ``ql`` and cloud ice ``qi``.
+    """
+    if not isinstance(temperature, xr.DataArray):
+        raise TypeError("temperature must be an xarray.DataArray")
+    if not isinstance(specific_humidity, xr.DataArray):
+        raise TypeError("specific_humidity must be an xarray.DataArray")
+    if temperature.dims != specific_humidity.dims or temperature.shape != specific_humidity.shape:
+        raise ValueError("temperature and specific_humidity must match dimensions and shape")
+    _validate_same_coords(temperature, specific_humidity)
+    for cname, carr in (("ql", ql), ("qi", qi)):
+        if carr is not None:
+            if not isinstance(carr, xr.DataArray):
+                raise TypeError(f"{cname} must be an xarray.DataArray")
+            if carr.dims != temperature.dims or carr.shape != temperature.shape:
+                raise ValueError(f"{cname} must match temperature dimensions and shape")
+            _validate_same_coords(temperature, carr)
+
+    coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
+        temperature,
+        pressure=pressure,
+        surface_pressure=surface_pressure,
+        hybrid_coefficients=hybrid_coefficients,
+        chunks=chunks,
+        fn_name="diagnose_wet_bulb_potential_temperature",
+    )
+
+    use_f32 = (
+        temperature.dtype == np.float32
+        and specific_humidity.dtype == np.float32
+        and (ql is None or ql.dtype == np.float32)
+        and (qi is None or qi.dtype == np.float32)
+    )
+    out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
+    out_vals = np.empty(temperature.shape, dtype=out_dtype)
+    fn = _native_vertical_fn("diagnose_wet_bulb_potential_temperature")
+
+    for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+        t_block = temperature.isel(selection) if selection else temperature
+        q_block = specific_humidity.isel(selection) if selection else specific_humidity
+        ql_block = ql.isel(selection) if (ql is not None and selection) else ql
+        qi_block = qi.isel(selection) if (qi is not None and selection) else qi
+        t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+        q_flat = _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+        ql_flat = None if ql_block is None else _flatten_vertical_columns_typed(ql_block, vert_dim, out_dtype)
+        qi_flat = None if qi_block is None else _flatten_vertical_columns_typed(qi_block, vert_dim, out_dtype)
+
+        if coord_mode == "hybrid":
+            assert ps is not None
+            ps_block = _surface_block(ps, selection)
+            native = fn(
+                t_flat,
+                q_flat,
+                None,
+                ak,
+                bk,
+                _flatten_surface_columns(ps_block),
+                ql_flat,
+                qi_flat,
+                bool(lneige),
+                int(nbiter),
+            )
+        else:
+            p_arg = (
+                p_resolved
+                if coord_mode == "pressure_1d"
+                else _flatten_vertical_columns_typed(
+                    p_resolved.isel(selection) if selection else p_resolved,
+                    vert_dim,
+                    np.dtype(np.float64),
+                )
+            )
+            native = fn(
+                t_flat,
+                q_flat,
+                p_arg,
+                None,
+                None,
+                None,
+                ql_flat,
+                qi_flat,
+                bool(lneige),
+                int(nbiter),
+            )
+        target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=temperature.sizes[vert_dim])
+        out_vals[target] = _unflatten_vertical_columns_typed(
+            native, t_block, vert_dim, vert_dim, temperature.sizes[vert_dim], out_dtype
+        )
+
+    coords = {
+        d: temperature.coords[d].values
+        for d in temperature.dims
+        if d in temperature.coords and temperature.coords[d].ndim == 1
+    }
+    attrs = dict(temperature.attrs) if keep_attrs else {}
+    attrs["vertical_backend"] = "FULLPOS"
+    attrs["vertical_native_path"] = "PPTHPW"
+    attrs["units"] = "K"
+    attrs["long_name"] = "wet-bulb potential temperature"
+    attrs["diagnostic"] = "wet_bulb_potential_temperature"
+    if keep_attrs:
+        attrs = append_history(attrs, "fullpos diagnose_wet_bulb_potential_temperature")
+    return xr.DataArray(out_vals, dims=temperature.dims, coords=coords, attrs=attrs, name="theta_w")
+
+
+# ---------------------------------------------------------------------------
+# 5. `FPCINCAPE` & `FPCICA` (`fullpos/fpcincape.F90`, `fullpos/fpcica.F90`)
+# ---------------------------------------------------------------------------
+
+_PARCEL_MODES: dict[str, tuple[int, bool]] = {
+    "surface": (1, False),
+    "sb": (1, False),
+    "surface_based": (1, False),
+    "most_unstable": (2, True),
+    "mu": (2, True),
+    "cls": (3, False),
+    "screen": (3, False),
+    "most_unstable_cls": (5, True),
+    "mixed_layer": (6, False),
+    "ml": (6, False),
+    "most_unstable_mixed_layer": (6, True),
+    "muml": (6, True),
+}
+
+
+def diagnose_cape_cin(
+    temperature: xr.DataArray,
+    specific_humidity: xr.DataArray,
+    *,
+    pressure: xr.DataArray | np.ndarray | None = None,
+    surface_pressure: xr.DataArray | None = None,
+    hybrid_coefficients=None,
+    parcel: str = "most_unstable",
+    cape_type: int | None = None,
+    ldmul: bool | None = None,
+    entrainment: float = 0.0,
+    mixed_layer_depth: float = 5000.0,
+    ncapeiter: int = 5,
+    ntcvim: int = 1,
+    gcapepsd: float = 0.65,
+    ncapepsd: int | None = None,
+    ladae: bool = False,
+    gcapemin: float = 1.0,
+    gcinmax: float = 0.0,
+    gmiscinv: float = 0.0,
+    lneige: bool = True,
+    t_cls: xr.DataArray | None = None,
+    p_cls: xr.DataArray | None = None,
+    rh_cls: xr.DataArray | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+) -> xr.Dataset:
+    """Diagnose CAPE, CIN, LCL, LFC, and EL via OpenIFS CY49R1 ``FPCICA`` / ``FPCINCAPE``.
+
+    Parcel selection via ``parcel`` (or explicit OpenIFS ``cape_type``):
+    - ``"surface"`` / ``"sb"`` (``KCAPETYPE=1``): lowest model level
+    - ``"most_unstable"`` / ``"mu"`` (``KCAPETYPE=2``): most unstable parcel in lowest ``1 - gcapepsd``
+    - ``"mixed_layer"`` / ``"ml"`` (``KCAPETYPE=6, ldmul=False``): lowest mixed layer of depth ``mixed_layer_depth`` [Pa]
+    - ``"most_unstable_mixed_layer"`` / ``"muml"`` (``KCAPETYPE=6, ldmul=True``): most unstable mixed layer
+    - ``"cls"`` (``KCAPETYPE=3``) / ``"most_unstable_cls"`` (``KCAPETYPE=5``): using screen-level ``t_cls, p_cls, rh_cls``
+    """
+    if not isinstance(temperature, xr.DataArray):
+        raise TypeError("temperature must be an xarray.DataArray")
+    if not isinstance(specific_humidity, xr.DataArray):
+        raise TypeError("specific_humidity must be an xarray.DataArray")
+    if temperature.dims != specific_humidity.dims or temperature.shape != specific_humidity.shape:
+        raise ValueError("temperature and specific_humidity must match dimensions and shape")
+    _validate_same_coords(temperature, specific_humidity)
+
+    if cape_type is None:
+        key = parcel.strip().lower()
+        if key not in _PARCEL_MODES:
+            raise ValueError(
+                f"unsupported parcel {parcel!r}; expected one of {sorted(_PARCEL_MODES)}"
+            )
+        resolved_type, default_ldmul = _PARCEL_MODES[key]
+        resolved_ldmul = default_ldmul if ldmul is None else bool(ldmul)
+    else:
+        resolved_type = int(cape_type)
+        resolved_ldmul = True if ldmul is None else bool(ldmul)
+
+    coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
+        temperature,
+        pressure=pressure,
+        surface_pressure=surface_pressure,
+        hybrid_coefficients=hybrid_coefficients,
+        chunks=chunks,
+        fn_name="diagnose_cape_cin",
+    )
+
+    has_cls = any(x is not None for x in (t_cls, p_cls, rh_cls))
+    if has_cls:
+        if t_cls is None or p_cls is None or rh_cls is None:
+            raise ValueError("t_cls, p_cls, and rh_cls must all be provided together")
+        t_cls_al = _align_orography_field(temperature, t_cls, hybrid_dim=vert_dim)
+        p_cls_al = _align_orography_field(temperature, p_cls, hybrid_dim=vert_dim)
+        rh_cls_al = _align_orography_field(temperature, rh_cls, hybrid_dim=vert_dim)
+    else:
+        t_cls_al = p_cls_al = rh_cls_al = None
+
+    use_f32 = temperature.dtype == np.float32 and specific_humidity.dtype == np.float32
+    out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
+    surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(temperature, vert_dim)
+
+    cape_out = np.empty(surf_shape, dtype=out_dtype)
+    cin_out = np.empty(surf_shape, dtype=out_dtype)
+    lcl_lvl = np.empty(surf_shape, dtype=np.int32)
+    lfc_lvl = np.empty(surf_shape, dtype=np.int32)
+    el_lvl = np.empty(surf_shape, dtype=np.int32)
+    lcl_p = np.empty(surf_shape, dtype=out_dtype)
+    lfc_p = np.empty(surf_shape, dtype=out_dtype)
+    el_p = np.empty(surf_shape, dtype=out_dtype)
+    tcvs_out = np.empty(surf_shape, dtype=out_dtype)
+    mlcape_out = np.empty(surf_shape, dtype=out_dtype)
+
+    fn = _native_vertical_fn("diagnose_cape_cin")
+    for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+        t_block = temperature.isel(selection) if selection else temperature
+        q_block = specific_humidity.isel(selection) if selection else specific_humidity
+        t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+        q_flat = _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+        block_surf_shape = tuple(t_block.sizes[d] for d in surf_dims)
+
+        tc_flat = None if t_cls_al is None else _flatten_surface_columns(_surface_block(t_cls_al, selection))
+        pc_flat = None if p_cls_al is None else _flatten_surface_columns(_surface_block(p_cls_al, selection))
+        rc_flat = None if rh_cls_al is None else _flatten_surface_columns(_surface_block(rh_cls_al, selection))
+
+        if coord_mode == "hybrid":
+            assert ps is not None
+            ps_block = _surface_block(ps, selection)
+            res = fn(
+                t_flat,
+                q_flat,
+                None,
+                ak,
+                bk,
+                _flatten_surface_columns(ps_block),
+                resolved_type,
+                resolved_ldmul,
+                float(entrainment),
+                float(mixed_layer_depth),
+                int(ncapeiter),
+                int(ntcvim),
+                float(gcapepsd),
+                ncapepsd,
+                bool(ladae),
+                float(gcapemin),
+                float(gcinmax),
+                float(gmiscinv),
+                bool(lneige),
+                tc_flat,
+                pc_flat,
+                rc_flat,
+                None,
+            )
+        else:
+            p_arg = (
+                p_resolved
+                if coord_mode == "pressure_1d"
+                else _flatten_vertical_columns_typed(
+                    p_resolved.isel(selection) if selection else p_resolved,
+                    vert_dim,
+                    np.dtype(np.float64),
+                )
+            )
+            res = fn(
+                t_flat,
+                q_flat,
+                p_arg,
+                None,
+                None,
+                None,
+                resolved_type,
+                resolved_ldmul,
+                float(entrainment),
+                float(mixed_layer_depth),
+                int(ncapeiter),
+                int(ntcvim),
+                float(gcapepsd),
+                ncapepsd,
+                bool(ladae),
+                float(gcapemin),
+                float(gcinmax),
+                float(gmiscinv),
+                bool(lneige),
+                tc_flat,
+                pc_flat,
+                rc_flat,
+                None,
+            )
+
+        idx = _surface_chunk_idx(selection, surf_dims)
+        cape_out[idx] = np.asarray(res[0], dtype=out_dtype).reshape(block_surf_shape)
+        cin_out[idx] = np.asarray(res[1], dtype=out_dtype).reshape(block_surf_shape)
+        lcl_lvl[idx] = np.asarray(res[2], dtype=np.int32).reshape(block_surf_shape)
+        lfc_lvl[idx] = np.asarray(res[3], dtype=np.int32).reshape(block_surf_shape)
+        el_lvl[idx] = np.asarray(res[4], dtype=np.int32).reshape(block_surf_shape)
+        lcl_p[idx] = np.asarray(res[5], dtype=out_dtype).reshape(block_surf_shape)
+        lfc_p[idx] = np.asarray(res[6], dtype=out_dtype).reshape(block_surf_shape)
+        el_p[idx] = np.asarray(res[7], dtype=out_dtype).reshape(block_surf_shape)
+        tcvs_out[idx] = np.asarray(res[8], dtype=out_dtype).reshape(block_surf_shape)
+        mlcape_out[idx] = np.asarray(res[9], dtype=out_dtype).reshape(block_surf_shape)
+
+    data_vars: dict[str, xr.DataArray] = {
+        "cape": xr.DataArray(cape_out, dims=surf_dims, coords=surf_coords, attrs={"units": "J kg**-1", "long_name": "convective available potential energy", "vertical_native_path": "FPCICA/FPCINCAPE"}),
+        "cin": xr.DataArray(cin_out, dims=surf_dims, coords=surf_coords, attrs={"units": "J kg**-1", "long_name": "convective inhibition", "vertical_native_path": "FPCICA/FPCINCAPE"}),
+        "lcl_pressure": xr.DataArray(lcl_p, dims=surf_dims, coords=surf_coords, attrs={"units": "Pa", "long_name": "lifting condensation level pressure"}),
+        "lfc_pressure": xr.DataArray(lfc_p, dims=surf_dims, coords=surf_coords, attrs={"units": "Pa", "long_name": "level of free convection pressure"}),
+        "el_pressure": xr.DataArray(el_p, dims=surf_dims, coords=surf_coords, attrs={"units": "Pa", "long_name": "equilibrium level pressure"}),
+        "lcl_level": xr.DataArray(lcl_lvl, dims=surf_dims, coords=surf_coords, attrs={"long_name": "1-based LCL level index (-1 if none)"}),
+        "lfc_level": xr.DataArray(lfc_lvl, dims=surf_dims, coords=surf_coords, attrs={"long_name": "1-based LFC level index (-1 if none)"}),
+        "el_level": xr.DataArray(el_lvl, dims=surf_dims, coords=surf_coords, attrs={"long_name": "1-based EL level index (-1 if none)"}),
+    }
+    if has_cls:
+        data_vars["tcvs"] = xr.DataArray(tcvs_out, dims=surf_dims, coords=surf_coords, attrs={"units": "K", "long_name": "screen-level convective temperature"})
+    if resolved_type == 6:
+        data_vars["mlcape"] = xr.DataArray(mlcape_out, dims=surf_dims, coords=surf_coords, attrs={"units": "J kg**-1", "long_name": "lowest-layer mixed-layer CAPE"})
+
+    attrs = dict(temperature.attrs) if keep_attrs else {}
+    attrs["vertical_backend"] = "FULLPOS"
+    attrs["vertical_native_path"] = "FPCICA/FPCINCAPE"
+    attrs["cape_type"] = resolved_type
+    attrs["parcel"] = parcel
+    if keep_attrs:
+        attrs = append_history(attrs, f"fullpos diagnose_cape_cin cape_type={resolved_type}")
+    return xr.Dataset(data_vars, attrs=attrs)
+
+
+# ---------------------------------------------------------------------------
+# 6. `FPSTRMM` & `FPSRH` (`fullpos/fpstrmm.F90`, `fullpos/fpsrh.F90`) + Bunkers
+# ---------------------------------------------------------------------------
+
+
+def diagnose_srh(
+    u: xr.DataArray,
+    v: xr.DataArray,
+    *,
+    orography_geopotential: xr.DataArray,
+    temperature: xr.DataArray | None = None,
+    specific_humidity: xr.DataArray | None = None,
+    surface_pressure: xr.DataArray | None = None,
+    hybrid_coefficients=None,
+    geopotential: xr.DataArray | None = None,
+    pressure: xr.DataArray | None = None,
+    delp_neg: xr.DataArray | None = None,
+    top_height: float = 3000.0,
+    storm_motion: str | None = None,
+    storm_motion_height: float = 6000.0,
+    storm_u: xr.DataArray | float | None = None,
+    storm_v: xr.DataArray | float | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+) -> xr.Dataset:
+    """Diagnose Storm-Relative Helicity [m2 s-2] via OpenIFS CY49R1 ``FPSRH`` + ``FPSTRMM`` / Bunkers.
+
+    - ``top_height``: integration depth AGL in metres (e.g. ``1000.0`` for 0–1 km, ``3000.0``
+      for 0–3 km OpenIFS ``RSRHH`` default, or any positive depth).
+    - ``storm_motion``: ``"fpstrmm"`` (default OpenIFS CY49R1 pressure-weighted mean wind in
+      lowest ``storm_motion_height=6000.0`` m AGL), ``"bunkers_right"``, ``"bunkers_left"``,
+      or ``"explicit"`` (auto-selected when ``storm_u`` & ``storm_v`` are given).
+    """
+    if not isinstance(u, xr.DataArray) or not isinstance(v, xr.DataArray):
+        raise TypeError("u and v must be xarray.DataArray objects")
+    if u.dims != v.dims or u.shape != v.shape:
+        raise ValueError("u and v must have matching dimensions and shape")
+    _validate_same_coords(u, v)
+
+    if storm_motion is None:
+        resolved_motion = "explicit" if (storm_u is not None or storm_v is not None) else "fpstrmm"
+    else:
+        resolved_motion = storm_motion.strip().lower()
+
+    if chunks is not None:
+        unknown = set(chunks) - set(u.dims)
+        if unknown:
+            raise ValueError(f"chunks contains dimensions not present in u: {sorted(unknown)}")
+        for size in chunks.values():
+            if int(size) <= 0:
+                raise ValueError("chunk sizes must be positive")
+
+    hybrid_dim = _find_hybrid_dim(u)
+    use_geop = geopotential is not None
+    if not use_geop:
+        if hybrid_dim is None:
+            raise ValueError("diagnose_srh requires either hybrid model levels (with temperature/surface_pressure) or explicit geopotential=...")
+        if temperature is None:
+            raise ValueError("diagnose_srh on hybrid levels requires temperature=...")
+        if not isinstance(temperature, xr.DataArray):
+            raise TypeError("temperature must be an xarray.DataArray")
+        if temperature.dims != u.dims or temperature.shape != u.shape:
+            raise ValueError("temperature must match u/v dimensions and shape")
+        _validate_same_coords(u, temperature)
+        if specific_humidity is not None:
+            if not isinstance(specific_humidity, xr.DataArray):
+                raise TypeError("specific_humidity must be an xarray.DataArray")
+            if specific_humidity.dims != u.dims or specific_humidity.shape != u.shape:
+                raise ValueError("specific_humidity must match u/v dimensions and shape")
+            _validate_same_coords(u, specific_humidity)
+        vert_dim = hybrid_dim
+        ak, bk = _resolve_hybrid_coefficients(u, hybrid_coefficients=hybrid_coefficients)
+        expected_half = u.sizes[vert_dim] + 1
+        ak, bk = _select_hybrid_coefficients_for_levels(
+            u, hybrid_dim=vert_dim, ak=ak, bk=bk, expected_half_levels=expected_half
+        )
+        ps = _resolve_surface_pressure(u, surface_pressure=surface_pressure)
+    else:
+        if not isinstance(geopotential, xr.DataArray):
+            raise TypeError("geopotential must be an xarray.DataArray")
+        if geopotential.dims != u.dims or geopotential.shape != u.shape:
+            raise ValueError("geopotential must match u/v dimensions and shape")
+        _validate_same_coords(u, geopotential)
+        vert_dim = hybrid_dim or next((d for d in _PRESSURE_DIM_NAMES if d in u.dims), None) or u.dims[0]
+        ak = bk = ps = None
+
+    orog = _align_orography_field(u, orography_geopotential, hybrid_dim=vert_dim)
+    surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(u, vert_dim)
+
+    def _align_storm_comp(comp, cname: str) -> xr.DataArray | None:
+        if comp is None:
+            return None
+        if isinstance(comp, xr.DataArray):
+            return _align_orography_field(u, comp, hybrid_dim=vert_dim)
+        return xr.DataArray(
+            np.full(surf_shape, float(comp), dtype=np.float64),
+            dims=surf_dims,
+            coords=surf_coords,
+            name=cname,
+        )
+
+    su_da = _align_storm_comp(storm_u, "storm_u")
+    sv_da = _align_storm_comp(storm_v, "storm_v")
+    if resolved_motion == "explicit" and (su_da is None or sv_da is None):
+        raise ValueError("storm_motion='explicit' requires both storm_u=... and storm_v=...")
+
+    use_f32 = (
+        u.dtype == np.float32
+        and v.dtype == np.float32
+        and (temperature is None or temperature.dtype == np.float32)
+        and (specific_humidity is None or specific_humidity.dtype == np.float32)
+    )
+    out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
+    srh_out = np.empty(surf_shape, dtype=out_dtype)
+    su_out = np.empty(surf_shape, dtype=out_dtype)
+    sv_out = np.empty(surf_shape, dtype=out_dtype)
+
+    fn = _native_vertical_fn("diagnose_srh")
+    for selection in _leading_chunk_selections(u, hybrid_dim=vert_dim, chunks=chunks):
+        u_block = u.isel(selection) if selection else u
+        v_block = v.isel(selection) if selection else v
+        orog_block = _surface_block(orog, selection)
+        su_block = None if su_da is None else _surface_block(su_da, selection)
+        sv_block = None if sv_da is None else _surface_block(sv_da, selection)
+        block_surf_shape = tuple(u_block.sizes[d] for d in surf_dims)
+
+        u_flat = _flatten_vertical_columns_typed(u_block, vert_dim, out_dtype)
+        v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
+        orog_flat = _flatten_surface_columns(orog_block)
+        su_flat = None if su_block is None else _flatten_surface_columns(su_block)
+        sv_flat = None if sv_block is None else _flatten_surface_columns(sv_block)
+
+        if not use_geop:
+            assert temperature is not None and ps is not None
+            t_block = temperature.isel(selection) if selection else temperature
+            q_block = (
+                specific_humidity.isel(selection)
+                if (specific_humidity is not None and selection)
+                else specific_humidity
+            )
+            ps_block = _surface_block(ps, selection)
+            srh_r, su_r, sv_r = fn(
+                u_flat,
+                v_flat,
+                orog_flat,
+                _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype),
+                None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype),
+                ak,
+                bk,
+                _flatten_surface_columns(ps_block),
+                None,
+                None,
+                None,
+                float(top_height),
+                resolved_motion,
+                float(storm_motion_height),
+                su_flat,
+                sv_flat,
+            )
+        else:
+            assert geopotential is not None
+            g_block = geopotential.isel(selection) if selection else geopotential
+            p_block = pressure.isel(selection) if (pressure is not None and selection) else pressure
+            dp_block = delp_neg.isel(selection) if (delp_neg is not None and selection) else delp_neg
+            srh_r, su_r, sv_r = fn(
+                u_flat,
+                v_flat,
+                orog_flat,
+                None,
+                None,
+                None,
+                None,
+                None,
+                _flatten_vertical_columns_typed(g_block, vert_dim, np.dtype(np.float64)),
+                None if p_block is None else _flatten_vertical_columns_typed(p_block, vert_dim, np.dtype(np.float64)),
+                None if dp_block is None else _flatten_vertical_columns_typed(dp_block, vert_dim, np.dtype(np.float64)),
+                float(top_height),
+                resolved_motion,
+                float(storm_motion_height),
+                su_flat,
+                sv_flat,
+            )
+
+        idx = _surface_chunk_idx(selection, surf_dims)
+        srh_out[idx] = np.asarray(srh_r, dtype=out_dtype).reshape(block_surf_shape)
+        su_out[idx] = np.asarray(su_r, dtype=out_dtype).reshape(block_surf_shape)
+        sv_out[idx] = np.asarray(sv_r, dtype=out_dtype).reshape(block_surf_shape)
+
+    native_path = "FPSTRMM/FPSRH" if resolved_motion in {"fpstrmm", "mean", "openifs"} else f"FPSRH({resolved_motion})"
+    data_vars = {
+        "srh": xr.DataArray(
+            srh_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "m**2 s**-2", "long_name": "storm-relative helicity", "vertical_native_path": native_path},
+        ),
+        "storm_u": xr.DataArray(
+            su_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "m s**-1", "long_name": "storm motion eastward component", "vertical_native_path": native_path},
+        ),
+        "storm_v": xr.DataArray(
+            sv_out,
+            dims=surf_dims,
+            coords=surf_coords,
+            attrs={"units": "m s**-1", "long_name": "storm motion northward component", "vertical_native_path": native_path},
+        ),
+    }
+    attrs = dict(u.attrs) if keep_attrs else {}
+    attrs["vertical_backend"] = "FULLPOS"
+    attrs["vertical_native_path"] = native_path
+    attrs["srh_top_height_m"] = float(top_height)
+    attrs["storm_motion"] = resolved_motion
+    if keep_attrs:
+        attrs = append_history(attrs, f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}")
+    return xr.Dataset(data_vars, attrs=attrs)

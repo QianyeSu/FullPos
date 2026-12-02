@@ -1,9 +1,11 @@
 """Thin compatibility shim forwarding ``fullpos._ectrans`` to ``fullpos._fullpos_rs``.
 
-Re-exports all horizontal and spectral symbols (including Phase 3A masked
-``SUHOWLSM``/``FPINT4X`` and Phase 3C fused/stretched ``FPFILTER`` entry points)
-plus ``gaussian_latitudes_ecmwf``, ``clear_caches``, and ``backend_info`` from
-the standalone Pure-Rust OpenIFS CY49R1 extension module ``fullpos._fullpos_rs``.
+Re-exports all 40 horizontal and spectral symbols (including Phase 3A masked
+``SUHOWLSM``/``FPINT4X``, Phase 3C fused/stretched ``FPFILTER``, Phase 4B
+Helmholtz/``FPUV2KP``/``SPECNORM``/stretched map-factor, and Phase 4C physical
+orography/clipping/``FPACHMT``/rotation/projection entry points) plus
+``gaussian_latitudes_ecmwf``, ``clear_caches``, and ``backend_info`` from the
+standalone Pure-Rust OpenIFS CY49R1 extension module ``fullpos._fullpos_rs``.
 """
 
 from __future__ import annotations
@@ -14,13 +16,20 @@ from ._fullpos_rs import (
     backend_info,
     build_stretched_filter_matrix,
     clear_caches,
+    clip_physical_field,
+    correct_surface_orography,
+    diagnose_surface_achmt,
     fit,
     fpavg_kernel,
+    fphor12_clip,
     fpint4_kernel,
     fpint4x_kernel,
     fpint12_kernel,
     fpnear_kernel,
+    fpuv2kp_grid,
+    fpuv2kp_spectral,
     gaussian_latitudes_ecmwf,
+    helmholtz_decomposition,
     horizontal_halo_kernel,
     horizontal_halo_kernel_batch,
     horizontal_masked_regular_kernel,
@@ -28,10 +37,18 @@ from ._fullpos_rs import (
     horizontal_regular_kernel,
     horizontal_regular_kernel_batch,
     horizontal_regular_kernel_batch_field_major,
+    projected_grid_forward,
+    projected_grid_latlon_and_rotation,
     regrid,
+    rotate_tensor_field,
+    rotate_vector_field,
     spectral_filter_fused,
+    spectral_norms,
+    streamfunction_velocity_potential,
     stretched_filter_fused,
+    stretched_map_factor,
     synthesis,
+    uv_to_vordiv,
     vector_scalar_diagnostics,
     vordiv_synthesis,
 )
@@ -42,13 +59,20 @@ __all__ = [
     "backend_info",
     "build_stretched_filter_matrix",
     "clear_caches",
+    "clip_physical_field",
+    "correct_surface_orography",
+    "diagnose_surface_achmt",
     "fit",
     "fpavg_kernel",
+    "fphor12_clip",
     "fpint4_kernel",
     "fpint4x_kernel",
     "fpint12_kernel",
     "fpnear_kernel",
+    "fpuv2kp_grid",
+    "fpuv2kp_spectral",
     "gaussian_latitudes_ecmwf",
+    "helmholtz_decomposition",
     "horizontal_halo_kernel",
     "horizontal_halo_kernel_batch",
     "horizontal_masked_regular_kernel",
@@ -56,10 +80,18 @@ __all__ = [
     "horizontal_regular_kernel",
     "horizontal_regular_kernel_batch",
     "horizontal_regular_kernel_batch_field_major",
+    "projected_grid_forward",
+    "projected_grid_latlon_and_rotation",
     "regrid",
+    "rotate_tensor_field",
+    "rotate_vector_field",
     "spectral_filter_fused",
+    "spectral_norms",
+    "streamfunction_velocity_potential",
     "stretched_filter_fused",
+    "stretched_map_factor",
     "synthesis",
+    "uv_to_vordiv",
     "vector_scalar_diagnostics",
     "vordiv_synthesis",
 ]

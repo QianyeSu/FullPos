@@ -137,3 +137,42 @@ Phase 3 Completed (3A–3E Pure-Rust CY49R1 Full Feature Set)
 * **Phase 3E — Cross-Platform Pure-Rust ``maturin`` CI & Docs**: Standalone
   ``manylinux2014`` (x86_64/aarch64), macOS (arm64/x86_64), Windows (x64), and
   ``sdist`` workflow with zero Fortran/BLAS runtime bundling.
+
+Phase 4 Completed (4A–4C OpenIFS CY49R1 Scientific Suite — Verified on ``compute13``)
+-------------------------------------------------------------------------------------
+
+* **Compute-node offline release tests** (40-core parallel): ``80/80``
+  Pure-Rust release tests pass with zero warnings (``5 core + 26 horizontal +
+  22 spectral + 27 vertical``).
+* **Standalone wheel & ``ldd`` audit**: ``2.333 MiB`` compressed /
+  ``8.077 MiB`` uncompressed (``LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1``), exposing
+  ``70`` PyO3 entry points (``_ectrans`` = 40, ``_vertical_native`` = 30) and
+  all ``24`` Phase 4 Python APIs (``FRESH_SUBMODULE_IMPORTS_OK=1``,
+  ``PROD_PY312_100PCT_UNTOUCHED=1``).
+* **Full Python test suite** (``pytest --noconftest tests/`` on
+  ``compute13``): ``262 passed, 0 failed, 12 skipped`` (``46.63 s``).
+* **Unmodified CY49R1 Fortran oracle parity**: ``83/83 PASS``
+  (``PHASE4_FORTRAN_PARITY_PASS=1``, ``0.000e+00 .. 2.73e-13`` across
+  ``SEAPRE``, ``TROPLEV``, ``PPVVEL``, ``PPTHPW``, ``FPCINCAPE``, ``FPCICA``,
+  ``FPSTRMM``+``FPSRH``, ``FPUV2KP``/Helmholtz/``FPTENSOR``/``SPECNORM``,
+  ``LAQMLIMITER``/``WENO``/projections/orography), plus zero Phase 2/3
+  regressions (``GOLDEN_AUDIT_PASS=1``, ``PHASE3_FORTRAN_PARITY_PASS=1``).
+* **Phase 4A — Vertical Thermodynamic & Severe-Weather Diagnostics**:
+  256-column tiled ``TROPLEV`` (``diagnose_tropopause``), ``PPVVEL`` +
+  hydrostatic omega/w conversion (``diagnose_vertical_velocity``), CY49R1
+  ``PPTHPW`` (``diagnose_wet_bulb_potential_temperature``), CY49R1
+  ``FPCINCAPE``/``FPCICA`` (``diagnose_cape_cin``), ``FPSRH`` + CY49R1
+  ``FPSTRMM`` (``diagnose_srh``), and ``SEAPRE`` (``diagnose_seapre``).
+* **Phase 4B — Spectral Helmholtz, Wind-Potential & Spectral Norms**:
+  Single-pass bounded-chunk ``helmholtz_decomposition``,
+  ``spectral_streamfunction_velocity_potential``, ``spectral_vordiv``,
+  ``fpuv2kp`` (``FPUV2KP``), ``spectral_norms`` (``SPECNORM``/``FPSPNORMS``),
+  and ``stretched_map_factor`` (``HPOS_DYN`` conformal ``GM``/``RSTRET``).
+* **Phase 4C — Physical Surface Corrections, Rotation, Bicubic QM / WENO & Projected Grids**:
+  ``correct_surface_orography`` (``FPCORPHY``), ``clip_physical_fields``
+  (``FPCLIPHY``/``FPCORDYN``/``FPHOR12``), ``diagnose_surface_achmt``
+  (``FPACHMT`` 2m/10m), ``rotate_vector_field`` / ``rotate_tensor_field`` /
+  ``rotate_winds_to_grid`` (``FPGEO``/``FPTENSOR``), 16-point
+  ``method="cubic_qm"`` & ``method="weno"`` + opt-in ``polar_mode="slextpol"``,
+  and ``ProjectedGrid`` (``lambert_conformal_grid``, ``mercator_grid``,
+  ``polar_stereographic_grid``, ``rotated_latlon_grid``).
