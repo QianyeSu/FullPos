@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "fullpos"
 dynamic = ["version"]
-description = "Standalone ECMWF OpenIFS CY49R1 FULLPOS/ecTrans Pure-Rust regridding and vertical post-processing for Python"
+description = "Atmospheric grid regridding and vertical post-processing for Python"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [{ name = "Qianye Su" }]
