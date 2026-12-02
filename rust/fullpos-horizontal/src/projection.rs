@@ -489,7 +489,8 @@ impl ProjectionSpec {
                     phi1.sin()
                 } else {
                     let num = (phi1.cos() / phi2.cos()).ln();
-                    let den = ((FRAC_PI_4 + 0.5 * phi2).tan() / (FRAC_PI_4 + 0.5 * phi1).tan()).ln();
+                    let den =
+                        ((FRAC_PI_4 + 0.5 * phi2).tan() / (FRAC_PI_4 + 0.5 * phi1).tan()).ln();
                     num / den
                 };
                 if !n.is_finite() || n.abs() < 1.0e-10 {

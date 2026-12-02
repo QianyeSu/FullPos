@@ -14,8 +14,8 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::hydrostatic::{
-    compute_pp_pressures_col, gpgeo_col, gphpre_col, gprcp_point, should_parallelize,
-    validate_hybrid_ab, PP_PRESSURE_FLOOR,
+    compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point,
+    should_parallelize, validate_hybrid_ab, HybridTopPrefix, PP_PRESSURE_FLOOR,
 };
 use crate::pp_chain::{fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point};
 
@@ -187,6 +187,7 @@ pub fn pplteta(
 
     const ZSECUR: f64 = 1.0e-10;
     let zusratm = 1.0 / RATM;
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = vec![0.0_f64; ncol * nout];
 
     let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
@@ -197,7 +198,7 @@ pub fn pplteta(
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
             let t_col = &temperature[j * nlev..(j + 1) * nlev];
 
             for k in 0..nlev {
@@ -309,6 +310,7 @@ pub fn ppltp_full(
     }
 
     const ZSECUR: f64 = 1.0e-10;
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out_pres = vec![0.0_f64; ncol * nout];
     let mut out_cp2d = vec![0.0_f64; ncol * nout];
 
@@ -320,7 +322,7 @@ pub fn ppltp_full(
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
             let sign_cor = fortran_sign(1.0, coriolis[j]);
             let pv_col = &pv[j * nlev..(j + 1) * nlev];
             for k in 0..nlev {
@@ -344,7 +346,7 @@ pub fn ppltp_full(
                     };
                     ilev += 1; // 1-based in 1..=nlev+1
                     let ilevi = ilev.max(ilevsec);
-                    let prpres = if ilevi <= 1 || ilevi >= nlev + 1 {
+                    let prpres = if ilevi <= 1 || ilevi > nlev {
                         let idx = ilevi.clamp(1, nlev) - 1;
                         presf[idx]
                     } else {
@@ -372,7 +374,7 @@ pub fn ppltp_full(
                     let start0 = ilev.clamp(1, nlev) - 1;
                     let end0 = (start0 + ileflev).min(nlev);
                     let ilev2 = isrchfge(&zpvplus[start0..end0], pxtoup);
-                    cp_dst[lev] = if ilev2 >= ileflev + 1 { 0.0 } else { 1.0 };
+                    cp_dst[lev] = if ilev2 > ileflev { 0.0 } else { 1.0 };
                 } else {
                     // LDCP == .FALSE. branch (ppltp.F90 lines 189-245)
                     let ilevsec_clamped = ilevsec.clamp(1, nlev);
@@ -383,7 +385,7 @@ pub fn ppltp_full(
                         isrchflt(sub, pxtoup)?
                     };
                     let ilev = (ilev_rel + ilevsec_clamped - 1).max(ilevsec_clamped);
-                    let prpres = if ilev == ilevsec_clamped || ilev >= nlev + 1 {
+                    let prpres = if ilev == ilevsec_clamped || ilev > nlev {
                         let idx = ilev.min(nlev) - 1;
                         presf[idx]
                     } else {
@@ -407,9 +409,7 @@ pub fn ppltp_full(
             .par_chunks_mut(VERTICAL_TILE_COLS * nout)
             .zip(out_cp2d.par_chunks_mut(VERTICAL_TILE_COLS * nout))
             .enumerate()
-            .try_for_each(|(tile_idx, (pc, cc))| {
-                run_tile(tile_idx * VERTICAL_TILE_COLS, pc, cc)
-            })?;
+            .try_for_each(|(tile_idx, (pc, cc))| run_tile(tile_idx * VERTICAL_TILE_COLS, pc, cc))?;
     } else {
         run_tile(0, &mut out_pres, &mut out_cp2d)?;
     }
@@ -460,15 +460,14 @@ pub(crate) fn ppltw_col<T: FullposFloat>(
     let mut lldone = false;
 
     let iendlev = ilevtop + 1;
-    if iendlev <= nlev - 1 {
+    if iendlev < nlev {
         for jlev in (iendlev..nlev).rev() {
             if !lldone {
                 // Evaluate in working precision T so f32/f64 precision matches CY49R1 JPRB.
                 let pt_b = pt_col[jlev];
                 let pt_t = pt_col[jlev - 1];
                 let zdiff = T::from_f64(pt_b.to_f64() - target_temp.to_f64());
-                let zprod =
-                    T::from_f64(zdiff.to_f64() * (target_temp.to_f64() - pt_t.to_f64()));
+                let zprod = T::from_f64(zdiff.to_f64() * (target_temp.to_f64() - pt_t.to_f64()));
                 if zdiff > neg_zsecur && zprod > neg_zsecur {
                     ilevt[inlev] = jlev - 1;
                     ilevb[inlev] = jlev;
@@ -518,9 +517,8 @@ pub(crate) fn ppltw_col<T: FullposFloat>(
 /// Find `ILEVTOP` from standard altitude profile `stz` (`ppltw.F90` lines 102-107).
 #[inline]
 pub(crate) fn ppltw_ilevtop(stz: &[f64]) -> usize {
-    let nlev = stz.len();
-    for jlev in 1..nlev {
-        if stz[jlev] < RZTROP {
+    for (jlev, &z) in stz.iter().enumerate().skip(1) {
+        if z < RZTROP {
             return jlev - 1;
         }
     }
@@ -553,9 +551,7 @@ pub fn ppltw<T: FullposFloat>(
     }
 
     // Standard altitude profile STZ matching fullpos_temperature_pressures_c (0.5 * geopf(1, k) / RG).
-    let stz: Vec<f64> = (0..nlev)
-        .map(|k| 0.5 * (pgeo[k].to_f64() / RG))
-        .collect();
+    let stz: Vec<f64> = (0..nlev).map(|k| 0.5 * (pgeo[k].to_f64() / RG)).collect();
     let ilevtop = ppltw_ilevtop(&stz);
     let nlextrap = 0usize; // Fortran NLEXTRAP = 1 in _vertical_support.F90
 
@@ -566,9 +562,9 @@ pub fn ppltw<T: FullposFloat>(
             *dst = ppltw_col(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp);
         });
     } else {
-        for j in 0..ncol {
+        for (j, dst) in out.iter_mut().enumerate() {
             let r = j * nlev..(j + 1) * nlev;
-            out[j] = ppltw_col(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp);
+            *dst = ppltw_col(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp);
         }
     }
     Ok(out)
@@ -752,6 +748,7 @@ pub fn fpps(
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
 
     let mut out = vec![0.0_f64; ncol * nout];
     let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
@@ -770,7 +767,7 @@ pub fn fpps(
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
-            gphpre_col(
+            gphpre_col_with_prefix(
                 ak,
                 bk,
                 &vdelb,
@@ -778,6 +775,7 @@ pub fn fpps(
                 ps[j],
                 has_zero_top,
                 true,
+                &prefix,
                 &mut presh,
                 &mut presf,
                 &mut delp,
@@ -917,12 +915,7 @@ pub fn fpview_weights(
 ///
 /// Returns `true` when `target_pressures[j, k] <= ps[j]` (at or above surface) and
 /// `false` when underground (`target_pressures[j, k] > ps[j]`).
-pub fn fpview(
-    target_pressures: &[f64],
-    ps: &[f64],
-    ncol: usize,
-    nout: usize,
-) -> Result<Vec<bool>> {
+pub fn fpview(target_pressures: &[f64], ps: &[f64], ncol: usize, nout: usize) -> Result<Vec<bool>> {
     if ncol == 0 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(
             "fpview requires ncol >= 1 and nout >= 1, got ({ncol}, {nout})"
@@ -935,8 +928,7 @@ pub fn fpview(
         ));
     }
     let mut mask = vec![false; ncol * nout];
-    for j in 0..ncol {
-        let ps_j = ps[j];
+    for (j, &ps_j) in ps.iter().enumerate() {
         let base = j * nout;
         for lev in 0..nout {
             mask[base + lev] = target_pressures[base + lev] <= ps_j;

@@ -19,11 +19,12 @@ use pyo3::types::PyDict;
 /// Convert a [`FullposError`] into the appropriate Python exception type.
 pub(crate) fn error_to_py(err: FullposError) -> PyErr {
     match err {
-        FullposError::InvalidArgument(msg)
-        | FullposError::InvalidGrid(msg) => PyValueError::new_err(msg),
-        FullposError::DimensionMismatch { expected, actual } => {
-            PyValueError::new_err(format!("dimension mismatch: expected {expected}, got {actual}"))
+        FullposError::InvalidArgument(msg) | FullposError::InvalidGrid(msg) => {
+            PyValueError::new_err(msg)
         }
+        FullposError::DimensionMismatch { expected, actual } => PyValueError::new_err(format!(
+            "dimension mismatch: expected {expected}, got {actual}"
+        )),
         FullposError::NumericalError(msg) => PyRuntimeError::new_err(msg),
         FullposError::NotImplemented { component, detail } => {
             PyNotImplementedError::new_err(format!("{component} is not yet implemented ({detail})"))

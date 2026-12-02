@@ -12,7 +12,10 @@ use fullpos_core::constants::{RATM, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::hydrostatic::{gphpre_col, gprcp_point, should_parallelize, validate_hybrid_ab};
+use crate::hydrostatic::{
+    gphpre_pressures_col_with_prefix, gprcp_point, should_parallelize, validate_hybrid_ab,
+    HybridTopPrefix,
+};
 use crate::pp_chain::{ppflev_point, ppq_col, ppt_col, ppuv_col, PpBracketPoint, PpColTables};
 use crate::targets::{fpview_col, fpview_weights, VERTICAL_TILE_COLS};
 
@@ -77,7 +80,12 @@ pub fn apache<T: FullposFloat>(
         ));
     }
     let total_in = ncol * nlev;
-    for (name, len) in [("t", t.len()), ("u", u.len()), ("v", v.len()), ("q", q.len())] {
+    for (name, len) in [
+        ("t", t.len()),
+        ("u", u.len()),
+        ("v", v.len()),
+        ("q", q.len()),
+    ] {
         if len != total_in {
             return Err(FullposError::dim_mismatch(
                 format!("{name} length {total_in} ({ncol}x{nlev})"),
@@ -137,10 +145,25 @@ pub fn apache<T: FullposFloat>(
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
     let has_zero_top_1 = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+    let prefix_1 = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top_1, true)?;
     let has_zero_top_e = if enable_lescale {
-        eff_target_ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES)
+        eff_target_ps
+            .iter()
+            .any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES)
     } else {
         false
+    };
+    let prefix_e = if enable_lescale && has_zero_top_e != has_zero_top_1 {
+        Some(HybridTopPrefix::build_gphpre(
+            ak,
+            bk,
+            &vdelb,
+            &vc,
+            has_zero_top_e,
+            true,
+        )?)
+    } else {
+        None
     };
 
     let mut t_out = vec![T::ZERO; total_out];
@@ -159,11 +182,6 @@ pub fn apache<T: FullposFloat>(
         // System 1 single-column scratch buffers (reused across every column in tile -> L1/L2 hot).
         let mut pres1h = vec![0.0_f64; nlev + 1];
         let mut pres1f = vec![0.0_f64; nlev];
-        let mut delp = vec![0.0_f64; nlev];
-        let mut rdelp = vec![0.0_f64; nlev];
-        let mut lnpr = vec![0.0_f64; nlev];
-        let mut alph = vec![0.0_f64; nlev];
-        let mut rtgr = vec![0.0_f64; nlev];
         let mut tables1 = PpColTables::new(nlev);
 
         let mut t1_col = vec![0.0_f64; nlev];
@@ -184,46 +202,66 @@ pub fn apache<T: FullposFloat>(
         let mut buf_b = vec![0.0_f64; nlev + 1];
 
         // Optional System ESCALE scratch buffers (allocated only when enable_lescale == true).
-        let mut zpesch = if enable_lescale { vec![0.0_f64; nlev + 1] } else { Vec::new() };
-        let mut zpescf = if enable_lescale { vec![0.0_f64; nlev] } else { Vec::new() };
+        let mut zpesch = if enable_lescale {
+            vec![0.0_f64; nlev + 1]
+        } else {
+            Vec::new()
+        };
+        let mut zpescf = if enable_lescale {
+            vec![0.0_f64; nlev]
+        } else {
+            Vec::new()
+        };
         let mut tables_e = if enable_lescale {
             PpColTables::new(nlev)
         } else {
             PpColTables::new(0)
         };
-        let mut zte_col = if enable_lescale { vec![0.0_f64; nlev] } else { Vec::new() };
-        let mut zwalfaf = if enable_lescale { vec![0.0_f64; nout] } else { Vec::new() };
+        let mut zte_col = if enable_lescale {
+            vec![0.0_f64; nlev]
+        } else {
+            Vec::new()
+        };
+        let mut zwalfaf = if enable_lescale {
+            vec![0.0_f64; nout]
+        } else {
+            Vec::new()
+        };
         let mut brackets_e: Vec<PpBracketPoint> = if enable_lescale {
             Vec::with_capacity(nout)
         } else {
             Vec::new()
         };
-        let mut zwork_a = if enable_lescale { vec![0.0_f64; nout] } else { Vec::new() };
-        let mut zwork_b = if enable_lescale { vec![0.0_f64; nout] } else { Vec::new() };
+        let mut zwork_a = if enable_lescale {
+            vec![0.0_f64; nout]
+        } else {
+            Vec::new()
+        };
+        let mut zwork_b = if enable_lescale {
+            vec![0.0_f64; nout]
+        } else {
+            Vec::new()
+        };
+        let eff_prefix_e = prefix_e.as_ref().unwrap_or(&prefix_1);
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
             let ps1 = ps[j];
             let ps2 = eff_target_ps[j];
 
-            // 1. System 1 pressures via GPHPRE (presh[nlev] = ps1) & moist thermo via GPRCP.
-            gphpre_col(
+            // 1. System 1 pressures via GPHPRE (presh[nlev] = ps1) & PPINIT full-level tables
+            //    with pure-pressure HybridTopPrefix reuse (skips unused delp/rdelp/lnpr/alph/rtgr
+            //    and unused half-level inv_dp_h/inv_dlnp_h reciprocals; 0.0 bit-exact).
+            gphpre_pressures_col_with_prefix(
                 ak,
                 bk,
-                &vdelb,
-                &vc,
                 ps1,
                 has_zero_top_1,
-                true,
+                &prefix_1,
                 &mut pres1h,
                 &mut pres1f,
-                &mut delp,
-                &mut rdelp,
-                &mut lnpr,
-                &mut alph,
-                &mut rtgr,
             )?;
-            tables1.fill_from_pressures(&pres1h, &pres1f);
+            tables1.fill_full_with_prefix(&pres1h, &pres1f, &prefix_1, false);
 
             let in_r = j * nlev..(j + 1) * nlev;
             for k in 0..nlev {
@@ -290,23 +328,16 @@ pub fn apache<T: FullposFloat>(
             if enable_lescale {
                 fpview_col(ps1, ps2, pepr2f, 0.0, &mut zwalfaf);
 
-                gphpre_col(
+                gphpre_pressures_col_with_prefix(
                     ak,
                     bk,
-                    &vdelb,
-                    &vc,
                     ps2,
                     has_zero_top_e,
-                    true,
+                    eff_prefix_e,
                     &mut zpesch,
                     &mut zpescf,
-                    &mut delp,
-                    &mut rdelp,
-                    &mut lnpr,
-                    &mut alph,
-                    &mut rtgr,
                 )?;
-                tables_e.fill_from_pressures(&zpesch, &zpescf);
+                tables_e.fill_full_with_prefix(&zpesch, &zpescf, eff_prefix_e, false);
 
                 // Potential-temperature shift into ESCALE pressure system (apache.F90 lines 358-379).
                 let kap_bot = pkap1_col[nlev - 1];

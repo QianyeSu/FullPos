@@ -89,15 +89,17 @@ impl PolCoeffs {
             let row_base = tri_idx(jn, 0);
             for jm in 2..jn {
                 let m = jm as f64;
-                ddc[row_base + jm] = (((2.0_f64 * n + 1.0_f64) * (n + m - 1.0_f64) * (n + m - 3.0_f64))
-                    / ((2.0_f64 * n - 3.0_f64) * (n + m) * (n + m - 2.0_f64)))
-                    .sqrt();
-                ddd[row_base + jm] = (((2.0_f64 * n + 1.0_f64) * (n + m - 1.0_f64) * (n - m + 1.0_f64))
-                    / ((2.0_f64 * n - 1.0_f64) * (n + m) * (n + m - 2.0_f64)))
-                    .sqrt();
-                dde[row_base + jm] =
-                    (((2.0_f64 * n + 1.0_f64) * (n - m)) / ((2.0_f64 * n - 1.0_f64) * (n + m)))
+                ddc[row_base + jm] =
+                    (((2.0_f64 * n + 1.0_f64) * (n + m - 1.0_f64) * (n + m - 3.0_f64))
+                        / ((2.0_f64 * n - 3.0_f64) * (n + m) * (n + m - 2.0_f64)))
                         .sqrt();
+                ddd[row_base + jm] =
+                    (((2.0_f64 * n + 1.0_f64) * (n + m - 1.0_f64) * (n - m + 1.0_f64))
+                        / ((2.0_f64 * n - 1.0_f64) * (n + m) * (n + m - 2.0_f64)))
+                        .sqrt();
+                dde[row_base + jm] = (((2.0_f64 * n + 1.0_f64) * (n - m))
+                    / ((2.0_f64 * n - 1.0_f64) * (n + m)))
+                    .sqrt();
             }
         }
 
@@ -262,7 +264,7 @@ impl LegendreTable {
     /// Number of antisymmetric columns up to `n = trunc` (scalar transform without `T + 1`).
     #[inline]
     pub fn n_asym_scalar(&self, m: usize) -> usize {
-        (self.trunc - m + 1) / 2
+        (self.trunc - m).div_ceil(2)
     }
 }
 
@@ -477,15 +479,12 @@ pub(crate) fn eval_legendre_on_mus(mus: &[f64], max_m: usize, max_deg: usize) ->
         let count = lat1 - lat0;
 
         if use_par {
-            tile_tris[..count]
-                .par_iter_mut()
-                .enumerate()
-                .for_each_init(
-                    || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
-                    |(cos_k, sin_k), (offset, tri)| {
-                        coeffs.eval_triangle(mus[lat0 + offset], tri, cos_k, sin_k);
-                    },
-                );
+            tile_tris[..count].par_iter_mut().enumerate().for_each_init(
+                || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
+                |(cos_k, sin_k), (offset, tri)| {
+                    coeffs.eval_triangle(mus[lat0 + offset], tri, cos_k, sin_k);
+                },
+            );
         } else {
             let mut cos_k = vec![0.0_f64; max_deg + 1];
             let mut sin_k = vec![0.0_f64; max_deg + 1];
@@ -497,8 +496,7 @@ pub(crate) fn eval_legendre_on_mus(mus: &[f64], max_m: usize, max_deg: usize) ->
         let tris_slice = &tile_tris[..count];
         let scatter_m = |(m, mat): (usize, &mut Mat<f64>)| {
             let ncols = mat.ncols();
-            for offset in 0..count {
-                let tri = &tris_slice[offset];
+            for (offset, tri) in tris_slice.iter().enumerate() {
                 let row = lat0 + offset;
                 for col in 0..ncols {
                     mat[(row, col)] = tri[tri_idx(m + col, m)];
@@ -535,7 +533,7 @@ pub(crate) fn eval_legendre_split_nh(
     let mut asym_blocks: Vec<Mat<f64>> = Vec::with_capacity(max_m + 1);
     for m in 0..=max_m {
         let n_sym = (max_deg - m) / 2 + 1;
-        let n_asym = (max_deg - m + 1) / 2;
+        let n_asym = (max_deg - m).div_ceil(2);
         sym_blocks.push(Mat::<f64>::zeros(ndgnh, n_sym));
         asym_blocks.push(Mat::<f64>::zeros(ndgnh, n_asym));
     }
@@ -554,15 +552,12 @@ pub(crate) fn eval_legendre_split_nh(
         let count = lat1 - lat0;
 
         if use_par {
-            tile_tris[..count]
-                .par_iter_mut()
-                .enumerate()
-                .for_each_init(
-                    || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
-                    |(cos_k, sin_k), (offset, tri)| {
-                        coeffs.eval_triangle(mus_nh[lat0 + offset], tri, cos_k, sin_k);
-                    },
-                );
+            tile_tris[..count].par_iter_mut().enumerate().for_each_init(
+                || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
+                |(cos_k, sin_k), (offset, tri)| {
+                    coeffs.eval_triangle(mus_nh[lat0 + offset], tri, cos_k, sin_k);
+                },
+            );
         } else {
             let mut cos_k = vec![0.0_f64; max_deg + 1];
             let mut sin_k = vec![0.0_f64; max_deg + 1];
@@ -575,8 +570,7 @@ pub(crate) fn eval_legendre_split_nh(
         let scatter_m = |(m, (sym, asym)): (usize, (&mut Mat<f64>, &mut Mat<f64>))| {
             let n_sym = sym.ncols();
             let n_asym = asym.ncols();
-            for offset in 0..count {
-                let tri = &tris_slice[offset];
+            for (offset, tri) in tris_slice.iter().enumerate() {
                 let row = lat0 + offset;
                 for k in 0..n_sym {
                     sym[(row, k)] = tri[tri_idx(m + 2 * k, m)];
@@ -681,7 +675,14 @@ pub fn leinv(
             }
         }
         let p_sym = table.sym_blocks[m].as_ref().subcols(0, n_sym);
-        matmul(c_sym.as_mut(), Accum::Replace, p_sym, b_sym.as_ref(), 1.0_f64, Par::Seq);
+        matmul(
+            c_sym.as_mut(),
+            Accum::Replace,
+            p_sym,
+            b_sym.as_ref(),
+            1.0_f64,
+            Par::Seq,
+        );
 
         c_asym.resize_with(nrows, kifc, |_, _| 0.0_f64);
         if n_asym > 0 {
@@ -700,7 +701,14 @@ pub fn leinv(
                 }
             }
             let p_asym = table.asym_blocks[m].as_ref().subcols(0, n_asym);
-            matmul(c_asym.as_mut(), Accum::Replace, p_asym, b_asym.as_ref(), 1.0_f64, Par::Seq);
+            matmul(
+                c_asym.as_mut(),
+                Accum::Replace,
+                p_asym,
+                b_asym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
         } else {
             c_asym.fill(0.0_f64);
         }

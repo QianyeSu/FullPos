@@ -268,18 +268,16 @@ impl MaskedHorizontalPlan {
                     Self::build_regular_unstructured(&ext, target_lats, target_lons, p4jp, method)
                 }
             }
-            InterpolationMethod::Nearest | InterpolationMethod::Average => {
-                Self::build_halo_kernel(
-                    &source_grid,
-                    &ext,
-                    target_lats,
-                    target_lons,
-                    p4jp,
-                    method,
-                    eff_kslwide,
-                    separable,
-                )
-            }
+            InterpolationMethod::Nearest | InterpolationMethod::Average => Self::build_halo_kernel(
+                &source_grid,
+                &ext,
+                target_lats,
+                target_lons,
+                p4jp,
+                method,
+                eff_kslwide,
+                separable,
+            ),
             InterpolationMethod::CubicQm | InterpolationMethod::Weno => {
                 return Err(FullposError::InvalidArgument(
                     "MaskedHorizontalPlan supports 'bilinear', 'quadratic12', 'nearest', or 'average' (use horizontal_regular_kernel for 'cubic_qm'/'weno')".to_string(),
@@ -849,9 +847,10 @@ impl MaskedHorizontalPlan {
             return Ok(out);
         }
 
-        let per_field_mask = opts.source_mask.is_some_and(|m| m.len() == expected && nfields > 1);
-        let par_fields = nfields > 1
-            && should_parallelize(nfields.saturating_mul(self.n_targets));
+        let per_field_mask = opts
+            .source_mask
+            .is_some_and(|m| m.len() == expected && nfields > 1);
+        let par_fields = nfields > 1 && should_parallelize(nfields.saturating_mul(self.n_targets));
 
         if par_fields {
             out.par_chunks_mut(self.n_targets)
@@ -890,7 +889,11 @@ impl MaskedHorizontalPlan {
             let valid_len = m.len() == nsrc || m.len() == nsrc.saturating_mul(nfields);
             if !valid_len {
                 return Err(FullposError::dim_mismatch(
-                    format!("source_mask len {} or {}", nsrc, nsrc.saturating_mul(nfields)),
+                    format!(
+                        "source_mask len {} or {}",
+                        nsrc,
+                        nsrc.saturating_mul(nfields)
+                    ),
                     format!("{}", m.len()),
                 ));
             }
@@ -988,7 +991,10 @@ impl MaskedHorizontalPlan {
                 target_lats,
                 target_lons,
             } => {
-                let eval_chunk = |base: usize, out_c: &mut [T], idx_c: &[[u32; 4]], crd_c: &[[f64; 3]]| {
+                let eval_chunk = |base: usize,
+                                  out_c: &mut [T],
+                                  idx_c: &[[u32; 4]],
+                                  crd_c: &[[f64; 3]]| {
                     for k in 0..out_c.len() {
                         let j = base + k;
                         if let Some(tm) = tgt_mask {
@@ -1344,9 +1350,7 @@ impl MaskedHorizontalPlan {
                     out.par_chunks_mut(TARGET_TILE_SIZE)
                         .zip(stencils.par_chunks(st_chunk))
                         .enumerate()
-                        .for_each(|(c_idx, (oc, sc))| {
-                            eval_chunk(c_idx * TARGET_TILE_SIZE, oc, sc)
-                        });
+                        .for_each(|(c_idx, (oc, sc))| eval_chunk(c_idx * TARGET_TILE_SIZE, oc, sc));
                 } else {
                     eval_chunk(0, out, stencils);
                 }
@@ -1499,10 +1503,7 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
         let v3 = is_source_valid(i3, f3, src_mask, missing_val);
 
         if v0 && v1 && v2 && v3 {
-            let sum = (1.0 - d1) * zcy * f0
-                + d1 * zcy * f1
-                + (1.0 - d2) * zwy * f2
-                + d2 * zwy * f3;
+            let sum = (1.0 - d1) * zcy * f0 + d1 * zcy * f1 + (1.0 - d2) * zwy * f2 + d2 * zwy * f3;
             *out_val = T::from_f64(sum);
         } else {
             let valid = [v0, v1, v2, v3];

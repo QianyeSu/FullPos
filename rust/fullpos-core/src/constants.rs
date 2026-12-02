@@ -61,9 +61,11 @@ pub const RAD2DEG: f64 = 180.0 / RPI;
 // ---------------------------------------------------------------------------
 
 /// Stefan-Boltzmann constant [W m-2 K-4].
-pub const RSIGMA: f64 =
-    2.0 * (RPI * RPI * RPI * RPI * RPI) * ((RKBOL / RHPLA) * (RKBOL / RHPLA) * (RKBOL / RHPLA)) * RKBOL
-        / (15.0 * RCLUM * RCLUM);
+pub const RSIGMA: f64 = 2.0
+    * (RPI * RPI * RPI * RPI * RPI)
+    * ((RKBOL / RHPLA) * (RKBOL / RHPLA) * (RKBOL / RHPLA))
+    * RKBOL
+    / (15.0 * RCLUM * RCLUM);
 /// Total solar irradiance (solar constant) [W m-2].
 pub const RI0: f64 = 1_366.0;
 

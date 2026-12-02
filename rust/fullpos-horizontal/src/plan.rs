@@ -38,6 +38,11 @@ pub const MAX_CACHED_PLANS: usize = 8;
 /// Chunk size for target-point parallel tiling on single/few-field workloads.
 const TARGET_TILE_SIZE: usize = 4_096;
 
+/// Target latitude rows per Rayon parallel strip for separable single/few-field execution.
+/// Keeps ~3x–6x rolling zonal ring reuse inside each strip while feeding all CPU cores
+/// (e.g. `F480` 960 rows / 16 = 60 strips across 40 cores).
+const SEPARABLE_STRIP_ROWS: usize = 16;
+
 /// Two times pi (`2 * PI`).
 const TWO_PI: f64 = 2.0 * core::f64::consts::PI;
 
@@ -306,7 +311,10 @@ pub(crate) fn fingerprint_inputs(
 
 /// Detect whether flat `(target_lats, target_lons)` form a separable 2D `(n_tlat, n_tlon)` mesh
 /// (constant latitude across each contiguous row of `n_tlon` points, identical longitudes per row).
-pub(crate) fn detect_separable_mesh(target_lats: &[f64], target_lons: &[f64]) -> Option<(usize, usize)> {
+pub(crate) fn detect_separable_mesh(
+    target_lats: &[f64],
+    target_lons: &[f64],
+) -> Option<(usize, usize)> {
     let n = target_lats.len();
     if n < 4 || target_lons.len() != n {
         return None;
@@ -846,14 +854,7 @@ impl RegularHorizontalPlan {
         for ty in 0..n_tlat {
             let plat = target_lats[ty * n_tlon];
             let v_kla = ext.locate_vkla(plat, p4jp);
-            let r = [
-                v_kla - 2,
-                v_kla - 1,
-                v_kla,
-                v_kla + 1,
-                v_kla + 2,
-                v_kla + 3,
-            ];
+            let r = [v_kla - 2, v_kla - 1, v_kla, v_kla + 1, v_kla + 2, v_kla + 3];
             let ys = [
                 ext.vlat[r[0]],
                 ext.vlat[r[1]],
@@ -1056,14 +1057,7 @@ impl RegularHorizontalPlan {
                     let plat = target_lats[j];
                     let zloo_base = normalize_lon_rad(target_lons[j]);
                     let v_kla = ext.locate_vkla(plat, p4jp);
-                    let r = [
-                        v_kla - 2,
-                        v_kla - 1,
-                        v_kla,
-                        v_kla + 1,
-                        v_kla + 2,
-                        v_kla + 3,
-                    ];
+                    let r = [v_kla - 2, v_kla - 1, v_kla, v_kla + 1, v_kla + 2, v_kla + 3];
                     let ys = [
                         ext.vlat[r[0]],
                         ext.vlat[r[1]],
@@ -1126,6 +1120,7 @@ impl RegularHorizontalPlan {
             return;
         }
         let mono = self.monotonic == MonotonicMode::Clamp4Point;
+        let max_nloen = self.source_grid.max_nloen();
         match &self.kernel {
             RegularPlanKernel::Separable {
                 n_tlon,
@@ -1134,39 +1129,126 @@ impl RegularHorizontalPlan {
                 polar_lon_tables,
             } => {
                 let n_tlon = *n_tlon;
-                let method = self.method;
-                let eval_row = |ty: usize, out_row: &mut [T]| match &rows[ty] {
-                    SeparableRowKind::PolarNearest {
-                        src_off,
-                        polar_lon_table_idx,
-                    } => {
-                        let cols = &polar_lon_tables[*polar_lon_table_idx as usize];
-                        let base = *src_off;
-                        for (out_val, &col) in out_row.iter_mut().zip(cols.iter()) {
-                            *out_val = src[base + col as usize];
+                let par_strips = parallelize_inner
+                    && should_parallelize(self.n_targets)
+                    && rows.len() > SEPARABLE_STRIP_ROWS;
+                let strip_elems = SEPARABLE_STRIP_ROWS * n_tlon;
+                match self.method {
+                    InterpolationMethod::Bilinear => {
+                        let run_strip =
+                            |ty_start: usize,
+                             out_strip: &mut [T],
+                             pad_cache: &mut PaddedRingCache<2>| {
+                                for (local_y, out_row) in
+                                    out_strip.chunks_exact_mut(n_tlon).enumerate()
+                                {
+                                    match &rows[ty_start + local_y] {
+                                        SeparableRowKind::PolarNearest {
+                                            src_off,
+                                            polar_lon_table_idx,
+                                        } => eval_polar_nearest_row(
+                                            src,
+                                            *src_off,
+                                            &polar_lon_tables[*polar_lon_table_idx as usize],
+                                            out_row,
+                                        ),
+                                        SeparableRowKind::Interior(row) => {
+                                            eval_separable_bilinear_row_cached(
+                                                src,
+                                                row,
+                                                ring_tables,
+                                                pad_cache,
+                                                out_row,
+                                            );
+                                        }
+                                    }
+                                }
+                            };
+                        if par_strips {
+                            out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+                                || PaddedRingCache::<2>::new(max_nloen),
+                                |pad_cache, (strip_idx, out_strip)| {
+                                    run_strip(
+                                        strip_idx * SEPARABLE_STRIP_ROWS,
+                                        out_strip,
+                                        pad_cache,
+                                    );
+                                },
+                            );
+                        } else {
+                            let mut pad_cache = PaddedRingCache::<2>::new(max_nloen);
+                            run_strip(0, out, &mut pad_cache);
                         }
                     }
-                    SeparableRowKind::Interior(row) => match method {
-                        InterpolationMethod::Bilinear => {
-                            eval_separable_bilinear_row(src, row, ring_tables, out_row);
+                    InterpolationMethod::Quadratic12 => {
+                        let run_strip =
+                            |ty_start: usize, out_strip: &mut [T], cache: &mut Quad12RowCache| {
+                                for (local_y, out_row) in
+                                    out_strip.chunks_exact_mut(n_tlon).enumerate()
+                                {
+                                    match &rows[ty_start + local_y] {
+                                        SeparableRowKind::PolarNearest {
+                                            src_off,
+                                            polar_lon_table_idx,
+                                        } => eval_polar_nearest_row(
+                                            src,
+                                            *src_off,
+                                            &polar_lon_tables[*polar_lon_table_idx as usize],
+                                            out_row,
+                                        ),
+                                        SeparableRowKind::Interior(row) => {
+                                            cache.eval_row(src, row, ring_tables, mono, out_row);
+                                        }
+                                    }
+                                }
+                            };
+                        if par_strips {
+                            out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+                                || Quad12RowCache::new(n_tlon, max_nloen, mono),
+                                |cache, (strip_idx, out_strip)| {
+                                    run_strip(strip_idx * SEPARABLE_STRIP_ROWS, out_strip, cache);
+                                },
+                            );
+                        } else {
+                            let mut cache = Quad12RowCache::new(n_tlon, max_nloen, mono);
+                            run_strip(0, out, &mut cache);
                         }
-                        InterpolationMethod::Quadratic12 => {
-                            eval_separable_quadratic12_row(src, row, ring_tables, mono, out_row);
-                        }
-                        InterpolationMethod::CubicQm => {
-                            eval_separable_cubic_qm_row(src, row, ring_tables, out_row);
-                        }
-                        _ => unreachable!(),
-                    },
-                };
-                if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(n_tlon)
-                        .enumerate()
-                        .for_each(|(ty, out_row)| eval_row(ty, out_row));
-                } else {
-                    for (ty, out_row) in out.chunks_mut(n_tlon).enumerate() {
-                        eval_row(ty, out_row);
                     }
+                    InterpolationMethod::CubicQm => {
+                        let run_strip =
+                            |ty_start: usize, out_strip: &mut [T], cache: &mut CubicQmRowCache| {
+                                for (local_y, out_row) in
+                                    out_strip.chunks_exact_mut(n_tlon).enumerate()
+                                {
+                                    match &rows[ty_start + local_y] {
+                                        SeparableRowKind::PolarNearest {
+                                            src_off,
+                                            polar_lon_table_idx,
+                                        } => eval_polar_nearest_row(
+                                            src,
+                                            *src_off,
+                                            &polar_lon_tables[*polar_lon_table_idx as usize],
+                                            out_row,
+                                        ),
+                                        SeparableRowKind::Interior(row) => {
+                                            cache.eval_row(src, row, ring_tables, out_row);
+                                        }
+                                    }
+                                }
+                            };
+                        if par_strips {
+                            out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+                                || CubicQmRowCache::new(n_tlon, max_nloen),
+                                |cache, (strip_idx, out_strip)| {
+                                    run_strip(strip_idx * SEPARABLE_STRIP_ROWS, out_strip, cache);
+                                },
+                            );
+                        } else {
+                            let mut cache = CubicQmRowCache::new(n_tlon, max_nloen);
+                            run_strip(0, out, &mut cache);
+                        }
+                    }
+                    _ => unreachable!(),
                 }
             }
             RegularPlanKernel::SeparableWeno {
@@ -1175,17 +1257,26 @@ impl RegularHorizontalPlan {
                 ring_tables,
             } => {
                 let n_tlon = *n_tlon;
-                let eval_row = |ty: usize, out_row: &mut [T]| {
-                    eval_separable_weno_row(src, &rows[ty], ring_tables, out_row);
-                };
-                if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(n_tlon)
-                        .enumerate()
-                        .for_each(|(ty, out_row)| eval_row(ty, out_row));
-                } else {
-                    for (ty, out_row) in out.chunks_mut(n_tlon).enumerate() {
-                        eval_row(ty, out_row);
+                let par_strips = parallelize_inner
+                    && should_parallelize(self.n_targets)
+                    && rows.len() > SEPARABLE_STRIP_ROWS;
+                let run_strip = |ty_start: usize, out_strip: &mut [T], cache: &mut WenoRowCache| {
+                    for (local_y, out_row) in out_strip.chunks_exact_mut(n_tlon).enumerate() {
+                        cache.eval_row(src, &rows[ty_start + local_y], ring_tables, out_row);
                     }
+                };
+                if par_strips {
+                    out.par_chunks_mut(SEPARABLE_STRIP_ROWS * n_tlon)
+                        .enumerate()
+                        .for_each_init(
+                            || WenoRowCache::new(n_tlon, max_nloen),
+                            |cache, (strip_idx, out_strip)| {
+                                run_strip(strip_idx * SEPARABLE_STRIP_ROWS, out_strip, cache);
+                            },
+                        );
+                } else {
+                    let mut cache = WenoRowCache::new(n_tlon, max_nloen);
+                    run_strip(0, out, &mut cache);
                 }
             }
             RegularPlanKernel::UnstructuredBilinear { indices, weights } => {
@@ -1266,7 +1357,11 @@ impl RegularHorizontalPlan {
     ///
     /// Both Fortran-ordered point-major `(nsrc, nfields)` and C-ordered field-major `(nfields, nsrc)`
     /// share the exact same contiguous flat layout (`field f` at `f * nsrc .. (f + 1) * nsrc`)!
-    fn apply_contiguous_batch<T: FullposFloat>(&self, values: &[T], nfields: usize) -> Result<Vec<T>> {
+    fn apply_contiguous_batch<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+    ) -> Result<Vec<T>> {
         if nfields == 0 {
             return Err(FullposError::InvalidArgument(
                 "values must contain at least one field".to_string(),
@@ -1463,14 +1558,475 @@ fn eval_cubic_qm_stencil<T: FullposFloat>(src: &[T], idx: &[u32; 16], w: &[f64; 
     T::from_f64(sum.clamp(zmin, zmax))
 }
 
-/// Inner hot loop for one target latitude row in separable 16-point `CubicQm` (`LAQMLIMITER`) mode.
+/// Copy periodic source latitude ring `ring` (`n >= 1`) into `pad` with length `n + 6`:
+/// - `pad[0..2]` = `[ring[(n - 2) mod n], ring[n - 1]]` (left periodic halo)
+/// - `pad[2..2 + n]` = `ring[0..n]` widened to `f64`
+/// - `pad[2 + n..6 + n]` = `[ring[0], ring[1 mod n], ring[2 mod n], ring[3 mod n]]` (right halo)
+///
+/// Source longitude `c in 0..n` sits at `pad[c + 2]`, so `c - 2 ..= c + 3` is contiguous
+/// `pad[c .. c + 6]` with zero wraparound branches inside the target longitude loop.
 #[inline]
-fn eval_separable_cubic_qm_row<T: FullposFloat>(
+fn fill_padded_ring<T: FullposFloat>(ring: &[T], pad: &mut Vec<f64>) {
+    let n = ring.len();
+    debug_assert!(n >= 1);
+    pad.resize(n + 6, 0.0);
+    for (d, &v) in pad[2..2 + n].iter_mut().zip(ring.iter()) {
+        *d = v.to_f64();
+    }
+    if n >= 4 {
+        pad[0] = pad[n];
+        pad[1] = pad[n + 1];
+        pad[n + 2] = pad[2];
+        pad[n + 3] = pad[3];
+        pad[n + 4] = pad[4];
+        pad[n + 5] = pad[5];
+    } else {
+        pad[0] = ring[(2 * n - 2) % n].to_f64();
+        pad[1] = ring[n - 1].to_f64();
+        pad[n + 2] = ring[0].to_f64();
+        pad[n + 3] = ring[1 % n].to_f64();
+        pad[n + 4] = ring[2 % n].to_f64();
+        pad[n + 5] = ring[3 % n].to_f64();
+    }
+}
+
+/// Fixed-capacity tag-checked LRU table (`REQ <= SLOTS`) guaranteeing that all `REQ`
+/// keys requested for a single target latitude row remain simultaneously resident
+/// without evicting any key belonging to the current row.
+struct RollingTagTable<K: Copy + PartialEq, const SLOTS: usize> {
+    keys: [Option<K>; SLOTS],
+    last_used: [u64; SLOTS],
+    clock: u64,
+}
+
+impl<K: Copy + PartialEq, const SLOTS: usize> RollingTagTable<K, SLOTS> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            keys: [None; SLOTS],
+            last_used: [0; SLOTS],
+            clock: 0,
+        }
+    }
+
+    #[inline]
+    fn resolve<const REQ: usize, F>(&mut self, req_keys: [K; REQ], mut on_miss: F) -> [usize; REQ]
+    where
+        F: FnMut(usize, usize),
+    {
+        debug_assert!(REQ <= SLOTS);
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        let mut out_slots = [usize::MAX; REQ];
+
+        // Phase 1: stamp all existing hits with `now` BEFORE any eviction so a miss
+        // cannot evict another slot required by this same target row.
+        for (m, &key) in req_keys.iter().enumerate() {
+            if let Some(s) = self.keys.iter().position(|k| *k == Some(key)) {
+                self.last_used[s] = now;
+                out_slots[m] = s;
+            }
+        }
+
+        // Phase 2: populate misses into the least-recently-used slot (`last_used < now`).
+        for (m, &key) in req_keys.iter().enumerate() {
+            if out_slots[m] != usize::MAX {
+                continue;
+            }
+            // Re-check in case an earlier miss in this row already populated an identical key.
+            if let Some(s) = self.keys.iter().position(|k| *k == Some(key)) {
+                self.last_used[s] = now;
+                out_slots[m] = s;
+                continue;
+            }
+            let mut victim = 0_usize;
+            let mut min_ts = self.last_used[0];
+            for (s, &ts) in self.last_used.iter().enumerate().skip(1) {
+                if ts < min_ts {
+                    min_ts = ts;
+                    victim = s;
+                }
+            }
+            self.keys[victim] = Some(key);
+            self.last_used[victim] = now;
+            on_miss(m, victim);
+            out_slots[m] = victim;
+        }
+
+        out_slots
+    }
+}
+
+/// Compact rolling cache of periodic padded source rings (`n + 6` floats) keyed by `src_off`.
+struct PaddedRingCache<const SLOTS: usize> {
+    tags: RollingTagTable<usize, SLOTS>,
+    bufs: [Vec<f64>; SLOTS],
+}
+
+impl<const SLOTS: usize> PaddedRingCache<SLOTS> {
+    fn new(max_nloen: usize) -> Self {
+        Self {
+            tags: RollingTagTable::new(),
+            bufs: core::array::from_fn(|_| Vec::with_capacity(max_nloen + 6)),
+        }
+    }
+
+    #[inline]
+    fn ensure<const REQ: usize, T: FullposFloat>(
+        &mut self,
+        src: &[T],
+        offs: [usize; REQ],
+        ns: [usize; REQ],
+    ) -> [usize; REQ] {
+        let bufs = &mut self.bufs;
+        self.tags.resolve(offs, |m, slot| {
+            let off = offs[m];
+            let n = ns[m];
+            fill_padded_ring(&src[off..off + n], &mut bufs[slot]);
+        })
+    }
+
+    #[inline]
+    fn buf(&self, slot: usize) -> &[f64] {
+        &self.bufs[slot]
+    }
+}
+
+/// Direct copy for `PolarNearest` rows without disturbing any active rolling ring cache.
+#[inline]
+fn eval_polar_nearest_row<T: FullposFloat>(
+    src: &[T],
+    src_off: usize,
+    cols: &[u32],
+    out_row: &mut [T],
+) {
+    for (out_val, &col) in out_row.iter_mut().zip(cols.iter()) {
+        *out_val = src[src_off + col as usize];
+    }
+}
+
+/// Fill 1D zonal 4-point uniform cubic interpolation across `0..n_tlon` from a padded ring.
+#[inline]
+fn fill_cubic_zonal(pad: &[f64], table: &RingLonTable, z_out: &mut [f64]) {
+    let n_tlon = z_out.len();
+    let col_base = &table.col_base[..n_tlon];
+    let zdlo = &table.zdlo[..n_tlon];
+    for tx in 0..n_tlon {
+        let c = col_base[tx] as usize;
+        let wx = cubic_lagrange_uniform_weights(zdlo[tx]);
+        z_out[tx] =
+            wx[0] * pad[c + 1] + wx[1] * pad[c + 2] + wx[2] * pad[c + 3] + wx[3] * pad[c + 4];
+    }
+}
+
+/// Fill BOTH 1D zonal linear (`z_lin`) and 4-point cubic (`z_cubic`) interpolation across
+/// `0..n_tlon` in a single pass over one padded source ring (`SUHOW2`/`FPINT12`).
+#[inline]
+fn fill_quad12_zonal(pad: &[f64], table: &RingLonTable, z_lin: &mut [f64], z_cubic: &mut [f64]) {
+    let n_tlon = z_lin.len();
+    let col_base = &table.col_base[..n_tlon];
+    let zdlo = &table.zdlo[..n_tlon];
+    for tx in 0..n_tlon {
+        let c = col_base[tx] as usize;
+        let d = zdlo[tx];
+        let p0 = pad[c + 1];
+        let p1 = pad[c + 2];
+        let p2 = pad[c + 3];
+        let p3 = pad[c + 4];
+        z_lin[tx] = (1.0 - d) * p1 + d * p2;
+        let wx3 = ((1.0 + d) * d * (d - 1.0)) / 6.0;
+        let wx2 = -((1.0 + d) * d * (d - 2.0)) * 0.5;
+        let wx1 = ((1.0 + d) * (d - 1.0) * (d - 2.0)) * 0.5;
+        let wx0 = 1.0 - wx1 - wx2 - wx3;
+        z_cubic[tx] = wx0 * p0 + wx1 * p1 + wx2 * p2 + wx3 * p3;
+    }
+}
+
+/// Fill 1D zonal uniform OpenIFS `LAITRI_WENO` interpolation across `0..n_tlon` from a padded ring.
+#[inline]
+fn fill_weno_zonal(pad: &[f64], table: &RingLonTable, z_out: &mut [f64]) {
+    let n_tlon = z_out.len();
+    let col_base = &table.col_base[..n_tlon];
+    let zdlo = &table.zdlo[..n_tlon];
+    for tx in 0..n_tlon {
+        let c = col_base[tx] as usize;
+        let u = [
+            pad[c],
+            pad[c + 1],
+            pad[c + 2],
+            pad[c + 3],
+            pad[c + 4],
+            pad[c + 5],
+        ];
+        z_out[tx] = eval_weno_1d_uniform(u, zdlo[tx]);
+    }
+}
+
+/// L2-resident 4-slot rolling zonal ring cache + 4-slot padded ring cache for `CubicQm` (`LAQMLIMITER`).
+struct CubicQmRowCache {
+    z_tags: RollingTagTable<(usize, u32), 4>,
+    z_bufs: [Vec<f64>; 4],
+    pad_cache: PaddedRingCache<4>,
+}
+
+impl CubicQmRowCache {
+    fn new(n_tlon: usize, max_nloen: usize) -> Self {
+        Self {
+            z_tags: RollingTagTable::new(),
+            z_bufs: core::array::from_fn(|_| vec![0.0_f64; n_tlon]),
+            pad_cache: PaddedRingCache::new(max_nloen),
+        }
+    }
+
+    #[inline]
+    fn eval_row<T: FullposFloat>(
+        &mut self,
+        src: &[T],
+        row: &SeparableLatRow,
+        ring_tables: &[RingLonTable],
+        out_row: &mut [T],
+    ) {
+        let n_tlon = out_row.len();
+        let pad_slots = self.pad_cache.ensure(src, row.src_off, row.src_n);
+        let z_keys = [
+            (row.src_off[0], row.ring_idx[0]),
+            (row.src_off[1], row.ring_idx[1]),
+            (row.src_off[2], row.ring_idx[2]),
+            (row.src_off[3], row.ring_idx[3]),
+        ];
+        let pad_cache = &self.pad_cache;
+        let z_bufs = &mut self.z_bufs;
+        let zs = self.z_tags.resolve(z_keys, |m, slot| {
+            let pad = pad_cache.buf(pad_slots[m]);
+            let table = &ring_tables[row.ring_idx[m] as usize];
+            fill_cubic_zonal(pad, table, &mut z_bufs[slot][..n_tlon]);
+        });
+
+        let z0 = &self.z_bufs[zs[0]][..n_tlon];
+        let z1 = &self.z_bufs[zs[1]][..n_tlon];
+        let z2 = &self.z_bufs[zs[2]][..n_tlon];
+        let z3 = &self.z_bufs[zs[3]][..n_tlon];
+
+        let pad1 = self.pad_cache.buf(pad_slots[1]);
+        let pad2 = self.pad_cache.buf(pad_slots[2]);
+        let c1_slice = &ring_tables[row.ring_idx[1] as usize].col_base[..n_tlon];
+        let c2_slice = &ring_tables[row.ring_idx[2] as usize].col_base[..n_tlon];
+
+        let wy0 = row.zwy[0];
+        let wy1 = row.zwy[1];
+        let wy2 = row.zwy[2];
+        let wy3 = row.zwy[3];
+
+        for tx in 0..n_tlon {
+            let z_cubic = wy0 * z0[tx] + wy1 * z1[tx] + wy2 * z2[tx] + wy3 * z3[tx];
+            let c1 = c1_slice[tx] as usize;
+            let c2 = c2_slice[tx] as usize;
+            let f11 = pad1[c1 + 2];
+            let f21 = pad1[c1 + 3];
+            let f12 = pad2[c2 + 2];
+            let f22 = pad2[c2 + 3];
+            let zmin = f11.min(f21).min(f12).min(f22);
+            let zmax = f11.max(f21).max(f12).max(f22);
+            out_row[tx] = T::from_f64(z_cubic.clamp(zmin, zmax));
+        }
+    }
+}
+
+/// L2-resident 4-slot rolling zonal `(z_lin, z_cubic)` cache for separable `Quadratic12` (`FPINT12`).
+struct Quad12RowCache {
+    z_tags: RollingTagTable<(usize, u32), 4>,
+    z_lin: [Vec<f64>; 4],
+    z_cubic: [Vec<f64>; 4],
+    pad_cache: Option<PaddedRingCache<4>>,
+    pad_scratch: Vec<f64>,
+}
+
+impl Quad12RowCache {
+    fn new(n_tlon: usize, max_nloen: usize, monotonic: bool) -> Self {
+        Self {
+            z_tags: RollingTagTable::new(),
+            z_lin: core::array::from_fn(|_| vec![0.0_f64; n_tlon]),
+            z_cubic: core::array::from_fn(|_| vec![0.0_f64; n_tlon]),
+            pad_cache: if monotonic {
+                Some(PaddedRingCache::new(max_nloen))
+            } else {
+                None
+            },
+            pad_scratch: if monotonic {
+                Vec::new()
+            } else {
+                Vec::with_capacity(max_nloen + 6)
+            },
+        }
+    }
+
+    #[inline]
+    fn eval_row<T: FullposFloat>(
+        &mut self,
+        src: &[T],
+        row: &SeparableLatRow,
+        ring_tables: &[RingLonTable],
+        monotonic: bool,
+        out_row: &mut [T],
+    ) {
+        let n_tlon = out_row.len();
+        let z_keys = [
+            (row.src_off[0], row.ring_idx[0]),
+            (row.src_off[1], row.ring_idx[1]),
+            (row.src_off[2], row.ring_idx[2]),
+            (row.src_off[3], row.ring_idx[3]),
+        ];
+        let zwy0 = row.zwy[0];
+        let zwy1 = row.zwy[1];
+        let zwy2 = row.zwy[2];
+        let zwy3 = row.zwy[3];
+
+        if !monotonic {
+            let z_lin = &mut self.z_lin;
+            let z_cubic = &mut self.z_cubic;
+            let pad_scratch = &mut self.pad_scratch;
+            let zs = self.z_tags.resolve(z_keys, |m, slot| {
+                let off = row.src_off[m];
+                let n = row.src_n[m];
+                fill_padded_ring(&src[off..off + n], pad_scratch);
+                let table = &ring_tables[row.ring_idx[m] as usize];
+                fill_quad12_zonal(
+                    pad_scratch,
+                    table,
+                    &mut z_lin[slot][..n_tlon],
+                    &mut z_cubic[slot][..n_tlon],
+                );
+            });
+
+            let z0 = &self.z_lin[zs[0]][..n_tlon];
+            let z1 = &self.z_cubic[zs[1]][..n_tlon];
+            let z2 = &self.z_cubic[zs[2]][..n_tlon];
+            let z3 = &self.z_lin[zs[3]][..n_tlon];
+            for tx in 0..n_tlon {
+                let sum = zwy0 * z0[tx] + zwy1 * z1[tx] + zwy2 * z2[tx] + zwy3 * z3[tx];
+                out_row[tx] = T::from_f64(sum);
+            }
+            return;
+        }
+
+        let pad_cache = self
+            .pad_cache
+            .as_mut()
+            .expect("monotonic Quad12RowCache always allocates pad_cache");
+        let pad_slots = pad_cache.ensure(src, row.src_off, row.src_n);
+        let pad_cache_ref = &*pad_cache;
+        let z_lin = &mut self.z_lin;
+        let z_cubic = &mut self.z_cubic;
+        let zs = self.z_tags.resolve(z_keys, |m, slot| {
+            let pad = pad_cache_ref.buf(pad_slots[m]);
+            let table = &ring_tables[row.ring_idx[m] as usize];
+            fill_quad12_zonal(
+                pad,
+                table,
+                &mut z_lin[slot][..n_tlon],
+                &mut z_cubic[slot][..n_tlon],
+            );
+        });
+
+        let z0 = &self.z_lin[zs[0]][..n_tlon];
+        let z1 = &self.z_cubic[zs[1]][..n_tlon];
+        let z2 = &self.z_cubic[zs[2]][..n_tlon];
+        let z3 = &self.z_lin[zs[3]][..n_tlon];
+
+        let pad1 = pad_cache_ref.buf(pad_slots[1]);
+        let pad2 = pad_cache_ref.buf(pad_slots[2]);
+        let t1 = &ring_tables[row.ring_idx[1] as usize];
+        let t2 = &ring_tables[row.ring_idx[2] as usize];
+        let c1_slice = &t1.col_base[..n_tlon];
+        let d1_slice = &t1.zdlo[..n_tlon];
+        let c2_slice = &t2.col_base[..n_tlon];
+        let d2_slice = &t2.zdlo[..n_tlon];
+
+        // OpenIFS FPINT12 LDMONO threshold in f64 (NEVER T::EPSILON — preserves f32 boundary parity).
+        const ZE: f64 = f64::EPSILON * 10.0;
+
+        for tx in 0..n_tlon {
+            let sum = zwy0 * z0[tx] + zwy1 * z1[tx] + zwy2 * z2[tx] + zwy3 * z3[tx];
+            let mut val = T::from_f64(sum);
+
+            let d1 = d1_slice[tx];
+            let d2 = d2_slice[tx];
+            let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) * 0.5;
+            let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) * 0.5;
+            let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) * 0.5;
+            let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) * 0.5;
+
+            let w0 = zwxn1 * zwy1;
+            let w1 = zwxn2 * zwy1;
+            let w2 = zwxs1 * zwy2;
+            let w3 = zwxs2 * zwy2;
+
+            let c1 = c1_slice[tx] as usize;
+            let c2 = c2_slice[tx] as usize;
+
+            let mut init = false;
+            let mut zmn = val;
+            let mut zmx = val;
+            if w0 >= ZE {
+                let v = T::from_f64(pad1[c1 + 2]);
+                zmn = v;
+                zmx = v;
+                init = true;
+            }
+            if w1 >= ZE {
+                let v = T::from_f64(pad1[c1 + 3]);
+                if !init {
+                    zmn = v;
+                    zmx = v;
+                    init = true;
+                } else {
+                    zmn = zmn.min_val(v);
+                    zmx = zmx.max_val(v);
+                }
+            }
+            if w2 >= ZE {
+                let v = T::from_f64(pad2[c2 + 2]);
+                if !init {
+                    zmn = v;
+                    zmx = v;
+                    init = true;
+                } else {
+                    zmn = zmn.min_val(v);
+                    zmx = zmx.max_val(v);
+                }
+            }
+            if w3 >= ZE {
+                let v = T::from_f64(pad2[c2 + 3]);
+                if !init {
+                    zmn = v;
+                    zmx = v;
+                    init = true;
+                } else {
+                    zmn = zmn.min_val(v);
+                    zmx = zmx.max_val(v);
+                }
+            }
+            if !init {
+                val = clamp_fpint12_outer_fallback(val, src, row, ring_tables, tx);
+            } else {
+                val = zmx.min_val(zmn.max_val(val));
+            }
+            out_row[tx] = val;
+        }
+    }
+}
+
+/// Rare outer-8-point `FPINT12` `LDMONO` fallback (`< 0.01%` of points when all 4 core weights `< ZE`).
+#[cold]
+#[inline(never)]
+fn clamp_fpint12_outer_fallback<T: FullposFloat>(
+    val: T,
     src: &[T],
     row: &SeparableLatRow,
     ring_tables: &[RingLonTable],
-    out_row: &mut [T],
-) {
+    tx: usize,
+) -> T {
+    const ZE: f64 = f64::EPSILON * 10.0;
     let n0 = row.src_n[0];
     let n1 = row.src_n[1];
     let n2 = row.src_n[2];
@@ -1485,48 +2041,124 @@ fn eval_separable_cubic_qm_row<T: FullposFloat>(
     let t2 = &ring_tables[row.ring_idx[2] as usize];
     let t3 = &ring_tables[row.ring_idx[3] as usize];
 
-    let wy0 = row.zwy[0];
-    let wy1 = row.zwy[1];
-    let wy2 = row.zwy[2];
-    let wy3 = row.zwy[3];
+    let c0 = t0.col_base[tx] as usize;
+    let d0 = t0.zdlo[tx];
+    let c1 = t1.col_base[tx] as usize;
+    let d1 = t1.zdlo[tx];
+    let c2 = t2.col_base[tx] as usize;
+    let d2 = t2.zdlo[tx];
+    let c3 = t3.col_base[tx] as usize;
+    let d3 = t3.zdlo[tx];
 
-    for (tx, out_val) in out_row.iter_mut().enumerate() {
-        let c0 = t0.col_base[tx] as usize;
-        let wx0 = cubic_lagrange_uniform_weights(t0.zdlo[tx]);
-        let z0 = wx0[0] * s0[wrap_prev(c0, n0)].to_f64()
-            + wx0[1] * s0[c0].to_f64()
-            + wx0[2] * s0[wrap_next(c0, n0)].to_f64()
-            + wx0[3] * s0[wrap_plus2(c0, n0)].to_f64();
+    let zwxn3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
+    let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) * 0.5;
+    let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) * 0.5;
+    let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
 
-        let c1 = t1.col_base[tx] as usize;
-        let wx1 = cubic_lagrange_uniform_weights(t1.zdlo[tx]);
-        let f11 = s1[c1].to_f64();
-        let f21 = s1[wrap_next(c1, n1)].to_f64();
-        let z1 = wx1[0] * s1[wrap_prev(c1, n1)].to_f64()
-            + wx1[1] * f11
-            + wx1[2] * f21
-            + wx1[3] * s1[wrap_plus2(c1, n1)].to_f64();
+    let zwxs3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
+    let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) * 0.5;
+    let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) * 0.5;
+    let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
 
-        let c2 = t2.col_base[tx] as usize;
-        let wx2 = cubic_lagrange_uniform_weights(t2.zdlo[tx]);
-        let f12 = s2[c2].to_f64();
-        let f22 = s2[wrap_next(c2, n2)].to_f64();
-        let z2 = wx2[0] * s2[wrap_prev(c2, n2)].to_f64()
-            + wx2[1] * f12
-            + wx2[2] * f22
-            + wx2[3] * s2[wrap_plus2(c2, n2)].to_f64();
+    let outer_w = [
+        (1.0 - d0) * row.zwy[0],
+        d0 * row.zwy[0],
+        zwxn0 * row.zwy[1],
+        zwxn3 * row.zwy[1],
+        zwxs0 * row.zwy[2],
+        zwxs3 * row.zwy[2],
+        (1.0 - d3) * row.zwy[3],
+        d3 * row.zwy[3],
+    ];
+    let outer_v = [
+        s0[c0],
+        s0[wrap_next(c0, n0)],
+        s1[wrap_prev(c1, n1)],
+        s1[wrap_plus2(c1, n1)],
+        s2[wrap_prev(c2, n2)],
+        s2[wrap_plus2(c2, n2)],
+        s3[c3],
+        s3[wrap_next(c3, n3)],
+    ];
+    let mut init = false;
+    let mut zmn = val;
+    let mut zmx = val;
+    for k in 0..8 {
+        if outer_w[k] >= ZE {
+            let vk = outer_v[k];
+            if !init {
+                zmn = vk;
+                zmx = vk;
+                init = true;
+            } else {
+                zmn = zmn.min_val(vk);
+                zmx = zmx.max_val(vk);
+            }
+        }
+    }
+    if init {
+        zmx.min_val(zmn.max_val(val))
+    } else {
+        val
+    }
+}
 
-        let c3 = t3.col_base[tx] as usize;
-        let wx3 = cubic_lagrange_uniform_weights(t3.zdlo[tx]);
-        let z3 = wx3[0] * s3[wrap_prev(c3, n3)].to_f64()
-            + wx3[1] * s3[c3].to_f64()
-            + wx3[2] * s3[wrap_next(c3, n3)].to_f64()
-            + wx3[3] * s3[wrap_plus2(c3, n3)].to_f64();
+/// L2-resident 6-slot rolling zonal ring cache for separable 2D tensor-product `LAITRI_WENO`.
+struct WenoRowCache {
+    z_tags: RollingTagTable<(usize, u32), 6>,
+    z_bufs: [Vec<f64>; 6],
+    pad_scratch: Vec<f64>,
+}
 
-        let z_cubic = wy0 * z0 + wy1 * z1 + wy2 * z2 + wy3 * z3;
-        let zmin = f11.min(f21).min(f12).min(f22);
-        let zmax = f11.max(f21).max(f12).max(f22);
-        *out_val = T::from_f64(z_cubic.clamp(zmin, zmax));
+impl WenoRowCache {
+    fn new(n_tlon: usize, max_nloen: usize) -> Self {
+        Self {
+            z_tags: RollingTagTable::new(),
+            z_bufs: core::array::from_fn(|_| vec![0.0_f64; n_tlon]),
+            pad_scratch: Vec::with_capacity(max_nloen + 6),
+        }
+    }
+
+    #[inline]
+    fn eval_row<T: FullposFloat>(
+        &mut self,
+        src: &[T],
+        row: &SeparableWenoLatRow,
+        ring_tables: &[RingLonTable],
+        out_row: &mut [T],
+    ) {
+        let n_tlon = out_row.len();
+        let z_keys = [
+            (row.src_off[0], row.ring_idx[0]),
+            (row.src_off[1], row.ring_idx[1]),
+            (row.src_off[2], row.ring_idx[2]),
+            (row.src_off[3], row.ring_idx[3]),
+            (row.src_off[4], row.ring_idx[4]),
+            (row.src_off[5], row.ring_idx[5]),
+        ];
+        let z_bufs = &mut self.z_bufs;
+        let pad_scratch = &mut self.pad_scratch;
+        let zs = self.z_tags.resolve(z_keys, |m, slot| {
+            let off = row.src_off[m];
+            let n = row.src_n[m];
+            fill_padded_ring(&src[off..off + n], pad_scratch);
+            let table = &ring_tables[row.ring_idx[m] as usize];
+            fill_weno_zonal(pad_scratch, table, &mut z_bufs[slot][..n_tlon]);
+        });
+
+        let z0 = &self.z_bufs[zs[0]][..n_tlon];
+        let z1 = &self.z_bufs[zs[1]][..n_tlon];
+        let z2 = &self.z_bufs[zs[2]][..n_tlon];
+        let z3 = &self.z_bufs[zs[3]][..n_tlon];
+        let z4 = &self.z_bufs[zs[4]][..n_tlon];
+        let z5 = &self.z_bufs[zs[5]][..n_tlon];
+        let w_sub = &row.w_sub;
+        let pcw = &row.pcw;
+
+        for tx in 0..n_tlon {
+            let z_lat = [z0[tx], z1[tx], z2[tx], z3[tx], z4[tx], z5[tx]];
+            out_row[tx] = T::from_f64(eval_weno_1d_nonuniform(z_lat, w_sub, pcw));
+        }
     }
 }
 
@@ -1546,42 +2178,6 @@ fn gather_6_periodic<T: FullposFloat>(ring: &[T], c: usize, n: usize) -> [f64; 6
         ring[i4].to_f64(),
         ring[i5].to_f64(),
     ]
-}
-
-/// Inner hot loop for one target latitude row in separable 2D tensor-product `LAITRI_WENO` mode.
-#[inline]
-fn eval_separable_weno_row<T: FullposFloat>(
-    src: &[T],
-    row: &SeparableWenoLatRow,
-    ring_tables: &[RingLonTable],
-    out_row: &mut [T],
-) {
-    let s: [&[T]; 6] = [
-        &src[row.src_off[0]..row.src_off[0] + row.src_n[0]],
-        &src[row.src_off[1]..row.src_off[1] + row.src_n[1]],
-        &src[row.src_off[2]..row.src_off[2] + row.src_n[2]],
-        &src[row.src_off[3]..row.src_off[3] + row.src_n[3]],
-        &src[row.src_off[4]..row.src_off[4] + row.src_n[4]],
-        &src[row.src_off[5]..row.src_off[5] + row.src_n[5]],
-    ];
-    let t: [&RingLonTable; 6] = [
-        &ring_tables[row.ring_idx[0] as usize],
-        &ring_tables[row.ring_idx[1] as usize],
-        &ring_tables[row.ring_idx[2] as usize],
-        &ring_tables[row.ring_idx[3] as usize],
-        &ring_tables[row.ring_idx[4] as usize],
-        &ring_tables[row.ring_idx[5] as usize],
-    ];
-
-    for (tx, out_val) in out_row.iter_mut().enumerate() {
-        let mut z_lat = [0.0_f64; 6];
-        for m in 0..6 {
-            let u = gather_6_periodic(s[m], t[m].col_base[tx] as usize, row.src_n[m]);
-            z_lat[m] = eval_weno_1d_uniform(u, t[m].zdlo[tx]);
-        }
-        let val = eval_weno_1d_nonuniform(z_lat, &row.w_sub, &row.pcw);
-        *out_val = T::from_f64(val);
-    }
 }
 
 #[inline]
@@ -1630,147 +2226,52 @@ pub(crate) fn wrap_plus2(c: usize, n: usize) -> usize {
     }
 }
 
-/// Inner hot loop for one target latitude row in separable bilinear (`FPINT4`) mode.
+/// Inner hot loop for one target latitude row in separable bilinear (`FPINT4`) mode
+/// using cached periodic padded `s1, s2` rings (zero `wrap_next` branches, `0.0` bit-exact).
 #[inline]
-fn eval_separable_bilinear_row<T: FullposFloat>(
+fn eval_separable_bilinear_row_cached<T: FullposFloat>(
     src: &[T],
     row: &SeparableLatRow,
     ring_tables: &[RingLonTable],
+    pad_cache: &mut PaddedRingCache<2>,
     out_row: &mut [T],
 ) {
-    let n1 = row.src_n[1];
-    let s1 = &src[row.src_off[1]..row.src_off[1] + n1];
-    let t1 = &ring_tables[row.ring_idx[1] as usize];
+    let n_tlon = out_row.len();
+    let [p1, p2] = pad_cache.ensure(
+        src,
+        [row.src_off[1], row.src_off[2]],
+        [row.src_n[1], row.src_n[2]],
+    );
+    let pad1 = pad_cache.buf(p1);
+    let pad2 = pad_cache.buf(p2);
 
-    let n2 = row.src_n[2];
-    let s2 = &src[row.src_off[2]..row.src_off[2] + n2];
+    let t1 = &ring_tables[row.ring_idx[1] as usize];
     let t2 = &ring_tables[row.ring_idx[2] as usize];
+    let c1_slice = &t1.col_base[..n_tlon];
+    let d1_slice = &t1.zdlo[..n_tlon];
+    let c2_slice = &t2.col_base[..n_tlon];
+    let d2_slice = &t2.zdlo[..n_tlon];
+
     let zcy = row.zwy[1];
     let zwy = row.zwy[2];
 
-    for (tx, out_val) in out_row.iter_mut().enumerate() {
-        let c1 = t1.col_base[tx] as usize;
-        let d1 = t1.zdlo[tx];
-        let c2 = t2.col_base[tx] as usize;
-        let d2 = t2.zdlo[tx];
+    for tx in 0..n_tlon {
+        let c1 = c1_slice[tx] as usize;
+        let d1 = d1_slice[tx];
+        let c2 = c2_slice[tx] as usize;
+        let d2 = d2_slice[tx];
 
         let w1 = (1.0 - d1) * zcy;
         let w2 = d1 * zcy;
         let w3 = (1.0 - d2) * zwy;
         let w4 = d2 * zwy;
 
-        let v1 = s1[c1].to_f64();
-        let v2 = s1[wrap_next(c1, n1)].to_f64();
-        let v3 = s2[c2].to_f64();
-        let v4 = s2[wrap_next(c2, n2)].to_f64();
+        let v1 = pad1[c1 + 2];
+        let v2 = pad1[c1 + 3];
+        let v3 = pad2[c2 + 2];
+        let v4 = pad2[c2 + 3];
 
-        *out_val = T::from_f64(w1 * v1 + w2 * v2 + w3 * v3 + w4 * v4);
-    }
-}
-
-/// Inner hot loop for one target latitude row in separable 12-point (`FPINT12`) mode.
-///
-/// Matches `suhow2.F90` + `fpint12.F90` arithmetic order bit-accurately while streaming
-/// purely from L2-resident ring tables (`~4 MB` total for `N320 -> F480`).
-#[inline]
-fn eval_separable_quadratic12_row<T: FullposFloat>(
-    src: &[T],
-    row: &SeparableLatRow,
-    ring_tables: &[RingLonTable],
-    monotonic: bool,
-    out_row: &mut [T],
-) {
-    let n0 = row.src_n[0];
-    let n1 = row.src_n[1];
-    let n2 = row.src_n[2];
-    let n3 = row.src_n[3];
-    let s0 = &src[row.src_off[0]..row.src_off[0] + n0];
-    let s1 = &src[row.src_off[1]..row.src_off[1] + n1];
-    let s2 = &src[row.src_off[2]..row.src_off[2] + n2];
-    let s3 = &src[row.src_off[3]..row.src_off[3] + n3];
-
-    let t0 = &ring_tables[row.ring_idx[0] as usize];
-    let t1 = &ring_tables[row.ring_idx[1] as usize];
-    let t2 = &ring_tables[row.ring_idx[2] as usize];
-    let t3 = &ring_tables[row.ring_idx[3] as usize];
-
-    let zwy0 = row.zwy[0];
-    let zwy1 = row.zwy[1];
-    let zwy2 = row.zwy[2];
-    let zwy3 = row.zwy[3];
-
-    for (tx, out_val) in out_row.iter_mut().enumerate() {
-        let c0 = t0.col_base[tx] as usize;
-        let d0 = t0.zdlo[tx];
-        let c1 = t1.col_base[tx] as usize;
-        let d1 = t1.zdlo[tx];
-        let c2 = t2.col_base[tx] as usize;
-        let d2 = t2.zdlo[tx];
-        let c3 = t3.col_base[tx] as usize;
-        let d3 = t3.zdlo[tx];
-
-        // Exact SUHOW2 x-Lagrange weights
-        let zwxn3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
-        let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) / 2.0;
-        let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) / 2.0;
-        let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
-
-        let zwxs3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
-        let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) / 2.0;
-        let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
-        let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
-
-        let w = [
-            zwxn1 * zwy1,
-            zwxn2 * zwy1,
-            zwxs1 * zwy2,
-            zwxs2 * zwy2,
-            (1.0 - d0) * zwy0,
-            d0 * zwy0,
-            zwxn0 * zwy1,
-            zwxn3 * zwy1,
-            zwxs0 * zwy2,
-            zwxs3 * zwy2,
-            (1.0 - d3) * zwy3,
-            d3 * zwy3,
-        ];
-
-        let v1 = s1[c1];
-        let v2 = s1[wrap_next(c1, n1)];
-        let v3 = s2[c2];
-        let v4 = s2[wrap_next(c2, n2)];
-        let v5 = s0[c0];
-        let v6 = s0[wrap_next(c0, n0)];
-        let v7 = s1[wrap_prev(c1, n1)];
-        let v8 = s1[wrap_plus2(c1, n1)];
-        let v9 = s2[wrap_prev(c2, n2)];
-        let v10 = s2[wrap_plus2(c2, n2)];
-        let v11 = s3[c3];
-        let v12 = s3[wrap_next(c3, n3)];
-
-        let sum = w[0] * v1.to_f64()
-            + w[1] * v2.to_f64()
-            + w[2] * v3.to_f64()
-            + w[3] * v4.to_f64()
-            + w[4] * v5.to_f64()
-            + w[5] * v6.to_f64()
-            + w[6] * v7.to_f64()
-            + w[7] * v8.to_f64()
-            + w[8] * v9.to_f64()
-            + w[9] * v10.to_f64()
-            + w[10] * v11.to_f64()
-            + w[11] * v12.to_f64();
-
-        let mut val = T::from_f64(sum);
-        if monotonic {
-            val = clamp_fpint12_mono(
-                val,
-                [v1, v2, v3, v4],
-                [v5, v6, v7, v8, v9, v10, v11, v12],
-                &w,
-            );
-        }
-        *out_val = val;
+        out_row[tx] = T::from_f64(w1 * v1 + w2 * v2 + w3 * v3 + w4 * v4);
     }
 }
 

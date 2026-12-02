@@ -18,21 +18,19 @@
 //! - `extern/fullpos/upstream/ifsaux/support/isrchflt.F`
 
 use fullpos_core::constants::{
-    RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPABOV,
-    RPMEPO, RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO,
-    RTSTPO, RTSTR2, RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA,
-    RZTROP, TOPPRES, VP00,
+    RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPABOV, RPMEPO,
+    RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2,
+    RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP, TOPPRES,
+    VP00,
 };
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
 use crate::hydrostatic::{
-    compute_pp_pressures_col, gpgeo_col, gphpre_col, gprcp_point, validate_hybrid_ab,
+    compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point,
+    validate_hybrid_ab, HybridTopPrefix, LN_TOP_FLOOR,
 };
 use crate::targets::{is_identity_hybrid_grid, VERTICAL_TILE_COLS};
-
-/// `ln(0.1)` used for level `0` in `PPINIT` (`PRXP(:, 0, 3..=4)`).
-pub(crate) const LN_TOP_FLOOR: f64 = -2.302_585_092_994_045_5;
 
 /// Return `true` when `work_items` exceeds [`PAR_WORK_THRESHOLD`] and Rayon has >1 worker thread.
 #[inline]
@@ -79,14 +77,14 @@ pub struct PpInitState {
 #[derive(Debug, Clone)]
 pub(crate) struct PpColTables {
     pub nlev: usize,
-    pub presh: Vec<f64>,     // len = nlev + 1  (PRXP(:, 0..=nlev, 1))
-    pub presf_ext: Vec<f64>, // len = nlev + 1  (PRXP(:, 0..=nlev, 2), index 0 = 0.1)
-    pub ln_presh: Vec<f64>,  // len = nlev + 1  (PRXP(:, 0..=nlev, 3), index 0 = ln(0.1))
-    pub ln_presf: Vec<f64>,  // len = nlev + 1  (PRXP(:, 0..=nlev, 4), index 0 = ln(0.1))
-    pub inv_dp_h: Vec<f64>,  // len = nlev      (PRXPD(:, 0..nlev, 1))
-    pub inv_dp_f: Vec<f64>,  // len = nlev      (PRXPD(:, 0..nlev, 2))
-    pub inv_dlnp_h: Vec<f64>,// len = nlev      (PRXPD(:, 0..nlev, 3))
-    pub inv_dlnp_f: Vec<f64>,// len = nlev      (PRXPD(:, 0..nlev, 4))
+    pub presh: Vec<f64>,      // len = nlev + 1  (PRXP(:, 0..=nlev, 1))
+    pub presf_ext: Vec<f64>,  // len = nlev + 1  (PRXP(:, 0..=nlev, 2), index 0 = 0.1)
+    pub ln_presh: Vec<f64>,   // len = nlev + 1  (PRXP(:, 0..=nlev, 3), index 0 = ln(0.1))
+    pub ln_presf: Vec<f64>,   // len = nlev + 1  (PRXP(:, 0..=nlev, 4), index 0 = ln(0.1))
+    pub inv_dp_h: Vec<f64>,   // len = nlev      (PRXPD(:, 0..nlev, 1))
+    pub inv_dp_f: Vec<f64>,   // len = nlev      (PRXPD(:, 0..nlev, 2))
+    pub inv_dlnp_h: Vec<f64>, // len = nlev      (PRXPD(:, 0..nlev, 3))
+    pub inv_dlnp_f: Vec<f64>, // len = nlev      (PRXPD(:, 0..nlev, 4))
 }
 
 impl PpColTables {
@@ -106,6 +104,7 @@ impl PpColTables {
 
     /// Populate from half-level `presh` (`nlev + 1`) and full-level `presf` (`nlev`),
     /// mirroring `ppinit.F90` lines 87-112 bit-for-bit.
+    #[allow(dead_code)]
     pub(crate) fn fill_from_pressures(&mut self, presh: &[f64], presf: &[f64]) {
         let nlev = self.nlev;
         self.presh[0] = presh[0];
@@ -125,6 +124,205 @@ impl PpColTables {
             self.inv_dp_f[k] = 1.0 / (self.presf_ext[k + 1] - self.presf_ext[k]);
             self.inv_dlnp_h[k] = 1.0 / (self.ln_presh[k + 1] - self.ln_presh[k]);
             self.inv_dlnp_f[k] = 1.0 / (self.ln_presf[k + 1] - self.ln_presf[k]);
+        }
+    }
+
+    /// Populate from `GPHPRE` outputs `(presh, presf, lnpr)`, reconstructing `ln_presh` via
+    /// `ln_presh[k + 1] = ln_presh[k] + lnpr[k]` (eliminating `nlev - 1` redundant `presh.ln()`
+    /// calls per column) and skipping unused half-level reciprocal tables (`inv_dp_h`, `inv_dlnp_h`)
+    /// when `need_half_inv == false`.
+    #[allow(dead_code)]
+    pub(crate) fn fill_from_gphpre_full(
+        &mut self,
+        presh: &[f64],
+        presf: &[f64],
+        lnpr: &[f64],
+        need_half_inv: bool,
+    ) {
+        let nlev = self.nlev;
+        self.presh[..=nlev].copy_from_slice(&presh[..=nlev]);
+        self.presf_ext[0] = 0.1;
+        self.presf_ext[1..=nlev].copy_from_slice(&presf[..nlev]);
+        self.ln_presh[0] = LN_TOP_FLOOR;
+        self.ln_presf[0] = LN_TOP_FLOOR;
+
+        if nlev >= 1 {
+            self.ln_presh[1] = presh[1].ln();
+            self.ln_presf[1] = presf[0].ln();
+            for k in 1..nlev {
+                self.ln_presh[k + 1] = self.ln_presh[k] + lnpr[k];
+                self.ln_presf[k + 1] = presf[k].ln();
+            }
+        }
+
+        for k in 0..nlev {
+            self.inv_dp_f[k] = 1.0 / (self.presf_ext[k + 1] - self.presf_ext[k]);
+            self.inv_dlnp_f[k] = 1.0 / (self.ln_presf[k + 1] - self.ln_presf[k]);
+        }
+        if need_half_inv {
+            for k in 0..nlev {
+                self.inv_dp_h[k] = 1.0 / (self.presh[k + 1] - self.presh[k]);
+                self.inv_dlnp_h[k] = 1.0 / (self.ln_presh[k + 1] - self.ln_presh[k]);
+            }
+        }
+    }
+
+    /// Populate from `GPHPRE` outputs reusing precomputed [`HybridTopPrefix`] for `0..n_pure_p`
+    /// and reconstructing `ln_presh[k + 1] = ln_presh[k] + lnpr[k]` for `k >= n_pure_p`
+    /// (zero per-column `presh.ln()` calls when `n_pure_p > 0`).
+    pub(crate) fn fill_from_gphpre_with_prefix(
+        &mut self,
+        presh: &[f64],
+        presf: &[f64],
+        lnpr: &[f64],
+        prefix: &HybridTopPrefix,
+        need_half_inv: bool,
+    ) {
+        let m = prefix.n_pure_p;
+        if m == 0 {
+            self.fill_from_gphpre_full(presh, presf, lnpr, need_half_inv);
+            return;
+        }
+        let nlev = self.nlev;
+        self.presh[..=nlev].copy_from_slice(&presh[..=nlev]);
+        self.presf_ext[0] = 0.1;
+        self.presf_ext[1..=nlev].copy_from_slice(&presf[..nlev]);
+
+        self.ln_presh[..=m].copy_from_slice(&prefix.ln_presh);
+        self.ln_presf[..=m].copy_from_slice(&prefix.ln_presf);
+        self.inv_dp_f[..m].copy_from_slice(&prefix.inv_dp_f);
+        self.inv_dlnp_f[..m].copy_from_slice(&prefix.inv_dlnp_f);
+
+        for k in m..nlev {
+            self.ln_presh[k + 1] = self.ln_presh[k] + lnpr[k];
+            self.ln_presf[k + 1] = presf[k].ln();
+            self.inv_dp_f[k] = 1.0 / (self.presf_ext[k + 1] - self.presf_ext[k]);
+            self.inv_dlnp_f[k] = 1.0 / (self.ln_presf[k + 1] - self.ln_presf[k]);
+        }
+        if need_half_inv {
+            self.inv_dp_h[..m].copy_from_slice(&prefix.inv_dp_h);
+            self.inv_dlnp_h[..m].copy_from_slice(&prefix.inv_dlnp_h);
+            for k in m..nlev {
+                self.inv_dp_h[k] = 1.0 / (self.presh[k + 1] - self.presh[k]);
+                self.inv_dlnp_h[k] = 1.0 / (self.ln_presh[k + 1] - self.ln_presh[k]);
+            }
+        }
+    }
+
+    /// Populate all full-level channels (`presf_ext`, `ln_presh`, `ln_presf`, `inv_dp_f`,
+    /// `inv_dlnp_f`, plus optional half-level reciprocals) copying pure-pressure levels `0..n_pure_p`
+    /// from [`HybridTopPrefix`] (bit-for-bit identical to [`Self::fill_from_pressures`], used by `APACHE`).
+    pub(crate) fn fill_full_with_prefix(
+        &mut self,
+        presh: &[f64],
+        presf: &[f64],
+        prefix: &HybridTopPrefix,
+        need_half_inv: bool,
+    ) {
+        let nlev = self.nlev;
+        let m = prefix.n_pure_p;
+        self.presh[..=nlev].copy_from_slice(&presh[..=nlev]);
+        self.presf_ext[0] = 0.1;
+        self.presf_ext[1..=nlev].copy_from_slice(&presf[..nlev]);
+
+        if m > 0 {
+            self.ln_presh[..=m].copy_from_slice(&prefix.ln_presh);
+            self.ln_presf[..=m].copy_from_slice(&prefix.ln_presf);
+            self.inv_dp_f[..m].copy_from_slice(&prefix.inv_dp_f);
+            self.inv_dlnp_f[..m].copy_from_slice(&prefix.inv_dlnp_f);
+        } else {
+            self.ln_presh[0] = LN_TOP_FLOOR;
+            self.ln_presf[0] = LN_TOP_FLOOR;
+        }
+        for k in m..nlev {
+            self.ln_presh[k + 1] = presh[k + 1].ln();
+            self.ln_presf[k + 1] = presf[k].ln();
+            self.inv_dp_f[k] = 1.0 / (self.presf_ext[k + 1] - self.presf_ext[k]);
+            self.inv_dlnp_f[k] = 1.0 / (self.ln_presf[k + 1] - self.ln_presf[k]);
+        }
+        if need_half_inv {
+            if m > 0 {
+                self.inv_dp_h[..m].copy_from_slice(&prefix.inv_dp_h);
+                self.inv_dlnp_h[..m].copy_from_slice(&prefix.inv_dlnp_h);
+            }
+            for k in m..nlev {
+                self.inv_dp_h[k] = 1.0 / (self.presh[k + 1] - self.presh[k]);
+                self.inv_dlnp_h[k] = 1.0 / (self.ln_presh[k + 1] - self.ln_presh[k]);
+            }
+        }
+    }
+
+    /// Populate ONLY linear-in-P full-level channel (`KSLCT = 2`: `presf_ext`, `inv_dp_f`) for
+    /// `PPQ` and `PPVVEL` — ZERO `.ln()` calls per column, bit-for-bit identical.
+    pub(crate) fn fill_linear_p_with_prefix(
+        &mut self,
+        presh: &[f64],
+        presf: &[f64],
+        prefix: &HybridTopPrefix,
+    ) {
+        let nlev = self.nlev;
+        let m = prefix.n_pure_p;
+        self.presh[..=nlev].copy_from_slice(&presh[..=nlev]);
+        self.presf_ext[0] = 0.1;
+        self.presf_ext[1..=nlev].copy_from_slice(&presf[..nlev]);
+        if m > 0 {
+            self.inv_dp_f[..m].copy_from_slice(&prefix.inv_dp_f);
+        }
+        for k in m..nlev {
+            self.inv_dp_f[k] = 1.0 / (self.presf_ext[k + 1] - self.presf_ext[k]);
+        }
+    }
+
+    /// Populate ONLY `ln(P)` full-level channel (`KSLCT = 4`: `ln_presf`, `inv_dlnp_f`) for
+    /// `PPUV` — skips all `presh.ln()`, `inv_dp_*`, and `inv_dlnp_h`, bit-for-bit identical.
+    pub(crate) fn fill_ln_p_full_with_prefix(
+        &mut self,
+        presh: &[f64],
+        presf: &[f64],
+        prefix: &HybridTopPrefix,
+    ) {
+        let nlev = self.nlev;
+        let m = prefix.n_pure_p;
+        self.presh[..=nlev].copy_from_slice(&presh[..=nlev]);
+        self.presf_ext[0] = 0.1;
+        self.presf_ext[1..=nlev].copy_from_slice(&presf[..nlev]);
+        if m > 0 {
+            self.ln_presf[..=m].copy_from_slice(&prefix.ln_presf);
+            self.inv_dlnp_f[..m].copy_from_slice(&prefix.inv_dlnp_f);
+        } else {
+            self.ln_presf[0] = LN_TOP_FLOOR;
+        }
+        for k in m..nlev {
+            self.ln_presf[k + 1] = presf[k].ln();
+            self.inv_dlnp_f[k] = 1.0 / (self.ln_presf[k + 1] - self.ln_presf[k]);
+        }
+    }
+
+    /// Populate channels required by `PPT` (`presf_ext`, `ln_presh`, `ln_presf`, `inv_dp_f`),
+    /// skipping unused `inv_dp_h`, `inv_dlnp_h`, `inv_dlnp_f`, bit-for-bit identical.
+    pub(crate) fn fill_for_ppt_with_prefix(
+        &mut self,
+        presh: &[f64],
+        presf: &[f64],
+        prefix: &HybridTopPrefix,
+    ) {
+        let nlev = self.nlev;
+        let m = prefix.n_pure_p;
+        self.presh[..=nlev].copy_from_slice(&presh[..=nlev]);
+        self.presf_ext[0] = 0.1;
+        self.presf_ext[1..=nlev].copy_from_slice(&presf[..nlev]);
+        if m > 0 {
+            self.ln_presh[..=m].copy_from_slice(&prefix.ln_presh);
+            self.ln_presf[..=m].copy_from_slice(&prefix.ln_presf);
+            self.inv_dp_f[..m].copy_from_slice(&prefix.inv_dp_f);
+        } else {
+            self.ln_presh[0] = LN_TOP_FLOOR;
+            self.ln_presf[0] = LN_TOP_FLOOR;
+        }
+        for k in m..nlev {
+            self.ln_presh[k + 1] = presh[k + 1].ln();
+            self.ln_presf[k + 1] = presf[k].ln();
+            self.inv_dp_f[k] = 1.0 / (self.presf_ext[k + 1] - self.presf_ext[k]);
         }
     }
 
@@ -180,8 +378,8 @@ impl PpBracketPoint {
 pub(crate) fn ppflev_point(presh: &[f64], presf: &[f64], target_p: f64) -> PpBracketPoint {
     let nlev = presf.len();
     let mut k_half = nlev + 1;
-    for jlev in 1..=nlev {
-        if presh[jlev] > target_p {
+    for (jlev, &ph) in presh.iter().enumerate().take(nlev + 1).skip(1) {
+        if ph > target_p {
             k_half = jlev;
             break;
         }
@@ -481,8 +679,8 @@ fn ppsta_eval_table(p: f64, lnp: f64, zp: &[f64; 9]) -> (f64, f64) {
     let zrog = RD / RG;
     let dtdz = PPSTA_ZDTDZ[ipr];
     let (zstz, pstt) = if dtdz != 0.0 {
-        let zstz = PPSTA_ZZ[ipr]
-            + (PPSTA_ZT[ipr] / dtdz) * ((p / zp[ipr]).powf(-dtdz * zrog) - 1.0);
+        let zstz =
+            PPSTA_ZZ[ipr] + (PPSTA_ZT[ipr] / dtdz) * ((p / zp[ipr]).powf(-dtdz * zrog) - 1.0);
         let pstt = PPSTA_ZT[ipr] + dtdz * (zstz - PPSTA_ZZ[ipr]);
         (zstz, pstt)
     } else {
@@ -584,8 +782,7 @@ pub(crate) fn ppitpq_point(
         let f1 = pfld[i1];
         let f2 = pfld[i2];
         let f3 = pfld[i3];
-        *pzpp = f2
-            + (f2 - f1) * (prpresc - x2) * (prpresc - x3) / zden1
+        *pzpp = f2 + (f2 - f1) * (prpresc - x2) * (prpresc - x3) / zden1
             - (f2 - f3) * (prpresc - x1) * (prpresc - x2) / zden2;
     }
 }
@@ -1230,9 +1427,17 @@ pub fn ppgeop(
             let (st_t, _) = ppsta_icao_point(pf[k], tables.ln_presf[k + 1]);
             zsttf[k + 1] = tcol[k] - st_t;
         }
-        gpgeo_col(&zsttf[1..=nlev], &r0, &lnpr, &alph, 0.0, &mut zfldh, &mut zfldf);
-        for k in 1..=nlev {
-            zsttf[k] *= RD;
+        gpgeo_col(
+            &zsttf[1..=nlev],
+            &r0,
+            &lnpr,
+            &alph,
+            0.0,
+            &mut zfldh,
+            &mut zfldf,
+        );
+        for v in zsttf.iter_mut().take(nlev + 1).skip(1) {
+            *v *= RD;
         }
         zsttf[0] = zsttf[1];
 
@@ -1411,6 +1616,7 @@ pub fn pressure_ppq<T: FullposFloat>(
         }
     }
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = vec![T::ZERO; ncol * nout];
     let run_chunk = |col_start: usize, out_chunk: &mut [T]| {
         let chunk_cols = out_chunk.len() / nout;
@@ -1424,8 +1630,8 @@ pub fn pressure_ppq<T: FullposFloat>(
 
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_linear_p_with_prefix(&presh, &presf, &prefix);
             brackets.clear();
             for &p in levels {
                 brackets.push(ppflev_point(&presh, &presf, p));
@@ -1434,7 +1640,14 @@ pub fn pressure_ppq<T: FullposFloat>(
             for k in 0..nlev {
                 col_vals[k] = v_slice[k].to_f64();
             }
-            ppq_col(&tables, &brackets, levels, &col_vals, &mut col_out, &mut zqf_buf);
+            ppq_col(
+                &tables,
+                &brackets,
+                levels,
+                &col_vals,
+                &mut col_out,
+                &mut zqf_buf,
+            );
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             for k in 0..nout {
                 dst[k] = T::from_f64(col_out[k]);
@@ -1483,6 +1696,7 @@ pub fn pressure_ppt<T: FullposFloat>(
         lnp_levels.push(p.ln());
     }
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = vec![T::ZERO; ncol * nout];
     let run_chunk = |col_start: usize, out_chunk: &mut [T]| {
         let chunk_cols = out_chunk.len() / nout;
@@ -1498,8 +1712,8 @@ pub fn pressure_ppt<T: FullposFloat>(
 
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_for_ppt_with_prefix(&presh, &presf, &prefix);
             brackets.clear();
             for &p in levels {
                 brackets.push(ppflev_point(&presh, &presf, p));
@@ -1577,6 +1791,7 @@ pub fn pressure_ppuv<T: FullposFloat>(
     let mut u_out = vec![T::ZERO; ncol * nout];
     let mut v_out = vec![T::ZERO; ncol * nout];
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let run_chunk = |col_start: usize, u_chunk: &mut [T], v_chunk: &mut [T]| {
         let chunk_cols = u_chunk.len() / nout;
         let mut presh = vec![0.0_f64; nlev + 1];
@@ -1592,8 +1807,8 @@ pub fn pressure_ppuv<T: FullposFloat>(
 
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
             brackets.clear();
             for &p in levels {
                 brackets.push(ppflev_point(&presh, &presf, p));
@@ -1673,6 +1888,7 @@ pub fn column_pressure_ppq<T: FullposFloat>(
         }
     }
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = vec![T::ZERO; ncol * nout];
     let run_chunk = |col_start: usize, out_chunk: &mut [T]| {
         let chunk_cols = out_chunk.len() / nout;
@@ -1686,8 +1902,8 @@ pub fn column_pressure_ppq<T: FullposFloat>(
 
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_linear_p_with_prefix(&presh, &presf, &prefix);
             let t_slice = &targets[j * nout..(j + 1) * nout];
             brackets.clear();
             for &p in t_slice {
@@ -1697,7 +1913,14 @@ pub fn column_pressure_ppq<T: FullposFloat>(
             for k in 0..nlev {
                 col_vals[k] = v_slice[k].to_f64();
             }
-            ppq_col(&tables, &brackets, t_slice, &col_vals, &mut col_out, &mut zqf_buf);
+            ppq_col(
+                &tables,
+                &brackets,
+                t_slice,
+                &col_vals,
+                &mut col_out,
+                &mut zqf_buf,
+            );
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             for k in 0..nout {
                 dst[k] = T::from_f64(col_out[k]);
@@ -1752,6 +1975,7 @@ pub fn column_pressure_ppt<T: FullposFloat>(
     }
 
     let mut out = vec![T::ZERO; ncol * nout];
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let run_chunk = |col_start: usize, out_chunk: &mut [T]| {
         let chunk_cols = out_chunk.len() / nout;
         let mut presh = vec![0.0_f64; nlev + 1];
@@ -1767,8 +1991,8 @@ pub fn column_pressure_ppt<T: FullposFloat>(
 
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_for_ppt_with_prefix(&presh, &presf, &prefix);
             let t_slice = &targets[j * nout..(j + 1) * nout];
             brackets.clear();
             for (k, &p) in t_slice.iter().enumerate() {
@@ -1852,6 +2076,7 @@ pub fn column_pressure_ppuv<T: FullposFloat>(
     let mut u_out = vec![T::ZERO; ncol * nout];
     let mut v_out = vec![T::ZERO; ncol * nout];
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let run_chunk = |col_start: usize, u_chunk: &mut [T], v_chunk: &mut [T]| {
         let chunk_cols = u_chunk.len() / nout;
         let mut presh = vec![0.0_f64; nlev + 1];
@@ -1868,8 +2093,8 @@ pub fn column_pressure_ppuv<T: FullposFloat>(
 
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
             let t_slice = &targets[j * nout..(j + 1) * nout];
             brackets.clear();
             for (k, &p) in t_slice.iter().enumerate() {
@@ -1926,8 +2151,8 @@ fn fill_hybrid_target_pressures_col(
     col_idx: usize,
 ) -> Result<()> {
     for (k, dst) in out_p.iter_mut().enumerate() {
-        let p = 0.5
-            * (target_ak[k] + target_bk[k] * ps_j + target_ak[k + 1] + target_bk[k + 1] * ps_j);
+        let p =
+            0.5 * (target_ak[k] + target_bk[k] * ps_j + target_ak[k + 1] + target_bk[k + 1] * ps_j);
         if !p.is_finite() || p <= 0.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "hybrid target pressures must be positive and finite, got {p} at col {col_idx}, level {k}"
@@ -1952,10 +2177,7 @@ fn validate_hybrid_target_pressures(
         }
         for k in 0..nout {
             let p = 0.5
-                * (target_ak[k]
-                    + target_bk[k] * ps_j
-                    + target_ak[k + 1]
-                    + target_bk[k + 1] * ps_j);
+                * (target_ak[k] + target_bk[k] * ps_j + target_ak[k + 1] + target_bk[k + 1] * ps_j);
             if !p.is_finite() || p <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "hybrid target pressures must be positive and finite, got {p} at col {j}, level {k}"
@@ -1995,6 +2217,7 @@ pub fn hybrid_pressure_ppq<T: FullposFloat>(
         return Ok(values.to_vec());
     }
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = vec![T::ZERO; ncol * nout];
     let run_chunk = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
         let chunk_cols = out_chunk.len() / nout;
@@ -2010,8 +2233,8 @@ pub fn hybrid_pressure_ppq<T: FullposFloat>(
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
             fill_hybrid_target_pressures_col(ps[j], target_ak, target_bk, &mut target_p, j)?;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_linear_p_with_prefix(&presh, &presf, &prefix);
             brackets.clear();
             for &p in &target_p {
                 brackets.push(ppflev_point(&presh, &presf, p));
@@ -2020,7 +2243,14 @@ pub fn hybrid_pressure_ppq<T: FullposFloat>(
             for k in 0..nlev {
                 col_vals[k] = v_slice[k].to_f64();
             }
-            ppq_col(&tables, &brackets, &target_p, &col_vals, &mut col_out, &mut zqf_buf);
+            ppq_col(
+                &tables,
+                &brackets,
+                &target_p,
+                &col_vals,
+                &mut col_out,
+                &mut zqf_buf,
+            );
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             for k in 0..nout {
                 dst[k] = T::from_f64(col_out[k]);
@@ -2068,6 +2298,7 @@ pub fn hybrid_pressure_ppt<T: FullposFloat>(
         return Ok(values.to_vec());
     }
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = vec![T::ZERO; ncol * nout];
     let run_chunk = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
         let chunk_cols = out_chunk.len() / nout;
@@ -2086,8 +2317,8 @@ pub fn hybrid_pressure_ppt<T: FullposFloat>(
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
             fill_hybrid_target_pressures_col(ps[j], target_ak, target_bk, &mut target_p, j)?;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_for_ppt_with_prefix(&presh, &presf, &prefix);
             brackets.clear();
             for (k, &p) in target_p.iter().enumerate() {
                 target_lnp[k] = p.ln();
@@ -2161,6 +2392,7 @@ pub fn hybrid_pressure_ppuv<T: FullposFloat>(
         return Ok((u.to_vec(), v.to_vec()));
     }
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut u_out = vec![T::ZERO; ncol * nout];
     let mut v_out = vec![T::ZERO; ncol * nout];
 
@@ -2182,8 +2414,8 @@ pub fn hybrid_pressure_ppuv<T: FullposFloat>(
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
             fill_hybrid_target_pressures_col(ps[j], target_ak, target_bk, &mut target_p, j)?;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
             brackets.clear();
             for (k, &p) in target_p.iter().enumerate() {
                 target_lnp[k] = p.ln();
@@ -2222,9 +2454,7 @@ pub fn hybrid_pressure_ppuv<T: FullposFloat>(
             .par_chunks_mut(cols_per_chunk * nout)
             .zip(v_out.par_chunks_mut(cols_per_chunk * nout))
             .enumerate()
-            .try_for_each(|(chunk_idx, (uc, vc))| {
-                run_chunk(chunk_idx * cols_per_chunk, uc, vc)
-            })?;
+            .try_for_each(|(chunk_idx, (uc, vc))| run_chunk(chunk_idx * cols_per_chunk, uc, vc))?;
     } else {
         run_chunk(0, &mut u_out, &mut v_out)?;
     }
@@ -2416,6 +2646,7 @@ fn ppgeop_tiled_impl<T: FullposFloat>(
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
     let lnp_1d: Vec<f64> = if targets_are_1d {
         targets.iter().map(|&p| p.ln()).collect()
     } else {
@@ -2455,7 +2686,7 @@ fn ppgeop_tiled_impl<T: FullposFloat>(
             let ps_j = ps[j];
             let orog_j = orography_geopotential[j];
 
-            gphpre_col(
+            gphpre_col_with_prefix(
                 ak,
                 bk,
                 &vdelb,
@@ -2463,6 +2694,7 @@ fn ppgeop_tiled_impl<T: FullposFloat>(
                 ps_j,
                 has_zero_top,
                 true,
+                &prefix,
                 &mut presh,
                 &mut presf,
                 &mut delp,
@@ -2471,7 +2703,7 @@ fn ppgeop_tiled_impl<T: FullposFloat>(
                 &mut alph,
                 &mut rtgr,
             )?;
-            tables.fill_from_pressures(&presh, &presf);
+            tables.fill_from_gphpre_with_prefix(&presh, &presf, &lnpr, &prefix, false);
 
             let base = j * nlev;
             for k in 0..nlev {
@@ -2712,5 +2944,224 @@ pub fn diagnose_msl<T: FullposFloat>(
     bottom_level_pressure: Option<&[f64]>,
     qnh: bool,
 ) -> Result<Vec<T>> {
-    pppmer_batch(ps, orography_geopotential, t_star, t0, bottom_level_pressure, qnh)
+    pppmer_batch(
+        ps,
+        orography_geopotential,
+        t_star,
+        t0,
+        bottom_level_pressure,
+        qnh,
+    )
+}
+
+#[cfg(test)]
+mod tier1_parity_tests {
+    use super::*;
+    use crate::hydrostatic::{
+        compute_pp_pressures_col, gphpre_col, gphpre_pressures_col_with_prefix,
+    };
+
+    fn era5_like_l137_ab(zero_top: bool) -> (Vec<f64>, Vec<f64>) {
+        let nlev = 137;
+        let n_pure_half = 26; // bk[0..=25] == 0.0 -> n_pure_p == 25 pure-pressure layers
+        let mut ak = vec![0.0_f64; nlev + 1];
+        let mut bk = vec![0.0_f64; nlev + 1];
+        for k in 0..=nlev {
+            if k < n_pure_half {
+                let frac = (k as f64) / ((n_pure_half - 1) as f64);
+                ak[k] = if zero_top && k == 0 {
+                    0.0
+                } else {
+                    1.0 + 7500.0 * frac * frac
+                };
+                bk[k] = 0.0;
+            } else {
+                let frac = ((k - (n_pure_half - 1)) as f64) / ((nlev - (n_pure_half - 1)) as f64);
+                let b = frac.powi(3);
+                ak[k] = 7501.0 * (1.0 - frac) + 15000.0 * frac * (1.0 - b);
+                bk[k] = b;
+            }
+        }
+        ak[nlev] = 0.0;
+        bk[nlev] = 1.0;
+        (ak, bk)
+    }
+
+    #[test]
+    fn test_hybrid_top_prefix_and_ppinit_dedup_l137_parity() {
+        let nlev = 137;
+        let ps = 98765.4321_f64;
+
+        for &zero_top in &[true, false] {
+            let (ak, bk) = era5_like_l137_ab(zero_top);
+            let mut vdelb = vec![0.0_f64; nlev];
+            let mut vc = vec![0.0_f64; nlev];
+            for k in 0..nlev {
+                vdelb[k] = bk[k + 1] - bk[k];
+                vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
+            }
+            let has_zero_top = ak[0] + bk[0] * ps <= TOPPRES;
+            assert_eq!(has_zero_top, zero_top);
+
+            let prefix =
+                HybridTopPrefix::build_gphpre(&ak, &bk, &vdelb, &vc, has_zero_top, true).unwrap();
+            assert_eq!(prefix.n_pure_p, 25);
+
+            // Reference gphpre_col vs gphpre_col_with_prefix (0.0 bit-exact!)
+            let (mut ph0, mut pf0, mut dp0, mut rdp0, mut lp0, mut al0, mut rt0) = (
+                vec![0.0; nlev + 1],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+            );
+            let (mut ph1, mut pf1, mut dp1, mut rdp1, mut lp1, mut al1, mut rt1) = (
+                vec![0.0; nlev + 1],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+                vec![0.0; nlev],
+            );
+            gphpre_col(
+                &ak,
+                &bk,
+                &vdelb,
+                &vc,
+                ps,
+                has_zero_top,
+                true,
+                &mut ph0,
+                &mut pf0,
+                &mut dp0,
+                &mut rdp0,
+                &mut lp0,
+                &mut al0,
+                &mut rt0,
+            )
+            .unwrap();
+            gphpre_col_with_prefix(
+                &ak,
+                &bk,
+                &vdelb,
+                &vc,
+                ps,
+                has_zero_top,
+                true,
+                &prefix,
+                &mut ph1,
+                &mut pf1,
+                &mut dp1,
+                &mut rdp1,
+                &mut lp1,
+                &mut al1,
+                &mut rt1,
+            )
+            .unwrap();
+            assert_eq!(ph0, ph1);
+            assert_eq!(pf0, pf1);
+            assert_eq!(dp0, dp1);
+            assert_eq!(rdp0, rdp1);
+            assert_eq!(lp0, lp1);
+            assert_eq!(al0, al1);
+            assert_eq!(rt0, rt1);
+
+            // gphpre_pressures_col_with_prefix (APACHE fast path): 0.0 bit-exact!
+            let mut ph2 = vec![0.0; nlev + 1];
+            let mut pf2 = vec![0.0; nlev];
+            gphpre_pressures_col_with_prefix(
+                &ak,
+                &bk,
+                ps,
+                has_zero_top,
+                &prefix,
+                &mut ph2,
+                &mut pf2,
+            )
+            .unwrap();
+            assert_eq!(ph0, ph2);
+            assert_eq!(pf0, pf2);
+
+            // PpColTables parity: fill_from_pressures vs fill_from_gphpre_full / _with_prefix / fill_full_with_prefix
+            let mut t_ref = PpColTables::new(nlev);
+            t_ref.fill_from_pressures(&ph0, &pf0);
+
+            let mut t_gp = PpColTables::new(nlev);
+            t_gp.fill_from_gphpre_full(&ph0, &pf0, &lp0, true);
+            let mut t_gpp = PpColTables::new(nlev);
+            t_gpp.fill_from_gphpre_with_prefix(&ph0, &pf0, &lp0, &prefix, true);
+            let mut t_full = PpColTables::new(nlev);
+            t_full.fill_full_with_prefix(&ph0, &pf0, &prefix, true);
+
+            // fill_full_with_prefix is 0.0 bit-exact!
+            assert_eq!(t_ref.ln_presh, t_full.ln_presh);
+            assert_eq!(t_ref.ln_presf, t_full.ln_presf);
+            assert_eq!(t_ref.inv_dp_f, t_full.inv_dp_f);
+            assert_eq!(t_ref.inv_dlnp_f, t_full.inv_dlnp_f);
+            assert_eq!(t_ref.inv_dp_h, t_full.inv_dp_h);
+            assert_eq!(t_ref.inv_dlnp_h, t_full.inv_dlnp_h);
+
+            // fill_from_gphpre_full and fill_from_gphpre_with_prefix <= 1e-14 on L137!
+            let max_ln_gp = t_ref
+                .ln_presh
+                .iter()
+                .zip(t_gp.ln_presh.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let max_ln_gpp = t_ref
+                .ln_presh
+                .iter()
+                .zip(t_gpp.ln_presh.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_ln_gp <= 1e-14,
+                "fill_from_gphpre_full ln_presh max diff {max_ln_gp:.3e} > 1e-14"
+            );
+            assert!(
+                max_ln_gpp <= 1e-14,
+                "fill_from_gphpre_with_prefix ln_presh max diff {max_ln_gpp:.3e} > 1e-14"
+            );
+            assert_eq!(t_ref.ln_presf, t_gpp.ln_presf);
+            assert_eq!(t_ref.inv_dp_f, t_gpp.inv_dp_f);
+            assert_eq!(t_ref.inv_dlnp_f, t_gpp.inv_dlnp_f);
+
+            // PP_PRESSURE_FLOOR specialized channel fillers: 0.0 bit-exact!
+            let prefix_pp = HybridTopPrefix::build_pp(&ak, &bk);
+            let mut ph_pp0 = vec![0.0; nlev + 1];
+            let mut pf_pp0 = vec![0.0; nlev];
+            let mut ph_pp1 = vec![0.0; nlev + 1];
+            let mut pf_pp1 = vec![0.0; nlev];
+            compute_pp_pressures_col(&ak, &bk, ps, &mut ph_pp0, &mut pf_pp0);
+            compute_pp_pressures_col_with_prefix(
+                &ak,
+                &bk,
+                ps,
+                &prefix_pp,
+                &mut ph_pp1,
+                &mut pf_pp1,
+            );
+            assert_eq!(ph_pp0, ph_pp1);
+            assert_eq!(pf_pp0, pf_pp1);
+
+            let mut tp_ref = PpColTables::new(nlev);
+            tp_ref.fill_from_pressures(&ph_pp0, &pf_pp0);
+            let mut tp_lin = PpColTables::new(nlev);
+            tp_lin.fill_linear_p_with_prefix(&ph_pp1, &pf_pp1, &prefix_pp);
+            let mut tp_ln = PpColTables::new(nlev);
+            tp_ln.fill_ln_p_full_with_prefix(&ph_pp1, &pf_pp1, &prefix_pp);
+            let mut tp_ppt = PpColTables::new(nlev);
+            tp_ppt.fill_for_ppt_with_prefix(&ph_pp1, &pf_pp1, &prefix_pp);
+
+            assert_eq!(tp_ref.inv_dp_f, tp_lin.inv_dp_f);
+            assert_eq!(tp_ref.ln_presf, tp_ln.ln_presf);
+            assert_eq!(tp_ref.inv_dlnp_f, tp_ln.inv_dlnp_f);
+            assert_eq!(tp_ref.ln_presh, tp_ppt.ln_presh);
+            assert_eq!(tp_ref.ln_presf, tp_ppt.ln_presf);
+            assert_eq!(tp_ref.inv_dp_f, tp_ppt.inv_dp_f);
+        }
+    }
 }

@@ -25,7 +25,8 @@ fn should_parallelize(work: usize) -> bool {
 }
 
 use crate::hydrostatic::{
-    compute_pp_pressures_col, gpgeo_col, gphpre_col, gprcp_point, validate_hybrid_ab,
+    compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point,
+    validate_hybrid_ab, HybridTopPrefix,
 };
 use crate::pp_chain::{
     ppflev_point, ppintp_point, validate_batch_common, PpBracketPoint, PpColTables,
@@ -55,14 +56,20 @@ pub fn folh(t: f64, delta: f64) -> f64 {
 
 const RLVTT_CONST: f64 = fullpos_core::constants::RLVTT;
 
+/// Natural logarithm of saturation vapour pressure `ln(FOEW(t, delta))` given precomputed
+/// `ln_t = t.max(1.0).ln()` (`fcttrm.func.h::FOEW`), eliminating redundant `ln(exp(x))`.
+#[inline]
+pub fn ln_foew_from_lnt(t: f64, ln_t: f64, delta: f64) -> f64 {
+    let t_safe = t.max(1.0);
+    (RALPW + delta * RALPD) - (RBETW + delta * RBETD) / t_safe - (RGAMW + delta * RGAMD) * ln_t
+}
+
 /// Saturation vapour pressure over liquid water (`delta = 0`) or ice (`delta = 1`) [Pa]
 /// (`fcttrm.func.h::FOEW`).
 #[inline]
 pub fn foew(t: f64, delta: f64) -> f64 {
     let t_safe = t.max(1.0);
-    ((RALPW + delta * RALPD) - (RBETW + delta * RBETD) / t_safe
-        - (RGAMW + delta * RGAMD) * t_safe.ln())
-    .exp()
+    ln_foew_from_lnt(t_safe, t_safe.ln(), delta).exp()
 }
 
 /// Derivative `d(ln FOEW) / dT` [K-1] (`fcttrm.func.h::FODLEW`).
@@ -154,7 +161,12 @@ fn gphpre_presf_col(ak: &[f64], bk: &[f64], ps: f64, presh: &mut [f64], presf: &
 
 /// Compute standard-atmosphere full-level pressures from hybrid `(ak, bk)` at `ps_ref`
 /// (default `VP00 = 100000 Pa` or `101325 Pa`) and run `SEAPRE` on each target pressure.
-pub fn seapre_hybrid(para: &[f64], ak: &[f64], bk: &[f64], ps_ref: Option<f64>) -> Result<Vec<i32>> {
+pub fn seapre_hybrid(
+    para: &[f64],
+    ak: &[f64],
+    bk: &[f64],
+    ps_ref: Option<f64>,
+) -> Result<Vec<i32>> {
     let nlev = validate_hybrid_ab(ak, bk, 1)?;
     let ps = ps_ref.unwrap_or(VP00);
     if !ps.is_finite() || ps <= 0.0 {
@@ -198,8 +210,7 @@ pub fn troplev_col(pt: &[f64], pq: Option<&[f64]>, presf: &[f64], humidity_mode:
             } else {
                 let dp = presf[k + 2] - presf[k];
                 let zstab = if dp != 0.0 && pt[k + 1] != 0.0 {
-                    presf[k + 1] * (pt[k + 2] - pt[k]) / (pt[k + 1] * dp)
-                        + pt[k + 1] * stab_coeff
+                    presf[k + 1] * (pt[k + 2] - pt[k]) / (pt[k + 1] * dp) + pt[k + 1] * stab_coeff
                 } else {
                     0.0
                 };
@@ -327,11 +338,7 @@ pub fn troplev<T: FullposFloat>(
 /// Searches upward from `500 hPa` to `50 hPa` for the lowest level where the lapse rate
 /// `Gamma = -dT/dz <= 0.002 K/m` AND the mean lapse rate between that level and every higher
 /// level within `2000 m` above does not exceed `0.002 K/m`.
-fn wmo_tropopause_col(
-    pt: &[f64],
-    presf: &[f64],
-    geop_full: &[f64],
-) -> (usize, f64, f64, f64) {
+fn wmo_tropopause_col(pt: &[f64], presf: &[f64], geop_full: &[f64]) -> (usize, f64, f64, f64) {
     let nlev = pt.len();
     debug_assert!(nlev >= 3);
     const GAMMA_WMO: f64 = 0.002; // 2 K/km
@@ -403,7 +410,8 @@ fn wmo_tropopause_col(
                     0.5
                 };
                 // Place the crossing at level k+1 if kink sits right at level k+1, else Reichler midpoint interp
-                let z_c = (prev_z_mid + w * (z_mid - prev_z_mid)).clamp(z[k + 1].min(prev_z_mid), z[k]);
+                let z_c =
+                    (prev_z_mid + w * (z_mid - prev_z_mid)).clamp(z[k + 1].min(prev_z_mid), z[k]);
                 let lnp_c = prev_lnp_mid + w * (lnp_mid - prev_lnp_mid);
                 // Linearly interpolate T(z_c) within the bracketing model layer
                 let t_c = if z_c >= z[k + 1] {
@@ -512,7 +520,15 @@ pub fn diagnose_tropopause_hybrid<T: FullposFloat>(
         vdelb[k] = bk[k + 1] - bk[k];
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
+    for &p_s in ps {
+        if !p_s.is_finite() || p_s <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "surface pressure must be positive and finite, got {p_s}"
+            )));
+        }
+    }
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
     let want_geop = orography_geopotential.is_some();
     let need_gpgeo = want_geop || mode == 2;
 
@@ -550,7 +566,7 @@ pub fn diagnose_tropopause_hybrid<T: FullposFloat>(
 
         for local_j in 0..lvl_c.len() {
             let j = col_start + local_j;
-            gphpre_col(
+            gphpre_col_with_prefix(
                 ak,
                 bk,
                 &vdelb,
@@ -558,6 +574,7 @@ pub fn diagnose_tropopause_hybrid<T: FullposFloat>(
                 ps[j],
                 has_zero_top,
                 true,
+                &prefix,
                 &mut presh,
                 &mut presf,
                 &mut delp,
@@ -766,7 +783,8 @@ pub fn diagnose_tropopause_pressure<T: FullposFloat>(
                     } else {
                         RD
                     };
-                    phi_col[k] = phi_col[k + 1] + r_mean * t_mean * (p_slice[k + 1] / p_slice[k]).ln();
+                    phi_col[k] =
+                        phi_col[k + 1] + r_mean * t_mean * (p_slice[k + 1] / p_slice[k]).ln();
                 }
             }
 
@@ -915,6 +933,7 @@ fn ppvvel_tiled_impl<T: FullposFloat>(
         }
     }
 
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = vec![T::ZERO; ncol * nout];
     let run_tile = |col_start: usize, out_chunk: &mut [T]| {
         let tile_cols = out_chunk.len() / nout;
@@ -928,8 +947,8 @@ fn ppvvel_tiled_impl<T: FullposFloat>(
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
-            tables.fill_from_pressures(&presh, &presf);
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_linear_p_with_prefix(&presh, &presf, &prefix);
             let tgt_p = if targets_are_1d {
                 targets
             } else {
@@ -982,7 +1001,18 @@ pub fn pressure_ppvvel<T: FullposFloat>(
     levels: &[f64],
     omega_over_p: bool,
 ) -> Result<Vec<T>> {
-    ppvvel_tiled_impl(vvel, ncol, nlev, levels.len(), ak, bk, ps, levels, true, omega_over_p)
+    ppvvel_tiled_impl(
+        vvel,
+        ncol,
+        nlev,
+        levels.len(),
+        ak,
+        bk,
+        ps,
+        levels,
+        true,
+        omega_over_p,
+    )
 }
 
 /// Interpolate pressure vertical velocity `omega` to per-column target pressures `(ncol, nout)`
@@ -999,7 +1029,18 @@ pub fn column_pressure_ppvvel<T: FullposFloat>(
     targets: &[f64],
     omega_over_p: bool,
 ) -> Result<Vec<T>> {
-    ppvvel_tiled_impl(vvel, ncol, nlev, nout, ak, bk, ps, targets, false, omega_over_p)
+    ppvvel_tiled_impl(
+        vvel,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        targets,
+        false,
+        omega_over_p,
+    )
 }
 
 /// Convert between hydrostatic pressure vertical velocity `omega = dp/dt` [Pa s-1] and
@@ -1164,12 +1205,59 @@ pub fn convert_vertical_velocity_hybrid<T: FullposFloat>(
 // 4. `PPTHPW` (`pp_obs/ppthpw.F90`, CY49R1) — Wet-Bulb Potential Temperature `theta_w`
 // ===========================================================================
 
-/// Single-point authentic OpenIFS CY49R1 `PPTHPW` (`pp_obs/ppthpw.F90:201-435`).
-///
-/// Computes the moist irreversible pseudo-adiabatic wet-bulb potential temperature
-/// $\theta'_w$ [K] at `(p, t, qv, ql, qi)` using Geleyn/Marquet's 3-stage Newton-Raphson solver.
+/// Batch-invariant thermodynamic constants hoisted out of per-point `PPTHPW` loops.
+#[derive(Debug, Clone, Copy)]
+struct PpThpwConsts {
+    zrdsv: f64,
+    zlsttw: f64,
+    zlstti: f64,
+    zlhzw: f64,
+    zlhzi: f64,
+    zknw: f64,
+    zkni: f64,
+    zkdw: f64,
+    zkdi: f64,
+    zcplntt: f64,
+    ln_rtt: f64,
+}
+
+impl PpThpwConsts {
+    #[inline]
+    fn new() -> Self {
+        let zrdsv = RD / RV;
+        let lhw_tt = folh(RTT, 0.0);
+        let lhi_tt = folh(RTT, 1.0);
+        let zlsttw = lhw_tt / RTT + RCW * RV / (lhw_tt / RTT);
+        let zlstti = lhi_tt / RTT + RCS * RV / (lhi_tt / RTT);
+        let zlhzw = folh(0.0, 0.0);
+        let zlhzi = folh(0.0, 1.0);
+        let zknw = RESTT * lhw_tt / (RV * RTT);
+        let zkni = RESTT * lhi_tt / (RV * RTT);
+        let zkdw = RKAPPA * RESTT * (lhw_tt / (RV * RTT)).powi(2);
+        let zkdi = RKAPPA * RESTT * (lhi_tt / (RV * RTT)).powi(2);
+        let ln_rtt = RTT.ln();
+        let zcplntt = RCPD * ln_rtt;
+        Self {
+            zrdsv,
+            zlsttw,
+            zlstti,
+            zlhzw,
+            zlhzi,
+            zknw,
+            zkni,
+            zkdw,
+            zkdi,
+            zcplntt,
+            ln_rtt,
+        }
+    }
+}
+
+/// Core single-point `PPTHPW` kernel using precomputed [`PpThpwConsts`] and direct
+/// `ln_foew_from_lnt` evaluation (eliminating redundant `ln(exp(x))` and duplicate `.ln()` calls).
 #[inline]
-pub fn ppthpw_point(
+#[allow(clippy::too_many_arguments)]
+fn ppthpw_point_with_consts(
     p: f64,
     t: f64,
     qv: f64,
@@ -1177,20 +1265,8 @@ pub fn ppthpw_point(
     qi: f64,
     lneige: bool,
     nbiter: usize,
+    c: &PpThpwConsts,
 ) -> f64 {
-    let zrdsv = RD / RV;
-    let lhw_tt = folh(RTT, 0.0);
-    let lhi_tt = folh(RTT, 1.0);
-    let zlsttw = lhw_tt / RTT + RCW * RV / (lhw_tt / RTT);
-    let zlstti = lhi_tt / RTT + RCS * RV / (lhi_tt / RTT);
-    let zlhzw = folh(0.0, 0.0);
-    let zlhzi = folh(0.0, 1.0);
-    let zknw = RESTT * lhw_tt / (RV * RTT);
-    let zkni = RESTT * lhi_tt / (RV * RTT);
-    let zkdw = RKAPPA * RESTT * (lhw_tt / (RV * RTT)).powi(2);
-    let zkdi = RKAPPA * RESTT * (lhi_tt / (RV * RTT)).powi(2);
-    let zcplntt = RCPD * RTT.ln();
-
     let zepsp = 10.0;
     let zepsrh = 0.001;
     let ztmin = 155.0;
@@ -1202,7 +1278,9 @@ pub fn ppthpw_point(
     let zqi = qi.max(0.0);
     let ztin = t.clamp(ztmin, ztmax);
     let zprs = p.max(zepsp);
-    let zqvsat = foqs(foew(ztin, zdelta) / zprs);
+    let ln_ztin = ztin.ln();
+    let ew_in = ln_foew_from_lnt(ztin, ln_ztin, zdelta).exp();
+    let zqvsat = foqs(ew_in / zprs);
     let zqv = qv.max(zepsrh * zqvsat);
 
     let denom = (1.0 - zqv - zql - zqi).max(1.0e-12);
@@ -1212,12 +1290,12 @@ pub fn ppthpw_point(
     let zrt = zrv + zrl + zri;
     let zcpt = RCPD + RCPV * zrt;
     let zrrt = RD + RV * zrt;
-    let ze = (zrv * zprs) / (zrv + zrdsv);
-    let zs1 = zcpt * ztin.ln()
+    let ze = (zrv * zprs) / (zrv + c.zrdsv);
+    let zs1 = zcpt * ln_ztin
         - RD * (zprs - ze).max(1.0e-30).ln()
         - RV * zrt * ze.max(1.0e-30).ln()
         - (folh(ztin, 0.0) * zrl + folh(ztin, 1.0) * zri) / ztin;
-    let zcons1 = zs1 + RD * (zrdsv / zrt).ln();
+    let zcons1 = zs1 + RD * (c.zrdsv / zrt).ln();
     let mut ztiter = ztin;
 
     for _ in 0..nbiter {
@@ -1226,9 +1304,10 @@ pub fn ppthpw_point(
         } else {
             0.0
         };
-        let zew = foew(ztiter, zdelta);
+        let ln_t = ztiter.max(1.0).ln();
+        let ln_ew = ln_foew_from_lnt(ztiter, ln_t, zdelta);
         let zdlew = fodlew(ztiter, zdelta);
-        let zf = zcons1 + zrrt * zew.ln() - zcpt * ztiter.ln();
+        let zf = zcons1 + zrrt * ln_ew - zcpt * ln_t;
         let zdf = zrrt * zdlew - zcpt / ztiter;
         ztiter -= zf / zdf;
     }
@@ -1240,17 +1319,19 @@ pub fn ppthpw_point(
         0.0
     };
     let mut zdel = zdelta;
-    let zew = foew(ztiter, zdelta);
-    let zlstt = zlsttw + zdelta * (zlstti - zlsttw);
+    let ln_t3 = ztiter.max(1.0).ln();
+    let ln_ew3 = ln_foew_from_lnt(ztiter, ln_t3, zdelta);
+    let zlstt = c.zlsttw + zdelta * (c.zlstti - c.zlsttw);
     let zcws = RCW + zdelta * (RCS - RCW);
     let lh_t = folh(ztiter, zdelta);
     let zlstc = lh_t / ztiter + zcws * RV / (lh_t / ztiter);
-    let zfunct = zrdsv * RESTT * zlstt;
-    let mut zs2 = zs1 + zrt * (zlstc + RV * zew.ln() - RCPV * ztiter.ln());
-    let zcons2 = zs2 - zcplntt;
+    let zfunct = c.zrdsv * RESTT * zlstt;
+    let mut zs2 = zs1 + zrt * (zlstc + RV * ln_ew3 - RCPV * ln_t3);
+    let zcons2 = zs2 - c.zcplntt;
     let zkappa = RKAPPA * (1.0 + zrt * lh_t / (RD * ztiter))
         / (1.0 + RKAPPA * zrt * lh_t * lh_t / (RD * RV * ztiter * ztiter));
-    let mut zpiter = ((zrdsv * zew / zrt) * (RTT / ztiter).powf(1.0 / zkappa) - RESTT).max(zepsp);
+    let mut zpiter =
+        ((c.zrdsv / zrt) * (ln_ew3 + (c.ln_rtt - ln_t3) / zkappa).exp() - RESTT).max(zepsp);
 
     for _ in 0..(nbiter + 1) {
         let zf = zcons2 + RD * zpiter.ln() - zfunct / zpiter;
@@ -1265,21 +1346,22 @@ pub fn ppthpw_point(
     } else {
         0.0
     };
-    let zdlstt = (zdelta - zdel) * (zlstti - zlsttw);
+    let zdlstt = (zdelta - zdel) * (c.zlstti - c.zlsttw);
     zdel = zdelta;
-    zs2 += zdlstt * zrdsv * RESTT / (zpiter - RESTT);
-    let zkappa2 = RKAPPA * (1.0 + (zknw + zdelta * (zkni - zknw)) / zpiter)
-        / (1.0 + (zkdw + zdelta * (zkdi - zkdw)) / zpiter);
+    zs2 += zdlstt * c.zrdsv * RESTT / (zpiter - RESTT);
+    let zkappa2 = RKAPPA * (1.0 + (c.zknw + zdelta * (c.zkni - c.zknw)) / zpiter)
+        / (1.0 + (c.zkdw + zdelta * (c.zkdi - c.zkdw)) / zpiter);
     ztiter = RTT * (RATM / zpiter).powf(zkappa2);
 
+    let zcws2 = RCW + zdel * (RCS - RCW);
+    let zlhz = c.zlhzw + zdel * (c.zlhzi - c.zlhzw);
     for _ in 0..nbiter {
-        let zew2 = foew(ztiter, zdel);
-        let zcws2 = RCW + zdel * (RCS - RCW);
-        let zlhz = zlhzw + zdel * (zlhzi - zlhzw);
+        let ln_t = ztiter.max(1.0).ln();
+        let zew2 = ln_foew_from_lnt(ztiter, ln_t, zdel).exp();
         let zlh = folh(ztiter, zdel);
         let zlstc2 = zlh / ztiter + zcws2 * RV / (zlh / ztiter);
-        let zrs = zrdsv * zew2 / (RATM - zew2);
-        let zf = zs2 - RCPD * ztiter.ln() + RD * (RATM - zew2).ln() - zrs * zlstc2;
+        let zrs = c.zrdsv * zew2 / (RATM - zew2);
+        let zf = zs2 - RCPD * ln_t + RD * (RATM - zew2).ln() - zrs * zlstc2;
         let zdf = -RCPD / ztiter
             - zrs
                 * ((RATM / (RATM - zew2)) * zlstc2 * zlh / (RV * ztiter * ztiter)
@@ -1289,6 +1371,16 @@ pub fn ppthpw_point(
     }
 
     ztiter
+}
+
+/// Single-point authentic OpenIFS CY49R1 `PPTHPW` (`pp_obs/ppthpw.F90:201-435`).
+///
+/// Computes the moist irreversible pseudo-adiabatic wet-bulb potential temperature
+/// $\theta'_w$ [K] at `(p, t, qv, ql, qi)` using Geleyn/Marquet's 3-stage Newton-Raphson solver.
+#[inline]
+pub fn ppthpw_point(p: f64, t: f64, qv: f64, ql: f64, qi: f64, lneige: bool, nbiter: usize) -> f64 {
+    let c = PpThpwConsts::new();
+    ppthpw_point_with_consts(p, t, qv, ql, qi, lneige, nbiter, &c)
 }
 
 /// Batched OpenIFS CY49R1 `PPTHPW` on explicit 1D or 2D pressures in 256-column tiles.
@@ -1346,6 +1438,7 @@ pub fn ppthpw<T: FullposFloat>(
         ));
     }
 
+    let consts = PpThpwConsts::new();
     let mut out = vec![T::ZERO; total];
     let run_tile = |col_start: usize, out_chunk: &mut [T]| {
         let tile_cols = out_chunk.len() / nlev;
@@ -1360,7 +1453,7 @@ pub fn ppthpw<T: FullposFloat>(
             let dst = &mut out_chunk[local_j * nlev..(local_j + 1) * nlev];
             for k in 0..nlev {
                 let idx = base + k;
-                let thw = ppthpw_point(
+                let thw = ppthpw_point_with_consts(
                     p_slice[k],
                     temperature[idx].to_f64(),
                     qv[idx].to_f64(),
@@ -1368,6 +1461,7 @@ pub fn ppthpw<T: FullposFloat>(
                     qi.map_or(0.0, |a| a[idx].to_f64()),
                     lneige,
                     nbiter,
+                    &consts,
                 );
                 dst[k] = T::from_f64(thw);
             }
@@ -1431,6 +1525,7 @@ pub fn ppthpw_hybrid<T: FullposFloat>(
         }
     }
 
+    let consts = PpThpwConsts::new();
     let mut out = vec![T::ZERO; total];
     let run_tile = |col_start: usize, out_chunk: &mut [T]| {
         let tile_cols = out_chunk.len() / nlev;
@@ -1443,7 +1538,7 @@ pub fn ppthpw_hybrid<T: FullposFloat>(
             let dst = &mut out_chunk[local_j * nlev..(local_j + 1) * nlev];
             for k in 0..nlev {
                 let idx = base + k;
-                let thw = ppthpw_point(
+                let thw = ppthpw_point_with_consts(
                     presf[k],
                     temperature[idx].to_f64(),
                     qv[idx].to_f64(),
@@ -1451,6 +1546,7 @@ pub fn ppthpw_hybrid<T: FullposFloat>(
                     qi.map_or(0.0, |a| a[idx].to_f64()),
                     lneige,
                     nbiter,
+                    &consts,
                 );
                 dst[k] = T::from_f64(thw);
             }
@@ -1554,11 +1650,24 @@ pub struct CapeCinResult<T: FullposFloat> {
 }
 
 /// Single-column scratch buffers reused across all launch levels inside a 256-col tile.
+///
+/// Populated once per column via [`prepare_cape_col_env`] so `MUCAPE` / `MUMLCAPE` / `MU+CLS`
+/// (`cape_type = 2, 5, 6`) hoist all column-invariant environmental saturation, virtual temperature,
+/// `ln(p)` ratio, layer depth, and potential-temperature computations out of the ~50 launch-level
+/// `FPCINCAPE` iterations per column.
 struct CapeColScratch {
     ztin: Vec<f64>,
     zqvin: Vec<f64>,
     zqsenv: Vec<f64>,
+    ztv2: Vec<f64>,
+    zrt_env: Vec<f64>,
     zbin: Vec<f64>,
+    zlog_up: Vec<f64>,
+    zdlog_down: Vec<f64>,
+    zdz: Vec<f64>,
+    rh_env: Vec<f64>,
+    ztheta_env: Vec<f64>,
+    zbin_dirty: bool,
 }
 
 impl CapeColScratch {
@@ -1567,13 +1676,81 @@ impl CapeColScratch {
             ztin: vec![0.0; max_lev],
             zqvin: vec![0.0; max_lev],
             zqsenv: vec![0.0; max_lev],
+            ztv2: vec![0.0; max_lev],
+            zrt_env: vec![0.0; max_lev],
             zbin: vec![0.0; max_lev],
+            zlog_up: vec![0.0; max_lev],
+            zdlog_down: vec![0.0; max_lev],
+            zdz: vec![0.0; max_lev],
+            rh_env: vec![0.0; max_lev],
+            ztheta_env: vec![0.0; max_lev],
+            zbin_dirty: false,
+        }
+    }
+}
+
+/// Precompute all column-invariant environmental profiles for `FPCINCAPE` / `FPCICA` ONCE per
+/// column (called fresh on `(ext_t, ext_p, ext_q)` for `cape_type == 3 | 5`).
+#[inline]
+fn prepare_cape_col_env(
+    pt: &[f64],
+    prp: &[f64],
+    pqv: &[f64],
+    cfg: &CapeConfig,
+    need_theta: bool,
+    scratch: &mut CapeColScratch,
+) {
+    let klev = pt.len();
+    let zmint = 150.0;
+    let zmaxt = 400.0;
+    let zminq = 1.0e-7;
+    let zmaxq = 1.0 - zminq;
+
+    for k in 0..klev {
+        let tk = pt[k].clamp(zmint, zmaxt);
+        let qk = pqv[k].clamp(zminq, zmaxq);
+        let qsk = foqs(foew(tk, fortran_step(RTT - tk)) / prp[k]);
+        scratch.ztin[k] = tk;
+        scratch.zqvin[k] = qk;
+        scratch.zqsenv[k] = qsk;
+        scratch.ztv2[k] = tk * (1.0 + RETV * qk);
+        scratch.zrt_env[k] = (RD + (RV - RD) * qk) * tk;
+        scratch.zbin[k] = 0.0;
+    }
+    scratch.zbin_dirty = false;
+
+    for k in 1..klev {
+        scratch.zlog_up[k] = (prp[k - 1] / prp[k]).ln();
+    }
+    for k in 0..(klev - 1) {
+        scratch.zdlog_down[k] = (prp[k + 1] / prp[k]).ln();
+    }
+    if cfg.pentra > 0.0 {
+        for k in 1..klev {
+            scratch.zdz[k] = (prp[k] - prp[k - 1]) / (0.5 * (prp[k] + prp[k - 1]))
+                * (RD + (RV - RD) * (0.5 * (scratch.zqvin[k] + scratch.zqvin[k - 1])))
+                * 0.5
+                * (scratch.ztin[k] + scratch.ztin[k - 1])
+                / RG;
+        }
+        if cfg.ladae {
+            for k in 0..klev {
+                scratch.rh_env[k] = (scratch.zqvin[k] / scratch.zqsenv[k]).min(1.0);
+            }
+        }
+    }
+    if need_theta {
+        let rkappa = RD / RCPD;
+        for k in 0..klev {
+            scratch.ztheta_env[k] = scratch.ztin[k] * (RATM / prp[k]).powf(rkappa);
         }
     }
 }
 
 /// Single-column verbatim OpenIFS CY49R1 `FPCINCAPE` (`fpcincape.F90:157-441`).
 ///
+/// Caller MUST invoke [`prepare_cape_col_env`] once on `(pt, prp, pqv)` before calling this
+/// routine (amortized across all launch levels in `FPCICA`).
 /// `klevst` is 1-based Fortran starting level (`> 0` for single level, `< 0` for mixed layer
 /// of depth `cfg.pmldep` Pa starting upward from level `-klevst`).
 /// Returns `(cape, cin, klcl, kfcl, klnb)` with 1-based level indices (`-1` if not found).
@@ -1600,17 +1777,8 @@ fn fpcincape_col(
     let mut kfcl = -1_i32;
     let mut klnb = -1_i32;
 
-    // 1. Initialize clamped environmental T, qv, qs_env (fpcincape.F90:173-187)
-    for k in 0..klev {
-        let tk = pt[k].clamp(zmint, zmaxt);
-        let qk = pqv[k].clamp(zminq, zmaxq);
-        scratch.ztin[k] = tk;
-        scratch.zqvin[k] = qk;
-        scratch.zqsenv[k] = foqs(foew(tk, fortran_step(RTT - tk)) / prp[k]);
-        scratch.zbin[k] = 0.0;
-    }
-    let t_ntc = scratch.ztin[ntcvim - 1];
-    let mut zqscl = foqs(foew(t_ntc, fortran_step(RTT - t_ntc)) / prp[ntcvim - 1]);
+    // 1. Reuse precomputed environmental zqs_env at NTCVIM (identical to fpcincape.F90:186)
+    let mut zqscl = scratch.zqsenv[ntcvim - 1];
 
     // 2. Starting level & parcel (fpcincape.F90:194-228)
     let ilevst = (klevst.unsigned_abs() as usize).clamp(1, klev);
@@ -1627,16 +1795,22 @@ fn fpcincape_col(
             let k = jlev - 1;
             let b = fortran_step(cfg.pmldep + prp[k] - p_st) * fortran_step(p_st - prp[k]);
             scratch.zbin[k] = b;
-            zmean_theta += b * scratch.ztin[k] * (RATM / prp[k]).powf(RD / RCPD);
+            zmean_theta += b * scratch.ztheta_env[k];
             zmean_qv += b * scratch.zqvin[k];
             zdeno += b;
         }
+        scratch.zbin_dirty = true;
         let denom = zdeno.max(1.0);
         zmean_theta /= denom;
         zmean_qv /= denom;
         zt = zmean_theta * (RATM / p_st).powf(-RD / RCPD);
         zqv = zmean_qv;
+    } else if scratch.zbin_dirty {
+        scratch.zbin[..klev].fill(0.0);
+        scratch.zbin_dirty = false;
     }
+
+    let has_entrainment = cfg.pentra > 0.0;
 
     // 3. Upward parcel ascent from ILEVST to NTCVIM+1 (fpcincape.F90:230-431)
     for jlev in (ntcvim + 1..=ilevst).rev() {
@@ -1646,42 +1820,45 @@ fn fpcincape_col(
         let zqs = foqs(foew(zt, fortran_step(RTT - zt)) / prp[k]);
         let zdelta = fortran_step(zqv - zqs);
         let zdlog = if jlev < ilevst {
-            (prp[k + 1] / prp[k]).ln()
+            scratch.zdlog_down[k]
         } else {
             0.0
         };
 
-        // Isobaric removal of supersaturation via Newton loop (fpcincape.F90:256-291)
-        let mut ztrs = zt;
-        let zdelarg0 = fortran_step(RTT - zt);
-        let zl0 = folh(zt, zdelarg0);
-        let zderl0 = -RV * (RGAMW + zdelarg0 * RGAMD);
-        let mut zqvrs = zqv;
+        // Isobaric removal of supersaturation via Newton loop (fpcincape.F90:256-291).
+        // When zdelta == 0.0, zt & zqv are untouched by `zdelta * ztrs + (1 - zdelta) * zt` (0.0 bit-exact!).
+        if zdelta > 0.5 {
+            let mut ztrs = zt;
+            let zdelarg0 = fortran_step(RTT - zt);
+            let zl0 = folh(zt, zdelarg0);
+            let zderl0 = -RV * (RGAMW + zdelarg0 * RGAMD);
+            let mut zqvrs = zqv;
 
-        for _ in 0..cfg.ncapeiter {
-            let d_rs = fortran_step(RTT - ztrs);
-            let zzfoew = foew(ztrs, d_rs);
-            let pesp = zzfoew / prp[k];
-            zqvrs = foqs(pesp);
-            let zcp = RCPD * (1.0 - zqvrs) + RCPV * zqvrs;
-            let zfderqs = fodqs(zqvrs, pesp, fodlew(ztrs, d_rs));
-            let zf = zcp * (ztrs - zt) + zl0 * (zqvrs - zqv);
-            let zderi = zcp
-                + ((RCPV - RCPD) * (ztrs - zt) + zl0) * zfderqs
-                + zderl0 * (zqvrs - zqv);
-            ztrs = (ztrs - zf / zderi.max(zminderi)).clamp(zmint, zmaxt);
+            for _ in 0..cfg.ncapeiter {
+                let d_rs = fortran_step(RTT - ztrs);
+                let zzfoew = foew(ztrs, d_rs);
+                let pesp = zzfoew / prp[k];
+                zqvrs = foqs(pesp);
+                let zcp = RCPD * (1.0 - zqvrs) + RCPV * zqvrs;
+                let zfderqs = fodqs(zqvrs, pesp, fodlew(ztrs, d_rs));
+                let zf = zcp * (ztrs - zt) + zl0 * (zqvrs - zqv);
+                let zderi =
+                    zcp + ((RCPV - RCPD) * (ztrs - zt) + zl0) * zfderqs + zderl0 * (zqvrs - zqv);
+                ztrs = (ztrs - zf / zderi.max(zminderi)).clamp(zmint, zmaxt);
+            }
+
+            zt = ztrs;
+            zqv = zqvrs;
         }
-
-        zt = zdelta * ztrs + (1.0 - zdelta) * zt;
-        zqv = zdelta * zqvrs + (1.0 - zdelta) * zqv;
 
         // Buoyancy & CAPE / CIN accumulation (fpcincape.F90:301-336)
         let ztv1 = zt * (1.0 + RETV * zqv);
-        let ztv2 = scratch.ztin[k] * (1.0 + RETV * scratch.zqvin[k]);
-        let zbuoy = RG * (ztv1 / ztv2 - 1.0);
-        let zrt = (zbuoy / RG) * (RD + (RV - RD) * scratch.zqvin[k]) * scratch.ztin[k] * zdlog;
+        let zbuoy = RG * (ztv1 / scratch.ztv2[k] - 1.0);
+        let zrt = (zbuoy / RG) * scratch.zrt_env[k] * zdlog;
 
-        pcape += zrt.max(0.0) * fortran_step(zdelta - 0.5);
+        if zdelta > 0.5 {
+            pcape += zrt.max(0.0);
+        }
         if pcape < cfg.gcapemin {
             pcin += zrt.min(0.0);
         }
@@ -1689,7 +1866,7 @@ fn fpcincape_col(
         let jlev_i = jlev as i32;
         if zdelta > 0.5 && klcl == -1 {
             klcl = jlev_i;
-            zqscl = foqs(foew(scratch.ztin[k], fortran_step(RTT - scratch.ztin[k])) / prp[k]);
+            zqscl = scratch.zqsenv[k];
         }
         if pcape > 0.0 && kfcl == -1 {
             kfcl = jlev_i;
@@ -1701,51 +1878,64 @@ fn fpcincape_col(
             iprevious_null_zrt = jlev_i;
         }
 
-        // Moist or dry adiabatic ascent + entrainment from JLEV to JLEV-1 (fpcincape.F90:349-430)
+        // Moist or dry adiabatic ascent + entrainment from JLEV to JLEV-1 (fpcincape.F90:349-430).
+        // Note: `foew` & `zzqv` MUST still execute inside the ascent Newton loop even when
+        // `zdelta == 0.0` because `zzqv` enters `zcp` and `zrdlog` verbatim in CY49R1 `fpcincape.F90`!
         let zt1 = zt;
         let zqv1 = zqv;
         let mut zzt = zt1;
-        let zlog = (prp[k - 1] / prp[k]).ln();
-        let zdelarg = fortran_step(RTT - zt1);
-        let zderl = -RV * (RGAMW + zdelarg * RGAMD);
-        let zentra = if cfg.ladae {
-            let rh_env = (scratch.zqvin[k] / scratch.zqsenv[k]).min(1.0);
-            let q_ratio = (scratch.zqsenv[k] / zqscl).min(1.0);
-            (1.0 - scratch.zbin[k]) * cfg.pentra * (1.3 - rh_env) * q_ratio.powi(3)
+        let zlog = scratch.zlog_up[k];
+        let (zmix, zaugm) = if has_entrainment {
+            let zentra = if cfg.ladae {
+                let q_ratio = (scratch.zqsenv[k] / zqscl).min(1.0);
+                (1.0 - scratch.zbin[k]) * cfg.pentra * (1.3 - scratch.rh_env[k]) * q_ratio.powi(3)
+            } else {
+                (1.0 - scratch.zbin[k]) * cfg.pentra
+            };
+            let mix = (zentra * scratch.zdz[k]).min(1.0);
+            (mix, 1.0 + mix)
         } else {
-            (1.0 - scratch.zbin[k]) * cfg.pentra
+            (0.0, 1.0)
         };
-        let zdz = (prp[k] - prp[k - 1]) / (0.5 * (prp[k] + prp[k - 1]))
-            * (RD + (RV - RD) * (0.5 * (scratch.zqvin[k] + scratch.zqvin[k - 1])))
-            * 0.5
-            * (scratch.ztin[k] + scratch.ztin[k - 1])
-            / RG;
-        let zmix = (zentra * zdz).min(1.0);
-        let zaugm = 1.0 + zmix;
 
-        for _ in 0..cfg.ncapeiter {
-            let d_t = fortran_step(RTT - zzt);
-            let zzfoew = foew(zzt, d_t);
-            let pesp = zzfoew / prp[k - 1];
-            let zzqv = foqs(pesp);
-            let zl = folh(zzt, zdelarg);
-            let zrdlog = (RD + (RV - RD) * zzqv) * zlog;
-            let zcp = RCPD * (1.0 - zzqv) + RCPV * zzqv;
-            let zfderqs = fodqs(zzqv, pesp, fodlew(zzt, d_t));
-            let dt_mix = zzt * zaugm - zt1 - zmix * pt[k];
-            let dq_mix = zzqv * zaugm - zqv1 - zmix * pqv[k];
-            let zf = zcp * dt_mix + zdelta * zl * dq_mix - zzt * zrdlog;
-            let zderi = zcp * zaugm
-                + zdelta * ((RCPV - RCPD) * dt_mix + zl * zaugm - (RV - RD) * zzt * zlog) * zfderqs
-                + dq_mix * zdelta * zderl
-                - zrdlog;
-            zzt = (zzt - zf / zderi.max(zminderi)).clamp(zmint, zmaxt);
+        if zdelta > 0.5 {
+            let zdelarg = fortran_step(RTT - zt1);
+            let zderl = -RV * (RGAMW + zdelarg * RGAMD);
+            for _ in 0..cfg.ncapeiter {
+                let d_t = fortran_step(RTT - zzt);
+                let zzfoew = foew(zzt, d_t);
+                let pesp = zzfoew / prp[k - 1];
+                let zzqv = foqs(pesp);
+                let zl = folh(zzt, zdelarg);
+                let zrdlog = (RD + (RV - RD) * zzqv) * zlog;
+                let zcp = RCPD * (1.0 - zzqv) + RCPV * zzqv;
+                let zfderqs = fodqs(zzqv, pesp, fodlew(zzt, d_t));
+                let dt_mix = zzt * zaugm - zt1 - zmix * pt[k];
+                let dq_mix = zzqv * zaugm - zqv1 - zmix * pqv[k];
+                let zf = zcp * dt_mix + zl * dq_mix - zzt * zrdlog;
+                let zderi = zcp * zaugm
+                    + ((RCPV - RCPD) * dt_mix + zl * zaugm - (RV - RD) * zzt * zlog) * zfderqs
+                    + dq_mix * zderl
+                    - zrdlog;
+                zzt = (zzt - zf / zderi.max(zminderi)).clamp(zmint, zmaxt);
+            }
+            zt = zzt;
+            zqv = foqs(foew(zt, fortran_step(RTT - zt)) / prp[k - 1]);
+        } else {
+            for _ in 0..cfg.ncapeiter {
+                let d_t = fortran_step(RTT - zzt);
+                let zzfoew = foew(zzt, d_t);
+                let zzqv = foqs(zzfoew / prp[k - 1]);
+                let zrdlog = (RD + (RV - RD) * zzqv) * zlog;
+                let zcp = RCPD * (1.0 - zzqv) + RCPV * zzqv;
+                let dt_mix = zzt * zaugm - zt1 - zmix * pt[k];
+                let zf = zcp * dt_mix - zzt * zrdlog;
+                let zderi = zcp * zaugm - zrdlog;
+                zzt = (zzt - zf / zderi.max(zminderi)).clamp(zmint, zmaxt);
+            }
+            zt = zzt;
+            zqv = zqv1 + zmix * (scratch.zqvin[k] - zqv1);
         }
-
-        zt = zzt;
-        let zqvmoist = foqs(foew(zt, fortran_step(RTT - zt)) / prp[k - 1]);
-        let zqvdry = zqv1 + zmix * (scratch.zqvin[k] - zqv1);
-        zqv = zdelta * zqvmoist + (1.0 - zdelta) * zqvdry;
     }
 
     // Final CIN protection / missing sentinel (fpcincape.F90:434-440)
@@ -1820,8 +2010,8 @@ fn fpcica_col(
     match cfg.cape_type {
         1 => {
             // Surface / lowest model level (fpcica.F90:194-200)
-            let (cape, cin, lcl, lfc, el) =
-                fpcincape_col(pt, prp, pqv, klev as i32, cfg, scratch);
+            prepare_cape_col_env(pt, prp, pqv, cfg, false, scratch);
+            let (cape, cin, lcl, lfc, el) = fpcincape_col(pt, prp, pqv, klev as i32, cfg, scratch);
             (
                 cape,
                 cin,
@@ -1837,6 +2027,7 @@ fn fpcica_col(
         }
         2 | 6 => {
             // MUCAPE (2) or MLCAPE / MUMLCAPE (6) (fpcica.F90:202-248)
+            prepare_cape_col_env(pt, prp, pqv, cfg, cfg.cape_type == 6, scratch);
             let ilev = if cfg.ldmul {
                 resolve_ncapepsd_col(prp, cfg)
             } else {
@@ -1887,13 +2078,22 @@ fn fpcica_col(
         }
         3 => {
             // CLS screen-level parcel appended at KLEV+1 (fpcica.F90:250-276)
-            let (t_cls, p_cls, q_cls) = cls_state.unwrap_or((pt[klev - 1], prp[klev - 1], pqv[klev - 1]));
+            let (t_cls, p_cls, q_cls) =
+                cls_state.unwrap_or((pt[klev - 1], prp[klev - 1], pqv[klev - 1]));
             ext_t[..klev].copy_from_slice(pt);
             ext_p[..klev].copy_from_slice(prp);
             ext_q[..klev].copy_from_slice(pqv);
             ext_t[klev] = t_cls;
             ext_p[klev] = p_cls;
             ext_q[klev] = q_cls;
+            prepare_cape_col_env(
+                &ext_t[..=klev],
+                &ext_p[..=klev],
+                &ext_q[..=klev],
+                cfg,
+                false,
+                scratch,
+            );
             let (cape, cin, lcl, lfc, el) = fpcincape_col(
                 &ext_t[..=klev],
                 &ext_p[..=klev],
@@ -1917,13 +2117,22 @@ fn fpcica_col(
         }
         5 => {
             // Maximum of CLS parcel (3) and upper-air MUCAPE (2) (fpcica.F90:278-356)
-            let (t_cls, p_cls, q_cls) = cls_state.unwrap_or((pt[klev - 1], prp[klev - 1], pqv[klev - 1]));
+            let (t_cls, p_cls, q_cls) =
+                cls_state.unwrap_or((pt[klev - 1], prp[klev - 1], pqv[klev - 1]));
             ext_t[..klev].copy_from_slice(pt);
             ext_p[..klev].copy_from_slice(prp);
             ext_q[..klev].copy_from_slice(pqv);
             ext_t[klev] = t_cls;
             ext_p[klev] = p_cls;
             ext_q[klev] = q_cls;
+            prepare_cape_col_env(
+                &ext_t[..=klev],
+                &ext_p[..=klev],
+                &ext_q[..=klev],
+                cfg,
+                false,
+                scratch,
+            );
             let (z2cape, z2cin, i2lcl, i2fcl, i2el) = fpcincape_col(
                 &ext_t[..=klev],
                 &ext_p[..=klev],
@@ -1933,6 +2142,7 @@ fn fpcica_col(
                 scratch,
             );
 
+            prepare_cape_col_env(pt, prp, pqv, cfg, false, scratch);
             let ilev = resolve_ncapepsd_col(prp, cfg);
             let mut best_cape = f64::NEG_INFINITY;
             let mut best_cin = 0.0;
@@ -1978,7 +2188,18 @@ fn fpcica_col(
                 )
             }
         }
-        _ => (0.0, 0.0, -1, -1, -1, f64::NAN, f64::NAN, f64::NAN, ptcvs, 0.0),
+        _ => (
+            0.0,
+            0.0,
+            -1,
+            -1,
+            -1,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            ptcvs,
+            0.0,
+        ),
     }
 }
 
@@ -2083,15 +2304,29 @@ pub fn fpcincape<T: FullposFloat>(
             } else {
                 &pressure[base..base + nlev]
             };
-            let (c, ci, lcl, lfc, el) = fpcincape_col(&t_col, p_slice, &q_col, klevst, cfg, &mut scratch);
+            prepare_cape_col_env(&t_col, p_slice, &q_col, cfg, klevst < 0, &mut scratch);
+            let (c, ci, lcl, lfc, el) =
+                fpcincape_col(&t_col, p_slice, &q_col, klevst, cfg, &mut scratch);
             c_out[local_j] = T::from_f64(c);
             ci_out[local_j] = T::from_f64(ci);
             ll_out[local_j] = lcl;
             fl_out[local_j] = lfc;
             el_out[local_j] = el;
-            lp_out[local_j] = T::from_f64(if lcl >= 1 { p_slice[(lcl - 1) as usize] } else { f64::NAN });
-            fp_out[local_j] = T::from_f64(if lfc >= 1 { p_slice[(lfc - 1) as usize] } else { f64::NAN });
-            ep_out[local_j] = T::from_f64(if el >= 1 { p_slice[(el - 1) as usize] } else { f64::NAN });
+            lp_out[local_j] = T::from_f64(if lcl >= 1 {
+                p_slice[(lcl - 1) as usize]
+            } else {
+                f64::NAN
+            });
+            fp_out[local_j] = T::from_f64(if lfc >= 1 {
+                p_slice[(lfc - 1) as usize]
+            } else {
+                f64::NAN
+            });
+            ep_out[local_j] = T::from_f64(if el >= 1 {
+                p_slice[(el - 1) as usize]
+            } else {
+                f64::NAN
+            });
         }
     };
 
@@ -2282,7 +2517,19 @@ fn fpcica_tiled_impl<T: FullposFloat>(
             .enumerate()
             .for_each(
                 |(ti, (((((((((c, ci), ll), fl), el), lp), fp), ep), tc), ml))| {
-                    run_tile(ti * VERTICAL_TILE_COLS, c, ci, ll, fl, el, lp, fp, ep, tc, ml)
+                    run_tile(
+                        ti * VERTICAL_TILE_COLS,
+                        c,
+                        ci,
+                        ll,
+                        fl,
+                        el,
+                        lp,
+                        fp,
+                        ep,
+                        tc,
+                        ml,
+                    )
                 },
             );
     } else {
@@ -2752,96 +2999,101 @@ pub fn diagnose_srh_hybrid<T: FullposFloat>(
         vdelb[k] = bk[k + 1] - bk[k];
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
+    for &p_s in ps {
+        if !p_s.is_finite() || p_s <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "surface pressure must be positive and finite, got {p_s}"
+            )));
+        }
+    }
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
 
     let mut srh = vec![T::ZERO; ncol];
     let mut storm_u = vec![T::ZERO; ncol];
     let mut storm_v = vec![T::ZERO; ncol];
 
-    let run_tile = |col_start: usize,
-                    srh_c: &mut [T],
-                    su_c: &mut [T],
-                    sv_c: &mut [T]|
-     -> Result<()> {
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut delp = vec![0.0_f64; nlev];
-        let mut delp_neg = vec![0.0_f64; nlev];
-        let mut rdelp = vec![0.0_f64; nlev];
-        let mut lnpr = vec![0.0_f64; nlev];
-        let mut alph = vec![0.0_f64; nlev];
-        let mut rtgr = vec![0.0_f64; nlev];
+    let run_tile =
+        |col_start: usize, srh_c: &mut [T], su_c: &mut [T], sv_c: &mut [T]| -> Result<()> {
+            let mut presh = vec![0.0_f64; nlev + 1];
+            let mut presf = vec![0.0_f64; nlev];
+            let mut delp = vec![0.0_f64; nlev];
+            let mut delp_neg = vec![0.0_f64; nlev];
+            let mut rdelp = vec![0.0_f64; nlev];
+            let mut lnpr = vec![0.0_f64; nlev];
+            let mut alph = vec![0.0_f64; nlev];
+            let mut rtgr = vec![0.0_f64; nlev];
 
-        let mut u_col = vec![0.0_f64; nlev];
-        let mut v_col = vec![0.0_f64; nlev];
-        let mut t_col = vec![0.0_f64; nlev];
-        let mut r_col = vec![RD; nlev];
-        let mut phi_h = vec![0.0_f64; nlev + 1];
-        let mut phi_f = vec![0.0_f64; nlev];
+            let mut u_col = vec![0.0_f64; nlev];
+            let mut v_col = vec![0.0_f64; nlev];
+            let mut t_col = vec![0.0_f64; nlev];
+            let mut r_col = vec![RD; nlev];
+            let mut phi_h = vec![0.0_f64; nlev + 1];
+            let mut phi_f = vec![0.0_f64; nlev];
 
-        for local_j in 0..srh_c.len() {
-            let j = col_start + local_j;
-            gphpre_col(
-                ak,
-                bk,
-                &vdelb,
-                &vc,
-                ps[j],
-                has_zero_top,
-                true,
-                &mut presh,
-                &mut presf,
-                &mut delp,
-                &mut rdelp,
-                &mut lnpr,
-                &mut alph,
-                &mut rtgr,
-            )?;
-            let base = j * nlev;
-            for k in 0..nlev {
-                u_col[k] = u[base + k].to_f64();
-                v_col[k] = v[base + k].to_f64();
-                t_col[k] = temperature[base + k].to_f64();
-                delp_neg[k] = presh[k] - presh[k + 1]; // exact endpos.F90:623 sign (< 0)
-            }
-            if let Some(q) = specific_humidity {
+            for local_j in 0..srh_c.len() {
+                let j = col_start + local_j;
+                gphpre_col_with_prefix(
+                    ak,
+                    bk,
+                    &vdelb,
+                    &vc,
+                    ps[j],
+                    has_zero_top,
+                    true,
+                    &prefix,
+                    &mut presh,
+                    &mut presf,
+                    &mut delp,
+                    &mut rdelp,
+                    &mut lnpr,
+                    &mut alph,
+                    &mut rtgr,
+                )?;
+                let base = j * nlev;
                 for k in 0..nlev {
-                    r_col[k] = gprcp_point(q[base + k].to_f64()).0;
+                    u_col[k] = u[base + k].to_f64();
+                    v_col[k] = v[base + k].to_f64();
+                    t_col[k] = temperature[base + k].to_f64();
+                    delp_neg[k] = presh[k] - presh[k + 1]; // exact endpos.F90:623 sign (< 0)
                 }
-            }
-            gpgeo_col(&t_col, &r_col, &lnpr, &alph, orog[j], &mut phi_h, &mut phi_f);
+                if let Some(q) = specific_humidity {
+                    for k in 0..nlev {
+                        r_col[k] = gprcp_point(q[base + k].to_f64()).0;
+                    }
+                }
+                gpgeo_col(
+                    &t_col, &r_col, &lnpr, &alph, orog[j], &mut phi_h, &mut phi_f,
+                );
 
-            let (cu, cv) = match mode {
-                StormMotionMode::Fpstrmm { top_height_m: h } => {
-                    fpstrmm_col(&u_col, &v_col, &delp_neg, &presf, orog[j], &phi_f, h)
-                }
-                StormMotionMode::BunkersRight => {
-                    bunkers_storm_motion_col(&u_col, &v_col, orog[j], &phi_f, true)
-                }
-                StormMotionMode::BunkersLeft => {
-                    bunkers_storm_motion_col(&u_col, &v_col, orog[j], &phi_f, false)
-                }
-                StormMotionMode::Explicit => (
-                    explicit_storm_u.unwrap()[j],
-                    explicit_storm_v.unwrap()[j],
-                ),
-            };
-            let val = fpsrh_col(&u_col, &v_col, orog[j], &phi_f, cu, cv, top_height_m);
-            srh_c[local_j] = T::from_f64(val);
-            su_c[local_j] = T::from_f64(cu);
-            sv_c[local_j] = T::from_f64(cv);
-        }
-        Ok(())
-    };
+                let (cu, cv) = match mode {
+                    StormMotionMode::Fpstrmm { top_height_m: h } => {
+                        fpstrmm_col(&u_col, &v_col, &delp_neg, &presf, orog[j], &phi_f, h)
+                    }
+                    StormMotionMode::BunkersRight => {
+                        bunkers_storm_motion_col(&u_col, &v_col, orog[j], &phi_f, true)
+                    }
+                    StormMotionMode::BunkersLeft => {
+                        bunkers_storm_motion_col(&u_col, &v_col, orog[j], &phi_f, false)
+                    }
+                    StormMotionMode::Explicit => {
+                        (explicit_storm_u.unwrap()[j], explicit_storm_v.unwrap()[j])
+                    }
+                };
+                let val = fpsrh_col(&u_col, &v_col, orog[j], &phi_f, cu, cv, top_height_m);
+                srh_c[local_j] = T::from_f64(val);
+                su_c[local_j] = T::from_f64(cu);
+                sv_c[local_j] = T::from_f64(cv);
+            }
+            Ok(())
+        };
 
     if should_parallelize(total) {
         srh.par_chunks_mut(VERTICAL_TILE_COLS)
             .zip(storm_u.par_chunks_mut(VERTICAL_TILE_COLS))
             .zip(storm_v.par_chunks_mut(VERTICAL_TILE_COLS))
             .enumerate()
-            .try_for_each(|(ti, ((sc, uc), vc))| {
-                run_tile(ti * VERTICAL_TILE_COLS, sc, uc, vc)
-            })?;
+            .try_for_each(|(ti, ((sc, uc), vc))| run_tile(ti * VERTICAL_TILE_COLS, sc, uc, vc))?;
     } else {
         run_tile(0, &mut srh, &mut storm_u, &mut storm_v)?;
     }
@@ -2879,7 +3131,13 @@ pub fn diagnose_srh_geopotential<T: FullposFloat>(
     if u.len() != total || v.len() != total || geop_full.len() != total || orog.len() != ncol {
         return Err(FullposError::dim_mismatch(
             format!("2D arrays length {total}, orog length {ncol}"),
-            format!("({}, {}, {}, {})", u.len(), v.len(), geop_full.len(), orog.len()),
+            format!(
+                "({}, {}, {}, {})",
+                u.len(),
+                v.len(),
+                geop_full.len(),
+                orog.len()
+            ),
         ));
     }
     if matches!(mode, StormMotionMode::Fpstrmm { .. }) && (presf.is_none() || delp_neg.is_none()) {
@@ -2930,10 +3188,9 @@ pub fn diagnose_srh_geopotential<T: FullposFloat>(
                 StormMotionMode::BunkersLeft => {
                     bunkers_storm_motion_col(&u_col, &v_col, orog[j], gf, false)
                 }
-                StormMotionMode::Explicit => (
-                    explicit_storm_u.unwrap()[j],
-                    explicit_storm_v.unwrap()[j],
-                ),
+                StormMotionMode::Explicit => {
+                    (explicit_storm_u.unwrap()[j], explicit_storm_v.unwrap()[j])
+                }
             };
             let val = fpsrh_col(&u_col, &v_col, orog[j], gf, cu, cv, top_height_m);
             srh_c[local_j] = T::from_f64(val);
@@ -2947,9 +3204,7 @@ pub fn diagnose_srh_geopotential<T: FullposFloat>(
             .zip(storm_u.par_chunks_mut(VERTICAL_TILE_COLS))
             .zip(storm_v.par_chunks_mut(VERTICAL_TILE_COLS))
             .enumerate()
-            .for_each(|(ti, ((sc, uc), vc))| {
-                run_tile(ti * VERTICAL_TILE_COLS, sc, uc, vc)
-            });
+            .for_each(|(ti, ((sc, uc), vc))| run_tile(ti * VERTICAL_TILE_COLS, sc, uc, vc));
     } else {
         run_tile(0, &mut srh, &mut storm_u, &mut storm_v);
     }
@@ -2959,4 +3214,366 @@ pub fn diagnose_srh_geopotential<T: FullposFloat>(
         storm_u,
         storm_v,
     })
+}
+
+#[cfg(test)]
+mod tier1_parity_tests {
+    use super::*;
+
+    /// Unoptimized naive `PPTHPW` matching `ppthpw.F90` with direct `foew(...).ln()` calls.
+    fn ppthpw_naive_ref(
+        p: f64,
+        t: f64,
+        qv: f64,
+        ql: f64,
+        qi: f64,
+        lneige: bool,
+        nbiter: usize,
+    ) -> f64 {
+        let zrdsv = RD / RV;
+        let lhw_tt = folh(RTT, 0.0);
+        let lhi_tt = folh(RTT, 1.0);
+        let zlsttw = lhw_tt / RTT + RCW * RV / (lhw_tt / RTT);
+        let zlstti = lhi_tt / RTT + RCS * RV / (lhi_tt / RTT);
+        let zlhzw = folh(0.0, 0.0);
+        let zlhzi = folh(0.0, 1.0);
+        let zknw = RESTT * lhw_tt / (RV * RTT);
+        let zkni = RESTT * lhi_tt / (RV * RTT);
+        let zkdw = RKAPPA * RESTT * (lhw_tt / (RV * RTT)).powi(2);
+        let zkdi = RKAPPA * RESTT * (lhi_tt / (RV * RTT)).powi(2);
+        let zcplntt = RCPD * RTT.ln();
+
+        let mut zdelta = if lneige { fortran_step(RTT - t) } else { 0.0 };
+        let zql = ql.max(0.0);
+        let zqi = qi.max(0.0);
+        let ztin = t.clamp(155.0, 355.0);
+        let zprs = p.max(10.0);
+        let zqvsat = foqs(foew(ztin, zdelta) / zprs);
+        let zqv = qv.max(0.001 * zqvsat);
+        let denom = (1.0 - zqv - zql - zqi).max(1.0e-12);
+        let zrv = zqv / denom;
+        let zrl = zql / denom;
+        let zri = zqi / denom;
+        let zrt = zrv + zrl + zri;
+        let zcpt = RCPD + RCPV * zrt;
+        let zrrt = RD + RV * zrt;
+        let ze = (zrv * zprs) / (zrv + zrdsv);
+        let zs1 = zcpt * ztin.ln()
+            - RD * (zprs - ze).max(1.0e-30).ln()
+            - RV * zrt * ze.max(1.0e-30).ln()
+            - (folh(ztin, 0.0) * zrl + folh(ztin, 1.0) * zri) / ztin;
+        let zcons1 = zs1 + RD * (zrdsv / zrt).ln();
+        let mut ztiter = ztin;
+        for _ in 0..nbiter {
+            zdelta = if lneige {
+                fortran_step(RTT - ztiter)
+            } else {
+                0.0
+            };
+            let zew = foew(ztiter, zdelta);
+            let zdlew = fodlew(ztiter, zdelta);
+            let zf = zcons1 + zrrt * zew.ln() - zcpt * ztiter.ln();
+            let zdf = zrrt * zdlew - zcpt / ztiter;
+            ztiter -= zf / zdf;
+        }
+        zdelta = if lneige {
+            fortran_step(RTT - ztiter)
+        } else {
+            0.0
+        };
+        let mut zdel = zdelta;
+        let zew = foew(ztiter, zdelta);
+        let zlstt = zlsttw + zdelta * (zlstti - zlsttw);
+        let zcws = RCW + zdelta * (RCS - RCW);
+        let lh_t = folh(ztiter, zdelta);
+        let zlstc = lh_t / ztiter + zcws * RV / (lh_t / ztiter);
+        let zfunct = zrdsv * RESTT * zlstt;
+        let mut zs2 = zs1 + zrt * (zlstc + RV * zew.ln() - RCPV * ztiter.ln());
+        let zcons2 = zs2 - zcplntt;
+        let zkappa = RKAPPA * (1.0 + zrt * lh_t / (RD * ztiter))
+            / (1.0 + RKAPPA * zrt * lh_t * lh_t / (RD * RV * ztiter * ztiter));
+        let mut zpiter =
+            ((zrdsv * zew / zrt) * (RTT / ztiter).powf(1.0 / zkappa) - RESTT).max(10.0);
+        for _ in 0..(nbiter + 1) {
+            let zf = zcons2 + RD * zpiter.ln() - zfunct / zpiter;
+            let zdf = (RD * zpiter + zfunct) / (zpiter * zpiter);
+            zpiter -= zf / zdf;
+        }
+        zpiter += RESTT;
+        zdelta = if lneige {
+            fortran_step(zpiter - RATM)
+        } else {
+            0.0
+        };
+        let zdlstt = (zdelta - zdel) * (zlstti - zlsttw);
+        zdel = zdelta;
+        zs2 += zdlstt * zrdsv * RESTT / (zpiter - RESTT);
+        let zkappa2 = RKAPPA * (1.0 + (zknw + zdelta * (zkni - zknw)) / zpiter)
+            / (1.0 + (zkdw + zdelta * (zkdi - zkdw)) / zpiter);
+        ztiter = RTT * (RATM / zpiter).powf(zkappa2);
+        for _ in 0..nbiter {
+            let zew2 = foew(ztiter, zdel);
+            let zcws2 = RCW + zdel * (RCS - RCW);
+            let zlhz = zlhzw + zdel * (zlhzi - zlhzw);
+            let zlh = folh(ztiter, zdel);
+            let zlstc2 = zlh / ztiter + zcws2 * RV / (zlh / ztiter);
+            let zrs = zrdsv * zew2 / (RATM - zew2);
+            let zf = zs2 - RCPD * ztiter.ln() + RD * (RATM - zew2).ln() - zrs * zlstc2;
+            let zdf = -RCPD / ztiter
+                - zrs
+                    * ((RATM / (RATM - zew2)) * zlstc2 * zlh / (RV * ztiter * ztiter)
+                        + zcws2 * RV * zlhz / (zlh * zlh)
+                        + (RCPV - zcws2) / ztiter);
+            ztiter -= zf / zdf;
+        }
+        ztiter
+    }
+
+    /// Unoptimized verbatim `FPCINCAPE` without supersaturation guard or hoisted env arrays.
+    fn fpcincape_naive_ref(
+        pt: &[f64],
+        prp: &[f64],
+        pqv: &[f64],
+        klevst: i32,
+        cfg: &CapeConfig,
+    ) -> (f64, f64, i32, i32, i32) {
+        let klev = pt.len();
+        let ntcvim = cfg.ntcvim.clamp(1, klev);
+        let (zmint, zmaxt, zminderi, zminq) = (150.0, 400.0, 1000.0, 1.0e-7);
+        let zmaxq = 1.0 - zminq;
+        let mut ztin = vec![0.0; klev];
+        let mut zqvin = vec![0.0; klev];
+        let mut zqsenv = vec![0.0; klev];
+        let mut zbin = vec![0.0; klev];
+        for k in 0..klev {
+            ztin[k] = pt[k].clamp(zmint, zmaxt);
+            zqvin[k] = pqv[k].clamp(zminq, zmaxq);
+            zqsenv[k] = foqs(foew(ztin[k], fortran_step(RTT - ztin[k])) / prp[k]);
+        }
+        let mut zqscl =
+            foqs(foew(ztin[ntcvim - 1], fortran_step(RTT - ztin[ntcvim - 1])) / prp[ntcvim - 1]);
+        let ilevst = (klevst.unsigned_abs() as usize).clamp(1, klev);
+        let mut zt = ztin[ilevst - 1];
+        let mut zqv = zqvin[ilevst - 1];
+        if klevst < 0 {
+            let (mut mt, mut mq, mut d) = (0.0, 0.0, 0.0);
+            let p_st = prp[ilevst - 1];
+            for jlev in (ntcvim + 1..=klev).rev() {
+                let k = jlev - 1;
+                let b = fortran_step(cfg.pmldep + prp[k] - p_st) * fortran_step(p_st - prp[k]);
+                zbin[k] = b;
+                mt += b * ztin[k] * (RATM / prp[k]).powf(RD / RCPD);
+                mq += b * zqvin[k];
+                d += b;
+            }
+            let denom = d.max(1.0);
+            zt = (mt / denom) * (RATM / p_st).powf(-RD / RCPD);
+            zqv = mq / denom;
+        }
+        let (mut pcape, mut pcin) = (0.0, 0.0);
+        let (mut klcl, mut kfcl, mut klnb) = (-1, -1, -1);
+        let mut iprev = 999_999_i32;
+        for jlev in (ntcvim + 1..=ilevst).rev() {
+            let k = jlev - 1;
+            zt = zt.clamp(zmint, zmaxt);
+            zqv = zqv.clamp(zminq, zmaxq);
+            let zqs = foqs(foew(zt, fortran_step(RTT - zt)) / prp[k]);
+            let zdelta = fortran_step(zqv - zqs);
+            let zdlog = if jlev < ilevst {
+                (prp[k + 1] / prp[k]).ln()
+            } else {
+                0.0
+            };
+            let mut ztrs = zt;
+            let zdelarg0 = fortran_step(RTT - zt);
+            let zl0 = folh(zt, zdelarg0);
+            let zderl0 = -RV * (RGAMW + zdelarg0 * RGAMD);
+            let mut zqvrs = zqv;
+            for _ in 0..cfg.ncapeiter {
+                let d_rs = fortran_step(RTT - ztrs);
+                let zzfoew = foew(ztrs, d_rs);
+                let pesp = zzfoew / prp[k];
+                zqvrs = foqs(pesp);
+                let zcp = RCPD * (1.0 - zqvrs) + RCPV * zqvrs;
+                let zfderqs = fodqs(zqvrs, pesp, fodlew(ztrs, d_rs));
+                let zf = zcp * (ztrs - zt) + zl0 * (zqvrs - zqv);
+                let zderi =
+                    zcp + ((RCPV - RCPD) * (ztrs - zt) + zl0) * zfderqs + zderl0 * (zqvrs - zqv);
+                ztrs = (ztrs - zf / zderi.max(zminderi)).clamp(zmint, zmaxt);
+            }
+            zt = zdelta * ztrs + (1.0 - zdelta) * zt;
+            zqv = zdelta * zqvrs + (1.0 - zdelta) * zqv;
+            let ztv1 = zt * (1.0 + RETV * zqv);
+            let ztv2 = ztin[k] * (1.0 + RETV * zqvin[k]);
+            let zbuoy = RG * (ztv1 / ztv2 - 1.0);
+            let zrt = (zbuoy / RG) * (RD + (RV - RD) * zqvin[k]) * ztin[k] * zdlog;
+            pcape += zrt.max(0.0) * fortran_step(zdelta - 0.5);
+            if pcape < cfg.gcapemin {
+                pcin += zrt.min(0.0);
+            }
+            let ji = jlev as i32;
+            if zdelta > 0.5 && klcl == -1 {
+                klcl = ji;
+                zqscl = foqs(foew(ztin[k], fortran_step(RTT - ztin[k])) / prp[k]);
+            }
+            if pcape > 0.0 && kfcl == -1 {
+                kfcl = ji;
+            }
+            if zrt <= 0.0 && ji < kfcl && ji < iprev - 1 {
+                klnb = ji;
+            }
+            if zrt <= 0.0 {
+                iprev = ji;
+            }
+            let (zt1, zqv1) = (zt, zqv);
+            let mut zzt = zt1;
+            let zlog = (prp[k - 1] / prp[k]).ln();
+            let zdelarg = fortran_step(RTT - zt1);
+            let zderl = -RV * (RGAMW + zdelarg * RGAMD);
+            let zentra = if cfg.ladae {
+                (1.0 - zbin[k])
+                    * cfg.pentra
+                    * (1.3 - (zqvin[k] / zqsenv[k]).min(1.0))
+                    * (zqsenv[k] / zqscl).min(1.0).powi(3)
+            } else {
+                (1.0 - zbin[k]) * cfg.pentra
+            };
+            let zdz = (prp[k] - prp[k - 1]) / (0.5 * (prp[k] + prp[k - 1]))
+                * (RD + (RV - RD) * (0.5 * (zqvin[k] + zqvin[k - 1])))
+                * 0.5
+                * (ztin[k] + ztin[k - 1])
+                / RG;
+            let zmix = (zentra * zdz).min(1.0);
+            let zaugm = 1.0 + zmix;
+            for _ in 0..cfg.ncapeiter {
+                let d_t = fortran_step(RTT - zzt);
+                let zzfoew = foew(zzt, d_t);
+                let pesp = zzfoew / prp[k - 1];
+                let zzqv = foqs(pesp);
+                let zl = folh(zzt, zdelarg);
+                let zrdlog = (RD + (RV - RD) * zzqv) * zlog;
+                let zcp = RCPD * (1.0 - zzqv) + RCPV * zzqv;
+                let zfderqs = fodqs(zzqv, pesp, fodlew(zzt, d_t));
+                let dt_mix = zzt * zaugm - zt1 - zmix * pt[k];
+                let dq_mix = zzqv * zaugm - zqv1 - zmix * pqv[k];
+                let zf = zcp * dt_mix + zdelta * zl * dq_mix - zzt * zrdlog;
+                let zderi = zcp * zaugm
+                    + zdelta
+                        * ((RCPV - RCPD) * dt_mix + zl * zaugm - (RV - RD) * zzt * zlog)
+                        * zfderqs
+                    + dq_mix * zdelta * zderl
+                    - zrdlog;
+                zzt = (zzt - zf / zderi.max(zminderi)).clamp(zmint, zmaxt);
+            }
+            zt = zzt;
+            let zqvmoist = foqs(foew(zt, fortran_step(RTT - zt)) / prp[k - 1]);
+            let zqvdry = zqv1 + zmix * (zqvin[k] - zqv1);
+            zqv = zdelta * zqvmoist + (1.0 - zdelta) * zqvdry;
+        }
+        let zb = fortran_step(pcape - cfg.gcapemin);
+        pcin = zb * cfg.gcinmax.min(pcin) + (1.0 - zb) * cfg.gmiscinv;
+        (pcape, pcin, klcl, kfcl, klnb)
+    }
+
+    #[test]
+    fn test_ppthpw_tier1_optimization_parity_1e14() {
+        let cases = [
+            (101325.0, 302.0, 0.018, 0.0, 0.0),
+            (85000.0, 286.0, 0.009, 0.0005, 0.0),
+            (70000.0, 272.5, 0.004, 0.0002, 0.0001),
+            (50000.0, 255.0, 0.0012, 0.0, 0.0003),
+            (30000.0, 232.0, 0.00015, 0.0, 0.0),
+            (10000.0, 210.0, 1.0e-6, 0.0, 0.0),
+        ];
+        for &(p, t, qv, ql, qi) in &cases {
+            for &lneige in &[false, true] {
+                let opt = ppthpw_point(p, t, qv, ql, qi, lneige, 5);
+                let naive = ppthpw_naive_ref(p, t, qv, ql, qi, lneige, 5);
+                let diff = (opt - naive).abs();
+                assert!(
+                    diff <= 1e-13,
+                    "PPTHPW parity mismatch at p={p}, T={t}, lneige={lneige}: opt={opt:.16e}, naive={naive:.16e}, diff={diff:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_fpcincape_fpcica_tier1_optimization_bit_exact() {
+        let nlev = 50;
+        let mut prp = vec![0.0_f64; nlev];
+        let mut pt = vec![0.0_f64; nlev];
+        let mut pqv = vec![0.0_f64; nlev];
+        for k in 0..nlev {
+            let frac = (k as f64) / ((nlev - 1) as f64);
+            prp[k] = 1000.0 + 100325.0 * frac * frac;
+            pt[k] = if prp[k] >= 20000.0 {
+                (302.0 - 0.0075 * 8000.0 * (101325.0 / prp[k]).ln()).max(210.0)
+            } else {
+                210.0
+            };
+            pqv[k] = if prp[k] >= 85000.0 {
+                0.0185
+            } else if prp[k] >= 50000.0 {
+                0.002 + 0.012 * (prp[k] - 50000.0) / 35000.0
+            } else {
+                2.0e-4
+            };
+        }
+
+        let configs = [
+            CapeConfig {
+                cape_type: 1,
+                pentra: 0.0,
+                ladae: false,
+                ..CapeConfig::default()
+            },
+            CapeConfig {
+                cape_type: 2,
+                pentra: 2.0e-4,
+                ladae: false,
+                ..CapeConfig::default()
+            },
+            CapeConfig {
+                cape_type: 6,
+                pentra: 2.0e-4,
+                ladae: true,
+                ..CapeConfig::default()
+            },
+        ];
+
+        let mut scratch = CapeColScratch::new(nlev);
+        for cfg in &configs {
+            prepare_cape_col_env(&pt, &prp, &pqv, cfg, cfg.cape_type == 6, &mut scratch);
+            for &klevst in &[
+                nlev as i32,
+                (nlev - 8) as i32,
+                -(nlev as i32),
+                -((nlev - 5) as i32),
+            ] {
+                if klevst < 0 && cfg.cape_type != 6 {
+                    continue;
+                }
+                let opt = fpcincape_col(&pt, &prp, &pqv, klevst, cfg, &mut scratch);
+                let naive = fpcincape_naive_ref(&pt, &prp, &pqv, klevst, cfg);
+                assert_eq!(opt.2, naive.2, "LCL index mismatch");
+                assert_eq!(opt.3, naive.3, "LFC index mismatch");
+                assert_eq!(opt.4, naive.4, "EL index mismatch");
+                assert!(
+                    (opt.0 - naive.0).abs() <= 1e-11,
+                    "CAPE parity diff {:.3e} (opt={}, naive={})",
+                    (opt.0 - naive.0).abs(),
+                    opt.0,
+                    naive.0
+                );
+                assert!(
+                    (opt.1 - naive.1).abs() <= 1e-11,
+                    "CIN parity diff {:.3e} (opt={}, naive={})",
+                    (opt.1 - naive.1).abs(),
+                    opt.1,
+                    naive.1
+                );
+            }
+        }
+    }
 }

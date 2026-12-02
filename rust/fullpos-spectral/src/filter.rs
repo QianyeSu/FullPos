@@ -270,7 +270,7 @@ pub fn resolve_stretched_dims(
 
     // Match `cpfpfilter.F90:202-206` multiple-of-4 quadrature rule while ensuring enough
     // quadrature points to integrate `M(mu)^2 * P_k(mu) * P_n(mu')` accurately.
-    let cpfp_idgl = 4 * ((icmax + 1) / 2).div_ceil(2);
+    let cpfp_idgl = 4 * icmax.div_ceil(2).div_ceil(2);
     let min_quad_ndgl = (icmax + bernstein_margin / 2 + 2).div_ceil(4) * 4;
     let ndgl = cpfp_idgl.max(min_quad_ndgl).max(4);
     Ok((icmax, ndgl))
@@ -353,9 +353,9 @@ impl StretchedFilterMatrix {
                 gaussian_filter_profile(icmax, Some(resolved_cutoff), *exponent)?
             }
             FilterKind::Custom(weights) => {
-                if weights.len() == icmax + 1 {
-                    build_filter_profile(icmax, kind)?
-                } else if weights.len() == nsmax + 1 && is_unit_stretch(rstret) && icmax == nsmax {
+                if weights.len() == icmax + 1
+                    || (weights.len() == nsmax + 1 && is_unit_stretch(rstret) && icmax == nsmax)
+                {
                     build_filter_profile(icmax, kind)?
                 } else if weights.len() <= icmax + 1 && !weights.is_empty() {
                     // Zero-pad custom profile beyond its provided truncation up to `icmax`
@@ -473,9 +473,7 @@ impl StretchedFilterMatrix {
         let stret_blocks = eval_legendre_on_mus(&mu_stretched, nsmax, nsmax);
 
         let clamp_unit = profile.iter().all(|&w| w.abs() <= 1.0_f64);
-        let work_est = (nsmax + 1)
-            .saturating_mul(icmax + 1)
-            .saturating_mul(ndgnh);
+        let work_est = (nsmax + 1).saturating_mul(icmax + 1).saturating_mul(ndgnh);
         let use_par = should_parallelize(work_est);
 
         let compute_m = |m: usize| -> (Mat<f64>, Option<f64>) {
@@ -750,7 +748,7 @@ impl StretchedFilterMatrix {
         }
 
         let m_offsets = spectral_m_offsets(self.nsmax);
-        let chunk = nfld.min(APPLY_FIELD_CHUNK).max(1);
+        let chunk = nfld.clamp(1, APPLY_FIELD_CHUNK);
         let work_per_chunk = chunk.saturating_mul(stretched_matrix_len(self.nsmax));
         let use_par = should_parallelize(work_per_chunk);
 
@@ -996,9 +994,7 @@ mod tests {
             assert!((schmidt_stretched_mu(1.0, rstret) - 1.0).abs() < 1e-15);
             assert!((schmidt_stretched_mu(-1.0, rstret) + 1.0).abs() < 1e-15);
             assert!((schmidt_map_factor_sq(1.0, rstret) - rstret * rstret).abs() < 1e-13);
-            assert!(
-                (schmidt_map_factor_sq(-1.0, rstret) - 1.0 / (rstret * rstret)).abs() < 1e-13
-            );
+            assert!((schmidt_map_factor_sq(-1.0, rstret) - 1.0 / (rstret * rstret)).abs() < 1e-13);
 
             // (1/2) * integral_{-1}^1 M(mu)^2 dmu = sum_j w_j * M(mu_j)^2 == 1.0.
             let area: f64 = quad
@@ -1045,11 +1041,7 @@ mod tests {
             let n_deg = nsmax + 1 - m;
             for r in 0..n_deg {
                 for c in 0..n_deg {
-                    let expected = if r == c {
-                        expected_profile[m + r]
-                    } else {
-                        0.0
-                    };
+                    let expected = if r == c { expected_profile[m + r] } else { 0.0 };
                     assert!(
                         (block[(r, c)] - expected).abs() < 1e-13,
                         "quad m={m} ({r},{c}): got {}, expected {expected}",
@@ -1067,11 +1059,7 @@ mod tests {
             let n_deg = nsmax + 1 - m;
             for r in 0..n_deg {
                 for c in 0..n_deg {
-                    let expected = if r == c {
-                        expected_profile[m + r]
-                    } else {
-                        0.0
-                    };
+                    let expected = if r == c { expected_profile[m + r] } else { 0.0 };
                     assert!((block[(r, c)] - expected).abs() < 1e-15);
                 }
             }
@@ -1111,16 +1099,10 @@ mod tests {
 
             // Identity profile (all 1.0) must reproduce identity matrix to < 1e-10.
             let id_kind = FilterKind::Custom(vec![1.0_f64; mat.icmax + 1]);
-            let id_mat = StretchedFilterMatrix::build(
-                nsmax,
-                rstret,
-                &id_kind,
-                Some(mat.icmax),
-                Some(1e-10),
-            )
-            .unwrap();
-            for m in 0..=nsmax {
-                let bm = &id_mat.blocks[m];
+            let id_mat =
+                StretchedFilterMatrix::build(nsmax, rstret, &id_kind, Some(mat.icmax), Some(1e-10))
+                    .unwrap();
+            for (m, bm) in id_mat.blocks.iter().enumerate().take(nsmax + 1) {
                 let n_deg = nsmax + 1 - m;
                 for r in 0..n_deg {
                     for c in 0..n_deg {

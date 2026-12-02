@@ -21,7 +21,9 @@ pub fn octahedral_pl(nlat: usize) -> Result<Vec<usize>> {
         let len = (j + 1)
             .checked_mul(4)
             .and_then(|v| v.checked_add(16))
-            .ok_or_else(|| FullposError::InvalidGrid(format!("nlat {nlat} overflows row length")))?;
+            .ok_or_else(|| {
+                FullposError::InvalidGrid(format!("nlat {nlat} overflows row length"))
+            })?;
         pl.push(len);
     }
     for j in (0..half).rev() {

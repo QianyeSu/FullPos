@@ -576,8 +576,8 @@ impl PhysicalFieldKind {
         let lower = name.trim().to_ascii_lowercase().replace('-', "_");
         match lower.as_str() {
             "q" | "q2m" | "specific_humidity" | "o3" | "o3mx" | "clwc" | "ciwc" | "crwc"
-            | "cswc" | "rain" | "precip" | "tp" | "cp" | "lsp" | "cape" | "cin" | "pblh"
-            | "z0" | "z0m" | "z0h" | "non_negative" | "positive" => Ok(Self::NonNegative),
+            | "cswc" | "rain" | "precip" | "tp" | "cp" | "lsp" | "cape" | "cin" | "pblh" | "z0"
+            | "z0m" | "z0h" | "non_negative" | "positive" => Ok(Self::NonNegative),
             "tke" | "edr" => Ok(Self::Tke),
             "rh" | "rh2m" | "hu" | "relative_humidity" => Ok(Self::RelativeHumidity),
             "rh_percent" | "hu100" | "icing" => Ok(Self::RelativeHumidityPercent),

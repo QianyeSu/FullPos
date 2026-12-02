@@ -96,6 +96,12 @@ impl SourceRowGrid {
         }
         Ok(())
     }
+
+    /// Return the maximum longitude count `nloen` across all latitude rings.
+    #[inline]
+    pub fn max_nloen(&self) -> usize {
+        self.nloen.iter().copied().max().unwrap_or(0)
+    }
 }
 
 impl From<GaussianGridSpec> for SourceRowGrid {
@@ -399,7 +405,8 @@ impl PolarExtendedRows {
         } else {
             let dlat_north = source_lats[0] - source_lats[1];
             let north_gap = FRAC_PI_2 - source_lats[0];
-            let near_north_pole = north_gap <= 1.5 * dlat_north || (nlat == 2 && source_lats[0] > 0.0);
+            let near_north_pole =
+                north_gap <= 1.5 * dlat_north || (nlat == 2 && source_lats[0] > 0.0);
 
             for k in 1..=pad {
                 let dst = pad - k;
@@ -511,7 +518,7 @@ impl PolarExtendedRows {
         let mut lo = min_vkla;
         let mut hi = max_vkla;
         while lo < hi {
-            let mid = lo + (hi - lo + 1) / 2;
+            let mid = lo + (hi - lo).div_ceil(2);
             if self.vlat[mid] >= plat {
                 lo = mid;
             } else {
@@ -606,7 +613,10 @@ pub(crate) fn compute_bilinear_point(
     let i3 = (off2 + c2) as u32;
     let i4 = (off2 + (c2 + 1) % n2) as u32;
 
-    ([i1, i2, i3, i4], [zcxn * zcy, zwxn * zcy, zcxs * zwy, zwxs * zwy])
+    (
+        [i1, i2, i3, i4],
+        [zcxn * zcy, zwxn * zcy, zcxs * zwy, zwxs * zwy],
+    )
 }
 
 /// Compute 12-point bi-quadratic stencil indices `[u32; 12]` and weights `[f64; 12]` for one target point,
@@ -689,10 +699,9 @@ pub(crate) fn compute_quadratic12_point(
     let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
 
     // L-polynomial in y across the 4 latitudes
-    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
-        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
-    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
-        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+    let zwy3 =
+        ((zdy + zdy10) * zdy * (zdy - zdy21)) / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32)) / ((zdy10 + zdy21) * zdy21 * (-zdy32));
     let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
         / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
     let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
@@ -1082,7 +1091,8 @@ pub fn suhow1_for_grid(
                 .zip(weights.par_chunks_mut(4))
                 .enumerate()
                 .for_each(|(j, (idx_out, w_out))| {
-                    let (idx, w) = compute_bilinear_point(&ext, target_lats[j], target_lons[j], p4jp);
+                    let (idx, w) =
+                        compute_bilinear_point(&ext, target_lats[j], target_lons[j], p4jp);
                     for k in 0..4 {
                         idx_out[k] = idx[k] as usize;
                         w_out[k] = w[k];
@@ -1103,7 +1113,8 @@ pub fn suhow1_for_grid(
             .zip(weights.par_chunks_mut(12))
             .enumerate()
             .for_each(|(j, (idx_out, w_out))| {
-                let (idx, w) = compute_quadratic12_point(&ext, target_lats[j], target_lons[j], p4jp);
+                let (idx, w) =
+                    compute_quadratic12_point(&ext, target_lats[j], target_lons[j], p4jp);
                 for k in 0..12 {
                     idx_out[k] = idx[k] as usize;
                     w_out[k] = w[k];
@@ -1213,6 +1224,7 @@ pub(crate) fn fpnear_spiral_coords(kslwide: usize) -> Vec<(usize, usize)> {
 /// Compute direct 0-based flat source halo indices for a single target point matching
 /// OpenIFS `SUHOX1` (`suhox1.F90`) + `_fpint_wrappers.F90` (`FPSCAX`).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_halo_point_rows(
     grid: &SourceRowGrid,
     source_lats: &[f64],
@@ -1521,37 +1533,25 @@ pub fn suhowlsm_quadratic12_weights(
 
     // L-polynomial in x-direction; parallel of point 1 (row 1: points 7, 1, 2, 8 -> z[6], z[0], z[1], z[7])
     let zwxn3 = z[7]
-        * ((1.0 + z[6] * pdlo1)
-            * (1.0 + z[0] * (pdlo1 - 1.0))
-            * (1.0 + z[1] * (pdlo1 - 2.0)))
+        * ((1.0 + z[6] * pdlo1) * (1.0 + z[0] * (pdlo1 - 1.0)) * (1.0 + z[1] * (pdlo1 - 2.0)))
         / ((1.0 + 2.0 * z[6]) * (1.0 + z[0]));
     let zwxn2 = z[1]
-        * ((1.0 + z[6] * pdlo1)
-            * (1.0 + z[0] * (pdlo1 - 1.0))
-            * (1.0 + z[7] * (pdlo1 - 3.0)))
+        * ((1.0 + z[6] * pdlo1) * (1.0 + z[0] * (pdlo1 - 1.0)) * (1.0 + z[7] * (pdlo1 - 3.0)))
         / ((1.0 + z[6]) * (1.0 - 2.0 * z[7]));
     let zwxn1 = z[0]
-        * ((1.0 + z[6] * pdlo1)
-            * (1.0 + z[1] * (pdlo1 - 2.0))
-            * (1.0 + z[7] * (pdlo1 - 3.0)))
+        * ((1.0 + z[6] * pdlo1) * (1.0 + z[1] * (pdlo1 - 2.0)) * (1.0 + z[7] * (pdlo1 - 3.0)))
         / ((1.0 - 2.0 * z[1]) * (1.0 - 3.0 * z[7]));
     let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
 
     // L-polynomial in x-direction; parallel of point 3 (row 2: points 9, 3, 4, 10 -> z[8], z[2], z[3], z[9])
     let zwxs3 = z[9]
-        * ((1.0 + z[8] * pdlo2)
-            * (1.0 + z[2] * (pdlo2 - 1.0))
-            * (1.0 + z[3] * (pdlo2 - 2.0)))
+        * ((1.0 + z[8] * pdlo2) * (1.0 + z[2] * (pdlo2 - 1.0)) * (1.0 + z[3] * (pdlo2 - 2.0)))
         / ((1.0 + 2.0 * z[8]) * (1.0 + z[2]));
     let zwxs2 = z[3]
-        * ((1.0 + z[8] * pdlo2)
-            * (1.0 + z[2] * (pdlo2 - 1.0))
-            * (1.0 + z[9] * (pdlo2 - 3.0)))
+        * ((1.0 + z[8] * pdlo2) * (1.0 + z[2] * (pdlo2 - 1.0)) * (1.0 + z[9] * (pdlo2 - 3.0)))
         / ((1.0 + z[8]) * (1.0 - 2.0 * z[9]));
     let zwxs1 = z[2]
-        * ((1.0 + z[8] * pdlo2)
-            * (1.0 + z[3] * (pdlo2 - 2.0))
-            * (1.0 + z[9] * (pdlo2 - 3.0)))
+        * ((1.0 + z[8] * pdlo2) * (1.0 + z[3] * (pdlo2 - 2.0)) * (1.0 + z[9] * (pdlo2 - 3.0)))
         / ((1.0 - 2.0 * z[3]) * (1.0 - 3.0 * z[9]));
     let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
 
@@ -1752,6 +1752,9 @@ pub(crate) fn weno_nonuniform_lat_weights(y: f64, ys: [f64; 6]) -> ([[f64; 4]; 3
 
 /// Evaluate OpenIFS `LAITRI_WENO` smoothness indicator `ZBETA(k)` (`laitri_weno.F90:506-510`)
 /// for 4-point sub-stencil `(y0, y1, y2, y3)`.
+///
+/// Preserves exact left-to-right `(c[i] * y_a) * y_b` evaluation order matching CY49R1
+/// Fortran `ZC * Y * Y` so large-offset fields (`T ~ 300 K`, `p ~ 1e5 Pa`) stay bit-exact.
 #[inline]
 fn weno_smoothness_beta(k: usize, y0: f64, y1: f64, y2: f64, y3: f64) -> f64 {
     let c = &WENO_ZC[k];
@@ -1776,9 +1779,12 @@ fn weno_combine(u: [f64; 6], p: [f64; 3], pcw: [f64; 3]) -> f64 {
     let b1 = weno_smoothness_beta(1, u[2], u[3], u[4], u[5]);
     let b2 = weno_smoothness_beta(2, u[0], u[1], u[2], u[3]);
 
-    let d0 = ((b0 + WENO_EPS) * (b0 + WENO_EPS)).max(WENO_EPS_MAX);
-    let d1 = ((b1 + WENO_EPS) * (b1 + WENO_EPS)).max(WENO_EPS_MAX);
-    let d2 = ((b2 + WENO_EPS) * (b2 + WENO_EPS)).max(WENO_EPS_MAX);
+    let s0 = b0 + WENO_EPS;
+    let s1 = b1 + WENO_EPS;
+    let s2 = b2 + WENO_EPS;
+    let d0 = (s0 * s0).max(WENO_EPS_MAX);
+    let d1 = (s1 * s1).max(WENO_EPS_MAX);
+    let d2 = (s2 * s2).max(WENO_EPS_MAX);
 
     let ww0 = pcw[0] / d0;
     let ww1 = pcw[1] / d1;
@@ -1797,22 +1803,47 @@ fn weno_combine(u: [f64; 6], p: [f64; 3], pcw: [f64; 3]) -> f64 {
 
 /// 1D uniform-spacing OpenIFS `LAITRI_WENO` evaluation on 6 consecutive values `u[0..6]`
 /// at fractional coordinate `d in [0, 1]` between `u[2]` and `u[3]`.
+///
+/// Factors shared shifted-coordinate terms `(d + 2, d + 1, d, d - 1, d - 2, d - 3)` and pair
+/// products across the 3 cubic Lagrange sub-stencils (`d`, `d - 1`, `d + 1`) and `LASCAW` `PCW`
+/// weights while preserving `<= 1e-15` agreement with unfactored `cubic_lagrange_uniform_weights`.
 #[inline]
 pub(crate) fn eval_weno_1d_uniform(u: [f64; 6], d: f64) -> f64 {
-    let wc = cubic_lagrange_uniform_weights(d);
-    let wl = cubic_lagrange_uniform_weights(d - 1.0);
-    let wu = cubic_lagrange_uniform_weights(d + 1.0);
+    let dp2 = d + 2.0;
+    let dp1 = d + 1.0;
+    let dm1 = d - 1.0;
+    let dm2 = d - 2.0;
+    let dm3 = d - 3.0;
 
-    let p0 = wc[0] * u[1] + wc[1] * u[2] + wc[2] * u[3] + wc[3] * u[4];
-    let p1 = wl[0] * u[2] + wl[1] * u[3] + wl[2] * u[4] + wl[3] * u[5];
-    let p2 = wu[0] * u[0] + wu[1] * u[1] + wu[2] * u[2] + wu[3] * u[3];
+    let d_dm1 = d * dm1;
+    let d_dm2 = d * dm2;
+    let dp1_d = dp1 * d;
+    let dp1_dm1 = dp1 * dm1;
+
+    // Central stencil [u1, u2, u3, u4] at d
+    let wc1 = 0.5 * dp1_dm1 * dm2;
+    let wc2 = -0.5 * dp1 * d_dm2;
+    let wc3 = (1.0 / 6.0) * dp1 * d_dm1;
+    let wc0 = 1.0 - wc1 - wc2 - wc3;
+
+    // Lower/right stencil [u2, u3, u4, u5] at d - 1
+    let wl1 = 0.5 * d_dm2 * dm3;
+    let wl2 = -0.5 * d_dm1 * dm3;
+    let wl3 = (1.0 / 6.0) * d_dm1 * dm2;
+    let wl0 = 1.0 - wl1 - wl2 - wl3;
+
+    // Upper/left stencil [u0, u1, u2, u3] at d + 1
+    let wu1 = 0.5 * dp2 * d_dm1;
+    let wu2 = -0.5 * dp2 * dp1_dm1;
+    let wu3 = (1.0 / 6.0) * dp2 * dp1_d;
+    let wu0 = 1.0 - wu1 - wu2 - wu3;
+
+    let p0 = wc0 * u[1] + wc1 * u[2] + wc2 * u[3] + wc3 * u[4];
+    let p1 = wl0 * u[2] + wl1 * u[3] + wl2 * u[4] + wl3 * u[5];
+    let p2 = wu0 * u[0] + wu1 * u[1] + wu2 * u[2] + wu3 * u[3];
 
     // Verbatim OpenIFS LASCAW regular-mesh PCW (lascaw.F90:937-939)
-    let pcw = [
-        0.10 * (2.0 + d) * (3.0 - d),
-        0.05 * (2.0 + d) * (1.0 + d),
-        0.05 * (2.0 - d) * (3.0 - d),
-    ];
+    let pcw = [-0.10 * dp2 * dm3, 0.05 * dp2 * dp1, 0.05 * dm2 * dm3];
     weno_combine(u, [p0, p1, p2], pcw)
 }
 

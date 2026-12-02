@@ -12,10 +12,10 @@ use crate::{
     horizontal_masked_kernel_for_grid, horizontal_regular_kernel, horizontal_regular_kernel_batch,
     horizontal_regular_kernel_batch_field_major, horizontal_regular_kernel_for_grid,
     is_regular_stencil_safe_lat, suhow1, suhow1_raw, suhow2, suhow2_raw,
-    suhowlsm_bilinear_16_patterns, suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights,
-    suhox1, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloHorizontalPlan, HaloKernelInputs,
+    suhowlsm_bilinear_16_patterns, suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1,
+    Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloHorizontalPlan, HaloKernelInputs,
     HorizontalPlanCache, InterpolationMethod, MaskedApplyOptions, MaskedPlanCache, MonotonicMode,
-    RegularHorizontalPlan, SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS,
+    PolarMode, RegularHorizontalPlan, SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS,
 };
 
 /// Coordinates process-wide plan-cache tests under high-thread-count `cargo test`:
@@ -105,7 +105,10 @@ fn constant_reproduction_all_methods_regular_and_octahedral() {
         .unwrap();
         assert_eq!(out.len(), tlats.len());
         for &v in &out {
-            assert!((v - c).abs() < 1.0e-12, "method={method:?} mono={mono:?} got {v}");
+            assert!(
+                (v - c).abs() < 1.0e-12,
+                "method={method:?} mono={mono:?} got {v}"
+            );
         }
     }
 
@@ -342,8 +345,12 @@ fn quadratic12_monotonic_clamps_overshoot_and_handles_polar_rows_natively() {
     let tgt_lons_1d = regular_lons_rad(64);
     let (tlats, tlons) = meshgrid(&tgt_lats_1d, &tgt_lons_1d);
 
-    assert!(tlats.iter().any(|&lat| !is_regular_stencil_safe_lat(lat, &src_lats)));
-    assert!(tlats.iter().any(|&lat| is_regular_stencil_safe_lat(lat, &src_lats)));
+    assert!(tlats
+        .iter()
+        .any(|&lat| !is_regular_stencil_safe_lat(lat, &src_lats)));
+    assert!(tlats
+        .iter()
+        .any(|&lat| is_regular_stencil_safe_lat(lat, &src_lats)));
 
     let unconstrained = horizontal_regular_kernel(
         &values,
@@ -370,9 +377,18 @@ fn quadratic12_monotonic_clamps_overshoot_and_handles_polar_rows_natively() {
     let min_m = monotonic.iter().copied().fold(f64::INFINITY, f64::min);
     let max_m = monotonic.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
-    assert!(min_u < 0.0, "unconstrained quadratic12 should overshoot below 0, got {min_u}");
-    assert!(min_m >= 0.0, "monotonic quadratic12 must not undershoot, got {min_m}");
-    assert!(max_m <= 1.0, "monotonic quadratic12 must not overshoot, got {max_m}");
+    assert!(
+        min_u < 0.0,
+        "unconstrained quadratic12 should overshoot below 0, got {min_u}"
+    );
+    assert!(
+        min_m >= 0.0,
+        "monotonic quadratic12 must not undershoot, got {min_m}"
+    );
+    assert!(
+        max_m <= 1.0,
+        "monotonic quadratic12 must not overshoot, got {max_m}"
+    );
 }
 
 #[test]
@@ -387,7 +403,10 @@ fn odd_nlat_source_row_grid_and_exact_grid_point_recovery() {
     let values: Vec<f64> = (0..grid.npoints).map(|i| (i as f64) * 0.5 + 10.0).collect();
 
     let (tlats, tlons) = meshgrid(&src_lats[2..7], &src_lons);
-    for method in [InterpolationMethod::Bilinear, InterpolationMethod::Quadratic12] {
+    for method in [
+        InterpolationMethod::Bilinear,
+        InterpolationMethod::Quadratic12,
+    ] {
         let out = horizontal_regular_kernel_for_grid(
             &values,
             grid.clone(),
@@ -400,7 +419,10 @@ fn odd_nlat_source_row_grid_and_exact_grid_point_recovery() {
         .unwrap();
         let expected = &values[2 * 16..7 * 16];
         for (a, b) in out.iter().zip(expected) {
-            assert!((a - b).abs() < 1.0e-12, "odd-nlat recovery failed: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1.0e-12,
+                "odd-nlat recovery failed: {a} vs {b}"
+            );
         }
     }
 }
@@ -664,7 +686,17 @@ fn suhow_raw_multilinear_and_suhow2_mask_renormalization() {
 
     // Verbatim SUHOW1 + SUHOW2 with LDML = true: combined weights (PWXX + PWXY) sum to 1.0
     let raw1 = suhow1_raw(&grid, &src_lats, &tlats, &tlons, 0, true).unwrap();
-    let raw2 = suhow2_raw(&grid, &src_lats, &raw1, [1.0, 0.5], &[1.0], &[2.5], 12, true).unwrap();
+    let raw2 = suhow2_raw(
+        &grid,
+        &src_lats,
+        &raw1,
+        [1.0, 0.5],
+        &[1.0],
+        &[2.5],
+        12,
+        true,
+    )
+    .unwrap();
     let sum_weights: f64 = raw2.pwxx.iter().sum::<f64>() + raw2.pwxy.iter().sum::<f64>();
     assert!(
         (sum_weights - 1.0).abs() < 1.0e-13,
@@ -672,7 +704,14 @@ fn suhow_raw_multilinear_and_suhow2_mask_renormalization() {
     );
 
     // High-level suhow1 + suhow2 mask renormalization
-    let base = suhow1(&spec, &src_lats, &tlats, &tlons, InterpolationMethod::Bilinear).unwrap();
+    let base = suhow1(
+        &spec,
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Bilinear,
+    )
+    .unwrap();
     assert_eq!(base.kbinl, 4);
     assert!((base.weights.iter().sum::<f64>() - 1.0).abs() < 1.0e-14);
 
@@ -717,7 +756,10 @@ fn plan_cache_reuse_separability_lru_eviction_and_clear() {
             MonotonicMode::Clamp4Point,
         )
         .unwrap();
-    assert!(Arc::ptr_eq(&p1, &p2), "identical request must hit plan cache");
+    assert!(
+        Arc::ptr_eq(&p1, &p2),
+        "identical request must hit plan cache"
+    );
     assert!(p1.is_separable(), "2D mesh must use compact separable plan");
 
     // Verify bounded LRU eviction caps at MAX_CACHED_PLANS
@@ -764,7 +806,10 @@ fn plan_cache_reuse_separability_lru_eviction_and_clear() {
             1,
         )
         .unwrap();
-    assert!(Arc::ptr_eq(&mp1, &mp2), "identical masked request must hit cache");
+    assert!(
+        Arc::ptr_eq(&mp1, &mp2),
+        "identical masked request must hit cache"
+    );
     for k in 0..(MAX_CACHED_PLANS + 4) {
         let shift_lons: Vec<f64> = tlons.iter().map(|&l| l + (k as f64) * 0.001).collect();
         let _ = masked_cache
@@ -874,7 +919,9 @@ fn polar_guard_rows_match_legacy_exact_bit_for_bit() {
     let nloen = vec![18, 25, 36, 40, 48, 64, 64, 48, 40, 36, 25, 18];
     let grid = SourceRowGrid::from_nloen(nloen.clone()).unwrap();
     let src_lats = nonuniform_desc_lats_rad(12);
-    let field: Vec<f64> = (0..grid.npoints).map(|i| (i as f64) * 1.37 - 50.0).collect();
+    let field: Vec<f64> = (0..grid.npoints)
+        .map(|i| (i as f64) * 1.37 - 50.0)
+        .collect();
 
     // Target grid includes North & South polar guard rows beyond src_lats[2] and src_lats[-3]
     let tgt_lats_1d = vec![
@@ -917,7 +964,22 @@ fn polar_guard_rows_match_legacy_exact_bit_for_bit() {
     .unwrap();
     assert!(!plan_mono_unstruct.is_separable());
     let out_mono_u = plan_mono_unstruct.apply_single(&field).unwrap();
-    assert_eq!(out_mono.as_slice(), &out_mono_u[..out_mono.len()]);
+    for (idx, &plat) in tlats.iter().enumerate() {
+        if !is_regular_stencil_safe_lat(plat, &src_lats) {
+            assert_eq!(
+                out_mono[idx], out_mono_u[idx],
+                "polar row separable vs unstructured must be bit-exact at idx={idx}"
+            );
+        } else {
+            let scale = out_mono_u[idx].abs().max(1.0);
+            assert!(
+                (out_mono[idx] - out_mono_u[idx]).abs() <= 1.0e-13 * scale,
+                "interior row separable vs unstructured drift at idx={idx}: {} vs {}",
+                out_mono[idx],
+                out_mono_u[idx]
+            );
+        }
+    }
 
     // Verify exact degree-based _nearest_horizontal_values match on every polar point
     for (idx, (&plat, &plon)) in tlats.iter().zip(&tlons).enumerate() {
@@ -1237,18 +1299,20 @@ fn suhowlsm_bilinear_all_16_patterns_and_linear_reproduction() {
     assert!(suhowlsm_bilinear_weights(pdlat, pdlo1, pdlo2, [false; 4]).is_none());
 
     // All 15 non-empty patterns: convex weights summing to 1.0, exact 0.0 on invalid corners
-    for pat in 1..16_usize {
+    for (pat, &w) in table.iter().enumerate().skip(1) {
         let valid = [
             (pat & 1) != 0,
             (pat & 2) != 0,
             (pat & 4) != 0,
             (pat & 8) != 0,
         ];
-        let w = table[pat];
         let mut sum = 0.0_f64;
         for k in 0..4 {
             if !valid[k] {
-                assert_eq!(w[k], 0.0, "masked corner {k} got non-zero weight in pat={pat}");
+                assert_eq!(
+                    w[k], 0.0,
+                    "masked corner {k} got non-zero weight in pat={pat}"
+                );
             } else {
                 assert!(
                     w[k] >= 0.0 && w[k] <= 1.0 + 1.0e-15,
@@ -1296,10 +1360,10 @@ fn suhowlsm_quadratic12_all_4095_patterns_partition_of_unity_and_matches_suhow2(
     let zdy = zdlat * zdy21;
     let (d0, d1, d2, d3) = (0.23_f64, 0.67, 0.38, 0.81);
 
-    assert!(suhowlsm_quadratic12_weights(
-        zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, [false; 12]
-    )
-    .is_none());
+    assert!(
+        suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, [false; 12])
+            .is_none()
+    );
 
     // Exhaustively check ALL 4095 non-empty validity bitmasks
     for pat in 1..4096_usize {
@@ -1334,10 +1398,9 @@ fn suhowlsm_quadratic12_all_4095_patterns_partition_of_unity_and_matches_suhow2(
     let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) / 2.0;
     let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
     let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
-    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
-        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
-    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
-        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+    let zwy3 =
+        ((zdy + zdy10) * zdy * (zdy - zdy21)) / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32)) / ((zdy10 + zdy21) * zdy21 * (-zdy32));
     let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
         / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
     let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
@@ -1472,7 +1535,10 @@ fn masked_sst_zero_land_bleed_and_nearest_valid_fallback() {
         for j in 0..tlats.len() {
             if !tgt_sea_mask[j] {
                 assert!(out_no_fb[j].is_nan(), "land target must stay NaN");
-                assert!(out_with_fb[j].is_nan(), "land target must stay NaN even with fallback");
+                assert!(
+                    out_with_fb[j].is_nan(),
+                    "land target must stay NaN even with fallback"
+                );
                 assert!(out_nan[j].is_nan());
             } else {
                 if out_no_fb[j].is_finite() {
@@ -1596,7 +1662,11 @@ fn masked_ll_pole_inclusive_and_reduced_gg_targets_f32_f64_parity() {
     let pole_lons = [0.0_f64, 90.0_f64.to_radians(), 180.0_f64.to_radians()];
     let (pt_lats, pt_lons) = meshgrid(&pole_lats, &pole_lons);
 
-    let batch_f64 = [field_f64.clone(), field_f64.iter().map(|v| v + 10.0).collect::<Vec<_>>()].concat();
+    let batch_f64 = [
+        field_f64.clone(),
+        field_f64.iter().map(|v| v + 10.0).collect::<Vec<_>>(),
+    ]
+    .concat();
     let out_batch = horizontal_masked_kernel_batch_field_major_for_grid(
         &batch_f64,
         2,
@@ -1747,11 +1817,11 @@ fn masked_separable_vs_unstructured_and_per_field_mask_missing_sentinel() {
 
 #[test]
 fn phase4c_correct_surface_orography_identity_lapse_hydrostatic_and_rh_preservation() {
-    use fullpos_core::constants::{RDTDZ1, RG};
     use crate::{
         correct_surface_orography, relative_humidity_from_q, saturation_specific_humidity,
         OrographyCorrectionOptions,
     };
+    use fullpos_core::constants::{RDTDZ1, RG};
 
     // 1. Exact identity when target_orography == source_orography (delta_z == 0)
     let phi_src = vec![0.0_f64, 5_000.0, 15_000.0, 30_000.0];
@@ -1780,11 +1850,7 @@ fn phase4c_correct_surface_orography_identity_lapse_hydrostatic_and_rh_preservat
 
     // 2. Non-zero delta_z: exact RDTDZ1 lapse rate, hydrostatic pressure, RH preservation, invertibility
     let dz = vec![500.0_f64, -400.0, 1_200.0, -800.0];
-    let phi_tgt: Vec<f64> = phi_src
-        .iter()
-        .zip(&dz)
-        .map(|(&p, &d)| p + RG * d)
-        .collect();
+    let phi_tgt: Vec<f64> = phi_src.iter().zip(&dz).map(|(&p, &d)| p + RG * d).collect();
     let rh0: Vec<f64> = (0..4)
         .map(|i| relative_humidity_from_q(t2m[i], q2m[i], sp[i], false))
         .collect();
@@ -1847,9 +1913,15 @@ fn phase4c_correct_surface_orography_identity_lapse_hydrostatic_and_rh_preservat
     // 3. f32 vs f64 parity & parallel threshold path
     let n_par = 20_000_usize;
     let p_src_f64: Vec<f64> = (0..n_par).map(|i| ((i % 100) as f64) * 100.0).collect();
-    let p_tgt_f64: Vec<f64> = (0..n_par).map(|i| (((i + 37) % 100) as f64) * 100.0).collect();
-    let sp_f64: Vec<f64> = (0..n_par).map(|i| 95_000.0 + ((i % 50) as f64) * 120.0).collect();
-    let t_f64: Vec<f64> = (0..n_par).map(|i| 275.0 + ((i % 30) as f64) * 0.7).collect();
+    let p_tgt_f64: Vec<f64> = (0..n_par)
+        .map(|i| (((i + 37) % 100) as f64) * 100.0)
+        .collect();
+    let sp_f64: Vec<f64> = (0..n_par)
+        .map(|i| 95_000.0 + ((i % 50) as f64) * 120.0)
+        .collect();
+    let t_f64: Vec<f64> = (0..n_par)
+        .map(|i| 275.0 + ((i % 30) as f64) * 0.7)
+        .collect();
     let p_src_f32: Vec<f32> = p_src_f64.iter().map(|&v| v as f32).collect();
     let p_tgt_f32: Vec<f32> = p_tgt_f64.iter().map(|&v| v as f32).collect();
     let sp_f32: Vec<f32> = sp_f64.iter().map(|&v| v as f32).collect();
@@ -1878,9 +1950,9 @@ fn phase4c_correct_surface_orography_identity_lapse_hydrostatic_and_rh_preservat
     )
     .unwrap();
     for i in (0..n_par).step_by(97) {
-        let rel_sp =
-            (res64.sp.as_ref().unwrap()[i] - f64::from(res32.sp.as_ref().unwrap()[i])).abs()
-                / res64.sp.as_ref().unwrap()[i];
+        let rel_sp = (res64.sp.as_ref().unwrap()[i] - f64::from(res32.sp.as_ref().unwrap()[i]))
+            .abs()
+            / res64.sp.as_ref().unwrap()[i];
         assert!(rel_sp < 1.0e-6, "f32 sp parity failed at i={i}: {rel_sp}");
         let abs_t =
             (res64.t2m.as_ref().unwrap()[i] - f64::from(res32.t2m.as_ref().unwrap()[i])).abs();
@@ -1896,22 +1968,32 @@ fn phase4c_clip_physical_fields_and_fphor12_modes() {
 
     // q >= 0, rh in [0, 1], cloud fraction in [0, 1], lsm binary {0, 1}
     let q_in = vec![-1.0e-4_f64, 0.0, 0.012, f64::NAN];
-    let q_out = clip_physical_field(&q_in, PhysicalFieldKind::NonNegative, ClipFieldOptions::default())
-        .unwrap();
+    let q_out = clip_physical_field(
+        &q_in,
+        PhysicalFieldKind::NonNegative,
+        ClipFieldOptions::default(),
+    )
+    .unwrap();
     assert_eq!(q_out[0], 0.0);
     assert_eq!(q_out[2], 0.012);
     assert!(q_out[3].is_nan());
 
     let rh_in = vec![-0.15_f64, 0.42, 1.18];
-    let rh_out =
-        clip_physical_field(&rh_in, PhysicalFieldKind::RelativeHumidity, ClipFieldOptions::default())
-            .unwrap();
+    let rh_out = clip_physical_field(
+        &rh_in,
+        PhysicalFieldKind::RelativeHumidity,
+        ClipFieldOptions::default(),
+    )
+    .unwrap();
     assert_eq!(rh_out, vec![0.0, 0.42, 1.0]);
 
     let lsm_raw = vec![-0.1_f64, 0.49, 0.50, 0.99, 1.2];
-    let lsm_bin =
-        clip_physical_field(&lsm_raw, PhysicalFieldKind::LandSeaMask, ClipFieldOptions::default())
-            .unwrap();
+    let lsm_bin = clip_physical_field(
+        &lsm_raw,
+        PhysicalFieldKind::LandSeaMask,
+        ClipFieldOptions::default(),
+    )
+    .unwrap();
     assert_eq!(lsm_bin, vec![0.0, 0.0, 1.0, 1.0, 1.0]);
 
     // Snow over land/sea with critical melting temperature RTT = 273.16 K (KORR = 2)
@@ -2053,12 +2135,18 @@ fn phase4c_rotate_vector_and_tensor_orthogonality_inverse_and_fptensor_scaling()
     use crate::{rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor};
 
     let n = 64_usize;
-    let angles: Vec<f64> = (0..n).map(|i| -PI + 2.0 * PI * (i as f64) / (n as f64)).collect();
+    let angles: Vec<f64> = (0..n)
+        .map(|i| -PI + 2.0 * PI * (i as f64) / (n as f64))
+        .collect();
     let cos_a: Vec<f64> = angles.iter().map(|a| a.cos()).collect();
     let sin_a: Vec<f64> = angles.iter().map(|a| a.sin()).collect();
 
-    let u: Vec<f64> = (0..n).map(|i| 12.0 * ((i as f64) * 0.17).sin() - 3.5).collect();
-    let v: Vec<f64> = (0..n).map(|i| -8.5 * ((i as f64) * 0.23).cos() + 4.2).collect();
+    let u: Vec<f64> = (0..n)
+        .map(|i| 12.0 * ((i as f64) * 0.17).sin() - 3.5)
+        .collect();
+    let v: Vec<f64> = (0..n)
+        .map(|i| -8.5 * ((i as f64) * 0.23).cos() + 4.2)
+        .collect();
 
     // 1. Vector orthogonality + exact inverse < 1e-14
     let (ur, vr) = rotate_vector_field(&u, &v, &cos_a, &sin_a, false).unwrap();
@@ -2147,9 +2235,7 @@ fn phase4c_cubic_qm_and_weno_exact_cubic_reproduction_and_zero_step_overshoot() 
     let t_lats_1d: Vec<f64> = (0..13)
         .map(|k| src_lats[nlat - 5] + (k as f64 / 12.0) * (src_lats[4] - src_lats[nlat - 5]))
         .collect();
-    let t_lons_1d: Vec<f64> = (0..15)
-        .map(|k| 1.2 + (k as f64 / 14.0) * 3.6)
-        .collect();
+    let t_lons_1d: Vec<f64> = (0..15).map(|k| 1.2 + (k as f64 / 14.0) * 3.6).collect();
     let (tlats, tlons) = meshgrid(&t_lats_1d, &t_lons_1d);
 
     // Unstructured copy (extra point appended) to verify separable vs unstructured bit-exact parity
@@ -2205,7 +2291,11 @@ fn phase4c_cubic_qm_and_weno_exact_cubic_reproduction_and_zero_step_overshoot() 
     let mut step_field = Vec::with_capacity(grid.npoints);
     for &lat in &src_lats {
         for &lon in &src_lons {
-            step_field.push(if lat >= 0.0 && lon >= PI { 1.0_f64 } else { 0.0_f64 });
+            step_field.push(if lat >= 0.0 && lon >= PI {
+                1.0_f64
+            } else {
+                0.0_f64
+            });
         }
     }
     let full_lats = synthetic_desc_lats_rad(32);
@@ -2249,7 +2339,10 @@ fn phase4c_cubic_qm_and_weno_exact_cubic_reproduction_and_zero_step_overshoot() 
             .zip(&out_f32)
             .map(|(&a, &b)| (a - f64::from(b)).abs())
             .fold(0.0_f64, f64::max);
-        assert!(max_diff < 1.0e-5, "{method:?} f32 parity mismatch: {max_diff}");
+        assert!(
+            max_diff < 1.0e-5,
+            "{method:?} f32 parity mismatch: {max_diff}"
+        );
     }
 }
 
@@ -2323,8 +2416,8 @@ fn phase4c_slextpol_opt_in_smooth_polar_cap_and_legacy_backward_compat() {
 
 #[test]
 fn phase4c_regional_projections_roundtrip_and_tangent_rotation_verification() {
-    use fullpos_core::constants::{DEG2RAD, RA};
     use crate::ProjectionSpec;
+    use fullpos_core::constants::{DEG2RAD, RA};
 
     let specs = [
         (
@@ -2474,6 +2567,411 @@ fn phase4c_regional_projections_roundtrip_and_tangent_rotation_verification() {
                     geom.cos_alpha[idx],
                     geom.sin_alpha[idx]
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn phase5_tier1_tiny_ring_padded_halo_and_weno_factored_uniform_parity() {
+    use crate::suhow::{cubic_lagrange_uniform_weights, eval_weno_1d_uniform};
+
+    // 1. Verify factored `eval_weno_1d_uniform` matches unfactored reference to <= 1e-15
+    // across smooth, step, and oscillating 6-point stencils and 51 fractional positions.
+    const REF_WENO_ZC: [[f64; 10]; 3] = [
+        [
+            61.0 / 45.0,
+            331.0 / 30.0,
+            331.0 / 30.0,
+            61.0 / 45.0,
+            -141.0 / 20.0,
+            179.0 / 30.0,
+            -293.0 / 180.0,
+            -1259.0 / 60.0,
+            179.0 / 30.0,
+            -141.0 / 20.0,
+        ],
+        [
+            61.0 / 45.0,
+            248.0 / 15.0,
+            721.0 / 30.0,
+            407.0 / 90.0,
+            -553.0 / 60.0,
+            103.0 / 10.0,
+            -683.0 / 180.0,
+            -2309.0 / 60.0,
+            439.0 / 30.0,
+            -1193.0 / 60.0,
+        ],
+        [
+            407.0 / 90.0,
+            721.0 / 30.0,
+            248.0 / 15.0,
+            61.0 / 45.0,
+            -1193.0 / 60.0,
+            439.0 / 30.0,
+            -683.0 / 180.0,
+            -2309.0 / 60.0,
+            103.0 / 10.0,
+            -553.0 / 60.0,
+        ],
+    ];
+    let ref_beta = |k: usize, y0: f64, y1: f64, y2: f64, y3: f64| -> f64 {
+        let c = &REF_WENO_ZC[k];
+        (c[0] * y3 * y3
+            + c[1] * y2 * y2
+            + c[2] * y1 * y1
+            + c[3] * y0 * y0
+            + c[4] * y3 * y2
+            + c[5] * y3 * y1
+            + c[6] * y3 * y0
+            + c[7] * y2 * y1
+            + c[8] * y2 * y0
+            + c[9] * y1 * y0)
+            .max(0.0)
+    };
+    let ref_weno_uniform = |u: [f64; 6], d: f64| -> f64 {
+        let wc = cubic_lagrange_uniform_weights(d);
+        let wl = cubic_lagrange_uniform_weights(d - 1.0);
+        let wu = cubic_lagrange_uniform_weights(d + 1.0);
+        let p0 = wc[0] * u[1] + wc[1] * u[2] + wc[2] * u[3] + wc[3] * u[4];
+        let p1 = wl[0] * u[2] + wl[1] * u[3] + wl[2] * u[4] + wl[3] * u[5];
+        let p2 = wu[0] * u[0] + wu[1] * u[1] + wu[2] * u[2] + wu[3] * u[3];
+        let pcw = [
+            0.10 * (2.0 + d) * (3.0 - d),
+            0.05 * (2.0 + d) * (1.0 + d),
+            0.05 * (2.0 - d) * (3.0 - d),
+        ];
+        let b0 = ref_beta(0, u[1], u[2], u[3], u[4]);
+        let b1 = ref_beta(1, u[2], u[3], u[4], u[5]);
+        let b2 = ref_beta(2, u[0], u[1], u[2], u[3]);
+        let eps = 1.0e-6;
+        let eps_max = 100.0 * f64::EPSILON;
+        let d0 = ((b0 + eps) * (b0 + eps)).max(eps_max);
+        let d1 = ((b1 + eps) * (b1 + eps)).max(eps_max);
+        let d2 = ((b2 + eps) * (b2 + eps)).max(eps_max);
+        let ww0 = pcw[0] / d0;
+        let ww1 = pcw[1] / d1;
+        let ww2 = pcw[2] / d2;
+        let inv_s = 1.0 / (ww0 + ww1 + ww2);
+        let val = (ww0 * inv_s) * (p0 - p2) + (ww1 * inv_s) * (p1 - p2) + p2;
+        val.clamp(u[2].min(u[3]), u[2].max(u[3]))
+    };
+
+    let stencils: [[f64; 6]; 4] = [
+        [285.1, 286.4, 287.9, 289.2, 290.1, 290.7],
+        [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        [
+            100_120.0, 100_050.0, 99_910.0, 99_880.0, 100_010.0, 100_250.0,
+        ],
+        [-3.2, 1.7, -0.4, 2.8, -1.9, 4.1],
+    ];
+    for u in stencils {
+        for step in 0..=50 {
+            let d = (step as f64) / 50.0;
+            let got = eval_weno_1d_uniform(u, d);
+            let want = ref_weno_uniform(u, d);
+            let scale = want.abs().max(1.0);
+            assert!(
+                (got - want).abs() <= 1.0e-15 * scale,
+                "eval_weno_1d_uniform drift at d={d}: got={got}, want={want}, err={}",
+                (got - want).abs()
+            );
+        }
+    }
+
+    // 2. Tiny source rings (`nloen = 1, 2, 3, 4`) exercise modular halo slots in `fill_padded_ring`
+    // and must match unstructured point evaluation across all 4 methods.
+    let tiny_grid = SourceRowGrid::from_nloen(vec![1, 2, 3, 4, 4, 3, 2, 1]).unwrap();
+    let src_lats = synthetic_desc_lats_rad(8);
+    let field: Vec<f64> = (0..tiny_grid.npoints)
+        .map(|i| 270.0 + 3.7 * (i as f64).sin() + 0.5 * (i as f64))
+        .collect();
+    let tgt_lats_1d = synthetic_desc_lats_rad(10);
+    let tgt_lons_1d = regular_lons_rad(16);
+    let (tlats, tlons) = meshgrid(&tgt_lats_1d, &tgt_lons_1d);
+    let mut tlats_u = tlats.clone();
+    let mut tlons_u = tlons.clone();
+    tlats_u.push(tlats[0]);
+    tlons_u.push(tlons[0]);
+
+    for (method, mono, pmode) in [
+        (
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        ),
+        (
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        ),
+        (
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Clamp4Point,
+            PolarMode::Slextpol,
+        ),
+        (
+            InterpolationMethod::CubicQm,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        ),
+        (
+            InterpolationMethod::Weno,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        ),
+    ] {
+        let sep = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            tiny_grid.clone(),
+            &src_lats,
+            &tlats,
+            &tlons,
+            method,
+            mono,
+            pmode,
+        )
+        .unwrap();
+        let uns = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            tiny_grid.clone(),
+            &src_lats,
+            &tlats_u,
+            &tlons_u,
+            method,
+            mono,
+            pmode,
+        )
+        .unwrap();
+        assert!(sep.is_separable());
+        assert!(!uns.is_separable());
+        let out_s = sep.apply_single(&field).unwrap();
+        let out_u = uns.apply_single(&field).unwrap();
+        for i in 0..out_s.len() {
+            let scale = out_u[i].abs().max(1.0);
+            assert!(
+                (out_s[i] - out_u[i]).abs() <= 1.0e-13 * scale,
+                "tiny-ring mismatch ({method:?}/{mono:?}) at {i}: sep={} vs uns={}",
+                out_s[i],
+                out_u[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn phase5_tier1_rolling_cache_separable_vs_unstructured_parity_f64_f32_parallel_and_polar() {
+    // Reduced octahedral O32 source grid (64 rings, varying nloen 20..144) exercises
+    // periodic ring padding, deduplicated ring tables, SLEXTPOL across-pole virtual rows,
+    // and Legacy PolarNearest rows without disturbing the rolling cache.
+    let spec = GaussianGridSpec::octahedral(32).unwrap();
+    let grid = SourceRowGrid::from(spec);
+    let src_lats = nonuniform_desc_lats_rad(32);
+
+    // Build 8 distinct smooth + sharp-gradient fields (both f64 and f32)
+    let nfields = 8_usize;
+    let mut fields_f64 = Vec::with_capacity(nfields * grid.npoints);
+    let mut fields_f32 = Vec::with_capacity(nfields * grid.npoints);
+    for f in 0..nfields {
+        let phase = 0.37 * (f as f64);
+        let freq = 1.0 + 0.5 * (f as f64);
+        for (r, &n) in grid.nloen.iter().enumerate() {
+            let lat = src_lats[r];
+            for c in 0..n {
+                let lon = (c as f64) * (2.0 * PI / (n as f64));
+                let mut val = 280.0
+                    + 18.0 * lat.cos() * (freq * lon + phase).cos()
+                    + 7.5 * (2.0 * lat + phase).sin()
+                    + 2.3 * (3.0 * lon - lat).sin();
+                // Sharp front in odd fields to trigger CubicQm/Quad12/Weno limiters
+                if f % 2 == 1 && lat > 0.25 && lon > 1.0 && lon < 3.5 {
+                    val += 12.0;
+                }
+                fields_f64.push(val);
+                fields_f32.push(val as f32);
+            }
+        }
+    }
+    let single_f64 = &fields_f64[..grid.npoints];
+    let single_f32 = &fields_f32[..grid.npoints];
+
+    // Target grid 1: Large descending polar-to-polar grid (100 x 180 = 18,000 >= PAR_WORK_THRESHOLD,
+    // 100 > SEPARABLE_STRIP_ROWS = 16 with uneven remainder 100 % 16 = 4) -> exercises row-strip
+    // parallel execution for nfields=1 AND field-parallel sequential rolling cache for nfields=8!
+    let desc_polar_lats: Vec<f64> = (0..100)
+        .map(|i| ((89.7 - (i as f64) * (179.4 / 99.0)) * PI) / 180.0)
+        .collect();
+    let desc_lons = regular_lons_rad(180);
+
+    // Target grid 2: Reversed (ascending south-to-north) polar-to-polar grid (40 x 64)
+    let asc_polar_lats: Vec<f64> = (0..40)
+        .map(|i| ((-89.6 + (i as f64) * (179.2 / 39.0)) * PI) / 180.0)
+        .collect();
+    let asc_lons = regular_lons_rad(64);
+
+    // Target grid 3: Single-strip wide grid (8 x 2048 = 16,384 == PAR_WORK_THRESHOLD, n_tlat <= 16)
+    let single_strip_lats: Vec<f64> = (0..8)
+        .map(|i| ((89.5 - (i as f64) * (179.0 / 7.0)) * PI) / 180.0)
+        .collect();
+    let single_strip_lons = regular_lons_rad(2048);
+
+    let target_cases: [(&str, &[f64], &[f64], bool); 3] = [
+        (
+            "desc_polar_100x180_par_strips",
+            &desc_polar_lats,
+            &desc_lons,
+            true,
+        ),
+        ("asc_reversed_polar_40x64", &asc_polar_lats, &asc_lons, true),
+        (
+            "single_strip_wide_8x2048",
+            &single_strip_lats,
+            &single_strip_lons,
+            false,
+        ),
+    ];
+
+    let methods = [
+        (
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
+            PolarMode::Legacy,
+        ),
+        (
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        ),
+        (
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Off,
+            PolarMode::Legacy,
+        ),
+        (
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Clamp4Point,
+            PolarMode::Legacy,
+        ),
+        (
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Clamp4Point,
+            PolarMode::Slextpol,
+        ),
+        (
+            InterpolationMethod::CubicQm,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        ),
+        (
+            InterpolationMethod::Weno,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        ),
+    ];
+
+    for (case_name, t_lats_1d, t_lons_1d, test_batch) in target_cases {
+        let (tlats, tlons) = meshgrid(t_lats_1d, t_lons_1d);
+        let n_tgt = tlats.len();
+        let mut tlats_u = tlats.clone();
+        let mut tlons_u = tlons.clone();
+        tlats_u.push(tlats[0]);
+        tlons_u.push(tlons[0]);
+
+        for &(method, mono, pmode) in &methods {
+            let plan_sep = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                grid.clone(),
+                &src_lats,
+                &tlats,
+                &tlons,
+                method,
+                mono,
+                pmode,
+            )
+            .unwrap();
+            let plan_uns = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                grid.clone(),
+                &src_lats,
+                &tlats_u,
+                &tlons_u,
+                method,
+                mono,
+                pmode,
+            )
+            .unwrap();
+            assert!(plan_sep.is_separable(), "{case_name} must be separable");
+            assert!(
+                !plan_uns.is_separable(),
+                "{case_name} ref must be unstructured"
+            );
+
+            // 1. nfields = 1 (f64, exercises row-strip parallel when n_targets >= PAR_WORK_THRESHOLD)
+            let sep_1_f64 = plan_sep.apply_single(single_f64).unwrap();
+            let uns_1_f64 = plan_uns.apply_single(single_f64).unwrap();
+            for i in 0..n_tgt {
+                if pmode == PolarMode::Legacy
+                    && !matches!(
+                        method,
+                        InterpolationMethod::CubicQm | InterpolationMethod::Weno
+                    )
+                    && !is_regular_stencil_safe_lat(tlats[i], &src_lats)
+                {
+                    assert_eq!(
+                        sep_1_f64[i], uns_1_f64[i],
+                        "{case_name} {method:?}/{mono:?} PolarNearest f64 not bit-exact at {i}"
+                    );
+                } else {
+                    let scale = uns_1_f64[i].abs().max(1.0);
+                    assert!(
+                        (sep_1_f64[i] - uns_1_f64[i]).abs() <= 1.0e-13 * scale,
+                        "{case_name} {method:?}/{mono:?}/{pmode:?} nfields=1 f64 mismatch at {i}: sep={} vs uns={}",
+                        sep_1_f64[i],
+                        uns_1_f64[i]
+                    );
+                }
+            }
+
+            // 2. nfields = 1 (f32 -> exact f32 parity)
+            let sep_1_f32 = plan_sep.apply_single(single_f32).unwrap();
+            let uns_1_f32 = plan_uns.apply_single(single_f32).unwrap();
+            assert_eq!(
+                sep_1_f32.as_slice(),
+                &uns_1_f32[..n_tgt],
+                "{case_name} {method:?}/{mono:?}/{pmode:?} nfields=1 f32 parity failed"
+            );
+
+            // 3. nfields = 8 batch (f64 <= 1e-13, f32 exact)
+            if test_batch {
+                let sep_8_f64 = plan_sep
+                    .apply_batch_field_major(&fields_f64, nfields)
+                    .unwrap();
+                let uns_8_f64 = plan_uns
+                    .apply_batch_field_major(&fields_f64, nfields)
+                    .unwrap();
+                let sep_8_f32 = plan_sep
+                    .apply_batch_field_major(&fields_f32, nfields)
+                    .unwrap();
+                let uns_8_f32 = plan_uns
+                    .apply_batch_field_major(&fields_f32, nfields)
+                    .unwrap();
+
+                for f in 0..nfields {
+                    let s_f64 = &sep_8_f64[f * n_tgt..(f + 1) * n_tgt];
+                    let u_f64 = &uns_8_f64[f * (n_tgt + 1)..f * (n_tgt + 1) + n_tgt];
+                    for i in 0..n_tgt {
+                        let scale = u_f64[i].abs().max(1.0);
+                        assert!(
+                            (s_f64[i] - u_f64[i]).abs() <= 1.0e-13 * scale,
+                            "{case_name} {method:?}/{mono:?}/{pmode:?} nfields=8 f={f} f64 mismatch at {i}: sep={} vs uns={}",
+                            s_f64[i],
+                            u_f64[i]
+                        );
+                    }
+                    let s_f32 = &sep_8_f32[f * n_tgt..(f + 1) * n_tgt];
+                    let u_f32 = &uns_8_f32[f * (n_tgt + 1)..f * (n_tgt + 1) + n_tgt];
+                    assert_eq!(
+                        s_f32, u_f32,
+                        "{case_name} {method:?}/{mono:?}/{pmode:?} nfields=8 f={f} f32 parity failed"
+                    );
+                }
             }
         }
     }

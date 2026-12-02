@@ -89,7 +89,9 @@ fn extract_1d<'py, T: Element + Copy>(
     let np = py.import("numpy")?;
     let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
     let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!("{name} could not be converted to a 1D {dtype_name} array"))
+        PyValueError::new_err(format!(
+            "{name} could not be converted to a 1D {dtype_name} array"
+        ))
     })?;
     if untyped.ndim() != 1 {
         return Err(PyValueError::new_err(format!(
@@ -106,7 +108,11 @@ fn extract_1d<'py, T: Element + Copy>(
     }
 }
 
-fn copy_2d_row_major<T: Element + Copy>(ro: &PyReadonlyArray2<'_, T>, rows: usize, cols: usize) -> Vec<T> {
+fn copy_2d_row_major<T: Element + Copy>(
+    ro: &PyReadonlyArray2<'_, T>,
+    rows: usize,
+    cols: usize,
+) -> Vec<T> {
     let view = ro.as_array();
     let mut v = Vec::with_capacity(rows * cols);
     for r in 0..rows {
@@ -146,7 +152,9 @@ fn extract_2d<'py, T: Element + Copy>(
     let np = py.import("numpy")?;
     let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
     let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!("{name} could not be converted to a 2D {dtype_name} array"))
+        PyValueError::new_err(format!(
+            "{name} could not be converted to a 2D {dtype_name} array"
+        ))
     })?;
     if untyped.ndim() != 2 {
         return Err(PyValueError::new_err(format!(
@@ -165,10 +173,7 @@ fn extract_2d<'py, T: Element + Copy>(
     }
 }
 
-fn vec_to_pyarray1<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-) -> Bound<'py, PyAny> {
+fn vec_to_pyarray1<'py, T: Element>(py: Python<'py>, data: Vec<T>) -> Bound<'py, PyAny> {
     data.into_pyarray(py).into_any()
 }
 
@@ -178,16 +183,13 @@ fn vec_to_pyarray2<'py, T: Element>(
     ncol: usize,
     nout: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let arr = Array2::from_shape_vec((ncol, nout), data)
-        .map_err(|e| PyValueError::new_err(format!("failed to shape ({ncol}, {nout}) array: {e}")))?;
+    let arr = Array2::from_shape_vec((ncol, nout), data).map_err(|e| {
+        PyValueError::new_err(format!("failed to shape ({ncol}, {nout}) array: {e}"))
+    })?;
     Ok(arr.into_pyarray(py).into_any())
 }
 
-fn check_same_2d(
-    expected: (usize, usize),
-    actual: (usize, usize),
-    name: &str,
-) -> PyResult<()> {
+fn check_same_2d(expected: (usize, usize), actual: (usize, usize), name: &str) -> PyResult<()> {
     if expected != actual {
         return Err(PyValueError::new_err(format!(
             "{name} must have shape ({}, {}), got ({}, {})",
@@ -302,7 +304,9 @@ fn pressure_ppuv<'py>(
         let u_s = u_b.as_slice();
         let v_s = v_b.as_slice();
         let (uo, vo) = py
-            .detach(|| fullpos_vertical::pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s))
+            .detach(|| {
+                fullpos_vertical::pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+            })
             .map_err(error_to_py)?;
         Ok((
             vec_to_pyarray2(py, uo, ncol, nout)?,
@@ -315,7 +319,9 @@ fn pressure_ppuv<'py>(
         let u_s = u_b.as_slice();
         let v_s = v_b.as_slice();
         let (uo, vo) = py
-            .detach(|| fullpos_vertical::pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s))
+            .detach(|| {
+                fullpos_vertical::pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+            })
             .map_err(error_to_py)?;
         Ok((
             vec_to_pyarray2(py, uo, ncol, nout)?,
@@ -362,7 +368,12 @@ fn apache_column_pressure_tuvq<'py>(
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
     let (tncol, nout, tgt_b) = extract_2d::<f64>(py, targets, "targets", "float64")?;
     let tps_b = match effective_target_ps_obj {
-        Some(obj) => Some(extract_1d::<f64>(py, obj, "target_surface_pressure", "float64")?),
+        Some(obj) => Some(extract_1d::<f64>(
+            py,
+            obj,
+            "target_surface_pressure",
+            "float64",
+        )?),
         None => None,
     };
     let ak_s = ak_b.as_slice();
@@ -490,7 +501,9 @@ fn column_pressure_ppq<'py>(
         let v_s = v_b.as_slice();
         let out = py
             .detach(|| {
-                fullpos_vertical::column_pressure_ppq(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+                fullpos_vertical::column_pressure_ppq(
+                    v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,
+                )
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -504,7 +517,9 @@ fn column_pressure_ppq<'py>(
         let v_s = v_b.as_slice();
         let out = py
             .detach(|| {
-                fullpos_vertical::column_pressure_ppq(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+                fullpos_vertical::column_pressure_ppq(
+                    v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,
+                )
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -541,7 +556,9 @@ fn column_pressure_ppt<'py>(
         let v_s = v_b.as_slice();
         let out = py
             .detach(|| {
-                fullpos_vertical::column_pressure_ppt(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+                fullpos_vertical::column_pressure_ppt(
+                    v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,
+                )
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -555,7 +572,9 @@ fn column_pressure_ppt<'py>(
         let v_s = v_b.as_slice();
         let out = py
             .detach(|| {
-                fullpos_vertical::column_pressure_ppt(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+                fullpos_vertical::column_pressure_ppt(
+                    v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,
+                )
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -664,7 +683,9 @@ fn hybrid_pressure_ppq<'py>(
         let v_s = v_b.as_slice();
         let out = py
             .detach(|| {
-                fullpos_vertical::hybrid_pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+                fullpos_vertical::hybrid_pressure_ppq(
+                    v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s,
+                )
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -673,7 +694,9 @@ fn hybrid_pressure_ppq<'py>(
         let v_s = v_b.as_slice();
         let out = py
             .detach(|| {
-                fullpos_vertical::hybrid_pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+                fullpos_vertical::hybrid_pressure_ppq(
+                    v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s,
+                )
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -714,7 +737,9 @@ fn hybrid_pressure_ppt<'py>(
         let v_s = v_b.as_slice();
         let out = py
             .detach(|| {
-                fullpos_vertical::hybrid_pressure_ppt(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+                fullpos_vertical::hybrid_pressure_ppt(
+                    v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s,
+                )
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -723,7 +748,9 @@ fn hybrid_pressure_ppt<'py>(
         let v_s = v_b.as_slice();
         let out = py
             .detach(|| {
-                fullpos_vertical::hybrid_pressure_ppt(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+                fullpos_vertical::hybrid_pressure_ppt(
+                    v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s,
+                )
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -862,9 +889,7 @@ fn theta_pressures<'py>(
     let q_s = q_b.as_ref().map(Buf2D::as_slice);
 
     let out = py
-        .detach(|| {
-            fullpos_vertical::pplteta(t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
-        })
+        .detach(|| fullpos_vertical::pplteta(t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s))
         .map_err(error_to_py)?;
     vec_to_pyarray2(py, out, ncol, nout)
 }
@@ -893,9 +918,7 @@ fn temperature_pressures<'py>(
     let nout = lv_s.len();
 
     let out = py
-        .detach(|| {
-            fullpos_vertical::temperature_pressures(t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
-        })
+        .detach(|| fullpos_vertical::temperature_pressures(t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s))
         .map_err(error_to_py)?;
     vec_to_pyarray2(py, out, ncol, nout)
 }
@@ -918,7 +941,12 @@ fn height_above_orography_pressures<'py>(
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
-    let orog_b = extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+    let orog_b = extract_1d::<f64>(
+        py,
+        orography_geopotential,
+        "orography_geopotential",
+        "float64",
+    )?;
     let lv_b = extract_1d::<f64>(py, levels, "levels", "float64")?;
     let t_s = t_b.as_slice();
     let ak_s = ak_b.as_slice();
@@ -966,7 +994,12 @@ fn height_above_sea_pressures<'py>(
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
-    let orog_b = extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+    let orog_b = extract_1d::<f64>(
+        py,
+        orography_geopotential,
+        "orography_geopotential",
+        "float64",
+    )?;
     let lv_b = extract_1d::<f64>(py, levels, "levels", "float64")?;
     let t_s = t_b.as_slice();
     let ak_s = ak_b.as_slice();
@@ -1190,7 +1223,12 @@ fn pressure_ppgeop<'py>(
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
-    let orog_b = extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+    let orog_b = extract_1d::<f64>(
+        py,
+        orography_geopotential,
+        "orography_geopotential",
+        "float64",
+    )?;
     let lv_b = extract_1d::<f64>(py, levels, "levels", "float64")?;
     let ak_s = ak_b.as_slice();
     let bk_s = bk_b.as_slice();
@@ -1209,7 +1247,8 @@ fn pressure_ppgeop<'py>(
         let (ncol, nlev, t_b) = extract_2d::<f32>(py, temperature, "temperature", "float32")?;
         let q_b = match specific_humidity {
             Some(obj) if !obj.is_none() => {
-                let (qncol, qnlev, qb) = extract_2d::<f32>(py, obj, "specific_humidity", "float32")?;
+                let (qncol, qnlev, qb) =
+                    extract_2d::<f32>(py, obj, "specific_humidity", "float32")?;
                 check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
                 Some(qb)
             }
@@ -1220,7 +1259,16 @@ fn pressure_ppgeop<'py>(
         let out = py
             .detach(|| {
                 fullpos_vertical::pressure_ppgeop(
-                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, return_height,
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    lv_s,
+                    return_height,
                 )
             })
             .map_err(error_to_py)?;
@@ -1229,7 +1277,8 @@ fn pressure_ppgeop<'py>(
         let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
         let q_b = match specific_humidity {
             Some(obj) if !obj.is_none() => {
-                let (qncol, qnlev, qb) = extract_2d::<f64>(py, obj, "specific_humidity", "float64")?;
+                let (qncol, qnlev, qb) =
+                    extract_2d::<f64>(py, obj, "specific_humidity", "float64")?;
                 check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
                 Some(qb)
             }
@@ -1240,7 +1289,16 @@ fn pressure_ppgeop<'py>(
         let out = py
             .detach(|| {
                 fullpos_vertical::pressure_ppgeop(
-                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, return_height,
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    lv_s,
+                    return_height,
                 )
             })
             .map_err(error_to_py)?;
@@ -1267,7 +1325,12 @@ fn column_pressure_ppgeop<'py>(
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
-    let orog_b = extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+    let orog_b = extract_1d::<f64>(
+        py,
+        orography_geopotential,
+        "orography_geopotential",
+        "float64",
+    )?;
     let (tncol, nout, tgt_b) = extract_2d::<f64>(py, targets, "targets", "float64")?;
     let ak_s = ak_b.as_slice();
     let bk_s = bk_b.as_slice();
@@ -1290,7 +1353,8 @@ fn column_pressure_ppgeop<'py>(
         }
         let q_b = match specific_humidity {
             Some(obj) if !obj.is_none() => {
-                let (qncol, qnlev, qb) = extract_2d::<f32>(py, obj, "specific_humidity", "float32")?;
+                let (qncol, qnlev, qb) =
+                    extract_2d::<f32>(py, obj, "specific_humidity", "float32")?;
                 check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
                 Some(qb)
             }
@@ -1301,7 +1365,17 @@ fn column_pressure_ppgeop<'py>(
         let out = py
             .detach(|| {
                 fullpos_vertical::column_pressure_ppgeop(
-                    t_s, q_s, ncol, nlev, nout, ak_s, bk_s, ps_s, orog_s, tgt_s, return_height,
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    nout,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    tgt_s,
+                    return_height,
                 )
             })
             .map_err(error_to_py)?;
@@ -1315,7 +1389,8 @@ fn column_pressure_ppgeop<'py>(
         }
         let q_b = match specific_humidity {
             Some(obj) if !obj.is_none() => {
-                let (qncol, qnlev, qb) = extract_2d::<f64>(py, obj, "specific_humidity", "float64")?;
+                let (qncol, qnlev, qb) =
+                    extract_2d::<f64>(py, obj, "specific_humidity", "float64")?;
                 check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
                 Some(qb)
             }
@@ -1326,7 +1401,17 @@ fn column_pressure_ppgeop<'py>(
         let out = py
             .detach(|| {
                 fullpos_vertical::column_pressure_ppgeop(
-                    t_s, q_s, ncol, nlev, nout, ak_s, bk_s, ps_s, orog_s, tgt_s, return_height,
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    nout,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    tgt_s,
+                    return_height,
                 )
             })
             .map_err(error_to_py)?;
@@ -1347,9 +1432,12 @@ fn diagnose_msl_pressure<'py>(
     qnh: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let pbot_b = match bottom_level_pressure {
-        Some(obj) if !obj.is_none() => {
-            Some(extract_1d::<f64>(py, obj, "bottom_level_pressure", "float64")?)
-        }
+        Some(obj) if !obj.is_none() => Some(extract_1d::<f64>(
+            py,
+            obj,
+            "bottom_level_pressure",
+            "float64",
+        )?),
         _ => None,
     };
     let pbot_s = pbot_b.as_ref().map(Buf1D::as_slice);
@@ -1364,8 +1452,12 @@ fn diagnose_msl_pressure<'py>(
 
     if all_f32 {
         let ps_b = extract_1d::<f32>(py, ps, "ps", "float32")?;
-        let orog_b =
-            extract_1d::<f32>(py, orography_geopotential, "orography_geopotential", "float32")?;
+        let orog_b = extract_1d::<f32>(
+            py,
+            orography_geopotential,
+            "orography_geopotential",
+            "float32",
+        )?;
         let ts_b = extract_1d::<f32>(py, t_star, "t_star", "float32")?;
         let t0_b = match t0 {
             Some(obj) if !obj.is_none() => Some(extract_1d::<f32>(py, obj, "t0", "float32")?),
@@ -1381,8 +1473,12 @@ fn diagnose_msl_pressure<'py>(
         Ok(vec_to_pyarray1(py, out))
     } else {
         let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
-        let orog_b =
-            extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+        let orog_b = extract_1d::<f64>(
+            py,
+            orography_geopotential,
+            "orography_geopotential",
+            "float64",
+        )?;
         let ts_b = extract_1d::<f64>(py, t_star, "t_star", "float64")?;
         let t0_b = match t0 {
             Some(obj) if !obj.is_none() => Some(extract_1d::<f64>(py, obj, "t0", "float64")?),
@@ -1605,7 +1701,9 @@ fn extract_pressure_1d_or_2d<'py>(
             .ndim()
     };
     match ndim {
-        1 => Ok(PressureBuf::OneD(extract_1d::<f64>(py, obj, "pressure", "float64")?)),
+        1 => Ok(PressureBuf::OneD(extract_1d::<f64>(
+            py, obj, "pressure", "float64",
+        )?)),
         2 => {
             let (ncol, nlev, b) = extract_2d::<f64>(py, obj, "pressure", "float64")?;
             Ok(PressureBuf::TwoD(ncol, nlev, b))
@@ -1661,8 +1759,7 @@ fn seapre_level_search<'py>(
     let para_b = extract_1d::<f64>(py, para, "para", "float64")?;
     let para_s = para_b.as_slice();
     let has_pstpre = matches!(pstpre, Some(o) if !o.is_none());
-    let has_hybrid =
-        matches!(ak, Some(a) if !a.is_none()) || matches!(bk, Some(b) if !b.is_none());
+    let has_hybrid = matches!(ak, Some(a) if !a.is_none()) || matches!(bk, Some(b) if !b.is_none());
     if has_pstpre == has_hybrid {
         return Err(PyValueError::new_err(
             "seapre_level_search requires either `pstpre` OR hybrid (`ak`, `bk`), not both/neither",
@@ -1676,12 +1773,12 @@ fn seapre_level_search<'py>(
             .map_err(error_to_py)?;
         Ok(vec_to_pyarray1_i32(py, out))
     } else {
-        let ak_obj = ak.filter(|o| !o.is_none()).ok_or_else(|| {
-            PyValueError::new_err("seapre_level_search requires both ak and bk")
-        })?;
-        let bk_obj = bk.filter(|o| !o.is_none()).ok_or_else(|| {
-            PyValueError::new_err("seapre_level_search requires both ak and bk")
-        })?;
+        let ak_obj = ak
+            .filter(|o| !o.is_none())
+            .ok_or_else(|| PyValueError::new_err("seapre_level_search requires both ak and bk"))?;
+        let bk_obj = bk
+            .filter(|o| !o.is_none())
+            .ok_or_else(|| PyValueError::new_err("seapre_level_search requires both ak and bk"))?;
         let ak_b = extract_1d::<f64>(py, ak_obj, "ak", "float64")?;
         let bk_b = extract_1d::<f64>(py, bk_obj, "bk", "float64")?;
         let ak_s = ak_b.as_slice();
@@ -1892,7 +1989,14 @@ fn pressure_ppvvel<'py>(
         let out = py
             .detach(|| {
                 fullpos_vertical::pressure_ppvvel(
-                    v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, omega_over_p,
+                    v_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    lv_s,
+                    omega_over_p,
                 )
             })
             .map_err(error_to_py)?;
@@ -1903,7 +2007,14 @@ fn pressure_ppvvel<'py>(
         let out = py
             .detach(|| {
                 fullpos_vertical::pressure_ppvvel(
-                    v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, omega_over_p,
+                    v_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    lv_s,
+                    omega_over_p,
                 )
             })
             .map_err(error_to_py)?;
@@ -1943,7 +2054,15 @@ fn column_pressure_ppvvel<'py>(
         let out = py
             .detach(|| {
                 fullpos_vertical::column_pressure_ppvvel(
-                    v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s, omega_over_p,
+                    v_s,
+                    ncol,
+                    nlev,
+                    nout,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    tgt_s,
+                    omega_over_p,
                 )
             })
             .map_err(error_to_py)?;
@@ -1959,7 +2078,15 @@ fn column_pressure_ppvvel<'py>(
         let out = py
             .detach(|| {
                 fullpos_vertical::column_pressure_ppvvel(
-                    v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s, omega_over_p,
+                    v_s,
+                    ncol,
+                    nlev,
+                    nout,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    tgt_s,
+                    omega_over_p,
                 )
             })
             .map_err(error_to_py)?;
@@ -2022,7 +2149,15 @@ fn convert_vertical_velocity<'py>(
             let out = py
                 .detach(|| {
                     fullpos_vertical::convert_vertical_velocity_hybrid(
-                        v_s, t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, to_geometric_w,
+                        v_s,
+                        t_s,
+                        q_s,
+                        ncol,
+                        nlev,
+                        ak_s,
+                        bk_s,
+                        ps_s,
+                        to_geometric_w,
                     )
                 })
                 .map_err(error_to_py)?;
@@ -2045,7 +2180,15 @@ fn convert_vertical_velocity<'py>(
             let out = py
                 .detach(|| {
                     fullpos_vertical::convert_vertical_velocity_hybrid(
-                        v_s, t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, to_geometric_w,
+                        v_s,
+                        t_s,
+                        q_s,
+                        ncol,
+                        nlev,
+                        ak_s,
+                        bk_s,
+                        ps_s,
+                        to_geometric_w,
                     )
                 })
                 .map_err(error_to_py)?;
@@ -2074,7 +2217,14 @@ fn convert_vertical_velocity<'py>(
             let out = py
                 .detach(|| {
                     fullpos_vertical::convert_vertical_velocity(
-                        v_s, t_s, q_s, p_s, ncol, nlev, p_is_1d, to_geometric_w,
+                        v_s,
+                        t_s,
+                        q_s,
+                        p_s,
+                        ncol,
+                        nlev,
+                        p_is_1d,
+                        to_geometric_w,
                     )
                 })
                 .map_err(error_to_py)?;
@@ -2098,7 +2248,14 @@ fn convert_vertical_velocity<'py>(
             let out = py
                 .detach(|| {
                     fullpos_vertical::convert_vertical_velocity(
-                        v_s, t_s, q_s, p_s, ncol, nlev, p_is_1d, to_geometric_w,
+                        v_s,
+                        t_s,
+                        q_s,
+                        p_s,
+                        ncol,
+                        nlev,
+                        p_is_1d,
+                        to_geometric_w,
                     )
                 })
                 .map_err(error_to_py)?;
@@ -2146,13 +2303,8 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
         };
 
     if has_hybrid {
-        let (ak_b, bk_b, ps_b) = extract_hybrid_args(
-            py,
-            ak,
-            bk,
-            ps,
-            "diagnose_wet_bulb_potential_temperature",
-        )?;
+        let (ak_b, bk_b, ps_b) =
+            extract_hybrid_args(py, ak, bk, ps, "diagnose_wet_bulb_potential_temperature")?;
         let ak_s = ak_b.as_slice();
         let bk_s = bk_b.as_slice();
         let ps_s = ps_b.as_slice();
@@ -2492,9 +2644,9 @@ fn diagnose_cape_cin<'py>(
             let q_s = q_b.as_slice();
             let res = py
                 .detach(|| match klevst {
-                    Some(k) => fullpos_vertical::fpcincape(
-                        t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg,
-                    ),
+                    Some(k) => {
+                        fullpos_vertical::fpcincape(t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg)
+                    }
                     None => fullpos_vertical::fpcica(
                         t_s, q_s, p_s, ncol, nlev, p_is_1d, cls_slices, &cfg,
                     ),
@@ -2511,9 +2663,9 @@ fn diagnose_cape_cin<'py>(
             let q_s = q_b.as_slice();
             let res = py
                 .detach(|| match klevst {
-                    Some(k) => fullpos_vertical::fpcincape(
-                        t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg,
-                    ),
+                    Some(k) => {
+                        fullpos_vertical::fpcincape(t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg)
+                    }
                     None => fullpos_vertical::fpcica(
                         t_s, q_s, p_s, ncol, nlev, p_is_1d, cls_slices, &cfg,
                     ),
@@ -2580,7 +2732,12 @@ fn diagnose_srh<'py>(
         }
     };
 
-    let orog_b = extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+    let orog_b = extract_1d::<f64>(
+        py,
+        orography_geopotential,
+        "orography_geopotential",
+        "float64",
+    )?;
     let orog_s = orog_b.as_slice();
     let su_b = match storm_u {
         Some(o) if !o.is_none() => Some(extract_1d::<f64>(py, o, "storm_u", "float64")?),
@@ -2710,7 +2867,8 @@ fn diagnose_srh<'py>(
             ))
         }
     } else {
-        let (gn, gl, g_b) = extract_2d::<f64>(py, geopotential.unwrap(), "geopotential", "float64")?;
+        let (gn, gl, g_b) =
+            extract_2d::<f64>(py, geopotential.unwrap(), "geopotential", "float64")?;
         let p_b = match pressure {
             Some(o) if !o.is_none() => Some(extract_2d::<f64>(py, o, "pressure", "float64")?),
             _ => None,
@@ -2821,7 +2979,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pressure_ppvvel, m)?)?;
     m.add_function(wrap_pyfunction!(column_pressure_ppvvel, m)?)?;
     m.add_function(wrap_pyfunction!(convert_vertical_velocity, m)?)?;
-    m.add_function(wrap_pyfunction!(diagnose_wet_bulb_potential_temperature, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        diagnose_wet_bulb_potential_temperature,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(diagnose_cape_cin, m)?)?;
     m.add_function(wrap_pyfunction!(diagnose_srh, m)?)?;
     Ok(())

@@ -339,14 +339,10 @@ fn run_fpint4_typed<'py, T: Element + fullpos_core::FullposFloat>(
         ));
     }
     if pwxx.shape() != (kfproma, 4) {
-        return Err(PyValueError::new_err(
-            "pwxx must have shape (kfproma, 4)",
-        ));
+        return Err(PyValueError::new_err("pwxx must have shape (kfproma, 4)"));
     }
     if pwxy.shape() != (kfproma, 12) {
-        return Err(PyValueError::new_err(
-            "pwxy must have shape (kfproma, 12)",
-        ));
+        return Err(PyValueError::new_err("pwxy must have shape (kfproma, 12)"));
     }
     if kbox.len() != kfproma || ldnrst.len() != kfields || ldmask.len() != kfields {
         return Err(PyValueError::new_err(
@@ -768,8 +764,7 @@ fn horizontal_regular_kernel<'py>(
     monotonic: Option<&Bound<'py, PyAny>>,
     polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (parsed_method, mono, parsed_polar) =
-        parse_regular_options(method, monotonic, polar_mode)?;
+    let (parsed_method, mono, parsed_polar) = parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
     let src_lats = src_lats_b.as_slice();
@@ -830,8 +825,7 @@ fn horizontal_regular_kernel_batch<'py>(
     monotonic: Option<&Bound<'py, PyAny>>,
     polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (parsed_method, mono, parsed_polar) =
-        parse_regular_options(method, monotonic, polar_mode)?;
+    let (parsed_method, mono, parsed_polar) = parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
     let src_lats = src_lats_b.as_slice();
@@ -909,8 +903,7 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
     monotonic: Option<&Bound<'py, PyAny>>,
     polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (parsed_method, mono, parsed_polar) =
-        parse_regular_options(method, monotonic, polar_mode)?;
+    let (parsed_method, mono, parsed_polar) = parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
     let src_lats = src_lats_b.as_slice();
@@ -1538,8 +1531,7 @@ fn horizontal_masked_regular_kernel<'py>(
     let tgt_lons = tgt_lons_b.as_slice();
 
     let src_mask_b = borrow_optional_bool_mask_1d(py, source_mask, grid.npoints, "source_mask")?;
-    let tgt_mask_b =
-        borrow_optional_bool_mask_1d(py, target_mask, tgt_lats.len(), "target_mask")?;
+    let tgt_mask_b = borrow_optional_bool_mask_1d(py, target_mask, tgt_lats.len(), "target_mask")?;
     let opts = MaskedApplyOptions {
         source_mask: src_mask_b.as_ref().map(|m| m.as_slice()),
         target_mask: tgt_mask_b.as_ref().map(|m| m.as_slice()),
@@ -2343,7 +2335,12 @@ fn rotate_vector_field<'py>(
         let c_b = borrow_nd_c::<f32>(py, cos_alpha, "float32")?;
         let s_b = borrow_nd_c::<f32>(py, sin_alpha, "float32")?;
         let shape = u_b.shape().to_vec();
-        let (us, vs, cs, ss) = (u_b.as_slice(), v_b.as_slice(), c_b.as_slice(), s_b.as_slice());
+        let (us, vs, cs, ss) = (
+            u_b.as_slice(),
+            v_b.as_slice(),
+            c_b.as_slice(),
+            s_b.as_slice(),
+        );
         let (uo, vo) = py
             .detach(move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
             .map_err(error_to_py)?;
@@ -2357,7 +2354,12 @@ fn rotate_vector_field<'py>(
         let c_b = borrow_nd_c::<f64>(py, cos_alpha, "float64")?;
         let s_b = borrow_nd_c::<f64>(py, sin_alpha, "float64")?;
         let shape = u_b.shape().to_vec();
-        let (us, vs, cs, ss) = (u_b.as_slice(), v_b.as_slice(), c_b.as_slice(), s_b.as_slice());
+        let (us, vs, cs, ss) = (
+            u_b.as_slice(),
+            v_b.as_slice(),
+            c_b.as_slice(),
+            s_b.as_slice(),
+        );
         let (uo, vo) = py
             .detach(move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
             .map_err(error_to_py)?;
@@ -2619,7 +2621,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fpnear_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_regular_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_regular_kernel_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(horizontal_regular_kernel_batch_field_major, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        horizontal_regular_kernel_batch_field_major,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(horizontal_halo_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_halo_kernel_batch, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_masked_regular_kernel, m)?)?;

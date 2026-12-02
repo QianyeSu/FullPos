@@ -151,9 +151,9 @@ fn validate_kder_prefix(kder: &[i32], kfldbuf: usize, kernel_name: &str) -> Resu
             )));
         }
         offsets.push(acc);
-        acc = acc
-            .checked_add(d as usize)
-            .ok_or_else(|| FullposError::InvalidArgument(format!("{kernel_name}: kder overflow")))?;
+        acc = acc.checked_add(d as usize).ok_or_else(|| {
+            FullposError::InvalidArgument(format!("{kernel_name}: kder overflow"))
+        })?;
         if acc > kfldbuf {
             return Err(FullposError::InvalidArgument(format!(
                 "{kernel_name}: internal error iaddfld ({acc} > kfldbuf={kfldbuf})"
@@ -571,16 +571,7 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
                     }
                 }
                 if imax0_2[ji] > 4 {
-                    let outer_addrs = [
-                        k1 + 1,
-                        k1 + 2,
-                        k2,
-                        k2 + 3,
-                        k3,
-                        k3 + 3,
-                        k4 + 1,
-                        k4 + 2,
-                    ];
+                    let outer_addrs = [k1 + 1, k1 + 2, k2, k2 + 3, k3, k3 + 3, k4 + 1, k4 + 2];
                     for k in 0..8 {
                         if w[k + 4] >= ze {
                             let vk = pbuf_get(inputs.pbuf, base, outer_addrs[k], 0)?;
@@ -706,7 +697,9 @@ pub fn fpint4x_kernel<T: FullposFloat>(inputs: &Fpint4xInputs<'_, T>) -> Result<
     Ok(prow)
 }
 
-fn validate_halo_inputs<T: FullposFloat>(inputs: &HaloKernelInputs<'_, T>) -> Result<(usize, usize)> {
+fn validate_halo_inputs<T: FullposFloat>(
+    inputs: &HaloKernelInputs<'_, T>,
+) -> Result<(usize, usize)> {
     let kfproma = inputs.kfproma;
     let kslwide = inputs.kslwide;
     let kfields = inputs.kmask.len();

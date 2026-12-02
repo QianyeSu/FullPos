@@ -73,9 +73,9 @@ impl SpectralGeometry {
         }
 
         let nspec2 = nspec2_for_truncation(trunc)?;
-        let nspec2_ext = (trunc + 1)
-            .checked_mul(trunc + 4)
-            .ok_or_else(|| FullposError::InvalidArgument(format!("T{trunc} overflows nspec2_ext")))?;
+        let nspec2_ext = (trunc + 1).checked_mul(trunc + 4).ok_or_else(|| {
+            FullposError::InvalidArgument(format!("T{trunc} overflows nspec2_ext"))
+        })?;
 
         let mut m_offsets = Vec::with_capacity(trunc + 1);
         let mut m_offsets_ext = Vec::with_capacity(trunc + 1);
@@ -274,9 +274,17 @@ pub(crate) fn vdtuv_m(
         let nm1 = (n as f64) - 1.0_f64;
         let np2 = (n as f64) + 2.0_f64;
 
-        let (v_nm1_r, v_nm1_i) = if n > m { vor_hat(n - 1) } else { (0.0_f64, 0.0_f64) };
+        let (v_nm1_r, v_nm1_i) = if n > m {
+            vor_hat(n - 1)
+        } else {
+            (0.0_f64, 0.0_f64)
+        };
         let (v_np1_r, v_np1_i) = vor_hat(n + 1);
-        let (d_nm1_r, d_nm1_i) = if n > m { div_hat(n - 1) } else { (0.0_f64, 0.0_f64) };
+        let (d_nm1_r, d_nm1_i) = if n > m {
+            div_hat(n - 1)
+        } else {
+            (0.0_f64, 0.0_f64)
+        };
         let (d_np1_r, d_np1_i) = div_hat(n + 1);
 
         if m == 0 {
@@ -315,23 +323,27 @@ pub fn vdtuv(
         ));
     }
     let nfld = vor.len() / geom.nspec2;
-    let extended = if u_spec.len() == nfld * geom.nspec2_ext && v_spec.len() == nfld * geom.nspec2_ext
-    {
-        true
-    } else if u_spec.len() == nfld * geom.nspec2 && v_spec.len() == nfld * geom.nspec2 {
-        false
-    } else {
-        return Err(FullposError::dim_mismatch(
-            format!(
-                "{} (extended) or {} (standard) output spectral values",
-                nfld * geom.nspec2_ext,
-                nfld * geom.nspec2
-            ),
-            format!("u_spec={}, v_spec={}", u_spec.len(), v_spec.len()),
-        ));
-    };
+    let extended =
+        if u_spec.len() == nfld * geom.nspec2_ext && v_spec.len() == nfld * geom.nspec2_ext {
+            true
+        } else if u_spec.len() == nfld * geom.nspec2 && v_spec.len() == nfld * geom.nspec2 {
+            false
+        } else {
+            return Err(FullposError::dim_mismatch(
+                format!(
+                    "{} (extended) or {} (standard) output spectral values",
+                    nfld * geom.nspec2_ext,
+                    nfld * geom.nspec2
+                ),
+                format!("u_spec={}, v_spec={}", u_spec.len(), v_spec.len()),
+            ));
+        };
 
-    let out_stride = if extended { geom.nspec2_ext } else { geom.nspec2 };
+    let out_stride = if extended {
+        geom.nspec2_ext
+    } else {
+        geom.nspec2
+    };
     let max_n = if extended { geom.trunc + 1 } else { geom.trunc };
     let out_offsets = if extended {
         &geom.m_offsets_ext
@@ -404,9 +416,17 @@ pub(crate) fn uvtvd_m(
         let eps_n = geom.epsnm(m, n);
         let eps_np1 = geom.epsnm(m, n + 1);
 
-        let (u_nm1_r, u_nm1_i) = if n > m { get_uv(u_m, n - 1) } else { (0.0_f64, 0.0_f64) };
+        let (u_nm1_r, u_nm1_i) = if n > m {
+            get_uv(u_m, n - 1)
+        } else {
+            (0.0_f64, 0.0_f64)
+        };
         let (u_np1_r, u_np1_i) = get_uv(u_m, n + 1);
-        let (v_nm1_r, v_nm1_i) = if n > m { get_uv(v_m, n - 1) } else { (0.0_f64, 0.0_f64) };
+        let (v_nm1_r, v_nm1_i) = if n > m {
+            get_uv(v_m, n - 1)
+        } else {
+            (0.0_f64, 0.0_f64)
+        };
         let (v_np1_r, v_np1_i) = get_uv(v_m, n + 1);
 
         if m == 0 {
@@ -444,23 +464,27 @@ pub fn uvtvd(
         ));
     }
     let nfld = vor.len() / geom.nspec2;
-    let extended = if u_spec.len() == nfld * geom.nspec2_ext && v_spec.len() == nfld * geom.nspec2_ext
-    {
-        true
-    } else if u_spec.len() == nfld * geom.nspec2 && v_spec.len() == nfld * geom.nspec2 {
-        false
-    } else {
-        return Err(FullposError::dim_mismatch(
-            format!(
-                "{} (extended) or {} (standard) input wind spectral values",
-                nfld * geom.nspec2_ext,
-                nfld * geom.nspec2
-            ),
-            format!("u_spec={}, v_spec={}", u_spec.len(), v_spec.len()),
-        ));
-    };
+    let extended =
+        if u_spec.len() == nfld * geom.nspec2_ext && v_spec.len() == nfld * geom.nspec2_ext {
+            true
+        } else if u_spec.len() == nfld * geom.nspec2 && v_spec.len() == nfld * geom.nspec2 {
+            false
+        } else {
+            return Err(FullposError::dim_mismatch(
+                format!(
+                    "{} (extended) or {} (standard) input wind spectral values",
+                    nfld * geom.nspec2_ext,
+                    nfld * geom.nspec2
+                ),
+                format!("u_spec={}, v_spec={}", u_spec.len(), v_spec.len()),
+            ));
+        };
 
-    let in_stride = if extended { geom.nspec2_ext } else { geom.nspec2 };
+    let in_stride = if extended {
+        geom.nspec2_ext
+    } else {
+        geom.nspec2
+    };
     let in_max_n = if extended { geom.trunc + 1 } else { geom.trunc };
     let in_offsets = if extended {
         &geom.m_offsets_ext
@@ -523,7 +547,11 @@ pub(crate) fn spnsde_m(
         let eps_n = geom.epsnm(m, n);
         let eps_np1 = geom.epsnm(m, n + 1);
 
-        let (s_nm1_r, s_nm1_i) = if n > m { get_s(n - 1) } else { (0.0_f64, 0.0_f64) };
+        let (s_nm1_r, s_nm1_i) = if n > m {
+            get_s(n - 1)
+        } else {
+            (0.0_f64, 0.0_f64)
+        };
         let (s_np1_r, s_np1_i) = get_s(n + 1);
 
         if m == 0 {
@@ -564,7 +592,11 @@ pub fn spnsde(geom: &SpectralGeometry, spec: &[f64], spec_ns: &mut [f64]) -> Res
         ));
     };
 
-    let out_stride = if extended { geom.nspec2_ext } else { geom.nspec2 };
+    let out_stride = if extended {
+        geom.nspec2_ext
+    } else {
+        geom.nspec2
+    };
     let max_n = if extended { geom.trunc + 1 } else { geom.trunc };
     let out_offsets = if extended {
         &geom.m_offsets_ext

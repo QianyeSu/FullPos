@@ -154,7 +154,7 @@ pub fn sugaw(nlat: usize) -> Result<GaussianQuadrature> {
 
     let zfn_row = compute_zfn_row(nlat);
     let iodd = nlat % 2;
-    let mut pfn = vec![0.0_f64; (nlat + 1) / 2 + 1];
+    let mut pfn = vec![0.0_f64; nlat.div_ceil(2) + 1];
     let mut ik = iodd;
     let mut jgl = iodd;
     while jgl <= nlat {

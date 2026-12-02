@@ -54,7 +54,9 @@ fn borrow_c_slice<'a, T: Element>(
     name: &str,
 ) -> PyResult<&'a [T]> {
     if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+        return Err(PyValueError::new_err(format!(
+            "{name} must be C-contiguous"
+        )));
     }
     ro.as_slice()
         .map_err(|e| PyValueError::new_err(format!("{name} must be C-contiguous: {e}")))
@@ -159,7 +161,9 @@ fn extract_1d_or_2d<'py, T: Element + FullposFloat>(
     };
 
     if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!("{err_msg} (array must be C-contiguous)")));
+        return Err(PyValueError::new_err(format!(
+            "{err_msg} (array must be C-contiguous)"
+        )));
     }
 
     let (ndim, nfld, cols) = {
@@ -605,7 +609,9 @@ fn gaussian_latitudes_ecmwf<'py>(
 fn parse_opt_nonneg(val: Option<i64>, name: &str) -> PyResult<Option<usize>> {
     match val {
         None => Ok(None),
-        Some(v) if v < 0 => Err(PyValueError::new_err(format!("{name} must be non-negative"))),
+        Some(v) if v < 0 => Err(PyValueError::new_err(format!(
+            "{name} must be non-negative"
+        ))),
         Some(v) => usize::try_from(v)
             .map(Some)
             .map_err(|_| PyValueError::new_err(format!("{name} {v} overflows usize"))),
@@ -1456,7 +1462,13 @@ fn helmholtz_dict_typed<'py, T: Element + FullposFloat>(
         };
 
         py.detach(|| {
-            plan.helmholtz_decompose_into(u_slice, v_slice, nfld, map_factor.as_map_factor(), outputs)
+            plan.helmholtz_decompose_into(
+                u_slice,
+                v_slice,
+                nfld,
+                map_factor.as_map_factor(),
+                outputs,
+            )
         })
         .map_err(error_to_py)?;
     }
