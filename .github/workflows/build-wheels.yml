@@ -449,7 +449,7 @@ jobs:
 
           names = [p.name for p in files]
           required_globs = [
-              "*manylinux2014_x86_64.whl",
+              "*manylinux2014_x86_64*.whl",
               "*macosx_*_arm64.whl",
               "*macosx_*_x86_64.whl",
               "*win_amd64.whl",
