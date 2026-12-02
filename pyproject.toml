@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "fullpos"
 dynamic = ["version"]
 description = "Atmospheric post-processing for Python"
-readme = "README.md"
+readme = "README_PYPI.md"
 license = "Apache-2.0"
 authors = [{ name = "Qianye Su" }]
 requires-python = ">=3.9"
@@ -51,6 +51,7 @@ exclude = [
     "legacy/**",
     "tools/**",
     "docs/**",
+    "README.md",
     "VALIDATION.md",
     "rust/target/**",
     "target/**",

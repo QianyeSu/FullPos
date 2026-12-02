@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="FullPos atmospheric emblem">
+  <defs>
+    <linearGradient id="fpSquircleBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="52%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="fpBezelSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.40"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#020617" stop-opacity="0.38"/>
+    </linearGradient>
+    <radialGradient id="fpGlobeGlow" cx="42%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.06"/>
+    </radialGradient>
+    <linearGradient id="fpWaveGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="50%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#FDBA74"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer squircle tile -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#fpSquircleBg)"/>
+  <rect x="13.5" y="13.5" width="229" height="229" rx="50.5" fill="none" stroke="url(#fpBezelSheen)" stroke-width="3"/>
+
+  <!-- Inner engraved architectural frame -->
+  <rect x="28" y="28" width="200" height="200" rx="38" fill="none" stroke="#E0F2FE" stroke-opacity="0.20" stroke-width="1.5"/>
+
+  <!-- Subtle outer atmospheric pressure shell arcs -->
+  <path d="M 46 112 A 84 84 0 0 1 210 112" fill="none" stroke="#7DD3FC" stroke-opacity="0.40" stroke-width="2" stroke-linecap="round" stroke-dasharray="6 8"/>
+  <path d="M 52 162 A 84 84 0 0 0 204 162" fill="none" stroke="#93C5FD" stroke-opacity="0.28" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Wireframe Gaussian globe silhouette -->
+  <circle cx="128" cy="128" r="68" fill="url(#fpGlobeGlow)" stroke="#E0F2FE" stroke-opacity="0.78" stroke-width="3"/>
+
+  <!-- Gaussian latitude parallels -->
+  <ellipse cx="128" cy="128" rx="68" ry="20" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="1.8"/>
+  <path d="M 73 90 Q 128 106 183 90" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="1.8"/>
+  <path d="M 73 166 Q 128 150 183 166" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="1.8"/>
+
+  <!-- Curved spherical meridians -->
+  <ellipse cx="128" cy="128" rx="34" ry="68" fill="none" stroke="#BAE6FD" stroke-opacity="0.36" stroke-width="1.8"/>
+  <line x1="128" y1="60" x2="128" y2="196" stroke="#BAE6FD" stroke-opacity="0.30" stroke-width="1.6"/>
+
+  <!-- Rossby / spherical harmonic planetary wave crossing the sphere -->
+  <path d="M 48 134 C 72 96, 98 96, 122 128 C 146 160, 174 158, 208 118" fill="none" stroke="url(#fpWaveGrad)" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="208" cy="118" r="5" fill="#FDBA74"/>
+</svg>
