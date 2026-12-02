@@ -1,5 +1,12 @@
 <p align="center">
-  <img src="docs/assets/fullpos-logo.svg" alt="FullPos atmospheric emblem" width="120" height="120" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fullpos-wordmark-dark.svg" />
+    <img src="docs/assets/fullpos-wordmark.svg" alt="FULLPOS" height="30" />
+  </picture>
+</p>
+
+<p align="center">
+  <img src="docs/assets/fullpos-logo.svg" alt="FullPos atmospheric harmonic emblem" width="112" height="112" />
 </p>
 
 <h1 align="center">FullPos</h1>
@@ -44,16 +51,13 @@
 <a id="architecture"></a>
 ## Architecture
 
-```mermaid
-flowchart LR
-    PY["Python API (xarray / NumPy / cfgrib)"] --> RS["fullpos._fullpos_rs (PyO3, GIL-free)"]
-    RS --> H["fullpos-horizontal (SUHOW, FPINT, WENO, Masks, Projections)"]
-    RS --> S["fullpos-spectral (SUGAW/SULEG, faer DGEMM, realfft, FPFILTER, FPUV2KP)"]
-    RS --> V["fullpos-vertical (APACHE/LESCALE, PP-chain, CAPE/CIN, SRH, PPTHPW)"]
-    H --> C["fullpos-core (CY49R1 YOMCST/YOMSTA, FullposFloat, GaussianGridSpec)"]
-    S --> C
-    V --> C
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-pipeline-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-pipeline.svg" />
+    <img src="docs/assets/architecture-pipeline.svg" alt="Pure-Rust OpenIFS CY49R1 post-processing pipeline" width="100%" />
+  </picture>
+</p>
 
 ```text
 rust/
@@ -75,6 +79,14 @@ legacy/                Archived Meson/C/Fortran glue (differential oracle only; 
 ## Verified Performance, Memory &amp; Parity
 
 Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N320` 542,080 columns → `F480` / 37 pressure levels) on a 40-core `x86_64` Linux HPC compute node (`glibc 2.17`, `RAYON_NUM_THREADS=28`, `OMP_NUM_THREADS=28`, fresh subprocesses, kernel `VmHWM`).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks.svg" />
+    <img src="docs/assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time and peak memory" width="100%" />
+  </picture>
+</p>
 
 ### Pure-Rust vs Legacy Fortran / `ecTrans` (137-Level ERA5)
 

@@ -1,50 +1,103 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="FullPos atmospheric emblem">
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 512 512" role="img" aria-label="FullPos atmospheric harmonic emblem">
   <defs>
-    <linearGradient id="fpSquircleBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0EA5E9"/>
-      <stop offset="52%" stop-color="#1D4ED8"/>
-      <stop offset="100%" stop-color="#0F172A"/>
+    <!-- Oceanic cobalt -> deep midnight navy squircle backdrop -->
+    <linearGradient id="fp-bg" x1="24" y1="16" x2="488" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2277EC"/>
+      <stop offset="0.5" stop-color="#0E4D92"/>
+      <stop offset="1" stop-color="#051B3A"/>
     </linearGradient>
-    <linearGradient id="fpBezelSheen" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.40"/>
-      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#020617" stop-opacity="0.38"/>
-    </linearGradient>
-    <radialGradient id="fpGlobeGlow" cx="42%" cy="35%" r="65%">
-      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.06"/>
+
+    <!-- Radial atmospheric core glow -->
+    <radialGradient id="fp-glow" cx="50%" cy="46%" r="54%">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="0.58" stop-color="#0EA5E9" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#051B3A" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="fpWaveGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#7DD3FC"/>
-      <stop offset="50%" stop-color="#F8FAFC"/>
-      <stop offset="100%" stop-color="#FDBA74"/>
+
+    <!-- Upper-left specular sheen -->
+    <linearGradient id="fp-sheen" x1="16" y1="16" x2="360" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
     </linearGradient>
+
+    <!-- Inner glass rim stroke -->
+    <linearGradient id="fp-rim" x1="8" y1="8" x2="8" y2="504" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.44"/>
+      <stop offset="0.5" stop-color="#BAE6FD" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#020B1A" stop-opacity="0.48"/>
+    </linearGradient>
+
+    <!-- Gaussian sphere inner fill -->
+    <radialGradient id="fp-globe" cx="42%" cy="35%" r="65%">
+      <stop offset="0" stop-color="#BAE6FD" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#04152E" stop-opacity="0.18"/>
+    </radialGradient>
+
+    <!-- Luminous planetary wave sweep -->
+    <linearGradient id="fp-wave" x1="88" y1="256" x2="424" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2DD4BF"/>
+      <stop offset="0.48" stop-color="#F8FAFC"/>
+      <stop offset="1" stop-color="#7DD3FC"/>
+    </linearGradient>
+
+    <filter id="fp-wave-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020E24" flood-opacity="0.45"/>
+    </filter>
+
+    <clipPath id="fp-squircle-clip">
+      <rect x="8" y="8" width="496" height="496" rx="112"/>
+    </clipPath>
   </defs>
 
-  <!-- Outer squircle tile -->
-  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#fpSquircleBg)"/>
-  <rect x="13.5" y="13.5" width="229" height="229" rx="50.5" fill="none" stroke="url(#fpBezelSheen)" stroke-width="3"/>
+  <title>FullPos</title>
 
-  <!-- Inner engraved architectural frame -->
-  <rect x="28" y="28" width="200" height="200" rx="38" fill="none" stroke="#E0F2FE" stroke-opacity="0.20" stroke-width="1.5"/>
+  <g clip-path="url(#fp-squircle-clip)">
+    <!-- Full-bleed squircle plate -->
+    <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#fp-bg)"/>
+    <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#fp-glow)"/>
+    <path d="M8 8 L504 8 L504 230 C390 190 190 250 8 310 Z" fill="url(#fp-sheen)"/>
 
-  <!-- Subtle outer atmospheric pressure shell arcs -->
-  <path d="M 46 112 A 84 84 0 0 1 210 112" fill="none" stroke="#7DD3FC" stroke-opacity="0.40" stroke-width="2" stroke-linecap="round" stroke-dasharray="6 8"/>
-  <path d="M 52 162 A 84 84 0 0 0 204 162" fill="none" stroke="#93C5FD" stroke-opacity="0.28" stroke-width="2" stroke-linecap="round"/>
+    <!-- Concentric broken synoptic isobar contours -->
+    <g fill="none" stroke="#BAE6FD" stroke-linecap="round">
+      <circle cx="256" cy="256" r="186" stroke-opacity="0.26" stroke-width="3.5" stroke-dasharray="210 86 210 86" transform="rotate(-18 256 256)"/>
+      <circle cx="256" cy="256" r="158" stroke-opacity="0.16" stroke-width="2.5" stroke-dasharray="165 62 165 62" transform="rotate(24 256 256)"/>
+    </g>
 
-  <!-- Wireframe Gaussian globe silhouette -->
-  <circle cx="128" cy="128" r="68" fill="url(#fpGlobeGlow)" stroke="#E0F2FE" stroke-opacity="0.78" stroke-width="3"/>
+    <!-- N / S / E / W coordinate tick marks -->
+    <g stroke="#7DD3FC" stroke-opacity="0.46" stroke-width="4" stroke-linecap="round">
+      <line x1="256" y1="34" x2="256" y2="54"/>
+      <line x1="256" y1="458" x2="256" y2="478"/>
+      <line x1="34" y1="256" x2="54" y2="256"/>
+      <line x1="458" y1="256" x2="478" y2="256"/>
+    </g>
 
-  <!-- Gaussian latitude parallels -->
-  <ellipse cx="128" cy="128" rx="68" ry="20" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="1.8"/>
-  <path d="M 73 90 Q 128 106 183 90" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="1.8"/>
-  <path d="M 73 166 Q 128 150 183 166" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="1.8"/>
+    <!-- Gaussian wireframe globe -->
+    <circle cx="256" cy="256" r="134" fill="url(#fp-globe)" stroke="#E0F2FE" stroke-opacity="0.80" stroke-width="5"/>
 
-  <!-- Curved spherical meridians -->
-  <ellipse cx="128" cy="128" rx="34" ry="68" fill="none" stroke="#BAE6FD" stroke-opacity="0.36" stroke-width="1.8"/>
-  <line x1="128" y1="60" x2="128" y2="196" stroke="#BAE6FD" stroke-opacity="0.30" stroke-width="1.6"/>
+    <!-- Gaussian latitude parallels -->
+    <ellipse cx="256" cy="256" rx="134" ry="40" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="3"/>
+    <path d="M 146 180 Q 256 214 366 180" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="3" stroke-linecap="round"/>
+    <path d="M 146 332 Q 256 298 366 332" fill="none" stroke="#BAE6FD" stroke-opacity="0.34" stroke-width="3" stroke-linecap="round"/>
 
-  <!-- Rossby / spherical harmonic planetary wave crossing the sphere -->
-  <path d="M 48 134 C 72 96, 98 96, 122 128 C 146 160, 174 158, 208 118" fill="none" stroke="url(#fpWaveGrad)" stroke-width="8" stroke-linecap="round"/>
-  <circle cx="208" cy="118" r="5" fill="#FDBA74"/>
+    <!-- Curved spherical meridians -->
+    <ellipse cx="256" cy="256" rx="68" ry="134" fill="none" stroke="#BAE6FD" stroke-opacity="0.36" stroke-width="3"/>
+    <line x1="256" y1="122" x2="256" y2="390" stroke="#BAE6FD" stroke-opacity="0.30" stroke-width="2.6"/>
+
+    <!-- Dimensional atmospheric harmonic wave crossing the globe -->
+    <path
+      d="M 92 268 C 142 184, 198 184, 248 256 C 298 328, 356 322, 418 236"
+      fill="none"
+      stroke="url(#fp-wave)"
+      stroke-width="18"
+      stroke-linecap="round"
+      filter="url(#fp-wave-shadow)"
+    />
+    <!-- Wave node marker -->
+    <circle cx="418" cy="236" r="10" fill="#7DD3FC" stroke="#FFFFFF" stroke-width="3"/>
+  </g>
+
+  <!-- Crisp inner glass bezel ring -->
+  <rect x="9.5" y="9.5" width="493" height="493" rx="110.5" fill="none" stroke="url(#fp-rim)" stroke-width="3"/>
 </svg>

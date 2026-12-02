@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="380" viewBox="0 0 900 380" role="img" aria-label="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time and peak memory (dark)">
+  <title>FullPos Benchmarks — Wall-Clock Time and Peak Memory (Dark)</title>
+
+  <!-- Outer architectural paper plate (Dark) -->
+  <rect x="0.5" y="0.5" width="899" height="379" fill="#101014" stroke="#f2f1ee" stroke-opacity="0.15" stroke-width="1"/>
+
+  <!-- Quiet center vertical divider & footer divider -->
+  <line x1="450" y1="22" x2="450" y2="328" stroke="#f2f1ee" stroke-opacity="0.14" stroke-width="1"/>
+  <line x1="28" y1="344" x2="872" y2="344" stroke="#f2f1ee" stroke-opacity="0.12" stroke-width="1"/>
+
+  <!-- ==================== LEFT: Wall-Clock Time (s) ==================== -->
+  <text x="28" y="34" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.01em" fill="#f2f1ee">Wall-Clock Time (s)</text>
+
+  <!-- Left legend -->
+  <rect x="294" y="25" width="8" height="8" fill="#38bdf8"/>
+  <text x="306" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.60">fullpos</text>
+  <rect x="364" y="25" width="8" height="8" fill="#3f434e"/>
+  <text x="376" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.60">Fortran</text>
+
+  <!-- Left gridlines: 0–90 s across x=28..298 (3.0 px/s) -->
+  <line x1="28" y1="52" x2="28" y2="316" stroke="#f2f1ee" stroke-opacity="0.18" stroke-width="1"/>
+  <line x1="118" y1="52" x2="118" y2="316" stroke="#f2f1ee" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+  <line x1="208" y1="52" x2="208" y2="316" stroke="#f2f1ee" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+  <line x1="298" y1="52" x2="298" y2="316" stroke="#f2f1ee" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+
+  <!-- Row 1: Horizontal q Mono -->
+  <text x="28" y="64" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Horizontal q Mono (N320→F480)</text>
+  <text x="422" y="64" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">95.7×</text>
+  <rect x="28" y="72" width="3" height="9" fill="#38bdf8"/>
+  <text x="38" y="80" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">0.28 s</text>
+  <rect x="28" y="85" width="81.3" height="9" fill="#3f434e"/>
+  <text x="116" y="93" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">27.1 s</text>
+
+  <!-- Row 2: Vertical APACHE -->
+  <text x="28" y="118" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Vertical APACHE (542k×137L→37P)</text>
+  <text x="422" y="118" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">68.0×</text>
+  <rect x="28" y="126" width="3" height="9" fill="#38bdf8"/>
+  <text x="38" y="134" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">0.73 s</text>
+  <rect x="28" y="139" width="148.6" height="9" fill="#3f434e"/>
+  <text x="183" y="147" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">49.5 s</text>
+
+  <!-- Row 3: Vertical Targets -->
+  <text x="28" y="172" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Vertical Targets (P / θ / H / PV)</text>
+  <text x="422" y="172" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">53.2×</text>
+  <rect x="28" y="180" width="4.8" height="9" fill="#38bdf8"/>
+  <text x="39" y="188" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">1.61 s</text>
+  <rect x="28" y="193" width="256.6" height="9" fill="#3f434e"/>
+  <text x="291" y="201" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">85.5 s</text>
+
+  <!-- Row 4: Spectral Wind -->
+  <text x="28" y="226" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Spectral Wind (T639→F480 u,v)</text>
+  <text x="422" y="226" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">17.7×</text>
+  <rect x="28" y="234" width="3" height="9" fill="#38bdf8"/>
+  <text x="38" y="242" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">1.01 s</text>
+  <rect x="28" y="247" width="53.5" height="9" fill="#3f434e"/>
+  <text x="88" y="255" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">17.8 s</text>
+
+  <!-- Row 5: Spectral Temp -->
+  <text x="28" y="280" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Spectral Temp (T639→F480 t)</text>
+  <text x="422" y="280" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">14.0×</text>
+  <rect x="28" y="288" width="3" height="9" fill="#38bdf8"/>
+  <text x="38" y="296" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">0.58 s</text>
+  <rect x="28" y="301" width="24.5" height="9" fill="#3f434e"/>
+  <text x="59" y="309" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">8.17 s</text>
+
+  <!-- Left X-axis labels -->
+  <text x="28" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">0</text>
+  <text x="118" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">30</text>
+  <text x="208" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">60</text>
+  <text x="298" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">90 s</text>
+
+  <!-- ==================== RIGHT: Peak Memory (GiB) ==================== -->
+  <text x="478" y="34" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.01em" fill="#f2f1ee">Peak Memory (GiB)</text>
+
+  <!-- Right legend -->
+  <rect x="744" y="25" width="8" height="8" fill="#38bdf8"/>
+  <text x="756" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.60">fullpos</text>
+  <rect x="814" y="25" width="8" height="8" fill="#3f434e"/>
+  <text x="826" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.60">Fortran</text>
+
+  <!-- Right gridlines: 0–32 GiB across x=478..766 (9.0 px/GiB) -->
+  <line x1="478" y1="52" x2="478" y2="316" stroke="#f2f1ee" stroke-opacity="0.18" stroke-width="1"/>
+  <line x1="550" y1="52" x2="550" y2="316" stroke="#f2f1ee" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+  <line x1="622" y1="52" x2="622" y2="316" stroke="#f2f1ee" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+  <line x1="694" y1="52" x2="694" y2="316" stroke="#f2f1ee" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+  <line x1="766" y1="52" x2="766" y2="316" stroke="#f2f1ee" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+
+  <!-- Row 1: Horizontal q Mono -->
+  <text x="478" y="64" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Horizontal q Mono (N320→F480)</text>
+  <text x="872" y="64" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">−62.0%</text>
+  <rect x="478" y="72" width="23.2" height="9" fill="#38bdf8"/>
+  <text x="508" y="80" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">2.6 GiB</text>
+  <rect x="478" y="85" width="61.1" height="9" fill="#3f434e"/>
+  <text x="546" y="93" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">6.8 GiB</text>
+
+  <!-- Row 2: Vertical APACHE -->
+  <text x="478" y="118" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Vertical APACHE (542k×137L→37P)</text>
+  <text x="872" y="118" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">−89.9%</text>
+  <rect x="478" y="126" width="27.4" height="9" fill="#38bdf8"/>
+  <text x="512" y="134" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">3.0 GiB</text>
+  <rect x="478" y="139" width="270.9" height="9" fill="#3f434e"/>
+  <text x="756" y="147" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">30.1 GiB</text>
+
+  <!-- Row 3: Vertical Targets -->
+  <text x="478" y="172" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Vertical Targets (P / θ / H / PV)</text>
+  <text x="872" y="172" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">−73.5%</text>
+  <rect x="478" y="180" width="32.4" height="9" fill="#38bdf8"/>
+  <text x="517" y="188" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">3.6 GiB</text>
+  <rect x="478" y="193" width="122.0" height="9" fill="#3f434e"/>
+  <text x="607" y="201" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">13.6 GiB</text>
+
+  <!-- Row 4: Spectral Wind -->
+  <text x="478" y="226" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Spectral Wind (T639→F480 u,v)</text>
+  <text x="872" y="226" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">−57.9%</text>
+  <rect x="478" y="234" width="52.2" height="9" fill="#38bdf8"/>
+  <text x="537" y="242" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">5.8 GiB</text>
+  <rect x="478" y="247" width="124.2" height="9" fill="#3f434e"/>
+  <text x="609" y="255" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">13.8 GiB</text>
+
+  <!-- Row 5: Spectral Temp -->
+  <text x="478" y="280" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#f2f1ee">Spectral Temp (T639→F480 t)</text>
+  <text x="872" y="280" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">−54.0%</text>
+  <rect x="478" y="288" width="30.2" height="9" fill="#38bdf8"/>
+  <text x="515" y="296" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">3.4 GiB</text>
+  <rect x="478" y="301" width="65.7" height="9" fill="#3f434e"/>
+  <text x="550" y="309" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">7.3 GiB</text>
+
+  <!-- Right X-axis labels -->
+  <text x="478" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">0</text>
+  <text x="550" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">8</text>
+  <text x="622" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">16</text>
+  <text x="694" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">24</text>
+  <text x="766" y="330" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">32 GiB</text>
+
+  <!-- Quiet footer -->
+  <text x="450" y="364" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.50">Lower is better · Machine-precision f64 parity (0.0 to &lt;= 5.5e-12 rel) · ERA5 137L · 28 threads</text>
+</svg>
