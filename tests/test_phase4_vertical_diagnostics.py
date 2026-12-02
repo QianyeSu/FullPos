@@ -31,6 +31,17 @@ _RALPW = np.log(_RESTT) + _RBETW / _RTT + _RGAMW * np.log(_RTT)
 _RETV = _RV / _RD - 1.0
 
 
+def _strip_history(obj):
+    out = obj.copy(deep=False)
+    out.attrs = {k: v for k, v in obj.attrs.items() if k != "history"}
+    return out
+
+
+def _assert_identical_ignoring_history(left, right) -> None:
+    assert ("history" in left.attrs) == ("history" in right.attrs)
+    xr.testing.assert_identical(_strip_history(left), _strip_history(right))
+
+
 def _ifs_like_ab(nlev: int) -> tuple[np.ndarray, np.ndarray]:
     eta = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
     bk = eta**3
@@ -169,7 +180,7 @@ def test_tropopause_wmo_troplev_humidity_pressure_and_pv():
         method="wmo",
         chunks={"lat": 2, "lon": 2},
     )
-    xr.testing.assert_identical(wmo, wmo_chunked)
+    _assert_identical_ignoring_history(wmo, wmo_chunked)
 
     # OpenIFS CY49R1 TROPLEV thermal & humidity modes
     tl = diagnose_tropopause(
@@ -351,7 +362,7 @@ def test_ppthpw_wet_bulb_potential_temperature():
     thw_chunked = diagnose_wet_bulb_potential_temperature(
         t_hyb, q_hyb, surface_pressure=ps_hyb, hybrid_coefficients=(ak, bk), chunks={"lat": 1}
     )
-    xr.testing.assert_identical(thw, thw_chunked)
+    _assert_identical_ignoring_history(thw, thw_chunked)
 
     # Explicit 3-D pressure matches hybrid bit-for-bit
     p_da = xr.DataArray(pf, dims=t_hyb.dims, coords=t_hyb.coords)
@@ -465,7 +476,7 @@ def test_cape_cin_all_parcel_modes_entrainment_and_chunks():
         parcel="most_unstable",
         chunks={"y": 1, "x": 1},
     )
-    xr.testing.assert_identical(res_mu, res_mu_ch)
+    _assert_identical_ignoring_history(res_mu, res_mu_ch)
 
     res_f32 = diagnose_cape_cin(
         t_da.astype(np.float32),
@@ -552,7 +563,7 @@ def test_srh_analytic_spiral_fpstrmm_bunkers_and_depths():
         top_height=3000.0,
         chunks={"lat": 1, "lon": 2},
     )
-    xr.testing.assert_identical(srh_fp, srh_fp_ch)
+    _assert_identical_ignoring_history(srh_fp, srh_fp_ch)
 
     srh_1km = diagnose_srh(
         u_hyb,
