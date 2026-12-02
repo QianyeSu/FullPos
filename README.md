@@ -51,13 +51,16 @@
 <a id="architecture"></a>
 ## Architecture
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-pipeline-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-pipeline.svg" />
-    <img src="docs/assets/architecture-pipeline.svg" alt="Pure-Rust OpenIFS CY49R1 post-processing pipeline" width="100%" />
-  </picture>
-</p>
+```mermaid
+flowchart LR
+    PY["Python API (xarray / NumPy / cfgrib)"] --> RS["fullpos._fullpos_rs (PyO3, GIL-free)"]
+    RS --> H["fullpos-horizontal (SUHOW, FPINT, WENO, Masks, Projections)"]
+    RS --> S["fullpos-spectral (SUGAW/SULEG, faer DGEMM, realfft, FPFILTER, FPUV2KP)"]
+    RS --> V["fullpos-vertical (APACHE/LESCALE, PP-chain, CAPE/CIN, SRH, PPTHPW)"]
+    H --> C["fullpos-core (CY49R1 YOMCST/YOMSTA, FullposFloat, GaussianGridSpec)"]
+    S --> C
+    V --> C
+```
 
 ```text
 rust/
@@ -78,76 +81,36 @@ legacy/                Archived Meson/C/Fortran glue (differential oracle only; 
 <a id="verified-performance-memory--parity"></a>
 ## Verified Performance, Memory &amp; Parity
 
-Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N320` 542,080 columns → `F480` / 37 pressure levels) on a 40-core `x86_64` Linux HPC compute node (`glibc 2.17`, `RAYON_NUM_THREADS=28`, `OMP_NUM_THREADS=28`, fresh subprocesses, kernel `VmHWM`).
+Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N320` 542,080 columns → `F480` / 37 pressure levels) on a 40-core `x86_64` Linux HPC compute node (`glibc 2.17`, `RAYON_NUM_THREADS=28`, `OMP_NUM_THREADS=28`, fresh subprocesses, kernel `VmHWM`). Full raw numerical tables are archived in [`VALIDATION.md`](VALIDATION.md).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks.svg" />
-    <img src="docs/assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time and peak memory" width="100%" />
+    <img src="docs/assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time, peak memory, and parity" width="100%" />
   </picture>
 </p>
 
-### Pure-Rust vs Legacy Fortran / `ecTrans` (137-Level ERA5)
-
-| Benchmark Workload | Accuracy vs Fortran (`max_abs` / `norm_rel`) | Wall Time: Fortran → Rust (Speedup) | Peak RSS `VmHWM`: Fortran → Rust |
-|---|---|---:|---:|
-| `horiz_q_mono_f64` (`N320→F480`, 137L `q`) | `7.04e-16` / `3.27e-14` | `27.09s → 0.283s` (**95.7×**) | `6,954 → 2,640 MiB` (**−62.0%**) |
-| `horiz_q_mono_f32` (`N320→F480`, native `f32`) | `9.31e-10` / `4.32e-8` | `19.82s → 0.240s` (**82.6×**) | `7,235 → 1,392 MiB` (**−80.8%**) |
-| `spec_t_f64` (`T639→F480`, 137L `t`) | `2.81e-12 K` / `9.00e-15` | `8.17s → 0.582s` (**14.0×**) | `7,472 → 3,434 MiB` (**−54.0%**) |
-| `spec_t_f32` (`T639→F480`, native `f32`) | `1.53e-5 K` / `4.88e-8` | `8.61s → 0.414s` (**20.8×**) | `7,687 → 2,315 MiB` (**−69.9%**) |
-| `spec_vordiv_f64` (`T639→F480`, 137L `u,v`) | `<= 9.52e-10` / `<= 5.47e-12` | `17.82s → 1.009s` (**17.7×**) | `14,129 → 5,942 MiB` (**−57.9%**) |
-| `spec_vordiv_f32` (`T639→F480`, native `f32`) | `<= 7.63e-6` / `<= 4.38e-8` | `19.35s → 0.937s` (**20.7×**) | `14,563 → 3,570 MiB` (**−75.5%**) |
-| `vert_apache_f64` (`542k×137L→37P`, `t,u,v,q`) | `u,v,q` **`0.0`** bit-exact; `t` `1.71e-13 K` | `49.53s → 0.728s` (**68.0×**) | `30,827 → 3,118 MiB` (**−89.9%**) |
-| `vert_apache_f32` (`542k×137L→37P`, native `f32`) | `t` `1.53e-5 K` / `<= 5.68e-8` | `50.70s → 0.685s` (**74.0×**) | `32,113 → 1,681 MiB` (**−94.8%**) |
-| `vert_targets_f64` (`542k×137L`, `P/θ/H/PV`) | `p_q,p_u,p_v,H,PV` **`0.0`** bit-exact | `85.53s → 1.609s` (**53.2×**, `PV` **293×**) | `13,879 → 3,682 MiB` (**−73.5%**) |
-
-### End-to-End 137-Level ERA5 Post-Processing Pipeline
-
-| Configuration | Warm Rate (Throughput) | Peak Memory | Processes |
-|---|---:|---:|---:|
-| **Pure-Rust (`workers=0`, `RAYON=28`)** | **`54.63 s/hr` (`1,582 h/day`)** | **`20.6 GiB` RSS** | **`1` (0 fork deadlocks)** |
-| Legacy Fortran (`workers=0`, `OMP=28`) | `113.32 s/hr` (`762 h/day`) → **2.26×** slower total (**6.34×** FullPos stages) | `23.9 GiB` RSS (**−13.9%**) | `1` |
-| Legacy Fortran (`workers=10`, `OMP=1`) | `63.84 s/hr` (`1,353 h/day`) → **1.17×** slower warm (**1.21×** total) | `32.5 GiB` `tree_PSS` (**−36.6%**) | `23` |
-
-<details>
-<summary><strong>Phase 5 Zero-Loss Kernel Timings &amp; Verification Gates</strong></summary>
-
-#### Additional Real 1979-01 ERA5 137-Level Kernels (`f64` / `f32`, 28 Threads)
-
-| Kernel (`N320 / F480 / T639 137L`) | Wall Time (`f64` / `f32`) | Phase 5 Zero-Loss Speedup | Peak `VmHWM` (`f64` / `f32`) |
-|---|---:|---:|---:|
-| `weno` (`LAITRI_WENO`, 137L `q`) | `1.085 s` / `1.084 s` | **3.66×** / **3.65×** | `2,637` / `1,390 MiB` |
-| `cubic_qm` (`LAITRI_QM`, 137L `q`) | `0.247 s` / `0.172 s` | **2.02×** / **2.85×** | `2,637` / `1,390 MiB` |
-| `ppvvel` (`542k×137L→37P` ω) | `0.148 s` / `0.116 s` | **2.30×** / **2.50×** | `937` / `445 MiB` |
-| `ppgeop` (`542k×137L→37P` moist Φ) | `0.568 s` / `0.523 s` | **1.25×** / **1.22×** | `1,508` / `733 MiB` |
-| `ppthpw` (`542k×137L` θ<sub>w</sub>) | `4.893 s` / `4.838 s` | **1.40×** / **1.41×** | `1,789` / `938 MiB` |
-| `spectral_filter_fused` (`F480/T639`) | `0.927 s` / `0.893 s` | **1.31×** / **1.29×** | `5,074` / `3,135 MiB` |
-| `helmholtz_decomposition` (6 outputs) | `14.771 s` / `9.207 s` | `1.08×` / **1.31×** | `20,917` / `12,830 MiB` (`recon <= 9.6e-13`) |
-| `sbcape` (`FPCINCAPE` / `FPCICA`) | `3.805 s` / `3.765 s` | **1.07×** / **1.04×** | `1,504` / `677 MiB` |
-| `srh` (`FPSTRMM` + `FPSRH`) | `0.20 s` / `0.25 s` | — | `2,641` / `1,235 MiB` |
-| `spectral_norms` (`SPECNORM` `vo,d,t`) | `0.08 s` / `0.03 s` | — | `1,584` / `736 MiB` |
-
-#### Automated Verification Gates
-
-- **Rust workspace `--release` unit tests (`-D warnings`)**: **87 / 87 PASS**, `0` warnings (`5 core + 28 horizontal + 24 spectral + 30 vertical`).
-- **Python test suite (`pytest --noconftest tests/`)**: **262 passed, 0 failed** (`12` local-fixture tests skipped).
-- **CY49R1 Fortran / `ecTrans` differential parity**: **375 / 375 PASS** (`270` golden arrays + `22` Phase 3 + `83` Phase 4 unmodified `gfortran` checks, `0` outliers).
-- **Binary wheel audit**: `2.350 MiB` compressed (`8.004 MiB` uncompressed), `70` PyO3 exports, zero `libgfortran` / `libopenblas` / `libfftw` / `libtrans` / `libfiat` / `libmpi` dynamic linkage.
-
-</details>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pipeline-and-kernels-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/pipeline-and-kernels.svg" />
+    <img src="docs/assets/pipeline-and-kernels.svg" alt="FullPos end-to-end ERA5 137L pipeline throughput, Phase 5 zero-loss kernels, and verification gates" width="100%" />
+  </picture>
+</p>
 
 ---
 
 <a id="capabilities"></a>
 ## Capabilities
 
-| Domain | CY49R1 Algorithms &amp; Kernels | Key Python APIs |
-|---|---|---|
-| **Horizontal &amp; Surface** | `FPINT4`, `FPINT12`, `LDMONO`, `LAITRI_QM`, `LAITRI_WENO`, `FPAVG`, `FPNEAR`, `SUHOWLSM`/`FPINT4X` masked coastal interpolation, `SLEXTPOL` across-pole extension, `FPCORPHY`, `FPCLIPHY`, `FPACHMT`, `FPGEO`/`FPTENSOR` rotation | `horizontal_interpolate`, `masked_surface_interpolate`, `fpint4x_kernel`, `correct_surface_orography`, `clip_physical_fields`, `diagnose_surface_achmt`, `rotate_vector_field`, `rotate_tensor_field`, `rotate_winds_to_grid` |
-| **Spectral &amp; Filtering** | `ecTrans` Legendre (`SUGAW`/`SULEG`/`SUPOL`) + FFT transforms, wind synthesis, `FPFILTER` fused filtering, Schmidt conformal `DILAT_CALC` stretching, `FPUV2KP`, Helmholtz `(ψ, χ)`, `SPECNORM` | `regrid`, `Regridder`, `spectral_fit`, `spectral_synthesis`, `spectral_wind_synthesis`, `spectral_vordiv`, `helmholtz_decomposition`, `fpuv2kp`, `spectral_norms`, `spectral_filter`, `spectral_filter_fused`, `StretchedSpectralFilter`, `stretched_map_factor` |
-| **Vertical &amp; Severe Weather** | `APACHE` + `LESCALE`, `CDCONF='M'` identity, `PPGEOP`, `PPPMER`/`CTSTAR`, `GPRH`, `SEAPRE`, `TROPLEV`, `PPVVEL`, `PPTHPW`, `FPCINCAPE`/`FPCICA`, `FPSRH`/`FPSTRMM` | `vertical_interpolate`, `diagnose_geopotential`, `diagnose_msl`, `diagnose_relative_humidity`, `diagnose_seapre`, `diagnose_tropopause`, `diagnose_vertical_velocity`, `diagnose_wet_bulb_potential_temperature`, `diagnose_cape_cin`, `diagnose_srh` |
-| **Grids &amp; I/O** | Regular Gaussian (`F<N>`), Octahedral/Classic Reduced Gaussian (`O<N>`, `N<N>`), Regular Lat/Lon (`LL`), Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat/Lon, GRIB2 export | `regular_latlon_grid`, `lambert_conformal_grid`, `mercator_grid`, `polar_stereographic_grid`, `rotated_latlon_grid`, `land_sea_mask_to_grid`, `to_grib`, `backend_info`, `doctor`, `capabilities` |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capabilities-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/capabilities.svg" />
+    <img src="docs/assets/capabilities.svg" alt="FullPos CY49R1 capabilities across horizontal, spectral, vertical, and grid domains" width="100%" />
+  </picture>
+</p>
 
 ---
 

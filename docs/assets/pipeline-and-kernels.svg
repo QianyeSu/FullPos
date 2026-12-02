@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="372" viewBox="0 0 900 372" role="img" aria-label="FullPos end-to-end ERA5 137L pipeline throughput, Phase 5 zero-loss kernels, and verification gates">
+  <title>End-to-End ERA5 Pipeline &amp; Phase 5 Zero-Loss Kernels</title>
+
+  <!-- Outer architectural paper plate (Light) -->
+  <rect x="0.5" y="0.5" width="899" height="371" fill="#faf9f7" stroke="#101014" stroke-opacity="0.16" stroke-width="1"/>
+
+  <!-- Quiet center vertical divider & footer divider -->
+  <line x1="450" y1="22" x2="450" y2="326" stroke="#101014" stroke-opacity="0.14" stroke-width="1"/>
+  <line x1="28" y1="338" x2="872" y2="338" stroke="#101014" stroke-opacity="0.12" stroke-width="1"/>
+
+  <!-- ==================== LEFT: End-to-End Pipeline + Verification Gates ==================== -->
+  <text x="28" y="34" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.01em" fill="#101014">End-to-End ERA5 137L Pipeline (s/hr)</text>
+
+  <!-- Gridlines: 0–120 s/hr across x=28..298 (2.25 px/(s/hr)) -->
+  <line x1="28" y1="52" x2="28" y2="232" stroke="#101014" stroke-opacity="0.18" stroke-width="1"/>
+  <line x1="118" y1="52" x2="118" y2="232" stroke="#101014" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+  <line x1="208" y1="52" x2="208" y2="232" stroke="#101014" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+  <line x1="298" y1="52" x2="298" y2="232" stroke="#101014" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
+
+  <!-- Bar 1: Pure-Rust 1 proc -->
+  <text x="28" y="64" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">Pure-Rust · 1 proc (RAYON=28)</text>
+  <text x="422" y="64" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">1,582 h/day</text>
+  <rect x="28" y="72" width="122.9" height="10" fill="#0d4f8b"/>
+  <text x="158" y="81" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" font-weight="700" fill="#0d4f8b">54.6 s/hr</text>
+  <text x="28" y="96" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.54">20.6 GiB RSS · 0 fork deadlocks</text>
+
+  <!-- Bar 2: Fortran 10 workers (23 procs) -->
+  <text x="28" y="124" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">Fortran · 10 workers (23 procs)</text>
+  <text x="422" y="124" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">Rust −36.6% RAM</text>
+  <rect x="28" y="132" width="143.6" height="10" fill="#9ca3af"/>
+  <text x="179" y="141" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.62">63.8 s/hr</text>
+  <text x="28" y="156" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.54">1,353 h/day · 32.5 GiB tree_PSS</text>
+
+  <!-- Bar 3: Fortran 1 proc -->
+  <text x="28" y="184" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">Fortran · 1 proc (OMP=28)</text>
+  <text x="422" y="184" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">Rust 2.26× faster</text>
+  <rect x="28" y="192" width="254.9" height="10" fill="#b8b6b0"/>
+  <text x="290" y="201" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.62">113.3 s/hr</text>
+  <text x="28" y="216" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.54">762 h/day · 23.9 GiB RSS · 6.34× FullPos</text>
+
+  <!-- X-axis ticks -->
+  <text x="28" y="245" text-anchor="middle" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.45">0</text>
+  <text x="118" y="245" text-anchor="middle" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.45">40</text>
+  <text x="208" y="245" text-anchor="middle" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.45">80</text>
+  <text x="298" y="245" text-anchor="middle" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.45">120 s/hr</text>
+
+  <!-- Verification Gates Card -->
+  <rect x="28" y="260" width="394" height="64" rx="5" fill="#f3f4f6" stroke="#101014" stroke-opacity="0.10" stroke-width="1"/>
+  <text x="40" y="277" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" font-weight="700" fill="#0d4f8b">VERIFICATION GATES</text>
+  <circle cx="44" cy="293" r="3" fill="#0d9488"/>
+  <text x="53" y="296" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.78">87/87 Rust Release Tests</text>
+  <circle cx="234" cy="293" r="3" fill="#0d9488"/>
+  <text x="243" y="296" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.78">262/262 Pytest Suite Pass</text>
+  <circle cx="44" cy="311" r="3" fill="#0d9488"/>
+  <text x="53" y="314" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.78">375/375 CY49R1 Parity</text>
+  <circle cx="234" cy="311" r="3" fill="#0d9488"/>
+  <text x="243" y="314" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.78">2.35 MiB · 0 Fortran/BLAS</text>
+
+  <!-- ==================== RIGHT: Phase 5 Zero-Loss Kernels ==================== -->
+  <text x="478" y="34" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.01em" fill="#101014">Phase 5 Zero-Loss Kernels (ERA5 137L)</text>
+  <text x="872" y="33" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9.5" fill="#101014" fill-opacity="0.52">f64 / f32 · gain</text>
+
+  <!-- 8 alternating kernel rows: y=54..304 (31px pitch) -->
+  <rect x="474" y="52" width="402" height="27" rx="3" fill="#101014" fill-opacity="0.04"/>
+  <text x="482" y="69" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="600" fill="#101014">weno <tspan fill-opacity="0.55" font-weight="400">(LAITRI_WENO q)</tspan></text>
+  <text x="802" y="69" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.65">1.09s / 1.08s</text>
+  <text x="868" y="69" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">3.66×</text>
+
+  <text x="482" y="100" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="600" fill="#101014">cubic_qm <tspan fill-opacity="0.55" font-weight="400">(LAITRI_QM q)</tspan></text>
+  <text x="802" y="100" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.65">0.25s / 0.17s</text>
+  <text x="868" y="100" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">2.85×</text>
+
+  <rect x="474" y="114" width="402" height="27" rx="3" fill="#101014" fill-opacity="0.04"/>
+  <text x="482" y="131" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="600" fill="#101014">ppvvel <tspan fill-opacity="0.55" font-weight="400">(542k×137L→37P ω)</tspan></text>
+  <text x="802" y="131" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.65">0.15s / 0.12s</text>
+  <text x="868" y="131" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">2.50×</text>
+
+  <text x="482" y="162" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="600" fill="#101014">ppthpw <tspan fill-opacity="0.55" font-weight="400">(542k×137L θw)</tspan></text>
+  <text x="802" y="162" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.65">4.89s / 4.84s</text>
+  <text x="868" y="162" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">1.41×</text>
+
+  <rect x="474" y="176" width="402" height="27" rx="3" fill="#101014" fill-opacity="0.04"/>
+  <text x="482" y="193" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="600" fill="#101014">spectral_filter_fused</text>
+  <text x="802" y="193" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.65">0.93s / 0.89s</text>
+  <text x="868" y="193" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">1.31×</text>
+
+  <text x="482" y="224" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="600" fill="#101014">helmholtz <tspan fill-opacity="0.55" font-weight="400">(6-out T639/F480)</tspan></text>
+  <text x="802" y="224" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.65">14.8s / 9.21s</text>
+  <text x="868" y="224" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">1.31×</text>
+
+  <rect x="474" y="238" width="402" height="27" rx="3" fill="#101014" fill-opacity="0.04"/>
+  <text x="482" y="255" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="600" fill="#101014">ppgeop <tspan fill-opacity="0.55" font-weight="400">(542k×137L→37P Φ)</tspan></text>
+  <text x="802" y="255" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.65">0.57s / 0.52s</text>
+  <text x="868" y="255" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0d9488">1.25×</text>
+
+  <text x="482" y="286" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10.5" font-weight="600" fill="#101014">sbcape · srh · specnorm</text>
+  <text x="802" y="286" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.65">3.81s · 0.20s · 0.03s</text>
+  <text x="868" y="286" text-anchor="end" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" font-weight="700" fill="#0d4f8b">0.0 exact</text>
+
+  <rect x="474" y="300" width="402" height="24" rx="3" fill="#0d4f8b" fill-opacity="0.06"/>
+  <text x="482" y="316" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" fill="#0d4f8b" font-weight="600">70 PyO3 exports · Peak RSS delta &lt;= +297 MiB (Helmholtz −69 MiB)</text>
+
+  <!-- Quiet footer -->
+  <text x="450" y="358" text-anchor="middle" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#101014" fill-opacity="0.52">Single-process Rayon eliminates libgomp fork deadlocks · Phase 5 keeps full f64 internal precision</text>
+</svg>
