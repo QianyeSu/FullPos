@@ -1,6 +1,6 @@
 # fullpos
 
-Atmospheric grid regridding and vertical post-processing for Python.
+Atmospheric post-processing for Python.
 
 ## Installation
 
