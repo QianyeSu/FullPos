@@ -201,10 +201,14 @@ jobs:
           SO=$(python -B -c 'import fullpos._fullpos_rs as m; info = m.backend_info(); assert info["backend"] == "rust" and info["standalone"] is True, info; print(m.__file__)')
           if [ "${{ runner.os }}" = "Linux" ]; then
             ldd "$SO"
-            ! ldd "$SO" | grep -E "libgfortran|libopenblas|libtrans|libfiat"
+            if ldd "$SO" | grep -E "libgfortran|libopenblas|libtrans|libfiat"; then
+              exit 1
+            fi
           elif [ "${{ runner.os }}" = "macOS" ]; then
             otool -L "$SO"
-            ! otool -L "$SO" | grep -E "libgfortran|libopenblas|libtrans|libfiat"
+            if otool -L "$SO" | grep -E "libgfortran|libopenblas|libtrans|libfiat"; then
+              exit 1
+            fi
           fi
 
       - name: Run pytest suite

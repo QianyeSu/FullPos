@@ -498,7 +498,7 @@ jobs:
           set -euo pipefail
           mkdir -p release-dist
           cp dist-wheels/*.whl release-dist/
-          (cd release-dist && sha256sum *.whl > SHA256SUMS.txt)
+          (cd release-dist && sha256sum -- *.whl > SHA256SUMS.txt)
           cat release-dist/SHA256SUMS.txt
 
       - name: Upload binary wheels & SHA256SUMS.txt to GitHub Release
