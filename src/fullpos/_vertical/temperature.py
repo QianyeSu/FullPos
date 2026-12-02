@@ -38,12 +38,16 @@ def interpolate_to_temperature(
     surface_pressure=None,
     hybrid_coefficients=None,
     temperature=None,
+    orography_geopotential=None,
+    specific_humidity=None,
     keep_attrs: bool = True,
 ):
     """Interpolate fields to temperature surfaces with native FULLPOS code.
 
     Python only prepares xarray inputs and target pressures; the actual
-    interpolation is performed by the native FULLPOS/Fortran kernels.
+    interpolation is performed by the native FULLPOS kernels. Dataset inputs
+    may also request derived POS variables ``"z"``/``"gh"`` (via ``PPGEOP``)
+    and ``"r"``/``"rh"`` (via ``GPRH`` + ``PPQ``).
     """
     request = prepare_temperature_request(
         values,
@@ -53,12 +57,29 @@ def interpolate_to_temperature(
         surface_pressure=surface_pressure,
         hybrid_coefficients=hybrid_coefficients,
         temperature=temperature,
+        orography_geopotential=orography_geopotential,
     )
     if isinstance(values, xr.Dataset):
+        from .diagnostics import (
+            _compute_derived_geopotential_column_target,
+            _compute_derived_rh_model_levels,
+            _derived_var_names,
+            _finalize_derived_rh_output,
+            _resolve_derived_humidity,
+            _resolve_derived_orography,
+        )
+
         selected = request.variables or tuple(values.data_vars)
+        derived = _derived_var_names(
+            values,
+            selected,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
+        )
+        source_selected = tuple(name for name in selected if name not in derived)
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if "u" in selected and "v" in selected:
+        if "u" in source_selected and "v" in source_selected:
             u_out, v_out = _interpolate_wind_pair(
                 values["u"],
                 values["v"],
@@ -69,8 +90,81 @@ def interpolate_to_temperature(
             outputs["u"] = u_out
             outputs["v"] = v_out
             used.update(("u", "v"))
+
+        rh_interp_cache: xr.DataArray | None = None
         for name in selected:
             if name in used:
+                continue
+            if name in derived:
+                if name in {"z", "gh"}:
+                    orog = _resolve_derived_orography(
+                        values,
+                        request.temperature,
+                        orography_geopotential=orography_geopotential,
+                        hybrid_dim=request.hybrid_dim,
+                    )
+                    hum = _resolve_derived_humidity(
+                        values,
+                        request.temperature,
+                        specific_humidity=specific_humidity,
+                        chunks=chunks,
+                        required=False,
+                    )
+                    outputs[name] = _compute_derived_geopotential_column_target(
+                        temperature=request.temperature,
+                        specific_humidity=hum,
+                        surface_pressure=request.surface_pressure,
+                        orography_geopotential=orog,
+                        ak=request.ak,
+                        bk=request.bk,
+                        hybrid_dim=request.hybrid_dim,
+                        target_dim="temperature",
+                        target_name="temperature",
+                        levels=request.levels,
+                        target_pressures_fn=lambda _sel, t_b, ps_b, _q, _o: _temperature_target_pressures(
+                            t_b, request=request, ps_block=ps_b
+                        ),
+                        chunks=chunks,
+                        height=(name == "gh"),
+                        var_name=name,
+                        keep_attrs=keep_attrs,
+                    )
+                else:
+                    if rh_interp_cache is None:
+                        add_native_runtime_dir()
+                        from fullpos import _vertical_native
+
+                        hum = _resolve_derived_humidity(
+                            values,
+                            request.temperature,
+                            specific_humidity=specific_humidity,
+                            chunks=chunks,
+                            required=True,
+                        )
+                        assert hum is not None
+                        rh_ml = _compute_derived_rh_model_levels(
+                            temperature=request.temperature,
+                            specific_humidity=hum,
+                            surface_pressure=request.surface_pressure,
+                            ak=request.ak,
+                            bk=request.bk,
+                            hybrid_dim=request.hybrid_dim,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                        )
+                        rh_interp_cache = _apply_native_scalar_kernel(
+                            rh_ml,
+                            request=request,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                            kernel=_vertical_native.column_pressure_ppq,
+                        )
+                    outputs[name] = _finalize_derived_rh_output(
+                        rh_interp_cache,
+                        var_name=name,
+                        native_path="GPRH + PPLTW/FPPS + PPINIT/PPFLEV/PPQ",
+                    )
+                used.add(name)
                 continue
             outputs[name] = _interpolate_data_array(
                 values[name],
@@ -104,6 +198,7 @@ def prepare_temperature_request(
     surface_pressure=None,
     hybrid_coefficients=None,
     temperature=None,
+    orography_geopotential=None,
 ) -> TemperatureRequest:
     """Validate and normalize a temperature-surface request for native FULLPOS.
 
@@ -111,7 +206,12 @@ def prepare_temperature_request(
     FULLPOS pressure lookup and interpolation kernels.
     """
     normalized_levels = _normalize_temperature_levels(levels)
-    reference, selected = _validate_theta_request(values, variables=variables, chunks=chunks)
+    reference, selected = _validate_theta_request(
+        values,
+        variables=variables,
+        chunks=chunks,
+        allow_surface_z_override=(orography_geopotential is not None),
+    )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
     ak, bk = _resolve_hybrid_coefficients(reference, hybrid_coefficients=hybrid_coefficients)

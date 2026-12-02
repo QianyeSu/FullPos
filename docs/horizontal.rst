@@ -1,136 +1,59 @@
 Horizontal Interpolation
 ========================
 
-Backend Policy
+Backend Architecture
+--------------------
+
+Horizontal interpolation runs on the standalone Pure-Rust OpenIFS CY49R1 engine
+in ``fullpos-horizontal`` (exposed via ``fullpos._fullpos_rs`` and the
+``fullpos._ectrans`` compatibility shim). There is no Python fallback and zero
+external Fortran/C runtime dependencies.
+
+Native OpenIFS CY49R1 kernel coverage:
+
+* ``bilinear``: ``SUHOW1``/``SUHOW2`` stencil address & weight setup + ``FPINT4``.
+* ``quadratic12``: ``SUHOW1``/``SUHOW2`` stencil address & weight setup + ``FPINT12``.
+* ``quadratic12_monotonic`` (or ``method="quadratic12", shape_preserving=True``):
+  OpenIFS ``FPINT12`` ``LDMONO`` 4-point enclosing stencil monotonicity clamp
+  (recommended for bounded positive scalars such as specific humidity ``q`` and
+  ``tcwv``).
+* ``nearest``: ``SUHOX1`` halo address setup + ``FPNEAR``.
+* ``average``: ``SUHOX1`` halo address setup + ``FPAVG``.
+
+Performance, Precision & Memory Design
+--------------------------------------
+
+* **Native ``float32`` and ``float64`` streaming**: zero-copy NumPy input borrows
+  stream directly into a single output buffer in the requested precision without
+  allocating duplicate ``f64`` 3D copies.
+* **Compact bounded LRU plan cache**: ``SUHOW1``/``SUHOW2``/``SUHOX1`` weights
+  and ``u32`` stencil indices are computed once per grid pair and reused across
+  all 137 model levels and timesteps (evictable via ``clear_caches()``).
+* **Native polar guard-row handling**: polar rows outside ``[src_lats[2], src_lats[-3]]``
+  are resolved directly in Rust in the same pass, eliminating legacy Python polar
+  fallback loops and duplicate full-grid buffers.
+* **Memory-safe halo poles & clean masked columns**: fixes legacy Fortran
+  ``SUHOX1`` ``kdgsa=1`` North Pole out-of-bounds stack reads and legacy C
+  uninitialized ``PyArray_EMPTY`` heap memory on ``ldmask == 1`` columns.
+* **Verified ERA5 1979-01 137L ``N320 -> F480`` ``q`` monotonic benchmark
+  (``compute13``, 28 threads)**:
+
+  * ``f64``: ``24.89 s -> 0.509 s`` cold (**48.9x**), ``27.09 s -> 0.388 s`` warm
+    (**69.9x**); peak RSS ``6,953.5 -> 2,631.0 MiB`` (**-62.2%**);
+    ``max_abs = 7.04e-16`` vs production Fortran.
+  * ``f32``: ``19.79 s -> 0.534 s`` cold (**37.0x**), ``19.82 s -> 0.381 s`` warm
+    (**52.0x**); peak RSS ``7,234.8 -> 1,385.3 MiB`` (**-80.9%**);
+    ``max_abs = 9.31e-10`` (``norm_rel = 4.32e-8``).
+
+Usage Examples
 --------------
 
-The public horizontal interpolation API is reserved for native OpenIFS/FULLPOS
-components. There is no public Python regular-lat/lon fallback.
-
-Current native coverage:
-
-* ``bilinear`` uses ``SUHOW1/SUHOW2`` address and weight generation plus
-  ``FPINT4``.
-* ``quadratic12`` uses ``SUHOW1/SUHOW2`` address and weight generation plus
-  ``FPINT12``.
-* ``nearest`` uses ``SUHOX1`` halo address generation plus ``FPNEAR``.
-* ``average`` uses ``SUHOX1`` halo address generation plus ``FPAVG``.
-
-For ``quadratic12``, the user-level API also exposes the native
-``FPINT12`` monotonic clamp through ``shape_preserving=True``.
-The explicit alias ``method="quadratic12_monotonic"`` is equivalent.
-This is the preferred horizontal path for bounded positive scalar fields such
-as specific humidity ``q`` and total column water vapour ``tcwv`` when spectral
-ringing must be avoided.
-
-Supported User-Level Input
---------------------------
-
-The current user-level path supports:
-
-* Global regular-row fields where every latitude row has the same longitude
-  count. In practice this covers regular Gaussian ``N`` grids and regular
-  Gaussian fields decoded as ``(latitude, longitude)``.
-* Regular latitude/longitude ``LL`` targets for xarray inputs, including
-  ``LL1.0`` and ``LL0.25``. The output uses cell-center latitude coordinates,
-  and the wrapper stays on the native FULLPOS path.
-* Packed reduced Gaussian fields when ``source_pl`` or ``source_grid="O<N>"``
-  is supplied, or when xarray attributes contain ``GRIB_pl``.
-
-Reduced Gaussian input must be brought onto a regular-row grid with native
-spectral regridding before the user-level horizontal interpolation path is
-used. The packed reduced-Gaussian cases documented below are the direct native
-special cases.
-
-``LL`` is output-only in the current stable surface. It is not accepted as a
-``source_grid`` for ``regrid``.
-
-Example:
+xarray DataArray / Dataset Interpolation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: python
 
-   import numpy as np
-   import xarray as xr
    from fullpos import horizontal_interpolate
-
-   lats = np.linspace(89.0, -89.0, 8)
-   lons = np.linspace(0.0, 337.5, 16)
-   da = xr.DataArray(
-       np.ones((8, 16)),
-       dims=("latitude", "longitude"),
-       coords={"latitude": lats, "longitude": lons},
-   )
-   target_lats_1d = np.linspace(89.0, -89.0, 181)
-   target_lons_1d = np.linspace(0.0, 359.0, 360)
-   target_lons, target_lats = np.meshgrid(target_lons_1d, target_lats_1d)
-
-   out = horizontal_interpolate(
-       da,
-       target_lats=target_lats,
-       target_lons=target_lons,
-       method="bilinear",
-       chunks={"time": 1, "hybrid": 10},
-   )
-
-If the input is plain NumPy data, wrap it in an ``xarray.DataArray`` with
-``latitude`` and ``longitude`` coordinates before calling the public API.
-
-xarray DataArray Usage
-----------------------
-
-For xarray inputs, the API detects ``latitude`` and ``longitude`` dimensions.
-You can either pass explicit target coordinates or a regular Gaussian target
-grid such as ``F480``:
-
-.. code-block:: python
-
-   out = horizontal_interpolate(
-       da,
-       target_grid="F480",
-       method="quadratic12_monotonic",
-       chunks={"time": 1, "hybrid": 10},
-   )
-
-``shape_preserving=True`` or ``method="quadratic12_monotonic"`` is a direct wrapper around the original
-OpenIFS/FULLPOS ``LDMONO`` branch in ``FPINT12``. It is only valid for
-``method="quadratic12"``. It does not apply to spectral regridding.
-
-``chunks`` uses named xarray dimensions. It controls how leading dimensions are
-split before calling the native kernel. Each chunk is submitted as a native
-FULLPOS ``KFIELDS`` batch, so ``chunks={"hybrid": 137}`` processes all model
-levels in one geometry/weight setup when memory allows. Smaller chunks reduce
-peak memory at the cost of more native calls. ``chunks`` is not used for NumPy
-inputs.
-
-Packed Reduced Gaussian Usage
------------------------------
-
-Packed reduced input can be passed directly to the native horizontal path:
-
-.. code-block:: python
-
-   out = horizontal_interpolate(
-       packed_values,
-       source_grid="O96",
-       target_grid="F480",
-       method="quadratic12_monotonic",
-   )
-
-For xarray GRIB data, ``GRIB_pl`` is detected automatically:
-
-.. code-block:: python
-
-   out = horizontal_interpolate(
-       da,
-       target_grid="F480",
-       method="quadratic12_monotonic",
-       chunks={"time": 1, "hybrid": 10},
-   )
-
-For ERA5 water-vapour workflows this keeps the calculation on the native
-FULLPOS horizontal path:
-
-.. code-block:: python
 
    q_f480 = horizontal_interpolate(
        model_ds,
@@ -141,85 +64,28 @@ FULLPOS horizontal path:
        chunks={"time": 1, "hybrid": 137},
    )
 
-   tcwv_f480 = horizontal_interpolate(
-       surface_ds,
-       source_grid="O320",
-       target_grid="F480",
-       method="quadratic12_monotonic",
-       variables=["tcwv"],
-       chunks={"time": 1},
-   )
+Packed Reduced Gaussian Input
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The output has regular Gaussian ``latitude`` and ``longitude`` dimensions and
-updated ``GRIB_N``/``GRIB_gridType`` metadata. This path does not use spectral
-interpolation.
-
-Dataset Usage
--------------
-
-Datasets can be processed variable by variable:
+Packed octahedral (``O<N>``) and classic reduced Gaussian (``N<N>`` with
+``GRIB_pl`` / ``source_pl``) fields are interpolated directly on the native
+Rust path without spectral pre-regridding:
 
 .. code-block:: python
 
    out = horizontal_interpolate(
-       ds,
-       target_lats=target_lats,
-       target_lons=target_lons,
-       method="bilinear",
-       variables=["t", "u", "v"],
-       chunks={"time": 1, "hybrid": 10},
+       packed_values,
+       source_grid="O96",
+       target_grid="F480",
+       method="quadratic12_monotonic",
    )
 
-Variables without ``latitude`` and ``longitude`` dimensions are skipped by
-default when ``variables`` is not explicit.
-
-Reduced Gaussian Limits
------------------------
-
-Packed reduced input is supported for unmasked ``bilinear`` and
-``quadratic12`` interpolation through ``SUHOW1/SUHOW2`` plus
-``FPINT4``/``FPINT12``. It is also supported for unmasked ``nearest`` and
-``average`` interpolation through ``SUHOX1`` plus ``FPNEAR``/``FPAVG``.
-Mask-aware ``nearest`` and ``average`` are available through the native
-``FPNEAR``/``FPAVG`` halo path by passing ``source_mask``. ``bilinear`` and
-``quadratic12`` still use the unmasked ``FPINT4``/``FPINT12`` path.
-
-Nearest, Average, and Masks
----------------------------
-
-The native ``FPNEAR`` and ``FPAVG`` kernels are available through
-``method="nearest"`` and ``method="average"``:
+Nearest, Average, and Land/Sea Masks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: python
 
-   nearest = horizontal_interpolate(
-       da,
-       target_lats=target_lats,
-       target_lons=target_lons,
-       method="nearest",
-   )
-
-   averaged = horizontal_interpolate(
-       da,
-       target_lats=target_lats,
-       target_lons=target_lons,
-       method="average",
-       average_radius=1,
-   )
-
-``average_radius`` maps to FULLPOS ``KSLWIDE``. The default ``1`` uses a 2x2
-halo.
-
-For bitmap surface fields, pass a boolean ``source_mask``. ``True`` marks
-source points that can participate in interpolation. Points outside the mask
-and non-finite source values are converted to the native FULLPOS undefined
-value before ``FPAVG``/``FPNEAR`` is called; undefined native output is returned
-to Python as ``NaN``. A boolean ``target_mask`` can also be passed to force
-invalid target points, for example SST over land, to ``NaN``:
-
-.. code-block:: python
-
-   from fullpos import horizontal_interpolate, land_sea_mask_to_grid
+   from fullpos import horizontal_interpolate, land_sea_mask_to_grid, masked_surface_interpolate
 
    source_sea = land_sea_mask_to_grid(lsm, target_grid="O96", kind="sea")
    target_sea = land_sea_mask_to_grid(lsm, target_grid="F160", kind="sea")
@@ -234,18 +100,6 @@ invalid target points, for example SST over land, to ``NaN``:
        chunks={"time": 1},
    )
 
-``land_sea_mask_to_grid`` samples a regular latitude/longitude land-sea mask
-to an ``O``/``F``/``N`` Gaussian grid for mask preparation. ERA5 land-sea mask
-convention is ``0`` over sea and ``1`` over land; ``kind="sea"`` uses
-``lsm < 0.5``.
-
-The convenience wrapper prepares both source and target masks, then dispatches
-the field itself through native FULLPOS:
-
-.. code-block:: python
-
-   from fullpos import masked_surface_interpolate
-
    sst_f480 = masked_surface_interpolate(
        sst,
        land_sea_mask=lsm,
@@ -256,6 +110,24 @@ the field itself through native FULLPOS:
        chunks={"time": 1},
    )
 
-Land points in the returned SST field are ``NaN``. This wrapper currently uses
-the native ``FPAVG``/``FPNEAR`` mask-aware halo path. The separate native
-FULLPOS physical 4/12-point land/sea weighting path remains future work.
+Phase 3A & 3B — Masked Surface/SST (``SUHOWLSM``/``FPINT4X``) & Regular Lat/Lon (``LL``) Sources
+------------------------------------------------------------------------------------------------
+
+* **Native Masked Interpolation Across All Methods**: ``horizontal_interpolate``,
+  ``masked_surface_interpolate``, and ``masked_regrid_*`` support
+  ``source_mask``, ``target_mask``, NaN bitmaps, ``missing_value``, and coastal
+  ``fallback_radius`` across ``bilinear`` (16-pattern ``FPINT4X`` /
+  ``SUHOWLSM``), ``quadratic12`` (adaptive-degree Lagrange ``SUHOWLSM``),
+  ``quadratic12_monotonic``, ``average``, and ``nearest`` with zero land bleed.
+  Low-level PyO3/Python entry points: ``fpint4x_kernel``,
+  ``horizontal_masked_regular_kernel``,
+  ``horizontal_masked_regular_kernel_batch``.
+* **Regular Lat/Lon (``LL``) Sources & Unified Native ``reduced_gg``**:
+  ``LL1.0``, ``LL0.25``, ``LL2.0x5.0``, and custom ``RegularLatLonGrid`` grids
+  are supported as both ``source_grid`` and ``target_grid`` in ``regrid``,
+  ``regrid_values``, and ``horizontal_interpolate`` (handling ascending or
+  descending latitudes, ``0..360`` or ``-180..180`` longitudes, cyclic 360°
+  seam trimming, and ``SLEXTPOL`` across-pole virtual rows natively in Rust).
+  Grid helpers exported at top level: ``RegularLatLonGrid``,
+  ``regular_latlon_grid``, ``parse_regular_latlon_grid``,
+  ``is_regular_latlon_grid``, ``grid_latitudes``, ``grid_longitudes``.

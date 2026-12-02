@@ -15,15 +15,17 @@ pub mod targets;
 
 pub use apache::{apache, apache_column_pressure_tuvq, lescale, ApacheTuvqResult};
 pub use hydrostatic::{
-    diagnose_potential_vorticity, gpgeo, gphpre, gphpre_with_laprxpk, gppvo, gppvo_with_gradients,
-    gprcp, gprcp_kappa, gptet, GeopotentialProfile, HalfFullPressures, MoistThermoProfile,
+    diagnose_potential_vorticity, foealfa, gpgeo, gphpre, gphpre_with_laprxpk, gppvo,
+    gppvo_with_gradients, gprcp, gprcp_kappa, gprh, gprh_hybrid, gptet,
+    saturation_vapor_pressure, GeopotentialProfile, HalfFullPressures, MoistThermoProfile,
     PotentialVorticityDiagnostics,
 };
 pub use pp_chain::{
-    column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv, hybrid_pressure_ppq,
-    hybrid_pressure_ppt, hybrid_pressure_ppuv, isrchflt, pp2dint, ppflev, ppgeop, ppinit, ppintp,
-    ppitpq, pppmer, ppq, ppsta, ppsta_full, ppt, ppt_old, ppuv, pressure_ppq, pressure_ppt,
-    pressure_ppuv, PpInitState, PpLevelBrackets,
+    column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv,
+    ctstar_point, diagnose_msl, hybrid_pressure_ppq, hybrid_pressure_ppt, hybrid_pressure_ppuv,
+    isrchflt, pp2dint, ppflev, ppgeop, ppinit, ppintp, ppitpq, pppmer, pppmer_batch, ppq, ppsta,
+    ppsta_full, ppt, ppt_old, ppuv, pressure_ppgeop, pressure_ppq, pressure_ppt, pressure_ppuv,
+    PpInitState, PpLevelBrackets,
 };
 pub use targets::{
     eta_pressures, fpps, fpps_raw, fpview, fpview_weights, height_above_orography_pressures,

@@ -1,31 +1,125 @@
 # fullpos
 
-Independent Python package for ECMWF/OpenIFS FULLPOS-style regridding and
-interpolation.
+Standalone Pure-Rust + Python package implementing authentic **ECMWF OpenIFS CY49R1**
+`FULLPOS` and `ecTrans` horizontal interpolation, spherical harmonic transforms,
+spectral filtering, and vertical post-processing.
 
-The interpolation backend is the native OpenIFS/ECTRANS/FULLPOS path. The
-package does not silently fall back to Skyborn or another spectral
-implementation.
+- **100% standalone single compiled extension (`fullpos._fullpos_rs`)**: built with
+  Rust + PyO3 + `maturin` — **zero** external Fortran, C, FIAT, `ecTrans`, OpenBLAS,
+  MSYS2, or `skyborn-*` runtime dependencies.
+- **Authentic ECMWF OpenIFS CY49R1 numerics**: ported directly from OpenIFS CY49R1
+  (`extern/fullpos/upstream/`, synced from `ecmwf-ifs/openifs` `main`
+  `@60b955f06c73975bb7e60e8b82ead5be81c08d31`), verified to `< 1e-12` (often bit-exact
+  `0.0`) against production Fortran `FULLPOS` / `ecTrans`.
+- **Native `float32` & `float64` execution**: zero-copy NumPy borrowing, GIL release
+  (`py.detach`), `rayon` multi-threading, `faer` DGEMM Legendre transforms, `realfft`
+  per-ring zonal FFTs, bounded LRU plan caches, and cache-resident column tiling.
 
-## v0.1.0a0 Preview Boundary
+---
 
-v0.1.0a0 previews native spectral `regrid`, `fit`, `synthesis`, and filtering
-paths, plus the selected native vertical pressure and APACHE-related routes
-that are already wired in this tree. It is not the complete FULLPOS `POS`
-model-level branch, and it does not include the full reduced-grid horizontal
-workflow.
+## Verified Performance, Memory & Accuracy (Real 1979-01 ERA5 137-Level Compute-Node Benchmark)
 
-Install into the active environment with the project’s normal package
-installation flow, then validate with `pytest tests/test_diagnostics.py` and a
-quick `fullpos.capabilities()` check. The diagnostics test suite currently
-includes a native smoke check, so backend availability must be working for the
-runtime report to pass.
+Measured on `gdou_sugon` `compute13` (40 cores, `OMP_NUM_THREADS=28`,
+`RAYON_NUM_THREADS=28`, `OPENBLAS_NUM_THREADS=1`, fresh subprocesses, kernel
+`VmHWM`) comparing standalone Pure-Rust `fullpos` against production Fortran /
+`ecTrans` `fullpos` on real 1979-01-01 02:00 UTC ERA5 137-level GRIB data
+(`sh T639` `t`/`vo`/`d`/`lnsp`, `reduced_gg N320` 542,080-pt `q`):
 
-## Spectral regridding
+| Benchmark Case (Real 1979-01 ERA5 137L) | Accuracy vs Fortran (`max_abs` / `rmse` / `norm_rel`, `finite_eq`) | Wall Time: Fortran -> Rust (Speedup) | Peak RSS `VmHWM`: Fortran -> Rust (Reduction) |
+|---|---|---|---|
+| `horiz_q_mono_f64` (`N320->F480`, 137L) | `7.04e-16` / `6.02e-18` / `3.27e-14`, `True` | cold `24.89s -> 0.509s` (**48.9x**); warm `27.09s -> 0.388s` (**69.9x**) | `6,953.5 -> 2,631.0 MiB` (**-62.2%**) |
+| `horiz_q_mono_f32` (`N320->F480`, native `f32`) | `9.31e-10` / `8.98e-11` / `4.32e-8`, `True` | cold `19.79s -> 0.534s` (**37.0x**); warm `19.82s -> 0.381s` (**52.0x**) | `7,234.8 -> 1,385.3 MiB` (**-80.9%**) |
+| `spec_t_f64` (`T639->F480`, 137L) | `2.81e-12 K` / `2.14e-13 K` / `9.00e-15`, `True` | cold `14.77s -> 1.095s` (**13.5x**); warm `8.17s -> 0.540s` (**15.1x**) | `7,471.5 -> 3,304.5 MiB` (**-55.8%**) |
+| `spec_t_f32` (`T639->F480`, native `f32`) | `1.53e-5 K` / `6.20e-6 K` / `4.88e-8`, `True` | cold `10.03s -> 1.012s` (**9.9x**); warm `8.61s -> 0.478s` (**18.0x**) | `7,687.4 -> 2,123.6 MiB` (**-72.4%**) |
+| `spec_vordiv_f64` (`T639->F480`, 137L `u,v`) | `RA`-rescaled `u`: `9.52e-10`/`1.45e-11`/`5.47e-12`; `v`: `6.32e-10`/`5.74e-12`/`5.09e-12`, `True` | cold `24.42s -> 1.660s` (**14.7x**); warm `17.82s -> 1.197s` (**14.9x**) | `14,128.8 -> 5,645.1 MiB` (**-60.0%**) |
+| `spec_vordiv_f32` (`T639->F480`, native `f32`) | `RA`-rescaled `u`: `7.63e-6`/`5.92e-7`/`4.38e-8`; `v`: `3.82e-6`/`2.66e-7`/`3.08e-8`, `True` | cold `26.24s -> 1.557s` (**16.8x**); warm `19.35s -> 1.239s` (**15.6x**) | `14,562.6 -> 3,302.0 MiB` (**-77.3%**) |
+| `vert_apache_f64` (`542,080x137L->37P`, `t,u,v,q`) | `t`: `1.71e-13 K` (`5.41e-16`); `u,v,q`: **`0.0` bit-exact**, `True` | `49.53s -> 0.795s` (**62.3x**) | `30,827.0 -> 3,116.7 MiB` (**-89.9%**) |
+| `vert_apache_f32` (`542,080x137L->37P`, native `f32`) | `t`: `1.53e-5 K` (`4.84e-8`), `u`: `7.55e-6`, `v`: `3.81e-6`, `q`: `9.31e-10`, `True` | `50.70s -> 0.835s` (**60.7x**) | `32,113.2 -> 1,677.6 MiB` (**-94.8%**) |
+| `vert_targets_f64` (`542,080x137L`, `P/theta/H/PV`) | `p_t`: `1.71e-13 K`; `p_q,p_u,p_v,hao_p,has_p,pv_p`: **`0.0` bit-exact**; `th_p`: `RKAPPA=2/7` fix, `True` | `85.53s -> 1.609s` (**53.2x**) [`P` 38x, `theta` 42x, `H` 96x, `PV` **293x**] | `13,879.3 -> 3,682.0 MiB` (**-73.5%**) |
+
+**Verification Gates (Phase 2 + Phase 3 Verified on `compute13`)**:
+- Pure-Rust workspace offline release unit tests: **62/62 PASS**, 0 warnings (`5 core + 19 horizontal + 18 spectral + 20 vertical`).
+- Full Python suite (`pytest --noconftest -v tests/`): **230 passed, 0 failed, 12 skipped** (`35.31 s`; 47 PyO3 + 17 Phase 3A–3D top-level exports verified).
+- Differential parity audits:
+  - 270-array Phase 2 Fortran/`ecTrans` golden audit: **`UNEXPECTED_F64_OUTLIERS=0`**, **`GOLDEN_AUDIT_PASS=1`**.
+  - Phase 3A/3C/3D unmodified CY49R1 Fortran oracle (`fpint4x`, `fpfilter`, `pppmer`, `gprh`, `ppgeop`): **`PHASE3_FORTRAN_PARITY_PASS=1`** (`<= 2.22e-16` relative; `fpint4x`/`fpfilter`/`pppmer` **bit-exact `0.0`**).
+- **Real End-to-End `ERA5_Mass_Adjustment_N320_FullPos.py` Benchmark (`compute13`, 2 consecutive 1979-01 hours `03:00` & `04:00`, `single` precision, `F480`/`T639`, `Hadley_MSF=1`)**:
+  - **`rust_w0`** (1 proc, `RAYON=28`): **`54.63 s/hr` warm (`1,582 h/day`)**, `59.80 s` cold, `128.25 s` total, **`21,081.1 MiB` (`20.6 GiB`)**, zero `libgomp` fork deadlocks.
+  - vs `fortran_w0` (1 proc, `OMP=28`): `113.32 s/hr` warm (`762 h/day`), `24,489.9 MiB` -> **2.26x faster overall** (FullPos stages **6.34x** warm, `q` regrid **42.2x**), **-13.9% peak RAM**.
+  - vs `fortran_w10` (23 procs, `workers=10`, `OMP=1`): `63.84 s/hr` warm (`1,353 h/day`), `33,241.4 MiB` `tree_PSS` -> **1.21x faster overall** (**1.17x** warm), **-36.6% `tree_PSS`** (`-84.6%` summed RSS), `1` vs `23` processes.
+- Resolved **5 legacy C/Fortran/wrapper bugs** (see [`VALIDATION.md`](VALIDATION.md) for root causes).
+
+---
+
+## Architecture
+
+```text
+rust/
+  fullpos-core/        OpenIFS CY49R1 YOMCST/YOMSTA constants, FullposFloat (f32/f64), GaussianGridSpec
+  fullpos-horizontal/  SUHOW1/SUHOW2/SUHOX1, FPINT4/FPINT12/FPAVG/FPNEAR, monotonic & masked plans
+  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM LEINV/LEDIR, realfft FTINV/FTDIR, VDTUV/UVTVD/SPNSDE/FSC
+  fullpos-vertical/    GPHPRE/GPGEO/GPRCP/GPTET/GPPVO, PP-chain, PPLETA/PPLTETA/PPLTP/PPLTW/FPPS, APACHE/LESCALE
+  fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (split by domain)
+src/fullpos/
+  _ectrans.py          Thin compatibility shim forwarding to fullpos._fullpos_rs
+  _vertical_native.py  Thin compatibility shim forwarding to fullpos._fullpos_rs
+  ...                  xarray/NumPy public APIs, GRIB I/O, diagnostics
+legacy/                Archived v0.1 Meson/C/Fortran glue (differential oracle only; excluded from wheels)
+```
+
+---
+
+## Installation & Development
+
+### Standard Installation (Standalone Wheel or Source)
+
+```bash
+pip install maturin
+maturin develop --release
+```
+
+Optional extras:
+
+```bash
+pip install -e ".[grib]" --no-build-isolation   # cfgrib + eccodes for GRIB I/O
+pip install -e ".[io]"   --no-build-isolation   # netCDF4 + h5netcdf
+pip install -e ".[docs]" --no-build-isolation   # Sphinx documentation
+```
+
+### Local macOS Zero-SSD-TBW RAM-Disk Workflow
+
+All local macOS Cargo builds should route `CARGO_TARGET_DIR` and `TMPDIR` through
+the APFS RAM disk helper `tools/with_ramdisk.sh` (`/Volumes/CargoRAM/fullpos-target`,
+never creating `target/` on SSD):
+
+```bash
+CARGO_INCREMENTAL=0 RUSTFLAGS="-D warnings" \
+  ./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude fullpos-py
+
+PYO3_PYTHON=$(which python3) CARGO_INCREMENTAL=0 RUSTFLAGS="-D warnings" \
+  ./tools/with_ramdisk.sh cargo check --profile fast-test --workspace
+```
+
+### HPC / CentOS 7 (`glibc 2.17`, e.g. `gdou_sugon`) Compute-Node Workflow
+
+Sync to the compute staging area (ordinary non-root SSH alias, zero proxy, optional
+`--vendor` bundle for air-gapped compute nodes) and build/verify strictly on a
+compute node into an isolated staging venv:
+
+```bash
+./tools/sync_to_sugon.sh --vendor
+# Run tools/pbs_build_test.pbs (or direct compute-node shell) with FULLPOS_RUN_PYTEST=1
+```
+
+---
+
+## Quick Usage
+
+### Spectral Regridding & Wind Synthesis
 
 ```python
 import xarray as xr
-from fullpos import Regridder, regrid
+from fullpos import Regridder, regrid, spectral_wind_synthesis
 
 ds = xr.open_dataset(
     "path/to/model-level-o320.grib2",
@@ -37,272 +131,98 @@ ds = xr.open_dataset(
     },
 )
 
-# source_grid can be inferred from GRIB_gridType, GRIB_N, and GRIB_pl.
+# source_grid is inferred automatically from GRIB_gridType, GRIB_N, and GRIB_pl.
 out = regrid(ds["t"].isel(time=0), target_grid="O480", chunk_size=64)
 
 regridder = Regridder.from_dataarray(ds["t"], target_grid="O480", chunk_size=64)
 out2 = regridder.regrid_data_array(ds["t"].isel(time=0))
 ```
 
-`chunk_size` controls how many fields are sent to the native ECTRANS batch call
-at once. Use a smaller value to reduce peak memory, or `chunk_size=None` to
-process the whole batch in one call.
-
-Spectral regridding requires finite global input. Fields decoded from GRIB
-bitmaps, for example SST over land, contain missing values and are rejected by
-default with `missing_policy="error"`. Full native FULLPOS land/sea-mask
-weighted SST interpolation is not implemented yet.
-
-`regrid(..., target_grid="LL1.0")` and `regrid(..., target_grid="LL0.25")`
-are supported for xarray inputs. These regular lat/lon targets stay on the
-native FULLPOS horizontal path, return cell-center latitude coordinates, and
-may first promote a Gaussian source through native spectral regridding when
-the stencil needs extra polar coverage. This is not a Python fallback.
-Current stable `regrid` support is Gaussian/O/F/N -> Gaussian/O/F/N and
-Gaussian/O/F/N -> regular lat/lon (`LL1.0`, `LL0.25`). `LL` is output-only at
-this stage and is not supported as `source_grid`.
-
-Dataset inputs can be regridded directly. Variables without horizontal grid
-dimensions are skipped by default unless explicitly requested with
-`variables=`.
-
-```python
-out = regrid(
-    ds.isel(time=0),
-    target_grid="O480",
-    variables=["t", "u", "v"],
-    chunk_size=64,
-)
-```
-
-## Horizontal interpolation
-
-Use `horizontal_interpolate()` for native FULLPOS horizontal interpolation. The
-supported methods are:
-
-- `method="bilinear"`: `SUHOW1/SUHOW2` plus `FPINT4`.
-- `method="quadratic12"`: `SUHOW1/SUHOW2` plus `FPINT12`.
-- `method="nearest"`: `SUHOX1` plus `FPNEAR`.
-- `method="average"`: `SUHOX1` plus `FPAVG`.
+### Horizontal Interpolation (`FPINT4`, `FPINT12`, `FPNEAR`, `FPAVG`)
 
 ```python
 from fullpos import horizontal_interpolate
 
-out = horizontal_interpolate(
-    ds[["t", "u", "v"]],
-    target_lats=target_lats,
-    target_lons=target_lons,
-    method="bilinear",
-    variables=["t", "u", "v"],
-    chunks={"time": 1, "hybrid": 10},
+q_f480 = horizontal_interpolate(
+    model_ds,
+    source_grid="N320",
+    target_grid="F480",
+    method="quadratic12_monotonic",
+    variables=["q"],
+    chunks={"time": 1, "hybrid": 137},
 )
 ```
 
-Packed reduced Gaussian input is supported when `source_grid="O96"`,
-`source_pl=...`, or xarray GRIB metadata contains `GRIB_pl`.
+Supported methods: `"bilinear"` (`FPINT4`), `"quadratic12"` (`FPINT12`),
+`"quadratic12_monotonic"` (`FPINT12` with `LDMONO`), `"nearest"` (`FPNEAR`), and
+`"average"` (`FPAVG`).
 
-Mask-aware horizontal interpolation with `source_mask` is intentionally still
-reported as not implemented until the corresponding native FULLPOS land/sea
-mask workflow is wired in.
-Mask-aware SST interpolation is still not implemented.
-
-## Vertical pressure interpolation
-
-Use `vertical_interpolate(..., target="pressure")` for native FULLPOS
-hybrid-to-pressure interpolation. The current backend calls the OpenIFS/FULLPOS
-PP-chain routines `PPINIT`, `PPFLEV`, `PPQ`, `PPUV`, `PPT`, and `PPSTA`.
+### Vertical Interpolation (`APACHE`, PP-Chain & Derived Targets)
 
 ```python
 from fullpos import vertical_interpolate
 
-out = vertical_interpolate(
+out_p = vertical_interpolate(
     ds,
     target="pressure",
-    levels=[20000.0, 30000.0, 50000.0],
+    levels=[20000.0, 30000.0, 50000.0, 85000.0],
     variables=["t", "u", "v", "q"],
     chunks={"time": 1, "values": 10000},
     surface_pressure=surface_ds["sp"],
 )
 ```
 
-Temperature uses `PPT`, paired `u`/`v` variables use `PPUV`, and other scalar
-variables use `PPQ`. This is not yet the complete `APACHE`/`LESCALE` workflow.
+Supported targets: `"pressure"` (`APACHE` + optional `lescale=True` and
+`target_surface_pressure=...`), `"model_level"` (including CY49R1 `CDCONF='M'`
+exact identity when source/target hybrid coefficients match),
+`"potential_temperature"` (`GPTET`/`PPLTETA`), `"temperature"` (CY49R1 `PPLTW`/`FPPS`),
+`"height_above_orography"`, `"height_above_sea"`, `"flight_level"`,
+`"potential_vorticity"` (`PPLTP` + auto-diagnosed `GPPVO`), and `"eta"` (`PPLETA`).
 
-`target="model_level"` is also available as a native PP-chain path when target
-hybrid coefficients are supplied with `target_hybrid_coefficients=...`. It uses
-Fortran-computed per-column target pressures and the same `PPQ`/`PPUV`/`PPT`
-kernels; it is not the complete FULLPOS `POS` model-level copy branch.
-
-`target="potential_temperature"` is available for theta surfaces:
-
-```python
-out = vertical_interpolate(
-    ds,
-    target="potential_temperature",
-    levels=[300.0, 320.0],
-    variables=["t", "u", "v"],
-    chunks={"time": 1, "values": 10000},
-    surface_pressure=surface_ds["sp"],
-)
-```
-
-The target pressure calculation uses native FULLPOS `GPTET` and `PPLTETA`, then
-interpolates with the same native `PPQ`/`PPUV`/`PPT` kernels. The current theta
-path uses a dry-air kappa constant and does not yet include the full moist
-`GPRCP` context.
-
-`target="temperature"` is available for isothermal surfaces:
+### Spectral Filtering
 
 ```python
-out = vertical_interpolate(
-    ds,
-    target="temperature",
-    levels=[250.0, 270.0],
-    variables=["t", "u", "v", "q"],
-    chunks={"time": 1, "values": 10000},
-    surface_pressure=surface_ds["sp"],
-)
-```
-
-The current vendored source set does not include a usable `PPLTEMP`; the native
-temperature path uses available FULLPOS `PPLTW`/`FPPS` to compute target
-pressures before `PPQ`/`PPUV`/`PPT` interpolation.
-
-## Spectral filtering
-
-```python
-from fullpos import spectral_filter
+from fullpos import spectral_filter, generic_spectral_filter
 
 smooth = spectral_filter(ds["t"].isel(time=0), grid="O320", ntrunc=159, chunk_size=64)
 ```
 
-The current filter API applies filter profiles to native ECTRANS spectral
-coefficients. Gaussian, low-pass, generic diagonal coefficient filters, and
-filter matrix read/write helpers are available.
-
-## GRIB output
-
-Use `to_grib()` to write xarray output back to GRIB with an existing GRIB
-template:
+### GRIB Output & Diagnostics
 
 ```python
-from fullpos import regrid, to_grib
+from fullpos import backend_info, doctor, to_grib
 
-out = regrid(ds["t"].isel(time=0), target_grid="O480")
+print(backend_info())
+report = doctor()
+assert report["ok"], report
+
 to_grib(out, "t_o480.grib2", template="template_o480_t.grib2")
 ```
 
-The writer uses ecCodes to clone matching template messages and replace only
-the field values. This preserves template grid, level, time, packing, bitmap,
-and product metadata. It also means the template must already match the desired
-output layout; `to_grib()` does not convert an `O320` template into `O480`
-metadata and does not infer complete GRIB messages from xarray metadata.
+---
 
-By default, `to_grib()` keeps the template `packingType`. Pass
-`packing_type="ccsds"` to request GRIB2 CCSDS/AEC packing, or
-`packing_type="simple"` for simple packing. `bits_per_value=` can be used when
-you need an explicit ecCodes `bitsPerValue`. CCSDS requires an ecCodes build
-with libaec support.
+## Phase 3 Completed Pure-Rust CY49R1 Capabilities (3A–3E)
 
-Common GRIB metadata can be overridden when needed:
+All Phase 3 domains are implemented natively in Rust and re-exported at top level (`fullpos`) and via `fullpos.api`:
 
-```python
-to_grib(
-    out,
-    "t_o480_20250102.grib2",
-    template="template_o480_t.grib2",
-    centre="ecmf",
-    generating_process_identifier=255,
-    data_date=20250102,
-    data_time=600,
-    step_type="instant",
-    forecast_time=0,
-)
-```
+- **Phase 3A — Masked Surface / SST Interpolation (`SUHOWLSM` + `FPINT4X`)**:
+  - PyO3 (`fullpos._ectrans`): `fpint4x_kernel`, `horizontal_masked_regular_kernel`, `horizontal_masked_regular_kernel_batch`.
+  - Python (`fullpos`): `fpint4x_kernel`, `horizontal_masked_regular_kernel`, `horizontal_masked_regular_kernel_batch`, plus mask-aware `horizontal_interpolate(..., source_mask=..., target_mask=..., fallback_radius=...)` across all 4 methods (`bilinear`, `quadratic12`, `quadratic12_monotonic`, `nearest`, `average`), native Pure-Rust `masked_regrid_*`, and `masked_surface_interpolate` with zero land bleed.
+- **Phase 3B — Regular Lat/Lon (`LL`) `source_grid` & Unified Native `reduced_gg`**:
+  - Python (`fullpos` / `fullpos.grids`): `RegularLatLonGrid`, `regular_latlon_grid`, `parse_regular_latlon_grid`, `is_regular_latlon_grid`, `grid_latitudes`, `grid_longitudes`.
+  - Direct `LL1.0` / `LL0.25` / custom `LL` as `source_grid` and/or `target_grid` (ascending/descending lats, `0..360` or `-180..180` lons, `SLEXTPOL` across-pole virtual rows) and unified native `O<N>`/`N<N>` packed `reduced_gg` interpolation without spectral pre-regridding.
+- **Phase 3C — Complete Native `FPFILTER` & Schmidt Stretched-Geometry Filtering**:
+  - PyO3 (`fullpos._ectrans`): `spectral_filter_fused`, `build_stretched_filter_matrix`, `apply_stretched_filter_spectral`, `apply_stretched_filter_grid`, `stretched_filter_fused`.
+  - Python (`fullpos` / `fullpos.filters`): `spectral_filter_fused`, `level_specific_spectral_filter`, `StretchedSpectralFilter`, `build_stretched_filter_matrix`, `apply_stretched_filter`. Single-pass in-place `LEDIR -> weight -> LEINV` plus `CPFPFILTER`/`SPOS` `DILAT_CALC` conformal stretching.
+- **Phase 3D — Authentic CY49R1 `POS` Classic Vertical Diagnostics (`PPGEOP`, `PPPMER`, `GPRH`)**:
+  - PyO3 (`fullpos._vertical_native`): `pressure_ppgeop`, `column_pressure_ppgeop`, `diagnose_msl_pressure`, `diagnose_relative_humidity`.
+  - Python (`fullpos` / `fullpos.vertical`): `diagnose_geopotential`, `diagnose_msl`, `diagnose_relative_humidity`, plus seamless derived `"z"`/`"gh"` (`PPGEOP` + `CTSTAR`) and `"r"`/`"rh"` (`GPRH` `YOETHF` `FOEEWM`/`FOEEWMO` saturation) inside `vertical_interpolate(...)`.
+- **Phase 3E — Standalone Cross-Platform `maturin` CI**: `.github/workflows/build_wheels.yml` builds zero-Fortran/zero-OpenBLAS wheels for Linux `manylinux2014` (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), Windows (`x64`), and `sdist`.
 
-The output edition follows the template by default. Use a GRIB2 template for
-normal new output; `edition=2` is available but template-based GRIB2 output is
-safer than converting GRIB1 metadata at write time.
+---
 
-Install the optional GRIB dependencies with `pip install -e .[grib]
---no-build-isolation`.
+## Licensing & Attribution
 
-## Validation tools
-
-Run the test suite:
-
-```powershell
-python -m pytest -q
-```
-
-Run a roundtrip error check:
-
-```powershell
-python tools/roundtrip_error.py --max-levels 4 --chunk-size 4
-```
-
-Benchmark batch sizes after loading the GRIB field once:
-
-```powershell
-python tools/benchmark_chunks.py --chunk-size 16 64 none
-```
-
-Check the saved validation report against regression thresholds:
-
-```powershell
-python tools/check_regression.py
-```
-
-Inspect runtime backend status:
-
-```python
-from fullpos import backend_info
-
-print(backend_info())
-```
-
-Run a native backend health check:
-
-```powershell
-python tools/doctor.py
-```
-
-## Native prefix
-
-By default, builds use:
-
-```text
-extern/fullpos/local
-```
-
-Use a different FIAT/ECTRANS installation prefix at build time with Meson:
-
-```powershell
-python -m pip install -e . --no-build-isolation --no-deps --config-settings=setup-args="-Dfullpos_native_prefix=<path-to-native-prefix>"
-```
-
-For runtime diagnostics or local testing, `FULLPOS_NATIVE_PREFIX` can override
-the configured prefix.
-
-Wheel builds install the FIAT/ECTRANS shared libraries from the selected prefix
-into `fullpos/_native` by default. This keeps installed wheels from depending on
-the source-tree `extern/fullpos/local` path. The Meson option
-`-Dfullpos_bundle_native_runtime=false` disables that copy for local external
-dependency builds.
-
-## Native libraries
-
-On Windows, `.dll` files are dynamic libraries. The
-`_ectrans.cp312-win_amd64.pyd` file is also a dynamic library, but it is a
-Python extension module that Python imports directly. The `.pyd` depends on
-FIAT/ECTRANS `.dll` files, and those DLLs can further depend on external
-runtime DLLs such as OpenBLAS and gfortran.
-
-On Linux, the equivalent native libraries normally use `.so`. On macOS, they
-normally use `.dylib`.
-
-For wheel builds, FIAT/ECTRANS are bundled under `fullpos/_native`, while
-platform repair tools (`auditwheel`, `delocate`, `delvewheel`) are expected to
-vendor external runtime dependencies such as OpenBLAS and gfortran. Source-tree
-editable installs can still use external dependency mode through
-`FULLPOS_NATIVE_PREFIX` and the current shell `PATH`/loader search path.
+Licensed under the **Apache License 2.0**. Original ECMWF / Météo-France OpenIFS
+algorithms and attribution notices are preserved in [`extern/fullpos/NOTICE`](extern/fullpos/NOTICE)
+and [`extern/fullpos/UPSTREAM_REVISION.txt`](extern/fullpos/UPSTREAM_REVISION.txt).

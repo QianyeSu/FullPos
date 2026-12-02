@@ -9,16 +9,17 @@
 //! - Coupled `apache` + `lescale` / `fpview`
 //! - Parallel Rayon column-tiling bit-for-bit determinism vs single-column execution.
 
-use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RDTDZ1, RG, RHYDR0, RKAPPA, RV};
+use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RDTDZ1, RETV, RG, RHYDR0, RKAPPA, RTT, RV};
 use fullpos_vertical::{
-    apache_column_pressure_tuvq, column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv,
-    diagnose_potential_vorticity, eta_pressures, fpps_raw, fpview, fpview_weights, gpgeo, gphpre,
-    gphpre_with_laprxpk, gppvo_with_gradients, gprcp, gprcp_kappa, gptet,
+    apache_column_pressure_tuvq, column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt,
+    column_pressure_ppuv, ctstar_point, diagnose_msl, diagnose_potential_vorticity, eta_pressures,
+    foealfa, fpps_raw, fpview, fpview_weights, gpgeo, gphpre, gphpre_with_laprxpk,
+    gppvo_with_gradients, gprcp, gprcp_kappa, gprh, gprh_hybrid, gptet,
     height_above_orography_pressures, height_above_sea_pressures, hybrid_pressure_ppq,
     hybrid_pressure_ppt, hybrid_pressure_ppuv, is_identity_hybrid_grid, isrchflt, lescale,
     model_level, potential_vorticity_pressures, pp2dint, ppflev, ppgeop, ppinit, ppleta, pplteta,
-    ppltp_full, ppltw, pppmer, ppsta_full, ppt_old, pressure_ppq, pressure_ppt, pressure_ppuv,
-    temperature_pressures, theta_pressures,
+    ppltp_full, ppltw, pppmer, pppmer_batch, ppsta_full, ppt_old, pressure_ppgeop, pressure_ppq,
+    pressure_ppt, pressure_ppuv, saturation_vapor_pressure, temperature_pressures, theta_pressures,
 };
 
 fn assert_close(actual: f64, expected: f64, tol: f64, ctx: &str) {
@@ -1019,4 +1020,481 @@ fn test_apache_lescale_target_ps_greater_than_ps_uses_cy49r1_moist_zre() {
         "CY49R1 moist ESCALE temperature must reflect moist ZRE/kappa"
     );
     assert!(res_moist.temperature.iter().all(|x| x.is_finite() && *x > 180.0 && *x < 340.0));
+}
+
+// ===========================================================================
+// 6. Phase 3D: OpenIFS CY49R1 POS Classic Diagnostics (`PPGEOP`, `PPPMER`, `GPRH`)
+// ===========================================================================
+
+#[test]
+fn test_phase3d_ppgeop_hydrostatic_consistency_moist_extrap_and_f32() {
+    let nlev = 64;
+    let (ak, bk) = ifs_like_ab(nlev);
+    let ps = [101325.0_f64, 82000.0_f64];
+    let orog = [0.0_f64, 1700.0 * RG];
+    let p_levels = [15000.0, 30000.0, 50000.0, 70000.0, 82000.0, 101325.0, 105000.0];
+
+    // 1. Exact continuous ICAO tropospheric/stratospheric continuity:
+    //    No jump across the 226.32 hPa tropopause! Check hydrostatic round-trip with FPPS (height_above_sea):
+    let h = gphpre(&ak, &bk, &ps).unwrap();
+    let t_iso = 260.0_f64;
+    let temp_iso = vec![t_iso; 2 * nlev];
+    let p_has = height_above_sea_pressures(
+        &temp_iso,
+        None,
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &[2000.0, 6000.0, 12000.0],
+    )
+    .unwrap();
+    let gh_roundtrip = column_pressure_ppgeop(
+        &temp_iso,
+        None,
+        2,
+        nlev,
+        3,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &p_has,
+        true,
+    )
+    .unwrap();
+    for j in 0..2 {
+        assert_close(gh_roundtrip[j * 3], 2000.0, 1.5, "PPGEOP/FPPS round-trip 2 km");
+        assert_close(gh_roundtrip[j * 3 + 1], 6000.0, 2.5, "PPGEOP/FPPS round-trip 6 km");
+        assert_close(gh_roundtrip[j * 3 + 2], 12000.0, 4.0, "PPGEOP/FPPS round-trip 12 km (above tropopause)");
+    }
+
+    // 2. Isothermal dry atmosphere (T = 260 K) on L64:
+    //    Hydrostatic law gives dz/d(ln p) == -R_d * T across BOTH troposphere AND tropopause (150-820 hPa)!
+    let z_dry = pressure_ppgeop(
+        &temp_iso,
+        None,
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &p_levels,
+        false,
+    )
+    .unwrap();
+    let gh_dry = pressure_ppgeop(
+        &temp_iso,
+        None,
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &p_levels,
+        true,
+    )
+    .unwrap();
+
+    // Check exact z / RG == gh
+    for i in 0..z_dry.len() {
+        assert_close(gh_dry[i], z_dry[i] / RG, 1e-11, "ppgeop gh == z / RG");
+    }
+
+    // Check hydrostatic consistency d(z)/d(ln p) ≈ -R_d * T for interior levels (within 0.15% on L64)
+    for k in 0..4 {
+        let dz = z_dry[k + 1] - z_dry[k];
+        let dlnp = (p_levels[k + 1] / p_levels[k]).ln();
+        let expected_slope = -RD * t_iso;
+        let rel_err = (dz / dlnp - expected_slope).abs() / expected_slope.abs();
+        assert!(
+            rel_err < 1.5e-3,
+            "isothermal dry dz/d(ln p) rel_err={rel_err:.3e} at layer {k}"
+        );
+    }
+    // At exact surface pressure: z(ps) == orog
+    assert_close(z_dry[5], orog[0], 1e-9, "col 0 z(ps) == orog");
+    assert_close(z_dry[p_levels.len() + 4], orog[1], 1e-9, "col 1 z(ps) == orog");
+
+    // Below surface (p > ps): geopotential drops below orography via ECMWF lapse-rate extrapolation
+    assert!(
+        z_dry[6] < orog[0],
+        "col 0 underground pressure 1050 hPa must give z < orog: {}",
+        z_dry[6]
+    );
+    assert!(
+        z_dry[p_levels.len() + 6] < orog[1],
+        "col 1 underground pressure 1050 hPa must give z < orog: {}",
+        z_dry[p_levels.len() + 6]
+    );
+
+    // 3. Moist atmosphere (constant q = 0.012 kg/kg):
+    //    Effective R = RD + (RV - RD) * q -> dz/d(ln p) ≈ -R_moist * T,
+    //    and moist-minus-dry difference cancels ICAO discretization error cleanly!
+    let q_val = 0.012_f64;
+    let q_const = vec![q_val; 2 * nlev];
+    let z_moist = pressure_ppgeop(
+        &temp_iso,
+        Some(&q_const),
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &p_levels,
+        false,
+    )
+    .unwrap();
+    let r_moist = RD + (RV - RD) * q_val;
+    for k in 0..4 {
+        let dz = z_moist[k + 1] - z_moist[k];
+        let dlnp = (p_levels[k + 1] / p_levels[k]).ln();
+        let expected_slope = -r_moist * t_iso;
+        let rel_err = (dz / dlnp - expected_slope).abs() / expected_slope.abs();
+        assert!(
+            rel_err < 1.5e-3,
+            "isothermal moist dz/d(ln p) rel_err={rel_err:.3e} at layer {k}"
+        );
+        // Virtual-temperature moisture increment cancels T_icao identically in the departure!
+        let d_moist_diff = (z_moist[k + 1] - z_dry[k + 1]) - (z_moist[k] - z_dry[k]);
+        let expected_diff = -(RV - RD) * q_val * t_iso * dlnp;
+        assert_close(
+            d_moist_diff,
+            expected_diff,
+            0.5,
+            "moist-dry virtual temperature geopotential increment",
+        );
+        assert!(
+            z_moist[k] > z_dry[k],
+            "moist virtual warmth increases geopotential aloft"
+        );
+    }
+
+    // 4. Exact match between pressure_ppgeop and column_pressure_ppgeop on tiled targets
+    let targets: Vec<f64> = (0..2).flat_map(|_| p_levels.iter().copied()).collect();
+    let z_col = column_pressure_ppgeop(
+        &temp_iso,
+        Some(&q_const),
+        2,
+        nlev,
+        p_levels.len(),
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &targets,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        z_moist, z_col,
+        "column_pressure_ppgeop must match pressure_ppgeop bit-for-bit on constant targets"
+    );
+
+    // 5. Consistency with GPGEO phi_full on L64 (within O(1/nlev^2) ICAO discretization tolerance)
+    let r_vec = vec![r_moist; 2 * nlev];
+    let geo = gpgeo(&temp_iso, &r_vec, &h, &orog).unwrap();
+    let z_at_full = column_pressure_ppgeop(
+        &temp_iso,
+        Some(&q_const),
+        2,
+        nlev,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &h.presf,
+        false,
+    )
+    .unwrap();
+    for k in 4..(nlev - 1) {
+        let rel = (z_at_full[k] - geo.phi_full[k]).abs() / geo.phi_full[k].abs().max(1.0);
+        assert!(
+            rel < 1e-3,
+            "ppgeop at model full-level pressures agrees with gpgeo phi_full: rel={rel:.3e} at k={k}"
+        );
+    }
+
+    // 6. f32 vs f64 parity
+    let temp32: Vec<f32> = temp_iso.iter().map(|&x| x as f32).collect();
+    let q32: Vec<f32> = q_const.iter().map(|&x| x as f32).collect();
+    let z_f32 = pressure_ppgeop(
+        &temp32,
+        Some(&q32),
+        2,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &p_levels,
+        false,
+    )
+    .unwrap();
+    for i in 0..z_moist.len() {
+        let rel = (z_f32[i] as f64 - z_moist[i]).abs() / z_moist[i].abs().max(1.0);
+        assert!(rel < 1e-5, "ppgeop f32/f64 relative parity {rel:.3e} at idx {i}");
+    }
+}
+
+#[test]
+fn test_phase3d_pppmer_msl_qnh_ctstar_and_f32() {
+    // Regimes:
+    // 0: sea level (z_s = 0 -> exact ps)
+    // 1: tiny orography (|z_s| < 0.001 -> exact ps)
+    // 2: normal plateau (z_s = 1500 m, T* = 275 K)
+    // 3: cold Antarctic plateau (z_s = 3000 m, T* = 235 K < 255 K)
+    // 4: hot desert highland (z_s = 1200 m, T* = 305 K > 290.5 K)
+    // 5: depression below sea level (z_s = -400 m, T* = 295 K -> msl < ps)
+    let ps = [101325.0, 100500.0, 84500.0, 68000.0, 88000.0, 106000.0];
+    let orog = [
+        0.0,
+        5.0e-4,
+        1500.0 * RG,
+        3000.0 * RG,
+        1200.0 * RG,
+        -400.0 * RG,
+    ];
+    let t_star = [288.15, 285.0, 275.0, 235.0, 305.0, 295.0];
+
+    let msl = diagnose_msl(&ps, &orog, &t_star, None, None, false).unwrap();
+    let msl_batch = pppmer_batch(&ps, &orog, &t_star, None, None, false).unwrap();
+    assert_eq!(msl, msl_batch);
+
+    // Exact ps at z_s = 0 and |z_s| < 0.001
+    assert_eq!(msl[0], ps[0], "PPPMER at z_s == 0 must equal ps exactly");
+    assert_eq!(msl[1], ps[1], "PPPMER at |z_s| < 0.001 must equal ps exactly");
+    // Positive elevation increases reduced sea-level pressure; depression reduces it
+    assert!(msl[2] > ps[2] && msl[2] > 98000.0 && msl[2] < 105000.0);
+    assert!(msl[3] > ps[3] && msl[3] > 90000.0 && msl[3] < 120000.0);
+    assert!(msl[4] > ps[4] && msl[4] > 98000.0 && msl[4] < 106000.0);
+    assert!(msl[5] < ps[5], "below-sea-level basin has msl < ps");
+
+    // Cross-check scalar pppmer equivalence with explicit t0 = t_star + DTDZ * orog / g
+    for i in 0..ps.len() {
+        let t0 = t_star[i] + (0.0065 / RG) * orog[i];
+        let ref_val = pppmer(&[ps[i]], &[orog[i]], &[t_star[i]], &[t0]).unwrap()[0];
+        assert_close(msl[i], ref_val, 1e-12, "diagnose_msl matches scalar pppmer");
+    }
+
+    // QNH mode (LDQNH = true)
+    let qnh = diagnose_msl(&ps, &orog, &t_star, None, None, true).unwrap();
+    assert_eq!(qnh[0], ps[0], "QNH at z_s == 0 equals ps");
+    assert!(qnh[2] > ps[2] && (qnh[2] - msl[2]).abs() > 1.0, "QNH uses ICAO lapse regime");
+
+    // CTSTAR path via bottom_level_pressure
+    let p_bot: Vec<f64> = ps.iter().map(|&p| p * 0.996).collect();
+    let msl_ct = diagnose_msl(&ps, &orog, &t_star, None, Some(&p_bot), false).unwrap();
+    for i in 0..ps.len() {
+        let (ptstar, pt0) = ctstar_point(t_star[i], ps[i], p_bot[i], orog[i]);
+        let ref_val = pppmer(&[ps[i]], &[orog[i]], &[ptstar], &[pt0]).unwrap()[0];
+        assert_close(msl_ct[i], ref_val, 1e-12, "CTSTAR + PPPMER exact match");
+    }
+
+    // f32 parity
+    let ps32: Vec<f32> = ps.iter().map(|&x| x as f32).collect();
+    let orog32: Vec<f32> = orog.iter().map(|&x| x as f32).collect();
+    let ts32: Vec<f32> = t_star.iter().map(|&x| x as f32).collect();
+    let msl32 = diagnose_msl(&ps32, &orog32, &ts32, None, None, false).unwrap();
+    for i in 0..ps.len() {
+        assert_close(msl32[i] as f64, msl[i], 5e-2, "PPPMER f32/f64 parity");
+    }
+}
+
+#[test]
+fn test_phase3d_gprh_saturation_water_ice_clip_hybrid_and_f32() {
+    // 1. FOEALFA mixed-phase weighting boundaries
+    assert_close(foealfa(RTT + 5.0), 1.0, 1e-15, "warm liquid phase alpha == 1");
+    assert_close(foealfa(RTT), 1.0, 1e-15, "triple point alpha == 1");
+    assert_close(foealfa(RTT - 23.0), 0.0, 1e-15, "ice threshold (RTT-23) alpha == 0");
+    assert_close(foealfa(RTT - 40.0), 0.0, 1e-15, "cold ice phase alpha == 0");
+    // Midpoint RTT - 11.5 K -> ((11.5)/23)^2 = 0.25
+    assert_close(foealfa(RTT - 11.5), 0.25, 1e-15, "mixed-phase midpoint alpha == 0.25");
+
+    // 2. Exact saturation inversion across liquid, mixed-phase, and ice temperatures:
+    //    Given es = saturation_vapor_pressure(T, water_only), solving
+    //    RH = (p * q * (RETV + 1)) / ((1 + RETV * q) * es) == 1.0 gives
+    //    q_sat = es / (p * (RETV + 1) - RETV * es).
+    let temps = [295.0_f64, 273.16, 261.66, 235.0];
+    let p_1d = [100000.0_f64, 85000.0, 60000.0, 30000.0];
+    let mut q_sat_mixed = [0.0_f64; 4];
+    let mut q_sat_water = [0.0_f64; 4];
+    for k in 0..4 {
+        let es_m = saturation_vapor_pressure(temps[k], false);
+        let es_w = saturation_vapor_pressure(temps[k], true);
+        q_sat_mixed[k] = es_m / (p_1d[k] * (RETV + 1.0) - RETV * es_m);
+        q_sat_water[k] = es_w / (p_1d[k] * (RETV + 1.0) - RETV * es_w);
+    }
+    // Over ice (235 K), es_ice < es_water
+    assert!(saturation_vapor_pressure(235.0, false) < saturation_vapor_pressure(235.0, true));
+
+    let rh_m = gprh(&temps, &q_sat_mixed, &p_1d, 1, 4, true, false, false, 0.0, 1.0).unwrap();
+    let rh_w = gprh(&temps, &q_sat_water, &p_1d, 1, 4, true, true, false, 0.0, 1.0).unwrap();
+    for k in 0..4 {
+        assert_close(rh_m[k], 1.0, 1e-14, "exact mixed saturation RH == 1");
+        assert_close(rh_w[k], 1.0, 1e-14, "exact water-only saturation RH == 1");
+    }
+    // Same q at 235 K gives HIGHER RH wrt ice/mixed than wrt supercooled liquid water
+    let rh_cold_m = gprh(&temps, &q_sat_mixed, &p_1d, 1, 4, true, false, false, 0.0, 1.0).unwrap();
+    let rh_cold_w = gprh(&temps, &q_sat_mixed, &p_1d, 1, 4, true, true, false, 0.0, 1.0).unwrap();
+    assert!(rh_cold_m[3] > rh_cold_w[3] + 0.1, "RH over ice exceeds RH over water at 235 K");
+
+    // 3. Clipping vs unclipped supersaturation and negative humidity
+    let q_ext = [-0.001, 0.5 * q_sat_mixed[1], 1.25 * q_sat_mixed[2], 1.5 * q_sat_mixed[3]];
+    let rh_unclipped = gprh(&temps, &q_ext, &p_1d, 1, 4, true, false, false, 0.0, 1.0).unwrap();
+    let rh_clipped = gprh(&temps, &q_ext, &p_1d, 1, 4, true, false, true, 0.0, 1.0).unwrap();
+    assert!(rh_unclipped[0] < 0.0);
+    assert!(rh_unclipped[2] > 1.2);
+    assert_eq!(rh_clipped[0], 0.0, "clip clamps negative RH to 0");
+    assert_close(rh_clipped[1], rh_unclipped[1], 1e-15, "interior RH unaffected by clip");
+    assert_eq!(rh_clipped[2], 1.0, "clip clamps supersaturated RH to 1");
+    assert_eq!(rh_clipped[3], 1.0);
+
+    // 4. gprh_hybrid matches gprh with GPHPRE full-level pressures bit-for-bit
+    let (ak, bk) = ifs_like_ab(6);
+    let ps = [101325.0, 88000.0];
+    let t_hyb = [
+        215.0, 230.0, 250.0, 268.0, 280.0, 290.0,
+        210.0, 228.0, 248.0, 265.0, 276.0, 284.0,
+    ];
+    let q_hyb = [
+        1e-5, 5e-5, 5e-4, 2e-3, 6e-3, 1.1e-2,
+        1e-5, 4e-5, 4e-4, 1.8e-3, 5e-3, 9e-3,
+    ];
+    let h = gphpre(&ak, &bk, &ps).unwrap();
+    let rh_from_p2d = gprh(&t_hyb, &q_hyb, &h.presf, 2, 6, false, false, true, 0.0, 1.0).unwrap();
+    let rh_from_hyb = gprh_hybrid(&t_hyb, &q_hyb, 2, 6, &ak, &bk, &ps, false, true, 0.0, 1.0).unwrap();
+    assert_eq!(
+        rh_from_p2d, rh_from_hyb,
+        "gprh_hybrid must match gprh(gphpre.presf) bit-for-bit"
+    );
+
+    // 5. 1D pressure broadcast matches 2D tiled pressure bit-for-bit
+    let p_2d_rep: Vec<f64> = (0..2).flat_map(|_| p_1d.iter().copied()).collect();
+    let t_2col = [295.0, 273.16, 261.66, 235.0, 290.0, 270.0, 255.0, 230.0];
+    let q_2col = [0.01, 0.003, 0.001, 0.0001, 0.008, 0.002, 0.0008, 0.00005];
+    let rh_1d = gprh(&t_2col, &q_2col, &p_1d, 2, 4, true, false, true, 0.0, 1.0).unwrap();
+    let rh_2d = gprh(&t_2col, &q_2col, &p_2d_rep, 2, 4, false, false, true, 0.0, 1.0).unwrap();
+    assert_eq!(rh_1d, rh_2d, "1D pressure broadcast must match 2D pressure bit-for-bit");
+
+    // 6. f32 vs f64 parity
+    let t32: Vec<f32> = t_hyb.iter().map(|&x| x as f32).collect();
+    let q32: Vec<f32> = q_hyb.iter().map(|&x| x as f32).collect();
+    let rh32 = gprh_hybrid(&t32, &q32, 2, 6, &ak, &bk, &ps, false, true, 0.0, 1.0).unwrap();
+    for i in 0..rh_from_hyb.len() {
+        assert_close(rh32[i] as f64, rh_from_hyb[i], 1e-6, "gprh_hybrid f32/f64 parity");
+    }
+}
+
+#[test]
+fn test_phase3d_parallel_tiled_determinism() {
+    // 600 cols * 16 levels = 9600 >= PAR_WORK_THRESHOLD (4096) for PPGEOP & GPRH;
+    // 5000 cols >= PAR_WORK_THRESHOLD for 1D PPPMER!
+    let ncol = 600;
+    let nlev = 16;
+    let (ak, bk) = ifs_like_ab(nlev);
+
+    let mut ps = vec![0.0; ncol];
+    let mut orog = vec![0.0; ncol];
+    let mut t = vec![0.0; ncol * nlev];
+    let mut q = vec![0.0; ncol * nlev];
+    for j in 0..ncol {
+        let phase = (j as f64) * 0.041;
+        ps[j] = 84000.0 + 19000.0 * (0.5 + 0.5 * phase.sin());
+        orog[j] = (101325.0 - ps[j]).max(0.0) * 0.85;
+        for k in 0..nlev {
+            let frac = (k as f64) / ((nlev - 1) as f64);
+            let idx = j * nlev + k;
+            t[idx] = 210.0 + 80.0 * frac + 2.5 * (phase + frac).cos();
+            q[idx] = 0.012 * frac.powi(3);
+        }
+    }
+
+    let p_levels = [20000.0, 50000.0, 85000.0, 102000.0];
+    let nout = p_levels.len();
+    let targets: Vec<f64> = (0..ncol).flat_map(|_| p_levels.iter().copied()).collect();
+
+    let z_par =
+        pressure_ppgeop(&t, Some(&q), ncol, nlev, &ak, &bk, &ps, &orog, &p_levels, false).unwrap();
+    let zc_par = column_pressure_ppgeop(
+        &t,
+        Some(&q),
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &targets,
+        true,
+    )
+    .unwrap();
+    let rh_par = gprh_hybrid(&t, &q, ncol, nlev, &ak, &bk, &ps, false, true, 0.0, 1.0).unwrap();
+
+    for &j in &[0usize, 255, 256, 511, 599] {
+        let r = j * nlev..(j + 1) * nlev;
+        let ro = j * nout..(j + 1) * nout;
+        let z1 = pressure_ppgeop(
+            &t[r.clone()],
+            Some(&q[r.clone()]),
+            1,
+            nlev,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            &orog[j..=j],
+            &p_levels,
+            false,
+        )
+        .unwrap();
+        let zc1 = column_pressure_ppgeop(
+            &t[r.clone()],
+            Some(&q[r.clone()]),
+            1,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            &orog[j..=j],
+            &p_levels,
+            true,
+        )
+        .unwrap();
+        let rh1 = gprh_hybrid(
+            &t[r.clone()],
+            &q[r.clone()],
+            1,
+            nlev,
+            &ak,
+            &bk,
+            &ps[j..=j],
+            false,
+            true,
+            0.0,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(&z_par[ro.clone()], &z1[..], "pressure_ppgeop tile determinism col {j}");
+        assert_eq!(&zc_par[ro], &zc1[..], "column_pressure_ppgeop tile determinism col {j}");
+        assert_eq!(&rh_par[r], &rh1[..], "gprh_hybrid tile determinism col {j}");
+    }
+
+    // 5000-column PPPMER parallel batch vs serial 1-column calls
+    let n_msl = 5000;
+    let ps_m: Vec<f64> = (0..n_msl).map(|j| 75000.0 + 28000.0 * ((j as f64 * 0.013).sin() * 0.5 + 0.5)).collect();
+    let orog_m: Vec<f64> = ps_m.iter().map(|&p| (101325.0 - p).max(0.0) * 0.8).collect();
+    let ts_m: Vec<f64> = (0..n_msl).map(|j| 245.0 + 60.0 * ((j as f64 * 0.019).cos() * 0.5 + 0.5)).collect();
+    let msl_par = diagnose_msl(&ps_m, &orog_m, &ts_m, None, None, false).unwrap();
+    for &j in &[0usize, 255, 256, 2047, 4096, 4999] {
+        let m1 = diagnose_msl(&ps_m[j..=j], &orog_m[j..=j], &ts_m[j..=j], None, None, false).unwrap();
+        assert_eq!(msl_par[j], m1[0], "PPPMER tile determinism col {j}");
+    }
 }

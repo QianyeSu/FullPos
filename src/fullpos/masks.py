@@ -3,29 +3,38 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
-from .grids import GaussianGrid, gaussian_latitudes, parse_grid, regular_longitudes
+from .grids import (
+    GaussianGrid,
+    RegularLatLonGrid,
+    gaussian_latitudes,
+    parse_grid,
+    regular_longitudes,
+)
 
 
 def masked_surface_interpolate(
     field,
     *,
     land_sea_mask: xr.DataArray,
-    source_grid: str | GaussianGrid,
-    target_grid: str | GaussianGrid,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
     kind: str = "sea",
     method: str = "average",
     average_radius: int = 1,
+    shape_preserving: bool = False,
+    fallback_radius: int | None = None,
     sea_threshold: float = 0.5,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
 ):
-    """Interpolate a masked surface field with native FULLPOS halo kernels.
+    """Interpolate a masked surface field (e.g. SST) on the native Pure-Rust OpenIFS engine.
 
-    This is a convenience wrapper for bitmap fields such as SST. It samples a
-    regular latitude/longitude land-sea mask to the source and target Gaussian
-    grids, then calls ``horizontal_interpolate`` with ``source_mask`` and
-    ``target_mask``. The meteorological field interpolation is performed by
-    native FULLPOS ``FPAVG`` or ``FPNEAR``.
+    Samples a regular latitude/longitude land-sea mask to the source and target grids
+    (Gaussian ``O*``/``N*``/``F*`` or regular lat/lon ``LL*``), then executes native
+    OpenIFS CY49R1 ``SUHOWLSM``/``FPINT4X`` (for ``"bilinear"``/``"quadratic12"``) or
+    ``FPAVG``/``FPNEAR`` (for ``"average"``/``"nearest"``) with automatic nearest-valid
+    coastal fallback (``fallback_radius``, defaulting to ``max(2, average_radius + 1)``)
+    and zero land/sea bleed.
 
     ``True`` in the generated masks means "valid for this field". With ERA5
     land-sea mask convention, ``kind="sea"`` uses ``lsm < 0.5`` and is the
@@ -45,12 +54,15 @@ def masked_surface_interpolate(
         sea_threshold=sea_threshold,
         kind=kind,
     )
+    eff_fallback = max(2, int(average_radius) + 1) if fallback_radius is None else int(fallback_radius)
     out = horizontal_interpolate(
         field,
         source_grid=source_grid,
         target_grid=target_grid,
         method=method,
+        shape_preserving=shape_preserving,
         average_radius=average_radius,
+        fallback_radius=eff_fallback,
         source_mask=source_mask,
         target_mask=target_mask,
         chunks=chunks,
@@ -70,11 +82,11 @@ def masked_surface_interpolate(
 def land_sea_mask_to_grid(
     lsm: xr.DataArray,
     *,
-    target_grid: str | GaussianGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
     sea_threshold: float = 0.5,
     kind: str = "sea",
 ) -> xr.DataArray:
-    """Sample a regular latitude/longitude land-sea mask to a Gaussian grid.
+    """Sample a regular latitude/longitude land-sea mask to a Gaussian or regular LL grid.
 
     The helper prepares boolean masks for native FULLPOS horizontal
     interpolation. It does not interpolate meteorological fields. ``True``
@@ -86,13 +98,17 @@ def land_sea_mask_to_grid(
         Land-sea mask on a regular latitude/longitude grid. ERA5 convention is
         ``0`` over sea and ``1`` over land.
     target_grid:
-        Gaussian grid such as ``"O96"`` or ``"F480"``.
+        Gaussian or regular lat/lon grid such as ``"O96"``, ``"F480"``, or ``"LL1.0"``.
     sea_threshold:
         Values below this threshold are treated as sea.
     kind:
         ``"sea"`` returns sea points, and ``"land"`` returns land points.
     """
-    grid = target_grid if isinstance(target_grid, GaussianGrid) else parse_grid(target_grid)
+    grid = (
+        target_grid
+        if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid))
+        else parse_grid(target_grid)
+    )
     target_lats, target_lons, dims, coords = _target_points(grid)
     values = _sample_regular_ll_nearest(lsm, target_lats, target_lons)
     normalized = str(kind).lower()
@@ -105,11 +121,18 @@ def land_sea_mask_to_grid(
     return xr.DataArray(mask, dims=dims, coords=coords, name=f"{normalized}_mask")
 
 
-def _grid_name(grid: str | GaussianGrid) -> str:
-    return grid.name if isinstance(grid, GaussianGrid) else str(grid)
+def _grid_name(grid: str | GaussianGrid | RegularLatLonGrid) -> str:
+    return grid.name if isinstance(grid, (GaussianGrid, RegularLatLonGrid)) else str(grid)
 
 
-def _target_points(grid: GaussianGrid):
+def _target_points(grid: GaussianGrid | RegularLatLonGrid):
+    if isinstance(grid, RegularLatLonGrid):
+        lats = grid.lat_values()
+        lons = grid.lon_values()
+        lat_2d, lon_2d = np.meshgrid(lats, lons, indexing="ij")
+        coords = {"latitude": lats, "longitude": lons}
+        return lat_2d, lon_2d, ("latitude", "longitude"), coords
+
     lats = gaussian_latitudes(grid.nlat)
     if grid.is_reduced:
         pl = np.asarray(grid.pl, dtype=np.int64)

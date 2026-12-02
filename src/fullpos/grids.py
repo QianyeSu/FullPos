@@ -23,11 +23,221 @@ class GaussianGrid:
         return self.pl is not None
 
     @property
+    def is_regular_ll(self) -> bool:
+        """Whether this grid is a regular latitude/longitude grid."""
+        return False
+
+    @property
     def size(self) -> int:
         """Total number of horizontal grid points."""
         if self.pl is None:
             return self.nlat * self.work_nlon
         return int(sum(self.pl))
+
+
+@dataclass(frozen=True)
+class RegularLatLonGrid:
+    """Description of a regular latitude/longitude (``LL``) grid."""
+
+    name: str
+    nlat: int
+    nlon: int
+    lat_step: float | None = None
+    lon_step: float | None = None
+    latitudes: tuple[float, ...] | None = None
+    longitudes: tuple[float, ...] | None = None
+    kind: str = "regular_ll"
+
+    @property
+    def work_nlon(self) -> int:
+        """Number of longitude points per latitude row."""
+        return self.nlon
+
+    @property
+    def pl(self) -> None:
+        """Regular lat/lon grids are rectangular and have no reduced ``pl`` table."""
+        return None
+
+    @property
+    def is_reduced(self) -> bool:
+        """Regular lat/lon grids are rectangular, not reduced."""
+        return False
+
+    @property
+    def is_regular_ll(self) -> bool:
+        """Whether this grid is a regular latitude/longitude grid."""
+        return True
+
+    @property
+    def size(self) -> int:
+        """Total number of horizontal grid points."""
+        return self.nlat * self.nlon
+
+    def lat_values(self) -> np.ndarray:
+        """Return 1D latitude coordinates in degrees."""
+        if self.latitudes is not None:
+            return np.asarray(self.latitudes, dtype=np.float64)
+        assert self.lat_step is not None
+        return 90.0 - (np.arange(self.nlat, dtype=np.float64) + 0.5) * float(self.lat_step)
+
+    def lon_values(self) -> np.ndarray:
+        """Return 1D longitude coordinates in degrees."""
+        if self.longitudes is not None:
+            return np.asarray(self.longitudes, dtype=np.float64)
+        assert self.lon_step is not None
+        return np.arange(self.nlon, dtype=np.float64) * float(self.lon_step)
+
+
+def regular_latlon_grid(
+    *,
+    resolution: float | None = None,
+    lat_step: float | None = None,
+    lon_step: float | None = None,
+    latitudes=None,
+    longitudes=None,
+    include_poles: bool = False,
+    lon_start: float = 0.0,
+    name: str | None = None,
+) -> RegularLatLonGrid:
+    """Build a :class:`RegularLatLonGrid` from resolution steps or explicit 1D coordinates."""
+    if latitudes is not None or longitudes is not None:
+        if latitudes is None or longitudes is None:
+            raise ValueError("pass both latitudes and longitudes for custom RegularLatLonGrid")
+        lat_arr = np.asarray(latitudes, dtype=np.float64).reshape(-1)
+        lon_arr = np.asarray(longitudes, dtype=np.float64).reshape(-1)
+        if lat_arr.size < 2 or lon_arr.size < 2:
+            raise ValueError("regular lat/lon grid requires at least 2 latitudes and 2 longitudes")
+        if not (np.all(np.isfinite(lat_arr)) and np.all(np.isfinite(lon_arr))):
+            raise ValueError("regular lat/lon coordinates must be finite")
+        inferred_lat_step = float(abs(lat_arr[1] - lat_arr[0]))
+        inferred_lon_step = float(abs(lon_arr[1] - lon_arr[0]))
+        grid_name = name or f"LL{lat_arr.size}x{lon_arr.size}"
+        return RegularLatLonGrid(
+            name=grid_name,
+            nlat=int(lat_arr.size),
+            nlon=int(lon_arr.size),
+            lat_step=inferred_lat_step,
+            lon_step=inferred_lon_step,
+            latitudes=tuple(float(v) for v in lat_arr),
+            longitudes=tuple(float(v) for v in lon_arr),
+        )
+
+    eff_lat_step = float(resolution if lat_step is None else lat_step)
+    eff_lon_step = float(resolution if lon_step is None else lon_step)
+    if eff_lat_step <= 0.0 or eff_lon_step <= 0.0:
+        raise ValueError("regular latitude/longitude resolution must be positive")
+
+    n_lat_intervals = int(round(180.0 / eff_lat_step))
+    if not np.isclose(n_lat_intervals * eff_lat_step, 180.0, rtol=0.0, atol=1.0e-10):
+        raise ValueError("regular latitude step must divide 180 degrees exactly")
+    nlon = int(round(360.0 / eff_lon_step))
+    if not np.isclose(nlon * eff_lon_step, 360.0, rtol=0.0, atol=1.0e-10):
+        raise ValueError("regular longitude step must divide 360 degrees exactly")
+
+    if include_poles:
+        lat_arr = 90.0 - np.arange(n_lat_intervals + 1, dtype=np.float64) * eff_lat_step
+        lat_arr[-1] = -90.0
+    else:
+        lat_arr = 90.0 - (np.arange(n_lat_intervals, dtype=np.float64) + 0.5) * eff_lat_step
+    lon_arr = float(lon_start) + np.arange(nlon, dtype=np.float64) * eff_lon_step
+
+    if name is None:
+        if np.isclose(eff_lat_step, eff_lon_step, rtol=0.0, atol=1.0e-12):
+            name = f"LL{eff_lat_step:g}"
+        else:
+            name = f"LL{eff_lat_step:g}x{eff_lon_step:g}"
+
+    return RegularLatLonGrid(
+        name=name,
+        nlat=int(lat_arr.size),
+        nlon=int(lon_arr.size),
+        lat_step=eff_lat_step,
+        lon_step=eff_lon_step,
+        latitudes=tuple(float(v) for v in lat_arr),
+        longitudes=tuple(float(v) for v in lon_arr),
+    )
+
+
+def is_regular_latlon_grid(spec) -> bool:
+    """Return ``True`` if ``spec`` describes a regular latitude/longitude (``LL``) grid."""
+    if isinstance(spec, RegularLatLonGrid):
+        return True
+    if isinstance(spec, str):
+        return spec.strip().upper().startswith("LL")
+    if isinstance(spec, Mapping):
+        kind = str(spec.get("type", spec.get("grid_type", ""))).lower()
+        return kind in {"regular_ll", "latlon", "regular_latlon"}
+    return False
+
+
+def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
+    """Parse a regular latitude/longitude grid spec such as ``'LL1.0'`` or ``'LL0.25'``."""
+    if isinstance(spec, RegularLatLonGrid):
+        return spec
+    if isinstance(spec, str):
+        text = spec.strip()
+        upper = text.upper()
+        if not upper.startswith("LL"):
+            raise ValueError(f"invalid regular lat/lon grid name: {spec!r}")
+        value = upper[2:].lstrip("_")
+        if not value:
+            raise ValueError(
+                "regular latitude/longitude grid must include a resolution, e.g. 'LL1.0'"
+            )
+        if "X" in value:
+            parts = value.split("X")
+            if len(parts) != 2:
+                raise ValueError(f"invalid regular lat/lon grid name: {spec!r}")
+            lat_step = float(parts[0])
+            lon_step = float(parts[1])
+            return regular_latlon_grid(lat_step=lat_step, lon_step=lon_step)
+        resolution = float(value)
+        return regular_latlon_grid(resolution=resolution)
+    if isinstance(spec, Mapping):
+        kind = str(spec.get("type", spec.get("grid_type", ""))).lower()
+        if kind not in {"regular_ll", "latlon", "regular_latlon"}:
+            raise ValueError(f"unsupported regular lat/lon grid mapping type: {kind!r}")
+        if "latitudes" in spec or "longitudes" in spec or "latitude" in spec or "longitude" in spec:
+            lats = spec.get("latitudes", spec.get("latitude"))
+            lons = spec.get("longitudes", spec.get("longitude"))
+            return regular_latlon_grid(
+                latitudes=lats,
+                longitudes=lons,
+                name=spec.get("name"),
+            )
+        resolution = spec.get("resolution")
+        lat_step = spec.get("lat_step", resolution)
+        lon_step = spec.get("lon_step", resolution)
+        if lat_step is None or lon_step is None:
+            raise ValueError("regular lat/lon grid mapping requires resolution or lat_step/lon_step")
+        return regular_latlon_grid(
+            lat_step=float(lat_step),
+            lon_step=float(lon_step),
+            include_poles=bool(spec.get("include_poles", False)),
+            lon_start=float(spec.get("lon_start", 0.0)),
+            name=spec.get("name"),
+        )
+    raise ValueError(f"unsupported regular lat/lon grid specification: {spec!r}")
+
+
+def grid_latitudes(grid: str | GaussianGrid | RegularLatLonGrid | Mapping) -> np.ndarray:
+    """Return 1D latitude coordinates in degrees for any supported Gaussian or LL grid."""
+    parsed = grid if isinstance(grid, (GaussianGrid, RegularLatLonGrid)) else parse_grid(grid)
+    if isinstance(parsed, RegularLatLonGrid):
+        return parsed.lat_values()
+    return gaussian_latitudes(parsed.nlat)
+
+
+def grid_longitudes(grid: str | GaussianGrid | RegularLatLonGrid | Mapping) -> np.ndarray:
+    """Return 1D longitude coordinates in degrees for any regular Gaussian or LL grid."""
+    parsed = grid if isinstance(grid, (GaussianGrid, RegularLatLonGrid)) else parse_grid(grid)
+    if isinstance(parsed, RegularLatLonGrid):
+        return parsed.lon_values()
+    if parsed.is_reduced:
+        raise ValueError(
+            f"reduced Gaussian grid {parsed.name!r} has varying longitudes per latitude ring"
+        )
+    return regular_longitudes(parsed.work_nlon)
 
 
 def octahedral_pl(n: int) -> np.ndarray:
@@ -92,15 +302,24 @@ def regular_longitudes(nlon: int) -> np.ndarray:
     return np.arange(nlon, dtype=np.float64) * (360.0 / nlon)
 
 
-def parse_grid(name: str) -> GaussianGrid:
-    """Parse a grid name such as ``O320`` or ``F320``."""
+def parse_grid(name: str | GaussianGrid | RegularLatLonGrid | Mapping) -> GaussianGrid | RegularLatLonGrid:
+    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, or ``LL0.25``."""
+    if isinstance(name, (GaussianGrid, RegularLatLonGrid)):
+        return name
+    if isinstance(name, Mapping):
+        return parse_regular_latlon_grid(name)
     if not isinstance(name, str) or not name.strip():
         raise ValueError("grid name must be a non-empty string")
 
     normalized = name.strip().upper()
+    if normalized.startswith("LL"):
+        return parse_regular_latlon_grid(name)
+
     prefix = normalized[0]
     if prefix not in {"O", "F", "N"}:
-        raise ValueError("Only O* octahedral and F* regular Gaussian grids are supported")
+        raise ValueError(
+            "Only O* octahedral, F*/N* Gaussian, and LL* regular lat/lon grids are supported"
+        )
 
     try:
         n = int(normalized[1:])
@@ -159,6 +378,30 @@ def infer_grid_from_attrs(attrs: Mapping | None) -> str | GaussianGrid:
 
     if n is not None and grid_type in {None, ""}:
         return f"N{n}"
+
+    if grid_type == "regular_ll":
+        lon_step = _float_attr(attrs, "GRIB_iDirectionIncrementInDegrees", "iDirectionIncrementInDegrees")
+        lat_step = _float_attr(attrs, "GRIB_jDirectionIncrementInDegrees", "jDirectionIncrementInDegrees")
+        if lon_step is not None and lat_step is not None and lon_step > 0.0 and lat_step > 0.0:
+            npts = _int_attr(attrs, "GRIB_numberOfPoints", "numberOfPoints")
+            n_lat_int = int(round(180.0 / lat_step))
+            n_lon = int(round(360.0 / lon_step))
+            include_poles = bool(npts is not None and int(npts) == (n_lat_int + 1) * n_lon)
+            lon_first = _float_attr(
+                attrs,
+                "GRIB_longitudeOfFirstGridPointInDegrees",
+                "longitudeOfFirstGridPointInDegrees",
+            )
+            return regular_latlon_grid(
+                lat_step=lat_step,
+                lon_step=lon_step,
+                include_poles=include_poles,
+                lon_start=0.0 if lon_first is None else lon_first,
+            )
+        raise ValueError(
+            "regular_ll source grid requires GRIB_iDirectionIncrementInDegrees and "
+            "GRIB_jDirectionIncrementInDegrees metadata or explicit source_grid"
+        )
 
     if grid_type:
         raise ValueError(f"unsupported GRIB_gridType for spectral regridding: {grid_type!r}")
@@ -242,6 +485,16 @@ def _int_attr(attrs: Mapping, *names: str) -> int | None:
     if arr.size != 1:
         raise ValueError(f"{names[0]} must be scalar")
     return int(arr.reshape(-1)[0])
+
+
+def _float_attr(attrs: Mapping, *names: str) -> float | None:
+    value = _first_attr(attrs, *names)
+    if value is None:
+        return None
+    arr = np.asarray(value)
+    if arr.size != 1:
+        raise ValueError(f"{names[0]} must be scalar")
+    return float(arr.reshape(-1)[0])
 
 
 def _pl_attr(attrs: Mapping, *names: str) -> np.ndarray | None:

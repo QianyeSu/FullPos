@@ -519,22 +519,33 @@ def test_target_mask_forces_masked_output_to_nan() -> None:
     assert np.isnan(out.values[1])
 
 
-def test_source_mask_is_rejected_for_fpint4_fpint12_paths() -> None:
+def test_source_mask_is_supported_for_fpint4_fpint12_paths() -> None:
     lats = gaussian_latitudes(8)
     lons = regular_longitudes(16)
+    values = np.full((8, 16), 295.0, dtype=np.float64)
+    source_mask = np.ones((8, 16), dtype=bool)
+    # Place strongly contrasting land sentinel values outside the valid sea mask.
+    source_mask[:, 8:] = False
+    values[:, 8:] = -9999.0
     obj = xr.DataArray(
-        np.ones((8, 16), dtype=np.float64),
+        values,
         dims=("latitude", "longitude"),
         coords={"latitude": lats, "longitude": lons},
     )
 
-    with pytest.raises(ValueError, match="source_mask"):
-        horizontal_interpolate(
+    # Target inside the valid sea region near the coast must have zero land bleed.
+    target_lats = np.array([lats[3], lats[4]])
+    target_lons = np.array([lons[2], lons[6]])
+    for method in ("bilinear", "quadratic12"):
+        out = horizontal_interpolate(
             obj,
-            target_lats=np.array([lats[3]]),
-            target_lons=np.array([lons[0]]),
-            source_mask=np.ones_like(obj.values, dtype=bool),
+            target_lats=target_lats,
+            target_lons=target_lons,
+            method=method,
+            source_mask=source_mask,
         )
+        assert np.all(np.isfinite(out.values))
+        np.testing.assert_allclose(out.values, 295.0, rtol=1e-12, atol=1e-12)
 
 
 def test_land_sea_mask_to_grid_samples_regular_ll_mask_to_packed_o_grid() -> None:

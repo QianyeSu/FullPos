@@ -5,14 +5,17 @@
 //! `float32` and `float64` zero-copy input borrowing, direct output streaming, and GIL
 //! release via `py.detach(...)`.
 
-use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec};
-use fullpos_spectral::global_spectral_cache;
+use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec};
+use fullpos_spectral::{
+    global_spectral_cache, global_stretched_filter_cache, FilterKind, StretchedFilterMatrix,
+};
 use numpy::{
     dtype, Element, IntoPyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn,
     PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::error_to_py;
 
@@ -596,7 +599,476 @@ fn gaussian_latitudes_ecmwf<'py>(
     Ok(lats.into_pyarray(py))
 }
 
-/// Register all 5 spectral `_ectrans` functions + `gaussian_latitudes_ecmwf` onto `fullpos._fullpos_rs`.
+/// Validate an optional signed integer cutoff/truncation argument into `Option<usize>`.
+fn parse_opt_nonneg(val: Option<i64>, name: &str) -> PyResult<Option<usize>> {
+    match val {
+        None => Ok(None),
+        Some(v) if v < 0 => Err(PyValueError::new_err(format!("{name} must be non-negative"))),
+        Some(v) => usize::try_from(v)
+            .map(Some)
+            .map_err(|_| PyValueError::new_err(format!("{name} {v} overflows usize"))),
+    }
+}
+
+/// Extract a 1D C-contiguous `f64` array for `profile` or `packed_matrix`.
+fn extract_1d_f64<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    let (arr, ndim, _nfld, _cols) = extract_1d_or_2d::<f64>(
+        py,
+        obj,
+        "float64",
+        &format!("{name} must be a 1D float64 array"),
+    )?;
+    if ndim != 1 {
+        return Err(PyValueError::new_err(format!("{name} must be a 1D array")));
+    }
+    Ok(arr)
+}
+
+/// Parse Python filter-specification arguments into a validated [`FilterKind`].
+#[allow(clippy::too_many_arguments)]
+fn parse_filter_kind<'py>(
+    py: Python<'py>,
+    nsmax: usize,
+    profile: Option<&Bound<'py, PyAny>>,
+    filter_kind: &str,
+    cutoff: Option<i64>,
+    selectivity: f64,
+    low_pass_exponent: f64,
+    gaussian_exponent: f64,
+) -> PyResult<FilterKind> {
+    if let Some(p_obj) = profile {
+        let p_arr = extract_1d_f64(py, p_obj, "profile")?;
+        let p_ro = p_arr.readonly();
+        let p_slice = borrow_c_slice(&p_arr, &p_ro, "profile")?;
+        return Ok(FilterKind::Custom(p_slice.to_vec()));
+    }
+    let norm = filter_kind.trim().to_ascii_lowercase().replace('-', "_");
+    let cutoff_u = parse_opt_nonneg(cutoff, "cutoff")?;
+    match norm.as_str() {
+        "gaussian" | "gauss" | "classic" => Ok(FilterKind::Gaussian {
+            cutoff: cutoff_u,
+            exponent: gaussian_exponent,
+        }),
+        "low_pass" | "lowpass" | "thx" => {
+            let c = cutoff_u.ok_or_else(|| {
+                PyValueError::new_err("cutoff is required for low_pass spectral filters")
+            })?;
+            Ok(FilterKind::LowPass {
+                cutoff: c,
+                selectivity,
+                exponent: low_pass_exponent,
+            })
+        }
+        "truncation" | "trunc" | "cutoff" => Ok(FilterKind::Truncation {
+            cutoff: cutoff_u.unwrap_or(nsmax),
+        }),
+        _ => Err(PyValueError::new_err(format!(
+            "filter_kind must be 'gaussian', 'low_pass', or 'truncation', got {filter_kind:?}"
+        ))),
+    }
+}
+
+fn spectral_filter_fused_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    trunc: usize,
+    weights: Option<&Bound<'py, PyAny>>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, input_points) = extract_1d_or_2d::<T>(
+        py,
+        values,
+        dtype_name,
+        "values must be 1D or 2D; pl must be a 1D array",
+    )?;
+    if input_points != grid.npoints {
+        return Err(PyValueError::new_err(format!(
+            "values has {input_points} points per field, grid expects {}",
+            grid.npoints
+        )));
+    }
+
+    let weights_opt = match weights {
+        None => None,
+        Some(w_obj) => {
+            let (w_arr, w_ndim, w_rows, w_cols) = extract_1d_or_2d::<f64>(
+                py,
+                w_obj,
+                "float64",
+                "weights must be a 1D (trunc + 1,) or 2D (nfield, trunc + 1) array",
+            )?;
+            if w_cols != trunc + 1 {
+                return Err(PyValueError::new_err(format!(
+                    "weights has {w_cols} entries per profile, truncation T{trunc} expects {}",
+                    trunc + 1
+                )));
+            }
+            let n_profiles = if w_ndim == 1 { 1 } else { w_rows };
+            if n_profiles != 1 && n_profiles != nfld {
+                return Err(PyValueError::new_err(format!(
+                    "weights has {n_profiles} profiles, expected 1 or nfield ({nfld})"
+                )));
+            }
+            Some((w_arr, n_profiles))
+        }
+    };
+
+    let plan = py
+        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+        .map_err(error_to_py)?;
+    let npoints = plan.geometry.grid.npoints;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+
+    match weights_opt {
+        None => run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
+            plan.filter_diagonal_into(in_slice, nfld, None, out_slice)
+        }),
+        Some((w_arr, n_profiles)) => {
+            let w_ro = w_arr.readonly();
+            let w_slice = borrow_c_slice(&w_arr, &w_ro, "weights")?;
+            run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
+                plan.filter_diagonal_into(in_slice, nfld, Some((w_slice, n_profiles)), out_slice)
+            })
+        }
+    }
+}
+
+/// Fused zero-copy single-pass diagonal spectral filter (`grid -> spectral weights -> grid`)
+/// supporting pure truncation (`weights=None`), a shared 1D profile `(trunc + 1,)`, or
+/// level-specific 2D profiles `(nfield, trunc + 1)` with bounded Fourier scratch.
+#[pyfunction]
+#[pyo3(signature = (values, pl, trunc, weights=None))]
+fn spectral_filter_fused<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    weights: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, values) {
+        spectral_filter_fused_typed::<f32>(py, values, grid, trunc, weights, "float32")
+    } else {
+        spectral_filter_fused_typed::<f64>(py, values, grid, trunc, weights, "float64")
+    }
+}
+
+/// Build (or retrieve from the bounded LRU cache) an OpenIFS `CPFPFILTER` Schmidt-stretched
+/// spectral filter matrix (`RSTRET >= 1.0`), returning metadata, `profile`, row-major
+/// `packed_matrix`, and `block_offsets`.
+#[pyfunction]
+#[pyo3(signature = (
+    nsmax,
+    rstret,
+    profile=None,
+    *,
+    filter_kind="gaussian",
+    cutoff=None,
+    selectivity=1.0,
+    low_pass_exponent=1.0,
+    gaussian_exponent=1.0,
+    kfpcmax=None,
+    max_deviation=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn build_stretched_filter_matrix<'py>(
+    py: Python<'py>,
+    nsmax: i64,
+    rstret: f64,
+    profile: Option<&Bound<'py, PyAny>>,
+    filter_kind: &str,
+    cutoff: Option<i64>,
+    selectivity: f64,
+    low_pass_exponent: f64,
+    gaussian_exponent: f64,
+    kfpcmax: Option<i64>,
+    max_deviation: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let nsmax = parse_trunc(nsmax)?;
+    let kfpcmax_u = parse_opt_nonneg(kfpcmax, "kfpcmax")?;
+    let kind = parse_filter_kind(
+        py,
+        nsmax,
+        profile,
+        filter_kind,
+        cutoff,
+        selectivity,
+        low_pass_exponent,
+        gaussian_exponent,
+    )?;
+
+    let (mat, packed, offsets) = py
+        .detach(|| {
+            let m = global_stretched_filter_cache().get_or_build(
+                nsmax,
+                rstret,
+                &kind,
+                kfpcmax_u,
+                max_deviation,
+            )?;
+            let (p, o) = m.packed_blocks();
+            Ok((m, p, o))
+        })
+        .map_err(error_to_py)?;
+
+    let offsets_i64: Vec<i64> = offsets.into_iter().map(|v| v as i64).collect();
+    let dict = PyDict::new(py);
+    dict.set_item("nsmax", mat.nsmax)?;
+    dict.set_item("icmax", mat.icmax)?;
+    dict.set_item("ndgl", mat.ndgl)?;
+    dict.set_item("rstret", mat.rstret)?;
+    dict.set_item("max_deviation", mat.max_deviation)?;
+    dict.set_item("profile", mat.profile.clone().into_pyarray(py))?;
+    dict.set_item("packed_matrix", packed.into_pyarray(py))?;
+    dict.set_item("block_offsets", offsets_i64.into_pyarray(py))?;
+    Ok(dict)
+}
+
+fn apply_stretched_filter_spectral_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nsmax: usize,
+    packed_matrix: &Bound<'py, PyAny>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, input_coeffs) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "coefficients must be 1D or 2D with shape (nfield, nspec2)",
+    )?;
+    let nspec2 = nspec2_for_truncation(nsmax).map_err(error_to_py)?;
+    if input_coeffs != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients has {input_coeffs} values per field, truncation T{nsmax} expects {nspec2}"
+        )));
+    }
+    let packed_arr = extract_1d_f64(py, packed_matrix, "packed_matrix")?;
+    let packed_ro = packed_arr.readonly();
+    let packed_slice = borrow_c_slice(&packed_arr, &packed_ro, "packed_matrix")?;
+
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+
+    run_into_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
+        let mat = StretchedFilterMatrix::from_packed_blocks(nsmax, packed_slice)?;
+        mat.apply_spectral_into(in_slice, nfld, out_slice)
+    })
+}
+
+/// Apply a prebuilt packed stretched filter matrix directly to spectral coefficients (`SPOS`).
+#[pyfunction]
+#[pyo3(signature = (coefficients, nsmax, packed_matrix))]
+fn apply_stretched_filter_spectral<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nsmax: i64,
+    packed_matrix: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let nsmax = parse_trunc(nsmax)?;
+    if is_f32_ndarray(py, coefficients) {
+        apply_stretched_filter_spectral_typed::<f32>(
+            py,
+            coefficients,
+            nsmax,
+            packed_matrix,
+            "float32",
+        )
+    } else {
+        apply_stretched_filter_spectral_typed::<f64>(
+            py,
+            coefficients,
+            nsmax,
+            packed_matrix,
+            "float64",
+        )
+    }
+}
+
+fn apply_stretched_filter_grid_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    nsmax: usize,
+    packed_matrix: &Bound<'py, PyAny>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, input_points) = extract_1d_or_2d::<T>(
+        py,
+        values,
+        dtype_name,
+        "values must be 1D or 2D; pl must be a 1D array",
+    )?;
+    if input_points != grid.npoints {
+        return Err(PyValueError::new_err(format!(
+            "values has {input_points} points per field, grid expects {}",
+            grid.npoints
+        )));
+    }
+    let packed_arr = extract_1d_f64(py, packed_matrix, "packed_matrix")?;
+    let packed_ro = packed_arr.readonly();
+    let packed_slice = borrow_c_slice(&packed_arr, &packed_ro, "packed_matrix")?;
+
+    let plan = py
+        .detach(|| global_spectral_cache().get_or_build(grid, nsmax))
+        .map_err(error_to_py)?;
+    let npoints = plan.geometry.grid.npoints;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+
+    run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
+        let mat = StretchedFilterMatrix::from_packed_blocks(nsmax, packed_slice)?;
+        plan.filter_stretched_into(in_slice, nfld, &mat, out_slice)
+    })
+}
+
+/// Apply a prebuilt packed stretched filter matrix in a fused single-pass `grid -> F^(m) -> grid`.
+#[pyfunction]
+#[pyo3(signature = (values, pl, nsmax, packed_matrix))]
+fn apply_stretched_filter_grid<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    nsmax: i64,
+    packed_matrix: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let nsmax = parse_trunc(nsmax)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, values) {
+        apply_stretched_filter_grid_typed::<f32>(py, values, grid, nsmax, packed_matrix, "float32")
+    } else {
+        apply_stretched_filter_grid_typed::<f64>(py, values, grid, nsmax, packed_matrix, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stretched_filter_fused_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    nsmax: usize,
+    rstret: f64,
+    kind: &FilterKind,
+    kfpcmax: Option<usize>,
+    max_deviation: Option<f64>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, input_points) = extract_1d_or_2d::<T>(
+        py,
+        values,
+        dtype_name,
+        "values must be 1D or 2D; pl must be a 1D array",
+    )?;
+    if input_points != grid.npoints {
+        return Err(PyValueError::new_err(format!(
+            "values has {input_points} points per field, grid expects {}",
+            grid.npoints
+        )));
+    }
+    let (plan, mat) = py
+        .detach(|| {
+            let p = global_spectral_cache().get_or_build(grid, nsmax)?;
+            let m = global_stretched_filter_cache().get_or_build(
+                nsmax,
+                rstret,
+                kind,
+                kfpcmax,
+                max_deviation,
+            )?;
+            Ok((p, m))
+        })
+        .map_err(error_to_py)?;
+    let npoints = plan.geometry.grid.npoints;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+
+    run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
+        plan.filter_stretched_into(in_slice, nfld, &mat, out_slice)
+    })
+}
+
+/// Fused single-pass `grid -> Schmidt stretched filter -> grid` using both Rust LRU caches
+/// without marshaling `packed_matrix` across Python.
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    pl,
+    nsmax,
+    rstret,
+    profile=None,
+    *,
+    filter_kind="gaussian",
+    cutoff=None,
+    selectivity=1.0,
+    low_pass_exponent=1.0,
+    gaussian_exponent=1.0,
+    kfpcmax=None,
+    max_deviation=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn stretched_filter_fused<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    nsmax: i64,
+    rstret: f64,
+    profile: Option<&Bound<'py, PyAny>>,
+    filter_kind: &str,
+    cutoff: Option<i64>,
+    selectivity: f64,
+    low_pass_exponent: f64,
+    gaussian_exponent: f64,
+    kfpcmax: Option<i64>,
+    max_deviation: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let nsmax = parse_trunc(nsmax)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    let kfpcmax_u = parse_opt_nonneg(kfpcmax, "kfpcmax")?;
+    let kind = parse_filter_kind(
+        py,
+        nsmax,
+        profile,
+        filter_kind,
+        cutoff,
+        selectivity,
+        low_pass_exponent,
+        gaussian_exponent,
+    )?;
+    if is_f32_ndarray(py, values) {
+        stretched_filter_fused_typed::<f32>(
+            py,
+            values,
+            grid,
+            nsmax,
+            rstret,
+            &kind,
+            kfpcmax_u,
+            max_deviation,
+            "float32",
+        )
+    } else {
+        stretched_filter_fused_typed::<f64>(
+            py,
+            values,
+            grid,
+            nsmax,
+            rstret,
+            &kind,
+            kfpcmax_u,
+            max_deviation,
+            "float64",
+        )
+    }
+}
+
+/// Register all spectral `_ectrans` & `FPFILTER` functions onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit, m)?)?;
     m.add_function(wrap_pyfunction!(synthesis, m)?)?;
@@ -604,5 +1076,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(vordiv_synthesis, m)?)?;
     m.add_function(wrap_pyfunction!(vector_scalar_diagnostics, m)?)?;
     m.add_function(wrap_pyfunction!(gaussian_latitudes_ecmwf, m)?)?;
+    m.add_function(wrap_pyfunction!(spectral_filter_fused, m)?)?;
+    m.add_function(wrap_pyfunction!(build_stretched_filter_matrix, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_stretched_filter_spectral, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_stretched_filter_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(stretched_filter_fused, m)?)?;
     Ok(())
 }

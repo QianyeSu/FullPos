@@ -171,7 +171,7 @@ pub struct HaloPlanKey {
 /// Compact target-coordinate key stored inside the LRU cache so separable grids
 /// store only `n_tlat + n_tlon` coordinates (~23 KB for `F480` instead of ~30 MB).
 #[derive(Debug, Clone)]
-enum CompactTargetKey {
+pub(crate) enum CompactTargetKey {
     Separable {
         n_tlat: usize,
         n_tlon: usize,
@@ -185,7 +185,7 @@ enum CompactTargetKey {
 }
 
 impl CompactTargetKey {
-    fn from_slices(
+    pub(crate) fn from_slices(
         target_lats: &[f64],
         target_lons: &[f64],
         separable: Option<(usize, usize)>,
@@ -209,7 +209,7 @@ impl CompactTargetKey {
         }
     }
 
-    fn matches(&self, target_lats: &[f64], target_lons: &[f64]) -> bool {
+    pub(crate) fn matches(&self, target_lats: &[f64], target_lons: &[f64]) -> bool {
         match self {
             Self::Separable {
                 n_tlat,
@@ -258,7 +258,7 @@ impl CompactTargetKey {
 
 /// Fast, zero-allocation 128-bit fingerprint for cache candidate filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Fingerprint(u64, u64);
+pub(crate) struct Fingerprint(u64, u64);
 
 #[inline]
 fn mix64(mut x: u64) -> u64 {
@@ -269,7 +269,7 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn fingerprint_inputs(
+pub(crate) fn fingerprint_inputs(
     nloen: &[usize],
     source_lats: &[f64],
     target_lats: &[f64],
@@ -304,7 +304,7 @@ fn fingerprint_inputs(
 
 /// Detect whether flat `(target_lats, target_lons)` form a separable 2D `(n_tlat, n_tlon)` mesh
 /// (constant latitude across each contiguous row of `n_tlon` points, identical longitudes per row).
-fn detect_separable_mesh(target_lats: &[f64], target_lons: &[f64]) -> Option<(usize, usize)> {
+pub(crate) fn detect_separable_mesh(target_lats: &[f64], target_lons: &[f64]) -> Option<(usize, usize)> {
     let n = target_lats.len();
     if n < 4 || target_lons.len() != n {
         return None;
@@ -345,9 +345,9 @@ fn detect_separable_mesh(target_lats: &[f64], target_lons: &[f64]) -> Option<(us
 
 /// Deduplicated longitude stencil table for one unique `(nloen, lon_shift_pi)` source ring class.
 #[derive(Debug, Clone)]
-struct RingLonTable {
-    col_base: Vec<u32>,
-    zdlo: Vec<f64>,
+pub(crate) struct RingLonTable {
+    pub(crate) col_base: Vec<u32>,
+    pub(crate) zdlo: Vec<f64>,
 }
 
 /// Compact per-latitude-row descriptor for separable regular horizontal interpolation.
@@ -1032,7 +1032,7 @@ fn eval_quadratic12_stencil<T: FullposFloat>(
 /// erroneously drops valid near-boundary core weights `w ~ 1e-8..1e-7` and mis-clamps `f32`
 /// values near `0°`/`360°`).
 #[inline]
-fn clamp_fpint12_mono<T: FullposFloat>(
+pub(crate) fn clamp_fpint12_mono<T: FullposFloat>(
     val: T,
     core: [T; 4],
     outer: [T; 8],
@@ -1078,7 +1078,7 @@ fn clamp_fpint12_mono<T: FullposFloat>(
 }
 
 #[inline]
-fn wrap_next(c: usize, n: usize) -> usize {
+pub(crate) fn wrap_next(c: usize, n: usize) -> usize {
     let next = c + 1;
     if next < n {
         next
@@ -1088,7 +1088,7 @@ fn wrap_next(c: usize, n: usize) -> usize {
 }
 
 #[inline]
-fn wrap_prev(c: usize, n: usize) -> usize {
+pub(crate) fn wrap_prev(c: usize, n: usize) -> usize {
     if c == 0 {
         n - 1
     } else {
@@ -1097,7 +1097,7 @@ fn wrap_prev(c: usize, n: usize) -> usize {
 }
 
 #[inline]
-fn wrap_plus2(c: usize, n: usize) -> usize {
+pub(crate) fn wrap_plus2(c: usize, n: usize) -> usize {
     if n <= 1 {
         0
     } else {
@@ -2024,11 +2024,12 @@ pub fn global_horizontal_cache() -> &'static HorizontalPlanCache {
     GLOBAL_HORIZONTAL_CACHE.get_or_init(HorizontalPlanCache::new)
 }
 
-/// Clear all cached horizontal interpolation plans.
+/// Clear all cached horizontal interpolation plans (regular, halo, and masked).
 pub fn clear_caches() {
     if let Some(cache) = GLOBAL_HORIZONTAL_CACHE.get() {
         cache.clear();
     }
+    crate::masked::clear_masked_caches();
 }
 
 /// High-level single-field regular horizontal interpolation (`SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`).

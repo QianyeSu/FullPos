@@ -8,9 +8,22 @@
 //! - `extern/fullpos/upstream/arpifs/adiab/gptet.F90`
 //! - `extern/fullpos/upstream/arpifs/adiab/gppvo.F90`
 
-use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RG, RHYDR0, RKAPPA, RV, TOPPRES};
+use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RETV, RG, RHYDR0, RKAPPA, RTT, RV, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
+
+/// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
+///
+/// Note `(RETV + 1.0) * R2ES == (RV / RD) * (611.21 * RD / RV) == 611.21 Pa`.
+const ES_TRIPLE_POINT: f64 = 611.21;
+const R3LES: f64 = 17.502;
+const R4LES: f64 = 32.19;
+const R3IES: f64 = 22.587;
+const R4IES: f64 = -0.7;
+const RTWAT: f64 = RTT;
+const RTICE: f64 = RTT - 23.0;
+const RTWAT_RTICE_R: f64 = 1.0 / (RTWAT - RTICE);
+const RH_TILE_COLS: usize = 256;
 
 /// Minimum half/full level pressure floor used by legacy PP-chain column wrappers [Pa].
 pub(crate) const PP_PRESSURE_FLOOR: f64 = 0.1;
@@ -920,4 +933,253 @@ pub fn diagnose_potential_vorticity<T: FullposFloat>(
         ps,
         coriolis,
     )
+}
+
+// ---------------------------------------------------------------------------
+// OpenIFS CY49R1 Relative Humidity (`GPRH`, `gprh.F90` + `fcttre.func.h`)
+// ---------------------------------------------------------------------------
+
+/// ECMWF liquid-phase fraction `FOEALFA(T)` (`fcttre.func.h`, `RTWAT = RTT`, `RTICE = RTT - 23 K`).
+#[inline]
+pub fn foealfa(temperature: f64) -> f64 {
+    let x = (temperature.clamp(RTICE, RTWAT) - RTICE) * RTWAT_RTICE_R;
+    (x * x).min(1.0)
+}
+
+/// ECMWF saturation vapor pressure `e_s(T)` [Pa] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).
+///
+/// - `water_only = false`: mixed water/ice phase (`FOEEWM`, default in OpenIFS `GPRH`).
+/// - `water_only = true`: WMO liquid-water-only (`FOEEWMO`, `LDWMORH = .TRUE.`).
+#[inline]
+pub fn saturation_vapor_pressure(temperature: f64, water_only: bool) -> f64 {
+    let t = temperature.max(R4LES + 1.0);
+    let ew = ES_TRIPLE_POINT * (R3LES * (t - RTT) / (t - R4LES)).exp();
+    if water_only {
+        return ew;
+    }
+    let ei = ES_TRIPLE_POINT * (R3IES * (t - RTT) / (t - R4IES)).exp();
+    let alpha = foealfa(t);
+    alpha * ew + (1.0 - alpha) * ei
+}
+
+/// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure [Pa].
+#[inline]
+pub(crate) fn gprh_point(
+    temperature: f64,
+    specific_humidity: f64,
+    pressure: f64,
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+) -> (f64, f64) {
+    let es = saturation_vapor_pressure(temperature, water_only);
+    let zrh = (pressure * specific_humidity * (RETV + 1.0))
+        / ((1.0 + RETV * specific_humidity) * es);
+    let rh = if clip {
+        zrh.clamp(rh_min, rh_max)
+    } else {
+        zrh
+    };
+    (rh, es)
+}
+
+/// Compute relative humidity `(ncol, nlev)` from `(temperature, specific_humidity, pressure)`
+/// via OpenIFS CY49R1 `GPRH` (`gprh.F90` + `FOEEWM`/`FOEEWMO`), in cache-resident 256-column tiles.
+///
+/// - When `pressure_is_1d == true`: `pressure` has length `nlev` (constant pressure levels [Pa],
+///   broadcast across all columns with zero 2D pressure allocation).
+/// - When `pressure_is_1d == false`: `pressure` has length `ncol * nlev` (per-column pressures [Pa]).
+/// - Returns fractional relative humidity (`0..1` when `clip = true, rh_min = 0, rh_max = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn gprh<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    pressure: &[f64],
+    ncol: usize,
+    nlev: usize,
+    pressure_is_1d: bool,
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+) -> Result<Vec<T>> {
+    if ncol == 0 || nlev == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "gprh requires non-empty (ncol, nlev) dimensions, got ({ncol}, {nlev})"
+        )));
+    }
+    let total = ncol * nlev;
+    if temperature.len() != total || specific_humidity.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature and specific_humidity length {total} ({ncol}x{nlev})"),
+            format!("({}, {})", temperature.len(), specific_humidity.len()),
+        ));
+    }
+    let expected_p = if pressure_is_1d { nlev } else { total };
+    if pressure.len() != expected_p {
+        return Err(FullposError::dim_mismatch(
+            format!("pressure length {expected_p}"),
+            pressure.len().to_string(),
+        ));
+    }
+    if clip && (!rh_min.is_finite() || !rh_max.is_finite() || rh_min > rh_max) {
+        return Err(FullposError::InvalidArgument(format!(
+            "gprh requires finite rh_min <= rh_max when clip=true, got ({rh_min}, {rh_max})"
+        )));
+    }
+    for &p in pressure {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "gprh: pressure must be positive and finite, got {p}"
+            )));
+        }
+    }
+
+    let mut out = vec![T::ZERO; total];
+    let run_tile = |col_start: usize, out_chunk: &mut [T]| {
+        let tile_cols = out_chunk.len() / nlev;
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            let base = j * nlev;
+            let dst = &mut out_chunk[local_j * nlev..(local_j + 1) * nlev];
+            if pressure_is_1d {
+                for k in 0..nlev {
+                    let (rh, _) = gprh_point(
+                        temperature[base + k].to_f64(),
+                        specific_humidity[base + k].to_f64(),
+                        pressure[k],
+                        water_only,
+                        clip,
+                        rh_min,
+                        rh_max,
+                    );
+                    dst[k] = T::from_f64(rh);
+                }
+            } else {
+                for k in 0..nlev {
+                    let (rh, _) = gprh_point(
+                        temperature[base + k].to_f64(),
+                        specific_humidity[base + k].to_f64(),
+                        pressure[base + k],
+                        water_only,
+                        clip,
+                        rh_min,
+                        rh_max,
+                    );
+                    dst[k] = T::from_f64(rh);
+                }
+            }
+        }
+    };
+
+    if should_parallelize(total) {
+        out.par_chunks_mut(RH_TILE_COLS * nlev)
+            .enumerate()
+            .for_each(|(tile_idx, chunk)| run_tile(tile_idx * RH_TILE_COLS, chunk));
+    } else {
+        run_tile(0, &mut out);
+    }
+
+    Ok(out)
+}
+
+/// Compute model-level relative humidity `(ncol, nlev)` directly from hybrid `(ak, bk, ps)`
+/// via OpenIFS CY49R1 `GPHPRE` + `GPRH` without allocating a full 3D pressure grid.
+#[allow(clippy::too_many_arguments)]
+pub fn gprh_hybrid<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+) -> Result<Vec<T>> {
+    if ncol == 0 || nlev == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "gprh_hybrid requires non-empty (ncol, nlev) dimensions, got ({ncol}, {nlev})"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 1)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk half levels = {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    let total = ncol * nlev;
+    if temperature.len() != total || specific_humidity.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature and specific_humidity length {total} ({ncol}x{nlev})"),
+            format!("({}, {})", temperature.len(), specific_humidity.len()),
+        ));
+    }
+    if ps.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("ps length {ncol}"),
+            ps.len().to_string(),
+        ));
+    }
+    if clip && (!rh_min.is_finite() || !rh_max.is_finite() || rh_min > rh_max) {
+        return Err(FullposError::InvalidArgument(format!(
+            "gprh_hybrid requires finite rh_min <= rh_max when clip=true, got ({rh_min}, {rh_max})"
+        )));
+    }
+    for (j, &p_s) in ps.iter().enumerate() {
+        if !p_s.is_finite() || p_s <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "gprh_hybrid: surface pressure must be positive and finite at col {j}, got {p_s}"
+            )));
+        }
+    }
+
+    let mut out = vec![T::ZERO; total];
+    let run_tile = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
+        let tile_cols = out_chunk.len() / nlev;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            let ps_j = ps[j];
+            for k in 0..nlev {
+                presh[k] = ak[k] + bk[k] * ps_j;
+            }
+            presh[nlev] = ps_j;
+            let base = j * nlev;
+            let dst = &mut out_chunk[local_j * nlev..(local_j + 1) * nlev];
+            for k in 0..nlev {
+                let pf = 0.5 * (presh[k] + presh[k + 1]);
+                if !pf.is_finite() || pf <= 0.0 {
+                    return Err(FullposError::NumericalError(format!(
+                        "gprh_hybrid: non-positive full-level pressure {pf} at col {j}, level {k}"
+                    )));
+                }
+                let (rh, _) = gprh_point(
+                    temperature[base + k].to_f64(),
+                    specific_humidity[base + k].to_f64(),
+                    pf,
+                    water_only,
+                    clip,
+                    rh_min,
+                    rh_max,
+                );
+                dst[k] = T::from_f64(rh);
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(total) {
+        out.par_chunks_mut(RH_TILE_COLS * nlev)
+            .enumerate()
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * RH_TILE_COLS, chunk))?;
+    } else {
+        run_tile(0, &mut out)?;
+    }
+
+    Ok(out)
 }

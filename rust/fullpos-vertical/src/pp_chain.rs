@@ -21,13 +21,15 @@ use fullpos_core::constants::{
     RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPABOV,
     RPMEPO, RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO,
     RTSTPO, RTSTR2, RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA,
-    RZTROP, VP00,
+    RZTROP, TOPPRES, VP00,
 };
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
-use crate::hydrostatic::{compute_pp_pressures_col, gpgeo_col, validate_hybrid_ab};
-use crate::targets::is_identity_hybrid_grid;
+use crate::hydrostatic::{
+    compute_pp_pressures_col, gpgeo_col, gphpre_col, gprcp_point, validate_hybrid_ab,
+};
+use crate::targets::{is_identity_hybrid_grid, VERTICAL_TILE_COLS};
 
 /// `ln(0.1)` used for level `0` in `PPINIT` (`PRXP(:, 0, 3..=4)`).
 pub(crate) const LN_TOP_FLOOR: f64 = -2.302_585_092_994_045_5;
@@ -436,29 +438,41 @@ const PPSTA_ZT: [f64; 9] = [
 const PPSTA_ZP: [f64; 9] = [
     VP00, RPTROP, RPSTRA, RPSTR2, RPSTPO, RPMESO, RPMES2, RPMEPO, RPABOV,
 ];
+/// Exact hydrostatically continuous ICAO standard-atmosphere layer boundary pressures [Pa]
+/// computed from sea-level `P0 = 101325.0 Pa` with `YOMCST::{RD, RG}` (matching OpenIFS `susta.F90`).
+/// Ensures `dT = 0` and `dz = 0` to `< 1e-11 m` across all 8 layer interfaces in `PPGEOP`.
+const PPSTA_ICAO_ZP: [f64; 9] = [
+    101_325.0,
+    22_632.844_165_641_865,
+    5_475.256_102_080_422,
+    868.113_707_312_701_5,
+    110.923_695_072_636_96,
+    66.950_146_165_112_63,
+    3.957_344_124_992_901_3,
+    0.373_491_037_467_006_07,
+    0.145_787_681_017_248_7,
+];
 const PPSTA_ZDTDZ: [f64; 9] = [
     RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9,
 ];
 
-/// Evaluate OpenIFS ICAO standard atmosphere `(temperature [K], geopotential [m2 s-2])`
-/// at pressure `p` and `lnp = ln(p)` (`ppsta.F90`).
 #[inline]
-pub(crate) fn ppsta_point(p: f64, lnp: f64) -> (f64, f64) {
-    let ipr = if p >= PPSTA_ZP[1] {
+fn ppsta_eval_table(p: f64, lnp: f64, zp: &[f64; 9]) -> (f64, f64) {
+    let ipr = if p >= zp[1] {
         0
-    } else if p >= PPSTA_ZP[2] {
+    } else if p >= zp[2] {
         1
-    } else if p >= PPSTA_ZP[3] {
+    } else if p >= zp[3] {
         2
-    } else if p >= PPSTA_ZP[4] {
+    } else if p >= zp[4] {
         3
-    } else if p >= PPSTA_ZP[5] {
+    } else if p >= zp[5] {
         4
-    } else if p >= PPSTA_ZP[6] {
+    } else if p >= zp[6] {
         5
-    } else if p >= PPSTA_ZP[7] {
+    } else if p >= zp[7] {
         6
-    } else if p >= PPSTA_ZP[8] {
+    } else if p >= zp[8] {
         7
     } else {
         8
@@ -468,14 +482,28 @@ pub(crate) fn ppsta_point(p: f64, lnp: f64) -> (f64, f64) {
     let dtdz = PPSTA_ZDTDZ[ipr];
     let (zstz, pstt) = if dtdz != 0.0 {
         let zstz = PPSTA_ZZ[ipr]
-            + (PPSTA_ZT[ipr] / dtdz) * ((p / PPSTA_ZP[ipr]).powf(-dtdz * zrog) - 1.0);
+            + (PPSTA_ZT[ipr] / dtdz) * ((p / zp[ipr]).powf(-dtdz * zrog) - 1.0);
         let pstt = PPSTA_ZT[ipr] + dtdz * (zstz - PPSTA_ZZ[ipr]);
         (zstz, pstt)
     } else {
-        let zstz = PPSTA_ZZ[ipr] - PPSTA_ZT[ipr] * zrog * (lnp - PPSTA_ZP[ipr].ln());
+        let zstz = PPSTA_ZZ[ipr] - PPSTA_ZT[ipr] * zrog * (lnp - zp[ipr].ln());
         (zstz, PPSTA_ZT[ipr])
     };
     (pstt, zstz * RG)
+}
+
+/// Evaluate OpenIFS standard atmosphere `(temperature [K], geopotential [m2 s-2])`
+/// at pressure `p` and `lnp = ln(p)` (`ppsta.F90` with legacy `VP00` table for `PPT` parity).
+#[inline]
+pub(crate) fn ppsta_point(p: f64, lnp: f64) -> (f64, f64) {
+    ppsta_eval_table(p, lnp, &PPSTA_ZP)
+}
+
+/// Evaluate hydrostatically continuous ICAO standard atmosphere (`susta.F90`, `P0 = 101325 Pa`)
+/// for `PPGEOP` departure integration (zero tropopause height discontinuity).
+#[inline]
+pub(crate) fn ppsta_icao_point(p: f64, lnp: f64) -> (f64, f64) {
+    ppsta_eval_table(p, lnp, &PPSTA_ICAO_ZP)
 }
 
 /// Standard-atmosphere temperature profile helper (`PPSTA`, returning `PSTT` [K]).
@@ -1197,9 +1225,9 @@ pub fn ppgeop(
         let orog = phicol[nlev - 1] - alph[nlev - 1] * RD * tcol[nlev - 1];
         let ptstar = tcol[nlev - 1];
 
-        // Compute temperature departures from ICAO standard atmosphere.
+        // Compute temperature departures from continuous ICAO standard atmosphere.
         for k in 0..nlev {
-            let (st_t, _) = ppsta_point(pf[k], tables.ln_presf[k + 1]);
+            let (st_t, _) = ppsta_icao_point(pf[k], tables.ln_presf[k + 1]);
             zsttf[k + 1] = tcol[k] - st_t;
         }
         gpgeo_col(&zsttf[1..=nlev], &r0, &lnpr, &alph, 0.0, &mut zfldh, &mut zfldf);
@@ -1208,7 +1236,7 @@ pub fn ppgeop(
         }
         zsttf[0] = zsttf[1];
 
-        let (_, zstzh) = ppsta_point(ph[nlev], tables.ln_presh[nlev]);
+        let (_, zstzh) = ppsta_icao_point(ph[nlev], tables.ln_presh[nlev]);
 
         // Downward extrapolation parameters (ppgeop.F90 lines 306-327).
         let ztx = 290.5;
@@ -1271,7 +1299,7 @@ pub fn ppgeop(
                         / (tables.ln_presh[nlev] - tables.ln_presf[nlev]);
                     zxx * zfldf[nlev - 1]
                 };
-                let (_, zstzp) = ppsta_point(p, lnp);
+                let (_, zstzp) = ppsta_icao_point(p, lnp);
                 out[base + lev] = orog - zstzh + zstzp + dep;
             }
         }
@@ -2202,4 +2230,487 @@ pub fn hybrid_pressure_ppuv<T: FullposFloat>(
     }
 
     Ok((u_out, v_out))
+}
+
+// ---------------------------------------------------------------------------
+// OpenIFS CY49R1 POS Classic Diagnostics: `CTSTAR`, `PPGEOP` tiled batch, `PPPMER` tiled batch
+// ---------------------------------------------------------------------------
+
+/// Compute OpenIFS CY49R1 surface extrapolation temperature `PTSTAR` and standard sea-level
+/// temperature `PT0` from the lowest model level (`ctstar.F90:93-98`).
+#[inline]
+pub fn ctstar_point(t_bot: f64, pres_surf: f64, pres_bot: f64, orog: f64) -> (f64, f64) {
+    let zdtdzsg = -RDTDZ1 / RG;
+    let zalpha = zdtdzsg * RD;
+    let ptstar = t_bot * (1.0 + zalpha * (pres_surf / pres_bot - 1.0));
+    let pt0 = ptstar + zdtdzsg * orog;
+    (ptstar, pt0)
+}
+
+/// Zero-allocation single-column OpenIFS CY49R1 `PPGEOP` (`ppgeop.F90`, `LOLDPP = false`, `LDEXTR = true`).
+#[allow(clippy::too_many_arguments)]
+fn ppgeop_col(
+    tables: &PpColTables,
+    brackets: &[PpBracketPoint],
+    target_p: &[f64],
+    target_lnp: &[f64],
+    orog: f64,
+    ptstar: f64,
+    pr0: &[f64],
+    lnpr: &[f64],
+    alph: &[f64],
+    ptf: &[f64],
+    out: &mut [f64],
+    zt_dep: &mut [f64],
+    zfldh: &mut [f64],
+    zfldf: &mut [f64],
+    zsttf: &mut [f64],
+) {
+    let nlev = tables.nlev;
+    // 1.1 Moist temperature departures from continuous ICAO standard atmosphere (ppgeop.F90:179-184)
+    for k in 0..nlev {
+        let (st_t, _) = ppsta_icao_point(tables.presf_ext[k + 1], tables.ln_presf[k + 1]);
+        zt_dep[k] = ptf[k] - st_t * RD / pr0[k];
+    }
+    // Hydrostatic integration of geopotential departure from surface ZFLDH(KFLEV) = 0 (ppgeop.F90:186-191)
+    gpgeo_col(zt_dep, pr0, lnpr, alph, 0.0, zfldh, zfldf);
+    for k in 1..=nlev {
+        zsttf[k] = zt_dep[k - 1] * pr0[k - 1];
+    }
+    zsttf[0] = zsttf[1];
+
+    // 1.5 ICAO surface geopotential (ppgeop.F90:292-293)
+    let (_, zstzh) = ppsta_icao_point(tables.presh[nlev], tables.ln_presh[nlev]);
+
+    // 1.6 Downward extrapolation coefficients (ppgeop.F90:306-327)
+    let ztx = 290.5;
+    let zty = 255.0;
+    let zdtdzsg = -RDTDZ1 / RG;
+    let ztstar = if ptstar < zty {
+        0.5 * (zty + ptstar)
+    } else if ptstar < ztx {
+        ptstar
+    } else {
+        0.5 * (ztx + ptstar)
+    };
+    let mut zt0 = ztstar + zdtdzsg * orog;
+    if ztx > ztstar && zt0 > ztx {
+        zt0 = ztx;
+    } else if ztx <= ztstar && zt0 > ztstar {
+        zt0 = ztstar;
+    }
+    let zorog = fortran_sign(orog.abs().max(1.0), orog);
+    let zalpha = RD * (zt0 - ztstar) / zorog;
+
+    let ln_psurf = tables.ln_presh[nlev];
+    let ln_pbot = tables.ln_presf[nlev];
+
+    for (lev, (&b, (&p, &lnp))) in brackets
+        .iter()
+        .zip(target_p.iter().zip(target_lnp.iter()))
+        .enumerate()
+    {
+        if b.ldbels {
+            let zlnprt = lnp - ln_psurf;
+            let zalflpr = zalpha * zlnprt;
+            out[lev] = orog - RD * ztstar * zlnprt * (1.0 + zalflpr * (0.5 + zalflpr / 6.0));
+        } else {
+            let dep = if !b.ldbelo {
+                let ibl = b.klevb_full;
+                let ln_ibl = tables.ln_presf[ibl];
+                let ln_iab = tables.ln_presf[ibl - 1];
+                let ln_h_iab = tables.ln_presh[ibl - 1];
+                let denom = ln_ibl - ln_iab;
+                let zxx = if denom == 0.0 {
+                    0.0
+                } else {
+                    (ln_ibl - lnp) / denom
+                };
+                let zgam = if denom == 0.0 {
+                    0.0
+                } else {
+                    (ln_iab + ln_ibl - 2.0 * ln_h_iab) / denom
+                };
+                let zval = (0.5 + zgam * (zxx - 1.5)) * zxx;
+                zfldf[ibl - 1]
+                    + (ln_ibl - lnp) * (zsttf[ibl] + (zsttf[ibl - 1] - zsttf[ibl]) * zval)
+            } else {
+                let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
+                zxx * zfldf[nlev - 1]
+            };
+            let (_, zstzp) = ppsta_icao_point(p, lnp);
+            out[lev] = orog - zstzh + zstzp + dep;
+        }
+    }
+}
+
+/// Shared cache-resident 256-column tiled `PPGEOP` engine for constant or per-column target pressures.
+#[allow(clippy::too_many_arguments)]
+fn ppgeop_tiled_impl<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    targets: &[f64],
+    targets_are_1d: bool,
+    return_height: bool,
+) -> Result<Vec<T>> {
+    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
+    let total_in = ncol * nlev;
+    if temperature.len() != total_in {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature length {total_in} ({ncol}x{nlev})"),
+            temperature.len().to_string(),
+        ));
+    }
+    if let Some(q) = specific_humidity {
+        if q.len() != total_in {
+            return Err(FullposError::dim_mismatch(
+                format!("specific_humidity length {total_in} ({ncol}x{nlev})"),
+                q.len().to_string(),
+            ));
+        }
+    }
+    if orography_geopotential.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("orography_geopotential length {ncol}"),
+            orography_geopotential.len().to_string(),
+        ));
+    }
+    let expected_tgt = if targets_are_1d { nout } else { ncol * nout };
+    if targets.len() != expected_tgt {
+        return Err(FullposError::dim_mismatch(
+            format!("targets length {expected_tgt}"),
+            targets.len().to_string(),
+        ));
+    }
+    for (j, (&p_s, &orog)) in ps.iter().zip(orography_geopotential.iter()).enumerate() {
+        if !p_s.is_finite() || p_s <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "ppgeop: surface pressure must be positive and finite at col {j}, got {p_s}"
+            )));
+        }
+        if !orog.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "ppgeop: orography_geopotential must be finite at col {j}, got {orog}"
+            )));
+        }
+    }
+    for &p in targets {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "ppgeop: target pressure must be positive and finite, got {p}"
+            )));
+        }
+    }
+
+    let mut vdelb = vec![0.0_f64; nlev];
+    let mut vc = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        vdelb[k] = bk[k + 1] - bk[k];
+        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
+    }
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+    let lnp_1d: Vec<f64> = if targets_are_1d {
+        targets.iter().map(|&p| p.ln()).collect()
+    } else {
+        Vec::new()
+    };
+    let inv_rg = if return_height { 1.0 / RG } else { 1.0 };
+
+    let mut out = vec![T::ZERO; ncol * nout];
+    let run_tile = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
+        let tile_cols = out_chunk.len() / nout;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        let mut presf = vec![0.0_f64; nlev];
+        let mut delp = vec![0.0_f64; nlev];
+        let mut rdelp = vec![0.0_f64; nlev];
+        let mut lnpr = vec![0.0_f64; nlev];
+        let mut alph = vec![0.0_f64; nlev];
+        let mut rtgr = vec![0.0_f64; nlev];
+        let mut tables = PpColTables::new(nlev);
+
+        let mut t_col = vec![0.0_f64; nlev];
+        let mut pr0 = vec![RD; nlev];
+        let mut zt_dep = vec![0.0_f64; nlev];
+        let mut zfldh = vec![0.0_f64; nlev + 1];
+        let mut zfldf = vec![0.0_f64; nlev];
+        let mut zsttf = vec![0.0_f64; nlev + 1];
+
+        let mut brackets = Vec::with_capacity(nout);
+        let mut lnp_col = if targets_are_1d {
+            Vec::new()
+        } else {
+            vec![0.0_f64; nout]
+        };
+        let mut col_out = vec![0.0_f64; nout];
+
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            let ps_j = ps[j];
+            let orog_j = orography_geopotential[j];
+
+            gphpre_col(
+                ak,
+                bk,
+                &vdelb,
+                &vc,
+                ps_j,
+                has_zero_top,
+                true,
+                &mut presh,
+                &mut presf,
+                &mut delp,
+                &mut rdelp,
+                &mut lnpr,
+                &mut alph,
+                &mut rtgr,
+            )?;
+            tables.fill_from_pressures(&presh, &presf);
+
+            let base = j * nlev;
+            for k in 0..nlev {
+                t_col[k] = temperature[base + k].to_f64();
+            }
+            if let Some(q) = specific_humidity {
+                for k in 0..nlev {
+                    pr0[k] = gprcp_point(q[base + k].to_f64()).0;
+                }
+            }
+
+            let (ptstar, _) = ctstar_point(t_col[nlev - 1], ps_j, presf[nlev - 1], orog_j);
+
+            let (tgt_p, tgt_lnp): (&[f64], &[f64]) = if targets_are_1d {
+                (targets, &lnp_1d)
+            } else {
+                let tp = &targets[j * nout..(j + 1) * nout];
+                for (k, &p) in tp.iter().enumerate() {
+                    lnp_col[k] = p.ln();
+                }
+                (tp, &lnp_col)
+            };
+
+            brackets.clear();
+            for &p in tgt_p {
+                brackets.push(ppflev_point(&presh, &presf, p));
+            }
+
+            ppgeop_col(
+                &tables,
+                &brackets,
+                tgt_p,
+                tgt_lnp,
+                orog_j,
+                ptstar,
+                &pr0,
+                &lnpr,
+                &alph,
+                &t_col,
+                &mut col_out,
+                &mut zt_dep,
+                &mut zfldh,
+                &mut zfldf,
+                &mut zsttf,
+            );
+
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            for k in 0..nout {
+                dst[k] = T::from_f64(col_out[k] * inv_rg);
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+    } else {
+        run_tile(0, &mut out)?;
+    }
+
+    Ok(out)
+}
+
+/// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh = z / RG` [m] when
+/// `return_height = true`) on constant pressure levels `levels` `(nout,)` via OpenIFS CY49R1
+/// `GPHPRE` + `GPRCP` + `GPGEO` + `CTSTAR` + `PPGEOP` in cache-resident 256-column tiles.
+#[allow(clippy::too_many_arguments)]
+pub fn pressure_ppgeop<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    levels: &[f64],
+    return_height: bool,
+) -> Result<Vec<T>> {
+    ppgeop_tiled_impl(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        levels.len(),
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        true,
+        return_height,
+    )
+}
+
+/// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh = z / RG` [m] when
+/// `return_height = true`) on per-column target pressures `targets` `(ncol, nout)` via OpenIFS
+/// CY49R1 `GPHPRE` + `GPRCP` + `GPGEO` + `CTSTAR` + `PPGEOP` in cache-resident 256-column tiles.
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppgeop<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    targets: &[f64],
+    return_height: bool,
+) -> Result<Vec<T>> {
+    ppgeop_tiled_impl(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        targets,
+        false,
+        return_height,
+    )
+}
+
+/// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] via OpenIFS CY49R1 `CTSTAR` + `PPPMER`
+/// in cache-resident 256-column tiles, supporting native `f32`/`f64` and Rayon parallelism.
+///
+/// - When `bottom_level_pressure` is `Some(p_bot)`, `t_star` is treated as lowest-model-level
+///   temperature and extrapolated to surface `(PTSTAR, PT0)` via `ctstar_point`.
+/// - When `bottom_level_pressure` is `None`, `t_star` is used directly as `PTSTAR`, and `PT0`
+///   uses `t0` if supplied or `PTSTAR + (-RDTDZ1 / RG) * orog` otherwise.
+pub fn pppmer_batch<T: FullposFloat>(
+    ps: &[T],
+    orography_geopotential: &[T],
+    t_star: &[T],
+    t0: Option<&[T]>,
+    bottom_level_pressure: Option<&[f64]>,
+    qnh: bool,
+) -> Result<Vec<T>> {
+    let ncol = ps.len();
+    if ncol == 0 {
+        return Err(FullposError::InvalidArgument(
+            "diagnose_msl requires at least one column".to_string(),
+        ));
+    }
+    if orography_geopotential.len() != ncol || t_star.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("orography_geopotential and t_star length {ncol}"),
+            format!("({}, {})", orography_geopotential.len(), t_star.len()),
+        ));
+    }
+    if let Some(t0_s) = t0 {
+        if t0_s.len() != ncol {
+            return Err(FullposError::dim_mismatch(
+                format!("t0 length {ncol}"),
+                t0_s.len().to_string(),
+            ));
+        }
+    }
+    if let Some(pbot_s) = bottom_level_pressure {
+        if pbot_s.len() != ncol {
+            return Err(FullposError::dim_mismatch(
+                format!("bottom_level_pressure length {ncol}"),
+                pbot_s.len().to_string(),
+            ));
+        }
+    }
+
+    let zdtdzsg = -RDTDZ1 / RG;
+    let mut out = vec![T::ZERO; ncol];
+
+    let run_tile = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
+        for (local_j, dst) in out_chunk.iter_mut().enumerate() {
+            let j = col_start + local_j;
+            let ps_j = ps[j].to_f64();
+            let orog_j = orography_geopotential[j].to_f64();
+            let ts_in = t_star[j].to_f64();
+            if !ps_j.is_finite() || ps_j <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "diagnose_msl: surface pressure must be positive and finite at col {j}, got {ps_j}"
+                )));
+            }
+            if !orog_j.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "diagnose_msl: orography_geopotential must be finite at col {j}, got {orog_j}"
+                )));
+            }
+            if !ts_in.is_finite() || ts_in <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "diagnose_msl: temperature must be positive and finite at col {j}, got {ts_in}"
+                )));
+            }
+
+            let (eff_tstar, eff_t0) = if let Some(pbot_s) = bottom_level_pressure {
+                let pbot = pbot_s[j];
+                if !pbot.is_finite() || pbot <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "diagnose_msl: bottom_level_pressure must be positive and finite at col {j}, got {pbot}"
+                    )));
+                }
+                let (ct_ts, ct_t0) = ctstar_point(ts_in, ps_j, pbot, orog_j);
+                let final_t0 = t0.map_or(ct_t0, |a| a[j].to_f64());
+                (ct_ts, final_t0)
+            } else {
+                let final_t0 = t0.map_or(ts_in + zdtdzsg * orog_j, |a| a[j].to_f64());
+                (ts_in, final_t0)
+            };
+
+            let msl = pppmer_point(ps_j, orog_j, eff_tstar, eff_t0, qnh);
+            *dst = T::from_f64(msl);
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS)
+            .enumerate()
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+    } else {
+        run_tile(0, &mut out)?;
+    }
+
+    Ok(out)
+}
+
+/// Convenience alias for [`pppmer_batch`].
+pub fn diagnose_msl<T: FullposFloat>(
+    ps: &[T],
+    orography_geopotential: &[T],
+    t_star: &[T],
+    t0: Option<&[T]>,
+    bottom_level_pressure: Option<&[f64]>,
+    qnh: bool,
+) -> Result<Vec<T>> {
+    pppmer_batch(ps, orography_geopotential, t_star, t0, bottom_level_pressure, qnh)
 }

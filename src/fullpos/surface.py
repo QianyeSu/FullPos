@@ -3,38 +3,81 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
-from .grids import GaussianGrid, gaussian_latitudes, regular_longitudes
+from .grids import (
+    GaussianGrid,
+    RegularLatLonGrid,
+    gaussian_latitudes,
+    grid_latitudes,
+    grid_longitudes,
+    parse_grid,
+    regular_longitudes,
+)
 from .metadata import append_history, format_regrid_history, preserve_source_grid_attrs
+
+
+def _ensure_surface_grid(grid: str | GaussianGrid | RegularLatLonGrid) -> GaussianGrid | RegularLatLonGrid:
+    if isinstance(grid, (GaussianGrid, RegularLatLonGrid)):
+        return grid
+    return parse_grid(grid)
 
 
 def masked_regrid_values(
     values,
     *,
-    source_grid: GaussianGrid,
-    target_grid: GaussianGrid,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
     axis: int | tuple[int, ...] = -1,
     chunk_size: int | None = 64,
     missing_value=None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    source_mask=None,
+    target_mask=None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
 ) -> np.ndarray:
-    """Regrid NumPy-like values with simple NaN-aware horizontal interpolation.
+    """Regrid NumPy-like values with native Pure-Rust OpenIFS CY49R1 mask-aware interpolation.
 
-    This helper is intended for bitmap/missing-value surface fields where a
-    global spectral transform would propagate NaNs. It is not a FULLPOS
-    land/sea-mask interpolation implementation.
+    Uses ``SUHOWLSM``/``FPINT4X`` (for ``bilinear``), ``SUHOWLSM`` 12-point (for
+    ``quadratic12``), or ``FPAVG``/``FPNEAR`` (for ``average``/``nearest``) with
+    native ``NaN``/``missing_value``/boolean-mask awareness, ``SLEXTPOL`` polar
+    interpolation, and optional nearest-valid ``fallback_radius``.
     """
+    src_grid = _ensure_surface_grid(source_grid)
+    tgt_grid = _ensure_surface_grid(target_grid)
     arr = np.asarray(values)
-    expected_shape = _horizontal_shape(source_grid)
+    expected_shape = _horizontal_shape(src_grid)
     horizontal_ndim = len(expected_shape)
     moved, leading_shape, original_axes = _move_horizontal_to_end(arr, expected_shape, axis)
-    flat = moved.reshape((-1, source_grid.size))
+    flat = moved.reshape((-1, src_grid.size))
+
+    flat_src_mask = None
+    if source_mask is not None:
+        sm = np.asarray(source_mask, dtype=bool)
+        if sm.shape == expected_shape:
+            flat_src_mask = sm.reshape((src_grid.size,))
+        elif sm.shape == arr.shape:
+            sm_moved, _, _ = _move_horizontal_to_end(sm, expected_shape, axis)
+            flat_src_mask = sm_moved.reshape((-1, src_grid.size))
+        else:
+            raise ValueError(
+                f"source_mask shape {sm.shape} does not match source shape {expected_shape} or {arr.shape}"
+            )
+
     out = masked_regrid_chunks(
         flat,
-        source_grid=source_grid,
-        target_grid=target_grid,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
         chunk_size=chunk_size,
         missing_value=missing_value,
+        method=method,
+        shape_preserving=shape_preserving,
+        source_mask=flat_src_mask,
+        target_mask=target_mask,
+        average_radius=average_radius,
+        fallback_radius=fallback_radius,
     )
-    target_shape = _horizontal_shape(target_grid)
+    target_shape = _horizontal_shape(tgt_grid)
     result = out.reshape(leading_shape + target_shape)
     if original_axes is None:
         return result
@@ -44,46 +87,71 @@ def masked_regrid_values(
 def masked_regrid_data_array(
     obj: xr.DataArray,
     *,
-    source_grid: GaussianGrid,
-    target_grid: GaussianGrid,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
     chunk_size: int | None = 64,
     missing_value=None,
     keep_attrs: bool = True,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    source_mask=None,
+    target_mask=None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
 ) -> xr.DataArray:
-    """Regrid an xarray DataArray with NaN-aware horizontal interpolation."""
-    if source_grid.is_reduced:
-        horizontal_dims = (_find_packed_dim(obj, source_grid),)
+    """Regrid an xarray DataArray with native Pure-Rust OpenIFS mask-aware interpolation."""
+    src_grid = _ensure_surface_grid(source_grid)
+    tgt_grid = _ensure_surface_grid(target_grid)
+    if src_grid.is_reduced:
+        horizontal_dims = (_find_packed_dim(obj, src_grid),)
         leading_dims = [dim for dim in obj.dims if dim not in horizontal_dims]
     else:
         horizontal_dims = ("latitude", "longitude")
         leading_dims = [dim for dim in obj.dims if dim not in horizontal_dims]
         if "latitude" not in obj.dims or "longitude" not in obj.dims:
-            raise ValueError("regular Gaussian input must have latitude and longitude dims")
+            raise ValueError("regular input must have latitude and longitude dims")
 
     transposed = obj.transpose(*leading_dims, *horizontal_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
-    flat = np.asarray(transposed.values).reshape((-1, source_grid.size))
+    flat = np.asarray(transposed.values).reshape((-1, src_grid.size))
+
+    flat_src_mask = None
+    if source_mask is not None:
+        sm = np.asarray(source_mask.values if isinstance(source_mask, xr.DataArray) else source_mask, dtype=bool)
+        if sm.size == src_grid.size:
+            flat_src_mask = sm.reshape((src_grid.size,))
+        elif sm.size == flat.size:
+            flat_src_mask = sm.reshape(flat.shape)
+        else:
+            raise ValueError("source_mask size does not match source horizontal or full shape")
+
     out = masked_regrid_chunks(
         flat,
-        source_grid=source_grid,
-        target_grid=target_grid,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
         chunk_size=chunk_size,
         missing_value=missing_value,
+        method=method,
+        shape_preserving=shape_preserving,
+        source_mask=flat_src_mask,
+        target_mask=target_mask,
+        average_radius=average_radius,
+        fallback_radius=fallback_radius,
     )
-    target_shape = _horizontal_shape(target_grid)
+    target_shape = _horizontal_shape(tgt_grid)
     stacked = out.reshape(leading_shape + target_shape)
 
-    if target_grid.is_reduced:
+    if tgt_grid.is_reduced:
         dims = tuple(leading_dims) + ("values",)
         coords = _leading_coords(obj, leading_dims)
-        coords["values"] = np.arange(target_grid.size)
-        coords["latitude"] = ("values", _packed_latitudes(target_grid))
-        coords["longitude"] = ("values", _packed_longitudes(target_grid))
+        coords["values"] = np.arange(tgt_grid.size)
+        coords["latitude"] = ("values", _packed_latitudes(tgt_grid))
+        coords["longitude"] = ("values", _packed_longitudes(tgt_grid))
     else:
         dims = tuple(leading_dims) + ("latitude", "longitude")
         coords = _leading_coords(obj, leading_dims)
-        coords["latitude"] = gaussian_latitudes(target_grid.nlat)
-        coords["longitude"] = regular_longitudes(target_grid.work_nlon)
+        coords["latitude"] = grid_latitudes(tgt_grid)
+        coords["longitude"] = grid_longitudes(tgt_grid)
 
     return xr.DataArray(
         stacked,
@@ -92,8 +160,8 @@ def masked_regrid_data_array(
         name=obj.name,
         attrs=_output_attrs(
             obj.attrs,
-            source_grid,
-            target_grid,
+            src_grid,
+            tgt_grid,
             keep_attrs=keep_attrs,
             method="masked",
             chunk_size=chunk_size,
@@ -104,150 +172,101 @@ def masked_regrid_data_array(
 def masked_regrid_chunks(
     values: np.ndarray,
     *,
-    source_grid: GaussianGrid,
-    target_grid: GaussianGrid,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
     chunk_size: int | None = 64,
     missing_value=None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    source_mask=None,
+    target_mask=None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
 ) -> np.ndarray:
-    """Chunk a flattened field batch for masked horizontal interpolation."""
+    """Chunk a flattened field batch for native Pure-Rust masked horizontal interpolation."""
+    src_grid = _ensure_surface_grid(source_grid)
+    tgt_grid = _ensure_surface_grid(target_grid)
     arr = np.asarray(values)
     if arr.ndim != 2:
         raise ValueError("chunked values must have shape (nfield, npoints)")
-    if arr.shape[1] != source_grid.size:
-        raise ValueError(f"batch fields have {arr.shape[1]} points, expected {source_grid.size}")
+    if arr.shape[1] != src_grid.size:
+        raise ValueError(f"batch fields have {arr.shape[1]} points, expected {src_grid.size}")
     if arr.shape[0] == 0:
         raise ValueError("cannot regrid an empty field batch")
 
+    val_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+    source_lats = grid_latitudes(src_grid)
+    source_lons = None if src_grid.is_reduced else grid_longitudes(src_grid)
+    source_pl = np.asarray(src_grid.pl, dtype=np.int32) if src_grid.is_reduced else None
+
+    if tgt_grid.is_reduced:
+        tgt_lats = _packed_latitudes(tgt_grid)
+        tgt_lons = _packed_longitudes(tgt_grid)
+        tgt_shape = (tgt_grid.size,)
+    else:
+        tlat_1d = grid_latitudes(tgt_grid)
+        tlon_1d = grid_longitudes(tgt_grid)
+        tgt_lats, tgt_lons = np.meshgrid(tlat_1d, tlon_1d, indexing="ij")
+        tgt_shape = (tgt_grid.nlat, tgt_grid.work_nlon)
+
+    tgt_mask_arr = None
+    if target_mask is not None:
+        raw_tm = target_mask.values if isinstance(target_mask, xr.DataArray) else target_mask
+        tgt_mask_arr = np.asarray(raw_tm, dtype=bool).reshape(tgt_shape)
+
+    normalized = str(method).lower().replace("-", "_")
+    monotonic = bool(
+        shape_preserving
+        or normalized in {"fpint12_monotonic", "monotonic", "monotonic12", "quadratic12_monotonic"}
+    )
+    kslwide = int(average_radius)
+
+    src_mask_arr = None if source_mask is None else np.asarray(source_mask, dtype=bool)
+    per_field_mask = src_mask_arr is not None and src_mask_arr.ndim == 2
+
+    from .interpolation.kernels import horizontal_masked_regular_kernel_batch
+
     chunks = []
     for start, stop in _chunk_slices(arr.shape[0], chunk_size):
-        chunks.append(
-            _masked_regrid_batch(
-                np.asarray(arr[start:stop], dtype=np.float64),
-                source_grid=source_grid,
-                target_grid=target_grid,
-                missing_value=missing_value,
+        block = np.ascontiguousarray(arr[start:stop], dtype=val_dtype)
+        if src_grid.is_reduced:
+            block_in = block
+            block_mask = (
+                None
+                if src_mask_arr is None
+                else (src_mask_arr[start:stop] if per_field_mask else src_mask_arr)
             )
-        )
-    return np.concatenate(chunks, axis=0)
+        else:
+            block_in = block.reshape((stop - start, src_grid.nlat, src_grid.work_nlon))
+            if src_mask_arr is None:
+                block_mask = None
+            elif per_field_mask:
+                block_mask = src_mask_arr[start:stop].reshape(
+                    (stop - start, src_grid.nlat, src_grid.work_nlon)
+                )
+            else:
+                block_mask = src_mask_arr.reshape((src_grid.nlat, src_grid.work_nlon))
 
-
-def _masked_regrid_batch(
-    values: np.ndarray,
-    *,
-    source_grid: GaussianGrid,
-    target_grid: GaussianGrid,
-    missing_value=None,
-) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64)
-    if missing_value is not None:
-        arr = np.where(arr == float(missing_value), np.nan, arr)
-
-    source_lats = gaussian_latitudes(source_grid.nlat)
-    target_lats = gaussian_latitudes(target_grid.nlat)
-    source_offsets = _row_offsets(source_grid)
-    target_rows = []
-    for target_lat, target_nlon in zip(target_lats, _row_lengths(target_grid)):
-        target_lons = regular_longitudes(int(target_nlon))
-        row = _interpolate_latitude_row(
-            arr,
-            source_grid=source_grid,
+        chunk_out = horizontal_masked_regular_kernel_batch(
+            block_in,
             source_lats=source_lats,
-            source_offsets=source_offsets,
-            target_lat=float(target_lat),
-            target_lons=target_lons,
+            source_lons=source_lons,
+            source_pl=source_pl,
+            target_lats=tgt_lats,
+            target_lons=tgt_lons,
+            method=method,
+            monotonic=monotonic,
+            kslwide=kslwide,
+            source_mask=block_mask,
+            target_mask=tgt_mask_arr,
+            missing_value=missing_value,
+            fallback_radius=int(fallback_radius),
         )
-        target_rows.append(row.astype(np.float32, copy=False))
+        chunks.append(chunk_out)
 
-    if target_grid.is_reduced:
-        return np.concatenate(target_rows, axis=1)
-    return np.stack(target_rows, axis=1)
-
-
-def _interpolate_latitude_row(
-    values: np.ndarray,
-    *,
-    source_grid: GaussianGrid,
-    source_lats: np.ndarray,
-    source_offsets: np.ndarray,
-    target_lat: float,
-    target_lons: np.ndarray,
-) -> np.ndarray:
-    south_row, north_row, south_weight, north_weight = _latitude_bracket(source_lats, target_lat)
-    south = _interpolate_source_row(values, source_grid, source_offsets, south_row, target_lons)
-    if north_row == south_row:
-        return south
-    north = _interpolate_source_row(values, source_grid, source_offsets, north_row, target_lons)
-    return _weighted_nanmean(
-        (south, north),
-        (south_weight, north_weight),
-    )
-
-
-def _interpolate_source_row(
-    values: np.ndarray,
-    grid: GaussianGrid,
-    offsets: np.ndarray,
-    row_index: int,
-    target_lons: np.ndarray,
-) -> np.ndarray:
-    start = int(offsets[row_index])
-    nlon = int(_row_lengths(grid)[row_index])
-    row = values[:, start : start + nlon]
-    return _periodic_interp_missing(row, target_lons)
-
-
-def _periodic_interp_missing(row: np.ndarray, target_lons: np.ndarray) -> np.ndarray:
-    nlon = row.shape[1]
-    pos = (target_lons % 360.0) * (nlon / 360.0)
-    left_idx = np.floor(pos).astype(np.int64) % nlon
-    right_idx = (left_idx + 1) % nlon
-    right_weight = pos - np.floor(pos)
-    left_weight = 1.0 - right_weight
-
-    left = row[:, left_idx]
-    right = row[:, right_idx]
-    return _weighted_nanmean((left, right), (left_weight, right_weight))
-
-
-def _weighted_nanmean(values: tuple[np.ndarray, ...], weights: tuple[np.ndarray | float, ...]) -> np.ndarray:
-    out = np.zeros_like(values[0], dtype=np.float64)
-    weight_sum = np.zeros_like(values[0], dtype=np.float64)
-    for value, weight in zip(values, weights):
-        valid = np.isfinite(value)
-        weighted = np.where(valid, value, 0.0) * weight
-        out += weighted
-        weight_sum += valid.astype(np.float64) * weight
-    return np.divide(out, weight_sum, out=np.full_like(out, np.nan), where=weight_sum > 0.0)
-
-
-def _latitude_bracket(source_lats: np.ndarray, target_lat: float) -> tuple[int, int, float, float]:
-    lat_asc = source_lats[::-1]
-    if target_lat <= lat_asc[0]:
-        row = source_lats.size - 1
-        return row, row, 1.0, 0.0
-    if target_lat >= lat_asc[-1]:
-        return 0, 0, 1.0, 0.0
-
-    upper_asc = int(np.searchsorted(lat_asc, target_lat, side="left"))
-    lower_asc = upper_asc - 1
-    lower_lat = float(lat_asc[lower_asc])
-    upper_lat = float(lat_asc[upper_asc])
-    north_weight = (target_lat - lower_lat) / (upper_lat - lower_lat)
-    south_weight = 1.0 - north_weight
-    south_row = source_lats.size - 1 - lower_asc
-    north_row = source_lats.size - 1 - upper_asc
-    return south_row, north_row, south_weight, north_weight
-
-
-def _row_lengths(grid: GaussianGrid) -> np.ndarray:
-    if grid.pl is None:
-        return np.full(grid.nlat, grid.work_nlon, dtype=np.int64)
-    return np.asarray(grid.pl, dtype=np.int64)
-
-
-def _row_offsets(grid: GaussianGrid) -> np.ndarray:
-    row_lengths = _row_lengths(grid)
-    return np.concatenate(([0], np.cumsum(row_lengths[:-1]))).astype(np.int64)
+    if len(chunks) == 1:
+        return chunks[0]
+    return np.concatenate(chunks, axis=0)
 
 
 def _chunk_slices(nfield: int, chunk_size: int | None):
@@ -364,23 +383,38 @@ def _packed_longitudes(grid: GaussianGrid) -> np.ndarray:
 
 def _output_attrs(
     attrs,
-    source_grid: GaussianGrid,
-    target_grid: GaussianGrid,
+    source_grid: GaussianGrid | RegularLatLonGrid,
+    target_grid: GaussianGrid | RegularLatLonGrid,
     *,
     keep_attrs: bool,
     method: str,
     chunk_size: int | None,
 ) -> dict:
     out = dict(attrs) if keep_attrs else {}
-    out = preserve_source_grid_attrs(out, source_grid)
-    out["GRIB_N"] = target_grid.n
-    out["GRIB_gridType"] = "reduced_gg" if target_grid.is_reduced else "regular_gg"
-    out["GRIB_numberOfPoints"] = target_grid.size
-    out["fullpos_regrid_method"] = method
-    if target_grid.is_reduced:
-        out["GRIB_pl"] = np.asarray(target_grid.pl, dtype=np.int64)
-    else:
+    if isinstance(source_grid, GaussianGrid):
+        out = preserve_source_grid_attrs(out, source_grid)
+    if isinstance(target_grid, RegularLatLonGrid):
+        lats = target_grid.lat_values()
+        lons = target_grid.lon_values()
+        out["GRIB_gridType"] = "regular_ll"
+        out["GRIB_numberOfPoints"] = target_grid.size
+        out["GRIB_iDirectionIncrementInDegrees"] = (
+            float(abs(lons[1] - lons[0])) if lons.size > 1 else 360.0
+        )
+        out["GRIB_jDirectionIncrementInDegrees"] = (
+            float(abs(lats[1] - lats[0])) if lats.size > 1 else 180.0
+        )
         out.pop("GRIB_pl", None)
+        out.pop("GRIB_N", None)
+    else:
+        out["GRIB_N"] = target_grid.n
+        out["GRIB_gridType"] = "reduced_gg" if target_grid.is_reduced else "regular_gg"
+        out["GRIB_numberOfPoints"] = target_grid.size
+        if target_grid.is_reduced:
+            out["GRIB_pl"] = np.asarray(target_grid.pl, dtype=np.int64)
+        else:
+            out.pop("GRIB_pl", None)
+    out["fullpos_regrid_method"] = method
     out = append_history(
         out,
         format_regrid_history(

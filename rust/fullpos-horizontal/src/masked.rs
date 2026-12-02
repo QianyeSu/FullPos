@@ -1,0 +1,2043 @@
+//! Authentic OpenIFS CY49R1 mask-aware horizontal interpolation (`SUHOWLSM` / `FPINT4X` /
+//! `FPAVG` / `FPNEAR`) with `SLEXTPOL` polar interpolation and automatic nearest-valid fallback.
+//!
+//! Reference upstream routines:
+//! - `extern/fullpos/upstream/arpifs/interpol/suhowlsm.F90` (`KLSIM = 3`, `KBINL = 4` & `12`)
+//! - `extern/fullpos/upstream/arpifs/interpol/fpint4x.F90` (16 validity-pattern bilinear weights)
+//! - `extern/fullpos/upstream/arpifs/interpol/fpint12.F90` (`LDMONO` monotonicity clamp)
+//! - `extern/fullpos/upstream/arpifs/interpol/suhox1.F90`, `fpavg.F90`, `fpnear.F90`
+//! - `extern/fullpos/upstream/arpifs/interpol/slextpol.F90` (polar halo extension up to ±90°)
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use core::f64::consts::PI;
+use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
+use rayon::prelude::*;
+
+use crate::plan::{
+    clamp_fpint12_mono, detect_separable_mesh, fingerprint_inputs, should_parallelize, wrap_next,
+    wrap_plus2, wrap_prev, CompactTargetKey, Fingerprint, RingLonTable, MAX_CACHED_PLANS,
+};
+use crate::suhow::{
+    fpnear_spiral_coords, normalize_lon_rad, suhowlsm_bilinear_weights,
+    suhowlsm_quadratic12_weights, InterpolationMethod, MonotonicMode, PolarExtendedRows,
+    SourceRowGrid,
+};
+
+const TWO_PI: f64 = 2.0 * PI;
+const TARGET_TILE_SIZE: usize = 4_096;
+
+/// Runtime options controlling masked horizontal interpolation (`MaskedHorizontalPlan`).
+#[derive(Debug, Clone, Copy)]
+pub struct MaskedApplyOptions<'a> {
+    /// Optional boolean source validity mask (`true` = valid source point).
+    ///
+    /// May have length `nsrc` (shared across all fields in a batch) or `nfields * nsrc`
+    /// (one distinct mask per field). When `None`, validity is determined purely by
+    /// finiteness (`is_finite()`) and `missing_value`.
+    pub source_mask: Option<&'a [bool]>,
+    /// Optional boolean target validity mask (`true` = interpolate, `false` = write `fill_value`).
+    ///
+    /// Must have length `n_targets` when `Some`.
+    pub target_mask: Option<&'a [bool]>,
+    /// Optional numeric missing sentinel treated as invalid alongside `NaN`/`±inf`.
+    pub missing_value: Option<f64>,
+    /// Concentric halo search half-width (`>= 1`) for automatic nearest-valid fallback
+    /// when a valid target point has zero valid corners in its primary stencil.
+    /// Set to `0` to disable fallback and emit `fill_value` instead.
+    pub fallback_radius: usize,
+    /// Fill value written to masked or unresolved target points (default `f64::NAN`).
+    pub fill_value: f64,
+}
+
+impl<'a> Default for MaskedApplyOptions<'a> {
+    fn default() -> Self {
+        Self {
+            source_mask: None,
+            target_mask: None,
+            missing_value: None,
+            fallback_radius: 0,
+            fill_value: f64::NAN,
+        }
+    }
+}
+
+/// Compact per-latitude-row descriptor for separable `SLEXTPOL` masked regular interpolation.
+#[derive(Debug, Clone, Copy)]
+struct MaskedSeparableLatRow {
+    src_off: [usize; 4],
+    src_n: [usize; 4],
+    ring_idx: [u32; 4],
+    zdlat: f64,
+    zwy: [f64; 4],
+    zdy: f64,
+    zdy10: f64,
+    zdy21: f64,
+    zdy32: f64,
+}
+
+/// Compact per-latitude-row descriptor for separable masked halo (`FPAVG`/`FPNEAR`) interpolation.
+#[derive(Debug, Clone)]
+struct MaskedSeparableHaloRow {
+    src_off: Vec<usize>,
+    src_n: Vec<usize>,
+    lon_table_idx: Vec<u32>,
+}
+
+/// Internal storage backend for [`MaskedHorizontalPlan`].
+#[derive(Debug, Clone)]
+enum MaskedPlanKernel {
+    /// Separable 2D target mesh (`F*` or `LL*`) with compact L2-resident ring tables.
+    RegularSeparable {
+        n_tlon: usize,
+        unique_lats: Vec<f64>,
+        unique_lons: Vec<f64>,
+        rows: Vec<MaskedSeparableLatRow>,
+        ring_tables: Vec<RingLonTable>,
+    },
+    /// Unstructured / scattered / reduced-target 4-point bilinear stencil (`FPINT4X`).
+    UnstructuredBilinear {
+        indices: Vec<[u32; 4]>,
+        /// `[zdlat, pdlo1, pdlo2]` per target point.
+        coords: Vec<[f64; 3]>,
+        target_lats: Vec<f64>,
+        target_lons: Vec<f64>,
+    },
+    /// Unstructured / scattered / reduced-target 12-point bi-quadratic stencil (`SUHOWLSM`).
+    UnstructuredQuadratic12 {
+        indices: Vec<[u32; 12]>,
+        /// `[zdy, zdy10, zdy21, zdy32]` per target point.
+        y_params: Vec<[f64; 4]>,
+        /// `[pdlo0, pdlo1, pdlo2, pdlo3]` per target point.
+        x_params: Vec<[f64; 4]>,
+        /// Precomputed unmasked 12-point weights for the fast all-valid branch.
+        unmasked_w: Vec<[f64; 12]>,
+        target_lats: Vec<f64>,
+        target_lons: Vec<f64>,
+    },
+    /// Separable 2D target mesh halo (`SUHOX1` + `FPAVG`/`FPNEAR`).
+    HaloSeparable {
+        n_tlon: usize,
+        unique_lats: Vec<f64>,
+        unique_lons: Vec<f64>,
+        rows: Vec<MaskedSeparableHaloRow>,
+        lon_tables: Vec<Vec<u32>>,
+        offsets: Vec<(usize, isize)>,
+    },
+    /// Unstructured / reduced-target halo (`SUHOX1` + `FPAVG`/`FPNEAR`).
+    HaloUnstructured {
+        stencil_len: usize,
+        stencils: Vec<u32>,
+        target_lats: Vec<f64>,
+        target_lons: Vec<f64>,
+    },
+}
+
+/// Reusable mask-aware horizontal interpolation plan supporting `Bilinear` (`SUHOWLSM`/`FPINT4X`),
+/// `Quadratic12` (`SUHOWLSM` + optional `LDMONO`), `Average` (`FPAVG`), and `Nearest` (`FPNEAR`)
+/// across regular Gaussian (`F*`), reduced/octahedral (`O*`/`N*`), and regular lat/lon (`LL*`)
+/// source and target grids.
+#[derive(Debug, Clone)]
+pub struct MaskedHorizontalPlan {
+    /// Source row-packed grid geometry.
+    pub source_grid: SourceRowGrid,
+    /// Source latitudes in radians (strictly north-to-south).
+    source_lats: Vec<f64>,
+    /// Target point count.
+    pub n_targets: usize,
+    /// Interpolation method (`Bilinear`, `Quadratic12`, `Average`, `Nearest`).
+    pub method: InterpolationMethod,
+    /// Monotonicity clamping policy (valid for `Quadratic12`).
+    pub monotonic: MonotonicMode,
+    /// Halo half-width (`KSLWIDE`, used for `Average` and `Nearest`).
+    pub kslwide: usize,
+    /// Compact execution table.
+    kernel: MaskedPlanKernel,
+}
+
+impl MaskedHorizontalPlan {
+    /// Build a [`MaskedHorizontalPlan`] from a [`GaussianGridSpec`] and target coordinates (radians).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        source_spec: GaussianGridSpec,
+        source_lats: &[f64],
+        target_lats: &[f64],
+        target_lons: &[f64],
+        method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        kslwide: usize,
+    ) -> Result<Self> {
+        Self::build_for_grid(
+            SourceRowGrid::from(source_spec),
+            source_lats,
+            target_lats,
+            target_lons,
+            method,
+            monotonic,
+            kslwide,
+        )
+    }
+
+    /// Build a [`MaskedHorizontalPlan`] from any [`SourceRowGrid`] (Gaussian or regular lat/lon).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_for_grid(
+        source_grid: SourceRowGrid,
+        source_lats: &[f64],
+        target_lats: &[f64],
+        target_lons: &[f64],
+        method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        kslwide: usize,
+    ) -> Result<Self> {
+        let separable = detect_separable_mesh(target_lats, target_lons);
+        Self::build_for_grid_with_hint(
+            source_grid,
+            source_lats,
+            target_lats,
+            target_lons,
+            method,
+            monotonic,
+            kslwide,
+            separable,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_for_grid_with_hint(
+        source_grid: SourceRowGrid,
+        source_lats: &[f64],
+        target_lats: &[f64],
+        target_lons: &[f64],
+        method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        kslwide: usize,
+        separable: Option<(usize, usize)>,
+    ) -> Result<Self> {
+        if monotonic == MonotonicMode::Clamp4Point && method != InterpolationMethod::Quadratic12 {
+            return Err(FullposError::InvalidArgument(
+                "monotonic=True is only supported with method='quadratic12'".to_string(),
+            ));
+        }
+        if matches!(
+            method,
+            InterpolationMethod::Nearest | InterpolationMethod::Average
+        ) && kslwide == 0
+        {
+            return Err(FullposError::InvalidArgument(
+                "kslwide must be positive".to_string(),
+            ));
+        }
+        if target_lats.len() != target_lons.len() {
+            return Err(FullposError::dim_mismatch(
+                format!("{} target latitudes", target_lats.len()),
+                format!("{} target longitudes", target_lons.len()),
+            ));
+        }
+        if source_grid.npoints > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "source grid exceeds u32::MAX points".to_string(),
+            ));
+        }
+
+        let ext = PolarExtendedRows::build(&source_grid, source_lats)?;
+        let n_targets = target_lats.len();
+        let p4jp = (source_grid.nlat as f64) / PI;
+        let eff_kslwide = if matches!(
+            method,
+            InterpolationMethod::Nearest | InterpolationMethod::Average
+        ) {
+            kslwide
+        } else {
+            1
+        };
+
+        let kernel = match method {
+            InterpolationMethod::Bilinear | InterpolationMethod::Quadratic12 => {
+                if let Some((n_tlat, n_tlon)) = separable {
+                    Self::build_regular_separable(
+                        &ext,
+                        target_lats,
+                        target_lons,
+                        n_tlat,
+                        n_tlon,
+                        p4jp,
+                        method,
+                    )
+                } else {
+                    Self::build_regular_unstructured(&ext, target_lats, target_lons, p4jp, method)
+                }
+            }
+            InterpolationMethod::Nearest | InterpolationMethod::Average => {
+                Self::build_halo_kernel(
+                    &source_grid,
+                    &ext,
+                    target_lats,
+                    target_lons,
+                    p4jp,
+                    method,
+                    eff_kslwide,
+                    separable,
+                )
+            }
+        };
+
+        Ok(Self {
+            source_grid,
+            source_lats: source_lats.to_vec(),
+            n_targets,
+            method,
+            monotonic,
+            kslwide: eff_kslwide,
+            kernel,
+        })
+    }
+
+    /// Return `true` if this plan uses compact separable 2D mesh execution.
+    pub fn is_separable(&self) -> bool {
+        matches!(
+            self.kernel,
+            MaskedPlanKernel::RegularSeparable { .. } | MaskedPlanKernel::HaloSeparable { .. }
+        )
+    }
+
+    fn build_regular_separable(
+        ext: &PolarExtendedRows,
+        target_lats: &[f64],
+        target_lons: &[f64],
+        n_tlat: usize,
+        n_tlon: usize,
+        p4jp: f64,
+        method: InterpolationMethod,
+    ) -> MaskedPlanKernel {
+        let unique_lats: Vec<f64> = (0..n_tlat).map(|ty| target_lats[ty * n_tlon]).collect();
+        let unique_lons: Vec<f64> = target_lons[..n_tlon]
+            .iter()
+            .map(|&l| normalize_lon_rad(l))
+            .collect();
+
+        let mut ring_map: HashMap<(usize, bool), u32> = HashMap::new();
+        let mut ring_keys: Vec<(usize, bool)> = Vec::new();
+        let mut rows = Vec::with_capacity(n_tlat);
+
+        let mut get_ring_idx = |nloen: usize, shift_pi: bool| -> u32 {
+            let key = (nloen, shift_pi);
+            if let Some(&idx) = ring_map.get(&key) {
+                idx
+            } else {
+                let idx = ring_keys.len() as u32;
+                ring_map.insert(key, idx);
+                ring_keys.push(key);
+                idx
+            }
+        };
+
+        for &plat in &unique_lats {
+            let v_kla = ext.locate_vkla(plat, p4jp);
+            let r0 = v_kla - 1;
+            let r1 = v_kla;
+            let r2 = v_kla + 1;
+            let r3 = v_kla + 2;
+
+            let lat0 = ext.vlat[r0];
+            let lat1 = ext.vlat[r1];
+            let lat2 = ext.vlat[r2];
+            let lat3 = ext.vlat[r3];
+            let zdlat = (plat - lat1) / (lat2 - lat1);
+            let zdy10 = lat1 - lat0;
+            let zdy21 = lat2 - lat1;
+            let zdy32 = lat3 - lat2;
+            let zdy = zdlat * zdy21;
+
+            let zwy = match method {
+                InterpolationMethod::Bilinear => [0.0, 1.0 - zdlat, zdlat, 0.0],
+                InterpolationMethod::Quadratic12 => {
+                    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
+                        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+                    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
+                        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+                    let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
+                        / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
+                    let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+                    [zwy0, zwy1, zwy2, zwy3]
+                }
+                _ => unreachable!(),
+            };
+
+            let (i0, i1, i2, i3) = if method == InterpolationMethod::Bilinear {
+                let ri1 = get_ring_idx(ext.nloen[r1], ext.lon_shift_pi[r1]);
+                let ri2 = get_ring_idx(ext.nloen[r2], ext.lon_shift_pi[r2]);
+                (ri1, ri1, ri2, ri2)
+            } else {
+                (
+                    get_ring_idx(ext.nloen[r0], ext.lon_shift_pi[r0]),
+                    get_ring_idx(ext.nloen[r1], ext.lon_shift_pi[r1]),
+                    get_ring_idx(ext.nloen[r2], ext.lon_shift_pi[r2]),
+                    get_ring_idx(ext.nloen[r3], ext.lon_shift_pi[r3]),
+                )
+            };
+
+            rows.push(MaskedSeparableLatRow {
+                src_off: [
+                    ext.row_offsets[r0],
+                    ext.row_offsets[r1],
+                    ext.row_offsets[r2],
+                    ext.row_offsets[r3],
+                ],
+                src_n: [ext.nloen[r0], ext.nloen[r1], ext.nloen[r2], ext.nloen[r3]],
+                ring_idx: [i0, i1, i2, i3],
+                zdlat,
+                zwy,
+                zdy,
+                zdy10,
+                zdy21,
+                zdy32,
+            });
+        }
+
+        let build_ring = |&(nloen, shift_pi): &(usize, bool)| -> RingLonTable {
+            let zlsdepi = (nloen as f64) / TWO_PI;
+            let mut col_base = Vec::with_capacity(n_tlon);
+            let mut zdlo = Vec::with_capacity(n_tlon);
+            for &base_lon in &unique_lons {
+                let zloo = if shift_pi {
+                    let s = base_lon + PI;
+                    if s >= TWO_PI {
+                        s - TWO_PI
+                    } else {
+                        s
+                    }
+                } else {
+                    base_lon
+                };
+                let zlo = zloo * zlsdepi;
+                let ilo = zlo as usize;
+                col_base.push((ilo % nloen) as u32);
+                zdlo.push(zlo - (ilo as f64));
+            }
+            RingLonTable { col_base, zdlo }
+        };
+
+        let ring_tables: Vec<RingLonTable> =
+            if should_parallelize(ring_keys.len().saturating_mul(n_tlon)) {
+                ring_keys.par_iter().map(build_ring).collect()
+            } else {
+                ring_keys.iter().map(build_ring).collect()
+            };
+
+        MaskedPlanKernel::RegularSeparable {
+            n_tlon,
+            unique_lats,
+            unique_lons,
+            rows,
+            ring_tables,
+        }
+    }
+
+    fn build_regular_unstructured(
+        ext: &PolarExtendedRows,
+        target_lats: &[f64],
+        target_lons: &[f64],
+        p4jp: f64,
+        method: InterpolationMethod,
+    ) -> MaskedPlanKernel {
+        let n_targets = target_lats.len();
+        let use_par = should_parallelize(n_targets);
+        let stored_lats = target_lats.to_vec();
+        let stored_lons: Vec<f64> = target_lons.iter().map(|&l| normalize_lon_rad(l)).collect();
+
+        match method {
+            InterpolationMethod::Bilinear => {
+                let mut indices = vec![[0_u32; 4]; n_targets];
+                let mut coords = vec![[0.0_f64; 3]; n_targets];
+                let fill_pt = |j: usize| -> ([u32; 4], [f64; 3]) {
+                    let plat = stored_lats[j];
+                    let zloo_base = stored_lons[j];
+                    let v_kla = ext.locate_vkla(plat, p4jp);
+                    let r1 = v_kla;
+                    let r2 = v_kla + 1;
+                    let zdlat = (plat - ext.vlat[r1]) / (ext.vlat[r2] - ext.vlat[r1]);
+
+                    let zlo1 = ext.row_zloo(r1, zloo_base) * ext.zlsdepi[r1];
+                    let ilo1 = zlo1 as isize;
+                    let pdlo1 = zlo1 - (ilo1 as f64);
+
+                    let zlo2 = ext.row_zloo(r2, zloo_base) * ext.zlsdepi[r2];
+                    let ilo2 = zlo2 as isize;
+                    let pdlo2 = zlo2 - (ilo2 as f64);
+
+                    let n1 = ext.nloen[r1] as isize;
+                    let n2 = ext.nloen[r2] as isize;
+                    let off1 = ext.row_offsets[r1];
+                    let off2 = ext.row_offsets[r2];
+                    let c1 = ilo1.rem_euclid(n1) as usize;
+                    let c2 = ilo2.rem_euclid(n2) as usize;
+
+                    let idx = [
+                        (off1 + c1) as u32,
+                        (off1 + wrap_next(c1, ext.nloen[r1])) as u32,
+                        (off2 + c2) as u32,
+                        (off2 + wrap_next(c2, ext.nloen[r2])) as u32,
+                    ];
+                    (idx, [zdlat, pdlo1, pdlo2])
+                };
+                if use_par {
+                    indices
+                        .par_chunks_mut(TARGET_TILE_SIZE)
+                        .zip(coords.par_chunks_mut(TARGET_TILE_SIZE))
+                        .enumerate()
+                        .for_each(|(c_idx, (ic, cc))| {
+                            let base = c_idx * TARGET_TILE_SIZE;
+                            for k in 0..ic.len() {
+                                let (idx, crd) = fill_pt(base + k);
+                                ic[k] = idx;
+                                cc[k] = crd;
+                            }
+                        });
+                } else {
+                    for j in 0..n_targets {
+                        let (idx, crd) = fill_pt(j);
+                        indices[j] = idx;
+                        coords[j] = crd;
+                    }
+                }
+                MaskedPlanKernel::UnstructuredBilinear {
+                    indices,
+                    coords,
+                    target_lats: stored_lats,
+                    target_lons: stored_lons,
+                }
+            }
+            InterpolationMethod::Quadratic12 => {
+                let mut indices = vec![[0_u32; 12]; n_targets];
+                let mut y_params = vec![[0.0_f64; 4]; n_targets];
+                let mut x_params = vec![[0.0_f64; 4]; n_targets];
+                let mut unmasked_w = vec![[0.0_f64; 12]; n_targets];
+
+                let fill_pt = |j: usize| -> ([u32; 12], [f64; 4], [f64; 4], [f64; 12]) {
+                    let plat = stored_lats[j];
+                    let zloo_base = stored_lons[j];
+                    let v_kla = ext.locate_vkla(plat, p4jp);
+                    let r0 = v_kla - 1;
+                    let r1 = v_kla;
+                    let r2 = v_kla + 1;
+                    let r3 = v_kla + 2;
+
+                    let lat0 = ext.vlat[r0];
+                    let lat1 = ext.vlat[r1];
+                    let lat2 = ext.vlat[r2];
+                    let lat3 = ext.vlat[r3];
+                    let zdlat = (plat - lat1) / (lat2 - lat1);
+                    let zdy10 = lat1 - lat0;
+                    let zdy21 = lat2 - lat1;
+                    let zdy32 = lat3 - lat2;
+                    let zdy = zdlat * zdy21;
+
+                    let zlo0 = ext.row_zloo(r0, zloo_base) * ext.zlsdepi[r0];
+                    let ilo0 = zlo0 as isize;
+                    let d0 = zlo0 - (ilo0 as f64);
+
+                    let zlo1 = ext.row_zloo(r1, zloo_base) * ext.zlsdepi[r1];
+                    let ilo1 = zlo1 as isize;
+                    let d1 = zlo1 - (ilo1 as f64);
+
+                    let zlo2 = ext.row_zloo(r2, zloo_base) * ext.zlsdepi[r2];
+                    let ilo2 = zlo2 as isize;
+                    let d2 = zlo2 - (ilo2 as f64);
+
+                    let zlo3 = ext.row_zloo(r3, zloo_base) * ext.zlsdepi[r3];
+                    let ilo3 = zlo3 as isize;
+                    let d3 = zlo3 - (ilo3 as f64);
+
+                    let n0 = ext.nloen[r0];
+                    let n1 = ext.nloen[r1];
+                    let n2 = ext.nloen[r2];
+                    let n3 = ext.nloen[r3];
+                    let c0 = ilo0.rem_euclid(n0 as isize) as usize;
+                    let c1 = ilo1.rem_euclid(n1 as isize) as usize;
+                    let c2 = ilo2.rem_euclid(n2 as isize) as usize;
+                    let c3 = ilo3.rem_euclid(n3 as isize) as usize;
+
+                    let o0 = ext.row_offsets[r0];
+                    let o1 = ext.row_offsets[r1];
+                    let o2 = ext.row_offsets[r2];
+                    let o3 = ext.row_offsets[r3];
+
+                    let idx = [
+                        (o1 + c1) as u32,
+                        (o1 + wrap_next(c1, n1)) as u32,
+                        (o2 + c2) as u32,
+                        (o2 + wrap_next(c2, n2)) as u32,
+                        (o0 + c0) as u32,
+                        (o0 + wrap_next(c0, n0)) as u32,
+                        (o1 + wrap_prev(c1, n1)) as u32,
+                        (o1 + wrap_plus2(c1, n1)) as u32,
+                        (o2 + wrap_prev(c2, n2)) as u32,
+                        (o2 + wrap_plus2(c2, n2)) as u32,
+                        (o3 + c3) as u32,
+                        (o3 + wrap_next(c3, n3)) as u32,
+                    ];
+
+                    let zwxn3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
+                    let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) / 2.0;
+                    let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) / 2.0;
+                    let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
+
+                    let zwxs3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
+                    let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) / 2.0;
+                    let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
+                    let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
+
+                    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
+                        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+                    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
+                        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+                    let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
+                        / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
+                    let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+
+                    let w = [
+                        zwxn1 * zwy1,
+                        zwxn2 * zwy1,
+                        zwxs1 * zwy2,
+                        zwxs2 * zwy2,
+                        (1.0 - d0) * zwy0,
+                        d0 * zwy0,
+                        zwxn0 * zwy1,
+                        zwxn3 * zwy1,
+                        zwxs0 * zwy2,
+                        zwxs3 * zwy2,
+                        (1.0 - d3) * zwy3,
+                        d3 * zwy3,
+                    ];
+
+                    (idx, [zdy, zdy10, zdy21, zdy32], [d0, d1, d2, d3], w)
+                };
+
+                if use_par {
+                    indices
+                        .par_chunks_mut(TARGET_TILE_SIZE)
+                        .zip(y_params.par_chunks_mut(TARGET_TILE_SIZE))
+                        .zip(x_params.par_chunks_mut(TARGET_TILE_SIZE))
+                        .zip(unmasked_w.par_chunks_mut(TARGET_TILE_SIZE))
+                        .enumerate()
+                        .for_each(|(c_idx, (((ic, yc), xc), wc))| {
+                            let base = c_idx * TARGET_TILE_SIZE;
+                            for k in 0..ic.len() {
+                                let (idx, yp, xp, w) = fill_pt(base + k);
+                                ic[k] = idx;
+                                yc[k] = yp;
+                                xc[k] = xp;
+                                wc[k] = w;
+                            }
+                        });
+                } else {
+                    for j in 0..n_targets {
+                        let (idx, yp, xp, w) = fill_pt(j);
+                        indices[j] = idx;
+                        y_params[j] = yp;
+                        x_params[j] = xp;
+                        unmasked_w[j] = w;
+                    }
+                }
+                MaskedPlanKernel::UnstructuredQuadratic12 {
+                    indices,
+                    y_params,
+                    x_params,
+                    unmasked_w,
+                    target_lats: stored_lats,
+                    target_lons: stored_lons,
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_halo_kernel(
+        source_grid: &SourceRowGrid,
+        ext: &PolarExtendedRows,
+        target_lats: &[f64],
+        target_lons: &[f64],
+        p4jp: f64,
+        method: InterpolationMethod,
+        kslwide: usize,
+        separable: Option<(usize, usize)>,
+    ) -> MaskedPlanKernel {
+        let width = 2 * kslwide;
+        let islw = kslwide as isize;
+        let nlat_i = source_grid.nlat as isize;
+
+        let offsets: Vec<(usize, isize)> = match method {
+            InterpolationMethod::Nearest => fpnear_spiral_coords(kslwide)
+                .into_iter()
+                .map(|(jla, jlo)| (jla, (jlo as isize + 1) - islw))
+                .collect(),
+            InterpolationMethod::Average => {
+                let mut v = Vec::with_capacity(width * width);
+                for jla in 0..width {
+                    for jlo in 0..width {
+                        v.push((jla, (jlo as isize + 1) - islw));
+                    }
+                }
+                v
+            }
+            _ => unreachable!(),
+        };
+
+        if let Some((n_tlat, n_tlon)) = separable {
+            let unique_lats: Vec<f64> = (0..n_tlat).map(|ty| target_lats[ty * n_tlon]).collect();
+            let unique_lons: Vec<f64> = target_lons[..n_tlon]
+                .iter()
+                .map(|&l| normalize_lon_rad(l))
+                .collect();
+
+            let mut lon_map: HashMap<(usize, usize), u32> = HashMap::new();
+            let mut lon_keys: Vec<(usize, usize)> = Vec::new();
+            let mut rows = Vec::with_capacity(n_tlat);
+
+            let mut get_lon_idx = |zls_n: usize, row_n: usize| -> u32 {
+                if let Some(&idx) = lon_map.get(&(zls_n, row_n)) {
+                    idx
+                } else {
+                    let idx = lon_keys.len() as u32;
+                    lon_map.insert((zls_n, row_n), idx);
+                    lon_keys.push((zls_n, row_n));
+                    idx
+                }
+            };
+
+            for &plat in &unique_lats {
+                let v_kla = ext.locate_vkla(plat, p4jp) as isize;
+                // Real 1-based row r sits at virtual index r + 1 => kla = v_kla - 1, ila = kla - 1.
+                let kla = v_kla - 1;
+                let ila = kla - 1;
+
+                let mut src_off = Vec::with_capacity(width);
+                let mut src_n = Vec::with_capacity(width);
+                let mut lon_table_idx = Vec::with_capacity(width);
+                for slot in 1..=width {
+                    let slot_i = slot as isize;
+                    let zls_row = (ila + (slot_i - islw)).clamp(1, nlat_i) as usize;
+                    let row = (kla + (slot_i - islw)).clamp(1, nlat_i) as usize;
+                    let row0 = row - 1;
+                    let zls_n = source_grid.nloen[zls_row - 1];
+                    let row_n = source_grid.nloen[row0];
+                    src_off.push(source_grid.row_offsets[row0]);
+                    src_n.push(row_n);
+                    lon_table_idx.push(get_lon_idx(zls_n, row_n));
+                }
+                rows.push(MaskedSeparableHaloRow {
+                    src_off,
+                    src_n,
+                    lon_table_idx,
+                });
+            }
+
+            let lon_tables: Vec<Vec<u32>> = lon_keys
+                .iter()
+                .map(|&(zls_n, row_n)| {
+                    let zls = (zls_n as f64) / TWO_PI;
+                    let row_n_i = row_n as isize;
+                    unique_lons
+                        .iter()
+                        .map(|&zloo| ((zloo * zls) as isize).rem_euclid(row_n_i) as u32)
+                        .collect()
+                })
+                .collect();
+
+            MaskedPlanKernel::HaloSeparable {
+                n_tlon,
+                unique_lats,
+                unique_lons,
+                rows,
+                lon_tables,
+                offsets,
+            }
+        } else {
+            let n_targets = target_lats.len();
+            let stored_lats = target_lats.to_vec();
+            let stored_lons: Vec<f64> = target_lons.iter().map(|&l| normalize_lon_rad(l)).collect();
+            let stencil_len = offsets.len();
+            let mut stencils = vec![0_u32; n_targets * stencil_len];
+
+            let fill_chunk = |base_j: usize, out_slice: &mut [u32]| {
+                let mut pairs = vec![(0_usize, 0_usize); width];
+                for (k, chunk) in out_slice.chunks_exact_mut(stencil_len).enumerate() {
+                    let j = base_j + k;
+                    let plat = stored_lats[j];
+                    let zloo = stored_lons[j];
+                    let v_kla = ext.locate_vkla(plat, p4jp) as isize;
+                    let kla = v_kla - 1;
+                    let ila = kla - 1;
+                    for slot in 1..=width {
+                        let slot_i = slot as isize;
+                        let zls_row = (ila + (slot_i - islw)).clamp(1, nlat_i) as usize;
+                        let row = (kla + (slot_i - islw)).clamp(1, nlat_i) as usize;
+                        let row0 = row - 1;
+                        let zls = (source_grid.nloen[zls_row - 1] as f64) / TWO_PI;
+                        let n = source_grid.nloen[row0] as isize;
+                        let lon0 = ((zloo * zls) as isize).rem_euclid(n) as usize;
+                        pairs[slot - 1] = (row0, lon0);
+                    }
+                    for (ii, &(jla, dlon)) in offsets.iter().enumerate() {
+                        let (row0, lon0) = pairs[jla];
+                        let n = source_grid.nloen[row0] as isize;
+                        let col = (lon0 as isize + dlon).rem_euclid(n) as usize;
+                        chunk[ii] = (source_grid.row_offsets[row0] + col) as u32;
+                    }
+                }
+            };
+
+            if should_parallelize(n_targets) {
+                let chunk_elems = TARGET_TILE_SIZE * stencil_len;
+                stencils
+                    .par_chunks_mut(chunk_elems)
+                    .enumerate()
+                    .for_each(|(c_idx, slice)| fill_chunk(c_idx * TARGET_TILE_SIZE, slice));
+            } else {
+                fill_chunk(0, &mut stencils);
+            }
+
+            MaskedPlanKernel::HaloUnstructured {
+                stencil_len,
+                stencils,
+                target_lats: stored_lats,
+                target_lons: stored_lons,
+            }
+        }
+    }
+
+    /// Apply this masked plan to a single source field (`len == source_grid.npoints`).
+    pub fn apply_single<T: FullposFloat>(
+        &self,
+        values: &[T],
+        opts: MaskedApplyOptions<'_>,
+    ) -> Result<Vec<T>> {
+        self.source_grid.validate_field_len(values.len())?;
+        self.validate_masks(1, opts)?;
+        let mut out = vec![T::ZERO; self.n_targets];
+        self.apply_field_into(values, &mut out, opts.source_mask, opts, true);
+        Ok(out)
+    }
+
+    /// Apply this masked plan to a C-contiguous field-major batch `(nfields, nsrc) -> (nfields, ntarget)`.
+    pub fn apply_batch_field_major<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        opts: MaskedApplyOptions<'_>,
+    ) -> Result<Vec<T>> {
+        let nsrc = self.source_grid.npoints;
+        let expected = nsrc.checked_mul(nfields).ok_or_else(|| {
+            FullposError::InvalidArgument("batch input size overflows usize".to_string())
+        })?;
+        if values.len() != expected {
+            return Err(FullposError::dim_mismatch(
+                format!("{} values ({} x {})", expected, nfields, nsrc),
+                format!("{} values", values.len()),
+            ));
+        }
+        self.validate_masks(nfields, opts)?;
+        let mut out = vec![T::ZERO; nfields * self.n_targets];
+        if nfields == 0 || self.n_targets == 0 {
+            return Ok(out);
+        }
+
+        let per_field_mask = opts.source_mask.is_some_and(|m| m.len() == expected && nfields > 1);
+        let par_fields = nfields > 1
+            && should_parallelize(nfields.saturating_mul(self.n_targets));
+
+        if par_fields {
+            out.par_chunks_mut(self.n_targets)
+                .enumerate()
+                .for_each(|(f, out_f)| {
+                    let src_f = &values[f * nsrc..(f + 1) * nsrc];
+                    let fmask = opts.source_mask.map(|m| {
+                        if per_field_mask {
+                            &m[f * nsrc..(f + 1) * nsrc]
+                        } else {
+                            m
+                        }
+                    });
+                    self.apply_field_into(src_f, out_f, fmask, opts, false);
+                });
+        } else {
+            let par_inner = nfields == 1;
+            for (f, out_f) in out.chunks_mut(self.n_targets).enumerate() {
+                let src_f = &values[f * nsrc..(f + 1) * nsrc];
+                let fmask = opts.source_mask.map(|m| {
+                    if per_field_mask {
+                        &m[f * nsrc..(f + 1) * nsrc]
+                    } else {
+                        m
+                    }
+                });
+                self.apply_field_into(src_f, out_f, fmask, opts, par_inner);
+            }
+        }
+        Ok(out)
+    }
+
+    fn validate_masks(&self, nfields: usize, opts: MaskedApplyOptions<'_>) -> Result<()> {
+        let nsrc = self.source_grid.npoints;
+        if let Some(m) = opts.source_mask {
+            let valid_len = m.len() == nsrc || m.len() == nsrc.saturating_mul(nfields);
+            if !valid_len {
+                return Err(FullposError::dim_mismatch(
+                    format!("source_mask len {} or {}", nsrc, nsrc.saturating_mul(nfields)),
+                    format!("{}", m.len()),
+                ));
+            }
+        }
+        if let Some(tm) = opts.target_mask {
+            if tm.len() != self.n_targets {
+                return Err(FullposError::dim_mismatch(
+                    format!("target_mask len {}", self.n_targets),
+                    format!("{}", tm.len()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_field_into<T: FullposFloat>(
+        &self,
+        src: &[T],
+        out: &mut [T],
+        src_mask: Option<&[bool]>,
+        opts: MaskedApplyOptions<'_>,
+        parallelize_inner: bool,
+    ) {
+        if self.n_targets == 0 {
+            return;
+        }
+        let fill = T::from_f64(opts.fill_value);
+        let missing_val = opts.missing_value;
+        let fallback_radius = opts.fallback_radius;
+        let tgt_mask = opts.target_mask;
+        let monotonic = self.monotonic == MonotonicMode::Clamp4Point;
+        let method = self.method;
+
+        match &self.kernel {
+            MaskedPlanKernel::RegularSeparable {
+                n_tlon,
+                unique_lats,
+                unique_lons,
+                rows,
+                ring_tables,
+            } => {
+                let n_tlon = *n_tlon;
+                let eval_row = |ty: usize, out_row: &mut [T]| {
+                    let row = &rows[ty];
+                    let row_tmask = tgt_mask.map(|tm| &tm[ty * n_tlon..(ty + 1) * n_tlon]);
+                    let plat = unique_lats[ty];
+                    match method {
+                        InterpolationMethod::Bilinear => eval_masked_separable_bilinear_row(
+                            &self.source_grid,
+                            &self.source_lats,
+                            src,
+                            src_mask,
+                            row_tmask,
+                            row,
+                            ring_tables,
+                            plat,
+                            unique_lons,
+                            missing_val,
+                            fallback_radius,
+                            fill,
+                            out_row,
+                        ),
+                        InterpolationMethod::Quadratic12 => eval_masked_separable_quad12_row(
+                            &self.source_grid,
+                            &self.source_lats,
+                            src,
+                            src_mask,
+                            row_tmask,
+                            row,
+                            ring_tables,
+                            plat,
+                            unique_lons,
+                            monotonic,
+                            missing_val,
+                            fallback_radius,
+                            fill,
+                            out_row,
+                        ),
+                        _ => unreachable!(),
+                    }
+                };
+                if parallelize_inner && should_parallelize(self.n_targets) {
+                    out.par_chunks_mut(n_tlon)
+                        .enumerate()
+                        .for_each(|(ty, out_row)| eval_row(ty, out_row));
+                } else {
+                    for (ty, out_row) in out.chunks_mut(n_tlon).enumerate() {
+                        eval_row(ty, out_row);
+                    }
+                }
+            }
+            MaskedPlanKernel::UnstructuredBilinear {
+                indices,
+                coords,
+                target_lats,
+                target_lons,
+            } => {
+                let eval_chunk = |base: usize, out_c: &mut [T], idx_c: &[[u32; 4]], crd_c: &[[f64; 3]]| {
+                    for k in 0..out_c.len() {
+                        let j = base + k;
+                        if let Some(tm) = tgt_mask {
+                            if !tm[j] {
+                                out_c[k] = fill;
+                                continue;
+                            }
+                        }
+                        let idx = &idx_c[k];
+                        let [zdlat, d1, d2] = crd_c[k];
+                        let i0 = idx[0] as usize;
+                        let i1 = idx[1] as usize;
+                        let i2 = idx[2] as usize;
+                        let i3 = idx[3] as usize;
+                        let v = [src[i0], src[i1], src[i2], src[i3]];
+                        let val_f = [v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()];
+                        let valid = [
+                            is_source_valid(i0, val_f[0], src_mask, missing_val),
+                            is_source_valid(i1, val_f[1], src_mask, missing_val),
+                            is_source_valid(i2, val_f[2], src_mask, missing_val),
+                            is_source_valid(i3, val_f[3], src_mask, missing_val),
+                        ];
+                        if valid[0] && valid[1] && valid[2] && valid[3] {
+                            let zcy = 1.0 - zdlat;
+                            let sum = (1.0 - d1) * zcy * val_f[0]
+                                + d1 * zcy * val_f[1]
+                                + (1.0 - d2) * zdlat * val_f[2]
+                                + d2 * zdlat * val_f[3];
+                            out_c[k] = T::from_f64(sum);
+                        } else if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
+                            let mut sum = 0.0_f64;
+                            for m in 0..4 {
+                                if valid[m] {
+                                    sum += w[m] * val_f[m];
+                                }
+                            }
+                            out_c[k] = T::from_f64(sum);
+                        } else if fallback_radius > 0 {
+                            out_c[k] = nearest_valid_in_halo(
+                                &self.source_grid,
+                                &self.source_lats,
+                                src,
+                                src_mask,
+                                missing_val,
+                                target_lats[j],
+                                target_lons[j],
+                                fallback_radius,
+                            )
+                            .unwrap_or(fill);
+                        } else {
+                            out_c[k] = fill;
+                        }
+                    }
+                };
+                if parallelize_inner && should_parallelize(self.n_targets) {
+                    out.par_chunks_mut(TARGET_TILE_SIZE)
+                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
+                        .zip(coords.par_chunks(TARGET_TILE_SIZE))
+                        .enumerate()
+                        .for_each(|(c_idx, ((oc, ic), cc))| {
+                            eval_chunk(c_idx * TARGET_TILE_SIZE, oc, ic, cc)
+                        });
+                } else {
+                    eval_chunk(0, out, indices, coords);
+                }
+            }
+            MaskedPlanKernel::UnstructuredQuadratic12 {
+                indices,
+                y_params,
+                x_params,
+                unmasked_w,
+                target_lats,
+                target_lons,
+            } => {
+                let eval_chunk = |base: usize,
+                                  out_c: &mut [T],
+                                  idx_c: &[[u32; 12]],
+                                  yc: &[[f64; 4]],
+                                  xc: &[[f64; 4]],
+                                  wc: &[[f64; 12]]| {
+                    for k in 0..out_c.len() {
+                        let j = base + k;
+                        if let Some(tm) = tgt_mask {
+                            if !tm[j] {
+                                out_c[k] = fill;
+                                continue;
+                            }
+                        }
+                        let idx = &idx_c[k];
+                        let mut v = [T::ZERO; 12];
+                        let mut val_f = [0.0_f64; 12];
+                        let mut valid = [false; 12];
+                        let mut all_valid = true;
+                        for m in 0..12 {
+                            let si = idx[m] as usize;
+                            let vm = src[si];
+                            let vf = vm.to_f64();
+                            let ok = is_source_valid(si, vf, src_mask, missing_val);
+                            v[m] = vm;
+                            val_f[m] = vf;
+                            valid[m] = ok;
+                            all_valid &= ok;
+                        }
+                        if all_valid {
+                            let w = &wc[k];
+                            let mut sum = 0.0_f64;
+                            for m in 0..12 {
+                                sum += w[m] * val_f[m];
+                            }
+                            let mut res = T::from_f64(sum);
+                            if monotonic {
+                                res = clamp_fpint12_mono(
+                                    res,
+                                    [v[0], v[1], v[2], v[3]],
+                                    [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]],
+                                    w,
+                                );
+                            }
+                            out_c[k] = res;
+                        } else {
+                            let [zdy, zdy10, zdy21, zdy32] = yc[k];
+                            let [d0, d1, d2, d3] = xc[k];
+                            if let Some(w) = suhowlsm_quadratic12_weights(
+                                zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, valid,
+                            ) {
+                                let mut sum = 0.0_f64;
+                                for m in 0..12 {
+                                    if valid[m] {
+                                        sum += w[m] * val_f[m];
+                                    }
+                                }
+                                let mut res = T::from_f64(sum);
+                                if monotonic {
+                                    res = clamp_masked_quad12_mono(res, &v, &valid, &w);
+                                }
+                                out_c[k] = res;
+                            } else if fallback_radius > 0 {
+                                out_c[k] = nearest_valid_in_halo(
+                                    &self.source_grid,
+                                    &self.source_lats,
+                                    src,
+                                    src_mask,
+                                    missing_val,
+                                    target_lats[j],
+                                    target_lons[j],
+                                    fallback_radius,
+                                )
+                                .unwrap_or(fill);
+                            } else {
+                                out_c[k] = fill;
+                            }
+                        }
+                    }
+                };
+                if parallelize_inner && should_parallelize(self.n_targets) {
+                    out.par_chunks_mut(TARGET_TILE_SIZE)
+                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
+                        .zip(y_params.par_chunks(TARGET_TILE_SIZE))
+                        .zip(x_params.par_chunks(TARGET_TILE_SIZE))
+                        .zip(unmasked_w.par_chunks(TARGET_TILE_SIZE))
+                        .enumerate()
+                        .for_each(|(c_idx, ((((oc, ic), yc), xc), wc))| {
+                            eval_chunk(c_idx * TARGET_TILE_SIZE, oc, ic, yc, xc, wc)
+                        });
+                } else {
+                    eval_chunk(0, out, indices, y_params, x_params, unmasked_w);
+                }
+            }
+            MaskedPlanKernel::HaloSeparable {
+                n_tlon,
+                unique_lats,
+                unique_lons,
+                rows,
+                lon_tables,
+                offsets,
+            } => {
+                let n_tlon = *n_tlon;
+                let eval_row = |ty: usize, out_row: &mut [T]| {
+                    let row = &rows[ty];
+                    let row_tmask = tgt_mask.map(|tm| &tm[ty * n_tlon..(ty + 1) * n_tlon]);
+                    let plat = unique_lats[ty];
+                    match method {
+                        InterpolationMethod::Nearest => {
+                            for (tx, out_val) in out_row.iter_mut().enumerate() {
+                                if let Some(tm) = row_tmask {
+                                    if !tm[tx] {
+                                        *out_val = fill;
+                                        continue;
+                                    }
+                                }
+                                let mut found: Option<T> = None;
+                                for &(jla, dlon) in offsets {
+                                    let n = row.src_n[jla] as isize;
+                                    let lon0 =
+                                        lon_tables[row.lon_table_idx[jla] as usize][tx] as isize;
+                                    let col = (lon0 + dlon).rem_euclid(n) as usize;
+                                    let idx = row.src_off[jla] + col;
+                                    let v = src[idx];
+                                    if is_source_valid(idx, v.to_f64(), src_mask, missing_val) {
+                                        found = Some(v);
+                                        break;
+                                    }
+                                }
+                                *out_val = match found {
+                                    Some(v) => v,
+                                    None if fallback_radius > 0 => nearest_valid_in_halo(
+                                        &self.source_grid,
+                                        &self.source_lats,
+                                        src,
+                                        src_mask,
+                                        missing_val,
+                                        plat,
+                                        unique_lons[tx],
+                                        fallback_radius,
+                                    )
+                                    .unwrap_or(fill),
+                                    None => fill,
+                                };
+                            }
+                        }
+                        InterpolationMethod::Average => {
+                            for (tx, out_val) in out_row.iter_mut().enumerate() {
+                                if let Some(tm) = row_tmask {
+                                    if !tm[tx] {
+                                        *out_val = fill;
+                                        continue;
+                                    }
+                                }
+                                let mut sum = 0.0_f64;
+                                let mut cnt = 0_u32;
+                                for &(jla, dlon) in offsets {
+                                    let n = row.src_n[jla] as isize;
+                                    let lon0 =
+                                        lon_tables[row.lon_table_idx[jla] as usize][tx] as isize;
+                                    let col = (lon0 + dlon).rem_euclid(n) as usize;
+                                    let idx = row.src_off[jla] + col;
+                                    let vf = src[idx].to_f64();
+                                    if is_source_valid(idx, vf, src_mask, missing_val) {
+                                        sum += vf;
+                                        cnt += 1;
+                                    }
+                                }
+                                *out_val = if cnt > 0 {
+                                    T::from_f64(sum / (cnt as f64))
+                                } else if fallback_radius > 0 {
+                                    nearest_valid_in_halo(
+                                        &self.source_grid,
+                                        &self.source_lats,
+                                        src,
+                                        src_mask,
+                                        missing_val,
+                                        plat,
+                                        unique_lons[tx],
+                                        fallback_radius,
+                                    )
+                                    .unwrap_or(fill)
+                                } else {
+                                    fill
+                                };
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+                if parallelize_inner && should_parallelize(self.n_targets) {
+                    out.par_chunks_mut(n_tlon)
+                        .enumerate()
+                        .for_each(|(ty, out_row)| eval_row(ty, out_row));
+                } else {
+                    for (ty, out_row) in out.chunks_mut(n_tlon).enumerate() {
+                        eval_row(ty, out_row);
+                    }
+                }
+            }
+            MaskedPlanKernel::HaloUnstructured {
+                stencil_len,
+                stencils,
+                target_lats,
+                target_lons,
+            } => {
+                let slen = *stencil_len;
+                let eval_chunk = |base: usize, out_c: &mut [T], st_c: &[u32]| {
+                    for (k, (o, s)) in out_c.iter_mut().zip(st_c.chunks_exact(slen)).enumerate() {
+                        let j = base + k;
+                        if let Some(tm) = tgt_mask {
+                            if !tm[j] {
+                                *o = fill;
+                                continue;
+                            }
+                        }
+                        match method {
+                            InterpolationMethod::Nearest => {
+                                let mut found: Option<T> = None;
+                                for &idx_u32 in s {
+                                    let idx = idx_u32 as usize;
+                                    let v = src[idx];
+                                    if is_source_valid(idx, v.to_f64(), src_mask, missing_val) {
+                                        found = Some(v);
+                                        break;
+                                    }
+                                }
+                                *o = match found {
+                                    Some(v) => v,
+                                    None if fallback_radius > 0 => nearest_valid_in_halo(
+                                        &self.source_grid,
+                                        &self.source_lats,
+                                        src,
+                                        src_mask,
+                                        missing_val,
+                                        target_lats[j],
+                                        target_lons[j],
+                                        fallback_radius,
+                                    )
+                                    .unwrap_or(fill),
+                                    None => fill,
+                                };
+                            }
+                            InterpolationMethod::Average => {
+                                let mut sum = 0.0_f64;
+                                let mut cnt = 0_u32;
+                                for &idx_u32 in s {
+                                    let idx = idx_u32 as usize;
+                                    let vf = src[idx].to_f64();
+                                    if is_source_valid(idx, vf, src_mask, missing_val) {
+                                        sum += vf;
+                                        cnt += 1;
+                                    }
+                                }
+                                *o = if cnt > 0 {
+                                    T::from_f64(sum / (cnt as f64))
+                                } else if fallback_radius > 0 {
+                                    nearest_valid_in_halo(
+                                        &self.source_grid,
+                                        &self.source_lats,
+                                        src,
+                                        src_mask,
+                                        missing_val,
+                                        target_lats[j],
+                                        target_lons[j],
+                                        fallback_radius,
+                                    )
+                                    .unwrap_or(fill)
+                                } else {
+                                    fill
+                                };
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                if parallelize_inner && should_parallelize(self.n_targets) {
+                    let st_chunk = TARGET_TILE_SIZE * slen;
+                    out.par_chunks_mut(TARGET_TILE_SIZE)
+                        .zip(stencils.par_chunks(st_chunk))
+                        .enumerate()
+                        .for_each(|(c_idx, (oc, sc))| {
+                            eval_chunk(c_idx * TARGET_TILE_SIZE, oc, sc)
+                        });
+                } else {
+                    eval_chunk(0, out, stencils);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_source_valid(
+    idx: usize,
+    val_f64: f64,
+    src_mask: Option<&[bool]>,
+    missing_val: Option<f64>,
+) -> bool {
+    if let Some(m) = src_mask {
+        if !m[idx] {
+            return false;
+        }
+    }
+    if !val_f64.is_finite() {
+        return false;
+    }
+    if let Some(mv) = missing_val {
+        if val_f64 == mv {
+            return false;
+        }
+    }
+    true
+}
+
+/// Monotonic clamp for partially masked `SUHOWLSM` 12-point stencils:
+/// clamps to valid core corners (`0..4` with `w[k] >= ZE`, falling back to all valid core
+/// corners, and finally all valid outer corners `4..12`) so coastal gradients never overshoot.
+#[inline]
+fn clamp_masked_quad12_mono<T: FullposFloat>(
+    val: T,
+    v: &[T; 12],
+    valid: &[bool; 12],
+    w: &[f64; 12],
+) -> T {
+    const ZE: f64 = f64::EPSILON * 10.0;
+    let mut init = false;
+    let mut zmn = val;
+    let mut zmx = val;
+    for k in 0..4 {
+        if valid[k] && w[k] >= ZE {
+            let vk = v[k];
+            if !init {
+                zmn = vk;
+                zmx = vk;
+                init = true;
+            } else {
+                zmn = zmn.min_val(vk);
+                zmx = zmx.max_val(vk);
+            }
+        }
+    }
+    if !init {
+        for k in 0..4 {
+            if valid[k] {
+                let vk = v[k];
+                if !init {
+                    zmn = vk;
+                    zmx = vk;
+                    init = true;
+                } else {
+                    zmn = zmn.min_val(vk);
+                    zmx = zmx.max_val(vk);
+                }
+            }
+        }
+    }
+    if !init {
+        for k in 4..12 {
+            if valid[k] {
+                let vk = v[k];
+                if !init {
+                    zmn = vk;
+                    zmx = vk;
+                    init = true;
+                } else {
+                    zmn = zmn.min_val(vk);
+                    zmx = zmx.max_val(vk);
+                }
+            }
+        }
+    }
+    if init {
+        zmx.min_val(zmn.max_val(val))
+    } else {
+        val
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_masked_separable_bilinear_row<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    row_tmask: Option<&[bool]>,
+    row: &MaskedSeparableLatRow,
+    ring_tables: &[RingLonTable],
+    plat: f64,
+    unique_lons: &[f64],
+    missing_val: Option<f64>,
+    fallback_radius: usize,
+    fill: T,
+    out_row: &mut [T],
+) {
+    let off1 = row.src_off[1];
+    let n1 = row.src_n[1];
+    let t1 = &ring_tables[row.ring_idx[1] as usize];
+
+    let off2 = row.src_off[2];
+    let n2 = row.src_n[2];
+    let t2 = &ring_tables[row.ring_idx[2] as usize];
+
+    let zdlat = row.zdlat;
+    let zcy = row.zwy[1];
+    let zwy = row.zwy[2];
+
+    for (tx, out_val) in out_row.iter_mut().enumerate() {
+        if let Some(tm) = row_tmask {
+            if !tm[tx] {
+                *out_val = fill;
+                continue;
+            }
+        }
+        let c1 = t1.col_base[tx] as usize;
+        let d1 = t1.zdlo[tx];
+        let c2 = t2.col_base[tx] as usize;
+        let d2 = t2.zdlo[tx];
+
+        let i0 = off1 + c1;
+        let i1 = off1 + wrap_next(c1, n1);
+        let i2 = off2 + c2;
+        let i3 = off2 + wrap_next(c2, n2);
+
+        let f0 = src[i0].to_f64();
+        let f1 = src[i1].to_f64();
+        let f2 = src[i2].to_f64();
+        let f3 = src[i3].to_f64();
+
+        let v0 = is_source_valid(i0, f0, src_mask, missing_val);
+        let v1 = is_source_valid(i1, f1, src_mask, missing_val);
+        let v2 = is_source_valid(i2, f2, src_mask, missing_val);
+        let v3 = is_source_valid(i3, f3, src_mask, missing_val);
+
+        if v0 && v1 && v2 && v3 {
+            let sum = (1.0 - d1) * zcy * f0
+                + d1 * zcy * f1
+                + (1.0 - d2) * zwy * f2
+                + d2 * zwy * f3;
+            *out_val = T::from_f64(sum);
+        } else {
+            let valid = [v0, v1, v2, v3];
+            let vals = [f0, f1, f2, f3];
+            if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
+                let mut sum = 0.0_f64;
+                for m in 0..4 {
+                    if valid[m] {
+                        sum += w[m] * vals[m];
+                    }
+                }
+                *out_val = T::from_f64(sum);
+            } else if fallback_radius > 0 {
+                *out_val = nearest_valid_in_halo(
+                    grid,
+                    source_lats,
+                    src,
+                    src_mask,
+                    missing_val,
+                    plat,
+                    unique_lons[tx],
+                    fallback_radius,
+                )
+                .unwrap_or(fill);
+            } else {
+                *out_val = fill;
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_masked_separable_quad12_row<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    row_tmask: Option<&[bool]>,
+    row: &MaskedSeparableLatRow,
+    ring_tables: &[RingLonTable],
+    plat: f64,
+    unique_lons: &[f64],
+    monotonic: bool,
+    missing_val: Option<f64>,
+    fallback_radius: usize,
+    fill: T,
+    out_row: &mut [T],
+) {
+    let o0 = row.src_off[0];
+    let o1 = row.src_off[1];
+    let o2 = row.src_off[2];
+    let o3 = row.src_off[3];
+    let n0 = row.src_n[0];
+    let n1 = row.src_n[1];
+    let n2 = row.src_n[2];
+    let n3 = row.src_n[3];
+
+    let t0 = &ring_tables[row.ring_idx[0] as usize];
+    let t1 = &ring_tables[row.ring_idx[1] as usize];
+    let t2 = &ring_tables[row.ring_idx[2] as usize];
+    let t3 = &ring_tables[row.ring_idx[3] as usize];
+
+    let zwy0 = row.zwy[0];
+    let zwy1 = row.zwy[1];
+    let zwy2 = row.zwy[2];
+    let zwy3 = row.zwy[3];
+
+    for (tx, out_val) in out_row.iter_mut().enumerate() {
+        if let Some(tm) = row_tmask {
+            if !tm[tx] {
+                *out_val = fill;
+                continue;
+            }
+        }
+
+        let c0 = t0.col_base[tx] as usize;
+        let d0 = t0.zdlo[tx];
+        let c1 = t1.col_base[tx] as usize;
+        let d1 = t1.zdlo[tx];
+        let c2 = t2.col_base[tx] as usize;
+        let d2 = t2.zdlo[tx];
+        let c3 = t3.col_base[tx] as usize;
+        let d3 = t3.zdlo[tx];
+
+        let idx = [
+            o1 + c1,
+            o1 + wrap_next(c1, n1),
+            o2 + c2,
+            o2 + wrap_next(c2, n2),
+            o0 + c0,
+            o0 + wrap_next(c0, n0),
+            o1 + wrap_prev(c1, n1),
+            o1 + wrap_plus2(c1, n1),
+            o2 + wrap_prev(c2, n2),
+            o2 + wrap_plus2(c2, n2),
+            o3 + c3,
+            o3 + wrap_next(c3, n3),
+        ];
+
+        let mut v = [T::ZERO; 12];
+        let mut vf = [0.0_f64; 12];
+        let mut valid = [false; 12];
+        let mut all_valid = true;
+        for m in 0..12 {
+            let si = idx[m];
+            let vm = src[si];
+            let f = vm.to_f64();
+            let ok = is_source_valid(si, f, src_mask, missing_val);
+            v[m] = vm;
+            vf[m] = f;
+            valid[m] = ok;
+            all_valid &= ok;
+        }
+
+        if all_valid {
+            let zwxn3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
+            let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) / 2.0;
+            let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) / 2.0;
+            let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
+
+            let zwxs3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
+            let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) / 2.0;
+            let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
+            let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
+
+            let w = [
+                zwxn1 * zwy1,
+                zwxn2 * zwy1,
+                zwxs1 * zwy2,
+                zwxs2 * zwy2,
+                (1.0 - d0) * zwy0,
+                d0 * zwy0,
+                zwxn0 * zwy1,
+                zwxn3 * zwy1,
+                zwxs0 * zwy2,
+                zwxs3 * zwy2,
+                (1.0 - d3) * zwy3,
+                d3 * zwy3,
+            ];
+            let mut sum = 0.0_f64;
+            for m in 0..12 {
+                sum += w[m] * vf[m];
+            }
+            let mut res = T::from_f64(sum);
+            if monotonic {
+                res = clamp_fpint12_mono(
+                    res,
+                    [v[0], v[1], v[2], v[3]],
+                    [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]],
+                    &w,
+                );
+            }
+            *out_val = res;
+        } else if let Some(w) = suhowlsm_quadratic12_weights(
+            row.zdy, row.zdy10, row.zdy21, row.zdy32, d0, d1, d2, d3, valid,
+        ) {
+            let mut sum = 0.0_f64;
+            for m in 0..12 {
+                if valid[m] {
+                    sum += w[m] * vf[m];
+                }
+            }
+            let mut res = T::from_f64(sum);
+            if monotonic {
+                res = clamp_masked_quad12_mono(res, &v, &valid, &w);
+            }
+            *out_val = res;
+        } else if fallback_radius > 0 {
+            *out_val = nearest_valid_in_halo(
+                grid,
+                source_lats,
+                src,
+                src_mask,
+                missing_val,
+                plat,
+                unique_lons[tx],
+                fallback_radius,
+            )
+            .unwrap_or(fill);
+        } else {
+            *out_val = fill;
+        }
+    }
+}
+
+/// Binary-search nearest row index in strictly descending `source_lats` (radians).
+#[inline]
+fn nearest_row_index_bs(plat: f64, source_lats: &[f64]) -> usize {
+    let n = source_lats.len();
+    if n <= 1 || plat >= source_lats[0] {
+        return 0;
+    }
+    if plat <= source_lats[n - 1] {
+        return n - 1;
+    }
+    // Find largest lo with source_lats[lo] >= plat
+    let mut lo = 0_usize;
+    let mut hi = n - 1;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if source_lats[mid] >= plat {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if (source_lats[lo] - plat).abs() <= (plat - source_lats[hi]).abs() {
+        lo
+    } else {
+        hi
+    }
+}
+
+/// Shortest signed angular longitude difference in `[-pi, pi]`.
+#[inline]
+fn shortest_lon_diff(a: f64, b: f64) -> f64 {
+    let mut d = (a - b) % TWO_PI;
+    if d > PI {
+        d -= TWO_PI;
+    } else if d < -PI {
+        d += TWO_PI;
+    }
+    d
+}
+
+/// Zero-allocation expanding concentric ring search for the nearest valid (unmasked & finite)
+/// source grid point within `fallback_radius` grid rings of `(plat, plon)`.
+#[allow(clippy::too_many_arguments)]
+fn nearest_valid_in_halo<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    missing_val: Option<f64>,
+    plat: f64,
+    plon: f64,
+    fallback_radius: usize,
+) -> Option<T> {
+    let nlat = grid.nlat;
+    if nlat == 0 || fallback_radius == 0 {
+        return None;
+    }
+    let nlat_i = nlat as isize;
+    let center_row = nearest_row_index_bs(plat, source_lats) as isize;
+    let zloo = normalize_lon_rad(plon);
+    let cos_lat = plat.cos().abs().max(1.0e-6);
+
+    for ring in 1..=(fallback_radius as isize) {
+        let mut best_dist2 = f64::INFINITY;
+        let mut best_val: Option<T> = None;
+
+        for dr in -ring..=ring {
+            let row_raw = center_row + dr;
+            let (row_idx, shift_pi) = if row_raw < 0 {
+                let mirrored = (-1 - row_raw).clamp(0, nlat_i - 1) as usize;
+                (mirrored, true)
+            } else if row_raw >= nlat_i {
+                let mirrored = (2 * nlat_i - 1 - row_raw).clamp(0, nlat_i - 1) as usize;
+                (mirrored, true)
+            } else {
+                (row_raw as usize, false)
+            };
+
+            let n = grid.nloen[row_idx];
+            let n_i = n as isize;
+            let row_off = grid.row_offsets[row_idx];
+            let row_lat = source_lats[row_idx];
+            let dlat = plat - row_lat;
+
+            let row_zloo = if shift_pi {
+                let s = zloo + PI;
+                if s >= TWO_PI {
+                    s - TWO_PI
+                } else {
+                    s
+                }
+            } else {
+                zloo
+            };
+            let lon_step = TWO_PI / (n as f64);
+            let center_col = ((row_zloo / lon_step).round() as isize).rem_euclid(n_i);
+
+            for dc in -ring..=ring {
+                // On rings > 1, inspect only the outer perimeter to avoid re-scanning inner rings.
+                if ring > 1 && dr.abs() < ring && dc.abs() < ring {
+                    continue;
+                }
+                let col = (center_col + dc).rem_euclid(n_i) as usize;
+                let flat_idx = row_off + col;
+                let v = src[flat_idx];
+                if is_source_valid(flat_idx, v.to_f64(), src_mask, missing_val) {
+                    let src_lon = (col as f64) * lon_step;
+                    let dlon = shortest_lon_diff(zloo, src_lon) * cos_lat;
+                    let dist2 = dlat * dlat + dlon * dlon;
+                    if dist2 < best_dist2 {
+                        best_dist2 = dist2;
+                        best_val = Some(v);
+                    }
+                }
+            }
+        }
+
+        if best_val.is_some() {
+            return best_val;
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Bounded LRU Masked Plan Cache (MAX_CACHED_PLANS = 8)
+// ============================================================================
+
+#[derive(Debug)]
+struct CachedMaskedEntry {
+    fingerprint: Fingerprint,
+    nloen: Vec<usize>,
+    source_lats_bits: Vec<u64>,
+    target_key: CompactTargetKey,
+    method: InterpolationMethod,
+    monotonic: MonotonicMode,
+    kslwide: usize,
+    last_used: u64,
+    plan: Arc<MaskedHorizontalPlan>,
+}
+
+#[derive(Debug, Default)]
+struct MaskedCacheInner {
+    clock: u64,
+    entries: Vec<CachedMaskedEntry>,
+}
+
+/// Thread-safe, zero-allocation-lookup, bounded-LRU plan cache for [`MaskedHorizontalPlan`].
+#[derive(Debug, Default)]
+pub struct MaskedPlanCache {
+    inner: Mutex<MaskedCacheInner>,
+}
+
+impl MaskedPlanCache {
+    /// Create an empty bounded LRU masked plan cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the number of cached masked plans.
+    pub fn len(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.entries.len())
+    }
+
+    /// Return `true` if no masked plans are currently cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Retrieve a cached [`MaskedHorizontalPlan`] or build and insert a new one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_build_for_grid(
+        &self,
+        source_grid: SourceRowGrid,
+        source_lats: &[f64],
+        target_lats: &[f64],
+        target_lons: &[f64],
+        method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        kslwide: usize,
+    ) -> Result<Arc<MaskedHorizontalPlan>> {
+        let eff_kslwide = if matches!(
+            method,
+            InterpolationMethod::Nearest | InterpolationMethod::Average
+        ) {
+            kslwide
+        } else {
+            1
+        };
+        let fp = fingerprint_inputs(
+            &source_grid.nloen,
+            source_lats,
+            target_lats,
+            target_lons,
+            (method as u64) | 0x200 | ((monotonic as u64) << 8),
+            eff_kslwide as u64,
+        );
+
+        if let Ok(mut guard) = self.inner.lock() {
+            let next_tick = guard.clock.wrapping_add(1);
+            let mut hit: Option<Arc<MaskedHorizontalPlan>> = None;
+            for entry in &mut guard.entries {
+                if entry.fingerprint == fp
+                    && entry.method == method
+                    && entry.monotonic == monotonic
+                    && entry.kslwide == eff_kslwide
+                    && entry.nloen == source_grid.nloen
+                    && entry.source_lats_bits.len() == source_lats.len()
+                    && entry
+                        .source_lats_bits
+                        .iter()
+                        .zip(source_lats.iter())
+                        .all(|(&b, v)| b == v.to_bits())
+                    && entry.target_key.matches(target_lats, target_lons)
+                {
+                    entry.last_used = next_tick;
+                    hit = Some(Arc::clone(&entry.plan));
+                    break;
+                }
+            }
+            if let Some(plan) = hit {
+                guard.clock = next_tick;
+                return Ok(plan);
+            }
+        }
+
+        let separable = detect_separable_mesh(target_lats, target_lons);
+        let nloen_key = source_grid.nloen.clone();
+        let plan = Arc::new(MaskedHorizontalPlan::build_for_grid_with_hint(
+            source_grid,
+            source_lats,
+            target_lats,
+            target_lons,
+            method,
+            monotonic,
+            eff_kslwide,
+            separable,
+        )?);
+
+        let entry = CachedMaskedEntry {
+            fingerprint: fp,
+            nloen: nloen_key,
+            source_lats_bits: source_lats.iter().map(|v| v.to_bits()).collect(),
+            target_key: CompactTargetKey::from_slices(target_lats, target_lons, separable),
+            method,
+            monotonic,
+            kslwide: eff_kslwide,
+            last_used: 0,
+            plan: Arc::clone(&plan),
+        };
+
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clock = guard.clock.wrapping_add(1);
+            let tick = guard.clock;
+            if let Some(existing) = guard.entries.iter_mut().find(|e| {
+                e.fingerprint == fp
+                    && e.method == method
+                    && e.monotonic == monotonic
+                    && e.kslwide == eff_kslwide
+                    && e.nloen == entry.nloen
+                    && e.source_lats_bits == entry.source_lats_bits
+                    && e.target_key.matches(target_lats, target_lons)
+            }) {
+                existing.last_used = tick;
+                return Ok(Arc::clone(&existing.plan));
+            }
+            if guard.entries.len() >= MAX_CACHED_PLANS {
+                if let Some((evict_idx, _)) = guard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+                {
+                    guard.entries.swap_remove(evict_idx);
+                }
+            }
+            let mut entry = entry;
+            entry.last_used = tick;
+            guard.entries.push(entry);
+        }
+
+        Ok(plan)
+    }
+
+    /// Evict all cached masked plans.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.entries.clear();
+        }
+    }
+}
+
+static GLOBAL_MASKED_CACHE: OnceLock<MaskedPlanCache> = OnceLock::new();
+
+/// Access the process-wide [`MaskedPlanCache`].
+pub fn global_masked_cache() -> &'static MaskedPlanCache {
+    GLOBAL_MASKED_CACHE.get_or_init(MaskedPlanCache::new)
+}
+
+/// Clear all cached masked horizontal interpolation plans.
+pub fn clear_masked_caches() {
+    if let Some(cache) = GLOBAL_MASKED_CACHE.get() {
+        cache.clear();
+    }
+}
+
+/// High-level single-field masked horizontal interpolation (`SUHOWLSM` / `FPINT4X` / `FPAVG` / `FPNEAR`).
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_masked_kernel_for_grid<T: FullposFloat>(
+    values: &[T],
+    source_grid: SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
+    monotonic: MonotonicMode,
+    kslwide: usize,
+    opts: MaskedApplyOptions<'_>,
+) -> Result<Vec<T>> {
+    let plan = global_masked_cache().get_or_build_for_grid(
+        source_grid,
+        source_lats,
+        target_lats,
+        target_lons,
+        method,
+        monotonic,
+        kslwide,
+    )?;
+    plan.apply_single(values, opts)
+}
+
+/// High-level C-contiguous field-major batch masked horizontal interpolation
+/// `(nfields, nsrc) -> (nfields, ntarget)`.
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_masked_kernel_batch_field_major_for_grid<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    source_grid: SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
+    monotonic: MonotonicMode,
+    kslwide: usize,
+    opts: MaskedApplyOptions<'_>,
+) -> Result<Vec<T>> {
+    let plan = global_masked_cache().get_or_build_for_grid(
+        source_grid,
+        source_lats,
+        target_lats,
+        target_lons,
+        method,
+        monotonic,
+        kslwide,
+    )?;
+    plan.apply_batch_field_major(values, nfields, opts)
+}

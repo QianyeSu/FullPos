@@ -53,6 +53,8 @@ def interpolate_to_potential_vorticity(
     source_grid: str | GaussianGrid | None = None,
     ntrunc: int | None = None,
     specific_humidity=None,
+    temperature=None,
+    orography_geopotential=None,
     keep_attrs: bool = True,
 ):
     """Interpolate fields to iso-PV surfaces with native FULLPOS.
@@ -62,8 +64,8 @@ def interpolate_to_potential_vorticity(
     ``u``/``v``/``t``/``q`` with native ECTRANS + FULLPOS ``GPRCP``/``GPPVO``.
     The requested variables are then interpolated with the same native
     ``PPQ``/``PPUV``/``PPT`` kernels used by the other vertical targets.
-    Python only orchestrates request validation, optional PV diagnosis, and
-    the handoff into native FULLPOS routines.
+    Dataset inputs may also request derived POS variables ``"z"``/``"gh"``
+    (via ``PPGEOP``) and ``"r"``/``"rh"`` (via ``GPRH`` + ``PPQ``).
     """
     request = prepare_potential_vorticity_request(
         values,
@@ -77,13 +79,31 @@ def interpolate_to_potential_vorticity(
         source_grid=source_grid,
         ntrunc=ntrunc,
         specific_humidity=specific_humidity,
+        orography_geopotential=orography_geopotential,
         keep_attrs=keep_attrs,
     )
     if isinstance(values, xr.Dataset):
+        from .diagnostics import (
+            _compute_derived_geopotential_column_target,
+            _compute_derived_rh_model_levels,
+            _derived_var_names,
+            _finalize_derived_rh_output,
+            _resolve_derived_humidity,
+            _resolve_derived_orography,
+            _resolve_derived_temperature,
+        )
+
         selected = request.variables or tuple(values.data_vars)
+        derived = _derived_var_names(
+            values,
+            selected,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
+        )
+        source_selected = tuple(name for name in selected if name not in derived)
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if "u" in selected and "v" in selected:
+        if "u" in source_selected and "v" in source_selected:
             u_out, v_out = _interpolate_wind_pair(
                 values["u"],
                 values["v"],
@@ -94,8 +114,90 @@ def interpolate_to_potential_vorticity(
             outputs["u"] = u_out
             outputs["v"] = v_out
             used.update(("u", "v"))
+
+        rh_interp_cache: xr.DataArray | None = None
         for name in selected:
             if name in used:
+                continue
+            if name in derived:
+                if name in {"z", "gh"}:
+                    temp = _resolve_derived_temperature(
+                        values, request.potential_vorticity, temperature=temperature, chunks=chunks
+                    )
+                    orog = _resolve_derived_orography(
+                        values,
+                        temp,
+                        orography_geopotential=orography_geopotential,
+                        hybrid_dim=request.hybrid_dim,
+                    )
+                    hum = _resolve_derived_humidity(
+                        values,
+                        temp,
+                        specific_humidity=specific_humidity,
+                        chunks=chunks,
+                        required=False,
+                    )
+                    outputs[name] = _compute_derived_geopotential_column_target(
+                        temperature=temp,
+                        specific_humidity=hum,
+                        surface_pressure=request.surface_pressure,
+                        orography_geopotential=orog,
+                        ak=request.ak,
+                        bk=request.bk,
+                        hybrid_dim=request.hybrid_dim,
+                        target_dim="potential_vorticity",
+                        target_name="potential_vorticity",
+                        levels=request.levels,
+                        target_pressures_fn=lambda sel, _t, ps_b, _q, _o: _pv_target_pressures(
+                            request.potential_vorticity.isel(sel) if sel else request.potential_vorticity,
+                            request=request,
+                            ps_block=ps_b,
+                            coriolis_block=request.coriolis.isel(sel) if sel else request.coriolis,
+                        ),
+                        chunks=chunks,
+                        height=(name == "gh"),
+                        var_name=name,
+                        keep_attrs=keep_attrs,
+                    )
+                else:
+                    if rh_interp_cache is None:
+                        add_native_runtime_dir()
+                        from fullpos import _vertical_native
+
+                        temp = _resolve_derived_temperature(
+                            values, request.potential_vorticity, temperature=temperature, chunks=chunks
+                        )
+                        hum = _resolve_derived_humidity(
+                            values,
+                            temp,
+                            specific_humidity=specific_humidity,
+                            chunks=chunks,
+                            required=True,
+                        )
+                        assert hum is not None
+                        rh_ml = _compute_derived_rh_model_levels(
+                            temperature=temp,
+                            specific_humidity=hum,
+                            surface_pressure=request.surface_pressure,
+                            ak=request.ak,
+                            bk=request.bk,
+                            hybrid_dim=request.hybrid_dim,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                        )
+                        rh_interp_cache = _apply_native_scalar_kernel(
+                            rh_ml,
+                            request=request,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                            kernel=_vertical_native.column_pressure_ppq,
+                        )
+                    outputs[name] = _finalize_derived_rh_output(
+                        rh_interp_cache,
+                        var_name=name,
+                        native_path="GPRH + PPLTP + PPINIT/PPFLEV/PPQ",
+                    )
+                used.add(name)
                 continue
             outputs[name] = _interpolate_data_array(
                 values[name],
@@ -133,6 +235,7 @@ def prepare_potential_vorticity_request(
     source_grid: str | GaussianGrid | None = None,
     ntrunc: int | None = None,
     specific_humidity=None,
+    orography_geopotential=None,
     keep_attrs: bool = True,
 ) -> PotentialVorticityRequest:
     """Normalize an iso-PV request before native FULLPOS interpolation."""
@@ -141,6 +244,7 @@ def prepare_potential_vorticity_request(
         values,
         variables=variables,
         chunks=chunks,
+        allow_surface_z_override=(orography_geopotential is not None),
     )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
@@ -190,16 +294,18 @@ def _validate_pv_request(
     *,
     variables,
     chunks: dict[str, int] | None,
+    allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before PV target lookup."""
     if isinstance(values, xr.Dataset):
-        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in values.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in dataset: {missing}")
-        for name in selected:
-            _validate_pressure_data_array(values[name], chunks=chunks, variable_name=name)
-        reference = values[selected[0]]
+        from .diagnostics import _split_dataset_variables
+
+        reference, selected, _derived = _split_dataset_variables(
+            values,
+            variables=variables,
+            chunks=chunks,
+            allow_surface_z_override=allow_surface_z_override,
+        )
     elif isinstance(values, xr.DataArray):
         _validate_pressure_data_array(values, chunks=chunks)
         selected = None

@@ -48,6 +48,7 @@ def interpolate_to_potential_temperature(
     hybrid_coefficients=None,
     temperature=None,
     specific_humidity=None,
+    orography_geopotential=None,
     keep_attrs: bool = True,
 ):
     """Interpolate fields to potential-temperature surfaces with FULLPOS.
@@ -57,7 +58,8 @@ def interpolate_to_potential_temperature(
     ``kappa = R/Cp`` when specific humidity is provided or present on a
     Dataset, and dry-air ``YOMCST::RKAPPA`` otherwise). The resulting
     per-column pressures are then used by the native ``PPQ``/``PPUV``/``PPT``
-    PP-chain kernels.
+    PP-chain kernels. Dataset inputs may also request derived POS variables
+    ``"z"``/``"gh"`` (via ``PPGEOP``) and ``"r"``/``"rh"`` (via ``GPRH`` + ``PPQ``).
     """
     request = prepare_potential_temperature_request(
         values,
@@ -68,12 +70,29 @@ def interpolate_to_potential_temperature(
         hybrid_coefficients=hybrid_coefficients,
         temperature=temperature,
         specific_humidity=specific_humidity,
+        orography_geopotential=orography_geopotential,
     )
     if isinstance(values, xr.Dataset):
+        from .diagnostics import (
+            _compute_derived_geopotential_column_target,
+            _compute_derived_rh_model_levels,
+            _derived_var_names,
+            _finalize_derived_rh_output,
+            _resolve_derived_humidity,
+            _resolve_derived_orography,
+        )
+
         selected = request.variables or tuple(values.data_vars)
+        derived = _derived_var_names(
+            values,
+            selected,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
+        )
+        source_selected = tuple(name for name in selected if name not in derived)
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if "u" in selected and "v" in selected:
+        if "u" in source_selected and "v" in source_selected:
             u_out, v_out = _interpolate_wind_pair(
                 values["u"],
                 values["v"],
@@ -84,8 +103,74 @@ def interpolate_to_potential_temperature(
             outputs["u"] = u_out
             outputs["v"] = v_out
             used.update(("u", "v"))
+
+        rh_interp_cache: xr.DataArray | None = None
         for name in selected:
             if name in used:
+                continue
+            if name in derived:
+                if name in {"z", "gh"}:
+                    orog = _resolve_derived_orography(
+                        values,
+                        request.temperature,
+                        orography_geopotential=orography_geopotential,
+                        hybrid_dim=request.hybrid_dim,
+                    )
+                    outputs[name] = _compute_derived_geopotential_column_target(
+                        temperature=request.temperature,
+                        specific_humidity=request.specific_humidity,
+                        surface_pressure=request.surface_pressure,
+                        orography_geopotential=orog,
+                        ak=request.ak,
+                        bk=request.bk,
+                        hybrid_dim=request.hybrid_dim,
+                        target_dim="potential_temperature",
+                        target_name="potential_temperature",
+                        levels=request.levels,
+                        target_pressures_fn=lambda _sel, t_b, ps_b, q_b, _o: _theta_target_pressures(
+                            t_b, request=request, ps_block=ps_b, q_block=q_b
+                        ),
+                        chunks=chunks,
+                        height=(name == "gh"),
+                        var_name=name,
+                        keep_attrs=keep_attrs,
+                    )
+                else:
+                    if rh_interp_cache is None:
+                        add_native_runtime_dir()
+                        from fullpos import _vertical_native
+
+                        hum = _resolve_derived_humidity(
+                            values,
+                            request.temperature,
+                            specific_humidity=request.specific_humidity,
+                            chunks=chunks,
+                            required=True,
+                        )
+                        assert hum is not None
+                        rh_ml = _compute_derived_rh_model_levels(
+                            temperature=request.temperature,
+                            specific_humidity=hum,
+                            surface_pressure=request.surface_pressure,
+                            ak=request.ak,
+                            bk=request.bk,
+                            hybrid_dim=request.hybrid_dim,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                        )
+                        rh_interp_cache = _apply_native_scalar_kernel(
+                            rh_ml,
+                            request=request,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                            kernel=_vertical_native.column_pressure_ppq,
+                        )
+                    outputs[name] = _finalize_derived_rh_output(
+                        rh_interp_cache,
+                        var_name=name,
+                        native_path="GPRH + PPLTETA + PPINIT/PPFLEV/PPQ",
+                    )
+                used.add(name)
                 continue
             outputs[name] = _interpolate_data_array(
                 values[name],
@@ -120,10 +205,16 @@ def prepare_potential_temperature_request(
     hybrid_coefficients=None,
     temperature=None,
     specific_humidity=None,
+    orography_geopotential=None,
 ) -> PotentialTemperatureRequest:
     """Normalize a potential-temperature request before native FULLPOS."""
     normalized_levels = _normalize_theta_levels(levels)
-    reference, selected = _validate_theta_request(values, variables=variables, chunks=chunks)
+    reference, selected = _validate_theta_request(
+        values,
+        variables=variables,
+        chunks=chunks,
+        allow_surface_z_override=(orography_geopotential is not None),
+    )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
     ak, bk = _resolve_hybrid_coefficients(reference, hybrid_coefficients=hybrid_coefficients)
@@ -165,16 +256,19 @@ def _validate_theta_request(
     *,
     variables,
     chunks: dict[str, int] | None,
+    allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before theta-surface lookup."""
     if isinstance(values, xr.Dataset):
-        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in values.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in dataset: {missing}")
-        for name in selected:
-            _validate_pressure_data_array(values[name], chunks=chunks, variable_name=name)
-        return values[selected[0]], tuple(selected)
+        from .diagnostics import _split_dataset_variables
+
+        reference, selected, _derived = _split_dataset_variables(
+            values,
+            variables=variables,
+            chunks=chunks,
+            allow_surface_z_override=allow_surface_z_override,
+        )
+        return reference, selected
     if isinstance(values, xr.DataArray):
         _validate_pressure_data_array(values, chunks=chunks)
         return values, None

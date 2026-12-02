@@ -1,36 +1,76 @@
-Spectral Regridding
-===================
+Spectral Regridding & Wind Synthesis
+====================================
 
-Backend
--------
+Backend Architecture
+--------------------
 
-Spectral regridding uses the native ECTRANS/FIAT path exposed by the
-``fullpos._ectrans`` extension. It does not fall back to Skyborn or another
-Python spectral transform implementation.
+Spectral transforms run on the standalone Pure-Rust ECMWF OpenIFS CY49R1
+``ecTrans`` engine in ``fullpos-spectral`` (exposed through
+``fullpos._fullpos_rs`` and the ``fullpos._ectrans`` compatibility shim). It
+has zero external FIAT, Fortran ``ecTrans``, OpenBLAS, or ``skyborn-*``
+dependencies.
 
-Regular latitude/longitude targets such as ``target_grid="LL1.0"`` and
-``target_grid="LL0.25"`` are accepted for xarray inputs. They are handled by
-native FULLPOS horizontal kernels, not a Python fallback, and the output uses
-cell-center latitude coordinates such as ``89.5 .. -89.5`` for 1-degree
-grids. When needed, the wrapper first promotes a Gaussian source through the
-native spectral regrid path to keep the interpolation stencil valid.
-These ``LL`` targets are output-only in the current stable surface and are not
-accepted as ``source_grid`` values.
+Authentic ``ecTrans`` components implemented in Pure Rust:
+
+* ``SUGAW`` / ``GAWL`` / ``CPLEDN``: double-precision Gauss-Legendre quadrature
+  nodes, weights, and ``gaussian_latitudes_ecmwf``.
+* ``SETUP_GEOM`` / ``PRE_SULEG``: wavenumber bounds (``NMEN``/``NDGLU``) for
+  full, linear, quadratic, and cubic reduced Gaussian grids, plus ``RLAPDI``,
+  ``RLAPIN``, and ``REPSNM`` using authentic OpenIFS ``YOMCST::RA = 6,371,229.0 m``.
+* ``SUPOL`` / ``SULEG`` & ``LEINV`` / ``LEDIR``: Belousov 4-point recurrence in
+  ``f64``, half-sphere symmetric/antisymmetric Legendre blocks, and ``faer``
+  DGEMM execution with parallel tiled setup.
+* ``FTINV`` / ``FTDIR``: cached per-ring ``realfft`` zonal FFT plans supporting
+  arbitrary reduced Gaussian row lengths.
+* ``VDTUV`` / ``UVTVD`` / ``SPNSDE`` / ``FSC``: spherical harmonic wind
+  synthesis (``vordiv_synthesis``) and vorticity/divergence/horizontal scalar
+  gradient diagnostics (``vector_scalar_diagnostics``).
+
+Performance, Memory & Accuracy (Real 1979-01 ERA5 137L, ``compute13``)
+----------------------------------------------------------------------
+
+Bounded field chunking (keeping intermediate Fourier scratch compact), half-sphere
+Legendre storage, bounded LRU ``Arc<SpectralPlan>`` caching (evictable via
+``clear_caches()``), GIL release (``py.detach``), and native ``f32``/``f64``
+streaming deliver large speedups and memory savings over Fortran ``ecTrans``:
+
+* ``spec_t_f64`` (``T639 -> F480``, 137L): ``14.77 s -> 1.095 s`` cold
+  (**13.5x**), ``8.17 s -> 0.540 s`` warm (**15.1x**); peak RSS
+  ``7,471.5 -> 3,304.5 MiB`` (**-55.8%**); ``max_abs = 2.81e-12 K``
+  (``norm_rel = 9.00e-15``).
+* ``spec_t_f32`` (native ``f32``): ``10.03 s -> 1.012 s`` cold (**9.9x**),
+  ``8.61 s -> 0.478 s`` warm (**18.0x**); peak RSS ``7,687.4 -> 2,123.6 MiB``
+  (**-72.4%**); ``max_abs = 1.53e-5 K`` (``norm_rel = 4.88e-8``).
+* ``spec_vordiv_f64`` (``T639 -> F480``, 137L ``u, v``): ``24.42 s -> 1.660 s``
+  cold (**14.7x**), ``17.82 s -> 1.197 s`` warm (**14.9x**); peak RSS
+  ``14,128.8 -> 5,645.1 MiB`` (**-60.0%**); ``RA``-rescaled ``norm_rel <= 5.47e-12``.
+* ``spec_vordiv_f32`` (native ``f32``): ``26.24 s -> 1.557 s`` cold (**16.8x**),
+  ``19.35 s -> 1.239 s`` warm (**15.6x**); peak RSS ``14,562.6 -> 3,302.0 MiB``
+  (**-77.3%**); ``RA``-rescaled ``norm_rel <= 4.38e-8``.
+
+.. note::
+
+   Legacy ``_ectrans.c`` did not call ``trans_set_radius(6371229.0)`` and
+   therefore inherited the historical ``transi_module.F90`` default of
+   ``6,371,220.0 m``. Pure-Rust uses the authentic OpenIFS CY49R1 radius
+   ``YOMCST::RA = 6,371,229.0 m``.
+
+Supported Grids & Usage
+-----------------------
 
 Supported Gaussian grids:
 
-* ``O<N>`` octahedral reduced Gaussian grids, stored as packed 1D fields.
-* ``F<N>`` full regular Gaussian grids, stored as ``(latitude, longitude)``
-  fields.
-* ``N<N>`` regular Gaussian aliases for the same full regular Gaussian layout.
+* ``O<N>`` octahedral reduced Gaussian grids (packed 1D fields).
+* ``F<N>`` full regular Gaussian grids (``(latitude, longitude)`` fields).
+* ``N<N>`` classic reduced or regular Gaussian grids (via ``GRIB_pl`` or regular alias).
 
-Basic xarray Usage
-------------------
+Basic xarray Regridding
+~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: python
 
    import xarray as xr
-   from fullpos import spectral_regrid
+   from fullpos import Regridder, spectral_regrid
 
    ds = xr.open_dataset(
        "<path-to-o320-model-level-grib>",
@@ -44,84 +84,26 @@ Basic xarray Usage
 
    out = spectral_regrid(ds["t"].isel(time=0), target_grid="O480", chunk_size=64)
 
-When GRIB metadata contains ``GRIB_gridType``, ``GRIB_N``, and ``GRIB_pl``,
-``source_grid`` can be inferred. Otherwise pass it explicitly:
-
-.. code-block:: python
-
-   out = spectral_regrid(
-       ds["t"],
-       source_grid="O320",
-       target_grid="O480",
-       chunk_size=16,
-   )
-
-NumPy Usage
------------
-
-Use ``spectral_regrid_values`` when the grid is already known:
-
-.. code-block:: python
-
-   from fullpos import spectral_regrid_values
-
-   result = spectral_regrid_values(
-       values,
-       source_grid="O320",
-       target_grid="O480",
-       axis=-1,
-       chunk_size=64,
-   )
-
-For reduced grids, ``axis`` identifies the packed horizontal dimension. For
-regular Gaussian grids, pass ``axis=(lat_axis, lon_axis)`` when the horizontal
-dimensions are not the last two axes.
-
-Compatibility
--------------
-
-``regrid`` and ``regrid_values`` remain available for existing code. They call
-the same native ECTRANS path for Gaussian ``O*``/``F*``/``N*`` targets.
-Use ``regrid`` when you intentionally want regular latitude/longitude targets
-such as ``LL1.0`` or ``LL0.25``, because those outputs are dispatched through
-native FULLPOS horizontal interpolation rather than the pure spectral wrapper.
-``spectral_interpolate`` and ``spectral_interpolate_values`` are also available
-as readable aliases for ``spectral_regrid`` and ``spectral_regrid_values``.
-
-Missing Values
---------------
-
-The spectral path requires finite global input by default. Fields decoded from
-GRIB bitmaps, for example SST over land, contain missing values and are rejected
-with ``missing_policy="error"``.
-
-Use ``missing_policy="ignore"`` only when debugging native NaN propagation. It
-does not make spectral interpolation physically mask-aware.
-
-Repeated Calls
---------------
-
-For repeated operations on the same grid pair, reuse ``Regridder``:
-
-.. code-block:: python
-
-   from fullpos import Regridder
-
    regridder = Regridder("O320", "O480", chunk_size=64)
-   out = regridder.regrid_data_array(ds["t"].isel(time=0))
+   out2 = regridder.regrid_data_array(ds["t"].isel(time=0))
 
-Spectral Fit and Synthesis
---------------------------
-
-``spectral_fit`` converts grid-point values to the native ECTRANS global
-real/imaginary spectral coefficient layout. ``spectral_synthesis`` converts
-those coefficients back to grid-point values.
+Spectral Fit, Synthesis & Wind Synthesis
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: python
 
-   from fullpos import spectral_fit, spectral_synthesis
+   from fullpos import spectral_fit, spectral_synthesis, spectral_wind_synthesis
 
    coeffs = spectral_fit(values, grid="O320", ntrunc=319, axis=-1)
    restored = spectral_synthesis(coeffs, grid="O320", ntrunc=319, axis=-1)
+   u, v = spectral_wind_synthesis(vor_coeffs, div_coeffs, grid="F480", ntrunc=639)
 
-The last coefficient dimension has length ``(ntrunc + 1) * (ntrunc + 2)``.
+The coefficient axis length is ``(ntrunc + 1) * (ntrunc + 2)`` matching ECMWF
+``ecTrans`` real/imaginary packing.
+
+Missing Values
+~~~~~~~~~~~~~~
+
+Global spectral transforms require finite input by default
+(``missing_policy="error"``). Bitmap fields such as SST over land should use
+masked horizontal surface interpolation instead.

@@ -447,6 +447,166 @@ pub fn suleg_for_geometry(
     suleg_core(geom.trunc, quad, geom.lat_starts.clone(), &geom.ndglu)
 }
 
+/// Evaluate `\bar{P}_n^m(mu)` across arbitrary latitude sines `mus` (north or south hemisphere)
+/// for `0 <= m <= max_m` and `m <= n <= max_deg`, returning per-`m` matrices of shape
+/// `(mus.len(), max_deg + 1 - m)` where column `n - m` holds `\bar{P}_n^m(mus[row])`.
+///
+/// Used by stretched-geometry `CPFPFILTER` (`DILAT_CALC`) where transformed latitudes `\mu'`
+/// break north/south symmetry (`LSOUTHPNM = .TRUE.`).
+pub(crate) fn eval_legendre_on_mus(mus: &[f64], max_m: usize, max_deg: usize) -> Vec<Mat<f64>> {
+    debug_assert!(max_m <= max_deg);
+    let nlat = mus.len();
+    let coeffs = PolCoeffs::build(max_deg);
+    let tri_len = (max_deg + 1) * (max_deg + 2) / 2;
+
+    let mut blocks: Vec<Mat<f64>> = (0..=max_m)
+        .map(|m| Mat::<f64>::zeros(nlat, max_deg + 1 - m))
+        .collect();
+    if nlat == 0 {
+        return blocks;
+    }
+
+    let tile_cap = SETUP_LAT_TILE.min(nlat);
+    let mut tile_tris: Vec<Vec<f64>> = (0..tile_cap).map(|_| vec![0.0_f64; tri_len]).collect();
+    let use_par =
+        nlat.saturating_mul(tri_len) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+
+    let mut lat0 = 0_usize;
+    while lat0 < nlat {
+        let lat1 = (lat0 + tile_cap).min(nlat);
+        let count = lat1 - lat0;
+
+        if use_par {
+            tile_tris[..count]
+                .par_iter_mut()
+                .enumerate()
+                .for_each_init(
+                    || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
+                    |(cos_k, sin_k), (offset, tri)| {
+                        coeffs.eval_triangle(mus[lat0 + offset], tri, cos_k, sin_k);
+                    },
+                );
+        } else {
+            let mut cos_k = vec![0.0_f64; max_deg + 1];
+            let mut sin_k = vec![0.0_f64; max_deg + 1];
+            for (offset, tri) in tile_tris[..count].iter_mut().enumerate() {
+                coeffs.eval_triangle(mus[lat0 + offset], tri, &mut cos_k, &mut sin_k);
+            }
+        }
+
+        let tris_slice = &tile_tris[..count];
+        let scatter_m = |(m, mat): (usize, &mut Mat<f64>)| {
+            let ncols = mat.ncols();
+            for offset in 0..count {
+                let tri = &tris_slice[offset];
+                let row = lat0 + offset;
+                for col in 0..ncols {
+                    mat[(row, col)] = tri[tri_idx(m + col, m)];
+                }
+            }
+        };
+
+        if use_par {
+            blocks.par_iter_mut().enumerate().for_each(scatter_m);
+        } else {
+            blocks.iter_mut().enumerate().for_each(scatter_m);
+        }
+
+        lat0 = lat1;
+    }
+
+    blocks
+}
+
+/// Evaluate `\bar{P}_k^m(mu)` on northern-hemisphere latitudes `mus_nh` for `0 <= m <= max_m`
+/// and `m <= k <= max_deg`, split into symmetric (`even k - m`) and antisymmetric (`odd k - m`)
+/// `faer::Mat<f64>` blocks matching `CPFPFILTER`'s non-stretched geographical sphere `ZPNMC`.
+pub(crate) fn eval_legendre_split_nh(
+    mus_nh: &[f64],
+    max_m: usize,
+    max_deg: usize,
+) -> (Vec<Mat<f64>>, Vec<Mat<f64>>) {
+    debug_assert!(max_m <= max_deg);
+    let ndgnh = mus_nh.len();
+    let coeffs = PolCoeffs::build(max_deg);
+    let tri_len = (max_deg + 1) * (max_deg + 2) / 2;
+
+    let mut sym_blocks: Vec<Mat<f64>> = Vec::with_capacity(max_m + 1);
+    let mut asym_blocks: Vec<Mat<f64>> = Vec::with_capacity(max_m + 1);
+    for m in 0..=max_m {
+        let n_sym = (max_deg - m) / 2 + 1;
+        let n_asym = (max_deg - m + 1) / 2;
+        sym_blocks.push(Mat::<f64>::zeros(ndgnh, n_sym));
+        asym_blocks.push(Mat::<f64>::zeros(ndgnh, n_asym));
+    }
+    if ndgnh == 0 {
+        return (sym_blocks, asym_blocks);
+    }
+
+    let tile_cap = SETUP_LAT_TILE.min(ndgnh);
+    let mut tile_tris: Vec<Vec<f64>> = (0..tile_cap).map(|_| vec![0.0_f64; tri_len]).collect();
+    let use_par =
+        ndgnh.saturating_mul(tri_len) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+
+    let mut lat0 = 0_usize;
+    while lat0 < ndgnh {
+        let lat1 = (lat0 + tile_cap).min(ndgnh);
+        let count = lat1 - lat0;
+
+        if use_par {
+            tile_tris[..count]
+                .par_iter_mut()
+                .enumerate()
+                .for_each_init(
+                    || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
+                    |(cos_k, sin_k), (offset, tri)| {
+                        coeffs.eval_triangle(mus_nh[lat0 + offset], tri, cos_k, sin_k);
+                    },
+                );
+        } else {
+            let mut cos_k = vec![0.0_f64; max_deg + 1];
+            let mut sin_k = vec![0.0_f64; max_deg + 1];
+            for (offset, tri) in tile_tris[..count].iter_mut().enumerate() {
+                coeffs.eval_triangle(mus_nh[lat0 + offset], tri, &mut cos_k, &mut sin_k);
+            }
+        }
+
+        let tris_slice = &tile_tris[..count];
+        let scatter_m = |(m, (sym, asym)): (usize, (&mut Mat<f64>, &mut Mat<f64>))| {
+            let n_sym = sym.ncols();
+            let n_asym = asym.ncols();
+            for offset in 0..count {
+                let tri = &tris_slice[offset];
+                let row = lat0 + offset;
+                for k in 0..n_sym {
+                    sym[(row, k)] = tri[tri_idx(m + 2 * k, m)];
+                }
+                for k in 0..n_asym {
+                    asym[(row, k)] = tri[tri_idx(m + 1 + 2 * k, m)];
+                }
+            }
+        };
+
+        if use_par {
+            sym_blocks
+                .par_iter_mut()
+                .zip(asym_blocks.par_iter_mut())
+                .enumerate()
+                .for_each(scatter_m);
+        } else {
+            sym_blocks
+                .iter_mut()
+                .zip(asym_blocks.iter_mut())
+                .enumerate()
+                .for_each(scatter_m);
+        }
+
+        lat0 = lat1;
+    }
+
+    (sym_blocks, asym_blocks)
+}
+
 /// Inverse Legendre transform from spectral coefficients `(nfld, nspec2)` to global Fourier space
 /// `(nfld, nlat, 2 * (trunc + 1))` using `faer` DGEMM and N/S hemispheric recombination (`LEINV` + `ASRE1B`).
 pub fn leinv(

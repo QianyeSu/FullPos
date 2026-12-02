@@ -1,20 +1,40 @@
 //! Comprehensive unit tests for `fullpos-horizontal`.
 
 use core::f64::consts::PI;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use fullpos_core::GaussianGridSpec;
 
 use crate::{
     clear_caches, fpavg_kernel, fpint12_kernel, fpint4_kernel, fpint4x_kernel, fpnear_kernel,
-    global_horizontal_cache, horizontal_halo_kernel, horizontal_halo_kernel_batch,
-    horizontal_regular_kernel, horizontal_regular_kernel_batch,
+    global_horizontal_cache, global_masked_cache, horizontal_halo_kernel,
+    horizontal_halo_kernel_batch, horizontal_masked_kernel_batch_field_major_for_grid,
+    horizontal_masked_kernel_for_grid, horizontal_regular_kernel, horizontal_regular_kernel_batch,
     horizontal_regular_kernel_batch_field_major, horizontal_regular_kernel_for_grid,
-    is_regular_stencil_safe_lat, suhow1, suhow1_raw, suhow2, suhow2_raw, suhox1, Fpint12Inputs,
-    Fpint4Inputs, Fpint4xInputs, HaloHorizontalPlan, HaloKernelInputs, HorizontalPlanCache,
-    InterpolationMethod, MonotonicMode, RegularHorizontalPlan, SourceRowGrid, DEFAULT_PUNDEF,
-    MAX_CACHED_PLANS,
+    is_regular_stencil_safe_lat, suhow1, suhow1_raw, suhow2, suhow2_raw,
+    suhowlsm_bilinear_16_patterns, suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights,
+    suhox1, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloHorizontalPlan, HaloKernelInputs,
+    HorizontalPlanCache, InterpolationMethod, MaskedApplyOptions, MaskedPlanCache, MonotonicMode,
+    RegularHorizontalPlan, SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS,
 };
+
+/// Coordinates process-wide plan-cache tests under high-thread-count `cargo test`:
+/// tests invoking high-level cached kernels acquire a shared read lock (staying fully parallel),
+/// whereas the exclusive `clear_caches()` check acquires a write lock so no concurrent test can
+/// re-populate `global_horizontal_cache()` or `global_masked_cache()` before emptiness assertions.
+static GLOBAL_CACHE_TEST_LOCK: RwLock<()> = RwLock::new(());
+
+fn lock_global_cache_shared() -> RwLockReadGuard<'static, ()> {
+    GLOBAL_CACHE_TEST_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_global_cache_exclusive() -> RwLockWriteGuard<'static, ()> {
+    GLOBAL_CACHE_TEST_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 /// Simple descending Gaussian-like latitudes in radians for deterministic Rust unit tests.
 fn synthetic_desc_lats_rad(nlat: usize) -> Vec<f64> {
@@ -58,6 +78,7 @@ fn meshgrid(lats: &[f64], lons: &[f64]) -> (Vec<f64>, Vec<f64>) {
 
 #[test]
 fn constant_reproduction_all_methods_regular_and_octahedral() {
+    let _cache_guard = lock_global_cache_shared();
     let spec_reg = GaussianGridSpec::regular(16, 32).unwrap();
     let src_lats = nonuniform_desc_lats_rad(16);
     let tgt_lats_1d = synthetic_desc_lats_rad(24);
@@ -111,6 +132,7 @@ fn constant_reproduction_all_methods_regular_and_octahedral() {
 
 #[test]
 fn exact_polynomial_reproduction_bilinear_and_quadratic12() {
+    let _cache_guard = lock_global_cache_shared();
     let nlat = 16;
     let nlon = 32;
     let spec = GaussianGridSpec::regular(nlat, nlon).unwrap();
@@ -211,6 +233,7 @@ fn exact_polynomial_reproduction_bilinear_and_quadratic12() {
 
 #[test]
 fn longitude_wraparound_zero_360_and_negative_lons() {
+    let _cache_guard = lock_global_cache_shared();
     let spec = GaussianGridSpec::octahedral(32).unwrap();
     let src_lats = nonuniform_desc_lats_rad(32);
 
@@ -304,6 +327,7 @@ fn longitude_wraparound_zero_360_and_negative_lons() {
 
 #[test]
 fn quadratic12_monotonic_clamps_overshoot_and_handles_polar_rows_natively() {
+    let _cache_guard = lock_global_cache_shared();
     let spec = GaussianGridSpec::octahedral(32).unwrap();
     let src_lats = nonuniform_desc_lats_rad(32);
 
@@ -353,6 +377,7 @@ fn quadratic12_monotonic_clamps_overshoot_and_handles_polar_rows_natively() {
 
 #[test]
 fn odd_nlat_source_row_grid_and_exact_grid_point_recovery() {
+    let _cache_guard = lock_global_cache_shared();
     // Odd nlat (e.g. 9 latitudes, like regular lat-lon grids including equator + poles)
     let grid = SourceRowGrid::from_nloen(vec![16; 9]).unwrap();
     let src_lats: Vec<f64> = (0..9)
@@ -382,6 +407,7 @@ fn odd_nlat_source_row_grid_and_exact_grid_point_recovery() {
 
 #[test]
 fn batch_layouts_and_f32_vs_f64_parity() {
+    let _cache_guard = lock_global_cache_shared();
     let spec = GaussianGridSpec::octahedral(32).unwrap();
     let src_lats = nonuniform_desc_lats_rad(32);
     let tgt_lats_1d = synthetic_desc_lats_rad(24);
@@ -710,20 +736,84 @@ fn plan_cache_reuse_separability_lru_eviction_and_clear() {
     }
     let (reg_count, _) = cache.counts();
     assert_eq!(reg_count, MAX_CACHED_PLANS);
+    cache.clear();
+    assert_eq!(cache.counts(), (0, 0));
 
-    // Also test global cache clear
-    let _ = global_horizontal_cache()
-        .get_or_build_halo(
-            spec,
+    // Verify private MaskedPlanCache reuse, LRU eviction, and clear without global state
+    let masked_cache = MaskedPlanCache::new();
+    let grid = SourceRowGrid::from(spec.clone());
+    let mp1 = masked_cache
+        .get_or_build_for_grid(
+            grid.clone(),
             &src_lats,
             &tlats,
             &tlons,
-            InterpolationMethod::Nearest,
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
             1,
         )
         .unwrap();
-    clear_caches();
-    assert_eq!(global_horizontal_cache().counts(), (0, 0));
+    let mp2 = masked_cache
+        .get_or_build_for_grid(
+            grid.clone(),
+            &src_lats,
+            &tlats,
+            &tlons,
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
+            1,
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&mp1, &mp2), "identical masked request must hit cache");
+    for k in 0..(MAX_CACHED_PLANS + 4) {
+        let shift_lons: Vec<f64> = tlons.iter().map(|&l| l + (k as f64) * 0.001).collect();
+        let _ = masked_cache
+            .get_or_build_for_grid(
+                grid.clone(),
+                &src_lats,
+                &tlats,
+                &shift_lons,
+                InterpolationMethod::Bilinear,
+                MonotonicMode::Off,
+                1,
+            )
+            .unwrap();
+    }
+    assert_eq!(masked_cache.len(), MAX_CACHED_PLANS);
+    masked_cache.clear();
+    assert!(masked_cache.is_empty());
+
+    // Exclusive global cache clear verification (prevents races with concurrent tests)
+    {
+        let _exclusive = lock_global_cache_exclusive();
+        let _ = global_horizontal_cache()
+            .get_or_build_halo(
+                spec,
+                &src_lats,
+                &tlats,
+                &tlons,
+                InterpolationMethod::Nearest,
+                1,
+            )
+            .unwrap();
+        let _ = global_masked_cache()
+            .get_or_build_for_grid(
+                grid,
+                &src_lats,
+                &tlats,
+                &tlons,
+                InterpolationMethod::Bilinear,
+                MonotonicMode::Off,
+                1,
+            )
+            .unwrap();
+        assert!(global_horizontal_cache().counts().1 >= 1);
+        assert!(!global_masked_cache().is_empty());
+
+        clear_caches();
+        assert_eq!(global_horizontal_cache().counts(), (0, 0));
+        assert!(global_masked_cache().is_empty());
+    }
 }
 
 #[test]
@@ -962,6 +1052,7 @@ fn low_level_kernels_ldml_kder_subdomain_ldnrst_and_ldmask() {
 
 #[test]
 fn f32_quad12_monotonic_near_boundary_matches_f64() {
+    let _cache_guard = lock_global_cache_shared();
     // Regression test for Check H2: near 0 deg / 360 deg (e.g. 0.0000001 deg, 359.999999 deg),
     // SUHOW2 f64 core weights can be ~1e-8..1e-7 (< 10 * f32::EPSILON ~ 1.19e-6, >= 10 * f64::EPSILON).
     // clamp_fpint12_mono must threshold the f64 stencil weights against 10 * f64::EPSILON so f32
@@ -1128,6 +1219,521 @@ fn halo_north_pole_preserves_longitude_and_matches_separable_vs_unstructured() {
                     assert_ne!(out_sep[0], out_sep[1]);
                     assert_ne!(out_sep[1], out_sep[3]);
                     assert_ne!(out_sep[3], out_sep[4]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn suhowlsm_bilinear_all_16_patterns_and_linear_reproduction() {
+    let pdlat = 0.37_f64;
+    let pdlo1 = 0.62_f64;
+    let pdlo2 = 0.29_f64;
+    let table = suhowlsm_bilinear_16_patterns(pdlat, pdlo1, pdlo2);
+
+    // Pattern 0 (all invalid): all zero weights
+    assert_eq!(table[0], [0.0; 4]);
+    assert!(suhowlsm_bilinear_weights(pdlat, pdlo1, pdlo2, [false; 4]).is_none());
+
+    // All 15 non-empty patterns: convex weights summing to 1.0, exact 0.0 on invalid corners
+    for pat in 1..16_usize {
+        let valid = [
+            (pat & 1) != 0,
+            (pat & 2) != 0,
+            (pat & 4) != 0,
+            (pat & 8) != 0,
+        ];
+        let w = table[pat];
+        let mut sum = 0.0_f64;
+        for k in 0..4 {
+            if !valid[k] {
+                assert_eq!(w[k], 0.0, "masked corner {k} got non-zero weight in pat={pat}");
+            } else {
+                assert!(
+                    w[k] >= 0.0 && w[k] <= 1.0 + 1.0e-15,
+                    "weight out of [0,1] for pat={pat}: {}",
+                    w[k]
+                );
+            }
+            sum += w[k];
+        }
+        assert!(
+            (sum - 1.0).abs() < 1.0e-14,
+            "bilinear weights sum != 1 for pat={pat}: {sum}"
+        );
+    }
+
+    // Pattern 15 (all valid) matches standard SUHOW2 bilinear exactly
+    let w15 = table[15];
+    let expected = [
+        (1.0 - pdlo1) * (1.0 - pdlat),
+        pdlo1 * (1.0 - pdlat),
+        (1.0 - pdlo2) * pdlat,
+        pdlo2 * pdlat,
+    ];
+    for k in 0..4 {
+        assert!((w15[k] - expected[k]).abs() < 1.0e-15);
+    }
+
+    // Partial 3-corner stencil (v1, v3, v4 valid; v2 masked) reproduces linear y-gradient exactly
+    let w_three = suhowlsm_bilinear_weights(pdlat, 0.5, 0.5, [true, false, true, true]).unwrap();
+    let val_y = w_three[0] * 10.0 + w_three[2] * 20.0 + w_three[3] * 20.0;
+    assert!((val_y - (10.0 + 10.0 * pdlat)).abs() < 1.0e-14);
+}
+
+#[test]
+fn suhowlsm_quadratic12_all_4095_patterns_partition_of_unity_and_matches_suhow2() {
+    // Non-uniform descending Gaussian-like latitude intervals (zdy10, zdy21, zdy32 < 0)
+    let lat0 = 0.55_f64;
+    let lat1 = 0.44_f64;
+    let lat2 = 0.31_f64;
+    let lat3 = 0.19_f64;
+    let zdy10 = lat1 - lat0;
+    let zdy21 = lat2 - lat1;
+    let zdy32 = lat3 - lat2;
+    let zdlat = 0.41_f64;
+    let zdy = zdlat * zdy21;
+    let (d0, d1, d2, d3) = (0.23_f64, 0.67, 0.38, 0.81);
+
+    assert!(suhowlsm_quadratic12_weights(
+        zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, [false; 12]
+    )
+    .is_none());
+
+    // Exhaustively check ALL 4095 non-empty validity bitmasks
+    for pat in 1..4096_usize {
+        let mut valid = [false; 12];
+        for (k, v) in valid.iter_mut().enumerate() {
+            *v = ((pat >> k) & 1) != 0;
+        }
+        let w = suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, valid)
+            .expect("non-empty validity mask must yield weights");
+        let mut sum = 0.0_f64;
+        for k in 0..12 {
+            if !valid[k] {
+                assert_eq!(w[k], 0.0, "masked stencil pt {k} non-zero in pat={pat}");
+            }
+            assert!(w[k].is_finite(), "non-finite weight in pat={pat}");
+            sum += w[k];
+        }
+        assert!(
+            (sum - 1.0).abs() < 1.0e-12,
+            "12-pt SUHOWLSM weights sum != 1 for pat={pat}: {sum}"
+        );
+    }
+
+    // All-valid (pat = 4095) matches unmasked SUHOW2 12-point weights < 1e-14
+    let w_all =
+        suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, [true; 12]).unwrap();
+    let zwxn3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
+    let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) / 2.0;
+    let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) / 2.0;
+    let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
+    let zwxs3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
+    let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) / 2.0;
+    let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
+    let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
+    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
+        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
+        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+    let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
+        / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
+    let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+    let expected = [
+        zwxn1 * zwy1,
+        zwxn2 * zwy1,
+        zwxs1 * zwy2,
+        zwxs2 * zwy2,
+        (1.0 - d0) * zwy0,
+        d0 * zwy0,
+        zwxn0 * zwy1,
+        zwxn3 * zwy1,
+        zwxs0 * zwy2,
+        zwxs3 * zwy2,
+        (1.0 - d3) * zwy3,
+        d3 * zwy3,
+    ];
+    for k in 0..12 {
+        assert!(
+            (w_all[k] - expected[k]).abs() < 1.0e-14,
+            "SUHOWLSM(all valid) vs SUHOW2 mismatch at k={k}: {} vs {}",
+            w_all[k],
+            expected[k]
+        );
+    }
+}
+
+#[test]
+fn masked_sst_zero_land_bleed_and_nearest_valid_fallback() {
+    let _cache_guard = lock_global_cache_shared();
+    let spec = GaussianGridSpec::octahedral(32).unwrap();
+    let grid = SourceRowGrid::from(spec.clone());
+    let src_lats = nonuniform_desc_lats_rad(32);
+
+    // Sea is eastern hemisphere (lon in [pi/2, 3*pi/2]); land is western hemisphere with
+    // extreme poison temperature 1000.0 K so ANY land bleed is immediately caught!
+    let mut sst = Vec::with_capacity(grid.npoints);
+    let mut sst_nan = Vec::with_capacity(grid.npoints);
+    let mut src_sea_mask = Vec::with_capacity(grid.npoints);
+    for (r, &n) in grid.nloen.iter().enumerate() {
+        let lat = src_lats[r];
+        for c in 0..n {
+            let lon = (c as f64) * (2.0 * PI / (n as f64));
+            let is_sea = (0.5 * PI..=1.5 * PI).contains(&lon);
+            src_sea_mask.push(is_sea);
+            if is_sea {
+                let val = 290.0 + 2.0 * lat.cos() * lon.cos();
+                sst.push(val);
+                sst_nan.push(val);
+            } else {
+                sst.push(1000.0);
+                sst_nan.push(f64::NAN);
+            }
+        }
+    }
+
+    let tgt_lats_1d = synthetic_desc_lats_rad(24);
+    let tgt_lons_1d = regular_lons_rad(48);
+    let (tlats, tlons) = meshgrid(&tgt_lats_1d, &tgt_lons_1d);
+    // Slightly wider sea mask on target (coastal inlets where all 4 source corners are land)
+    let tgt_sea_mask: Vec<bool> = tlons
+        .iter()
+        .map(|&lon| (0.42 * PI..=1.58 * PI).contains(&lon))
+        .collect();
+
+    for (method, mono) in [
+        (InterpolationMethod::Bilinear, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Clamp4Point),
+        (InterpolationMethod::Average, MonotonicMode::Off),
+        (InterpolationMethod::Nearest, MonotonicMode::Off),
+    ] {
+        let out_no_fb = horizontal_masked_kernel_for_grid(
+            &sst,
+            grid.clone(),
+            &src_lats,
+            &tlats,
+            &tlons,
+            method,
+            mono,
+            1,
+            MaskedApplyOptions {
+                source_mask: Some(&src_sea_mask),
+                target_mask: Some(&tgt_sea_mask),
+                missing_value: None,
+                fallback_radius: 0,
+                fill_value: f64::NAN,
+            },
+        )
+        .unwrap();
+
+        let out_with_fb = horizontal_masked_kernel_for_grid(
+            &sst,
+            grid.clone(),
+            &src_lats,
+            &tlats,
+            &tlons,
+            method,
+            mono,
+            1,
+            MaskedApplyOptions {
+                source_mask: Some(&src_sea_mask),
+                target_mask: Some(&tgt_sea_mask),
+                missing_value: None,
+                fallback_radius: 4,
+                fill_value: f64::NAN,
+            },
+        )
+        .unwrap();
+
+        // NaN bitmap without explicit source_mask must match explicit source_mask bit-for-bit!
+        let out_nan = horizontal_masked_kernel_for_grid(
+            &sst_nan,
+            grid.clone(),
+            &src_lats,
+            &tlats,
+            &tlons,
+            method,
+            mono,
+            1,
+            MaskedApplyOptions {
+                source_mask: None,
+                target_mask: Some(&tgt_sea_mask),
+                missing_value: None,
+                fallback_radius: 4,
+                fill_value: f64::NAN,
+            },
+        )
+        .unwrap();
+
+        let mut finite_no_fb = 0_usize;
+        let mut finite_with_fb = 0_usize;
+        for j in 0..tlats.len() {
+            if !tgt_sea_mask[j] {
+                assert!(out_no_fb[j].is_nan(), "land target must stay NaN");
+                assert!(out_with_fb[j].is_nan(), "land target must stay NaN even with fallback");
+                assert!(out_nan[j].is_nan());
+            } else {
+                if out_no_fb[j].is_finite() {
+                    finite_no_fb += 1;
+                    assert!(
+                        (287.99..=292.01).contains(&out_no_fb[j]),
+                        "land poison bled into SST ({method:?}): {}",
+                        out_no_fb[j]
+                    );
+                }
+                assert!(
+                    out_with_fb[j].is_finite(),
+                    "fallback_radius=4 must fill coastal sea target ({method:?}) at j={j}"
+                );
+                finite_with_fb += 1;
+                assert!(
+                    (287.99..=292.01).contains(&out_with_fb[j]),
+                    "land poison bled into fallback SST ({method:?}): {}",
+                    out_with_fb[j]
+                );
+                assert_eq!(out_with_fb[j], out_nan[j]);
+            }
+        }
+        assert!(finite_with_fb >= finite_no_fb);
+        assert!(finite_no_fb > 0);
+    }
+}
+
+#[test]
+fn masked_ll_pole_inclusive_and_reduced_gg_targets_f32_f64_parity() {
+    let _cache_guard = lock_global_cache_shared();
+    // Pole-inclusive odd-nlat regular lat/lon source grid: +90, +85, ..., -90 (37 x 72)
+    let nlat = 37_usize;
+    let nlon = 72_usize;
+    let ll_grid = SourceRowGrid::from_nloen(vec![nlon; nlat]).unwrap();
+    let src_lats: Vec<f64> = (0..nlat)
+        .map(|j| (90.0 - 5.0 * (j as f64)).to_radians())
+        .collect();
+    let mut field_f64 = Vec::with_capacity(ll_grid.npoints);
+    for &lat in &src_lats {
+        for c in 0..nlon {
+            let lon = (c as f64) * (2.0 * PI / (nlon as f64));
+            field_f64.push(280.0 + 15.0 * lat.cos() * lon.cos() + 5.0 * lat.sin());
+        }
+    }
+    let field_f32: Vec<f32> = field_f64.iter().map(|&v| v as f32).collect();
+
+    // 1. Target = packed reduced O16 grid (unstructured target!)
+    let o16 = GaussianGridSpec::octahedral(32).unwrap();
+    let o16_lats_row = nonuniform_desc_lats_rad(32);
+    let mut o16_tlats = Vec::with_capacity(o16.npoints);
+    let mut o16_tlons = Vec::with_capacity(o16.npoints);
+    for (r, &n) in o16.nloen.iter().enumerate() {
+        for c in 0..n {
+            o16_tlats.push(o16_lats_row[r]);
+            o16_tlons.push((c as f64) * (2.0 * PI / (n as f64)));
+        }
+    }
+
+    for (method, mono) in [
+        (InterpolationMethod::Bilinear, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Clamp4Point),
+    ] {
+        let out_f64 = horizontal_masked_kernel_for_grid(
+            &field_f64,
+            ll_grid.clone(),
+            &src_lats,
+            &o16_tlats,
+            &o16_tlons,
+            method,
+            mono,
+            1,
+            MaskedApplyOptions::default(),
+        )
+        .unwrap();
+        let out_f32 = horizontal_masked_kernel_for_grid(
+            &field_f32,
+            ll_grid.clone(),
+            &src_lats,
+            &o16_tlats,
+            &o16_tlons,
+            method,
+            mono,
+            1,
+            MaskedApplyOptions::default(),
+        )
+        .unwrap();
+
+        let max_err_vs_analytic = out_f64
+            .iter()
+            .zip(o16_tlats.iter().zip(&o16_tlons))
+            .map(|(&v, (&la, &lo))| {
+                let exact = 280.0 + 15.0 * la.cos() * lo.cos() + 5.0 * la.sin();
+                (v - exact).abs()
+            })
+            .fold(0.0_f64, f64::max);
+        let tol = if method == InterpolationMethod::Quadratic12 {
+            5.0e-3
+        } else {
+            1.0e-1
+        };
+        assert!(
+            max_err_vs_analytic < tol,
+            "LL->O16 error too large for {method:?}/{mono:?}: {max_err_vs_analytic}"
+        );
+
+        let max_f32_diff = out_f64
+            .iter()
+            .zip(&out_f32)
+            .map(|(&a, &b)| (a - f64::from(b)).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_f32_diff < 2.0e-4,
+            "LL->O16 f32 vs f64 mismatch for {method:?}/{mono:?}: {max_f32_diff}"
+        );
+    }
+
+    // 2. Exact recovery at North & South Poles (±90°) on separable mesh & batch parity
+    let pole_lats = [90.0_f64.to_radians(), 0.0, (-90.0_f64).to_radians()];
+    let pole_lons = [0.0_f64, 90.0_f64.to_radians(), 180.0_f64.to_radians()];
+    let (pt_lats, pt_lons) = meshgrid(&pole_lats, &pole_lons);
+
+    let batch_f64 = [field_f64.clone(), field_f64.iter().map(|v| v + 10.0).collect::<Vec<_>>()].concat();
+    let out_batch = horizontal_masked_kernel_batch_field_major_for_grid(
+        &batch_f64,
+        2,
+        ll_grid.clone(),
+        &src_lats,
+        &pt_lats,
+        &pt_lons,
+        InterpolationMethod::Quadratic12,
+        MonotonicMode::Clamp4Point,
+        1,
+        MaskedApplyOptions::default(),
+    )
+    .unwrap();
+    // North pole exact value: 280 + 5*sin(90) = 285; South pole: 280 + 5*sin(-90) = 275
+    for c in 0..3 {
+        assert!((out_batch[c] - 285.0).abs() < 1.0e-12);
+        assert!((out_batch[6 + c] - 275.0).abs() < 1.0e-12);
+        assert!((out_batch[9 + c] - 295.0).abs() < 1.0e-12);
+        assert!((out_batch[9 + 6 + c] - 285.0).abs() < 1.0e-12);
+    }
+
+    // Verify global MaskedPlanCache was populated (exclusive clear_caches() is tested
+    // under lock_global_cache_exclusive() in plan_cache_reuse_separability_lru_eviction_and_clear)
+    assert!(!global_masked_cache().is_empty());
+}
+
+#[test]
+fn masked_separable_vs_unstructured_and_per_field_mask_missing_sentinel() {
+    let spec = GaussianGridSpec::octahedral(16).unwrap();
+    let grid = SourceRowGrid::from(spec);
+    let src_lats = nonuniform_desc_lats_rad(16);
+    let nsrc = grid.npoints;
+
+    let mut f0 = Vec::with_capacity(nsrc);
+    let mut f1 = Vec::with_capacity(nsrc);
+    let mut m0 = Vec::with_capacity(nsrc);
+    let mut m1 = Vec::with_capacity(nsrc);
+    for (r, &n) in grid.nloen.iter().enumerate() {
+        for c in 0..n {
+            let v = 270.0 + (r as f64) * 0.8 + (c as f64) * 0.25;
+            // Field 0 uses explicit boolean mask; field 1 uses missing_value sentinel -9999.0
+            let ok0 = (r + c) % 3 != 0;
+            let ok1 = (r + c) % 4 != 0;
+            f0.push(if ok0 { v } else { 99999.0 });
+            f1.push(if ok1 { v + 5.0 } else { -9999.0 });
+            m0.push(ok0);
+            m1.push(true);
+        }
+    }
+
+    let tgt_lats_1d = synthetic_desc_lats_rad(12);
+    let tgt_lons_1d = regular_lons_rad(24);
+    let (tlats, tlons) = meshgrid(&tgt_lats_1d, &tgt_lons_1d);
+    let mut tlats_u = tlats.clone();
+    let mut tlons_u = tlons.clone();
+    tlats_u.push(tlats[0]);
+    tlons_u.push(tlons[0]);
+
+    let tmask: Vec<bool> = (0..tlats.len()).map(|j| j % 5 != 0).collect();
+    let mut tmask_u = tmask.clone();
+    tmask_u.push(tmask[0]);
+
+    let batch = [f0.clone(), f1.clone()].concat();
+    let per_field_masks = [m0.clone(), m1.clone()].concat();
+
+    for (method, mono) in [
+        (InterpolationMethod::Bilinear, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Clamp4Point),
+        (InterpolationMethod::Average, MonotonicMode::Off),
+        (InterpolationMethod::Nearest, MonotonicMode::Off),
+    ] {
+        let sep_plan = crate::MaskedHorizontalPlan::build_for_grid(
+            grid.clone(),
+            &src_lats,
+            &tlats,
+            &tlons,
+            method,
+            mono,
+            1,
+        )
+        .unwrap();
+        let unstruct_plan = crate::MaskedHorizontalPlan::build_for_grid(
+            grid.clone(),
+            &src_lats,
+            &tlats_u,
+            &tlons_u,
+            method,
+            mono,
+            1,
+        )
+        .unwrap();
+        assert!(sep_plan.is_separable());
+        assert!(!unstruct_plan.is_separable());
+
+        let out_sep = sep_plan
+            .apply_batch_field_major(
+                &batch,
+                2,
+                MaskedApplyOptions {
+                    source_mask: Some(&per_field_masks),
+                    target_mask: Some(&tmask),
+                    missing_value: Some(-9999.0),
+                    fallback_radius: 2,
+                    fill_value: f64::NAN,
+                },
+            )
+            .unwrap();
+        let out_u = unstruct_plan
+            .apply_batch_field_major(
+                &batch,
+                2,
+                MaskedApplyOptions {
+                    source_mask: Some(&per_field_masks),
+                    target_mask: Some(&tmask_u),
+                    missing_value: Some(-9999.0),
+                    fallback_radius: 2,
+                    fill_value: f64::NAN,
+                },
+            )
+            .unwrap();
+
+        let n_t = tlats.len();
+        let n_tu = tlats_u.len();
+        for f in 0..2 {
+            for j in 0..n_t {
+                let a = out_sep[f * n_t + j];
+                let b = out_u[f * n_tu + j];
+                if !tmask[j] {
+                    assert!(a.is_nan() && b.is_nan());
+                } else {
+                    assert!(a.is_finite() && b.is_finite());
+                    assert!(
+                        (a - b).abs() < 1.0e-12,
+                        "sep vs unstruct mismatch for {method:?}/{mono:?} f={f} j={j}: {a} vs {b}"
+                    );
+                    assert!(a < 1000.0 && a > 0.0, "poison/sentinel leaked: {a}");
                 }
             }
         }

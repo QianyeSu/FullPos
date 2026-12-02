@@ -159,6 +159,21 @@ impl InterpolationMethod {
             ))),
         }
     }
+
+    /// Parse any supported horizontal interpolation method string
+    /// (`"bilinear"`, `"fpint4"`, `"fpint4x"`, `"quadratic12"`, `"fpint12"`,
+    /// `"nearest"`, `"fpnear"`, `"average"`, `"fpavg"`).
+    pub fn parse_any(method: &str) -> Result<Self> {
+        match method {
+            "bilinear" | "fpint4" | "fpint4x" | "linear" => Ok(Self::Bilinear),
+            "quadratic12" | "fpint12" | "quadratic" => Ok(Self::Quadratic12),
+            "nearest" | "fpnear" => Ok(Self::Nearest),
+            "average" | "fpavg" | "avg" => Ok(Self::Average),
+            _ => Err(FullposError::InvalidArgument(format!(
+                "method must be 'bilinear', 'quadratic12', 'nearest', or 'average', got '{method}'"
+            ))),
+        }
+    }
 }
 
 /// Monotonicity clamping policy for 12-point `FPINT12` interpolation.
@@ -1318,4 +1333,266 @@ pub fn suhox1_for_grid(
         ks0,
         near_order,
     })
+}
+
+/// Authentic OpenIFS CY49R1 `SUHOWLSM` 4-point masked bilinear weights
+/// (`extern/fullpos/upstream/arpifs/interpol/suhowlsm.F90`, lines 205–285, `KBINL = 4`, `KLSIM = 3`).
+///
+/// Given fractional coordinates `(pdlat, pdlo1, pdlo2)` and the 4-corner validity mask
+/// `[v1_nw, v2_ne, v3_sw, v4_se]`:
+/// - Returns `None` when all 4 corners are invalid/masked.
+/// - Returns convex weights in `[0.0, 1.0]` summing to `1.0` with exact `0.0` on invalid
+///   corners, reproducing linear fields along any remaining valid row/meridian.
+#[inline]
+pub fn suhowlsm_bilinear_weights(
+    pdlat: f64,
+    pdlo1: f64,
+    pdlo2: f64,
+    valid: [bool; 4],
+) -> Option<[f64; 4]> {
+    if valid[0] && valid[1] && valid[2] && valid[3] {
+        let zcy = 1.0 - pdlat;
+        return Some([
+            (1.0 - pdlo1) * zcy,
+            pdlo1 * zcy,
+            (1.0 - pdlo2) * pdlat,
+            pdlo2 * pdlat,
+        ]);
+    }
+    if !(valid[0] || valid[1] || valid[2] || valid[3]) {
+        return None;
+    }
+
+    const ZEPSIL: f64 = 1.0e-5;
+    let mut z1 = if valid[0] { 1.0_f64 } else { 0.0_f64 };
+    let mut z2 = if valid[1] { 1.0_f64 } else { 0.0_f64 };
+    let mut z3 = if valid[2] { 1.0_f64 } else { 0.0_f64 };
+    let mut z4 = if valid[3] { 1.0_f64 } else { 0.0_f64 };
+
+    let mut z14 = (z1 + z2).min(1.0);
+    let mut z15 = (z3 + z4).min(1.0);
+    let z17 = (z14 + z15).min(1.0);
+
+    let i14 = ((z14 + ZEPSIL) as i32) as f64;
+    let i15 = ((z15 + ZEPSIL) as i32) as f64;
+    let i17 = ((z17 + ZEPSIL) as i32) as f64;
+
+    z1 = 1.0 - i14 * (1.0 - z1);
+    z2 = 1.0 - i14 * (1.0 - z2);
+    z3 = 1.0 - i15 * (1.0 - z3);
+    z4 = 1.0 - i15 * (1.0 - z4);
+
+    z14 = 1.0 - i17 * (1.0 - z14);
+    z15 = 1.0 - i17 * (1.0 - z15);
+
+    let zwy = z15 * (1.0 + z14 * (pdlat - 1.0));
+    let zcy = 1.0 - zwy;
+
+    let zwxn = z2 * (1.0 + z1 * (pdlo1 - 1.0));
+    let zcxn = 1.0 - zwxn;
+
+    let zwxs = z4 * (1.0 + z3 * (pdlo2 - 1.0));
+    let zcxs = 1.0 - zwxs;
+
+    let mut w = [
+        if valid[0] { zcxn * zcy } else { 0.0 },
+        if valid[1] { zwxn * zcy } else { 0.0 },
+        if valid[2] { zcxs * zwy } else { 0.0 },
+        if valid[3] { zwxs * zwy } else { 0.0 },
+    ];
+    let zsum = w[0] + w[1] + w[2] + w[3];
+    if zsum > 0.0 {
+        let inv = 1.0 / zsum;
+        w[0] *= inv;
+        w[1] *= inv;
+        w[2] *= inv;
+        w[3] *= inv;
+        Some(w)
+    } else {
+        None
+    }
+}
+
+/// Build the 16 validity-pattern weight sets for OpenIFS `FPINT4X` (`PWXX(4, 16)`)
+/// indexed by `pattern = i1 + 2*i2 + 4*i3 + 8*i4` (`0..16`).
+#[inline]
+pub fn suhowlsm_bilinear_16_patterns(pdlat: f64, pdlo1: f64, pdlo2: f64) -> [[f64; 4]; 16] {
+    let mut table = [[0.0_f64; 4]; 16];
+    for (pat, slot) in table.iter_mut().enumerate().skip(1) {
+        let valid = [
+            (pat & 1) != 0,
+            (pat & 2) != 0,
+            (pat & 4) != 0,
+            (pat & 8) != 0,
+        ];
+        if let Some(w) = suhowlsm_bilinear_weights(pdlat, pdlo1, pdlo2, valid) {
+            *slot = w;
+        }
+    }
+    table
+}
+
+/// Authentic OpenIFS CY49R1 `SUHOWLSM` 12-point masked bi-quadratic weights
+/// (`extern/fullpos/upstream/arpifs/interpol/suhowlsm.F90`, lines 294–487, `KBINL = 12`, `KLSIM = 3`).
+///
+/// Automatically reduces the Lagrange polynomial degree along each row and meridian when
+/// stencil points are masked, zeroes masked weights, and renormalizes so valid weights sum to `1.0`.
+/// Returns `None` when all 12 stencil points are invalid/masked.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn suhowlsm_quadratic12_weights(
+    zdy: f64,
+    zdy10: f64,
+    zdy21: f64,
+    zdy32: f64,
+    pdlo0: f64,
+    pdlo1: f64,
+    pdlo2: f64,
+    pdlo3: f64,
+    valid: [bool; 12],
+) -> Option<[f64; 12]> {
+    if !valid.iter().any(|&v| v) {
+        return None;
+    }
+
+    const ZEPSIL: f64 = 1.0e-5;
+    let mut z = [0.0_f64; 12];
+    for k in 0..12 {
+        if valid[k] {
+            z[k] = 1.0;
+        }
+    }
+
+    let mut z13 = (z[4] + z[5]).min(1.0);
+    let mut z14 = (z[6] + z[0] + z[1] + z[7]).min(1.0);
+    let mut z15 = (z[8] + z[2] + z[3] + z[9]).min(1.0);
+    let mut z16 = (z[10] + z[11]).min(1.0);
+    let z17 = (z13 + z14 + z15 + z16).min(1.0);
+
+    let i13 = ((z13 + ZEPSIL) as i32) as f64;
+    let i14 = ((z14 + ZEPSIL) as i32) as f64;
+    let i15 = ((z15 + ZEPSIL) as i32) as f64;
+    let i16 = ((z16 + ZEPSIL) as i32) as f64;
+    let i17 = ((z17 + ZEPSIL) as i32) as f64;
+
+    z[0] = 1.0 - i14 * (1.0 - z[0]);
+    z[1] = 1.0 - i14 * (1.0 - z[1]);
+    z[2] = 1.0 - i15 * (1.0 - z[2]);
+    z[3] = 1.0 - i15 * (1.0 - z[3]);
+    z[4] = 1.0 - i13 * (1.0 - z[4]);
+    z[5] = 1.0 - i13 * (1.0 - z[5]);
+    z[6] = 1.0 - i14 * (1.0 - z[6]);
+    z[7] = 1.0 - i14 * (1.0 - z[7]);
+    z[8] = 1.0 - i15 * (1.0 - z[8]);
+    z[9] = 1.0 - i15 * (1.0 - z[9]);
+    z[10] = 1.0 - i16 * (1.0 - z[10]);
+    z[11] = 1.0 - i16 * (1.0 - z[11]);
+
+    z13 = 1.0 - i17 * (1.0 - z13);
+    z14 = 1.0 - i17 * (1.0 - z14);
+    z15 = 1.0 - i17 * (1.0 - z15);
+    z16 = 1.0 - i17 * (1.0 - z16);
+
+    // L-polynomial in x-direction; parallel of point 1 (row 1: points 7, 1, 2, 8 -> z[6], z[0], z[1], z[7])
+    let zwxn3 = z[7]
+        * ((1.0 + z[6] * pdlo1)
+            * (1.0 + z[0] * (pdlo1 - 1.0))
+            * (1.0 + z[1] * (pdlo1 - 2.0)))
+        / ((1.0 + 2.0 * z[6]) * (1.0 + z[0]));
+    let zwxn2 = z[1]
+        * ((1.0 + z[6] * pdlo1)
+            * (1.0 + z[0] * (pdlo1 - 1.0))
+            * (1.0 + z[7] * (pdlo1 - 3.0)))
+        / ((1.0 + z[6]) * (1.0 - 2.0 * z[7]));
+    let zwxn1 = z[0]
+        * ((1.0 + z[6] * pdlo1)
+            * (1.0 + z[1] * (pdlo1 - 2.0))
+            * (1.0 + z[7] * (pdlo1 - 3.0)))
+        / ((1.0 - 2.0 * z[1]) * (1.0 - 3.0 * z[7]));
+    let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
+
+    // L-polynomial in x-direction; parallel of point 3 (row 2: points 9, 3, 4, 10 -> z[8], z[2], z[3], z[9])
+    let zwxs3 = z[9]
+        * ((1.0 + z[8] * pdlo2)
+            * (1.0 + z[2] * (pdlo2 - 1.0))
+            * (1.0 + z[3] * (pdlo2 - 2.0)))
+        / ((1.0 + 2.0 * z[8]) * (1.0 + z[2]));
+    let zwxs2 = z[3]
+        * ((1.0 + z[8] * pdlo2)
+            * (1.0 + z[2] * (pdlo2 - 1.0))
+            * (1.0 + z[9] * (pdlo2 - 3.0)))
+        / ((1.0 + z[8]) * (1.0 - 2.0 * z[9]));
+    let zwxs1 = z[2]
+        * ((1.0 + z[8] * pdlo2)
+            * (1.0 + z[3] * (pdlo2 - 2.0))
+            * (1.0 + z[9] * (pdlo2 - 3.0)))
+        / ((1.0 - 2.0 * z[3]) * (1.0 - 3.0 * z[9]));
+    let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
+
+    // L-polynomial in y-direction across rows 0, 1, 2, 3 (z13, z14, z15, z16)
+    let zwy3 = z16
+        * ((1.0 + z13 * (zdy + zdy10 - 1.0))
+            * (1.0 + z14 * (zdy - 1.0))
+            * (1.0 + z15 * (zdy - zdy21 - 1.0)))
+        / ((1.0 + z13 * (zdy10 + zdy21 + zdy32 - 1.0))
+            * (1.0 + z14 * (zdy21 + zdy32 - 1.0))
+            * (1.0 + z15 * (zdy32 - 1.0)));
+
+    let zwy2 = z15
+        * ((1.0 + z13 * (zdy + zdy10 - 1.0))
+            * (1.0 + z14 * (zdy - 1.0))
+            * (1.0 + z16 * (zdy - zdy21 - zdy32 - 1.0)))
+        / ((1.0 + z13 * (zdy10 + zdy21 - 1.0))
+            * (1.0 + z14 * (zdy21 - 1.0))
+            * (1.0 + z16 * (-zdy32 - 1.0)));
+
+    let zwy1 = z14
+        * ((1.0 + z13 * (zdy + zdy10 - 1.0))
+            * (1.0 + z15 * (zdy - zdy21 - 1.0))
+            * (1.0 + z16 * (zdy - zdy21 - zdy32 - 1.0)))
+        / ((1.0 + z13 * (zdy10 - 1.0))
+            * (1.0 + z15 * (-zdy21 - 1.0))
+            * (1.0 + z16 * (-zdy21 - zdy32 - 1.0)));
+
+    let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+
+    // Linear parts for extreme rows 0 and 3
+    let zwxnn = z[5] * (1.0 + z[4] * (pdlo0 - 1.0));
+    let zcxnn = 1.0 - zwxnn;
+
+    let zwxss = z[11] * (1.0 + z[10] * (pdlo3 - 1.0));
+    let zcxss = 1.0 - zwxss;
+
+    let mut w = [
+        zwxn1 * zwy1,
+        zwxn2 * zwy1,
+        zwxs1 * zwy2,
+        zwxs2 * zwy2,
+        zcxnn * zwy0,
+        zwxnn * zwy0,
+        zwxn0 * zwy1,
+        zwxn3 * zwy1,
+        zwxs0 * zwy2,
+        zwxs3 * zwy2,
+        zcxss * zwy3,
+        zwxss * zwy3,
+    ];
+
+    let mut zsum = 0.0_f64;
+    for k in 0..12 {
+        if !valid[k] {
+            w[k] = 0.0;
+        } else {
+            zsum += w[k];
+        }
+    }
+    if zsum.abs() > f64::EPSILON * 10.0 {
+        let inv = 1.0 / zsum;
+        for wk in &mut w {
+            *wk *= inv;
+        }
+        Some(w)
+    } else {
+        None
+    }
 }

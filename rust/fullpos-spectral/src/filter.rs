@@ -1,0 +1,1204 @@
+//! Authentic OpenIFS CY49R1 `FPFILTER` / `CPFPFILTER` / `SPOS` spectral filtering.
+//!
+//! Reference upstream routines:
+//! - `extern/fullpos/upstream/arpifs/fullpos/fpfilter.F90` (Gaussian and low-pass/THX profiles)
+//! - `extern/fullpos/upstream/arpifs/fullpos/cpfpfilter.F90` (`DILAT_MAPPING`, `DILAT_CALC`,
+//!   `DILAT_DEVIATION`, `PFPMAT` construction on Schmidt-stretched spheres)
+//! - `extern/fullpos/upstream/arpifs/fullpos/spos.F90` (per-wavenumber block-matrix application)
+//! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/suleg_mod.F90` (Schmidt
+//!   conformal stretching latitude map `ZSTRETMU`)
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, Par};
+use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, Result};
+use rayon::prelude::*;
+
+use crate::engine::should_parallelize;
+use crate::gauss::sugaw;
+use crate::legendre::{eval_legendre_on_mus, eval_legendre_split_nh};
+
+/// Maximum number of [`StretchedFilterMatrix`] instances retained in the global LRU cache.
+pub const DEFAULT_MAX_CACHED_FILTERS: usize = 8;
+
+/// Threshold around `RSTRET = 1.0` matching `suleg_mod.F90:276` (`100 * epsilon`).
+const UNIT_STRETCH_TOL: f64 = 100.0_f64 * f64::EPSILON;
+
+/// Maximum fields processed per `faer` DGEMM chunk when applying stretched filter blocks.
+const APPLY_FIELD_CHUNK: usize = 32;
+
+/// Diagonal spectral filter profile specification matching OpenIFS `FPFILTER`.
+#[derive(Debug, Clone)]
+pub enum FilterKind {
+    /// Sharp triangular truncation: `1.0` for `n <= cutoff`, `0.0` for `n > cutoff`.
+    Truncation { cutoff: usize },
+    /// OpenIFS `FPFILTER` Gaussian profile (`LDBED = .FALSE.`):
+    /// `exp(-0.5 * exponent * n^2 / min(max_trunc, cutoff)^2)`.
+    Gaussian {
+        cutoff: Option<usize>,
+        exponent: f64,
+    },
+    /// OpenIFS `FPFILTER` low-pass / THX profile (`LDBED = .TRUE.`):
+    /// `0.5 * (1.0 - tanh(exp(-exponent * selectivity) * (n - cutoff)))`.
+    LowPass {
+        cutoff: usize,
+        selectivity: f64,
+        exponent: f64,
+    },
+    /// Explicit total-wavenumber weights `w[0..=max_trunc]`.
+    Custom(Vec<f64>),
+}
+
+/// Build a sharp triangular truncation profile of length `max_trunc + 1`:
+/// `1.0` for `n <= cutoff`, `0.0` for `n > cutoff`.
+pub fn truncation_filter_profile(max_trunc: usize, cutoff: usize) -> Result<Vec<f64>> {
+    if cutoff > max_trunc {
+        return Err(FullposError::InvalidArgument(format!(
+            "cutoff {cutoff} must be between 0 and max_trunc {max_trunc}"
+        )));
+    }
+    let mut profile = vec![0.0_f64; max_trunc + 1];
+    for w in &mut profile[..=cutoff] {
+        *w = 1.0_f64;
+    }
+    Ok(profile)
+}
+
+/// Build an OpenIFS `FPFILTER` Gaussian profile (`LDBED = .FALSE.`, `fpfilter.F90:98-105`).
+pub fn gaussian_filter_profile(
+    max_trunc: usize,
+    cutoff: Option<usize>,
+    exponent: f64,
+) -> Result<Vec<f64>> {
+    if !exponent.is_finite() {
+        return Err(FullposError::InvalidArgument(format!(
+            "gaussian filter exponent must be finite, got {exponent}"
+        )));
+    }
+    let resolved_cutoff = cutoff.unwrap_or(max_trunc);
+    if resolved_cutoff > max_trunc {
+        return Err(FullposError::InvalidArgument(format!(
+            "cutoff {resolved_cutoff} must be between 0 and max_trunc {max_trunc}"
+        )));
+    }
+    let scale = max_trunc.min(resolved_cutoff);
+    if scale == 0 {
+        return Ok(vec![1.0_f64; max_trunc + 1]);
+    }
+    let scale_sq = (scale as f64) * (scale as f64);
+    let zk = -0.5_f64 * exponent / scale_sq;
+    let mut profile = Vec::with_capacity(max_trunc + 1);
+    for n in 0..=max_trunc {
+        let nf = n as f64;
+        profile.push((zk * nf * nf).exp());
+    }
+    Ok(profile)
+}
+
+/// Build an OpenIFS `FPFILTER` low-pass / THX profile (`LDBED = .TRUE.`, `fpfilter.F90:88-95`).
+pub fn low_pass_filter_profile(
+    max_trunc: usize,
+    cutoff: usize,
+    selectivity: f64,
+    exponent: f64,
+) -> Result<Vec<f64>> {
+    if !selectivity.is_finite() {
+        return Err(FullposError::InvalidArgument(format!(
+            "low-pass selectivity must be finite, got {selectivity}"
+        )));
+    }
+    if !exponent.is_finite() {
+        return Err(FullposError::InvalidArgument(format!(
+            "low-pass exponent must be finite, got {exponent}"
+        )));
+    }
+    if cutoff > max_trunc {
+        return Err(FullposError::InvalidArgument(format!(
+            "cutoff {cutoff} must be between 0 and max_trunc {max_trunc}"
+        )));
+    }
+    let zk = (-exponent * selectivity).exp();
+    let cutoff_f = cutoff as f64;
+    let mut profile = Vec::with_capacity(max_trunc + 1);
+    for n in 0..=max_trunc {
+        profile.push(0.5_f64 * (1.0_f64 - (zk * (n as f64 - cutoff_f)).tanh()));
+    }
+    Ok(profile)
+}
+
+/// Build a 1D diagonal filter profile of length `max_trunc + 1` from [`FilterKind`].
+pub fn build_filter_profile(max_trunc: usize, kind: &FilterKind) -> Result<Vec<f64>> {
+    match kind {
+        FilterKind::Truncation { cutoff } => truncation_filter_profile(max_trunc, *cutoff),
+        FilterKind::Gaussian { cutoff, exponent } => {
+            gaussian_filter_profile(max_trunc, *cutoff, *exponent)
+        }
+        FilterKind::LowPass {
+            cutoff,
+            selectivity,
+            exponent,
+        } => low_pass_filter_profile(max_trunc, *cutoff, *selectivity, *exponent),
+        FilterKind::Custom(weights) => {
+            if weights.len() != max_trunc + 1 {
+                return Err(FullposError::dim_mismatch(
+                    format!("{} profile weights (0..={max_trunc})", max_trunc + 1),
+                    format!("{} weights", weights.len()),
+                ));
+            }
+            if weights.iter().any(|w| !w.is_finite()) {
+                return Err(FullposError::InvalidArgument(
+                    "custom filter profile weights must be finite".to_string(),
+                ));
+            }
+            Ok(weights.clone())
+        }
+    }
+}
+
+/// Return `true` when `rstret` represents the unstretched sphere (`|rstret - 1| <= 100 * eps`).
+#[inline]
+pub fn is_unit_stretch(rstret: f64) -> bool {
+    (rstret - 1.0_f64).abs() <= UNIT_STRETCH_TOL
+}
+
+/// Validate `rstret >= 1.0` and finite.
+fn validate_rstret(rstret: f64) -> Result<()> {
+    if !rstret.is_finite() || rstret < 1.0_f64 {
+        return Err(FullposError::InvalidArgument(format!(
+            "rstret must be finite and >= 1.0, got {rstret}"
+        )));
+    }
+    Ok(())
+}
+
+/// Schmidt conformal latitude map `\mu' = ((1 - c^2) + (1 + c^2)\mu) / ((1 + c^2) + (1 - c^2)\mu)`
+/// (`suleg_mod.F90:279-288`), written in cancellation-free pole-safe form:
+/// `\mu' = ((1 + \mu) - c^2 (1 - \mu)) / ((1 + \mu) + c^2 (1 - \mu))`.
+#[inline]
+pub fn schmidt_stretched_mu(mu: f64, rstret: f64) -> f64 {
+    if is_unit_stretch(rstret) {
+        return mu;
+    }
+    let c2 = rstret * rstret;
+    let one_p = 1.0_f64 + mu;
+    let one_m = 1.0_f64 - mu;
+    ((one_p - c2 * one_m) / (one_p + c2 * one_m)).clamp(-1.0_f64, 1.0_f64)
+}
+
+/// Square of the Schmidt conformal map factor `M(\mu)^2 = d\mu'/d\mu` evaluated on the
+/// non-stretched geographical latitude sine `\mu` (`DILAT_MAPPING` in `cpfpfilter.F90:229`):
+/// `M(\mu) = 2 c / ((1 + \mu) + c^2 (1 - \mu))`.
+#[inline]
+pub fn schmidt_map_factor_sq(mu: f64, rstret: f64) -> f64 {
+    if is_unit_stretch(rstret) {
+        return 1.0_f64;
+    }
+    let c2 = rstret * rstret;
+    let denom = (1.0_f64 + mu) + c2 * (1.0_f64 - mu);
+    let m = (2.0_f64 * rstret) / denom;
+    m * m
+}
+
+/// Total number of matrix elements across all zonal wavenumber blocks `m = 0..=nsmax`:
+/// `\sum_{m=0}^{nsmax} (nsmax + 1 - m)^2`.
+pub fn stretched_matrix_len(nsmax: usize) -> usize {
+    let n1 = (nsmax + 1) as u128;
+    let n2 = (nsmax + 2) as u128;
+    let n3 = (2 * nsmax + 3) as u128;
+    ((n1 * n2 * n3) / 6) as usize
+}
+
+/// Block start offsets `offsets[0..=nsmax + 1]` in the flat packed stretched filter matrix
+/// (`IOFF` in `cpfpfilter.F90:259-262` and `spos.F90:250`).
+pub fn stretched_block_offsets(nsmax: usize) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(nsmax + 2);
+    let mut acc = 0_usize;
+    offsets.push(0);
+    for m in 0..=nsmax {
+        let n_deg = nsmax + 1 - m;
+        acc += n_deg * n_deg;
+        offsets.push(acc);
+    }
+    offsets
+}
+
+/// Spectral coefficient offsets `m_offsets[m]` for `m = 0..=nsmax` in standard `ecTrans` 1D layout.
+fn spectral_m_offsets(nsmax: usize) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(nsmax + 1);
+    let mut off = 0_usize;
+    for m in 0..=nsmax {
+        offsets.push(off);
+        off += 2 * (nsmax + 1 - m);
+    }
+    offsets
+}
+
+/// Choose the geographical working truncation `icmax` and Gaussian latitude count `ndgl`
+/// following `sufpfilters.F90:184` and `cpfpfilter.F90:202-206`, adding a Bernstein-ellipse
+/// convergence margin when `kfpcmax` is omitted so `DILAT_DEVIATION < 1e-10` automatically.
+pub fn resolve_stretched_dims(
+    nsmax: usize,
+    rstret: f64,
+    kfpcmax: Option<usize>,
+) -> Result<(usize, usize)> {
+    validate_rstret(rstret)?;
+    if is_unit_stretch(rstret) {
+        let icmax = kfpcmax.unwrap_or(nsmax).max(nsmax);
+        // Ensure `2 * ndgl - 1 >= icmax + nsmax` and `ndgl` is a positive multiple of 4.
+        let min_ndgl = icmax + 2;
+        let ndgl = min_ndgl.div_ceil(4) * 4;
+        return Ok((icmax, ndgl.max(4)));
+    }
+
+    // Bernstein ellipse parameter for the double pole of M(mu)^2 at mu_0 = (c^2 + 1)/(c^2 - 1):
+    // rho = (c + 1) / (c - 1). `margin` guarantees rho^(-margin) <= 1e-14.
+    let rho = (rstret + 1.0_f64) / (rstret - 1.0_f64);
+    let bernstein_margin = if rho > 1.0_f64 {
+        (14.0_f64 * 10.0_f64.ln() / rho.ln())
+            .ceil()
+            .clamp(8.0_f64, 512.0_f64) as usize
+    } else {
+        512
+    };
+
+    let min_icmax = ((nsmax as f64) * rstret).ceil() as usize;
+    let icmax = match kfpcmax {
+        Some(k) => k.max(min_icmax),
+        None => min_icmax.saturating_add(bernstein_margin),
+    };
+
+    // Match `cpfpfilter.F90:202-206` multiple-of-4 quadrature rule while ensuring enough
+    // quadrature points to integrate `M(mu)^2 * P_k(mu) * P_n(mu')` accurately.
+    let cpfp_idgl = 4 * ((icmax + 1) / 2).div_ceil(2);
+    let min_quad_ndgl = (icmax + bernstein_margin / 2 + 2).div_ceil(4) * 4;
+    let ndgl = cpfp_idgl.max(min_quad_ndgl).max(4);
+    Ok((icmax, ndgl))
+}
+
+/// Normalize `-0.0` to `+0.0` before bit-hashing cache keys.
+#[inline]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0_f64 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Cache key identifying a [`StretchedFilterMatrix`] by `(nsmax, icmax, rstret, profile)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StretchedFilterKey {
+    pub nsmax: usize,
+    pub icmax: usize,
+    pub rstret_bits: u64,
+    pub profile_bits: Vec<u64>,
+}
+
+impl StretchedFilterKey {
+    pub fn new(nsmax: usize, icmax: usize, rstret: f64, profile: &[f64]) -> Self {
+        Self {
+            nsmax,
+            icmax,
+            rstret_bits: canonical_f64_bits(rstret),
+            profile_bits: profile.iter().map(|&v| canonical_f64_bits(v)).collect(),
+        }
+    }
+}
+
+/// Precomputed per-wavenumber stretched-geometry spectral filter matrix (`CPFPFILTER` / `PFPMAT`).
+///
+/// For each zonal wavenumber `m = 0..=nsmax`, stores the `(n_deg x n_deg)` matrix
+/// `F^(m) = (C^(m))^T * diag(profile[m..=icmax]) * D^(m)` where `n_deg = nsmax + 1 - m`,
+/// `D^(m)` is the Schmidt dilatation operator (stretched -> geographical sphere), and
+/// `C^(m)` is the Schmidt contraction operator (geographical -> stretched sphere).
+#[derive(Debug, Clone)]
+pub struct StretchedFilterMatrix {
+    /// Computational (model) spectral truncation `NSMAX`.
+    pub nsmax: usize,
+    /// Geographical (homogeneous) working truncation `ICMAX >= NSMAX`.
+    pub icmax: usize,
+    /// Number of Gaussian quadrature latitudes used to build `D^(m)` and `C^(m)`.
+    pub ndgl: usize,
+    /// Schmidt stretching factor `RSTRET >= 1.0`.
+    pub rstret: f64,
+    /// Filter profile evaluated on the homogeneous sphere (`0..=icmax`, length `icmax + 1`).
+    pub profile: Vec<f64>,
+    /// Maximum deviation `max_{i,j} |(C^(0)^T * D^(0) - I)_{i,j}|` (`DILAT_DEVIATION` at `m = 0`).
+    pub max_deviation: f64,
+    /// Per-wavenumber filter matrices `blocks[m]` of shape `(nsmax + 1 - m, nsmax + 1 - m)`,
+    /// indexed as `(n_out - m, n_in - m)` matching OpenIFS `SPOS`.
+    pub blocks: Vec<Mat<f64>>,
+}
+
+impl StretchedFilterMatrix {
+    /// Build a [`StretchedFilterMatrix`] from `(nsmax, rstret, kind)` using authentic OpenIFS
+    /// `FPFILTER` + `CPFPFILTER` (`DILAT_MAPPING`, `DILAT_CALC`, `DILAT_DEVIATION`).
+    ///
+    /// When `max_deviation_limit` is `Some(limit)` and `max_deviation > limit`, returns
+    /// [`FullposError::NumericalError`] matching `cpfpfilter.F90:453-459`.
+    pub fn build(
+        nsmax: usize,
+        rstret: f64,
+        kind: &FilterKind,
+        kfpcmax: Option<usize>,
+        max_deviation_limit: Option<f64>,
+    ) -> Result<Self> {
+        let (icmax, ndgl) = resolve_stretched_dims(nsmax, rstret, kfpcmax)?;
+        let profile = match kind {
+            FilterKind::Gaussian { cutoff, exponent } => {
+                // Default cutoff for Gaussian filter is `nsmax` (matching unstretched behavior
+                // when `rstret = 1.0` and damping sub-model scales when `rstret > 1.0`).
+                let resolved_cutoff = cutoff.unwrap_or(nsmax);
+                gaussian_filter_profile(icmax, Some(resolved_cutoff), *exponent)?
+            }
+            FilterKind::Custom(weights) => {
+                if weights.len() == icmax + 1 {
+                    build_filter_profile(icmax, kind)?
+                } else if weights.len() == nsmax + 1 && is_unit_stretch(rstret) && icmax == nsmax {
+                    build_filter_profile(icmax, kind)?
+                } else if weights.len() <= icmax + 1 && !weights.is_empty() {
+                    // Zero-pad custom profile beyond its provided truncation up to `icmax`
+                    // (modes beyond the custom cutoff are damped to 0).
+                    if weights.iter().any(|w| !w.is_finite()) {
+                        return Err(FullposError::InvalidArgument(
+                            "custom filter profile weights must be finite".to_string(),
+                        ));
+                    }
+                    let mut padded = vec![0.0_f64; icmax + 1];
+                    padded[..weights.len()].copy_from_slice(weights);
+                    padded
+                } else {
+                    return Err(FullposError::dim_mismatch(
+                        format!("at most {} profile weights (0..={icmax})", icmax + 1),
+                        format!("{} weights", weights.len()),
+                    ));
+                }
+            }
+            _ => build_filter_profile(icmax, kind)?,
+        };
+        Self::build_with_profile(nsmax, rstret, icmax, ndgl, profile, max_deviation_limit)
+    }
+
+    /// Build a [`StretchedFilterMatrix`] directly from an already-constructed `profile` of length
+    /// `icmax + 1` and Gaussian quadrature latitude count `ndgl`.
+    pub fn build_with_profile(
+        nsmax: usize,
+        rstret: f64,
+        icmax: usize,
+        ndgl: usize,
+        profile: Vec<f64>,
+        max_deviation_limit: Option<f64>,
+    ) -> Result<Self> {
+        validate_rstret(rstret)?;
+        if icmax < nsmax {
+            return Err(FullposError::InvalidArgument(format!(
+                "icmax ({icmax}) must be >= nsmax ({nsmax})"
+            )));
+        }
+        if profile.len() != icmax + 1 {
+            return Err(FullposError::dim_mismatch(
+                format!("{} profile weights (0..={icmax})", icmax + 1),
+                format!("{} weights", profile.len()),
+            ));
+        }
+        if profile.iter().any(|w| !w.is_finite()) {
+            return Err(FullposError::InvalidArgument(
+                "filter profile weights must be finite".to_string(),
+            ));
+        }
+        if ndgl < 2 || ndgl % 2 != 0 {
+            return Err(FullposError::InvalidGrid(format!(
+                "quadrature latitude count ndgl must be positive and even, got {ndgl}"
+            )));
+        }
+
+        // At RSTRET = 1.0 (unstretched sphere, matching `sufpfilters.F90:188`), the analytical
+        // Schmidt dilatation/contraction operators are exact identities (`D = C = I`), so
+        // `F^(m) = diag(profile[m..=nsmax])` identically with zero quadrature rounding.
+        if is_unit_stretch(rstret) {
+            let clamp_unit = profile.iter().all(|&w| w.abs() <= 1.0_f64);
+            let mut blocks = Vec::with_capacity(nsmax + 1);
+            for m in 0..=nsmax {
+                let id2 = nsmax + 1 - m;
+                let mut f_mat = Mat::<f64>::zeros(id2, id2);
+                for k in 0..id2 {
+                    let mut w = profile[m + k];
+                    if clamp_unit {
+                        w = w.clamp(-1.0_f64, 1.0_f64);
+                    }
+                    f_mat[(k, k)] = w;
+                }
+                blocks.push(f_mat);
+            }
+            return Ok(Self {
+                nsmax,
+                icmax,
+                ndgl,
+                rstret,
+                profile,
+                max_deviation: 0.0_f64,
+                blocks,
+            });
+        }
+
+        Self::build_via_quadrature(nsmax, rstret, icmax, ndgl, profile, max_deviation_limit)
+    }
+
+    /// Build a [`StretchedFilterMatrix`] via full Schmidt Gaussian quadrature (`DILAT_CALC` /
+    /// `DILAT_MAPPING` / `DILAT_DEVIATION` from `cpfpfilter.F90`), for any `rstret >= 1.0`.
+    pub(crate) fn build_via_quadrature(
+        nsmax: usize,
+        rstret: f64,
+        icmax: usize,
+        ndgl: usize,
+        profile: Vec<f64>,
+        max_deviation_limit: Option<f64>,
+    ) -> Result<Self> {
+        let quad = sugaw(ndgl)?;
+        let ndgnh = ndgl / 2;
+
+        // Transformed latitudes mu'_j and squared map factors M(mu_j)^2 across both hemispheres.
+        let mut mu_stretched = vec![0.0_f64; ndgl];
+        let mut map_sq = vec![0.0_f64; ndgl];
+        for j in 0..ndgl {
+            let mu = quad.mu[j];
+            mu_stretched[j] = schmidt_stretched_mu(mu, rstret);
+            map_sq[j] = schmidt_map_factor_sq(mu, rstret);
+        }
+
+        // Geographical Legendre polynomials on NH (ZPNMC), split into even/odd (k - m).
+        let (geo_sym, geo_asym) = eval_legendre_split_nh(&quad.mu[..ndgnh], nsmax, icmax);
+        // Stretched Legendre polynomials on full sphere (ZPNMS, LSOUTHPNM = .TRUE.).
+        let stret_blocks = eval_legendre_on_mus(&mu_stretched, nsmax, nsmax);
+
+        let clamp_unit = profile.iter().all(|&w| w.abs() <= 1.0_f64);
+        let work_est = (nsmax + 1)
+            .saturating_mul(icmax + 1)
+            .saturating_mul(ndgnh);
+        let use_par = should_parallelize(work_est);
+
+        let compute_m = |m: usize| -> (Mat<f64>, Option<f64>) {
+            let id2 = nsmax + 1 - m;
+            let p_geo_sym = &geo_sym[m];
+            let p_geo_asym = &geo_asym[m];
+            let p_stret = &stret_blocks[m];
+            let n_sym = p_geo_sym.ncols();
+            let n_asym = p_geo_asym.ncols();
+
+            // Fold north and south hemispheres into symmetric (even k-m) and antisymmetric
+            // (odd k-m) quadrature inputs for both D (weight w_j) and C (weight w_j * M_j^2).
+            let mut b_dila_sym = Mat::<f64>::zeros(ndgnh, id2);
+            let mut b_dila_asym = Mat::<f64>::zeros(ndgnh, id2);
+            let mut b_cont_sym = Mat::<f64>::zeros(ndgnh, id2);
+            let mut b_cont_asym = Mat::<f64>::zeros(ndgnh, id2);
+
+            for j in 0..ndgnh {
+                let j_s = ndgl - 1 - j;
+                let w = quad.weights[j];
+                let wm_n = w * map_sq[j];
+                let wm_s = w * map_sq[j_s];
+                for col in 0..id2 {
+                    let ps_n = p_stret[(j, col)];
+                    let ps_s = p_stret[(j_s, col)];
+                    b_dila_sym[(j, col)] = w * (ps_n + ps_s);
+                    b_dila_asym[(j, col)] = w * (ps_n - ps_s);
+                    b_cont_sym[(j, col)] = wm_n * ps_n + wm_s * ps_s;
+                    b_cont_asym[(j, col)] = wm_n * ps_n - wm_s * ps_s;
+                }
+            }
+
+            // D_sym = P_geo_sym^T * B_dila_sym, C_sym = P_geo_sym^T * B_cont_sym
+            let mut d_sym = Mat::<f64>::zeros(n_sym, id2);
+            let mut c_sym = Mat::<f64>::zeros(n_sym, id2);
+            matmul(
+                d_sym.as_mut(),
+                Accum::Replace,
+                p_geo_sym.transpose(),
+                b_dila_sym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+            matmul(
+                c_sym.as_mut(),
+                Accum::Replace,
+                p_geo_sym.transpose(),
+                b_cont_sym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+
+            // D_asym = P_geo_asym^T * B_dila_asym, C_asym = P_geo_asym^T * B_cont_asym
+            let mut d_asym = Mat::<f64>::zeros(n_asym, id2);
+            let mut c_asym = Mat::<f64>::zeros(n_asym, id2);
+            if n_asym > 0 {
+                matmul(
+                    d_asym.as_mut(),
+                    Accum::Replace,
+                    p_geo_asym.transpose(),
+                    b_dila_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                matmul(
+                    c_asym.as_mut(),
+                    Accum::Replace,
+                    p_geo_asym.transpose(),
+                    b_cont_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+            }
+
+            // DILAT_DEVIATION on m = 0 (cpfpfilter.F90:398-399): max |C^T * D - I|.
+            let dev = if m == 0 {
+                let mut prod = Mat::<f64>::zeros(id2, id2);
+                matmul(
+                    prod.as_mut(),
+                    Accum::Replace,
+                    c_sym.transpose(),
+                    d_sym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                if n_asym > 0 {
+                    matmul(
+                        prod.as_mut(),
+                        Accum::Add,
+                        c_asym.transpose(),
+                        d_asym.as_ref(),
+                        1.0_f64,
+                        Par::Seq,
+                    );
+                }
+                let mut max_dev = 0.0_f64;
+                for r in 0..id2 {
+                    for c in 0..id2 {
+                        let target = if r == c { 1.0_f64 } else { 0.0_f64 };
+                        max_dev = max_dev.max((prod[(r, c)] - target).abs());
+                    }
+                }
+                Some(max_dev)
+            } else {
+                None
+            };
+
+            // Scale rows of D_sym / D_asym by homogeneous-sphere filter profile PFPFIL(k).
+            for k in 0..n_sym {
+                let w = profile[m + 2 * k];
+                for col in 0..id2 {
+                    d_sym[(k, col)] *= w;
+                }
+            }
+            for k in 0..n_asym {
+                let w = profile[m + 2 * k + 1];
+                for col in 0..id2 {
+                    d_asym[(k, col)] *= w;
+                }
+            }
+
+            // F^(m) = C_sym^T * (diag(p_sym) * D_sym) + C_asym^T * (diag(p_asym) * D_asym).
+            let mut f_mat = Mat::<f64>::zeros(id2, id2);
+            matmul(
+                f_mat.as_mut(),
+                Accum::Replace,
+                c_sym.transpose(),
+                d_sym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+            if n_asym > 0 {
+                matmul(
+                    f_mat.as_mut(),
+                    Accum::Add,
+                    c_asym.transpose(),
+                    d_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+            }
+
+            // Match cpfpfilter.F90:428 clamping for bounded unit-range filter profiles.
+            if clamp_unit {
+                for r in 0..id2 {
+                    for c in 0..id2 {
+                        f_mat[(r, c)] = f_mat[(r, c)].clamp(-1.0_f64, 1.0_f64);
+                    }
+                }
+            }
+
+            (f_mat, dev)
+        };
+
+        let results: Vec<(Mat<f64>, Option<f64>)> = if use_par {
+            (0..=nsmax).into_par_iter().map(compute_m).collect()
+        } else {
+            (0..=nsmax).map(compute_m).collect()
+        };
+
+        let mut blocks = Vec::with_capacity(nsmax + 1);
+        let mut max_deviation = 0.0_f64;
+        for (mat, dev) in results {
+            if let Some(d) = dev {
+                max_deviation = d;
+            }
+            blocks.push(mat);
+        }
+
+        if let Some(limit) = max_deviation_limit {
+            if !limit.is_finite() || limit < 0.0_f64 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "max_deviation limit must be finite and non-negative, got {limit}"
+                )));
+            }
+            if max_deviation > limit {
+                return Err(FullposError::NumericalError(format!(
+                    "CPFPFILTER: dilatation/contraction deviation {max_deviation:.3e} exceeds \
+                     limit {limit:.3e} (nsmax={nsmax}, icmax={icmax}, rstret={rstret}); \
+                     increase kfpcmax"
+                )));
+            }
+        }
+
+        Ok(Self {
+            nsmax,
+            icmax,
+            ndgl,
+            rstret,
+            profile,
+            max_deviation,
+            blocks,
+        })
+    }
+
+    /// Reconstruct a [`StretchedFilterMatrix`] from a flat row-major `packed_matrix` slice
+    /// of length `stretched_matrix_len(nsmax)`.
+    pub fn from_packed_blocks(nsmax: usize, packed: &[f64]) -> Result<Self> {
+        let expected = stretched_matrix_len(nsmax);
+        if packed.len() != expected {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected} packed filter elements for T{nsmax}"),
+                format!("{} elements", packed.len()),
+            ));
+        }
+        let mut blocks = Vec::with_capacity(nsmax + 1);
+        let mut off = 0_usize;
+        for m in 0..=nsmax {
+            let n_deg = nsmax + 1 - m;
+            let mut mat = Mat::<f64>::zeros(n_deg, n_deg);
+            for r in 0..n_deg {
+                let row_base = off + r * n_deg;
+                for c in 0..n_deg {
+                    mat[(r, c)] = packed[row_base + c];
+                }
+            }
+            blocks.push(mat);
+            off += n_deg * n_deg;
+        }
+        Ok(Self {
+            nsmax,
+            icmax: nsmax,
+            ndgl: 0,
+            rstret: 1.0_f64,
+            profile: Vec::new(),
+            max_deviation: 0.0_f64,
+            blocks,
+        })
+    }
+
+    /// Export all per-wavenumber blocks as a flat row-major vector plus `block_offsets[0..=nsmax+1]`.
+    pub fn packed_blocks(&self) -> (Vec<f64>, Vec<usize>) {
+        let offsets = stretched_block_offsets(self.nsmax);
+        let mut packed = vec![0.0_f64; *offsets.last().unwrap_or(&0)];
+        for (m, mat) in self.blocks.iter().enumerate() {
+            let n_deg = self.nsmax + 1 - m;
+            let base = offsets[m];
+            for r in 0..n_deg {
+                let row_base = base + r * n_deg;
+                for c in 0..n_deg {
+                    packed[row_base + c] = mat[(r, c)];
+                }
+            }
+        }
+        (packed, offsets)
+    }
+
+    /// Apply this stretched filter matrix to spectral coefficients `(nfld, nspec2)` (`SPOS`),
+    /// writing filtered coefficients into `out` `(nfld, nspec2)` using chunked `faer` DGEMM
+    /// and `rayon` parallelism.
+    pub fn apply_spectral_into<T: FullposFloat>(
+        &self,
+        coeffs: &[T],
+        nfld: usize,
+        out: &mut [T],
+    ) -> Result<()> {
+        let nspec2 = nspec2_for_truncation(self.nsmax)?;
+        if coeffs.len() != nfld * nspec2 {
+            return Err(FullposError::dim_mismatch(
+                format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+                format!("{} spectral values", coeffs.len()),
+            ));
+        }
+        if out.len() != nfld * nspec2 {
+            return Err(FullposError::dim_mismatch(
+                format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+                format!("{} spectral values", out.len()),
+            ));
+        }
+        if nfld == 0 {
+            return Ok(());
+        }
+
+        let m_offsets = spectral_m_offsets(self.nsmax);
+        let chunk = nfld.min(APPLY_FIELD_CHUNK).max(1);
+        let work_per_chunk = chunk.saturating_mul(stretched_matrix_len(self.nsmax));
+        let use_par = should_parallelize(work_per_chunk);
+
+        let mut f0 = 0_usize;
+        while f0 < nfld {
+            let f1 = (f0 + chunk).min(nfld);
+            let cnt = f1 - f0;
+            let in_chunk = &coeffs[f0 * nspec2..f1 * nspec2];
+            let out_chunk = &mut out[f0 * nspec2..f1 * nspec2];
+
+            let compute_m = |m: usize| -> Mat<f64> {
+                let n_deg = self.nsmax + 1 - m;
+                let m_off = m_offsets[m];
+                let kifc = if m == 0 { cnt } else { 2 * cnt };
+                let mut x_m = Mat::<f64>::zeros(n_deg, kifc);
+                for f in 0..cnt {
+                    let f_base = f * nspec2 + m_off;
+                    if m == 0 {
+                        for k in 0..n_deg {
+                            x_m[(k, f)] = in_chunk[f_base + 2 * k].to_f64();
+                        }
+                    } else {
+                        for k in 0..n_deg {
+                            x_m[(k, 2 * f)] = in_chunk[f_base + 2 * k].to_f64();
+                            x_m[(k, 2 * f + 1)] = in_chunk[f_base + 2 * k + 1].to_f64();
+                        }
+                    }
+                }
+                let mut y_m = Mat::<f64>::zeros(n_deg, kifc);
+                matmul(
+                    y_m.as_mut(),
+                    Accum::Replace,
+                    self.blocks[m].as_ref(),
+                    x_m.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                y_m
+            };
+
+            let per_m: Vec<Mat<f64>> = if use_par {
+                (0..=self.nsmax).into_par_iter().map(compute_m).collect()
+            } else {
+                (0..=self.nsmax).map(compute_m).collect()
+            };
+
+            let scatter_field = |(f, dst_field): (usize, &mut [T])| {
+                for m in 0..=self.nsmax {
+                    let n_deg = self.nsmax + 1 - m;
+                    let m_off = m_offsets[m];
+                    let y_m = &per_m[m];
+                    if m == 0 {
+                        for k in 0..n_deg {
+                            dst_field[m_off + 2 * k] = T::from_f64(y_m[(k, f)]);
+                            dst_field[m_off + 2 * k + 1] = T::ZERO;
+                        }
+                    } else {
+                        for k in 0..n_deg {
+                            dst_field[m_off + 2 * k] = T::from_f64(y_m[(k, 2 * f)]);
+                            dst_field[m_off + 2 * k + 1] = T::from_f64(y_m[(k, 2 * f + 1)]);
+                        }
+                    }
+                }
+            };
+
+            if use_par && cnt > 1 {
+                out_chunk
+                    .par_chunks_exact_mut(nspec2)
+                    .enumerate()
+                    .for_each(scatter_field);
+            } else {
+                out_chunk
+                    .chunks_exact_mut(nspec2)
+                    .enumerate()
+                    .for_each(scatter_field);
+            }
+
+            f0 = f1;
+        }
+        Ok(())
+    }
+
+    /// Apply this stretched filter matrix to spectral coefficients `(nfld, nspec2)`, returning a
+    /// newly allocated output vector.
+    pub fn apply_spectral<T: FullposFloat>(&self, coeffs: &[T], nfld: usize) -> Result<Vec<T>> {
+        let nspec2 = nspec2_for_truncation(self.nsmax)?;
+        let mut out = vec![T::ZERO; nfld * nspec2];
+        self.apply_spectral_into(coeffs, nfld, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// Thread-safe bounded LRU cache of [`StretchedFilterMatrix`] instances.
+#[derive(Debug)]
+pub struct StretchedFilterCache {
+    max_entries: usize,
+    entries: Mutex<Vec<(StretchedFilterKey, Arc<StretchedFilterMatrix>)>>,
+}
+
+impl StretchedFilterCache {
+    /// Create a bounded cache retaining at most `max_entries` stretched filter matrices.
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Fetch a cached [`StretchedFilterMatrix`] or build and insert it on cache miss.
+    pub fn get_or_build(
+        &self,
+        nsmax: usize,
+        rstret: f64,
+        kind: &FilterKind,
+        kfpcmax: Option<usize>,
+        max_deviation_limit: Option<f64>,
+    ) -> Result<Arc<StretchedFilterMatrix>> {
+        let (icmax, ndgl) = resolve_stretched_dims(nsmax, rstret, kfpcmax)?;
+        let profile = match kind {
+            FilterKind::Gaussian { cutoff, exponent } => {
+                let resolved_cutoff = cutoff.unwrap_or(nsmax);
+                gaussian_filter_profile(icmax, Some(resolved_cutoff), *exponent)?
+            }
+            FilterKind::Custom(weights) => {
+                if weights.len() == icmax + 1 {
+                    build_filter_profile(icmax, kind)?
+                } else if weights.len() <= icmax + 1 && !weights.is_empty() {
+                    if weights.iter().any(|w| !w.is_finite()) {
+                        return Err(FullposError::InvalidArgument(
+                            "custom filter profile weights must be finite".to_string(),
+                        ));
+                    }
+                    let mut padded = vec![0.0_f64; icmax + 1];
+                    padded[..weights.len()].copy_from_slice(weights);
+                    padded
+                } else {
+                    return Err(FullposError::dim_mismatch(
+                        format!("at most {} profile weights (0..={icmax})", icmax + 1),
+                        format!("{} weights", weights.len()),
+                    ));
+                }
+            }
+            _ => build_filter_profile(icmax, kind)?,
+        };
+
+        let key = StretchedFilterKey::new(nsmax, icmax, rstret, &profile);
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                let entry = guard.remove(pos);
+                let mat = Arc::clone(&entry.1);
+                guard.push(entry);
+                if let Some(limit) = max_deviation_limit {
+                    if mat.max_deviation > limit {
+                        return Err(FullposError::NumericalError(format!(
+                            "CPFPFILTER: dilatation/contraction deviation {:.3e} exceeds limit {:.3e}",
+                            mat.max_deviation, limit
+                        )));
+                    }
+                }
+                return Ok(mat);
+            }
+        }
+
+        // Build outside the mutex so parallel callers never serialize on Legendre/DGEMM setup.
+        let built = Arc::new(StretchedFilterMatrix::build_with_profile(
+            nsmax,
+            rstret,
+            icmax,
+            ndgl,
+            profile,
+            max_deviation_limit,
+        )?);
+
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            let entry = guard.remove(pos);
+            let mat = Arc::clone(&entry.1);
+            guard.push(entry);
+            return Ok(mat);
+        }
+        while guard.len() >= self.max_entries {
+            guard.remove(0);
+        }
+        guard.push((key, Arc::clone(&built)));
+        Ok(built)
+    }
+
+    /// Return the current number of cached filter matrices.
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Return `true` if the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drop all cached stretched filter matrices.
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+static GLOBAL_STRETCHED_FILTER_CACHE: OnceLock<StretchedFilterCache> = OnceLock::new();
+
+/// Access the process-wide bounded [`StretchedFilterCache`].
+pub fn global_stretched_filter_cache() -> &'static StretchedFilterCache {
+    GLOBAL_STRETCHED_FILTER_CACHE
+        .get_or_init(|| StretchedFilterCache::new(DEFAULT_MAX_CACHED_FILTERS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fpfilter_profiles_match_openifs_formulas() {
+        let g = gaussian_filter_profile(8, Some(5), 2.0).unwrap();
+        for (n, &val) in g.iter().enumerate() {
+            let expected = (-0.5 * 2.0 * (n as f64).powi(2) / 25.0).exp();
+            assert!((val - expected).abs() < 1e-15, "gaussian n={n}");
+        }
+
+        let lp = low_pass_filter_profile(8, 4, 1.5, 0.75).unwrap();
+        let zk = (-0.75_f64 * 1.5_f64).exp();
+        for (n, &val) in lp.iter().enumerate() {
+            let expected = 0.5 * (1.0 - (zk * (n as f64 - 4.0)).tanh());
+            assert!((val - expected).abs() < 1e-15, "low_pass n={n}");
+        }
+
+        let tr = truncation_filter_profile(8, 3).unwrap();
+        assert_eq!(tr, vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn schmidt_stretched_map_preserves_poles_and_area_integral() {
+        let quad = sugaw(64).unwrap();
+        for &rstret in &[1.0_f64, 1.5, 2.0, 2.5] {
+            assert!((schmidt_stretched_mu(1.0, rstret) - 1.0).abs() < 1e-15);
+            assert!((schmidt_stretched_mu(-1.0, rstret) + 1.0).abs() < 1e-15);
+            assert!((schmidt_map_factor_sq(1.0, rstret) - rstret * rstret).abs() < 1e-13);
+            assert!(
+                (schmidt_map_factor_sq(-1.0, rstret) - 1.0 / (rstret * rstret)).abs() < 1e-13
+            );
+
+            // (1/2) * integral_{-1}^1 M(mu)^2 dmu = sum_j w_j * M(mu_j)^2 == 1.0.
+            let area: f64 = quad
+                .mu
+                .iter()
+                .zip(&quad.weights)
+                .map(|(&mu, &w)| w * schmidt_map_factor_sq(mu, rstret))
+                .sum();
+            assert!(
+                (area - 1.0).abs() < 1e-12,
+                "rstret={rstret}: area integral = {area}"
+            );
+        }
+    }
+
+    #[test]
+    fn stretched_filter_at_unit_rstret_equals_diagonal_matrix() {
+        let nsmax = 15;
+        let kind = FilterKind::LowPass {
+            cutoff: 9,
+            selectivity: 1.2,
+            exponent: 1.0,
+        };
+        let expected_profile = build_filter_profile(nsmax, &kind).unwrap();
+
+        // 1. General quadrature kernel itself reproduces diag(profile) to < 1e-13 at RSTRET = 1.0.
+        let (icmax, ndgl) = resolve_stretched_dims(nsmax, 1.0, None).unwrap();
+        let quad_mat = StretchedFilterMatrix::build_via_quadrature(
+            nsmax,
+            1.0,
+            icmax,
+            ndgl,
+            expected_profile.clone(),
+            Some(1e-12),
+        )
+        .unwrap();
+        assert!(
+            quad_mat.max_deviation < 1e-13,
+            "RSTRET=1.0 quadrature deviation = {:e}",
+            quad_mat.max_deviation
+        );
+        for m in 0..=nsmax {
+            let block = &quad_mat.blocks[m];
+            let n_deg = nsmax + 1 - m;
+            for r in 0..n_deg {
+                for c in 0..n_deg {
+                    let expected = if r == c {
+                        expected_profile[m + r]
+                    } else {
+                        0.0
+                    };
+                    assert!(
+                        (block[(r, c)] - expected).abs() < 1e-13,
+                        "quad m={m} ({r},{c}): got {}, expected {expected}",
+                        block[(r, c)]
+                    );
+                }
+            }
+        }
+
+        // 2. Public build() at RSTRET = 1.0 is exact diagonal (0.0 deviation).
+        let mat = StretchedFilterMatrix::build(nsmax, 1.0, &kind, None, Some(1e-12)).unwrap();
+        assert_eq!(mat.max_deviation, 0.0);
+        for m in 0..=nsmax {
+            let block = &mat.blocks[m];
+            let n_deg = nsmax + 1 - m;
+            for r in 0..n_deg {
+                for c in 0..n_deg {
+                    let expected = if r == c {
+                        expected_profile[m + r]
+                    } else {
+                        0.0
+                    };
+                    assert!((block[(r, c)] - expected).abs() < 1e-15);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stretched_filter_gt_one_converges_preserves_constants_and_bounds_energy() {
+        let nsmax = 15;
+        for &rstret in &[1.5_f64, 2.0, 2.5] {
+            let kind = FilterKind::Gaussian {
+                cutoff: Some(12),
+                exponent: 2.0,
+            };
+            let mat =
+                StretchedFilterMatrix::build(nsmax, rstret, &kind, None, Some(1e-10)).unwrap();
+            assert!(
+                mat.max_deviation < 1e-10,
+                "rstret={rstret}: max_deviation = {:e}",
+                mat.max_deviation
+            );
+
+            // Constant mode (m=0, n=0) has profile[0] = 1.0 => F^(0) * e_0 == e_0.
+            let b0 = &mat.blocks[0];
+            assert!(
+                (b0[(0, 0)] - 1.0).abs() < 1e-11,
+                "rstret={rstret}: F^(0)[0,0] = {}",
+                b0[(0, 0)]
+            );
+            for r in 1..=nsmax {
+                assert!(
+                    b0[(r, 0)].abs() < 1e-11,
+                    "rstret={rstret}: F^(0)[{r},0] = {:e}",
+                    b0[(r, 0)]
+                );
+            }
+
+            // Identity profile (all 1.0) must reproduce identity matrix to < 1e-10.
+            let id_kind = FilterKind::Custom(vec![1.0_f64; mat.icmax + 1]);
+            let id_mat = StretchedFilterMatrix::build(
+                nsmax,
+                rstret,
+                &id_kind,
+                Some(mat.icmax),
+                Some(1e-10),
+            )
+            .unwrap();
+            for m in 0..=nsmax {
+                let bm = &id_mat.blocks[m];
+                let n_deg = nsmax + 1 - m;
+                for r in 0..n_deg {
+                    for c in 0..n_deg {
+                        let target = if r == c { 1.0 } else { 0.0 };
+                        assert!(
+                            (bm[(r, c)] - target).abs() < 1e-9,
+                            "rstret={rstret} id m={m} ({r},{c}) err={:e}",
+                            (bm[(r, c)] - target).abs()
+                        );
+                    }
+                }
+            }
+
+            // Packed blocks round-trip + apply_spectral consistency.
+            let (packed, offsets) = mat.packed_blocks();
+            assert_eq!(offsets.len(), nsmax + 2);
+            assert_eq!(packed.len(), stretched_matrix_len(nsmax));
+            let reloaded = StretchedFilterMatrix::from_packed_blocks(nsmax, &packed).unwrap();
+
+            let nspec2 = nspec2_for_truncation(nsmax).unwrap();
+            let nfld = 3;
+            let mut coeffs = vec![0.0_f64; nfld * nspec2];
+            for (i, v) in coeffs.iter_mut().enumerate() {
+                *v = ((i as f64) * 0.37).sin() * 0.5;
+            }
+            // Zero m=0 imaginary entries as required by ecTrans layout.
+            for f in 0..nfld {
+                for n in 0..=nsmax {
+                    coeffs[f * nspec2 + 2 * n + 1] = 0.0;
+                }
+            }
+
+            let y1 = mat.apply_spectral(&coeffs, nfld).unwrap();
+            let y2 = reloaded.apply_spectral(&coeffs, nfld).unwrap();
+            let max_diff = y1
+                .iter()
+                .zip(&y2)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(max_diff < 1e-15, "packed round-trip diff = {max_diff:e}");
+
+            // Check energy reduction in geographical norm via high-truncation quadrature:
+            // Applying the filter twice must not blow up and strictly damps high modes.
+            let y_twice = mat.apply_spectral(&y1, nfld).unwrap();
+            let e0: f64 = coeffs.iter().map(|v| v * v).sum();
+            let e1: f64 = y1.iter().map(|v| v * v).sum();
+            let e2: f64 = y_twice.iter().map(|v| v * v).sum();
+            assert!(
+                e2 < e1 && e1 < e0,
+                "rstret={rstret}: expected monotonic energy damping e2={e2} < e1={e1} < e0={e0}"
+            );
+        }
+    }
+
+    #[test]
+    fn stretched_filter_cache_bounds_and_clears() {
+        let cache = StretchedFilterCache::new(2);
+        let k1 = FilterKind::Gaussian {
+            cutoff: Some(6),
+            exponent: 1.0,
+        };
+        let k2 = FilterKind::Gaussian {
+            cutoff: Some(5),
+            exponent: 2.0,
+        };
+        let k3 = FilterKind::LowPass {
+            cutoff: 4,
+            selectivity: 1.0,
+            exponent: 1.0,
+        };
+        let m1 = cache.get_or_build(8, 1.5, &k1, None, None).unwrap();
+        let m1_hit = cache.get_or_build(8, 1.5, &k1, None, None).unwrap();
+        assert!(Arc::ptr_eq(&m1, &m1_hit));
+        let _ = cache.get_or_build(8, 1.5, &k2, None, None).unwrap();
+        assert_eq!(cache.len(), 2);
+        let _ = cache.get_or_build(8, 1.5, &k3, None, None).unwrap();
+        assert_eq!(cache.len(), 2);
+        cache.clear();
+        assert!(cache.is_empty());
+    }
+}

@@ -10,6 +10,7 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use crate::fft::RingFftTable;
+use crate::filter::{global_stretched_filter_cache, StretchedFilterMatrix};
 use crate::gauss::{sugaw, GaussianQuadrature};
 use crate::geometry::{spnsde_m, uvtvd_m, vdtuv_m, SpectralGeometry};
 use crate::legendre::{suleg_for_geometry, LegendreTable};
@@ -619,6 +620,547 @@ impl SpectralPlan {
             f0 = f1;
         }
         Ok(())
+    }
+
+    /// Fused single-pass `LEDIR -> diagonal spectral weighting -> LEINV` per wavenumber `m`
+    /// with zero full-3D intermediate spectral allocation.
+    ///
+    /// `profiles` is either `None` (pure triangular truncation, all weights `1.0`),
+    /// `Some((slice, 1))` (single `(trunc + 1)` profile shared across all fields), or
+    /// `Some((slice, nfld))` (level-specific profile per field, indexed by `f0 + f`).
+    fn le_filter_diagonal_chunk(
+        &self,
+        fourier_by_lat: &[Vec<Complex64>],
+        f0: usize,
+        chunk_nfld: usize,
+        profiles: Option<(&[f64], usize)>,
+    ) -> Vec<Vec<Complex64>> {
+        let trunc = self.geometry.trunc;
+        let nlat = self.geometry.grid.nlat;
+        let nspec2 = self.geometry.nspec2;
+        let stride_w = trunc + 1;
+        let use_par = should_parallelize(
+            chunk_nfld
+                .saturating_mul(nspec2)
+                .saturating_mul(self.legendre.ndgnh),
+        );
+
+        let compute_m = |m: usize| -> Vec<Complex64> {
+            let idglu = self.geometry.ndglu[m];
+            if idglu == 0 {
+                return Vec::new();
+            }
+
+            // Fast zero-skip when every active weight for this wavenumber `m` is identically 0.
+            if let Some((weights, n_profiles)) = profiles {
+                let all_zero = if n_profiles == 1 {
+                    weights[m..=trunc].iter().all(|&w| w == 0.0_f64)
+                } else {
+                    (0..chunk_nfld).all(|f| {
+                        let base = (f0 + f) * stride_w;
+                        weights[base + m..base + stride_w]
+                            .iter()
+                            .all(|&w| w == 0.0_f64)
+                    })
+                };
+                if all_zero {
+                    return vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
+                }
+            }
+
+            let isl = self.geometry.lat_starts[m];
+            let n_sym = self.legendre.n_sym_scalar(m);
+            let n_asym = self.legendre.n_asym_scalar(m);
+            let kifc = if m == 0 { chunk_nfld } else { 2 * chunk_nfld };
+
+            let mut b_sym = Mat::<f64>::zeros(idglu, kifc);
+            let mut b_asym = if n_asym > 0 {
+                Mat::<f64>::zeros(idglu, kifc)
+            } else {
+                Mat::<f64>::zeros(0, 0)
+            };
+
+            // 1. N/S hemispheric fold weighted by IFS quadrature weights (PRFI2B).
+            for j in 0..idglu {
+                let jgl_n = isl + j;
+                let jgl_s = nlat - 1 - jgl_n;
+                let w = self.quadrature.weights[jgl_n];
+                let stride_n = self.geometry.nmen[jgl_n] + 1;
+                let stride_s = self.geometry.nmen[jgl_s] + 1;
+                let fn_lat = &fourier_by_lat[jgl_n];
+                let fs_lat = &fourier_by_lat[jgl_s];
+
+                if m == 0 {
+                    for f in 0..chunk_nfld {
+                        let fn_r = fn_lat[f * stride_n].re;
+                        let fs_r = fs_lat[f * stride_s].re;
+                        b_sym[(j, f)] = (fn_r + fs_r) * w;
+                        if n_asym > 0 {
+                            b_asym[(j, f)] = (fn_r - fs_r) * w;
+                        }
+                    }
+                } else {
+                    for f in 0..chunk_nfld {
+                        let fn_c = fn_lat[f * stride_n + m];
+                        let fs_c = fs_lat[f * stride_s + m];
+                        b_sym[(j, 2 * f)] = (fn_c.re + fs_c.re) * w;
+                        b_sym[(j, 2 * f + 1)] = (fn_c.im + fs_c.im) * w;
+                        if n_asym > 0 {
+                            b_asym[(j, 2 * f)] = (fn_c.re - fs_c.re) * w;
+                            b_asym[(j, 2 * f + 1)] = (fn_c.im - fs_c.im) * w;
+                        }
+                    }
+                }
+            }
+
+            // 2. LEDIR + in-place diagonal spectral weighting + LEINV while P_sym stays hot in cache.
+            let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym);
+            let mut c_sym = Mat::<f64>::zeros(n_sym, kifc);
+            matmul(
+                c_sym.as_mut(),
+                Accum::Replace,
+                p_sym.transpose(),
+                b_sym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+            if let Some((weights, n_profiles)) = profiles {
+                for k in 0..n_sym {
+                    let n = m + 2 * k;
+                    if n_profiles == 1 {
+                        let wt = weights[n];
+                        for col in 0..kifc {
+                            c_sym[(k, col)] *= wt;
+                        }
+                    } else if m == 0 {
+                        for f in 0..chunk_nfld {
+                            c_sym[(k, f)] *= weights[(f0 + f) * stride_w + n];
+                        }
+                    } else {
+                        for f in 0..chunk_nfld {
+                            let wt = weights[(f0 + f) * stride_w + n];
+                            c_sym[(k, 2 * f)] *= wt;
+                            c_sym[(k, 2 * f + 1)] *= wt;
+                        }
+                    }
+                }
+            }
+            // Reuse `b_sym` as LEINV symmetric output buffer (same shape `(idglu, kifc)`).
+            matmul(
+                b_sym.as_mut(),
+                Accum::Replace,
+                p_sym,
+                c_sym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+
+            if n_asym > 0 {
+                let p_asym = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym);
+                let mut c_asym = Mat::<f64>::zeros(n_asym, kifc);
+                matmul(
+                    c_asym.as_mut(),
+                    Accum::Replace,
+                    p_asym.transpose(),
+                    b_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                if let Some((weights, n_profiles)) = profiles {
+                    for k in 0..n_asym {
+                        let n = m + 1 + 2 * k;
+                        if n_profiles == 1 {
+                            let wt = weights[n];
+                            for col in 0..kifc {
+                                c_asym[(k, col)] *= wt;
+                            }
+                        } else if m == 0 {
+                            for f in 0..chunk_nfld {
+                                c_asym[(k, f)] *= weights[(f0 + f) * stride_w + n];
+                            }
+                        } else {
+                            for f in 0..chunk_nfld {
+                                let wt = weights[(f0 + f) * stride_w + n];
+                                c_asym[(k, 2 * f)] *= wt;
+                                c_asym[(k, 2 * f + 1)] *= wt;
+                            }
+                        }
+                    }
+                }
+                matmul(
+                    b_asym.as_mut(),
+                    Accum::Replace,
+                    p_asym,
+                    c_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+            }
+
+            // 3. Unfold N/S symmetric + antisymmetric Fourier modes (ASRE1B).
+            let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
+            for f in 0..chunk_nfld {
+                let nh_base = f * 2 * idglu;
+                let sh_base = nh_base + idglu;
+                if m == 0 {
+                    for j in 0..idglu {
+                        let s = b_sym[(j, f)];
+                        let a = if n_asym > 0 { b_asym[(j, f)] } else { 0.0_f64 };
+                        fourier_m[nh_base + j] = Complex64::new(s + a, 0.0_f64);
+                        fourier_m[sh_base + j] = Complex64::new(s - a, 0.0_f64);
+                    }
+                } else {
+                    for j in 0..idglu {
+                        let sr = b_sym[(j, 2 * f)];
+                        let si = b_sym[(j, 2 * f + 1)];
+                        let (ar, ai) = if n_asym > 0 {
+                            (b_asym[(j, 2 * f)], b_asym[(j, 2 * f + 1)])
+                        } else {
+                            (0.0_f64, 0.0_f64)
+                        };
+                        fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
+                        fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
+                    }
+                }
+            }
+            fourier_m
+        };
+
+        if use_par {
+            (0..=trunc).into_par_iter().map(compute_m).collect()
+        } else {
+            (0..=trunc).map(compute_m).collect()
+        }
+    }
+
+    /// Execute a fused single-pass diagonal spectral filter (`grid -> spectral weights -> grid`)
+    /// writing directly into `out` `(nfld, npoints)` with bounded Fourier scratch (`<= 96 MiB`)
+    /// and zero full-3D intermediate spectral array allocation.
+    ///
+    /// - `profiles = None`: pure triangular spectral truncation at `self.geometry.trunc`.
+    /// - `profiles = Some((slice, 1))`: single diagonal profile `slice[0..=trunc]` applied to all fields.
+    /// - `profiles = Some((slice, nfld))`: level-specific diagonal profile `slice[f*(trunc+1)..]`
+    ///   applied to field `f`.
+    pub fn filter_diagonal_into<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        profiles: Option<(&[f64], usize)>,
+        out: &mut [T],
+    ) -> Result<()> {
+        let npoints = self.geometry.grid.npoints;
+        let stride_w = self.geometry.trunc + 1;
+        if values.len() != nfld * npoints {
+            return Err(FullposError::dim_mismatch(
+                format!("{} grid points ({nfld} x {npoints})", nfld * npoints),
+                format!("{} grid points", values.len()),
+            ));
+        }
+        if out.len() != nfld * npoints {
+            return Err(FullposError::dim_mismatch(
+                format!("{} grid points ({nfld} x {npoints})", nfld * npoints),
+                format!("{} grid points", out.len()),
+            ));
+        }
+        if let Some((weights, n_profiles)) = profiles {
+            if n_profiles != 1 && n_profiles != nfld {
+                return Err(FullposError::InvalidArgument(format!(
+                    "filter profile count must be 1 or nfld ({nfld}), got {n_profiles}"
+                )));
+            }
+            if weights.len() != n_profiles * stride_w {
+                return Err(FullposError::dim_mismatch(
+                    format!(
+                        "{} profile weights ({n_profiles} x {stride_w})",
+                        n_profiles * stride_w
+                    ),
+                    format!("{} weights", weights.len()),
+                ));
+            }
+        }
+        if nfld == 0 {
+            return Ok(());
+        }
+
+        let chunk = self.choose_field_chunk(nfld, 2);
+        let mut f0 = 0_usize;
+        while f0 < nfld {
+            let f1 = (f0 + chunk).min(nfld);
+            let cnt = f1 - f0;
+            let fourier_by_lat = self.ftdir_chunk(&values[f0 * npoints..f1 * npoints], cnt)?;
+            let fourier_by_m = self.le_filter_diagonal_chunk(&fourier_by_lat, f0, cnt, profiles);
+            drop(fourier_by_lat);
+            self.ftinv_from_m_chunk(
+                &fourier_by_m,
+                0,
+                cnt,
+                FscMode::None,
+                &mut out[f0 * npoints..f1 * npoints],
+            )?;
+            f0 = f1;
+        }
+        Ok(())
+    }
+
+    /// Execute a fused single-pass diagonal spectral filter returning a newly allocated grid buffer.
+    pub fn filter_diagonal<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        profiles: Option<(&[f64], usize)>,
+    ) -> Result<Vec<T>> {
+        let mut out = vec![T::ZERO; nfld * self.geometry.grid.npoints];
+        self.filter_diagonal_into(values, nfld, profiles, &mut out)?;
+        Ok(out)
+    }
+
+    /// Fused single-pass `LEDIR -> stretched block matrix F^(m) -> LEINV` per wavenumber `m`.
+    fn le_filter_stretched_chunk(
+        &self,
+        fourier_by_lat: &[Vec<Complex64>],
+        chunk_nfld: usize,
+        filter: &StretchedFilterMatrix,
+    ) -> Vec<Vec<Complex64>> {
+        let trunc = self.geometry.trunc;
+        let nlat = self.geometry.grid.nlat;
+        let nspec2 = self.geometry.nspec2;
+        let use_par = should_parallelize(
+            chunk_nfld
+                .saturating_mul(nspec2)
+                .saturating_mul(self.legendre.ndgnh),
+        );
+
+        let compute_m = |m: usize| -> Vec<Complex64> {
+            let idglu = self.geometry.ndglu[m];
+            if idglu == 0 {
+                return Vec::new();
+            }
+            let isl = self.geometry.lat_starts[m];
+            let n_sym = self.legendre.n_sym_scalar(m);
+            let n_asym = self.legendre.n_asym_scalar(m);
+            let n_deg = trunc + 1 - m;
+            let kifc = if m == 0 { chunk_nfld } else { 2 * chunk_nfld };
+
+            let mut b_sym = Mat::<f64>::zeros(idglu, kifc);
+            let mut b_asym = if n_asym > 0 {
+                Mat::<f64>::zeros(idglu, kifc)
+            } else {
+                Mat::<f64>::zeros(0, 0)
+            };
+
+            for j in 0..idglu {
+                let jgl_n = isl + j;
+                let jgl_s = nlat - 1 - jgl_n;
+                let w = self.quadrature.weights[jgl_n];
+                let stride_n = self.geometry.nmen[jgl_n] + 1;
+                let stride_s = self.geometry.nmen[jgl_s] + 1;
+                let fn_lat = &fourier_by_lat[jgl_n];
+                let fs_lat = &fourier_by_lat[jgl_s];
+
+                if m == 0 {
+                    for f in 0..chunk_nfld {
+                        let fn_r = fn_lat[f * stride_n].re;
+                        let fs_r = fs_lat[f * stride_s].re;
+                        b_sym[(j, f)] = (fn_r + fs_r) * w;
+                        if n_asym > 0 {
+                            b_asym[(j, f)] = (fn_r - fs_r) * w;
+                        }
+                    }
+                } else {
+                    for f in 0..chunk_nfld {
+                        let fn_c = fn_lat[f * stride_n + m];
+                        let fs_c = fs_lat[f * stride_s + m];
+                        b_sym[(j, 2 * f)] = (fn_c.re + fs_c.re) * w;
+                        b_sym[(j, 2 * f + 1)] = (fn_c.im + fs_c.im) * w;
+                        if n_asym > 0 {
+                            b_asym[(j, 2 * f)] = (fn_c.re - fs_c.re) * w;
+                            b_asym[(j, 2 * f + 1)] = (fn_c.im - fs_c.im) * w;
+                        }
+                    }
+                }
+            }
+
+            // 1. LEDIR -> c_sym, c_asym
+            let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym);
+            let mut c_sym = Mat::<f64>::zeros(n_sym, kifc);
+            matmul(
+                c_sym.as_mut(),
+                Accum::Replace,
+                p_sym.transpose(),
+                b_sym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+            let mut c_asym = if n_asym > 0 {
+                let p_asym = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym);
+                let mut ca = Mat::<f64>::zeros(n_asym, kifc);
+                matmul(
+                    ca.as_mut(),
+                    Accum::Replace,
+                    p_asym.transpose(),
+                    b_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                ca
+            } else {
+                Mat::<f64>::zeros(0, 0)
+            };
+
+            // 2. Interleave (c_sym, c_asym) -> x_m(n_deg, kifc), apply y_m = F^(m) * x_m, split back.
+            let mut x_m = Mat::<f64>::zeros(n_deg, kifc);
+            for k in 0..n_sym {
+                let row = 2 * k;
+                for col in 0..kifc {
+                    x_m[(row, col)] = c_sym[(k, col)];
+                }
+            }
+            for k in 0..n_asym {
+                let row = 2 * k + 1;
+                for col in 0..kifc {
+                    x_m[(row, col)] = c_asym[(k, col)];
+                }
+            }
+            let mut y_m = Mat::<f64>::zeros(n_deg, kifc);
+            matmul(
+                y_m.as_mut(),
+                Accum::Replace,
+                filter.blocks[m].as_ref(),
+                x_m.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+            for k in 0..n_sym {
+                let row = 2 * k;
+                for col in 0..kifc {
+                    c_sym[(k, col)] = y_m[(row, col)];
+                }
+            }
+            for k in 0..n_asym {
+                let row = 2 * k + 1;
+                for col in 0..kifc {
+                    c_asym[(k, col)] = y_m[(row, col)];
+                }
+            }
+
+            // 3. LEINV with cache-hot P_sym, P_asym reusing b_sym, b_asym.
+            matmul(
+                b_sym.as_mut(),
+                Accum::Replace,
+                p_sym,
+                c_sym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+            if n_asym > 0 {
+                let p_asym = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym);
+                matmul(
+                    b_asym.as_mut(),
+                    Accum::Replace,
+                    p_asym,
+                    c_asym.as_ref(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+            }
+
+            let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
+            for f in 0..chunk_nfld {
+                let nh_base = f * 2 * idglu;
+                let sh_base = nh_base + idglu;
+                if m == 0 {
+                    for j in 0..idglu {
+                        let s = b_sym[(j, f)];
+                        let a = if n_asym > 0 { b_asym[(j, f)] } else { 0.0_f64 };
+                        fourier_m[nh_base + j] = Complex64::new(s + a, 0.0_f64);
+                        fourier_m[sh_base + j] = Complex64::new(s - a, 0.0_f64);
+                    }
+                } else {
+                    for j in 0..idglu {
+                        let sr = b_sym[(j, 2 * f)];
+                        let si = b_sym[(j, 2 * f + 1)];
+                        let (ar, ai) = if n_asym > 0 {
+                            (b_asym[(j, 2 * f)], b_asym[(j, 2 * f + 1)])
+                        } else {
+                            (0.0_f64, 0.0_f64)
+                        };
+                        fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
+                        fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
+                    }
+                }
+            }
+            fourier_m
+        };
+
+        if use_par {
+            (0..=trunc).into_par_iter().map(compute_m).collect()
+        } else {
+            (0..=trunc).map(compute_m).collect()
+        }
+    }
+
+    /// Execute a fused single-pass stretched-geometry spectral filter (`grid -> F^(m) -> grid`)
+    /// writing directly into `out` `(nfld, npoints)` with zero full-3D spectral allocation.
+    pub fn filter_stretched_into<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        filter: &StretchedFilterMatrix,
+        out: &mut [T],
+    ) -> Result<()> {
+        if filter.nsmax != self.geometry.trunc {
+            return Err(FullposError::InvalidArgument(format!(
+                "stretched filter truncation T{} differs from spectral plan truncation T{}",
+                filter.nsmax, self.geometry.trunc
+            )));
+        }
+        let npoints = self.geometry.grid.npoints;
+        if values.len() != nfld * npoints {
+            return Err(FullposError::dim_mismatch(
+                format!("{} grid points ({nfld} x {npoints})", nfld * npoints),
+                format!("{} grid points", values.len()),
+            ));
+        }
+        if out.len() != nfld * npoints {
+            return Err(FullposError::dim_mismatch(
+                format!("{} grid points ({nfld} x {npoints})", nfld * npoints),
+                format!("{} grid points", out.len()),
+            ));
+        }
+        if nfld == 0 {
+            return Ok(());
+        }
+
+        let chunk = self.choose_field_chunk(nfld, 2);
+        let mut f0 = 0_usize;
+        while f0 < nfld {
+            let f1 = (f0 + chunk).min(nfld);
+            let cnt = f1 - f0;
+            let fourier_by_lat = self.ftdir_chunk(&values[f0 * npoints..f1 * npoints], cnt)?;
+            let fourier_by_m = self.le_filter_stretched_chunk(&fourier_by_lat, cnt, filter);
+            drop(fourier_by_lat);
+            self.ftinv_from_m_chunk(
+                &fourier_by_m,
+                0,
+                cnt,
+                FscMode::None,
+                &mut out[f0 * npoints..f1 * npoints],
+            )?;
+            f0 = f1;
+        }
+        Ok(())
+    }
+
+    /// Execute a fused single-pass stretched-geometry spectral filter returning a new grid buffer.
+    pub fn filter_stretched<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        filter: &StretchedFilterMatrix,
+    ) -> Result<Vec<T>> {
+        let mut out = vec![T::ZERO; nfld * self.geometry.grid.npoints];
+        self.filter_stretched_into(values, nfld, filter, &mut out)?;
+        Ok(out)
     }
 
     /// Inverse wind synthesis from spectral `(vorticity, divergence)` to grid `(u, v)` stacked
@@ -1463,11 +2005,12 @@ pub fn global_spectral_cache() -> &'static SpectralPlanCache {
     GLOBAL_SPECTRAL_CACHE.get_or_init(SpectralPlanCache::new)
 }
 
-/// Clear all cached spectral transform plans.
+/// Clear all cached spectral transform plans and stretched filter matrices.
 pub fn clear_caches() {
     if let Some(cache) = GLOBAL_SPECTRAL_CACHE.get() {
         cache.clear();
     }
+    global_stretched_filter_cache().clear();
 }
 
 /// Transform global Gaussian scalar field(s) `(nfld, npoints)` to ECMWF spectral coefficients `(nfld, nspec2)`.
@@ -2055,5 +2598,229 @@ mod tests {
         let geom_o16_l = SpectralGeometry::build(o16, 31).unwrap();
         assert_eq!(geom_o16_l.nmen[0], 9);
         assert_eq!(geom_o16_l.nmen[15], 31);
+    }
+
+    fn expand_profile_spec(trunc: usize, profile: &[f64]) -> Vec<f64> {
+        let mut weights = Vec::with_capacity((trunc + 1) * (trunc + 2));
+        for m in 0..=trunc {
+            for n in m..=trunc {
+                weights.push(profile[n]);
+                weights.push(profile[n]);
+            }
+        }
+        weights
+    }
+
+    #[test]
+    fn fused_diagonal_filter_matches_unfused_fit_weight_synthesis() {
+        use crate::filter::{
+            gaussian_filter_profile, low_pass_filter_profile, truncation_filter_profile,
+        };
+
+        let grids = [
+            GaussianGridSpec::regular(32, 64).unwrap(),
+            GaussianGridSpec::octahedral(32).unwrap(),
+        ];
+        let trunc = 15_usize;
+        let nfld = 4_usize;
+
+        let profiles = [
+            ("truncation", truncation_filter_profile(trunc, 8).unwrap()),
+            (
+                "gaussian",
+                gaussian_filter_profile(trunc, Some(10), 2.5).unwrap(),
+            ),
+            (
+                "low_pass",
+                low_pass_filter_profile(trunc, 9, 1.4, 0.8).unwrap(),
+            ),
+        ];
+
+        for grid in &grids {
+            let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+            let npoints = grid.npoints;
+            let nspec2 = plan.geometry.nspec2;
+            let mut input_f64 = vec![0.0_f64; nfld * npoints];
+            for f in 0..nfld {
+                for i in 0..npoints {
+                    let x = (i as f64) * 0.13 + (f as f64) * 1.7;
+                    input_f64[f * npoints + i] =
+                        250.0 + 15.0 * x.sin() + 4.0 * (3.0 * x).cos() - 2.0 * (7.0 * x).sin();
+                }
+            }
+
+            let coeffs = plan.fit(&input_f64, nfld).unwrap();
+
+            // 1. Pure truncation (`profiles = None`) vs `fit -> synthesis`.
+            let fused_trunc = plan.filter_diagonal(&input_f64, nfld, None).unwrap();
+            let unfused_trunc = plan.synthesis(&coeffs, nfld).unwrap();
+            let max_diff_trunc = fused_trunc
+                .iter()
+                .zip(&unfused_trunc)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff_trunc < 1e-13,
+                "npoints={npoints} pure trunc diff = {max_diff_trunc:e}"
+            );
+
+            // 2. Single profile across all fields (`truncation`, `gaussian`, `low_pass`).
+            for (name, profile) in &profiles {
+                let fused = plan
+                    .filter_diagonal(&input_f64, nfld, Some((profile, 1)))
+                    .unwrap();
+                let exp_w = expand_profile_spec(trunc, profile);
+                let mut weighted = coeffs.clone();
+                for f in 0..nfld {
+                    for j in 0..nspec2 {
+                        weighted[f * nspec2 + j] *= exp_w[j];
+                    }
+                }
+                let unfused = plan.synthesis(&weighted, nfld).unwrap();
+                let max_diff = fused
+                    .iter()
+                    .zip(&unfused)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_diff < 1e-13,
+                    "npoints={npoints} profile={name} diff = {max_diff:e}"
+                );
+            }
+
+            // 3. f32 I/O parity against f64 fused output.
+            let input_f32: Vec<f32> = input_f64.iter().map(|&v| v as f32).collect();
+            let fused_f32 = plan
+                .filter_diagonal(&input_f32, nfld, Some((&profiles[1].1, 1)))
+                .unwrap();
+            let fused_f64 = plan
+                .filter_diagonal(&input_f64, nfld, Some((&profiles[1].1, 1)))
+                .unwrap();
+            let max_f32_diff = fused_f32
+                .iter()
+                .zip(&fused_f64)
+                .map(|(&a, &b)| (a as f64 - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_f32_diff < 5e-4,
+                "npoints={npoints} f32 vs f64 diff = {max_f32_diff:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn level_specific_fused_filter_matches_per_level_unfused_reference() {
+        use crate::filter::{gaussian_filter_profile, low_pass_filter_profile};
+
+        let grid = GaussianGridSpec::octahedral(32).unwrap();
+        let trunc = 15_usize;
+        let nlev = 5_usize;
+        let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+        let npoints = grid.npoints;
+        let nspec2 = plan.geometry.nspec2;
+
+        // Build distinct per-level profiles (e.g., stronger damping in upper levels).
+        let level_profiles: Vec<Vec<f64>> = vec![
+            gaussian_filter_profile(trunc, Some(4), 4.0).unwrap(),
+            gaussian_filter_profile(trunc, Some(7), 2.0).unwrap(),
+            low_pass_filter_profile(trunc, 9, 1.5, 1.0).unwrap(),
+            gaussian_filter_profile(trunc, Some(13), 1.0).unwrap(),
+            vec![1.0_f64; trunc + 1],
+        ];
+        let mut flat_profiles = Vec::with_capacity(nlev * (trunc + 1));
+        for p in &level_profiles {
+            flat_profiles.extend_from_slice(p);
+        }
+
+        let mut input = vec![0.0_f64; nlev * npoints];
+        for lev in 0..nlev {
+            for i in 0..npoints {
+                let x = (i as f64) * 0.19 + (lev as f64) * 0.9;
+                input[lev * npoints + i] = 200.0 + 10.0 * x.cos() + 5.0 * (5.0 * x).sin();
+            }
+        }
+
+        let fused = plan
+            .filter_diagonal(&input, nlev, Some((&flat_profiles, nlev)))
+            .unwrap();
+
+        let coeffs = plan.fit(&input, nlev).unwrap();
+        let mut weighted = coeffs.clone();
+        for lev in 0..nlev {
+            let exp_w = expand_profile_spec(trunc, &level_profiles[lev]);
+            for j in 0..nspec2 {
+                weighted[lev * nspec2 + j] *= exp_w[j];
+            }
+        }
+        let unfused = plan.synthesis(&weighted, nlev).unwrap();
+
+        let max_diff = fused
+            .iter()
+            .zip(&unfused)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_diff < 1e-13, "level-specific diff = {max_diff:e}");
+
+        // Upper level (cutoff=4) should have strictly smaller variance than unfiltered level 4.
+        let std_of = |s: &[f64]| {
+            let mean = s.iter().sum::<f64>() / (s.len() as f64);
+            (s.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (s.len() as f64)).sqrt()
+        };
+        assert!(std_of(&fused[0..npoints]) < std_of(&fused[4 * npoints..5 * npoints]));
+    }
+
+    #[test]
+    fn fused_stretched_filter_matches_unfused_spectral_and_unit_diagonal() {
+        use crate::filter::{build_filter_profile, FilterKind, StretchedFilterMatrix};
+
+        let grid = GaussianGridSpec::regular(32, 64).unwrap();
+        let nsmax = 15_usize;
+        let nfld = 3_usize;
+        let plan = SpectralPlan::build(grid.clone(), nsmax).unwrap();
+        let npoints = grid.npoints;
+
+        let mut input = vec![0.0_f64; nfld * npoints];
+        for f in 0..nfld {
+            for i in 0..npoints {
+                let x = (i as f64) * 0.11 + (f as f64) * 2.1;
+                input[f * npoints + i] = 270.0 + 12.0 * x.sin() + 3.0 * (4.0 * x).cos();
+            }
+        }
+
+        let kind = FilterKind::LowPass {
+            cutoff: 9,
+            selectivity: 1.0,
+            exponent: 1.0,
+        };
+
+        // 1. At RSTRET = 1.0, fused stretched == fused diagonal < 1e-13.
+        let unit_mat = StretchedFilterMatrix::build(nsmax, 1.0, &kind, None, Some(1e-12)).unwrap();
+        let diag_profile = build_filter_profile(nsmax, &kind).unwrap();
+        let fused_diag = plan
+            .filter_diagonal(&input, nfld, Some((&diag_profile, 1)))
+            .unwrap();
+        let fused_unit_stret = plan.filter_stretched(&input, nfld, &unit_mat).unwrap();
+        let diff_unit = fused_diag
+            .iter()
+            .zip(&fused_unit_stret)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(diff_unit < 1e-13, "RSTRET=1.0 fused vs diag diff = {diff_unit:e}");
+
+        // 2. At RSTRET = 2.0, fused stretched == unfused fit -> apply_spectral -> synthesis < 1e-13.
+        let stret_mat = StretchedFilterMatrix::build(nsmax, 2.0, &kind, None, Some(1e-10)).unwrap();
+        let fused_stret = plan.filter_stretched(&input, nfld, &stret_mat).unwrap();
+        let coeffs = plan.fit(&input, nfld).unwrap();
+        let filtered_coeffs = stret_mat.apply_spectral(&coeffs, nfld).unwrap();
+        let unfused_stret = plan.synthesis(&filtered_coeffs, nfld).unwrap();
+        let diff_stret = fused_stret
+            .iter()
+            .zip(&unfused_stret)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            diff_stret < 1e-13,
+            "RSTRET=2.0 fused vs unfused diff = {diff_stret:e}"
+        );
     }
 }

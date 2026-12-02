@@ -180,10 +180,25 @@ def _interpolate_to_height(
         specific_humidity=specific_humidity,
     )
     if isinstance(values, xr.Dataset):
+        from .diagnostics import (
+            _compute_derived_geopotential_column_target,
+            _compute_derived_rh_model_levels,
+            _derived_var_names,
+            _finalize_derived_rh_output,
+            _resolve_derived_humidity,
+        )
+
         selected = request.variables or tuple(values.data_vars)
+        derived = _derived_var_names(
+            values,
+            selected,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
+        )
+        source_selected = tuple(name for name in selected if name not in derived)
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if "u" in selected and "v" in selected:
+        if "u" in source_selected and "v" in source_selected:
             u_out, v_out = _interpolate_wind_pair(
                 values["u"],
                 values["v"],
@@ -194,8 +209,68 @@ def _interpolate_to_height(
             outputs["u"] = u_out
             outputs["v"] = v_out
             used.update(("u", "v"))
+
+        rh_interp_cache: xr.DataArray | None = None
         for name in selected:
             if name in used:
+                continue
+            if name in derived:
+                if name in {"z", "gh"}:
+                    outputs[name] = _compute_derived_geopotential_column_target(
+                        temperature=request.temperature,
+                        specific_humidity=request.specific_humidity,
+                        surface_pressure=request.surface_pressure,
+                        orography_geopotential=request.orography_geopotential,
+                        ak=request.ak,
+                        bk=request.bk,
+                        hybrid_dim=request.hybrid_dim,
+                        target_dim=request.target_name,
+                        target_name=request.target_name,
+                        levels=request.levels,
+                        target_pressures_fn=lambda sel, _t, _ps, _q, _o: _height_target_pressures(
+                            request=request, selection=sel
+                        ),
+                        chunks=chunks,
+                        height=(name == "gh"),
+                        var_name=name,
+                        keep_attrs=keep_attrs,
+                    )
+                else:
+                    if rh_interp_cache is None:
+                        add_native_runtime_dir()
+                        from fullpos import _vertical_native
+
+                        hum = _resolve_derived_humidity(
+                            values,
+                            request.temperature,
+                            specific_humidity=request.specific_humidity,
+                            chunks=chunks,
+                            required=True,
+                        )
+                        assert hum is not None
+                        rh_ml = _compute_derived_rh_model_levels(
+                            temperature=request.temperature,
+                            specific_humidity=hum,
+                            surface_pressure=request.surface_pressure,
+                            ak=request.ak,
+                            bk=request.bk,
+                            hybrid_dim=request.hybrid_dim,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                        )
+                        rh_interp_cache = _apply_native_scalar_kernel(
+                            rh_ml,
+                            request=request,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                            kernel=_vertical_native.column_pressure_ppq,
+                        )
+                    outputs[name] = _finalize_derived_rh_output(
+                        rh_interp_cache,
+                        var_name=name,
+                        native_path="GPRH + GPHPRE/GPGEO/FPPS + PPINIT/PPFLEV/PPQ",
+                    )
+                used.add(name)
                 continue
             outputs[name] = _interpolate_data_array(
                 values[name],
@@ -330,7 +405,12 @@ def _prepare_height_request(
         raise ValueError("target_levels_m must be finite")
     if np.any(normalized_target_levels_m < 0.0):
         raise ValueError("target_levels_m must be non-negative")
-    reference, selected = _validate_height_request(values, variables=variables, chunks=chunks)
+    reference, selected = _validate_height_request(
+        values,
+        variables=variables,
+        chunks=chunks,
+        allow_surface_z_override=(orography_geopotential is not None),
+    )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
     ak, bk = _resolve_hybrid_coefficients(reference, hybrid_coefficients=hybrid_coefficients)
@@ -381,21 +461,26 @@ def _validate_height_request(
     *,
     variables,
     chunks: dict[str, int] | None,
+    allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before height-target pressure lookup."""
     if isinstance(values, xr.Dataset):
         if variables is None:
             selected = [name for name, obj in values.data_vars.items() if _find_hybrid_dim(obj) is not None]
-        else:
-            selected = [str(v) for v in variables]
-        if not selected:
-            raise ValueError("height-above-orography interpolation requires at least one hybrid-level variable")
-        missing = [name for name in selected if name not in values.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in dataset: {missing}")
-        for name in selected:
-            _validate_pressure_data_array(values[name], chunks=chunks, variable_name=name)
-        return values[selected[0]], tuple(selected)
+            if not selected:
+                raise ValueError("height-above-orography interpolation requires at least one hybrid-level variable")
+            for name in selected:
+                _validate_pressure_data_array(values[name], chunks=chunks, variable_name=name)
+            return values[selected[0]], tuple(selected)
+        from .diagnostics import _split_dataset_variables
+
+        reference, selected_tuple, _derived = _split_dataset_variables(
+            values,
+            variables=variables,
+            chunks=chunks,
+            allow_surface_z_override=allow_surface_z_override,
+        )
+        return reference, selected_tuple
     if isinstance(values, xr.DataArray):
         _validate_pressure_data_array(values, chunks=chunks)
         return values, None

@@ -1,189 +1,139 @@
 Implementation Status
 =====================
 
-This page records the current development boundary. It should be updated when
-new native FULLPOS functionality is wired into the Python API.
+This page tracks the implementation and verification boundary of the standalone
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (``v0.2.0a0``).
 
-Current stable scope
+Current Architecture
 --------------------
 
-The documented stable path is intentionally narrow:
+All numerical kernels live in a single PyO3 compiled extension module
+``fullpos._fullpos_rs`` backed by four workspace crates:
 
-* native spectral regridding,
-* native spectral filtering, and
-* native pressure-level vertical interpolation through the current
-  OpenIFS/FULLPOS-backed dataset paths.
-* native Gaussian/O/F/N -> Gaussian/O/F/N and Gaussian/O/F/N -> ``LL1.0`` /
-  ``LL0.25`` regridding. ``LL`` is output-only and is not supported as
-  ``source_grid``.
+* ``fullpos-core``: Bit-exact OpenIFS CY49R1 ``YOMCST`` / ``YOMSTA`` /
+  ``YOMVERT`` constants, ``FullposFloat`` (native ``f32`` & ``f64``),
+  ``GaussianGridSpec``, and ``FullposError``.
+* ``fullpos-horizontal``: ``SUHOW1`` / ``SUHOW2`` / ``SUHOX1``,
+  ``FPINT4`` / ``FPINT12`` (with ``LDMONO``) / ``FPAVG`` / ``FPNEAR``, bounded
+  LRU plan caching, and zero-copy GIL-released multi-threaded execution.
+* ``fullpos-spectral``: Standalone ECMWF ``ecTrans`` port (``SUGAW``,
+  ``SETUP_GEOM``, ``SUPOL``/``SULEG`` with half-sphere ``faer`` DGEMM,
+  ``realfft`` per-ring ``FTINV``/``FTDIR``, ``VDTUV``/``UVTVD``/``SPNSDE``/``FSC``).
+* ``fullpos-vertical``: Cache-resident column-tiled OpenIFS CY49R1
+  ``GPHPRE``, ``GPGEO``, ``GPRCP``, ``GPTET``, ``GPPVO``, PP-chain
+  (``PPINIT``/``PPFLEV``/``PPQ``/``PPUV``/``PPT``/``PPSTA``), target-pressure
+  solvers (``PPLETA``/``PPLTETA``/``PPLTP``/``PPLTW``/``FPPS``), ``CDCONF='M'``
+  model-level identity, and coupled ``APACHE``/``LESCALE``.
 
-Completed
----------
+Compatibility shims ``src/fullpos/_ectrans.py`` and
+``src/fullpos/_vertical_native.py`` forward seamlessly to ``fullpos._fullpos_rs``.
+The legacy v0.1 Meson/C/Fortran/FIAT/ecTrans glue is archived in ``legacy/``
+strictly as a differential verification oracle and excluded from wheels.
 
-* Native ECTRANS/FIAT spectral regridding through ``spectral_regrid`` and
-  ``spectral_regrid_values``. ``spectral_interpolate`` remains a readable
-  alias, and ``regrid`` / ``regrid_values`` remain compatibility aliases for
-  Gaussian targets.
-* xarray ``DataArray`` and ``Dataset`` spectral regridding with metadata and
-  history preservation.
-* Native regular latitude/longitude ``LL1.0`` and ``LL0.25`` output through
-  ``regrid(...)`` on the FULLPOS horizontal path, with cell-center latitude
-  coordinates and no Python fallback.
-* Native spectral fitting through ``spectral_fit`` and ``spectral_fit_values``.
-* Native spectral synthesis through ``spectral_synthesis`` and
-  ``spectral_synthesis_values``.
-* Spectral truncation filtering through ``spectral_filter``.
-* Generic diagonal spectral coefficient filtering with Gaussian and low-pass
-  profiles.
-* Filter read/write helpers.
-* Native low-level FULLPOS horizontal kernels: ``FPINT4``, ``FPINT12``,
-  ``FPAVG``, and ``FPNEAR``.
-* User-level regular-row native horizontal interpolation for ``bilinear`` and
-  ``quadratic12`` via ``SUHOW1/SUHOW2`` plus ``FPINT4``/``FPINT12``.
-* User-level packed reduced Gaussian horizontal interpolation for unmasked
-  ``bilinear`` and ``quadratic12`` via ``SUHOW1/SUHOW2`` plus
-  ``FPINT4``/``FPINT12``.
-* User-level regular-row and packed reduced Gaussian horizontal interpolation
-  for unmasked ``nearest`` and ``average`` via ``SUHOX1`` plus
-  ``FPNEAR``/``FPAVG``.
-* Named xarray-style ``chunks={...}`` handling for user-level horizontal
-  interpolation.
-* Native pressure-level vertical interpolation for xarray ERA5/OpenIFS-style
-  model-level inputs through the OpenIFS/FULLPOS PP-chain:
-  ``PPINIT``/``PPFLEV`` plus ``PPQ`` for scalar fields, paired ``PPUV`` for
-  winds, and ``PPT``/``PPSTA`` for temperature.
-* Python-side POS-style vertical orchestration through a small internal plan
-  registry for the implemented targets.
-* Dataset-level vertical pressure interpolation with ``variables=[...]``,
-  surface pressure alignment, GRIB ``pv`` hybrid coefficient extraction,
-  ``lnsp`` normalization, metadata/history preservation, and xarray-style
-  ``chunks={...}``.
-* Dataset-level ``t``/``u``/``v``/``q`` pressure interpolation through native
-  ``APACHE``, with explicit APACHE ``LESCALE`` opt-in via ``lescale=True`` and
-  ``target_surface_pressure=...``.
-* Native PP-chain column-pressure backend for per-column target pressures.
-* Native hybrid-target wrappers for ``target="model_level"``. Target hybrid
-  half-level coefficients are converted to per-column full-level pressures in
-  Fortran before calling the same ``PPQ``/``PPUV``/``PPT`` kernels.
-* Native potential-temperature target pressures through OpenIFS/FULLPOS
-  ``GPTET`` and ``PPLTETA``, followed by the same native
-  ``PPQ``/``PPUV``/``PPT`` interpolation kernels.
-* Native temperature target pressures through vendored FULLPOS ``PPLTW`` and
-  ``FPPS``, followed by the same native ``PPQ``/``PPUV``/``PPT`` interpolation
-  kernels.
-* Native height-above-orography target pressure lookup through FULLPOS
-  ``GPHPRE``/``GPGEO``/``FPPS``. The wrapper accepts heights in metres above
-  ECMWF surface geopotential, uses native ``GPRCP`` for moist ``R`` when
-  ``q`` is available, and then reuses the same native
-  ``PPQ``/``PPUV``/``PPT`` interpolation kernels.
-* Native height-above-sea target pressure lookup through the same FULLPOS
-  ``GPHPRE``/``GPGEO``/``FPPS`` path with target geopotential
-  ``g * height_m``.
-* Native flight-level target pressure lookup through the same absolute-height
-  FULLPOS ``GPHPRE``/``GPGEO``/``FPPS`` path. Public levels are standard
-  ``FL`` numbers in hundreds of feet, converted internally to metres above
-  mean sea level before calling the native pressure lookup.
-* Native iso-PV target pressure lookup through FULLPOS ``PPLTP`` on either a
-  provided PV field or an automatically diagnosed native ``GPPVO`` PV field,
-  followed by the same native ``PPQ``/``PPUV``/``PPT`` interpolation kernels.
-* Native eta/model-level-index target pressure lookup through FULLPOS
-  ``PPLETA``/``GPHPRE``, followed by the same native
-  ``PPQ``/``PPUV``/``PPT`` interpolation kernels.
-* Native model-level potential-vorticity and potential-temperature diagnostic
-  through FULLPOS ``GPPVO``. Missing relative vorticity, temperature
-  gradients, surface-pressure gradients, and ``kappa`` (``R/Cp``) are now
-  prepared natively through ECTRANS and FULLPOS ``GPRCP`` when the wrapper is
-  given ``u``/``v``/``t``/``q`` plus grid metadata.
-* Native dependency diagnostics through ``backend_info`` and ``doctor``.
+Phase 2 Verified (100% Green on ``gdou_sugon`` ``compute13``)
+-------------------------------------------------------------
 
-Partial
--------
+* **Workspace tests**: ``45/45`` Pure-Rust release tests pass with zero warnings
+  (``5 core + 14 horizontal + 10 spectral + 16 vertical``).
+* **Python test suite**: ``173 passed, 0 failed, 12 skipped`` via
+  ``pytest --noconftest tests/``.
+* **270-array Fortran/ecTrans golden audit**: ``UNEXPECTED_F64_OUTLIERS=0``,
+  ``GOLDEN_AUDIT_PASS=1`` across spectral scalar (``<= 4.66e-12``), spectral
+  vector/derivative (``<= 1.39e-11`` with exact ``RA = 6371229/6371220``
+  rescaling), horizontal regular/low-level (``<= 7.11e-15``), horizontal halo
+  interior + South Pole (``0.0`` bit-exact), vertical standard (``<= 1.14e-13``),
+  and native ``f32`` (``norm_rel <= 2.43e-7``).
+* **Real 1979-01 ERA5 137-level 3-way compute-node benchmark** (see
+  ``VALIDATION.md`` for full 9-case table):
 
-* Mask-aware SST/surface-field handling is not a completed native FULLPOS
-  user-level workflow.
-* Pressure-level Dataset interpolation for ``t``/``u``/``v``/``q`` is wired
-  into the native ``APACHE`` core, including explicit APACHE ``LESCALE`` opt-in
-  for pressure requests. The Python side now routes targets through a small
-  internal POS-style registry/plan layer, but it is still not the full
-  ``pos.F90`` workflow. Some preparation routines are still wrapped directly
-  for specific targets, including ``GPHPRE``/``GPGEO`` and ``GPRCP`` for
-  ``height_above_orography``. The remaining path still needs additional
-  OpenIFS geometry and surface-processing state to expose full ``POS``.
-* ``target="model_level"`` currently means native PP-chain interpolation to
-  target hybrid full-level pressures computed in the Fortran wrapper. It is not
-  the complete FULLPOS ``POS`` ``CDCONF='M'`` model-level copy branch, so
-  variable-specific kernels such as ``PPT`` and ``PPUV`` can change values even
-  when source and target hybrid coefficients are the same.
-* ``target="potential_temperature"`` currently uses the dry-air ``GPTET`` path
-  to compute theta. It does not yet include the full moist ``GPRCP`` context
-  used by complete ``POS/APACHE`` workflows.
-* ``target="temperature"`` currently uses ``PPLTW``/``FPPS`` because this
-  vendored FULLPOS/OpenIFS source set does not include a usable ``PPLTEMP``
-  implementation. This is native Fortran, but not the exact missing
-  ``PPLTEMP`` branch from full ``POS``.
-* ``target="potential_vorticity"`` uses native ``PPLTP`` and can now
-  auto-diagnose the required PV field through native ECTRANS + FULLPOS
-  ``GPRCP``/``GPPVO`` when the input Dataset contains ``u``/``v``/``t``/``q``
-  and Gaussian grid metadata.
-* ``target="eta"`` currently follows the native ``PPLETA`` convention where
-  requested levels are integer eta/model-level indexes. It is not a continuous
-  0..1 sigma-coordinate interpolation API.
-* ``target="height_above_orography"``, ``target="height_above_sea"``, and
-  ``target="flight_level"`` currently implement the native FULLPOS
-  ``GPHPRE``/``GPGEO``/``FPPS`` pressure lookups plus the native PP-chain
-  interpolation kernels. They are not yet the complete ``APACHE`` output-field
-  workflow for all derived fields.
-* Reduced Gaussian fields still need spectral regridding before the regular-row
-  user-level horizontal interpolation path is used. The packed reduced-Gaussian
-  native routes documented above remain the narrower special cases.
-* Development-only Skyborn compiled reference checks remain available for
-  comparison, including correct ``p0=1`` handling for ERA5 ``ap``
-  coefficients.
-* Filter profiles are applied in Python to native ECTRANS coefficients. This is
-  not yet a complete wrapper of every ``fpfilter.F90`` branch.
+  * Horizontal ``q`` monotonic ``N320 -> F480`` (137L): **48.9x–69.9x** faster
+    in ``f64`` (**-62.2%** peak RSS) and **37.0x–52.0x** faster in native
+    ``f32`` (**-80.9%** peak RSS).
+  * Spectral ``t`` & ``vo/d -> u,v`` ``T639 -> F480`` (137L): **9.9x–18.0x**
+    faster with **-55.8% to -77.3%** peak RSS reduction.
+  * Vertical ``APACHE`` ``542,080 x 137L -> 37P``: **60.7x–62.3x** faster with
+    **-89.9% to -94.8%** peak RSS reduction (``30.8 GiB -> 3.1 GiB`` in ``f64``,
+    ``32.1 GiB -> 1.7 GiB`` in ``f32``), ``u/v/q`` bit-exact ``0.0`` and ``t``
+    within ``1.71e-13 K``.
+  * Vertical derived targets (``P``/``theta``/``H``/``PV``): **53.2x** combined
+    speedup (up to **293x** on iso-PV) and **-73.5%** peak RSS reduction.
 
-Not complete
-------------
+* **Five legacy C/Fortran/wrapper bugs fixed**:
 
-* FULLPOS land/sea-mask weighted SST interpolation.
-* Complete ``POS`` vertical workflow, including the ``CDCONF='M'`` model-level
-  branch and the remaining geometry and surface processing hooks.
-* Surface-field special FULLPOS processing.
-* Stretched-geometry filtering.
-* Post-processing level-specific filtering.
-* Fully proven release publishing on all wheel targets. The wheel build
-  workflow now prepares a native FIAT/ECTRANS prefix and bundles those shared
-  libraries, but the repaired wheels still need to be validated on GitHub
-  Actions before a public release is cut.
+  1. Authentic OpenIFS ``YOMCST::RA = 6,371,229.0 m`` (fixing legacy ``transi``
+     default ``6,371,220.0 m``).
+  2. Authentic OpenIFS ``YOMCST::RKAPPA = 2/7`` (fixing legacy dry ``RCPD``
+     typo ``1004.7095955714683`` so ``theta_pressures(q=None) == q=0``).
+  3. Authentic CY49R1 ``APACHE`` System ESCALE moist ``ZRE = RD + (RV - RD)*q``
+     (fixing legacy stub ``yq%lthermact = .false.``).
+  4. Memory-safe North Pole ``SUHOX1`` row clamping (fixing legacy ``kdgsa = 1``
+     OOB stack read UB).
+  5. Deterministic zero-initialization of ``ldmask == 1`` output columns (fixing
+     legacy ``PyArray_EMPTY`` heap garbage).
 
-Current Grid Handling
----------------------
+* **Additional CY49R1 improvements**: ``PPLTW`` single-precision-safe
+  ``ZSECUR = EPSILON * 1000`` and authentic ``CDCONF='M'`` exact ``0.0``
+  identity for matching source/target hybrid grids.
 
-The spectral path supports ``O<N>`` octahedral reduced Gaussian grids and
-``F<N>`` full regular Gaussian grids. ``N<N>`` remains accepted as a
-compatibility alias for the regular Gaussian layout.
+Phase 3 Completed (3A–3E Pure-Rust CY49R1 Full Feature Set)
+-----------------------------------------------------------
 
-The user-level horizontal path supports regular-row input and packed reduced
-Gaussian input for unmasked ``bilinear``/``quadratic12``/``nearest``/``average``
-interpolation. Real decoded examples:
+* **Compute-node offline release tests**: ``62/62`` Pure-Rust release tests
+  pass with zero warnings (``5 core + 19 horizontal + 18 spectral + 20
+  vertical``).
+* **Full Python test suite** (``pytest --noconftest -v tests/`` on
+  ``compute13``): ``230 passed, 0 failed, 12 skipped`` (``35.31 s``; all 47
+  PyO3 + 17 top-level Phase 3A–3D exports verified; ``PROD_PY312_100PCT_UNTOUCHED=1``).
+* **Unmodified OpenIFS CY49R1 Fortran oracle parity**:
+  ``PHASE3_FORTRAN_PARITY_PASS=1`` (``0.0`` bit-exact for ``fpint4x``,
+  ``fpfilter``, and ``pppmer``; ``2.22e-16`` for ``gprh``; ``norm_rel =
+  1.94e-16`` for ``ppgeop``) plus ``GOLDEN_AUDIT_PASS=1`` (zero Phase 2
+  regressions).
+* **Real End-to-End ``ERA5_Mass_Adjustment_N320_FullPos.py`` Benchmark
+  (``compute13``, 2 consecutive 1979-01 hours, ``single`` precision,
+  ``F480``/``T639``, ``Hadley_MSF=1``)**:
 
-* F96 ``regular_gg``: rectangular ``(192, 384)`` and usable by the current
-  horizontal path.
-* N96 ``reduced_gg``: packed classic reduced Gaussian field. Direct support
-  requires providing compatible ``source_pl`` row lengths.
-* O96 ``reduced_gg``: packed octahedral reduced Gaussian field, usable through
-  ``source_grid="O96"`` or ``GRIB_pl``.
-Next milestones
----------------
+  * Single-process ``rust_w0`` (``RAYON=28``): **``54.63 s/hr`` warm
+    (``1,582 h/day``)**, ``128.25 s`` 2-hr total, ``21,081.1 MiB`` peak RSS,
+    ``1`` process (zero ``libgomp`` fork deadlocks).
+  * **2.26x faster** than ``fortran_w0`` (``113.32 s/hr``, ``24,489.9 MiB``;
+    FullPos stages **6.34x** faster warm, ``q`` regrid **42.2x**), **-13.9%**
+    peak RAM.
+  * **1.21x faster** than 23-process ``fortran_w10`` (``63.84 s/hr``,
+    ``33,241.4 MiB`` ``tree_PSS``), **-36.6%** ``tree_PSS`` (``-84.6%`` summed
+    RSS).
 
-The current development milestone is intentionally narrow:
-
-* keep the native spectral regridding API stable,
-* keep the native spectral filtering API stable, and
-* stabilize the native pressure-level vertical path, especially the
-  Dataset-level ``APACHE`` route for ``t``/``u``/``v``/``q``.
-
-The internal POS-style registry is only an extension point for later work.
-Surface special processing, full ``POS`` orchestration, height/flight derived
-post-processing, and additional vertical targets should stay out of the active
-milestone unless they are explicitly selected as the next feature.
+* **Phase 3A — Masked Surface / SST Interpolation (``SUHOWLSM`` + ``FPINT4X``)**:
+  Native masked ``bilinear``, ``quadratic12``, ``quadratic12_monotonic``,
+  ``nearest``, and ``average`` with ``source_mask``/``target_mask``/NaN
+  bitmaps/``missing_value``/``fallback_radius`` and zero land bleed. Exported
+  symbols: ``fpint4x_kernel``, ``horizontal_masked_regular_kernel``,
+  ``horizontal_masked_regular_kernel_batch`` (PyO3 + Python), plus Pure-Rust
+  ``masked_regrid_*`` and ``masked_surface_interpolate``.
+* **Phase 3B — Regular Lat/Lon (``LL``) ``source_grid`` & Unified ``reduced_gg``**:
+  Direct ``LL1.0``/``LL0.25``/custom lat-lon sources & targets (ascending or
+  descending lats, ``0..360`` or ``-180..180`` lons, ``SLEXTPOL`` polar rows)
+  and unified native ``O<N>``/``N<N>`` packed horizontal interpolation.
+  Exported symbols: ``RegularLatLonGrid``, ``regular_latlon_grid``,
+  ``parse_regular_latlon_grid``, ``is_regular_latlon_grid``,
+  ``grid_latitudes``, ``grid_longitudes``.
+* **Phase 3C — Native Fused ``FPFILTER`` & Schmidt Stretched Filtering**:
+  Single-pass in-place ``LEDIR -> weight -> LEINV`` filtering, level-specific
+  2D filter profiles, and ``CPFPFILTER``/``SPOS`` Schmidt conformal stretching
+  (``DILAT_CALC``). Exported symbols: ``spectral_filter_fused``,
+  ``level_specific_spectral_filter``, ``StretchedSpectralFilter``,
+  ``build_stretched_filter_matrix``, ``apply_stretched_filter`` (plus PyO3
+  ``apply_stretched_filter_spectral``, ``apply_stretched_filter_grid``,
+  ``stretched_filter_fused``).
+* **Phase 3D — Authentic CY49R1 ``POS`` Classic Vertical Diagnostics**:
+  256-column tiled ``PPGEOP`` (with ``CTSTAR`` & ICAO continuity fix),
+  ``PPPMER`` (with optional ``QNH``), and ``GPRH`` (``YOETHF``
+  ``FOEEWM``/``FOEEWMO`` mixed-phase saturation), plus seamless derived
+  ``"z"``/``"gh"`` and ``"r"``/``"rh"`` inside ``vertical_interpolate(...)``.
+  Exported symbols: ``diagnose_geopotential``, ``diagnose_msl``,
+  ``diagnose_relative_humidity`` (plus PyO3 ``pressure_ppgeop``,
+  ``column_pressure_ppgeop``, ``diagnose_msl_pressure``,
+  ``diagnose_relative_humidity``).
+* **Phase 3E — Cross-Platform Pure-Rust ``maturin`` CI & Docs**: Standalone
+  ``manylinux2014`` (x86_64/aarch64), macOS (arm64/x86_64), Windows (x64), and
+  ``sdist`` workflow with zero Fortran/BLAS runtime bundling.

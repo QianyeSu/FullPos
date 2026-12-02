@@ -31,6 +31,9 @@ def interpolate_to_pressure(
     surface_pressure=None,
     target_surface_pressure=None,
     hybrid_coefficients=None,
+    orography_geopotential=None,
+    temperature=None,
+    specific_humidity=None,
     lescale: bool = False,
     keep_attrs: bool = True,
 ):
@@ -39,7 +42,10 @@ def interpolate_to_pressure(
     The numerical path uses native ECMWF/OpenIFS FULLPOS vertical routines
     compiled into ``fullpos._vertical_native``. Python only validates xarray
     metadata, chunks leading dimensions, and restores coordinates/attributes.
-    Dataset inputs may take the native ``APACHE`` branch for ``t/u/v/q``.
+    Dataset inputs may take the native ``APACHE`` branch for ``t/u/v/q``, and
+    may request derived POS variables ``"z"``/``"gh"`` (via ``PPGEOP`` when
+    ``t`` and ``orography_geopotential`` are available) or ``"r"``/``"rh"``
+    (via ``GPRH`` + ``PPQ`` when ``t`` and ``q`` are available).
     Setting ``lescale=True`` selects the APACHE ``LESCALE`` path and requires
     ``target_surface_pressure`` so the native code can use the destination
     surface pressure instead of the source ``sp``/``lnsp`` field. When
@@ -58,19 +64,44 @@ def interpolate_to_pressure(
         chunks=chunks,
         surface_pressure=surface_pressure,
         hybrid_coefficients=hybrid_coefficients,
+        orography_geopotential=orography_geopotential,
     )
     if isinstance(values, xr.Dataset):
+        from .diagnostics import (
+            _compute_derived_rh_model_levels,
+            _derived_var_names,
+            _finalize_derived_rh_output,
+            _resolve_derived_humidity,
+            _resolve_derived_orography,
+            _resolve_derived_temperature,
+            diagnose_geopotential,
+        )
+
         selected = request.variables or tuple(values.data_vars)
-        if lescale and not _can_use_apache_tuvq(values, selected):
+        derived = _derived_var_names(
+            values,
+            selected,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
+        )
+        source_selected = tuple(name for name in selected if name not in derived)
+        if source_selected:
+            reference = values[source_selected[0]]
+        else:
+            reference = next(
+                obj for obj in values.data_vars.values() if _find_hybrid_dim(obj) is not None
+            )
+
+        if lescale and not _can_use_apache_tuvq(values, source_selected):
             raise ValueError("lescale=True requires Dataset input containing t, u, v, and q for native FULLPOS APACHE")
         target_ps = _resolve_target_surface_pressure(
-            values[selected[0]],
+            reference,
             request.surface_pressure,
             target_surface_pressure=target_surface_pressure,
         )
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if _can_use_apache_tuvq(values, selected):
+        if _can_use_apache_tuvq(values, source_selected):
             apache_outputs = _interpolate_apache_tuvq(
                 values,
                 request=request,
@@ -79,11 +110,11 @@ def interpolate_to_pressure(
                 target_surface_pressure=target_ps,
                 lescale=lescale,
             )
-            for name in selected:
+            for name in source_selected:
                 if name in apache_outputs:
                     outputs[name] = apache_outputs[name]
                     used.add(name)
-        if "u" in selected and "v" in selected and not {"u", "v"}.issubset(used):
+        if "u" in source_selected and "v" in source_selected and not {"u", "v"}.issubset(used):
             u_out, v_out = _interpolate_wind_pair(
                 values["u"],
                 values["v"],
@@ -94,8 +125,79 @@ def interpolate_to_pressure(
             outputs["u"] = u_out
             outputs["v"] = v_out
             used.update(("u", "v"))
+
+        rh_interp_cache: xr.DataArray | None = None
         for name in selected:
             if name in used:
+                continue
+            if name in derived:
+                if name in {"z", "gh"}:
+                    temp = _resolve_derived_temperature(
+                        values, reference, temperature=temperature, chunks=chunks
+                    )
+                    orog = _resolve_derived_orography(
+                        values,
+                        temp,
+                        orography_geopotential=orography_geopotential,
+                        hybrid_dim=request.hybrid_dim,
+                    )
+                    hum = _resolve_derived_humidity(
+                        values,
+                        temp,
+                        specific_humidity=specific_humidity,
+                        chunks=chunks,
+                        required=False,
+                    )
+                    outputs[name] = diagnose_geopotential(
+                        temp,
+                        levels=request.levels,
+                        surface_pressure=request.surface_pressure,
+                        orography_geopotential=orog,
+                        specific_humidity=hum,
+                        hybrid_coefficients=(request.ak, request.bk),
+                        height=(name == "gh"),
+                        chunks=chunks,
+                        keep_attrs=keep_attrs,
+                    ).rename(name)
+                else:
+                    if rh_interp_cache is None:
+                        add_native_runtime_dir()
+                        from fullpos import _vertical_native
+
+                        temp = _resolve_derived_temperature(
+                            values, reference, temperature=temperature, chunks=chunks
+                        )
+                        hum = _resolve_derived_humidity(
+                            values,
+                            temp,
+                            specific_humidity=specific_humidity,
+                            chunks=chunks,
+                            required=True,
+                        )
+                        assert hum is not None
+                        rh_ml = _compute_derived_rh_model_levels(
+                            temperature=temp,
+                            specific_humidity=hum,
+                            surface_pressure=request.surface_pressure,
+                            ak=request.ak,
+                            bk=request.bk,
+                            hybrid_dim=request.hybrid_dim,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                        )
+                        rh_interp_cache = _apply_native_scalar_kernel(
+                            rh_ml,
+                            request=request,
+                            chunks=chunks,
+                            keep_attrs=keep_attrs,
+                            kernel=_vertical_native.pressure_ppq,
+                        )
+                    outputs[name] = _finalize_derived_rh_output(
+                        rh_interp_cache,
+                        var_name=name,
+                        native_path="GPRH + PPINIT/PPFLEV/PPQ",
+                    )
+                used.add(name)
                 continue
             outputs[name] = _interpolate_data_array(
                 values[name],
@@ -478,6 +580,7 @@ def prepare_pressure_request(
     chunks: dict[str, int] | None = None,
     surface_pressure=None,
     hybrid_coefficients=None,
+    orography_geopotential=None,
 ) -> PressureRequest:
     """Validate and normalize a hybrid-to-pressure request."""
     normalized_levels = _normalize_pressure_levels(levels)
@@ -487,6 +590,7 @@ def prepare_pressure_request(
         variables=variables,
         chunks=chunks,
         surface_pressure=surface_pressure,
+        allow_surface_z_override=(orography_geopotential is not None),
     )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
@@ -537,11 +641,17 @@ def _validate_pressure_request(
     variables,
     chunks: dict[str, int] | None,
     surface_pressure,
+    allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate Python-side inputs before the native pressure kernels run."""
     _ = levels
     if isinstance(values, xr.Dataset):
-        reference, selected = _validate_pressure_dataset(values, variables=variables, chunks=chunks)
+        reference, selected = _validate_pressure_dataset(
+            values,
+            variables=variables,
+            chunks=chunks,
+            allow_surface_z_override=allow_surface_z_override,
+        )
     elif isinstance(values, xr.DataArray):
         _validate_pressure_data_array(values, chunks=chunks)
         reference = values
@@ -562,15 +672,18 @@ def _validate_pressure_dataset(
     *,
     variables,
     chunks: dict[str, int] | None,
+    allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...]]:
     """Select dataset variables and validate their native-ready layout."""
-    selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
-    missing = [name for name in selected if name not in obj.data_vars]
-    if missing:
-        raise KeyError(f"variables not found in dataset: {missing}")
-    for name in selected:
-        _validate_pressure_data_array(obj[name], chunks=chunks, variable_name=name)
-    return obj[selected[0]], tuple(selected)
+    from .diagnostics import _split_dataset_variables
+
+    reference, selected, _derived = _split_dataset_variables(
+        obj,
+        variables=variables,
+        chunks=chunks,
+        allow_surface_z_override=allow_surface_z_override,
+    )
+    return reference, selected
 
 
 def _validate_pressure_data_array(
@@ -692,7 +805,12 @@ def _infer_reference_pressure_from_ak(ak: np.ndarray, *, units: str | None = Non
 
 
 def _coefficients_from_source(source) -> tuple[np.ndarray, np.ndarray]:
-    """Load hybrid A/B coefficient arrays from a Dataset or file path."""
+    """Load hybrid A/B coefficient arrays from a tuple, Dataset, or file path."""
+    if isinstance(source, tuple) and len(source) == 2:
+        return (
+            np.asarray(source[0], dtype=np.float64).reshape(-1),
+            np.asarray(source[1], dtype=np.float64).reshape(-1),
+        )
     if isinstance(source, xr.Dataset):
         ds = source
     else:

@@ -165,6 +165,13 @@ fn extract_2d<'py, T: Element + Copy>(
     }
 }
 
+fn vec_to_pyarray1<'py, T: Element>(
+    py: Python<'py>,
+    data: Vec<T>,
+) -> Bound<'py, PyAny> {
+    data.into_pyarray(py).into_any()
+}
+
 fn vec_to_pyarray2<'py, T: Element>(
     py: Python<'py>,
     data: Vec<T>,
@@ -1164,7 +1171,391 @@ fn diagnose_potential_vorticity<'py>(
     }
 }
 
-/// Register all 18 vertical `_vertical_native` functions onto `fullpos._fullpos_rs`.
+/// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh` [m] when `return_height=True`)
+/// on constant pressure levels with OpenIFS CY49R1 `GPHPRE`/`GPRCP`/`GPGEO`/`CTSTAR`/`PPGEOP`.
+#[pyfunction]
+#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, levels, specific_humidity=None, return_height=false))]
+#[allow(clippy::too_many_arguments)]
+fn pressure_ppgeop<'py>(
+    py: Python<'py>,
+    temperature: &Bound<'py, PyAny>,
+    ak: &Bound<'py, PyAny>,
+    bk: &Bound<'py, PyAny>,
+    ps: &Bound<'py, PyAny>,
+    orography_geopotential: &Bound<'py, PyAny>,
+    levels: &Bound<'py, PyAny>,
+    specific_humidity: Option<&Bound<'py, PyAny>>,
+    return_height: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
+    let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
+    let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
+    let orog_b = extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+    let lv_b = extract_1d::<f64>(py, levels, "levels", "float64")?;
+    let ak_s = ak_b.as_slice();
+    let bk_s = bk_b.as_slice();
+    let ps_s = ps_b.as_slice();
+    let orog_s = orog_b.as_slice();
+    let lv_s = lv_b.as_slice();
+    let nout = lv_s.len();
+
+    let use_f32 = is_f32_2d(temperature)
+        && match specific_humidity {
+            Some(obj) if !obj.is_none() => is_f32_2d(obj),
+            _ => true,
+        };
+
+    if use_f32 {
+        let (ncol, nlev, t_b) = extract_2d::<f32>(py, temperature, "temperature", "float32")?;
+        let q_b = match specific_humidity {
+            Some(obj) if !obj.is_none() => {
+                let (qncol, qnlev, qb) = extract_2d::<f32>(py, obj, "specific_humidity", "float32")?;
+                check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
+                Some(qb)
+            }
+            _ => None,
+        };
+        let t_s = t_b.as_slice();
+        let q_s = q_b.as_ref().map(Buf2D::as_slice);
+        let out = py
+            .detach(|| {
+                fullpos_vertical::pressure_ppgeop(
+                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, return_height,
+                )
+            })
+            .map_err(error_to_py)?;
+        vec_to_pyarray2(py, out, ncol, nout)
+    } else {
+        let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
+        let q_b = match specific_humidity {
+            Some(obj) if !obj.is_none() => {
+                let (qncol, qnlev, qb) = extract_2d::<f64>(py, obj, "specific_humidity", "float64")?;
+                check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
+                Some(qb)
+            }
+            _ => None,
+        };
+        let t_s = t_b.as_slice();
+        let q_s = q_b.as_ref().map(Buf2D::as_slice);
+        let out = py
+            .detach(|| {
+                fullpos_vertical::pressure_ppgeop(
+                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, return_height,
+                )
+            })
+            .map_err(error_to_py)?;
+        vec_to_pyarray2(py, out, ncol, nout)
+    }
+}
+
+/// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh` [m] when `return_height=True`)
+/// on per-column target pressures `(ncol, nout)` with OpenIFS CY49R1 `PPGEOP`.
+#[pyfunction]
+#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, targets, specific_humidity=None, return_height=false))]
+#[allow(clippy::too_many_arguments)]
+fn column_pressure_ppgeop<'py>(
+    py: Python<'py>,
+    temperature: &Bound<'py, PyAny>,
+    ak: &Bound<'py, PyAny>,
+    bk: &Bound<'py, PyAny>,
+    ps: &Bound<'py, PyAny>,
+    orography_geopotential: &Bound<'py, PyAny>,
+    targets: &Bound<'py, PyAny>,
+    specific_humidity: Option<&Bound<'py, PyAny>>,
+    return_height: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
+    let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
+    let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
+    let orog_b = extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+    let (tncol, nout, tgt_b) = extract_2d::<f64>(py, targets, "targets", "float64")?;
+    let ak_s = ak_b.as_slice();
+    let bk_s = bk_b.as_slice();
+    let ps_s = ps_b.as_slice();
+    let orog_s = orog_b.as_slice();
+    let tgt_s = tgt_b.as_slice();
+
+    let use_f32 = is_f32_2d(temperature)
+        && match specific_humidity {
+            Some(obj) if !obj.is_none() => is_f32_2d(obj),
+            _ => true,
+        };
+
+    if use_f32 {
+        let (ncol, nlev, t_b) = extract_2d::<f32>(py, temperature, "temperature", "float32")?;
+        if tncol != ncol {
+            return Err(PyValueError::new_err(format!(
+                "targets.shape[0] ({tncol}) must match temperature.shape[0] ({ncol})"
+            )));
+        }
+        let q_b = match specific_humidity {
+            Some(obj) if !obj.is_none() => {
+                let (qncol, qnlev, qb) = extract_2d::<f32>(py, obj, "specific_humidity", "float32")?;
+                check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
+                Some(qb)
+            }
+            _ => None,
+        };
+        let t_s = t_b.as_slice();
+        let q_s = q_b.as_ref().map(Buf2D::as_slice);
+        let out = py
+            .detach(|| {
+                fullpos_vertical::column_pressure_ppgeop(
+                    t_s, q_s, ncol, nlev, nout, ak_s, bk_s, ps_s, orog_s, tgt_s, return_height,
+                )
+            })
+            .map_err(error_to_py)?;
+        vec_to_pyarray2(py, out, ncol, nout)
+    } else {
+        let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
+        if tncol != ncol {
+            return Err(PyValueError::new_err(format!(
+                "targets.shape[0] ({tncol}) must match temperature.shape[0] ({ncol})"
+            )));
+        }
+        let q_b = match specific_humidity {
+            Some(obj) if !obj.is_none() => {
+                let (qncol, qnlev, qb) = extract_2d::<f64>(py, obj, "specific_humidity", "float64")?;
+                check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
+                Some(qb)
+            }
+            _ => None,
+        };
+        let t_s = t_b.as_slice();
+        let q_s = q_b.as_ref().map(Buf2D::as_slice);
+        let out = py
+            .detach(|| {
+                fullpos_vertical::column_pressure_ppgeop(
+                    t_s, q_s, ncol, nlev, nout, ak_s, bk_s, ps_s, orog_s, tgt_s, return_height,
+                )
+            })
+            .map_err(error_to_py)?;
+        vec_to_pyarray2(py, out, ncol, nout)
+    }
+}
+
+/// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] via OpenIFS CY49R1 `CTSTAR` + `PPPMER`.
+#[pyfunction]
+#[pyo3(signature = (ps, orography_geopotential, t_star, t0=None, bottom_level_pressure=None, qnh=false))]
+fn diagnose_msl_pressure<'py>(
+    py: Python<'py>,
+    ps: &Bound<'py, PyAny>,
+    orography_geopotential: &Bound<'py, PyAny>,
+    t_star: &Bound<'py, PyAny>,
+    t0: Option<&Bound<'py, PyAny>>,
+    bottom_level_pressure: Option<&Bound<'py, PyAny>>,
+    qnh: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let pbot_b = match bottom_level_pressure {
+        Some(obj) if !obj.is_none() => {
+            Some(extract_1d::<f64>(py, obj, "bottom_level_pressure", "float64")?)
+        }
+        _ => None,
+    };
+    let pbot_s = pbot_b.as_ref().map(Buf1D::as_slice);
+
+    let all_f32 = is_f32_1d(ps)
+        && is_f32_1d(orography_geopotential)
+        && is_f32_1d(t_star)
+        && match t0 {
+            Some(obj) if !obj.is_none() => is_f32_1d(obj),
+            _ => true,
+        };
+
+    if all_f32 {
+        let ps_b = extract_1d::<f32>(py, ps, "ps", "float32")?;
+        let orog_b =
+            extract_1d::<f32>(py, orography_geopotential, "orography_geopotential", "float32")?;
+        let ts_b = extract_1d::<f32>(py, t_star, "t_star", "float32")?;
+        let t0_b = match t0 {
+            Some(obj) if !obj.is_none() => Some(extract_1d::<f32>(py, obj, "t0", "float32")?),
+            _ => None,
+        };
+        let ps_s = ps_b.as_slice();
+        let orog_s = orog_b.as_slice();
+        let ts_s = ts_b.as_slice();
+        let t0_s = t0_b.as_ref().map(Buf1D::as_slice);
+        let out = py
+            .detach(|| fullpos_vertical::diagnose_msl(ps_s, orog_s, ts_s, t0_s, pbot_s, qnh))
+            .map_err(error_to_py)?;
+        Ok(vec_to_pyarray1(py, out))
+    } else {
+        let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
+        let orog_b =
+            extract_1d::<f64>(py, orography_geopotential, "orography_geopotential", "float64")?;
+        let ts_b = extract_1d::<f64>(py, t_star, "t_star", "float64")?;
+        let t0_b = match t0 {
+            Some(obj) if !obj.is_none() => Some(extract_1d::<f64>(py, obj, "t0", "float64")?),
+            _ => None,
+        };
+        let ps_s = ps_b.as_slice();
+        let orog_s = orog_b.as_slice();
+        let ts_s = ts_b.as_slice();
+        let t0_s = t0_b.as_ref().map(Buf1D::as_slice);
+        let out = py
+            .detach(|| fullpos_vertical::diagnose_msl(ps_s, orog_s, ts_s, t0_s, pbot_s, qnh))
+            .map_err(error_to_py)?;
+        Ok(vec_to_pyarray1(py, out))
+    }
+}
+
+/// Diagnose relative humidity `(ncol, nlev)` via OpenIFS CY49R1 `GPRH` (`FOEEWM`/`FOEEWMO`).
+///
+/// Accepts EITHER `pressure` (1D `(nlev,)` constant pressure levels or 2D `(ncol, nlev)`
+/// per-column pressures) OR hybrid `(ak, bk, ps)` (computing full-level pressures on the fly
+/// inside cache-resident tiles without allocating a 3D pressure array).
+#[pyfunction]
+#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, water_only=false, clip=true, rh_min=0.0, rh_max=1.0))]
+#[allow(clippy::too_many_arguments)]
+fn diagnose_relative_humidity<'py>(
+    py: Python<'py>,
+    temperature: &Bound<'py, PyAny>,
+    specific_humidity: &Bound<'py, PyAny>,
+    pressure: Option<&Bound<'py, PyAny>>,
+    ak: Option<&Bound<'py, PyAny>>,
+    bk: Option<&Bound<'py, PyAny>>,
+    ps: Option<&Bound<'py, PyAny>>,
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let has_pressure = matches!(pressure, Some(obj) if !obj.is_none());
+    let has_hybrid = matches!(ak, Some(a) if !a.is_none())
+        || matches!(bk, Some(b) if !b.is_none())
+        || matches!(ps, Some(p) if !p.is_none());
+    if has_pressure == has_hybrid {
+        return Err(PyValueError::new_err(
+            "diagnose_relative_humidity requires either `pressure` OR hybrid (`ak`, `bk`, `ps`), not both/neither",
+        ));
+    }
+
+    let use_f32 = is_f32_2d(temperature) && is_f32_2d(specific_humidity);
+
+    if has_hybrid {
+        let ak_obj = ak.filter(|o| !o.is_none()).ok_or_else(|| {
+            PyValueError::new_err("diagnose_relative_humidity requires ak, bk, and ps together")
+        })?;
+        let bk_obj = bk.filter(|o| !o.is_none()).ok_or_else(|| {
+            PyValueError::new_err("diagnose_relative_humidity requires ak, bk, and ps together")
+        })?;
+        let ps_obj = ps.filter(|o| !o.is_none()).ok_or_else(|| {
+            PyValueError::new_err("diagnose_relative_humidity requires ak, bk, and ps together")
+        })?;
+        let ak_b = extract_1d::<f64>(py, ak_obj, "ak", "float64")?;
+        let bk_b = extract_1d::<f64>(py, bk_obj, "bk", "float64")?;
+        let ps_b = extract_1d::<f64>(py, ps_obj, "ps", "float64")?;
+        let ak_s = ak_b.as_slice();
+        let bk_s = bk_b.as_slice();
+        let ps_s = ps_b.as_slice();
+
+        if use_f32 {
+            let (ncol, nlev, t_b) = extract_2d::<f32>(py, temperature, "temperature", "float32")?;
+            let (qncol, qnlev, q_b) =
+                extract_2d::<f32>(py, specific_humidity, "specific_humidity", "float32")?;
+            check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
+            let t_s = t_b.as_slice();
+            let q_s = q_b.as_slice();
+            let out = py
+                .detach(|| {
+                    fullpos_vertical::gprh_hybrid(
+                        t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max,
+                    )
+                })
+                .map_err(error_to_py)?;
+            vec_to_pyarray2(py, out, ncol, nlev)
+        } else {
+            let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
+            let (qncol, qnlev, q_b) =
+                extract_2d::<f64>(py, specific_humidity, "specific_humidity", "float64")?;
+            check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
+            let t_s = t_b.as_slice();
+            let q_s = q_b.as_slice();
+            let out = py
+                .detach(|| {
+                    fullpos_vertical::gprh_hybrid(
+                        t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max,
+                    )
+                })
+                .map_err(error_to_py)?;
+            vec_to_pyarray2(py, out, ncol, nlev)
+        }
+    } else {
+        let p_obj = pressure.expect("has_pressure checked above");
+        let p_ndim = if let Ok(untyped) = p_obj.cast::<PyUntypedArray>() {
+            untyped.ndim()
+        } else {
+            let np = py.import("numpy")?;
+            let conv = np.call_method1("asarray", (p_obj,))?;
+            conv.cast::<PyUntypedArray>()
+                .map_err(|_| PyValueError::new_err("pressure must be a 1D or 2D array"))?
+                .ndim()
+        };
+        if p_ndim != 1 && p_ndim != 2 {
+            return Err(PyValueError::new_err(format!(
+                "pressure must be a 1D (nlev,) or 2D (ncol, nlev) array, got {p_ndim}D"
+            )));
+        }
+
+        let p_1d_b;
+        let p_2d_b;
+        let (p_is_1d, p_2d_shape) = if p_ndim == 1 {
+            p_1d_b = Some(extract_1d::<f64>(py, p_obj, "pressure", "float64")?);
+            p_2d_b = None;
+            (true, None)
+        } else {
+            let (pncol, pnlev, pb) = extract_2d::<f64>(py, p_obj, "pressure", "float64")?;
+            p_1d_b = None;
+            p_2d_b = Some(pb);
+            (false, Some((pncol, pnlev)))
+        };
+        let p_s: &[f64] = if p_is_1d {
+            p_1d_b.as_ref().unwrap().as_slice()
+        } else {
+            p_2d_b.as_ref().unwrap().as_slice()
+        };
+
+        if use_f32 {
+            let (ncol, nlev, t_b) = extract_2d::<f32>(py, temperature, "temperature", "float32")?;
+            let (qncol, qnlev, q_b) =
+                extract_2d::<f32>(py, specific_humidity, "specific_humidity", "float32")?;
+            check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
+            if let Some(pshape) = p_2d_shape {
+                check_same_2d((ncol, nlev), pshape, "pressure")?;
+            }
+            let t_s = t_b.as_slice();
+            let q_s = q_b.as_slice();
+            let out = py
+                .detach(|| {
+                    fullpos_vertical::gprh(
+                        t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max,
+                    )
+                })
+                .map_err(error_to_py)?;
+            vec_to_pyarray2(py, out, ncol, nlev)
+        } else {
+            let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
+            let (qncol, qnlev, q_b) =
+                extract_2d::<f64>(py, specific_humidity, "specific_humidity", "float64")?;
+            check_same_2d((ncol, nlev), (qncol, qnlev), "specific_humidity")?;
+            if let Some(pshape) = p_2d_shape {
+                check_same_2d((ncol, nlev), pshape, "pressure")?;
+            }
+            let t_s = t_b.as_slice();
+            let q_s = q_b.as_slice();
+            let out = py
+                .detach(|| {
+                    fullpos_vertical::gprh(
+                        t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max,
+                    )
+                })
+                .map_err(error_to_py)?;
+            vec_to_pyarray2(py, out, ncol, nlev)
+        }
+    }
+}
+
+/// Register all 22 vertical `_vertical_native` functions onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pressure_ppq, m)?)?;
     m.add_function(wrap_pyfunction!(pressure_ppt, m)?)?;
@@ -1184,5 +1575,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(potential_vorticity_pressures, m)?)?;
     m.add_function(wrap_pyfunction!(gprcp_kappa, m)?)?;
     m.add_function(wrap_pyfunction!(diagnose_potential_vorticity, m)?)?;
+    m.add_function(wrap_pyfunction!(pressure_ppgeop, m)?)?;
+    m.add_function(wrap_pyfunction!(column_pressure_ppgeop, m)?)?;
+    m.add_function(wrap_pyfunction!(diagnose_msl_pressure, m)?)?;
+    m.add_function(wrap_pyfunction!(diagnose_relative_humidity, m)?)?;
     Ok(())
 }

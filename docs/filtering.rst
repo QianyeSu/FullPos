@@ -1,23 +1,21 @@
 Spectral Filtering
 ==================
 
-Backend
--------
+Backend Architecture
+--------------------
 
-Spectral filtering is implemented as:
+Spectral filtering transforms fields through the standalone Pure-Rust ECMWF
+OpenIFS CY49R1 ``ecTrans`` engine in ``fullpos-spectral`` (``fullpos._fullpos_rs``):
 
 .. code-block:: text
 
-   grid values -> native ECTRANS spectral coefficients -> coefficient weights -> grid values
-
-The transform steps use the native ECTRANS/FIAT backend. The filter profiles
-are currently built in Python and applied to native ECTRANS coefficient arrays.
+   grid values -> spectral coefficients (DIR_TRANS) -> filter weights -> grid values (INV_TRANS)
 
 Triangular Truncation Filter
 ----------------------------
 
 ``spectral_filter`` applies a lower triangular truncation and returns values on
-the same grid:
+the same Gaussian grid:
 
 .. code-block:: python
 
@@ -33,8 +31,8 @@ the same grid:
 Generic Filter Profiles
 -----------------------
 
-``generic_spectral_filter`` supports FULLPOS-style diagonal coefficient
-profiles:
+``generic_spectral_filter`` applies FULLPOS-style diagonal wavenumber profiles
+(``"gaussian"`` and ``"low_pass"``):
 
 .. code-block:: python
 
@@ -49,19 +47,17 @@ profiles:
        axis=-1,
    )
 
-Supported profile kinds:
-
-* ``"gaussian"``
-* ``"low_pass"``
-
-Direct Coefficient Filtering
-----------------------------
-
-When coefficients are already available, apply the profile directly:
+Direct Coefficient Filtering & Filter I/O
+-----------------------------------------
 
 .. code-block:: python
 
-   from fullpos import filter_spectral_coefficients, spectral_fit
+   from fullpos import (
+       filter_spectral_coefficients,
+       load_spectral_filter,
+       save_spectral_filter,
+       spectral_fit,
+   )
 
    coeffs = spectral_fit(values, grid="O320", ntrunc=319)
    filtered_coeffs = filter_spectral_coefficients(
@@ -71,58 +67,42 @@ When coefficients are already available, apply the profile directly:
        cutoff=160,
    )
 
-Filter Matrix I/O
------------------
-
-Filter objects and matrix-like profiles can be saved and loaded:
-
-.. code-block:: python
-
-   from fullpos import load_spectral_filter, save_spectral_filter
-
    save_spectral_filter("filter.npz", spectral_filter_object)
    restored = load_spectral_filter("filter.npz")
 
-Current Scope
--------------
+Phase 3C — Native Fused ``FPFILTER`` & Schmidt Stretched-Geometry Filtering
+---------------------------------------------------------------------------
 
-The implemented filtering path covers generic spectral coefficient weighting,
-Gaussian profiles, low-pass profiles, and read/write helpers. FULLPOS
-post-processing level-specific filtering and stretched-geometry filtering are
-not complete user-level APIs yet.
+``fullpos-spectral`` implements complete native OpenIFS CY49R1 ``FPFILTER`` /
+``CPFPFILTER`` / ``SPOS`` filtering:
 
-Completed
----------
+* **Single-pass fused filtering (``spectral_filter_fused``)**: executes
+  ``LEDIR -> weight -> LEINV`` in-place in Rust without materializing full 3D
+  intermediate spectral coefficient arrays in Python (automatically used by
+  ``spectral_filter`` and ``generic_spectral_filter``).
+* **Level-specific post-processing filters (``level_specific_spectral_filter``)**:
+  applies per-level 2D spectral weight profiles over batched multi-level fields
+  in a single fused pass.
+* **Schmidt conformal stretched-geometry filtering**:
+  ``StretchedSpectralFilter``, ``build_stretched_filter_matrix``, and
+  ``apply_stretched_filter`` (backed by PyO3 ``build_stretched_filter_matrix``,
+  ``apply_stretched_filter_spectral``, ``apply_stretched_filter_grid``, and
+  ``stretched_filter_fused``) implement OpenIFS ``CPFPFILTER``/``SPOS``
+  ``DILAT_CALC`` folded ``faer`` DGEMM dilation matrices with bounded LRU
+  caching.
 
-* Spectral filtering through ``spectral_filter`` and
-  ``generic_spectral_filter``.
-* Direct coefficient filtering through ``filter_spectral_coefficients``.
-* Filter read/write helpers for stored filter objects.
+.. code-block:: python
 
-Partial
--------
+   from fullpos import (
+       apply_stretched_filter,
+       build_stretched_filter_matrix,
+       level_specific_spectral_filter,
+       spectral_filter_fused,
+   )
 
-* The current Python implementation covers generic spectral coefficient
-  weighting and the common Gaussian and low-pass profiles.
-* The code operates on native ECTRANS coefficient arrays, but the filter
-  profiles are still assembled in Python rather than by a full wrapper around
-  every native ``fpfilter.F90`` branch.
+   # Single-pass fused Gaussian filter (zero intermediate Python coeff array)
+   smooth = spectral_filter_fused(values, grid="O320", filter_kind="gaussian", ntrunc=319, cutoff=160)
 
-Not complete
-------------
-
-* ``stretched geometry filter`` means the FULLPOS filtering branch that is
-  aware of stretched-grid geometry and the associated geometry-specific
-  interpolation rules. That branch is not exposed as a user-level API yet.
-* ``post-processing level-specific filtering`` means the FULLPOS branch where
-  the applied filter depends on the post-processing level or output level
-  family. That branch is also not complete in the current Python wrapper.
-* FULLPOS parity for every ``fpfilter.F90`` branch.
-
-Next milestones
----------------
-
-* Add a native wrapper for the remaining ``fpfilter.F90`` branches.
-* Define the stretched-geometry path explicitly at the user API boundary.
-* Add level-specific filter selection once the corresponding FULLPOS semantics
-  are exposed cleanly.
+   # Schmidt stretched-geometry filter (RSTRET = 2.0)
+   stretched = build_stretched_filter_matrix(ntrunc=63, stretching_factor=2.0, filter_kind="gaussian", cutoff=32)
+   out = apply_stretched_filter(values, stretched, grid="O64")

@@ -3,8 +3,16 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
-from ..grids import GaussianGrid, gaussian_latitudes, parse_grid
+from ..grids import (
+    GaussianGrid,
+    RegularLatLonGrid,
+    gaussian_latitudes,
+    is_regular_latlon_grid,
+    parse_grid,
+    parse_regular_latlon_grid,
+)
 from ..metadata import append_history, format_regrid_history, infer_source_grid, resolve_source_grid
+from ..surface import masked_regrid_values
 from .horizontal import horizontal_interpolate
 from .regridder import DEFAULT_CHUNK_SIZE, Regridder
 
@@ -73,9 +81,23 @@ def regrid(
             target=regular_ll,
             method=method,
             variables=variables,
+            missing_value=missing_value,
             ntrunc=ntrunc,
             chunk_size=chunk_size,
             missing_policy=missing_policy,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+    ll_source = _detect_regular_latlon_source(obj, source_grid)
+    if ll_source is not None:
+        return _regrid_from_regular_latlon(
+            obj,
+            source_grid=ll_source,
+            target_grid=target_grid,
+            method=method,
+            variables=variables,
+            missing_value=missing_value,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
@@ -167,13 +189,40 @@ def regrid_values(
     method="linear",
     missing_value=None,
 ):
-    """Regrid NumPy-like values between supported ECMWF Gaussian grids.
+    """Regrid NumPy-like values between supported ECMWF Gaussian and regular lat/lon grids.
 
     ``axis`` identifies the horizontal dimension(s): a single packed reduced
-    dimension for O-grids, or ``(lat_axis, lon_axis)`` for regular F-grids.
+    dimension for O-grids, or ``(lat_axis, lon_axis)`` for regular F/LL grids.
     Leading dimensions are treated as independent fields and processed in
     chunks.
     """
+    if is_regular_latlon_grid(source_grid) or is_regular_latlon_grid(target_grid):
+        normalized = str(method).lower().replace("-", "_")
+        if normalized == "spectral":
+            raise ValueError(
+                "regular latitude/longitude grids use native FULLPOS horizontal "
+                "methods, not method='spectral'"
+            )
+        src_parsed = parse_grid(source_grid)
+        tgt_parsed = parse_grid(target_grid)
+        if normalized == "masked":
+            return masked_regrid_values(
+                values,
+                source_grid=src_parsed,
+                target_grid=tgt_parsed,
+                axis=axis,
+                chunk_size=chunk_size,
+                missing_value=missing_value,
+            )
+        horiz_method = "bilinear" if normalized == "linear" else method
+        return horizontal_interpolate(
+            values,
+            source_grid=src_parsed,
+            target_grid=tgt_parsed,
+            method=horiz_method,
+            axis=axis,
+            missing_value=missing_value,
+        )
     if method not in {"linear", "spectral", "masked"}:
         raise ValueError("method must be 'linear', 'spectral', or 'masked'")
     regridder = Regridder(
@@ -211,10 +260,12 @@ def spectral_interpolate(
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
-    if _parse_regular_latlon_target(target_grid) is not None:
+    if _parse_regular_latlon_target(target_grid) is not None or (
+        source_grid is not None and is_regular_latlon_grid(source_grid)
+    ):
         raise ValueError(
-            "spectral_interpolate only supports Gaussian O*/F*/N* targets; "
-            "use regrid(...) for regular latitude/longitude LL targets"
+            "spectral_interpolate only supports Gaussian O*/F*/N* grids; "
+            "use regrid(...) or horizontal_interpolate(...) for regular latitude/longitude LL grids"
         )
     return regrid(
         obj,
@@ -275,9 +326,11 @@ def spectral_interpolate_values(
     missing_value=None,
 ):
     """Interpolate NumPy-like values between Gaussian grids with ECTRANS."""
-    if _parse_regular_latlon_target(target_grid) is not None:
+    if _parse_regular_latlon_target(target_grid) is not None or (
+        source_grid is not None and is_regular_latlon_grid(source_grid)
+    ):
         raise ValueError(
-            "spectral_interpolate_values only supports Gaussian O*/F*/N* targets"
+            "spectral_interpolate_values only supports Gaussian O*/F*/N* grids"
         )
     return regrid_values(
         values,
@@ -316,6 +369,84 @@ def spectral_regrid_values(
     )
 
 
+def _detect_regular_latlon_source(obj, source_grid) -> RegularLatLonGrid | None:
+    if source_grid is not None:
+        if is_regular_latlon_grid(source_grid):
+            return parse_regular_latlon_grid(source_grid)
+        return None
+    if isinstance(obj, xr.DataArray):
+        try:
+            inferred = infer_source_grid(obj)
+        except ValueError:
+            return None
+        return inferred if isinstance(inferred, RegularLatLonGrid) else None
+    if isinstance(obj, xr.Dataset):
+        for da in obj.data_vars.values():
+            try:
+                inferred = infer_source_grid(da)
+            except ValueError:
+                continue
+            if isinstance(inferred, RegularLatLonGrid):
+                return inferred
+    return None
+
+
+def _regrid_from_regular_latlon(
+    obj,
+    *,
+    source_grid: RegularLatLonGrid,
+    target_grid,
+    method: str,
+    variables,
+    missing_value,
+    chunks: dict[str, int] | None,
+    keep_attrs: bool,
+    skip_non_horizontal: bool,
+):
+    normalized = str(method).lower().replace("-", "_")
+    if normalized == "spectral":
+        raise ValueError(
+            "regular latitude/longitude sources use native FULLPOS horizontal "
+            "methods, not method='spectral'"
+        )
+    if not isinstance(obj, (xr.DataArray, xr.Dataset)):
+        raise TypeError("obj must be an xarray DataArray or Dataset")
+    resolved_target = (
+        target_grid
+        if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid))
+        else parse_grid(target_grid)
+    )
+    if normalized == "masked":
+        out = horizontal_interpolate(
+            obj,
+            source_grid=source_grid,
+            target_grid=resolved_target,
+            method="bilinear",
+            missing_value=missing_value,
+            variables=variables,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+        if isinstance(out, xr.DataArray):
+            out.attrs["fullpos_regrid_method"] = "masked"
+        else:
+            out.attrs["fullpos_regrid_method"] = "masked"
+        return out
+    horizontal_method = "bilinear" if normalized == "linear" else method
+    return horizontal_interpolate(
+        obj,
+        source_grid=source_grid,
+        target_grid=resolved_target,
+        method=horizontal_method,
+        missing_value=missing_value,
+        variables=variables,
+        chunks=chunks,
+        keep_attrs=keep_attrs,
+        skip_non_horizontal=skip_non_horizontal,
+    )
+
+
 def _regrid_regular_latlon(
     obj,
     *,
@@ -323,21 +454,19 @@ def _regrid_regular_latlon(
     target: dict,
     method: str,
     variables,
-    ntrunc,
-    chunk_size,
-    missing_policy: str,
-    chunks: dict[str, int] | None,
-    keep_attrs: bool,
-    skip_non_horizontal: bool,
+    missing_value=None,
+    ntrunc=None,
+    chunk_size=DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
 ):
-    if method == "spectral":
+    normalized = str(method).lower().replace("-", "_")
+    if normalized == "spectral":
         raise ValueError(
             "regular latitude/longitude targets use native FULLPOS horizontal "
             "methods, not method='spectral'"
-        )
-    if method == "masked":
-        raise ValueError(
-            "regular latitude/longitude targets do not support method='masked' yet"
         )
     if not isinstance(obj, (xr.DataArray, xr.Dataset)):
         raise TypeError(
@@ -348,31 +477,39 @@ def _regrid_regular_latlon(
     latitudes = target["latitude"]
     longitudes = target["longitude"]
     target_lats, target_lons = np.meshgrid(latitudes, longitudes, indexing="ij")
-    horizontal_method = "bilinear" if str(method).lower() == "linear" else method
+    is_masked = normalized == "masked"
+    horizontal_method = "bilinear" if normalized in {"linear", "masked"} else method
     resolved_source_grid = None
     if source_grid is None:
         try:
             inferred = infer_source_grid(obj)
         except ValueError:
             inferred = None
-        resolved_source_grid = inferred if isinstance(inferred, GaussianGrid) else (
-            parse_grid(inferred) if inferred is not None else None
+        resolved_source_grid = (
+            inferred
+            if isinstance(inferred, (GaussianGrid, RegularLatLonGrid))
+            else (parse_grid(inferred) if inferred is not None else None)
         )
     else:
-        resolved_source_grid = resolve_source_grid(obj, source_grid)
-        if not isinstance(resolved_source_grid, GaussianGrid):
-            resolved_source_grid = parse_grid(resolved_source_grid)
-    obj, resolved_source_grid = _promote_source_if_regular_ll_needs_polar_coverage(
-        obj,
-        source_grid=resolved_source_grid,
-        target_latitudes=latitudes,
-        variables=variables,
-        ntrunc=ntrunc,
-        chunk_size=chunk_size,
-        missing_policy=missing_policy,
-        keep_attrs=keep_attrs,
-        skip_non_horizontal=skip_non_horizontal,
-    )
+        if is_regular_latlon_grid(source_grid):
+            resolved_source_grid = parse_regular_latlon_grid(source_grid)
+        else:
+            resolved_source_grid = resolve_source_grid(obj, source_grid)
+            if not isinstance(resolved_source_grid, (GaussianGrid, RegularLatLonGrid)):
+                resolved_source_grid = parse_grid(resolved_source_grid)
+
+    if not is_masked and isinstance(resolved_source_grid, GaussianGrid):
+        obj, resolved_source_grid = _promote_source_if_regular_ll_needs_polar_coverage(
+            obj,
+            source_grid=resolved_source_grid,
+            target_latitudes=latitudes,
+            variables=variables,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+        )
 
     out = horizontal_interpolate(
         obj,
@@ -380,20 +517,24 @@ def _regrid_regular_latlon(
         target_lats=target_lats,
         target_lons=target_lons,
         method=horizontal_method,
+        missing_value=missing_value if not is_masked else (missing_value if missing_value is not None else float("nan")),
         variables=variables,
         chunks=chunks,
         keep_attrs=keep_attrs,
         skip_non_horizontal=skip_non_horizontal,
     )
-    return _finalize_regular_latlon_output(
+    finalized = _finalize_regular_latlon_output(
         out,
         latitudes=latitudes,
         longitudes=longitudes,
         source_grid=resolved_source_grid or source_grid or "inferred",
         target_name=target["name"],
-        method=horizontal_method,
+        method="masked" if is_masked else horizontal_method,
         keep_attrs=keep_attrs,
     )
+    if is_masked:
+        finalized.attrs["fullpos_regrid_method"] = "masked"
+    return finalized
 
 
 def _promote_source_if_regular_ll_needs_polar_coverage(
@@ -408,9 +549,11 @@ def _promote_source_if_regular_ll_needs_polar_coverage(
     keep_attrs: bool,
     skip_non_horizontal: bool,
 ):
-    if source_grid is None:
+    if source_grid is None or is_regular_latlon_grid(source_grid):
         return obj, source_grid
     grid = source_grid if isinstance(source_grid, GaussianGrid) else parse_grid(source_grid)
+    if isinstance(grid, RegularLatLonGrid):
+        return obj, grid
     source_n = grid.n
     target_abs_lat = float(np.max(np.abs(target_latitudes)))
     source_abs_lat = _regular_kernel_safe_abs_lat(grid.n)
@@ -447,38 +590,15 @@ def _regular_kernel_safe_abs_lat(n: int) -> float:
 
 
 def _parse_regular_latlon_target(target_grid) -> dict | None:
-    if isinstance(target_grid, str):
-        text = target_grid.strip()
-        upper = text.upper()
-        if not upper.startswith("LL"):
-            return None
-        value = upper[2:].lstrip("_")
-        if not value:
-            raise ValueError(
-                "regular latitude/longitude target must include a resolution, "
-                "e.g. 'LL1.0'"
-            )
-        resolution = float(value)
-        lat_step = lon_step = resolution
-        name = f"LL{resolution:g}"
-    elif isinstance(target_grid, dict):
-        kind = str(target_grid.get("type", target_grid.get("grid_type", ""))).lower()
-        if kind not in {"regular_ll", "latlon", "regular_latlon"}:
-            return None
-        resolution = target_grid.get("resolution")
-        lat_step = float(target_grid.get("lat_step", resolution))
-        lon_step = float(target_grid.get("lon_step", resolution))
-        name = str(target_grid.get("name", f"LL{lat_step:g}x{lon_step:g}"))
-    else:
+    if not is_regular_latlon_grid(target_grid):
         return None
-    if lat_step <= 0.0 or lon_step <= 0.0:
-        raise ValueError("regular latitude/longitude resolution must be positive")
-    latitude = _regular_latitudes(lat_step)
-    longitude = _regular_longitudes(lon_step)
+    grid = parse_regular_latlon_grid(target_grid)
+    latitude = grid.lat_values()
+    longitude = grid.lon_values()
     return {
-        "name": name,
-        "lat_step": lat_step,
-        "lon_step": lon_step,
+        "name": grid.name,
+        "lat_step": grid.lat_step,
+        "lon_step": grid.lon_step,
         "latitude": latitude,
         "longitude": longitude,
     }

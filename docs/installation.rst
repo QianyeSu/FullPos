@@ -1,78 +1,99 @@
 Installation
 ============
 
-Development Environment
------------------------
+Standalone Pure-Rust Backend (v0.2.0a0)
+---------------------------------------
 
-Install the package in an environment with a working C/Fortran toolchain and
-the required native FIAT/ECTRANS runtime libraries:
+``fullpos`` compiles to a single standalone Python extension module
+(``fullpos._fullpos_rs``) built with Rust, PyO3, and ``maturin``. It requires
+**zero** external Fortran, C, FIAT, ``ecTrans``, OpenBLAS, MSYS2, or
+``skyborn-*`` runtime libraries on Linux, macOS, or Windows.
 
-.. code-block:: powershell
+Standard Install from Source
+----------------------------
 
-   python -m pip install -e . --no-build-isolation
+Ensure a recent Rust toolchain (``rustc >= 1.80``, tested with ``rustc 1.100.1``)
+and ``maturin`` are available, then build and install:
 
-For documentation builds:
+.. code-block:: bash
 
-.. code-block:: powershell
+   python -m pip install maturin
+   maturin develop --release
 
-   python -m pip install -e .[docs] --no-build-isolation
+Or build a standalone wheel:
 
-Native Dependency Prefix
-------------------------
+.. code-block:: bash
 
-FullPos expects FIAT and ECTRANS runtime libraries to be available. The default
-development prefix is:
+   maturin build --release --out dist
+   python -m pip install --no-deps --force-reinstall dist/fullpos-*.whl
 
-.. code-block:: text
+Optional Extras
+---------------
 
-   extern/fullpos/local
+.. code-block:: bash
 
-At build time, a different native installation can be selected with the Meson
-option ``fullpos_native_prefix``:
+   python -m pip install -e ".[grib]" --no-build-isolation   # cfgrib + eccodes
+   python -m pip install -e ".[io]"   --no-build-isolation   # netCDF4 + h5netcdf
+   python -m pip install -e ".[docs]" --no-build-isolation   # Sphinx docs
+   python -m pip install -e ".[dev]"  --no-build-isolation   # pytest + maturin
 
-.. code-block:: powershell
+Local macOS Zero-SSD-TBW RAM-Disk Build
+---------------------------------------
 
-   python -m pip install -e . --no-build-isolation --no-deps --config-settings=setup-args="-Dfullpos_native_prefix=<path-to-native-prefix>"
+On macOS machines with unified memory, route ``CARGO_TARGET_DIR`` and ``TMPDIR``
+through ``tools/with_ramdisk.sh`` (mounted APFS RAM disk
+``/Volumes/CargoRAM/fullpos-target``) so local Cargo builds never write a
+``target/`` directory to SSD:
 
-At runtime, ``FULLPOS_NATIVE_PREFIX`` can override the configured prefix for
-diagnostics and local testing.
+.. code-block:: bash
 
-Wheel builds copy the FIAT/ECTRANS shared libraries from the selected prefix
-into ``fullpos/_native`` by default. This avoids depending on a source-tree
-``extern/fullpos/local`` path after installation. Use the Meson option
-``-Dfullpos_bundle_native_runtime=false`` for local builds that intentionally
-keep all native runtime libraries external.
+   CARGO_INCREMENTAL=0 RUSTFLAGS="-D warnings" \
+     ./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude fullpos-py
 
-Native Libraries
-----------------
+   PYO3_PYTHON="$(which python3)" CARGO_INCREMENTAL=0 RUSTFLAGS="-D warnings" \
+     ./tools/with_ramdisk.sh cargo check --profile fast-test --workspace
 
-On Windows, ``.dll`` files are dynamic libraries. The
-``_ectrans.cp312-win_amd64.pyd`` file is also a dynamic library, but it is a
-Python extension module imported directly by Python.
+HPC / CentOS 7 (glibc 2.17) Compute-Node Build
+----------------------------------------------
 
-On Linux, native shared libraries usually use ``.so``. On macOS, they usually
-use ``.dylib``.
+Prebuilt Linux CI wheels target ``manylinux2014`` (glibc 2.17 / CentOS 7
+compatible). For air-gapped or institutional HPC clusters such as
+``gdou_sugon``:
 
-FIAT and ECTRANS are bundled into wheels under ``fullpos/_native``. External
-toolchain dependencies such as OpenBLAS and gfortran are handled by the platform
-wheel repair tools: ``auditwheel`` on Linux, ``delocate`` on macOS, and
-``delvewheel`` on Windows. Editable source installs can still use external
-dependency mode through ``FULLPOS_NATIVE_PREFIX`` and the shell loader path.
+1. Sync local sources and an optional vendored crate bundle from macOS (ordinary
+   non-root SSH alias, zero proxy):
+
+   .. code-block:: bash
+
+      ./tools/sync_to_sugon.sh --vendor
+
+2. Build and verify strictly on a **compute node** (never on login/admin nodes)
+   into an isolated staging venv using ``tools/pbs_build_test.pbs`` (with
+   ``FULLPOS_RUN_PYTEST=1`` for full ``pytest --noconftest`` verification):
+
+   .. code-block:: bash
+
+      qsub -v FULLPOS_RUN_PYTEST=1 tools/pbs_build_test.pbs
 
 Runtime Diagnostics
 -------------------
 
-Use the doctor command to check whether the native backend can be imported:
+Verify the installed extension and runtime status:
 
-.. code-block:: powershell
+.. code-block:: bash
 
    python tools/doctor.py
 
-The same information is available from Python:
+Or from Python:
 
 .. code-block:: python
 
    from fullpos import backend_info, doctor
 
    print(backend_info())
-   doctor()
+   report = doctor()
+   assert report["ok"], report
+
+Expected fields in ``backend_info()`` include ``backend == "rust"``,
+``standalone == True``, ``openifs_cycle == "CY49R1"``, and
+``phase == "pure-rust-cy49r1"``.

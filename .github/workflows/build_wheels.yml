@@ -2,7 +2,7 @@ name: Build wheels
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, pure-rust-cy49r1]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -15,165 +15,204 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build_wheels:
-    name: ${{ matrix.python }}-${{ matrix.buildplat[1] }}
-    runs-on: ${{ matrix.buildplat[0] }}
+  rust_tests:
+    name: Rust release tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        buildplat:
-          - [ubuntu-latest, manylinux_x86_64]
-          - [ubuntu-latest, manylinux2014_x86_64]
-          - [macos-15-intel, macosx_x86_64, "15.0"]
-          - [macos-14, macosx_arm64, "14.0"]
-          - [windows-2022, win_amd64]
-        python: ["cp39", "cp310", "cp311", "cp312", "cp313", "cp314"]
-
+        os: [ubuntu-latest, macos-14, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup macOS toolchain
-        if: startsWith(matrix.buildplat[0], 'macos')
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Pure-Rust workspace tests (release, -D warnings)
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --release --workspace --exclude fullpos-py
+
+  build_linux:
+    name: Linux wheel (${{ matrix.target }}, manylinux2014)
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runs_on: ubuntu-latest
+          - target: aarch64
+            runs_on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Build standalone manylinux2014 wheels (glibc 2.17 / CentOS 7 compatible)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --find-interpreter
+          manylinux: "2014"
+
+      - name: Setup Python 3.12 for wheel verification
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Verify wheel import, zero external Fortran/BLAS deps, and pytest
         shell: bash
         run: |
-          set -euxo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          brew list gcc >/dev/null 2>&1 || brew install gcc
-          brew list openblas >/dev/null 2>&1 || brew install openblas
-          brew list cmake >/dev/null 2>&1 || brew install cmake
-          brew list ninja >/dev/null 2>&1 || brew install ninja
-          python3 -m pip install --user --break-system-packages --upgrade delocate
-          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          python -m venv .verify-venv
+          .verify-venv/bin/python -m pip install --upgrade pip
+          .verify-venv/bin/python -m pip install numpy xarray pytest
+          WHEEL="$(ls -1 dist/fullpos-*-cp312-*.whl | head -n 1)"
+          echo "Verifying wheel: ${WHEEL}"
+          .verify-venv/bin/python -m pip install --no-deps --force-reinstall "${WHEEL}"
+          .verify-venv/bin/python -B -c "
+          import pathlib, subprocess, fullpos
+          import fullpos._fullpos_rs as rs
+          info = rs.backend_info()
+          print('backend_info:', info)
+          assert info['backend'] == 'rust', info
+          assert info['standalone'] is True, info
+          so_path = pathlib.Path(rs.__file__)
+          ldd_out = subprocess.check_output(['ldd', str(so_path)], text=True)
+          print(ldd_out)
+          for forbidden in ('libgfortran', 'libopenblas', 'libtrans', 'libfiat'):
+              assert forbidden not in ldd_out, f'unexpected external runtime dependency: {forbidden}'
+          "
+          .verify-venv/bin/python -B -m pytest --noconftest -q tests/
 
-          GCC_PREFIX="$(brew --prefix gcc)"
-          GCC_BIN_DIR="${GCC_PREFIX}/bin"
-          C_BIN="$(compgen -G "${GCC_BIN_DIR}/gcc-[0-9]*" | sort -V | tail -1)"
-          CXX_BIN="$(compgen -G "${GCC_BIN_DIR}/g++-[0-9]*" | sort -V | tail -1)"
-          F_BIN="$(compgen -G "${GCC_BIN_DIR}/gfortran-[0-9]*" | sort -V | tail -1)"
-
-          test -n "${C_BIN}"
-          test -n "${CXX_BIN}"
-          test -n "${F_BIN}"
-
-          echo "${GCC_BIN_DIR}" >> "$GITHUB_PATH"
-          echo "MACOS_CC=${C_BIN}" >> "$GITHUB_ENV"
-          echo "MACOS_CXX=${CXX_BIN}" >> "$GITHUB_ENV"
-          echo "MACOS_FC=${F_BIN}" >> "$GITHUB_ENV"
-          echo "OPENBLAS_PREFIX=$(brew --prefix openblas)" >> "$GITHUB_ENV"
-
-      - name: Setup Windows MSYS2
-        if: matrix.buildplat[1] == 'win_amd64'
-        uses: msys2/setup-msys2@v2
-        with:
-          update: true
-          install: >-
-            git
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-gcc-fortran
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-openblas
-            mingw-w64-x86_64-pkgconf
-
-      - name: Setup Windows compiler paths
-        if: matrix.buildplat[1] == 'win_amd64'
-        shell: pwsh
-        run: |
-          function Resolve-MsysTool([string]$name) {
-            $candidates = @(
-              (Join-Path $env:RUNNER_TEMP "msys64\mingw64\bin\$name.exe"),
-              "D:\a\_temp\msys64\mingw64\bin\$name.exe",
-              "C:\msys64\mingw64\bin\$name.exe"
-            )
-            foreach ($candidate in $candidates) {
-              if (Test-Path $candidate) {
-                return (Resolve-Path $candidate).Path
-              }
-            }
-            $command = Get-Command "$name.exe" -ErrorAction SilentlyContinue |
-              Where-Object { $_.Source -like '*mingw64\bin\*' } |
-              Select-Object -First 1
-            if ($command) {
-              return $command.Source
-            }
-            throw "Could not resolve MSYS2 tool: $name.exe"
-          }
-
-          $gcc = Resolve-MsysTool "gcc"
-          $gxx = Resolve-MsysTool "g++"
-          $gfortran = Resolve-MsysTool "gfortran"
-          $pkgConfig = Resolve-MsysTool "pkg-config"
-          $mingwBin = Split-Path $gcc -Parent
-          $mingwPrefix = Split-Path $mingwBin -Parent
-
-          $mingwBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "MSYS2_BIN=$($mingwBin -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "MSYS2_PREFIX=$($mingwPrefix -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "MSYS2_CC=$($gcc -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "MSYS2_CXX=$($gxx -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "MSYS2_FC=$($gfortran -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "MSYS2_PKG_CONFIG=$($pkgConfig -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          python -m pip install --upgrade delvewheel
-
-      - name: Build wheels (Linux)
-        if: startsWith(matrix.buildplat[1], 'manylinux')
-        uses: pypa/cibuildwheel@v3.4.1
-        with:
-          output-dir: wheelhouse
-        env:
-          CIBW_BUILD: ${{ matrix.python }}-${{ matrix.buildplat[1] == 'manylinux2014_x86_64' && 'manylinux_x86_64' || matrix.buildplat[1] }}
-          CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.buildplat[1] == 'manylinux2014_x86_64' && 'manylinux2014' || 'manylinux_2_28' }}
-          CIBW_SKIP: "*-musllinux* *-win32"
-          CIBW_BEFORE_BUILD_LINUX: >
-            (dnf install -y gcc-gfortran cmake ninja-build openblas-devel git ||
-            yum install -y gcc-gfortran cmake ninja-build openblas-devel git) &&
-            python -m pip install meson ninja cmake &&
-            python {project}/tools/build_native_prefix.py --fetch-ecbuild --clean
-          CIBW_ENVIRONMENT_LINUX: FC=gfortran F77=gfortran F90=gfortran CC=gcc CXX=g++
-          CIBW_CONFIG_SETTINGS: setup-args=-Dfullpos_bundle_native_runtime=true
-          CIBW_TEST_COMMAND: python -c "from fullpos import doctor; report = doctor(); assert report['ok'], report; print('FullPos native doctor PASS')"
-          CIBW_BUILD_VERBOSITY: 1
-
-      - name: Build wheels (macOS)
-        if: startsWith(matrix.buildplat[0], 'macos')
-        uses: pypa/cibuildwheel@v3.4.1
-        with:
-          output-dir: wheelhouse
-        env:
-          CIBW_BUILD: ${{ matrix.python }}-${{ matrix.buildplat[1] }}
-          CIBW_SKIP: "*-musllinux* *-win32"
-          CIBW_BEFORE_BUILD_MACOS: >
-            python -m pip install meson ninja cmake &&
-            python {project}/tools/build_native_prefix.py --fetch-ecbuild --clean
-          CIBW_ENVIRONMENT_MACOS: FC=${{ env.MACOS_FC }} F77=${{ env.MACOS_FC }} F90=${{ env.MACOS_FC }} CC=${{ env.MACOS_CC }} CXX=${{ env.MACOS_CXX }} MACOSX_DEPLOYMENT_TARGET=${{ matrix.buildplat[2] }} CMAKE_PREFIX_PATH=${{ env.OPENBLAS_PREFIX }} LDFLAGS=-L${{ env.OPENBLAS_PREFIX }}/lib CPPFLAGS=-I${{ env.OPENBLAS_PREFIX }}/include PKG_CONFIG_PATH=${{ env.OPENBLAS_PREFIX }}/lib/pkgconfig
-          CIBW_CONFIG_SETTINGS: setup-args=-Dfullpos_bundle_native_runtime=true
-          CIBW_REPAIR_WHEEL_COMMAND_MACOS: delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v {wheel}
-          CIBW_TEST_COMMAND: python -c "from fullpos import doctor; report = doctor(); assert report['ok'], report; print('FullPos native doctor PASS')"
-          CIBW_BUILD_VERBOSITY: 1
-
-      - name: Build wheels (Windows)
-        if: matrix.buildplat[1] == 'win_amd64'
-        uses: pypa/cibuildwheel@v3.4.1
-        with:
-          output-dir: wheelhouse
-        env:
-          CIBW_BUILD: ${{ matrix.python }}-${{ matrix.buildplat[1] }}
-          CIBW_SKIP: "*-win32 *-musllinux*"
-          CIBW_BEFORE_BUILD_WINDOWS: >
-            python -m pip install meson ninja cmake &&
-            python {project}\tools\build_native_prefix.py --fetch-ecbuild --clean
-          CIBW_ENVIRONMENT_WINDOWS: CC=${{ env.MSYS2_CC }} CXX=${{ env.MSYS2_CXX }} FC=${{ env.MSYS2_FC }} F77=${{ env.MSYS2_FC }} F90=${{ env.MSYS2_FC }} PKG_CONFIG=${{ env.MSYS2_PKG_CONFIG }} CMAKE_PREFIX_PATH=${{ env.MSYS2_PREFIX }}
-          CIBW_CONFIG_SETTINGS: setup-args=-Dfullpos_bundle_native_runtime=true
-          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: delvewheel repair --add-path "${{ github.workspace }}\\extern\\fullpos\\local\\bin;${{ env.MSYS2_BIN }}" -w {dest_dir} {wheel}
-          CIBW_TEST_COMMAND: python -c "from fullpos import doctor; report = doctor(); assert report['ok'], report; print('FullPos native doctor PASS')"
-          CIBW_BUILD_VERBOSITY: 1
-
-      - name: Upload wheels
+      - name: Upload Linux wheels
         uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ matrix.python }}-${{ matrix.buildplat[1] }}
-          path: wheelhouse/*.whl
+          name: wheels-linux-${{ matrix.target }}
+          path: dist/*.whl
+
+  build_macos:
+    name: macOS wheel (${{ matrix.target }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runs_on: macos-14
+            deployment_target: "14.0"
+          - target: x86_64-apple-darwin
+            runs_on: macos-15-intel
+            deployment_target: "15.0"
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build standalone macOS wheel
+        uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -i python
+
+      - name: Verify wheel import, zero external Fortran/BLAS deps, and pytest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .verify-venv
+          .verify-venv/bin/python -m pip install --upgrade pip
+          .verify-venv/bin/python -m pip install numpy xarray pytest
+          WHEEL="$(ls -1 dist/fullpos-*.whl | head -n 1)"
+          echo "Verifying wheel: ${WHEEL}"
+          .verify-venv/bin/python -m pip install --no-deps --force-reinstall "${WHEEL}"
+          .verify-venv/bin/python -B -c "
+          import pathlib, subprocess
+          import fullpos._fullpos_rs as rs
+          info = rs.backend_info()
+          print('backend_info:', info)
+          assert info['backend'] == 'rust', info
+          assert info['standalone'] is True, info
+          so_path = pathlib.Path(rs.__file__)
+          otool_out = subprocess.check_output(['otool', '-L', str(so_path)], text=True)
+          print(otool_out)
+          for forbidden in ('libgfortran', 'libopenblas', 'libtrans', 'libfiat'):
+              assert forbidden not in otool_out, f'unexpected external runtime dependency: {forbidden}'
+          "
+          .verify-venv/bin/python -B -m pytest --noconftest -q tests/
+
+      - name: Upload macOS wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-${{ matrix.target }}-py${{ matrix.python }}
+          path: dist/*.whl
+
+  build_windows:
+    name: Windows wheel (x64, py${{ matrix.python }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build standalone Windows wheel (zero MSYS2/gfortran/OpenBLAS)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-pc-windows-msvc
+          args: --release --out dist -i python
+
+      - name: Verify wheel import and pytest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m venv .verify-venv
+          .\.verify-venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.verify-venv\Scripts\python.exe -m pip install numpy xarray pytest
+          $wheel = (Get-ChildItem dist\fullpos-*.whl | Select-Object -First 1).FullName
+          Write-Host "Verifying wheel: $wheel"
+          .\.verify-venv\Scripts\python.exe -m pip install --no-deps --force-reinstall $wheel
+          .\.verify-venv\Scripts\python.exe -B -c "import fullpos._fullpos_rs as rs; info = rs.backend_info(); print('backend_info:', info); assert info['backend'] == 'rust' and info['standalone'] is True"
+          .\.verify-venv\Scripts\python.exe -B -m pytest --noconftest -q tests/
+
+      - name: Upload Windows wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-windows-x64-py${{ matrix.python }}
+          path: dist/*.whl
 
   build_sdist:
     name: Build sdist
@@ -182,24 +221,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
+      - name: Build source distribution via maturin
+        uses: PyO3/maturin-action@v1
         with:
-          python-version: "3.12"
+          command: sdist
+          args: --out dist
 
-      - name: Install sdist compiler
+      - name: Verify sdist excludes extern/ and legacy/
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gfortran
-
-      - name: Build sdist
-        run: |
-          export CC=gcc
-          export FC=gfortran
-          export F77=gfortran
-          export F90=gfortran
-          python -m pip install --upgrade pip build
-          python -m build --sdist
+          set -euo pipefail
+          SDIST="$(ls -1 dist/fullpos-*.tar.gz | head -n 1)"
+          echo "Verifying sdist: ${SDIST}"
+          if tar -tzf "${SDIST}" | grep -E '/(extern|legacy)/' | head -n 5; then
+            echo "ERROR: sdist must exclude extern/ and legacy/" >&2
+            exit 1
+          fi
+          echo "SDIST_CLEAN_OK"
 
       - name: Upload sdist
         uses: actions/upload-artifact@v7

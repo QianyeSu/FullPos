@@ -10,14 +10,19 @@
 use fullpos_core::FullposError;
 use fullpos_horizontal::{
     fpavg_kernel as rs_fpavg_kernel, fpint12_kernel as rs_fpint12_kernel,
-    fpint4_kernel as rs_fpint4_kernel, fpnear_kernel as rs_fpnear_kernel,
-    horizontal_halo_kernel_batch_for_grid, horizontal_halo_kernel_for_grid,
-    horizontal_regular_kernel_batch_field_major_for_grid, horizontal_regular_kernel_batch_for_grid,
-    horizontal_regular_kernel_for_grid, Fpint12Inputs, Fpint4Inputs, HaloKernelInputs,
-    InterpolationMethod, MonotonicMode, SourceRowGrid,
+    fpint4_kernel as rs_fpint4_kernel, fpint4x_kernel as rs_fpint4x_kernel,
+    fpnear_kernel as rs_fpnear_kernel, horizontal_halo_kernel_batch_for_grid,
+    horizontal_halo_kernel_for_grid, horizontal_masked_kernel_batch_field_major_for_grid,
+    horizontal_masked_kernel_for_grid, horizontal_regular_kernel_batch_field_major_for_grid,
+    horizontal_regular_kernel_batch_for_grid, horizontal_regular_kernel_for_grid, Fpint12Inputs,
+    Fpint4Inputs, Fpint4xInputs, HaloKernelInputs, InterpolationMethod, MaskedApplyOptions,
+    MonotonicMode, SourceRowGrid,
 };
 use numpy::ndarray::{Array2, ShapeBuilder};
-use numpy::{Element, IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    Element, IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -1088,10 +1093,601 @@ fn horizontal_halo_kernel_batch<'py>(
     }
 }
 
-/// Register all 9 horizontal interpolation functions onto `fullpos._fullpos_rs`.
+/// Borrow a 3D NumPy array in Fortran column-major flat layout (`[k * d0 * d1 + j * d0 + i]`)
+/// with zero copy when already Fortran-contiguous.
+enum Borrowed3DFortran<'py, T: Element> {
+    ZeroCopy {
+        arr: PyReadonlyArray3<'py, T>,
+        shape: (usize, usize, usize),
+    },
+    Owned {
+        data: Vec<T>,
+        shape: (usize, usize, usize),
+    },
+}
+
+impl<'py, T: Element + Copy> Borrowed3DFortran<'py, T> {
+    fn shape(&self) -> (usize, usize, usize) {
+        match self {
+            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => *shape,
+        }
+    }
+
+    fn as_col_major_slice(&self) -> &[T] {
+        match self {
+            Self::ZeroCopy { arr, .. } => arr
+                .as_slice()
+                .expect("ZeroCopy 3D Fortran variant verified F-contiguous"),
+            Self::Owned { data, .. } => data.as_slice(),
+        }
+    }
+}
+
+fn borrow_3d_fortran<'py, T: Element + Copy>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    dtype_name: &str,
+) -> PyResult<Borrowed3DFortran<'py, T>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'py, T>>() {
+        let s = arr.shape();
+        let shape = (s[0], s[1], s[2]);
+        if arr.is_fortran_contiguous() && arr.as_slice().is_ok() {
+            return Ok(Borrowed3DFortran::ZeroCopy { arr, shape });
+        }
+        let view = arr.as_array();
+        let mut data = Vec::with_capacity(shape.0 * shape.1 * shape.2);
+        for k in 0..shape.2 {
+            for j in 0..shape.1 {
+                for i in 0..shape.0 {
+                    data.push(view[(i, j, k)]);
+                }
+            }
+        }
+        return Ok(Borrowed3DFortran::Owned { data, shape });
+    }
+    let np = py.import("numpy")?;
+    let coerced = np.call_method1("asfortranarray", (obj, dtype_name))?;
+    let ndim: usize = coerced.getattr("ndim")?.extract()?;
+    if ndim != 3 {
+        return Err(PyValueError::new_err(format!(
+            "expected array with 3..3 dimensions, got {ndim}"
+        )));
+    }
+    let arr = coerced.extract::<PyReadonlyArray3<'py, T>>()?;
+    let s = arr.shape();
+    let shape = (s[0], s[1], s[2]);
+    if arr.is_fortran_contiguous() && arr.as_slice().is_ok() {
+        Ok(Borrowed3DFortran::ZeroCopy { arr, shape })
+    } else {
+        let view = arr.as_array();
+        let mut data = Vec::with_capacity(shape.0 * shape.1 * shape.2);
+        for k in 0..shape.2 {
+            for j in 0..shape.1 {
+                for i in 0..shape.0 {
+                    data.push(view[(i, j, k)]);
+                }
+            }
+        }
+        Ok(Borrowed3DFortran::Owned { data, shape })
+    }
+}
+
+/// Borrow an optional 1D or 2D C-contiguous boolean mask with zero copy when already `bool`.
+enum BorrowedBoolMask<'py> {
+    ZeroCopy1D(PyReadonlyArray1<'py, bool>),
+    ZeroCopy2D(PyReadonlyArray2<'py, bool>),
+    Owned(Vec<bool>),
+}
+
+impl<'py> BorrowedBoolMask<'py> {
+    fn as_slice(&self) -> &[bool] {
+        match self {
+            Self::ZeroCopy1D(arr) => arr
+                .as_slice()
+                .expect("ZeroCopy1D bool mask verified C-contiguous"),
+            Self::ZeroCopy2D(arr) => arr
+                .as_slice()
+                .expect("ZeroCopy2D bool mask verified C-contiguous"),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn borrow_optional_bool_mask_1d<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    expected_len: usize,
+    name: &str,
+) -> PyResult<Option<BorrowedBoolMask<'py>>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    if let Ok(arr) = val.extract::<PyReadonlyArray1<'py, bool>>() {
+        if arr.len() != expected_len {
+            return Err(PyValueError::new_err(format!(
+                "{name} must have length {expected_len}, got {}",
+                arr.len()
+            )));
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok(Some(BorrowedBoolMask::ZeroCopy1D(arr)));
+        }
+        return Ok(Some(BorrowedBoolMask::Owned(
+            arr.as_array().iter().copied().collect(),
+        )));
+    }
+    let np = py.import("numpy")?;
+    let coerced = np.call_method1("ascontiguousarray", (val, "bool"))?;
+    let flat = coerced.call_method1("reshape", (-1_i32,))?;
+    let arr = flat.extract::<PyReadonlyArray1<'py, bool>>()?;
+    if arr.len() != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have length {expected_len}, got {}",
+            arr.len()
+        )));
+    }
+    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        Ok(Some(BorrowedBoolMask::ZeroCopy1D(arr)))
+    } else {
+        Ok(Some(BorrowedBoolMask::Owned(
+            arr.as_array().iter().copied().collect(),
+        )))
+    }
+}
+
+fn borrow_optional_bool_mask_batch<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    nfields: usize,
+    nsrc: usize,
+) -> PyResult<Option<BorrowedBoolMask<'py>>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    // 1D shared mask across all fields
+    if let Ok(arr) = val.extract::<PyReadonlyArray1<'py, bool>>() {
+        if arr.len() != nsrc {
+            return Err(PyValueError::new_err(format!(
+                "1D source_mask must have length {nsrc}, got {}",
+                arr.len()
+            )));
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok(Some(BorrowedBoolMask::ZeroCopy1D(arr)));
+        }
+        return Ok(Some(BorrowedBoolMask::Owned(
+            arr.as_array().iter().copied().collect(),
+        )));
+    }
+    // 2D per-field C-contiguous mask (nfields, nsrc)
+    if let Ok(arr) = val.extract::<PyReadonlyArray2<'py, bool>>() {
+        let s = arr.shape();
+        if s[0] != nfields || s[1] != nsrc {
+            return Err(PyValueError::new_err(format!(
+                "2D source_mask must have shape ({nfields}, {nsrc}), got ({}, {})",
+                s[0], s[1]
+            )));
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok(Some(BorrowedBoolMask::ZeroCopy2D(arr)));
+        }
+        let view = arr.as_array();
+        let mut data = Vec::with_capacity(nfields * nsrc);
+        for r in 0..nfields {
+            for c in 0..nsrc {
+                data.push(view[(r, c)]);
+            }
+        }
+        return Ok(Some(BorrowedBoolMask::Owned(data)));
+    }
+    // Coerce arbitrary truthy array/list via NumPy
+    let np = py.import("numpy")?;
+    let coerced = np.call_method1("ascontiguousarray", (val, "bool"))?;
+    let ndim: usize = coerced.getattr("ndim")?.extract()?;
+    if ndim == 1 {
+        let arr = coerced.extract::<PyReadonlyArray1<'py, bool>>()?;
+        if arr.len() != nsrc {
+            return Err(PyValueError::new_err(format!(
+                "1D source_mask must have length {nsrc}, got {}",
+                arr.len()
+            )));
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            Ok(Some(BorrowedBoolMask::ZeroCopy1D(arr)))
+        } else {
+            Ok(Some(BorrowedBoolMask::Owned(
+                arr.as_array().iter().copied().collect(),
+            )))
+        }
+    } else if ndim == 2 {
+        let arr = coerced.extract::<PyReadonlyArray2<'py, bool>>()?;
+        let s = arr.shape();
+        if s[0] != nfields || s[1] != nsrc {
+            return Err(PyValueError::new_err(format!(
+                "2D source_mask must have shape ({nfields}, {nsrc}), got ({}, {})",
+                s[0], s[1]
+            )));
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            Ok(Some(BorrowedBoolMask::ZeroCopy2D(arr)))
+        } else {
+            let view = arr.as_array();
+            let mut data = Vec::with_capacity(nfields * nsrc);
+            for r in 0..nfields {
+                for c in 0..nsrc {
+                    data.push(view[(r, c)]);
+                }
+            }
+            Ok(Some(BorrowedBoolMask::Owned(data)))
+        }
+    } else {
+        Err(PyValueError::new_err(format!(
+            "source_mask must be 1D ({nsrc},) or 2D ({nfields}, {nsrc}), got {ndim}D"
+        )))
+    }
+}
+
+/// Dispatch low-level OpenIFS `FPINT4X` for `f32` or `f64`.
+fn run_fpint4x_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    dtype_name: &str,
+    pbuf_obj: &Bound<'py, PyAny>,
+    kl0: &Borrowed2DFortran<'py, i32>,
+    pwxx_obj: &Bound<'py, PyAny>,
+    kpsl: &[i32; 16],
+    ldmask: &[i32],
+    pundef: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let pbuf = borrow_1d::<T>(py, pbuf_obj, dtype_name)?;
+    let pwxx = borrow_3d_fortran::<T>(py, pwxx_obj, dtype_name)?;
+
+    let (kfproma, kfprow) = kl0.shape();
+    let kfields = ldmask.len();
+    if kfprow < 3 || pwxx.shape() != (kfproma, 4, 16) || kfields == 0 {
+        return Err(PyValueError::new_err(
+            "inconsistent FPINT4X kernel array dimensions",
+        ));
+    }
+    if pbuf.as_slice().len() % kfields != 0 {
+        return Err(PyValueError::new_err(
+            "pbuf size must be divisible by ldmask size for FPINT4X",
+        ));
+    }
+
+    let pbuf_s = pbuf.as_slice();
+    let kl0_s = kl0.as_col_major_slice();
+    let pwxx_s = pwxx.as_col_major_slice();
+    let pundef_t = T::from_f64(pundef);
+
+    let out = py
+        .detach(move || {
+            let inputs = Fpint4xInputs {
+                pbuf: pbuf_s,
+                kl0: kl0_s,
+                kfproma,
+                kfprow,
+                kfldbuf: kfields,
+                pwxx: pwxx_s,
+                kpsl,
+                ldmask,
+                pundef: pundef_t,
+            };
+            rs_fpint4x_kernel(&inputs)
+        })
+        .map_err(error_to_py)?;
+
+    into_fortran_pyarray2(py, out, kfproma, kfields)
+}
+
+/// Call the OpenIFS/FULLPOS `FPINT4X` missing-value-aware 4-point interpolation kernel.
+#[pyfunction]
+#[pyo3(signature = (pbuf, kl0, pwxx, kpsl, ldmask, pundef=1.0e20))]
+fn fpint4x_kernel<'py>(
+    py: Python<'py>,
+    pbuf: &Bound<'py, PyAny>,
+    kl0: &Bound<'py, PyAny>,
+    pwxx: &Bound<'py, PyAny>,
+    kpsl: &Bound<'py, PyAny>,
+    ldmask: &Bound<'py, PyAny>,
+    pundef: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "int32")?;
+    let ldmask_b = borrow_1d::<i32>(py, ldmask, "int32")?;
+
+    let np = py.import("numpy")?;
+    let kpsl_f = np.call_method1("asfortranarray", (kpsl, "int32"))?;
+    let kpsl_flat = kpsl_f.call_method1("ravel", ("F",))?;
+    let kpsl_b = borrow_1d::<i32>(py, &kpsl_flat, "int32")?;
+    let kpsl_slice = kpsl_b.as_slice();
+    if kpsl_slice.len() != 16 {
+        return Err(PyValueError::new_err(format!(
+            "kpsl must contain exactly 16 entries, got {}",
+            kpsl_slice.len()
+        )));
+    }
+    let mut kpsl_arr = [0_i32; 16];
+    kpsl_arr.copy_from_slice(kpsl_slice);
+
+    if is_f32_array(pbuf, 1) {
+        run_fpint4x_typed::<f32>(
+            py,
+            "float32",
+            pbuf,
+            &kl0_b,
+            pwxx,
+            &kpsl_arr,
+            ldmask_b.as_slice(),
+            pundef,
+        )
+    } else {
+        run_fpint4x_typed::<f64>(
+            py,
+            "float64",
+            pbuf,
+            &kl0_b,
+            pwxx,
+            &kpsl_arr,
+            ldmask_b.as_slice(),
+            pundef,
+        )
+    }
+}
+
+fn parse_masked_options(
+    method: &str,
+    monotonic: Option<&Bound<'_, PyAny>>,
+    kslwide: i32,
+    fallback_radius: i32,
+) -> PyResult<(InterpolationMethod, MonotonicMode, usize, usize)> {
+    let parsed_method = InterpolationMethod::parse_any(method).map_err(error_to_py)?;
+    let mono = MonotonicMode::from(extract_truthy(monotonic, false)?);
+    if mono == MonotonicMode::Clamp4Point && parsed_method != InterpolationMethod::Quadratic12 {
+        return Err(error_to_py(FullposError::InvalidArgument(
+            "monotonic=True is only supported with method='quadratic12'".to_string(),
+        )));
+    }
+    if matches!(
+        parsed_method,
+        InterpolationMethod::Nearest | InterpolationMethod::Average
+    ) && kslwide <= 0
+    {
+        return Err(error_to_py(FullposError::InvalidArgument(
+            "kslwide must be positive".to_string(),
+        )));
+    }
+    if fallback_radius < 0 {
+        return Err(error_to_py(FullposError::InvalidArgument(
+            "fallback_radius must be non-negative".to_string(),
+        )));
+    }
+    let eff_kslw = if kslwide > 0 { kslwide as usize } else { 1 };
+    Ok((parsed_method, mono, eff_kslw, fallback_radius as usize))
+}
+
+/// Call authentic OpenIFS CY49R1 mask-aware horizontal interpolation (`SUHOWLSM` / `FPINT4X` /
+/// `FPAVG` / `FPNEAR` with `SLEXTPOL` poles and optional nearest-valid fallback) for a single field.
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    nloen,
+    source_lats,
+    target_lats,
+    target_lons,
+    method="bilinear",
+    monotonic=None,
+    kslwide=1,
+    source_mask=None,
+    target_mask=None,
+    missing_value=None,
+    fallback_radius=0,
+    fill_value=f64::NAN
+))]
+#[allow(clippy::too_many_arguments)]
+fn horizontal_masked_regular_kernel<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    nloen: &Bound<'py, PyAny>,
+    source_lats: &Bound<'py, PyAny>,
+    target_lats: &Bound<'py, PyAny>,
+    target_lons: &Bound<'py, PyAny>,
+    method: &str,
+    monotonic: Option<&Bound<'py, PyAny>>,
+    kslwide: i32,
+    source_mask: Option<&Bound<'py, PyAny>>,
+    target_mask: Option<&Bound<'py, PyAny>>,
+    missing_value: Option<f64>,
+    fallback_radius: i32,
+    fill_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (parsed_method, mono, kslw, fb_rad) =
+        parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
+    let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
+        parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
+    let src_lats = src_lats_b.as_slice();
+    let tgt_lats = tgt_lats_b.as_slice();
+    let tgt_lons = tgt_lons_b.as_slice();
+
+    let src_mask_b = borrow_optional_bool_mask_1d(py, source_mask, grid.npoints, "source_mask")?;
+    let tgt_mask_b =
+        borrow_optional_bool_mask_1d(py, target_mask, tgt_lats.len(), "target_mask")?;
+    let opts = MaskedApplyOptions {
+        source_mask: src_mask_b.as_ref().map(|m| m.as_slice()),
+        target_mask: tgt_mask_b.as_ref().map(|m| m.as_slice()),
+        missing_value,
+        fallback_radius: fb_rad,
+        fill_value,
+    };
+
+    if is_f32_array(values, 1) {
+        let vals_b = borrow_1d::<f32>(py, values, "float32")?;
+        let vals = vals_b.as_slice();
+        let out = py
+            .detach(move || {
+                horizontal_masked_kernel_for_grid(
+                    vals,
+                    grid,
+                    src_lats,
+                    tgt_lats,
+                    tgt_lons,
+                    parsed_method,
+                    mono,
+                    kslw,
+                    opts,
+                )
+            })
+            .map_err(error_to_py)?;
+        Ok(into_pyarray1(py, out))
+    } else {
+        let vals_b = borrow_1d::<f64>(py, values, "float64")?;
+        let vals = vals_b.as_slice();
+        let out = py
+            .detach(move || {
+                horizontal_masked_kernel_for_grid(
+                    vals,
+                    grid,
+                    src_lats,
+                    tgt_lats,
+                    tgt_lons,
+                    parsed_method,
+                    mono,
+                    kslw,
+                    opts,
+                )
+            })
+            .map_err(error_to_py)?;
+        Ok(into_pyarray1(py, out))
+    }
+}
+
+/// Call authentic OpenIFS CY49R1 mask-aware horizontal interpolation for a C-contiguous
+/// field-major batch `(nfields, nsrc) -> (nfields, ntarget)`.
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    nloen,
+    source_lats,
+    target_lats,
+    target_lons,
+    method="bilinear",
+    monotonic=None,
+    kslwide=1,
+    source_mask=None,
+    target_mask=None,
+    missing_value=None,
+    fallback_radius=0,
+    fill_value=f64::NAN
+))]
+#[allow(clippy::too_many_arguments)]
+fn horizontal_masked_regular_kernel_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    nloen: &Bound<'py, PyAny>,
+    source_lats: &Bound<'py, PyAny>,
+    target_lats: &Bound<'py, PyAny>,
+    target_lons: &Bound<'py, PyAny>,
+    method: &str,
+    monotonic: Option<&Bound<'py, PyAny>>,
+    kslwide: i32,
+    source_mask: Option<&Bound<'py, PyAny>>,
+    target_mask: Option<&Bound<'py, PyAny>>,
+    missing_value: Option<f64>,
+    fallback_radius: i32,
+    fill_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (parsed_method, mono, kslw, fb_rad) =
+        parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
+    let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
+        parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
+    let src_lats = src_lats_b.as_slice();
+    let tgt_lats = tgt_lats_b.as_slice();
+    let tgt_lons = tgt_lons_b.as_slice();
+    let ntarget = tgt_lats.len();
+    let tgt_mask_b = borrow_optional_bool_mask_1d(py, target_mask, ntarget, "target_mask")?;
+
+    if is_f32_array(values, 2) {
+        let vals_b = borrow_2d_c::<f32>(py, values, "float32")?;
+        let (nfields, nsrc) = vals_b.shape();
+        if nfields == 0 {
+            return Err(PyValueError::new_err(
+                "values must contain at least one field",
+            ));
+        }
+        grid.validate_field_len(nsrc).map_err(error_to_py)?;
+        let src_mask_b = borrow_optional_bool_mask_batch(py, source_mask, nfields, nsrc)?;
+        let opts = MaskedApplyOptions {
+            source_mask: src_mask_b.as_ref().map(|m| m.as_slice()),
+            target_mask: tgt_mask_b.as_ref().map(|m| m.as_slice()),
+            missing_value,
+            fallback_radius: fb_rad,
+            fill_value,
+        };
+        let vals = vals_b.as_row_major_slice();
+        let out = py
+            .detach(move || {
+                horizontal_masked_kernel_batch_field_major_for_grid(
+                    vals,
+                    nfields,
+                    grid,
+                    src_lats,
+                    tgt_lats,
+                    tgt_lons,
+                    parsed_method,
+                    mono,
+                    kslw,
+                    opts,
+                )
+            })
+            .map_err(error_to_py)?;
+        into_c_pyarray2(py, out, nfields, ntarget)
+    } else {
+        let vals_b = borrow_2d_c::<f64>(py, values, "float64")?;
+        let (nfields, nsrc) = vals_b.shape();
+        if nfields == 0 {
+            return Err(PyValueError::new_err(
+                "values must contain at least one field",
+            ));
+        }
+        grid.validate_field_len(nsrc).map_err(error_to_py)?;
+        let src_mask_b = borrow_optional_bool_mask_batch(py, source_mask, nfields, nsrc)?;
+        let opts = MaskedApplyOptions {
+            source_mask: src_mask_b.as_ref().map(|m| m.as_slice()),
+            target_mask: tgt_mask_b.as_ref().map(|m| m.as_slice()),
+            missing_value,
+            fallback_radius: fb_rad,
+            fill_value,
+        };
+        let vals = vals_b.as_row_major_slice();
+        let out = py
+            .detach(move || {
+                horizontal_masked_kernel_batch_field_major_for_grid(
+                    vals,
+                    nfields,
+                    grid,
+                    src_lats,
+                    tgt_lats,
+                    tgt_lons,
+                    parsed_method,
+                    mono,
+                    kslw,
+                    opts,
+                )
+            })
+            .map_err(error_to_py)?;
+        into_c_pyarray2(py, out, nfields, ntarget)
+    }
+}
+
+/// Register all 12 horizontal interpolation functions onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fpint4_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(fpint12_kernel, m)?)?;
+    m.add_function(wrap_pyfunction!(fpint4x_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(fpavg_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(fpnear_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_regular_kernel, m)?)?;
@@ -1099,5 +1695,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(horizontal_regular_kernel_batch_field_major, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_halo_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_halo_kernel_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(horizontal_masked_regular_kernel, m)?)?;
+    m.add_function(wrap_pyfunction!(horizontal_masked_regular_kernel_batch, m)?)?;
     Ok(())
 }
