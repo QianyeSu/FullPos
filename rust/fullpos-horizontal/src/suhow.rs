@@ -4,9 +4,125 @@
 //! - `extern/fullpos/upstream/arpifs/interpol/suhow1.F90`
 //! - `extern/fullpos/upstream/arpifs/interpol/suhow2.F90`
 //! - `extern/fullpos/upstream/arpifs/interpol/suhox1.F90`
+//! - `extern/fullpos/upstream/arpifs/interpol/slextpol.F90`
 //! - `legacy/src/_fpint_wrappers.F90`
 
-use fullpos_core::{FullposError, GaussianGridSpec, Result};
+use core::f64::consts::{FRAC_PI_2, PI};
+
+use fullpos_core::{FullposError, GaussianGridSpec, Result, PAR_WORK_THRESHOLD};
+use rayon::prelude::*;
+
+/// Two times pi (`ZDEPI = 2.0_JPRB * PI` in OpenIFS `SUHOW1`/`SUHOX1`).
+const TWO_PI: f64 = 2.0 * PI;
+
+/// Validated row-packed horizontal source grid descriptor (`nloen` per latitude ring).
+///
+/// Unlike [`GaussianGridSpec`], accepts both even-row Gaussian grids (`F*`, `O*`, `N*`)
+/// and odd-row regular latitude-longitude grids (e.g., 721-row 0.25-degree ERA5 grids).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SourceRowGrid {
+    /// Total number of latitude rings (`nlat >= 1`).
+    pub nlat: usize,
+    /// Number of longitude points on each latitude ring (`NLOEN`, north to south).
+    pub nloen: Vec<usize>,
+    /// Starting flat index of each latitude ring in a packed global grid buffer (`len == nlat`).
+    pub row_offsets: Vec<usize>,
+    /// Total number of source grid points (`sum(nloen)`).
+    pub npoints: usize,
+    /// `true` when every latitude ring has the same longitude count.
+    pub is_regular: bool,
+    /// `true` when longitude counts vary with latitude (`!is_regular`).
+    pub is_reduced: bool,
+}
+
+impl SourceRowGrid {
+    /// Construct and validate a [`SourceRowGrid`] from per-latitude longitude counts.
+    pub fn from_nloen(nloen: Vec<usize>) -> Result<Self> {
+        let nlat = nloen.len();
+        if nlat == 0 {
+            return Err(FullposError::InvalidGrid(
+                "nloen must contain at least one latitude ring".to_string(),
+            ));
+        }
+        let mut row_offsets = Vec::with_capacity(nlat);
+        let mut offset: usize = 0;
+        let first = nloen[0];
+        let mut is_regular = true;
+        for (j, &count) in nloen.iter().enumerate() {
+            if count == 0 {
+                return Err(FullposError::InvalidGrid(format!(
+                    "nloen[{j}] must be positive, got 0"
+                )));
+            }
+            if count != first {
+                is_regular = false;
+            }
+            row_offsets.push(offset);
+            offset = offset.checked_add(count).ok_or_else(|| {
+                FullposError::InvalidGrid("total grid point count overflows usize".to_string())
+            })?;
+        }
+        Ok(Self {
+            nlat,
+            nloen,
+            row_offsets,
+            npoints: offset,
+            is_regular,
+            is_reduced: !is_regular,
+        })
+    }
+
+    /// Construct from signed `i32` row lengths (e.g. NumPy `int32` `nloen` / `pl`).
+    pub fn from_nloen_i32(nloen: &[i32]) -> Result<Self> {
+        let mut out = Vec::with_capacity(nloen.len());
+        for (j, &v) in nloen.iter().enumerate() {
+            if v <= 0 {
+                return Err(FullposError::InvalidGrid(format!(
+                    "nloen[{j}] must be positive, got {v}"
+                )));
+            }
+            out.push(v as usize);
+        }
+        Self::from_nloen(out)
+    }
+
+    /// Validate that a flat horizontal field buffer matches `self.npoints`.
+    pub fn validate_field_len(&self, len: usize) -> Result<()> {
+        if len != self.npoints {
+            return Err(FullposError::dim_mismatch(
+                format!("{} grid points", self.npoints),
+                format!("{len} grid points"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl From<GaussianGridSpec> for SourceRowGrid {
+    fn from(spec: GaussianGridSpec) -> Self {
+        Self {
+            nlat: spec.nlat,
+            nloen: spec.nloen,
+            row_offsets: spec.row_offsets,
+            npoints: spec.npoints,
+            is_regular: spec.is_regular,
+            is_reduced: spec.is_reduced,
+        }
+    }
+}
+
+impl From<&GaussianGridSpec> for SourceRowGrid {
+    fn from(spec: &GaussianGridSpec) -> Self {
+        Self {
+            nlat: spec.nlat,
+            nloen: spec.nloen.clone(),
+            row_offsets: spec.row_offsets.clone(),
+            npoints: spec.npoints,
+            is_regular: spec.is_regular,
+            is_reduced: spec.is_reduced,
+        }
+    }
+}
 
 /// Interpolation method corresponding to OpenIFS FULLPOS horizontal kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,76 +182,1140 @@ impl From<bool> for MonotonicMode {
     }
 }
 
-/// Precomputed stencil addresses and weights produced by OpenIFS `SUHOW1`.
+/// Precomputed stencil addresses and weights produced by OpenIFS `SUHOW1` + `SUHOW2`.
 #[derive(Debug, Clone)]
 pub struct Suhow1Weights {
     /// Number of target points (`KPROMA`).
     pub n_targets: usize,
     /// Number of points in stencil (`4` for `FPINT4`, `12` for `FPINT12`).
     pub kbinl: usize,
-    /// Source stencil base row addresses (`KL0`, flattened).
+    /// Direct 0-based flat source stencil indices (`n_targets * kbinl`, row-major per target).
     pub kl0: Vec<usize>,
-    /// Primary interpolation weights (`PWXX`, 4 or 12 per target point).
+    /// Primary interpolation weights (`PWXX`, `n_targets * kbinl`, row-major per target).
     pub weights: Vec<f64>,
     /// Mask/box classification per target point (`KBOX`).
     pub kbox: Vec<i32>,
 }
 
-/// Mask-adjusted interpolation weights produced by OpenIFS `SUHOW2`.
+/// Mask-adjusted interpolation weights produced by OpenIFS `SUHOW2` / mask renormalization.
 #[derive(Debug, Clone)]
 pub struct Suhow2Weights {
     /// Number of target points.
     pub n_targets: usize,
-    /// Adjusted 12-point (or 4-point) weights after land-sea / validity mask renormalization (`PWXY`).
+    /// Number of points in stencil (`4` or `12`).
+    pub kbinl: usize,
+    /// Adjusted weights after source validity mask renormalization (`n_targets * kbinl`).
     pub masked_weights: Vec<f64>,
 }
 
-/// Precomputed halo address table produced by OpenIFS `SUHOX1`.
+/// Raw OpenIFS `SUHOW1` intermediate outputs (verbatim Fortran semantics).
+#[derive(Debug, Clone)]
+pub struct Suhow1Raw {
+    /// Number of target points.
+    pub n_targets: usize,
+    /// 1-based latitude index of point 1 (`KLA`).
+    pub kla: Vec<isize>,
+    /// 0-based longitude index of point 13 on row `KLA - 1` (`KLONN`).
+    pub klonn: Vec<isize>,
+    /// 0-based longitude index of point 7 on row `KLA` (`KLON`).
+    pub klon: Vec<isize>,
+    /// 0-based longitude index of point 9 on row `KLA + 1` (`KLOS`).
+    pub klos: Vec<isize>,
+    /// 0-based longitude index of point 15 on row `KLA + 2` (`KLOSS`).
+    pub kloss: Vec<isize>,
+    /// Meridian linear weights `PDLAT(4, j)` per target point.
+    pub pdlat: Vec<[f64; 4]>,
+    /// Zonal linear weights `PDLO(0:3, 4, j)` flattened as `[[f64; 4]; 4]` (`[row][ml_idx]`).
+    pub pdlo: Vec<[[f64; 4]; 4]>,
+}
+
+/// Raw OpenIFS `SUHOW2` outputs (`PWXX` and optional multi-linear `PWXY`).
+#[derive(Debug, Clone)]
+pub struct Suhow2Raw {
+    /// Number of target points.
+    pub n_targets: usize,
+    /// Stencil size (`4` or `12`).
+    pub kbinl: usize,
+    /// Primary weights `PWXX` (length `n_targets * kbinl`, target-major `[j * kbinl + k]`).
+    pub pwxx: Vec<f64>,
+    /// Multi-linear weights `PWXY(5:16)` (length `n_targets * 12`, zeroed when `ldml == false`).
+    pub pwxy: Vec<f64>,
+}
+
+/// Precomputed halo address table produced by OpenIFS `SUHOX1` + `FPSCAX`.
 #[derive(Debug, Clone)]
 pub struct Suhox1Halo {
     /// Number of target points.
     pub n_targets: usize,
-    /// Halo half-width (`KSLWIDE`), giving `2 * kslwide` rows/columns in stencil.
+    /// Halo half-width (`KSLWIDE`), giving `(2 * kslwide)^2` points per target stencil.
     pub kslwide: usize,
-    /// Flattened halo stencil indices (`KS0`).
+    /// Flattened 0-based flat source indices (`n_targets * (2 * kslwide)^2`).
+    ///
+    /// Stored in row-major `(jla, jlo)` order for `FPAVG`.
     pub ks0: Vec<usize>,
+    /// Same halo source indices ordered in `FPNEAR`'s concentric clockwise spiral
+    /// (`n_targets * (2 * kslwide)^2`).
+    pub near_order: Vec<usize>,
 }
 
-/// Compute OpenIFS `SUHOW1` stencil addresses and horizontal interpolation weights.
+/// Virtual polar-extended source rows mirroring OpenIFS `SLEXTPOL` (2 rows beyond each pole).
+///
+/// Real source row `r in 0..nlat` sits at virtual index `r + 2`.
+/// Virtual rows `0, 1` sit north of row `0` and virtual rows `nlat + 2, nlat + 3` sit south
+/// of row `nlat - 1`, allowing `SUHOW1`/`SUHOW2` to evaluate full 4-row stencils smoothly
+/// right up to and including `±90°` without crashing or falling back to slow Python loops.
+#[derive(Debug, Clone)]
+pub(crate) struct PolarExtendedRows {
+    /// Virtual latitudes in radians, strictly decreasing (`len == nlat + 4`).
+    pub vlat: Vec<f64>,
+    /// Whether this virtual row crosses a pole (requiring longitude shift by `+pi`).
+    pub lon_shift_pi: Vec<bool>,
+    /// `nloen[src_row[v]] / (2 * pi)` for each virtual row (`len == nlat + 4`).
+    pub zlsdepi: Vec<f64>,
+    /// `nloen[src_row[v]]` for each virtual row (`len == nlat + 4`).
+    pub nloen: Vec<usize>,
+    /// `row_offsets[src_row[v]]` for each virtual row (`len == nlat + 4`).
+    pub row_offsets: Vec<usize>,
+    /// Number of real source latitude rows.
+    pub nlat: usize,
+}
+
+impl PolarExtendedRows {
+    pub(crate) fn build(grid: &SourceRowGrid, source_lats: &[f64]) -> Result<Self> {
+        if source_lats.len() != grid.nlat {
+            return Err(FullposError::dim_mismatch(
+                format!("{} source latitudes", grid.nlat),
+                format!("{} source latitudes", source_lats.len()),
+            ));
+        }
+        if grid.nlat == 0 {
+            return Err(FullposError::InvalidGrid(
+                "source_lats must not be empty".to_string(),
+            ));
+        }
+        for (i, &lat) in source_lats.iter().enumerate() {
+            if !lat.is_finite() {
+                return Err(FullposError::InvalidGrid(format!(
+                    "source_lats[{i}] is not finite: {lat}"
+                )));
+            }
+            if i > 0 && lat >= source_lats[i - 1] {
+                return Err(FullposError::InvalidGrid(format!(
+                    "source_lats must be strictly decreasing north-to-south (index {i}: {} >= {})",
+                    lat,
+                    source_lats[i - 1]
+                )));
+            }
+        }
+
+        let nlat = grid.nlat;
+        let vlen = nlat + 4;
+        let mut vlat = vec![0.0_f64; vlen];
+        let mut src_row = vec![0_usize; vlen];
+        let mut lon_shift_pi = vec![false; vlen];
+
+        for r in 0..nlat {
+            vlat[r + 2] = source_lats[r];
+            src_row[r + 2] = r;
+            lon_shift_pi[r + 2] = false;
+        }
+
+        if nlat == 1 {
+            // Single latitude band: replicate row 0 with synthetic spacing so weights stay well-defined.
+            let lat0 = source_lats[0];
+            vlat[0] = lat0 + 2.0;
+            vlat[1] = lat0 + 1.0;
+            vlat[3] = lat0 - 1.0;
+            vlat[4] = lat0 - 2.0;
+        } else {
+            let dlat_north = source_lats[0] - source_lats[1];
+            let north_gap = FRAC_PI_2 - source_lats[0];
+            let near_north_pole = north_gap <= 1.5 * dlat_north || (nlat == 2 && source_lats[0] > 0.0);
+
+            if near_north_pole {
+                if north_gap > 1.0e-12 {
+                    // Gaussian / cell-centered grid: row 0 is strictly south of +pi/2.
+                    // Mirror row 0 and row 1 across the North Pole (SLEXTPOL).
+                    vlat[1] = PI - source_lats[0];
+                    src_row[1] = 0;
+                    lon_shift_pi[1] = true;
+
+                    vlat[0] = PI - source_lats[1];
+                    src_row[0] = 1;
+                    lon_shift_pi[0] = true;
+                } else {
+                    // Pole-inclusive grid (source_lats[0] == +pi/2): stepping across the pole
+                    // lands on row 1, then row 2 (avoiding zero-spacing duplicate at +pi/2).
+                    vlat[1] = PI - source_lats[1];
+                    src_row[1] = 1;
+                    lon_shift_pi[1] = true;
+
+                    if nlat >= 3 {
+                        vlat[0] = PI - source_lats[2];
+                        src_row[0] = 2;
+                        lon_shift_pi[0] = true;
+                    } else {
+                        vlat[0] = vlat[1] + (vlat[1] - source_lats[0]);
+                        src_row[0] = 0;
+                        lon_shift_pi[0] = false;
+                    }
+                }
+            } else {
+                // Limited-area band far from the North Pole: clamp values to northernmost row.
+                vlat[1] = source_lats[0] + dlat_north;
+                src_row[1] = 0;
+                lon_shift_pi[1] = false;
+
+                vlat[0] = source_lats[0] + 2.0 * dlat_north;
+                src_row[0] = 0;
+                lon_shift_pi[0] = false;
+            }
+
+            let dlat_south = source_lats[nlat - 2] - source_lats[nlat - 1];
+            let south_gap = source_lats[nlat - 1] + FRAC_PI_2;
+            let near_south_pole =
+                south_gap <= 1.5 * dlat_south || (nlat == 2 && source_lats[nlat - 1] < 0.0);
+
+            if near_south_pole {
+                if south_gap > 1.0e-12 {
+                    vlat[nlat + 2] = -PI - source_lats[nlat - 1];
+                    src_row[nlat + 2] = nlat - 1;
+                    lon_shift_pi[nlat + 2] = true;
+
+                    vlat[nlat + 3] = -PI - source_lats[nlat - 2];
+                    src_row[nlat + 3] = nlat - 2;
+                    lon_shift_pi[nlat + 3] = true;
+                } else {
+                    vlat[nlat + 2] = -PI - source_lats[nlat - 2];
+                    src_row[nlat + 2] = nlat - 2;
+                    lon_shift_pi[nlat + 2] = true;
+
+                    if nlat >= 3 {
+                        vlat[nlat + 3] = -PI - source_lats[nlat - 3];
+                        src_row[nlat + 3] = nlat - 3;
+                        lon_shift_pi[nlat + 3] = true;
+                    } else {
+                        vlat[nlat + 3] = vlat[nlat + 2] - (source_lats[nlat - 1] - vlat[nlat + 2]);
+                        src_row[nlat + 3] = nlat - 1;
+                        lon_shift_pi[nlat + 3] = false;
+                    }
+                }
+            } else {
+                vlat[nlat + 2] = source_lats[nlat - 1] - dlat_south;
+                src_row[nlat + 2] = nlat - 1;
+                lon_shift_pi[nlat + 2] = false;
+
+                vlat[nlat + 3] = source_lats[nlat - 1] - 2.0 * dlat_south;
+                src_row[nlat + 3] = nlat - 1;
+                lon_shift_pi[nlat + 3] = false;
+            }
+        }
+
+        let mut zlsdepi = Vec::with_capacity(vlen);
+        let mut nloen = Vec::with_capacity(vlen);
+        let mut row_offsets = Vec::with_capacity(vlen);
+        for &r in &src_row {
+            let n = grid.nloen[r];
+            nloen.push(n);
+            row_offsets.push(grid.row_offsets[r]);
+            zlsdepi.push((n as f64) / TWO_PI);
+        }
+
+        Ok(Self {
+            vlat,
+            lon_shift_pi,
+            zlsdepi,
+            nloen,
+            row_offsets,
+            nlat,
+        })
+    }
+
+    /// Locate virtual latitude index `v_kla in 1..=nlat+1` such that
+    /// `vlat[v_kla] >= plat > vlat[v_kla + 1]`, using the O(1) OpenIFS `SUHOW1`
+    /// `P4JP` estimate first and falling back to binary search on strongly non-uniform grids.
+    #[inline]
+    pub(crate) fn locate_vkla(&self, plat: f64, p4jp: f64) -> usize {
+        let max_vkla = self.nlat + 1;
+        if self.nlat == 1 {
+            return 2;
+        }
+        // Fast O(1) OpenIFS SUHOW1 guess:
+        // IZLAT = INT(P4JP * (0.5 * PI - PLAT) + 0.75)
+        // Virtual index for 1-based IZLAT is IZLAT + 1.
+        let izlat_1based = (p4jp * (FRAC_PI_2 - plat) + 0.75) as isize;
+        let v_izlat = (izlat_1based + 1).clamp(1, (self.nlat + 2) as isize) as usize;
+        // Exact OpenIFS SIGN(0.5, PLATIN(IZLAT) - PLAT) - 1.5 -> -1 if >= 0 else -2
+        let v_kla_guess = if self.vlat[v_izlat] >= plat {
+            v_izlat
+        } else {
+            v_izlat.saturating_sub(1)
+        };
+        if v_kla_guess >= 1
+            && v_kla_guess <= max_vkla
+            && self.vlat[v_kla_guess] >= plat
+            && plat > self.vlat[v_kla_guess + 1]
+        {
+            return v_kla_guess;
+        }
+
+        // Exact fallback for non-uniform or extreme polar latitudes:
+        if plat >= self.vlat[1] {
+            return 1;
+        }
+        if plat <= self.vlat[max_vkla + 1] {
+            return max_vkla;
+        }
+        // Binary search in vlat[1..=max_vkla+1] (strictly decreasing).
+        let mut lo = 1_usize;
+        let mut hi = max_vkla;
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2;
+            if self.vlat[mid] >= plat {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+
+    /// Compute normalized longitude in `[0, 2*pi)` for a virtual row, applying the
+    /// `+pi` across-pole meridian shift if `self.lon_shift_pi[vrow]` is set.
+    #[inline]
+    pub(crate) fn row_zloo(&self, vrow: usize, zloo_base: f64) -> f64 {
+        if self.lon_shift_pi[vrow] {
+            let shifted = zloo_base + PI;
+            if shifted >= TWO_PI {
+                shifted - TWO_PI
+            } else {
+                shifted
+            }
+        } else {
+            zloo_base
+        }
+    }
+}
+
+/// Normalize longitude in radians into `[0, 2*pi)` matching Fortran `MOD(PLON, 2*PI)`
+/// for non-negative longitudes while safely wrapping negative longitudes (`[-pi, 0)`).
+#[inline]
+pub(crate) fn normalize_lon_rad(plon: f64) -> f64 {
+    let mut zloo = plon % TWO_PI;
+    if zloo < 0.0 {
+        zloo += TWO_PI;
+    }
+    if zloo >= TWO_PI {
+        zloo = 0.0;
+    }
+    zloo
+}
+
+/// Compute 4-point bilinear stencil indices `[u32; 4]` and weights `[f64; 4]` for one target point.
+#[inline]
+pub(crate) fn compute_bilinear_point(
+    ext: &PolarExtendedRows,
+    plat: f64,
+    plon: f64,
+    p4jp: f64,
+) -> ([u32; 4], [f64; 4]) {
+    if ext.nlat == 1 {
+        let zloo = normalize_lon_rad(plon);
+        let zlo = zloo * ext.zlsdepi[2];
+        let ilo = zlo as usize;
+        let zdlo = zlo - (ilo as f64);
+        let n = ext.nloen[2];
+        let off = ext.row_offsets[2];
+        let c0 = (off + (ilo % n)) as u32;
+        let c1 = (off + ((ilo + 1) % n)) as u32;
+        return ([c0, c1, c0, c1], [1.0 - zdlo, zdlo, 0.0, 0.0]);
+    }
+
+    let v_kla = ext.locate_vkla(plat, p4jp);
+    let r1 = v_kla;
+    let r2 = v_kla + 1;
+
+    let zdlat = (plat - ext.vlat[r1]) / (ext.vlat[r2] - ext.vlat[r1]);
+    let zloo = normalize_lon_rad(plon);
+
+    let zlo1 = ext.row_zloo(r1, zloo) * ext.zlsdepi[r1];
+    let ilo1 = zlo1 as usize;
+    let zdlo1 = zlo1 - (ilo1 as f64);
+
+    let zlo2 = ext.row_zloo(r2, zloo) * ext.zlsdepi[r2];
+    let ilo2 = zlo2 as usize;
+    let zdlo2 = zlo2 - (ilo2 as f64);
+
+    let zwy = zdlat;
+    let zcy = 1.0 - zdlat;
+    let zwxn = zdlo1;
+    let zcxn = 1.0 - zdlo1;
+    let zwxs = zdlo2;
+    let zcxs = 1.0 - zdlo2;
+
+    let n1 = ext.nloen[r1];
+    let off1 = ext.row_offsets[r1];
+    let c1 = ilo1 % n1;
+    let i1 = (off1 + c1) as u32;
+    let i2 = (off1 + (c1 + 1) % n1) as u32;
+
+    let n2 = ext.nloen[r2];
+    let off2 = ext.row_offsets[r2];
+    let c2 = ilo2 % n2;
+    let i3 = (off2 + c2) as u32;
+    let i4 = (off2 + (c2 + 1) % n2) as u32;
+
+    ([i1, i2, i3, i4], [zcxn * zcy, zwxn * zcy, zcxs * zwy, zwxs * zwy])
+}
+
+/// Compute 12-point bi-quadratic stencil indices `[u32; 12]` and weights `[f64; 12]` for one target point,
+/// matching `suhow1.F90` + `suhow2.F90` verbatim.
+#[inline]
+pub(crate) fn compute_quadratic12_point(
+    ext: &PolarExtendedRows,
+    plat: f64,
+    plon: f64,
+    p4jp: f64,
+) -> ([u32; 12], [f64; 12]) {
+    if ext.nlat == 1 {
+        let zloo = normalize_lon_rad(plon);
+        let zlo = zloo * ext.zlsdepi[2];
+        let ilo = zlo as usize;
+        let zdlo = zlo - (ilo as f64);
+        let n = ext.nloen[2];
+        let off = ext.row_offsets[2];
+        let c = ilo % n;
+        let cm1 = (off + (c + n - 1) % n) as u32;
+        let c0 = (off + c) as u32;
+        let c1 = (off + (c + 1) % n) as u32;
+        let c2 = (off + (c + 2) % n) as u32;
+        let w3 = ((1.0 + zdlo) * zdlo * (zdlo - 1.0)) / 6.0;
+        let w2 = -((1.0 + zdlo) * zdlo * (zdlo - 2.0)) / 2.0;
+        let w1 = ((1.0 + zdlo) * (zdlo - 1.0) * (zdlo - 2.0)) / 2.0;
+        let w0 = 1.0 - w1 - w2 - w3;
+        return (
+            [c0, c1, c0, c1, c0, c1, cm1, c2, cm1, c2, c0, c1],
+            [w1, w2, 0.0, 0.0, 0.0, 0.0, w0, w3, 0.0, 0.0, 0.0, 0.0],
+        );
+    }
+
+    let v_kla = ext.locate_vkla(plat, p4jp);
+    let r0 = v_kla - 1;
+    let r1 = v_kla;
+    let r2 = v_kla + 1;
+    let r3 = v_kla + 2;
+
+    let lat0 = ext.vlat[r0];
+    let lat1 = ext.vlat[r1];
+    let lat2 = ext.vlat[r2];
+    let lat3 = ext.vlat[r3];
+
+    let zdlat = (plat - lat1) / (lat2 - lat1);
+    let zloo = normalize_lon_rad(plon);
+
+    let zlo0 = ext.row_zloo(r0, zloo) * ext.zlsdepi[r0];
+    let ilo0 = zlo0 as usize;
+    let zdlo0 = zlo0 - (ilo0 as f64);
+
+    let zlo1 = ext.row_zloo(r1, zloo) * ext.zlsdepi[r1];
+    let ilo1 = zlo1 as usize;
+    let zdlo1 = zlo1 - (ilo1 as f64);
+
+    let zlo2 = ext.row_zloo(r2, zloo) * ext.zlsdepi[r2];
+    let ilo2 = zlo2 as usize;
+    let zdlo2 = zlo2 - (ilo2 as f64);
+
+    let zlo3 = ext.row_zloo(r3, zloo) * ext.zlsdepi[r3];
+    let ilo3 = zlo3 as usize;
+    let zdlo3 = zlo3 - (ilo3 as f64);
+
+    // Exact OpenIFS SUHOW2 12-point weights (suhow2.F90 lines 194-248)
+    let zdy = zdlat * (lat2 - lat1);
+    let zdy10 = lat1 - lat0;
+    let zdy21 = lat2 - lat1;
+    let zdy32 = lat3 - lat2;
+
+    // L-polynomial in x on parallel of point 1
+    let zwxn3 = ((1.0 + zdlo1) * zdlo1 * (zdlo1 - 1.0)) / 6.0;
+    let zwxn2 = -((1.0 + zdlo1) * zdlo1 * (zdlo1 - 2.0)) / 2.0;
+    let zwxn1 = ((1.0 + zdlo1) * (zdlo1 - 1.0) * (zdlo1 - 2.0)) / 2.0;
+    let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
+
+    // L-polynomial in x on parallel of point 3
+    let zwxs3 = ((1.0 + zdlo2) * zdlo2 * (zdlo2 - 1.0)) / 6.0;
+    let zwxs2 = -((1.0 + zdlo2) * zdlo2 * (zdlo2 - 2.0)) / 2.0;
+    let zwxs1 = ((1.0 + zdlo2) * (zdlo2 - 1.0) * (zdlo2 - 2.0)) / 2.0;
+    let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
+
+    // L-polynomial in y across the 4 latitudes
+    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
+        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
+        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+    let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
+        / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
+    let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+
+    // Linear x-weights for extreme rows
+    let zwxnn = zdlo0;
+    let zcxnn = 1.0 - zdlo0;
+    let zwxss = zdlo3;
+    let zcxss = 1.0 - zdlo3;
+
+    // Flat 0-based indices for the 12 points in exact OpenIFS FPINT12 order:
+    //  1:(r1, c1),   2:(r1, c1+1), 3:(r2, c2),   4:(r2, c2+1),
+    //  5:(r0, c0),   6:(r0, c0+1), 7:(r1, c1-1), 8:(r1, c1+2),
+    //  9:(r2, c2-1),10:(r2, c2+2),11:(r3, c3),  12:(r3, c3+1)
+    let n0 = ext.nloen[r0];
+    let off0 = ext.row_offsets[r0];
+    let c0 = ilo0 % n0;
+    let pt5 = (off0 + c0) as u32;
+    let pt6 = (off0 + (c0 + 1) % n0) as u32;
+
+    let n1 = ext.nloen[r1];
+    let off1 = ext.row_offsets[r1];
+    let c1 = ilo1 % n1;
+    let pt7 = (off1 + (c1 + n1 - 1) % n1) as u32;
+    let pt1 = (off1 + c1) as u32;
+    let pt2 = (off1 + (c1 + 1) % n1) as u32;
+    let pt8 = (off1 + (c1 + 2) % n1) as u32;
+
+    let n2 = ext.nloen[r2];
+    let off2 = ext.row_offsets[r2];
+    let c2 = ilo2 % n2;
+    let pt9 = (off2 + (c2 + n2 - 1) % n2) as u32;
+    let pt3 = (off2 + c2) as u32;
+    let pt4 = (off2 + (c2 + 1) % n2) as u32;
+    let pt10 = (off2 + (c2 + 2) % n2) as u32;
+
+    let n3 = ext.nloen[r3];
+    let off3 = ext.row_offsets[r3];
+    let c3 = ilo3 % n3;
+    let pt11 = (off3 + c3) as u32;
+    let pt12 = (off3 + (c3 + 1) % n3) as u32;
+
+    let indices = [
+        pt1, pt2, pt3, pt4, pt5, pt6, pt7, pt8, pt9, pt10, pt11, pt12,
+    ];
+    let weights = [
+        zwxn1 * zwy1,
+        zwxn2 * zwy1,
+        zwxs1 * zwy2,
+        zwxs2 * zwy2,
+        zcxnn * zwy0,
+        zwxnn * zwy0,
+        zwxn0 * zwy1,
+        zwxn3 * zwy1,
+        zwxs0 * zwy2,
+        zwxs3 * zwy2,
+        zcxss * zwy3,
+        zwxss * zwy3,
+    ];
+    (indices, weights)
+}
+
+/// Low-level verbatim port of OpenIFS `SUHOW1` (`suhow1.F90`), including multi-linear (`LDML`) weights.
+///
+/// `kbinl_suhow1 == 0` computes outer-row zonal weights (`PDLO(0,1,.)` and `PDLO(3,1,.)`)
+/// for 12-point interpolation; non-zero selects 4-point bilinear interpolation.
+#[allow(clippy::too_many_arguments)]
+pub fn suhow1_raw(
+    source_grid: &SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    kbinl_suhow1: i32,
+    ldml: bool,
+) -> Result<Suhow1Raw> {
+    if source_lats.len() != source_grid.nlat {
+        return Err(FullposError::dim_mismatch(
+            format!("{} source latitudes", source_grid.nlat),
+            format!("{} source latitudes", source_lats.len()),
+        ));
+    }
+    if target_lats.len() != target_lons.len() {
+        return Err(FullposError::dim_mismatch(
+            format!("{} target latitudes", target_lats.len()),
+            format!("{} target longitudes", target_lons.len()),
+        ));
+    }
+    let ext = PolarExtendedRows::build(source_grid, source_lats)?;
+    let n_targets = target_lats.len();
+    let p4jp = (source_grid.nlat as f64) / PI;
+    let zthird = 1.0_f64 / 3.0_f64;
+
+    let mut kla = vec![0_isize; n_targets];
+    let mut klonn = vec![0_isize; n_targets];
+    let mut klon = vec![0_isize; n_targets];
+    let mut klos = vec![0_isize; n_targets];
+    let mut kloss = vec![0_isize; n_targets];
+    let mut pdlat = vec![[0.0_f64; 4]; n_targets];
+    let mut pdlo = vec![[[0.0_f64; 4]; 4]; n_targets];
+
+    for j in 0..n_targets {
+        let plat = target_lats[j];
+        let v_kla = ext.locate_vkla(plat, p4jp);
+        let r0 = v_kla - 1;
+        let r1 = v_kla;
+        let r2 = v_kla + 1;
+        let r3 = v_kla + 2;
+
+        // 1-based global row index of point 1 (v_kla == 2 corresponds to real row 1)
+        kla[j] = (v_kla as isize) - 1;
+        let zdlat1 = (plat - ext.vlat[r1]) / (ext.vlat[r2] - ext.vlat[r1]);
+        pdlat[j][0] = zdlat1;
+        if ldml {
+            let zdlat4 = (plat - ext.vlat[r0]) / (ext.vlat[r3] - ext.vlat[r0]);
+            pdlat[j][1] = zdlat4;
+            pdlat[j][2] = zdlat1;
+            pdlat[j][3] = zdlat4;
+        }
+
+        let zloo = normalize_lon_rad(target_lons[j]);
+
+        let zlo = ext.row_zloo(r0, zloo) * ext.zlsdepi[r0];
+        let ilo = zlo as isize;
+        klonn[j] = ilo;
+
+        let zlo1 = ext.row_zloo(r1, zloo) * ext.zlsdepi[r1];
+        let ilo1 = zlo1 as isize;
+        klon[j] = ilo1;
+
+        let zlo2 = ext.row_zloo(r2, zloo) * ext.zlsdepi[r2];
+        let ilo2 = zlo2 as isize;
+        klos[j] = ilo2;
+
+        let zlo3 = ext.row_zloo(r3, zloo) * ext.zlsdepi[r3];
+        let ilo3 = zlo3 as isize;
+        kloss[j] = ilo3;
+
+        if kbinl_suhow1 == 0 {
+            pdlo[j][0][0] = zlo - (ilo as f64);
+        }
+        let zdlo1_1 = zlo1 - (ilo1 as f64);
+        pdlo[j][1][0] = zdlo1_1;
+        let zdlo2_1 = zlo2 - (ilo2 as f64);
+        pdlo[j][2][0] = zdlo2_1;
+        if kbinl_suhow1 == 0 {
+            pdlo[j][3][0] = zlo3 - (ilo3 as f64);
+        }
+
+        if ldml {
+            let zdlo1_4 = zthird * (zlo - (ilo as f64) + 1.0);
+            let zdlo2_4 = zthird * (zlo3 - (ilo3 as f64) + 1.0);
+            pdlo[j][1][1] = zdlo1_1;
+            pdlo[j][2][1] = zdlo2_1;
+            pdlo[j][1][2] = zdlo1_4;
+            pdlo[j][2][2] = zdlo2_4;
+            pdlo[j][1][3] = zdlo1_4;
+            pdlo[j][2][3] = zdlo2_4;
+        }
+    }
+
+    Ok(Suhow1Raw {
+        n_targets,
+        kla,
+        klonn,
+        klon,
+        klos,
+        kloss,
+        pdlat,
+        pdlo,
+    })
+}
+
+/// Low-level verbatim port of OpenIFS `SUHOW2` (`suhow2.F90`), including multi-linear (`LDML`) weights.
+#[allow(clippy::too_many_arguments)]
+pub fn suhow2_raw(
+    source_grid: &SourceRowGrid,
+    source_lats: &[f64],
+    raw: &Suhow1Raw,
+    pcr: [f64; 2],
+    prgmsd: &[f64],
+    pgmsf: &[f64],
+    kbinl: usize,
+    ldml: bool,
+) -> Result<Suhow2Raw> {
+    if kbinl != 4 && kbinl != 12 {
+        return Err(FullposError::InvalidArgument(format!(
+            "suhow2_raw requires kbinl == 4 or 12, got {kbinl}"
+        )));
+    }
+    let n_targets = raw.n_targets;
+    if ldml && (prgmsd.len() != n_targets || pgmsf.len() != n_targets) {
+        return Err(FullposError::dim_mismatch(
+            format!("{n_targets} mesh-size entries"),
+            format!("prgmsd={}, pgmsf={}", prgmsd.len(), pgmsf.len()),
+        ));
+    }
+    let ext = PolarExtendedRows::build(source_grid, source_lats)?;
+
+    let mut pwxx = vec![0.0_f64; n_targets * kbinl];
+    let mut pwxy = vec![0.0_f64; n_targets * 12];
+
+    if kbinl == 4 {
+        for j in 0..n_targets {
+            let zwy = raw.pdlat[j][0];
+            let zcy = 1.0 - zwy;
+            let zwxn = raw.pdlo[j][1][0];
+            let zcxn = 1.0 - zwxn;
+            let zwxs = raw.pdlo[j][2][0];
+            let zcxs = 1.0 - zwxs;
+            let base = j * 4;
+            pwxx[base] = zcxn * zcy;
+            pwxx[base + 1] = zwxn * zcy;
+            pwxx[base + 2] = zcxs * zwy;
+            pwxx[base + 3] = zwxs * zwy;
+        }
+    } else {
+        for j in 0..n_targets {
+            let v_kla = (raw.kla[j] + 1).clamp(1, (ext.nlat + 1) as isize) as usize;
+            let lat0 = ext.vlat[v_kla - 1];
+            let lat1 = ext.vlat[v_kla];
+            let lat2 = ext.vlat[v_kla + 1];
+            let lat3 = ext.vlat[v_kla + 2];
+
+            let zdlat = raw.pdlat[j][0];
+            let zdy = zdlat * (lat2 - lat1);
+            let zdy10 = lat1 - lat0;
+            let zdy21 = lat2 - lat1;
+            let zdy32 = lat3 - lat2;
+
+            let zdlo1 = raw.pdlo[j][1][0];
+            let zwxn3 = ((1.0 + zdlo1) * zdlo1 * (zdlo1 - 1.0)) / 6.0;
+            let zwxn2 = -((1.0 + zdlo1) * zdlo1 * (zdlo1 - 2.0)) / 2.0;
+            let zwxn1 = ((1.0 + zdlo1) * (zdlo1 - 1.0) * (zdlo1 - 2.0)) / 2.0;
+            let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
+
+            let zdlo2 = raw.pdlo[j][2][0];
+            let zwxs3 = ((1.0 + zdlo2) * zdlo2 * (zdlo2 - 1.0)) / 6.0;
+            let zwxs2 = -((1.0 + zdlo2) * zdlo2 * (zdlo2 - 2.0)) / 2.0;
+            let zwxs1 = ((1.0 + zdlo2) * (zdlo2 - 1.0) * (zdlo2 - 2.0)) / 2.0;
+            let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
+
+            let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
+                / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+            let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
+                / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+            let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
+                / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
+            let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+
+            let zwxnn = raw.pdlo[j][0][0];
+            let zcxnn = 1.0 - zwxnn;
+            let zwxss = raw.pdlo[j][3][0];
+            let zcxss = 1.0 - zwxss;
+
+            let base = j * 12;
+            pwxx[base] = zwxn1 * zwy1;
+            pwxx[base + 1] = zwxn2 * zwy1;
+            pwxx[base + 2] = zwxs1 * zwy2;
+            pwxx[base + 3] = zwxs2 * zwy2;
+            pwxx[base + 4] = zcxnn * zwy0;
+            pwxx[base + 5] = zwxnn * zwy0;
+            pwxx[base + 6] = zwxn0 * zwy1;
+            pwxx[base + 7] = zwxn3 * zwy1;
+            pwxx[base + 8] = zwxs0 * zwy2;
+            pwxx[base + 9] = zwxs3 * zwy2;
+            pwxx[base + 10] = zcxss * zwy3;
+            pwxx[base + 11] = zwxss * zwy3;
+        }
+    }
+
+    if ldml {
+        for j in 0..n_targets {
+            let zr = pcr[0] * prgmsd[j] * pgmsf[j] + pcr[1];
+            let zrw4 = 0.25 * (zr - 2.0).clamp(0.0, 1.0);
+            let zrw2 = (1.0 / 3.0) * (1.0 - zrw4) * (zr - 1.0).clamp(0.0, 1.0);
+            let zrw3 = zrw2;
+            let zrw1 = 1.0 - zrw2 - zrw3 - zrw4;
+
+            let base_x = j * kbinl;
+            for k in 0..kbinl {
+                pwxx[base_x + k] *= zrw1;
+            }
+
+            let base_y = j * 12;
+            // Points 5, 6, 11, 12 -> PWXY indices 0, 1, 6, 7 (5:16 -> 0:12)
+            let zwy = raw.pdlat[j][1];
+            let zcy = 1.0 - zwy;
+            let zwxn = raw.pdlo[j][1][1];
+            let zcxn = 1.0 - zwxn;
+            let zwxs = raw.pdlo[j][2][1];
+            let zcxs = 1.0 - zwxs;
+            pwxy[base_y] = zrw2 * zcxn * zcy; // 5
+            pwxy[base_y + 1] = zrw2 * zwxn * zcy; // 6
+            pwxy[base_y + 6] = zrw2 * zcxs * zwy; // 11
+            pwxy[base_y + 7] = zrw2 * zwxs * zwy; // 12
+
+            // Points 7, 8, 9, 10 -> PWXY indices 2, 3, 4, 5
+            let zwy = raw.pdlat[j][2];
+            let zcy = 1.0 - zwy;
+            let zwxn = raw.pdlo[j][1][2];
+            let zcxn = 1.0 - zwxn;
+            let zwxs = raw.pdlo[j][2][2];
+            let zcxs = 1.0 - zwxs;
+            pwxy[base_y + 2] = zrw3 * zcxn * zcy; // 7
+            pwxy[base_y + 3] = zrw3 * zwxn * zcy; // 8
+            pwxy[base_y + 4] = zrw3 * zcxs * zwy; // 9
+            pwxy[base_y + 5] = zrw3 * zwxs * zwy; // 10
+
+            // Points 13, 14, 15, 16 -> PWXY indices 8, 9, 10, 11
+            let zwy = raw.pdlat[j][3];
+            let zcy = 1.0 - zwy;
+            let zwxn = raw.pdlo[j][1][3];
+            let zcxn = 1.0 - zwxn;
+            let zwxs = raw.pdlo[j][2][3];
+            let zcxs = 1.0 - zwxs;
+            pwxy[base_y + 8] = zrw4 * zcxn * zcy; // 13
+            pwxy[base_y + 9] = zrw4 * zwxn * zcy; // 14
+            pwxy[base_y + 10] = zrw4 * zcxs * zwy; // 15
+            pwxy[base_y + 11] = zrw4 * zwxs * zwy; // 16
+        }
+    }
+
+    Ok(Suhow2Raw {
+        n_targets,
+        kbinl,
+        pwxx,
+        pwxy,
+    })
+}
+
+/// Compute OpenIFS `SUHOW1` + `SUHOW2` stencil addresses and horizontal interpolation weights.
 ///
 /// Maps `(target_lats, target_lons)` (in radians, matching OpenIFS `SUHOW1` and `_ectrans.c`) onto
 /// a global Gaussian source grid described by `source_spec` and `source_lats` (in radians).
 pub fn suhow1(
-    _source_spec: &GaussianGridSpec,
-    _source_lats: &[f64],
-    _target_lats: &[f64],
-    _target_lons: &[f64],
-    _method: InterpolationMethod,
+    source_spec: &GaussianGridSpec,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
 ) -> Result<Suhow1Weights> {
-    Err(FullposError::not_implemented(
-        "fullpos-horizontal::suhow1",
-        "Phase 2 horizontal interpolation worker (OpenIFS SUHOW1)",
-    ))
+    let grid = SourceRowGrid::from(source_spec);
+    suhow1_for_grid(&grid, source_lats, target_lats, target_lons, method)
 }
 
-/// Compute OpenIFS `SUHOW2` mask-adjusted weights from `SUHOW1` geometry and source masks.
-pub fn suhow2(_base: &Suhow1Weights, _source_mask: &[f64]) -> Result<Suhow2Weights> {
-    Err(FullposError::not_implemented(
-        "fullpos-horizontal::suhow2",
-        "Phase 2 horizontal interpolation worker (OpenIFS SUHOW2)",
-    ))
+/// Compute OpenIFS `SUHOW1` + `SUHOW2` stencil addresses and weights for any [`SourceRowGrid`].
+pub fn suhow1_for_grid(
+    source_grid: &SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
+) -> Result<Suhow1Weights> {
+    let kbinl = match method {
+        InterpolationMethod::Bilinear => 4,
+        InterpolationMethod::Quadratic12 => 12,
+        _ => {
+            return Err(FullposError::InvalidArgument(
+                "suhow1 requires Bilinear or Quadratic12 method".to_string(),
+            ));
+        }
+    };
+    if target_lats.len() != target_lons.len() {
+        return Err(FullposError::dim_mismatch(
+            format!("{} target latitudes", target_lats.len()),
+            format!("{} target longitudes", target_lons.len()),
+        ));
+    }
+    if source_grid.npoints > u32::MAX as usize {
+        return Err(FullposError::InvalidGrid(
+            "source grid exceeds u32::MAX points".to_string(),
+        ));
+    }
+
+    let ext = PolarExtendedRows::build(source_grid, source_lats)?;
+    let n_targets = target_lats.len();
+    let p4jp = (source_grid.nlat as f64) / PI;
+
+    let mut kl0 = vec![0_usize; n_targets * kbinl];
+    let mut weights = vec![0.0_f64; n_targets * kbinl];
+    let kbox = vec![1_i32; n_targets];
+
+    let use_par = n_targets >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+    if kbinl == 4 {
+        if use_par {
+            kl0.par_chunks_mut(4)
+                .zip(weights.par_chunks_mut(4))
+                .enumerate()
+                .for_each(|(j, (idx_out, w_out))| {
+                    let (idx, w) = compute_bilinear_point(&ext, target_lats[j], target_lons[j], p4jp);
+                    for k in 0..4 {
+                        idx_out[k] = idx[k] as usize;
+                        w_out[k] = w[k];
+                    }
+                });
+        } else {
+            for j in 0..n_targets {
+                let (idx, w) = compute_bilinear_point(&ext, target_lats[j], target_lons[j], p4jp);
+                let base = j * 4;
+                for k in 0..4 {
+                    kl0[base + k] = idx[k] as usize;
+                    weights[base + k] = w[k];
+                }
+            }
+        }
+    } else if use_par {
+        kl0.par_chunks_mut(12)
+            .zip(weights.par_chunks_mut(12))
+            .enumerate()
+            .for_each(|(j, (idx_out, w_out))| {
+                let (idx, w) = compute_quadratic12_point(&ext, target_lats[j], target_lons[j], p4jp);
+                for k in 0..12 {
+                    idx_out[k] = idx[k] as usize;
+                    w_out[k] = w[k];
+                }
+            });
+    } else {
+        for j in 0..n_targets {
+            let (idx, w) = compute_quadratic12_point(&ext, target_lats[j], target_lons[j], p4jp);
+            let base = j * 12;
+            for k in 0..12 {
+                kl0[base + k] = idx[k] as usize;
+                weights[base + k] = w[k];
+            }
+        }
+    }
+
+    Ok(Suhow1Weights {
+        n_targets,
+        kbinl,
+        kl0,
+        weights,
+        kbox,
+    })
+}
+
+/// Compute mask-adjusted interpolation weights from [`Suhow1Weights`] and a source validity mask
+/// (`source_mask[idx] > 0.0` indicates a valid source point).
+pub fn suhow2(base: &Suhow1Weights, source_mask: &[f64]) -> Result<Suhow2Weights> {
+    let n_targets = base.n_targets;
+    let kbinl = base.kbinl;
+    if base.kl0.len() != n_targets * kbinl || base.weights.len() != n_targets * kbinl {
+        return Err(FullposError::dim_mismatch(
+            format!("{} stencil entries", n_targets * kbinl),
+            format!("kl0={}, weights={}", base.kl0.len(), base.weights.len()),
+        ));
+    }
+
+    let mut masked_weights = vec![0.0_f64; n_targets * kbinl];
+    for j in 0..n_targets {
+        let off = j * kbinl;
+        let mut sum = 0.0_f64;
+        for k in 0..kbinl {
+            let src_idx = base.kl0[off + k];
+            let m = *source_mask.get(src_idx).ok_or_else(|| {
+                FullposError::InvalidArgument(format!(
+                    "stencil source index {src_idx} out of bounds for source_mask len {}",
+                    source_mask.len()
+                ))
+            })?;
+            if m > 0.0 {
+                let w = base.weights[off + k];
+                masked_weights[off + k] = w;
+                sum += w;
+            }
+        }
+        if sum.abs() > f64::EPSILON * 10.0 {
+            let inv = 1.0 / sum;
+            for k in 0..kbinl {
+                masked_weights[off + k] *= inv;
+            }
+        } else {
+            // Fall back to zero weights (triggers PUNDEF in FPINT4/FPINT12) when no valid mask weight remains.
+            for k in 0..kbinl {
+                masked_weights[off + k] = 0.0;
+            }
+        }
+    }
+
+    Ok(Suhow2Weights {
+        n_targets,
+        kbinl,
+        masked_weights,
+    })
+}
+
+/// Build the OpenIFS `FPNEAR` concentric square traversal offsets `(jla_0, jlo_0)` (0-based in `0..2*kslwide`).
+pub(crate) fn fpnear_spiral_coords(kslwide: usize) -> Vec<(usize, usize)> {
+    let width = 2 * kslwide;
+    let mut coords = Vec::with_capacity(width * width);
+    let islw = kslwide as isize;
+    for joff in 1..=islw {
+        // Top edge: JLA = ISLW - JOFF + 1, JLO = ISLW - JOFF + 1 ..= ISLW + JOFF - 1
+        let jla = (islw - joff) as usize;
+        for jlo in (islw - joff)..=(islw + joff - 2) {
+            coords.push((jla, jlo as usize));
+        }
+        // Right edge: JLO = ISLW + JOFF, JLA = ISLW - JOFF + 1 ..= ISLW + JOFF - 1
+        let jlo = (islw + joff - 1) as usize;
+        for jla in (islw - joff)..=(islw + joff - 2) {
+            coords.push((jla as usize, jlo));
+        }
+        // Bottom edge: JLA = ISLW + JOFF, JLO = ISLW + JOFF down to ISLW - JOFF + 2
+        let jla = (islw + joff - 1) as usize;
+        for jlo in ((islw - joff + 1)..=(islw + joff - 1)).rev() {
+            coords.push((jla, jlo as usize));
+        }
+        // Left edge: JLO = ISLW - JOFF + 1, JLA = ISLW + JOFF down to ISLW - JOFF + 2
+        let jlo = (islw - joff) as usize;
+        for jla in ((islw - joff + 1)..=(islw + joff - 1)).rev() {
+            coords.push((jla as usize, jlo));
+        }
+    }
+    debug_assert_eq!(coords.len(), width * width);
+    coords
+}
+
+/// Compute direct 0-based flat source halo indices for a single target point matching
+/// OpenIFS `SUHOX1` (`suhox1.F90`) + `_fpint_wrappers.F90` (`FPSCAX`).
+#[inline]
+pub(crate) fn compute_halo_point_rows(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    zlsdepi: &[f64],
+    plat: f64,
+    plon: f64,
+    p4jp: f64,
+    kslwide: usize,
+    row_lon_pairs: &mut [(usize, usize)],
+) {
+    let nlat = grid.nlat;
+    let islw = kslwide as isize;
+    let width = 2 * kslwide;
+
+    // Exact OpenIFS SUHOX1 latitude index with safe clamping at the poles
+    let izlat_raw = (p4jp * (FRAC_PI_2 - plat) + 0.75) as isize;
+    let izlat = izlat_raw.clamp(1, nlat as isize);
+    let diff = source_lats[(izlat - 1) as usize] - plat;
+    let sign_term = if diff >= 0.0 { 0.5_f64 } else { -0.5_f64 };
+    let nint_term = (sign_term - 1.5_f64).round() as isize;
+    let ila = izlat + nint_term;
+    let kla = ila + 1;
+
+    let zloo = normalize_lon_rad(plon);
+
+    for slot in 1..=width {
+        let slot_i = slot as isize;
+        // SUHOX1 line 79: KLO(JLEN, JLO) = INT(ZLOO * ZLSDEPI(ILA + (JLO - KSLWIDE)))
+        // Clamp polar halo row index into 1..=nlat matching OpenIFS SLEXTPOL
+        // (KDGSA <= 0, KLOEN(0) = KLOEN(1)), avoiding the legacy _fpint_wrappers.F90
+        // kdgsa=1 out-of-bounds ZLSDEPI(0)/ZLSDEPI(-1) stack read UB.
+        let zls_row = (ila + (slot_i - islw)).clamp(1, nlat as isize) as usize;
+        let klo = (zloo * zlsdepi[zls_row - 1]) as isize;
+
+        // FPSCAX / _fpint_wrappers.F90 lines 243-247:
+        // row = clamp(kla + slot - kslwide, 1, nlat)
+        let row = (kla + (slot_i - islw)).clamp(1, nlat as isize) as usize;
+        let row0 = row - 1;
+        let n = grid.nloen[row0];
+        let lon0 = klo.rem_euclid(n as isize) as usize;
+        row_lon_pairs[slot - 1] = (row0, lon0);
+    }
 }
 
 /// Compute OpenIFS `SUHOX1` halo stencil addresses for `FPNEAR` / `FPAVG`.
 pub fn suhox1(
-    _source_spec: &GaussianGridSpec,
-    _source_lats: &[f64],
-    _target_lats: &[f64],
-    _target_lons: &[f64],
-    _kslwide: usize,
+    source_spec: &GaussianGridSpec,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    kslwide: usize,
 ) -> Result<Suhox1Halo> {
-    Err(FullposError::not_implemented(
-        "fullpos-horizontal::suhox1",
-        "Phase 2 horizontal interpolation worker (OpenIFS SUHOX1)",
-    ))
+    let grid = SourceRowGrid::from(source_spec);
+    suhox1_for_grid(&grid, source_lats, target_lats, target_lons, kslwide)
+}
+
+/// Compute OpenIFS `SUHOX1` halo stencil addresses for any [`SourceRowGrid`].
+pub fn suhox1_for_grid(
+    source_grid: &SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    kslwide: usize,
+) -> Result<Suhox1Halo> {
+    if kslwide == 0 {
+        return Err(FullposError::InvalidArgument(
+            "kslwide must be positive".to_string(),
+        ));
+    }
+    if source_lats.len() != source_grid.nlat {
+        return Err(FullposError::dim_mismatch(
+            format!("{} source latitudes", source_grid.nlat),
+            format!("{} source latitudes", source_lats.len()),
+        ));
+    }
+    if target_lats.len() != target_lons.len() {
+        return Err(FullposError::dim_mismatch(
+            format!("{} target latitudes", target_lats.len()),
+            format!("{} target longitudes", target_lons.len()),
+        ));
+    }
+
+    let n_targets = target_lats.len();
+    let width = 2 * kslwide;
+    let stencil_len = width * width;
+    let p4jp = (source_grid.nlat as f64) / PI;
+    let zlsdepi: Vec<f64> = source_grid
+        .nloen
+        .iter()
+        .map(|&n| (n as f64) / TWO_PI)
+        .collect();
+    let spiral = fpnear_spiral_coords(kslwide);
+
+    let mut ks0 = vec![0_usize; n_targets * stencil_len];
+    let mut near_order = vec![0_usize; n_targets * stencil_len];
+    let islw = kslwide as isize;
+
+    let fill_point = |j: usize, ks_out: &mut [usize], near_out: &mut [usize]| {
+        let mut pairs = vec![(0_usize, 0_usize); width];
+        compute_halo_point_rows(
+            source_grid,
+            source_lats,
+            &zlsdepi,
+            target_lats[j],
+            target_lons[j],
+            p4jp,
+            kslwide,
+            &mut pairs,
+        );
+        for jla in 0..width {
+            let (row0, lon0) = pairs[jla];
+            let n = source_grid.nloen[row0] as isize;
+            let off = source_grid.row_offsets[row0];
+            for jlo in 0..width {
+                let dlon = (jlo as isize + 1) - islw;
+                let col = (lon0 as isize + dlon).rem_euclid(n) as usize;
+                ks_out[jla * width + jlo] = off + col;
+            }
+        }
+        for (ii, &(jla, jlo)) in spiral.iter().enumerate() {
+            near_out[ii] = ks_out[jla * width + jlo];
+        }
+    };
+
+    if n_targets >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
+        ks0.par_chunks_mut(stencil_len)
+            .zip(near_order.par_chunks_mut(stencil_len))
+            .enumerate()
+            .for_each(|(j, (ks_out, near_out))| fill_point(j, ks_out, near_out));
+    } else {
+        for j in 0..n_targets {
+            let base = j * stencil_len;
+            fill_point(
+                j,
+                &mut ks0[base..base + stencil_len],
+                &mut near_order[base..base + stencil_len],
+            );
+        }
+    }
+
+    Ok(Suhox1Halo {
+        n_targets,
+        kslwide,
+        ks0,
+        near_order,
+    })
 }

@@ -1,69 +1,718 @@
-//! ECMWF `ecTrans` associated Legendre polynomials (`SUPOL` / `SULEG`) and
-//! symmetric/antisymmetric Legendre transforms (`LEINV` / `LEDIR`).
+//! ECMWF `ecTrans` associated Legendre polynomials (`TPM_POL` / `SUPOL` / `SULEG`) and
+//! symmetric/antisymmetric DGEMM Legendre transforms (`LEINV` / `LEDIR`).
 //!
 //! Reference upstream routines:
+//! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/tpm_pol.F90`
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/supol_mod.F90`
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/suleg_mod.F90`
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/leinv_mod.F90`
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/ledir_mod.F90`
+//!
+//! Polynomials are computed in `f64` up to **`n = trunc + 1`** using ECMWF's Belousov
+//! 4-point recurrence with IFS normalization (`0.5 * integral_{-1}^1 [P_n^m(mu)]^2 dmu = 1`,
+//! no Condon-Shortley `(-1)^m` phase), matching `SULEG` (`LUSE_BELUSOV = .TRUE.`).
+//!
+//! Memory efficiency:
+//! - Stores only the northern hemisphere (`ndgnh = nlat / 2`), and for reduced grids stores
+//!   only the active `ndglu[m]` rows starting at `lat_starts[m]` per zonal wavenumber `m`.
+//! - Evaluates northern-hemisphere latitudes in bounded tiles (`TILE_LATS = 32`) in parallel
+//!   via `rayon`, writing directly into preallocated `sym_blocks` / `asym_blocks` so peak
+//!   setup RSS never materializes a second full-hemisphere Legendre copy.
 
-use faer::Mat;
-use fullpos_core::{FullposError, Result};
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, Par};
+use fullpos_core::{nspec2_for_truncation, FullposError, Result, PAR_WORK_THRESHOLD};
+use rayon::prelude::*;
 
 use crate::gauss::GaussianQuadrature;
+use crate::geometry::SpectralGeometry;
+
+/// Number of northern-hemisphere latitudes evaluated per parallel setup tile to bound peak RSS.
+const SETUP_LAT_TILE: usize = 32;
+
+/// Triangular lower-packed index for `(n, m)` with `0 <= m <= n`.
+#[inline]
+fn tri_idx(n: usize, m: usize) -> usize {
+    n * (n + 1) / 2 + m
+}
+
+/// Precomputed `TPM_POL` Belousov recurrence coefficients and `ZFN` Fourier expansion table
+/// up to degree `insmax`.
+struct PolCoeffs {
+    insmax: usize,
+    zfn: Vec<f64>,
+    dda: Vec<f64>,
+    ddh: Vec<f64>,
+    ddc: Vec<f64>,
+    ddd: Vec<f64>,
+    dde: Vec<f64>,
+}
+
+impl PolCoeffs {
+    /// Build `ZFN` and `TPM_POL::INI_POL` tables up to degree `insmax` (`nsmax + 1`).
+    fn build(insmax: usize) -> Self {
+        let tri_len = (insmax + 1) * (insmax + 2) / 2;
+
+        // ZFN(jn, jk) for 0 <= jk <= jn <= insmax (suleg_mod.F90 lines 414-426).
+        let mut zfn = vec![0.0_f64; tri_len];
+        zfn[tri_idx(0, 0)] = 2.0_f64;
+        let mut zfnn = 2.0_f64;
+        for jn in 1..=insmax {
+            let jnf = jn as f64;
+            zfnn *= (1.0_f64 - 0.25_f64 / (jnf * jnf)).sqrt();
+            let iodd = jn % 2;
+            let row_base = tri_idx(jn, 0);
+            zfn[row_base + jn] = zfnn;
+            let mut jgl = 2_usize;
+            while jgl <= jn.saturating_sub(iodd) {
+                let num = ((jgl - 1) as f64) * ((2 * jn - jgl + 2) as f64);
+                let den = (jgl as f64) * ((2 * jn - jgl + 1) as f64);
+                zfn[row_base + jn - jgl] = zfn[row_base + jn - jgl + 2] * (num / den);
+                jgl += 2;
+            }
+        }
+
+        // TPM_POL::INI_POL (tpm_pol.F90 lines 42-51, 86-100).
+        let mut dda = vec![0.0_f64; insmax + 1];
+        let mut ddh = vec![0.0_f64; insmax + 1];
+        for jn in 1..=insmax {
+            let n = jn as f64;
+            dda[jn] = 1.0_f64 / (n * (n + 1.0_f64)).sqrt();
+            ddh[jn] = ((2.0_f64 * n + 1.0_f64) / (2.0_f64 * n)).sqrt();
+        }
+
+        let mut ddc = vec![0.0_f64; tri_len];
+        let mut ddd = vec![0.0_f64; tri_len];
+        let mut dde = vec![0.0_f64; tri_len];
+        for jn in 3..=insmax {
+            let n = jn as f64;
+            let row_base = tri_idx(jn, 0);
+            for jm in 2..jn {
+                let m = jm as f64;
+                ddc[row_base + jm] = (((2.0_f64 * n + 1.0_f64) * (n + m - 1.0_f64) * (n + m - 3.0_f64))
+                    / ((2.0_f64 * n - 3.0_f64) * (n + m) * (n + m - 2.0_f64)))
+                    .sqrt();
+                ddd[row_base + jm] = (((2.0_f64 * n + 1.0_f64) * (n + m - 1.0_f64) * (n - m + 1.0_f64))
+                    / ((2.0_f64 * n - 1.0_f64) * (n + m) * (n + m - 2.0_f64)))
+                    .sqrt();
+                dde[row_base + jm] =
+                    (((2.0_f64 * n + 1.0_f64) * (n - m)) / ((2.0_f64 * n - 1.0_f64) * (n + m)))
+                        .sqrt();
+            }
+        }
+
+        Self {
+            insmax,
+            zfn,
+            dda,
+            ddh,
+            ddc,
+            ddd,
+            dde,
+        }
+    }
+
+    /// Evaluate `\bar{P}_n^m(mu)` for all `0 <= m <= n <= insmax` into a lower-packed triangle
+    /// indexed by `tri_idx(n, m)`, matching `supol_mod.F90` verbatim.
+    fn eval_triangle(&self, mu: f64, out_tri: &mut [f64], cos_k: &mut [f64], sin_k: &mut [f64]) {
+        let insmax = self.insmax;
+        let tri_len = (insmax + 1) * (insmax + 2) / 2;
+        debug_assert_eq!(out_tri.len(), tri_len);
+
+        let mut zdlx = mu.clamp(-1.0_f64, 1.0_f64);
+        let zdlx1 = zdlx.acos();
+        let mut zdlsita = (1.0_f64 - zdlx * zdlx).max(0.0_f64).sqrt();
+        let zdl1sita;
+
+        // Pole guard from supol_mod.F90 lines 95-101.
+        if zdlsita.abs() <= f64::EPSILON.sqrt() {
+            zdlx = if zdlx >= 0.0_f64 { 1.0_f64 } else { -1.0_f64 };
+            zdlsita = 0.0_f64;
+            zdl1sita = 0.0_f64;
+        } else {
+            zdl1sita = 1.0_f64 / zdlsita;
+        }
+
+        // Precompute sin(k * theta) and cos(k * theta) once for k = 0..=insmax.
+        cos_k[0] = 1.0_f64;
+        sin_k[0] = 0.0_f64;
+        for k in 1..=insmax {
+            let (s, c) = ((k as f64) * zdlx1).sin_cos();
+            sin_k[k] = s;
+            cos_k[k] = c;
+        }
+
+        out_tri[tri_idx(0, 0)] = 1.0_f64;
+
+        // Step 1: First two columns m = 0 and m = 1 from Fourier series expansion (supol_mod.F90 lines 108-136).
+        let mut jn = 2_usize;
+        while jn <= insmax {
+            let zfn_row = tri_idx(jn, 0);
+            let mut zdlk = 0.5_f64 * self.zfn[zfn_row];
+            let mut zdlldn = 0.0_f64;
+            let dda_n = self.dda[jn];
+            let mut jk = 2_usize;
+            while jk <= jn {
+                let c = self.zfn[zfn_row + jk];
+                zdlk += c * cos_k[jk];
+                zdlldn += dda_n * c * (jk as f64) * sin_k[jk];
+                jk += 2;
+            }
+            let p_row = tri_idx(jn, 0);
+            out_tri[p_row] = zdlk;
+            out_tri[p_row + 1] = zdlldn;
+            jn += 2;
+        }
+
+        let mut jn = 1_usize;
+        while jn <= insmax {
+            let zfn_row = tri_idx(jn, 0);
+            let mut zdlk = 0.0_f64;
+            let mut zdlldn = 0.0_f64;
+            let dda_n = self.dda[jn];
+            let mut jk = 1_usize;
+            while jk <= jn {
+                let c = self.zfn[zfn_row + jk];
+                zdlk += c * cos_k[jk];
+                zdlldn += dda_n * c * (jk as f64) * sin_k[jk];
+                jk += 2;
+            }
+            let p_row = tri_idx(jn, 0);
+            out_tri[p_row] = zdlk;
+            out_tri[p_row + 1] = zdlldn;
+            jn += 2;
+        }
+
+        // Step 2: Diagonal m = n (Belousov eq. 23, supol_mod.F90 lines 145-153).
+        let zdls = zdl1sita * f64::MIN_POSITIVE;
+        for n in 2..=insmax {
+            let prev = out_tri[tri_idx(n - 1, n - 1)];
+            let mut val = prev * zdlsita * self.ddh[n];
+            if val.abs() < zdls {
+                val = 0.0_f64;
+            }
+            out_tri[tri_idx(n, n)] = val;
+        }
+
+        // Step 3: General Belousov 4-point recurrence (Belousov eq. 17, supol_mod.F90 lines 160-168).
+        for n in 3..=insmax {
+            let row_n = tri_idx(n, 0);
+            let row_nm1 = tri_idx(n - 1, 0);
+            let row_nm2 = tri_idx(n - 2, 0);
+            for m in 2..n {
+                out_tri[row_n + m] = self.ddc[row_n + m] * out_tri[row_nm2 + (m - 2)]
+                    - self.ddd[row_n + m] * out_tri[row_nm1 + (m - 2)] * zdlx
+                    + self.dde[row_n + m] * out_tri[row_nm1 + m] * zdlx;
+            }
+        }
+    }
+}
 
 /// Precomputed per-zonal-wavenumber `m` Legendre matrices split into symmetric (even `n - m`)
 /// and antisymmetric (odd `n - m`) blocks for `faer` DGEMM execution.
+///
+/// Built up to degree **`n = trunc + 1`** so `VDTUV`, `UVTVD`, and `SPNSDE` (which couple `n`
+/// with `n +/- 1`) are supported identically to ECMWF `ecTrans` `SULEG`.
+///
+/// Column ordering within each block `m = 0..=trunc`:
+/// - `sym_blocks[m]` has shape `(nrows_m, n_sym)` where `n_sym = (trunc - m + 3) / 2`,
+///   column `k` holds `\bar{P}_{m + 2k}^m(mu_{lat_starts[m] + row})`.
+/// - `asym_blocks[m]` has shape `(nrows_m, n_asym)` where `n_asym = (trunc - m + 2) / 2`,
+///   column `k` holds `\bar{P}_{m + 1 + 2k}^m(mu_{lat_starts[m] + row})`.
+///
+/// When built via [`suleg`], `lat_starts[m] == 0` and `nrows_m == ndgnh` for every `m`.
+/// When built via [`suleg_for_geometry`], `lat_starts[m] == geom.lat_starts[m]` and
+/// `nrows_m == geom.ndglu[m]`, trimming inactive high-latitude rows on reduced/octahedral grids
+/// for lower RSS and zero-copy contiguous DGEMM.
 #[derive(Debug, Clone)]
 pub struct LegendreTable {
-    /// Triangular truncation (`T`).
+    /// Triangular truncation (`NSMAX = T`).
     pub trunc: usize,
     /// Number of northern-hemisphere Gaussian rings (`NDGNH = nlat / 2`).
     pub ndgnh: usize,
-    /// Per-wavenumber `m` symmetric Legendre blocks (`even (n - m)`), shaped `(ndgnh, n_sym)`.
+    /// Northern-hemisphere IFS Gaussian quadrature weights (`sum == 0.5`).
+    pub weights_nh: Vec<f64>,
+    /// Starting northern-hemisphere latitude index stored in row 0 of `sym_blocks[m]`/`asym_blocks[m]`.
+    pub lat_starts: Vec<usize>,
+    /// Per-wavenumber `m` symmetric Legendre blocks (`even (n - m)`), shaped `(nrows_m, n_sym)`.
     pub sym_blocks: Vec<Mat<f64>>,
-    /// Per-wavenumber `m` antisymmetric Legendre blocks (`odd (n - m)`), shaped `(ndgnh, n_asym)`.
+    /// Per-wavenumber `m` antisymmetric Legendre blocks (`odd (n - m)`), shaped `(nrows_m, n_asym)`.
     pub asym_blocks: Vec<Mat<f64>>,
 }
 
-/// Evaluate normalised associated Legendre polynomials `P_n^m(mu)` for one latitude (`SUPOL`).
-pub fn supol(_trunc: usize, _mu: f64, _sin_theta: f64) -> Result<Vec<f64>> {
-    Err(FullposError::not_implemented(
-        "fullpos-spectral::supol",
-        "Phase 2 spectral ecTrans worker (ECMWF SUPOL)",
-    ))
+impl LegendreTable {
+    /// Number of symmetric columns up to `n = trunc + 1` (`ILS = (T - m + 3) / 2`).
+    #[inline]
+    pub fn n_sym_ext(&self, m: usize) -> usize {
+        (self.trunc - m + 3) / 2
+    }
+
+    /// Number of antisymmetric columns up to `n = trunc + 1` (`ILA = (T - m + 2) / 2`).
+    #[inline]
+    pub fn n_asym_ext(&self, m: usize) -> usize {
+        (self.trunc - m + 2) / 2
+    }
+
+    /// Number of symmetric columns up to `n = trunc` (scalar transform without `T + 1`).
+    #[inline]
+    pub fn n_sym_scalar(&self, m: usize) -> usize {
+        (self.trunc - m) / 2 + 1
+    }
+
+    /// Number of antisymmetric columns up to `n = trunc` (scalar transform without `T + 1`).
+    #[inline]
+    pub fn n_asym_scalar(&self, m: usize) -> usize {
+        (self.trunc - m + 1) / 2
+    }
 }
 
-/// Build the full hemispheric Legendre transform table (`SULEG`) for `trunc` and `quad`.
-pub fn suleg(_trunc: usize, _quad: &GaussianQuadrature) -> Result<LegendreTable> {
-    Err(FullposError::not_implemented(
-        "fullpos-spectral::suleg",
-        "Phase 2 spectral ecTrans worker (ECMWF SULEG)",
-    ))
+/// Evaluate IFS-normalized associated Legendre polynomials `\bar{P}_n^m(mu)` for one latitude
+/// (`SUPOL`) up to degree `trunc`.
+///
+/// Returns `(trunc + 1) * (trunc + 2) / 2` values packed in ECMWF spectral order:
+/// outer `m = 0..=trunc`, inner `n = m..=trunc`.
+pub fn supol(trunc: usize, mu: f64, sin_theta: f64) -> Result<Vec<f64>> {
+    if !mu.is_finite() || mu.abs() > 1.0_f64 + 1.0e-12 {
+        return Err(FullposError::InvalidArgument(format!(
+            "supol mu must be in [-1, 1], got {mu}"
+        )));
+    }
+    if !sin_theta.is_finite() || sin_theta < -1.0e-12 {
+        return Err(FullposError::InvalidArgument(format!(
+            "supol sin_theta must be finite and non-negative, got {sin_theta}"
+        )));
+    }
+
+    let coeffs = PolCoeffs::build(trunc);
+    let tri_len = (trunc + 1) * (trunc + 2) / 2;
+    let mut tri = vec![0.0_f64; tri_len];
+    let mut cos_k = vec![0.0_f64; trunc + 1];
+    let mut sin_k = vec![0.0_f64; trunc + 1];
+    coeffs.eval_triangle(mu, &mut tri, &mut cos_k, &mut sin_k);
+
+    let mut out = Vec::with_capacity(tri_len);
+    for m in 0..=trunc {
+        for n in m..=trunc {
+            out.push(tri[tri_idx(n, m)]);
+        }
+    }
+    Ok(out)
 }
 
-/// Inverse Legendre transform from spectral coefficients to Fourier space (`LEINV`).
+/// Build hemispheric Legendre matrices with per-wavenumber active latitude starts `lat_starts`
+/// and counts `ndglu` using tiled parallel Belousov evaluation (minimizing peak RSS).
+fn suleg_core(
+    trunc: usize,
+    quad: &GaussianQuadrature,
+    lat_starts: Vec<usize>,
+    ndglu: &[usize],
+) -> Result<LegendreTable> {
+    if quad.nlat == 0 || quad.nlat % 2 != 0 {
+        return Err(FullposError::InvalidGrid(format!(
+            "SULEG requires a positive even latitude count, got {}",
+            quad.nlat
+        )));
+    }
+
+    let ndgnh = quad.nlat / 2;
+    let insmax = trunc + 1;
+    let tri_len = (insmax + 1) * (insmax + 2) / 2;
+    let coeffs = PolCoeffs::build(insmax);
+
+    // Preallocate exact-size sym/asym blocks once (for reduced grids, only active `ndglu[m]` rows!).
+    let mut sym_blocks: Vec<Mat<f64>> = (0..=trunc)
+        .map(|m| Mat::zeros(ndglu[m], (trunc - m + 3) / 2))
+        .collect();
+    let mut asym_blocks: Vec<Mat<f64>> = (0..=trunc)
+        .map(|m| Mat::zeros(ndglu[m], (trunc - m + 2) / 2))
+        .collect();
+
+    let use_par =
+        ndgnh.saturating_mul(insmax) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+    let tile_size = SETUP_LAT_TILE.min(ndgnh.max(1));
+
+    // Reuse one small tile buffer across latitude tiles to keep peak RSS minimal.
+    let mut tile_tris: Vec<Vec<f64>> = (0..tile_size).map(|_| vec![0.0_f64; tri_len]).collect();
+
+    let mut lat0 = 0_usize;
+    while lat0 < ndgnh {
+        let lat1 = (lat0 + tile_size).min(ndgnh);
+        let count = lat1 - lat0;
+
+        // 1. Evaluate Belousov triangles for this tile of northern-hemisphere latitudes.
+        if use_par {
+            tile_tris[..count]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(offset, tri)| {
+                    let mut cos_k = vec![0.0_f64; insmax + 1];
+                    let mut sin_k = vec![0.0_f64; insmax + 1];
+                    coeffs.eval_triangle(quad.mu[lat0 + offset], tri, &mut cos_k, &mut sin_k);
+                });
+        } else {
+            let mut cos_k = vec![0.0_f64; insmax + 1];
+            let mut sin_k = vec![0.0_f64; insmax + 1];
+            for (offset, tri) in tile_tris[..count].iter_mut().enumerate() {
+                coeffs.eval_triangle(quad.mu[lat0 + offset], tri, &mut cos_k, &mut sin_k);
+            }
+        }
+
+        // 2. Scatter tile rows into per-m symmetric and antisymmetric matrices in parallel over m.
+        let tris_slice = &tile_tris[..count];
+        let scatter_m = |(m, (sym, asym)): (usize, (&mut Mat<f64>, &mut Mat<f64>))| {
+            let isl = lat_starts[m];
+            let nrows = ndglu[m];
+            if nrows == 0 {
+                return;
+            }
+            let iend = isl + nrows;
+            let overlap_start = lat0.max(isl);
+            let overlap_end = lat1.min(iend);
+            if overlap_start >= overlap_end {
+                return;
+            }
+            let n_sym = sym.ncols();
+            let n_asym = asym.ncols();
+            for jgl in overlap_start..overlap_end {
+                let tri = &tris_slice[jgl - lat0];
+                let row = jgl - isl;
+                for k in 0..n_sym {
+                    let n = m + 2 * k;
+                    sym[(row, k)] = tri[tri_idx(n, m)];
+                }
+                for k in 0..n_asym {
+                    let n = m + 1 + 2 * k;
+                    asym[(row, k)] = tri[tri_idx(n, m)];
+                }
+            }
+        };
+
+        if use_par {
+            sym_blocks
+                .par_iter_mut()
+                .zip(asym_blocks.par_iter_mut())
+                .enumerate()
+                .for_each(scatter_m);
+        } else {
+            sym_blocks
+                .iter_mut()
+                .zip(asym_blocks.iter_mut())
+                .enumerate()
+                .for_each(scatter_m);
+        }
+
+        lat0 = lat1;
+    }
+
+    Ok(LegendreTable {
+        trunc,
+        ndgnh,
+        weights_nh: quad.weights[..ndgnh].to_vec(),
+        lat_starts,
+        sym_blocks,
+        asym_blocks,
+    })
+}
+
+/// Build the full hemispheric Legendre transform table (`SULEG`) up to `n = trunc + 1`
+/// for `trunc` and `quad` (all `ndgnh` rows stored per wavenumber `m`).
+pub fn suleg(trunc: usize, quad: &GaussianQuadrature) -> Result<LegendreTable> {
+    if quad.nlat == 0 || quad.nlat % 2 != 0 {
+        return Err(FullposError::InvalidGrid(format!(
+            "SULEG requires a positive even latitude count, got {}",
+            quad.nlat
+        )));
+    }
+    let ndgnh = quad.nlat / 2;
+    let lat_starts = vec![0_usize; trunc + 1];
+    let ndglu = vec![ndgnh; trunc + 1];
+    suleg_core(trunc, quad, lat_starts, &ndglu)
+}
+
+/// Build a geometry-trimmed hemispheric Legendre transform table (`SULEG`) storing only
+/// the active `geom.ndglu[m]` rows starting at `geom.lat_starts[m]` for each wavenumber `m`.
+///
+/// On octahedral/reduced Gaussian grids this reduces Legendre memory by ~30-40% while keeping
+/// every per-`m` matrix column contiguous for `faer` DGEMM.
+pub fn suleg_for_geometry(
+    geom: &SpectralGeometry,
+    quad: &GaussianQuadrature,
+) -> Result<LegendreTable> {
+    if quad.nlat != geom.grid.nlat {
+        return Err(FullposError::dim_mismatch(
+            format!("{} latitudes", geom.grid.nlat),
+            format!("{} latitudes", quad.nlat),
+        ));
+    }
+    suleg_core(geom.trunc, quad, geom.lat_starts.clone(), &geom.ndglu)
+}
+
+/// Inverse Legendre transform from spectral coefficients `(nfld, nspec2)` to global Fourier space
+/// `(nfld, nlat, 2 * (trunc + 1))` using `faer` DGEMM and N/S hemispheric recombination (`LEINV` + `ASRE1B`).
 pub fn leinv(
-    _table: &LegendreTable,
-    _spectral: &[f64],
-    _nfld: usize,
-    _fourier: &mut [f64],
+    table: &LegendreTable,
+    spectral: &[f64],
+    nfld: usize,
+    fourier: &mut [f64],
 ) -> Result<()> {
-    Err(FullposError::not_implemented(
-        "fullpos-spectral::leinv",
-        "Phase 2 spectral ecTrans worker (ECMWF LEINV)",
-    ))
+    let trunc = table.trunc;
+    let ndgnh = table.ndgnh;
+    let nlat = 2 * ndgnh;
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    let expected_spec = nfld * nspec2;
+    let ring_stride = 2 * (trunc + 1);
+    let field_stride = nlat * ring_stride;
+    let expected_fourier = nfld * field_stride;
+
+    if spectral.len() != expected_spec {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_spec} spectral values"),
+            format!("{}", spectral.len()),
+        ));
+    }
+    if fourier.len() != expected_fourier {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_fourier} Fourier values"),
+            format!("{}", fourier.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(());
+    }
+
+    fourier.fill(0.0_f64);
+
+    let mut m_offsets = Vec::with_capacity(trunc + 1);
+    let mut off = 0_usize;
+    for m in 0..=trunc {
+        m_offsets.push(off);
+        off += 2 * (trunc + 1 - m);
+    }
+
+    let mut b_sym = Mat::<f64>::zeros(0, 0);
+    let mut b_asym = Mat::<f64>::zeros(0, 0);
+    let mut c_sym = Mat::<f64>::zeros(0, 0);
+    let mut c_asym = Mat::<f64>::zeros(0, 0);
+
+    for m in 0..=trunc {
+        let nrows = table.sym_blocks[m].nrows();
+        if nrows == 0 {
+            continue;
+        }
+        let isl = table.lat_starts[m];
+        let n_sym = table.n_sym_scalar(m);
+        let n_asym = table.n_asym_scalar(m);
+        let kifc = if m == 0 { nfld } else { 2 * nfld };
+        let m_off = m_offsets[m];
+
+        b_sym.resize_with(n_sym, kifc, |_, _| 0.0_f64);
+        c_sym.resize_with(nrows, kifc, |_, _| 0.0_f64);
+        for f in 0..nfld {
+            let f_off = f * nspec2 + m_off;
+            if m == 0 {
+                for k in 0..n_sym {
+                    b_sym[(k, f)] = spectral[f_off + 4 * k];
+                }
+            } else {
+                for k in 0..n_sym {
+                    b_sym[(k, 2 * f)] = spectral[f_off + 4 * k];
+                    b_sym[(k, 2 * f + 1)] = spectral[f_off + 4 * k + 1];
+                }
+            }
+        }
+        let p_sym = table.sym_blocks[m].as_ref().subcols(0, n_sym);
+        matmul(c_sym.as_mut(), Accum::Replace, p_sym, b_sym.as_ref(), 1.0_f64, Par::Seq);
+
+        c_asym.resize_with(nrows, kifc, |_, _| 0.0_f64);
+        if n_asym > 0 {
+            b_asym.resize_with(n_asym, kifc, |_, _| 0.0_f64);
+            for f in 0..nfld {
+                let f_off = f * nspec2 + m_off;
+                if m == 0 {
+                    for k in 0..n_asym {
+                        b_asym[(k, f)] = spectral[f_off + 2 * (2 * k + 1)];
+                    }
+                } else {
+                    for k in 0..n_asym {
+                        b_asym[(k, 2 * f)] = spectral[f_off + 2 * (2 * k + 1)];
+                        b_asym[(k, 2 * f + 1)] = spectral[f_off + 2 * (2 * k + 1) + 1];
+                    }
+                }
+            }
+            let p_asym = table.asym_blocks[m].as_ref().subcols(0, n_asym);
+            matmul(c_asym.as_mut(), Accum::Replace, p_asym, b_asym.as_ref(), 1.0_f64, Par::Seq);
+        } else {
+            c_asym.fill(0.0_f64);
+        }
+
+        // ASRE1B hemispheric recombination: NH = sym + asym, SH = sym - asym.
+        for f in 0..nfld {
+            let f_base = f * field_stride;
+            for j in 0..nrows {
+                let jgl = isl + j;
+                let nh_idx = f_base + jgl * ring_stride + 2 * m;
+                let sh_idx = f_base + (nlat - 1 - jgl) * ring_stride + 2 * m;
+                if m == 0 {
+                    let s = c_sym[(j, f)];
+                    let a = c_asym[(j, f)];
+                    fourier[nh_idx] = s + a;
+                    fourier[nh_idx + 1] = 0.0_f64;
+                    fourier[sh_idx] = s - a;
+                    fourier[sh_idx + 1] = 0.0_f64;
+                } else {
+                    let sr = c_sym[(j, 2 * f)];
+                    let si = c_sym[(j, 2 * f + 1)];
+                    let ar = c_asym[(j, 2 * f)];
+                    let ai = c_asym[(j, 2 * f + 1)];
+                    fourier[nh_idx] = sr + ar;
+                    fourier[nh_idx + 1] = si + ai;
+                    fourier[sh_idx] = sr - ar;
+                    fourier[sh_idx + 1] = si - ai;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
-/// Direct Legendre transform from Fourier space to spectral coefficients (`LEDIR`).
+/// Direct Legendre transform from global Fourier space `(nfld, nlat, 2 * (trunc + 1))` to spectral
+/// coefficients `(nfld, nspec2)` using N/S folding and `faer` DGEMM (`PRFI2B` + `LEDIR`).
+///
+/// Uses the IFS weights stored in `table.weights_nh` (`sum == 0.5` per hemisphere) with no extra
+/// `0.5` scaling factor, matching `ledir_mod.F90` verbatim.
 pub fn ledir(
-    _table: &LegendreTable,
-    _fourier: &[f64],
-    _nfld: usize,
-    _spectral: &mut [f64],
+    table: &LegendreTable,
+    fourier: &[f64],
+    nfld: usize,
+    spectral: &mut [f64],
 ) -> Result<()> {
-    Err(FullposError::not_implemented(
-        "fullpos-spectral::ledir",
-        "Phase 2 spectral ecTrans worker (ECMWF LEDIR)",
-    ))
+    let trunc = table.trunc;
+    let ndgnh = table.ndgnh;
+    let nlat = 2 * ndgnh;
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    let expected_spec = nfld * nspec2;
+    let ring_stride = 2 * (trunc + 1);
+    let field_stride = nlat * ring_stride;
+    let expected_fourier = nfld * field_stride;
+
+    if fourier.len() != expected_fourier {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_fourier} Fourier values"),
+            format!("{}", fourier.len()),
+        ));
+    }
+    if spectral.len() != expected_spec {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_spec} spectral values"),
+            format!("{}", spectral.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(());
+    }
+
+    spectral.fill(0.0_f64);
+
+    let mut m_offsets = Vec::with_capacity(trunc + 1);
+    let mut off = 0_usize;
+    for m in 0..=trunc {
+        m_offsets.push(off);
+        off += 2 * (trunc + 1 - m);
+    }
+
+    let mut b_sym = Mat::<f64>::zeros(0, 0);
+    let mut b_asym = Mat::<f64>::zeros(0, 0);
+    let mut c_sym = Mat::<f64>::zeros(0, 0);
+    let mut c_asym = Mat::<f64>::zeros(0, 0);
+
+    for m in 0..=trunc {
+        let nrows = table.sym_blocks[m].nrows();
+        if nrows == 0 {
+            continue;
+        }
+        let isl = table.lat_starts[m];
+        let n_sym = table.n_sym_scalar(m);
+        let n_asym = table.n_asym_scalar(m);
+        let kifc = if m == 0 { nfld } else { 2 * nfld };
+        let m_off = m_offsets[m];
+
+        b_sym.resize_with(nrows, kifc, |_, _| 0.0_f64);
+        b_asym.resize_with(nrows, kifc, |_, _| 0.0_f64);
+
+        // PRFI2B hemispheric folding + IFS Gaussian weight multiplication (no extra 0.5!).
+        for j in 0..nrows {
+            let jgl = isl + j;
+            let w = table.weights_nh[jgl];
+            for f in 0..nfld {
+                let f_base = f * field_stride;
+                let nh_idx = f_base + jgl * ring_stride + 2 * m;
+                let sh_idx = f_base + (nlat - 1 - jgl) * ring_stride + 2 * m;
+                if m == 0 {
+                    let fn_r = fourier[nh_idx];
+                    let fs_r = fourier[sh_idx];
+                    b_sym[(j, f)] = (fn_r + fs_r) * w;
+                    b_asym[(j, f)] = (fn_r - fs_r) * w;
+                } else {
+                    let fn_r = fourier[nh_idx];
+                    let fn_i = fourier[nh_idx + 1];
+                    let fs_r = fourier[sh_idx];
+                    let fs_i = fourier[sh_idx + 1];
+                    b_sym[(j, 2 * f)] = (fn_r + fs_r) * w;
+                    b_sym[(j, 2 * f + 1)] = (fn_i + fs_i) * w;
+                    b_asym[(j, 2 * f)] = (fn_r - fs_r) * w;
+                    b_asym[(j, 2 * f + 1)] = (fn_i - fs_i) * w;
+                }
+            }
+        }
+
+        c_sym.resize_with(n_sym, kifc, |_, _| 0.0_f64);
+        let p_sym = table.sym_blocks[m].as_ref().subcols(0, n_sym);
+        matmul(
+            c_sym.as_mut(),
+            Accum::Replace,
+            p_sym.transpose(),
+            b_sym.as_ref(),
+            1.0_f64,
+            Par::Seq,
+        );
+
+        if n_asym > 0 {
+            c_asym.resize_with(n_asym, kifc, |_, _| 0.0_f64);
+            let p_asym = table.asym_blocks[m].as_ref().subcols(0, n_asym);
+            matmul(
+                c_asym.as_mut(),
+                Accum::Replace,
+                p_asym.transpose(),
+                b_asym.as_ref(),
+                1.0_f64,
+                Par::Seq,
+            );
+        }
+
+        for f in 0..nfld {
+            let f_off = f * nspec2 + m_off;
+            if m == 0 {
+                for k in 0..n_sym {
+                    spectral[f_off + 4 * k] = c_sym[(k, f)];
+                    spectral[f_off + 4 * k + 1] = 0.0_f64;
+                }
+                for k in 0..n_asym {
+                    spectral[f_off + 2 * (2 * k + 1)] = c_asym[(k, f)];
+                    spectral[f_off + 2 * (2 * k + 1) + 1] = 0.0_f64;
+                }
+            } else {
+                for k in 0..n_sym {
+                    spectral[f_off + 4 * k] = c_sym[(k, 2 * f)];
+                    spectral[f_off + 4 * k + 1] = c_sym[(k, 2 * f + 1)];
+                }
+                for k in 0..n_asym {
+                    spectral[f_off + 2 * (2 * k + 1)] = c_asym[(k, 2 * f)];
+                    spectral[f_off + 2 * (2 * k + 1) + 1] = c_asym[(k, 2 * f + 1)];
+                }
+            }
+        }
+    }
+
+    Ok(())
 }

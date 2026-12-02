@@ -18,8 +18,11 @@ pub mod legendre;
 pub use engine::{
     clear_caches, fit, global_spectral_cache, regrid, synthesis, vector_scalar_diagnostics,
     vordiv_synthesis, SpectralPlan, SpectralPlanCache, SpectralPlanKey, VectorScalarDiagnostics,
+    DEFAULT_MAX_CACHED_PLANS,
 };
 pub use fft::{ftdir, ftinv, RingFftTable};
 pub use gauss::{gaussian_latitudes_ecmwf, sugaw, GaussianQuadrature};
-pub use geometry::{fsc_scale_and_ew_derivative, spnsde, uvtvd, vdtuv, SpectralGeometry};
-pub use legendre::{ledir, leinv, suleg, supol, LegendreTable};
+pub use geometry::{
+    fsc_scalar_ew_derivative, fsc_scale_and_ew_derivative, spnsde, uvtvd, vdtuv, SpectralGeometry,
+};
+pub use legendre::{ledir, leinv, suleg, suleg_for_geometry, supol, LegendreTable};

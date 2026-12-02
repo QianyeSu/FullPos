@@ -69,6 +69,7 @@ esac
 
 EXCLUDES=(
   ".git/"
+  ".stage/"
   "target/"
   "rust/target/"
   "__pycache__/"

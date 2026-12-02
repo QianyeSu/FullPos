@@ -35,6 +35,7 @@ class PotentialTemperatureRequest:
     surface_pressure: xr.DataArray
     temperature: xr.DataArray
     variables: tuple[str, ...] | None
+    specific_humidity: xr.DataArray | None = None
 
 
 def interpolate_to_potential_temperature(
@@ -46,15 +47,17 @@ def interpolate_to_potential_temperature(
     surface_pressure=None,
     hybrid_coefficients=None,
     temperature=None,
+    specific_humidity=None,
     keep_attrs: bool = True,
 ):
     """Interpolate fields to potential-temperature surfaces with FULLPOS.
 
     The target pressure of each theta surface is computed by native
-    OpenIFS/FULLPOS ``GPTET`` and ``PPLTETA``. The resulting per-column
-    pressures are then used by the native ``PPQ``/``PPUV``/``PPT`` PP-chain
-    kernels. Python only coordinates xarray metadata, chunking, and dispatch.
-    That means the actual interpolation boundary is the native FULLPOS call.
+    OpenIFS/FULLPOS ``GPTET`` and ``PPLTETA`` (using moist-air ``GPRCP``
+    ``kappa = R/Cp`` when specific humidity is provided or present on a
+    Dataset, and dry-air ``YOMCST::RKAPPA`` otherwise). The resulting
+    per-column pressures are then used by the native ``PPQ``/``PPUV``/``PPT``
+    PP-chain kernels.
     """
     request = prepare_potential_temperature_request(
         values,
@@ -64,6 +67,7 @@ def interpolate_to_potential_temperature(
         surface_pressure=surface_pressure,
         hybrid_coefficients=hybrid_coefficients,
         temperature=temperature,
+        specific_humidity=specific_humidity,
     )
     if isinstance(values, xr.Dataset):
         selected = request.variables or tuple(values.data_vars)
@@ -115,6 +119,7 @@ def prepare_potential_temperature_request(
     surface_pressure=None,
     hybrid_coefficients=None,
     temperature=None,
+    specific_humidity=None,
 ) -> PotentialTemperatureRequest:
     """Normalize a potential-temperature request before native FULLPOS."""
     normalized_levels = _normalize_theta_levels(levels)
@@ -137,6 +142,12 @@ def prepare_potential_temperature_request(
         )
     ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
     temp = _resolve_temperature(values, reference, temperature=temperature, chunks=chunks)
+    humidity = _resolve_specific_humidity(
+        values,
+        reference,
+        specific_humidity=specific_humidity,
+        chunks=chunks,
+    )
     return PotentialTemperatureRequest(
         levels=normalized_levels,
         hybrid_dim=hybrid_dim,
@@ -145,6 +156,7 @@ def prepare_potential_temperature_request(
         surface_pressure=ps,
         temperature=temp,
         variables=selected,
+        specific_humidity=humidity,
     )
 
 
@@ -194,6 +206,30 @@ def _resolve_temperature(
         raise ValueError("temperature must have the same dimensions and shape as the interpolated fields")
     _validate_same_coords(reference, temperature)
     return temperature
+
+
+def _resolve_specific_humidity(
+    values,
+    reference: xr.DataArray,
+    *,
+    specific_humidity,
+    chunks: dict[str, int] | None,
+) -> xr.DataArray | None:
+    """Resolve optional specific humidity for CY49R1 moist-air GPTET/PPLTETA."""
+    if specific_humidity is None:
+        if isinstance(values, xr.Dataset) and "q" in values:
+            candidate = values["q"]
+            if candidate.dims == reference.dims and candidate.shape == reference.shape:
+                specific_humidity = candidate
+        if specific_humidity is None:
+            return None
+    if not isinstance(specific_humidity, xr.DataArray):
+        raise TypeError("specific_humidity must be an xarray.DataArray")
+    _validate_pressure_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
+    if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
+        raise ValueError("specific_humidity must have the same dimensions and shape as the interpolated fields")
+    _validate_same_coords(reference, specific_humidity)
+    return specific_humidity
 
 
 def _normalize_theta_levels(levels) -> np.ndarray:
@@ -250,12 +286,23 @@ def _interpolate_wind_pair(
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     u_values = np.empty(out_shape, dtype=np.float64)
     v_values = np.empty(out_shape, dtype=np.float64)
+    moist = request.specific_humidity is not None
     for selection in _leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks):
         u_block = u.isel(selection) if selection else u
         v_block = v.isel(selection) if selection else v
         temp_block = request.temperature.isel(selection) if selection else request.temperature
+        q_block = (
+            request.specific_humidity.isel(selection)
+            if (request.specific_humidity is not None and selection)
+            else request.specific_humidity
+        )
         ps_block = _surface_block(request.surface_pressure, selection)
-        target_pressures = _theta_target_pressures(temp_block, request=request, ps_block=ps_block)
+        target_pressures = _theta_target_pressures(
+            temp_block,
+            request=request,
+            ps_block=ps_block,
+            q_block=q_block,
+        )
         u_native, v_native = _vertical_native.column_pressure_ppuv(
             _flatten_hybrid_columns(u_block, hybrid_dim),
             _flatten_hybrid_columns(v_block, hybrid_dim),
@@ -268,8 +315,8 @@ def _interpolate_wind_pair(
         u_values[target] = _unflatten_output_columns(u_native, u_block, hybrid_dim, request.levels.size)
         v_values[target] = _unflatten_output_columns(v_native, v_block, hybrid_dim, request.levels.size)
     return (
-        _wrap_theta_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs),
-        _wrap_theta_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs),
+        _wrap_theta_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist),
+        _wrap_theta_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist),
     )
 
 
@@ -286,11 +333,22 @@ def _apply_native_scalar_kernel(
     out_dims = tuple("potential_temperature" if dim == hybrid_dim else dim for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     out_values = np.empty(out_shape, dtype=np.float64)
+    moist = request.specific_humidity is not None
     for selection in _leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks):
         block = obj.isel(selection) if selection else obj
         temp_block = request.temperature.isel(selection) if selection else request.temperature
+        q_block = (
+            request.specific_humidity.isel(selection)
+            if (request.specific_humidity is not None and selection)
+            else request.specific_humidity
+        )
         ps_block = _surface_block(request.surface_pressure, selection)
-        target_pressures = _theta_target_pressures(temp_block, request=request, ps_block=ps_block)
+        target_pressures = _theta_target_pressures(
+            temp_block,
+            request=request,
+            ps_block=ps_block,
+            q_block=q_block,
+        )
         native = kernel(
             _flatten_hybrid_columns(block, hybrid_dim),
             request.ak,
@@ -300,7 +358,7 @@ def _apply_native_scalar_kernel(
         )
         target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
         out_values[target] = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
-    return _wrap_theta_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs)
+    return _wrap_theta_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist)
 
 
 def _theta_target_pressures(
@@ -308,15 +366,28 @@ def _theta_target_pressures(
     *,
     request: PotentialTemperatureRequest,
     ps_block: xr.DataArray,
+    q_block: xr.DataArray | None = None,
 ) -> np.ndarray:
     """Compute native target pressures for theta surfaces."""
     from fullpos import _vertical_native
 
+    temp_flat = _flatten_hybrid_columns(temperature, request.hybrid_dim)
+    ps_flat = _flatten_surface_columns(ps_block)
+    if q_block is not None:
+        q_flat = _flatten_hybrid_columns(q_block, request.hybrid_dim)
+        return _vertical_native.theta_pressures(
+            temp_flat,
+            request.ak,
+            request.bk,
+            ps_flat,
+            request.levels,
+            q_flat,
+        )
     return _vertical_native.theta_pressures(
-        _flatten_hybrid_columns(temperature, request.hybrid_dim),
+        temp_flat,
         request.ak,
         request.bk,
-        _flatten_surface_columns(ps_block),
+        ps_flat,
         request.levels,
     )
 
@@ -346,6 +417,7 @@ def _wrap_theta_output(
     levels: np.ndarray,
     *,
     keep_attrs: bool,
+    moist: bool = False,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native theta interpolation."""
     coords = {}
@@ -358,7 +430,11 @@ def _wrap_theta_output(
     attrs["vertical_target"] = "potential_temperature"
     attrs["vertical_backend"] = "FULLPOS"
     attrs["potential_temperature_units"] = "K"
-    attrs["vertical_native_path"] = "GPTET/PPLTETA + PPINIT/PPFLEV/PPQ-PPUV-PPT"
+    attrs["vertical_native_path"] = (
+        "GPRCP/GPTET/PPLTETA + PPINIT/PPFLEV/PPQ-PPUV-PPT"
+        if moist
+        else "GPTET/PPLTETA + PPINIT/PPFLEV/PPQ-PPUV-PPT"
+    )
     if keep_attrs:
         attrs = append_history(
             attrs,

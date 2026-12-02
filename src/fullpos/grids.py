@@ -64,12 +64,25 @@ def classic_reduced_grid_from_pl(n: int, pl) -> GaussianGrid:
     )
 
 
-def gaussian_latitudes(nlat: int) -> np.ndarray:
-    """Return Gaussian latitude coordinates in north-to-south order."""
+def gaussian_latitudes_ecmwf(nlat: int) -> np.ndarray:
+    """Return ECMWF ``SUGAW`` Gaussian latitudes in degrees (north-to-south)."""
     if nlat <= 0:
         raise ValueError("nlat must be positive")
+    try:
+        from . import _ectrans
+
+        fn = getattr(_ectrans, "gaussian_latitudes_ecmwf", None)
+        if callable(fn):
+            return np.asarray(fn(int(nlat)), dtype=np.float64)
+    except Exception:
+        pass
     nodes, _weights = np.polynomial.legendre.leggauss(nlat)
     return np.rad2deg(np.arcsin(nodes))[::-1]
+
+
+def gaussian_latitudes(nlat: int) -> np.ndarray:
+    """Return Gaussian latitude coordinates in north-to-south order."""
+    return gaussian_latitudes_ecmwf(nlat)
 
 
 def regular_longitudes(nlon: int) -> np.ndarray:

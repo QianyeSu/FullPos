@@ -169,7 +169,13 @@ def _interpolate_apache_tuvq(
     out_shape = tuple(request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
     output_values = {name: np.empty(out_shape, dtype=np.float64) for name in ("t", "u", "v", "q")}
 
-    for selection in _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=chunks):
+    effective_chunks = _auto_chunks_for_pressure(
+        t,
+        hybrid_dim=hybrid_dim,
+        chunks=chunks,
+        bk0=float(request.bk[0]),
+    )
+    for selection in _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks):
         t_block = t.isel(selection) if selection else t
         u_block = u.isel(selection) if selection else u
         v_block = v.isel(selection) if selection else v
@@ -258,7 +264,13 @@ def _interpolate_wind_pair(
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     u_values = np.empty(out_shape, dtype=np.float64)
     v_values = np.empty(out_shape, dtype=np.float64)
-    for selection in _leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks):
+    effective_chunks = _auto_chunks_for_pressure(
+        u,
+        hybrid_dim=hybrid_dim,
+        chunks=chunks,
+        bk0=float(request.bk[0]),
+    )
+    for selection in _leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=effective_chunks):
         u_block = u.isel(selection) if selection else u
         v_block = v.isel(selection) if selection else v
         ps_block = _surface_block(request.surface_pressure, selection)
@@ -292,7 +304,13 @@ def _apply_native_scalar_kernel(
     out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     out_values = np.empty(out_shape, dtype=np.float64)
-    for selection in _leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks):
+    effective_chunks = _auto_chunks_for_pressure(
+        obj,
+        hybrid_dim=hybrid_dim,
+        chunks=chunks,
+        bk0=float(request.bk[0]),
+    )
+    for selection in _leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=effective_chunks):
         block = obj.isel(selection) if selection else obj
         ps_block = _surface_block(request.surface_pressure, selection)
         native = kernel(
@@ -305,6 +323,35 @@ def _apply_native_scalar_kernel(
         target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
         out_values[target] = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
     return _wrap_pressure_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs)
+
+
+_PRESSURE_AUTO_CHUNK_ELEMENTS = 4_000_000
+_PRESSURE_AUTO_CHUNK_TARGET_COLS = 65_536
+
+
+def _auto_chunks_for_pressure(
+    obj: xr.DataArray,
+    *,
+    hybrid_dim: str,
+    chunks: dict[str, int] | None,
+    bk0: float,
+) -> dict[str, int] | None:
+    """Choose a memory-bounded leading chunk plan for very large unchunked grids."""
+    if chunks is not None or obj.size <= _PRESSURE_AUTO_CHUNK_ELEMENTS or bk0 != 0.0:
+        return chunks
+    leading_dims = [dim for dim in obj.dims if dim != hybrid_dim]
+    if not leading_dims:
+        return None
+    auto: dict[str, int] = {}
+    remaining_inner = 1
+    for dim in reversed(leading_dims):
+        size = obj.sizes[dim]
+        if size * remaining_inner <= _PRESSURE_AUTO_CHUNK_TARGET_COLS:
+            remaining_inner *= size
+        else:
+            auto[dim] = max(1, _PRESSURE_AUTO_CHUNK_TARGET_COLS // remaining_inner)
+            remaining_inner *= auto[dim]
+    return auto or None
 
 
 def _leading_chunk_selections(
@@ -352,8 +399,8 @@ def _flatten_surface_columns(ps: xr.DataArray) -> np.ndarray:
 
 
 def _column_target_pressures(ncol: int, levels: np.ndarray) -> np.ndarray:
-    """Broadcast target pressure levels to the native column-major layout."""
-    return np.asfortranarray(np.broadcast_to(np.asarray(levels, dtype=np.float64), (ncol, levels.size)))
+    """Broadcast target pressure levels to the C-contiguous `(ncol, nlev_out)` layout."""
+    return np.ascontiguousarray(np.broadcast_to(np.asarray(levels, dtype=np.float64), (ncol, levels.size)))
 
 
 def _unflatten_output_columns(

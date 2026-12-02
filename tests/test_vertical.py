@@ -677,7 +677,8 @@ def test_native_theta_pressures_matches_gptet_formula_for_linear_profile() -> No
     bk = np.zeros(4, dtype=np.float64)
     ps = np.array([90000.0, 95000.0], dtype=np.float64)
     pressure_full = np.array([10000.05, 40000.0, 80000.0], dtype=np.float64)
-    kappa = 287.0596736665907 / 1004.7095955714683
+    # Authentic OpenIFS CY49R1 YOMCST::RKAPPA = RD / (3.5 * RD) = 2/7
+    kappa = 2.0 / 7.0
     theta = np.array([[340.0, 300.0, 260.0], [350.0, 310.0, 270.0]], dtype=np.float64)
     temperature = np.asfortranarray(theta * (pressure_full[None, :] / 100000.0) ** kappa)
     levels = np.array([320.0, 330.0], dtype=np.float64)
@@ -693,7 +694,8 @@ def test_potential_temperature_vertical_interpolate_uses_native_fullpos_output()
     bk = np.zeros(4, dtype=np.float64)
     ps = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
     pressure_full = np.array([10000.05, 40000.0, 80000.0], dtype=np.float64)
-    kappa = 287.0596736665907 / 1004.7095955714683
+    # Authentic OpenIFS CY49R1 YOMCST::RKAPPA = RD / (3.5 * RD) = 2/7
+    kappa = 2.0 / 7.0
     theta = np.array([[[260.0, 270.0], [300.0, 310.0], [340.0, 350.0]]], dtype=np.float64)
     temperature_values = theta * (pressure_full[None, :, None] / 100000.0) ** kappa
     attrs = {"GRIB_pv": np.concatenate([ak, bk])}

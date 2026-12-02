@@ -207,11 +207,11 @@ def _horizontal_interpolate_numpy(
         axis=axis,
         flat_count=flat.shape[0],
     )
-    out = np.empty((flat.shape[0],) + tgt_lats.shape, dtype=np.float64)
-    kernel = _select_horizontal_kernel(method)
-    for idx, field in enumerate(flat):
-        field = _apply_flat_source_mask(field, None if flat_mask is None else flat_mask[idx], pundef)
-        out[idx] = kernel(
+    out_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+    if flat.shape[0] == 1:
+        kernel = _select_horizontal_kernel(method)
+        field = _apply_flat_source_mask(flat[0], None if flat_mask is None else flat_mask[0], pundef)
+        out = kernel(
             field if nloen is not None else field.reshape(source_shape),
             source_pl=nloen,
             target_lats=tgt_lats,
@@ -219,7 +219,21 @@ def _horizontal_interpolate_numpy(
             method=_normalize_method(method),
             **_regular_kwargs(method, shape_preserving),
             **_halo_kwargs(method, average_radius),
+        ).reshape((1,) + tgt_lats.shape)
+    else:
+        batch_kernel = _select_horizontal_batch_kernel(method)
+        masked_flat = _apply_flat_source_mask(flat, flat_mask, pundef)
+        out = batch_kernel(
+            masked_flat if nloen is not None else masked_flat.reshape((flat.shape[0],) + source_shape),
+            source_pl=nloen,
+            target_lats=tgt_lats,
+            target_lons=tgt_lons,
+            method=_normalize_method(method),
+            **_regular_kwargs(method, shape_preserving),
+            **_halo_kwargs(method, average_radius),
         )
+    if out.dtype != out_dtype:
+        out = np.asarray(out, dtype=out_dtype)
     result = _finalize_masked_output(
         out.reshape(leading_shape + tgt_lats.shape),
         source_mask=source_mask,
@@ -264,7 +278,7 @@ def _horizontal_interpolate_data_array(
     leading_chunks = _resolve_named_chunks(transposed, leading_dims, chunks)
     prepared_mask = _prepare_xarray_source_mask(source_mask, transposed, source, leading_dims)
     out_shape = transposed.shape[: len(leading_dims)] + tgt_lats.shape
-    out_values = np.empty(out_shape, dtype=np.float64)
+    out_dtype = np.float32 if transposed.dtype == np.float32 else np.float64
     if not leading_dims:
         kernel = _select_horizontal_kernel(method)
         field = _apply_source_mask_to_native_field(
@@ -273,7 +287,7 @@ def _horizontal_interpolate_data_array(
             source_pl=nloen,
             pundef=pundef,
         )
-        out_values[...] = kernel(
+        out_values = kernel(
             field,
             source_lats=src_lats,
             source_lons=src_lons,
@@ -287,8 +301,12 @@ def _horizontal_interpolate_data_array(
     else:
         kernel = _select_horizontal_kernel(method)
         batch_kernel = _select_horizontal_batch_kernel(method)
+        leading_shape = transposed.shape[: len(leading_dims)]
         chunk_sizes = leading_chunks or tuple(transposed.sizes[dim] for dim in leading_dims)
-        for leading_slice in _iter_leading_slices(transposed.shape[: len(leading_dims)], chunk_sizes):
+        slices = list(_iter_leading_slices(leading_shape, chunk_sizes))
+        single_chunk = len(slices) == 1
+        out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+        for leading_slice in slices:
             if nloen is not None:
                 block = transposed.values[leading_slice + (slice(None),)]
                 flat = block.reshape((-1, int(nloen.sum())))
@@ -321,9 +339,13 @@ def _horizontal_interpolate_data_array(
                     **_regular_kwargs(method, shape_preserving),
                     **_halo_kwargs(method, average_radius),
                 )
-            out_values[leading_slice + tuple(slice(None) for _ in tgt_lats.shape)] = block_out.reshape(
-                block.shape[: -len(source["dims"])] + tgt_lats.shape
-            )
+            reshaped = block_out.reshape(block.shape[: -len(source["dims"])] + tgt_lats.shape)
+            if single_chunk:
+                out_values = reshaped
+            else:
+                assert out_values is not None
+                out_values[leading_slice + tuple(slice(None) for _ in tgt_lats.shape)] = reshaped
+        assert out_values is not None
 
     out_values = _finalize_masked_output(
         out_values,
@@ -580,27 +602,30 @@ def _apply_source_mask_to_native_field(
 ) -> np.ndarray:
     if source_mask is None:
         return field
-    field = np.asarray(field, dtype=np.float64)
+    val_dtype = np.float32 if np.asarray(field).dtype == np.float32 else np.float64
+    field = np.asarray(field, dtype=val_dtype)
     mask = np.asarray(source_mask.values if isinstance(source_mask, xr.DataArray) else source_mask, dtype=bool)
     if source_pl is not None:
         mask = mask.reshape(int(source_pl.sum()))
     elif mask.shape != field.shape:
         mask = mask.reshape(field.shape)
-    return np.where(mask & np.isfinite(field), field, pundef)
+    return np.where(mask & np.isfinite(field), field, val_dtype(pundef))
 
 
 def _apply_flat_source_mask(field: np.ndarray, source_mask, pundef: float) -> np.ndarray:
     if source_mask is None:
         return field
-    arr = np.asarray(field, dtype=np.float64)
+    val_dtype = np.float32 if np.asarray(field).dtype == np.float32 else np.float64
+    arr = np.asarray(field, dtype=val_dtype)
     mask = np.asarray(source_mask, dtype=bool)
+    pundef_val = val_dtype(pundef)
     if arr.ndim == 1:
         if mask.shape != arr.shape:
             mask = mask.reshape(arr.shape)
-        return np.where(mask & np.isfinite(arr), arr, pundef)
+        return np.where(mask & np.isfinite(arr), arr, pundef_val)
     flat_mask = mask.reshape((arr.shape[0], int(np.prod(arr.shape[1:]))))
     flat_arr = arr.reshape((arr.shape[0], int(np.prod(arr.shape[1:]))))
-    masked = np.where(flat_mask & np.isfinite(flat_arr), flat_arr, pundef)
+    masked = np.where(flat_mask & np.isfinite(flat_arr), flat_arr, pundef_val)
     return masked.reshape(arr.shape)
 
 
@@ -614,7 +639,8 @@ def _finalize_masked_output(
 ) -> np.ndarray:
     if source_mask is None and target_mask is None:
         return values
-    out = np.asarray(values, dtype=np.float64).copy()
+    val_dtype = np.float32 if np.asarray(values).dtype == np.float32 else np.float64
+    out = np.asarray(values, dtype=val_dtype).copy()
     out[np.abs(out) >= 1.0e10] = np.nan
     if target_mask is None:
         return out
@@ -622,7 +648,7 @@ def _finalize_masked_output(
     if mask.shape != target_shape:
         raise ValueError(f"target_mask must have target horizontal shape {target_shape}, got {mask.shape}")
     broadcast_shape = (1,) * (out.ndim - len(target_shape)) + target_shape
-    out = np.where(mask.reshape(broadcast_shape), out, np.nan)
+    out = np.where(mask.reshape(broadcast_shape), out, val_dtype(np.nan))
     return out
 
 

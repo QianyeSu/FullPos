@@ -50,7 +50,7 @@ fn backend_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     dict.set_item("openifs_cycle", "CY49R1")?;
     dict.set_item("standalone", true)?;
     dict.set_item("precisions", vec!["float32", "float64"])?;
-    dict.set_item("phase", "phase1-scaffold")?;
+    dict.set_item("phase", "pure-rust-cy49r1")?;
     Ok(dict)
 }
 

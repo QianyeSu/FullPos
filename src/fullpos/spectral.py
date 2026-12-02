@@ -49,9 +49,10 @@ def spectral_regrid_batch(
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
     arr = np.asarray(values)
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
     try:
         out = _ectrans.regrid(
-            np.ascontiguousarray(arr, dtype=np.float64),
+            np.ascontiguousarray(arr, dtype=work_dtype),
             _native_pl(source_grid),
             _native_pl(target_grid),
             int(ntrunc),
@@ -222,9 +223,10 @@ def spectral_fit_batch(
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
     arr = np.asarray(values)
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
     try:
         out = _ectrans.fit(
-            np.ascontiguousarray(arr, dtype=np.float64),
+            np.ascontiguousarray(arr, dtype=work_dtype),
             _native_pl(source_grid),
             int(ntrunc),
         )
@@ -237,7 +239,7 @@ def spectral_fit_batch(
 
     _NATIVE_FAILURE = None
     _NATIVE_LAST_OK = True
-    return np.asarray(out, dtype=np.float64)
+    return np.asarray(out, dtype=work_dtype)
 
 
 def spectral_synthesis_batch(
@@ -258,9 +260,10 @@ def spectral_synthesis_batch(
     _ectrans = _import_native_backend()
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
     try:
         out = _ectrans.synthesis(
-            np.ascontiguousarray(arr, dtype=np.float64),
+            np.ascontiguousarray(arr, dtype=work_dtype),
             _native_pl(target_grid),
             int(ntrunc),
         )
@@ -273,11 +276,10 @@ def spectral_synthesis_batch(
 
     _NATIVE_FAILURE = None
     _NATIVE_LAST_OK = True
+    out_arr = np.asarray(out, dtype=work_dtype)
     if target_grid.is_reduced:
-        return np.asarray(out, dtype=np.float64)
-    return np.asarray(out, dtype=np.float64).reshape(
-        (arr.shape[0], target_grid.nlat, target_grid.work_nlon)
-    )
+        return out_arr
+    return out_arr.reshape((arr.shape[0], target_grid.nlat, target_grid.work_nlon))
 
 
 def spectral_wind_synthesis(
@@ -311,10 +313,13 @@ def spectral_wind_synthesis(
     _ectrans = _import_native_backend()
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    work_dtype = (
+        np.float32 if (vor.dtype == np.float32 and div.dtype == np.float32) else np.float64
+    )
     try:
         out = _ectrans.vordiv_synthesis(
-            np.ascontiguousarray(vor, dtype=np.float64),
-            np.ascontiguousarray(div, dtype=np.float64),
+            np.ascontiguousarray(vor, dtype=work_dtype),
+            np.ascontiguousarray(div, dtype=work_dtype),
             _native_pl(target_grid),
             int(ntrunc),
         )
@@ -327,7 +332,7 @@ def spectral_wind_synthesis(
 
     _NATIVE_FAILURE = None
     _NATIVE_LAST_OK = True
-    out = np.asarray(out, dtype=np.float64)
+    out = np.asarray(out, dtype=work_dtype)
     nfield = vor.shape[0]
     u = out[:nfield]
     v = out[nfield:]
@@ -399,17 +404,23 @@ def native_backend_status() -> dict:
     runtime = native_runtime_info()
     importable = False
     import_error = None
+    rust_info: dict = {}
     try:
         add_native_runtime_dir()
-        _import_native_backend()
+        _ectrans = _import_native_backend()
         importable = True
+        info_fn = getattr(_ectrans, "backend_info", None)
+        if callable(info_fn):
+            rust_info = dict(info_fn())
     except Exception as exc:
         import_error = f"{type(exc).__name__}: {exc}"
 
-    return {
+    standalone = bool(rust_info.get("standalone", False))
+    status = {
         "backend": "native",
         "native_available": importable,
         "native_module": "fullpos._ectrans",
+        "standalone": standalone,
         **runtime,
         # Backward-compatible Windows-oriented aliases for existing diagnostics consumers.
         "native_dll_dir": runtime["native_runtime_dir"],
@@ -422,6 +433,12 @@ def native_backend_status() -> dict:
         else f"{type(_NATIVE_FAILURE).__name__}: {_NATIVE_FAILURE}",
         "import_error": import_error,
     }
+    if rust_info:
+        status["native_implementation"] = rust_info.get("backend", "rust")
+        status["native_extension"] = rust_info.get("extension", "fullpos._fullpos_rs")
+        status["openifs_cycle"] = rust_info.get("openifs_cycle", "CY49R1")
+        status["precisions"] = rust_info.get("precisions", ["float32", "float64"])
+    return status
 
 
 def _import_native_backend():

@@ -5,31 +5,40 @@
 //! - `extern/fullpos/upstream/arpifs/adiab/gphpre.F90`
 //! - `extern/fullpos/upstream/arpifs/adiab/gpgeo.F90`
 //! - `extern/fullpos/upstream/arpifs/adiab/gprcp.F90`
+//! - `extern/fullpos/upstream/arpifs/adiab/gptet.F90`
 //! - `extern/fullpos/upstream/arpifs/adiab/gppvo.F90`
-//! - `extern/fullpos/upstream/arpifs/pp_obs/gptet.F90` (or `legacy/src/_vertical_native_wrappers.F90`)
 
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RG, RHYDR0, RKAPPA, RV, TOPPRES};
+use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
+use rayon::prelude::*;
 
-/// Half-level and full-level pressures + `XYB` hydrostatic factors from OpenIFS `GPHPRE`.
+/// Minimum half/full level pressure floor used by legacy PP-chain column wrappers [Pa].
+pub(crate) const PP_PRESSURE_FLOOR: f64 = 0.1;
+
+/// Half-level and full-level pressures + `XYB` hydrostatic factors from OpenIFS CY49R1 `GPHPRE`.
 #[derive(Debug, Clone)]
 pub struct HalfFullPressures {
     /// Number of columns (`KPROMA`).
     pub ncol: usize,
     /// Number of full model levels (`KFLEV`).
     pub nlev: usize,
-    /// Half-level pressures `PRESH` `(ncol, nlev + 1)`.
+    /// Half-level pressures `PRESH` `(ncol, nlev + 1)` [Pa].
     pub presh: Vec<f64>,
-    /// Full-level pressures `PRESF` `(ncol, nlev)`.
+    /// Full-level pressures `PRESF` `(ncol, nlev)` [Pa].
     pub presf: Vec<f64>,
-    /// Layer thickness `DELP = p_{k+1/2} - p_{k-1/2}` `(ncol, nlev)`.
+    /// Layer thickness `DELP = p_{k+1/2} - p_{k-1/2}` `(ncol, nlev)` [Pa].
     pub delp: Vec<f64>,
-    /// Log-pressure thickness `LNPR = ln(p_{k+1/2} / p_{k-1/2})` `(ncol, nlev)`.
+    /// Reciprocal layer thickness `RDELP = 1 / DELP` `(ncol, nlev)` [Pa-1].
+    pub rdelp: Vec<f64>,
+    /// Log-pressure thickness `LNPR = ln(p_{k+1/2} / p_{k-1/2})` `(ncol, nlev)` [1].
     pub lnpr: Vec<f64>,
-    /// Full-level interpolation factor `ALPHA` `(ncol, nlev)` (`RHYDR0 = ln(2)` at top when `p_{1/2} = 0`).
+    /// Full-level interpolation factor `ALPHA` `(ncol, nlev)` (`RHYDR0 = ln(2)` at top when `p_{1/2} <= TOPPRES`).
     pub alph: Vec<f64>,
+    /// Pressure gradient factor `RTGR = RDELP * (VDELB + VC * LNPR * RDELP)` `(ncol, nlev)` [Pa-1].
+    pub rtgr: Vec<f64>,
 }
 
-/// Half-level and full-level geopotential profiles from OpenIFS `GPGEO`.
+/// Half-level and full-level geopotential profiles from OpenIFS CY49R1 `GPGEO`.
 #[derive(Debug, Clone)]
 pub struct GeopotentialProfile {
     /// Number of columns (`KPROMA`).
@@ -42,7 +51,7 @@ pub struct GeopotentialProfile {
     pub phi_full: Vec<f64>,
 }
 
-/// Moist-air thermodynamic parameters (`R`, `Cp`, `kappa = R / Cp`) from OpenIFS `GPRCP`.
+/// Moist-air thermodynamic parameters (`R`, `Cp`, `kappa = R / Cp`) from OpenIFS CY49R1 `GPRCP`.
 #[derive(Debug, Clone)]
 pub struct MoistThermoProfile {
     /// Gas constant `R` `(ncol, nlev)` [J kg-1 K-1].
@@ -53,92 +62,826 @@ pub struct MoistThermoProfile {
     pub kappa: Vec<f64>,
 }
 
-/// Model-level Ertel potential vorticity and moist/dry potential temperature from OpenIFS `GPPVO`.
+/// Model-level Ertel potential vorticity and moist/dry potential temperature from OpenIFS CY49R1 `GPPVO`.
 #[derive(Debug, Clone)]
 pub struct PotentialVorticityDiagnostics<T: FullposFloat> {
     /// Potential vorticity `PV` `(ncol, nlev)` [K m2 kg-1 s-1].
     pub pv: Vec<T>,
     /// Potential temperature `theta` `(ncol, nlev)` [K].
     pub theta: Vec<T>,
+    /// Optional zonal gradient of potential temperature `PTETAL` `(ncol, nlev)` [K m-1].
+    pub theta_l: Option<Vec<T>>,
+    /// Optional meridional gradient of potential temperature `PTETAM` `(ncol, nlev)` [K m-1].
+    pub theta_m: Option<Vec<T>>,
+}
+
+#[inline]
+pub(crate) fn should_parallelize(work_items: usize) -> bool {
+    work_items >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1
+}
+
+/// Validate hybrid half-level coefficient slices `(ak, bk)` and return `nlev = ak.len() - 1`.
+pub(crate) fn validate_hybrid_ab(ak: &[f64], bk: &[f64], min_nlev: usize) -> Result<usize> {
+    if ak.len() != bk.len() {
+        return Err(FullposError::dim_mismatch(
+            format!("ak.len() == bk.len() ({})", ak.len()),
+            format!("bk.len() = {}", bk.len()),
+        ));
+    }
+    if ak.len() < min_nlev + 1 {
+        return Err(FullposError::InvalidArgument(format!(
+            "hybrid coefficients must contain at least {} half levels, got {}",
+            min_nlev + 1,
+            ak.len()
+        )));
+    }
+    Ok(ak.len() - 1)
+}
+
+/// Compute clamped PP-chain half/full pressures for a single column (matching legacy PP wrappers).
+///
+/// Half-level pressures are evaluated at every `k in 0..=nlev` via `ak[k] + bk[k] * ps`,
+/// clamping values `<= 0` to `0.1 Pa`, and full-level pressures as midpoints `0.5 * (p_{k-1/2} + p_{k+1/2})`.
+#[inline]
+pub(crate) fn compute_pp_pressures_col(
+    ak: &[f64],
+    bk: &[f64],
+    ps: f64,
+    presh: &mut [f64],
+    presf: &mut [f64],
+) {
+    let nlev = presf.len();
+    for k in 0..=nlev {
+        let p = ak[k] + bk[k] * ps;
+        presh[k] = if p <= 0.0 { PP_PRESSURE_FLOOR } else { p };
+    }
+    for k in 0..nlev {
+        let p = 0.5 * (presh[k] + presh[k + 1]);
+        presf[k] = if p <= 0.0 { PP_PRESSURE_FLOOR } else { p };
+    }
+}
+
+/// Compute CY49R1 `GPHPRE` half/full pressures and `XYB` factors for a single column.
+///
+/// Mirrors `extern/fullpos/upstream/arpifs/adiab/gphpre.F90` (`LVERTFE = .FALSE.`, `NDLNPR = 0`).
+/// In particular, `presh[nlev]` is kept equal to `ps`, while `presh[0..nlev]` are evaluated from
+/// `ak[k] + bk[k] * ps`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gphpre_col(
+    ak: &[f64],
+    bk: &[f64],
+    vdelb: &[f64],
+    vc: &[f64],
+    ps: f64,
+    has_zero_top: bool,
+    laprxpk: bool,
+    presh: &mut [f64],
+    presf: &mut [f64],
+    delp: &mut [f64],
+    rdelp: &mut [f64],
+    lnpr: &mut [f64],
+    alph: &mut [f64],
+    rtgr: &mut [f64],
+) -> Result<()> {
+    let nlev = presf.len();
+    if !ps.is_finite() || ps <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "surface pressure must be positive and finite, got {ps}"
+        )));
+    }
+    for k in 0..nlev {
+        presh[k] = ak[k] + bk[k] * ps;
+    }
+    presh[nlev] = ps;
+
+    let k_start = if has_zero_top {
+        // IFIRST == 2 in gphpre.F90 (top half-level pressure <= TOPPRES)
+        if presh[1] <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive half-level pressure at level 1: {}",
+                presh[1]
+            )));
+        }
+        let dp0 = presh[1] - presh[0];
+        if dp0 == 0.0 {
+            return Err(FullposError::NumericalError(
+                "gphpre: zero pressure thickness at top model layer".to_string(),
+            ));
+        }
+        let rdp0 = 1.0 / dp0;
+        delp[0] = dp0;
+        rdelp[0] = rdp0;
+        lnpr[0] = (presh[1] / TOPPRES).ln();
+        alph[0] = RHYDR0;
+        rtgr[0] = rdp0 * vdelb[0];
+        1
+    } else {
+        if presh[0] <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive top half-level pressure: {}",
+                presh[0]
+            )));
+        }
+        0
+    };
+
+    let mut inv_prev = 1.0 / presh[k_start];
+    for k in k_start..nlev {
+        let p_bot = presh[k + 1];
+        let p_top = presh[k];
+        if p_bot <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive half-level pressure at level {}: {p_bot}",
+                k + 1
+            )));
+        }
+        let dp = p_bot - p_top;
+        if dp == 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: zero pressure thickness at layer {k}"
+            )));
+        }
+        let rdp = 1.0 / dp;
+        let ln_ratio = (p_bot * inv_prev).ln();
+        delp[k] = dp;
+        rdelp[k] = rdp;
+        lnpr[k] = ln_ratio;
+        alph[k] = 1.0 - p_top * rdp * ln_ratio;
+        rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
+        inv_prev = 1.0 / p_bot;
+    }
+
+    if laprxpk {
+        for k in 0..nlev {
+            presf[k] = 0.5 * (presh[k] + presh[k + 1]);
+        }
+    } else {
+        for k in 0..nlev {
+            presf[k] = (-alph[k]).exp() * presh[k + 1];
+        }
+    }
+
+    Ok(())
 }
 
 /// Compute half-level and full-level pressures and hydrostatic `XYB` factors (`GPHPRE`, CY49R1).
-pub fn gphpre(_ak: &[f64], _bk: &[f64], _ps: &[f64]) -> Result<HalfFullPressures> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::gphpre",
-        "Phase 2 vertical worker (OpenIFS CY49R1 GPHPRE)",
-    ))
+///
+/// Uses the standard OpenIFS FULLPOS vertical discretization (`LVERTFE = false`, `NDLNPR = 0`,
+/// `LAPRXPK = true`).
+pub fn gphpre(ak: &[f64], bk: &[f64], ps: &[f64]) -> Result<HalfFullPressures> {
+    gphpre_with_laprxpk(ak, bk, ps, true)
+}
+
+/// Compute `GPHPRE` with explicit `LAPRXPK` selection (`true` = arithmetic midpoint,
+/// `false` = exponential `exp(-alpha) * p_{k+1/2}`).
+pub fn gphpre_with_laprxpk(
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    laprxpk: bool,
+) -> Result<HalfFullPressures> {
+    let nlev = validate_hybrid_ab(ak, bk, 1)?;
+    let ncol = ps.len();
+    if ncol == 0 {
+        return Err(FullposError::InvalidArgument(
+            "gphpre requires at least one column".to_string(),
+        ));
+    }
+
+    let mut vdelb = vec![0.0_f64; nlev];
+    let mut vc = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        vdelb[k] = bk[k + 1] - bk[k];
+        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
+    }
+
+    // Match gphpre.F90 lines 235-245 global IFIRST test over the column set.
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+
+    let nlev_h = nlev + 1;
+    let total_f = ncol * nlev;
+    let mut presh = vec![0.0_f64; ncol * nlev_h];
+    let mut presf = vec![0.0_f64; total_f];
+    let mut delp = vec![0.0_f64; total_f];
+    let mut rdelp = vec![0.0_f64; total_f];
+    let mut lnpr = vec![0.0_f64; total_f];
+    let mut alph = vec![0.0_f64; total_f];
+    let mut rtgr = vec![0.0_f64; total_f];
+
+    if should_parallelize(total_f) {
+        presh
+            .par_chunks_mut(nlev_h)
+            .zip(presf.par_chunks_mut(nlev))
+            .zip(delp.par_chunks_mut(nlev))
+            .zip(rdelp.par_chunks_mut(nlev))
+            .zip(lnpr.par_chunks_mut(nlev))
+            .zip(alph.par_chunks_mut(nlev))
+            .zip(rtgr.par_chunks_mut(nlev))
+            .zip(ps.par_iter())
+            .try_for_each(
+                |(((((((ph, pf), dp), rdp), lp), al), rt), &p_s)| -> Result<()> {
+                    gphpre_col(
+                        ak,
+                        bk,
+                        &vdelb,
+                        &vc,
+                        p_s,
+                        has_zero_top,
+                        laprxpk,
+                        ph,
+                        pf,
+                        dp,
+                        rdp,
+                        lp,
+                        al,
+                        rt,
+                    )
+                },
+            )?;
+    } else {
+        for j in 0..ncol {
+            let fh = j * nlev_h..(j + 1) * nlev_h;
+            let ff = j * nlev..(j + 1) * nlev;
+            gphpre_col(
+                ak,
+                bk,
+                &vdelb,
+                &vc,
+                ps[j],
+                has_zero_top,
+                laprxpk,
+                &mut presh[fh],
+                &mut presf[ff.clone()],
+                &mut delp[ff.clone()],
+                &mut rdelp[ff.clone()],
+                &mut lnpr[ff.clone()],
+                &mut alph[ff.clone()],
+                &mut rtgr[ff],
+            )?;
+        }
+    }
+
+    Ok(HalfFullPressures {
+        ncol,
+        nlev,
+        presh,
+        presf,
+        delp,
+        rdelp,
+        lnpr,
+        alph,
+        rtgr,
+    })
+}
+
+/// Integrate hydrostatic geopotential for a single column (CY49R1 `GPGEO` VFD).
+#[inline]
+pub(crate) fn gpgeo_col(
+    temp: &[f64],
+    r_moist: &[f64],
+    lnpr: &[f64],
+    alph: &[f64],
+    orog: f64,
+    phi_half: &mut [f64],
+    phi_full: &mut [f64],
+) {
+    let nlev = temp.len();
+    phi_half[nlev] = orog;
+    for k in (0..nlev).rev() {
+        let rt = r_moist[k] * temp[k];
+        let phi_bot = phi_half[k + 1];
+        phi_half[k] = phi_bot + rt * lnpr[k];
+        phi_full[k] = phi_bot + alph[k] * rt;
+    }
 }
 
 /// Integrate hydrostatic geopotential at half and full levels (`GPGEO`, CY49R1).
 pub fn gpgeo(
-    _temperature: &[f64],
-    _r_moist: &[f64],
-    _pressures: &HalfFullPressures,
-    _orography_geopotential: &[f64],
+    temperature: &[f64],
+    r_moist: &[f64],
+    pressures: &HalfFullPressures,
+    orography_geopotential: &[f64],
 ) -> Result<GeopotentialProfile> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::gpgeo",
-        "Phase 2 vertical worker (OpenIFS CY49R1 GPGEO)",
-    ))
+    let ncol = pressures.ncol;
+    let nlev = pressures.nlev;
+    let total = ncol * nlev;
+    if temperature.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature length {total} ({ncol}x{nlev})"),
+            temperature.len().to_string(),
+        ));
+    }
+    if r_moist.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("r_moist length {total} ({ncol}x{nlev})"),
+            r_moist.len().to_string(),
+        ));
+    }
+    if orography_geopotential.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("orography_geopotential length {ncol}"),
+            orography_geopotential.len().to_string(),
+        ));
+    }
+
+    let nlev_h = nlev + 1;
+    let mut phi_half = vec![0.0_f64; ncol * nlev_h];
+    let mut phi_full = vec![0.0_f64; total];
+
+    if should_parallelize(total) {
+        phi_half
+            .par_chunks_mut(nlev_h)
+            .zip(phi_full.par_chunks_mut(nlev))
+            .zip(temperature.par_chunks(nlev))
+            .zip(r_moist.par_chunks(nlev))
+            .zip(pressures.lnpr.par_chunks(nlev))
+            .zip(pressures.alph.par_chunks(nlev))
+            .zip(orography_geopotential.par_iter())
+            .for_each(|((((((ph, pf), t), r), lp), al), &orog)| {
+                gpgeo_col(t, r, lp, al, orog, ph, pf);
+            });
+    } else {
+        for j in 0..ncol {
+            let fh = j * nlev_h..(j + 1) * nlev_h;
+            let ff = j * nlev..(j + 1) * nlev;
+            gpgeo_col(
+                &temperature[ff.clone()],
+                &r_moist[ff.clone()],
+                &pressures.lnpr[ff.clone()],
+                &pressures.alph[ff.clone()],
+                orography_geopotential[j],
+                &mut phi_half[fh],
+                &mut phi_full[ff],
+            );
+        }
+    }
+
+    Ok(GeopotentialProfile {
+        ncol,
+        nlev,
+        phi_half,
+        phi_full,
+    })
+}
+
+/// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` for one specific-humidity value (`GPRCP`).
+#[inline]
+pub(crate) fn gprcp_point(q: f64) -> (f64, f64, f64) {
+    let r = RD + (RV - RD) * q;
+    let cp = RCPD + (RCPV - RCPD) * q;
+    (r, cp, r / cp)
 }
 
 /// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` from specific humidity (`GPRCP`, CY49R1).
-pub fn gprcp(_q: &[f64], _ncol: usize, _nlev: usize) -> Result<MoistThermoProfile> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::gprcp",
-        "Phase 2 vertical worker (OpenIFS CY49R1 GPRCP)",
-    ))
+pub fn gprcp(q: &[f64], ncol: usize, nlev: usize) -> Result<MoistThermoProfile> {
+    if ncol == 0 || nlev == 0 {
+        return Err(FullposError::InvalidArgument(
+            "gprcp requires non-empty (ncol, nlev) dimensions".to_string(),
+        ));
+    }
+    let total = ncol * nlev;
+    if q.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("q length {total} ({ncol}x{nlev})"),
+            q.len().to_string(),
+        ));
+    }
+
+    let mut r = vec![0.0_f64; total];
+    let mut cp = vec![0.0_f64; total];
+    let mut kappa = vec![0.0_f64; total];
+
+    if should_parallelize(total) {
+        r.par_iter_mut()
+            .zip(cp.par_iter_mut())
+            .zip(kappa.par_iter_mut())
+            .zip(q.par_iter())
+            .for_each(|(((r_out, cp_out), kap_out), &qv)| {
+                let (rv, cpv, kv) = gprcp_point(qv);
+                *r_out = rv;
+                *cp_out = cpv;
+                *kap_out = kv;
+            });
+    } else {
+        for i in 0..total {
+            let (rv, cpv, kv) = gprcp_point(q[i]);
+            r[i] = rv;
+            cp[i] = cpv;
+            kappa[i] = kv;
+        }
+    }
+
+    Ok(MoistThermoProfile { r, cp, kappa })
 }
 
-/// Compute `kappa = R / Cp` directly from specific humidity `q` `(ncol, nlev)` via `GPRCP`.
-pub fn gprcp_kappa<T: FullposFloat>(_q: &[T], _ncol: usize, _nlev: usize) -> Result<Vec<T>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::gprcp_kappa",
-        "Phase 2 vertical worker (OpenIFS CY49R1 GPRCP)",
-    ))
+/// Compute `kappa = R / Cp` directly from specific humidity `q` `(ncol, nlev)` via CY49R1 `GPRCP`.
+pub fn gprcp_kappa<T: FullposFloat>(q: &[T], ncol: usize, nlev: usize) -> Result<Vec<T>> {
+    if ncol == 0 || nlev == 0 {
+        return Err(FullposError::InvalidArgument(
+            "gprcp_kappa requires non-empty (ncol, nlev) dimensions".to_string(),
+        ));
+    }
+    let total = ncol * nlev;
+    if q.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("q length {total} ({ncol}x{nlev})"),
+            q.len().to_string(),
+        ));
+    }
+
+    let mut out = vec![T::ZERO; total];
+    if should_parallelize(total) {
+        out.par_iter_mut().zip(q.par_iter()).for_each(|(dst, &qv)| {
+            let (_, _, kv) = gprcp_point(qv.to_f64());
+            *dst = T::from_f64(kv);
+        });
+    } else {
+        for i in 0..total {
+            let (_, _, kv) = gprcp_point(q[i].to_f64());
+            out[i] = T::from_f64(kv);
+        }
+    }
+    Ok(out)
 }
 
-/// Compute potential temperature `theta = T * (RATM / p)^kappa` (`GPTET`), supporting moist-air `kappa`.
-///
-/// When `kappa` is `None`, dry-air `RKAPPA = RD / RCPD` is used; when `Some(kappa)` is provided
-/// (from [`gprcp`]), moist-air `theta` is evaluated consistently with CY49R1 `GPPVO`.
+/// Compute potential temperature `theta = T * (presf / RATM)^(-kappa)` (`GPTET`),
+/// supporting both dry-air `RKAPPA = RD / RCPD` and moist-air `kappa` from [`gprcp`].
 pub fn gptet(
-    _temperature: &[f64],
-    _presf: &[f64],
-    _kappa: Option<&[f64]>,
-    _ncol: usize,
-    _nlev: usize,
+    temperature: &[f64],
+    presf: &[f64],
+    kappa: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
 ) -> Result<Vec<f64>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::gptet",
-        "Phase 2 vertical worker (OpenIFS GPTET moist/dry theta)",
-    ))
+    if ncol == 0 || nlev == 0 {
+        return Err(FullposError::InvalidArgument(
+            "gptet requires non-empty (ncol, nlev) dimensions".to_string(),
+        ));
+    }
+    let total = ncol * nlev;
+    if temperature.len() != total || presf.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature and presf length {total} ({ncol}x{nlev})"),
+            format!("({}, {})", temperature.len(), presf.len()),
+        ));
+    }
+    if let Some(kap) = kappa {
+        if kap.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("kappa length {total} ({ncol}x{nlev})"),
+                kap.len().to_string(),
+            ));
+        }
+    }
+
+    let zusratm = 1.0 / RATM;
+    let mut theta = vec![0.0_f64; total];
+
+    if should_parallelize(total) {
+        match kappa {
+            Some(kap) => {
+                theta
+                    .par_iter_mut()
+                    .zip(temperature.par_iter())
+                    .zip(presf.par_iter())
+                    .zip(kap.par_iter())
+                    .try_for_each(|(((th, &t), &p), &k)| -> Result<()> {
+                        if p <= 0.0 {
+                            return Err(FullposError::NumericalError(format!(
+                                "gptet: non-positive full-level pressure {p}"
+                            )));
+                        }
+                        *th = t * (p * zusratm).powf(-k);
+                        Ok(())
+                    })?;
+            }
+            None => {
+                theta
+                    .par_iter_mut()
+                    .zip(temperature.par_iter())
+                    .zip(presf.par_iter())
+                    .try_for_each(|((th, &t), &p)| -> Result<()> {
+                        if p <= 0.0 {
+                            return Err(FullposError::NumericalError(format!(
+                                "gptet: non-positive full-level pressure {p}"
+                            )));
+                        }
+                        *th = t * (p * zusratm).powf(-RKAPPA);
+                        Ok(())
+                    })?;
+            }
+        }
+    } else {
+        for i in 0..total {
+            let p = presf[i];
+            if p <= 0.0 {
+                return Err(FullposError::NumericalError(format!(
+                    "gptet: non-positive full-level pressure {p}"
+                )));
+            }
+            let k = kappa.map_or(RKAPPA, |kap| kap[i]);
+            theta[i] = temperature[i] * (p * zusratm).powf(-k);
+        }
+    }
+
+    Ok(theta)
 }
 
 /// Diagnose Ertel potential vorticity and moist-air potential temperature (`GPPVO`, CY49R1).
+///
+/// Mirrors `extern/fullpos/upstream/arpifs/adiab/gppvo.F90` and
+/// `legacy/src/_vertical_native_wrappers.F90` (`fullpos_diagnose_potential_vorticity_c`).
 #[allow(clippy::too_many_arguments)]
 pub fn gppvo<T: FullposFloat>(
-    _ncol: usize,
-    _nlev: usize,
-    _u: &[T],
-    _v: &[T],
-    _temperature: &[T],
-    _vorticity: &[T],
-    _tm: &[T],
-    _tl: &[T],
-    _spm: &[T],
-    _spl: &[T],
-    _kappa: &[T],
-    _ak: &[f64],
-    _bk: &[f64],
-    _ps: &[f64],
-    _coriolis: &[f64],
+    ncol: usize,
+    nlev: usize,
+    u: &[T],
+    v: &[T],
+    temperature: &[T],
+    vorticity: &[T],
+    tm: &[T],
+    tl: &[T],
+    spm: &[T],
+    spl: &[T],
+    kappa: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
 ) -> Result<PotentialVorticityDiagnostics<T>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::gppvo",
-        "Phase 2 vertical worker (OpenIFS CY49R1 GPPVO)",
-    ))
+    gppvo_with_gradients(
+        ncol,
+        nlev,
+        u,
+        v,
+        temperature,
+        vorticity,
+        tm,
+        tl,
+        spm,
+        spl,
+        kappa,
+        ak,
+        bk,
+        ps,
+        coriolis,
+        false,
+    )
+}
+
+/// Diagnose Ertel potential vorticity, potential temperature, and optionally CY49R1
+/// `PTETAL` / `PTETAM` horizontal potential-temperature gradients (`GPPVO`, CY49R1).
+#[allow(clippy::too_many_arguments)]
+pub fn gppvo_with_gradients<T: FullposFloat>(
+    ncol: usize,
+    nlev: usize,
+    u: &[T],
+    v: &[T],
+    temperature: &[T],
+    vorticity: &[T],
+    tm: &[T],
+    tl: &[T],
+    spm: &[T],
+    spl: &[T],
+    kappa: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
+    include_theta_gradients: bool,
+) -> Result<PotentialVorticityDiagnostics<T>> {
+    if ncol == 0 || nlev <= 1 {
+        return Err(FullposError::InvalidArgument(format!(
+            "gppvo requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev})"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk half levels = {}", nlev + 1),
+            format!("{}", ak.len()),
+        ));
+    }
+    let total = ncol * nlev;
+    for (name, len) in [
+        ("u", u.len()),
+        ("v", v.len()),
+        ("temperature", temperature.len()),
+        ("vorticity", vorticity.len()),
+        ("tm", tm.len()),
+        ("tl", tl.len()),
+        ("kappa", kappa.len()),
+    ] {
+        if len != total {
+            return Err(FullposError::dim_mismatch(
+                format!("{name} length {total} ({ncol}x{nlev})"),
+                len.to_string(),
+            ));
+        }
+    }
+    for (name, len) in [
+        ("spm", spm.len()),
+        ("spl", spl.len()),
+        ("ps", ps.len()),
+        ("coriolis", coriolis.len()),
+    ] {
+        if len != ncol {
+            return Err(FullposError::dim_mismatch(
+                format!("{name} length {ncol}"),
+                len.to_string(),
+            ));
+        }
+    }
+
+    // Precompute full-level B-coefficients `ZVBF = 0.5 * (VBH(k-1) + VBH(k))` (gppvo.F90 line 184).
+    let mut zvbf = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        zvbf[k] = 0.5 * (bk[k] + bk[k + 1]);
+    }
+
+    let mut pv_out = vec![T::ZERO; total];
+    let mut theta_out = vec![T::ZERO; total];
+    let mut theta_l_out = if include_theta_gradients {
+        vec![T::ZERO; total]
+    } else {
+        Vec::new()
+    };
+    let mut theta_m_out = if include_theta_gradients {
+        vec![T::ZERO; total]
+    } else {
+        Vec::new()
+    };
+
+    let zusratm = 1.0 / RATM;
+    let zgs2 = RG * 0.5;
+    let tile_cols_size: usize = 256;
+
+    let run_tile = |col_start: usize,
+                    pv_chunk: &mut [T],
+                    th_chunk: &mut [T],
+                    mut th_l_chunk: Option<&mut [T]>,
+                    mut th_m_chunk: Option<&mut [T]>|
+     -> Result<()> {
+        let tile_cols = pv_chunk.len() / nlev;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        let mut rdelp = vec![0.0_f64; nlev];
+        let mut theta_f64 = vec![0.0_f64; nlev];
+        let mut ztetal = vec![0.0_f64; nlev];
+        let mut ztetam = vec![0.0_f64; nlev];
+
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            let base = j * nlev;
+            let local_r = local_j * nlev..(local_j + 1) * nlev;
+            let ps_j = ps[j];
+            let cor_j = coriolis[j];
+            let spm_j = spm[j].to_f64();
+            let spl_j = spl[j].to_f64();
+
+            // Build half-level and full-level pressures + 1/|delp| (matching fullpos_diagnose_potential_vorticity_c).
+            for k in 0..=nlev {
+                let p = ak[k] + bk[k] * ps_j;
+                if p < 0.0 || (k > 0 && p <= 0.0) {
+                    return Err(FullposError::NumericalError(format!(
+                        "gppvo: invalid half-level pressure {p} at col {j}, half-level {k}"
+                    )));
+                }
+                presh[k] = p;
+            }
+
+            let pv_col = &mut pv_chunk[local_r.clone()];
+            let th_col = &mut th_chunk[local_r.clone()];
+            let mut th_l_col = th_l_chunk.as_deref_mut().map(|s| &mut s[local_r.clone()]);
+            let mut th_m_col = th_m_chunk.as_deref_mut().map(|s| &mut s[local_r.clone()]);
+
+            for k in 0..nlev {
+                let pf = 0.5 * (presh[k] + presh[k + 1]);
+                if pf <= 0.0 {
+                    return Err(FullposError::NumericalError(format!(
+                        "gppvo: non-positive full-level pressure {pf} at col {j}, level {k}"
+                    )));
+                }
+                let dp = (presh[k + 1] - presh[k]).abs();
+                if dp == 0.0 {
+                    return Err(FullposError::NumericalError(format!(
+                        "gppvo: zero pressure thickness at col {j}, level {k}"
+                    )));
+                }
+                rdelp[k] = 1.0 / dp;
+
+                let idx = base + k;
+                let tk = temperature[idx].to_f64();
+                let kapk = kappa[idx].to_f64();
+                let tmk = tm[idx].to_f64();
+                let tlk = tl[idx].to_f64();
+
+                let zpresm = zvbf[k] * spm_j;
+                let zpresl = zvbf[k] * spl_j;
+                let zuspt = 1.0 / tk;
+                let zkspres = kapk / pf;
+                let th = tk * (pf * zusratm).powf(-kapk);
+                let th_m = th * (tmk * zuspt - zkspres * zpresm);
+                let th_l = th * (tlk * zuspt - zkspres * zpresl);
+
+                theta_f64[k] = th;
+                ztetam[k] = th_m;
+                ztetal[k] = th_l;
+                th_col[k] = T::from_f64(th);
+                if let Some(ref mut out_l) = th_l_col {
+                    out_l[k] = T::from_f64(th_l);
+                }
+                if let Some(ref mut out_m) = th_m_col {
+                    out_m[k] = T::from_f64(th_m);
+                }
+            }
+
+            // Vertical gradients and PV assembly (gppvo.F90 lines 232-268).
+            for k in 0..nlev {
+                let (zuz, zvz, ztetaz) = if k == 0 {
+                    let zgsdpt = RG * rdelp[0];
+                    (
+                        (u[base + 1].to_f64() - u[base].to_f64()) * zgsdpt,
+                        (v[base + 1].to_f64() - v[base].to_f64()) * zgsdpt,
+                        (theta_f64[1] - theta_f64[0]) * zgsdpt,
+                    )
+                } else if k == nlev - 1 {
+                    let zgsdpb = RG * rdelp[nlev - 1];
+                    (
+                        (u[base + nlev - 1].to_f64() - u[base + nlev - 2].to_f64()) * zgsdpb,
+                        (v[base + nlev - 1].to_f64() - v[base + nlev - 2].to_f64()) * zgsdpb,
+                        (theta_f64[nlev - 1] - theta_f64[nlev - 2]) * zgsdpb,
+                    )
+                } else {
+                    let zgs2dp = zgs2 * rdelp[k];
+                    (
+                        (u[base + k + 1].to_f64() - u[base + k - 1].to_f64()) * zgs2dp,
+                        (v[base + k + 1].to_f64() - v[base + k - 1].to_f64()) * zgs2dp,
+                        (theta_f64[k + 1] - theta_f64[k - 1]) * zgs2dp,
+                    )
+                };
+
+                let pv_val = -(vorticity[base + k].to_f64() + cor_j) * ztetaz
+                    + zvz * ztetal[k]
+                    - zuz * ztetam[k];
+                pv_col[k] = T::from_f64(pv_val);
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(total) {
+        let chunk_elems = tile_cols_size * nlev;
+        if include_theta_gradients {
+            pv_out
+                .par_chunks_mut(chunk_elems)
+                .zip(theta_out.par_chunks_mut(chunk_elems))
+                .zip(theta_l_out.par_chunks_mut(chunk_elems))
+                .zip(theta_m_out.par_chunks_mut(chunk_elems))
+                .enumerate()
+                .try_for_each(|(tile_idx, (((pv_c, th_c), th_l_c), th_m_c))| {
+                    run_tile(
+                        tile_idx * tile_cols_size,
+                        pv_c,
+                        th_c,
+                        Some(th_l_c),
+                        Some(th_m_c),
+                    )
+                })?;
+        } else {
+            pv_out
+                .par_chunks_mut(chunk_elems)
+                .zip(theta_out.par_chunks_mut(chunk_elems))
+                .enumerate()
+                .try_for_each(|(tile_idx, (pv_c, th_c))| {
+                    run_tile(tile_idx * tile_cols_size, pv_c, th_c, None, None)
+                })?;
+        }
+    } else if include_theta_gradients {
+        run_tile(
+            0,
+            &mut pv_out,
+            &mut theta_out,
+            Some(&mut theta_l_out),
+            Some(&mut theta_m_out),
+        )?;
+    } else {
+        run_tile(0, &mut pv_out, &mut theta_out, None, None)?;
+    }
+
+    Ok(PotentialVorticityDiagnostics {
+        pv: pv_out,
+        theta: theta_out,
+        theta_l: if include_theta_gradients {
+            Some(theta_l_out)
+        } else {
+            None
+        },
+        theta_m: if include_theta_gradients {
+            Some(theta_m_out)
+        } else {
+            None
+        },
+    })
 }
 
 /// Convenience alias matching `_vertical_native.diagnose_potential_vorticity`.

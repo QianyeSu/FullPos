@@ -9,119 +9,983 @@
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpps.F90`
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpview.F90`
 
+use fullpos_core::constants::{RATM, RD, RDTDZ1, RG, RKAPPA, RZTROP, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
-/// Compute target pressures on eta / fractional model-level indices (`PPLETA` + `GPHPRE`).
-pub fn ppleta(
-    _ak: &[f64],
-    _bk: &[f64],
-    _ps: &[f64],
-    _eta_levels: &[f64],
-) -> Result<Vec<f64>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::ppleta",
-        "Phase 2 vertical worker (OpenIFS PPLETA)",
-    ))
+use crate::hydrostatic::{
+    compute_pp_pressures_col, gpgeo_col, gphpre_col, gprcp_point, should_parallelize,
+    validate_hybrid_ab, PP_PRESSURE_FLOOR,
+};
+use crate::pp_chain::{fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point};
+
+/// Default column tile size for cache-resident Rayon parallel execution.
+pub(crate) const VERTICAL_TILE_COLS: usize = 256;
+
+/// Check whether source and target hybrid `(ak, bk)` coefficient vectors coincide identically
+/// (OpenIFS `CDCONF='M'` identity pass-through condition).
+#[inline]
+pub fn is_identity_hybrid_grid(
+    src_ak: &[f64],
+    src_bk: &[f64],
+    dst_ak: &[f64],
+    dst_bk: &[f64],
+) -> bool {
+    src_ak.len() == dst_ak.len()
+        && src_bk.len() == dst_bk.len()
+        && src_ak.len() == src_bk.len()
+        && src_ak
+            .iter()
+            .zip(dst_ak.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits() || (*a == *b))
+        && src_bk
+            .iter()
+            .zip(dst_bk.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits() || (*a == *b))
 }
 
-/// Compute target pressures for isentropic potential-temperature surfaces (`PPLTETA`).
+/// Compute target pressures on eta / integer model-level indices (`PPLETA` + `GPHPRE`).
 ///
-/// Supports both dry-air and CY49R1 moist-air `theta` (when `specific_humidity` is supplied).
-pub fn pplteta(
-    _temperature: &[f64],
-    _specific_humidity: Option<&[f64]>,
-    _ncol: usize,
-    _nlev: usize,
-    _ak: &[f64],
-    _bk: &[f64],
-    _ps: &[f64],
-    _theta_levels: &[f64],
-) -> Result<Vec<f64>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::pplteta",
-        "Phase 2 vertical worker (OpenIFS PPLTETA / moist-air theta)",
-    ))
+/// Mirrors `extern/fullpos/upstream/arpifs/pp_obs/ppleta.F90` and
+/// `legacy/src/_vertical_native_wrappers.F90` (`fullpos_eta_pressures_c`).
+pub fn ppleta(ak: &[f64], bk: &[f64], ps: &[f64], eta_levels: &[f64]) -> Result<Vec<f64>> {
+    let nlev = validate_hybrid_ab(ak, bk, 2)?;
+    let ncol = ps.len();
+    let nout = eta_levels.len();
+    if ncol == 0 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "ppleta requires ncol >= 1 and nout >= 1, got ({ncol}, {nout})"
+        )));
+    }
+
+    // Validate 1-based integer model-level indices (matching fullpos_eta_pressures_c lines 982-993).
+    let mut indices = Vec::with_capacity(nout);
+    for &lv in eta_levels {
+        if !lv.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "eta level must be finite, got {lv}"
+            )));
+        }
+        let ilev = lv.trunc() as isize;
+        if ilev < 1 || (ilev as usize) > nlev {
+            return Err(FullposError::InvalidArgument(format!(
+                "eta level index must be in 1..={nlev}, got {lv}"
+            )));
+        }
+        if (lv - (ilev as f64)).abs() > 1.0e-9 {
+            return Err(FullposError::InvalidArgument(format!(
+                "eta levels must be integer FULLPOS model-level indexes, got {lv}"
+            )));
+        }
+        indices.push((ilev as usize) - 1);
+    }
+
+    for (j, &p_s) in ps.iter().enumerate() {
+        if !p_s.is_finite() || p_s <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "ppleta: surface pressure must be positive and finite at col {j}, got {p_s}"
+            )));
+        }
+    }
+
+    // In PPLETA with NDLNPR=0, LAPRXPK=true:
+    // presh[0..nlev] = ak[k] + bk[k] * ps, presh[nlev] = ps, presf[k] = 0.5*(presh[k] + presh[k+1]).
+    let mut out = vec![0.0_f64; ncol * nout];
+    let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
+        let tile_cols = out_chunk.len() / nout;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            let p_s = ps[j];
+            for k in 0..nlev {
+                presh[k] = ak[k] + bk[k] * p_s;
+            }
+            presh[nlev] = p_s;
+
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            for (lev, &idx) in indices.iter().enumerate() {
+                let pf = 0.5 * (presh[idx] + presh[idx + 1]);
+                if pf <= 0.0 || !pf.is_finite() {
+                    return Err(FullposError::NumericalError(format!(
+                        "ppleta: non-positive full-level pressure {pf} at col {j}, eta {}",
+                        idx + 1
+                    )));
+                }
+                dst[lev] = pf;
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+    } else {
+        run_tile(0, &mut out)?;
+    }
+
+    Ok(out)
 }
 
-/// Compute target pressures for potential-vorticity surfaces (`PPLTP`).
+/// Compute target pressures for isentropic potential-temperature surfaces (`GPTET` + `PPLTETA`).
+///
+/// Supports both dry-air (`YOMCST::RKAPPA = RD / RCPD = 2/7`) when `specific_humidity` is `None`,
+/// and CY49R1 moist-air `theta` (`GPRCP` `kappa = R / Cp`) when `specific_humidity` is supplied.
+/// When `specific_humidity` is all zeros, dry and moist paths are bit-for-bit identical.
+#[allow(clippy::too_many_arguments)]
+pub fn pplteta(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    theta_levels: &[f64],
+) -> Result<Vec<f64>> {
+    let nout = theta_levels.len();
+    if ncol == 0 || nlev <= 1 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "pplteta requires ncol >= 1, nlev >= 2, nout >= 1; got ({ncol}, {nlev}, {nout})"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    if ps.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("ps length {ncol}"),
+            ps.len().to_string(),
+        ));
+    }
+    if temperature.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature length {} ({ncol}x{nlev})", ncol * nlev),
+            temperature.len().to_string(),
+        ));
+    }
+    if let Some(q) = specific_humidity {
+        if q.len() != ncol * nlev {
+            return Err(FullposError::dim_mismatch(
+                format!("specific_humidity length {} ({ncol}x{nlev})", ncol * nlev),
+                q.len().to_string(),
+            ));
+        }
+    }
+    for &th in theta_levels {
+        if !th.is_finite() || th <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "pplteta: theta level must be positive and finite, got {th}"
+            )));
+        }
+    }
+
+    const ZSECUR: f64 = 1.0e-10;
+    let zusratm = 1.0 / RATM;
+    let mut out = vec![0.0_f64; ncol * nout];
+
+    let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
+        let tile_cols = out_chunk.len() / nout;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        let mut presf = vec![0.0_f64; nlev];
+        let mut theta = vec![0.0_f64; nlev];
+
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
+            let t_col = &temperature[j * nlev..(j + 1) * nlev];
+
+            for k in 0..nlev {
+                let pf = presf[k];
+                if pf <= 0.0 || !pf.is_finite() {
+                    return Err(FullposError::NumericalError(format!(
+                        "pplteta: non-positive full-level pressure {pf} at col {j}, level {k}"
+                    )));
+                }
+                let kap = match specific_humidity {
+                    Some(q) => gprcp_point(q[j * nlev + k]).2,
+                    None => RKAPPA,
+                };
+                theta[k] = t_col[k] * (pf * zusratm).powf(-kap);
+            }
+
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            for (lev, &pxteta) in theta_levels.iter().enumerate() {
+                // pplteta.F90 lines 88-111: find topmost level where theta < pxteta
+                let mut ilev = nlev - 1;
+                for jss in (0..nlev).rev() {
+                    if theta[jss] < pxteta {
+                        ilev = jss;
+                    }
+                }
+                let p_target = if ilev == nlev - 1 {
+                    presf[nlev - 1]
+                } else if ilev == 0 {
+                    presf[0]
+                } else {
+                    let zqnn = theta[ilev - 1] - theta[ilev];
+                    if zqnn.abs() > ZSECUR {
+                        (presf[ilev - 1] - presf[ilev]) * (pxteta - theta[ilev]) / zqnn
+                            + presf[ilev]
+                    } else {
+                        presf[ilev]
+                    }
+                };
+                if p_target <= 0.0 || !p_target.is_finite() {
+                    return Err(FullposError::NumericalError(format!(
+                        "pplteta: invalid target pressure {p_target} at col {j}, level {lev}"
+                    )));
+                }
+                dst[lev] = p_target;
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+    } else {
+        run_tile(0, &mut out)?;
+    }
+
+    Ok(out)
+}
+
+/// Full OpenIFS `PPLTP` solver supporting equatorial pressure cap (`pvcap`), multi-step PV
+/// search (`ldisopv`, `kiterpv`), and tropopause-folding detection (`ldcp`).
+#[allow(clippy::too_many_arguments)]
+pub fn ppltp_full(
+    pv: &[f64],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
+    pv_levels: &[f64],
+    pvcap: f64,
+    kiterpv: usize,
+    ldisopv: bool,
+    ldcp: bool,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let nout = pv_levels.len();
+    if ncol == 0 || nlev <= 1 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "ppltp requires ncol >= 1, nlev >= 2, nout >= 1; got ({ncol}, {nlev}, {nout})"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    if ps.len() != ncol || coriolis.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("ps and coriolis length {ncol}"),
+            format!("({}, {})", ps.len(), coriolis.len()),
+        ));
+    }
+    if pv.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("pv length {} ({ncol}x{nlev})", ncol * nlev),
+            pv.len().to_string(),
+        ));
+    }
+    for &lv in pv_levels {
+        if !lv.is_finite() || lv <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "ppltp: PV level must be positive and finite, got {lv}"
+            )));
+        }
+    }
+
+    const ZSECUR: f64 = 1.0e-10;
+    let mut out_pres = vec![0.0_f64; ncol * nout];
+    let mut out_cp2d = vec![0.0_f64; ncol * nout];
+
+    let run_tile = |col_start: usize, p_chunk: &mut [f64], cp_chunk: &mut [f64]| -> Result<()> {
+        let tile_cols = p_chunk.len() / nout;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        let mut presf = vec![0.0_f64; nlev];
+        let mut zpvplus = vec![0.0_f64; nlev];
+
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            compute_pp_pressures_col(ak, bk, ps[j], &mut presh, &mut presf);
+            let sign_cor = fortran_sign(1.0, coriolis[j]);
+            let pv_col = &pv[j * nlev..(j + 1) * nlev];
+            for k in 0..nlev {
+                zpvplus[k] = sign_cor * pv_col[k];
+            }
+
+            // 1-based first level with presf >= pvcap (ppltp.F90 ISRCHFGE)
+            let ilevsec = isrchfge(&presf, pvcap);
+
+            let p_dst = &mut p_chunk[local_j * nout..(local_j + 1) * nout];
+            let cp_dst = &mut cp_chunk[local_j * nout..(local_j + 1) * nout];
+
+            for (lev, &pxtoup) in pv_levels.iter().enumerate() {
+                if ldcp {
+                    // LDCP == .TRUE. branch (ppltp.F90 lines 116-188)
+                    let sub = &zpvplus[1..nlev]; // Fortran ZPVPLUS(JL, 2:KFLEV)
+                    let mut ilev = if ldisopv {
+                        isrchfltpv(sub, pxtoup, kiterpv)?
+                    } else {
+                        isrchflt(sub, pxtoup)?
+                    };
+                    ilev += 1; // 1-based in 1..=nlev+1
+                    let ilevi = ilev.max(ilevsec);
+                    let prpres = if ilevi <= 1 || ilevi >= nlev + 1 {
+                        let idx = ilevi.clamp(1, nlev) - 1;
+                        presf[idx]
+                    } else {
+                        let diff = zpvplus[ilevi - 2] - zpvplus[ilevi - 1];
+                        let zqnn = if ldisopv {
+                            if diff >= 0.0 {
+                                diff.max(ZSECUR)
+                            } else {
+                                diff.min(-ZSECUR)
+                            }
+                        } else {
+                            diff.max(ZSECUR)
+                        };
+                        let ilev_idx = ilev.clamp(2, nlev);
+                        let p_interp = (presf[ilev_idx - 2] - presf[ilev_idx - 1])
+                            * (pxtoup - zpvplus[ilevi - 1])
+                            / zqnn
+                            + presf[ilevi - 1];
+                        let cap_idx = ilevsec.clamp(1, nlev) - 1;
+                        p_interp.max(presf[cap_idx])
+                    };
+                    p_dst[lev] = prpres;
+
+                    let ileflev = nlev.saturating_sub(ilev).max(1);
+                    let start0 = ilev.clamp(1, nlev) - 1;
+                    let end0 = (start0 + ileflev).min(nlev);
+                    let ilev2 = isrchfge(&zpvplus[start0..end0], pxtoup);
+                    cp_dst[lev] = if ilev2 >= ileflev + 1 { 0.0 } else { 1.0 };
+                } else {
+                    // LDCP == .FALSE. branch (ppltp.F90 lines 189-245)
+                    let ilevsec_clamped = ilevsec.clamp(1, nlev);
+                    let sub = &zpvplus[ilevsec_clamped - 1..nlev];
+                    let ilev_rel = if ldisopv {
+                        isrchfltpv(sub, pxtoup, kiterpv)?
+                    } else {
+                        isrchflt(sub, pxtoup)?
+                    };
+                    let ilev = (ilev_rel + ilevsec_clamped - 1).max(ilevsec_clamped);
+                    let prpres = if ilev == ilevsec_clamped || ilev >= nlev + 1 {
+                        let idx = ilev.min(nlev) - 1;
+                        presf[idx]
+                    } else {
+                        let i = ilev; // 1-based in 2..=nlev
+                        let zqnn = (zpvplus[i - 2] - zpvplus[i - 1]).max(ZSECUR);
+                        let p_interp = (presf[i - 2] - presf[i - 1]) * (pxtoup - zpvplus[i - 1])
+                            / zqnn
+                            + presf[i - 1];
+                        p_interp.max(presf[ilevsec_clamped - 1])
+                    };
+                    p_dst[lev] = prpres;
+                    cp_dst[lev] = 0.0;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out_pres
+            .par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .zip(out_cp2d.par_chunks_mut(VERTICAL_TILE_COLS * nout))
+            .enumerate()
+            .try_for_each(|(tile_idx, (pc, cc))| {
+                run_tile(tile_idx * VERTICAL_TILE_COLS, pc, cc)
+            })?;
+    } else {
+        run_tile(0, &mut out_pres, &mut out_cp2d)?;
+    }
+
+    Ok((out_pres, out_cp2d))
+}
+
+/// Compute target pressures for potential-vorticity surfaces (`PPLTP`, default `PVCAP = 1e-10`).
 #[allow(clippy::too_many_arguments)]
 pub fn ppltp(
-    _pv: &[f64],
-    _ncol: usize,
-    _nlev: usize,
-    _ak: &[f64],
-    _bk: &[f64],
-    _ps: &[f64],
-    _coriolis: &[f64],
-    _pv_levels: &[f64],
+    pv: &[f64],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
+    pv_levels: &[f64],
 ) -> Result<Vec<f64>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::ppltp",
-        "Phase 2 vertical worker (OpenIFS PPLTP)",
-    ))
+    let (pres, _) = ppltp_full(
+        pv, ncol, nlev, ak, bk, ps, coriolis, pv_levels, 1.0e-10, 1, false, false,
+    )?;
+    Ok(pres)
+}
+
+/// Single-column OpenIFS CY49R1 `PPLTW` kernel (`ppltw.F90`, single-precision safe).
+///
+/// Faithfully implements CY49R1:
+/// - `ZSECUR = T::EPSILON * 1000` (replacing legacy hardcoded `1e-12` that broke under `f32`)
+/// - Tropospheric search below `ilevtop` (derived from `stz < RZTROP`)
+/// - Up to 2 crossing detection (selecting the higher tropospheric crossing when 2 exist)
+/// - `PXGEO = MAX(PXGEO, 0.0)` non-negative geopotential clamp.
+#[inline]
+pub(crate) fn ppltw_col<T: FullposFloat>(
+    pgeo_col: &[T],
+    pt_col: &[T],
+    ilevtop: usize,
+    nlextrap: usize,
+    target_temp: T,
+) -> T {
+    let nlev = pgeo_col.len();
+    let zsecur = T::from_f64(T::EPSILON.to_f64() * 1000.0);
+    let neg_zsecur = T::from_f64(-zsecur.to_f64());
+
+    let mut ilevt = [nlev - 1; 2];
+    let mut ilevb = [nlev.saturating_sub(2); 2];
+    let mut inlev = 0usize;
+    let mut lldone = false;
+
+    let iendlev = ilevtop + 1;
+    if iendlev <= nlev - 1 {
+        for jlev in (iendlev..nlev).rev() {
+            if !lldone {
+                // Evaluate in working precision T so f32/f64 precision matches CY49R1 JPRB.
+                let pt_b = pt_col[jlev];
+                let pt_t = pt_col[jlev - 1];
+                let zdiff = T::from_f64(pt_b.to_f64() - target_temp.to_f64());
+                let zprod =
+                    T::from_f64(zdiff.to_f64() * (target_temp.to_f64() - pt_t.to_f64()));
+                if zdiff > neg_zsecur && zprod > neg_zsecur {
+                    ilevt[inlev] = jlev - 1;
+                    ilevb[inlev] = jlev;
+                    inlev += 1;
+                }
+                if inlev >= 2 {
+                    lldone = true;
+                }
+            }
+        }
+    }
+
+    let mut pxgeo = T::ZERO;
+    if inlev == 0 {
+        let slice = &pt_col[ilevtop..nlev];
+        let mut t_max = slice[0];
+        let mut t_min = slice[0];
+        for &v in &slice[1..] {
+            t_max = t_max.max_val(v);
+            t_min = t_min.min_val(v);
+        }
+        if t_max < target_temp {
+            let idx = nlextrap.min(nlev - 1);
+            pxgeo = T::from_f64(
+                pgeo_col[idx].to_f64()
+                    + (target_temp.to_f64() - pt_col[idx].to_f64()) * RG / RDTDZ1,
+            );
+        } else if t_min > target_temp {
+            pxgeo = pgeo_col[ilevtop];
+        }
+    } else {
+        let it = ilevt[inlev - 1];
+        let ib = ilevb[inlev - 1];
+        let mut zdt = T::from_f64(pt_col[it].to_f64() - pt_col[ib].to_f64());
+        let zdp = T::from_f64(pgeo_col[it].to_f64() - pgeo_col[ib].to_f64());
+        let mut zinct = T::from_f64(target_temp.to_f64() - pt_col[ib].to_f64());
+        if zdt.abs() < zsecur {
+            zinct = T::ZERO;
+            zdt = T::ONE;
+        }
+        pxgeo = T::from_f64(pgeo_col[ib].to_f64() + zinct.to_f64() * zdp.to_f64() / zdt.to_f64());
+    }
+
+    pxgeo.max_val(T::ZERO)
+}
+
+/// Find `ILEVTOP` from standard altitude profile `stz` (`ppltw.F90` lines 102-107).
+#[inline]
+pub(crate) fn ppltw_ilevtop(stz: &[f64]) -> usize {
+    let nlev = stz.len();
+    for jlev in 1..nlev {
+        if stz[jlev] < RZTROP {
+            return jlev - 1;
+        }
+    }
+    0
 }
 
 /// Compute geopotential of a target temperature/wet-bulb temperature (`PPLTW`, CY49R1).
 ///
 /// Implements the CY49R1 single-precision-safe guard `ZSECUR = T::EPSILON * 1000`
-/// (replacing the legacy hardcoded `1e-12` threshold that broke under `f32`).
+/// (replacing the legacy hardcoded `1e-12` threshold that broke under `f32`) and
+/// `MAX(PXGEO, 0.0)`.
 pub fn ppltw<T: FullposFloat>(
-    _pgeo: &[T],
-    _pt: &[T],
-    _ncol: usize,
-    _nlev: usize,
-    _target_temp: T,
+    pgeo: &[T],
+    pt: &[T],
+    ncol: usize,
+    nlev: usize,
+    target_temp: T,
 ) -> Result<Vec<T>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::ppltw",
-        "Phase 2 vertical worker (OpenIFS CY49R1 PPLTW with f32-safe ZSECUR)",
-    ))
+    if ncol == 0 || nlev <= 1 {
+        return Err(FullposError::InvalidArgument(format!(
+            "ppltw requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev})"
+        )));
+    }
+    let total = ncol * nlev;
+    if pgeo.len() != total || pt.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("pgeo and pt length {total} ({ncol}x{nlev})"),
+            format!("({}, {})", pgeo.len(), pt.len()),
+        ));
+    }
+
+    // Standard altitude profile STZ matching fullpos_temperature_pressures_c (0.5 * geopf(1, k) / RG).
+    let stz: Vec<f64> = (0..nlev)
+        .map(|k| 0.5 * (pgeo[k].to_f64() / RG))
+        .collect();
+    let ilevtop = ppltw_ilevtop(&stz);
+    let nlextrap = 0usize; // Fortran NLEXTRAP = 1 in _vertical_support.F90
+
+    let mut out = vec![T::ZERO; ncol];
+    if should_parallelize(total) {
+        out.par_iter_mut().enumerate().for_each(|(j, dst)| {
+            let r = j * nlev..(j + 1) * nlev;
+            *dst = ppltw_col(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp);
+        });
+    } else {
+        for j in 0..ncol {
+            let r = j * nlev..(j + 1) * nlev;
+            out[j] = ppltw_col(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp);
+        }
+    }
+    Ok(out)
 }
 
-/// Invert geopotential / height surfaces to target pressures (`FPPS`).
+/// Single-column OpenIFS `FPPS` pressure inversion (`fpps.F90` lines 113-164).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fpps_col(
+    pin_geoph: &[f64],
+    pout_geop: &[f64],
+    pt: &[f64],
+    pr: &[f64],
+    presh: &[f64],
+    pst: f64,
+    out_pres: &mut [f64],
+) {
+    let nlev = pt.len();
+    let zdtdphi = RDTDZ1 / RG;
+    let zsurf_pres = presh[nlev];
+    let zin_orog = pin_geoph[nlev];
+
+    for (jlp, &target_phi) in pout_geop.iter().enumerate() {
+        let zmdphis = zin_orog - target_phi;
+        let za = if zmdphis >= 0.0 { 1.0 } else { 0.0 };
+
+        let zpblo = if za > 0.0 {
+            let ztsc = pst - zdtdphi * zmdphis;
+            pppmer_point(zsurf_pres, zmdphis, pst, ztsc, false)
+        } else {
+            0.0
+        };
+
+        let zpabv = if za < 1.0 {
+            // Find smallest half-level index il in 1..=nlev with target_phi >= pin_geoph[il].
+            let mut il = nlev;
+            for jlev in (1..=nlev).rev() {
+                if target_phi - pin_geoph[jlev] >= 0.0 {
+                    il = jlev;
+                }
+            }
+            presh[il] * ((pin_geoph[il] - target_phi) / (pr[il - 1] * pt[il - 1])).exp()
+        } else {
+            0.0
+        };
+
+        out_pres[jlp] = za * zpblo + (1.0 - za) * zpabv;
+    }
+}
+
+/// Invert arbitrary target geopotentials `(ncol, nout)` to pressures via OpenIFS `FPPS` (`fpps.F90`).
+#[allow(clippy::too_many_arguments)]
+pub fn fpps_raw(
+    pin_geoph: &[f64],
+    pout_geop: &[f64],
+    pt: &[f64],
+    pr: &[f64],
+    presh: &[f64],
+    pst: &[f64],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+) -> Result<Vec<f64>> {
+    if ncol == 0 || nlev == 0 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "fpps_raw requires positive dimensions, got ({ncol}, {nlev}, {nout})"
+        )));
+    }
+    let nlev_h = nlev + 1;
+    if pin_geoph.len() != ncol * nlev_h
+        || presh.len() != ncol * nlev_h
+        || pt.len() != ncol * nlev
+        || pr.len() != ncol * nlev
+        || pout_geop.len() != ncol * nout
+        || pst.len() != ncol
+    {
+        return Err(FullposError::dim_mismatch(
+            format!("fpps_raw shapes for ({ncol}, {nlev}, {nout})"),
+            format!(
+                "geoph={}, presh={}, pt={}, pr={}, out_geop={}, pst={}",
+                pin_geoph.len(),
+                presh.len(),
+                pt.len(),
+                pr.len(),
+                pout_geop.len(),
+                pst.len()
+            ),
+        ));
+    }
+
+    let mut out = vec![0.0_f64; ncol * nout];
+    let run_tile = |col_start: usize, out_chunk: &mut [f64]| {
+        let tile_cols = out_chunk.len() / nout;
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            fpps_col(
+                &pin_geoph[j * nlev_h..(j + 1) * nlev_h],
+                &pout_geop[j * nout..(j + 1) * nout],
+                &pt[j * nlev..(j + 1) * nlev],
+                &pr[j * nlev..(j + 1) * nlev],
+                &presh[j * nlev_h..(j + 1) * nlev_h],
+                pst[j],
+                &mut out_chunk[local_j * nout..(local_j + 1) * nout],
+            );
+        }
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk));
+    } else {
+        run_tile(0, &mut out);
+    }
+    Ok(out)
+}
+
+/// Invert height surfaces (`height_levels_m` in metres above orography or above MSL) to target
+/// pressures via OpenIFS CY49R1 `GPHPRE` + `GPRCP` + `GPGEO` + `FPPS`.
+///
+/// Uses cache-resident column tiling (zero full-grid intermediate allocations).
 #[allow(clippy::too_many_arguments)]
 pub fn fpps(
-    _temperature: &[f64],
-    _specific_humidity: Option<&[f64]>,
-    _ncol: usize,
-    _nlev: usize,
-    _ak: &[f64],
-    _bk: &[f64],
-    _ps: &[f64],
-    _orography_geopotential: &[f64],
-    _target_geopotentials: &[f64],
-    _above_sea: bool,
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    height_levels_m: &[f64],
+    above_sea: bool,
 ) -> Result<Vec<f64>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::fpps",
-        "Phase 2 vertical worker (OpenIFS FPPS)",
-    ))
+    let nout = height_levels_m.len();
+    if ncol == 0 || nlev <= 1 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "fpps requires ncol >= 1, nlev >= 2, nout >= 1; got ({ncol}, {nlev}, {nout})"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    if ps.len() != ncol || orography_geopotential.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("ps and orography_geopotential length {ncol}"),
+            format!("({}, {})", ps.len(), orography_geopotential.len()),
+        ));
+    }
+    if temperature.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature length {} ({ncol}x{nlev})", ncol * nlev),
+            temperature.len().to_string(),
+        ));
+    }
+    if let Some(q) = specific_humidity {
+        if q.len() != ncol * nlev {
+            return Err(FullposError::dim_mismatch(
+                format!("specific_humidity length {} ({ncol}x{nlev})", ncol * nlev),
+                q.len().to_string(),
+            ));
+        }
+    }
+
+    let min_height = if above_sea { -10_000.0 } else { 0.0 };
+    for &h in height_levels_m {
+        if !h.is_finite() || h < min_height {
+            return Err(FullposError::InvalidArgument(format!(
+                "height level must be finite and >= {min_height} m, got {h}"
+            )));
+        }
+    }
+
+    let mut vdelb = vec![0.0_f64; nlev];
+    let mut vc = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        vdelb[k] = bk[k + 1] - bk[k];
+        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
+    }
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+
+    let mut out = vec![0.0_f64; ncol * nout];
+    let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
+        let tile_cols = out_chunk.len() / nout;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        let mut presf = vec![0.0_f64; nlev];
+        let mut delp = vec![0.0_f64; nlev];
+        let mut rdelp = vec![0.0_f64; nlev];
+        let mut lnpr = vec![0.0_f64; nlev];
+        let mut alph = vec![0.0_f64; nlev];
+        let mut rtgr = vec![0.0_f64; nlev];
+        let mut rgas = vec![RD; nlev];
+        let mut geoph = vec![0.0_f64; nlev + 1];
+        let mut geopf = vec![0.0_f64; nlev];
+        let mut target_geop = vec![0.0_f64; nout];
+
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            gphpre_col(
+                ak,
+                bk,
+                &vdelb,
+                &vc,
+                ps[j],
+                has_zero_top,
+                true,
+                &mut presh,
+                &mut presf,
+                &mut delp,
+                &mut rdelp,
+                &mut lnpr,
+                &mut alph,
+                &mut rtgr,
+            )?;
+
+            let t_col = &temperature[j * nlev..(j + 1) * nlev];
+            if let Some(q) = specific_humidity {
+                let q_col = &q[j * nlev..(j + 1) * nlev];
+                for k in 0..nlev {
+                    rgas[k] = gprcp_point(q_col[k]).0;
+                }
+            }
+
+            let orog = orography_geopotential[j];
+            gpgeo_col(t_col, &rgas, &lnpr, &alph, orog, &mut geoph, &mut geopf);
+
+            for (lev, &h) in height_levels_m.iter().enumerate() {
+                target_geop[lev] = if above_sea { RG * h } else { orog + RG * h };
+            }
+
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            fpps_col(
+                &geoph,
+                &target_geop,
+                t_col,
+                &rgas,
+                &presh,
+                t_col[nlev - 1],
+                dst,
+            );
+            for (lev, &p) in dst.iter().enumerate() {
+                if !p.is_finite() || p <= 0.0 {
+                    return Err(FullposError::NumericalError(format!(
+                        "fpps: non-positive output pressure {p} at col {j}, level {lev}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+    } else {
+        run_tile(0, &mut out)?;
+    }
+
+    Ok(out)
+}
+
+/// Compute single-column OpenIFS `FPVIEW` smooth cubic Hermite blending weights (`fpview.F90`).
+///
+/// Writes `PALFA(0..nout)` into `out_w`: `1.0` above PBL (`pres2 < zptop`), `0.0` below PBL
+/// (`pres2 >= zpbot`), smooth `3x^2 - 2x^3` transition across `[zptop, zpbot]`.
+#[inline]
+pub(crate) fn fpview_col(psp1: f64, psp2: f64, pres2: &[f64], pdpblc: f64, out_w: &mut [f64]) {
+    let zalt = if (psp1 - psp2).abs() - pdpblc >= 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let p_min = psp1.min(psp2);
+    let p_max = psp1.max(psp2);
+    let zpbot = zalt * p_min + (1.0 - zalt) * (p_max - pdpblc);
+    let zptop = zalt * (zpbot - pdpblc) + (1.0 - zalt) * (p_min - pdpblc);
+    let denom = (zpbot - zptop).max(0.001);
+
+    for (lev, &p2) in pres2.iter().enumerate() {
+        let zxx = (zpbot - p2) / denom;
+        let zfxx = 3.0 * zxx * zxx - 2.0 * zxx * zxx * zxx;
+        let s_bot = if zpbot - p2 >= 0.0 { 1.0 } else { 0.0 };
+        let s_top = if p2 - zptop >= 0.0 { 1.0 } else { 0.0 };
+        out_w[lev] = s_bot * (1.0 + s_top * (zfxx - 1.0));
+    }
+}
+
+/// Compute OpenIFS `FPVIEW` blending weights `PALFA` `(ncol, nout)` (`fpview.F90`).
+pub fn fpview_weights(
+    psp1: &[f64],
+    psp2: &[f64],
+    pres2: &[f64],
+    pdpblc: f64,
+    ncol: usize,
+    nout: usize,
+) -> Result<Vec<f64>> {
+    if ncol == 0 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "fpview_weights requires ncol >= 1 and nout >= 1, got ({ncol}, {nout})"
+        )));
+    }
+    if psp1.len() != ncol || psp2.len() != ncol || pres2.len() != ncol * nout {
+        return Err(FullposError::dim_mismatch(
+            format!("psp1/psp2 len {ncol}, pres2 len {}", ncol * nout),
+            format!("({}, {}, {})", psp1.len(), psp2.len(), pres2.len()),
+        ));
+    }
+
+    let mut out = vec![0.0_f64; ncol * nout];
+    if should_parallelize(ncol * nout) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .for_each(|(tile_idx, chunk)| {
+                let col_start = tile_idx * VERTICAL_TILE_COLS;
+                let tile_cols = chunk.len() / nout;
+                for local_j in 0..tile_cols {
+                    let j = col_start + local_j;
+                    fpview_col(
+                        psp1[j],
+                        psp2[j],
+                        &pres2[j * nout..(j + 1) * nout],
+                        pdpblc,
+                        &mut chunk[local_j * nout..(local_j + 1) * nout],
+                    );
+                }
+            });
+    } else {
+        for j in 0..ncol {
+            fpview_col(
+                psp1[j],
+                psp2[j],
+                &pres2[j * nout..(j + 1) * nout],
+                pdpblc,
+                &mut out[j * nout..(j + 1) * nout],
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Determine surface-level visibility / underground clamping masks (`FPVIEW`).
-pub fn fpview(_target_pressures: &[f64], _ps: &[f64], _ncol: usize, _nout: usize) -> Result<Vec<bool>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::fpview",
-        "Phase 2 vertical worker (OpenIFS FPVIEW)",
-    ))
+///
+/// Returns `true` when `target_pressures[j, k] <= ps[j]` (at or above surface) and
+/// `false` when underground (`target_pressures[j, k] > ps[j]`).
+pub fn fpview(
+    target_pressures: &[f64],
+    ps: &[f64],
+    ncol: usize,
+    nout: usize,
+) -> Result<Vec<bool>> {
+    if ncol == 0 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "fpview requires ncol >= 1 and nout >= 1, got ({ncol}, {nout})"
+        )));
+    }
+    if ps.len() != ncol || target_pressures.len() != ncol * nout {
+        return Err(FullposError::dim_mismatch(
+            format!("ps len {ncol}, target_pressures len {}", ncol * nout),
+            format!("({}, {})", ps.len(), target_pressures.len()),
+        ));
+    }
+    let mut mask = vec![false; ncol * nout];
+    for j in 0..ncol {
+        let ps_j = ps[j];
+        let base = j * nout;
+        for lev in 0..nout {
+            mask[base + lev] = target_pressures[base + lev] <= ps_j;
+        }
+    }
+    Ok(mask)
 }
 
 /// OpenIFS `CDCONF='M'` model-level vertical pass-through / identity shortcut.
 ///
-/// When source and target hybrid `(ak, bk)` coefficients and surface pressures match identically,
-/// `CDCONF='M'` preserves model-level values without vertical re-interpolation drift.
+/// When source and target hybrid `(ak, bk)` coefficients match identically, `CDCONF='M'`
+/// preserves model-level values verbatim without vertical re-interpolation drift.
+/// If source and target hybrid coordinates differ, returns `InvalidArgument` instructing the
+/// caller to supply surface pressure via `hybrid_pressure_pp*`.
 pub fn model_level<T: FullposFloat>(
-    _values: &[T],
-    _ncol: usize,
-    _nlev: usize,
-    _src_ak: &[f64],
-    _src_bk: &[f64],
-    _dst_ak: &[f64],
-    _dst_bk: &[f64],
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    src_ak: &[f64],
+    src_bk: &[f64],
+    dst_ak: &[f64],
+    dst_bk: &[f64],
 ) -> Result<Vec<T>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::model_level",
-        "Phase 2 vertical worker (OpenIFS CDCONF='M' model-level identity/hybrid path)",
+    if ncol == 0 || nlev == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "model_level requires ncol >= 1 and nlev >= 1, got ({ncol}, {nlev})"
+        )));
+    }
+    let src_nlev = validate_hybrid_ab(src_ak, src_bk, 1)?;
+    let _dst_nlev = validate_hybrid_ab(dst_ak, dst_bk, 1)?;
+    if src_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("src_ak/src_bk half levels = {}", nlev + 1),
+            src_ak.len().to_string(),
+        ));
+    }
+    if values.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("values length {} ({ncol}x{nlev})", ncol * nlev),
+            values.len().to_string(),
+        ));
+    }
+    if is_identity_hybrid_grid(src_ak, src_bk, dst_ak, dst_bk) {
+        return Ok(values.to_vec());
+    }
+    Err(FullposError::InvalidArgument(
+        "model_level identity shortcut (CDCONF='M') requires matching source and target hybrid (ak, bk); \
+         use hybrid_pressure_ppq/ppt/ppuv with surface pressure for distinct hybrid target levels"
+            .to_string(),
     ))
 }
 
@@ -134,7 +998,7 @@ pub fn eta_pressures(ak: &[f64], bk: &[f64], ps: &[f64], levels: &[f64]) -> Resu
     ppleta(ak, bk, ps, levels)
 }
 
-/// Compute potential-temperature target pressures (`GPTET` + `PPLTETA`).
+/// Compute dry potential-temperature target pressures (`GPTET` + `PPLTETA` with `YOMCST::RKAPPA`).
 pub fn theta_pressures(
     temperature: &[f64],
     ncol: usize,
@@ -147,20 +1011,124 @@ pub fn theta_pressures(
     pplteta(temperature, None, ncol, nlev, ak, bk, ps, levels)
 }
 
-/// Compute isothermal target pressures (`PPLTW` + `FPPS`).
+/// Compute isothermal target pressures with OpenIFS CY49R1 `PPLTW` + `FPPS`.
+///
+/// Mirrors `legacy/src/_vertical_native_wrappers.F90` (`fullpos_temperature_pressures_c`)
+/// upgraded with CY49R1 `ppltw.F90` (`ZSECUR = EPSILON * 1000`, `MAX(PXGEO, 0.0)`),
+/// executed in cache-resident column tiles without full-grid temporary allocations.
 pub fn temperature_pressures(
-    _temperature: &[f64],
-    _ncol: usize,
-    _nlev: usize,
-    _ak: &[f64],
-    _bk: &[f64],
-    _ps: &[f64],
-    _levels: &[f64],
+    temperature: &[f64],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
 ) -> Result<Vec<f64>> {
-    Err(FullposError::not_implemented(
-        "fullpos-vertical::temperature_pressures",
-        "Phase 2 vertical worker (OpenIFS CY49R1 PPLTW + FPPS)",
-    ))
+    let nout = levels.len();
+    if ncol == 0 || nlev <= 1 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "temperature_pressures requires ncol >= 1, nlev >= 2, nout >= 1; got ({ncol}, {nlev}, {nout})"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    if ps.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("ps length {ncol}"),
+            ps.len().to_string(),
+        ));
+    }
+    if temperature.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature length {} ({ncol}x{nlev})", ncol * nlev),
+            temperature.len().to_string(),
+        ));
+    }
+    for &t_lv in levels {
+        if !t_lv.is_finite() || t_lv <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "temperature_pressures: target temperature must be positive and finite, got {t_lv}"
+            )));
+        }
+    }
+
+    // Helper: compute clamped half-level pressures and dry hydrostatic geopotential for one column
+    // (exact match to fullpos_temperature_pressures_c lines 1129-1142).
+    let compute_col_geop = |j: usize, presh: &mut [f64], geoph: &mut [f64], geopf: &mut [f64]| {
+        let p_s = ps[j];
+        for k in 0..=nlev {
+            let p = ak[k] + bk[k] * p_s;
+            presh[k] = if p <= 0.0 { PP_PRESSURE_FLOOR } else { p };
+        }
+        geoph[nlev] = 0.0;
+        let t_col = &temperature[j * nlev..(j + 1) * nlev];
+        for k in (0..nlev).rev() {
+            geoph[k] = geoph[k + 1] + RD * t_col[k] * (presh[k + 1] / presh[k]).ln();
+            geopf[k] = 0.5 * (geoph[k] + geoph[k + 1]);
+        }
+    };
+
+    // Column 0 defines STA%STZ(k) = 0.5 * (geopf(0, k) / RG) -> ilevtop (lines 1143-1145).
+    let mut presh0 = vec![0.0_f64; nlev + 1];
+    let mut geoph0 = vec![0.0_f64; nlev + 1];
+    let mut geopf0 = vec![0.0_f64; nlev];
+    compute_col_geop(0, &mut presh0, &mut geoph0, &mut geopf0);
+    let stz: Vec<f64> = geopf0.iter().map(|&g| 0.5 * (g / RG)).collect();
+    let ilevtop = ppltw_ilevtop(&stz);
+    let nlextrap = 0usize;
+
+    let mut out = vec![0.0_f64; ncol * nout];
+    let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
+        let tile_cols = out_chunk.len() / nout;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        let mut geoph = vec![0.0_f64; nlev + 1];
+        let mut geopf = vec![0.0_f64; nlev];
+        let mut out_geop = vec![0.0_f64; nout];
+        let rgas = vec![RD; nlev];
+
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            compute_col_geop(j, &mut presh, &mut geoph, &mut geopf);
+            let t_col = &temperature[j * nlev..(j + 1) * nlev];
+            for (lev, &target_t) in levels.iter().enumerate() {
+                out_geop[lev] = ppltw_col(&geopf, t_col, ilevtop, nlextrap, target_t);
+            }
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            fpps_col(
+                &geoph,
+                &out_geop,
+                t_col,
+                &rgas,
+                &presh,
+                t_col[nlev - 1],
+                dst,
+            );
+            for (lev, &p) in dst.iter().enumerate() {
+                if !p.is_finite() || p <= 0.0 {
+                    return Err(FullposError::NumericalError(format!(
+                        "temperature_pressures: non-positive pressure {p} at col {j}, level {lev}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+    } else {
+        run_tile(0, &mut out)?;
+    }
+
+    Ok(out)
 }
 
 /// Compute height-above-orography target pressures (`GPHPRE` + `GPGEO` + `FPPS`).

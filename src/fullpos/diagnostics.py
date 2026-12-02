@@ -52,23 +52,29 @@ def doctor() -> dict:
     """Run lightweight runtime checks for the required native backend."""
 
     info = backend_info()
+    standalone = bool(info.get("standalone")) and bool(info.get("native_available"))
+    standalone_note = "standalone Pure-Rust extension (no external native libraries required)"
     checks = [
-        _check("native prefix exists", bool(info["native_prefix_exists"]), info["native_prefix"]),
+        _check(
+            "native prefix exists",
+            standalone or bool(info["native_prefix_exists"]),
+            info["native_prefix"] if info["native_prefix_exists"] else (standalone_note if standalone else info["native_prefix"]),
+        ),
         _check("native module importable", bool(info["native_available"]), info.get("import_error")),
         _check(
             "native runtime directory exists",
-            bool(info["native_runtime_dir_exists"]),
-            info["native_runtime_dir"],
+            standalone or bool(info["native_runtime_dir_exists"]),
+            info["native_runtime_dir"] if info["native_runtime_dir_exists"] else (standalone_note if standalone else info["native_runtime_dir"]),
         ),
         _check(
             "required native libraries present",
-            bool(info["required_native_libraries_present"]),
-            _missing_libraries(info),
+            standalone or bool(info["required_native_libraries_present"]),
+            standalone_note if standalone else _missing_libraries(info),
         ),
         _check(
             "external runtime libraries present",
-            bool(info["external_runtime_libraries_present"]),
-            _missing_external_libraries(info),
+            standalone or bool(info["external_runtime_libraries_present"]),
+            standalone_note if standalone else _missing_external_libraries(info),
         ),
     ]
     checks.append(_native_smoke_check())

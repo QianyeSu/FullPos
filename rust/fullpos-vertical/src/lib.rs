@@ -15,17 +15,19 @@ pub mod targets;
 
 pub use apache::{apache, apache_column_pressure_tuvq, lescale, ApacheTuvqResult};
 pub use hydrostatic::{
-    diagnose_potential_vorticity, gpgeo, gphpre, gppvo, gprcp, gprcp_kappa, gptet,
-    GeopotentialProfile, HalfFullPressures, MoistThermoProfile, PotentialVorticityDiagnostics,
+    diagnose_potential_vorticity, gpgeo, gphpre, gphpre_with_laprxpk, gppvo, gppvo_with_gradients,
+    gprcp, gprcp_kappa, gptet, GeopotentialProfile, HalfFullPressures, MoistThermoProfile,
+    PotentialVorticityDiagnostics,
 };
 pub use pp_chain::{
     column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv, hybrid_pressure_ppq,
     hybrid_pressure_ppt, hybrid_pressure_ppuv, isrchflt, pp2dint, ppflev, ppgeop, ppinit, ppintp,
-    ppitpq, pppmer, ppq, ppsta, ppt, ppt_old, ppuv, pressure_ppq, pressure_ppt, pressure_ppuv,
-    PpInitState, PpLevelBrackets,
+    ppitpq, pppmer, ppq, ppsta, ppsta_full, ppt, ppt_old, ppuv, pressure_ppq, pressure_ppt,
+    pressure_ppuv, PpInitState, PpLevelBrackets,
 };
 pub use targets::{
-    eta_pressures, fpps, fpview, height_above_orography_pressures, height_above_sea_pressures,
-    model_level, potential_vorticity_pressures, ppleta, pplteta, ppltp, ppltw,
+    eta_pressures, fpps, fpps_raw, fpview, fpview_weights, height_above_orography_pressures,
+    height_above_sea_pressures, is_identity_hybrid_grid, model_level,
+    potential_vorticity_pressures, ppleta, pplteta, ppltp, ppltp_full, ppltw,
     temperature_pressures, theta_pressures,
 };

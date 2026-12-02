@@ -25,6 +25,10 @@ CARGO_OUT_DIR="${STAGE_DIR}/cargo-target"
 
 # Base Python used ONLY to create an isolated venv (NEVER modify production py312 env!)
 PROD_PYTHON="${FULLPOS_PROD_PYTHON:-/public/home/qysu/anaconda3/envs/py312/bin/python}"
+PROD_LIB_DIR="$(dirname "$(dirname "${PROD_PYTHON}")")/lib"
+if [ -d "${PROD_LIB_DIR}" ]; then
+  export LD_LIBRARY_PATH="${PROD_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
 
 cd "${WORK_DIR}"
 
@@ -62,18 +66,20 @@ rm -rf "${ISOLATED_VENV}"
 VENV_PYTHON="${ISOLATED_VENV}/bin/python"
 VENV_PIP="${ISOLATED_VENV}/bin/pip"
 
-if ! command -v maturin >/dev/null 2>&1; then
-  if [ -x "${ISOLATED_VENV}/bin/maturin" ]; then
-    MATURIN_BIN="${ISOLATED_VENV}/bin/maturin"
-  elif [ -x "$(dirname "${PROD_PYTHON}")/maturin" ]; then
-    MATURIN_BIN="$(dirname "${PROD_PYTHON}")/maturin"
-  else
-    echo "ERROR: maturin not found in PATH or base Python environment." >&2
-    echo "Install maturin offline/directly before running wheel build." >&2
-    exit 1
-  fi
-else
+TOOLS_VENV="${STAGE_DIR}/tools-venv"
+
+if [ -x "${TOOLS_VENV}/bin/maturin" ]; then
+  MATURIN_BIN="${TOOLS_VENV}/bin/maturin"
+elif command -v maturin >/dev/null 2>&1; then
   MATURIN_BIN="$(command -v maturin)"
+elif [ -x "${ISOLATED_VENV}/bin/maturin" ]; then
+  MATURIN_BIN="${ISOLATED_VENV}/bin/maturin"
+elif [ -x "$(dirname "${PROD_PYTHON}")/maturin" ]; then
+  MATURIN_BIN="$(dirname "${PROD_PYTHON}")/maturin"
+else
+  echo "ERROR: maturin not found in ${TOOLS_VENV}/bin, PATH, or base Python environment." >&2
+  echo "Install maturin offline/directly before running wheel build." >&2
+  exit 1
 fi
 
 echo "=== Step 3: Build Pure-Rust Wheel into ${WHEEL_DIR} ==="
@@ -98,5 +104,19 @@ print('fullpos._fullpos_rs:', rs.backend_info())
 print('_ectrans exports:', len(ectrans.__all__))
 print('_vertical_native exports:', len(vnat.__all__))
 "
+
+if [ "${FULLPOS_RUN_PYTEST:-0}" = "1" ]; then
+  echo "=== Step 5: Optional pytest Suite (FULLPOS_RUN_PYTEST=1) ==="
+  if "${VENV_PYTHON}" -B -c "import pytest" >/dev/null 2>&1; then
+    "${VENV_PYTHON}" -B -m pytest --noconftest
+  elif [ -x "${TOOLS_VENV}/bin/pytest" ] && [ -x "${TOOLS_VENV}/bin/python" ]; then
+    ISOLATED_SITE="$("${VENV_PYTHON}" -B -c "import sysconfig; print(sysconfig.get_path('platlib'))")"
+    TOOLS_SITE="$("${TOOLS_VENV}/bin/python" -B -c "import sysconfig; print(sysconfig.get_path('purelib'))")"
+    PYTHONPATH="${ISOLATED_SITE}:${TOOLS_SITE}${PYTHONPATH:+:${PYTHONPATH}}" "${VENV_PYTHON}" -B -m pytest --noconftest
+  else
+    echo "ERROR: FULLPOS_RUN_PYTEST=1 set, but pytest not found in ${ISOLATED_VENV} or ${TOOLS_VENV}." >&2
+    exit 1
+  fi
+fi
 
 echo "=== PBS Pure-Rust Build & Verification Completed Successfully ==="

@@ -36,6 +36,7 @@ class ModelLevelRequest:
     target_bk: np.ndarray
     surface_pressure: xr.DataArray
     variables: tuple[str, ...] | None
+    target_surface_pressure: xr.DataArray | None = None
 
 
 def interpolate_to_model_levels(
@@ -46,14 +47,17 @@ def interpolate_to_model_levels(
     surface_pressure=None,
     hybrid_coefficients=None,
     target_hybrid_coefficients=None,
+    target_surface_pressure=None,
     keep_attrs: bool = True,
 ):
     """Interpolate hybrid fields to native FULLPOS model-level targets.
 
     Target model levels are represented by target hybrid half-level
-    coefficients. The native FULLPOS wrapper computes per-column target
-    full-level pressures and then runs the PP-chain interpolation. Python
-    only prepares the request and hands off to the native backend.
+    coefficients. When source and target hybrid coefficients and surface
+    pressure coincide, OpenIFS ``CDCONF='M'`` copies model-level fields
+    directly without PP-chain interpolation distortion. Otherwise the native
+    FULLPOS wrapper computes per-column target full-level pressures and runs
+    the PP-chain interpolation.
     """
     request = prepare_model_level_request(
         values,
@@ -62,6 +66,7 @@ def interpolate_to_model_levels(
         surface_pressure=surface_pressure,
         hybrid_coefficients=hybrid_coefficients,
         target_hybrid_coefficients=target_hybrid_coefficients,
+        target_surface_pressure=target_surface_pressure,
     )
     if isinstance(values, xr.Dataset):
         selected = request.variables or tuple(values.data_vars)
@@ -109,6 +114,7 @@ def prepare_model_level_request(
     surface_pressure=None,
     hybrid_coefficients=None,
     target_hybrid_coefficients=None,
+    target_surface_pressure=None,
 ) -> ModelLevelRequest:
     """Normalize a model-level request before native FULLPOS interpolation."""
     reference, selected = _validate_model_level_request(values, variables=variables, chunks=chunks)
@@ -140,6 +146,11 @@ def prepare_model_level_request(
     if target_ak.size < 2:
         raise ValueError("target hybrid coefficients must contain at least two half levels")
     ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
+    target_ps = (
+        None
+        if target_surface_pressure is None
+        else _resolve_surface_pressure(reference, surface_pressure=target_surface_pressure)
+    )
     return ModelLevelRequest(
         hybrid_dim=hybrid_dim,
         source_ak=source_ak,
@@ -148,6 +159,7 @@ def prepare_model_level_request(
         target_bk=target_bk,
         surface_pressure=ps,
         variables=selected,
+        target_surface_pressure=target_ps,
     )
 
 
@@ -172,6 +184,34 @@ def _validate_model_level_request(
     raise TypeError("model-level interpolation currently requires xarray DataArray or Dataset input")
 
 
+def _is_identity_model_level_request(request: ModelLevelRequest) -> bool:
+    """Return True when source and target hybrid grids and surface pressures coincide (CDCONF='M')."""
+    if not (
+        np.array_equal(request.source_ak, request.target_ak)
+        and np.array_equal(request.source_bk, request.target_bk)
+    ):
+        return False
+    if request.target_surface_pressure is None:
+        return True
+    return bool(
+        np.array_equal(
+            np.asarray(request.surface_pressure.values, dtype=np.float64),
+            np.asarray(request.target_surface_pressure.values, dtype=np.float64),
+        )
+    )
+
+
+def _validate_identity_model_level_pressures(request: ModelLevelRequest) -> None:
+    """Validate surface and full-level pressures before taking the CDCONF='M' identity copy."""
+    surface = _flatten_surface_columns(request.surface_pressure)
+    if not np.isfinite(surface).all() or np.any(surface <= 0.0):
+        raise ValueError("surface pressure must be positive and finite")
+    half = request.source_ak[None, :] + surface[:, None] * request.source_bk[None, :]
+    full = 0.5 * (half[:, :-1] + half[:, 1:])
+    if not np.isfinite(full).all() or np.any(full <= 0.0):
+        raise ValueError("source hybrid coefficients produce non-positive or non-finite full-level pressures")
+
+
 def _interpolate_data_array(
     obj: xr.DataArray,
     *,
@@ -180,11 +220,37 @@ def _interpolate_data_array(
     variable_name: str,
     keep_attrs: bool,
 ) -> xr.DataArray:
-    """Dispatch a scalar field to the native model-level PP kernel."""
+    """Dispatch a scalar field to the native model-level PP kernel or CDCONF='M' identity copy."""
+    hybrid_dim = request.hybrid_dim
+    nout = request.target_ak.size - 1
+    out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in obj.dims)
+    if _is_identity_model_level_request(request):
+        _validate_identity_model_level_pressures(request)
+        copied = np.asarray(obj.values, dtype=np.float64).copy()
+        return _wrap_model_level_output(
+            obj,
+            copied,
+            out_dims,
+            nout,
+            keep_attrs=keep_attrs,
+            native_path="CDCONF=M identity",
+        )
+
     add_native_runtime_dir()
     from fullpos import _vertical_native
 
-    kernel = _vertical_native.hybrid_pressure_ppt if _is_temperature_name(variable_name, obj) else _vertical_native.hybrid_pressure_ppq
+    is_temp = _is_temperature_name(variable_name, obj)
+    if request.target_surface_pressure is not None:
+        kernel = _vertical_native.column_pressure_ppt if is_temp else _vertical_native.column_pressure_ppq
+        return _apply_native_scalar_column_kernel(
+            obj,
+            request=request,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            kernel=kernel,
+        )
+
+    kernel = _vertical_native.hybrid_pressure_ppt if is_temp else _vertical_native.hybrid_pressure_ppq
     return _apply_native_scalar_kernel(
         obj,
         request=request,
@@ -202,16 +268,37 @@ def _interpolate_wind_pair(
     chunks: dict[str, int] | None,
     keep_attrs: bool,
 ) -> tuple[xr.DataArray, xr.DataArray]:
-    """Dispatch a wind pair to the native model-level PPUV kernel."""
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
-
+    """Dispatch a wind pair to the native model-level PPUV kernel or CDCONF='M' identity copy."""
     if u.dims != v.dims or u.shape != v.shape:
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in u.dims)
     nout = request.target_ak.size - 1
+    if _is_identity_model_level_request(request):
+        _validate_identity_model_level_pressures(request)
+        return (
+            _wrap_model_level_output(
+                u,
+                np.asarray(u.values, dtype=np.float64).copy(),
+                out_dims,
+                nout,
+                keep_attrs=keep_attrs,
+                native_path="CDCONF=M identity",
+            ),
+            _wrap_model_level_output(
+                v,
+                np.asarray(v.values, dtype=np.float64).copy(),
+                out_dims,
+                nout,
+                keep_attrs=keep_attrs,
+                native_path="CDCONF=M identity",
+            ),
+        )
+
+    add_native_runtime_dir()
+    from fullpos import _vertical_native
+
     out_shape = tuple(nout if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     u_values = np.empty(out_shape, dtype=np.float64)
     v_values = np.empty(out_shape, dtype=np.float64)
@@ -219,15 +306,27 @@ def _interpolate_wind_pair(
         u_block = u.isel(selection) if selection else u
         v_block = v.isel(selection) if selection else v
         ps_block = _surface_block(request.surface_pressure, selection)
-        u_native, v_native = _vertical_native.hybrid_pressure_ppuv(
-            _flatten_hybrid_columns(u_block, hybrid_dim),
-            _flatten_hybrid_columns(v_block, hybrid_dim),
-            request.source_ak,
-            request.source_bk,
-            _flatten_surface_columns(ps_block),
-            request.target_ak,
-            request.target_bk,
-        )
+        if request.target_surface_pressure is not None:
+            target_ps_block = _surface_block(request.target_surface_pressure, selection)
+            target_pressures = _target_full_level_pressures(request, target_ps_block)
+            u_native, v_native = _vertical_native.column_pressure_ppuv(
+                _flatten_hybrid_columns(u_block, hybrid_dim),
+                _flatten_hybrid_columns(v_block, hybrid_dim),
+                request.source_ak,
+                request.source_bk,
+                _flatten_surface_columns(ps_block),
+                target_pressures,
+            )
+        else:
+            u_native, v_native = _vertical_native.hybrid_pressure_ppuv(
+                _flatten_hybrid_columns(u_block, hybrid_dim),
+                _flatten_hybrid_columns(v_block, hybrid_dim),
+                request.source_ak,
+                request.source_bk,
+                _flatten_surface_columns(ps_block),
+                request.target_ak,
+                request.target_bk,
+            )
         target = _output_selection(selection, u, hybrid_dim=hybrid_dim, nlevels=nout)
         u_values[target] = _unflatten_output_columns(u_native, u_block, hybrid_dim, nout)
         v_values[target] = _unflatten_output_columns(v_native, v_block, hybrid_dim, nout)
@@ -235,6 +334,38 @@ def _interpolate_wind_pair(
         _wrap_model_level_output(u, u_values, out_dims, nout, keep_attrs=keep_attrs),
         _wrap_model_level_output(v, v_values, out_dims, nout, keep_attrs=keep_attrs),
     )
+
+
+def _apply_native_scalar_column_kernel(
+    obj: xr.DataArray,
+    *,
+    request: ModelLevelRequest,
+    chunks: dict[str, int] | None,
+    keep_attrs: bool,
+    kernel,
+) -> xr.DataArray:
+    """Apply a native scalar column-pressure kernel when target_surface_pressure differs."""
+    assert request.target_surface_pressure is not None
+    hybrid_dim = request.hybrid_dim
+    nout = request.target_ak.size - 1
+    out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in obj.dims)
+    out_shape = tuple(nout if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
+    out_values = np.empty(out_shape, dtype=np.float64)
+    for selection in _leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks):
+        block = obj.isel(selection) if selection else obj
+        ps_block = _surface_block(request.surface_pressure, selection)
+        target_ps_block = _surface_block(request.target_surface_pressure, selection)
+        target_pressures = _target_full_level_pressures(request, target_ps_block)
+        native = kernel(
+            _flatten_hybrid_columns(block, hybrid_dim),
+            request.source_ak,
+            request.source_bk,
+            _flatten_surface_columns(ps_block),
+            target_pressures,
+        )
+        target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=nout)
+        out_values[target] = _unflatten_output_columns(native, block, hybrid_dim, nout)
+    return _wrap_model_level_output(obj, out_values, out_dims, nout, keep_attrs=keep_attrs)
 
 
 def _apply_native_scalar_kernel(
@@ -277,7 +408,7 @@ def _target_full_level_pressures(
     full = 0.5 * (half[:, :-1] + half[:, 1:])
     if not np.isfinite(full).all() or np.any(full <= 0.0):
         raise ValueError("target hybrid coefficients produce non-positive or non-finite full-level pressures")
-    return np.asfortranarray(full, dtype=np.float64)
+    return np.ascontiguousarray(full, dtype=np.float64)
 
 
 def _wrap_model_level_output(
@@ -287,6 +418,7 @@ def _wrap_model_level_output(
     nlevels: int,
     *,
     keep_attrs: bool,
+    native_path: str = "PPINIT/PPFLEV/PPQ-PPUV-PPT",
 ) -> xr.DataArray:
     """Attach Python-side metadata after native model-level interpolation."""
     coords = {}
@@ -298,7 +430,7 @@ def _wrap_model_level_output(
     attrs = dict(template.attrs) if keep_attrs else {}
     attrs["vertical_target"] = "model_level"
     attrs["vertical_backend"] = "FULLPOS"
-    attrs["vertical_native_path"] = "PPINIT/PPFLEV/PPQ-PPUV-PPT"
+    attrs["vertical_native_path"] = native_path
     if keep_attrs:
         attrs = append_history(attrs, "fullpos vertical_interpolate target=model_level")
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)
