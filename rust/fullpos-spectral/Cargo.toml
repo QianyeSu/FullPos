@@ -1,0 +1,15 @@
+[package]
+name = "fullpos-spectral"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Standalone Pure-Rust ECMWF ecTrans spherical harmonic transform engine (SUGAW/SULEG/SUPOL/LEINV/LEDIR/FTINV/FTDIR/VDTUV/UVTVD/SPNSDE)"
+
+[dependencies]
+fullpos-core.workspace = true
+faer.workspace = true
+realfft.workspace = true
+rustfft.workspace = true
+num-complex.workspace = true
+rayon.workspace = true

@@ -11,6 +11,9 @@ __pycache__/
 htmlcov/
 coverage.xml
 
+/target
+/rust/target
+vendor/
 build/
 build-ectrans/
 build-fiat/

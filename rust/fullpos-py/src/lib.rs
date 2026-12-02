@@ -1,0 +1,73 @@
+//! Single PyO3 extension module `fullpos._fullpos_rs`.
+//!
+//! Domain bindings are cleanly split into separate modules so Phase 2 workers
+//! (`horizontal`, `spectral`, `vertical`) can implement their bindings in parallel
+//! without file collisions:
+//! - [`horizontal`]: 9 OpenIFS horizontal interpolation entry points (`_ectrans` shim).
+//! - [`spectral`]: 5 `ecTrans` spectral entry points + `gaussian_latitudes_ecmwf` (`_ectrans` shim).
+//! - [`vertical`]: 18 OpenIFS vertical interpolation & diagnostic entry points (`_vertical_native` shim).
+
+mod horizontal;
+mod spectral;
+mod vertical;
+
+use fullpos_core::FullposError;
+use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+/// Convert a [`FullposError`] into the appropriate Python exception type.
+pub(crate) fn error_to_py(err: FullposError) -> PyErr {
+    match err {
+        FullposError::InvalidArgument(msg)
+        | FullposError::InvalidGrid(msg) => PyValueError::new_err(msg),
+        FullposError::DimensionMismatch { expected, actual } => {
+            PyValueError::new_err(format!("dimension mismatch: expected {expected}, got {actual}"))
+        }
+        FullposError::NumericalError(msg) => PyRuntimeError::new_err(msg),
+        FullposError::NotImplemented { component, detail } => {
+            PyNotImplementedError::new_err(format!("{component} is not yet implemented ({detail})"))
+        }
+    }
+}
+
+/// Extract Python truthiness (matching CPython's `PyArg_ParseTuple` `"p"` format,
+/// accepting both `bool` and `int` values such as `0`/`1`).
+pub(crate) fn extract_truthy(obj: Option<&Bound<'_, PyAny>>, default: bool) -> PyResult<bool> {
+    match obj {
+        Some(value) => value.is_truthy(),
+        None => Ok(default),
+    }
+}
+
+/// Return runtime diagnostics for the standalone Pure-Rust OpenIFS CY49R1 backend.
+#[pyfunction]
+fn backend_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("backend", "rust")?;
+    dict.set_item("extension", "fullpos._fullpos_rs")?;
+    dict.set_item("version", env!("CARGO_PKG_VERSION"))?;
+    dict.set_item("openifs_cycle", "CY49R1")?;
+    dict.set_item("standalone", true)?;
+    dict.set_item("precisions", vec!["float32", "float64"])?;
+    dict.set_item("phase", "phase1-scaffold")?;
+    Ok(dict)
+}
+
+/// Clear all internal horizontal and spectral plan caches.
+#[pyfunction]
+fn clear_caches() {
+    fullpos_horizontal::clear_caches();
+    fullpos_spectral::clear_caches();
+}
+
+/// Python extension entrypoint for `fullpos._fullpos_rs`.
+#[pymodule]
+fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(backend_info, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
+    horizontal::register(m)?;
+    spectral::register(m)?;
+    vertical::register(m)?;
+    Ok(())
+}

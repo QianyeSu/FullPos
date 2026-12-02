@@ -1,8 +1,12 @@
-source: F:\openifs-main
-openifs_version: 48.1.1
-revision: local snapshot; source tree is not a git repository
+source: F:\openifs-main (base CY48R1.1 snapshot) + https://github.com/ecmwf-ifs/openifs (CY49R1 updates)
+openifs_version: 49.1 (CY49R1 synced over CY48R1.1 base)
+revision: local CY48R1.1 snapshot updated with CY49R1 main commit 60b955f06c73975bb7e60e8b82ead5be81c08d31
 copied: 2026-05-09
 copied_by: Qianye Su
+cy49r1_sync_date: 2026-12-02
+cy49r1_upstream_repo: ecmwf-ifs/openifs
+cy49r1_upstream_ref: main
+cy49r1_commit_sha: 60b955f06c73975bb7e60e8b82ead5be81c08d31
 
 copied_directories:
 - ifs-source\arpifs\fullpos
@@ -10,3 +14,11 @@ copied_directories:
 - ifs-source\arpifs\module
 - ifs-source\trans
 - ifs-source\contrib
+
+cy49r1_synced_files:
+- ifs-source/arpifs/pp_obs/ppltw.F90 -> extern/fullpos/upstream/arpifs/pp_obs/ppltw.F90
+- ifs-source/arpifs/pp_obs/apache.F90 -> extern/fullpos/upstream/arpifs/pp_obs/apache.F90
+- ifs-source/arpifs/adiab/gphpre.F90 -> extern/fullpos/upstream/arpifs/adiab/gphpre.F90
+- ifs-source/arpifs/adiab/gpgeo.F90 -> extern/fullpos/upstream/arpifs/adiab/gpgeo.F90
+- ifs-source/arpifs/adiab/gprcp.F90 -> extern/fullpos/upstream/arpifs/adiab/gprcp.F90
+- ifs-source/arpifs/adiab/gppvo.F90 -> extern/fullpos/upstream/arpifs/adiab/gppvo.F90

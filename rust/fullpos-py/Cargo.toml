@@ -1,0 +1,19 @@
+[package]
+name = "fullpos-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PyO3 Python extension module (fullpos._fullpos_rs) for Pure-Rust ECMWF OpenIFS CY49R1 FULLPOS"
+
+[lib]
+name = "_fullpos_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+fullpos-core.workspace = true
+fullpos-horizontal.workspace = true
+fullpos-spectral.workspace = true
+fullpos-vertical.workspace = true
+pyo3.workspace = true
+numpy.workspace = true

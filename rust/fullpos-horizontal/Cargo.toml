@@ -1,0 +1,11 @@
+[package]
+name = "fullpos-horizontal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "ECMWF OpenIFS CY49R1 FULLPOS horizontal interpolation (SUHOW1/SUHOW2/SUHOX1/FPINT4/FPINT12/FPAVG/FPNEAR)"
+
+[dependencies]
+fullpos-core.workspace = true
+rayon.workspace = true

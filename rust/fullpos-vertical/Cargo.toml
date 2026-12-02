@@ -1,0 +1,11 @@
+[package]
+name = "fullpos-vertical"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "ECMWF OpenIFS CY49R1 FULLPOS vertical hydrostatic, PP-chain, target-pressure, and APACHE interpolation engine"
+
+[dependencies]
+fullpos-core.workspace = true
+rayon.workspace = true

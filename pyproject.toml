@@ -1,17 +1,13 @@
 [build-system]
-requires = [
-    "meson-python>=0.16",
-    "meson>=1.3",
-    "ninja",
-    "numpy>=1.24",
-]
-build-backend = "mesonpy"
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "fullpos"
-version = "0.1.0a0"
-description = "ECMWF/OpenIFS FULLPOS-style regridding tools for Python"
+version = "0.2.0a0"
+description = "Standalone ECMWF OpenIFS CY49R1 FULLPOS/ecTrans Pure-Rust regridding and vertical post-processing for Python"
 readme = "README.md"
+license = "Apache-2.0"
 authors = [{ name = "Qianye Su" }]
 requires-python = ">=3.9"
 dependencies = [
@@ -21,9 +17,10 @@ dependencies = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Fortran",
+    "Programming Language :: Rust",
 ]
 
 [project.optional-dependencies]
@@ -39,9 +36,25 @@ dev = [
     "pytest",
     "pytest-cov",
     "build",
+    "maturin>=1.0,<2.0",
 ]
 docs = [
     "sphinx>=7",
+]
+
+[tool.maturin]
+python-source = "src"
+manifest-path = "rust/fullpos-py/Cargo.toml"
+module-name = "fullpos._fullpos_rs"
+exclude = [
+    "extern/**",
+    "legacy/**",
+    "tools/**",
+    "docs/**",
+    "rust/target/**",
+    "target/**",
+    ".native-build/**",
+    "vendor/**",
 ]
 
 [tool.pytest.ini_options]

@@ -1,0 +1,31 @@
+//! Pure-Rust ECMWF OpenIFS CY49R1 FULLPOS vertical interpolation and diagnostics crate.
+//!
+//! Covers CY49R1 updates including `PPLTW` single-precision-safe `ZSECUR = EPSILON * 1000`,
+//! moist-air potential temperature (`theta`), and `CDCONF='M'` model-level identity:
+//! - [`hydrostatic`]: `GPHPRE`, `GPGEO`, `GPRCP`, `GPTET`, `GPPVO`.
+//! - [`pp_chain`]: `PPINIT`, `PPFLEV`, `PPINTP`, `PPITPQ`, `PPSTA`, `PPQ`, `PPUV`, `PPT`,
+//!   `PPT_OLD`, `PP2DINT`, `PPGEOP`, `PPPMER`, `ISRCHFLT`.
+//! - [`targets`]: `PPLETA`, `PPLTETA`, `PPLTP`, `PPLTW`, `FPPS`, `FPVIEW`, `model_level` (`CDCONF='M'`).
+//! - [`apache`]: `APACHE` coupled `(T, U, V, Q)` interpolation and `LESCALE` PBL scaling.
+
+pub mod apache;
+pub mod hydrostatic;
+pub mod pp_chain;
+pub mod targets;
+
+pub use apache::{apache, apache_column_pressure_tuvq, lescale, ApacheTuvqResult};
+pub use hydrostatic::{
+    diagnose_potential_vorticity, gpgeo, gphpre, gppvo, gprcp, gprcp_kappa, gptet,
+    GeopotentialProfile, HalfFullPressures, MoistThermoProfile, PotentialVorticityDiagnostics,
+};
+pub use pp_chain::{
+    column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv, hybrid_pressure_ppq,
+    hybrid_pressure_ppt, hybrid_pressure_ppuv, isrchflt, pp2dint, ppflev, ppgeop, ppinit, ppintp,
+    ppitpq, pppmer, ppq, ppsta, ppt, ppt_old, ppuv, pressure_ppq, pressure_ppt, pressure_ppuv,
+    PpInitState, PpLevelBrackets,
+};
+pub use targets::{
+    eta_pressures, fpps, fpview, height_above_orography_pressures, height_above_sea_pressures,
+    model_level, potential_vorticity_pressures, ppleta, pplteta, ppltp, ppltw,
+    temperature_pressures, theta_pressures,
+};
