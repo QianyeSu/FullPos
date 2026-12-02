@@ -1,0 +1,269 @@
+name: Build wheels (Private Release)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      target_os:
+        description: "Target OS runners ('linux-only' for 1x billing, 'all' for Linux + macOS + Windows)"
+        type: choice
+        options:
+          - linux-only
+          - all
+        default: linux-only
+      full_matrix:
+        description: "Build full cp39-cp314 matrix (otherwise cp312 only)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  FULL_MATRIX: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
+
+jobs:
+  build_linux:
+    name: Build Linux wheels (manylinux2014 x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build wheels in manylinux2014 container (CentOS 7 / glibc 2.17 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
+          docker pull "$IMAGE"
+          docker run --rm \
+            -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
+            -e CARGO_TARGET_DIR="/tmp/cargo-target" \
+            -v "$PWD:/io" -w /io "$IMAGE" \
+            bash -euxo pipefail -c '
+              curl --tlsv1.2 -sSf --retry 5 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+              /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
+              if [ "$FULL_MATRIX" = "true" ]; then
+                TAGS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314"
+              else
+                TAGS="cp312-cp312"
+              fi
+              INTERPS=()
+              for tag in $TAGS; do
+                if [ -x "/opt/python/${tag}/bin/python" ]; then
+                  INTERPS+=("/opt/python/${tag}/bin/python")
+                fi
+              done
+              test "${#INTERPS[@]}" -gt 0
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              chmod -R a+rX dist
+            '
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test Linux wheel & verify zero external Fortran/BLAS linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/verify-venv"
+          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
+          WHL=$(find dist -name 'fullpos-*-cp312-*manylinux*.whl' | head -n 1)
+          test -n "$WHL"
+          echo "Verifying wheel: $WHL"
+          "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          "$RUNNER_TEMP/verify-venv/bin/python" -B -c "
+          import pathlib, subprocess, fullpos
+          import fullpos._fullpos_rs as rs
+          info = rs.backend_info()
+          print('version:', fullpos.__version__, 'backend_info:', info)
+          assert info['backend'] == 'rust' and info['standalone'] is True, info
+          so_path = pathlib.Path(rs.__file__)
+          ldd_out = subprocess.check_output(['ldd', str(so_path)], text=True)
+          print(ldd_out)
+          for forbidden in ('libgfortran', 'libopenblas', 'libtrans', 'libfiat'):
+              assert forbidden not in ldd_out, f'unexpected runtime dependency: {forbidden}'
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-x86_64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build_macos:
+    name: Build macOS wheels (${{ matrix.target }})
+    if: github.event_name == 'push' || inputs.target_os == 'all'
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: macos-15
+            target: aarch64-apple-darwin
+            deployment-target: "14.0"
+          - runs-on: macos-15-intel
+            target: x86_64-apple-darwin
+            deployment-target: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build macOS wheels (cp312 or full cp39-cp314 matrix)
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment-target }}
+        run: |
+          set -euo pipefail
+          if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
+            VERSIONS=(3.9 3.10 3.11 3.12 3.13 3.14)
+          else
+            VERSIONS=(3.12)
+          fi
+          uv python install "${VERSIONS[@]}"
+          INTERPS=()
+          for v in "${VERSIONS[@]}"; do
+            INTERPS+=("$(uv python find "$v")")
+          done
+          uv tool run --from "maturin>=1.0,<2.0" maturin build \
+            --profile dist \
+            --out dist \
+            --target "${{ matrix.target }}" \
+            -i "${INTERPS[@]}"
+
+      - name: Smoke test macOS wheel & verify zero external Fortran/BLAS linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY312="$(uv python find 3.12)"
+          "$PY312" -m venv "$RUNNER_TEMP/verify-venv"
+          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
+          WHL=$(find dist -name 'fullpos-*-cp312-*macosx*.whl' | head -n 1)
+          test -n "$WHL"
+          echo "Verifying wheel: $WHL"
+          "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          "$RUNNER_TEMP/verify-venv/bin/python" -B -c "
+          import pathlib, subprocess, fullpos
+          import fullpos._fullpos_rs as rs
+          info = rs.backend_info()
+          print('version:', fullpos.__version__, 'backend_info:', info)
+          assert info['backend'] == 'rust' and info['standalone'] is True, info
+          so_path = pathlib.Path(rs.__file__)
+          otool_out = subprocess.check_output(['otool', '-L', str(so_path)], text=True)
+          print(otool_out)
+          for forbidden in ('libgfortran', 'libopenblas', 'libtrans', 'libfiat'):
+              assert forbidden not in otool_out, f'unexpected runtime dependency: {forbidden}'
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build_windows:
+    name: Build Windows wheels (win_amd64)
+    if: github.event_name == 'push' || inputs.target_os == 'all'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build Windows wheels (cp312 or full cp39-cp314 matrix)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:FULL_MATRIX -eq "true") {
+            $versions = @("3.9", "3.10", "3.11", "3.12", "3.13", "3.14")
+          } else {
+            $versions = @("3.12")
+          }
+          uv python install @versions
+          $interps = @()
+          foreach ($v in $versions) {
+            $interps += (uv python find $v).Trim()
+          }
+          uv tool run --from "maturin>=1.0,<2.0" maturin build --profile dist --out dist --target x86_64-pc-windows-msvc -i @interps
+
+      - name: Smoke test Windows wheel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $py312 = (uv python find 3.12).Trim()
+          & $py312 -m venv "$env:RUNNER_TEMP\verify-venv"
+          $vpy = "$env:RUNNER_TEMP\verify-venv\Scripts\python.exe"
+          & $vpy -m pip install --upgrade pip numpy xarray
+          $whl = (Get-ChildItem dist\fullpos-*-cp312-*.whl | Select-Object -First 1).FullName
+          Write-Host "Verifying wheel: $whl"
+          & $vpy -B -m pip install --no-deps --force-reinstall --no-cache-dir $whl
+          & $vpy -B -c "import fullpos, fullpos._fullpos_rs as rs; info = rs.backend_info(); print('version:', fullpos.__version__, 'backend_info:', info); assert info['backend'] == 'rust' and info['standalone'] is True"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-amd64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  release:
+    name: Create Private GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build_linux, build_macos, build_windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd artifacts && sha256sum *.whl > SHA256SUMS.txt)
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Upload wheels & SHA256SUMS.txt to Private GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.whl
+            artifacts/SHA256SUMS.txt
+          tag_name: ${{ github.ref_name }}
+
+      # PyPI publishing is intentionally disabled while this repository is private.
+      # When the repository becomes public (with Trusted Publishing configured and
+      # `id-token: write` permission enabled), uncomment the step below:
+      # - name: Publish wheels to PyPI
+      #   uses: pypa/gh-action-pypi-publish@release/v1
+      #   with:
+      #     packages-dir: artifacts
+      #     skip-existing: true

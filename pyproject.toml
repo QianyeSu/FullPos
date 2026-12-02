@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "fullpos"
-version = "0.2.0a0"
+dynamic = ["version"]
 description = "Standalone ECMWF OpenIFS CY49R1 FULLPOS/ecTrans Pure-Rust regridding and vertical post-processing for Python"
 readme = "README.md"
 license = "Apache-2.0"

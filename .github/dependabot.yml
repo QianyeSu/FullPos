@@ -1,5 +1,23 @@
 version: 2
 updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    groups:
+      cargo-dependencies:
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - "dependencies"
+      - "rust"
+
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
@@ -8,12 +26,14 @@ updates:
       time: "06:00"
       timezone: "UTC"
     open-pull-requests-limit: 3
-    commit-message:
-      prefix: "deps"
-      include: "scope"
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - "dependencies"
+      - "python"
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -22,7 +42,12 @@ updates:
       day: "monday"
       time: "07:00"
       timezone: "UTC"
-    open-pull-requests-limit: 2
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     commit-message:
       prefix: "ci"
-      include: "scope"
+    labels:
+      - "dependencies"
+      - "ci"
