@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full 3-OS (Ubuntu, macOS, Windows) matrix even on Private repo"
+        type: boolean
+        default: true
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
@@ -24,6 +29,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
+      python_matrix: ${{ steps.filter.outputs.python_matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -32,14 +39,41 @@ jobs:
 
       - id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "${REPO_PRIVATE}" = "false" ] || { [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_FULL_MATRIX}" = "true" ]; }; then
+            echo 'rust_os_matrix=["ubuntu-24.04","macos-15","windows-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'python_matrix=[{"os":"ubuntu-24.04","python-version":"3.10"},{"os":"ubuntu-24.04","python-version":"3.12"},{"os":"ubuntu-24.04","python-version":"3.14"},{"os":"macos-15","python-version":"3.12"},{"os":"windows-latest","python-version":"3.12"}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'rust_os_matrix=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'python_matrix=[{"os":"ubuntu-24.04","python-version":"3.12"}]' >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "${EVENT_NAME}" != "pull_request" ] && [ "${EVENT_NAME}" != "push" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          BASE_REF="origin/${{ github.base_ref }}"
-          CHANGED=$(git diff --name-only "${BASE_REF}...HEAD" || true)
+
+          CHANGED=""
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_REF}" ]; then
+            CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD" || true)
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              CHANGED=$(git diff --name-only "${PUSH_BEFORE}..${PUSH_SHA}" || true)
+            fi
+          fi
+
+          if [ -z "${CHANGED}" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "$CHANGED"
           RUN_RUST=$(python3 -B - <<'PY' "$CHANGED"
           import fnmatch, sys
@@ -135,7 +169,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -159,17 +193,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            python-version: "3.10"
-          - os: ubuntu-24.04
-            python-version: "3.12"
-          - os: ubuntu-24.04
-            python-version: "3.14"
-          - os: macos-15
-            python-version: "3.12"
-          - os: windows-latest
-            python-version: "3.12"
+        include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
