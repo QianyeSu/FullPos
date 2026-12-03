@@ -224,26 +224,42 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
     raise ValueError(f"unsupported regular lat/lon grid specification: {spec!r}")
 
 
-def grid_latitudes(grid: str | GaussianGrid | RegularLatLonGrid | HealpixGrid | Mapping) -> np.ndarray:
-    """Return 1D latitude coordinates in degrees for any supported Gaussian, LL, or HEALPix grid."""
+def grid_latitudes(
+    grid: str | GaussianGrid | RegularLatLonGrid | HealpixGrid | UnstructuredGrid | CurvilinearGrid | Mapping,
+) -> np.ndarray:
+    """Return latitude coordinates in degrees for any supported Gaussian, LL, HEALPix, unstructured, or curvilinear grid."""
     parsed = (
         grid
-        if isinstance(grid, (GaussianGrid, RegularLatLonGrid, HealpixGrid))
+        if isinstance(
+            grid,
+            (GaussianGrid, RegularLatLonGrid, HealpixGrid, UnstructuredGrid, CurvilinearGrid),
+        )
         else parse_grid(grid)
     )
-    if isinstance(parsed, (RegularLatLonGrid, HealpixGrid)):
+    if isinstance(
+        parsed,
+        (RegularLatLonGrid, HealpixGrid, ProjectedGrid, UnstructuredGrid, CurvilinearGrid),
+    ):
         return parsed.lat_values()
     return gaussian_latitudes(parsed.nlat)
 
 
-def grid_longitudes(grid: str | GaussianGrid | RegularLatLonGrid | HealpixGrid | Mapping) -> np.ndarray:
-    """Return 1D longitude coordinates in degrees for any regular Gaussian, LL, or HEALPix grid."""
+def grid_longitudes(
+    grid: str | GaussianGrid | RegularLatLonGrid | HealpixGrid | UnstructuredGrid | CurvilinearGrid | Mapping,
+) -> np.ndarray:
+    """Return longitude coordinates in degrees for any regular Gaussian, LL, HEALPix, unstructured, or curvilinear grid."""
     parsed = (
         grid
-        if isinstance(grid, (GaussianGrid, RegularLatLonGrid, HealpixGrid))
+        if isinstance(
+            grid,
+            (GaussianGrid, RegularLatLonGrid, HealpixGrid, UnstructuredGrid, CurvilinearGrid),
+        )
         else parse_grid(grid)
     )
-    if isinstance(parsed, (RegularLatLonGrid, HealpixGrid)):
+    if isinstance(
+        parsed,
+        (RegularLatLonGrid, HealpixGrid, ProjectedGrid, UnstructuredGrid, CurvilinearGrid),
+    ):
         return parsed.lon_values()
     if parsed.is_reduced:
         raise ValueError(
@@ -315,11 +331,35 @@ def regular_longitudes(nlon: int) -> np.ndarray:
 
 
 def parse_grid(
-    name: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | HealpixGrid | Mapping,
-) -> GaussianGrid | RegularLatLonGrid | ProjectedGrid | HealpixGrid:
+    name: str
+    | GaussianGrid
+    | RegularLatLonGrid
+    | ProjectedGrid
+    | HealpixGrid
+    | UnstructuredGrid
+    | CurvilinearGrid
+    | Mapping,
+) -> (
+    GaussianGrid
+    | RegularLatLonGrid
+    | ProjectedGrid
+    | HealpixGrid
+    | UnstructuredGrid
+    | CurvilinearGrid
+):
     """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, ``H32``, ``HN64``,
-    or pass through a parsed grid object."""
-    if isinstance(name, (GaussianGrid, RegularLatLonGrid, ProjectedGrid, HealpixGrid)):
+    or pass through a parsed grid object (including ``UnstructuredGrid`` and ``CurvilinearGrid``)."""
+    if isinstance(
+        name,
+        (
+            GaussianGrid,
+            RegularLatLonGrid,
+            ProjectedGrid,
+            HealpixGrid,
+            UnstructuredGrid,
+            CurvilinearGrid,
+        ),
+    ):
         return name
     if isinstance(name, Mapping):
         if str(name.get("gridType", name.get("kind", ""))).strip().lower() == "healpix" or (
@@ -1114,6 +1154,363 @@ def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
     if not digits or not digits.isdigit():
         raise ValueError(f"invalid HEALPix grid specifier {spec!r}")
     return HealpixGrid(nside=int(digits), order=order)
+
+
+def _coerce_u32_connectivity(
+    arr,
+    *,
+    name: str,
+    expected_ndim: int,
+    expected_cols: int | None = None,
+) -> np.ndarray:
+    raw = np.asarray(arr)
+    if raw.ndim != expected_ndim:
+        raise ValueError(f"UnstructuredGrid {name} must be {expected_ndim}D, got shape {raw.shape}")
+    if expected_cols is not None and raw.shape[1] != expected_cols:
+        raise ValueError(
+            f"UnstructuredGrid {name} must have shape (n_cells, {expected_cols}), got {raw.shape}"
+        )
+    if not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError(f"UnstructuredGrid {name} must have an integer dtype, got {raw.dtype}")
+    if raw.size > 0:
+        if np.issubdtype(raw.dtype, np.signedinteger) and int(raw.min()) < 0:
+            raise ValueError(f"UnstructuredGrid {name} contains negative index {int(raw.min())}")
+        if int(raw.max()) > 0xFFFF_FFFF:
+            raise ValueError(f"UnstructuredGrid {name} index {int(raw.max())} exceeds uint32 range")
+    return np.ascontiguousarray(raw, dtype=np.uint32)
+
+
+def _opt_array_equal(a: np.ndarray | None, b: np.ndarray | None) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return bool(a.shape == b.shape and np.array_equal(a, b, equal_nan=True))
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class UnstructuredGrid:
+    """Unstructured point cloud or finite-element mesh (triangles / quads / mixed CSR).
+
+    Coordinates ``lats`` and ``lons`` are 1D arrays in degrees of length ``npoints``.
+    Optional ``cell_areas`` [steradians or arbitrary positive weights] are used by
+    ``voronoi_interpolate`` when explicit weights are not overridden.
+    Optional ``triangles`` ``(n_tri, 3)``, ``quads`` ``(n_quad, 4)``, or mixed CSR
+    ``(cell_offsets, cell_vertices)`` provide element connectivity for ``fe_interpolate``.
+    """
+
+    lats: np.ndarray
+    lons: np.ndarray
+    cell_areas: np.ndarray | None = None
+    triangles: np.ndarray | None = None
+    quads: np.ndarray | None = None
+    cell_offsets: np.ndarray | None = None
+    cell_vertices: np.ndarray | None = None
+    name: str = "unstructured"
+
+    def __post_init__(self) -> None:
+        lats_arr = np.ascontiguousarray(np.asarray(self.lats, dtype=np.float64))
+        lons_arr = np.ascontiguousarray(np.asarray(self.lons, dtype=np.float64))
+        if lats_arr.ndim != 1 or lons_arr.ndim != 1 or lats_arr.size == 0:
+            raise ValueError("UnstructuredGrid requires non-empty 1D lats and lons arrays")
+        if lats_arr.shape != lons_arr.shape:
+            raise ValueError(
+                f"UnstructuredGrid lats shape {lats_arr.shape} must match lons shape {lons_arr.shape}"
+            )
+        object.__setattr__(self, "lats", lats_arr)
+        object.__setattr__(self, "lons", lons_arr)
+        if self.cell_areas is not None:
+            areas = np.ascontiguousarray(np.asarray(self.cell_areas, dtype=np.float64))
+            if areas.shape != lats_arr.shape:
+                raise ValueError(
+                    f"UnstructuredGrid cell_areas shape {areas.shape} must match lats shape {lats_arr.shape}"
+                )
+            object.__setattr__(self, "cell_areas", areas)
+        if self.triangles is not None:
+            tris = _coerce_u32_connectivity(
+                self.triangles, name="triangles", expected_ndim=2, expected_cols=3
+            )
+            object.__setattr__(self, "triangles", tris)
+        if self.quads is not None:
+            qds = _coerce_u32_connectivity(
+                self.quads, name="quads", expected_ndim=2, expected_cols=4
+            )
+            object.__setattr__(self, "quads", qds)
+        if (self.cell_offsets is None) != (self.cell_vertices is None):
+            raise ValueError(
+                "UnstructuredGrid requires both cell_offsets and cell_vertices for mixed CSR connectivity"
+            )
+        if self.cell_offsets is not None and self.cell_vertices is not None:
+            if self.triangles is not None or self.quads is not None:
+                raise ValueError(
+                    "UnstructuredGrid accepts either (cell_offsets, cell_vertices) OR triangles/quads, not both"
+                )
+            off = _coerce_u32_connectivity(
+                self.cell_offsets, name="cell_offsets", expected_ndim=1
+            )
+            verts = _coerce_u32_connectivity(
+                self.cell_vertices, name="cell_vertices", expected_ndim=1
+            )
+            object.__setattr__(self, "cell_offsets", off)
+            object.__setattr__(self, "cell_vertices", verts)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, UnstructuredGrid):
+            return NotImplemented
+        return (
+            self.name == other.name
+            and _opt_array_equal(self.lats, other.lats)
+            and _opt_array_equal(self.lons, other.lons)
+            and _opt_array_equal(self.cell_areas, other.cell_areas)
+            and _opt_array_equal(self.triangles, other.triangles)
+            and _opt_array_equal(self.quads, other.quads)
+            and _opt_array_equal(self.cell_offsets, other.cell_offsets)
+            and _opt_array_equal(self.cell_vertices, other.cell_vertices)
+        )
+
+    def __repr__(self) -> str:
+        parts = [f"npoints={self.npoints}", f"name={self.name!r}"]
+        if self.triangles is not None:
+            parts.append(f"triangles={self.triangles.shape[0]}")
+        if self.quads is not None:
+            parts.append(f"quads={self.quads.shape[0]}")
+        if self.cell_offsets is not None:
+            parts.append(f"cells={max(0, int(self.cell_offsets.size) - 1)}")
+        if self.cell_areas is not None:
+            parts.append("cell_areas=True")
+        return f"UnstructuredGrid({', '.join(parts)})"
+
+    @property
+    def canonical_name(self) -> str:
+        return self.name
+
+    @property
+    def kind(self) -> str:
+        return "unstructured"
+
+    @property
+    def is_reduced(self) -> bool:
+        return True
+
+    @property
+    def is_unstructured(self) -> bool:
+        return True
+
+    @property
+    def is_curvilinear(self) -> bool:
+        return False
+
+    @property
+    def is_healpix(self) -> bool:
+        return False
+
+    @property
+    def is_regular_ll(self) -> bool:
+        return False
+
+    @property
+    def is_projected(self) -> bool:
+        return False
+
+    @property
+    def has_connectivity(self) -> bool:
+        return (
+            self.triangles is not None
+            or self.quads is not None
+            or (self.cell_offsets is not None and self.cell_vertices is not None)
+        )
+
+    @property
+    def npoints(self) -> int:
+        return int(self.lats.size)
+
+    @property
+    def size(self) -> int:
+        return self.npoints
+
+    @property
+    def shape(self) -> tuple[int]:
+        return (self.npoints,)
+
+    def lat_values(self) -> np.ndarray:
+        return self.lats.copy()
+
+    def lon_values(self) -> np.ndarray:
+        return self.lons.copy()
+
+    def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        return np.deg2rad(self.lats), np.deg2rad(self.lons)
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class CurvilinearGrid:
+    """2D curvilinear spherical mesh (e.g. NEMO / ``ORCA`` tripolar ocean grids).
+
+    ``lats_2d`` and ``lons_2d`` have shape ``(ny, nx)`` in degrees. Setting
+    ``periodic_x=True`` wraps the zonal east–west seam, and ``tripolar_north=True``
+    closes the northern Arctic tripolar fold automatically inside ``fe_interpolate``.
+    """
+
+    lats_2d: np.ndarray
+    lons_2d: np.ndarray
+    periodic_x: bool = False
+    tripolar_north: bool = False
+    cell_areas: np.ndarray | None = None
+    name: str = "curvilinear"
+
+    def __post_init__(self) -> None:
+        lats_arr = np.ascontiguousarray(np.asarray(self.lats_2d, dtype=np.float64))
+        lons_arr = np.ascontiguousarray(np.asarray(self.lons_2d, dtype=np.float64))
+        if lats_arr.ndim != 2 or lons_arr.ndim != 2 or lats_arr.shape != lons_arr.shape:
+            raise ValueError(
+                f"CurvilinearGrid requires matching 2D lats_2d and lons_2d arrays, got {lats_arr.shape} and {lons_arr.shape}"
+            )
+        if lats_arr.shape[0] < 2 or lats_arr.shape[1] < 2:
+            raise ValueError(
+                f"CurvilinearGrid requires ny >= 2 and nx >= 2, got {lats_arr.shape}"
+            )
+        object.__setattr__(self, "lats_2d", lats_arr)
+        object.__setattr__(self, "lons_2d", lons_arr)
+        object.__setattr__(self, "periodic_x", bool(self.periodic_x))
+        object.__setattr__(self, "tripolar_north", bool(self.tripolar_north))
+        if self.cell_areas is not None:
+            areas = np.ascontiguousarray(np.asarray(self.cell_areas, dtype=np.float64))
+            if areas.shape != lats_arr.shape and areas.shape != (lats_arr.size,):
+                raise ValueError(
+                    f"CurvilinearGrid cell_areas shape {areas.shape} must match {lats_arr.shape} or ({lats_arr.size},)"
+                )
+            object.__setattr__(self, "cell_areas", areas)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, CurvilinearGrid):
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self.periodic_x == other.periodic_x
+            and self.tripolar_north == other.tripolar_north
+            and _opt_array_equal(self.lats_2d, other.lats_2d)
+            and _opt_array_equal(self.lons_2d, other.lons_2d)
+            and _opt_array_equal(self.cell_areas, other.cell_areas)
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"CurvilinearGrid(shape={self.shape}, periodic_x={self.periodic_x}, "
+            f"tripolar_north={self.tripolar_north}, name={self.name!r})"
+        )
+
+    @property
+    def canonical_name(self) -> str:
+        return self.name
+
+    @property
+    def kind(self) -> str:
+        return "curvilinear"
+
+    @property
+    def ny(self) -> int:
+        return int(self.lats_2d.shape[0])
+
+    @property
+    def nx(self) -> int:
+        return int(self.lats_2d.shape[1])
+
+    @property
+    def is_reduced(self) -> bool:
+        return False
+
+    @property
+    def is_curvilinear(self) -> bool:
+        return True
+
+    @property
+    def is_unstructured(self) -> bool:
+        return False
+
+    @property
+    def is_healpix(self) -> bool:
+        return False
+
+    @property
+    def is_regular_ll(self) -> bool:
+        return False
+
+    @property
+    def is_projected(self) -> bool:
+        return False
+
+    @property
+    def npoints(self) -> int:
+        return int(self.lats_2d.size)
+
+    @property
+    def size(self) -> int:
+        return self.npoints
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.ny, self.nx)
+
+    def lat_values(self) -> np.ndarray:
+        return self.lats_2d.copy()
+
+    def lon_values(self) -> np.ndarray:
+        return self.lons_2d.copy()
+
+    def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        return np.deg2rad(self.lats_2d), np.deg2rad(self.lons_2d)
+
+
+def unstructured_grid(
+    lats,
+    lons,
+    *,
+    cell_areas=None,
+    triangles=None,
+    quads=None,
+    cell_offsets=None,
+    cell_vertices=None,
+    name: str = "unstructured",
+) -> UnstructuredGrid:
+    """Construct a validated :class:`UnstructuredGrid` point cloud or FE mesh."""
+    return UnstructuredGrid(
+        lats=lats,
+        lons=lons,
+        cell_areas=cell_areas,
+        triangles=triangles,
+        quads=quads,
+        cell_offsets=cell_offsets,
+        cell_vertices=cell_vertices,
+        name=name,
+    )
+
+
+def curvilinear_grid(
+    lats_2d,
+    lons_2d,
+    *,
+    periodic_x: bool = False,
+    tripolar_north: bool = False,
+    cell_areas=None,
+    name: str = "curvilinear",
+) -> CurvilinearGrid:
+    """Construct a validated 2D :class:`CurvilinearGrid` (e.g. NEMO / ``ORCA`` ocean mesh)."""
+    return CurvilinearGrid(
+        lats_2d=lats_2d,
+        lons_2d=lons_2d,
+        periodic_x=periodic_x,
+        tripolar_north=tripolar_north,
+        cell_areas=cell_areas,
+        name=name,
+    )
+
+
+def is_unstructured_grid(grid: object) -> bool:
+    """Return ``True`` when ``grid`` is an :class:`UnstructuredGrid`."""
+    return isinstance(grid, UnstructuredGrid)
+
+
+def is_curvilinear_grid(grid: object) -> bool:
+    """Return ``True`` when ``grid`` is a :class:`CurvilinearGrid`."""
+    return isinstance(grid, CurvilinearGrid)
 
 
 parse_grid_name = parse_grid

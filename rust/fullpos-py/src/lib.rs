@@ -3,7 +3,7 @@
 //! Domain bindings are cleanly split into separate modules so Phase 2 workers
 //! (`horizontal`, `spectral`, `vertical`) can implement their bindings in parallel
 //! without file collisions:
-//! - [`horizontal`]: 9 OpenIFS horizontal interpolation entry points (`_ectrans` shim).
+//! - [`horizontal`]: 35 OpenIFS & MIR horizontal interpolation/projection/conservative/HEALPix/unstructured entry points (`_ectrans` shim).
 //! - [`spectral`]: 5 `ecTrans` spectral entry points + `gaussian_latitudes_ecmwf` (`_ectrans` shim).
 //! - [`vertical`]: 18 OpenIFS vertical interpolation & diagnostic entry points (`_vertical_native` shim).
 

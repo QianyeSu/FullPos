@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
-import xarray as xr
 
 from ..grids import GaussianGrid, gaussian_latitudes, parse_grid, regular_longitudes
 from ..metadata import resolve_source_grid, resolve_target_grid
 from .native import spectral_regrid_chunks
 from .surface import masked_regrid_data_array, masked_regrid_values
-from .xarray import regrid_data_array
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 DEFAULT_CHUNK_SIZE = 64
@@ -197,6 +200,8 @@ class Regridder:
                 missing_value=self.missing_value,
                 keep_attrs=keep_attrs,
             )
+
+        from .xarray import regrid_data_array
 
         return regrid_data_array(
             obj,

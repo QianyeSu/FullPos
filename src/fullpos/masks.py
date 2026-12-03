@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-import numpy as np
-import xarray as xr
+from typing import TYPE_CHECKING
 
+import numpy as np
+
+from ._xarray_compat import import_xarray
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -10,6 +12,10 @@ from .grids import (
     parse_grid,
     regular_longitudes,
 )
+
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 def masked_surface_interpolate(
@@ -118,6 +124,7 @@ def land_sea_mask_to_grid(
         mask = values >= float(sea_threshold)
     else:
         raise ValueError("kind must be 'sea' or 'land'")
+    xr = import_xarray()
     return xr.DataArray(mask, dims=dims, coords=coords, name=f"{normalized}_mask")
 
 

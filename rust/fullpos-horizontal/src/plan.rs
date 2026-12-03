@@ -3077,7 +3077,8 @@ pub fn global_horizontal_cache() -> &'static HorizontalPlanCache {
     GLOBAL_HORIZONTAL_CACHE.get_or_init(HorizontalPlanCache::new)
 }
 
-/// Clear all cached horizontal interpolation plans (regular, halo, masked, conservative, and HEALPix).
+/// Clear all cached horizontal interpolation plans (regular, halo, masked, conservative,
+/// HEALPix, KNN, Restructure, Voronoi, and FiniteElement).
 pub fn clear_caches() {
     if let Some(cache) = GLOBAL_HORIZONTAL_CACHE.get() {
         cache.clear();
@@ -3085,6 +3086,10 @@ pub fn clear_caches() {
     crate::masked::clear_masked_caches();
     crate::conservative::clear_conservative_caches();
     crate::healpix::clear_healpix_caches();
+    crate::knn::clear_knn_caches();
+    crate::knn::clear_restructure_caches();
+    crate::voronoi::clear_voronoi_caches();
+    crate::fe::clear_fe_caches();
 }
 
 /// High-level single-field regular horizontal interpolation (`SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`).

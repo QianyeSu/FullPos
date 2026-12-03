@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-import numpy as np
-import xarray as xr
+from typing import TYPE_CHECKING
 
+import numpy as np
+
+from ._xarray_compat import import_xarray, is_dataarray, is_dataset
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -13,6 +15,10 @@ from .grids import (
     regular_longitudes,
 )
 from .metadata import append_history, format_regrid_history, preserve_source_grid_attrs
+
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 def _ensure_surface_grid(grid: str | GaussianGrid | RegularLatLonGrid) -> GaussianGrid | RegularLatLonGrid:
@@ -117,7 +123,7 @@ def masked_regrid_data_array(
 
     flat_src_mask = None
     if source_mask is not None:
-        sm = np.asarray(source_mask.values if isinstance(source_mask, xr.DataArray) else source_mask, dtype=bool)
+        sm = np.asarray(source_mask.values if is_dataarray(source_mask) else source_mask, dtype=bool)
         if sm.size == src_grid.size:
             flat_src_mask = sm.reshape((src_grid.size,))
         elif sm.size == flat.size:
@@ -153,6 +159,7 @@ def masked_regrid_data_array(
         coords["latitude"] = grid_latitudes(tgt_grid)
         coords["longitude"] = grid_longitudes(tgt_grid)
 
+    xr = import_xarray()
     return xr.DataArray(
         stacked,
         dims=dims,
@@ -211,7 +218,7 @@ def masked_regrid_chunks(
 
     tgt_mask_arr = None
     if target_mask is not None:
-        raw_tm = target_mask.values if isinstance(target_mask, xr.DataArray) else target_mask
+        raw_tm = target_mask.values if is_dataarray(target_mask) else target_mask
         tgt_mask_arr = np.asarray(raw_tm, dtype=bool).reshape(tgt_shape)
 
     normalized = str(method).lower().replace("-", "_")
@@ -430,11 +437,12 @@ def _output_attrs(
 def _as_numpy_or_none(val):
     if val is None:
         return None
-    return val.values if isinstance(val, xr.DataArray) else np.asarray(val)
+    return val.values if is_dataarray(val) else np.asarray(val)
 
 
 def _wrap_like_xarray(arr: np.ndarray, template, name: str | None = None):
-    if isinstance(template, xr.DataArray):
+    if is_dataarray(template):
+        xr = import_xarray()
         return xr.DataArray(
             arr,
             dims=template.dims,
@@ -515,7 +523,8 @@ def clip_physical_fields(
     lsm_arr = _as_numpy_or_none(lsm)
     ts_arr = _as_numpy_or_none(surface_temperature)
 
-    if isinstance(fields, xr.Dataset):
+    if is_dataset(fields):
+        xr = import_xarray()
         out_ds = xr.Dataset(attrs=dict(fields.attrs))
         for name, da in fields.data_vars.items():
             kind = (field_kinds or {}).get(name, field_kind or str(name))
@@ -550,7 +559,7 @@ def clip_physical_fields(
         return out_dict
 
     if field_kind is None:
-        if isinstance(fields, xr.DataArray) and fields.name:
+        if is_dataarray(fields) and fields.name:
             field_kind = str(fields.name)
         else:
             raise ValueError("field_kind is required when clipping a single array")
@@ -610,7 +619,8 @@ def diagnose_surface_achmt(
         default_p_surf=default_p_surf,
         water_only=water_only,
     )
-    if isinstance(t_low, xr.DataArray):
+    if is_dataarray(t_low):
+        xr = import_xarray()
         return xr.Dataset(
             {
                 name: xr.DataArray(arr, dims=t_low.dims, coords=t_low.coords, name=name)
@@ -642,7 +652,8 @@ def modify_precipitation_field(
     from . import _ectrans
     from .metadata import infer_source_grid
 
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr = import_xarray()
         out = xr.Dataset(attrs=dict(values.attrs) if keep_attrs else {})
         for name, da in values.data_vars.items():
             out[name] = modify_precipitation_field(
@@ -653,7 +664,7 @@ def modify_precipitation_field(
             )
         return out
 
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         pl_arr = None
         if source_pl is not None:
             pl_arr = np.asarray(source_pl, dtype=np.int32).reshape(-1)
@@ -705,6 +716,7 @@ def modify_precipitation_field(
             flat = arr_c.reshape((nlat, nlon)) if not lead_shape else arr_c.reshape((-1, nlat, nlon))
             res = np.asarray(_ectrans.modify_precipitation_field(flat)).reshape(lead_shape + (nlat, nlon))
 
+        xr = import_xarray()
         out_da = xr.DataArray(
             res,
             dims=tuple(leading_dims) + hdims,

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
-import xarray as xr
 
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..errors import FullposBackendError
 from ..grids import GaussianGrid, gaussian_latitudes, parse_grid, regular_longitudes
 from ..interpolation import DEFAULT_CHUNK_SIZE
@@ -17,6 +18,10 @@ from ..metadata import (
 from ..native import add_native_runtime_dir
 from .core import SpectralFilter
 from .profiles import expand_profile_to_coefficients, fpfilter_profile, infer_ntrunc_from_nspec2
+
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 def _import_native_filter_backend():
@@ -333,6 +338,7 @@ def _filter_data_array_fused(
         ),
     )
 
+    xr = import_xarray()
     return xr.DataArray(
         stacked,
         dims=out_dims,
@@ -362,7 +368,7 @@ def spectral_filter(
     if ntrunc is None:
         raise ValueError("ntrunc is required for spectral_filter")
 
-    if isinstance(obj, xr.DataArray):
+    if is_dataarray(obj):
         resolved_grid = _ensure_grid(resolve_source_grid(obj, grid))
         resolved_ntrunc = _default_ntrunc(resolved_grid, ntrunc)
         return _filter_data_array_fused(
@@ -375,7 +381,8 @@ def spectral_filter(
             keep_attrs=keep_attrs,
         )
 
-    if isinstance(obj, xr.Dataset):
+    if is_dataset(obj):
+        xr = import_xarray()
         selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
         missing = [name for name in selected if name not in obj.data_vars]
         if missing:
@@ -572,7 +579,7 @@ def level_specific_spectral_filter(
     if provided != 1:
         raise ValueError("provide exactly one of profiles, cutoffs, or filters")
 
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         resolved_grid = _ensure_grid(resolve_source_grid(values, grid))
         if resolved_grid.is_reduced:
             horizontal_dims = (_find_packed_dim(values, resolved_grid),)
@@ -616,6 +623,7 @@ def level_specific_spectral_filter(
             chunk_size=chunk_size,
             missing_policy=missing_policy,
         )
+        xr = import_xarray()
         out_da = xr.DataArray(
             filtered,
             dims=transposed.dims,

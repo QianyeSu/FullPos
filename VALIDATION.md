@@ -272,6 +272,56 @@ Measured on an idle 40-core x86_64 Linux HPC node (read-only real 1979-01 ERA5
 
 ---
 
+## Phase 7 Verification — `MIR 1.30.2` Unstructured / Curvilinear Regridding (`voronoi`, `knn`, `fe`, `restructure`) & PEP 562 Lazy Imports (40-Core x86_64 Linux HPC Node, CentOS 7 / glibc 2.17, `2026-12-03` — 100% GREEN)
+
+### 1. Build, Standalone Wheel Footprint, `ldd` & Export Gates
+
+- **Offline Pure-Rust Release Workspace Tests** (`RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py --offline`, `RAYON_NUM_THREADS=28`): **`146/146 PASS, 0 warnings`** (`12 core + 63 horizontal + 32 spectral + 39 vertical`).
+- **Standalone Pure-Rust Wheel**: **`3,389,332 B` (`3.232 MiB`) compressed** (`<= 6 MiB`) / **`10.922 MiB` uncompressed** (`_fullpos_rs*.so`: `3.038 MiB` compressed / `9.923 MiB` uncompressed).
+- **`ldd` Audit**: **`LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1`** (zero Fortran/BLAS/LAPACK/FFTW/ecTrans/FIAT/MIR/Atlas/MPI runtime dependencies).
+- **Exports & Isolation**: **`PYO3=107`** (`_ectrans=68`, `_vertical_native=39`), **`toplevel=119`** (`118` lazy object exports + `__version__` + `12` lazy submodules), isolated release venv.
+- **Full `pytest` Suite (Phases 1–7 + PEP 562 subprocess tests)**: **`316 passed, 0 failed, 12 skipped`** (`14.61 s`).
+
+### 2. Differential Accuracy Parity (`375/375` Regressions + `72/72` Compiled Official `ecmwf/mir 1.30.2` / `ecmwf/atlas 0.40.0` / `ecmwf/eckit 1.28.5` C++17 Oracles)
+
+- **Phase 2–4 Regressions**: **`375/375 PASS`** (`GOLDEN_AUDIT_PASS=1`, `PHASE3_FORTRAN_PARITY_PASS=1`, `PHASE4_FORTRAN_PARITY_PASS=1`).
+- **Compiled Official C++17 Oracles** (`g++ 9.1.1 -O2 -std=c++17`, 25 unmodified upstream `.cc`/`.h` sources: `FloatCompare.cc`, `ModeT.cc`, `CentralMomentsT.h`, `Intersect.cc`, `Ray.cc`, `Triag3D.cc`, `Quad3D.cc`, all 6 `knn/pick/*.cc`, all 10 `knn/distance/*.cc`, all 3 `nonlinear/MissingIf*.cc`, plus verbatim `MethodWeighted::applyMasks`, `VoronoiMethod::assemble`, `CalculateCellLongestDiagonal`, and `MIR#102 Restructure`): **`72/72 PASS`**:
+  - **Suite A — `KNearest` (6 pickers × 11 distance weightings + coastal LSM + 4 `MissingIf*` + pole rings + `f32`, `30/30`)**: `f64` max `norm_rel = 1.100e-15` (`0.000e+00` on `NearestNeighbour`, `NearestLowestIndex`, `NearestLSM`, `NearestLSMWithLowestIndex`, `NClosestOrNearest` polar ring, and `PseudoLaplace` degenerate/coplanar fallback; `3.68e-16` on IDW/Gaussian/Cressman/ClimateFilter/Coastal LSM `adj=0.2 & 0.0`/all 4 `MissingIf*`); `f32` `7.113e-08`.
+  - **Suite B — `MIR#102 Restructure` (collisions, `max_distance_m`, custom `fill_value`, `f32`, `3/3`)**: **`0.000e+00` bit-exact** (`f64` and `f32`).
+  - **Suite C — `VoronoiMethod` + all 13 `VoronoiStatistics` reductions (`25/25`)**: `mir_default=True` + coastal LSM (`3.785e-16`), strict area-weighted (`3.785e-16`), `mean`/`weighted_mean`/`sum`/`min`/`max`/`count`/`median`/`median_integral`/`mode`/`mode_integral`/`mode_boolean` (`0.000e+00 .. 3.785e-16`, exact `>= 0.5` boundary & `disambiguate_max=True/False` ties `0.000e+00`), `variance`/`stddev` vs `CentralMomentsT.h` (`4.854e-15` on normal fields; on `1e8 + N(0, 1.5)` Rust Chan two-pass achieves **`1.316e-16`** vs exact shifted reference compared to `2.365e-09` for single-pass Pébay), `f32` `7.574e-08`.
+  - **Suite D — `FiniteElement` (`Triag3D`, `Quad3D`, `CalculateCellLongestDiagonal`, coastal LSM, `MissingIf*`, tripolar `ORCA`, `14/14`)**: `fe_longest_diagonal` **`0.000e+00`**, `Triag3D` vs unmodified `Atlas Triag3D.cc` **`3.502e-16`**, `Quad3D atlas_subtriangles` vs unmodified `Atlas Quad3D.cc` **`3.502e-16`**, `Quad3D isoparametric` vs C++ gnomonic Newton–Raphson **`5.254e-16`**, coastal LSM `adj=0.2/0.0` & all 4 `MissingIf*` **`3.502e-16`**, tripolar `ORCA` **`3.757e-16`** (both quad modes; `f32` `7.385e-08`).
+
+### 3. Full-Scale Benchmarks (40-Core x86_64 Linux HPC Node, `RAYON_NUM_THREADS=28`, Fresh-Subprocess `VmHWM`)
+
+**A. ORCA025-Scale Tripolar Curvilinear Ocean Grid (`1021×1442 = 1,472,282` pts) -> ERA5 0.25° (`721×1440 = 1,038,240` pts)**
+
+| Workload | Cold | Warm | Peak RSS (`VmHWM`) | Notes |
+|---|---:|---:|---:|---|
+| `knn nearest_neighbour` (`1L f64` / `20L f32`) | `0.380 s` / `0.427 s` | **`0.016 s`** / **`0.025 s`** | `219.3` / `413.8 MiB` | Zero-weight `NearestMap` |
+| `knn idw k=4` (`1L f64` / `20L f64` / `20L f32`) | `0.326 s` / `0.358 s` / `0.366 s` | **`0.015 s`** / **`0.038 s`** / **`0.036 s`** | `262.9` / `770.2` / `499.0 MiB` | `f32` saves 35% RSS |
+| `knn nearest_lsm k=8` (`1L f64`) / `idw4+lsm` (`20L f32`) | `0.266 s` / `0.357 s` | **`0.021 s`** / **`0.040 s`** | `221.3` / `501.8 MiB` | Coastal LSM |
+| `voronoi mean` (`1L f64` / `20L f64` / `20L f32`, `mir_default`) | `0.840 s` / `0.983 s` / `0.911 s` | **`0.038 s`** / **`0.060 s`** / **`0.070 s`** | `381.7` / `825.5` / `554.0 MiB` | Incl. 1440-way pole ties (`0.391 s` / `17 ms` / `232 MiB` on `720×1440`) |
+| `voronoi variance / median_int / mode_bool` (`1L f64`) | `0.874` / `1.007` / `0.878 s` | **`0.049`** / **`0.099`** / **`0.036 s`** | `383.5` / `393.6` / `394.4 MiB` | `f64` reductions |
+| `fe` ORCA025 isoparametric (`1L f64` -> `missing_mode` switch -> `20L f32`) | **`0.880 s`** | **`0.015 s`** (`1L`) / **`0.016 s`** (switch) / **`0.023 s`** (`20L f32`) | **`419.8 MiB`** | Cached `Arc<FePlan>` (`55×` speedup, 0 mesh rebuild) |
+| `restructure` (`200k` sparse obs -> `721×1440`) | `0.128 s` | **`0.010 s`** (`1L f64`) / **`0.009 s`** (`20L f32`) | `183.4 MiB` | `180,882` hit cells |
+
+**B. Real 1979-01 ERA5 `N320` (`542,080` pts `q`, 20 model levels) -> `F480` (`1,843,200`) & `H128` (`196,608`)**
+
+- `N320 -> F480` `knn nearest_lsm`: cold `1L f64` **`0.231 s`**, warm `1L f64` **`0.027 s`**, warm `20L f32` **`0.029 s`** (36.9M pts).
+- `N320 -> F480` `knn idw4 + coastal LSM (0.2)`: cold `1L f64` **`0.196 s`**, warm `20L f32` **`0.055 s`**.
+- `N320 -> H128` `voronoi mean / variance`: cold `1L f64` **`0.037 s`**, warm `20L f32` **`0.011 s`**, `variance` warm **`0.008 s`** (combined subprocess Peak RSS `839.5 MiB`; all outputs finite & strictly bounded).
+
+**C. PEP 562 Lazy-Import Startup & Memory Savings (5 Fresh Subprocess Trials Median)**
+
+- Bare `import fullpos` (0 `numpy`/`xarray`/`pandas`/`_fullpos_rs`): **`57.21 ms`**, **`16.91 MiB`** Peak RSS — **`14.2×` faster (`-756.6 ms`)** & **`-61.79 MiB`** saved vs `import fullpos, xarray` (`813.81 ms`, `78.70 MiB`).
+- Pure-NumPy `knn_interpolate` + `conservative_interpolate` (0 `xarray`/`pandas`): **`76.28 ms`**, **`32.02 MiB`** Peak RSS — **`10.7×` faster (`-737.5 ms`)** & **`-46.68 MiB`** saved vs importing `xarray`.
+
+**D. `clear_caches()` RSS Reclaim (All 4 Phase 7 ORCA025 -> ERA5 0.25° Caches)**
+
+- `VmRSS`: `352.4 MiB -> 194.6 MiB` (**`-157.8 MiB` reclaimed**, Peak RSS `606.6 MiB`).
+
+---
+
 ## Historical v0.1.0a0 Baseline Notes (Legacy Meson / Fortran Archive)
 
 The sections below are preserved verbatim as historical context from the pre-Rust

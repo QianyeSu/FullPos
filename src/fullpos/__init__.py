@@ -13,9 +13,10 @@ from typing import Any
 try:
     __version__ = version("fullpos")
 except PackageNotFoundError:  # pragma: no cover - local source tree fallback
-    __version__ = "0.2.0"
+    __version__ = "0.2.1"
 
 _OBJECT_EXPORTS = {
+    "CurvilinearGrid": ("fullpos.grids", "CurvilinearGrid"),
     "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "LamSpectralTransform": ("fullpos.spectral", "LamSpectralTransform"),
     "ProjectedGrid": ("fullpos.grids", "ProjectedGrid"),
@@ -23,6 +24,7 @@ _OBJECT_EXPORTS = {
     "RegularLatLonGrid": ("fullpos.grids", "RegularLatLonGrid"),
     "SpectralFilter": ("fullpos.filters", "SpectralFilter"),
     "StretchedSpectralFilter": ("fullpos.filters", "StretchedSpectralFilter"),
+    "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
     "apply_stretched_filter": ("fullpos.filters", "apply_stretched_filter"),
     "average_interpolate": ("fullpos.interpolation", "average_interpolate"),
     "backend_info": ("fullpos.diagnostics", "backend_info"),
@@ -34,6 +36,7 @@ _OBJECT_EXPORTS = {
     "conservative_interpolate": ("fullpos.interpolation", "conservative_interpolate"),
     "correct_surface_orography": ("fullpos.surface", "correct_surface_orography"),
     "ctvtot": ("fullpos.vertical", "ctvtot"),
+    "curvilinear_grid": ("fullpos.grids", "curvilinear_grid"),
     "diagnose_cape_cin": ("fullpos.vertical", "diagnose_cape_cin"),
     "diagnose_geopotential": ("fullpos.vertical", "diagnose_geopotential"),
     "diagnose_msl": ("fullpos.vertical", "diagnose_msl"),
@@ -49,6 +52,8 @@ _OBJECT_EXPORTS = {
         "diagnose_wet_bulb_potential_temperature",
     ),
     "doctor": ("fullpos.diagnostics", "doctor"),
+    "fe_interpolate": ("fullpos.interpolation", "fe_interpolate"),
+    "fe_longest_diagonal": ("fullpos.interpolation", "fe_longest_diagonal"),
     "filter_spectral_coefficients": ("fullpos.filters", "filter_spectral_coefficients"),
     "fpfilter_profile": ("fullpos.filters", "fpfilter_profile"),
     "fpint4x_kernel": ("fullpos.interpolation.kernels", "fpint4x_kernel"),
@@ -76,9 +81,12 @@ _OBJECT_EXPORTS = {
         "fullpos.interpolation.kernels",
         "horizontal_masked_regular_kernel_batch",
     ),
+    "is_curvilinear_grid": ("fullpos.grids", "is_curvilinear_grid"),
     "is_healpix_grid": ("fullpos.grids", "is_healpix_grid"),
     "is_projected_grid": ("fullpos.grids", "is_projected_grid"),
     "is_regular_latlon_grid": ("fullpos.grids", "is_regular_latlon_grid"),
+    "is_unstructured_grid": ("fullpos.grids", "is_unstructured_grid"),
+    "knn_interpolate": ("fullpos.interpolation", "knn_interpolate"),
     "lam_derivatives": ("fullpos.spectral", "lam_derivatives"),
     "lam_derivatives_spectral": ("fullpos.spectral", "lam_derivatives_spectral"),
     "lam_fit": ("fullpos.spectral", "lam_fit"),
@@ -108,6 +116,7 @@ _OBJECT_EXPORTS = {
     "regrid": ("fullpos.api", "regrid"),
     "regrid_values": ("fullpos.api", "regrid_values"),
     "regular_latlon_grid": ("fullpos.grids", "regular_latlon_grid"),
+    "restructure_interpolate": ("fullpos.interpolation", "restructure_interpolate"),
     "rotate_tensor_field": ("fullpos.interpolation.horizontal", "rotate_tensor_field"),
     "rotate_vector_field": ("fullpos.interpolation.horizontal", "rotate_vector_field"),
     "rotate_winds_to_grid": ("fullpos.interpolation.horizontal", "rotate_winds_to_grid"),
@@ -133,9 +142,28 @@ _OBJECT_EXPORTS = {
     "spectral_wind_synthesis": ("fullpos.spectral", "spectral_wind_synthesis"),
     "stretched_map_factor": ("fullpos.spectral", "stretched_map_factor"),
     "to_grib": ("fullpos.grib", "to_grib"),
+    "unstructured_grid": ("fullpos.grids", "unstructured_grid"),
     "vertical_capabilities": ("fullpos.vertical", "vertical_capabilities"),
     "vertical_interpolate": ("fullpos.vertical", "vertical_interpolate"),
+    "voronoi_interpolate": ("fullpos.interpolation", "voronoi_interpolate"),
 }
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "api",
+        "diagnostics",
+        "filters",
+        "grib",
+        "grids",
+        "interpolation",
+        "masks",
+        "metadata",
+        "regridder",
+        "spectral",
+        "surface",
+        "vertical",
+    }
+)
 
 __all__ = sorted((*_OBJECT_EXPORTS, "__version__"))
 
@@ -146,8 +174,12 @@ def __getattr__(name: str) -> Any:
         value = getattr(import_module(module_name), object_name)
         globals()[name] = value
         return value
+    if name in _LAZY_SUBMODULES:
+        mod = import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+    return sorted(set(globals()) | set(__all__) | set(_LAZY_SUBMODULES))

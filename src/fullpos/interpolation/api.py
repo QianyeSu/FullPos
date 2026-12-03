@@ -1,17 +1,21 @@
 from __future__ import annotations
 
-import numpy as np
-import xarray as xr
+from typing import TYPE_CHECKING
 
+import numpy as np
+
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     GaussianGrid,
     HealpixGrid,
     ProjectedGrid,
     RegularLatLonGrid,
     gaussian_latitudes,
+    is_curvilinear_grid,
     is_healpix_grid,
     is_projected_grid,
     is_regular_latlon_grid,
+    is_unstructured_grid,
     parse_grid,
     parse_regular_latlon_grid,
 )
@@ -20,6 +24,11 @@ from ..surface import masked_regrid_values
 from .conservative import conservative_interpolate, healpix_interpolate
 from .horizontal import horizontal_interpolate
 from .regridder import DEFAULT_CHUNK_SIZE, Regridder
+from .unstructured import dispatch_unstructured_method, is_unstructured_method
+
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 _HORIZONTAL_DIM_NAMES = {"values", "latitude", "longitude"}
@@ -40,8 +49,9 @@ def regrid(
     missing_policy="error",
     keep_attrs=True,
     skip_non_horizontal=True,
+    **method_kwargs,
 ):
-    """Regrid xarray data between supported ECMWF Gaussian, regular lat/lon, and regional projection grids.
+    """Regrid xarray data between supported ECMWF Gaussian, regular lat/lon, regional projection, HEALPix, unstructured, and curvilinear grids.
 
     Parameters
     ----------
@@ -51,13 +61,16 @@ def regrid(
         ``source_grid``.
     source_grid, target_grid:
         Grid names such as ``"O320"``, ``"O480"``, ``"F320"``, ``"LL0.25"``,
-        or parsed grid objects including regional :class:`~fullpos.grids.ProjectedGrid`
-        targets (Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon).
+        ``"H64"``, or parsed grid objects including regional
+        :class:`~fullpos.grids.ProjectedGrid`, :class:`~fullpos.grids.UnstructuredGrid`,
+        and :class:`~fullpos.grids.CurvilinearGrid` (e.g. ``ORCA``/NEMO ocean meshes).
     method:
         ``"linear"``/``"spectral"`` uses the native ECTRANS spectral path for Gaussian pairs.
         ``"masked"`` uses the NaN-aware surface helper for fields with bitmaps.
         Native horizontal methods ``"nearest"``, ``"bilinear"``, ``"quadratic12"``,
-        ``"cubic_qm"``, ``"weno"``, and ``"average"`` are supported directly.
+        ``"cubic_qm"``, ``"weno"``, ``"average"``, ``"conservative"``, and Phase 7 MIR
+        unstructured methods ``"knn"``, ``"nearest_lsm"``, ``"voronoi"``, ``"fe"`` /
+        ``"finite_element"``, and ``"restructure"`` are supported directly.
     polar_mode:
         ``"legacy"`` (default) or ``"slextpol"`` for smooth across-pole virtual rows.
     variables:
@@ -79,6 +92,53 @@ def regrid(
     if target_grid is None:
         raise ValueError("target_grid is required")
     normalized_top = str(method).strip().lower().replace("-", "_")
+    if is_unstructured_method(normalized_top):
+        return dispatch_unstructured_method(
+            obj,
+            method=method,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            **method_kwargs,
+        )
+    if source_grid is not None and (
+        is_unstructured_grid(source_grid) or is_curvilinear_grid(source_grid)
+    ):
+        if normalized_top in {"linear", "bilinear"} and (
+            is_curvilinear_grid(source_grid) or source_grid.has_connectivity
+        ):
+            return dispatch_unstructured_method(
+                obj,
+                method="fe",
+                source_grid=source_grid,
+                target_grid=target_grid,
+                keep_attrs=keep_attrs,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                **method_kwargs,
+            )
+        if normalized_top in {"nearest", "nearest_neighbour", "nearest_neighbor"}:
+            method_kwargs.setdefault("pick", "nearest_lowest_index")
+            method_kwargs.setdefault("weighting", "nearest_neighbour")
+            return dispatch_unstructured_method(
+                obj,
+                method="knn",
+                source_grid=source_grid,
+                target_grid=target_grid,
+                keep_attrs=keep_attrs,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                **method_kwargs,
+            )
+        raise ValueError(
+            f"unstructured/curvilinear source_grid does not support method={method!r}; "
+            "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
+        )
+    if method_kwargs:
+        bad = ", ".join(sorted(method_kwargs))
+        raise TypeError(f"regrid() got unexpected keyword argument(s) for method={method!r}: {bad}")
     if normalized_top in {"conservative", "gridbox", "area_weighted"}:
         return conservative_interpolate(
             obj,
@@ -89,7 +149,7 @@ def regrid(
             skip_non_horizontal=skip_non_horizontal,
         )
     src_is_hp = source_grid is not None and is_healpix_grid(source_grid)
-    if not src_is_hp and source_grid is None and isinstance(obj, (xr.DataArray, xr.Dataset)):
+    if not src_is_hp and source_grid is None and is_xarray(obj):
         try:
             src_is_hp = isinstance(infer_source_grid(obj), HealpixGrid)
         except ValueError:
@@ -106,11 +166,15 @@ def regrid(
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
         )
-    if is_projected_grid(target_grid):
+    if (
+        is_projected_grid(target_grid)
+        or is_unstructured_grid(target_grid)
+        or is_curvilinear_grid(target_grid)
+    ):
         normalized = str(method).lower().replace("-", "_")
         if normalized == "spectral":
             raise ValueError(
-                "regional ProjectedGrid targets use native FULLPOS horizontal methods, not method='spectral'"
+                "regional ProjectedGrid / UnstructuredGrid / CurvilinearGrid targets use native horizontal methods, not method='spectral'"
             )
         horiz_method = "bilinear" if normalized in {"linear", "masked"} else method
         return horizontal_interpolate(
@@ -174,7 +238,7 @@ def regrid(
     if method not in {"linear", "spectral", "masked"}:
         raise ValueError("method must be 'linear', 'spectral', 'masked', 'cubic_qm', or 'weno'")
 
-    if isinstance(obj, xr.DataArray):
+    if is_dataarray(obj):
         regridder = Regridder.from_dataarray(
             obj,
             target_grid=target_grid,
@@ -187,7 +251,8 @@ def regrid(
         )
         return regridder.regrid_data_array(obj, keep_attrs=keep_attrs)
 
-    if isinstance(obj, xr.Dataset):
+    if is_dataset(obj):
+        xr = import_xarray()
         selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
         missing = [name for name in selected if name not in obj.data_vars]
         if missing:
@@ -258,15 +323,57 @@ def regrid_values(
     method="linear",
     polar_mode="legacy",
     missing_value=None,
+    **method_kwargs,
 ):
-    """Regrid NumPy-like values between supported ECMWF Gaussian, regular lat/lon, and regional projection grids.
+    """Regrid NumPy-like values between supported ECMWF Gaussian, regular lat/lon, regional projection, HEALPix, unstructured, and curvilinear grids.
 
     ``axis`` identifies the horizontal dimension(s): a single packed reduced
-    dimension for O-grids, or ``(lat_axis, lon_axis)`` for regular F/LL grids.
-    Leading dimensions are treated as independent fields and processed in
-    chunks.
+    dimension for O/H/unstructured grids, or ``(lat_axis, lon_axis)`` for regular
+    F/LL or curvilinear 2D grids. Leading dimensions are treated as independent
+    fields and processed in chunks.
     """
-    normalized = str(method).lower().replace("-", "_")
+    normalized = str(method).strip().lower().replace("-", "_")
+    if is_unstructured_method(normalized):
+        return dispatch_unstructured_method(
+            values,
+            method=method,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            axis=axis,
+            **method_kwargs,
+        )
+    if is_unstructured_grid(source_grid) or is_curvilinear_grid(source_grid):
+        if normalized in {"linear", "bilinear"} and (
+            is_curvilinear_grid(source_grid) or source_grid.has_connectivity
+        ):
+            return dispatch_unstructured_method(
+                values,
+                method="fe",
+                source_grid=source_grid,
+                target_grid=target_grid,
+                axis=axis,
+                **method_kwargs,
+            )
+        if normalized in {"nearest", "nearest_neighbour", "nearest_neighbor"}:
+            method_kwargs.setdefault("pick", "nearest_lowest_index")
+            method_kwargs.setdefault("weighting", "nearest_neighbour")
+            return dispatch_unstructured_method(
+                values,
+                method="knn",
+                source_grid=source_grid,
+                target_grid=target_grid,
+                axis=axis,
+                **method_kwargs,
+            )
+        raise ValueError(
+            f"unstructured/curvilinear source_grid does not support method={method!r}; "
+            "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
+        )
+    if method_kwargs:
+        bad = ", ".join(sorted(method_kwargs))
+        raise TypeError(
+            f"regrid_values() got unexpected keyword argument(s) for method={method!r}: {bad}"
+        )
     if normalized in {"conservative", "gridbox", "area_weighted"}:
         return conservative_interpolate(
             values,
@@ -284,10 +391,14 @@ def regrid_values(
             polar_mode=polar_mode,
             axis=axis,
         )
-    if is_projected_grid(target_grid):
+    if (
+        is_projected_grid(target_grid)
+        or is_unstructured_grid(target_grid)
+        or is_curvilinear_grid(target_grid)
+    ):
         if normalized == "spectral":
             raise ValueError(
-                "regional ProjectedGrid targets use native FULLPOS horizontal methods, not method='spectral'"
+                "regional ProjectedGrid / UnstructuredGrid / CurvilinearGrid targets use native horizontal methods, not method='spectral'"
             )
         horiz_method = "bilinear" if normalized in {"linear", "masked"} else method
         return horizontal_interpolate(
@@ -377,12 +488,16 @@ def spectral_interpolate(
     if (
         is_projected_grid(target_grid)
         or (source_grid is not None and is_projected_grid(source_grid))
+        or is_unstructured_grid(target_grid)
+        or (source_grid is not None and is_unstructured_grid(source_grid))
+        or is_curvilinear_grid(target_grid)
+        or (source_grid is not None and is_curvilinear_grid(source_grid))
         or _parse_regular_latlon_target(target_grid) is not None
         or (source_grid is not None and is_regular_latlon_grid(source_grid))
     ):
         raise ValueError(
             "spectral_interpolate only supports Gaussian O*/F*/N* grids; "
-            "use regrid(...) or horizontal_interpolate(...) for LL or regional ProjectedGrid targets"
+            "use regrid(...) or horizontal_interpolate(...) for LL, ProjectedGrid, UnstructuredGrid, or CurvilinearGrid"
         )
     return regrid(
         obj,
@@ -446,6 +561,10 @@ def spectral_interpolate_values(
     if (
         is_projected_grid(target_grid)
         or (source_grid is not None and is_projected_grid(source_grid))
+        or is_unstructured_grid(target_grid)
+        or (source_grid is not None and is_unstructured_grid(source_grid))
+        or is_curvilinear_grid(target_grid)
+        or (source_grid is not None and is_curvilinear_grid(source_grid))
         or _parse_regular_latlon_target(target_grid) is not None
         or (source_grid is not None and is_regular_latlon_grid(source_grid))
     ):
@@ -494,13 +613,13 @@ def _detect_regular_latlon_source(obj, source_grid) -> RegularLatLonGrid | None:
         if is_regular_latlon_grid(source_grid):
             return parse_regular_latlon_grid(source_grid)
         return None
-    if isinstance(obj, xr.DataArray):
+    if is_dataarray(obj):
         try:
             inferred = infer_source_grid(obj)
         except ValueError:
             return None
         return inferred if isinstance(inferred, RegularLatLonGrid) else None
-    if isinstance(obj, xr.Dataset):
+    if is_dataset(obj):
         for da in obj.data_vars.values():
             try:
                 inferred = infer_source_grid(da)
@@ -530,7 +649,7 @@ def _regrid_from_regular_latlon(
             "regular latitude/longitude sources use native FULLPOS horizontal "
             "methods, not method='spectral'"
         )
-    if not isinstance(obj, (xr.DataArray, xr.Dataset)):
+    if not is_xarray(obj):
         raise TypeError("obj must be an xarray DataArray or Dataset")
     resolved_target = (
         target_grid
@@ -589,7 +708,7 @@ def _regrid_regular_latlon(
             "regular latitude/longitude targets use native FULLPOS horizontal "
             "methods, not method='spectral'"
         )
-    if not isinstance(obj, (xr.DataArray, xr.Dataset)):
+    if not is_xarray(obj):
         raise TypeError(
             "regular latitude/longitude regridding requires xarray DataArray "
             "or Dataset input"
@@ -755,7 +874,7 @@ def _finalize_regular_latlon_output(
     method: str,
     keep_attrs: bool,
 ):
-    if isinstance(out, xr.Dataset):
+    if is_dataset(out):
         out = _assign_regular_latlon_dims(out, latitudes=latitudes, longitudes=longitudes)
         attrs = dict(out.attrs) if keep_attrs else {}
         attrs.update(_regular_ll_attrs(latitudes=latitudes, longitudes=longitudes))

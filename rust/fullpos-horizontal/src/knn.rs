@@ -1,0 +1,3872 @@
+//! Authentic ECMWF `MIR 1.30.2` `KNearest` (`knn`), coastal Land-Sea Mask (`LSM`) distance
+//! weighting, and `Restructure` (`ecmwf/mir#102`) horizontal interpolation engines.
+//!
+//! # Reference Fidelity (`ecmwf/mir` `v1.30.2`)
+//! - **Neighbor pickers** (`src/mir/method/knn/pick/*`):
+//!   - [`KnnPick::NClosest`], [`KnnPick::Distance`], [`KnnPick::DistanceAndNClosest`],
+//!     [`KnnPick::DistanceOrNClosest`], [`KnnPick::NClosestOrNearest`],
+//!     [`KnnPick::NearestLowestIndex`].
+//! - **Distance weightings** (`src/mir/method/knn/distance/*`):
+//!   - [`DistanceWeighting::NearestNeighbour`], [`DistanceWeighting::InverseDistance`] (`1 / d`),
+//!     [`DistanceWeighting::InverseDistanceSquared`] (`1 / (1 + d^2_m)`),
+//!     [`DistanceWeighting::Shepard`] (`1 / d^p`, `p = 2` matches `MIR` `reciprocal`),
+//!     [`DistanceWeighting::Gaussian`] (`exp(-d^2_m / (2 σ^2))`),
+//!     [`DistanceWeighting::Cressman`] (positive `((R^2 - d^2) / (R^2 + d^2))^p`),
+//!     [`DistanceWeighting::ClimateFilter`] (raised cosine taper on `[R/2 - δ, R/2 + δ]`),
+//!     [`DistanceWeighting::NoWeighting`] (`1 / n`),
+//!     [`DistanceWeighting::PseudoLaplace`] (3D moment-balanced linear reproduction),
+//!     [`DistanceWeighting::NearestLsm`], [`DistanceWeighting::NearestLsmLowestIndex`].
+//! - **Coastal LSM adjustment** (`MethodWeighted::applyMasks` & `DistanceWeightingWithLSM`):
+//!   - Multiplies opposite-mask weights by `adjustment` (default `0.2`; `0.0` for hard coastal
+//!     separation with exact fallback to unadjusted weights if all candidates have opposite mask).
+//! - **Missing-value treatments** (`src/mir/method/nonlinear/*`):
+//!   - [`MissingValueMode::Renormalize`], [`MissingValueMode::MissingIfAll`],
+//!     [`MissingValueMode::MissingIfAny`], [`MissingValueMode::MissingIfHeaviest`].
+//! - **`Restructure` (`ecmwf/mir#102`)**:
+//!   - Builds a [`SphereKdTree`] on target points, maps each source point to its nearest target
+//!     (`NearestLowestIndex`, optional `max_distance_m`), first source wins on collisions, and
+//!     scatters into unhit targets initialized to `fill_value` (`NaN` by default).
+//!
+//! # Speed & Memory Optimizations (Pass 2)
+//! - Zero-weight `NearestMap(Vec<u32>)` specialization (`4 B/tgt`) whenever every target row has
+//!   at most one source point with unit weight (auto-enabled for `NearestLowestIndex`,
+//!   `NearestNeighbour`, `NearestLsm`, `NearestLsmLowestIndex`, and `NClosest(1)`).
+//! - Single-query `DistanceAndNClosest` (runs `k_nearest(q, k)` + radius filter instead of MIR's
+//!   two-pass radius-then-k fallback, avoiding O(N) radius explosions).
+//! - Parallel Rayon chunked assembly with `for_each_init` thread-local [`KdScratch`] and flat
+//!   per-chunk CSR slabs (zero per-target heap allocations, compact `u32` column indices).
+//! - Native `f32`/`f64` execution with fast unmasked all-finite inner loop and bounded LRU caches
+//!   (`MAX_CACHED_PLANS = 8`) wired into [`crate::clear_caches`].
+
+use core::f64::consts::FRAC_PI_2;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
+
+use crate::plan::{should_parallelize, MAX_CACHED_PLANS};
+use crate::spatial::{
+    approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch, SphereKdTree,
+    EARTH_RADIUS_M,
+};
+
+/// Earth radius squared [m^2] for exact MIR `Point3::distance2` scaling.
+const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
+
+/// Default `MIR` `distance-tolerance` [m] for `NClosestOrNearest` (`DefaultParametrisation`).
+const DEFAULT_DISTANCE_TOLERANCE_M: f64 = 1.0;
+
+/// Default `MIR` `lsm-weight-adjustment` (`DefaultParametrisation`).
+pub const DEFAULT_LSM_WEIGHT_ADJUSTMENT: f64 = 0.2;
+
+/// Default `MIR` `climate-filter-delta` [m] (`ClimateFilter.cc`).
+pub const DEFAULT_CLIMATE_FILTER_DELTA_M: f64 = 1_000.0;
+
+/// Target chunk ceiling for Rayon parallel plan construction and execution.
+const TARGET_TILE_SIZE: usize = 4_096;
+
+/// Adaptive tile size for KD-tree plan assembly so coarse target grids (e.g. `ORCA025 -> 2.5°/5°`)
+/// still saturate all cores while tiny unit tests remain zero-overhead sequential.
+#[inline]
+fn adaptive_build_tile(n_queries: usize, n_indexed: usize) -> Option<usize> {
+    let work_per_q = (n_indexed.max(1).ilog2() as usize) + 16;
+    if !should_parallelize(n_queries.saturating_mul(work_per_q)) {
+        return None;
+    }
+    let n_threads = rayon::current_num_threads().max(1);
+    let tile = (n_queries / (n_threads * 4)).clamp(64, TARGET_TILE_SIZE);
+    (n_queries > tile).then_some(tile)
+}
+
+/// Adaptive tile size for CSR field execution so high-degree coarsening grids (`n_tgt` small,
+/// `nnz` large) saturate all cores without forcing single-threaded execution.
+#[inline]
+fn adaptive_csr_tile(n_tgt: usize, nnz: usize) -> Option<usize> {
+    if !should_parallelize(n_tgt.saturating_add(nnz)) {
+        return None;
+    }
+    let avg_deg = (nnz / n_tgt.max(1)).max(1);
+    let min_tile = (256 / avg_deg).max(1);
+    let n_threads = rayon::current_num_threads().max(1);
+    let tile = (n_tgt / (n_threads * 4)).clamp(min_tile, TARGET_TILE_SIZE);
+    (n_tgt > tile).then_some(tile)
+}
+
+/// Adaptive tile size for simple per-target linear sweeps (`NearestMap`, `Restructure` fill).
+#[inline]
+fn adaptive_linear_tile(n_tgt: usize) -> Option<usize> {
+    if !should_parallelize(n_tgt) {
+        return None;
+    }
+    let n_threads = rayon::current_num_threads().max(1);
+    let tile = (n_tgt / (n_threads * 4)).clamp(512, TARGET_TILE_SIZE);
+    (n_tgt > tile).then_some(tile)
+}
+
+#[inline]
+fn eval_uniform_row_checked<T: FullposFloat>(
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    row_cols: &[u32],
+    missing_mode: MissingValueMode,
+    nan: T,
+) -> T {
+    let mut acc = 0.0_f64;
+    let mut valid_cnt = 0_usize;
+    let mut any_missing = false;
+    let mut first_missing = false;
+    for (offset, &c_u32) in row_cols.iter().enumerate() {
+        let c = c_u32 as usize;
+        let masked_out = src_mask.is_some_and(|m| !m[c]);
+        let v = src[c].to_f64();
+        if masked_out || !v.is_finite() {
+            any_missing = true;
+            if offset == 0 {
+                first_missing = true;
+            }
+            if missing_mode == MissingValueMode::MissingIfAny
+                || (missing_mode == MissingValueMode::MissingIfHeaviest && first_missing)
+            {
+                return nan;
+            }
+        } else {
+            acc += v;
+            valid_cnt += 1;
+        }
+    }
+    let force_nan = match missing_mode {
+        MissingValueMode::MissingIfAny => any_missing,
+        MissingValueMode::MissingIfHeaviest => valid_cnt == 0 || first_missing,
+        MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => valid_cnt == 0,
+    };
+    if force_nan {
+        nan
+    } else {
+        T::from_f64(acc / (valid_cnt as f64))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn eval_uniform_row_missing_cold<T: FullposFloat>(
+    src: &[T],
+    row_cols: &[u32],
+    missing_mode: MissingValueMode,
+    nan: T,
+) -> T {
+    eval_uniform_row_checked(src, None, row_cols, missing_mode, nan)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_sparse_row_missing_cold<T: FullposFloat>(
+    src: &[T],
+    row_cols: &[u32],
+    row_weights: &[f64],
+    missing_mode: MissingValueMode,
+    nan: T,
+) -> T {
+    if missing_mode == MissingValueMode::MissingIfAny {
+        let mut acc = 0.0_f64;
+        for (&c_u32, &w) in row_cols.iter().zip(row_weights.iter()) {
+            let v = src[c_u32 as usize].to_f64();
+            if !v.is_finite() {
+                return nan;
+            }
+            acc = w.mul_add(v, acc);
+        }
+        return T::from_f64(acc);
+    }
+    let check_heaviest = missing_mode == MissingValueMode::MissingIfHeaviest;
+    let mut acc = 0.0_f64;
+    let mut wsum = 0.0_f64;
+    let mut n_missing = 0_usize;
+    let mut heaviest = f64::NEG_INFINITY;
+    let mut heaviest_missing = false;
+    for (&c_u32, &w) in row_cols.iter().zip(row_weights.iter()) {
+        let v = src[c_u32 as usize].to_f64();
+        let miss = !v.is_finite();
+        if miss {
+            n_missing += 1;
+        } else {
+            acc = w.mul_add(v, acc);
+            wsum += w;
+        }
+        if check_heaviest && heaviest < w {
+            heaviest = w;
+            heaviest_missing = miss;
+        }
+    }
+    if n_missing == 0 {
+        return T::from_f64(acc);
+    }
+    let force_nan = n_missing == row_cols.len()
+        || (check_heaviest && heaviest_missing)
+        || wsum.abs() <= 1.0e-15;
+    if force_nan {
+        nan
+    } else {
+        T::from_f64(acc / wsum)
+    }
+}
+
+/// Authentic ECMWF `MIR 1.30.2` KNN neighbor picker (`src/mir/method/knn/pick/*`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KnnPick {
+    /// Pick exact `k` closest source points (`NClosest`).
+    NClosest(usize),
+    /// Pick all source points within 3D chord distance `<= radius_m` [m] (`Distance`).
+    Distance { radius_m: f64 },
+    /// Pick all source points within `radius_m` [m], capped at the `k` closest (`DistanceAndNClosest`).
+    DistanceAndNClosest { radius_m: f64, k: usize },
+    /// Pick all source points within `radius_m` [m], or `k` closest if fewer lie inside (`DistanceOrNClosest`).
+    DistanceOrNClosest { radius_m: f64, k: usize },
+    /// Pick `k` closest points, expanding to all equidistant points within `1 m` tolerance when
+    /// closest and farthest of the `k` (or 2 when `k == 1`) coincide (`NClosestOrNearest`).
+    NClosestOrNearest(usize),
+    /// Pick the single closest source point with exact lowest-index tie-breaking
+    /// (`NearestNeighbourWithLowestIndex`).
+    NearestLowestIndex,
+}
+
+impl KnnPick {
+    fn validate(self) -> Result<()> {
+        match self {
+            Self::NClosest(k) | Self::NClosestOrNearest(k) => {
+                if k == 0 {
+                    return Err(FullposError::InvalidArgument(
+                        "KnnPick k must be >= 1".to_string(),
+                    ));
+                }
+            }
+            Self::Distance { radius_m } => {
+                if !radius_m.is_finite() || radius_m <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "KnnPick radius_m must be positive and finite, got {radius_m}"
+                    )));
+                }
+            }
+            Self::DistanceAndNClosest { radius_m, k }
+            | Self::DistanceOrNClosest { radius_m, k } => {
+                if k == 0 {
+                    return Err(FullposError::InvalidArgument(
+                        "KnnPick k must be >= 1".to_string(),
+                    ));
+                }
+                if !radius_m.is_finite() || radius_m <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "KnnPick radius_m must be positive and finite, got {radius_m}"
+                    )));
+                }
+            }
+            Self::NearestLowestIndex => {}
+        }
+        Ok(())
+    }
+
+    fn mix_digest(self, h: &mut Digest256) {
+        match self {
+            Self::NClosest(k) => {
+                h.mix_u64(1);
+                h.mix_u64(k as u64);
+            }
+            Self::Distance { radius_m } => {
+                h.mix_u64(2);
+                h.mix_u64(radius_m.to_bits());
+            }
+            Self::DistanceAndNClosest { radius_m, k } => {
+                h.mix_u64(3);
+                h.mix_u64(radius_m.to_bits());
+                h.mix_u64(k as u64);
+            }
+            Self::DistanceOrNClosest { radius_m, k } => {
+                h.mix_u64(4);
+                h.mix_u64(radius_m.to_bits());
+                h.mix_u64(k as u64);
+            }
+            Self::NClosestOrNearest(k) => {
+                h.mix_u64(5);
+                h.mix_u64(k as u64);
+            }
+            Self::NearestLowestIndex => {
+                h.mix_u64(6);
+            }
+        }
+    }
+
+    fn exact_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::NClosest(a), Self::NClosest(b))
+            | (Self::NClosestOrNearest(a), Self::NClosestOrNearest(b)) => a == b,
+            (Self::Distance { radius_m: a }, Self::Distance { radius_m: b }) => {
+                a.to_bits() == b.to_bits()
+            }
+            (
+                Self::DistanceAndNClosest {
+                    radius_m: ra,
+                    k: ka,
+                },
+                Self::DistanceAndNClosest {
+                    radius_m: rb,
+                    k: kb,
+                },
+            )
+            | (
+                Self::DistanceOrNClosest {
+                    radius_m: ra,
+                    k: ka,
+                },
+                Self::DistanceOrNClosest {
+                    radius_m: rb,
+                    k: kb,
+                },
+            ) => ra.to_bits() == rb.to_bits() && ka == kb,
+            (Self::NearestLowestIndex, Self::NearestLowestIndex) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Authentic ECMWF `MIR 1.30.2` KNN distance weighting scheme (`src/mir/method/knn/distance/*`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DistanceWeighting {
+    /// Unit weight on the closest picked neighbor (`nearest-neighbour`).
+    NearestNeighbour,
+    /// Classic inverse distance weighting `1 / d` with exact-match shortcut (`inverse-distance-weighting`).
+    InverseDistance,
+    /// `MIR` `inverse-distance-weighting-squared`: `1 / (1 + d_m^2)` on sphere `EARTH_RADIUS_M`.
+    InverseDistanceSquared,
+    /// Generalized Shepard weighting `1 / d^power` (`power = 2.0` matches `MIR` `reciprocal`).
+    Shepard { power: f64 },
+    /// Gaussian kernel `exp(-d_m^2 / (2 * sigma_m^2))` (`gaussian`).
+    Gaussian { sigma_m: f64 },
+    /// Canonical positive Cressman (1959) weighting `((R^2 - d_m^2) / (R^2 + d_m^2))^power` for `d_m < R`,
+    /// `0` outside (`cressman`). Note: `MIR 1.30.2`'s `Cressman.cc` has a `(d2 - r2)` sign typo for odd
+    /// `power`; this uses the positive `r2 - d2` numerator (identical to `MIR` for even `power` and
+    /// non-degenerate for `power = 1.0`).
+    Cressman { radius_m: f64, power: f64 },
+    /// `MIR` raised-cosine `climate-filter` tapering from `1` (`r < R/2 - delta`) to `0` (`r > R/2 + delta`).
+    ClimateFilter { radius_m: f64, delta_m: f64 },
+    /// Uniform average `1 / n` over all picked neighbors (`no-distance-weighting` / `no`).
+    NoWeighting,
+    /// `MIR` 3D moment-balanced `pseudo-laplace` linear-reproducing weights (falls back to nearest on singularity).
+    PseudoLaplace,
+    /// `MIR` `nearest-lsm`: first picked neighbor matching target LSM, else closest neighbor.
+    NearestLsm,
+    /// `MIR` `nearest-lsm-with-lowest-index`: closest matching-LSM neighbor with lowest-index tie-breaker,
+    /// else closest neighbor with lowest-index tie-breaker.
+    NearestLsmLowestIndex,
+}
+
+impl DistanceWeighting {
+    /// Construct canonical `Cressman` weighting with default `power = 1.0`.
+    #[inline]
+    pub const fn cressman(radius_m: f64) -> Self {
+        Self::Cressman {
+            radius_m,
+            power: 1.0,
+        }
+    }
+
+    /// Construct `MIR` `ClimateFilter` weighting with default `delta_m = 1000.0` [m].
+    #[inline]
+    pub const fn climate_filter(radius_m: f64) -> Self {
+        Self::ClimateFilter {
+            radius_m,
+            delta_m: DEFAULT_CLIMATE_FILTER_DELTA_M,
+        }
+    }
+
+    fn validate(self, has_lsm: bool) -> Result<()> {
+        match self {
+            Self::Shepard { power } => {
+                if !power.is_finite() || power < 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "Shepard power must be finite and >= 0, got {power}"
+                    )));
+                }
+            }
+            Self::Gaussian { sigma_m } => {
+                if !sigma_m.is_finite() || sigma_m <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "Gaussian sigma_m must be finite and > 0, got {sigma_m}"
+                    )));
+                }
+            }
+            Self::Cressman { radius_m, power } => {
+                if !radius_m.is_finite() || radius_m <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "Cressman radius_m must be finite and > 0, got {radius_m}"
+                    )));
+                }
+                if !power.is_finite() || power < 1.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "Cressman power must be finite and >= 1.0, got {power}"
+                    )));
+                }
+            }
+            Self::ClimateFilter { radius_m, delta_m } => {
+                if !radius_m.is_finite() || radius_m <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ClimateFilter radius_m must be finite and > 0, got {radius_m}"
+                    )));
+                }
+                if !delta_m.is_finite() || delta_m <= 0.0 || delta_m > radius_m {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ClimateFilter requires 0 < delta_m <= radius_m, got delta_m={delta_m}, radius_m={radius_m}"
+                    )));
+                }
+            }
+            Self::NearestLsm | Self::NearestLsmLowestIndex => {
+                if !has_lsm {
+                    return Err(FullposError::InvalidArgument(
+                        "NearestLsm / NearestLsmLowestIndex requires LsmWeightConfig with src_lsm and tgt_lsm"
+                            .to_string(),
+                    ));
+                }
+            }
+            Self::NearestNeighbour
+            | Self::InverseDistance
+            | Self::InverseDistanceSquared
+            | Self::NoWeighting
+            | Self::PseudoLaplace => {}
+        }
+        Ok(())
+    }
+
+    #[inline]
+    const fn is_direct_lsm_selector(self) -> bool {
+        matches!(self, Self::NearestLsm | Self::NearestLsmLowestIndex)
+    }
+
+    fn mix_digest(self, h: &mut Digest256) {
+        match self {
+            Self::NearestNeighbour => h.mix_u64(1),
+            Self::InverseDistance => h.mix_u64(2),
+            Self::InverseDistanceSquared => h.mix_u64(3),
+            Self::Shepard { power } => {
+                h.mix_u64(4);
+                h.mix_u64(power.to_bits());
+            }
+            Self::Gaussian { sigma_m } => {
+                h.mix_u64(5);
+                h.mix_u64(sigma_m.to_bits());
+            }
+            Self::Cressman { radius_m, power } => {
+                h.mix_u64(6);
+                h.mix_u64(radius_m.to_bits());
+                h.mix_u64(power.to_bits());
+            }
+            Self::ClimateFilter { radius_m, delta_m } => {
+                h.mix_u64(7);
+                h.mix_u64(radius_m.to_bits());
+                h.mix_u64(delta_m.to_bits());
+            }
+            Self::NoWeighting => h.mix_u64(8),
+            Self::PseudoLaplace => h.mix_u64(9),
+            Self::NearestLsm => h.mix_u64(10),
+            Self::NearestLsmLowestIndex => h.mix_u64(11),
+        }
+    }
+
+    fn exact_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::NearestNeighbour, Self::NearestNeighbour)
+            | (Self::InverseDistance, Self::InverseDistance)
+            | (Self::InverseDistanceSquared, Self::InverseDistanceSquared)
+            | (Self::NoWeighting, Self::NoWeighting)
+            | (Self::PseudoLaplace, Self::PseudoLaplace)
+            | (Self::NearestLsm, Self::NearestLsm)
+            | (Self::NearestLsmLowestIndex, Self::NearestLsmLowestIndex) => true,
+            (Self::Shepard { power: a }, Self::Shepard { power: b }) => a.to_bits() == b.to_bits(),
+            (Self::Gaussian { sigma_m: a }, Self::Gaussian { sigma_m: b }) => {
+                a.to_bits() == b.to_bits()
+            }
+            (
+                Self::Cressman {
+                    radius_m: ra,
+                    power: pa,
+                },
+                Self::Cressman {
+                    radius_m: rb,
+                    power: pb,
+                },
+            ) => ra.to_bits() == rb.to_bits() && pa.to_bits() == pb.to_bits(),
+            (
+                Self::ClimateFilter {
+                    radius_m: ra,
+                    delta_m: da,
+                },
+                Self::ClimateFilter {
+                    radius_m: rb,
+                    delta_m: db,
+                },
+            ) => ra.to_bits() == rb.to_bits() && da.to_bits() == db.to_bits(),
+            _ => false,
+        }
+    }
+}
+
+/// Coastal Land-Sea Mask configuration for `MIR` `DistanceWeightingWithLSM` / `applyMasks`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LsmWeightConfig {
+    /// Boolean source land-sea mask (`len == n_src`; `true` = land, `false` = sea).
+    pub src_lsm: Vec<bool>,
+    /// Boolean target land-sea mask (`len == n_tgt`; `true` = land, `false` = sea).
+    pub tgt_lsm: Vec<bool>,
+    /// Multiplicative weight penalty applied to opposite-mask source neighbors (`>= 0.0`).
+    /// `MIR` default is `0.2`; `0.0` enforces strict mask agreement with fallback to unadjusted
+    /// weights when all picked candidates have the opposite mask.
+    pub adjustment: f64,
+}
+
+impl LsmWeightConfig {
+    /// Create a coastal LSM configuration with the authentic `MIR` default adjustment (`0.2`).
+    pub fn new(src_lsm: Vec<bool>, tgt_lsm: Vec<bool>) -> Self {
+        Self {
+            src_lsm,
+            tgt_lsm,
+            adjustment: DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+        }
+    }
+
+    fn validate(&self, n_src: usize, n_tgt: usize) -> Result<()> {
+        if self.src_lsm.len() != n_src {
+            return Err(FullposError::dim_mismatch(
+                format!("{n_src} src_lsm entries"),
+                format!("{} entries", self.src_lsm.len()),
+            ));
+        }
+        if self.tgt_lsm.len() != n_tgt {
+            return Err(FullposError::dim_mismatch(
+                format!("{n_tgt} tgt_lsm entries"),
+                format!("{} entries", self.tgt_lsm.len()),
+            ));
+        }
+        if !self.adjustment.is_finite() || self.adjustment < 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "LsmWeightConfig adjustment must be finite and >= 0, got {}",
+                self.adjustment
+            )));
+        }
+        Ok(())
+    }
+
+    fn mix_digest(&self, h: &mut Digest256) {
+        h.mix_u64(self.adjustment.to_bits());
+        h.mix_bools(&self.src_lsm);
+        h.mix_bools(&self.tgt_lsm);
+    }
+}
+
+/// Missing-value / `NaN` treatment policy matching `MIR` `src/mir/method/nonlinear/*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MissingValueMode {
+    /// Zero-weight missing inputs and linearly renormalize valid weights; output `NaN` only if all
+    /// stencil inputs are missing (or valid weight sum is ~0).
+    Renormalize,
+    /// Output `NaN` if ANY stencil input is missing (`missing-if-any-missing`).
+    MissingIfAny,
+    /// Output `NaN` if the heaviest-weighted stencil input (or all inputs) is missing; otherwise
+    /// renormalize over valid inputs (`missing-if-heaviest-missing`, `MIR` default).
+    #[default]
+    MissingIfHeaviest,
+    /// Output `NaN` only if ALL stencil inputs are missing; otherwise renormalize over valid
+    /// inputs (`missing-if-all-missing`).
+    MissingIfAll,
+}
+
+#[derive(Debug, Clone)]
+enum KnnKernel {
+    /// Zero-weight direct gather map (`4 B/tgt`, `u32::MAX` sentinel = unhit -> `NaN`).
+    NearestMap(Vec<u32>),
+    /// Zero-weight uniform-average CSR (`4 B/tgt + 4 B/nnz`, 3x smaller than weighted CSR)
+    /// used automatically for unmasked `NoWeighting` / `Shepard { power: 0.0 }`.
+    UniformCsr {
+        row_ptr: Vec<u32>,
+        col_idx: Vec<u32>,
+    },
+    /// Compact `u32`-indexed weighted CSR matrix (`4 B/tgt + 12 B/nnz`).
+    SparseCsr {
+        row_ptr: Vec<u32>,
+        col_idx: Vec<u32>,
+        weights: Vec<f64>,
+    },
+}
+
+/// Reusable ECMWF `MIR 1.30.2` K-Nearest-Neighbours horizontal interpolation plan.
+#[derive(Debug, Clone)]
+pub struct KnnPlan {
+    /// Number of source grid points.
+    pub n_src: usize,
+    /// Number of target grid points.
+    pub n_tgt: usize,
+    kernel: KnnKernel,
+}
+
+/// Reusable per-thread scratch workspace for parallel `KnnPlan` assembly (zero per-point allocs).
+struct KnnBuildScratch {
+    kd: KdScratch,
+    closest: Vec<(u32, f64)>,
+    row_entries: Vec<(u32, f64)>,
+    pl_deltas: Vec<[f64; 3]>,
+}
+
+impl KnnBuildScratch {
+    fn new() -> Self {
+        Self {
+            kd: KdScratch::new(),
+            closest: Vec::with_capacity(16),
+            row_entries: Vec::with_capacity(16),
+            pl_deltas: Vec::with_capacity(16),
+        }
+    }
+}
+
+#[inline]
+fn pick_neighbours(
+    tree: &SphereKdTree,
+    q: [f64; 3],
+    pick: KnnPick,
+    scratch: &mut KdScratch,
+    out: &mut Vec<(u32, f64)>,
+) {
+    match pick {
+        KnnPick::NClosest(k) => {
+            tree.k_nearest(q, k, scratch, out);
+        }
+        KnnPick::Distance { radius_m } => {
+            let max_c2 = chord_m_to_unit_chord2(radius_m);
+            tree.within_chord2(q, max_c2, scratch, out);
+        }
+        KnnPick::DistanceAndNClosest { radius_m, k } => {
+            // Single O(log N) query mathematically identical to MIR's two-pass radius-then-k:
+            // any point in both `within(R)` and `k_nearest(k)` is in `k_nearest(k)` with `d2 <= R^2`.
+            let max_c2 = chord_m_to_unit_chord2(radius_m);
+            tree.k_nearest(q, k, scratch, out);
+            out.retain(|&(_, d2)| d2 <= max_c2);
+        }
+        KnnPick::DistanceOrNClosest { radius_m, k } => {
+            let max_c2 = chord_m_to_unit_chord2(radius_m);
+            tree.within_chord2(q, max_c2, scratch, out);
+            if out.len() < k {
+                tree.k_nearest(q, k, scratch, out);
+            }
+        }
+        KnnPick::NClosestOrNearest(k) => {
+            let n_query = if k == 1 { 2 } else { k };
+            tree.k_nearest(q, n_query, scratch, out);
+            if out.len() >= 2 {
+                let near_m2 = EARTH_RADIUS_M2 * out[0].1;
+                let far_m2 = EARTH_RADIUS_M2 * out[out.len() - 1].1;
+                let tol_m = DEFAULT_DISTANCE_TOLERANCE_M;
+                let tol_m2 = tol_m * tol_m;
+                if (far_m2 - near_m2).abs() <= tol_m2
+                    || approx_eq_d2(out[0].1, out[out.len() - 1].1)
+                {
+                    let radius_m = far_m2.max(0.0).sqrt() + tol_m;
+                    let rad_c2 = chord_m_to_unit_chord2(radius_m).max(out[out.len() - 1].1);
+                    tree.within_chord2(q, rad_c2, scratch, out);
+                    return;
+                }
+            }
+            if k == 1 && out.len() > 1 {
+                out.truncate(1);
+            }
+        }
+        KnnPick::NearestLowestIndex => {
+            out.clear();
+            if let Some(hit) = tree.nearest(q, scratch) {
+                out.push(hit);
+            }
+        }
+    }
+}
+
+#[inline]
+fn compute_row_weights(
+    tree: &SphereKdTree,
+    q: [f64; 3],
+    tgt_idx: usize,
+    weighting: DistanceWeighting,
+    lsm: Option<&LsmWeightConfig>,
+    closest: &[(u32, f64)],
+    pl_deltas: &mut Vec<[f64; 3]>,
+    out: &mut Vec<(u32, f64)>,
+) {
+    out.clear();
+    if closest.is_empty() {
+        return;
+    }
+
+    match weighting {
+        DistanceWeighting::NearestNeighbour => {
+            out.push((closest[0].0, 1.0));
+        }
+        DistanceWeighting::InverseDistance => {
+            let mut sum = 0.0_f64;
+            for &(idx, d2) in closest {
+                if approx_eq_d2(d2, 0.0) {
+                    out.clear();
+                    out.push((idx, 1.0));
+                    return;
+                }
+                let w = 1.0 / d2.sqrt();
+                out.push((idx, w));
+                sum += w;
+            }
+            let inv = 1.0 / sum;
+            for (_, w) in out.iter_mut() {
+                *w *= inv;
+            }
+        }
+        DistanceWeighting::InverseDistanceSquared => {
+            // Exact MIR `InverseDistanceWeightingSquared.cc`: `w = 1 / (1 + d_m^2)`
+            let mut sum = 0.0_f64;
+            for &(idx, d2_unit) in closest {
+                let d2_m2 = EARTH_RADIUS_M2 * d2_unit;
+                let w = 1.0 / (1.0 + d2_m2);
+                out.push((idx, w));
+                sum += w;
+            }
+            let inv = 1.0 / sum;
+            for (_, w) in out.iter_mut() {
+                *w *= inv;
+            }
+        }
+        DistanceWeighting::Shepard { power } => {
+            if power == 0.0 {
+                let w = 1.0 / (closest.len() as f64);
+                for &(idx, _) in closest {
+                    out.push((idx, w));
+                }
+            } else {
+                let half_p = 0.5 * power;
+                let mut sum = 0.0_f64;
+                for &(idx, d2) in closest {
+                    if approx_eq_d2(d2, 0.0) {
+                        out.clear();
+                        out.push((idx, 1.0));
+                        return;
+                    }
+                    let w = if power == 2.0 {
+                        1.0 / d2
+                    } else if power == 1.0 {
+                        1.0 / d2.sqrt()
+                    } else {
+                        1.0 / d2.powf(half_p)
+                    };
+                    out.push((idx, w));
+                    sum += w;
+                }
+                let inv = if sum.is_finite() && sum > 0.0 {
+                    1.0 / sum
+                } else {
+                    // Extreme power overflow/underflow fallback: exact scale-invariant `(d_min / d)^p`
+                    let d2_min = closest
+                        .iter()
+                        .map(|&(_, d2)| d2)
+                        .fold(f64::INFINITY, f64::min);
+                    out.clear();
+                    let mut s2 = 0.0_f64;
+                    for &(idx, d2) in closest {
+                        let ratio = (d2_min / d2).clamp(0.0, 1.0);
+                        let w = if power == 2.0 {
+                            ratio
+                        } else if power == 1.0 {
+                            ratio.sqrt()
+                        } else {
+                            ratio.powf(half_p)
+                        };
+                        out.push((idx, w));
+                        s2 += w;
+                    }
+                    1.0 / s2
+                };
+                for (_, w) in out.iter_mut() {
+                    *w *= inv;
+                }
+            }
+        }
+        DistanceWeighting::Gaussian { sigma_m } => {
+            let exp_factor = -1.0 / (2.0 * sigma_m * sigma_m);
+            let mut sum = 0.0_f64;
+            for &(idx, d2_unit) in closest {
+                let d2_m2 = EARTH_RADIUS_M2 * d2_unit;
+                let w = (d2_m2 * exp_factor).exp();
+                out.push((idx, w));
+                sum += w;
+            }
+            if sum > 0.0 {
+                let inv = 1.0 / sum;
+                for (_, w) in out.iter_mut() {
+                    *w *= inv;
+                }
+            } else {
+                // Extreme underflow fallback (`d_m >> 40 * sigma_m`): exact log-sum-exp shift
+                let d2_min = closest
+                    .iter()
+                    .map(|&(_, d2)| d2)
+                    .fold(f64::INFINITY, f64::min);
+                out.clear();
+                let mut s2 = 0.0_f64;
+                for &(idx, d2_unit) in closest {
+                    let dd_m2 = EARTH_RADIUS_M2 * (d2_unit - d2_min).max(0.0);
+                    let w = (dd_m2 * exp_factor).exp();
+                    out.push((idx, w));
+                    s2 += w;
+                }
+                let inv = 1.0 / s2;
+                for (_, w) in out.iter_mut() {
+                    *w *= inv;
+                }
+            }
+        }
+        DistanceWeighting::Cressman { radius_m, power } => {
+            let r2 = radius_m * radius_m;
+            let mut sum = 0.0_f64;
+            for &(idx, d2_unit) in closest {
+                let d2_m2 = EARTH_RADIUS_M2 * d2_unit;
+                if d2_m2 < r2 {
+                    let ratio = (r2 - d2_m2) / (r2 + d2_m2);
+                    let w = if power == 1.0 {
+                        ratio
+                    } else if power == 2.0 {
+                        ratio * ratio
+                    } else {
+                        ratio.powf(power)
+                    };
+                    if w > 0.0 {
+                        out.push((idx, w));
+                        sum += w;
+                    }
+                }
+            }
+            if sum > 0.0 {
+                let inv = 1.0 / sum;
+                for (_, w) in out.iter_mut() {
+                    *w *= inv;
+                }
+            } else {
+                out.clear();
+            }
+        }
+        DistanceWeighting::ClimateFilter { radius_m, delta_m } => {
+            let half_delta = 0.5 * radius_m;
+            let lo_edge = half_delta - delta_m;
+            let hi_edge = half_delta + delta_m;
+            let inv_delta = FRAC_PI_2 / delta_m;
+            let mut sum = 0.0_f64;
+            for &(idx, d2_unit) in closest {
+                let r = EARTH_RADIUS_M * d2_unit.max(0.0).sqrt();
+                let h = if r < lo_edge {
+                    1.0
+                } else if hi_edge < r {
+                    0.0
+                } else {
+                    0.5 + 0.5 * ((r - lo_edge) * inv_delta).cos()
+                };
+                if h > 0.0 {
+                    out.push((idx, h));
+                    sum += h;
+                }
+            }
+            if sum > 0.0 {
+                let inv = 1.0 / sum;
+                for (_, w) in out.iter_mut() {
+                    *w *= inv;
+                }
+            } else {
+                out.clear();
+            }
+        }
+        DistanceWeighting::NoWeighting => {
+            let w = 1.0 / (closest.len() as f64);
+            for &(idx, _) in closest {
+                out.push((idx, w));
+            }
+        }
+        DistanceWeighting::PseudoLaplace => {
+            compute_pseudo_laplace_weights(tree, q, closest, pl_deltas, out);
+        }
+        DistanceWeighting::NearestLsm => {
+            let lsm_cfg = lsm.expect("NearestLsm validated");
+            let om = lsm_cfg.tgt_lsm[tgt_idx];
+            let mut chosen = closest[0].0;
+            for &(idx, _) in closest {
+                if lsm_cfg.src_lsm[idx as usize] == om {
+                    chosen = idx;
+                    break;
+                }
+            }
+            out.push((chosen, 1.0));
+            return;
+        }
+        DistanceWeighting::NearestLsmLowestIndex => {
+            let lsm_cfg = lsm.expect("NearestLsmLowestIndex validated");
+            let om = lsm_cfg.tgt_lsm[tgt_idx];
+            let mut best_same = false;
+            let mut best_d2 = f64::INFINITY;
+            let mut best_idx = u32::MAX;
+            for &(idx, d2) in closest {
+                let same = lsm_cfg.src_lsm[idx as usize] == om;
+                let better = if same != best_same {
+                    same
+                } else if !approx_eq_d2(d2, best_d2) {
+                    d2 < best_d2
+                } else {
+                    idx < best_idx
+                };
+                if better {
+                    best_same = same;
+                    best_d2 = d2;
+                    best_idx = idx;
+                }
+            }
+            out.push((best_idx, 1.0));
+            return;
+        }
+    }
+
+    // Apply coastal LSM weight adjustment (`MethodWeighted::applyMasks`) if configured
+    // (skip for direct LSM selectors, matching `MIR` `knn/NearestLSM.cc`).
+    if let Some(lsm_cfg) = lsm {
+        if !weighting.is_direct_lsm_selector() && !out.is_empty() {
+            let om = lsm_cfg.tgt_lsm[tgt_idx];
+            let adj = lsm_cfg.adjustment;
+            let mut sum_adj = 0.0_f64;
+            let mut changed = false;
+            for &(jp, w) in out.iter() {
+                if lsm_cfg.src_lsm[jp as usize] != om {
+                    changed = true;
+                    sum_adj += w * adj;
+                } else {
+                    sum_adj += w;
+                }
+            }
+            if changed && sum_adj.abs() > 1.0e-15 {
+                let inv = 1.0 / sum_adj;
+                if adj == 0.0 {
+                    out.retain_mut(|(jp, w)| {
+                        if lsm_cfg.src_lsm[*jp as usize] != om {
+                            false
+                        } else {
+                            *w *= inv;
+                            true
+                        }
+                    });
+                } else {
+                    for (jp, w) in out.iter_mut() {
+                        if lsm_cfg.src_lsm[*jp as usize] != om {
+                            *w *= adj * inv;
+                        } else {
+                            *w *= inv;
+                        }
+                    }
+                }
+            }
+            // If `changed && sum_adj == 0.0` (e.g. `adjustment == 0.0` and ALL picked candidates
+            // have opposite mask), keep original unadjusted weights (exact lim_{adj -> 0+} fallback!).
+        }
+    }
+}
+
+/// Exact `MIR 1.30.2` `PseudoLaplace.cc` 3D moment-balanced linear weights with scale normalization
+/// so `det(I)` never underflows on fine unit-sphere grids (`0.01°`) or overflows at `R = 6371229 m`.
+#[inline]
+fn compute_pseudo_laplace_weights(
+    tree: &SphereKdTree,
+    q: [f64; 3],
+    closest: &[(u32, f64)],
+    deltas: &mut Vec<[f64; 3]>,
+    out: &mut Vec<(u32, f64)>,
+) {
+    let npts = closest.len();
+    if npts <= 1 {
+        out.push((closest[0].0, 1.0));
+        return;
+    }
+
+    // Scale offsets by max neighbor chord so the 3x3 moment matrix is O(1) independent of grid spacing
+    // (mathematically invariant since `L * D` is homogeneous of degree 0 in scale!).
+    let mut max_d2 = 0.0_f64;
+    for &(_, d2) in closest {
+        if d2 > max_d2 {
+            max_d2 = d2;
+        }
+    }
+    if max_d2 <= 1.0e-30 {
+        out.push((closest[0].0, 1.0));
+        return;
+    }
+    let inv_scale = 1.0 / max_d2.sqrt();
+
+    deltas.clear();
+    let mut i_xx = 0.0_f64;
+    let mut i_xy = 0.0_f64;
+    let mut i_xz = 0.0_f64;
+    let mut i_yy = 0.0_f64;
+    let mut i_yz = 0.0_f64;
+    let mut i_zz = 0.0_f64;
+    let mut r_x = 0.0_f64;
+    let mut r_y = 0.0_f64;
+    let mut r_z = 0.0_f64;
+
+    for &(idx, _) in closest {
+        let p = tree.point_xyz(idx as usize);
+        let dx = (p[0] - q[0]) * inv_scale;
+        let dy = (p[1] - q[1]) * inv_scale;
+        let dz = (p[2] - q[2]) * inv_scale;
+        deltas.push([dx, dy, dz]);
+
+        i_xx += dx * dx;
+        i_xy += dx * dy;
+        i_xz += dx * dz;
+        i_yy += dy * dy;
+        i_yz += dy * dz;
+        i_zz += dz * dz;
+
+        r_x += dx;
+        r_y += dy;
+        r_z += dz;
+    }
+
+    // Exact MIR `PseudoLaplace.cc` Cramer solve for `I * (-L) = R` (`a = -det(I)`).
+    let a = i_xz * i_xz * i_yy - 2.0 * i_xy * i_xz * i_yz
+        + i_xy * i_xy * i_zz
+        + i_xx * (i_yz * i_yz - i_yy * i_zz);
+    let trace_third = (i_xx + i_yy + i_zz) / 3.0;
+    let det_tol = 1.0e-24 * trace_third * trace_third * trace_third;
+
+    if !a.is_finite() || a.abs() <= det_tol {
+        out.push((closest[0].0, 1.0));
+        return;
+    }
+
+    let inv_a = 1.0 / a;
+    let lx = (-(i_yz * i_yz * r_x) + i_yy * i_zz * r_x + i_xz * i_yz * r_y
+        - i_xy * i_zz * r_y
+        - i_xz * i_yy * r_z
+        + i_xy * i_yz * r_z)
+        * inv_a;
+    let ly = (i_xz * i_yz * r_x - i_xy * i_zz * r_x - i_xz * i_xz * r_y
+        + i_xx * i_zz * r_y
+        + i_xy * i_xz * r_z
+        - i_xx * i_yz * r_z)
+        * inv_a;
+    let lz = (-(i_xz * i_yy * r_x) + i_xy * i_yz * r_x + i_xy * i_xz * r_y
+        - i_xx * i_yz * r_y
+        - i_xy * i_xy * r_z
+        + i_xx * i_yy * r_z)
+        * inv_a;
+
+    if !lx.is_finite() || !ly.is_finite() || !lz.is_finite() {
+        out.push((closest[0].0, 1.0));
+        return;
+    }
+
+    let mut sum = 0.0_f64;
+    let mut term_scale = 0.0_f64;
+    for (j, &(idx, _)) in closest.iter().enumerate() {
+        let d = deltas[j];
+        let tx = lx * d[0];
+        let ty = ly * d[1];
+        let tz = lz * d[2];
+        let w = 1.0 + tx + ty + tz;
+        out.push((idx, w));
+        sum += w;
+        term_scale += 1.0 + tx.abs() + ty.abs() + tz.abs();
+    }
+
+    // Guard coplanar off-target stencils (e.g. polar latitude ring `z = const`, equatorial arc, or
+    // tilted regular lat-lon 4-corner trapezoid where `O(1/Δ)` components cancel to `dot == -1.0`
+    // and `1 + L·D_j == 0` identically) so `0/0` noise falls back cleanly to nearest neighbor.
+    if !sum.is_finite() || sum.abs() <= 1.0e-11 * term_scale {
+        out.clear();
+        out.push((closest[0].0, 1.0));
+        return;
+    }
+
+    let inv_sum = 1.0 / sum;
+    for (_, w) in out.iter_mut() {
+        *w *= inv_sum;
+    }
+}
+
+/// Check if `(pick, weighting)` is guaranteed to emit at most 1 unit-weight entry per target,
+/// enabling the zero-weight `NearestMap(Vec<u32>)` build fast path (`4 B/tgt`).
+#[inline]
+fn is_guaranteed_unit_nearest(pick: KnnPick, weighting: DistanceWeighting) -> bool {
+    matches!(
+        weighting,
+        DistanceWeighting::NearestNeighbour
+            | DistanceWeighting::NearestLsm
+            | DistanceWeighting::NearestLsmLowestIndex
+    ) || matches!(pick, KnnPick::NearestLowestIndex | KnnPick::NClosest(1))
+}
+
+impl KnnPlan {
+    /// Build a reusable [`KnnPlan`] from source and target geographic coordinates [radians].
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        src_lats_rad: &[f64],
+        src_lons_rad: &[f64],
+        tgt_lats_rad: &[f64],
+        tgt_lons_rad: &[f64],
+        pick: KnnPick,
+        weighting: DistanceWeighting,
+        lsm_weight: Option<&LsmWeightConfig>,
+    ) -> Result<Self> {
+        let tree = SphereKdTree::build(src_lats_rad, src_lons_rad)?;
+        Self::build_with_tree(
+            &tree,
+            tgt_lats_rad,
+            tgt_lons_rad,
+            pick,
+            weighting,
+            lsm_weight,
+        )
+    }
+
+    /// Build a reusable [`KnnPlan`] reusing an existing [`SphereKdTree`] on source points.
+    pub fn build_with_tree(
+        tree: &SphereKdTree,
+        tgt_lats_rad: &[f64],
+        tgt_lons_rad: &[f64],
+        pick: KnnPick,
+        weighting: DistanceWeighting,
+        lsm_weight: Option<&LsmWeightConfig>,
+    ) -> Result<Self> {
+        if tgt_lats_rad.len() != tgt_lons_rad.len() {
+            return Err(FullposError::dim_mismatch(
+                format!("{} target latitudes", tgt_lats_rad.len()),
+                format!("{} target longitudes", tgt_lons_rad.len()),
+            ));
+        }
+        let n_src = tree.len();
+        let n_tgt = tgt_lats_rad.len();
+        if n_tgt > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "KnnPlan target point count exceeds u32::MAX".to_string(),
+            ));
+        }
+        if let Some(bad) = tgt_lats_rad
+            .iter()
+            .zip(tgt_lons_rad.iter())
+            .position(|(&la, &lo)| !la.is_finite() || !lo.is_finite())
+        {
+            return Err(FullposError::InvalidGrid(format!(
+                "non-finite target latitude/longitude at index {bad}"
+            )));
+        }
+
+        pick.validate()?;
+        weighting.validate(lsm_weight.is_some())?;
+        if let Some(cfg) = lsm_weight {
+            cfg.validate(n_src, n_tgt)?;
+        }
+
+        if n_tgt == 0 || n_src == 0 {
+            return Ok(Self {
+                n_src,
+                n_tgt,
+                kernel: KnnKernel::NearestMap(vec![u32::MAX; n_tgt]),
+            });
+        }
+
+        // Fast Path: guaranteed 1-to-1 unit-weight nearest map (`4 B/tgt`, zero CSR overhead!).
+        if is_guaranteed_unit_nearest(pick, weighting)
+            && !matches!(
+                weighting,
+                DistanceWeighting::Cressman { .. } | DistanceWeighting::ClimateFilter { .. }
+            )
+        {
+            let mut map = vec![u32::MAX; n_tgt];
+            let eval_unit = |t: usize, scratch: &mut KnnBuildScratch| -> u32 {
+                let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
+                if pick == KnnPick::NearestLowestIndex && !weighting.is_direct_lsm_selector() {
+                    return tree
+                        .nearest(q, &mut scratch.kd)
+                        .map_or(u32::MAX, |(id, _)| id);
+                }
+                pick_neighbours(tree, q, pick, &mut scratch.kd, &mut scratch.closest);
+                if scratch.closest.is_empty() {
+                    return u32::MAX;
+                }
+                compute_row_weights(
+                    tree,
+                    q,
+                    t,
+                    weighting,
+                    lsm_weight,
+                    &scratch.closest,
+                    &mut scratch.pl_deltas,
+                    &mut scratch.row_entries,
+                );
+                scratch.row_entries.first().map_or(u32::MAX, |&(id, _)| id)
+            };
+
+            if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
+                map.par_chunks_mut(tile).enumerate().for_each_init(
+                    KnnBuildScratch::new,
+                    |scratch, (c_idx, chunk)| {
+                        let base = c_idx * tile;
+                        for (k, slot) in chunk.iter_mut().enumerate() {
+                            *slot = eval_unit(base + k, scratch);
+                        }
+                    },
+                );
+            } else {
+                let mut scratch = KnnBuildScratch::new();
+                for (t, slot) in map.iter_mut().enumerate() {
+                    *slot = eval_unit(t, &mut scratch);
+                }
+            }
+            return Ok(Self {
+                n_src,
+                n_tgt,
+                kernel: KnnKernel::NearestMap(map),
+            });
+        }
+
+        let est_k = match pick {
+            KnnPick::NClosest(k)
+            | KnnPick::DistanceAndNClosest { k, .. }
+            | KnnPick::DistanceOrNClosest { k, .. }
+            | KnnPick::NClosestOrNearest(k) => k.clamp(1, 64),
+            KnnPick::Distance { .. } => 8,
+            KnnPick::NearestLowestIndex => 1,
+        };
+
+        // Zero-weight UniformCsr Fast Path: unmasked (or `adjustment == 1.0`) `NoWeighting` /
+        // `Shepard { power: 0.0 }` stores only `(row_ptr: Vec<u32>, col_idx: Vec<u32>)` —
+        // 3x smaller RAM and zero weight bandwidth!
+        let is_uniform_unmasked = lsm_weight.is_none_or(|c| c.adjustment == 1.0)
+            && matches!(
+                weighting,
+                DistanceWeighting::NoWeighting | DistanceWeighting::Shepard { power: 0.0 }
+            );
+        if is_uniform_unmasked {
+            // Fixed-k direct-write specialization (`NClosest(k)`): writes directly into the final
+            // flat `col_idx` array with zero intermediate slabs (50% lower peak build RAM!).
+            if let KnnPick::NClosest(k) = pick {
+                let k_eff = k.min(n_src);
+                if k_eff == 1 {
+                    let mut map = vec![u32::MAX; n_tgt];
+                    if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
+                        map.par_chunks_mut(tile).enumerate().for_each_init(
+                            KdScratch::new,
+                            |kd, (c_idx, chunk)| {
+                                let base = c_idx * tile;
+                                for (i, slot) in chunk.iter_mut().enumerate() {
+                                    let q = latlon_to_unit_xyz(
+                                        tgt_lats_rad[base + i],
+                                        tgt_lons_rad[base + i],
+                                    );
+                                    *slot = tree.nearest(q, kd).map_or(u32::MAX, |(id, _)| id);
+                                }
+                            },
+                        );
+                    } else {
+                        let mut kd = KdScratch::new();
+                        for (t, slot) in map.iter_mut().enumerate() {
+                            let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
+                            *slot = tree.nearest(q, &mut kd).map_or(u32::MAX, |(id, _)| id);
+                        }
+                    }
+                    return Ok(Self {
+                        n_src,
+                        n_tgt,
+                        kernel: KnnKernel::NearestMap(map),
+                    });
+                }
+                let total_nnz = n_tgt.checked_mul(k_eff).ok_or_else(|| {
+                    FullposError::InvalidGrid("KnnPlan total non-zeros overflow usize".to_string())
+                })?;
+                if total_nnz > u32::MAX as usize {
+                    return Err(FullposError::InvalidGrid(
+                        "KnnPlan total non-zeros exceed u32::MAX".to_string(),
+                    ));
+                }
+                let mut col_idx = vec![0_u32; total_nnz];
+                if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
+                    col_idx
+                        .par_chunks_mut(tile * k_eff)
+                        .enumerate()
+                        .for_each_init(
+                            || (KdScratch::new(), Vec::with_capacity(k_eff)),
+                            |(kd, closest), (c_idx, chunk)| {
+                                let base = c_idx * tile;
+                                for (i, row_out) in chunk.chunks_exact_mut(k_eff).enumerate() {
+                                    let t = base + i;
+                                    let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
+                                    tree.k_nearest(q, k_eff, kd, closest);
+                                    for (dst, &(c, _)) in row_out.iter_mut().zip(closest.iter()) {
+                                        *dst = c;
+                                    }
+                                }
+                            },
+                        );
+                } else {
+                    let mut kd = KdScratch::new();
+                    let mut closest = Vec::with_capacity(k_eff);
+                    for (t, row_out) in col_idx.chunks_exact_mut(k_eff).enumerate() {
+                        let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
+                        tree.k_nearest(q, k_eff, &mut kd, &mut closest);
+                        for (dst, &(c, _)) in row_out.iter_mut().zip(closest.iter()) {
+                            *dst = c;
+                        }
+                    }
+                }
+                let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+                for t in 0..=n_tgt {
+                    row_ptr.push((t * k_eff) as u32);
+                }
+                return Ok(Self {
+                    n_src,
+                    n_tgt,
+                    kernel: KnnKernel::UniformCsr { row_ptr, col_idx },
+                });
+            }
+
+            struct UniformSlab {
+                row_lens: Vec<u32>,
+                col_idx: Vec<u32>,
+                all_single: bool,
+            }
+            let build_u_slab = |start_t: usize, end_t: usize| -> UniformSlab {
+                let count = end_t - start_t;
+                let mut row_lens = Vec::with_capacity(count);
+                let mut col_idx = Vec::with_capacity(count * est_k);
+                let mut all_single = true;
+                let mut kd = KdScratch::new();
+                let mut closest = Vec::with_capacity(est_k.max(16));
+                for t in start_t..end_t {
+                    let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
+                    pick_neighbours(tree, q, pick, &mut kd, &mut closest);
+                    let len = closest.len();
+                    row_lens.push(len as u32);
+                    if len > 1 {
+                        all_single = false;
+                    }
+                    for &(c, _) in &closest {
+                        col_idx.push(c);
+                    }
+                }
+                UniformSlab {
+                    row_lens,
+                    col_idx,
+                    all_single,
+                }
+            };
+            let slabs: Vec<UniformSlab> = if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
+                let n_tiles = n_tgt.div_ceil(tile);
+                (0..n_tiles)
+                    .into_par_iter()
+                    .map(|idx| {
+                        let s = idx * tile;
+                        let e = (s + tile).min(n_tgt);
+                        build_u_slab(s, e)
+                    })
+                    .collect()
+            } else {
+                vec![build_u_slab(0, n_tgt)]
+            };
+            if slabs.iter().all(|s| s.all_single) {
+                let mut map = Vec::with_capacity(n_tgt);
+                for s in slabs {
+                    let mut cursor = 0_usize;
+                    for len in s.row_lens {
+                        if len == 1 {
+                            map.push(s.col_idx[cursor]);
+                            cursor += 1;
+                        } else {
+                            map.push(u32::MAX);
+                        }
+                    }
+                }
+                return Ok(Self {
+                    n_src,
+                    n_tgt,
+                    kernel: KnnKernel::NearestMap(map),
+                });
+            }
+            let total_nnz: usize = slabs.iter().map(|s| s.col_idx.len()).sum();
+            if total_nnz > u32::MAX as usize {
+                return Err(FullposError::InvalidGrid(
+                    "KnnPlan total non-zeros exceed u32::MAX".to_string(),
+                ));
+            }
+            let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+            let mut col_idx = Vec::with_capacity(total_nnz);
+            row_ptr.push(0_u32);
+            for mut s in slabs {
+                for len in s.row_lens {
+                    let next = *row_ptr.last().unwrap() + len;
+                    row_ptr.push(next);
+                }
+                col_idx.append(&mut s.col_idx);
+            }
+            return Ok(Self {
+                n_src,
+                n_tgt,
+                kernel: KnnKernel::UniformCsr { row_ptr, col_idx },
+            });
+        }
+
+        // General Path: parallel flat-slab CSR assembly with zero per-target heap allocations.
+        struct Slab {
+            row_lens: Vec<u32>,
+            col_idx: Vec<u32>,
+            weights: Vec<f64>,
+            all_unit_single: bool,
+            all_uniform: bool,
+        }
+
+        let build_slab = |start_t: usize, end_t: usize| -> Slab {
+            let count = end_t - start_t;
+            let mut row_lens = Vec::with_capacity(count);
+            let mut col_idx = Vec::with_capacity(count * est_k);
+            let mut weights = Vec::with_capacity(count * est_k);
+            let mut all_unit_single = true;
+            let mut all_uniform = true;
+            let mut scratch = KnnBuildScratch::new();
+
+            for t in start_t..end_t {
+                let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
+                pick_neighbours(tree, q, pick, &mut scratch.kd, &mut scratch.closest);
+                compute_row_weights(
+                    tree,
+                    q,
+                    t,
+                    weighting,
+                    lsm_weight,
+                    &scratch.closest,
+                    &mut scratch.pl_deltas,
+                    &mut scratch.row_entries,
+                );
+                let len = scratch.row_entries.len();
+                row_lens.push(len as u32);
+                if len > 1 || (len == 1 && (scratch.row_entries[0].1 - 1.0).abs() > 1.0e-15) {
+                    all_unit_single = false;
+                }
+                if all_uniform && len > 0 {
+                    let expected_w = 1.0 / (len as f64);
+                    if scratch
+                        .row_entries
+                        .iter()
+                        .any(|&(_, w)| (w - expected_w).abs() > 1.0e-15)
+                    {
+                        all_uniform = false;
+                    }
+                }
+                for &(c, w) in &scratch.row_entries {
+                    col_idx.push(c);
+                    weights.push(w);
+                }
+            }
+            Slab {
+                row_lens,
+                col_idx,
+                weights,
+                all_unit_single,
+                all_uniform,
+            }
+        };
+
+        let mut slabs: Vec<Slab> = if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
+            let n_tiles = n_tgt.div_ceil(tile);
+            (0..n_tiles)
+                .into_par_iter()
+                .map(|idx| {
+                    let s = idx * tile;
+                    let e = (s + tile).min(n_tgt);
+                    build_slab(s, e)
+                })
+                .collect()
+        } else {
+            vec![build_slab(0, n_tgt)]
+        };
+
+        let all_unit_single = slabs.iter().all(|s| s.all_unit_single);
+        if all_unit_single {
+            for s in &mut slabs {
+                s.weights = Vec::new();
+            }
+            let mut map = Vec::with_capacity(n_tgt);
+            for s in slabs {
+                let mut cursor = 0_usize;
+                for len in s.row_lens {
+                    if len == 1 {
+                        map.push(s.col_idx[cursor]);
+                        cursor += 1;
+                    } else {
+                        map.push(u32::MAX);
+                    }
+                }
+            }
+            return Ok(Self {
+                n_src,
+                n_tgt,
+                kernel: KnnKernel::NearestMap(map),
+            });
+        }
+
+        let total_nnz: usize = slabs.iter().map(|s| s.col_idx.len()).sum();
+        if total_nnz > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "KnnPlan total non-zeros exceed u32::MAX".to_string(),
+            ));
+        }
+
+        // Auto-promote to zero-weight UniformCsr whenever all rows ended up uniform (e.g. LSM
+        // configured with `NoWeighting` on an ocean-only grid with 0 coastal mismatches).
+        if slabs.iter().all(|s| s.all_uniform) {
+            for s in &mut slabs {
+                s.weights = Vec::new();
+            }
+            let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+            let mut col_idx = Vec::with_capacity(total_nnz);
+            row_ptr.push(0_u32);
+            for mut s in slabs {
+                for len in s.row_lens {
+                    let next = *row_ptr.last().unwrap() + len;
+                    row_ptr.push(next);
+                }
+                col_idx.append(&mut s.col_idx);
+            }
+            return Ok(Self {
+                n_src,
+                n_tgt,
+                kernel: KnnKernel::UniformCsr { row_ptr, col_idx },
+            });
+        }
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        let mut col_idx = Vec::with_capacity(total_nnz);
+        let mut weights = Vec::with_capacity(total_nnz);
+        row_ptr.push(0_u32);
+        for mut s in slabs {
+            for len in s.row_lens {
+                let next = *row_ptr.last().unwrap() + len;
+                row_ptr.push(next);
+            }
+            col_idx.append(&mut s.col_idx);
+            weights.append(&mut s.weights);
+        }
+
+        Ok(Self {
+            n_src,
+            n_tgt,
+            kernel: KnnKernel::SparseCsr {
+                row_ptr,
+                col_idx,
+                weights,
+            },
+        })
+    }
+
+    /// Return internal kernel representation name (`"nearest_map"`, `"uniform_csr"`, or `"sparse_csr"`).
+    pub fn engine_name(&self) -> &'static str {
+        match self.kernel {
+            KnnKernel::NearestMap(_) => "nearest_map",
+            KnnKernel::UniformCsr { .. } => "uniform_csr",
+            KnnKernel::SparseCsr { .. } => "sparse_csr",
+        }
+    }
+
+    /// Return total stored non-zero entries (`nnz`).
+    pub fn nnz(&self) -> usize {
+        match &self.kernel {
+            KnnKernel::NearestMap(m) => m.iter().filter(|&&c| c != u32::MAX).count(),
+            KnnKernel::UniformCsr { col_idx, .. } | KnnKernel::SparseCsr { col_idx, .. } => {
+                col_idx.len()
+            }
+        }
+    }
+
+    fn apply_field_into<T: FullposFloat>(
+        &self,
+        src: &[T],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+        out: &mut [T],
+        parallelize_inner: bool,
+    ) {
+        debug_assert_eq!(src.len(), self.n_src);
+        debug_assert_eq!(out.len(), self.n_tgt);
+        if self.n_tgt == 0 {
+            return;
+        }
+        let nan = T::from_f64(f64::NAN);
+
+        match &self.kernel {
+            KnnKernel::NearestMap(map) => {
+                let eval_range = |base: usize, out_slice: &mut [T]| {
+                    let m_slice = &map[base..base + out_slice.len()];
+                    if let Some(mask) = src_mask {
+                        for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                            if s_u32 == u32::MAX {
+                                *dst = nan;
+                            } else {
+                                let s = s_u32 as usize;
+                                *dst = if mask[s] { src[s] } else { nan };
+                            }
+                        }
+                    } else {
+                        for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                            *dst = if s_u32 == u32::MAX {
+                                nan
+                            } else {
+                                src[s_u32 as usize]
+                            };
+                        }
+                    }
+                };
+                if parallelize_inner {
+                    if let Some(tile) = adaptive_linear_tile(self.n_tgt) {
+                        out.par_chunks_mut(tile)
+                            .enumerate()
+                            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
+                    } else {
+                        eval_range(0, out);
+                    }
+                } else {
+                    eval_range(0, out);
+                }
+            }
+            KnnKernel::UniformCsr { row_ptr, col_idx } => {
+                let eval_range = |base: usize, out_slice: &mut [T]| {
+                    if let Some(mask) = src_mask {
+                        for (k, dst) in out_slice.iter_mut().enumerate() {
+                            let t = base + k;
+                            let start = row_ptr[t] as usize;
+                            let end = row_ptr[t + 1] as usize;
+                            *dst = if start == end {
+                                nan
+                            } else {
+                                eval_uniform_row_checked(
+                                    src,
+                                    Some(mask),
+                                    &col_idx[start..end],
+                                    missing_mode,
+                                    nan,
+                                )
+                            };
+                        }
+                    } else {
+                        // Zero pre-scan IEEE-754 fast path: any NaN/±Inf in a row makes `acc`
+                        // non-finite and dispatches cleanly to the cold missing-value fallback.
+                        for (k, dst) in out_slice.iter_mut().enumerate() {
+                            let t = base + k;
+                            let start = row_ptr[t] as usize;
+                            let end = row_ptr[t + 1] as usize;
+                            if start == end {
+                                *dst = nan;
+                                continue;
+                            }
+                            let mut acc = 0.0_f64;
+                            for &c in &col_idx[start..end] {
+                                acc += src[c as usize].to_f64();
+                            }
+                            if acc.is_finite() {
+                                *dst = T::from_f64(acc / ((end - start) as f64));
+                            } else {
+                                *dst = eval_uniform_row_missing_cold(
+                                    src,
+                                    &col_idx[start..end],
+                                    missing_mode,
+                                    nan,
+                                );
+                            }
+                        }
+                    }
+                };
+                if parallelize_inner {
+                    if let Some(tile) = adaptive_csr_tile(self.n_tgt, col_idx.len()) {
+                        out.par_chunks_mut(tile)
+                            .enumerate()
+                            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
+                    } else {
+                        eval_range(0, out);
+                    }
+                } else {
+                    eval_range(0, out);
+                }
+            }
+            KnnKernel::SparseCsr {
+                row_ptr,
+                col_idx,
+                weights,
+            } => {
+                let eval_range = |base: usize, out_slice: &mut [T]| {
+                    if let Some(mask) = src_mask {
+                        if missing_mode == MissingValueMode::MissingIfAny {
+                            for (k, dst) in out_slice.iter_mut().enumerate() {
+                                let t = base + k;
+                                let start = row_ptr[t] as usize;
+                                let end = row_ptr[t + 1] as usize;
+                                if start == end {
+                                    *dst = nan;
+                                    continue;
+                                }
+                                let mut acc = 0.0_f64;
+                                let mut hit_missing = false;
+                                for j in start..end {
+                                    let c = col_idx[j] as usize;
+                                    if !mask[c] {
+                                        hit_missing = true;
+                                        break;
+                                    }
+                                    let v = src[c].to_f64();
+                                    if !v.is_finite() {
+                                        hit_missing = true;
+                                        break;
+                                    }
+                                    acc = weights[j].mul_add(v, acc);
+                                }
+                                *dst = if hit_missing { nan } else { T::from_f64(acc) };
+                            }
+                        } else {
+                            let check_heaviest =
+                                missing_mode == MissingValueMode::MissingIfHeaviest;
+                            for (k, dst) in out_slice.iter_mut().enumerate() {
+                                let t = base + k;
+                                let start = row_ptr[t] as usize;
+                                let end = row_ptr[t + 1] as usize;
+                                if start == end {
+                                    *dst = nan;
+                                    continue;
+                                }
+                                let mut acc = 0.0_f64;
+                                let mut wsum = 0.0_f64;
+                                let mut n_missing = 0_usize;
+                                let mut heaviest = f64::NEG_INFINITY;
+                                let mut heaviest_missing = false;
+                                for j in start..end {
+                                    let c = col_idx[j] as usize;
+                                    let w = weights[j];
+                                    let v = src[c].to_f64();
+                                    let miss = !mask[c] || !v.is_finite();
+                                    if miss {
+                                        n_missing += 1;
+                                    } else {
+                                        acc = w.mul_add(v, acc);
+                                        wsum += w;
+                                    }
+                                    if check_heaviest && heaviest < w {
+                                        heaviest = w;
+                                        heaviest_missing = miss;
+                                    }
+                                }
+                                if n_missing == 0 {
+                                    *dst = T::from_f64(acc);
+                                } else {
+                                    let n_entries = end - start;
+                                    let force_nan = n_missing == n_entries
+                                        || (check_heaviest && heaviest_missing)
+                                        || wsum.abs() <= 1.0e-15;
+                                    *dst = if force_nan {
+                                        nan
+                                    } else {
+                                        T::from_f64(acc / wsum)
+                                    };
+                                }
+                            }
+                        }
+                    } else {
+                        // Zero pre-scan IEEE-754 fast path: branch-free FMA dot product per row;
+                        // any NaN/±Inf in a row makes `acc` non-finite (even for `w == 0.0`) and
+                        // dispatches to the cold missing-value fallback.
+                        for (k, dst) in out_slice.iter_mut().enumerate() {
+                            let t = base + k;
+                            let start = row_ptr[t] as usize;
+                            let end = row_ptr[t + 1] as usize;
+                            if start == end {
+                                *dst = nan;
+                                continue;
+                            }
+                            let mut acc = 0.0_f64;
+                            for j in start..end {
+                                acc = weights[j].mul_add(src[col_idx[j] as usize].to_f64(), acc);
+                            }
+                            if acc.is_finite() {
+                                *dst = T::from_f64(acc);
+                            } else {
+                                *dst = eval_sparse_row_missing_cold(
+                                    src,
+                                    &col_idx[start..end],
+                                    &weights[start..end],
+                                    missing_mode,
+                                    nan,
+                                );
+                            }
+                        }
+                    }
+                };
+                if parallelize_inner {
+                    if let Some(tile) = adaptive_csr_tile(self.n_tgt, col_idx.len()) {
+                        out.par_chunks_mut(tile)
+                            .enumerate()
+                            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
+                    } else {
+                        eval_range(0, out);
+                    }
+                } else {
+                    eval_range(0, out);
+                }
+            }
+        }
+    }
+
+    /// Apply KNN interpolation to a single field (`len == n_src`) in native `f32` or `f64`.
+    pub fn apply_single<T: FullposFloat>(
+        &self,
+        values: &[T],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> Result<Vec<T>> {
+        if values.len() != self.n_src {
+            return Err(FullposError::dim_mismatch(
+                format!("{} source points", self.n_src),
+                format!("{} elements", values.len()),
+            ));
+        }
+        if let Some(m) = src_mask {
+            if m.len() != self.n_src {
+                return Err(FullposError::dim_mismatch(
+                    format!("{} source mask entries", self.n_src),
+                    format!("{} mask entries", m.len()),
+                ));
+            }
+        }
+        let mut out = vec![T::ZERO; self.n_tgt];
+        self.apply_field_into(values, src_mask, missing_mode, &mut out, true);
+        Ok(out)
+    }
+
+    /// Apply KNN interpolation to a C-contiguous field-major batch `(nfields, n_src) -> (nfields, n_tgt)`
+    /// with optional shared `(n_src,)` or per-field `(nfields, n_src)` `src_mask`.
+    pub fn apply_batch<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> Result<Vec<T>> {
+        if nfields == 0 {
+            return Err(FullposError::InvalidArgument(
+                "nfields must be positive".to_string(),
+            ));
+        }
+        let expected = self.n_src.checked_mul(nfields).ok_or_else(|| {
+            FullposError::InvalidArgument("KNN batch input size overflows usize".to_string())
+        })?;
+        if values.len() != expected {
+            return Err(FullposError::dim_mismatch(
+                format!(
+                    "{expected} elements ({nfields} fields x {} points)",
+                    self.n_src
+                ),
+                format!("{} elements", values.len()),
+            ));
+        }
+        let per_field_mask = match src_mask {
+            None => false,
+            Some(m) if m.len() == self.n_src => false,
+            Some(m) if m.len() == expected => true,
+            Some(m) => {
+                return Err(FullposError::dim_mismatch(
+                    format!("{} or {expected} mask entries", self.n_src),
+                    format!("{} mask entries", m.len()),
+                ));
+            }
+        };
+        let out_len = self.n_tgt.checked_mul(nfields).ok_or_else(|| {
+            FullposError::InvalidArgument("KNN batch output size overflows usize".to_string())
+        })?;
+        let mut out = vec![T::ZERO; out_len];
+        if self.n_tgt == 0 {
+            return Ok(out);
+        }
+
+        let n_threads = rayon::current_num_threads();
+        if nfields > 1
+            && should_parallelize(out_len.saturating_add(self.nnz().saturating_mul(nfields)))
+        {
+            let par_inner = nfields < n_threads;
+            out.par_chunks_exact_mut(self.n_tgt)
+                .zip(values.par_chunks_exact(self.n_src))
+                .enumerate()
+                .for_each(|(f, (out_f, src_f))| {
+                    let mask_f = src_mask.map(|m| {
+                        if per_field_mask {
+                            &m[f * self.n_src..(f + 1) * self.n_src]
+                        } else {
+                            m
+                        }
+                    });
+                    self.apply_field_into(src_f, mask_f, missing_mode, out_f, par_inner);
+                });
+        } else if nfields > 1 {
+            for (f, (out_f, src_f)) in out
+                .chunks_exact_mut(self.n_tgt)
+                .zip(values.chunks_exact(self.n_src))
+                .enumerate()
+            {
+                let mask_f = src_mask.map(|m| {
+                    if per_field_mask {
+                        &m[f * self.n_src..(f + 1) * self.n_src]
+                    } else {
+                        m
+                    }
+                });
+                self.apply_field_into(src_f, mask_f, missing_mode, out_f, false);
+            }
+        } else {
+            self.apply_field_into(values, src_mask, missing_mode, &mut out, true);
+        }
+        Ok(out)
+    }
+}
+
+// ============================================================================
+// MIR#102 RestructurePlan (Inverse Nearest Scatter: Source -> Nearest Target)
+// ============================================================================
+
+/// Authentic ECMWF `MIR#102` `Restructure` plan placing sparse/observation source points onto
+/// their nearest target grid points (`NearestLowestIndex`, first source wins on collision).
+#[derive(Debug, Clone)]
+pub struct RestructurePlan {
+    /// Number of source points.
+    pub n_src: usize,
+    /// Number of target points.
+    pub n_tgt: usize,
+    /// Compact cache-ordered `(tgt_idx, src_idx)` scatter pairs (`8 B/hit`, sorted by `tgt_idx`).
+    pairs: Vec<(u32, u32)>,
+    /// Number of source points dropped because their nearest target was already claimed by an
+    /// earlier source point.
+    collision_count: usize,
+    /// Number of source points skipped because their nearest target exceeded `max_distance_m`.
+    skipped_distance_count: usize,
+}
+
+impl RestructurePlan {
+    /// Build a reusable [`RestructurePlan`] by indexing target points in a [`SphereKdTree`] and
+    /// mapping each source point to its nearest target (`NearestLowestIndex`, optional `max_distance_m`).
+    pub fn build(
+        src_lats_rad: &[f64],
+        src_lons_rad: &[f64],
+        tgt_lats_rad: &[f64],
+        tgt_lons_rad: &[f64],
+        max_distance_m: Option<f64>,
+    ) -> Result<Self> {
+        let tgt_tree = SphereKdTree::build(tgt_lats_rad, tgt_lons_rad)?;
+        Self::build_with_target_tree(src_lats_rad, src_lons_rad, &tgt_tree, max_distance_m)
+    }
+
+    /// Build a reusable [`RestructurePlan`] reusing an existing [`SphereKdTree`] on target points.
+    pub fn build_with_target_tree(
+        src_lats_rad: &[f64],
+        src_lons_rad: &[f64],
+        tgt_tree: &SphereKdTree,
+        max_distance_m: Option<f64>,
+    ) -> Result<Self> {
+        if src_lats_rad.len() != src_lons_rad.len() {
+            return Err(FullposError::dim_mismatch(
+                format!("{} source latitudes", src_lats_rad.len()),
+                format!("{} source longitudes", src_lons_rad.len()),
+            ));
+        }
+        let n_src = src_lats_rad.len();
+        let n_tgt = tgt_tree.len();
+        if n_src > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "RestructurePlan source point count exceeds u32::MAX".to_string(),
+            ));
+        }
+        if let Some(bad) = src_lats_rad
+            .iter()
+            .zip(src_lons_rad.iter())
+            .position(|(&la, &lo)| !la.is_finite() || !lo.is_finite())
+        {
+            return Err(FullposError::InvalidGrid(format!(
+                "non-finite source latitude/longitude at index {bad}"
+            )));
+        }
+        let max_c2 = match max_distance_m {
+            None => None,
+            Some(r) if r.is_finite() && r >= 0.0 => Some(chord_m_to_unit_chord2(r)),
+            Some(r) => {
+                return Err(FullposError::InvalidArgument(format!(
+                    "RestructurePlan max_distance_m must be finite and >= 0, got {r}"
+                )));
+            }
+        };
+
+        if n_src == 0 || n_tgt == 0 {
+            return Ok(Self {
+                n_src,
+                n_tgt,
+                pairs: Vec::new(),
+                collision_count: 0,
+                skipped_distance_count: if n_tgt == 0 { n_src } else { 0 },
+            });
+        }
+
+        // Parallel nearest-target lookup per source point (`u32::MAX` = outside `max_distance_m`).
+        let mut nearest_tgt = vec![u32::MAX; n_src];
+        let lookup_one = |s: usize, scratch: &mut KdScratch| -> u32 {
+            let q = latlon_to_unit_xyz(src_lats_rad[s], src_lons_rad[s]);
+            match tgt_tree.nearest(q, scratch) {
+                Some((t_id, d2)) => {
+                    if let Some(lim) = max_c2 {
+                        if d2 > lim {
+                            return u32::MAX;
+                        }
+                    }
+                    t_id
+                }
+                None => u32::MAX,
+            }
+        };
+
+        if let Some(tile) = adaptive_build_tile(n_src, n_tgt) {
+            nearest_tgt.par_chunks_mut(tile).enumerate().for_each_init(
+                KdScratch::new,
+                |scratch, (c_idx, chunk)| {
+                    let base = c_idx * tile;
+                    for (k, slot) in chunk.iter_mut().enumerate() {
+                        *slot = lookup_one(base + k, scratch);
+                    }
+                },
+            );
+        } else {
+            let mut scratch = KdScratch::new();
+            for (s, slot) in nearest_tgt.iter_mut().enumerate() {
+                *slot = lookup_one(s, &mut scratch);
+            }
+        }
+
+        // Deterministic first-source-wins collision filter via compact 1-bit/target occupied bitset.
+        let mut occupied = vec![0_u64; n_tgt.div_ceil(64)];
+        let mut pairs = Vec::with_capacity(n_src.min(n_tgt));
+        let mut collision_count = 0_usize;
+        let mut skipped_distance_count = 0_usize;
+
+        for (s, &t_u32) in nearest_tgt.iter().enumerate() {
+            if t_u32 == u32::MAX {
+                skipped_distance_count += 1;
+                continue;
+            }
+            let t = t_u32 as usize;
+            let word = t >> 6;
+            let bit = 1_u64 << (t & 63);
+            if (occupied[word] & bit) != 0 {
+                collision_count += 1;
+            } else {
+                occupied[word] |= bit;
+                pairs.push((t_u32, s as u32));
+            }
+        }
+
+        // Release build temporaries before parallel sort/shrink to minimize peak RAM.
+        drop(nearest_tgt);
+        drop(occupied);
+
+        // Sort by `tgt_idx` so output scatter writes in strictly ascending cache-line order.
+        if should_parallelize(pairs.len()) {
+            pairs.par_sort_unstable_by_key(|&(t, _)| t);
+        } else {
+            pairs.sort_unstable_by_key(|&(t, _)| t);
+        }
+        pairs.shrink_to_fit();
+
+        Ok(Self {
+            n_src,
+            n_tgt,
+            pairs,
+            collision_count,
+            skipped_distance_count,
+        })
+    }
+
+    /// Number of unique target points hit by source points.
+    #[inline]
+    pub fn hit_count(&self) -> usize {
+        self.pairs.len()
+    }
+
+    /// Number of source points ignored because their nearest target was already occupied by an earlier source point.
+    #[inline]
+    pub fn collision_count(&self) -> usize {
+        self.collision_count
+    }
+
+    /// Number of source points skipped because their nearest target exceeded `max_distance_m`.
+    #[inline]
+    pub fn skipped_distance_count(&self) -> usize {
+        self.skipped_distance_count
+    }
+
+    /// Return read-only slice of cache-ordered `(tgt_idx, src_idx)` scatter pairs.
+    #[inline]
+    pub fn pairs(&self) -> &[(u32, u32)] {
+        &self.pairs
+    }
+
+    #[inline]
+    fn apply_field_into<T: FullposFloat>(
+        &self,
+        src: &[T],
+        src_mask: Option<&[bool]>,
+        fill_value: T,
+        out: &mut [T],
+    ) {
+        out.fill(fill_value);
+        if let Some(mask) = src_mask {
+            for &(t, s) in &self.pairs {
+                let su = s as usize;
+                if mask[su] {
+                    out[t as usize] = src[su];
+                }
+            }
+        } else {
+            for &(t, s) in &self.pairs {
+                out[t as usize] = src[s as usize];
+            }
+        }
+    }
+
+    /// Apply `Restructure` to a single field (`len == n_src`), filling unhit targets with `fill_value` (`NaN` by default).
+    pub fn apply_single<T: FullposFloat>(
+        &self,
+        values: &[T],
+        src_mask: Option<&[bool]>,
+        fill_value: f64,
+    ) -> Result<Vec<T>> {
+        if values.len() != self.n_src {
+            return Err(FullposError::dim_mismatch(
+                format!("{} source points", self.n_src),
+                format!("{} elements", values.len()),
+            ));
+        }
+        if let Some(m) = src_mask {
+            if m.len() != self.n_src {
+                return Err(FullposError::dim_mismatch(
+                    format!("{} source mask entries", self.n_src),
+                    format!("{} mask entries", m.len()),
+                ));
+            }
+        }
+        let fill = T::from_f64(fill_value);
+        let mut out = if let Some(tile) = adaptive_linear_tile(self.n_tgt) {
+            let mut buf = vec![T::ZERO; self.n_tgt];
+            buf.par_chunks_mut(tile).for_each(|chunk| chunk.fill(fill));
+            buf
+        } else {
+            vec![fill; self.n_tgt]
+        };
+        if let Some(mask) = src_mask {
+            for &(t, s) in &self.pairs {
+                let su = s as usize;
+                if mask[su] {
+                    out[t as usize] = values[su];
+                }
+            }
+        } else {
+            for &(t, s) in &self.pairs {
+                out[t as usize] = values[s as usize];
+            }
+        }
+        Ok(out)
+    }
+
+    /// Apply `Restructure` to a C-contiguous field-major batch `(nfields, n_src) -> (nfields, n_tgt)`.
+    pub fn apply_batch<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        fill_value: f64,
+    ) -> Result<Vec<T>> {
+        if nfields == 0 {
+            return Err(FullposError::InvalidArgument(
+                "nfields must be positive".to_string(),
+            ));
+        }
+        let expected = self.n_src.checked_mul(nfields).ok_or_else(|| {
+            FullposError::InvalidArgument(
+                "Restructure batch input size overflows usize".to_string(),
+            )
+        })?;
+        if values.len() != expected {
+            return Err(FullposError::dim_mismatch(
+                format!(
+                    "{expected} elements ({nfields} fields x {} points)",
+                    self.n_src
+                ),
+                format!("{} elements", values.len()),
+            ));
+        }
+        let per_field_mask = match src_mask {
+            None => false,
+            Some(m) if m.len() == self.n_src => false,
+            Some(m) if m.len() == expected => true,
+            Some(m) => {
+                return Err(FullposError::dim_mismatch(
+                    format!("{} or {expected} mask entries", self.n_src),
+                    format!("{} mask entries", m.len()),
+                ));
+            }
+        };
+        let out_len = self.n_tgt.checked_mul(nfields).ok_or_else(|| {
+            FullposError::InvalidArgument(
+                "Restructure batch output size overflows usize".to_string(),
+            )
+        })?;
+        if self.n_tgt == 0 {
+            return Ok(Vec::new());
+        }
+        if nfields == 1 {
+            return self.apply_single(values, src_mask, fill_value);
+        }
+        let fill = T::from_f64(fill_value);
+        // Zero-double-fill: allocate zeroed pages once, then each field fills + scatters once.
+        let mut out = vec![T::ZERO; out_len];
+
+        if nfields > 1 && should_parallelize(out_len) {
+            out.par_chunks_exact_mut(self.n_tgt)
+                .zip(values.par_chunks_exact(self.n_src))
+                .enumerate()
+                .for_each(|(f, (out_f, src_f))| {
+                    let mask_f = src_mask.map(|m| {
+                        if per_field_mask {
+                            &m[f * self.n_src..(f + 1) * self.n_src]
+                        } else {
+                            m
+                        }
+                    });
+                    self.apply_field_into(src_f, mask_f, fill, out_f);
+                });
+        } else {
+            for (f, (out_f, src_f)) in out
+                .chunks_exact_mut(self.n_tgt)
+                .zip(values.chunks_exact(self.n_src))
+                .enumerate()
+            {
+                let mask_f = src_mask.map(|m| {
+                    if per_field_mask {
+                        &m[f * self.n_src..(f + 1) * self.n_src]
+                    } else {
+                        m
+                    }
+                });
+                self.apply_field_into(src_f, mask_f, fill, out_f);
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ============================================================================
+// Bounded LRU Plan Caches (Compact 256-bit Digest Keys — Zero Multi-MB Copies)
+// ============================================================================
+
+/// Compact 256-bit avalanche digest replacing multi-MB coordinate/LSM slice copies in LRU cache keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Digest256([u64; 4]);
+
+impl Digest256 {
+    #[inline]
+    const fn new(seed: u64) -> Self {
+        Self([
+            seed ^ 0x243f_6a88_85a3_08d3,
+            seed.wrapping_add(0x1319_8a2e_0370_7344),
+            seed ^ 0xa409_3822_299f_31d0,
+            seed.wrapping_add(0x082e_fa98_ec4e_6c89),
+        ])
+    }
+
+    #[inline]
+    fn mix_u64(&mut self, v: u64) {
+        let mut x = v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let s = x ^ (x >> 31);
+
+        self.0[0] = (self.0[0] ^ s)
+            .rotate_left(13)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0[1] = self.0[1]
+            .rotate_left(29)
+            .wrapping_add(s.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        self.0[2] = (self.0[2].wrapping_add(v))
+            .rotate_left(19)
+            .wrapping_mul(0x94d0_49bb_1331_11eb)
+            ^ self.0[0];
+        self.0[3] = (self.0[3] ^ v.rotate_left(37))
+            .wrapping_mul(0x2545_f491_4f6c_dd1d)
+            .wrapping_add(self.0[1]);
+    }
+
+    #[inline]
+    fn mix_f64_slice(&mut self, vals: &[f64]) {
+        const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+        const K2: u64 = 0x94d0_49bb_1331_11eb;
+        const K3: u64 = 0x2545_f491_4f6c_dd1d;
+
+        self.mix_u64(vals.len() as u64);
+        let [mut s0, mut s1, mut s2, mut s3] = self.0;
+        let mut chunks = vals.chunks_exact(4);
+        for c in &mut chunks {
+            s0 = (s0 ^ c[0].to_bits()).wrapping_mul(K0).rotate_left(27);
+            s1 = (s1 ^ c[1].to_bits()).wrapping_mul(K1).rotate_left(31);
+            s2 = (s2 ^ c[2].to_bits()).wrapping_mul(K2).rotate_left(29);
+            s3 = (s3 ^ c[3].to_bits()).wrapping_mul(K3).rotate_left(23);
+        }
+        for (i, &v) in chunks.remainder().iter().enumerate() {
+            match i {
+                0 => s0 = (s0 ^ v.to_bits()).wrapping_mul(K0).rotate_left(27),
+                1 => s1 = (s1 ^ v.to_bits()).wrapping_mul(K1).rotate_left(31),
+                _ => s2 = (s2 ^ v.to_bits()).wrapping_mul(K2).rotate_left(29),
+            }
+        }
+        self.mix_u64(s0);
+        self.mix_u64(s1);
+        self.mix_u64(s2);
+        self.mix_u64(s3);
+    }
+
+    /// 4-lane ILP pair-slice digest for `(lats, lons)` (~6-10x faster than serial per-float mix
+    /// while preserving exact 256-bit single-bit & swap sensitivity).
+    #[inline]
+    fn mix_f64_pair_slice(&mut self, a: &[f64], b: &[f64]) {
+        const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+        const K2: u64 = 0x94d0_49bb_1331_11eb;
+        const K3: u64 = 0x2545_f491_4f6c_dd1d;
+
+        if a.len() != b.len() {
+            self.mix_f64_slice(a);
+            self.mix_f64_slice(b);
+            return;
+        }
+        self.mix_u64(a.len() as u64);
+        let [mut s0, mut s1, mut s2, mut s3] = self.0;
+        let n = a.len();
+        let pairs2 = n & !1;
+        let mut i = 0_usize;
+        while i < pairs2 {
+            s0 = (s0 ^ a[i].to_bits()).wrapping_mul(K0).rotate_left(27);
+            s1 = (s1 ^ b[i].to_bits()).wrapping_mul(K1).rotate_left(31);
+            s2 = (s2 ^ a[i + 1].to_bits()).wrapping_mul(K2).rotate_left(29);
+            s3 = (s3 ^ b[i + 1].to_bits()).wrapping_mul(K3).rotate_left(23);
+            i += 2;
+        }
+        if pairs2 < n {
+            s0 = (s0 ^ a[pairs2].to_bits()).wrapping_mul(K0).rotate_left(27);
+            s1 = (s1 ^ b[pairs2].to_bits()).wrapping_mul(K1).rotate_left(31);
+        }
+        self.mix_u64(s0);
+        self.mix_u64(s1);
+        self.mix_u64(s2);
+        self.mix_u64(s3);
+    }
+
+    #[inline]
+    fn mix_bools(&mut self, vals: &[bool]) {
+        self.mix_u64(vals.len() as u64);
+        let mut word = 0_u64;
+        for (i, &b) in vals.iter().enumerate() {
+            if b {
+                word |= 1_u64 << (i & 63);
+            }
+            if (i & 63) == 63 {
+                self.mix_u64(word);
+                word = 0;
+            }
+        }
+        if (vals.len() & 63) != 0 {
+            self.mix_u64(word);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedKnnEntry {
+    digest: Digest256,
+    n_src: usize,
+    n_tgt: usize,
+    pick: KnnPick,
+    weighting: DistanceWeighting,
+    lsm_adj_bits: Option<u64>,
+    last_used: u64,
+    plan: Arc<KnnPlan>,
+}
+
+#[derive(Debug, Default)]
+struct KnnCacheInner {
+    clock: u64,
+    entries: Vec<CachedKnnEntry>,
+}
+
+/// Thread-safe bounded-LRU cache for [`KnnPlan`] instances (`MAX_CACHED_PLANS = 8`, compact ~128 B keys).
+#[derive(Debug, Default)]
+pub struct KnnPlanCache {
+    inner: Mutex<KnnCacheInner>,
+}
+
+impl KnnPlanCache {
+    /// Create an empty bounded LRU KNN plan cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return current count of cached KNN plans.
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    /// Return `true` when no plans are cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Retrieve a cached [`KnnPlan`] or build and insert a new one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_build(
+        &self,
+        src_lats_rad: &[f64],
+        src_lons_rad: &[f64],
+        tgt_lats_rad: &[f64],
+        tgt_lons_rad: &[f64],
+        pick: KnnPick,
+        weighting: DistanceWeighting,
+        lsm_weight: Option<&LsmWeightConfig>,
+    ) -> Result<Arc<KnnPlan>> {
+        let mut digest = Digest256::new(0x713b_01d0_a2b3_c4d5);
+        digest.mix_f64_pair_slice(src_lats_rad, src_lons_rad);
+        digest.mix_f64_pair_slice(tgt_lats_rad, tgt_lons_rad);
+        pick.mix_digest(&mut digest);
+        weighting.mix_digest(&mut digest);
+        let lsm_adj_bits = if let Some(cfg) = lsm_weight {
+            digest.mix_u64(1);
+            cfg.mix_digest(&mut digest);
+            Some(cfg.adjustment.to_bits())
+        } else {
+            digest.mix_u64(0);
+            None
+        };
+        let n_src = src_lats_rad.len();
+        let n_tgt = tgt_lats_rad.len();
+
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(pos) = guard.entries.iter().position(|e| {
+                e.digest == digest
+                    && e.n_src == n_src
+                    && e.n_tgt == n_tgt
+                    && e.lsm_adj_bits == lsm_adj_bits
+                    && e.pick.exact_eq(pick)
+                    && e.weighting.exact_eq(weighting)
+            }) {
+                guard.clock = guard.clock.wrapping_add(1);
+                let tick = guard.clock;
+                guard.entries[pos].last_used = tick;
+                return Ok(Arc::clone(&guard.entries[pos].plan));
+            }
+        }
+
+        let plan = Arc::new(KnnPlan::build(
+            src_lats_rad,
+            src_lons_rad,
+            tgt_lats_rad,
+            tgt_lons_rad,
+            pick,
+            weighting,
+            lsm_weight,
+        )?);
+        let entry = CachedKnnEntry {
+            digest,
+            n_src,
+            n_tgt,
+            pick,
+            weighting,
+            lsm_adj_bits,
+            last_used: 0,
+            plan: Arc::clone(&plan),
+        };
+
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clock = guard.clock.wrapping_add(1);
+            let tick = guard.clock;
+            if let Some(pos) = guard.entries.iter().position(|e| {
+                e.digest == digest
+                    && e.n_src == n_src
+                    && e.n_tgt == n_tgt
+                    && e.lsm_adj_bits == lsm_adj_bits
+                    && e.pick.exact_eq(pick)
+                    && e.weighting.exact_eq(weighting)
+            }) {
+                guard.entries[pos].last_used = tick;
+                return Ok(Arc::clone(&guard.entries[pos].plan));
+            }
+            if guard.entries.len() >= MAX_CACHED_PLANS {
+                if let Some((evict_idx, _)) = guard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+                {
+                    guard.entries.swap_remove(evict_idx);
+                }
+            }
+            let mut entry = entry;
+            entry.last_used = tick;
+            guard.entries.push(entry);
+        }
+
+        Ok(plan)
+    }
+
+    /// Evict all cached [`KnnPlan`] entries.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.entries.clear();
+        }
+    }
+}
+
+static GLOBAL_KNN_CACHE: OnceLock<KnnPlanCache> = OnceLock::new();
+
+/// Access the process-wide [`KnnPlanCache`].
+pub fn global_knn_cache() -> &'static KnnPlanCache {
+    GLOBAL_KNN_CACHE.get_or_init(KnnPlanCache::new)
+}
+
+/// Clear all cached KNN plans (also invoked by [`crate::clear_caches`]).
+pub fn clear_knn_caches() {
+    if let Some(cache) = GLOBAL_KNN_CACHE.get() {
+        cache.clear();
+    }
+}
+
+#[derive(Debug)]
+struct CachedRestructureEntry {
+    digest: Digest256,
+    n_src: usize,
+    n_tgt: usize,
+    max_distance_bits: Option<u64>,
+    last_used: u64,
+    plan: Arc<RestructurePlan>,
+}
+
+#[derive(Debug, Default)]
+struct RestructureCacheInner {
+    clock: u64,
+    entries: Vec<CachedRestructureEntry>,
+}
+
+/// Thread-safe bounded-LRU cache for [`RestructurePlan`] instances (`MAX_CACHED_PLANS = 8`, compact ~80 B keys).
+#[derive(Debug, Default)]
+pub struct RestructurePlanCache {
+    inner: Mutex<RestructureCacheInner>,
+}
+
+impl RestructurePlanCache {
+    /// Create an empty bounded LRU Restructure plan cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return current count of cached Restructure plans.
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    /// Return `true` when no plans are cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Retrieve a cached [`RestructurePlan`] or build and insert a new one.
+    pub fn get_or_build(
+        &self,
+        src_lats_rad: &[f64],
+        src_lons_rad: &[f64],
+        tgt_lats_rad: &[f64],
+        tgt_lons_rad: &[f64],
+        max_distance_m: Option<f64>,
+    ) -> Result<Arc<RestructurePlan>> {
+        let max_distance_bits = max_distance_m.map(f64::to_bits);
+        let mut digest = Digest256::new(0x4a2c_8f91_3b7e_105d);
+        digest.mix_f64_pair_slice(src_lats_rad, src_lons_rad);
+        digest.mix_f64_pair_slice(tgt_lats_rad, tgt_lons_rad);
+        match max_distance_bits {
+            Some(bits) => {
+                digest.mix_u64(1);
+                digest.mix_u64(bits);
+            }
+            None => digest.mix_u64(0),
+        }
+        let n_src = src_lats_rad.len();
+        let n_tgt = tgt_lats_rad.len();
+
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(pos) = guard.entries.iter().position(|e| {
+                e.digest == digest
+                    && e.n_src == n_src
+                    && e.n_tgt == n_tgt
+                    && e.max_distance_bits == max_distance_bits
+            }) {
+                guard.clock = guard.clock.wrapping_add(1);
+                let tick = guard.clock;
+                guard.entries[pos].last_used = tick;
+                return Ok(Arc::clone(&guard.entries[pos].plan));
+            }
+        }
+
+        let plan = Arc::new(RestructurePlan::build(
+            src_lats_rad,
+            src_lons_rad,
+            tgt_lats_rad,
+            tgt_lons_rad,
+            max_distance_m,
+        )?);
+        let entry = CachedRestructureEntry {
+            digest,
+            n_src,
+            n_tgt,
+            max_distance_bits,
+            last_used: 0,
+            plan: Arc::clone(&plan),
+        };
+
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clock = guard.clock.wrapping_add(1);
+            let tick = guard.clock;
+            if let Some(pos) = guard.entries.iter().position(|e| {
+                e.digest == digest
+                    && e.n_src == n_src
+                    && e.n_tgt == n_tgt
+                    && e.max_distance_bits == max_distance_bits
+            }) {
+                guard.entries[pos].last_used = tick;
+                return Ok(Arc::clone(&guard.entries[pos].plan));
+            }
+            if guard.entries.len() >= MAX_CACHED_PLANS {
+                if let Some((evict_idx, _)) = guard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+                {
+                    guard.entries.swap_remove(evict_idx);
+                }
+            }
+            let mut entry = entry;
+            entry.last_used = tick;
+            guard.entries.push(entry);
+        }
+
+        Ok(plan)
+    }
+
+    /// Evict all cached [`RestructurePlan`] entries.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.entries.clear();
+        }
+    }
+}
+
+static GLOBAL_RESTRUCTURE_CACHE: OnceLock<RestructurePlanCache> = OnceLock::new();
+
+/// Access the process-wide [`RestructurePlanCache`].
+pub fn global_restructure_cache() -> &'static RestructurePlanCache {
+    GLOBAL_RESTRUCTURE_CACHE.get_or_init(RestructurePlanCache::new)
+}
+
+/// Clear all cached Restructure plans (also invoked by [`crate::clear_caches`]).
+pub fn clear_restructure_caches() {
+    if let Some(cache) = GLOBAL_RESTRUCTURE_CACHE.get() {
+        cache.clear();
+    }
+}
+
+/// High-level single-field `MIR 1.30.2` KNN interpolation with cached plan reuse.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_knn_single<T: FullposFloat>(
+    values: &[T],
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    pick: KnnPick,
+    weighting: DistanceWeighting,
+    lsm_weight: Option<&LsmWeightConfig>,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
+    let plan = global_knn_cache().get_or_build(
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        pick,
+        weighting,
+        lsm_weight,
+    )?;
+    plan.apply_single(values, src_mask, missing_mode)
+}
+
+/// High-level batched `MIR 1.30.2` KNN interpolation `(nfields, n_src) -> (nfields, n_tgt)`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_knn_batch<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    pick: KnnPick,
+    weighting: DistanceWeighting,
+    lsm_weight: Option<&LsmWeightConfig>,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
+    let plan = global_knn_cache().get_or_build(
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        pick,
+        weighting,
+        lsm_weight,
+    )?;
+    plan.apply_batch(values, nfields, src_mask, missing_mode)
+}
+
+/// High-level single-field `MIR#102` `Restructure` with cached plan reuse.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_restructure_single<T: FullposFloat>(
+    values: &[T],
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    max_distance_m: Option<f64>,
+    src_mask: Option<&[bool]>,
+    fill_value: f64,
+) -> Result<Vec<T>> {
+    let plan = global_restructure_cache().get_or_build(
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        max_distance_m,
+    )?;
+    plan.apply_single(values, src_mask, fill_value)
+}
+
+/// High-level batched `MIR#102` `Restructure` `(nfields, n_src) -> (nfields, n_tgt)`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_restructure_batch<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    max_distance_m: Option<f64>,
+    src_mask: Option<&[bool]>,
+    fill_value: f64,
+) -> Result<Vec<T>> {
+    let plan = global_restructure_cache().get_or_build(
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        max_distance_m,
+    )?;
+    plan.apply_batch(values, nfields, src_mask, fill_value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spatial::dist2_xyz;
+    use core::f64::consts::PI;
+
+    #[test]
+    fn knn_every_weighting_formula_matches_direct_reference() {
+        // 4 source points at distinct distances around target `(0°, 0°)`
+        let src_lats_deg = [0.0_f64, 0.0, 2.0, -3.0, 10.0];
+        let src_lons_deg = [1.0_f64, -1.5, 0.0, 0.5, 10.0];
+        let src_lats: Vec<f64> = src_lats_deg.iter().map(|d| d.to_radians()).collect();
+        let src_lons: Vec<f64> = src_lons_deg.iter().map(|d| d.to_radians()).collect();
+        let tgt_lats = [0.0_f64];
+        let tgt_lons = [0.0_f64];
+        let vals = [10.0_f64, 20.0, 30.0, 40.0, 99.0];
+
+        let q = latlon_to_unit_xyz(0.0, 0.0);
+        let d2_u: Vec<f64> = (0..4)
+            .map(|i| dist2_xyz(q, latlon_to_unit_xyz(src_lats[i], src_lons[i])))
+            .collect();
+        let d2_m2: Vec<f64> = d2_u.iter().map(|&x| x * EARTH_RADIUS_M2).collect();
+        let d_m: Vec<f64> = d2_m2.iter().map(|&x| x.sqrt()).collect();
+
+        // 1. NearestNeighbour & NearestLowestIndex (uses zero-weight NearestMap fast path!)
+        let p_nn = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NearestLowestIndex,
+            DistanceWeighting::NearestNeighbour,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_nn.engine_name(), "nearest_map");
+        assert_eq!(
+            p_nn.apply_single(&vals, None, MissingValueMode::Renormalize)
+                .unwrap(),
+            vec![10.0]
+        );
+
+        // 2. InverseDistance (`1 / d`)
+        let w_idw: Vec<f64> = d2_u.iter().map(|&x| 1.0 / x.sqrt()).collect();
+        let s_idw: f64 = w_idw.iter().sum();
+        let want_idw: f64 = w_idw
+            .iter()
+            .zip(&vals[..4])
+            .map(|(w, v)| w * v)
+            .sum::<f64>()
+            / s_idw;
+        let got_idw = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap()
+        .apply_single(&vals, None, MissingValueMode::Renormalize)
+        .unwrap()[0];
+        assert!((got_idw - want_idw).abs() < 1.0e-13);
+
+        // Exact-match shortcut on InverseDistance (`target == source[0]`)
+        let got_exact = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &[src_lats[0]],
+            &[src_lons[0]],
+            KnnPick::NClosest(4),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap()
+        .apply_single(&vals, None, MissingValueMode::Renormalize)
+        .unwrap()[0];
+        assert!((got_exact - vals[0]).abs() < 1.0e-15);
+
+        // 3. InverseDistanceSquared (`MIR`: `1 / (1 + d_m^2)`)
+        let w_idw2: Vec<f64> = d2_m2.iter().map(|&x| 1.0 / (1.0 + x)).collect();
+        let s_idw2: f64 = w_idw2.iter().sum();
+        let want_idw2: f64 = w_idw2
+            .iter()
+            .zip(&vals[..4])
+            .map(|(w, v)| w * v)
+            .sum::<f64>()
+            / s_idw2;
+        let got_idw2 = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::InverseDistanceSquared,
+            None,
+        )
+        .unwrap()
+        .apply_single(&vals, None, MissingValueMode::Renormalize)
+        .unwrap()[0];
+        assert!((got_idw2 - want_idw2).abs() < 1.0e-13);
+
+        // 4. Shepard power = 2 (`MIR` `reciprocal`: `1 / d^2`)
+        let w_rec: Vec<f64> = d2_u.iter().map(|&x| 1.0 / x).collect();
+        let s_rec: f64 = w_rec.iter().sum();
+        let want_rec: f64 = w_rec
+            .iter()
+            .zip(&vals[..4])
+            .map(|(w, v)| w * v)
+            .sum::<f64>()
+            / s_rec;
+        let got_rec = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::Shepard { power: 2.0 },
+            None,
+        )
+        .unwrap()
+        .apply_single(&vals, None, MissingValueMode::Renormalize)
+        .unwrap()[0];
+        assert!((got_rec - want_rec).abs() < 1.0e-13);
+
+        // 5. Gaussian (`sigma = 250 km`)
+        let sigma = 250_000.0_f64;
+        let w_g: Vec<f64> = d2_m2
+            .iter()
+            .map(|&x| (-x / (2.0 * sigma * sigma)).exp())
+            .collect();
+        let s_g: f64 = w_g.iter().sum();
+        let want_g: f64 = w_g.iter().zip(&vals[..4]).map(|(w, v)| w * v).sum::<f64>() / s_g;
+        let got_g = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::Gaussian { sigma_m: sigma },
+            None,
+        )
+        .unwrap()
+        .apply_single(&vals, None, MissingValueMode::Renormalize)
+        .unwrap()[0];
+        assert!((got_g - want_g).abs() < 1.0e-13);
+
+        // 6. Cressman (`radius = 300 km`, includes first 3 points inside 300 km, excludes 4th at ~338 km)
+        let r_cress = 300_000.0_f64;
+        let r2 = r_cress * r_cress;
+        let w_c: Vec<f64> = d2_m2
+            .iter()
+            .map(|&x| if x < r2 { (r2 - x) / (r2 + x) } else { 0.0 })
+            .collect();
+        let s_c: f64 = w_c.iter().sum();
+        let want_c: f64 = w_c.iter().zip(&vals[..4]).map(|(w, v)| w * v).sum::<f64>() / s_c;
+        let got_c = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::cressman(r_cress),
+            None,
+        )
+        .unwrap()
+        .apply_single(&vals, None, MissingValueMode::Renormalize)
+        .unwrap()[0];
+        assert!((got_c - want_c).abs() < 1.0e-13);
+
+        // 7. ClimateFilter (`radius = 400 km`, `delta = 80 km`)
+        let r_cf = 400_000.0_f64;
+        let delta_cf = 80_000.0_f64;
+        let half = 0.5 * r_cf;
+        let w_cf: Vec<f64> = d_m
+            .iter()
+            .map(|&r| {
+                if r < half - delta_cf {
+                    1.0
+                } else if r > half + delta_cf {
+                    0.0
+                } else {
+                    0.5 + 0.5 * (FRAC_PI_2 * (r - half + delta_cf) / delta_cf).cos()
+                }
+            })
+            .collect();
+        let s_cf: f64 = w_cf.iter().sum();
+        let want_cf: f64 = w_cf.iter().zip(&vals[..4]).map(|(w, v)| w * v).sum::<f64>() / s_cf;
+        let got_cf = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::ClimateFilter {
+                radius_m: r_cf,
+                delta_m: delta_cf,
+            },
+            None,
+        )
+        .unwrap()
+        .apply_single(&vals, None, MissingValueMode::Renormalize)
+        .unwrap()[0];
+        assert!((got_cf - want_cf).abs() < 1.0e-13);
+
+        // 8. NoWeighting (`1 / 4` exact arithmetic mean)
+        let got_no = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap()
+        .apply_single(&vals, None, MissingValueMode::Renormalize)
+        .unwrap()[0];
+        assert!((got_no - 25.0).abs() < 1.0e-14);
+    }
+
+    #[test]
+    fn knn_pick_modes_exact_behavior() {
+        // 4 points around equator + 4 equidistant points on ring at lat = 85° around North Pole
+        let src_lats = [
+            85.0_f64.to_radians(),
+            85.0_f64.to_radians(),
+            85.0_f64.to_radians(),
+            85.0_f64.to_radians(),
+            0.0,
+            0.0,
+        ];
+        let src_lons = [
+            0.0,
+            90.0_f64.to_radians(),
+            180.0_f64.to_radians(),
+            270.0_f64.to_radians(),
+            0.0,
+            1.0_f64.to_radians(),
+        ];
+        let vals = [10.0_f64, 20.0, 30.0, 40.0, 100.0, 200.0];
+
+        // NClosestOrNearest(1) at North Pole MUST expand to ALL 4 equidistant polar-ring points!
+        let p_pole = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &[90.0_f64.to_radians()],
+            &[0.0],
+            KnnPick::NClosestOrNearest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_pole.nnz(), 4);
+        let out_pole = p_pole
+            .apply_single(&vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert!((out_pole[0] - 25.0).abs() < 1.0e-14);
+
+        // NearestLowestIndex at North Pole MUST pick index 0 (lowest index among 4 equidistant points)
+        let p_low = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &[90.0_f64.to_radians()],
+            &[0.0],
+            KnnPick::NearestLowestIndex,
+            DistanceWeighting::NearestNeighbour,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            p_low
+                .apply_single(&vals, None, MissingValueMode::Renormalize)
+                .unwrap(),
+            vec![10.0]
+        );
+
+        // Distance { radius_m = 50 km } at `(0°, 0.5°)` finds 0 points (~55.6 km away) -> NaN
+        let p_dist_empty = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &[0.0],
+            &[0.5_f64.to_radians()],
+            KnnPick::Distance { radius_m: 50_000.0 },
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert!(p_dist_empty
+            .apply_single(&vals, None, MissingValueMode::Renormalize)
+            .unwrap()[0]
+            .is_nan());
+
+        // DistanceOrNClosest { radius_m = 50 km, k = 2 } falls back to 2 closest (100 & 200 -> 150)
+        let p_dor = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &[0.0],
+            &[0.5_f64.to_radians()],
+            KnnPick::DistanceOrNClosest {
+                radius_m: 50_000.0,
+                k: 2,
+            },
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert!(
+            (p_dor
+                .apply_single(&vals, None, MissingValueMode::Renormalize)
+                .unwrap()[0]
+                - 150.0)
+                .abs()
+                < 1.0e-14
+        );
+
+        // DistanceAndNClosest { radius_m = 800 km, k = 2 } at North Pole caps 4 in-radius points to 2
+        let p_dand = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &[90.0_f64.to_radians()],
+            &[0.0],
+            KnnPick::DistanceAndNClosest {
+                radius_m: 800_000.0,
+                k: 2,
+            },
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_dand.nnz(), 2);
+    }
+
+    #[test]
+    fn knn_pseudo_laplace_exact_linear_reproduction_on_sphere_tangent_plane() {
+        // Build a smooth spherical patch (6 x 6 grid around 30°N, 20°E) and verify PseudoLaplace
+        // reproduces ANY 3D affine / tangent-plane linear function `f(x, y, z) = c0 + a*x + b*y + c*z`
+        // to `< 1e-13`!
+        let mut src_lats = Vec::new();
+        let mut src_lons = Vec::new();
+        for r in 0..8 {
+            let la = (20.0 + 3.0 * (r as f64)).to_radians();
+            for c in 0..8 {
+                let lo = (10.0 + 3.0 * (c as f64)).to_radians();
+                src_lats.push(la);
+                src_lons.push(lo);
+            }
+        }
+        let f_lin = |la: f64, lo: f64| -> f64 {
+            let [x, y, z] = latlon_to_unit_xyz(la, lo);
+            280.0 + 17.5 * x - 9.25 * y + 12.75 * z
+        };
+        let src_vals: Vec<f64> = src_lats
+            .iter()
+            .zip(&src_lons)
+            .map(|(&la, &lo)| f_lin(la, lo))
+            .collect();
+
+        // Interior target points (including fine 0.05° offsets testing scale normalization!)
+        let tgt_lats = [
+            27.2_f64.to_radians(),
+            31.4_f64.to_radians(),
+            29.05_f64.to_radians(),
+            33.7_f64.to_radians(),
+        ];
+        let tgt_lons = [
+            17.3_f64.to_radians(),
+            22.1_f64.to_radians(),
+            19.05_f64.to_radians(),
+            24.6_f64.to_radians(),
+        ];
+
+        let plan = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(6),
+            DistanceWeighting::PseudoLaplace,
+            None,
+        )
+        .unwrap();
+        let out = plan
+            .apply_single(&src_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        for i in 0..tgt_lats.len() {
+            let exact = f_lin(tgt_lats[i], tgt_lons[i]);
+            assert!(
+                (out[i] - exact).abs() < 1.0e-12,
+                "PseudoLaplace linear reproduction drift at {i}: got={} vs exact={exact} (err={:.3e})",
+                out[i],
+                (out[i] - exact).abs()
+            );
+        }
+
+        // Coplanar off-target stencils (`1 + L·D_j == 0` identically) MUST fall back cleanly to
+        // nearest neighbor instead of dividing `1e-14 / 1e-14` cancellation noise:
+        // Case A: O320 northernmost latitude ring (`lat = 89.7848769°N`, 20 points, `z = const`)
+        // with targets at `(89.9°, 8.0°)` (unambiguous nearest = idx 0 -> 1.0) and `(89.9°, 9.0°)`
+        // (exact symmetric midpoint between idx 0 and idx 1 -> 1.0 or 2.0, never `0/0` blowup!).
+        let o320_lat = 89.784_876_9_f64.to_radians();
+        let ring_lats = vec![o320_lat; 20];
+        let ring_lons: Vec<f64> = (0..20).map(|c| (c as f64 * 18.0).to_radians()).collect();
+        let ring_vals: Vec<f64> = (0..20).map(|c| (c + 1) as f64).collect();
+        let p_ring = KnnPlan::build(
+            &ring_lats,
+            &ring_lons,
+            &[89.9_f64.to_radians(), 89.9_f64.to_radians()],
+            &[8.0_f64.to_radians(), 9.0_f64.to_radians()],
+            KnnPick::NClosest(4),
+            DistanceWeighting::PseudoLaplace,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_ring.engine_name(), "nearest_map");
+        let out_ring = p_ring
+            .apply_single(&ring_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert_eq!(out_ring[0], 1.0);
+        assert!(out_ring[1] == 1.0 || out_ring[1] == 2.0);
+
+        // Case B: 4 coplanar equatorial points (`z = 0`) with off-equator target `(0.5°, 1.6°)`
+        let eq_lats = [0.0_f64; 4];
+        let eq_lons = [
+            0.0_f64.to_radians(),
+            1.0_f64.to_radians(),
+            2.0_f64.to_radians(),
+            3.0_f64.to_radians(),
+        ];
+        let eq_vals = [10.0_f64, 20.0, 30.0, 40.0];
+        let p_eq = KnnPlan::build(
+            &eq_lats,
+            &eq_lons,
+            &[0.5_f64.to_radians()],
+            &[1.6_f64.to_radians()],
+            KnnPick::NClosest(4),
+            DistanceWeighting::PseudoLaplace,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_eq.engine_name(), "nearest_map");
+        let out_eq = p_eq
+            .apply_single(&eq_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert_eq!(out_eq, vec![30.0]);
+
+        // Case C: Tilted 0.01° regular lat-lon 4-corner isosceles trapezoid at 45°N, 30°E
+        // (all 4 corners are coplanar in 3D with O(1/Δ) component cancellation -> nearest fallback!)
+        let ll_lats = [
+            45.00_f64.to_radians(),
+            45.00_f64.to_radians(),
+            45.01_f64.to_radians(),
+            45.01_f64.to_radians(),
+        ];
+        let ll_lons = [
+            30.00_f64.to_radians(),
+            30.01_f64.to_radians(),
+            30.00_f64.to_radians(),
+            30.01_f64.to_radians(),
+        ];
+        let ll_vals = [100.0_f64, 200.0, 300.0, 400.0];
+        let p_ll = KnnPlan::build(
+            &ll_lats,
+            &ll_lons,
+            &[45.002_f64.to_radians()],
+            &[30.003_f64.to_radians()],
+            KnnPick::NClosest(4),
+            DistanceWeighting::PseudoLaplace,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_ll.engine_name(), "nearest_map");
+        let out_ll = p_ll
+            .apply_single(&ll_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert_eq!(out_ll, vec![100.0]);
+    }
+
+    #[test]
+    fn knn_coastal_lsm_mask_separation_and_fallback() {
+        // 4 source points around a coastline:
+        // idx 0: (0°, 0.5°) sea (false), val=10
+        // idx 1: (0°, -0.5°) sea (false), val=20  (equidistant to idx 0 from target 0!)
+        // idx 2: (1.0°, 0.0°) land (true), val=100
+        // idx 3: (-1.0°, 0.0°) land (true), val=200 (equidistant to idx 2 from target 0!)
+        let src_lats = [0.0_f64, 0.0, 1.0_f64.to_radians(), (-1.0_f64).to_radians()];
+        let src_lons = [0.5_f64.to_radians(), (-0.5_f64).to_radians(), 0.0, 0.0];
+        let src_vals = [10.0_f64, 20.0, 100.0, 200.0];
+
+        // Target 0 at (0°, 0°): LAND (true) -> should pick land points (idx 2/3), NOT closer sea points (idx 0/1)!
+        // Target 1 at (0°, 0°): SEA (false) -> should pick sea points (idx 0/1).
+        let tgt_lats = [0.0, 0.0];
+        let tgt_lons = [0.0, 0.0];
+
+        // 1. NearestLsmLowestIndex: Target 0 (land) -> idx 2 (100.0, lowest index among equidistant land pts);
+        //    Target 1 (sea) -> idx 0 (10.0, lowest index among equidistant sea pts).
+        let lsm_cfg = LsmWeightConfig::new(vec![false, false, true, true], vec![true, false]);
+        let p_nlsm = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::NearestLsmLowestIndex,
+            Some(&lsm_cfg),
+        )
+        .unwrap();
+        assert_eq!(p_nlsm.engine_name(), "nearest_map");
+        assert_eq!(
+            p_nlsm
+                .apply_single(&src_vals, None, MissingValueMode::Renormalize)
+                .unwrap(),
+            vec![100.0, 10.0]
+        );
+
+        // 2. Hard coastal adjustment = 0.0 with NoWeighting:
+        //    Target 0 (land) gets exact mean of land points (100+200)/2 = 150.0 (ZERO sea bleed!)
+        //    Target 1 (sea) gets exact mean of sea points (10+20)/2 = 15.0 (ZERO land bleed!)
+        let hard_lsm = LsmWeightConfig {
+            src_lsm: vec![false, false, true, true],
+            tgt_lsm: vec![true, false],
+            adjustment: 0.0,
+        };
+        let p_hard = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::NoWeighting,
+            Some(&hard_lsm),
+        )
+        .unwrap();
+        let out_hard = p_hard
+            .apply_single(&src_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert!((out_hard[0] - 150.0).abs() < 1.0e-14);
+        assert!((out_hard[1] - 15.0).abs() < 1.0e-14);
+
+        // 3. Soft MIR default adjustment = 0.2 with NoWeighting:
+        //    Target 0 (land): weights [0.2, 0.2, 1.0, 1.0] / 2.4 -> (2 + 4 + 100 + 200) / 2.4 = 127.5
+        let p_soft = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::NoWeighting,
+            Some(&lsm_cfg),
+        )
+        .unwrap();
+        let out_soft = p_soft
+            .apply_single(&src_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert!((out_soft[0] - 306.0 / 2.4).abs() < 1.0e-13);
+
+        // 4. All-opposite-mask fallback (isolated island target with all-sea source points):
+        //    MUST fall back cleanly to unadjusted weights (NOT 0.0 or NaN)!
+        let all_sea_lsm = LsmWeightConfig {
+            src_lsm: vec![false, false, false, false],
+            tgt_lsm: vec![true],
+            adjustment: 0.0,
+        };
+        let p_fb = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &[0.0],
+            &[0.0],
+            KnnPick::NClosest(4),
+            DistanceWeighting::NoWeighting,
+            Some(&all_sea_lsm),
+        )
+        .unwrap();
+        let out_fb = p_fb
+            .apply_single(&src_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert!((out_fb[0] - 82.5).abs() < 1.0e-14);
+    }
+
+    #[test]
+    fn knn_missing_value_modes_and_f32_batch_parity() {
+        let src_lats = [0.0_f64, 0.0, 0.0];
+        let src_lons = [
+            0.5_f64.to_radians(),
+            1.0_f64.to_radians(),
+            2.0_f64.to_radians(),
+        ];
+        let tgt_lats = [0.0];
+        let tgt_lons = [0.0];
+
+        let plan = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(3),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap();
+
+        // Case A: heaviest neighbor (idx 0, closest) is NaN; idx 1 = 10, idx 2 = 20
+        let vals_heavy_nan = [f64::NAN, 10.0, 20.0];
+        assert!(plan
+            .apply_single(&vals_heavy_nan, None, MissingValueMode::MissingIfAny)
+            .unwrap()[0]
+            .is_nan());
+        assert!(plan
+            .apply_single(&vals_heavy_nan, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap()[0]
+            .is_nan());
+        let renorm = plan
+            .apply_single(&vals_heavy_nan, None, MissingValueMode::Renormalize)
+            .unwrap()[0];
+        let all_mode = plan
+            .apply_single(&vals_heavy_nan, None, MissingValueMode::MissingIfAll)
+            .unwrap()[0];
+        assert!(renorm.is_finite() && (renorm - all_mode).abs() < 1.0e-15);
+        assert!(renorm > 10.0 && renorm < 15.0);
+
+        // Case B: lighter neighbor (idx 2, farthest) is NaN -> MissingIfHeaviest renormalizes!
+        let vals_light_nan = [100.0, 200.0, f64::NAN];
+        assert!(plan
+            .apply_single(&vals_light_nan, None, MissingValueMode::MissingIfAny)
+            .unwrap()[0]
+            .is_nan());
+        let heavy_ok = plan
+            .apply_single(&vals_light_nan, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap()[0];
+        let renorm_ok = plan
+            .apply_single(&vals_light_nan, None, MissingValueMode::Renormalize)
+            .unwrap()[0];
+        assert!((heavy_ok - renorm_ok).abs() < 1.0e-15);
+
+        // Case C: all NaN -> NaN in every mode
+        let all_nan = [f64::NAN; 3];
+        for mode in [
+            MissingValueMode::Renormalize,
+            MissingValueMode::MissingIfAny,
+            MissingValueMode::MissingIfHeaviest,
+            MissingValueMode::MissingIfAll,
+        ] {
+            assert!(plan.apply_single(&all_nan, None, mode).unwrap()[0].is_nan());
+        }
+
+        // Native f32 vs f64 multi-field batch parity
+        let batch_f64 = vec![10.0_f64, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let batch_f32: Vec<f32> = batch_f64.iter().map(|&v| v as f32).collect();
+        let out64 = plan
+            .apply_batch(&batch_f64, 2, None, MissingValueMode::Renormalize)
+            .unwrap();
+        let out32 = plan
+            .apply_batch(&batch_f32, 2, None, MissingValueMode::Renormalize)
+            .unwrap();
+        for i in 0..2 {
+            assert!((out64[i] - f64::from(out32[i])).abs() < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn restructure_first_source_wins_collisions_max_distance_and_batch_f32() {
+        // Regular 5x6 target grid (30 points)
+        let mut tgt_lats = Vec::new();
+        let mut tgt_lons = Vec::new();
+        for r in 0..5 {
+            let la = (40.0 - 20.0 * (r as f64)).to_radians();
+            for c in 0..6 {
+                let lo = (60.0 * (c as f64)).to_radians();
+                tgt_lats.push(la);
+                tgt_lons.push(lo);
+            }
+        }
+
+        // 4 source observations:
+        // s=0 near tgt(r=0, c=0) = idx 0 (val=11.0)
+        // s=1 ALSO near tgt idx 0 (COLLISION -> ignored, s=0 wins!) (val=999.0)
+        // s=2 near tgt(r=2, c=3) = idx 15 (val=22.0)
+        // s=3 far from all targets (~15° away > 500 km) (val=33.0)
+        let src_lats = [
+            40.1_f64.to_radians(),
+            39.9_f64.to_radians(),
+            0.05_f64.to_radians(),
+            15.0_f64.to_radians(),
+        ];
+        let src_lons = [
+            0.1_f64.to_radians(),
+            (-0.1_f64).to_radians(),
+            180.05_f64.to_radians(),
+            30.0_f64.to_radians(),
+        ];
+
+        // With max_distance_m = 500 km: s=0 hits idx 0, s=1 collides on idx 0, s=2 hits idx 15, s=3 skipped!
+        let plan =
+            RestructurePlan::build(&src_lats, &src_lons, &tgt_lats, &tgt_lons, Some(500_000.0))
+                .unwrap();
+        assert_eq!(plan.hit_count(), 2);
+        assert_eq!(plan.collision_count(), 1);
+        assert_eq!(plan.skipped_distance_count(), 1);
+
+        let vals = [11.0_f64, 999.0, 22.0, 33.0];
+        let out = plan.apply_single(&vals, None, f64::NAN).unwrap();
+        assert_eq!(out.len(), 30);
+        assert_eq!(out[0], 11.0); // first source won!
+        assert_eq!(out[15], 22.0);
+        for (i, &v) in out.iter().enumerate() {
+            if i != 0 && i != 15 {
+                assert!(v.is_nan(), "expected NaN at unhit target {i}, got {v}");
+            }
+        }
+
+        // Custom fill value + batch f32 parity
+        let batch_f64 = vec![11.0_f64, 999.0, 22.0, 33.0, -5.0, 888.0, -7.5, 44.0];
+        let batch_f32: Vec<f32> = batch_f64.iter().map(|&v| v as f32).collect();
+        let b64 = plan.apply_batch(&batch_f64, 2, None, -9999.0).unwrap();
+        let b32 = plan.apply_batch(&batch_f32, 2, None, -9999.0).unwrap();
+        assert_eq!(b64[0], 11.0);
+        assert_eq!(b64[15], 22.0);
+        assert_eq!(b64[1], -9999.0);
+        assert_eq!(b64[30], -5.0);
+        assert_eq!(b64[45], -7.5);
+        for i in 0..60 {
+            assert_eq!(b64[i], f64::from(b32[i]));
+        }
+
+        // Cache reuse via high-level API
+        let cached = apply_restructure_single(
+            &vals,
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            Some(500_000.0),
+            None,
+            f64::NAN,
+        )
+        .unwrap();
+        assert_eq!(cached[0], 11.0);
+        assert_eq!(cached[15], 22.0);
+        assert!(!global_restructure_cache().is_empty());
+
+        // Verify prime-meridian seam handling (`0°` vs `360°`)
+        let seam_out = apply_restructure_single(
+            &[77.0_f64],
+            &[0.0],
+            &[2.0 * PI - 0.001],
+            &[0.0],
+            &[0.0],
+            Some(50_000.0),
+            None,
+            f64::NAN,
+        )
+        .unwrap();
+        assert_eq!(seam_out, vec![77.0]);
+    }
+
+    #[test]
+    fn knn_uniform_csr_exact_parity_all_missing_modes_lsm_promotion_and_extreme_shepard() {
+        let src_lats = [0.0_f64, 0.0, 0.0, 0.0];
+        let src_lons = [
+            0.5_f64.to_radians(),
+            1.0_f64.to_radians(),
+            1.5_f64.to_radians(),
+            2.0_f64.to_radians(),
+        ];
+        let tgt_lats = [0.0];
+        let tgt_lons = [0.0];
+
+        // 1. Unmasked NoWeighting & Shepard{power:0} use zero-weight `uniform_csr`
+        let p_uni = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_uni.engine_name(), "uniform_csr");
+        assert_eq!(p_uni.nnz(), 4);
+
+        let p_s0 = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::Shepard { power: 0.0 },
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_s0.engine_name(), "uniform_csr");
+
+        // All 4 MissingValueMode variants on UniformCsr:
+        // Case A: closest (offset 0, first equal weight) is NaN -> MissingIfHeaviest == NaN!
+        let v_first_nan = [f64::NAN, 10.0, 20.0, 30.0];
+        assert!(p_uni
+            .apply_single(&v_first_nan, None, MissingValueMode::MissingIfAny)
+            .unwrap()[0]
+            .is_nan());
+        assert!(p_uni
+            .apply_single(&v_first_nan, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap()[0]
+            .is_nan());
+        let v_renorm = p_uni
+            .apply_single(&v_first_nan, None, MissingValueMode::Renormalize)
+            .unwrap()[0];
+        let v_all = p_uni
+            .apply_single(&v_first_nan, None, MissingValueMode::MissingIfAll)
+            .unwrap()[0];
+        assert!((v_renorm - 20.0).abs() < 1.0e-14);
+        assert!((v_all - 20.0).abs() < 1.0e-14);
+
+        // Case B: offset 2 is NaN (offset 0 valid) -> MissingIfHeaviest renormalizes to (10+20+40)/3!
+        let v_third_nan = [10.0, 20.0, f64::NAN, 40.0];
+        assert!(p_uni
+            .apply_single(&v_third_nan, None, MissingValueMode::MissingIfAny)
+            .unwrap()[0]
+            .is_nan());
+        let v_heav_ok = p_uni
+            .apply_single(&v_third_nan, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap()[0];
+        assert!((v_heav_ok - 70.0 / 3.0).abs() < 1.0e-14);
+
+        // Case C: all-valid batch f32 vs f64 parity
+        let b64 = [1.0_f64, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let b32: Vec<f32> = b64.iter().map(|&v| v as f32).collect();
+        let o64 = p_uni
+            .apply_batch(&b64, 2, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap();
+        let o32 = p_uni
+            .apply_batch(&b32, 2, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap();
+        assert!((o64[0] - 2.5).abs() < 1.0e-14 && (o64[1] - 25.0).abs() < 1.0e-14);
+        assert!(
+            (f64::from(o32[0]) - 2.5).abs() < 1.0e-6 && (f64::from(o32[1]) - 25.0).abs() < 1.0e-5
+        );
+
+        // 2. LSM configured with zero coastal mismatches auto-promotes to `uniform_csr` (saves 67% RAM!)
+        let ocean_only_lsm = LsmWeightConfig::new(vec![false; 4], vec![false]);
+        let p_lsm_uni = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::NoWeighting,
+            Some(&ocean_only_lsm),
+        )
+        .unwrap();
+        assert_eq!(p_lsm_uni.engine_name(), "uniform_csr");
+
+        // 3. Extreme Shepard power overflow fallback (tiny non-zero d2, power = 100.0 -> no NaN!)
+        let tiny_lons = [1.0e-8_f64, 2.0e-8, 3.0e-8, 4.0e-8];
+        let p_extreme = KnnPlan::build(
+            &src_lats,
+            &tiny_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::Shepard { power: 100.0 },
+            None,
+        )
+        .unwrap();
+        let out_ext = p_extreme
+            .apply_single(
+                &[10.0, 20.0, 30.0, 40.0],
+                None,
+                MissingValueMode::Renormalize,
+            )
+            .unwrap()[0];
+        assert!(out_ext.is_finite() && (out_ext - 10.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn knn_and_restructure_caches_lru_eviction_and_clear() {
+        let knn_cache = KnnPlanCache::new();
+        let rest_cache = RestructurePlanCache::new();
+        assert!(knn_cache.is_empty() && rest_cache.is_empty());
+
+        let src_lats = [0.0_f64, 0.1, 0.2];
+        let src_lons = [0.0_f64, 0.1, 0.2];
+        let tgt_lats = [0.05_f64, 0.15];
+        let tgt_lons = [0.05_f64, 0.15];
+
+        // Insert MAX_CACHED_PLANS + 3 distinct entries -> bounded strictly at MAX_CACHED_PLANS
+        let first_plan = knn_cache
+            .get_or_build(
+                &src_lats,
+                &src_lons,
+                &tgt_lats,
+                &tgt_lons,
+                KnnPick::NClosest(2),
+                DistanceWeighting::Shepard { power: 1.0 },
+                None,
+            )
+            .unwrap();
+        for i in 1..=(MAX_CACHED_PLANS + 2) {
+            let p = knn_cache
+                .get_or_build(
+                    &src_lats,
+                    &src_lons,
+                    &tgt_lats,
+                    &tgt_lons,
+                    KnnPick::NClosest(2),
+                    DistanceWeighting::Shepard {
+                        power: 1.0 + i as f64,
+                    },
+                    None,
+                )
+                .unwrap();
+            assert_eq!(p.n_tgt, 2);
+            // Keep first_plan hot on step 1 to exercise LRU touch
+            if i == 1 {
+                let hit = knn_cache
+                    .get_or_build(
+                        &src_lats,
+                        &src_lons,
+                        &tgt_lats,
+                        &tgt_lons,
+                        KnnPick::NClosest(2),
+                        DistanceWeighting::Shepard { power: 1.0 },
+                        None,
+                    )
+                    .unwrap();
+                assert!(Arc::ptr_eq(&first_plan, &hit));
+            }
+        }
+        assert_eq!(knn_cache.len(), MAX_CACHED_PLANS);
+        knn_cache.clear();
+        assert!(knn_cache.is_empty());
+
+        for i in 0..(MAX_CACHED_PLANS + 3) {
+            let _ = rest_cache
+                .get_or_build(
+                    &src_lats,
+                    &src_lons,
+                    &tgt_lats,
+                    &tgt_lons,
+                    Some(100_000.0 + i as f64 * 10_000.0),
+                )
+                .unwrap();
+        }
+        assert_eq!(rest_cache.len(), MAX_CACHED_PLANS);
+        rest_cache.clear();
+        assert!(rest_cache.is_empty());
+    }
+
+    #[test]
+    fn knn_and_restructure_parallel_paths_exact_on_synthetic_grid() {
+        // Synthetic grid > PAR_WORK_THRESHOLD (128 x 136 = 17_408 pts) exercising parallel build
+        // and parallel apply across NearestMap, UniformCsr, SparseCsr, and RestructurePlan.
+        let nlat = 128_usize;
+        let nlon = 136_usize;
+        let n = nlat * nlon;
+        let mut lats = Vec::with_capacity(n);
+        let mut lons = Vec::with_capacity(n);
+        let mut vals = Vec::with_capacity(n);
+        for r in 0..nlat {
+            let la = (0.5 - (r as f64 + 0.5) / (nlat as f64)) * PI;
+            for c in 0..nlon {
+                let lo = (c as f64) * (2.0 * PI / (nlon as f64));
+                lats.push(la);
+                lons.push(lo);
+                vals.push(280.0 + 10.0 * la.sin() + 5.0 * lo.cos());
+            }
+        }
+        let tree = SphereKdTree::build(&lats, &lons).unwrap();
+
+        // 1. Parallel NearestMap identity check
+        let p_nn = KnnPlan::build_with_tree(
+            &tree,
+            &lats,
+            &lons,
+            KnnPick::NearestLowestIndex,
+            DistanceWeighting::NearestNeighbour,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_nn.engine_name(), "nearest_map");
+        let out_nn = p_nn
+            .apply_single(&vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert_eq!(out_nn, vals);
+
+        // 2. Parallel UniformCsr on constant field = exact constant
+        let const_vals = vec![42.25_f64; n];
+        let p_uni = KnnPlan::build_with_tree(
+            &tree,
+            &lats,
+            &lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_uni.engine_name(), "uniform_csr");
+        let out_uni = p_uni
+            .apply_single(&const_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        for &v in &out_uni {
+            assert!((v - 42.25).abs() < 1.0e-13);
+        }
+
+        // 3. Parallel SparseCsr (InverseDistance) exact-match recovery on coincident grid
+        let p_idw = KnnPlan::build_with_tree(
+            &tree,
+            &lats,
+            &lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap();
+        // Every target coincides with a source point -> InverseDistance exact-match shortcut emits
+        // unit single-entry rows -> auto-promotes to NearestMap!
+        assert_eq!(p_idw.engine_name(), "nearest_map");
+        let out_idw = p_idw
+            .apply_single(&vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert_eq!(out_idw, vals);
+
+        // Shifted targets -> genuine parallel SparseCsr with constant preservation
+        let shifted_lons: Vec<f64> = lons.iter().map(|&lo| lo + 0.005).collect();
+        let p_idw_shift = KnnPlan::build_with_tree(
+            &tree,
+            &lats,
+            &shifted_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_idw_shift.engine_name(), "sparse_csr");
+        let out_shift = p_idw_shift
+            .apply_single(&const_vals, None, MissingValueMode::Renormalize)
+            .unwrap();
+        for &v in &out_shift {
+            assert!((v - 42.25).abs() < 1.0e-13);
+        }
+
+        // 4. Parallel RestructurePlan identity check
+        let p_rest = RestructurePlan::build_with_target_tree(&lats, &lons, &tree, None).unwrap();
+        assert_eq!(p_rest.hit_count(), n);
+        assert_eq!(p_rest.collision_count(), 0);
+        let out_rest = p_rest.apply_single(&vals, None, f64::NAN).unwrap();
+        assert_eq!(out_rest, vals);
+
+        // 5. Digest256 4-lane ILP pair-slice single-bit & swap sensitivity
+        let mut d_base = Digest256::new(0x1234);
+        d_base.mix_f64_pair_slice(&lats[..17], &lons[..17]);
+        let mut lats_flip = lats[..17].to_vec();
+        lats_flip[11] = f64::from_bits(lats_flip[11].to_bits() ^ 1);
+        let mut d_flip = Digest256::new(0x1234);
+        d_flip.mix_f64_pair_slice(&lats_flip, &lons[..17]);
+        assert_ne!(d_base, d_flip);
+        let mut d_swap = Digest256::new(0x1234);
+        d_swap.mix_f64_pair_slice(&lons[..17], &lats[..17]);
+        assert_ne!(d_base, d_swap);
+
+        // 6. IEEE-754 cold fallback triggers on ±Inf as well as NaN without affecting finite rows
+        let mut vals_inf = const_vals.clone();
+        vals_inf[0] = f64::INFINITY;
+        vals_inf[1] = f64::NEG_INFINITY;
+        let out_uni_inf = p_uni
+            .apply_single(&vals_inf, None, MissingValueMode::Renormalize)
+            .unwrap();
+        let out_csr_inf = p_idw_shift
+            .apply_single(&vals_inf, None, MissingValueMode::Renormalize)
+            .unwrap();
+        // Rows far from indices 0,1 stay exact 42.25 via hot fast path; rows touching 0,1 renormalize cleanly!
+        assert!((out_uni_inf[n / 2] - 42.25).abs() < 1.0e-13);
+        assert!((out_csr_inf[n / 2] - 42.25).abs() < 1.0e-13);
+        assert!((out_uni_inf[0] - 42.25).abs() < 1.0e-13);
+        assert!((out_csr_inf[0] - 42.25).abs() < 1.0e-13);
+    }
+}

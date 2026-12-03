@@ -1,24 +1,31 @@
 from __future__ import annotations
 
-import numpy as np
-import xarray as xr
+from typing import TYPE_CHECKING
 
+import numpy as np
+
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
+    CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
     ProjectedGrid,
     RegularLatLonGrid,
+    UnstructuredGrid,
     gaussian_latitudes,
     grid_latitudes,
     grid_longitudes,
+    is_curvilinear_grid,
     is_healpix_grid,
     is_projected_grid,
     is_regular_latlon_grid,
+    is_unstructured_grid,
     parse_grid,
     regular_longitudes,
 )
 from ..metadata import append_history, format_regrid_history, infer_source_grid
 from .conservative import conservative_interpolate, healpix_interpolate
+from .unstructured import dispatch_unstructured_method, is_unstructured_method
 from .kernels import (
     horizontal_halo_kernel,
     horizontal_halo_kernel_batch,
@@ -31,14 +38,33 @@ from .kernels import (
 )
 
 
+if TYPE_CHECKING:
+    import xarray as xr
+
+
 def horizontal_interpolate(
     values,
     *,
-    source_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
+    source_grid: str
+    | GaussianGrid
+    | RegularLatLonGrid
+    | HealpixGrid
+    | UnstructuredGrid
+    | CurvilinearGrid
+    | None = None,
     source_pl=None,
+    source_lats=None,
+    source_lons=None,
     target_lats=None,
     target_lons=None,
-    target_grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | None = None,
+    target_grid: str
+    | GaussianGrid
+    | RegularLatLonGrid
+    | ProjectedGrid
+    | HealpixGrid
+    | UnstructuredGrid
+    | CurvilinearGrid
+    | None = None,
     method: str = "bilinear",
     shape_preserving: bool = False,
     polar_mode: str = "legacy",
@@ -52,20 +78,25 @@ def horizontal_interpolate(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    **method_kwargs,
 ) -> np.ndarray:
-    """Interpolate horizontal fields with the native Pure-Rust OpenIFS CY49R1 FULLPOS path.
+    """Interpolate horizontal fields with the native Pure-Rust OpenIFS CY49R1 / MIR path.
 
     Supports all OpenIFS/FULLPOS horizontal routines (``FPINT4``, ``FPINT12``,
     ``FPINT4X``/``SUHOWLSM``, ``LAQMLIMITER`` ``"cubic_qm"``, ``LAITRI_WENO`` ``"weno"``,
-    ``FPNEAR``, ``FPAVG``, ``SLEXTPOL``) across:
+    ``FPNEAR``, ``FPAVG``, ``SLEXTPOL``), ECMWF MIR conservative (``"conservative"``)
+    and HEALPix routines, as well as Phase 7 MIR 1.30.2 unstructured/curvilinear methods
+    (``"knn"``, ``"nearest_lsm"``, ``"voronoi"``, ``"fe"``/``"finite_element"``, and
+    ``"restructure"``) across:
 
     * regular Gaussian (``F*``) and regular latitude/longitude (``LL*``) grids
       (ascending or descending latitudes, ``0..360`` or ``-180..180`` longitudes,
       cell-centered or pole-inclusive ``±90°``);
     * packed reduced/octahedral Gaussian grids (``O*``, classic ``N*`` with ``pl``)
-      as either ``source_grid`` or ``target_grid``;
-    * regional map-projection grids (:class:`~fullpos.grids.ProjectedGrid` —
-      Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon) as ``target_grid``.
+      and HEALPix (``H<N>`` / ``HN<N>``) grids;
+    * regional map-projection grids (:class:`~fullpos.grids.ProjectedGrid`);
+    * unstructured meshes/point clouds (:class:`~fullpos.grids.UnstructuredGrid`)
+      and 2D curvilinear ocean meshes (:class:`~fullpos.grids.CurvilinearGrid`).
 
     ``polar_mode="slextpol"`` enables smooth across-pole ``SLEXTPOL`` virtual rows for
     ``"bilinear"`` and ``"quadratic12"`` (while default ``polar_mode="legacy"`` keeps
@@ -73,6 +104,85 @@ def horizontal_interpolate(
     full across-pole ``SLEXTPOL`` virtual rows.
     """
     norm_method_early = str(method).strip().lower().replace("-", "_")
+    if is_unstructured_method(norm_method_early):
+        if target_mask is not None:
+            raise ValueError(
+                f"use src_lsm/tgt_lsm rather than target_mask with method={method!r}"
+            )
+        return dispatch_unstructured_method(
+            values,
+            method=method,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            target_lats=target_lats,
+            target_lons=target_lons,
+            source_mask=source_mask,
+            axis=-1 if axis is None else axis,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            **method_kwargs,
+        )
+    if source_grid is not None and (
+        is_unstructured_grid(source_grid) or is_curvilinear_grid(source_grid)
+    ):
+        if norm_method_early in {"linear", "bilinear"} and (
+            is_curvilinear_grid(source_grid) or source_grid.has_connectivity
+        ):
+            if target_mask is not None:
+                raise ValueError(
+                    "use src_lsm/tgt_lsm rather than target_mask for FiniteElement interpolation"
+                )
+            return dispatch_unstructured_method(
+                values,
+                method="fe",
+                source_grid=source_grid,
+                target_grid=target_grid,
+                target_lats=target_lats,
+                target_lons=target_lons,
+                source_mask=source_mask,
+                axis=-1 if axis is None else axis,
+                keep_attrs=keep_attrs,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                **method_kwargs,
+            )
+        if norm_method_early in {"nearest", "nearest_neighbour", "nearest_neighbor"}:
+            if target_mask is not None:
+                raise ValueError(
+                    "use src_lsm/tgt_lsm rather than target_mask for unstructured nearest interpolation"
+                )
+            method_kwargs.setdefault("pick", "nearest_lowest_index")
+            method_kwargs.setdefault("weighting", "nearest_neighbour")
+            return dispatch_unstructured_method(
+                values,
+                method="knn",
+                source_grid=source_grid,
+                target_grid=target_grid,
+                target_lats=target_lats,
+                target_lons=target_lons,
+                source_mask=source_mask,
+                axis=-1 if axis is None else axis,
+                keep_attrs=keep_attrs,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                **method_kwargs,
+            )
+        raise ValueError(
+            f"unstructured/curvilinear source_grid does not support method={method!r}; "
+            "use 'knn', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
+        )
+    if source_lats is not None or source_lons is not None:
+        raise ValueError(
+            f"source_lats/source_lons require an unstructured method ('knn', 'nearest_lsm', 'voronoi', 'fe', or 'restructure'), got method={method!r}"
+        )
+    if method_kwargs:
+        bad = ", ".join(sorted(method_kwargs))
+        raise TypeError(
+            f"horizontal_interpolate() got unexpected keyword argument(s) for method={method!r}: {bad}"
+        )
     if norm_method_early in {"conservative", "gridbox", "area_weighted"}:
         if target_grid is None:
             raise ValueError("target_grid is required for method='conservative'")
@@ -87,7 +197,7 @@ def horizontal_interpolate(
             skip_non_horizontal=skip_non_horizontal,
         )
     src_is_hp = source_grid is not None and is_healpix_grid(source_grid)
-    if not src_is_hp and source_grid is None and isinstance(values, (xr.DataArray, xr.Dataset)):
+    if not src_is_hp and source_grid is None and is_xarray(values):
         try:
             src_is_hp = isinstance(infer_source_grid(values), HealpixGrid)
         except ValueError:
@@ -129,7 +239,7 @@ def horizontal_interpolate(
     if int(fallback_radius) < 0:
         raise ValueError("fallback_radius must be non-negative")
     _validate_source_mask_method(method, source_mask)
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
         return _horizontal_interpolate_dataset(
             values,
             target_lats=resolved_target["lats"],
@@ -150,7 +260,7 @@ def horizontal_interpolate(
             target_mask=target_mask,
             missing_value=missing_value,
         )
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         return _horizontal_interpolate_data_array(
             values,
             target_lats=resolved_target["lats"],
@@ -267,7 +377,7 @@ def _should_use_masked_engine(
 def _extract_target_mask_array(target_mask, target_shape: tuple[int, ...]) -> np.ndarray | None:
     if target_mask is None:
         return None
-    raw = target_mask.values if isinstance(target_mask, xr.DataArray) else target_mask
+    raw = target_mask.values if is_dataarray(target_mask) else target_mask
     mask = np.asarray(raw, dtype=bool)
     if mask.shape != target_shape:
         raise ValueError(
@@ -476,7 +586,7 @@ def _horizontal_interpolate_data_array(
                 None
                 if prepared_mask is None
                 else np.asarray(
-                    prepared_mask.values if isinstance(prepared_mask, xr.DataArray) else prepared_mask,
+                    prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask,
                     dtype=bool,
                 )
             )
@@ -617,6 +727,7 @@ def _horizontal_interpolate_data_array(
         chunks=chunks,
         keep_attrs=keep_attrs,
     )
+    xr = import_xarray()
     return xr.DataArray(out_values, dims=target_dims, coords=coords, name=obj.name, attrs=attrs)
 
 
@@ -642,6 +753,7 @@ def _horizontal_interpolate_dataset(
     missing_value,
 ) -> xr.Dataset:
     selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
+    xr = import_xarray()
     out = xr.Dataset(attrs=dict(obj.attrs) if keep_attrs else {})
     for name, data_array in obj.data_vars.items():
         if name not in selected:
@@ -693,9 +805,14 @@ def _resolve_target(
         raise ValueError("pass either target_grid or target_lats/target_lons, not both")
     grid = (
         target_grid
-        if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid, ProjectedGrid))
+        if isinstance(
+            target_grid,
+            (GaussianGrid, RegularLatLonGrid, ProjectedGrid, UnstructuredGrid, CurvilinearGrid),
+        )
         else parse_grid(target_grid)
     )
+    if isinstance(grid, (UnstructuredGrid, CurvilinearGrid)):
+        return {"lats": grid.lat_values(), "lons": grid.lon_values(), "grid": grid}
     if isinstance(grid, ProjectedGrid):
         lats_2d, lons_2d, _, _, _ = grid.latlon_and_rotation()
         return {"lats": lats_2d, "lons": lons_2d, "grid": grid}
@@ -835,7 +952,7 @@ def _prepare_xarray_source_mask(
 ):
     if source_mask is None:
         return None
-    if isinstance(source_mask, xr.DataArray):
+    if is_dataarray(source_mask):
         allowed_dims = tuple(leading_dims) + tuple(source["dims"])
         extra = set(source_mask.dims) - set(allowed_dims)
         if extra:
@@ -861,7 +978,7 @@ def _mask_for_xarray_block_native(
     if prepared_mask is None:
         return None
     horiz_shape = flat_shape[1:]
-    if isinstance(prepared_mask, xr.DataArray):
+    if is_dataarray(prepared_mask):
         if prepared_mask.ndim == len(leading_slice) + len(horiz_shape):
             mask = prepared_mask.values[leading_slice + tuple(slice(None) for _ in horiz_shape)]
             return np.asarray(mask, dtype=bool).reshape(flat_shape)
@@ -880,7 +997,7 @@ def _mask_for_xarray_block_native(
 def _mask_for_xarray_block(prepared_mask, leading_slice: tuple[slice, ...], flat_shape: tuple[int, ...]):
     if prepared_mask is None:
         return None
-    if isinstance(prepared_mask, xr.DataArray):
+    if is_dataarray(prepared_mask):
         if prepared_mask.ndim == len(leading_slice) + len(flat_shape[1:]):
             mask = prepared_mask.values[leading_slice + tuple(slice(None) for _ in flat_shape[1:])]
         else:
@@ -907,7 +1024,7 @@ def _apply_source_mask_to_native_field(
         return field
     val_dtype = np.float32 if np.asarray(field).dtype == np.float32 else np.float64
     field = np.asarray(field, dtype=val_dtype)
-    mask = np.asarray(source_mask.values if isinstance(source_mask, xr.DataArray) else source_mask, dtype=bool)
+    mask = np.asarray(source_mask.values if is_dataarray(source_mask) else source_mask, dtype=bool)
     if source_pl is not None:
         mask = mask.reshape(int(source_pl.sum()))
     elif mask.shape != field.shape:
@@ -947,7 +1064,7 @@ def _finalize_masked_output(
     out[np.abs(out) >= 1.0e10] = np.nan
     if target_mask is None:
         return out
-    mask = np.asarray(target_mask.values if isinstance(target_mask, xr.DataArray) else target_mask, dtype=bool)
+    mask = np.asarray(target_mask.values if is_dataarray(target_mask) else target_mask, dtype=bool)
     if mask.shape != target_shape:
         raise ValueError(f"target_mask must have target horizontal shape {target_shape}, got {mask.shape}")
     broadcast_shape = (1,) * (out.ndim - len(target_shape)) + target_shape
@@ -989,7 +1106,7 @@ def _validate_horizontal_request(
     target_lons_arr = np.asarray(target_lons)
     if target_lats_arr.shape != target_lons_arr.shape:
         raise ValueError("target_lats and target_lons must have matching shapes")
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
         _validate_dataset_request(
             values,
             source_grid=source_grid,
@@ -999,7 +1116,7 @@ def _validate_horizontal_request(
             skip_non_horizontal=skip_non_horizontal,
         )
         return
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         _validate_data_array_request(values, source_grid=source_grid, source_pl=source_pl, chunks=chunks)
         return
     if chunks is not None:
@@ -1130,6 +1247,19 @@ def _target_dims_and_coords(
         if set(coord.dims).issubset(leading_set):
             coords[name] = coord
     if target_grid is not None:
+        if isinstance(target_grid, UnstructuredGrid):
+            dims = tuple(leading_dims) + ("values",)
+            coords["values"] = np.arange(target_grid.npoints)
+            coords["latitude"] = ("values", target_lats)
+            coords["longitude"] = ("values", target_lons)
+            return dims, coords
+        if isinstance(target_grid, CurvilinearGrid):
+            dims = tuple(leading_dims) + ("y", "x")
+            coords["y"] = np.arange(target_grid.ny)
+            coords["x"] = np.arange(target_grid.nx)
+            coords["latitude"] = (("y", "x"), target_lats)
+            coords["longitude"] = (("y", "x"), target_lons)
+            return dims, coords
         if isinstance(target_grid, ProjectedGrid):
             dims = tuple(leading_dims) + ("y", "x")
             coords["y"] = target_grid.y_values()
@@ -1181,7 +1311,21 @@ def _output_attrs(
     out = dict(attrs) if keep_attrs else {}
     if target_grid is None:
         return out
-    if isinstance(target_grid, ProjectedGrid):
+    if isinstance(target_grid, UnstructuredGrid):
+        out["GRIB_numberOfPoints"] = target_grid.npoints
+        out["fullpos_grid_kind"] = "unstructured"
+        out.pop("GRIB_gridType", None)
+        out.pop("GRIB_pl", None)
+        out.pop("GRIB_N", None)
+        target_label = target_grid.canonical_name
+    elif isinstance(target_grid, CurvilinearGrid):
+        out["GRIB_numberOfPoints"] = target_grid.npoints
+        out["fullpos_grid_kind"] = "curvilinear"
+        out.pop("GRIB_gridType", None)
+        out.pop("GRIB_pl", None)
+        out.pop("GRIB_N", None)
+        target_label = target_grid.canonical_name
+    elif isinstance(target_grid, ProjectedGrid):
         out.update(target_grid.to_grib_attrs())
         out.pop("GRIB_pl", None)
         out.pop("GRIB_N", None)
@@ -1426,13 +1570,14 @@ def rotate_vector_field(u, v, cos_alpha, sin_alpha, *, inverse: bool = False):
 
     Accepts NumPy arrays or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
     """
-    is_xr = isinstance(u, xr.DataArray) and isinstance(v, xr.DataArray)
-    u_arr = u.values if isinstance(u, xr.DataArray) else np.asarray(u)
-    v_arr = v.values if isinstance(v, xr.DataArray) else np.asarray(v)
-    c_arr = cos_alpha.values if isinstance(cos_alpha, xr.DataArray) else np.asarray(cos_alpha)
-    s_arr = sin_alpha.values if isinstance(sin_alpha, xr.DataArray) else np.asarray(sin_alpha)
+    is_xr = is_dataarray(u) and is_dataarray(v)
+    u_arr = u.values if is_dataarray(u) else np.asarray(u)
+    v_arr = v.values if is_dataarray(v) else np.asarray(v)
+    c_arr = cos_alpha.values if is_dataarray(cos_alpha) else np.asarray(cos_alpha)
+    s_arr = sin_alpha.values if is_dataarray(sin_alpha) else np.asarray(sin_alpha)
     u_rot, v_rot = rotate_vector_field_kernel(u_arr, v_arr, c_arr, s_arr, inverse=inverse)
     if is_xr:
+        xr = import_xarray()
         return (
             xr.DataArray(u_rot, dims=u.dims, coords=u.coords, name=u.name, attrs=dict(u.attrs)),
             xr.DataArray(v_rot, dims=v.dims, coords=v.coords, name=v.name, attrs=dict(v.attrs)),
@@ -1445,18 +1590,15 @@ def rotate_tensor_field(t11, t12, t22, cos_alpha, sin_alpha, *, inverse: bool = 
 
     Accepts NumPy arrays or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
     """
-    is_xr = (
-        isinstance(t11, xr.DataArray)
-        and isinstance(t12, xr.DataArray)
-        and isinstance(t22, xr.DataArray)
-    )
-    a11 = t11.values if isinstance(t11, xr.DataArray) else np.asarray(t11)
-    a12 = t12.values if isinstance(t12, xr.DataArray) else np.asarray(t12)
-    a22 = t22.values if isinstance(t22, xr.DataArray) else np.asarray(t22)
-    c_arr = cos_alpha.values if isinstance(cos_alpha, xr.DataArray) else np.asarray(cos_alpha)
-    s_arr = sin_alpha.values if isinstance(sin_alpha, xr.DataArray) else np.asarray(sin_alpha)
+    is_xr = is_dataarray(t11) and is_dataarray(t12) and is_dataarray(t22)
+    a11 = t11.values if is_dataarray(t11) else np.asarray(t11)
+    a12 = t12.values if is_dataarray(t12) else np.asarray(t12)
+    a22 = t22.values if is_dataarray(t22) else np.asarray(t22)
+    c_arr = cos_alpha.values if is_dataarray(cos_alpha) else np.asarray(cos_alpha)
+    s_arr = sin_alpha.values if is_dataarray(sin_alpha) else np.asarray(sin_alpha)
     r11, r12, r22 = rotate_tensor_field_kernel(a11, a12, a22, c_arr, s_arr, inverse=inverse)
     if is_xr:
+        xr = import_xarray()
         return (
             xr.DataArray(r11, dims=t11.dims, coords=t11.coords, name=t11.name, attrs=dict(t11.attrs)),
             xr.DataArray(r12, dims=t12.dims, coords=t12.coords, name=t12.name, attrs=dict(t12.attrs)),

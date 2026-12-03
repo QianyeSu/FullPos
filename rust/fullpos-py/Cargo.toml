@@ -17,3 +17,4 @@ fullpos-spectral.workspace = true
 fullpos-vertical.workspace = true
 pyo3.workspace = true
 numpy.workspace = true
+rayon.workspace = true

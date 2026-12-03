@@ -3,13 +3,15 @@ from __future__ import annotations
 from datetime import datetime
 
 import numpy as np
-import xarray as xr
 
+from ._xarray_compat import is_dataarray, is_dataset
 from .grids import (
+    CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
     ProjectedGrid,
     RegularLatLonGrid,
+    UnstructuredGrid,
     classic_reduced_grid_from_pl,
     infer_grid_from_attrs,
     infer_grid_name_from_shape,
@@ -19,7 +21,7 @@ from .grids import (
 
 def infer_source_grid(obj) -> str | GaussianGrid:
     """Infer the source grid from xarray metadata or dimensions."""
-    if isinstance(obj, xr.DataArray):
+    if is_dataarray(obj):
         try:
             return infer_grid_from_attrs(obj.attrs)
         except ValueError as exc:
@@ -29,7 +31,7 @@ def infer_source_grid(obj) -> str | GaussianGrid:
                 return infer_grid_name_from_shape(obj.sizes, obj.dims)
             except ValueError:
                 raise exc
-    if isinstance(obj, xr.Dataset):
+    if is_dataset(obj):
         for data_array in obj.data_vars.values():
             return infer_source_grid(data_array)
     raise ValueError("source_grid is required when it cannot be inferred from GRIB attrs")
@@ -37,7 +39,17 @@ def infer_source_grid(obj) -> str | GaussianGrid:
 
 def resolve_source_grid(obj, source_grid=None):
     """Resolve an explicit or inferred source grid, preserving packed metadata."""
-    if isinstance(source_grid, (GaussianGrid, HealpixGrid, RegularLatLonGrid, ProjectedGrid)):
+    if isinstance(
+        source_grid,
+        (
+            GaussianGrid,
+            HealpixGrid,
+            RegularLatLonGrid,
+            ProjectedGrid,
+            UnstructuredGrid,
+            CurvilinearGrid,
+        ),
+    ):
         return source_grid
     if source_grid is None:
         return infer_source_grid(obj)
@@ -52,7 +64,17 @@ def resolve_source_grid(obj, source_grid=None):
 
 def resolve_target_grid(obj, target_grid):
     """Resolve a target grid, preserving packed classic N-grid context when available."""
-    if isinstance(target_grid, (GaussianGrid, HealpixGrid, RegularLatLonGrid, ProjectedGrid)):
+    if isinstance(
+        target_grid,
+        (
+            GaussianGrid,
+            HealpixGrid,
+            RegularLatLonGrid,
+            ProjectedGrid,
+            UnstructuredGrid,
+            CurvilinearGrid,
+        ),
+    ):
         return target_grid
     text = str(target_grid).strip()
     if text.upper().startswith("N"):

@@ -2,7 +2,7 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (``v0.2.0a0``).
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (``v0.2.1``).
 
 Current Architecture
 --------------------
@@ -19,8 +19,12 @@ All numerical kernels live in a single PyO3 compiled extension module
   ``LAQMLIMITER`` bicubic QM & WENO, ``FPMODPREC``, ``MIR 1.30.2`` ``gridbox``
   conservative regridding (separable rings, ``HEALPixMethod`` quadtree, exact
   analytical Górski polar-cap box integration), HEALPix horizontal bilinear /
-  nearest, projections, bounded LRU caching, and zero-copy GIL-released
-  multi-threaded execution.
+  nearest, ``MIR 1.30.2`` unstructured & curvilinear regridding (3D unit-sphere
+  KD-tree ``SphereKdTree``, ``KNearest`` + coastal LSM, ``MIR#102``
+  ``Restructure``, ``VoronoiMethod`` + 13 ``VoronoiStatistics``, and
+  ``FiniteElement`` ``Triag3D``/``Quad3D``/tripolar ``ORCA`` meshes),
+  projections, bounded LRU caching, and zero-copy GIL-released multi-threaded
+  execution.
 * ``fullpos-spectral``: Standalone ECMWF ``ecTrans`` port (``SUGAW``,
   ``SETUP_GEOM``, ``SUPOL``/``SULEG`` with half-sphere ``faer`` DGEMM,
   ``realfft`` per-ring ``FTINV``/``FTDIR``, ``VDTUV``/``UVTVD``/``SPNSDE``/``FSC``,
@@ -248,3 +252,56 @@ Phase 6 Completed (CY49R1 Edge Kernels, ``MIR 1.30.2`` Conservative, LAM ``etran
   ``lam_spectral_filter_coeffs``, and ``lam_spectral_norms`` (elliptic
   truncation ``(m/M)^2 + (n/N)^2 <= 1``, ``512×512×137L`` fit in ``20.9 ms``
   ``f64`` / ``19.3 ms`` ``f32``).
+
+Phase 7 Completed (``MIR 1.30.2`` Unstructured / Curvilinear Regridding & PEP 562 Lazy Imports — ``v0.2.1``)
+------------------------------------------------------------------------------------------------------------
+
+* **Compute-node offline release tests** (40-core x86_64 Linux HPC node,
+  CentOS 7 / glibc 2.17, ``RUSTFLAGS="-D warnings"``, ``RAYON_NUM_THREADS=28``):
+  ``146/146`` Pure-Rust release tests pass with zero warnings (``12 core +
+  63 horizontal + 32 spectral + 39 vertical``).
+* **Standalone wheel & ``ldd`` audit**: ``3.232 MiB`` compressed /
+  ``10.922 MiB`` uncompressed (``LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1``), exposing
+  ``107`` PyO3 entry points (``_ectrans`` = 68, ``_vertical_native`` = 39) and
+  ``119`` top-level Python exports (``118`` lazy object exports +
+  ``__version__`` + ``12`` lazy submodules).
+* **Full Python test suite**: ``316 passed, 0 failed, 12 skipped`` (``14.61 s``).
+* **Differential accuracy parity**: ``375/375`` Phase 2–4 regressions PASS plus
+  ``72/72`` official compiled ``ecmwf/mir 1.30.2`` + ``ecmwf/atlas 0.40.0`` +
+  ``ecmwf/eckit 1.28.5`` C++17 oracles PASS (25 unmodified upstream C++17 files,
+  ``0.000e+00 .. 1.100e-15`` in ``f64``, ``<= 7.57e-08`` in ``f32``).
+* **``UnstructuredGrid`` & ``CurvilinearGrid``**: first-class point-cloud,
+  triangle/quad/mixed-CSR mesh, and 2D curvilinear ocean (``ORCA``/NEMO with
+  ``periodic_x`` and ``tripolar_north``) grid types with ``unstructured_grid``,
+  ``curvilinear_grid``, ``is_unstructured_grid``, and ``is_curvilinear_grid``.
+* **``KNearest`` & ``MIR#102`` ``Restructure``**: ``knn_interpolate`` (all 6
+  ``KnnPick`` modes, all 11 ``DistanceWeighting`` schemes including
+  ``pseudo_laplace`` with componentwise coplanar cancellation guard and
+  ``nearest_lsm``/``nearest_lsm_lowest_index``, coastal LSM weighting, 4
+  ``MissingValueMode`` policies) and ``restructure_interpolate`` (inverse
+  nearest-target sparse observation/swath scatter with ``max_distance_m`` and
+  ``fill_value``).
+* **``VoronoiMethod`` & ``VoronoiStatistics``**: ``voronoi_interpolate``
+  supporting unweighted & area-weighted cell aggregation, coastal LSM
+  separation/downweighting, and all 13 ``VoronoiStat`` reductions (``mean``,
+  ``weighted_mean``, ``sum``, ``min``, ``max``, ``count``, ``variance``,
+  ``stddev``, ``median``, ``median_integral``, ``mode``, ``mode_integral``,
+  ``mode_boolean``).
+* **``FiniteElement`` (``Triag3D`` / ``Quad3D`` / Curvilinear ``ORCA``)**:
+  ``fe_interpolate`` & ``fe_longest_diagonal`` (exact 3D unit-sphere
+  Möller–Trumbore ``Triag3D``, gnomonic Newton–Raphson ``isoparametric`` &
+  ``atlas_subtriangles`` ``Quad3D``, tripolar north-fold closure, coastal LSM,
+  all 4 ``FeMissingMode`` & ``FeProjectionFail`` policies, zero-copy-keyed
+  bounded 4-entry LRU ``FePlan`` cache achieving ``0.880 s`` cold / ``15 ms``
+  warm / ``23 ms`` 20L ``f32`` on ORCA025 ``1.47M -> ERA5 0.25° 1.04M``).
+* **Unified routing & cache reclaim**: ``method="knn" | "nearest_lsm" |
+  "voronoi" | "fe" | "finite_element" | "restructure"`` wired into
+  ``horizontal_interpolate``, ``regrid``, and ``regrid_values``;
+  ``clear_caches()`` clears all 4 Phase 7 caches (``-157.8 MiB`` RSS reclaimed).
+* **PEP 562 lazy imports & zero-``xarray`` NumPy fast path**: lazy submodule &
+  subpackage facades plus deferred ``xarray`` checks (``_xarray_compat.py``)
+  keep ``numpy``/``xarray``/``pandas``/``_fullpos_rs`` unloaded on bare
+  ``import fullpos`` (``57.21 ms``, ``16.91 MiB`` — ``14.2×`` faster &
+  ``-61.79 MiB`` vs ``xarray``) and keep ``xarray``/``pandas`` unloaded across
+  pure-NumPy paths (``76.28 ms``, ``32.02 MiB`` — ``10.7×`` faster &
+  ``-46.68 MiB``).

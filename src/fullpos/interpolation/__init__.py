@@ -1,94 +1,96 @@
-from .api import (
-    regrid,
-    regrid_values,
-    spectral_interpolate,
-    spectral_interpolate_values,
-    spectral_regrid,
-    spectral_regrid_values,
-)
-from .conservative import (
-    conservative_interpolate,
-    grid_cell_areas,
-    healpix_interpolate,
-    healpix_reorder,
-)
-from .horizontal import (
-    average_interpolate,
-    bilinear_interpolate,
-    horizontal_interpolate,
-    nearest_interpolate,
-    quadratic12_interpolate,
-    rotate_tensor_field,
-    rotate_vector_field,
-    rotate_winds_to_grid,
-)
-from .kernels import (
-    clip_physical_field_kernel,
-    correct_surface_orography_kernel,
-    diagnose_surface_achmt_kernel,
-    fpavg_kernel,
-    fphor12_clip_kernel,
-    fpint4_kernel,
-    fpint4x_kernel,
-    fpint12_kernel,
-    fpnear_kernel,
-    horizontal_halo_kernel,
-    horizontal_masked_regular_kernel,
-    horizontal_masked_regular_kernel_batch,
-    horizontal_regular_kernel,
-    projected_grid_forward_kernel,
-    projected_grid_latlon_and_rotation_kernel,
-    rotate_tensor_field_kernel,
-    rotate_vector_field_kernel,
-)
-from .native import spectral_regrid_batch, spectral_regrid_chunks, spectral_regrid_values
-from .regridder import DEFAULT_CHUNK_SIZE, Regridder
-from .surface import masked_regrid_chunks, masked_regrid_data_array, masked_regrid_values
-from ..masks import land_sea_mask_to_grid, masked_surface_interpolate
+"""PEP 562 lazy subpackage for ``fullpos.interpolation``."""
 
-__all__ = [
-    "DEFAULT_CHUNK_SIZE",
-    "Regridder",
-    "average_interpolate",
-    "bilinear_interpolate",
-    "clip_physical_field_kernel",
-    "conservative_interpolate",
-    "correct_surface_orography_kernel",
-    "diagnose_surface_achmt_kernel",
-    "fpavg_kernel",
-    "fphor12_clip_kernel",
-    "fpint4_kernel",
-    "fpint4x_kernel",
-    "fpint12_kernel",
-    "fpnear_kernel",
-    "grid_cell_areas",
-    "healpix_interpolate",
-    "healpix_reorder",
-    "horizontal_halo_kernel",
-    "horizontal_interpolate",
-    "horizontal_masked_regular_kernel",
-    "horizontal_masked_regular_kernel_batch",
-    "horizontal_regular_kernel",
-    "land_sea_mask_to_grid",
-    "masked_regrid_chunks",
-    "masked_regrid_data_array",
-    "masked_regrid_values",
-    "masked_surface_interpolate",
-    "nearest_interpolate",
-    "projected_grid_forward_kernel",
-    "projected_grid_latlon_and_rotation_kernel",
-    "quadratic12_interpolate",
-    "regrid",
-    "regrid_values",
-    "rotate_tensor_field",
-    "rotate_tensor_field_kernel",
-    "rotate_vector_field",
-    "rotate_vector_field_kernel",
-    "rotate_winds_to_grid",
-    "spectral_interpolate",
-    "spectral_interpolate_values",
-    "spectral_regrid",
-    "spectral_regrid_batch",
-    "spectral_regrid_chunks",
-    "spectral_regrid_values",
-]
+from __future__ import annotations
+
+from importlib import import_module
+from typing import Any
+
+_OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_CHUNK_SIZE": (".regridder", "DEFAULT_CHUNK_SIZE"),
+    "Regridder": (".regridder", "Regridder"),
+    "average_interpolate": (".horizontal", "average_interpolate"),
+    "bilinear_interpolate": (".horizontal", "bilinear_interpolate"),
+    "clip_physical_field_kernel": (".kernels", "clip_physical_field_kernel"),
+    "conservative_interpolate": (".conservative", "conservative_interpolate"),
+    "correct_surface_orography_kernel": (".kernels", "correct_surface_orography_kernel"),
+    "diagnose_surface_achmt_kernel": (".kernels", "diagnose_surface_achmt_kernel"),
+    "fe_interpolate": (".unstructured", "fe_interpolate"),
+    "fe_longest_diagonal": (".unstructured", "fe_longest_diagonal"),
+    "fpavg_kernel": (".kernels", "fpavg_kernel"),
+    "fphor12_clip_kernel": (".kernels", "fphor12_clip_kernel"),
+    "fpint4_kernel": (".kernels", "fpint4_kernel"),
+    "fpint4x_kernel": (".kernels", "fpint4x_kernel"),
+    "fpint12_kernel": (".kernels", "fpint12_kernel"),
+    "fpnear_kernel": (".kernels", "fpnear_kernel"),
+    "grid_cell_areas": (".conservative", "grid_cell_areas"),
+    "healpix_interpolate": (".conservative", "healpix_interpolate"),
+    "healpix_reorder": (".conservative", "healpix_reorder"),
+    "horizontal_halo_kernel": (".kernels", "horizontal_halo_kernel"),
+    "horizontal_interpolate": (".horizontal", "horizontal_interpolate"),
+    "horizontal_masked_regular_kernel": (".kernels", "horizontal_masked_regular_kernel"),
+    "horizontal_masked_regular_kernel_batch": (".kernels", "horizontal_masked_regular_kernel_batch"),
+    "horizontal_regular_kernel": (".kernels", "horizontal_regular_kernel"),
+    "knn_interpolate": (".unstructured", "knn_interpolate"),
+    "land_sea_mask_to_grid": ("fullpos.masks", "land_sea_mask_to_grid"),
+    "masked_regrid_chunks": (".surface", "masked_regrid_chunks"),
+    "masked_regrid_data_array": (".surface", "masked_regrid_data_array"),
+    "masked_regrid_values": (".surface", "masked_regrid_values"),
+    "masked_surface_interpolate": ("fullpos.masks", "masked_surface_interpolate"),
+    "nearest_interpolate": (".horizontal", "nearest_interpolate"),
+    "projected_grid_forward_kernel": (".kernels", "projected_grid_forward_kernel"),
+    "projected_grid_latlon_and_rotation_kernel": (
+        ".kernels",
+        "projected_grid_latlon_and_rotation_kernel",
+    ),
+    "quadratic12_interpolate": (".horizontal", "quadratic12_interpolate"),
+    "regrid": (".api", "regrid"),
+    "regrid_values": (".api", "regrid_values"),
+    "restructure_interpolate": (".unstructured", "restructure_interpolate"),
+    "rotate_tensor_field": (".horizontal", "rotate_tensor_field"),
+    "rotate_tensor_field_kernel": (".kernels", "rotate_tensor_field_kernel"),
+    "rotate_vector_field": (".horizontal", "rotate_vector_field"),
+    "rotate_vector_field_kernel": (".kernels", "rotate_vector_field_kernel"),
+    "rotate_winds_to_grid": (".horizontal", "rotate_winds_to_grid"),
+    "spectral_interpolate": (".api", "spectral_interpolate"),
+    "spectral_interpolate_values": (".api", "spectral_interpolate_values"),
+    "spectral_regrid": (".api", "spectral_regrid"),
+    "spectral_regrid_batch": (".native", "spectral_regrid_batch"),
+    "spectral_regrid_chunks": (".native", "spectral_regrid_chunks"),
+    "spectral_regrid_values": (".native", "spectral_regrid_values"),
+    "voronoi_interpolate": (".unstructured", "voronoi_interpolate"),
+}
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "api",
+        "conservative",
+        "horizontal",
+        "kernels",
+        "native",
+        "regridder",
+        "surface",
+        "unstructured",
+        "xarray",
+    }
+)
+
+__all__ = sorted(_OBJECT_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    target = _OBJECT_EXPORTS.get(name)
+    if target is not None:
+        mod_name, attr_name = target
+        mod = import_module(mod_name, __name__) if mod_name.startswith(".") else import_module(mod_name)
+        value = getattr(mod, attr_name)
+        globals()[name] = value
+        return value
+    if name in _LAZY_SUBMODULES:
+        mod = import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | set(_LAZY_SUBMODULES))

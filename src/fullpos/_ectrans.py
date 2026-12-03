@@ -1,10 +1,11 @@
 """Thin compatibility shim forwarding ``fullpos._ectrans`` to ``fullpos._fullpos_rs``.
 
-Re-exports all 62 horizontal and spectral symbols (including Phase 3A masked
+Re-exports all 68 horizontal and spectral symbols (including Phase 3A masked
 ``SUHOWLSM``/``FPINT4X``, Phase 3C fused/stretched ``FPFILTER``, Phase 4B
 Helmholtz/``FPUV2KP``/``SPECNORM``/stretched map-factor, Phase 4C physical
-orography/clipping/``FPACHMT``/rotation/projection, and Phase 6 ``FPMODPREC``/
-``MIR gridbox`` conservative/``HEALPix``/``LAM etrans`` entry points) plus
+orography/clipping/``FPACHMT``/rotation/projection, Phase 6 ``FPMODPREC``/
+``MIR gridbox`` conservative/``HEALPix``/``LAM etrans``, and Phase 7 ``MIR 1.30.2``
+``KNN``/``Restructure``/``Voronoi``/``FiniteElement`` entry points) plus
 ``gaussian_latitudes_ecmwf``, ``clear_caches``, and ``backend_info`` from the
 standalone Pure-Rust OpenIFS CY49R1 extension module ``fullpos._fullpos_rs``.
 """
@@ -21,6 +22,8 @@ from ._fullpos_rs import (
     clip_physical_field,
     correct_surface_orography,
     diagnose_surface_achmt,
+    fe_interpolate_batch,
+    fe_longest_diagonal,
     fit,
     fpavg_kernel,
     fphor12_clip,
@@ -49,6 +52,7 @@ from ._fullpos_rs import (
     horizontal_regular_kernel,
     horizontal_regular_kernel_batch,
     horizontal_regular_kernel_batch_field_major,
+    knn_interpolate_batch,
     lam_derivatives,
     lam_derivatives_spectral,
     lam_fit,
@@ -63,6 +67,7 @@ from ._fullpos_rs import (
     projected_grid_forward,
     projected_grid_latlon_and_rotation,
     regrid,
+    restructure_batch,
     rotate_tensor_field,
     rotate_vector_field,
     spectral_filter_fused,
@@ -74,6 +79,8 @@ from ._fullpos_rs import (
     uv_to_vordiv,
     vector_scalar_diagnostics,
     vordiv_synthesis,
+    voronoi_interpolate_batch,
+    voronoi_stats_batch,
 )
 
 
@@ -95,6 +102,8 @@ __all__ = [
     "clip_physical_field",
     "correct_surface_orography",
     "diagnose_surface_achmt",
+    "fe_interpolate_batch",
+    "fe_longest_diagonal",
     "fit",
     "fpavg_kernel",
     "fphor12_clip",
@@ -123,6 +132,7 @@ __all__ = [
     "horizontal_regular_kernel",
     "horizontal_regular_kernel_batch",
     "horizontal_regular_kernel_batch_field_major",
+    "knn_interpolate_batch",
     "lam_derivatives",
     "lam_derivatives_spectral",
     "lam_fit",
@@ -137,6 +147,7 @@ __all__ = [
     "projected_grid_forward",
     "projected_grid_latlon_and_rotation",
     "regrid",
+    "restructure_batch",
     "rotate_tensor_field",
     "rotate_vector_field",
     "spectral_filter_fused",
@@ -148,4 +159,6 @@ __all__ = [
     "uv_to_vordiv",
     "vector_scalar_diagnostics",
     "vordiv_synthesis",
+    "voronoi_interpolate_batch",
+    "voronoi_stats_batch",
 ]

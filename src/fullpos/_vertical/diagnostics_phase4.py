@@ -1,33 +1,103 @@
 from __future__ import annotations
 
-import numpy as np
-import xarray as xr
+from typing import TYPE_CHECKING
 
+import numpy as np
+
+from .._xarray_compat import import_xarray, is_dataarray
 from ..grids import GaussianGrid
 from ..metadata import append_history
-from .diagnostics import (
-    _PRESSURE_DIM_NAMES,
-    _align_orography_field,
-    _flatten_vertical_columns_typed,
-    _native_vertical_fn,
-    _normalize_diagnostic_pressure_levels,
-    _pressure_coord_in_pa,
-    _unflatten_vertical_columns_typed,
-)
-from .pressure import (
-    _find_hybrid_dim,
-    _flatten_surface_columns,
-    _leading_chunk_selections,
-    _output_selection,
-    _resolve_hybrid_coefficients,
-    _resolve_surface_pressure,
-    _select_hybrid_coefficients_for_levels,
-    _surface_block,
-    _validate_pressure_data_array,
-    _validate_same_coords,
-)
+from ..native import add_native_runtime_dir
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+    from .diagnostics import (
+        _PRESSURE_DIM_NAMES,
+        _align_orography_field,
+        _flatten_vertical_columns_typed,
+        _normalize_diagnostic_pressure_levels,
+        _pressure_coord_in_pa,
+        _unflatten_vertical_columns_typed,
+    )
+    from .pressure import (
+        _find_hybrid_dim,
+        _flatten_surface_columns,
+        _leading_chunk_selections,
+        _output_selection,
+        _resolve_hybrid_coefficients,
+        _resolve_surface_pressure,
+        _select_hybrid_coefficients_for_levels,
+        _surface_block,
+        _validate_pressure_data_array,
+        _validate_same_coords,
+    )
 
 _RG = 9.80665
+_XR_HELPERS_LOADED = False
+
+
+def _native_vertical_fn(name: str):
+    """Resolve a native vertical Rust symbol from `_vertical_native` or `_fullpos_rs`."""
+    add_native_runtime_dir()
+    from fullpos import _vertical_native
+
+    fn = getattr(_vertical_native, name, None)
+    if fn is not None:
+        return fn
+    from fullpos import _fullpos_rs
+
+    return getattr(_fullpos_rs, name)
+
+
+def _ensure_xr_helpers() -> None:
+    """Lazily populate ``xarray`` and vertical xarray helpers on first xarray invocation."""
+    global _XR_HELPERS_LOADED
+    if _XR_HELPERS_LOADED:
+        return
+    from .diagnostics import (
+        _PRESSURE_DIM_NAMES,
+        _align_orography_field,
+        _flatten_vertical_columns_typed,
+        _normalize_diagnostic_pressure_levels,
+        _pressure_coord_in_pa,
+        _unflatten_vertical_columns_typed,
+    )
+    from .pressure import (
+        _find_hybrid_dim,
+        _flatten_surface_columns,
+        _leading_chunk_selections,
+        _output_selection,
+        _resolve_hybrid_coefficients,
+        _resolve_surface_pressure,
+        _select_hybrid_coefficients_for_levels,
+        _surface_block,
+        _validate_pressure_data_array,
+        _validate_same_coords,
+    )
+
+    globals().update(
+        {
+            "xr": import_xarray(),
+            "_PRESSURE_DIM_NAMES": _PRESSURE_DIM_NAMES,
+            "_align_orography_field": _align_orography_field,
+            "_flatten_vertical_columns_typed": _flatten_vertical_columns_typed,
+            "_normalize_diagnostic_pressure_levels": _normalize_diagnostic_pressure_levels,
+            "_pressure_coord_in_pa": _pressure_coord_in_pa,
+            "_unflatten_vertical_columns_typed": _unflatten_vertical_columns_typed,
+            "_find_hybrid_dim": _find_hybrid_dim,
+            "_flatten_surface_columns": _flatten_surface_columns,
+            "_leading_chunk_selections": _leading_chunk_selections,
+            "_output_selection": _output_selection,
+            "_resolve_hybrid_coefficients": _resolve_hybrid_coefficients,
+            "_resolve_surface_pressure": _resolve_surface_pressure,
+            "_select_hybrid_coefficients_for_levels": _select_hybrid_coefficients_for_levels,
+            "_surface_block": _surface_block,
+            "_validate_pressure_data_array": _validate_pressure_data_array,
+            "_validate_same_coords": _validate_same_coords,
+        }
+    )
+    _XR_HELPERS_LOADED = True
 
 
 def _surface_coords_and_dims(
@@ -194,6 +264,7 @@ def diagnose_tropopause(
     - ``"pv"`` / ``"dynamical"``: Dynamical PV tropopause via native OpenIFS ``PPLTP`` at ``pv_threshold``
       (default ``2.0e-6`` = 2 PVU), returning tropopause pressure, temperature, and optional geopotential/height.
     """
+    _ensure_xr_helpers()
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
     norm_method = method.strip().lower()
@@ -517,6 +588,7 @@ def diagnose_vertical_velocity(
       ``w`` [m s-1] via hydrostatic ``-omega / (rho * g)`` on hybrid levels, pressure levels,
       or explicit ``pressure``.
     """
+    _ensure_xr_helpers()
     if not isinstance(vertical_velocity, xr.DataArray):
         raise TypeError("vertical_velocity must be an xarray.DataArray")
     out_kind = output.strip().lower()
@@ -735,6 +807,7 @@ def diagnose_wet_bulb_potential_temperature(
     hybrid model levels (zero 3-D pressure copy), pressure-level DataArrays (Pa or hPa),
     or explicit 1-D/N-D ``pressure``, with optional cloud liquid ``ql`` and cloud ice ``qi``.
     """
+    _ensure_xr_helpers()
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
     if not isinstance(specific_humidity, xr.DataArray):
@@ -893,6 +966,7 @@ def diagnose_cape_cin(
     - ``"most_unstable_mixed_layer"`` / ``"muml"`` (``KCAPETYPE=6, ldmul=True``): most unstable mixed layer
     - ``"cls"`` (``KCAPETYPE=3``) / ``"most_unstable_cls"`` (``KCAPETYPE=5``): using screen-level ``t_cls, p_cls, rh_cls``
     """
+    _ensure_xr_helpers()
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
     if not isinstance(specific_humidity, xr.DataArray):
@@ -1093,6 +1167,7 @@ def diagnose_srh(
       lowest ``storm_motion_height=6000.0`` m AGL), ``"bunkers_right"``, ``"bunkers_left"``,
       or ``"explicit"`` (auto-selected when ``storm_u`` & ``storm_v`` are given).
     """
+    _ensure_xr_helpers()
     if not isinstance(u, xr.DataArray) or not isinstance(v, xr.DataArray):
         raise TypeError("u and v must be xarray.DataArray objects")
     if u.dims != v.dims or u.shape != v.shape:
@@ -1306,7 +1381,8 @@ def cap_saturation_humidity(
     and ``xarray.DataArray`` inputs on explicit pressure levels or hybrid ``(ak, bk, ps)`` levels,
     preserving native ``float32`` / ``float64`` precision.
     """
-    if isinstance(temperature, xr.DataArray) and isinstance(specific_humidity, xr.DataArray):
+    if is_dataarray(temperature) and is_dataarray(specific_humidity):
+        _ensure_xr_helpers()
         _validate_same_coords(temperature, specific_humidity)
         mode, vert_dim, p_spec, ak, bk, ps = _resolve_vertical_axis_and_pressure(
             temperature,
@@ -1401,7 +1477,8 @@ def pressure_pp2dint(
     if (levels is None) == (target_pressures is None):
         raise ValueError("pressure_pp2dint requires exactly one of `levels` or `target_pressures`")
 
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
+        _ensure_xr_helpers()
         _validate_pressure_data_array(values, chunks=chunks)
         vert_dim = _find_hybrid_dim(values)
         if vert_dim is None:
@@ -1530,7 +1607,8 @@ def gpept(
     Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
     precomputed ``theta``, ``lneige`` mixed-phase toggle, and native ``f32``/``f64``.
     """
-    if isinstance(temperature, xr.DataArray):
+    if is_dataarray(temperature):
+        _ensure_xr_helpers()
         if theta is not None and isinstance(theta, xr.DataArray):
             _validate_same_coords(temperature, theta)
         mode, vert_dim, p_spec, ak, bk, ps = _resolve_vertical_axis_and_pressure(
@@ -1633,7 +1711,8 @@ def gpiet(
     Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
     moist ``cp``, ``lneige`` mixed-phase toggle, and native ``f32``/``f64``.
     """
-    if isinstance(temperature, xr.DataArray) and isinstance(specific_humidity, xr.DataArray):
+    if is_dataarray(temperature) and is_dataarray(specific_humidity):
+        _ensure_xr_helpers()
         _validate_same_coords(temperature, specific_humidity)
         if cp is not None and isinstance(cp, xr.DataArray):
             _validate_same_coords(temperature, cp)
@@ -1744,7 +1823,8 @@ def ctvtot(
     Preserves arbitrary N-D array/DataArray shapes and native ``float32`` / ``float64`` precision.
     """
     fn = _native_vertical_fn("ctvtot")
-    if isinstance(temperature, xr.DataArray) and isinstance(specific_humidity, xr.DataArray):
+    if is_dataarray(temperature) and is_dataarray(specific_humidity):
+        _ensure_xr_helpers()
         _validate_same_coords(temperature, specific_humidity)
         out_dtype = (
             np.dtype(np.float32)

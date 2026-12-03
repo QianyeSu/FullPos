@@ -17,6 +17,13 @@ use fullpos_core::{
 use fullpos_horizontal::{
     apply_conservative_batch as rs_apply_conservative_batch,
     apply_conservative_single as rs_apply_conservative_single,
+    apply_knn_batch as rs_apply_knn_batch, apply_knn_single as rs_apply_knn_single,
+    apply_restructure_batch as rs_apply_restructure_batch,
+    apply_restructure_single as rs_apply_restructure_single,
+    apply_voronoi_batch as rs_apply_voronoi_batch, apply_voronoi_single as rs_apply_voronoi_single,
+    apply_voronoi_stats_batch as rs_apply_voronoi_stats_batch,
+    apply_voronoi_stats_single as rs_apply_voronoi_stats_single,
+    calculate_cell_longest_diagonal as rs_calculate_cell_longest_diagonal,
     clip_physical_field as rs_clip_physical_field,
     correct_surface_orography as rs_correct_surface_orography,
     diagnose_surface_achmt as rs_diagnose_surface_achmt, fpavg_kernel as rs_fpavg_kernel,
@@ -36,10 +43,13 @@ use fullpos_horizontal::{
     modify_precipitation_field as rs_modify_precipitation_field,
     modify_precipitation_field_batch as rs_modify_precipitation_field_batch,
     rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
-    AchmtOptions, ClipFieldOptions, ConservativeGrid, Fphor12Mode, Fpint12Inputs, Fpint4Inputs,
-    Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, MaskedApplyOptions,
-    MonotonicMode, OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec,
-    SourceRowGrid,
+    AchmtOptions, ClipFieldOptions, ConservativeGrid, DistanceWeighting, FeMesh, FeMissingMode,
+    FeOptions, FePlan, FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs,
+    Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, KnnPick,
+    LsmWeightConfig, MaskedApplyOptions, MissingValueMode, MonotonicMode,
+    OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SourceRowGrid,
+    VoronoiConfig, VoronoiStat, DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    DEFAULT_MAX_CACHED_FE_PLANS,
 };
 use numpy::ndarray::{Array2, ArrayD, IxDyn, ShapeBuilder};
 use numpy::{
@@ -49,6 +59,7 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use rayon::prelude::*;
 
 use crate::{error_to_py, extract_truthy};
 
@@ -2651,6 +2662,11 @@ pub(crate) fn clear_local_caches() {
     if let Ok(mut guard) = gauss_quad_cache().lock() {
         guard.clear();
     }
+    if let Some(cache) = PY_FE_PLAN_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
 }
 
 fn cached_gauss_quad(py: Python<'_>, nlat: usize) -> PyResult<Arc<GaussQuadEntry>> {
@@ -3391,8 +3407,2043 @@ fn grid_to_healpix_batch<'py>(
     }
 }
 
-/// Register all 29 horizontal interpolation, physical-correction, projection, conservative,
-/// and HEALPix functions onto `fullpos._fullpos_rs`.
+// ---------------------------------------------------------------------------
+// Phase 7: MIR 1.30.2 KNN, Restructure, Voronoi & FiniteElement Bindings
+// ---------------------------------------------------------------------------
+
+fn parse_knn_pick(pick: &str, k: usize, radius_m: Option<f64>) -> PyResult<KnnPick> {
+    let key = pick.trim().to_ascii_lowercase().replace('-', "_");
+    match key.as_str() {
+        "n_closest" | "nclosest" | "k_nearest" | "knn" => Ok(KnnPick::NClosest(k)),
+        "distance" | "radius" => {
+            let r = radius_m.ok_or_else(|| {
+                PyValueError::new_err("pick='distance' requires `radius_m` (meters)")
+            })?;
+            Ok(KnnPick::Distance { radius_m: r })
+        }
+        "distance_and_n_closest" | "distance_and_k" => {
+            let r = radius_m.ok_or_else(|| {
+                PyValueError::new_err("pick='distance_and_n_closest' requires `radius_m` (meters)")
+            })?;
+            Ok(KnnPick::DistanceAndNClosest { radius_m: r, k })
+        }
+        "distance_or_n_closest" | "distance_or_k" => {
+            let r = radius_m.ok_or_else(|| {
+                PyValueError::new_err("pick='distance_or_n_closest' requires `radius_m` (meters)")
+            })?;
+            Ok(KnnPick::DistanceOrNClosest { radius_m: r, k })
+        }
+        "n_closest_or_nearest" | "nclosest_or_nearest" => Ok(KnnPick::NClosestOrNearest(k)),
+        "nearest_lowest_index" | "nearest_neighbour_with_lowest_index" | "nearest" => {
+            Ok(KnnPick::NearestLowestIndex)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown KNN pick mode {other:?}; expected 'n_closest', 'distance', 'distance_and_n_closest', 'distance_or_n_closest', 'n_closest_or_nearest', or 'nearest_lowest_index'"
+        ))),
+    }
+}
+
+fn parse_distance_weighting(
+    weighting: &str,
+    power: Option<f64>,
+    sigma_m: Option<f64>,
+    radius_m: Option<f64>,
+    delta_m: Option<f64>,
+) -> PyResult<DistanceWeighting> {
+    let key = weighting.trim().to_ascii_lowercase().replace('-', "_");
+    match key.as_str() {
+        "nearest_neighbour" | "nearest_neighbor" | "nearest" => {
+            Ok(DistanceWeighting::NearestNeighbour)
+        }
+        "inverse_distance" | "inverse_distance_weighting" | "idw" => {
+            Ok(DistanceWeighting::InverseDistance)
+        }
+        "inverse_distance_squared" | "inverse_distance_weighting_squared" => {
+            Ok(DistanceWeighting::InverseDistanceSquared)
+        }
+        "shepard" | "reciprocal" => Ok(DistanceWeighting::Shepard {
+            power: power.unwrap_or(2.0),
+        }),
+        "gaussian" => {
+            let s = sigma_m.ok_or_else(|| {
+                PyValueError::new_err("weighting='gaussian' requires `sigma_m` (meters)")
+            })?;
+            Ok(DistanceWeighting::Gaussian { sigma_m: s })
+        }
+        "cressman" => {
+            let r = radius_m.ok_or_else(|| {
+                PyValueError::new_err("weighting='cressman' requires `radius_m` (meters)")
+            })?;
+            Ok(DistanceWeighting::Cressman {
+                radius_m: r,
+                power: power.unwrap_or(1.0),
+            })
+        }
+        "climate_filter" => {
+            let r = radius_m.ok_or_else(|| {
+                PyValueError::new_err("weighting='climate_filter' requires `radius_m` (meters)")
+            })?;
+            Ok(DistanceWeighting::ClimateFilter {
+                radius_m: r,
+                delta_m: delta_m.unwrap_or(DEFAULT_CLIMATE_FILTER_DELTA_M),
+            })
+        }
+        "no_weighting" | "no_distance_weighting" | "no" | "uniform" | "average" => {
+            Ok(DistanceWeighting::NoWeighting)
+        }
+        "pseudo_laplace" => Ok(DistanceWeighting::PseudoLaplace),
+        "nearest_lsm" => Ok(DistanceWeighting::NearestLsm),
+        "nearest_lsm_lowest_index" | "nearest_lsm_with_lowest_index" => {
+            Ok(DistanceWeighting::NearestLsmLowestIndex)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown KNN distance weighting {other:?}; expected one of 'nearest_neighbour', 'inverse_distance', 'inverse_distance_squared', 'shepard', 'reciprocal', 'gaussian', 'cressman', 'climate_filter', 'no_weighting', 'pseudo_laplace', 'nearest_lsm', 'nearest_lsm_lowest_index'"
+        ))),
+    }
+}
+
+fn parse_missing_value_mode(mode: &str) -> PyResult<MissingValueMode> {
+    let key = mode.trim().to_ascii_lowercase().replace('-', "_");
+    match key.as_str() {
+        "renormalize" => Ok(MissingValueMode::Renormalize),
+        "missing_if_any" | "missing_if_any_missing" => Ok(MissingValueMode::MissingIfAny),
+        "missing_if_heaviest" | "missing_if_heaviest_missing" => {
+            Ok(MissingValueMode::MissingIfHeaviest)
+        }
+        "missing_if_all" | "missing_if_all_missing" => Ok(MissingValueMode::MissingIfAll),
+        other => Err(PyValueError::new_err(format!(
+            "unknown missing_mode {other:?}; expected 'renormalize', 'missing_if_any', 'missing_if_heaviest', or 'missing_if_all'"
+        ))),
+    }
+}
+
+fn parse_fe_quad_mode(mode: &str) -> PyResult<FeQuadMode> {
+    let key = mode.trim().to_ascii_lowercase().replace('-', "_");
+    match key.as_str() {
+        "isoparametric" | "newton" | "bilinear" => Ok(FeQuadMode::Isoparametric),
+        "atlas_subtriangles" | "atlas_sub_triangles" | "subtriangles" | "mir" => {
+            Ok(FeQuadMode::AtlasSubTriangles)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown quad_mode {other:?}; expected 'isoparametric' or 'atlas_subtriangles'"
+        ))),
+    }
+}
+
+fn parse_fe_projection_fail(mode: &str) -> PyResult<FeProjectionFail> {
+    let key = mode.trim().to_ascii_lowercase().replace('-', "_");
+    match key.as_str() {
+        "missing_value" | "missing" | "nan" => Ok(FeProjectionFail::MissingValue),
+        "increase_epsilon" | "epsilon" => Ok(FeProjectionFail::IncreaseEpsilon),
+        "nearest_valid" | "nearest" => Ok(FeProjectionFail::NearestValid),
+        "error" | "raise" => Ok(FeProjectionFail::Error),
+        other => Err(PyValueError::new_err(format!(
+            "unknown projection_fail {other:?}; expected 'missing_value', 'increase_epsilon', 'nearest_valid', or 'error'"
+        ))),
+    }
+}
+
+fn parse_fe_missing_mode(mode: &str) -> PyResult<FeMissingMode> {
+    let key = mode.trim().to_ascii_lowercase().replace('-', "_");
+    match key.as_str() {
+        "missing_if_heaviest" | "missing_if_heaviest_missing" => {
+            Ok(FeMissingMode::MissingIfHeaviest)
+        }
+        "renormalize" => Ok(FeMissingMode::Renormalize),
+        "missing_if_any" | "missing_if_any_missing" => Ok(FeMissingMode::MissingIfAny),
+        "missing_if_all" | "missing_if_all_missing" => Ok(FeMissingMode::MissingIfAll),
+        other => Err(PyValueError::new_err(format!(
+            "unknown missing_mode {other:?}; expected 'missing_if_heaviest', 'renormalize', 'missing_if_any', or 'missing_if_all'"
+        ))),
+    }
+}
+
+const MASK_PAR_THRESHOLD: usize = 16_384;
+
+fn apply_optional_mask_to_nan<T: fullpos_core::FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    nsrc: usize,
+    mask: Option<&[bool]>,
+) -> Option<Vec<T>> {
+    let m = mask?;
+    let all_valid = if m.len() >= MASK_PAR_THRESHOLD {
+        m.par_iter().all(|&ok| ok)
+    } else {
+        m.iter().all(|&ok| ok)
+    };
+    if all_valid {
+        return None;
+    }
+    let nan = T::from_f64(f64::NAN);
+    if values.len() >= MASK_PAR_THRESHOLD && nsrc > 0 {
+        let mut masked = vec![T::ZERO; values.len()];
+        if m.len() == values.len() {
+            masked
+                .par_chunks_mut(MASK_PAR_THRESHOLD)
+                .zip(values.par_chunks(MASK_PAR_THRESHOLD))
+                .zip(m.par_chunks(MASK_PAR_THRESHOLD))
+                .for_each(|((dst_c, src_c), m_c)| {
+                    for ((dst, &v), &ok) in dst_c.iter_mut().zip(src_c.iter()).zip(m_c.iter()) {
+                        *dst = if ok { v } else { nan };
+                    }
+                });
+        } else {
+            masked
+                .par_chunks_exact_mut(nsrc)
+                .zip(values.par_chunks_exact(nsrc))
+                .for_each(|(dst_row, src_row)| {
+                    for ((dst, &v), &ok) in dst_row.iter_mut().zip(src_row.iter()).zip(m.iter()) {
+                        *dst = if ok { v } else { nan };
+                    }
+                });
+        }
+        return Some(masked);
+    }
+    let mut masked = Vec::with_capacity(values.len());
+    if m.len() == nsrc {
+        for f in 0..nfields {
+            let row = &values[f * nsrc..(f + 1) * nsrc];
+            for (&v, &ok) in row.iter().zip(m.iter()) {
+                masked.push(if ok { v } else { nan });
+            }
+        }
+    } else {
+        for (&v, &ok) in values.iter().zip(m.iter()) {
+            masked.push(if ok { v } else { nan });
+        }
+    }
+    Some(masked)
+}
+
+fn borrow_optional_lsm_pair<'py>(
+    py: Python<'py>,
+    src_lsm: Option<&Bound<'py, PyAny>>,
+    tgt_lsm: Option<&Bound<'py, PyAny>>,
+    n_src: usize,
+    n_tgt: usize,
+) -> PyResult<(Option<BorrowedBoolMask<'py>>, Option<BorrowedBoolMask<'py>>)> {
+    let s = borrow_optional_bool_mask_1d(py, src_lsm, n_src, "src_lsm")?;
+    let t = borrow_optional_bool_mask_1d(py, tgt_lsm, n_tgt, "tgt_lsm")?;
+    if s.is_some() != t.is_some() {
+        return Err(PyValueError::new_err(
+            "src_lsm and tgt_lsm must either both be provided or both be None",
+        ));
+    }
+    Ok((s, t))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn knn_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats: &[f64],
+    src_lons: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    pick: KnnPick,
+    weighting: DistanceWeighting,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    lsm_adjustment: f64,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: MissingValueMode,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let n_src = src_lats.len();
+    let n_tgt = tgt_lats.len();
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+
+    match *shape.as_slice() {
+        [np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match src_lats_rad length {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    let lsm_cfg = match (src_lsm, tgt_lsm) {
+                        (Some(s), Some(t)) => Some(LsmWeightConfig {
+                            src_lsm: s.to_vec(),
+                            tgt_lsm: t.to_vec(),
+                            adjustment: lsm_adjustment,
+                        }),
+                        _ => None,
+                    };
+                    rs_apply_knn_single(
+                        val_s,
+                        src_lats,
+                        src_lons,
+                        tgt_lats,
+                        tgt_lons,
+                        pick,
+                        weighting,
+                        lsm_cfg.as_ref(),
+                        mask_s,
+                        missing_mode,
+                    )
+                })
+                .map_err(error_to_py)?;
+            Ok(into_pyarray1(py, out))
+        }
+        [nf, np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match src_lats_rad length {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    let lsm_cfg = match (src_lsm, tgt_lsm) {
+                        (Some(s), Some(t)) => Some(LsmWeightConfig {
+                            src_lsm: s.to_vec(),
+                            tgt_lsm: t.to_vec(),
+                            adjustment: lsm_adjustment,
+                        }),
+                        _ => None,
+                    };
+                    rs_apply_knn_batch(
+                        val_s,
+                        nf,
+                        src_lats,
+                        src_lons,
+                        tgt_lats,
+                        tgt_lons,
+                        pick,
+                        weighting,
+                        lsm_cfg.as_ref(),
+                        mask_s,
+                        missing_mode,
+                    )
+                })
+                .map_err(error_to_py)?;
+            into_c_pyarray2(py, out, nf, n_tgt)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "knn_interpolate_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
+        ))),
+    }
+}
+
+/// ECMWF `MIR 1.30.2` K-Nearest Neighbors interpolation with 6 pickers, 11 distance weightings,
+/// coastal Land-Sea Mask weighting, and 4 missing-value policies.
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    src_lats_rad,
+    src_lons_rad,
+    tgt_lats_rad,
+    tgt_lons_rad,
+    *,
+    pick="n_closest",
+    k=4,
+    radius_m=None,
+    weighting="inverse_distance",
+    weight_radius_m=None,
+    power=None,
+    sigma_m=None,
+    delta_m=None,
+    src_lsm=None,
+    tgt_lsm=None,
+    lsm_adjustment=DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    src_mask=None,
+    missing_mode="missing_if_heaviest"
+))]
+#[allow(clippy::too_many_arguments)]
+fn knn_interpolate_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    tgt_lats_rad: &Bound<'py, PyAny>,
+    tgt_lons_rad: &Bound<'py, PyAny>,
+    pick: &str,
+    k: usize,
+    radius_m: Option<f64>,
+    weighting: &str,
+    weight_radius_m: Option<f64>,
+    power: Option<f64>,
+    sigma_m: Option<f64>,
+    delta_m: Option<f64>,
+    src_lsm: Option<&Bound<'py, PyAny>>,
+    tgt_lsm: Option<&Bound<'py, PyAny>>,
+    lsm_adjustment: f64,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
+    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
+    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
+    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
+    let n_src = s_lats_b.as_slice().len();
+    let n_tgt = t_lats_b.as_slice().len();
+    if s_lons_b.as_slice().len() != n_src {
+        return Err(PyValueError::new_err(
+            "src_lats_rad and src_lons_rad must have equal length",
+        ));
+    }
+    if t_lons_b.as_slice().len() != n_tgt {
+        return Err(PyValueError::new_err(
+            "tgt_lats_rad and tgt_lons_rad must have equal length",
+        ));
+    }
+
+    let pick_enum = parse_knn_pick(pick, k, radius_m)?;
+    let weight_enum = parse_distance_weighting(
+        weighting,
+        power,
+        sigma_m,
+        weight_radius_m.or(radius_m),
+        delta_m,
+    )?;
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
+    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
+
+    if is_f32_nd(values) {
+        knn_interpolate_typed::<f32>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            pick_enum,
+            weight_enum,
+            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            lsm_adjustment,
+            src_mask,
+            miss_enum,
+            "float32",
+        )
+    } else {
+        knn_interpolate_typed::<f64>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            pick_enum,
+            weight_enum,
+            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            lsm_adjustment,
+            src_mask,
+            miss_enum,
+            "float64",
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restructure_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats: &[f64],
+    src_lons: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    max_distance_m: Option<f64>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    fill_value: f64,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let n_src = src_lats.len();
+    let n_tgt = tgt_lats.len();
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+
+    match *shape.as_slice() {
+        [np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match src_lats_rad length {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    rs_apply_restructure_single(
+                        val_s,
+                        src_lats,
+                        src_lons,
+                        tgt_lats,
+                        tgt_lons,
+                        max_distance_m,
+                        mask_s,
+                        fill_value,
+                    )
+                })
+                .map_err(error_to_py)?;
+            Ok(into_pyarray1(py, out))
+        }
+        [nf, np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match src_lats_rad length {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    rs_apply_restructure_batch(
+                        val_s,
+                        nf,
+                        src_lats,
+                        src_lons,
+                        tgt_lats,
+                        tgt_lons,
+                        max_distance_m,
+                        mask_s,
+                        fill_value,
+                    )
+                })
+                .map_err(error_to_py)?;
+            into_c_pyarray2(py, out, nf, n_tgt)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "restructure_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
+        ))),
+    }
+}
+
+/// ECMWF `MIR#102` `Restructure`: inverse nearest-target placement for sparse observations / swaths.
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    src_lats_rad,
+    src_lons_rad,
+    tgt_lats_rad,
+    tgt_lons_rad,
+    *,
+    max_distance_m=None,
+    src_mask=None,
+    fill_value=f64::NAN
+))]
+#[allow(clippy::too_many_arguments)]
+fn restructure_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    tgt_lats_rad: &Bound<'py, PyAny>,
+    tgt_lons_rad: &Bound<'py, PyAny>,
+    max_distance_m: Option<f64>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    fill_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
+    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
+    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
+    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
+    if s_lats_b.as_slice().len() != s_lons_b.as_slice().len() {
+        return Err(PyValueError::new_err(
+            "src_lats_rad and src_lons_rad must have equal length",
+        ));
+    }
+    if t_lats_b.as_slice().len() != t_lons_b.as_slice().len() {
+        return Err(PyValueError::new_err(
+            "tgt_lats_rad and tgt_lons_rad must have equal length",
+        ));
+    }
+    if is_f32_nd(values) {
+        restructure_typed::<f32>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            max_distance_m,
+            src_mask,
+            fill_value,
+            "float32",
+        )
+    } else {
+        restructure_typed::<f64>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            max_distance_m,
+            src_mask,
+            fill_value,
+            "float64",
+        )
+    }
+}
+
+fn build_voronoi_config(
+    max_distance_m: Option<f64>,
+    fill_unassigned_nearest: Option<bool>,
+    mir_tie_tolerance_m: Option<f64>,
+    lsm_weight_adjustment: Option<f64>,
+    disambiguate_max: Option<bool>,
+    mir_default: bool,
+) -> VoronoiConfig {
+    let mut cfg = if mir_default {
+        VoronoiConfig::mir_default()
+    } else {
+        VoronoiConfig::default()
+    };
+    if let Some(d) = max_distance_m {
+        cfg.max_distance_m = Some(d);
+    }
+    if let Some(f) = fill_unassigned_nearest {
+        cfg.fill_unassigned_nearest = f;
+    }
+    if let Some(t) = mir_tie_tolerance_m {
+        cfg.mir_tie_tolerance_m = Some(t);
+    }
+    if let Some(a) = lsm_weight_adjustment {
+        cfg.lsm_weight_adjustment = Some(a);
+    }
+    if let Some(dm) = disambiguate_max {
+        cfg.disambiguate_max = dm;
+    }
+    cfg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats: &[f64],
+    src_lons: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    src_weights: Option<&[f64]>,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    config: &VoronoiConfig,
+    stat: Option<VoronoiStat>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let n_src = src_lats.len();
+    let n_tgt = tgt_lats.len();
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+
+    match *shape.as_slice() {
+        [np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match src_lats_rad length {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
+                    let input = masked.as_deref().unwrap_or(val_s);
+                    match stat {
+                        Some(st) => rs_apply_voronoi_stats_single(
+                            input,
+                            src_lats,
+                            src_lons,
+                            tgt_lats,
+                            tgt_lons,
+                            src_weights,
+                            src_lsm,
+                            tgt_lsm,
+                            config,
+                            st,
+                        ),
+                        None => rs_apply_voronoi_single(
+                            input,
+                            src_lats,
+                            src_lons,
+                            tgt_lats,
+                            tgt_lons,
+                            src_weights,
+                            src_lsm,
+                            tgt_lsm,
+                            config,
+                        ),
+                    }
+                })
+                .map_err(error_to_py)?;
+            Ok(into_pyarray1(py, out))
+        }
+        [nf, np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match src_lats_rad length {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
+                    let input = masked.as_deref().unwrap_or(val_s);
+                    match stat {
+                        Some(st) => rs_apply_voronoi_stats_batch(
+                            input,
+                            nf,
+                            src_lats,
+                            src_lons,
+                            tgt_lats,
+                            tgt_lons,
+                            src_weights,
+                            src_lsm,
+                            tgt_lsm,
+                            config,
+                            st,
+                        ),
+                        None => rs_apply_voronoi_batch(
+                            input,
+                            nf,
+                            src_lats,
+                            src_lons,
+                            tgt_lats,
+                            tgt_lons,
+                            src_weights,
+                            src_lsm,
+                            tgt_lsm,
+                            config,
+                        ),
+                    }
+                })
+                .map_err(error_to_py)?;
+            into_c_pyarray2(py, out, nf, n_tgt)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "voronoi expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
+        ))),
+    }
+}
+
+/// ECMWF `MIR 1.30.2` `VoronoiMethod` source-to-target cell aggregation (`WeightedMean` / `Mean`).
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    src_lats_rad,
+    src_lons_rad,
+    tgt_lats_rad,
+    tgt_lons_rad,
+    *,
+    src_areas=None,
+    src_weights=None,
+    src_lsm=None,
+    tgt_lsm=None,
+    src_mask=None,
+    max_distance_m=None,
+    fill_unassigned_nearest=None,
+    mir_tie_tolerance_m=None,
+    lsm_weight_adjustment=None,
+    disambiguate_max=None,
+    mir_default=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn voronoi_interpolate_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    tgt_lats_rad: &Bound<'py, PyAny>,
+    tgt_lons_rad: &Bound<'py, PyAny>,
+    src_areas: Option<&Bound<'py, PyAny>>,
+    src_weights: Option<&Bound<'py, PyAny>>,
+    src_lsm: Option<&Bound<'py, PyAny>>,
+    tgt_lsm: Option<&Bound<'py, PyAny>>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    max_distance_m: Option<f64>,
+    fill_unassigned_nearest: Option<bool>,
+    mir_tie_tolerance_m: Option<f64>,
+    lsm_weight_adjustment: Option<f64>,
+    disambiguate_max: Option<bool>,
+    mir_default: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
+    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
+    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
+    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
+    let n_src = s_lats_b.as_slice().len();
+    let n_tgt = t_lats_b.as_slice().len();
+    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
+        return Err(PyValueError::new_err(
+            "source/target lat and lon arrays must have matching lengths",
+        ));
+    }
+    let weights_obj = src_weights
+        .filter(|o| !o.is_none())
+        .or_else(|| src_areas.filter(|o| !o.is_none()));
+    let weights_b = match weights_obj {
+        Some(obj) => Some(borrow_1d::<f64>(py, obj, "float64")?),
+        None => None,
+    };
+    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
+    let cfg = build_voronoi_config(
+        max_distance_m,
+        fill_unassigned_nearest,
+        mir_tie_tolerance_m,
+        lsm_weight_adjustment,
+        disambiguate_max,
+        mir_default,
+    );
+
+    if is_f32_nd(values) {
+        voronoi_dispatch_typed::<f32>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            weights_b.as_ref().map(Borrowed1D::as_slice),
+            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            src_mask,
+            &cfg,
+            None,
+            "float32",
+        )
+    } else {
+        voronoi_dispatch_typed::<f64>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            weights_b.as_ref().map(Borrowed1D::as_slice),
+            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            src_mask,
+            &cfg,
+            None,
+            "float64",
+        )
+    }
+}
+
+/// ECMWF `MIR 1.30.2` `VoronoiStatistics`: all 13 cell-level statistical reductions.
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    src_lats_rad,
+    src_lons_rad,
+    tgt_lats_rad,
+    tgt_lons_rad,
+    *,
+    stat="mean",
+    src_areas=None,
+    src_weights=None,
+    src_lsm=None,
+    tgt_lsm=None,
+    src_mask=None,
+    max_distance_m=None,
+    fill_unassigned_nearest=None,
+    mir_tie_tolerance_m=None,
+    lsm_weight_adjustment=None,
+    disambiguate_max=None,
+    mir_default=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn voronoi_stats_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    tgt_lats_rad: &Bound<'py, PyAny>,
+    tgt_lons_rad: &Bound<'py, PyAny>,
+    stat: &str,
+    src_areas: Option<&Bound<'py, PyAny>>,
+    src_weights: Option<&Bound<'py, PyAny>>,
+    src_lsm: Option<&Bound<'py, PyAny>>,
+    tgt_lsm: Option<&Bound<'py, PyAny>>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    max_distance_m: Option<f64>,
+    fill_unassigned_nearest: Option<bool>,
+    mir_tie_tolerance_m: Option<f64>,
+    lsm_weight_adjustment: Option<f64>,
+    disambiguate_max: Option<bool>,
+    mir_default: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let parsed_stat = VoronoiStat::parse(stat).map_err(error_to_py)?;
+    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
+    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
+    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
+    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
+    let n_src = s_lats_b.as_slice().len();
+    let n_tgt = t_lats_b.as_slice().len();
+    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
+        return Err(PyValueError::new_err(
+            "source/target lat and lon arrays must have matching lengths",
+        ));
+    }
+    let weights_obj = src_weights
+        .filter(|o| !o.is_none())
+        .or_else(|| src_areas.filter(|o| !o.is_none()));
+    let weights_b = match weights_obj {
+        Some(obj) => Some(borrow_1d::<f64>(py, obj, "float64")?),
+        None => None,
+    };
+    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
+    let cfg = build_voronoi_config(
+        max_distance_m,
+        fill_unassigned_nearest,
+        mir_tie_tolerance_m,
+        lsm_weight_adjustment,
+        disambiguate_max,
+        mir_default,
+    );
+
+    if is_f32_nd(values) {
+        voronoi_dispatch_typed::<f32>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            weights_b.as_ref().map(Borrowed1D::as_slice),
+            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            src_mask,
+            &cfg,
+            Some(parsed_stat),
+            "float32",
+        )
+    } else {
+        voronoi_dispatch_typed::<f64>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            weights_b.as_ref().map(Borrowed1D::as_slice),
+            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            src_mask,
+            &cfg,
+            Some(parsed_stat),
+            "float64",
+        )
+    }
+}
+
+#[inline]
+fn fe_mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Fast 4-lane ILP 256-bit streaming digest for zero-copy `FePlan` cache lookup in `fullpos-py`.
+#[derive(Debug, Clone, Copy)]
+struct PyFeDigest256 {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+impl PyFeDigest256 {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            s0: 0x243f_6a88_85a3_08d3,
+            s1: 0x1319_8a2e_0370_7344,
+            s2: 0xa409_3822_299f_31d0,
+            s3: 0x082e_fa98_ec4e_6c89,
+        }
+    }
+
+    #[inline]
+    fn mix_u64(&mut self, v: u64) {
+        self.s0 = fe_mix64(self.s0 ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        self.s1 = self.s1.rotate_left(13).wrapping_add(self.s0);
+    }
+
+    #[inline]
+    fn mix_4(&mut self, a: u64, b: u64, c: u64, d: u64) {
+        self.s0 = self
+            .s0
+            .wrapping_add(a.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .rotate_left(27)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.s1 = self
+            .s1
+            .wrapping_add(b.wrapping_mul(0x94d0_49bb_1331_11eb))
+            .rotate_left(31)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.s2 = self
+            .s2
+            .wrapping_add(c.wrapping_mul(0xd6e8_feb8_6659_fd93))
+            .rotate_left(23)
+            .wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.s3 = self
+            .s3
+            .wrapping_add(d.wrapping_mul(0xa076_1d64_78bd_642f))
+            .rotate_left(29)
+            .wrapping_mul(0xd6e8_feb8_6659_fd93);
+    }
+
+    fn mix_f64_slice(&mut self, data: &[f64]) {
+        self.mix_u64(data.len() as u64);
+        let mut chunks = data.chunks_exact(4);
+        for ch in &mut chunks {
+            self.mix_4(
+                ch[0].to_bits(),
+                ch[1].to_bits(),
+                ch[2].to_bits(),
+                ch[3].to_bits(),
+            );
+        }
+        for &v in chunks.remainder() {
+            self.mix_u64(v.to_bits());
+        }
+    }
+
+    fn mix_bool_slice(&mut self, data: &[bool]) {
+        self.mix_u64(data.len() as u64);
+        let mut chunks = data.chunks_exact(32);
+        for ch in &mut chunks {
+            let mut w = [0_u64; 4];
+            for (lane, grp) in w.iter_mut().zip(ch.chunks_exact(8)) {
+                let mut b = 0_u64;
+                for (i, &flag) in grp.iter().enumerate() {
+                    if flag {
+                        b |= 1_u64 << i;
+                    }
+                }
+                *lane = b;
+            }
+            self.mix_4(w[0], w[1], w[2], w[3]);
+        }
+        let mut rem = 0_u64;
+        for (i, &flag) in chunks.remainder().iter().enumerate() {
+            if flag {
+                rem |= 1_u64 << i;
+            }
+        }
+        if !chunks.remainder().is_empty() {
+            self.mix_u64(rem);
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> [u64; 4] {
+        let a = fe_mix64(self.s0 ^ self.s2.rotate_left(17));
+        let b = fe_mix64(self.s1 ^ self.s3.rotate_left(29));
+        let c = fe_mix64(self.s2 ^ a.rotate_left(41));
+        let d = fe_mix64(self.s3 ^ b.rotate_left(11));
+        [a, b, c, d]
+    }
+}
+
+/// Zero-copy borrowed connectivity slice supporting C-contiguous `u32`, `i32`, and `i64`
+/// arrays directly under Python's buffer protocol, with an owned fallback for non-contiguous
+/// or exotic integer inputs.
+enum BorrowedIndexSlice<'py> {
+    ZeroCopyU32(PyReadonlyArrayDyn<'py, u32>),
+    ZeroCopyI32(PyReadonlyArrayDyn<'py, i32>),
+    ZeroCopyI64(PyReadonlyArrayDyn<'py, i64>),
+    OwnedU32(Vec<u32>),
+}
+
+/// Lifetime-borrowed `Copy + Send + Sync` slice view passed across `py.detach`.
+#[derive(Clone, Copy)]
+enum IndexSliceRef<'a> {
+    U32(&'a [u32]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+}
+
+impl<'py> BorrowedIndexSlice<'py> {
+    fn as_ref(&self) -> IndexSliceRef<'_> {
+        match self {
+            Self::ZeroCopyU32(arr) => IndexSliceRef::U32(
+                arr.as_slice()
+                    .expect("ZeroCopyU32 variant verified C-contiguous"),
+            ),
+            Self::ZeroCopyI32(arr) => IndexSliceRef::I32(
+                arr.as_slice()
+                    .expect("ZeroCopyI32 variant verified C-contiguous"),
+            ),
+            Self::ZeroCopyI64(arr) => IndexSliceRef::I64(
+                arr.as_slice()
+                    .expect("ZeroCopyI64 variant verified C-contiguous"),
+            ),
+            Self::OwnedU32(vec) => IndexSliceRef::U32(vec.as_slice()),
+        }
+    }
+}
+
+impl IndexSliceRef<'_> {
+    fn mix_digest(self, h: &mut PyFeDigest256) {
+        match self {
+            Self::U32(s) => {
+                h.mix_u64(s.len() as u64);
+                let mut chunks = s.chunks_exact(4);
+                for ch in &mut chunks {
+                    h.mix_4(ch[0] as u64, ch[1] as u64, ch[2] as u64, ch[3] as u64);
+                }
+                for &v in chunks.remainder() {
+                    h.mix_u64(v as u64);
+                }
+            }
+            Self::I32(s) => {
+                h.mix_u64(s.len() as u64);
+                let mut chunks = s.chunks_exact(4);
+                for ch in &mut chunks {
+                    // Non-negative `i32` widens identically to `u32 as u64`; negative values
+                    // sign-extend with bit 63 set so they can never collide with valid `u32` keys.
+                    h.mix_4(
+                        (ch[0] as i64) as u64,
+                        (ch[1] as i64) as u64,
+                        (ch[2] as i64) as u64,
+                        (ch[3] as i64) as u64,
+                    );
+                }
+                for &v in chunks.remainder() {
+                    h.mix_u64((v as i64) as u64);
+                }
+            }
+            Self::I64(s) => {
+                h.mix_u64(s.len() as u64);
+                let mut chunks = s.chunks_exact(4);
+                for ch in &mut chunks {
+                    h.mix_4(ch[0] as u64, ch[1] as u64, ch[2] as u64, ch[3] as u64);
+                }
+                for &v in chunks.remainder() {
+                    h.mix_u64(v as u64);
+                }
+            }
+        }
+    }
+
+    fn to_u32_vec(self, name: &str) -> fullpos_core::Result<Vec<u32>> {
+        match self {
+            Self::U32(s) => Ok(s.to_vec()),
+            Self::I32(s) => {
+                let mut out = Vec::with_capacity(s.len());
+                for &v in s {
+                    if v < 0 {
+                        return Err(FullposError::InvalidArgument(format!(
+                            "{name} contains negative index {v}"
+                        )));
+                    }
+                    out.push(v as u32);
+                }
+                Ok(out)
+            }
+            Self::I64(s) => {
+                let mut out = Vec::with_capacity(s.len());
+                for &v in s {
+                    let idx = u32::try_from(v).map_err(|_| {
+                        FullposError::InvalidArgument(format!("{name} index {v} out of u32 range"))
+                    })?;
+                    out.push(idx);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn to_u32_cells<const K: usize>(
+        self,
+        n_cells: usize,
+        name: &str,
+    ) -> fullpos_core::Result<Vec<[u32; K]>> {
+        let mut out = Vec::with_capacity(n_cells);
+        match self {
+            Self::U32(s) => {
+                for chunk in s.chunks_exact(K) {
+                    let mut cell = [0_u32; K];
+                    cell.copy_from_slice(chunk);
+                    out.push(cell);
+                }
+            }
+            Self::I32(s) => {
+                for chunk in s.chunks_exact(K) {
+                    let mut cell = [0_u32; K];
+                    for c in 0..K {
+                        if chunk[c] < 0 {
+                            return Err(FullposError::InvalidArgument(format!(
+                                "{name} contains negative index {}",
+                                chunk[c]
+                            )));
+                        }
+                        cell[c] = chunk[c] as u32;
+                    }
+                    out.push(cell);
+                }
+            }
+            Self::I64(s) => {
+                for chunk in s.chunks_exact(K) {
+                    let mut cell = [0_u32; K];
+                    for c in 0..K {
+                        cell[c] = u32::try_from(chunk[c]).map_err(|_| {
+                            FullposError::InvalidArgument(format!(
+                                "{name} index {} out of u32 range",
+                                chunk[c]
+                            ))
+                        })?;
+                    }
+                    out.push(cell);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn borrow_index_1d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<BorrowedIndexSlice<'py>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, u32>>() {
+        if arr.ndim() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be 1D, got {}D",
+                arr.ndim()
+            )));
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok(BorrowedIndexSlice::ZeroCopyU32(arr));
+        }
+        return Ok(BorrowedIndexSlice::OwnedU32(
+            arr.as_array().iter().copied().collect(),
+        ));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, i32>>() {
+        if arr.ndim() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be 1D, got {}D",
+                arr.ndim()
+            )));
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok(BorrowedIndexSlice::ZeroCopyI32(arr));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array().iter() {
+            if v < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "{name} contains negative index {v}"
+                )));
+            }
+            out.push(v as u32);
+        }
+        return Ok(BorrowedIndexSlice::OwnedU32(out));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, i64>>() {
+        if arr.ndim() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "{name} must be 1D, got {}D",
+                arr.ndim()
+            )));
+        }
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok(BorrowedIndexSlice::ZeroCopyI64(arr));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array().iter() {
+            let idx = u32::try_from(v)
+                .map_err(|_| PyValueError::new_err(format!("{name} index {v} out of u32 range")))?;
+            out.push(idx);
+        }
+        return Ok(BorrowedIndexSlice::OwnedU32(out));
+    }
+    let np = py.import("numpy")?;
+    let coerced = np.call_method1("ascontiguousarray", (obj, "int64"))?;
+    let ndim: usize = coerced.getattr("ndim")?.extract()?;
+    if ndim != 1 {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be 1D, got {ndim}D"
+        )));
+    }
+    let arr = coerced.extract::<PyReadonlyArray1<'_, i64>>()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for &v in arr.as_slice()? {
+        let idx = u32::try_from(v)
+            .map_err(|_| PyValueError::new_err(format!("{name} index {v} out of u32 range")))?;
+        out.push(idx);
+    }
+    Ok(BorrowedIndexSlice::OwnedU32(out))
+}
+
+fn borrow_index_2d_cols<'py, const K: usize>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<(BorrowedIndexSlice<'py>, usize)> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, u32>>() {
+        if arr.ndim() != 2 {
+            return Err(PyValueError::new_err(format!(
+                "{name} must have shape (n_cells, {K}), got {}D",
+                arr.ndim()
+            )));
+        }
+        let sh = arr.shape();
+        if sh[1] != K {
+            return Err(PyValueError::new_err(format!(
+                "{name} must have shape (n_cells, {K}), got ({}, {})",
+                sh[0], sh[1]
+            )));
+        }
+        let n_cells = sh[0];
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok((BorrowedIndexSlice::ZeroCopyU32(arr), n_cells));
+        }
+        return Ok((
+            BorrowedIndexSlice::OwnedU32(arr.as_array().iter().copied().collect()),
+            n_cells,
+        ));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, i32>>() {
+        if arr.ndim() != 2 {
+            return Err(PyValueError::new_err(format!(
+                "{name} must have shape (n_cells, {K}), got {}D",
+                arr.ndim()
+            )));
+        }
+        let sh = arr.shape();
+        if sh[1] != K {
+            return Err(PyValueError::new_err(format!(
+                "{name} must have shape (n_cells, {K}), got ({}, {})",
+                sh[0], sh[1]
+            )));
+        }
+        let n_cells = sh[0];
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok((BorrowedIndexSlice::ZeroCopyI32(arr), n_cells));
+        }
+        let mut out = Vec::with_capacity(n_cells * K);
+        for &v in arr.as_array().iter() {
+            if v < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "{name} contains negative index {v}"
+                )));
+            }
+            out.push(v as u32);
+        }
+        return Ok((BorrowedIndexSlice::OwnedU32(out), n_cells));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, i64>>() {
+        if arr.ndim() != 2 {
+            return Err(PyValueError::new_err(format!(
+                "{name} must have shape (n_cells, {K}), got {}D",
+                arr.ndim()
+            )));
+        }
+        let sh = arr.shape();
+        if sh[1] != K {
+            return Err(PyValueError::new_err(format!(
+                "{name} must have shape (n_cells, {K}), got ({}, {})",
+                sh[0], sh[1]
+            )));
+        }
+        let n_cells = sh[0];
+        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+            return Ok((BorrowedIndexSlice::ZeroCopyI64(arr), n_cells));
+        }
+        let mut out = Vec::with_capacity(n_cells * K);
+        for &v in arr.as_array().iter() {
+            let idx = u32::try_from(v)
+                .map_err(|_| PyValueError::new_err(format!("{name} index {v} out of u32 range")))?;
+            out.push(idx);
+        }
+        return Ok((BorrowedIndexSlice::OwnedU32(out), n_cells));
+    }
+    let np = py.import("numpy")?;
+    let coerced = np.call_method1("ascontiguousarray", (obj, "int64"))?;
+    let ndim: usize = coerced.getattr("ndim")?.extract()?;
+    if ndim != 2 {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have shape (n_cells, {K}), got {ndim}D"
+        )));
+    }
+    let arr = coerced.extract::<PyReadonlyArray2<'_, i64>>()?;
+    let sh = arr.shape();
+    if sh[1] != K {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have shape (n_cells, {K}), got ({}, {})",
+            sh[0], sh[1]
+        )));
+    }
+    let n_cells = sh[0];
+    let mut out = Vec::with_capacity(n_cells * K);
+    for &v in arr.as_slice()? {
+        let idx = u32::try_from(v)
+            .map_err(|_| PyValueError::new_err(format!("{name} index {v} out of u32 range")))?;
+        out.push(idx);
+    }
+    Ok((BorrowedIndexSlice::OwnedU32(out), n_cells))
+}
+
+enum BorrowedFeMeshSpec<'py> {
+    Curvilinear {
+        ny: usize,
+        nx: usize,
+        periodic_x: bool,
+        tripolar_north: bool,
+    },
+    Triangles {
+        data: BorrowedIndexSlice<'py>,
+        n_cells: usize,
+    },
+    Quads {
+        data: BorrowedIndexSlice<'py>,
+        n_cells: usize,
+    },
+    TrianglesAndQuads {
+        tris: BorrowedIndexSlice<'py>,
+        n_tris: usize,
+        quads: BorrowedIndexSlice<'py>,
+        n_quads: usize,
+    },
+    Mixed {
+        offsets: BorrowedIndexSlice<'py>,
+        vertices: BorrowedIndexSlice<'py>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum FeMeshSpecRef<'a> {
+    Curvilinear {
+        ny: usize,
+        nx: usize,
+        periodic_x: bool,
+        tripolar_north: bool,
+    },
+    Triangles {
+        data: IndexSliceRef<'a>,
+        n_cells: usize,
+    },
+    Quads {
+        data: IndexSliceRef<'a>,
+        n_cells: usize,
+    },
+    TrianglesAndQuads {
+        tris: IndexSliceRef<'a>,
+        n_tris: usize,
+        quads: IndexSliceRef<'a>,
+        n_quads: usize,
+    },
+    Mixed {
+        offsets: IndexSliceRef<'a>,
+        vertices: IndexSliceRef<'a>,
+    },
+}
+
+impl<'py> BorrowedFeMeshSpec<'py> {
+    fn as_ref(&self) -> FeMeshSpecRef<'_> {
+        match self {
+            Self::Curvilinear {
+                ny,
+                nx,
+                periodic_x,
+                tripolar_north,
+            } => FeMeshSpecRef::Curvilinear {
+                ny: *ny,
+                nx: *nx,
+                periodic_x: *periodic_x,
+                tripolar_north: *tripolar_north,
+            },
+            Self::Triangles { data, n_cells } => FeMeshSpecRef::Triangles {
+                data: data.as_ref(),
+                n_cells: *n_cells,
+            },
+            Self::Quads { data, n_cells } => FeMeshSpecRef::Quads {
+                data: data.as_ref(),
+                n_cells: *n_cells,
+            },
+            Self::TrianglesAndQuads {
+                tris,
+                n_tris,
+                quads,
+                n_quads,
+            } => FeMeshSpecRef::TrianglesAndQuads {
+                tris: tris.as_ref(),
+                n_tris: *n_tris,
+                quads: quads.as_ref(),
+                n_quads: *n_quads,
+            },
+            Self::Mixed { offsets, vertices } => FeMeshSpecRef::Mixed {
+                offsets: offsets.as_ref(),
+                vertices: vertices.as_ref(),
+            },
+        }
+    }
+}
+
+impl FeMeshSpecRef<'_> {
+    #[inline]
+    fn tag(self) -> u8 {
+        match self {
+            Self::Curvilinear { .. } => 1,
+            Self::Triangles { .. } => 2,
+            Self::Quads { .. } => 3,
+            Self::TrianglesAndQuads { .. } => 4,
+            Self::Mixed { .. } => 5,
+        }
+    }
+
+    fn mix_digest(self, h: &mut PyFeDigest256) {
+        h.mix_u64(self.tag() as u64);
+        match self {
+            Self::Curvilinear {
+                ny,
+                nx,
+                periodic_x,
+                tripolar_north,
+            } => {
+                h.mix_4(
+                    ny as u64,
+                    nx as u64,
+                    u64::from(periodic_x),
+                    u64::from(tripolar_north),
+                );
+            }
+            Self::Triangles { data, n_cells } => {
+                h.mix_u64(n_cells as u64);
+                data.mix_digest(h);
+            }
+            Self::Quads { data, n_cells } => {
+                h.mix_u64(n_cells as u64);
+                data.mix_digest(h);
+            }
+            Self::TrianglesAndQuads {
+                tris,
+                n_tris,
+                quads,
+                n_quads,
+            } => {
+                h.mix_u64(n_tris as u64);
+                tris.mix_digest(h);
+                h.mix_u64(n_quads as u64);
+                quads.mix_digest(h);
+            }
+            Self::Mixed { offsets, vertices } => {
+                offsets.mix_digest(h);
+                vertices.mix_digest(h);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn borrow_fe_mesh_spec<'py>(
+    py: Python<'py>,
+    triangles: Option<&Bound<'py, PyAny>>,
+    quads: Option<&Bound<'py, PyAny>>,
+    cell_offsets: Option<&Bound<'py, PyAny>>,
+    cell_vertices: Option<&Bound<'py, PyAny>>,
+    ny: Option<usize>,
+    nx: Option<usize>,
+    periodic_x: bool,
+    tripolar_north: bool,
+) -> PyResult<BorrowedFeMeshSpec<'py>> {
+    let tris_opt = triangles.filter(|o| !o.is_none());
+    let quads_opt = quads.filter(|o| !o.is_none());
+    let off_opt = cell_offsets.filter(|o| !o.is_none());
+    let vert_opt = cell_vertices.filter(|o| !o.is_none());
+
+    if ny.is_some() || nx.is_some() {
+        let (Some(ny_v), Some(nx_v)) = (ny, nx) else {
+            return Err(PyValueError::new_err(
+                "curvilinear FE mesh requires both `ny` and `nx`",
+            ));
+        };
+        if tris_opt.is_some() || quads_opt.is_some() || off_opt.is_some() || vert_opt.is_some() {
+            return Err(PyValueError::new_err(
+                "pass either curvilinear (ny, nx) OR explicit connectivity (triangles/quads/cell_offsets), not both",
+            ));
+        }
+        return Ok(BorrowedFeMeshSpec::Curvilinear {
+            ny: ny_v,
+            nx: nx_v,
+            periodic_x,
+            tripolar_north,
+        });
+    }
+
+    if off_opt.is_some() || vert_opt.is_some() {
+        let (Some(o_obj), Some(v_obj)) = (off_opt, vert_opt) else {
+            return Err(PyValueError::new_err(
+                "mixed CSR FE mesh requires both `cell_offsets` and `cell_vertices`",
+            ));
+        };
+        if tris_opt.is_some() || quads_opt.is_some() {
+            return Err(PyValueError::new_err(
+                "pass either mixed CSR (cell_offsets, cell_vertices) OR triangles/quads, not both",
+            ));
+        }
+        let offsets = borrow_index_1d(py, o_obj, "cell_offsets")?;
+        let vertices = borrow_index_1d(py, v_obj, "cell_vertices")?;
+        return Ok(BorrowedFeMeshSpec::Mixed { offsets, vertices });
+    }
+
+    match (tris_opt, quads_opt) {
+        (Some(t_obj), Some(q_obj)) => {
+            let (tris, n_tris) = borrow_index_2d_cols::<3>(py, t_obj, "triangles")?;
+            let (quads, n_quads) = borrow_index_2d_cols::<4>(py, q_obj, "quads")?;
+            Ok(BorrowedFeMeshSpec::TrianglesAndQuads {
+                tris,
+                n_tris,
+                quads,
+                n_quads,
+            })
+        }
+        (Some(t_obj), None) => {
+            let (data, n_cells) = borrow_index_2d_cols::<3>(py, t_obj, "triangles")?;
+            Ok(BorrowedFeMeshSpec::Triangles { data, n_cells })
+        }
+        (None, Some(q_obj)) => {
+            let (data, n_cells) = borrow_index_2d_cols::<4>(py, q_obj, "quads")?;
+            Ok(BorrowedFeMeshSpec::Quads { data, n_cells })
+        }
+        (None, None) => Err(PyValueError::new_err(
+            "fe_interpolate_batch requires one of `triangles`, `quads`, `(cell_offsets, cell_vertices)`, or curvilinear `(ny, nx)`",
+        )),
+    }
+}
+
+fn build_fe_mesh_from_ref(
+    src_lats: &[f64],
+    src_lons: &[f64],
+    spec: FeMeshSpecRef<'_>,
+) -> fullpos_core::Result<FeMesh> {
+    match spec {
+        FeMeshSpecRef::Curvilinear {
+            ny,
+            nx,
+            periodic_x,
+            tripolar_north,
+        } => FeMesh::from_curvilinear_2d(src_lats, src_lons, ny, nx, periodic_x, tripolar_north),
+        FeMeshSpecRef::Triangles { data, n_cells } => {
+            let tris = data.to_u32_cells::<3>(n_cells, "triangles")?;
+            FeMesh::from_triangles(src_lats.to_vec(), src_lons.to_vec(), tris)
+        }
+        FeMeshSpecRef::Quads { data, n_cells } => {
+            let qds = data.to_u32_cells::<4>(n_cells, "quads")?;
+            FeMesh::from_quads(src_lats.to_vec(), src_lons.to_vec(), qds)
+        }
+        FeMeshSpecRef::TrianglesAndQuads {
+            tris,
+            n_tris,
+            quads,
+            n_quads,
+        } => {
+            let tris_v = tris.to_u32_cells::<3>(n_tris, "triangles")?;
+            let qds_v = quads.to_u32_cells::<4>(n_quads, "quads")?;
+            let n_cells = tris_v.len() + qds_v.len();
+            let mut offsets = Vec::with_capacity(n_cells + 1);
+            let mut vertices = Vec::with_capacity(tris_v.len() * 3 + qds_v.len() * 4);
+            offsets.push(0);
+            for tri in tris_v {
+                vertices.extend_from_slice(&tri);
+                let off = u32::try_from(vertices.len()).map_err(|_| {
+                    FullposError::InvalidArgument(
+                        "combined triangles + quads vertex list exceeds u32::MAX".to_string(),
+                    )
+                })?;
+                offsets.push(off);
+            }
+            for quad in qds_v {
+                vertices.extend_from_slice(&quad);
+                let off = u32::try_from(vertices.len()).map_err(|_| {
+                    FullposError::InvalidArgument(
+                        "combined triangles + quads vertex list exceeds u32::MAX".to_string(),
+                    )
+                })?;
+                offsets.push(off);
+            }
+            FeMesh::from_mixed(src_lats.to_vec(), src_lons.to_vec(), offsets, vertices)
+        }
+        FeMeshSpecRef::Mixed { offsets, vertices } => {
+            let off_v = offsets.to_u32_vec("cell_offsets")?;
+            let vert_v = vertices.to_u32_vec("cell_vertices")?;
+            FeMesh::from_mixed(src_lats.to_vec(), src_lons.to_vec(), off_v, vert_v)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PyFeKey {
+    digest: [u64; 4],
+    n_src: usize,
+    n_tgt: usize,
+    mesh_tag: u8,
+    has_lsm: bool,
+    quad_mode: FeQuadMode,
+    projection_fail: FeProjectionFail,
+    lsm_weight_adjustment_bits: u64,
+    validate_mesh: bool,
+}
+
+static PY_FE_PLAN_CACHE: OnceLock<Mutex<Vec<(PyFeKey, Arc<FePlan>)>>> = OnceLock::new();
+
+fn py_fe_plan_cache() -> &'static Mutex<Vec<(PyFeKey, Arc<FePlan>)>> {
+    PY_FE_PLAN_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(DEFAULT_MAX_CACHED_FE_PLANS)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_py_fe_key(
+    src_lats: &[f64],
+    src_lons: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    mesh_spec: FeMeshSpecRef<'_>,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    options: FeOptions,
+) -> PyFeKey {
+    let mut h = PyFeDigest256::new();
+    h.mix_f64_slice(src_lats);
+    h.mix_f64_slice(src_lons);
+    h.mix_f64_slice(tgt_lats);
+    h.mix_f64_slice(tgt_lons);
+    mesh_spec.mix_digest(&mut h);
+    if let (Some(s), Some(t)) = (src_lsm, tgt_lsm) {
+        h.mix_bool_slice(s);
+        h.mix_bool_slice(t);
+    }
+    let lsm_adj_bits = if options.lsm_weight_adjustment == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        options.lsm_weight_adjustment.to_bits()
+    };
+    PyFeKey {
+        digest: h.finish(),
+        n_src: src_lats.len(),
+        n_tgt: tgt_lats.len(),
+        mesh_tag: mesh_spec.tag(),
+        has_lsm: src_lsm.is_some() && tgt_lsm.is_some(),
+        quad_mode: options.quad_mode,
+        projection_fail: options.projection_fail,
+        lsm_weight_adjustment_bits: lsm_adj_bits,
+        validate_mesh: options.validate_mesh,
+    }
+}
+
+/// Zero-copy-keyed 4-entry LRU `FePlan` lookup (avoids per-call `FeMesh` cloning and quad
+/// regeneration on repeated `fe_interpolate_batch` calls, including `missing_mode` switches).
+#[allow(clippy::too_many_arguments)]
+fn get_or_build_py_fe_plan(
+    src_lats: &[f64],
+    src_lons: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    mesh_spec: FeMeshSpecRef<'_>,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    options: FeOptions,
+) -> fullpos_core::Result<Arc<FePlan>> {
+    let key = compute_py_fe_key(
+        src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm, options,
+    );
+    {
+        let mut guard = py_fe_plan_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let entry = guard.remove(pos);
+            let plan = Arc::clone(&entry.1);
+            guard.push(entry);
+            return Ok(plan);
+        }
+    }
+    let mesh = build_fe_mesh_from_ref(src_lats, src_lons, mesh_spec)?;
+    let plan = Arc::new(FePlan::build(
+        &mesh, tgt_lats, tgt_lons, src_lsm, tgt_lsm, options,
+    )?);
+    drop(mesh);
+    {
+        let mut guard = py_fe_plan_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let entry = guard.remove(pos);
+            let existing = Arc::clone(&entry.1);
+            guard.push(entry);
+            return Ok(existing);
+        }
+        if guard.len() >= DEFAULT_MAX_CACHED_FE_PLANS {
+            guard.remove(0);
+        }
+        guard.push((key, Arc::clone(&plan)));
+    }
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats: &[f64],
+    src_lons: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    mesh_spec: FeMeshSpecRef<'_>,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    options: FeOptions,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let n_src = src_lats.len();
+    let n_tgt = tgt_lats.len();
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+
+    match *shape.as_slice() {
+        [np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match src_lats_rad length {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    let plan = get_or_build_py_fe_plan(
+                        src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm,
+                        options,
+                    )?;
+                    let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
+                    let input = masked.as_deref().unwrap_or(val_s);
+                    let mut out = vec![T::ZERO; plan.n_tgt()];
+                    plan.apply_single_into_with_mode(input, &mut out, options.missing_mode)?;
+                    Ok::<Vec<T>, FullposError>(out)
+                })
+                .map_err(error_to_py)?;
+            Ok(into_pyarray1(py, out))
+        }
+        [nf, np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match src_lats_rad length {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    let plan = get_or_build_py_fe_plan(
+                        src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm,
+                        options,
+                    )?;
+                    let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
+                    let input = masked.as_deref().unwrap_or(val_s);
+                    let total = nf.checked_mul(plan.n_tgt()).ok_or_else(|| {
+                        FullposError::InvalidArgument("FE output batch size overflow".into())
+                    })?;
+                    let mut out = vec![T::ZERO; total];
+                    plan.apply_batch_into_with_mode(input, nf, &mut out, options.missing_mode)?;
+                    Ok::<Vec<T>, FullposError>(out)
+                })
+                .map_err(error_to_py)?;
+            into_c_pyarray2(py, out, nf, n_tgt)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "fe_interpolate_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
+        ))),
+    }
+}
+
+/// ECMWF `MIR 1.30.2` `FiniteElement` interpolation for unstructured triangle/quad meshes and
+/// curvilinear 2D ocean (`ORCA` / NEMO) grids.
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    src_lats_rad,
+    src_lons_rad,
+    tgt_lats_rad,
+    tgt_lons_rad,
+    *,
+    triangles=None,
+    quads=None,
+    cell_offsets=None,
+    cell_vertices=None,
+    ny=None,
+    nx=None,
+    periodic_x=false,
+    tripolar_north=false,
+    src_lsm=None,
+    tgt_lsm=None,
+    src_mask=None,
+    quad_mode="isoparametric",
+    projection_fail="missing_value",
+    missing_mode="missing_if_heaviest",
+    lsm_weight_adjustment=0.0,
+    validate_mesh=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn fe_interpolate_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    tgt_lats_rad: &Bound<'py, PyAny>,
+    tgt_lons_rad: &Bound<'py, PyAny>,
+    triangles: Option<&Bound<'py, PyAny>>,
+    quads: Option<&Bound<'py, PyAny>>,
+    cell_offsets: Option<&Bound<'py, PyAny>>,
+    cell_vertices: Option<&Bound<'py, PyAny>>,
+    ny: Option<usize>,
+    nx: Option<usize>,
+    periodic_x: bool,
+    tripolar_north: bool,
+    src_lsm: Option<&Bound<'py, PyAny>>,
+    tgt_lsm: Option<&Bound<'py, PyAny>>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    quad_mode: &str,
+    projection_fail: &str,
+    missing_mode: &str,
+    lsm_weight_adjustment: f64,
+    validate_mesh: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
+    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
+    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
+    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
+    let n_src = s_lats_b.as_slice().len();
+    let n_tgt = t_lats_b.as_slice().len();
+    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
+        return Err(PyValueError::new_err(
+            "source/target lat and lon arrays must have matching lengths",
+        ));
+    }
+    let mesh_spec_b = borrow_fe_mesh_spec(
+        py,
+        triangles,
+        quads,
+        cell_offsets,
+        cell_vertices,
+        ny,
+        nx,
+        periodic_x,
+        tripolar_north,
+    )?;
+    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
+    let options = FeOptions {
+        quad_mode: parse_fe_quad_mode(quad_mode)?,
+        projection_fail: parse_fe_projection_fail(projection_fail)?,
+        missing_mode: parse_fe_missing_mode(missing_mode)?,
+        lsm_weight_adjustment,
+        validate_mesh,
+    };
+
+    if is_f32_nd(values) {
+        fe_interpolate_typed::<f32>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            mesh_spec_b.as_ref(),
+            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            src_mask,
+            options,
+            "float32",
+        )
+    } else {
+        fe_interpolate_typed::<f64>(
+            py,
+            values,
+            s_lats_b.as_slice(),
+            s_lons_b.as_slice(),
+            t_lats_b.as_slice(),
+            t_lons_b.as_slice(),
+            mesh_spec_b.as_ref(),
+            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            src_mask,
+            options,
+            "float64",
+        )
+    }
+}
+
+/// Compute `MIR 1.30.2` `CalculateCellLongestDiagonal` [meters] on a triangle/quad/curvilinear mesh.
+#[pyfunction]
+#[pyo3(signature = (
+    src_lats_rad,
+    src_lons_rad,
+    *,
+    triangles=None,
+    quads=None,
+    cell_offsets=None,
+    cell_vertices=None,
+    ny=None,
+    nx=None,
+    periodic_x=false,
+    tripolar_north=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn fe_longest_diagonal<'py>(
+    py: Python<'py>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    triangles: Option<&Bound<'py, PyAny>>,
+    quads: Option<&Bound<'py, PyAny>>,
+    cell_offsets: Option<&Bound<'py, PyAny>>,
+    cell_vertices: Option<&Bound<'py, PyAny>>,
+    ny: Option<usize>,
+    nx: Option<usize>,
+    periodic_x: bool,
+    tripolar_north: bool,
+) -> PyResult<f64> {
+    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
+    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
+    if s_lats_b.as_slice().len() != s_lons_b.as_slice().len() {
+        return Err(PyValueError::new_err(
+            "src_lats_rad and src_lons_rad must have equal length",
+        ));
+    }
+    let mesh_spec_b = borrow_fe_mesh_spec(
+        py,
+        triangles,
+        quads,
+        cell_offsets,
+        cell_vertices,
+        ny,
+        nx,
+        periodic_x,
+        tripolar_north,
+    )?;
+    let mesh_spec = mesh_spec_b.as_ref();
+    let s_lats = s_lats_b.as_slice();
+    let s_lons = s_lons_b.as_slice();
+    py.detach(|| {
+        let mesh = build_fe_mesh_from_ref(s_lats, s_lons, mesh_spec)?;
+        rs_calculate_cell_longest_diagonal(&mesh)
+    })
+    .map_err(error_to_py)
+}
+
+/// Register all 35 horizontal interpolation, physical-correction, projection, conservative,
+/// HEALPix, and Phase 7 MIR unstructured (`knn`, `restructure`, `voronoi`, `fe`) functions
+/// onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fpint4_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(fpint12_kernel, m)?)?;
@@ -3426,5 +5477,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(healpix_interpolate_batch, m)?)?;
     m.add_function(wrap_pyfunction!(healpix_to_healpix_batch, m)?)?;
     m.add_function(wrap_pyfunction!(grid_to_healpix_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(knn_interpolate_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(restructure_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(voronoi_interpolate_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(voronoi_stats_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(fe_interpolate_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(fe_longest_diagonal, m)?)?;
     Ok(())
 }

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 import numpy as np
-import xarray as xr
 
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     GaussianGrid,
     HealpixGrid,
@@ -22,6 +23,10 @@ from ..grids import (
 )
 from ..metadata import append_history, format_regrid_history, infer_source_grid, preserve_source_grid_attrs
 from ..native import add_native_runtime_dir
+
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 def _load_native_fn(name: str):
@@ -136,7 +141,7 @@ def _prepare_conservative_mask(
     """Prepare 1D shared ``(n_src,)`` or 2D per-field ``(nfields, n_src)`` boolean mask without redundant copies."""
     if raw_mask is None:
         return None
-    if isinstance(raw_mask, xr.DataArray):
+    if is_dataarray(raw_mask):
         if leading_dims is not None and hdims is not None and set(raw_mask.dims) == set(leading_dims) | set(hdims):
             m = np.asarray(raw_mask.transpose(*leading_dims, *hdims).values)
         elif hdims is not None and set(raw_mask.dims) == set(hdims):
@@ -325,13 +330,14 @@ def _wrap_da_target(
             chunk_size=None,
         ),
     )
+    xr = import_xarray()
     return xr.DataArray(out_arr, dims=dims, coords=coords, name=source_da.name, attrs=attrs)
 
 
 def _resolve_source_for_obj(obj, source_grid):
     if source_grid is not None:
         return parse_grid(source_grid)
-    if isinstance(obj, (xr.DataArray, xr.Dataset)):
+    if is_xarray(obj):
         inferred = infer_source_grid(obj)
         return parse_grid(inferred)
     raise ValueError("source_grid is required for NumPy array inputs")
@@ -366,7 +372,8 @@ def conservative_interpolate(
     tgt_shape = _grid_horiz_shape(tgt_parsed)
     fn = _load_native_fn("apply_conservative_batch")
 
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr = import_xarray()
         selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
@@ -394,7 +401,7 @@ def conservative_interpolate(
                     out[name] = da
         return out
 
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         src_parsed = _resolve_source_for_obj(values, source_grid)
         src_spec = grid_to_conservative_spec(src_parsed)
         src_shape = _grid_horiz_shape(src_parsed)
@@ -458,7 +465,7 @@ def healpix_reorder(
     """Reorder HEALPix fields between ``"ring"`` and ``"nested"`` pixel ordering (native ``f32``/``f64``)."""
     fn = _load_native_fn("healpix_reorder_batch")
 
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         if grid is not None:
             src_hp = parse_healpix_grid(grid)
         elif nside is not None:
@@ -542,7 +549,8 @@ def healpix_interpolate(
             f"HEALPix horizontal interpolation supports 'bilinear', 'nearest', or 'conservative', got {method!r}"
         )
 
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr = import_xarray()
         selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
@@ -698,7 +706,7 @@ def healpix_interpolate(
 
         raise ValueError("healpix_interpolate requires at least one of source_grid or target_grid to be HEALPix")
 
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         hdims, leading_dims = _extract_da_horiz_dims(values, src_parsed)
         transposed = values.transpose(*leading_dims, *hdims)
         leading_shape = transposed.shape[: len(leading_dims)]
@@ -724,6 +732,7 @@ def healpix_interpolate(
             if set(coord.dims).issubset(set(leading_dims))
         }
         tgt_dims = tuple(f"target_{i}" for i in range(len(tgt_shape)))
+        xr = import_xarray()
         return xr.DataArray(
             out_arr,
             dims=tuple(leading_dims) + tgt_dims,

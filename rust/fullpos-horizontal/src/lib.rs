@@ -9,15 +9,23 @@
 //! - [`projection`]: Vector & 2nd-order tensor rotation (`FPTENSOR`/`FPGEO`) and regional map projection grids (Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon).
 //! - [`conservative`]: Authentic ECMWF `MIR` first-order area-weighted conservative regridding (`gridbox` + `HEALPixMethod` power-of-2 quadtree).
 //! - [`healpix`]: High-speed, low-memory HEALPix (`H<N>`/`HN<N>`) bilinear & nearest horizontal interpolation.
+//! - [`spatial`]: Flat leaf-bucketed 3D unit-sphere KD-tree ([`SphereKdTree`]) and `eckit`/`MIR` spherical distance conversions.
+//! - [`knn`]: Authentic ECMWF `MIR 1.30.2` `KNearest`, coastal LSM weighting, and `Restructure`.
+//! - [`voronoi`]: Authentic ECMWF `MIR 1.30.2` `VoronoiMethod` & `VoronoiStatistics`.
+//! - [`fe`]: Authentic ECMWF `MIR 1.30.2` `FiniteElement` unstructured triangle/quad & curvilinear `ORCA` regridding.
 
 pub mod conservative;
+pub mod fe;
 pub mod healpix;
 pub mod kernels;
+pub mod knn;
 pub mod masked;
 pub mod physical;
 pub mod plan;
 pub mod projection;
+pub mod spatial;
 pub mod suhow;
+pub mod voronoi;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +34,12 @@ pub use conservative::{
     apply_conservative_batch, apply_conservative_single, clear_conservative_caches,
     global_conservative_cache, grid_cell_areas, ConservativeGrid, ConservativePlan,
     ConservativePlanCache, MIR_351_TOL_RAD,
+};
+pub use fe::{
+    apply_fe_batch, apply_fe_single, calculate_cell_longest_diagonal, clear_fe_caches,
+    global_fe_cache, FeConnectivity, FeMesh, FeMissingMode, FeOptions, FePlan, FePlanCache,
+    FeProjectionFail, FeQuadMode, DEFAULT_FE_EPSILON, DEFAULT_MAX_CACHED_FE_PLANS,
+    MAX_FE_EPSILON_ATTEMPTS,
 };
 pub use healpix::{
     clear_healpix_caches, global_healpix_cache, grid_to_healpix_batch, healpix_interpolate_batch,
@@ -36,6 +50,13 @@ pub use healpix::{
 pub use kernels::{
     fpavg_kernel, fpint12_kernel, fpint4_kernel, fpint4x_kernel, fpnear_kernel, Fpint12Inputs,
     Fpint4Inputs, Fpint4xInputs, HaloKernelInputs,
+};
+pub use knn::{
+    apply_knn_batch, apply_knn_single, apply_restructure_batch, apply_restructure_single,
+    clear_knn_caches, clear_restructure_caches, global_knn_cache, global_restructure_cache,
+    DistanceWeighting, KnnPick, KnnPlan, KnnPlanCache, LsmWeightConfig, MissingValueMode,
+    RestructurePlan, RestructurePlanCache, DEFAULT_CLIMATE_FILTER_DELTA_M,
+    DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 pub use masked::{
     clear_masked_caches, global_masked_cache, horizontal_masked_kernel_batch_field_major_for_grid,
@@ -65,9 +86,19 @@ pub use projection::{
     rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor, ProjectedGridGeometry,
     ProjectionSpec,
 };
+pub use spatial::{
+    approx_eq_d2, arc_m_to_unit_chord2, arc_rad_to_chord2, chord2_to_arc_rad,
+    chord_m_to_unit_chord2, dist2_xyz, latlon_to_unit_xyz, unit_chord2_to_arc_m,
+    unit_chord2_to_chord_m, KdScratch, SphereKdTree, EARTH_RADIUS_M,
+};
 pub use suhow::{
     suhow1, suhow1_for_grid, suhow1_raw, suhow2, suhow2_raw, suhowlsm_bilinear_16_patterns,
     suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1, suhox1_for_grid,
     InterpolationMethod, MonotonicMode, PolarMode, SourceRowGrid, Suhow1Raw, Suhow1Weights,
     Suhow2Raw, Suhow2Weights, Suhox1Halo,
+};
+pub use voronoi::{
+    apply_voronoi_batch, apply_voronoi_single, apply_voronoi_stats_batch,
+    apply_voronoi_stats_single, clear_voronoi_caches, global_voronoi_cache, VoronoiConfig,
+    VoronoiPlan, VoronoiPlanCache, VoronoiStat,
 };
