@@ -41,9 +41,8 @@ Local macOS Zero-SSD-TBW RAM-Disk Build
 ---------------------------------------
 
 On macOS machines with unified memory, route ``CARGO_TARGET_DIR`` and ``TMPDIR``
-through ``tools/with_ramdisk.sh`` (mounted APFS RAM disk
-``/Volumes/CargoRAM/fullpos-target``) so local Cargo builds never write a
-``target/`` directory to SSD:
+through ``tools/with_ramdisk.sh`` (mounted APFS RAM-disk build directory) so
+local Cargo builds never write a ``target/`` directory to SSD:
 
 .. code-block:: bash
 
@@ -57,23 +56,20 @@ HPC / CentOS 7 (glibc 2.17) Compute-Node Build
 ----------------------------------------------
 
 Prebuilt Linux CI wheels target ``manylinux2014`` (glibc 2.17 / CentOS 7
-compatible). For air-gapped or institutional HPC clusters such as
-``gdou_sugon``:
+compatible). For air-gapped or institutional HPC clusters:
 
-1. Sync local sources and an optional vendored crate bundle from macOS (ordinary
-   non-root SSH alias, zero proxy):
+1. Vendor Rust crate dependencies locally (``cargo vendor``) and transfer the
+   source tree plus vendor bundle to your compute workspace.
 
-   .. code-block:: bash
-
-      ./tools/sync_to_sugon.sh --vendor
-
-2. Build and verify strictly on a **compute node** (never on login/admin nodes)
-   into an isolated staging venv using ``tools/pbs_build_test.pbs`` (with
-   ``FULLPOS_RUN_PYTEST=1`` for full ``pytest --noconftest`` verification):
+2. Build and verify strictly on a **compute node** (never on login nodes) into
+   an isolated release venv:
 
    .. code-block:: bash
 
-      qsub -v FULLPOS_RUN_PYTEST=1 tools/pbs_build_test.pbs
+      cargo test --release --offline --workspace --exclude fullpos-py
+      maturin build --release --offline --out dist
+      python -m pip install --no-deps --force-reinstall dist/fullpos-*.whl
+      PYTHONDONTWRITEBYTECODE=1 python -B -m pytest --noconftest -p no:cacheprovider -q tests/
 
 Runtime Diagnostics
 -------------------

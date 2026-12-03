@@ -240,7 +240,6 @@ jobs:
           import pathlib
           users_prefix = "/" + "Users/"
           vols_prefix = "/" + "Volumes/"
-          ramdisk_vol = vols_prefix + "CargoRAM"
           leaks = []
           for root_name in ("rust", "src", "tests", "tools", ".github"):
               root = pathlib.Path(root_name)
@@ -253,8 +252,6 @@ jobs:
                   for lineno, line in enumerate(text.splitlines(), 1):
                       if users_prefix in line or vols_prefix in line:
                           if path.name == "with_ramdisk.sh" and vols_prefix in line:
-                              continue
-                          if path.name == "sync_to_sugon.sh" and ramdisk_vol in line and users_prefix not in line:
                               continue
                           leaks.append(f"{path}:{lineno}: {line.strip()}")
           assert not leaks, "Leaked local paths found:\n" + "\n".join(leaks)

@@ -27,8 +27,8 @@ Internal package structure:
     ``FPPS``, ``FPVIEW``, and ``CDCONF='M'`` model-level identity.
   * **Coupled boundary-layer interpolation**: ``APACHE`` + ``LESCALE``.
 
-Verified Performance, Memory & Parity (Real 1979-01 ERA5 137L, ``compute13``)
------------------------------------------------------------------------------
+Verified Performance, Memory & Parity (Real 1979-01 ERA5 137L, 40-Core Linux HPC Node)
+--------------------------------------------------------------------------------------
 
 Cache-resident column tiling eliminates multi-gigabyte ``(ncol, nlev)``
 temporary buffers while keeping full numerical fidelity against Fortran FULLPOS:

@@ -249,8 +249,8 @@ mod tests {
         // Near 1.0 and SQRT_2 boundary checks + wide range [1e-290, 1e290]
         let specials = [
             0.5,
-            0.707_106_781_186_547_5,
-            0.707_106_781_186_547_6,
+            f64::from_bits(core::f64::consts::FRAC_1_SQRT_2.to_bits() - 1),
+            core::f64::consts::FRAC_1_SQRT_2,
             0.999_999_999_999,
             1.0,
             1.000_000_000_001,

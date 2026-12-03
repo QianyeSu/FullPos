@@ -43,8 +43,8 @@ Compatibility shims ``src/fullpos/_ectrans.py`` and
 The legacy v0.1 Meson/C/Fortran/FIAT/ecTrans glue is archived in ``legacy/``
 strictly as a differential verification oracle and excluded from wheels.
 
-Phase 2 Verified (100% Green on ``gdou_sugon`` ``compute13``)
--------------------------------------------------------------
+Phase 2 Verified (100% Green on 40-Core x86_64 Linux HPC Node)
+--------------------------------------------------------------
 
 * **Workspace tests**: ``45/45`` Pure-Rust release tests pass with zero warnings
   (``5 core + 14 horizontal + 10 spectral + 16 vertical``).
@@ -94,16 +94,16 @@ Phase 3 Completed (3A–3E Pure-Rust CY49R1 Full Feature Set)
 * **Compute-node offline release tests**: ``62/62`` Pure-Rust release tests
   pass with zero warnings (``5 core + 19 horizontal + 18 spectral + 20
   vertical``).
-* **Full Python test suite** (``pytest --noconftest -v tests/`` on
-  ``compute13``): ``230 passed, 0 failed, 12 skipped`` (``35.31 s``; all 47
-  PyO3 + 17 top-level Phase 3A–3D exports verified; ``PROD_PY312_100PCT_UNTOUCHED=1``).
+* **Full Python test suite** (``pytest --noconftest -v tests/`` on 40-core
+  Linux HPC node): ``230 passed, 0 failed, 12 skipped`` (``35.31 s``; all 47
+  PyO3 + 17 top-level Phase 3A–3D exports verified in an isolated release venv).
 * **Unmodified OpenIFS CY49R1 Fortran oracle parity**:
   ``PHASE3_FORTRAN_PARITY_PASS=1`` (``0.0`` bit-exact for ``fpint4x``,
   ``fpfilter``, and ``pppmer``; ``2.22e-16`` for ``gprh``; ``norm_rel =
   1.94e-16`` for ``ppgeop``) plus ``GOLDEN_AUDIT_PASS=1`` (zero Phase 2
   regressions).
-* **Real End-to-End ``ERA5_Mass_Adjustment_N320_FullPos.py`` Benchmark
-  (``compute13``, 2 consecutive 1979-01 hours, ``single`` precision,
+* **Real End-to-End 137-Level ERA5 Post-Processing Pipeline Benchmark
+  (40-core Linux HPC node, 2 consecutive 1979-01 hours, ``single`` precision,
   ``F480``/``T639``, ``Hadley_MSF=1``)**:
 
   * Single-process ``rust_w0`` (``RAYON=28``): **``54.63 s/hr`` warm
@@ -151,8 +151,8 @@ Phase 3 Completed (3A–3E Pure-Rust CY49R1 Full Feature Set)
   ``manylinux2014`` (x86_64/aarch64), macOS (arm64/x86_64), Windows (x64), and
   ``sdist`` workflow with zero Fortran/BLAS runtime bundling.
 
-Phase 4 Completed (4A–4C OpenIFS CY49R1 Scientific Suite — Verified on ``compute13``)
--------------------------------------------------------------------------------------
+Phase 4 Completed (4A–4C OpenIFS CY49R1 Scientific Suite — Verified on 40-Core Linux HPC Node)
+----------------------------------------------------------------------------------------------
 
 * **Compute-node offline release tests** (40-core parallel): ``80/80``
   Pure-Rust release tests pass with zero warnings (``5 core + 26 horizontal +
@@ -161,9 +161,9 @@ Phase 4 Completed (4A–4C OpenIFS CY49R1 Scientific Suite — Verified on ``com
   ``8.077 MiB`` uncompressed (``LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1``), exposing
   ``70`` PyO3 entry points (``_ectrans`` = 40, ``_vertical_native`` = 30) and
   all ``24`` Phase 4 Python APIs (``FRESH_SUBMODULE_IMPORTS_OK=1``,
-  ``PROD_PY312_100PCT_UNTOUCHED=1``).
-* **Full Python test suite** (``pytest --noconftest tests/`` on
-  ``compute13``): ``262 passed, 0 failed, 12 skipped`` (``46.63 s``).
+  isolated release venv).
+* **Full Python test suite** (``pytest --noconftest tests/`` on 40-core Linux
+  HPC node): ``262 passed, 0 failed, 12 skipped`` (``46.63 s``).
 * **Unmodified CY49R1 Fortran oracle parity**: ``83/83 PASS``
   (``PHASE4_FORTRAN_PARITY_PASS=1``, ``0.000e+00 .. 2.73e-13`` across
   ``SEAPRE``, ``TROPLEV``, ``PPVVEL``, ``PPTHPW``, ``FPCINCAPE``, ``FPCICA``,
@@ -190,8 +190,8 @@ Phase 4 Completed (4A–4C OpenIFS CY49R1 Scientific Suite — Verified on ``com
   and ``ProjectedGrid`` (``lambert_conformal_grid``, ``mercator_grid``,
   ``polar_stereographic_grid``, ``rotated_latlon_grid``).
 
-Phase 6 Completed (CY49R1 Edge Kernels, ``MIR 1.30.2`` Conservative, LAM ``etrans`` & HEALPix — Verified on ``compute13``)
---------------------------------------------------------------------------------------------------------------------------
+Phase 6 Completed (CY49R1 Edge Kernels, ``MIR 1.30.2`` Conservative, LAM ``etrans`` & HEALPix — Verified on 40-Core Linux HPC Node)
+-----------------------------------------------------------------------------------------------------------------------------------
 
 * **Compute-node offline release tests** (``RUSTFLAGS="-D warnings"``,
   ``RAYON_NUM_THREADS=28``): ``120/120`` Pure-Rust release tests pass with zero
@@ -200,9 +200,9 @@ Phase 6 Completed (CY49R1 Edge Kernels, ``MIR 1.30.2`` Conservative, LAM ``etran
   ``10.113 MiB`` uncompressed (``LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1``), exposing
   ``101`` PyO3 entry points (``_ectrans`` = 62, ``_vertical_native`` = 39) and
   ``108`` top-level Python exports (``__dir__()`` + fresh submodule imports
-  verified; ``PROD_PY312_100PCT_UNTOUCHED=1``).
+  verified in an isolated release venv).
 * **Full Python test suite** (``pytest --noconftest -p no:cacheprovider -q tests/``
-  on ``compute13``): ``303 passed, 0 failed, 12 skipped`` (``35.32 s``).
+  on 40-core Linux HPC node): ``303 passed, 0 failed, 12 skipped`` (``35.32 s``).
 * **558/558 Unmodified Upstream ECMWF Compiled Oracles PASS (0 failures)**:
 
   * Phase 2–4 regressions: ``375/375 PASS`` (``GOLDEN_AUDIT_PASS=1``,

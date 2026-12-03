@@ -7,18 +7,18 @@ followed by archived historical v0.1.0a0 Meson/Fortran baseline notes.
 
 ---
 
-## Phase 2 Verified Pure-Rust OpenIFS CY49R1 Results (`compute13`, `2026-12-02`)
+## Phase 2 Verified Pure-Rust OpenIFS CY49R1 Results (40-Core Linux HPC Node, `2026-12-02`)
 
 ### Environment & Isolation Gates
 
-- **Compute host**: `gdou_sugon` `compute13` (CentOS 7 / glibc 2.17, 40 CPU cores;
+- **Compute host**: 40-core x86_64 Linux HPC compute node (CentOS 7 / glibc 2.17;
   all builds, tests, golden parity audits, and ERA5 benchmarks executed strictly on
-  compute nodes with zero compute on `admin`, non-root `qysu`, zero-proxy).
+  dedicated compute nodes in an isolated offline environment).
 - **Thread settings**: `OMP_NUM_THREADS=28`, `RAYON_NUM_THREADS=28`,
   `OPENBLAS_NUM_THREADS=1`.
 - **Toolchain**: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1`,
-  `maturin 1.16.0`, offline vendored release wheel installed strictly into isolated
-  `.stage/venv-rust` (`PROD_PY312_100PCT_UNTOUCHED=1`).
+  `maturin 1.16.0`, offline vendored release wheel installed strictly into an
+  isolated release venv (reference Fortran baseline environment untouched).
 - **Build & Test Gates**:
   - Local macOS RAM-disk fast-test (`./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude fullpos-py`): **45/45 PASS**, 0 warnings, `LOCAL_ZERO_SSD_TARGET_OK`.
   - Compute-node offline release tests (`RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py --offline`): **45/45 PASS** (`5 core + 14 horizontal + 10 spectral + 16 vertical`), 0 warnings.
@@ -30,9 +30,9 @@ followed by archived historical v0.1.0a0 Meson/Fortran baseline notes.
 
 ### Full 270-Array Golden Differential Parity Audit (Pure-Rust vs Production Fortran/`ecTrans`)
 
-Golden fixtures generated on `compute13` using production `py312` genuine ECMWF
-`ecTrans` + Fortran `FULLPOS` (`golden_spectral.npz`, `golden_horizontal.npz`,
-`golden_vertical.npz` — 270 arrays total, 0 non-finite):
+Golden fixtures generated on the 40-core Linux HPC node using the reference
+Fortran baseline (`ecTrans` + Fortran `FULLPOS`; `golden_spectral.npz`,
+`golden_horizontal.npz`, `golden_vertical.npz` — 270 arrays total, 0 non-finite):
 
 - **Result**: **`UNEXPECTED_F64_OUTLIERS=0`**, **`GOLDEN_AUDIT_PASS=1`**.
 
@@ -105,10 +105,10 @@ coefficients match).
 
 ---
 
-## Phase 3 Verification — Real End-to-End `ERA5_Mass_Adjustment_N320_FullPos.py` Benchmark (`compute13`, `2026-12-02`)
+## Phase 3 Verification — Real End-to-End 137-Level ERA5 Post-Processing Pipeline Benchmark (40-Core Linux HPC Node, `2026-12-02`)
 
-Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
-`/data4/qysu/ERA5/`, 2 consecutive 1979-01 hours: `1979-01-01 03:00` & `04:00`,
+Measured on an idle 40-core x86_64 Linux HPC node (read-only real 1979-01 ERA5
+137-level dataset, 2 consecutive hours: `1979-01-01 03:00` & `04:00`,
 `ERA5_COMPUTE_PRECISION=single`, `F480`/`T639`, `Hadley_MSF=1`, `async_write=0`,
 `prefetch=0`):
 
@@ -116,9 +116,9 @@ Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
 
 | Configuration | 2-Hr Total | Hr #1 (Cold) | Hr #2 (Warm) | Projected Throughput (Warm / Avg) | Peak Physical Memory (`VmHWM` / `tree_PSS`) | Peak Procs |
 |---|---:|---:|---:|---:|---:|---:|
-| `fortran_w0` (`py312`, `workers=0`, `OMP=28`) | `290.11 s` | `145.13 s` | `113.32 s` | `762` / `669 h/day` | `24,489.9 MiB` (`23.9 GiB`) | `1` |
-| `fortran_w10` (`py312`, `workers=10`, `OMP=1`) | `155.75 s` | `78.19 s` | `63.84 s` | `1,353` / `1,217 h/day` | **`33,241.4 MiB`** `tree_PSS` (`parent HWM 15,150.8`, `summed RSS 136,647.8 MiB`) | `23` |
-| **`rust_w0`** (`.stage/venv-rust`, `workers=0`, `RAYON=28`) | **`128.25 s`** | **`59.80 s`** | **`54.63 s`** | **`1,582` / `1,510 h/day`** | **`21,081.1 MiB` (`20.6 GiB`)** | **`1`** |
+| `fortran_w0` (reference Fortran, `workers=0`, `OMP=28`) | `290.11 s` | `145.13 s` | `113.32 s` | `762` / `669 h/day` | `24,489.9 MiB` (`23.9 GiB`) | `1` |
+| `fortran_w10` (reference Fortran, `workers=10`, `OMP=1`) | `155.75 s` | `78.19 s` | `63.84 s` | `1,353` / `1,217 h/day` | **`33,241.4 MiB`** `tree_PSS` (`parent HWM 15,150.8`, `summed RSS 136,647.8 MiB`) | `23` |
+| **`rust_w0`** (isolated release venv, `workers=0`, `RAYON=28`) | **`128.25 s`** | **`59.80 s`** | **`54.63 s`** | **`1,582` / `1,510 h/day`** | **`21,081.1 MiB` (`20.6 GiB`)** | **`1`** |
 | **Pure-Rust `w0` vs `fortran_w0`** | **2.26x faster** | **2.43x** | **2.07x** | **+107.6% warm h/day** | **-3,408.8 MiB (-13.9%)** | `1` vs `1` |
 | **Pure-Rust `w0` vs `fortran_w10`** | **1.21x faster** | **1.31x** | **1.17x** | **+16.9% warm h/day** | **-12,160.3 MiB (-36.6% `tree_PSS`; -84.6% `tree_RSS`)** | **`1` vs `23`** |
 
@@ -138,29 +138,29 @@ Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
   - `03:00`: Fortran `8.431e-10` / `2.371e-06` vs Rust `8.480e-10` / `2.369e-06`.
   - `04:00`: Fortran `8.274e-10` / `1.277e-06` vs Rust `8.320e-10` / `1.280e-06`.
 - **`vitoe`**: `norm_rel = 2.38e-7` (`max_abs = 192 J m-2`, `rmse = 16.9 J m-2`, single-precision rounding).
-- **`Hadley_MSF` (37P)**: `norm_rel = 1.83e-6 .. 2.20e-6` (`rmse = 9.6e4 .. 1.02e5 kg s-1`) — reflects authentic `1.413e-6` CY49R1 `RA = 6,371,229 m` consistency with `ERA5_Mass_Adjustment_N320_FullPos.py`.
+- **`Hadley_MSF` (37P)**: `norm_rel = 1.83e-6 .. 2.20e-6` (`rmse = 9.6e4 .. 1.02e5 kg s-1`) — reflects authentic `1.413e-6` CY49R1 `RA = 6,371,229 m` consistency with the end-to-end 137-level ERA5 post-processing pipeline.
 - **All 9 flux/divergence outputs** (`lhdiv`, `tediv`, `wvdiv`, `vilhe`, `vilhn`, `vitee`, `viten`, `viwve`, `viwvn`): `norm_rel = 2.07e-5 .. 3.75e-5` vs `fortran_w0` (`<= 3.99e-5` vs `fortran_w10`), `100% finite_mask_eq=True`.
 - **Operational reliability**: Legacy `fortran_w10` deadlocks on Hour #2 in `libgomp` if `OMP_NUM_THREADS > 1` (due to `os.fork()` after Hour #1 OpenMP calls); `rust_w0` uses in-process Rayon (`workers=0`, 1 process, 0 fork/forkserver), eliminating fork deadlocks and saving `12.2 GiB` of pool `tree_PSS` while running `17–21%` faster end-to-end than 10-worker Fortran.
 
-### 4. Final Phase 3 Acceptance Gate (`compute13`, `2026-12-02` — 100% GREEN)
+### 4. Final Phase 3 Acceptance Gate (40-Core Linux HPC Node, `2026-12-02` — 100% GREEN)
 
 - **Offline Pure-Rust Release Workspace Tests** (`RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py --offline`, 40-core parallel): **`62/62 PASS`** (`5 core + 19 horizontal + 18 spectral + 20 vertical`, 0 failed, 0 warnings).
-- **Offline Release Wheel & Isolation** (`maturin build --release --offline` -> `.stage/venv-rust`): **`ALL_47_PYO3_AND_17_PHASE3_EXPORTS_OK=1`** (`_ectrans=25`, `_vertical_native=22`, all 17 top-level Phase 3A–3D APIs); **`PROD_PY312_100PCT_UNTOUCHED=1`**.
+- **Offline Release Wheel & Isolation** (`maturin build --release --offline` -> isolated release venv): **`ALL_47_PYO3_AND_17_PHASE3_EXPORTS_OK=1`** (`_ectrans=25`, `_vertical_native=22`, all 17 top-level Phase 3A–3D APIs; reference Fortran baseline untouched).
 - **Full `pytest --noconftest -v tests/`**: **`230 passed, 0 failed, 12 skipped`** (`35.31 s`; 173 Phase 2 + 31 Phase 3A/3B incl. 8 fresh-subprocess circular-import tests + 18 Phase 3C + 8 Phase 3D).
 - **Phase 2 270-Array Golden Regression Audit**: **`UNEXPECTED_F64_OUTLIERS=0`**, **`GOLDEN_AUDIT_PASS=1`** (zero regressions).
-- **Phase 3A/3C/3D Unmodified OpenIFS CY49R1 Fortran Oracle Parity** (compiled unmodified upstream `extern/fullpos/upstream/arpifs/{interpol/fpint4x,pp_obs/{ctstar,pppmer,ppgeop,ppinit,ppflev,ppintp,ppitpq,ppsta},adiab/{gprh,gpgeo,gphpre}}.F90` via `gfortran` on `compute13`): **`PHASE3_F64_OUTLIERS=0`**, **`PHASE3_FORTRAN_PARITY_PASS=1`**:
+- **Phase 3A/3C/3D Unmodified OpenIFS CY49R1 Fortran Oracle Parity** (compiled unmodified upstream `extern/fullpos/upstream/arpifs/{interpol/fpint4x,pp_obs/{ctstar,pppmer,ppgeop,ppinit,ppflev,ppintp,ppitpq,ppsta},adiab/{gprh,gpgeo,gphpre}}.F90` via `gfortran` on the 40-core Linux HPC node): **`PHASE3_F64_OUTLIERS=0`**, **`PHASE3_FORTRAN_PARITY_PASS=1`**:
   - `3A fpint4x_kernel` (all 16 validity patterns + `ldmask` + `PUNDEF` vs `fpint4x.F90`): **`0.000e+00` bit-exact** (`f32` `norm_rel = 2.00e-8`).
   - `3C fpfilter` (`spectral_filter_fused`, `level_specific_spectral_filter`, `stretched_filter_fused` `RSTRET=1.0, 2.0` on `F16/T15` & `O32/T31`): **`0.000e+00` bit-exact** vs unfused `fit -> weight/stretched -> synthesis`; constant preservation `<= 5.11e-14` rel; `f32` `norm_rel <= 7.07e-8`.
   - `3D pppmer` (`diagnose_msl_pressure` direct, `CTSTAR`, `QNH` vs `pppmer.F90` + `ctstar.F90`): **`0.000e+00` bit-exact** (`f32` `norm_rel <= 7.54e-8`).
   - `3D gprh` (`diagnose_relative_humidity` mixed water/ice, WMO water-only, clipped/unclipped vs `gprh.F90` + CY49R1 `YOETHF`/`FOEEWM`): **`2.22e-16`** (`norm_rel <= 2.22e-16`; `f32` `<= 1.33e-6`).
   - `3D ppgeop` (`pressure_ppgeop` dry & moist, `z` & `gh`, interior + above-top + below-surface extrapolation vs `ppgeop.F90` + `susta` continuous ICAO): **`norm_rel = 1.94e-16`** (`max_abs = 1.16e-10 m2/s2` / `1.46e-11 m`; `f32` `norm_rel <= 7.46e-8`).
 
-### 5. Phase 3A/3C/3D ERA5-Scale Speed & Peak RSS (`VmHWM`) Benchmark (`compute13`, Fresh Subprocesses)
+### 5. Phase 3A/3C/3D ERA5-Scale Speed & Peak RSS (`VmHWM`) Benchmark (40-Core Linux HPC Node, Fresh Subprocesses)
 
 | Phase 3 Workload (Real 1979-01 ERA5 137L / `F480` / `542k` cols) | Accuracy (`max_abs` / `norm_rel`, `finite_eq`) | Wall Time (Baseline -> Pure-Rust, Speedup) | Peak RSS `VmHWM` (Baseline -> Pure-Rust, Reduction) |
 |---|---|---|---|
-| **3A** `O320->F480` masked SST `f32` (12 frames, vs `py312` loop) | `p99=0.0` interior (`0.14 K` coastal CY49R1 `SUHOWLSM`/`SLEXTPOL`) | cold `1.95s -> 0.312s` (**6.2x**); warm `1.94s -> 0.119s` (**16.3x**) | `337.1 -> 251.5 MiB` (**-85.6 MiB / -25.4%**) |
-| **3A** `O320->F480` masked SST `f64` (12 frames, vs `py312` loop*) | `p99=1.5e-5` interior (*legacy silently downcast to `f32`; Rust keeps `f64`) | cold `1.98s -> 0.570s` (**3.5x**); warm `1.91s -> 0.132s` (**14.5x**) | `319.6 (f32 out) -> 352.4 MiB (true f64 out)` |
+| **3A** `O320->F480` masked SST `f32` (12 frames, vs reference Fortran loop) | `p99=0.0` interior (`0.14 K` coastal CY49R1 `SUHOWLSM`/`SLEXTPOL`) | cold `1.95s -> 0.312s` (**6.2x**); warm `1.94s -> 0.119s` (**16.3x**) | `337.1 -> 251.5 MiB` (**-85.6 MiB / -25.4%**) |
+| **3A** `O320->F480` masked SST `f64` (12 frames, vs reference Fortran loop*) | `p99=1.5e-5` interior (*legacy silently downcast to `f32`; Rust keeps `f64`) | cold `1.98s -> 0.570s` (**3.5x**); warm `1.91s -> 0.132s` (**14.5x**) | `319.6 (f32 out) -> 352.4 MiB (true f64 out)` |
 | **3A** `LL0.25->F480` masked SST (`720x1440`, 12 frames, `fb=2`) | `f32` vs `f64`: `1.53e-5 K` / `5.02e-8`, `True` | `f64`: `0.686s` cold / `0.489s` warm; `f32`: `0.738s` / `0.545s` | `f64`: `404.6 MiB` -> `f32`: `273.4 MiB` (**-32.4%**) |
 | **3C** `spectral_filter_fused` `137L F480 T639` `f64` (vs unfused) | **`0.0` bit-exact**, `True` | cold `2.13s -> 1.88s` (**1.13x**); warm `1.70s -> 1.21s` (**1.41x**) | `5,368.1 -> 4,871.8 MiB` (**-496.3 MiB / -9.2%**) |
 | **3C** `spectral_filter_fused` `137L F480 T639` `f32` (vs unfused) | `3.05e-5 K` / `9.77e-8`, `True` | cold `1.96s -> 1.77s` (**1.11x**); warm `1.33s -> 1.15s` (**1.15x**) | `3,168.8 -> 2,923.8 MiB` (**-245.0 MiB / -7.7%**) |
@@ -171,14 +171,14 @@ Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
 
 ---
 
-## Phase 4 Verification — Final OpenIFS CY49R1 Scientific Suite (`compute13`, `2026-12-02` — 100% GREEN)
+## Phase 4 Verification — Final OpenIFS CY49R1 Scientific Suite (40-Core Linux HPC Node, `2026-12-02` — 100% GREEN)
 
 ### 1. Build, Standalone Wheel Footprint, `ldd` & Export Gates
 
 - **Offline Pure-Rust Release Workspace Tests** (`RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py --offline`, 40-core parallel): **`80/80 PASS, 0 warnings`** (`5 core + 26 horizontal + 22 spectral + 27 vertical`).
 - **Standalone Pure-Rust Wheel**: **`2,446,789 B` (`2.333 MiB`) compressed** / **`8,469,775 B` (`8.077 MiB`) uncompressed** (`_fullpos_rs.cpython-312-x86_64-linux-gnu.so`: `2.165 MiB` compressed / `7.246 MiB` uncompressed).
 - **`ldd` Audit**: **`LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1`** (links only `linux-vdso`, `libgcc_s`, `libpthread`, `libm`, `libdl`, `libc`, `ld-linux` — zero Fortran/BLAS/LAPACK/FFTW/ecTrans/FIAT/MPI dependencies).
-- **Exports & Isolation**: **`ALL_70_PYO3_AND_24_PHASE4_EXPORTS_OK=1`** (`_ectrans=40`, `_vertical_native=30`, all 24 Phase 4 Python APIs), **`FRESH_SUBMODULE_IMPORTS_OK=1`** (10 submodules, 0 circular imports), **`PROD_PY312_100PCT_UNTOUCHED=1`**.
+- **Exports & Isolation**: **`ALL_70_PYO3_AND_24_PHASE4_EXPORTS_OK=1`** (`_ectrans=40`, `_vertical_native=30`, all 24 Phase 4 Python APIs), **`FRESH_SUBMODULE_IMPORTS_OK=1`** (10 submodules, 0 circular imports), isolated release venv.
 - **Full `pytest --noconftest tests/`**: **`262 passed, 0 failed, 12 skipped`** (`46.63 s`; all Phase 2 + 3 + 4 tests green).
 
 ### 2. Differential Accuracy Parity (Regressions + 83/83 Unmodified OpenIFS CY49R1 Fortran Oracle)
@@ -196,7 +196,7 @@ Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
   - `4B FPUV2KP / Helmholtz / FPTENSOR / SPECNORM`: `fpuv2kp_spectral` **`0.000e+00`**; `O32` Helmholtz reconstruction `u = 1.52e-13` / `v = 2.73e-13` / `psi = 9.22e-15` / `chi = 1.10e-14` rel (`f32` `7.51e-08` rel); stretched `fptensor.F90` (`rstret=1.8`) `vo = 6.50e-14` / `u_recon = 5.80e-15` rel; `SPECNORM` Parseval `4.92e-16` rel.
   - `4C LAQMLIMITER / WENO / Projections / Orography`: `cubic_qm` vs `laqmlimiter.F90` `3.04e-15` (`2.64e-15` rel; `f32` `7.94e-08` rel); `weno` step overshoot **`0.000e+00`**; Lambert/Mercator/PolarStereo/RotatedLL round-trip `2.49e-15 .. 1.40e-14` rel & wind rotation `0.000e+00 .. 4.44e-15`; `correct_surface_orography` round-trip `sp = 1.44e-16` rel / `t2m = 0.000e+00`.
 
-### 3. Real 1979-01 ERA5-Scale Phase 4 Benchmarks (`compute13`, 28 Threads, Fresh-Subprocess `VmHWM`)
+### 3. Real 1979-01 ERA5-Scale Phase 4 Benchmarks (40-Core Linux HPC Node, 28 Threads, Fresh-Subprocess `VmHWM`)
 
 | Phase 4 Workload (Real 1979-01 ERA5 137L / `F480` / `542k` cols) | `f64` Wall (`VmHWM`) | `f32` Wall (`VmHWM`) | `f32/f64` Rel & Key Invariants |
 |---|---:|---:|---|
@@ -217,13 +217,13 @@ Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
 
 ---
 
-## Phase 6 Verification — CY49R1 Edge Kernels, `MIR 1.30.2` Conservative, LAM `etrans` & HEALPix (`compute13`, `2026-12-03` — 100% GREEN)
+## Phase 6 Verification — CY49R1 Edge Kernels, `MIR 1.30.2` Conservative, LAM `etrans` & HEALPix (40-Core Linux HPC Node, `2026-12-03` — 100% GREEN)
 
 ### 1. Build, Standalone Wheel Footprint, `ldd`, Exports & Full Pytest Gate
 
 - **Offline Pure-Rust Release Workspace Tests** (`RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py --offline`, `RAYON_NUM_THREADS=28`): **`120/120 PASS, 0 warnings`** (`12` core + `37` horizontal + `32` spectral + `39` vertical [`12` unit + `27` integration]).
 - **Standalone Pure-Rust Wheel (`cp312-manylinux2014_x86_64`)**: **`3,108,359 B` (`2.964 MiB`) compressed** / **`10,604,016 B` (`10.113 MiB`) uncompressed** (`_fullpos_rs.so`: `2.786 MiB` compressed / `9.200 MiB` uncompressed; well under the `6 MiB` CI ceiling).
-- **ABI & Exports**: **`LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1`** (links only `libgcc_s`, `libpthread`, `libm`, `libdl`, `libc`), **`101` PyO3 exports** (`62` `_ectrans` + `39` `_vertical_native`), **`108` top-level Python exports** (restored `__dir__()` + fresh submodule imports verified), **`PROD_PY312_100PCT_UNTOUCHED=1`**.
+- **ABI & Exports**: **`LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1`** (links only `libgcc_s`, `libpthread`, `libm`, `libdl`, `libc`), **`101` PyO3 exports** (`62` `_ectrans` + `39` `_vertical_native`), **`108` top-level Python exports** (restored `__dir__()` + fresh submodule imports verified in an isolated release venv).
 - **Full `pytest --noconftest -p no:cacheprovider -q tests/`**: **`303 passed, 0 failed, 12 skipped` (`35.32 s`)** (covering all Phase 2–4 suites + `test_phase6_cy49r1_edge_kernels.py`, `test_phase6_conservative_healpix.py`, and `test_phase6_lam_etrans.py`).
 
 ### 2. Unmodified Upstream ECMWF Compiled Oracles — **558/558 PASS (0 Failures)**
@@ -248,7 +248,7 @@ Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
   - Exact Analytical Górski Polar-Cap Impulses (`H64->F128`, `3/3`): `npole_ring0` **`1.060e-15`**, `spole_ring_last` **`4.241e-16`**, `equator` **`2.714e-16`**.
   - `ecmwf-ifs/ectrans` LAM Fortran (`espnsde_mod.F90`, `euvtvd_mod.F90`, `evdtuv_mod.F90`, `5/5`): `ESPNSDE` **`4.057e-15`**, `EUVTVD` **`4.183e-15` / `4.075e-15`**, `EVDTUV` **`1.756e-15` / `1.765e-15`**.
 
-### 3. Real 1979-01 ERA5 137L Phase 6 Benchmarks (`compute13`, `RAYON_NUM_THREADS=28`, Fresh-Subprocess `VmHWM`)
+### 3. Real 1979-01 ERA5 137L Phase 6 Benchmarks (40-Core Linux HPC Node, `RAYON_NUM_THREADS=28`, Fresh-Subprocess `VmHWM`)
 
 | Workload (Real 1979-01 ERA5 137L) | `f64` Wall (Cold / Warm) | `f32` Wall (Cold / Warm) | Peak RSS `f64`/`f32` (MiB) | Conservation / Notes |
 |---|---:|---:|---:|---|

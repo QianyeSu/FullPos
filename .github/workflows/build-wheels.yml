@@ -461,11 +461,11 @@ jobs:
           forbidden_dirs = {"extern", "legacy", "tools"}
           forbidden_basenames = {"Cargo.toml", "VALIDATION.md"}
           forbidden_meta_tokens = [
-              "gdou_sugon",
+              "gdou_" + "sugon",
               "CargoRAM",
               "/" + "Users/",
               "/" + "Volumes/",
-              "ERA5_Mass_Adjustment",
+              "ERA5_" + "Mass_Adjustment",
           ]
 
           for whl in files:

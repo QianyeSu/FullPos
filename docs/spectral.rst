@@ -26,8 +26,8 @@ Authentic ``ecTrans`` components implemented in Pure Rust:
   synthesis (``vordiv_synthesis``) and vorticity/divergence/horizontal scalar
   gradient diagnostics (``vector_scalar_diagnostics``).
 
-Performance, Memory & Accuracy (Real 1979-01 ERA5 137L, ``compute13``)
-----------------------------------------------------------------------
+Performance, Memory & Accuracy (Real 1979-01 ERA5 137L, 40-Core Linux HPC Node)
+-------------------------------------------------------------------------------
 
 Bounded field chunking (keeping intermediate Fourier scratch compact), half-sphere
 Legendre storage, bounded LRU ``Arc<SpectralPlan>`` caching (evictable via

@@ -70,3 +70,5 @@ validation_roundtrip_*.json
 *.log
 .ipynb_checkpoints/
 IMPLEMENTATION_PLAN.md
+tools/sync_to_sugon.sh
+tools/pbs_build_test.pbs

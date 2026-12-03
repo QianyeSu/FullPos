@@ -36,7 +36,7 @@ Performance, Precision & Memory Design
   ``SUHOX1`` ``kdgsa=1`` North Pole out-of-bounds stack reads and legacy C
   uninitialized ``PyArray_EMPTY`` heap memory on ``ldmask == 1`` columns.
 * **Verified ERA5 1979-01 137L ``N320 -> F480`` ``q`` monotonic benchmark
-  (``compute13``, 28 threads)**:
+  (40-core x86_64 Linux HPC node, 28 threads)**:
 
   * ``f64``: ``24.89 s -> 0.509 s`` cold (**48.9x**), ``27.09 s -> 0.388 s`` warm
     (**69.9x**); peak RSS ``6,953.5 -> 2,631.0 MiB`` (**-62.2%**);
