@@ -7,4 +7,5 @@ authors.workspace = true
 description = "Core ECMWF OpenIFS CY49R1 physical constants, precision traits, Gaussian grid specs, and error types"
 
 [dependencies]
+rayon.workspace = true
 thiserror.workspace = true

@@ -5,9 +5,11 @@ import xarray as xr
 
 from ..grids import (
     GaussianGrid,
+    HealpixGrid,
     ProjectedGrid,
     RegularLatLonGrid,
     gaussian_latitudes,
+    is_healpix_grid,
     is_projected_grid,
     is_regular_latlon_grid,
     parse_grid,
@@ -15,6 +17,7 @@ from ..grids import (
 )
 from ..metadata import append_history, format_regrid_history, infer_source_grid, resolve_source_grid
 from ..surface import masked_regrid_values
+from .conservative import conservative_interpolate, healpix_interpolate
 from .horizontal import horizontal_interpolate
 from .regridder import DEFAULT_CHUNK_SIZE, Regridder
 
@@ -75,6 +78,34 @@ def regrid(
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
+    normalized_top = str(method).strip().lower().replace("-", "_")
+    if normalized_top in {"conservative", "gridbox", "area_weighted"}:
+        return conservative_interpolate(
+            obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+    src_is_hp = source_grid is not None and is_healpix_grid(source_grid)
+    if not src_is_hp and source_grid is None and isinstance(obj, (xr.DataArray, xr.Dataset)):
+        try:
+            src_is_hp = isinstance(infer_source_grid(obj), HealpixGrid)
+        except ValueError:
+            src_is_hp = False
+    if src_is_hp or is_healpix_grid(target_grid):
+        hp_method = "bilinear" if normalized_top in {"linear", "masked"} else method
+        return healpix_interpolate(
+            obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=hp_method,
+            polar_mode=polar_mode,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
     if is_projected_grid(target_grid):
         normalized = str(method).lower().replace("-", "_")
         if normalized == "spectral":
@@ -236,6 +267,23 @@ def regrid_values(
     chunks.
     """
     normalized = str(method).lower().replace("-", "_")
+    if normalized in {"conservative", "gridbox", "area_weighted"}:
+        return conservative_interpolate(
+            values,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            axis=axis,
+        )
+    if is_healpix_grid(source_grid) or is_healpix_grid(target_grid):
+        hp_method = "bilinear" if normalized in {"linear", "masked"} else method
+        return healpix_interpolate(
+            values,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=hp_method,
+            polar_mode=polar_mode,
+            axis=axis,
+        )
     if is_projected_grid(target_grid):
         if normalized == "spectral":
             raise ValueError(

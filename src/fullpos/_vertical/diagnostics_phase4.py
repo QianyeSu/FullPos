@@ -122,7 +122,7 @@ def _resolve_vertical_axis_and_pressure(
 
     raise ValueError(
         f"{fn_name} requires either a hybrid dimension (with surface_pressure), "
-        "a pressure coordinate ('pressure'/'plev'/'isobaricInhPa'), or explicit pressure=..."
+        "a pressure coordinate ('pressure'/'plev'/'isobaricInhPa'/'isobaricInPa'), or explicit pressure=..."
     )
 
 
@@ -1277,3 +1277,495 @@ def diagnose_srh(
     if keep_attrs:
         attrs = append_history(attrs, f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}")
     return xr.Dataset(data_vars, attrs=attrs)
+
+
+# ---------------------------------------------------------------------------
+# Phase 6 CY49R1 Vertical Edge Kernels: FPSATURCAP, PP2DINT, GPEPT, GPIET, CTVTOT
+# ---------------------------------------------------------------------------
+
+
+def _ensure_c_typed(arr: np.ndarray, target_dtype: np.dtype) -> np.ndarray:
+    if arr.dtype == target_dtype and arr.flags.c_contiguous:
+        return arr
+    return np.ascontiguousarray(arr, dtype=target_dtype)
+
+
+def cap_saturation_humidity(
+    temperature,
+    specific_humidity,
+    *,
+    pressure=None,
+    surface_pressure=None,
+    hybrid_coefficients=None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+):
+    """Cap specific humidity at saturation (OpenIFS CY49R1 ``FPSATURCAP``).
+
+    Supports both NumPy arrays (2D ``(ncol, nlev)`` or N-D with last axis as vertical level)
+    and ``xarray.DataArray`` inputs on explicit pressure levels or hybrid ``(ak, bk, ps)`` levels,
+    preserving native ``float32`` / ``float64`` precision.
+    """
+    if isinstance(temperature, xr.DataArray) and isinstance(specific_humidity, xr.DataArray):
+        _validate_same_coords(temperature, specific_humidity)
+        mode, vert_dim, p_spec, ak, bk, ps = _resolve_vertical_axis_and_pressure(
+            temperature,
+            pressure=pressure,
+            surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients,
+            chunks=chunks,
+            fn_name="cap_saturation_humidity",
+        )
+        out_dtype = (
+            np.dtype(np.float32)
+            if temperature.dtype == np.float32 and specific_humidity.dtype == np.float32
+            else np.dtype(np.float64)
+        )
+        out = np.empty(temperature.shape, dtype=out_dtype)
+        fn = _native_vertical_fn(
+            "cap_saturation_humidity_hybrid" if mode == "hybrid" else "cap_saturation_humidity"
+        )
+        for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+            t_b = temperature.isel(selection) if selection else temperature
+            q_b = specific_humidity.isel(selection) if selection else specific_humidity
+            t_flat = _flatten_vertical_columns_typed(t_b, vert_dim, out_dtype)
+            q_flat = _flatten_vertical_columns_typed(q_b, vert_dim, out_dtype)
+            if mode == "hybrid":
+                ps_b = _surface_block(ps, selection)
+                res = fn(t_flat, q_flat, ak, bk, _flatten_surface_columns(ps_b))
+            elif mode == "pressure_1d":
+                res = fn(t_flat, q_flat, p_spec)
+            else:
+                p_b = p_spec.isel(selection) if selection else p_spec
+                res = fn(t_flat, q_flat, _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)))
+            out[
+                _output_selection(
+                    selection,
+                    temperature,
+                    hybrid_dim=vert_dim,
+                    nlevels=temperature.sizes[vert_dim],
+                )
+            ] = _unflatten_vertical_columns_typed(
+                res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
+            )
+        attrs = dict(specific_humidity.attrs) if keep_attrs else {}
+        attrs["vertical_native_path"] = "FPSATURCAP"
+        return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name=specific_humidity.name, attrs=attrs)
+
+    t_arr = np.asarray(temperature)
+    q_arr = np.asarray(specific_humidity)
+    if t_arr.shape != q_arr.shape:
+        raise ValueError(f"specific_humidity shape {q_arr.shape} must match temperature shape {t_arr.shape}")
+    if t_arr.ndim < 2:
+        raise ValueError("cap_saturation_humidity expects at least 2D arrays (..., nlev)")
+    out_dtype = np.dtype(np.float32) if (t_arr.dtype == np.float32 and q_arr.dtype == np.float32) else np.dtype(np.float64)
+    lead_shape, nlev = t_arr.shape[:-1], t_arr.shape[-1]
+    t_2d = _ensure_c_typed(t_arr, out_dtype).reshape((-1, nlev))
+    q_2d = _ensure_c_typed(q_arr, out_dtype).reshape((-1, nlev))
+    if pressure is not None:
+        p_arr = np.asarray(pressure, dtype=np.float64)
+        p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
+        res = _native_vertical_fn("cap_saturation_humidity")(t_2d, q_2d, p_in)
+    else:
+        if hybrid_coefficients is None or surface_pressure is None:
+            raise ValueError("cap_saturation_humidity requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
+        ak, bk = hybrid_coefficients
+        ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
+        res = _native_vertical_fn("cap_saturation_humidity_hybrid")(
+            t_2d,
+            q_2d,
+            np.ascontiguousarray(ak, dtype=np.float64),
+            np.ascontiguousarray(bk, dtype=np.float64),
+            ps_1d,
+        )
+    return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
+
+
+def pressure_pp2dint(
+    values,
+    *,
+    levels=None,
+    target_pressures=None,
+    surface_pressure=None,
+    hybrid_coefficients=None,
+    log_pressure: bool = False,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+):
+    """Interpolate hybrid-level fields to constant or per-column pressures using OpenIFS ``PP2DINT``.
+
+    Supports linear-in-P (``log_pressure=False``) or linear-in-ln(P) (``log_pressure=True``)
+    interpolation with exact CY49R1 ``IBL = MAX(2, KLEVB)`` top extrapolation and ``LDBELO``
+    surface clamping. Accepts NumPy arrays or ``xarray.DataArray`` inputs in native ``f32``/``f64``.
+    """
+    if (levels is None) == (target_pressures is None):
+        raise ValueError("pressure_pp2dint requires exactly one of `levels` or `target_pressures`")
+
+    if isinstance(values, xr.DataArray):
+        _validate_pressure_data_array(values, chunks=chunks)
+        vert_dim = _find_hybrid_dim(values)
+        if vert_dim is None:
+            raise ValueError("pressure_pp2dint requires a hybrid model-level dimension on xarray input")
+        ak, bk = _resolve_hybrid_coefficients(values, hybrid_coefficients=hybrid_coefficients)
+        expected_half = values.sizes[vert_dim] + 1
+        ak, bk = _select_hybrid_coefficients_for_levels(
+            values, hybrid_dim=vert_dim, ak=ak, bk=bk, expected_half_levels=expected_half
+        )
+        ps = _resolve_surface_pressure(values, surface_pressure=surface_pressure)
+        out_dtype = np.dtype(np.float32) if values.dtype == np.float32 else np.dtype(np.float64)
+
+        if levels is not None:
+            lv = _normalize_diagnostic_pressure_levels(levels)
+            nout = int(lv.size)
+            vert_axis = values.dims.index(vert_dim)
+            out_shape = tuple(nout if i == vert_axis else s for i, s in enumerate(values.shape))
+            out_dims = tuple("isobaricInPa" if d == vert_dim else d for d in values.dims)
+            out = np.empty(out_shape, dtype=out_dtype)
+            fn = _native_vertical_fn("pressure_pp2dint")
+            for selection in _leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=chunks):
+                v_b = values.isel(selection) if selection else values
+                ps_b = _surface_block(ps, selection)
+                res = fn(
+                    _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
+                    ak,
+                    bk,
+                    _flatten_surface_columns(ps_b),
+                    lv,
+                    bool(log_pressure),
+                )
+                target_block_shape = tuple(nout if d == vert_dim else v_b.sizes[d] for d in v_b.dims)
+                lead_dims = [d for d in v_b.dims if d != vert_dim]
+                lead_shape = tuple(v_b.sizes[d] for d in lead_dims)
+                arr_b = np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
+                # Move vertical axis back to vert_axis
+                perm = list(range(len(lead_dims)))
+                perm.insert(vert_axis, len(lead_dims))
+                arr_b = np.transpose(arr_b, perm).reshape(target_block_shape)
+                out_sel = tuple(
+                    slice(None) if d == vert_dim else selection.get(d, slice(None))
+                    for d in values.dims
+                )
+                out[out_sel] = arr_b
+            coords = {k: v for k, v in values.coords.items() if vert_dim not in v.dims}
+            coords["isobaricInPa"] = lv
+            attrs = dict(values.attrs) if keep_attrs else {}
+            attrs["vertical_native_path"] = "PP2DINT"
+            return xr.DataArray(out, dims=out_dims, coords=coords, name=values.name, attrs=attrs)
+
+        # Per-column target_pressures
+        tgt_da = target_pressures if isinstance(target_pressures, xr.DataArray) else xr.DataArray(
+            np.asarray(target_pressures, dtype=np.float64),
+            dims=tuple(d for d in values.dims if d != vert_dim) + ("target_level",),
+        )
+        tgt_vert_dim = next((d for d in tgt_da.dims if d not in values.dims), tgt_da.dims[-1])
+        nout = tgt_da.sizes[tgt_vert_dim]
+        lead_dims = [d for d in values.dims if d != vert_dim]
+        out_dims = tuple(lead_dims) + (tgt_vert_dim,)
+        out_shape = tuple(values.sizes[d] for d in lead_dims) + (nout,)
+        out = np.empty(out_shape, dtype=out_dtype)
+        fn = _native_vertical_fn("column_pressure_pp2dint")
+        for selection in _leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=chunks):
+            v_b = values.isel(selection) if selection else values
+            t_b = tgt_da.isel({k: v for k, v in selection.items() if k in tgt_da.dims}) if selection else tgt_da
+            ps_b = _surface_block(ps, selection)
+            res = fn(
+                _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
+                ak,
+                bk,
+                _flatten_surface_columns(ps_b),
+                _flatten_vertical_columns_typed(t_b, tgt_vert_dim, np.dtype(np.float64)),
+                bool(log_pressure),
+            )
+            block_lead = tuple(v_b.sizes[d] for d in lead_dims)
+            out_sel = tuple(selection.get(d, slice(None)) for d in lead_dims) + (slice(None),)
+            out[out_sel] = np.asarray(res, dtype=out_dtype).reshape(block_lead + (nout,))
+        coords = {k: v for k, v in values.coords.items() if vert_dim not in v.dims}
+        if tgt_vert_dim in tgt_da.coords:
+            coords[tgt_vert_dim] = tgt_da.coords[tgt_vert_dim]
+        attrs = dict(values.attrs) if keep_attrs else {}
+        attrs["vertical_native_path"] = "PP2DINT"
+        return xr.DataArray(out, dims=out_dims, coords=coords, name=values.name, attrs=attrs)
+
+    # NumPy path
+    if hybrid_coefficients is None or surface_pressure is None:
+        raise ValueError("pressure_pp2dint requires `hybrid_coefficients=(ak, bk)` and `surface_pressure`")
+    ak, bk = hybrid_coefficients
+    ak_1d = np.ascontiguousarray(ak, dtype=np.float64)
+    bk_1d = np.ascontiguousarray(bk, dtype=np.float64)
+    ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
+    arr = np.asarray(values)
+    if arr.ndim < 2:
+        raise ValueError("pressure_pp2dint expects at least 2D array (..., nlev)")
+    out_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    lead_shape, nlev = arr.shape[:-1], arr.shape[-1]
+    v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
+    if levels is not None:
+        lv = np.ascontiguousarray(levels, dtype=np.float64).reshape(-1)
+        res = _native_vertical_fn("pressure_pp2dint")(v_2d, ak_1d, bk_1d, ps_1d, lv, bool(log_pressure))
+        return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (int(lv.size),))
+    tgt = np.ascontiguousarray(target_pressures, dtype=np.float64)
+    nout = tgt.shape[-1]
+    res = _native_vertical_fn("column_pressure_pp2dint")(
+        v_2d, ak_1d, bk_1d, ps_1d, tgt.reshape((-1, nout)), bool(log_pressure)
+    )
+    return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
+
+
+pp2dint = pressure_pp2dint
+
+
+def gpept(
+    temperature,
+    *,
+    pressure=None,
+    theta=None,
+    surface_pressure=None,
+    hybrid_coefficients=None,
+    lneige: bool = True,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+):
+    """Diagnose equivalent potential temperature (OpenIFS CY49R1 ``GPEPT``).
+
+    Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
+    precomputed ``theta``, ``lneige`` mixed-phase toggle, and native ``f32``/``f64``.
+    """
+    if isinstance(temperature, xr.DataArray):
+        if theta is not None and isinstance(theta, xr.DataArray):
+            _validate_same_coords(temperature, theta)
+        mode, vert_dim, p_spec, ak, bk, ps = _resolve_vertical_axis_and_pressure(
+            temperature,
+            pressure=pressure,
+            surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients,
+            chunks=chunks,
+            fn_name="gpept",
+        )
+        theta_is_f32 = theta is None or (
+            theta.dtype if hasattr(theta, "dtype") else np.asarray(theta).dtype
+        ) == np.float32
+        out_dtype = np.dtype(np.float32) if (temperature.dtype == np.float32 and theta_is_f32) else np.dtype(np.float64)
+        out = np.empty(temperature.shape, dtype=out_dtype)
+        fn = _native_vertical_fn("gpept_hybrid" if mode == "hybrid" else "gpept")
+        theta_da = (
+            None
+            if theta is None
+            else (theta if isinstance(theta, xr.DataArray) else xr.DataArray(theta, dims=temperature.dims, coords=temperature.coords))
+        )
+        for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+            t_b = temperature.isel(selection) if selection else temperature
+            th_b = None if theta_da is None else (theta_da.isel(selection) if selection else theta_da)
+            t_flat = _flatten_vertical_columns_typed(t_b, vert_dim, out_dtype)
+            th_flat = None if th_b is None else _flatten_vertical_columns_typed(th_b, vert_dim, out_dtype)
+            if mode == "hybrid":
+                ps_b = _surface_block(ps, selection)
+                res = fn(t_flat, ak, bk, _flatten_surface_columns(ps_b), theta=th_flat, lneige=bool(lneige))
+            elif mode == "pressure_1d":
+                res = fn(t_flat, p_spec, theta=th_flat, lneige=bool(lneige))
+            else:
+                p_b = p_spec.isel(selection) if selection else p_spec
+                res = fn(
+                    t_flat,
+                    _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)),
+                    theta=th_flat,
+                    lneige=bool(lneige),
+                )
+            out[
+                _output_selection(
+                    selection,
+                    temperature,
+                    hybrid_dim=vert_dim,
+                    nlevels=temperature.sizes[vert_dim],
+                )
+            ] = _unflatten_vertical_columns_typed(
+                res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
+            )
+        attrs = dict(temperature.attrs) if keep_attrs else {}
+        attrs.update({"units": "K", "long_name": "equivalent potential temperature", "vertical_native_path": "GPEPT"})
+        return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name="theta_e", attrs=attrs)
+
+    t_arr = np.asarray(temperature)
+    if t_arr.ndim < 2:
+        raise ValueError("gpept expects at least 2D array (..., nlev)")
+    th_arr = None if theta is None else np.asarray(theta)
+    out_dtype = (
+        np.dtype(np.float32)
+        if t_arr.dtype == np.float32 and (th_arr is None or th_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    lead_shape, nlev = t_arr.shape[:-1], t_arr.shape[-1]
+    t_2d = _ensure_c_typed(t_arr, out_dtype).reshape((-1, nlev))
+    th_2d = None if th_arr is None else _ensure_c_typed(th_arr, out_dtype).reshape((-1, nlev))
+    if pressure is not None:
+        p_arr = np.asarray(pressure, dtype=np.float64)
+        p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
+        res = _native_vertical_fn("gpept")(t_2d, p_in, theta=th_2d, lneige=bool(lneige))
+    else:
+        if hybrid_coefficients is None or surface_pressure is None:
+            raise ValueError("gpept requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
+        ak, bk = hybrid_coefficients
+        ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
+        res = _native_vertical_fn("gpept_hybrid")(
+            t_2d,
+            np.ascontiguousarray(ak, dtype=np.float64),
+            np.ascontiguousarray(bk, dtype=np.float64),
+            ps_1d,
+            theta=th_2d,
+            lneige=bool(lneige),
+        )
+    return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
+
+
+def gpiet(
+    temperature,
+    specific_humidity,
+    *,
+    pressure=None,
+    cp=None,
+    surface_pressure=None,
+    hybrid_coefficients=None,
+    lneige: bool = True,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+):
+    """Diagnose isobaric equivalent temperature (OpenIFS CY49R1 ``GPIET``).
+
+    Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
+    moist ``cp``, ``lneige`` mixed-phase toggle, and native ``f32``/``f64``.
+    """
+    if isinstance(temperature, xr.DataArray) and isinstance(specific_humidity, xr.DataArray):
+        _validate_same_coords(temperature, specific_humidity)
+        if cp is not None and isinstance(cp, xr.DataArray):
+            _validate_same_coords(temperature, cp)
+        mode, vert_dim, p_spec, ak, bk, ps = _resolve_vertical_axis_and_pressure(
+            temperature,
+            pressure=pressure,
+            surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients,
+            chunks=chunks,
+            fn_name="gpiet",
+        )
+        cp_is_f32 = cp is None or (
+            cp.dtype if hasattr(cp, "dtype") else np.asarray(cp).dtype
+        ) == np.float32
+        out_dtype = (
+            np.dtype(np.float32)
+            if (temperature.dtype == np.float32 and specific_humidity.dtype == np.float32 and cp_is_f32)
+            else np.dtype(np.float64)
+        )
+        out = np.empty(temperature.shape, dtype=out_dtype)
+        fn = _native_vertical_fn("gpiet_hybrid" if mode == "hybrid" else "gpiet")
+        cp_da = (
+            None
+            if cp is None
+            else (cp if isinstance(cp, xr.DataArray) else xr.DataArray(cp, dims=temperature.dims, coords=temperature.coords))
+        )
+        for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+            t_b = temperature.isel(selection) if selection else temperature
+            q_b = specific_humidity.isel(selection) if selection else specific_humidity
+            cp_b = None if cp_da is None else (cp_da.isel(selection) if selection else cp_da)
+            t_flat = _flatten_vertical_columns_typed(t_b, vert_dim, out_dtype)
+            q_flat = _flatten_vertical_columns_typed(q_b, vert_dim, out_dtype)
+            cp_flat = None if cp_b is None else _flatten_vertical_columns_typed(cp_b, vert_dim, out_dtype)
+            if mode == "hybrid":
+                ps_b = _surface_block(ps, selection)
+                res = fn(t_flat, q_flat, ak, bk, _flatten_surface_columns(ps_b), cp=cp_flat, lneige=bool(lneige))
+            elif mode == "pressure_1d":
+                res = fn(t_flat, q_flat, p_spec, cp=cp_flat, lneige=bool(lneige))
+            else:
+                p_b = p_spec.isel(selection) if selection else p_spec
+                res = fn(
+                    t_flat,
+                    q_flat,
+                    _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)),
+                    cp=cp_flat,
+                    lneige=bool(lneige),
+                )
+            out[
+                _output_selection(
+                    selection,
+                    temperature,
+                    hybrid_dim=vert_dim,
+                    nlevels=temperature.sizes[vert_dim],
+                )
+            ] = _unflatten_vertical_columns_typed(
+                res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
+            )
+        attrs = dict(temperature.attrs) if keep_attrs else {}
+        attrs.update({"units": "K", "long_name": "isobaric equivalent temperature", "vertical_native_path": "GPIET"})
+        return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name="t_ie", attrs=attrs)
+
+    t_arr = np.asarray(temperature)
+    q_arr = np.asarray(specific_humidity)
+    if t_arr.shape != q_arr.shape:
+        raise ValueError(f"specific_humidity shape {q_arr.shape} must match temperature shape {t_arr.shape}")
+    if t_arr.ndim < 2:
+        raise ValueError("gpiet expects at least 2D arrays (..., nlev)")
+    cp_arr = None if cp is None else np.asarray(cp)
+    out_dtype = (
+        np.dtype(np.float32)
+        if t_arr.dtype == np.float32 and q_arr.dtype == np.float32 and (cp_arr is None or cp_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    lead_shape, nlev = t_arr.shape[:-1], t_arr.shape[-1]
+    t_2d = _ensure_c_typed(t_arr, out_dtype).reshape((-1, nlev))
+    q_2d = _ensure_c_typed(q_arr, out_dtype).reshape((-1, nlev))
+    cp_2d = None if cp_arr is None else _ensure_c_typed(cp_arr, out_dtype).reshape((-1, nlev))
+    if pressure is not None:
+        p_arr = np.asarray(pressure, dtype=np.float64)
+        p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
+        res = _native_vertical_fn("gpiet")(t_2d, q_2d, p_in, cp=cp_2d, lneige=bool(lneige))
+    else:
+        if hybrid_coefficients is None or surface_pressure is None:
+            raise ValueError("gpiet requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
+        ak, bk = hybrid_coefficients
+        ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
+        res = _native_vertical_fn("gpiet_hybrid")(
+            t_2d,
+            q_2d,
+            np.ascontiguousarray(ak, dtype=np.float64),
+            np.ascontiguousarray(bk, dtype=np.float64),
+            ps_1d,
+            cp=cp_2d,
+            lneige=bool(lneige),
+        )
+    return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
+
+
+def ctvtot(
+    temperature,
+    specific_humidity,
+    *,
+    to_virtual: bool = True,
+    keep_attrs: bool = True,
+):
+    """Convert temperature <-> virtual temperature (OpenIFS CY49R1 ``CTVTOT``).
+
+    Preserves arbitrary N-D array/DataArray shapes and native ``float32`` / ``float64`` precision.
+    """
+    fn = _native_vertical_fn("ctvtot")
+    if isinstance(temperature, xr.DataArray) and isinstance(specific_humidity, xr.DataArray):
+        _validate_same_coords(temperature, specific_humidity)
+        out_dtype = (
+            np.dtype(np.float32)
+            if temperature.dtype == np.float32 and specific_humidity.dtype == np.float32
+            else np.dtype(np.float64)
+        )
+        t_c = _ensure_c_typed(np.asarray(temperature.values), out_dtype)
+        q_c = _ensure_c_typed(np.asarray(specific_humidity.values), out_dtype)
+        res = np.asarray(fn(t_c, q_c, bool(to_virtual)), dtype=out_dtype)
+        attrs = dict(temperature.attrs) if keep_attrs else {}
+        attrs["vertical_native_path"] = "CTVTOT"
+        name = "tv" if to_virtual else "t"
+        return xr.DataArray(res, dims=temperature.dims, coords=temperature.coords, name=name, attrs=attrs)
+
+    t_arr = np.asarray(temperature)
+    q_arr = np.asarray(specific_humidity)
+    out_dtype = (
+        np.dtype(np.float32)
+        if t_arr.dtype == np.float32 and q_arr.dtype == np.float32
+        else np.dtype(np.float64)
+    )
+    t_c = _ensure_c_typed(t_arr, out_dtype)
+    q_c = _ensure_c_typed(q_arr, out_dtype)
+    return np.asarray(fn(t_c, q_c, bool(to_virtual)), dtype=out_dtype)

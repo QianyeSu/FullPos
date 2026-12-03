@@ -6,6 +6,12 @@ from .api import (
     spectral_regrid,
     spectral_regrid_values,
 )
+from .conservative import (
+    conservative_interpolate,
+    grid_cell_areas,
+    healpix_interpolate,
+    healpix_reorder,
+)
 from .horizontal import (
     average_interpolate,
     bilinear_interpolate,
@@ -46,6 +52,7 @@ __all__ = [
     "average_interpolate",
     "bilinear_interpolate",
     "clip_physical_field_kernel",
+    "conservative_interpolate",
     "correct_surface_orography_kernel",
     "diagnose_surface_achmt_kernel",
     "fpavg_kernel",
@@ -54,6 +61,9 @@ __all__ = [
     "fpint4x_kernel",
     "fpint12_kernel",
     "fpnear_kernel",
+    "grid_cell_areas",
+    "healpix_interpolate",
+    "healpix_reorder",
     "horizontal_halo_kernel",
     "horizontal_interpolate",
     "horizontal_masked_regular_kernel",

@@ -12,6 +12,8 @@ use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RETV, RG, RHYDR0, RKAPPA, RT
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
+use crate::fast_math::fast_exp_f64;
+
 /// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
 ///
 /// Note `(RETV + 1.0) * R2ES == (RV / RD) * (611.21 * RD / RV) == 611.21 Pa`.
@@ -1446,13 +1448,19 @@ pub fn foealfa(temperature: f64) -> f64 {
 #[inline]
 pub fn saturation_vapor_pressure(temperature: f64, water_only: bool) -> f64 {
     let t = temperature.max(R4LES + 1.0);
-    let ew = ES_TRIPLE_POINT * (R3LES * (t - RTT) / (t - R4LES)).exp();
     if water_only {
-        return ew;
+        return ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - RTT) / (t - R4LES));
     }
-    let ei = ES_TRIPLE_POINT * (R3IES * (t - RTT) / (t - R4IES)).exp();
     let alpha = foealfa(t);
-    alpha * ew + (1.0 - alpha) * ei
+    if alpha >= 1.0 {
+        ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - RTT) / (t - R4LES))
+    } else if alpha <= 0.0 {
+        ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - RTT) / (t - R4IES))
+    } else {
+        let ew = ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - RTT) / (t - R4LES));
+        let ei = ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - RTT) / (t - R4IES));
+        alpha * ew + (1.0 - alpha) * ei
+    }
 }
 
 /// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure [Pa].

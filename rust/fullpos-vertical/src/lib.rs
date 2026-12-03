@@ -10,16 +10,19 @@
 
 pub mod apache;
 pub mod diagnostics;
+pub(crate) mod fast_math;
 pub mod hydrostatic;
 pub mod pp_chain;
 pub mod targets;
 
 pub use apache::{apache, apache_column_pressure_tuvq, lescale, ApacheTuvqResult};
 pub use diagnostics::{
-    column_pressure_ppvvel, convert_vertical_velocity, convert_vertical_velocity_hybrid,
+    cap_saturation_humidity, cap_saturation_humidity_hybrid, column_pressure_ppvvel,
+    convert_vertical_velocity, convert_vertical_velocity_hybrid, ctvtot, ctvtot_point,
     diagnose_srh_geopotential, diagnose_srh_hybrid, diagnose_tropopause_hybrid,
     diagnose_tropopause_pressure, fodlew, fodqs, foew, folh, foqs, fpcica, fpcica_hybrid,
-    fpcincape, fpsrh, fpstrmm, ln_foew_from_lnt, ppthpw, ppthpw_hybrid, ppthpw_point,
+    fpcincape, fpsaturcap_point, fpsrh, fpstrmm, gpept, gpept_hybrid, gpept_point, gpiet,
+    gpiet_hybrid, gpiet_point, ln_foew_from_lnt, ppthpw, ppthpw_hybrid, ppthpw_point,
     pressure_ppvvel, seapre, seapre_batch, seapre_hybrid, troplev, troplev_col, CapeCinResult,
     CapeConfig, SrhResult, StormMotionMode, TropopauseResult,
 };
@@ -29,11 +32,11 @@ pub use hydrostatic::{
     GeopotentialProfile, HalfFullPressures, MoistThermoProfile, PotentialVorticityDiagnostics,
 };
 pub use pp_chain::{
-    column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv,
-    ctstar_point, diagnose_msl, hybrid_pressure_ppq, hybrid_pressure_ppt, hybrid_pressure_ppuv,
-    isrchflt, pp2dint, ppflev, ppgeop, ppinit, ppintp, ppitpq, pppmer, pppmer_batch, ppq, ppsta,
-    ppsta_full, ppt, ppt_old, ppuv, pressure_ppgeop, pressure_ppq, pressure_ppt, pressure_ppuv,
-    PpInitState, PpLevelBrackets,
+    column_pressure_pp2dint, column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt,
+    column_pressure_ppuv, ctstar_point, diagnose_msl, hybrid_pressure_ppq, hybrid_pressure_ppt,
+    hybrid_pressure_ppuv, isrchflt, pp2dint, ppflev, ppgeop, ppinit, ppintp, ppitpq, pppmer,
+    pppmer_batch, ppq, ppsta, ppsta_full, ppt, ppt_old, ppuv, pressure_pp2dint, pressure_ppgeop,
+    pressure_ppq, pressure_ppt, pressure_ppuv, PpInitState, PpLevelBrackets,
 };
 pub use targets::{
     eta_pressures, fpps, fpps_raw, fpview, fpview_weights, height_above_orography_pressures,

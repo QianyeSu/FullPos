@@ -618,3 +618,140 @@ def diagnose_surface_achmt(
             }
         )
     return raw
+
+
+def modify_precipitation_field(
+    values,
+    *,
+    source_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
+    source_pl=None,
+    axis: int | tuple[int, ...] | None = None,
+    keep_attrs: bool = True,
+):
+    """Apply OpenIFS CY49R1 ``FPMODPREC`` precipitation pre-modification prior to horizontal interpolation.
+
+    For each grid point:
+    - retains positive precipitation ``ZVAL0 > 0`` unchanged;
+    - replaces dry points (``ZVAL0 <= 0``) with ``-max(N, S, W, E)`` so subsequent
+      interpolation accurately locates the wet/dry precipitation boundary before clipping.
+
+    Supports regular 2D/3D/N-D Gaussian or lat/lon arrays, packed reduced Gaussian
+    arrays (with ``source_grid`` / ``source_pl`` / ``GRIB_pl``), and ``xarray.DataArray``
+    / ``xarray.Dataset`` inputs while preserving native ``float32`` / ``float64`` dtype.
+    """
+    from . import _ectrans
+    from .metadata import infer_source_grid
+
+    if isinstance(values, xr.Dataset):
+        out = xr.Dataset(attrs=dict(values.attrs) if keep_attrs else {})
+        for name, da in values.data_vars.items():
+            out[name] = modify_precipitation_field(
+                da,
+                source_grid=source_grid,
+                source_pl=source_pl,
+                keep_attrs=keep_attrs,
+            )
+        return out
+
+    if isinstance(values, xr.DataArray):
+        pl_arr = None
+        if source_pl is not None:
+            pl_arr = np.asarray(source_pl, dtype=np.int32).reshape(-1)
+        else:
+            grid = None
+            if source_grid is not None:
+                grid = _ensure_surface_grid(source_grid)
+            else:
+                try:
+                    inferred = infer_source_grid(values)
+                    if isinstance(inferred, (GaussianGrid, RegularLatLonGrid)):
+                        grid = inferred
+                    elif isinstance(inferred, str):
+                        grid = _ensure_surface_grid(inferred)
+                except ValueError:
+                    grid = None
+            if isinstance(grid, GaussianGrid) and grid.is_reduced and grid.pl is not None:
+                pl_arr = np.asarray(grid.pl, dtype=np.int32)
+
+        if pl_arr is not None:
+            npts = int(pl_arr.sum())
+            hdims = tuple(d for d in values.dims if values.sizes[d] == npts)[:1]
+            if not hdims:
+                raise ValueError(f"could not locate packed dimension of size {npts} in {values.dims}")
+            leading_dims = [d for d in values.dims if d not in hdims]
+            transposed = values.transpose(*leading_dims, *hdims)
+            lead_shape = transposed.shape[: len(leading_dims)]
+            raw = np.asarray(transposed.values)
+            work_dtype = np.float32 if raw.dtype == np.float32 else np.float64
+            arr_c = raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
+            flat = arr_c.reshape((npts,)) if not lead_shape else arr_c.reshape((-1, npts))
+            res = np.asarray(_ectrans.modify_precipitation_field(flat, source_pl=pl_arr)).reshape(lead_shape + (npts,))
+        else:
+            if "latitude" in values.dims and "longitude" in values.dims:
+                hdims = ("latitude", "longitude")
+            elif "lat" in values.dims and "lon" in values.dims:
+                hdims = ("lat", "lon")
+            elif values.ndim >= 2:
+                hdims = (values.dims[-2], values.dims[-1])
+            else:
+                raise ValueError("regular modify_precipitation_field requires at least 2D input")
+            leading_dims = [d for d in values.dims if d not in hdims]
+            transposed = values.transpose(*leading_dims, *hdims)
+            lead_shape = transposed.shape[: len(leading_dims)]
+            nlat, nlon = transposed.shape[-2], transposed.shape[-1]
+            raw = np.asarray(transposed.values)
+            work_dtype = np.float32 if raw.dtype == np.float32 else np.float64
+            arr_c = raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
+            flat = arr_c.reshape((nlat, nlon)) if not lead_shape else arr_c.reshape((-1, nlat, nlon))
+            res = np.asarray(_ectrans.modify_precipitation_field(flat)).reshape(lead_shape + (nlat, nlon))
+
+        out_da = xr.DataArray(
+            res,
+            dims=tuple(leading_dims) + hdims,
+            coords=transposed.coords,
+            name=values.name,
+            attrs=dict(values.attrs) if keep_attrs else {},
+        )
+        return out_da.transpose(*values.dims)
+
+    # NumPy array path
+    pl_arr = None
+    if source_pl is not None:
+        pl_arr = np.asarray(source_pl, dtype=np.int32).reshape(-1)
+    elif source_grid is not None:
+        grid = _ensure_surface_grid(source_grid)
+        if isinstance(grid, GaussianGrid) and grid.is_reduced and grid.pl is not None:
+            pl_arr = np.asarray(grid.pl, dtype=np.int32)
+
+    arr = np.asarray(values)
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+    if pl_arr is not None:
+        npts = int(pl_arr.sum())
+        ax = -1 if axis is None else int(axis)
+        moved = np.moveaxis(arr, ax, -1) if ax not in (-1, arr.ndim - 1) else arr
+        if moved.shape[-1] != npts:
+            raise ValueError(f"packed axis size {moved.shape[-1]} does not match sum(source_pl)={npts}")
+        lead_shape = moved.shape[:-1]
+        arr_c = moved if (moved.dtype == work_dtype and moved.flags.c_contiguous) else np.ascontiguousarray(moved, dtype=work_dtype)
+        flat = arr_c.reshape((npts,)) if not lead_shape else arr_c.reshape((-1, npts))
+        res = np.asarray(_ectrans.modify_precipitation_field(flat, source_pl=pl_arr)).reshape(lead_shape + (npts,))
+        return np.moveaxis(res, -1, ax) if ax not in (-1, arr.ndim - 1) else res
+
+    if arr.ndim < 2:
+        raise ValueError("regular modify_precipitation_field requires at least 2D array (nlat, nlon) or source_pl")
+    if axis is not None:
+        axes = tuple(int(a) + arr.ndim if int(a) < 0 else int(a) for a in axis)
+        lead_axes = tuple(i for i in range(arr.ndim) if i not in axes)
+        moved = np.transpose(arr, lead_axes + axes)
+    else:
+        moved = arr
+        axes = None
+    lead_shape = moved.shape[:-2]
+    nlat, nlon = moved.shape[-2], moved.shape[-1]
+    arr_c = moved if (moved.dtype == work_dtype and moved.flags.c_contiguous) else np.ascontiguousarray(moved, dtype=work_dtype)
+    flat = arr_c.reshape((nlat, nlon)) if not lead_shape else arr_c.reshape((-1, nlat, nlon))
+    res = np.asarray(_ectrans.modify_precipitation_field(flat)).reshape(lead_shape + (nlat, nlon))
+    if axes is not None:
+        inv = np.argsort(lead_axes + axes)
+        return np.transpose(res, inv)
+    return res

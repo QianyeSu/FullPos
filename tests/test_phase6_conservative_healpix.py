@@ -1,0 +1,259 @@
+"""Phase 6 Track 6B & 6C tests: MIR gridbox conservative regridding, HEALPix grids, horiz & SH."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import fullpos
+from fullpos import (
+    HealpixGrid,
+    conservative_interpolate,
+    grid_cell_areas,
+    grid_latitudes,
+    grid_longitudes,
+    healpix_fit,
+    healpix_grid,
+    healpix_interpolate,
+    healpix_reorder,
+    healpix_synthesis,
+    healpix_vordiv_synthesis,
+    horizontal_interpolate,
+    is_healpix_grid,
+    parse_healpix_grid,
+    regrid,
+    regrid_values,
+)
+from fullpos._ectrans import clear_caches
+
+
+def test_healpix_grid_parsing_and_grib2_autodetect():
+    h16 = parse_healpix_grid("H16")
+    assert isinstance(h16, HealpixGrid)
+    assert h16.nside == 16 and h16.order == "ring"
+    assert h16.npoints == 12 * 16 * 16
+    assert h16.nrings == 63
+    assert h16.canonical_name == "H16"
+
+    hn16 = fullpos.grids.parse_grid("hn16")
+    assert isinstance(hn16, HealpixGrid)
+    assert hn16.nside == 16 and hn16.order == "nested"
+    assert hn16.canonical_name == "HN16"
+
+    assert is_healpix_grid("H8")
+    assert is_healpix_grid("H8R")
+    assert is_healpix_grid("HN8")
+    assert not is_healpix_grid("O16")
+    assert not is_healpix_grid("LL1.0")
+
+    with pytest.raises(ValueError):
+        healpix_grid(12, order="nested")
+
+    # GRIB2 metadata auto-detection
+    attrs_ring = {"GRIB_gridType": "healpix", "GRIB_Nside": 8, "GRIB_orderingConvention": "ring"}
+    attrs_nest = {"gridType": "healpix", "Nside": 8, "orderingConvention": "nested"}
+    assert fullpos.grids.infer_grid_from_attrs(attrs_ring) == HealpixGrid(8, "ring")
+    assert fullpos.grids.infer_grid_from_attrs(attrs_nest) == HealpixGrid(8, "nested")
+
+    lats = grid_latitudes("H8")
+    lons = grid_longitudes("H8")
+    assert lats.shape == (768,) and lons.shape == (768,)
+    assert np.all((lats >= -90.0) & (lats <= 90.0))
+    assert np.all((lons >= 0.0) & (lons < 360.0))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_healpix_reorder_roundtrip_and_xarray(dtype):
+    h8 = healpix_grid(8, order="ring")
+    vals = np.stack(
+        [
+            np.arange(h8.npoints, dtype=dtype),
+            np.sin(np.deg2rad(h8.lat_values())).astype(dtype),
+        ],
+        axis=0,
+    )
+    nested = healpix_reorder(vals, grid=h8, to_order="nested")
+    assert nested.dtype == dtype
+    assert nested.shape == vals.shape
+    ring_back = healpix_reorder(nested, grid="HN8", to_order="ring")
+    np.testing.assert_array_equal(ring_back, vals)
+
+    # xarray GRIB2 auto-detect
+    da = xr.DataArray(vals[0], dims=("values",), attrs=h8.to_grib_attrs())
+    da_nest = healpix_reorder(da, to_order="nested")
+    assert da_nest.attrs["GRIB_orderingConvention"] == "nested"
+    np.testing.assert_array_equal(da_nest.values, nested[0])
+
+
+def test_grid_cell_areas_sum_to_four_pi():
+    four_pi = 4.0 * np.pi
+    for grid_name in ("F16", "O16", "LL10.0", "H16", "HN16"):
+        areas = grid_cell_areas(grid_name)
+        assert areas.dtype == np.float64
+        assert np.all(areas > 0.0)
+        assert abs(float(np.sum(areas)) - four_pi) < 1.0e-12, f"area sum mismatch for {grid_name}"
+
+    # Verify ECMWF MIR 1.30.2 Gaussian quadrature-weight latitude edges (ring solid angle == 2*pi * w_leggauss)
+    _, w_np = np.polynomial.legendre.leggauss(32)
+    f16_ring_areas = np.sum(grid_cell_areas("F16").reshape(32, 64), axis=1)
+    np.testing.assert_allclose(f16_ring_areas, 2.0 * np.pi * w_np, rtol=1.0e-13, atol=1.0e-14)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize(
+    "src_name,tgt_name",
+    [
+        ("F16", "LL10.0"),
+        ("O16", "F16"),
+        ("H16", "H8"),
+        ("H8", "H16"),
+        ("HN16", "HN8"),
+        ("HN8", "H16"),
+        ("H16", "LL10.0"),
+        ("O8", "H8"),
+    ],
+)
+def test_conservative_global_integral_and_constant_preservation(src_name, tgt_name, dtype):
+    src_areas = grid_cell_areas(src_name)
+    tgt_areas = grid_cell_areas(tgt_name)
+    src_grid = fullpos.grids.parse_grid(src_name)
+    src_shape = (
+        (src_grid.npoints,)
+        if isinstance(src_grid, HealpixGrid)
+        else ((src_grid.size,) if src_grid.is_reduced else (src_grid.nlat, src_grid.work_nlon))
+    )
+
+    # Constant field + smooth spatially varying field (batched 2 fields)
+    lats_deg = grid_latitudes(src_name)
+    if len(src_shape) == 2:
+        lons_deg = grid_longitudes(src_name)
+        la, lo = np.meshgrid(lats_deg, lons_deg, indexing="ij")
+    else:
+        la = lats_deg
+        if isinstance(src_grid, HealpixGrid):
+            lo = grid_longitudes(src_name)
+        else:
+            la = np.repeat(lats_deg, np.asarray(src_grid.pl, dtype=np.int64))
+            lo = np.concatenate([fullpos.grids.regular_longitudes(int(n)) for n in src_grid.pl])
+    smooth = (2.5 + np.cos(np.deg2rad(la)) * np.cos(np.deg2rad(lo)) + 0.5 * np.sin(2.0 * np.deg2rad(la))).astype(dtype)
+    const = np.full(src_shape, 3.25, dtype=dtype)
+    batch = np.stack([const, smooth], axis=0)
+
+    out = conservative_interpolate(batch, source_grid=src_name, target_grid=tgt_name)
+    assert out.dtype == dtype
+
+    tol_const = 1.0e-13 if dtype == np.float64 else 1.0e-5
+    tol_int = 1.0e-12 if dtype == np.float64 else 1.0e-5
+    np.testing.assert_allclose(out[0], 3.25, rtol=tol_const, atol=tol_const)
+
+    src_int = float(np.sum(smooth.reshape(-1).astype(np.float64) * src_areas))
+    tgt_int = float(np.sum(out[1].reshape(-1).astype(np.float64) * tgt_areas))
+    assert abs(tgt_int - src_int) / abs(src_int) < tol_int
+
+
+def test_conservative_mask_nan_renormalization_and_xarray_routing():
+    h16 = healpix_grid(16, order="ring")
+    vals = np.full(h16.npoints, 7.0, dtype=np.float64)
+    # Mask & NaN half of southern hemisphere pixels
+    mask = np.ones(h16.npoints, dtype=bool)
+    mask[-128:] = False
+    vals[:32] = np.nan
+
+    out = conservative_interpolate(vals, source_grid="H16", target_grid="H8", src_mask=mask)
+    valid = np.isfinite(out)
+    assert np.any(valid)
+    # Where at least one valid child exists, renormalized constant stays exactly 7.0
+    np.testing.assert_allclose(out[valid], 7.0, rtol=1.0e-13, atol=1.0e-13)
+    # Fully masked coarse pixels become NaN
+    assert np.any(np.isnan(out))
+
+    # 2D per-field src_mask support (field 0 masks north, field 1 masks south)
+    batch_vals = np.stack(
+        [np.full(h16.npoints, 3.0, dtype=np.float64), np.full(h16.npoints, 9.0, dtype=np.float64)],
+        axis=0,
+    )
+    batch_mask = np.ones((2, h16.npoints), dtype=bool)
+    batch_mask[0, :64] = False
+    batch_mask[1, -64:] = False
+    out_2d = conservative_interpolate(batch_vals, source_grid="H16", target_grid="H8", src_mask=batch_mask)
+    assert out_2d.shape == (2, 12 * 8 * 8)
+    assert np.isnan(out_2d[0, 0]) and np.isfinite(out_2d[0, -1])
+    assert np.isfinite(out_2d[1, 0]) and np.isnan(out_2d[1, -1])
+    np.testing.assert_allclose(out_2d[0, np.isfinite(out_2d[0])], 3.0, atol=1.0e-13)
+    np.testing.assert_allclose(out_2d[1, np.isfinite(out_2d[1])], 9.0, atol=1.0e-13)
+
+    # Routing via horizontal_interpolate(..., method="conservative") & regrid(..., method="conservative")
+    da = xr.DataArray(np.full(h16.npoints, 4.5, dtype=np.float64), dims=("values",), attrs=h16.to_grib_attrs())
+    out_hi = horizontal_interpolate(da, target_grid="H8", method="conservative")
+    out_rg = regrid(da, target_grid="H8", method="conservative")
+    assert out_hi.attrs["GRIB_gridType"] == "healpix" and out_hi.attrs["GRIB_Nside"] == 8
+    np.testing.assert_allclose(out_hi.values, 4.5, atol=1.0e-13)
+    np.testing.assert_allclose(out_rg.values, 4.5, atol=1.0e-13)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_healpix_horizontal_interpolate_bilinear_and_nearest(dtype):
+    h16 = healpix_grid(16, order="nested")
+    field = (1.5 + np.sin(np.deg2rad(h16.lat_values()))).astype(dtype)
+    for method in ("bilinear", "nearest"):
+        out_ll = healpix_interpolate(field, source_grid="HN16", target_grid="LL15.0", method=method)
+        assert out_ll.dtype == dtype
+        assert out_ll.shape == (12, 24)
+        assert np.all(np.isfinite(out_ll))
+
+    # Gaussian -> HEALPix via regrid_values & horizontal_interpolate
+    f16_const = np.full((32, 64), 2.75, dtype=dtype)
+    out_hp = regrid_values(f16_const, source_grid="F16", target_grid="HN8", method="bilinear")
+    assert out_hp.dtype == dtype and out_hp.shape == (768,)
+    tol = 1.0e-12 if dtype == np.float64 else 1.0e-5
+    np.testing.assert_allclose(out_hp, 2.75, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_healpix_spherical_harmonics_roundtrip_ring_nested_and_vordiv(dtype):
+    trunc = 16
+    nspec2 = (trunc + 1) * (trunc + 2)
+    rng = np.random.default_rng(42)
+    coeffs = rng.standard_normal((2, nspec2)).astype(dtype)
+    # Zero imaginary parts of m=0 zonal modes (first 2*(trunc+1) elements have im at odd indices)
+    coeffs[:, 1 : 2 * (trunc + 1) : 2] = 0.0
+
+    grid_ring = healpix_synthesis(coeffs, "H16", ntrunc=trunc)
+    grid_nest = healpix_synthesis(coeffs, "HN16", ntrunc=trunc)
+    assert grid_ring.dtype == dtype and grid_nest.dtype == dtype
+    assert grid_ring.shape == (2, 12 * 16 * 16)
+
+    # Ring vs Nested equivalence after reorder
+    nest_as_ring = healpix_reorder(grid_nest, grid="HN16", to_order="ring")
+    np.testing.assert_allclose(nest_as_ring, grid_ring, rtol=1.0e-14 if dtype == np.float64 else 1.0e-6)
+
+    # Iterative Richardson fit round-trip (niter=3 fast convergence, niter=8 near machine precision)
+    coeffs_n3 = healpix_fit(grid_ring, "H16", ntrunc=trunc, niter=3)
+    assert coeffs_n3.dtype == dtype and coeffs_n3.shape == coeffs.shape
+    tol_n3 = 1.0e-5 if dtype == np.float64 else 1.0e-4
+    np.testing.assert_allclose(coeffs_n3, coeffs, rtol=tol_n3, atol=tol_n3)
+
+    coeffs_back = healpix_fit(grid_ring, "H16", ntrunc=trunc, niter=8)
+    assert coeffs_back.dtype == dtype and coeffs_back.shape == coeffs.shape
+    tol = 1.0e-11 if dtype == np.float64 else 1.0e-4
+    np.testing.assert_allclose(coeffs_back, coeffs, rtol=tol, atol=tol)
+
+    # Vector spherical harmonic wind synthesis (solid-body rotation: pure m=0, n=1 vorticity)
+    vor = np.zeros(nspec2, dtype=dtype)
+    div = np.zeros(nspec2, dtype=dtype)
+    # Mode (m=0, n=1) is at index 2 (real part)
+    vor[2] = dtype(1.0e-4)
+    u_hp, v_hp = healpix_vordiv_synthesis(vor, div, "H16", ntrunc=trunc)
+    assert u_hp.dtype == dtype and v_hp.dtype == dtype
+    assert u_hp.shape == (12 * 16 * 16,)
+    assert float(np.max(np.abs(v_hp))) < (1.0e-12 if dtype == np.float64 else 1.0e-5)
+    assert float(np.max(np.abs(u_hp))) > 1.0
+
+
+def test_clear_caches_resets_phase6_caches_cleanly():
+    vals = np.ones(12 * 8 * 8, dtype=np.float64)
+    a1 = conservative_interpolate(vals, source_grid="H8", target_grid="LL30.0")
+    clear_caches()
+    a2 = conservative_interpolate(vals, source_grid="H8", target_grid="LL30.0")
+    np.testing.assert_array_equal(a1, a2)

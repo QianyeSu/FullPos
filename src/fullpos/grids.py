@@ -224,18 +224,26 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
     raise ValueError(f"unsupported regular lat/lon grid specification: {spec!r}")
 
 
-def grid_latitudes(grid: str | GaussianGrid | RegularLatLonGrid | Mapping) -> np.ndarray:
-    """Return 1D latitude coordinates in degrees for any supported Gaussian or LL grid."""
-    parsed = grid if isinstance(grid, (GaussianGrid, RegularLatLonGrid)) else parse_grid(grid)
-    if isinstance(parsed, RegularLatLonGrid):
+def grid_latitudes(grid: str | GaussianGrid | RegularLatLonGrid | HealpixGrid | Mapping) -> np.ndarray:
+    """Return 1D latitude coordinates in degrees for any supported Gaussian, LL, or HEALPix grid."""
+    parsed = (
+        grid
+        if isinstance(grid, (GaussianGrid, RegularLatLonGrid, HealpixGrid))
+        else parse_grid(grid)
+    )
+    if isinstance(parsed, (RegularLatLonGrid, HealpixGrid)):
         return parsed.lat_values()
     return gaussian_latitudes(parsed.nlat)
 
 
-def grid_longitudes(grid: str | GaussianGrid | RegularLatLonGrid | Mapping) -> np.ndarray:
-    """Return 1D longitude coordinates in degrees for any regular Gaussian or LL grid."""
-    parsed = grid if isinstance(grid, (GaussianGrid, RegularLatLonGrid)) else parse_grid(grid)
-    if isinstance(parsed, RegularLatLonGrid):
+def grid_longitudes(grid: str | GaussianGrid | RegularLatLonGrid | HealpixGrid | Mapping) -> np.ndarray:
+    """Return 1D longitude coordinates in degrees for any regular Gaussian, LL, or HEALPix grid."""
+    parsed = (
+        grid
+        if isinstance(grid, (GaussianGrid, RegularLatLonGrid, HealpixGrid))
+        else parse_grid(grid)
+    )
+    if isinstance(parsed, (RegularLatLonGrid, HealpixGrid)):
         return parsed.lon_values()
     if parsed.is_reduced:
         raise ValueError(
@@ -307,12 +315,17 @@ def regular_longitudes(nlon: int) -> np.ndarray:
 
 
 def parse_grid(
-    name: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | Mapping,
-) -> GaussianGrid | RegularLatLonGrid | ProjectedGrid:
-    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, or pass through a ``ProjectedGrid``."""
-    if isinstance(name, (GaussianGrid, RegularLatLonGrid, ProjectedGrid)):
+    name: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | HealpixGrid | Mapping,
+) -> GaussianGrid | RegularLatLonGrid | ProjectedGrid | HealpixGrid:
+    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, ``H32``, ``HN64``,
+    or pass through a parsed grid object."""
+    if isinstance(name, (GaussianGrid, RegularLatLonGrid, ProjectedGrid, HealpixGrid)):
         return name
     if isinstance(name, Mapping):
+        if str(name.get("gridType", name.get("kind", ""))).strip().lower() == "healpix" or (
+            "nside" in name or "Nside" in name
+        ):
+            return parse_healpix_grid(name)
         return parse_regular_latlon_grid(name)
     if not isinstance(name, str) or not name.strip():
         raise ValueError("grid name must be a non-empty string")
@@ -320,11 +333,13 @@ def parse_grid(
     normalized = name.strip().upper()
     if normalized.startswith("LL"):
         return parse_regular_latlon_grid(name)
+    if normalized.startswith("H"):
+        return parse_healpix_grid(name)
 
     prefix = normalized[0]
     if prefix not in {"O", "F", "N"}:
         raise ValueError(
-            "Only O* octahedral, F*/N* Gaussian, and LL* regular lat/lon grids are supported"
+            "Only O* octahedral, F*/N* Gaussian, LL* regular lat/lon, and H*/HN* HEALPix grids are supported"
         )
 
     try:
@@ -365,6 +380,27 @@ def infer_grid_from_attrs(attrs: Mapping | None) -> str | GaussianGrid:
     grid_type = _string_attr(attrs, "GRIB_gridType", "gridType")
     n = _int_attr(attrs, "GRIB_N", "N")
     pl = _pl_attr(attrs, "GRIB_pl", "pl")
+
+    if grid_type == "healpix":
+        nside = _int_attr(attrs, "GRIB_Nside", "Nside", "GRIB_nside", "nside", "GRIB_N", "N")
+        if nside is None:
+            npts = _int_attr(attrs, "GRIB_numberOfPoints", "numberOfPoints")
+            if npts is not None and npts > 0 and npts % 12 == 0:
+                root = int(round((npts // 12) ** 0.5))
+                if 12 * root * root == npts:
+                    nside = root
+        if nside is None:
+            raise ValueError(
+                "HEALPix source grid requires GRIB_Nside/Nside metadata or explicit source_grid"
+            )
+        ordering = _string_attr(
+            attrs,
+            "GRIB_orderingConvention",
+            "orderingConvention",
+            "GRIB_ordering",
+            "ordering",
+        )
+        return healpix_grid(nside=nside, order=ordering or "ring")
 
     if grid_type == "reduced_gg":
         if pl is None:
@@ -417,7 +453,7 @@ def infer_grid_from_attrs(attrs: Mapping | None) -> str | GaussianGrid:
 def infer_grid_name_from_attrs(attrs: Mapping | None) -> str:
     """Infer a supported grid name from GRIB-style xarray attributes."""
     grid = infer_grid_from_attrs(attrs)
-    return grid.name if isinstance(grid, GaussianGrid) else grid
+    return grid.name if hasattr(grid, "name") else str(grid)
 
 
 def infer_grid_name_from_shape(sizes: Mapping[str, int], dims: tuple[str, ...]) -> str:
@@ -884,3 +920,200 @@ def rotated_latlon_grid(
         dlon=float(dlon),
         name=name,
     )
+
+
+def _normalize_healpix_order(order: str) -> str:
+    norm = str(order).strip().lower()
+    if norm in {"ring", "r"}:
+        return "ring"
+    if norm in {"nested", "nest", "n"}:
+        return "nested"
+    raise ValueError(f"unsupported HEALPix order {order!r}; expected 'ring' or 'nested'")
+
+
+@dataclass(frozen=True)
+class HealpixGrid:
+    """ECMWF / ERA6 / Anemoi HEALPix global equal-area spherical grid (``H<N>`` / ``HN<N>``).
+
+    Supports both iso-latitude ``"ring"`` ordering (any positive integer ``nside``) and
+    hierarchical Morton Z-order ``"nested"`` ordering (power-of-2 ``nside``).
+    """
+
+    nside: int
+    order: str = "ring"
+
+    def __post_init__(self) -> None:
+        ns = int(self.nside)
+        if ns <= 0:
+            raise ValueError(f"HEALPix nside must be >= 1, got {self.nside}")
+        norm_order = _normalize_healpix_order(self.order)
+        if norm_order == "nested" and (ns & (ns - 1)) != 0:
+            raise ValueError(f"HEALPix nested ordering requires power-of-2 nside, got {ns}")
+        object.__setattr__(self, "nside", ns)
+        object.__setattr__(self, "order", norm_order)
+
+    @property
+    def name(self) -> str:
+        return f"H{self.nside}" if self.order == "ring" else f"HN{self.nside}"
+
+    @property
+    def canonical_name(self) -> str:
+        return self.name
+
+    @property
+    def kind(self) -> str:
+        return "healpix"
+
+    @property
+    def is_reduced(self) -> bool:
+        return True
+
+    @property
+    def is_healpix(self) -> bool:
+        return True
+
+    @property
+    def is_regular_ll(self) -> bool:
+        return False
+
+    @property
+    def is_projected(self) -> bool:
+        return False
+
+    @property
+    def nrings(self) -> int:
+        return 4 * self.nside - 1
+
+    @property
+    def npoints(self) -> int:
+        return 12 * self.nside * self.nside
+
+    @property
+    def size(self) -> int:
+        return self.npoints
+
+    @property
+    def shape(self) -> tuple[int]:
+        return (self.npoints,)
+
+    @property
+    def pixel_area_sr(self) -> float:
+        return float(4.0 * np.pi / self.npoints)
+
+    def ring_nlons(self) -> np.ndarray:
+        """Return 1D integer array of longitude pixel counts per iso-latitude ring."""
+        info = _load_projection_fn("healpix_grid_info")(nside=self.nside, order=self.order)
+        return np.asarray(info["ring_nlons"], dtype=np.int64)
+
+    def ring_latitudes_deg(self) -> np.ndarray:
+        """Return 1D north-to-south ring latitudes in degrees (length ``4 * nside - 1``)."""
+        info = _load_projection_fn("healpix_grid_info")(nside=self.nside, order=self.order)
+        return np.asarray(info["ring_latitudes_deg"], dtype=np.float64)
+
+    def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return per-pixel ``(lats_rad, lons_rad)`` in this grid's ordering."""
+        lats, lons = _cached_healpix_latlon_rad(self.nside, self.order)
+        return lats.copy(), lons.copy()
+
+    def lat_values(self) -> np.ndarray:
+        """Return 1D per-pixel latitudes in degrees in this grid's ordering."""
+        lats_rad, _ = _cached_healpix_latlon_rad(self.nside, self.order)
+        return np.rad2deg(lats_rad)
+
+    def lon_values(self) -> np.ndarray:
+        """Return 1D per-pixel longitudes in degrees ``[0, 360)`` in this grid's ordering."""
+        _, lons_rad = _cached_healpix_latlon_rad(self.nside, self.order)
+        return np.rad2deg(lons_rad)
+
+    def to_conservative_spec(self) -> dict[str, object]:
+        """Return the ``ConservativeGrid`` dictionary accepted by native MIR gridbox routines."""
+        return {"kind": "healpix", "nside": int(self.nside), "order": self.order}
+
+    def to_grib_attrs(self) -> dict[str, object]:
+        """Return WMO GRIB2 / ECMWF HEALPix metadata attributes."""
+        return {
+            "GRIB_gridType": "healpix",
+            "GRIB_Nside": int(self.nside),
+            "GRIB_orderingConvention": self.order,
+            "GRIB_numberOfPoints": int(self.npoints),
+        }
+
+
+@lru_cache(maxsize=4)
+def _cached_healpix_latlon_rad(nside: int, order: str) -> tuple[np.ndarray, np.ndarray]:
+    fn = _load_projection_fn("healpix_pixel_latlon_rad")
+    lats, lons = fn(int(nside), order=order)
+    return np.asarray(lats, dtype=np.float64), np.asarray(lons, dtype=np.float64)
+
+
+def clear_grid_caches() -> None:
+    """Clear bounded Python-side HEALPix and projected-grid coordinate caches."""
+    _cached_healpix_latlon_rad.cache_clear()
+    _cached_projected_geometry.cache_clear()
+
+
+def healpix_grid(nside: int, order: str = "ring") -> HealpixGrid:
+    """Construct a validated ECMWF :class:`HealpixGrid` (``H<nside>`` or ``HN<nside>``)."""
+    return HealpixGrid(nside=int(nside), order=order)
+
+
+def is_healpix_grid(grid: object) -> bool:
+    """Return ``True`` when ``grid`` is a :class:`HealpixGrid` or canonical ``H*`` / ``HN*`` specifier."""
+    if isinstance(grid, HealpixGrid):
+        return True
+    if isinstance(grid, Mapping):
+        if str(grid.get("gridType", grid.get("kind", ""))).strip().lower() == "healpix":
+            return True
+        return "nside" in grid or "Nside" in grid
+    if isinstance(grid, str):
+        s = grid.strip().upper()
+        if not s.startswith("H") or len(s) < 2:
+            return False
+        rest = s[1:]
+        if rest.startswith(("N", "R")):
+            rest = rest[1:]
+        elif rest.endswith(("N", "R")):
+            rest = rest[:-1]
+        return bool(rest) and rest.isdigit()
+    return False
+
+
+def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
+    """Parse ``H<N>``, ``HR<N>``, ``H<N>R`` (ring), ``HN<N>``, ``H<N>N`` (nested),
+    or a mapping with ``nside`` and optional ``order`` / ``orderingConvention``."""
+    if isinstance(spec, HealpixGrid):
+        return spec
+    if isinstance(spec, Mapping):
+        nside = _int_attr(spec, "nside", "Nside", "GRIB_Nside", "GRIB_nside")
+        if nside is None:
+            raise ValueError("HEALPix mapping specification requires 'nside'")
+        order = _string_attr(
+            spec,
+            "order",
+            "orderingConvention",
+            "GRIB_orderingConvention",
+            "ordering",
+        )
+        return HealpixGrid(nside=nside, order=order or "ring")
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"invalid HEALPix grid specifier: {spec!r}")
+    upper = spec.strip().upper()
+    if not upper.startswith("H"):
+        raise ValueError(f"invalid HEALPix grid specifier {spec!r}: must start with 'H'")
+    rest = upper[1:]
+    if rest.startswith("N"):
+        order, digits = "nested", rest[1:]
+    elif rest.startswith("R"):
+        order, digits = "ring", rest[1:]
+    elif rest.endswith("N"):
+        order, digits = "nested", rest[:-1]
+    elif rest.endswith("R"):
+        order, digits = "ring", rest[:-1]
+    else:
+        order, digits = "ring", rest
+    if not digits or not digits.isdigit():
+        raise ValueError(f"invalid HEALPix grid specifier {spec!r}")
+    return HealpixGrid(nside=int(digits), order=order)
+
+
+parse_grid_name = parse_grid

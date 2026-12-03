@@ -9,10 +9,12 @@
 pub mod constants;
 pub mod error;
 pub mod grid;
+pub mod healpix;
 pub mod precision;
 
 pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
+pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};
 pub use precision::{FullposFloat, PAR_WORK_THRESHOLD};
 
 #[cfg(test)]

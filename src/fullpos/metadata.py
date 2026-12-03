@@ -7,6 +7,9 @@ import xarray as xr
 
 from .grids import (
     GaussianGrid,
+    HealpixGrid,
+    ProjectedGrid,
+    RegularLatLonGrid,
     classic_reduced_grid_from_pl,
     infer_grid_from_attrs,
     infer_grid_name_from_shape,
@@ -32,9 +35,9 @@ def infer_source_grid(obj) -> str | GaussianGrid:
     raise ValueError("source_grid is required when it cannot be inferred from GRIB attrs")
 
 
-def resolve_source_grid(obj, source_grid=None) -> str | GaussianGrid:
+def resolve_source_grid(obj, source_grid=None):
     """Resolve an explicit or inferred source grid, preserving packed metadata."""
-    if isinstance(source_grid, GaussianGrid):
+    if isinstance(source_grid, (GaussianGrid, HealpixGrid, RegularLatLonGrid, ProjectedGrid)):
         return source_grid
     if source_grid is None:
         return infer_source_grid(obj)
@@ -47,9 +50,9 @@ def resolve_source_grid(obj, source_grid=None) -> str | GaussianGrid:
     return parse_grid(text)
 
 
-def resolve_target_grid(obj, target_grid) -> str | GaussianGrid:
+def resolve_target_grid(obj, target_grid):
     """Resolve a target grid, preserving packed classic N-grid context when available."""
-    if isinstance(target_grid, GaussianGrid):
+    if isinstance(target_grid, (GaussianGrid, HealpixGrid, RegularLatLonGrid, ProjectedGrid)):
         return target_grid
     text = str(target_grid).strip()
     if text.upper().startswith("N"):
@@ -84,6 +87,10 @@ def has_grid_metadata(attrs) -> bool:
         "gridType",
         "GRIB_N",
         "N",
+        "GRIB_Nside",
+        "Nside",
+        "GRIB_orderingConvention",
+        "orderingConvention",
         "GRIB_pl",
         "pl",
         "GRIB_numberOfPoints",

@@ -12,18 +12,31 @@ All numerical kernels live in a single PyO3 compiled extension module
 
 * ``fullpos-core``: Bit-exact OpenIFS CY49R1 ``YOMCST`` / ``YOMSTA`` /
   ``YOMVERT`` constants, ``FullposFloat`` (native ``f32`` & ``f64``),
-  ``GaussianGridSpec``, and ``FullposError``.
-* ``fullpos-horizontal``: ``SUHOW1`` / ``SUHOW2`` / ``SUHOX1``,
-  ``FPINT4`` / ``FPINT12`` (with ``LDMONO``) / ``FPAVG`` / ``FPNEAR``, bounded
-  LRU plan caching, and zero-copy GIL-released multi-threaded execution.
+  ``GaussianGridSpec``, ``HealpixGridSpec`` (``H<N>``/``HN<N>`` Ring & Nested
+  geometry + Morton reorder), and ``FullposError``.
+* ``fullpos-horizontal``: ``SUHOW1`` / ``SUHOW2`` / ``SUHOX1``, ``SUHOWLSM``,
+  ``FPINT4`` / ``FPINT4X`` / ``FPINT12`` (``LDMONO``) / ``FPAVG`` / ``FPNEAR``,
+  ``LAQMLIMITER`` bicubic QM & WENO, ``FPMODPREC``, ``MIR 1.30.2`` ``gridbox``
+  conservative regridding (separable rings, ``HEALPixMethod`` quadtree, exact
+  analytical Górski polar-cap box integration), HEALPix horizontal bilinear /
+  nearest, projections, bounded LRU caching, and zero-copy GIL-released
+  multi-threaded execution.
 * ``fullpos-spectral``: Standalone ECMWF ``ecTrans`` port (``SUGAW``,
   ``SETUP_GEOM``, ``SUPOL``/``SULEG`` with half-sphere ``faer`` DGEMM,
-  ``realfft`` per-ring ``FTINV``/``FTDIR``, ``VDTUV``/``UVTVD``/``SPNSDE``/``FSC``).
+  ``realfft`` per-ring ``FTINV``/``FTDIR``, ``VDTUV``/``UVTVD``/``SPNSDE``/``FSC``,
+  ``FPFILTER``/Schmidt stretched, ``FPUV2KP``/Helmholtz/``SPECNORM``),
+  Limited-Area Model bi-Fourier ``etrans`` (``ELFTINV``/``ELFTDIR``/``EVDTUV``/
+  ``EUVTVD``/``ESPNSDE``/``ESPFILTER``/``ESPNORM``), and ``HEALPix`` iso-latitude
+  spherical harmonic synthesis, wind synthesis, and Fourier-space Richardson fit.
 * ``fullpos-vertical``: Cache-resident column-tiled OpenIFS CY49R1
   ``GPHPRE``, ``GPGEO``, ``GPRCP``, ``GPTET``, ``GPPVO``, PP-chain
-  (``PPINIT``/``PPFLEV``/``PPQ``/``PPUV``/``PPT``/``PPSTA``), target-pressure
-  solvers (``PPLETA``/``PPLTETA``/``PPLTP``/``PPLTW``/``FPPS``), ``CDCONF='M'``
-  model-level identity, and coupled ``APACHE``/``LESCALE``.
+  (``PPINIT``/``PPFLEV``/``PPQ``/``PPUV``/``PPT``/``PPSTA``/``PPGEOP``/``PPPMER``/
+  ``PP2DINT``), target-pressure solvers (``PPLETA``/``PPLTETA``/``PPLTP``/
+  ``PPLTW``/``FPPS``), thermodynamic/severe-weather diagnostics (``GPRH``,
+  ``TROPLEV``, ``PPVVEL``, ``PPTHPW``, accelerated ``FPCINCAPE``/``FPCICA``,
+  ``FPSTRMM``/``FPSRH``, ``SEAPRE``, ``FPSATURCAP``, ``GPEPT``, ``GPIET``,
+  ``CTVTOT``), ``CDCONF='M'`` model-level identity, and coupled
+  ``APACHE``/``LESCALE``.
 
 Compatibility shims ``src/fullpos/_ectrans.py`` and
 ``src/fullpos/_vertical_native.py`` forward seamlessly to ``fullpos._fullpos_rs``.
@@ -176,3 +189,62 @@ Phase 4 Completed (4A–4C OpenIFS CY49R1 Scientific Suite — Verified on ``com
   ``method="cubic_qm"`` & ``method="weno"`` + opt-in ``polar_mode="slextpol"``,
   and ``ProjectedGrid`` (``lambert_conformal_grid``, ``mercator_grid``,
   ``polar_stereographic_grid``, ``rotated_latlon_grid``).
+
+Phase 6 Completed (CY49R1 Edge Kernels, ``MIR 1.30.2`` Conservative, LAM ``etrans`` & HEALPix — Verified on ``compute13``)
+--------------------------------------------------------------------------------------------------------------------------
+
+* **Compute-node offline release tests** (``RUSTFLAGS="-D warnings"``,
+  ``RAYON_NUM_THREADS=28``): ``120/120`` Pure-Rust release tests pass with zero
+  warnings (``12 core + 37 horizontal + 32 spectral + 39 vertical``).
+* **Standalone wheel & ``ldd`` audit**: ``2.964 MiB`` compressed /
+  ``10.113 MiB`` uncompressed (``LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1``), exposing
+  ``101`` PyO3 entry points (``_ectrans`` = 62, ``_vertical_native`` = 39) and
+  ``108`` top-level Python exports (``__dir__()`` + fresh submodule imports
+  verified; ``PROD_PY312_100PCT_UNTOUCHED=1``).
+* **Full Python test suite** (``pytest --noconftest -p no:cacheprovider -q tests/``
+  on ``compute13``): ``303 passed, 0 failed, 12 skipped`` (``35.32 s``).
+* **558/558 Unmodified Upstream ECMWF Compiled Oracles PASS (0 failures)**:
+
+  * Phase 2–4 regressions: ``375/375 PASS`` (``GOLDEN_AUDIT_PASS=1``,
+    ``PHASE3_FORTRAN_PARITY_PASS=1``, ``PHASE4_FORTRAN_PARITY_PASS=1``).
+  * Phase 6 unmodified CY49R1 Fortran (``gfortran``) + math parity:
+    ``107/107 PASS`` (``0.000e+00 .. 3.421e-15`` across ``FPSATURCAP``,
+    ``PP2DINT``, ``GPEPT``, ``GPIET``, ``CTVTOT``, ``FPMODPREC``, and
+    ``6.465e-14 .. 1.585e-13`` on real ERA5 137L ``FPCICA``/``FPCINCAPE``).
+  * Official compiled ECMWF ``MIR 1.30.2`` / ``eckit`` C++17 (``g++ 9.1.1``)
+    + ``ecTrans`` LAM Fortran (``gfortran 9.1.1``): ``76/76 PASS``
+    (``eckit`` HEALPix ``H1..H128``/``HN1..HN128`` ``40/40``, ``MIR``
+    ``HEALPixMethod`` ``0.000e+00`` ``6/6``, ``MIR`` ``GridBoxAverage``
+    ``3.88e-16 .. 1.04e-14`` ``22/22``, exact analytical Górski polar-cap
+    impulses ``2.71e-16 .. 1.06e-15`` ``3/3``, ``ecTrans`` LAM
+    ``ESPNSDE``/``EUVTVD``/``EVDTUV`` ``1.76e-15 .. 4.18e-15`` ``5/5``).
+
+* **Track 6A — CY49R1 Edge Kernels & Accelerated ``MUCAPE``**:
+  ``cap_saturation_humidity`` (``FPSATURCAP``), ``pressure_pp2dint`` /
+  ``pp2dint`` (``PP2DINT`` linear-in-P & linear-in-lnP), ``gpept`` (``GPEPT``),
+  ``gpiet`` (``GPIET``), ``ctvtot`` (``CTVTOT``), ``modify_precipitation_field``
+  (``FPMODPREC``), and 7.14x-accelerated ``diagnose_cape_cin`` ``MUCAPE``
+  (``101.28 s -> 14.190 s`` on ERA5 ``542k×137L``; ``SBCAPE`` ``3.81 s -> 1.510 s``).
+* **Track 6B — ECMWF ``MIR 1.30.2`` First-Order Conservative Regridding**:
+  ``conservative_interpolate``, ``grid_cell_areas``, and
+  ``method="conservative"`` routing across ``F``/``O``/``N`` Gaussian (with
+  exact ``SUGAW`` quadrature-weight latitude edges), ``LL`` regular lat-lon,
+  and ``H``/``HN`` HEALPix grids via ``SeparableRings``, ``O(1)``-RAM
+  ``HEALPixMethod`` quadtree, and exact analytical Górski polar-cap/equatorial
+  ``SparseCsr`` (global integral error ``0.0 .. 3.16e-16`` on 137L ERA5), with
+  1D/2D per-field ``src_mask`` and NaN renormalization.
+* **Track 6C — ECMWF / ERA6 / Anemoi ``HEALPix`` Grids (``H<N>`` / ``HN<N>``)**:
+  ``HealpixGrid``, ``healpix_grid``, ``parse_healpix_grid``,
+  ``is_healpix_grid``, GRIB2 ``gridType="healpix"`` auto-detection,
+  ``healpix_reorder``, ``healpix_interpolate`` (separable ring bilinear &
+  nearest for both Ring and Nested), plus ``healpix_synthesis``,
+  ``healpix_vordiv_synthesis``, and Fourier-space Richardson ``healpix_fit``
+  with shared ``Arc`` plan cores and ``clear_caches()`` RSS reclaim
+  (``-126.22 MiB`` verified).
+* **Track 6D — Limited-Area Model Bi-Fourier ``etrans``**:
+  ``LamSpectralTransform``, ``lam_geometry_info``, ``lam_fit``,
+  ``lam_synthesis``, ``lam_derivatives``, ``lam_derivatives_spectral``,
+  ``lam_uv_to_vordiv``, ``lam_vordiv_to_uv``, ``lam_spectral_filter``,
+  ``lam_spectral_filter_coeffs``, and ``lam_spectral_norms`` (elliptic
+  truncation ``(m/M)^2 + (n/N)^2 <= 1``, ``512×512×137L`` fit in ``20.9 ms``
+  ``f64`` / ``19.3 ms`` ``f32``).

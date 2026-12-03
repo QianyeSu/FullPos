@@ -217,6 +217,61 @@ Measured on idle `compute13` (40 cores, non-root `qysu`, zero-proxy, read-only
 
 ---
 
+## Phase 6 Verification — CY49R1 Edge Kernels, `MIR 1.30.2` Conservative, LAM `etrans` & HEALPix (`compute13`, `2026-12-03` — 100% GREEN)
+
+### 1. Build, Standalone Wheel Footprint, `ldd`, Exports & Full Pytest Gate
+
+- **Offline Pure-Rust Release Workspace Tests** (`RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py --offline`, `RAYON_NUM_THREADS=28`): **`120/120 PASS, 0 warnings`** (`12` core + `37` horizontal + `32` spectral + `39` vertical [`12` unit + `27` integration]).
+- **Standalone Pure-Rust Wheel (`cp312-manylinux2014_x86_64`)**: **`3,108,359 B` (`2.964 MiB`) compressed** / **`10,604,016 B` (`10.113 MiB`) uncompressed** (`_fullpos_rs.so`: `2.786 MiB` compressed / `9.200 MiB` uncompressed; well under the `6 MiB` CI ceiling).
+- **ABI & Exports**: **`LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1`** (links only `libgcc_s`, `libpthread`, `libm`, `libdl`, `libc`), **`101` PyO3 exports** (`62` `_ectrans` + `39` `_vertical_native`), **`108` top-level Python exports** (restored `__dir__()` + fresh submodule imports verified), **`PROD_PY312_100PCT_UNTOUCHED=1`**.
+- **Full `pytest --noconftest -p no:cacheprovider -q tests/`**: **`303 passed, 0 failed, 12 skipped` (`35.32 s`)** (covering all Phase 2–4 suites + `test_phase6_cy49r1_edge_kernels.py`, `test_phase6_conservative_healpix.py`, and `test_phase6_lam_etrans.py`).
+
+### 2. Unmodified Upstream ECMWF Compiled Oracles — **558/558 PASS (0 Failures)**
+
+- **Phase 2–4 Regression Parity (`375/375 PASS`)**: Phase 2 Golden `270/270` (`GOLDEN_AUDIT_PASS=1`), Phase 3 CY49R1 Fortran `22/22` (`PHASE3_FORTRAN_PARITY_PASS=1`), Phase 4 CY49R1 Fortran `83/83` (`PHASE4_FORTRAN_PARITY_PASS=1`).
+- **Phase 6 Unmodified CY49R1 Fortran (`gfortran`) + Math Parity (`107/107 PASS`, 256 real 1979-01 ERA5 137L columns)**:
+
+| Kernel / Oracle (Unmodified Upstream) | `f64` Max Rel Err | `f32` Max Rel Err | Notes |
+|---|---:|---:|---|
+| `FPSATURCAP` (`fpsaturcap.F90`) | `3.719e-16` | `8.293e-07` | Hybrid ERA5 137L |
+| `PP2DINT` (`pp2dint.F90` + `ppinit`/`ppflev`) | `0.000e+00` (`3.665e-16` per-col lnP) | `8.948e-08` .. `9.150e-08` | Both `log_pressure=False/True` |
+| `GPEPT` (`gpept.F90`, `lneige=T/F`) | `1.673e-15` .. `3.421e-15` | `5.760e-07` | Explicit `theta` & auto hybrid |
+| `GPIET` (`gpiet.F90`, `lneige=T/F`) | `1.558e-16` .. `3.117e-16` | `7.467e-08` | Explicit `cp` & auto hybrid |
+| `CTVTOT` (`ctvtot.F90`) | `0.000e+00` (`3.665e-16` RT) | `9.739e-08` | Forward & inverse exact |
+| `FPMODPREC` (`fpmodprec.F90 -fno-sign-zero`) | `0.000e+00` (reg & `O16`) | `4.768e-08` .. `4.864e-08` | Wet/0/`-0.0`/neg bit-exact |
+| `FPCICA`/`FPCINCAPE` (`fpcica.F90`, ERA5 137L) | `6.465e-14` .. `1.585e-13` | finite exact | `SB`/`MU`/`CLS`/`MUCLS`/`MUMIXED`, `tcvs=0`, `lcl_idx=0` |
+
+- **Official Compiled Upstream ECMWF `MIR 1.30.2` / `eckit` C++17 (`g++ 9.1.1`) + `ecTrans` LAM Fortran (`gfortran 9.1.1`) (`76/76 PASS`)**:
+  - `ecmwf/eckit` (`order/HEALPix.cc`, `grid/reduced/HEALPix.cc`, `H1..H128` / `HN1..HN128`, `40/40`): `ring_nlon=0`, `ring_to_nest=0`, `nest_to_ring=0`, `ring_lats <= 2.13e-14`, `ring_lon0 <= 1.78e-15`.
+  - `ecmwf/mir 1.30.2` `HEALPixMethod` (`6/6`): `H128<->H64`, `HN128<->HN64`, `H32<->HN16` **`0.000e+00`** bit-exact.
+  - `ecmwf/mir 1.30.2` `GridBox.cc` + `GridBoxAverage` (`22/22`, including default high-level API with exact `SUGAW` Gaussian quadrature-weight latitude edges): `LL<->LL` `3.88e-16 .. 7.84e-16` (poles + mask/NaN), default high-level `F32->LL18x36` **`1.040e-14`**, `O32->F32` **`4.184e-15`**, `O32->LL(poles+mask+NaN)` **`6.589e-15`**.
+  - Exact Analytical Górski Polar-Cap Impulses (`H64->F128`, `3/3`): `npole_ring0` **`1.060e-15`**, `spole_ring_last` **`4.241e-16`**, `equator` **`2.714e-16`**.
+  - `ecmwf-ifs/ectrans` LAM Fortran (`espnsde_mod.F90`, `euvtvd_mod.F90`, `evdtuv_mod.F90`, `5/5`): `ESPNSDE` **`4.057e-15`**, `EUVTVD` **`4.183e-15` / `4.075e-15`**, `EVDTUV` **`1.756e-15` / `1.765e-15`**.
+
+### 3. Real 1979-01 ERA5 137L Phase 6 Benchmarks (`compute13`, `RAYON_NUM_THREADS=28`, Fresh-Subprocess `VmHWM`)
+
+| Workload (Real 1979-01 ERA5 137L) | `f64` Wall (Cold / Warm) | `f32` Wall (Cold / Warm) | Peak RSS `f64`/`f32` (MiB) | Conservation / Notes |
+|---|---:|---:|---:|---|
+| **`MUCAPE` (`542k×137L`)** | **`14.190 s`** (**7.14x** vs `101.28 s` baseline) | **`14.054 s`** (**7.19x**) | `1,506 / 682` | `max=6365.59 J/kg`, `1.42e-13` rel vs CY49R1 |
+| **`SBCAPE` (`542k×137L`)** | **`1.510 s`** (**2.52x** vs `3.81 s` baseline) | **`1.454 s`** (**2.59x**) | `1,506 / 682` | `1.42e-13` rel vs CY49R1 |
+| `PP2DINT` (`542k×137->37P`, linP / lnP) | `0.149 s` / `0.225 s` | `0.143 s` / `0.211 s` | `940 / 448` | `0.00e+00` vs `pp2dint.F90` |
+| `FPSATURCAP` (`542k×137L`) | `0.146 s` | `0.142 s` | `1,786 / 937` | `3.72e-16` vs `fpsaturcap.F90` |
+| `GPEPT` / `GPIET` / `CTVTOT` (`542k×137L`) | `0.321 s` / `0.195 s` / `0.108 s` | `0.314 s` / `0.141 s` / `0.036 s` | `1,220..1,788 / 654..937` | `0.0..3.4e-15` vs F90 |
+| `FPMODPREC` (`N320` / `O320` 137L) | `0.143 s` / `0.104 s` | `0.045 s` / `0.109 s` | `1,856 / 1,007` (`O320`: `1,461 / 801`) | `0.00e+00` vs `fpmodprec.F90` |
+| Conservative `N320->F480` (137L) | `0.269 s / 0.163 s` | `0.170 s / 0.116 s` | `4,558 / 2,345` | `int_rel = 3.16e-16` (`f32` `3.99e-11`) |
+| Conservative `N320->LL0.25` (137L) | `0.165 s / 0.119 s` | `0.083 s / 0.065 s` | `2,853 / 1,485` | `int_rel = 0.00e+00` (`f32` `6.19e-11`) |
+| Conservative `F480->LL0.25` (137L) | `0.250 s / 0.112 s` | `0.112 s / 0.096 s` | `4,234 / 2,184` | `int_rel = 0.00e+00` (`f32` `2.31e-11`) |
+| Conservative `N320->H128` (137L) | `0.542 s / 0.050 s` | `0.534 s / 0.043 s` | `1,125 / 632` | **`int_rel = 1.58e-16`** (`f32` `6.49e-11`) |
+| Conservative `H128->F480` (137L) | `1.852 s / 0.194 s` | `1.759 s / 0.120 s` | `4,261 / 2,226` | **`int_rel = 0.00e+00`** (`f32` `2.18e-11`) |
+| Conservative `H128->H64` / `HN128->HN64` (137L) | `0.016 s` / **`0.007 s`** warm | `0.022 s` / **`0.005 s`** warm | `397 / 241` | `int_rel = 0.00e+00`, `O(1)` RAM |
+| HEALPix Bilinear `HN128->F480` / `N320->H128` | `0.264/0.191 s` \| `0.031/0.030 s` | `0.166/0.138 s` \| `0.028/0.019 s` | `4,175/2,145` \| `1,077/588` | Separable Nested plan |
+| HEALPix SH `T639->H128` (137L) | `0.577 s / 0.213 s` | `0.535 s / 0.216 s` | `1,478 / 1,052` | Real ERA5 `T639` |
+| HEALPix SH `T255` `H128` / `HN128` (137L) | syn `0.110/0.146 s`, vd `0.217/0.214 s`, fit(n3) `0.379/0.381 s` | syn `0.112/0.125 s`, vd `0.213/0.209 s`, fit(n3) `0.353/0.382 s` | `1,388 / 829` | Shared `Arc<Core>` |
+| LAM `etrans` (`512×512×137L`) | fit `20.9 ms`, syn `38.2 ms`, d/dx,y `75.5 ms`, uv2vd `79.0 ms`, vd2uv `19.5 ms` | fit `19.3 ms`, syn `25.4 ms`, d/dx,y `60.0 ms`, uv2vd `45.1 ms`, vd2uv `12.4 ms` | `1,810 / 977` | Native `f32`/`f64` |
+| `clear_caches()` RSS Reclaim | `270.66 -> 144.44 MiB` | — | **`-126.22 MiB` reclaimed** | All Rust + Python caches cleared |
+
+---
+
 ## Historical v0.1.0a0 Baseline Notes (Legacy Meson / Fortran Archive)
 
 The sections below are preserved verbatim as historical context from the pre-Rust

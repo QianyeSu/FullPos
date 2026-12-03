@@ -26,7 +26,7 @@ from .pressure import (
 )
 
 DERIVED_POS_VARIABLES = frozenset({"z", "gh", "r", "rh"})
-_PRESSURE_DIM_NAMES = ("pressure", "plev", "isobaricInhPa")
+_PRESSURE_DIM_NAMES = ("pressure", "plev", "isobaricInhPa", "isobaricInPa")
 
 
 def _native_vertical_fn(name: str):

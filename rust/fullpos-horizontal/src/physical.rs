@@ -9,6 +9,7 @@
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpps.F90`
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpsaturcap.F90`
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpachmt.F90`
+//! - `extern/fullpos/upstream/arpifs/fullpos/fpmodprec.F90`
 //! - `extern/fullpos/upstream/arpifs/pp_obs/pppmer.F90`
 
 use fullpos_core::constants::{RCPD, RD, RDTDZ1, RETV, RG, RTSUR, RTT};
@@ -16,6 +17,7 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
+use crate::suhow::SourceRowGrid;
 
 /// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
 const ES_TRIPLE_POINT: f64 = 611.21;
@@ -1255,4 +1257,237 @@ pub fn diagnose_surface_achmt<T: FullposFloat>(
         v10m,
         wind_speed_10m,
     })
+}
+
+/// Evaluate one adjacent latitude row neighbor in verbatim CY49R1 `FPMODPREC` (`fpmodprec.F90:169-199,284-285`).
+#[inline]
+fn fpmodprec_adj_neighbor<T: FullposFloat>(
+    adj: &[T],
+    n_adj: usize,
+    c: usize,
+    same_n: bool,
+    zratio: f64,
+) -> f64 {
+    if same_n {
+        adj[c].to_f64()
+    } else {
+        let zlon = (c as f64) * zratio + 1.0;
+        let ilo = zlon as usize;
+        let zw = 1.0 - (zlon - (ilo as f64));
+        let idx_w = ilo.saturating_sub(1) % n_adj;
+        let idx_e = if idx_w + 1 < n_adj { idx_w + 1 } else { 0 };
+        (1.0 - zw) * adj[idx_e].to_f64() + zw * adj[idx_w].to_f64()
+    }
+}
+
+/// Stream one latitude ring of CY49R1 `FPMODPREC` (`fpmodprec.F90:243-290`) directly from
+/// caller row slices into `out_row` with zero extra full-field buffers.
+#[inline]
+fn fpmodprec_eval_row<T: FullposFloat>(
+    src: &[T],
+    grid: &SourceRowGrid,
+    r: usize,
+    out_row: &mut [T],
+) {
+    let nlat = grid.nlat;
+    let r0 = r.saturating_sub(1);
+    let r2 = (r + 1).min(nlat - 1);
+
+    let n0 = grid.nloen[r0];
+    let n1 = grid.nloen[r];
+    let n2 = grid.nloen[r2];
+
+    let row0 = &src[grid.row_offsets[r0]..grid.row_offsets[r0] + n0];
+    let row1 = &src[grid.row_offsets[r]..grid.row_offsets[r] + n1];
+    let row2 = &src[grid.row_offsets[r2]..grid.row_offsets[r2] + n2];
+
+    debug_assert_eq!(out_row.len(), n1);
+    if n1 == 0 {
+        return;
+    }
+
+    let same_n0 = n0 == n1;
+    let same_n2 = n2 == n1;
+
+    if same_n0 && same_n2 {
+        if n1 == 1 {
+            let zval0 = row1[0].to_f64();
+            if zval0 > 0.0 || zval0.is_nan() {
+                out_row[0] = row1[0];
+            } else {
+                let zvalx = row0[0].to_f64().max(row2[0].to_f64()).max(zval0);
+                out_row[0] = T::from_f64(0.0 - zvalx);
+            }
+            return;
+        }
+
+        // Peel west boundary `c = 0`
+        {
+            let zval0 = row1[0].to_f64();
+            if zval0 > 0.0 || zval0.is_nan() {
+                out_row[0] = row1[0];
+            } else {
+                let zvalx = row0[0]
+                    .to_f64()
+                    .max(row2[0].to_f64())
+                    .max(row1[n1 - 1].to_f64())
+                    .max(row1[1].to_f64());
+                out_row[0] = T::from_f64(0.0 - zvalx);
+            }
+        }
+
+        // Branch-free interior `1..n1 - 1` (zero periodic modulo)
+        for c in 1..n1 - 1 {
+            let zval0 = row1[c].to_f64();
+            if zval0 > 0.0 || zval0.is_nan() {
+                out_row[c] = row1[c];
+            } else {
+                let zvalx = row0[c]
+                    .to_f64()
+                    .max(row2[c].to_f64())
+                    .max(row1[c - 1].to_f64())
+                    .max(row1[c + 1].to_f64());
+                out_row[c] = T::from_f64(0.0 - zvalx);
+            }
+        }
+
+        // Peel east boundary `c = n1 - 1`
+        {
+            let last = n1 - 1;
+            let zval0 = row1[last].to_f64();
+            if zval0 > 0.0 || zval0.is_nan() {
+                out_row[last] = row1[last];
+            } else {
+                let zvalx = row0[last]
+                    .to_f64()
+                    .max(row2[last].to_f64())
+                    .max(row1[last - 1].to_f64())
+                    .max(row1[0].to_f64());
+                out_row[last] = T::from_f64(0.0 - zvalx);
+            }
+        }
+        return;
+    }
+
+    let zratio_top = (n0 as f64) / (n1 as f64);
+    let zratio_bot = (n2 as f64) / (n1 as f64);
+
+    for (c, out_val) in out_row.iter_mut().enumerate() {
+        let zval0 = row1[c].to_f64();
+        if zval0 > 0.0 || zval0.is_nan() {
+            *out_val = row1[c];
+            continue;
+        }
+        let w_idx = if c == 0 { n1 - 1 } else { c - 1 };
+        let e_idx = if c + 1 < n1 { c + 1 } else { 0 };
+        let zvalw = row1[w_idx].to_f64();
+        let zvale = row1[e_idx].to_f64();
+        let zvaln = fpmodprec_adj_neighbor(row0, n0, c, same_n0, zratio_top);
+        let zvals = fpmodprec_adj_neighbor(row2, n2, c, same_n2, zratio_bot);
+        let zvalx = zvaln.max(zvals).max(zvalw).max(zvale);
+        *out_val = T::from_f64(0.0 - zvalx);
+    }
+}
+
+fn fpmodprec_field_into<T: FullposFloat>(
+    src: &[T],
+    grid: &SourceRowGrid,
+    out: &mut [T],
+    parallelize_rows: bool,
+) {
+    debug_assert_eq!(src.len(), grid.npoints);
+    debug_assert_eq!(out.len(), grid.npoints);
+    if grid.npoints == 0 {
+        return;
+    }
+    if parallelize_rows && should_parallelize(grid.npoints) && grid.nlat > 1 {
+        if grid.is_regular {
+            let nlon = grid.nloen[0];
+            out.par_chunks_exact_mut(nlon)
+                .enumerate()
+                .for_each(|(r, out_row)| fpmodprec_eval_row(src, grid, r, out_row));
+        } else {
+            let mut row_slices: Vec<&mut [T]> = Vec::with_capacity(grid.nlat);
+            let mut rem = out;
+            for &n in &grid.nloen {
+                let (head, tail) = rem.split_at_mut(n);
+                row_slices.push(head);
+                rem = tail;
+            }
+            row_slices
+                .into_par_iter()
+                .enumerate()
+                .for_each(|(r, out_row)| fpmodprec_eval_row(src, grid, r, out_row));
+        }
+    } else {
+        for r in 0..grid.nlat {
+            let off = grid.row_offsets[r];
+            let n = grid.nloen[r];
+            fpmodprec_eval_row(src, grid, r, &mut out[off..off + n]);
+        }
+    }
+}
+
+/// Modify a precipitation field prior to horizontal interpolation matching OpenIFS CY49R1
+/// `FPMODPREC` (`extern/fullpos/upstream/arpifs/fullpos/fpmodprec.F90:135-295`).
+///
+/// For each grid point:
+/// - `Z0 = MAX(0.0, -SIGN(1.0, -ZVAL0))` (`1.0` strictly when `ZVAL0 > 0.0`, else `0.0` including `0.0`).
+/// - Outputs `ZVAL0` when `ZVAL0 > 0.0`, else `-MAX(ZVALN, ZVALS, ZVALW, ZVALE)`, where `ZVALN` and
+///   `ZVALS` are linearly interpolated on adjacent rows when `NLOEN` differs on reduced Gaussian grids.
+///
+/// Streams row-by-row with zero extra full-field buffers and native `f32`/`f64` support.
+pub fn modify_precipitation_field<T: FullposFloat>(
+    values: &[T],
+    grid: &SourceRowGrid,
+) -> Result<Vec<T>> {
+    grid.validate_field_len(values.len())?;
+    let mut out = vec![T::ZERO; grid.npoints];
+    fpmodprec_field_into(values, grid, &mut out, true);
+    Ok(out)
+}
+
+/// Batched field-major `(nfields, grid.npoints)` variant of [`modify_precipitation_field`]
+/// parallelizing across fields via Rayon with zero intermediate full-field halo allocations.
+pub fn modify_precipitation_field_batch<T: FullposFloat>(
+    values: &[T],
+    grid: &SourceRowGrid,
+    nfields: usize,
+) -> Result<Vec<T>> {
+    if nfields == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nfields must be positive".to_string(),
+        ));
+    }
+    let expected = grid.npoints.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("precipitation batch size overflows usize".to_string())
+    })?;
+    if values.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!(
+                "{expected} elements ({nfields} fields x {} points)",
+                grid.npoints
+            ),
+            format!("{} elements", values.len()),
+        ));
+    }
+    let mut out = vec![T::ZERO; expected];
+    if grid.npoints == 0 {
+        return Ok(out);
+    }
+    let n_threads = rayon::current_num_threads();
+    if nfields > 1 && should_parallelize(expected) {
+        let par_rows = nfields < n_threads;
+        out.par_chunks_exact_mut(grid.npoints)
+            .zip(values.par_chunks_exact(grid.npoints))
+            .for_each(|(out_f, src_f)| fpmodprec_field_into(src_f, grid, out_f, par_rows));
+    } else {
+        for (out_f, src_f) in out
+            .chunks_exact_mut(grid.npoints)
+            .zip(values.chunks_exact(grid.npoints))
+        {
+            fpmodprec_field_into(src_f, grid, out_f, nfields == 1);
+        }
+    }
+    Ok(out)
 }

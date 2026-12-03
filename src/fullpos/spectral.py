@@ -1074,3 +1074,595 @@ def spectral_norms(
             leading_shape + (stride,)
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: Biperiodic 2D LAM (etrans) & HEALPix Spherical Harmonic API
+# ---------------------------------------------------------------------------
+
+
+def _ensure_c_spectral(arr: np.ndarray) -> tuple[np.ndarray, np.dtype]:
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    if arr.dtype == work_dtype and arr.flags.c_contiguous:
+        return arr, work_dtype
+    return np.ascontiguousarray(arr, dtype=work_dtype), work_dtype
+
+
+def lam_geometry_info(
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> dict[str, object]:
+    """Return LAM elliptic spectral geometry metadata (``exwn``, ``eywn``, ``nspec2``, wavenumbers)."""
+    backend = _import_helmholtz_backend()
+    return dict(backend.lam_geometry_info(int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)))
+
+
+def lam_fit(
+    values: np.ndarray,
+    *,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> np.ndarray:
+    """Direct 2D biperiodic LAM spectral transform (``EDIR_TRANS``): ``(..., ny, nx) -> (..., nspec2)``."""
+    arr = np.asarray(values)
+    if arr.ndim < 2:
+        raise ValueError("lam_fit expects at least 2D array (..., ny, nx)")
+    arr_c, work_dtype = _ensure_c_spectral(arr)
+    lead_shape = arr_c.shape[:-2]
+    ny, nx = arr_c.shape[-2], arr_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    inp = arr_c if not lead_shape else arr_c.reshape((-1, ny, nx))
+    out = np.asarray(
+        backend.lam_fit(inp, float(dx), float(dy), int(nmsmax), int(nsmax)),
+        dtype=work_dtype,
+    )
+    return out if not lead_shape else out.reshape(lead_shape + (out.shape[-1],))
+
+
+def lam_synthesis(
+    coefficients: np.ndarray,
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> np.ndarray:
+    """Inverse 2D biperiodic LAM spectral transform (``EINV_TRANS``): ``(..., nspec2) -> (..., ny, nx)``."""
+    arr = np.asarray(coefficients)
+    if arr.ndim < 1:
+        raise ValueError("lam_synthesis expects at least 1D array (..., nspec2)")
+    arr_c, work_dtype = _ensure_c_spectral(arr)
+    lead_shape, nspec2 = arr_c.shape[:-1], arr_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    inp = arr_c if not lead_shape else arr_c.reshape((-1, nspec2))
+    out = np.asarray(
+        backend.lam_synthesis(inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)),
+        dtype=work_dtype,
+    )
+    return out if not lead_shape else out.reshape(lead_shape + (int(ny), int(nx)))
+
+
+def lam_derivatives(
+    values: np.ndarray,
+    *,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute fused grid-space 2D LAM spectral derivatives ``(df/dx, df/dy)`` (``ESPNSDE`` + E-W)."""
+    arr = np.asarray(values)
+    if arr.ndim < 2:
+        raise ValueError("lam_derivatives expects at least 2D array (..., ny, nx)")
+    arr_c, work_dtype = _ensure_c_spectral(arr)
+    lead_shape = arr_c.shape[:-2]
+    ny, nx = arr_c.shape[-2], arr_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    inp = arr_c if not lead_shape else arr_c.reshape((-1, ny, nx))
+    df_dx, df_dy = backend.lam_derivatives(inp, float(dx), float(dy), int(nmsmax), int(nsmax))
+    out_dx = np.asarray(df_dx, dtype=work_dtype)
+    out_dy = np.asarray(df_dy, dtype=work_dtype)
+    if lead_shape:
+        out_dx = out_dx.reshape(lead_shape + (ny, nx))
+        out_dy = out_dy.reshape(lead_shape + (ny, nx))
+    return out_dx, out_dy
+
+
+def lam_derivatives_spectral(
+    coefficients: np.ndarray,
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute spectral-space 2D LAM derivatives ``(d/dx, d/dy)`` via ``i k_x``, ``i k_y``."""
+    arr = np.asarray(coefficients)
+    if arr.ndim < 1:
+        raise ValueError("lam_derivatives_spectral expects at least 1D array (..., nspec2)")
+    arr_c, work_dtype = _ensure_c_spectral(arr)
+    lead_shape, nspec2 = arr_c.shape[:-1], arr_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    inp = arr_c if not lead_shape else arr_c.reshape((-1, nspec2))
+    df_dx, df_dy = backend.lam_derivatives_spectral(
+        inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
+    )
+    out_dx = np.asarray(df_dx, dtype=work_dtype)
+    out_dy = np.asarray(df_dy, dtype=work_dtype)
+    if lead_shape:
+        out_dx = out_dx.reshape(lead_shape + (nspec2,))
+        out_dy = out_dy.reshape(lead_shape + (nspec2,))
+    return out_dx, out_dy
+
+
+def lam_uv_to_vordiv(
+    u_spec: np.ndarray,
+    v_spec: np.ndarray,
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, float | np.ndarray]:
+    """Convert spectral LAM ``(u, v)`` to ``(vorticity, divergence, mean_u, mean_v)`` (``EUVTVD``)."""
+    u_arr = np.asarray(u_spec)
+    v_arr = np.asarray(v_spec)
+    if u_arr.shape != v_arr.shape or u_arr.ndim < 1:
+        raise ValueError("u_spec and v_spec must have identical >=1D shapes (..., nspec2)")
+    work_dtype = np.dtype(np.float32) if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32) else np.dtype(np.float64)
+    u_c = u_arr if (u_arr.dtype == work_dtype and u_arr.flags.c_contiguous) else np.ascontiguousarray(u_arr, dtype=work_dtype)
+    v_c = v_arr if (v_arr.dtype == work_dtype and v_arr.flags.c_contiguous) else np.ascontiguousarray(v_arr, dtype=work_dtype)
+    lead_shape, nspec2 = u_c.shape[:-1], u_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    u_in = u_c if not lead_shape else u_c.reshape((-1, nspec2))
+    v_in = v_c if not lead_shape else v_c.reshape((-1, nspec2))
+    vor, div, mean_u, mean_v = backend.lam_uv_to_vordiv(
+        u_in, v_in, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
+    )
+    vor_out = np.asarray(vor, dtype=work_dtype)
+    div_out = np.asarray(div, dtype=work_dtype)
+    if not lead_shape:
+        return vor_out, div_out, float(mean_u), float(mean_v)
+    return (
+        vor_out.reshape(lead_shape + (nspec2,)),
+        div_out.reshape(lead_shape + (nspec2,)),
+        np.asarray(mean_u, dtype=np.float64).reshape(lead_shape),
+        np.asarray(mean_v, dtype=np.float64).reshape(lead_shape),
+    )
+
+
+def lam_vordiv_to_uv(
+    vor_spec: np.ndarray,
+    div_spec: np.ndarray,
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+    mean_u=None,
+    mean_v=None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert spectral LAM ``(vorticity, divergence)`` + optional ``(mean_u, mean_v)`` to ``(u, v)`` (``EVDTUV``)."""
+    vor_arr = np.asarray(vor_spec)
+    div_arr = np.asarray(div_spec)
+    if vor_arr.shape != div_arr.shape or vor_arr.ndim < 1:
+        raise ValueError("vor_spec and div_spec must have identical >=1D shapes (..., nspec2)")
+    work_dtype = np.dtype(np.float32) if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32) else np.dtype(np.float64)
+    vor_c = vor_arr if (vor_arr.dtype == work_dtype and vor_arr.flags.c_contiguous) else np.ascontiguousarray(vor_arr, dtype=work_dtype)
+    div_c = div_arr if (div_arr.dtype == work_dtype and div_arr.flags.c_contiguous) else np.ascontiguousarray(div_arr, dtype=work_dtype)
+    lead_shape, nspec2 = vor_c.shape[:-1], vor_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    vor_in = vor_c if not lead_shape else vor_c.reshape((-1, nspec2))
+    div_in = div_c if not lead_shape else div_c.reshape((-1, nspec2))
+    mu_arg = None if mean_u is None else (float(mean_u) if not lead_shape else np.ascontiguousarray(mean_u, dtype=np.float64).reshape(-1))
+    mv_arg = None if mean_v is None else (float(mean_v) if not lead_shape else np.ascontiguousarray(mean_v, dtype=np.float64).reshape(-1))
+    u_out, v_out = backend.lam_vordiv_to_uv(
+        vor_in,
+        div_in,
+        int(nx),
+        int(ny),
+        float(dx),
+        float(dy),
+        int(nmsmax),
+        int(nsmax),
+        mean_u=mu_arg,
+        mean_v=mv_arg,
+    )
+    u_res = np.asarray(u_out, dtype=work_dtype)
+    v_res = np.asarray(v_out, dtype=work_dtype)
+    if lead_shape:
+        u_res = u_res.reshape(lead_shape + (nspec2,))
+        v_res = v_res.reshape(lead_shape + (nspec2,))
+    return u_res, v_res
+
+
+def lam_spectral_filter(
+    values: np.ndarray,
+    *,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+    kind: str = "elliptic",
+    cutoff: float = 0.7,
+    exponent: float = 1.0,
+    order: float = 4.0,
+    strength: float = 36.0,
+    weights: np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply fused grid-space 2D LAM elliptic/Gaussian/exponential/custom spectral filter."""
+    arr = np.asarray(values)
+    if arr.ndim < 2:
+        raise ValueError("lam_spectral_filter expects at least 2D array (..., ny, nx)")
+    arr_c, work_dtype = _ensure_c_spectral(arr)
+    lead_shape = arr_c.shape[:-2]
+    ny, nx = arr_c.shape[-2], arr_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    inp = arr_c if not lead_shape else arr_c.reshape((-1, ny, nx))
+    out = np.asarray(
+        backend.lam_spectral_filter(
+            inp,
+            float(dx),
+            float(dy),
+            int(nmsmax),
+            int(nsmax),
+            kind=str(kind),
+            cutoff=float(cutoff),
+            exponent=float(exponent),
+            order=float(order),
+            strength=float(strength),
+            weights=weights,
+        ),
+        dtype=work_dtype,
+    )
+    return out if not lead_shape else out.reshape(lead_shape + (ny, nx))
+
+
+def lam_spectral_filter_coeffs(
+    coefficients: np.ndarray,
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+    kind: str = "elliptic",
+    cutoff: float = 0.7,
+    exponent: float = 1.0,
+    order: float = 4.0,
+    strength: float = 36.0,
+    weights: np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply spectral-space 2D LAM filter to elliptic spectral coefficients."""
+    arr = np.asarray(coefficients)
+    if arr.ndim < 1:
+        raise ValueError("lam_spectral_filter_coeffs expects at least 1D array (..., nspec2)")
+    arr_c, work_dtype = _ensure_c_spectral(arr)
+    lead_shape, nspec2 = arr_c.shape[:-1], arr_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    inp = arr_c if not lead_shape else arr_c.reshape((-1, nspec2))
+    out = np.asarray(
+        backend.lam_spectral_filter_coeffs(
+            inp,
+            int(nx),
+            int(ny),
+            float(dx),
+            float(dy),
+            int(nmsmax),
+            int(nsmax),
+            kind=str(kind),
+            cutoff=float(cutoff),
+            exponent=float(exponent),
+            order=float(order),
+            strength=float(strength),
+            weights=weights,
+        ),
+        dtype=work_dtype,
+    )
+    return out if not lead_shape else out.reshape(lead_shape + (nspec2,))
+
+
+def lam_spectral_norms(
+    coefficients: np.ndarray,
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> dict[str, float | np.ndarray]:
+    """Compute exact Parseval L2 RMS, total energy, domain mean, and max amplitude for LAM spectra."""
+    arr = np.asarray(coefficients)
+    if arr.ndim < 1:
+        raise ValueError("lam_spectral_norms expects at least 1D array (..., nspec2)")
+    arr_c, _ = _ensure_c_spectral(arr)
+    lead_shape, nspec2 = arr_c.shape[:-1], arr_c.shape[-1]
+    backend = _import_helmholtz_backend()
+    inp = arr_c if not lead_shape else arr_c.reshape((-1, nspec2))
+    raw = backend.lam_spectral_norms(inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax))
+    if not lead_shape:
+        return {k: float(v) for k, v in raw.items()}
+    return {k: np.asarray(v, dtype=np.float64).reshape(lead_shape) for k, v in raw.items()}
+
+
+class LamSpectralTransform:
+    """Reusable biperiodic 2D LAM spectral transform handle (ECMWF ``ecTrans`` / ALADIN)."""
+
+    def __init__(
+        self,
+        nx: int,
+        ny: int,
+        dx: float,
+        dy: float,
+        nmsmax: int | None = None,
+        nsmax: int | None = None,
+    ) -> None:
+        self.nx = int(nx)
+        self.ny = int(ny)
+        self.dx = float(dx)
+        self.dy = float(dy)
+        self.nmsmax = self.nx // 2 if nmsmax is None else int(nmsmax)
+        self.nsmax = self.ny // 2 if nsmax is None else int(nsmax)
+        self.geometry = lam_geometry_info(self.nx, self.ny, self.dx, self.dy, self.nmsmax, self.nsmax)
+
+    @property
+    def nspec2(self) -> int:
+        return int(self.geometry["nspec2"])
+
+    @property
+    def n_modes(self) -> int:
+        return int(self.geometry["n_modes"])
+
+    def fit(self, values: np.ndarray) -> np.ndarray:
+        return lam_fit(values, dx=self.dx, dy=self.dy, nmsmax=self.nmsmax, nsmax=self.nsmax)
+
+    def synthesis(self, coefficients: np.ndarray) -> np.ndarray:
+        return lam_synthesis(
+            coefficients,
+            nx=self.nx,
+            ny=self.ny,
+            dx=self.dx,
+            dy=self.dy,
+            nmsmax=self.nmsmax,
+            nsmax=self.nsmax,
+        )
+
+    def derivatives(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return lam_derivatives(values, dx=self.dx, dy=self.dy, nmsmax=self.nmsmax, nsmax=self.nsmax)
+
+    def derivatives_spectral(self, coefficients: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return lam_derivatives_spectral(
+            coefficients,
+            nx=self.nx,
+            ny=self.ny,
+            dx=self.dx,
+            dy=self.dy,
+            nmsmax=self.nmsmax,
+            nsmax=self.nsmax,
+        )
+
+    def uv_to_vordiv(
+        self, u_spec: np.ndarray, v_spec: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, float | np.ndarray]:
+        return lam_uv_to_vordiv(
+            u_spec,
+            v_spec,
+            nx=self.nx,
+            ny=self.ny,
+            dx=self.dx,
+            dy=self.dy,
+            nmsmax=self.nmsmax,
+            nsmax=self.nsmax,
+        )
+
+    def vordiv_to_uv(
+        self, vor_spec: np.ndarray, div_spec: np.ndarray, *, mean_u=None, mean_v=None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        return lam_vordiv_to_uv(
+            vor_spec,
+            div_spec,
+            nx=self.nx,
+            ny=self.ny,
+            dx=self.dx,
+            dy=self.dy,
+            nmsmax=self.nmsmax,
+            nsmax=self.nsmax,
+            mean_u=mean_u,
+            mean_v=mean_v,
+        )
+
+    def filter(
+        self,
+        values: np.ndarray,
+        *,
+        kind: str = "elliptic",
+        cutoff: float = 0.7,
+        exponent: float = 1.0,
+        order: float = 4.0,
+        strength: float = 36.0,
+        weights: np.ndarray | None = None,
+    ) -> np.ndarray:
+        return lam_spectral_filter(
+            values,
+            dx=self.dx,
+            dy=self.dy,
+            nmsmax=self.nmsmax,
+            nsmax=self.nsmax,
+            kind=kind,
+            cutoff=cutoff,
+            exponent=exponent,
+            order=order,
+            strength=strength,
+            weights=weights,
+        )
+
+    def filter_coeffs(
+        self,
+        coefficients: np.ndarray,
+        *,
+        kind: str = "elliptic",
+        cutoff: float = 0.7,
+        exponent: float = 1.0,
+        order: float = 4.0,
+        strength: float = 36.0,
+        weights: np.ndarray | None = None,
+    ) -> np.ndarray:
+        return lam_spectral_filter_coeffs(
+            coefficients,
+            nx=self.nx,
+            ny=self.ny,
+            dx=self.dx,
+            dy=self.dy,
+            nmsmax=self.nmsmax,
+            nsmax=self.nsmax,
+            kind=kind,
+            cutoff=cutoff,
+            exponent=exponent,
+            order=order,
+            strength=strength,
+            weights=weights,
+        )
+
+    def norms(self, coefficients: np.ndarray) -> dict[str, float | np.ndarray]:
+        return lam_spectral_norms(
+            coefficients,
+            nx=self.nx,
+            ny=self.ny,
+            dx=self.dx,
+            dy=self.dy,
+            nmsmax=self.nmsmax,
+            nsmax=self.nsmax,
+        )
+
+
+def _resolve_healpix_grid(grid):
+    from .grids import parse_healpix_grid
+
+    return parse_healpix_grid(grid)
+
+
+def healpix_synthesis(
+    coefficients: np.ndarray,
+    target_grid,
+    *,
+    ntrunc: int | None = None,
+    axis: int = -1,
+) -> np.ndarray:
+    """Synthesize scalar spherical harmonic coefficients onto a HEALPix grid (``H<N>`` / ``HN<N>``)."""
+    hp = _resolve_healpix_grid(target_grid)
+    arr = np.asarray(coefficients)
+    if arr.ndim == 0:
+        raise ValueError("coefficients must have at least one dimension")
+    ax = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
+    if ax < 0 or ax >= arr.ndim:
+        raise ValueError("axis is out of bounds")
+    moved = np.moveaxis(arr, ax, -1) if ax != arr.ndim - 1 else arr
+    moved_c, work_dtype = _ensure_c_spectral(moved)
+    lead_shape, nspec2 = moved_c.shape[:-1], moved_c.shape[-1]
+    trunc = _default_coefficient_ntrunc(ntrunc, nspec2)
+    backend = _import_helmholtz_backend()
+    inp = moved_c if not lead_shape else moved_c.reshape((-1, nspec2))
+    out = np.asarray(
+        backend.healpix_synthesis(inp, hp.nside, int(trunc), order=hp.order),
+        dtype=work_dtype,
+    )
+    reshaped = out if not lead_shape else out.reshape(lead_shape + (hp.npoints,))
+    return np.moveaxis(reshaped, -1, ax) if ax != arr.ndim - 1 else reshaped
+
+
+def healpix_vordiv_synthesis(
+    vorticity: np.ndarray,
+    divergence: np.ndarray,
+    target_grid,
+    *,
+    ntrunc: int | None = None,
+    axis: int = -1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize horizontal wind ``(u, v)`` on a HEALPix grid from spectral ``(vorticity, divergence)``."""
+    hp = _resolve_healpix_grid(target_grid)
+    vor_arr = np.asarray(vorticity)
+    div_arr = np.asarray(divergence)
+    if vor_arr.shape != div_arr.shape or vor_arr.ndim == 0:
+        raise ValueError("vorticity and divergence must have identical >=1D shapes")
+    ax = int(axis) + vor_arr.ndim if int(axis) < 0 else int(axis)
+    if ax < 0 or ax >= vor_arr.ndim:
+        raise ValueError("axis is out of bounds")
+    vor_m = np.moveaxis(vor_arr, ax, -1) if ax != vor_arr.ndim - 1 else vor_arr
+    div_m = np.moveaxis(div_arr, ax, -1) if ax != div_arr.ndim - 1 else div_arr
+    work_dtype = (
+        np.dtype(np.float32)
+        if vor_m.dtype == np.float32 and div_m.dtype == np.float32
+        else np.dtype(np.float64)
+    )
+    vor_c = vor_m if (vor_m.dtype == work_dtype and vor_m.flags.c_contiguous) else np.ascontiguousarray(vor_m, dtype=work_dtype)
+    div_c = div_m if (div_m.dtype == work_dtype and div_m.flags.c_contiguous) else np.ascontiguousarray(div_m, dtype=work_dtype)
+    lead_shape, nspec2 = vor_c.shape[:-1], vor_c.shape[-1]
+    trunc = _default_coefficient_ntrunc(ntrunc, nspec2)
+    nfld = 1 if not lead_shape else int(np.prod(lead_shape))
+    backend = _import_helmholtz_backend()
+    vor_in = vor_c if not lead_shape else vor_c.reshape((nfld, nspec2))
+    div_in = div_c if not lead_shape else div_c.reshape((nfld, nspec2))
+    uv = np.asarray(
+        backend.healpix_vordiv_synthesis(vor_in, div_in, hp.nside, int(trunc), order=hp.order),
+        dtype=work_dtype,
+    )
+    u = uv[:nfld].reshape(lead_shape + (hp.npoints,))
+    v = uv[nfld:].reshape(lead_shape + (hp.npoints,))
+    if ax != vor_arr.ndim - 1:
+        u = np.moveaxis(u, -1, ax)
+        v = np.moveaxis(v, -1, ax)
+    return u, v
+
+
+def healpix_fit(
+    values: np.ndarray,
+    source_grid,
+    *,
+    ntrunc: int | None = None,
+    niter: int | None = None,
+    axis: int = -1,
+) -> np.ndarray:
+    """Direct spherical harmonic analysis from a HEALPix grid (``H<N>`` / ``HN<N>`` -> ``SH(T_max)``)."""
+    hp = _resolve_healpix_grid(source_grid)
+    arr = np.asarray(values)
+    if arr.ndim == 0:
+        raise ValueError("values must have at least one dimension")
+    ax = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
+    if ax < 0 or ax >= arr.ndim:
+        raise ValueError("axis is out of bounds")
+    moved = np.moveaxis(arr, ax, -1) if ax != arr.ndim - 1 else arr
+    moved_c, work_dtype = _ensure_c_spectral(moved)
+    lead_shape, npix = moved_c.shape[:-1], moved_c.shape[-1]
+    if npix != hp.npoints:
+        raise ValueError(f"values axis length {npix} does not match {hp.name} npix {hp.npoints}")
+    trunc = 2 * hp.nside if ntrunc is None else int(ntrunc)
+    backend = _import_helmholtz_backend()
+    inp = moved_c if not lead_shape else moved_c.reshape((-1, npix))
+    out = np.asarray(
+        backend.healpix_fit(
+            inp,
+            hp.nside,
+            trunc,
+            order=hp.order,
+            niter=None if niter is None else int(niter),
+        ),
+        dtype=work_dtype,
+    )
+    reshaped = out if not lead_shape else out.reshape(lead_shape + (out.shape[-1],))
+    return np.moveaxis(reshaped, -1, ax) if ax != arr.ndim - 1 else reshaped

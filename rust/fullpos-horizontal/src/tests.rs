@@ -3,19 +3,24 @@
 use core::f64::consts::PI;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use fullpos_core::GaussianGridSpec;
+use fullpos_core::{GaussianGridSpec, HealpixGridSpec, HealpixOrder};
 
 use crate::{
-    clear_caches, fpavg_kernel, fpint12_kernel, fpint4_kernel, fpint4x_kernel, fpnear_kernel,
-    global_horizontal_cache, global_masked_cache, horizontal_halo_kernel,
+    apply_conservative_batch, apply_conservative_single, clear_caches, fpavg_kernel,
+    fpint12_kernel, fpint4_kernel, fpint4x_kernel, fpnear_kernel, global_conservative_cache,
+    global_healpix_cache, global_horizontal_cache, global_masked_cache, grid_cell_areas,
+    grid_to_healpix_batch, healpix_interpolate_batch, healpix_interpolate_single,
+    healpix_pixel_latlon_rad, healpix_to_healpix_batch, horizontal_halo_kernel,
     horizontal_halo_kernel_batch, horizontal_masked_kernel_batch_field_major_for_grid,
     horizontal_masked_kernel_for_grid, horizontal_regular_kernel, horizontal_regular_kernel_batch,
     horizontal_regular_kernel_batch_field_major, horizontal_regular_kernel_for_grid,
-    is_regular_stencil_safe_lat, suhow1, suhow1_raw, suhow2, suhow2_raw,
-    suhowlsm_bilinear_16_patterns, suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1,
-    Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloHorizontalPlan, HaloKernelInputs,
-    HorizontalPlanCache, InterpolationMethod, MaskedApplyOptions, MaskedPlanCache, MonotonicMode,
-    PolarMode, RegularHorizontalPlan, SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS,
+    is_regular_stencil_safe_lat, modify_precipitation_field, modify_precipitation_field_batch,
+    suhow1, suhow1_raw, suhow2, suhow2_raw, suhowlsm_bilinear_16_patterns,
+    suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1, ConservativeGrid,
+    ConservativePlan, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloHorizontalPlan,
+    HaloKernelInputs, HealpixInterpMethod, HealpixPlan, HorizontalPlanCache, InterpolationMethod,
+    MaskedApplyOptions, MaskedPlanCache, MonotonicMode, PolarMode, RegularHorizontalPlan,
+    SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS, MIR_351_TOL_RAD,
 };
 
 /// Coordinates process-wide plan-cache tests under high-thread-count `cargo test`:
@@ -852,12 +857,26 @@ fn plan_cache_reuse_separability_lru_eviction_and_clear() {
                 1,
             )
             .unwrap();
+        let h4 = HealpixGridSpec::new(4, HealpixOrder::Ring).unwrap();
+        let _ = global_conservative_cache()
+            .get_or_build(
+                &ConservativeGrid::Healpix(h4),
+                &ConservativeGrid::Healpix(h4),
+            )
+            .unwrap();
+        let _ = global_healpix_cache()
+            .get_or_build(h4, &tlats, &tlons, HealpixInterpMethod::Nearest)
+            .unwrap();
         assert!(global_horizontal_cache().counts().1 >= 1);
         assert!(!global_masked_cache().is_empty());
+        assert!(!global_conservative_cache().is_empty());
+        assert!(!global_healpix_cache().is_empty());
 
         clear_caches();
         assert_eq!(global_horizontal_cache().counts(), (0, 0));
         assert!(global_masked_cache().is_empty());
+        assert!(global_conservative_cache().is_empty());
+        assert!(global_healpix_cache().is_empty());
     }
 }
 
@@ -2975,4 +2994,1440 @@ fn phase5_tier1_rolling_cache_separable_vs_unstructured_parity_f64_f32_parallel_
             }
         }
     }
+}
+
+#[test]
+fn phase6_fpmodprec_exact_sign_zero_and_reduced_grid_neighbors() {
+    // 1. Regular 6 x 8 grid testing strict `Z0` (> 0 vs == 0.0 vs -0.0 vs < 0),
+    // periodic west/east wraparound (c=0, c=7), and polar row clamping (r=0, r=5).
+    let reg_grid = SourceRowGrid::from_nloen(vec![8; 6]).unwrap();
+    let mut precip = vec![0.0_f64; reg_grid.npoints];
+    precip[7] = 5.0; // row 0 east edge wraps into (0, 0)
+    precip[2 * 8 + 3] = 12.5; // interior wet cell
+    precip[2 * 8 + 4] = -0.0; // negative zero -> treated as dry (Z0 = 0.0)
+    precip[3 * 8 + 3] = -0.25; // negative value -> treated as dry (Z0 = 0.0)
+    precip[5 * 8] = 3.0; // south pole row west edge wraps into (5, 7)
+
+    let out_reg = modify_precipitation_field(&precip, &reg_grid).unwrap();
+    // Positive values preserved bit-for-bit
+    assert_eq!(out_reg[7], 5.0);
+    assert_eq!(out_reg[2 * 8 + 3], 12.5);
+    assert_eq!(out_reg[5 * 8], 3.0);
+    // Dry cells adjacent to wet cells get -max(N, S, W, E)
+    assert_eq!(out_reg[0], -5.0); // west neighbor (0, 7) = 5.0
+    assert_eq!(out_reg[2 * 8 + 4], -12.5); // -0.0 treated as dry, west neighbor = 12.5
+    assert_eq!(out_reg[3 * 8 + 3], -12.5); // negative treated as dry, north neighbor = 12.5
+    assert_eq!(out_reg[8 + 3], -12.5); // south neighbor = 12.5
+    assert_eq!(out_reg[2 * 8 + 2], -12.5); // east neighbor = 12.5
+    assert_eq!(out_reg[5 * 8 + 7], -3.0); // east neighbor wraps to (5, 0) = 3.0
+                                          // Dry cell surrounded solely by dry cells stays +0.0 (not negative!)
+    assert_eq!(out_reg[4 * 8 + 5], 0.0);
+    assert!(out_reg[4 * 8 + 5].is_sign_positive());
+
+    // 2. Reduced octahedral O8 grid (16 rings, varying nloen 20..48): compare directly
+    // against verbatim CY49R1 `fpmodprec.F90:169-199,276-289` reference loop!
+    let oct_grid = SourceRowGrid::from(GaussianGridSpec::octahedral(8).unwrap());
+    let mut oct_p = vec![0.0_f64; oct_grid.npoints];
+    for r in 0..oct_grid.nlat {
+        let off = oct_grid.row_offsets[r];
+        let n = oct_grid.nloen[r];
+        for c in 0..n {
+            if (r + c) % 3 == 0 {
+                oct_p[off + c] = 0.5 + 0.1 * ((r * 7 + c) % 19) as f64;
+            }
+        }
+    }
+
+    // Verbatim Fortran reference
+    let mut expected = vec![0.0_f64; oct_grid.npoints];
+    for r in 0..oct_grid.nlat {
+        let r0 = r.saturating_sub(1);
+        let r2 = (r + 1).min(oct_grid.nlat - 1);
+        let n0 = oct_grid.nloen[r0];
+        let n1 = oct_grid.nloen[r];
+        let n2 = oct_grid.nloen[r2];
+        let o0 = oct_grid.row_offsets[r0];
+        let o1 = oct_grid.row_offsets[r];
+        let o2 = oct_grid.row_offsets[r2];
+        for c in 0..n1 {
+            let zval0 = oct_p[o1 + c];
+            let zvalw = oct_p[o1 + (c + n1 - 1) % n1];
+            let zvale = oct_p[o1 + (c + 1) % n1];
+            let zvaln = if n0 == n1 {
+                oct_p[o0 + c]
+            } else {
+                let zlon = (c as f64) * (n0 as f64 / n1 as f64) + 1.0;
+                let ilo = zlon as usize;
+                let zw = 1.0 - (zlon - ilo as f64);
+                let iw = (ilo - 1) % n0;
+                let ie = (iw + 1) % n0;
+                (1.0 - zw) * oct_p[o0 + ie] + zw * oct_p[o0 + iw]
+            };
+            let zvals = if n2 == n1 {
+                oct_p[o2 + c]
+            } else {
+                let zlon = (c as f64) * (n2 as f64 / n1 as f64) + 1.0;
+                let ilo = zlon as usize;
+                let zw = 1.0 - (zlon - ilo as f64);
+                let iw = (ilo - 1) % n2;
+                let ie = (iw + 1) % n2;
+                (1.0 - zw) * oct_p[o2 + ie] + zw * oct_p[o2 + iw]
+            };
+            let zvalx = zvaln.max(zvals).max(zvalw).max(zvale);
+            expected[o1 + c] = if zval0 > 0.0 { zval0 } else { 0.0 - zvalx };
+        }
+    }
+
+    let got_oct = modify_precipitation_field(&oct_p, &oct_grid).unwrap();
+    assert_eq!(got_oct, expected, "O8 FPMODPREC must match CY49R1 verbatim");
+
+    // Batch f32 & f64 parity
+    let batch_f64: Vec<f64> = (0..4).flat_map(|_| oct_p.iter().copied()).collect();
+    let got_batch_f64 = modify_precipitation_field_batch(&batch_f64, &oct_grid, 4).unwrap();
+    for f in 0..4 {
+        assert_eq!(
+            &got_batch_f64[f * oct_grid.npoints..(f + 1) * oct_grid.npoints],
+            expected.as_slice()
+        );
+    }
+    let oct_p_f32: Vec<f32> = oct_p.iter().map(|&v| v as f32).collect();
+    let got_f32 = modify_precipitation_field(&oct_p_f32, &oct_grid).unwrap();
+    for i in 0..oct_grid.npoints {
+        assert!(
+            (f64::from(got_f32[i]) - expected[i]).abs() <= 1.0e-6,
+            "O8 FPMODPREC f32 drift at {i}: {} vs {}",
+            got_f32[i],
+            expected[i]
+        );
+    }
+}
+
+#[test]
+fn phase6_conservative_separable_rings_conservation_constant_and_mask_nan() {
+    let _cache_guard = lock_global_cache_shared();
+    let four_pi = 4.0 * PI;
+
+    // Source: N32 reduced octahedral-style Gaussian (64 rings)
+    let spec_n32 = GaussianGridSpec::octahedral(32).unwrap();
+    let src_lats = nonuniform_desc_lats_rad(32);
+    let g_n32 = ConservativeGrid::GaussianRings {
+        lats_rad: src_lats.clone(),
+        nloen: spec_n32.nloen.clone(),
+        lon0_rad: 0.0,
+        lat_bounds_rad: None,
+    };
+
+    // Target 1: Global regular lat-lon 36 x 72 (descending lats, [0, 360) lons)
+    let ll_lats_desc: Vec<f64> = (0..36)
+        .map(|i| (87.5 - 5.0 * (i as f64)).to_radians())
+        .collect();
+    let ll_lons_0_360: Vec<f64> = (0..72).map(|i| (5.0 * (i as f64)).to_radians()).collect();
+    let g_ll_desc = ConservativeGrid::RegularLatLon {
+        lats_rad: ll_lats_desc.clone(),
+        lons_rad: ll_lons_0_360.clone(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+
+    // Target 2: Ascending lats + [-180, 180) lons + pole-inclusive 37 x 72
+    let ll_lats_asc: Vec<f64> = ll_lats_desc.iter().rev().copied().collect();
+    let ll_lons_m180: Vec<f64> = (0..72)
+        .map(|i| (-180.0 + 5.0 * (i as f64)).to_radians())
+        .collect();
+    let g_ll_asc = ConservativeGrid::RegularLatLon {
+        lats_rad: ll_lats_asc,
+        lons_rad: ll_lons_0_360.clone(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let g_ll_m180 = ConservativeGrid::RegularLatLon {
+        lats_rad: ll_lats_desc.clone(),
+        lons_rad: ll_lons_m180,
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let ll_pole_lats: Vec<f64> = (0..37)
+        .map(|i| (90.0 - 5.0 * (i as f64)).to_radians())
+        .collect();
+    let g_ll_pole = ConservativeGrid::RegularLatLon {
+        lats_rad: ll_pole_lats,
+        lons_rad: ll_lons_0_360.clone(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+
+    // 1. Area sum = 4*pi exact on all global grids
+    for (name, g) in [
+        ("N32", &g_n32),
+        ("LL_desc", &g_ll_desc),
+        ("LL_asc", &g_ll_asc),
+        ("LL_m180", &g_ll_m180),
+        ("LL_pole", &g_ll_pole),
+    ] {
+        let areas = grid_cell_areas(g).unwrap();
+        let sum_a: f64 = areas.iter().sum();
+        assert!(
+            (sum_a - four_pi).abs() < 1.0e-13 * four_pi,
+            "{name} area sum = {sum_a} != 4pi (err={:.3e})",
+            (sum_a - four_pi).abs()
+        );
+        assert!(areas.iter().all(|&a| a > 0.0));
+    }
+
+    // Build smooth + sharp discontinuous field on N32
+    let mut field_n32 = Vec::with_capacity(spec_n32.npoints);
+    for (r, &n) in spec_n32.nloen.iter().enumerate() {
+        let lat = src_lats[r];
+        for c in 0..n {
+            let lon = (c as f64) * (2.0 * PI / (n as f64));
+            let mut v = 285.0 + 15.0 * lat.cos() * lon.cos() + 5.0 * (2.0 * lat).sin();
+            if lat > 0.1 && (1.0..2.5).contains(&lon) {
+                v += 30.0;
+            }
+            field_n32.push(v);
+        }
+    }
+    let a_n32 = grid_cell_areas(&g_n32).unwrap();
+    let int_n32: f64 = field_n32.iter().zip(&a_n32).map(|(v, a)| v * a).sum();
+
+    // 2. N32 -> LL_desc, LL_asc, LL_m180, LL_pole, and LL_desc -> N32
+    for (name, tgt) in [
+        ("N32->LL_desc", &g_ll_desc),
+        ("N32->LL_asc", &g_ll_asc),
+        ("N32->LL_m180", &g_ll_m180),
+        ("N32->LL_pole", &g_ll_pole),
+    ] {
+        let plan = ConservativePlan::build(&g_n32, tgt).unwrap();
+        assert_eq!(plan.engine_name(), "separable_rings");
+
+        // Global integral conservation < 1e-13
+        let out = plan.apply_single(&field_n32, None).unwrap();
+        let a_tgt = grid_cell_areas(tgt).unwrap();
+        let int_tgt: f64 = out.iter().zip(&a_tgt).map(|(v, a)| v * a).sum();
+        let rel_err = (int_tgt - int_n32).abs() / int_n32.abs();
+        assert!(
+            rel_err < 1.0e-13,
+            "{name} global integral conservation failed: rel_err={rel_err:.3e}"
+        );
+
+        // Constant preservation < 1e-14 relative
+        let c_in = vec![42.75_f64; spec_n32.npoints];
+        let c_out = plan.apply_single(&c_in, None).unwrap();
+        for (i, &v) in c_out.iter().enumerate() {
+            assert!(
+                (v - 42.75).abs() < 1.0e-14 * 42.75,
+                "{name} constant mismatch at {i}: {v}"
+            );
+        }
+    }
+
+    // Reverse direction LL_desc -> N32
+    let ll_out = apply_conservative_single(&field_n32, &g_n32, &g_ll_desc, None).unwrap();
+    let back_n32 = apply_conservative_single(&ll_out, &g_ll_desc, &g_n32, None).unwrap();
+    let int_back: f64 = back_n32.iter().zip(&a_n32).map(|(v, a)| v * a).sum();
+    assert!((int_back - int_n32).abs() / int_n32.abs() < 1.0e-13);
+
+    // Ascending target matches reversed descending target bit-for-bit
+    let out_desc = apply_conservative_single(&field_n32, &g_n32, &g_ll_desc, None).unwrap();
+    let out_asc = apply_conservative_single(&field_n32, &g_n32, &g_ll_asc, None).unwrap();
+    for r in 0..36 {
+        assert_eq!(
+            &out_desc[r * 72..(r + 1) * 72],
+            &out_asc[(35 - r) * 72..(36 - r) * 72]
+        );
+    }
+
+    // 3. NaN & src_mask weight renormalization + f32 batch parity
+    let mut mask = vec![true; spec_n32.npoints];
+    let mut field_nan = vec![77.25_f64; spec_n32.npoints];
+    // Mask entire southern hemisphere -> southern target cells become NaN, northern stay 77.25!
+    for r in (spec_n32.nlat / 2)..spec_n32.nlat {
+        let off = spec_n32.row_offsets[r];
+        let n = spec_n32.nloen[r];
+        for c in 0..n {
+            mask[off + c] = false;
+            field_nan[off + c] = f64::NAN;
+        }
+    }
+    let out_mask = apply_conservative_single(
+        &vec![77.25_f64; spec_n32.npoints],
+        &g_n32,
+        &g_ll_desc,
+        Some(&mask),
+    )
+    .unwrap();
+    let out_nan = apply_conservative_single(&field_nan, &g_n32, &g_ll_desc, None).unwrap();
+    for r in 0..18 {
+        for c in 0..72 {
+            let idx = r * 72 + c;
+            assert!((out_mask[idx] - 77.25).abs() < 1.0e-14 * 77.25);
+            assert!((out_nan[idx] - 77.25).abs() < 1.0e-14 * 77.25);
+        }
+    }
+    for r in 18..36 {
+        for c in 0..72 {
+            let idx = r * 72 + c;
+            assert!(
+                out_mask[idx].is_nan(),
+                "expected NaN in fully masked SH at {idx}"
+            );
+            assert!(out_nan[idx].is_nan(), "expected NaN in NaN SH at {idx}");
+        }
+    }
+
+    // Batch native f32 vs f64 parity
+    let batch_f32: Vec<f32> = (0..4)
+        .flat_map(|_| field_n32.iter().map(|&v| v as f32))
+        .collect();
+    let out_b_f32 = apply_conservative_batch(&batch_f32, 4, &g_n32, &g_ll_desc, None).unwrap();
+    for f in 0..4 {
+        let slice = &out_b_f32[f * out_desc.len()..(f + 1) * out_desc.len()];
+        for i in 0..out_desc.len() {
+            assert!(
+                (f64::from(slice[i]) - out_desc[i]).abs() <= 2.0e-4,
+                "f32 conservative mismatch at f={f}, i={i}: {} vs {}",
+                slice[i],
+                out_desc[i]
+            );
+        }
+    }
+
+    // 4. Regional partial-domain LL -> LL with MIR-351 tolerance check
+    let reg_src = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..10)
+            .map(|i| (50.0 - 2.0 * i as f64).to_radians())
+            .collect(),
+        lons_rad: (0..12)
+            .map(|i| (-10.0 + 2.0 * i as f64).to_radians())
+            .collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let reg_tgt = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..8)
+            .map(|i| (52.0 - 3.0 * i as f64).to_radians() - 0.5 * MIR_351_TOL_RAD)
+            .collect(),
+        lons_rad: (0..10)
+            .map(|i| (-12.0 + 3.0 * i as f64).to_radians())
+            .collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let c_reg = apply_conservative_single(&vec![9.5_f64; 120], &reg_src, &reg_tgt, None).unwrap();
+    let mut n_finite = 0_usize;
+    for &v in &c_reg {
+        if v.is_finite() {
+            assert!((v - 9.5).abs() < 1.0e-14);
+            n_finite += 1;
+        }
+    }
+    assert!(n_finite > 0 && n_finite < c_reg.len());
+}
+
+#[test]
+fn phase6_conservative_healpix_quadtree_exact_average_and_injection() {
+    let _cache_guard = lock_global_cache_shared();
+    let h16_r = HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap();
+    let h16_n = HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap();
+    let h8_r = HealpixGridSpec::new(8, HealpixOrder::Ring).unwrap();
+    let h8_n = HealpixGridSpec::new(8, HealpixOrder::Nested).unwrap();
+
+    // Synthetic nested-indexed field on HN16 and equivalent ring-indexed field on H16
+    let field_hn16: Vec<f64> = (0..h16_n.npoints)
+        .map(|i| 100.0 + 0.05 * (i as f64) + 12.0 * ((i as f64) * 0.13).sin())
+        .collect();
+    let mut field_h16 = vec![0.0_f64; h16_r.npoints];
+    for n in 0..h16_n.npoints {
+        field_h16[h16_r.nest_to_ring(n)] = field_hn16[n];
+    }
+
+    // 1. Coarsening H16 -> H8 & HN16 -> HN8 & H16 -> HN8 & HN16 -> H8 (all quadtree!)
+    let plan_nn = ConservativePlan::build(
+        &ConservativeGrid::Healpix(h16_n),
+        &ConservativeGrid::Healpix(h8_n),
+    )
+    .unwrap();
+    assert_eq!(plan_nn.engine_name(), "healpix_quadtree");
+    let coarse_nn = plan_nn.apply_single(&field_hn16, None).unwrap();
+    for p in 0..h8_n.npoints {
+        let want = 0.25
+            * (field_hn16[4 * p]
+                + field_hn16[4 * p + 1]
+                + field_hn16[4 * p + 2]
+                + field_hn16[4 * p + 3]);
+        assert!((coarse_nn[p] - want).abs() < 1.0e-13);
+    }
+
+    let coarse_rr = apply_conservative_single(
+        &field_h16,
+        &ConservativeGrid::Healpix(h16_r),
+        &ConservativeGrid::Healpix(h8_r),
+        None,
+    )
+    .unwrap();
+    for (p_nest, &val_nn) in coarse_nn.iter().enumerate() {
+        let p_ring = h8_r.nest_to_ring(p_nest);
+        assert!(
+            (coarse_rr[p_ring] - val_nn).abs() < 1.0e-14,
+            "H16->H8 ring vs nested mismatch at p_nest={p_nest}"
+        );
+    }
+
+    // Exact global integral conservation on coarsening
+    let int_h16: f64 = field_h16.iter().sum::<f64>() * h16_r.pixel_area_sr();
+    let int_h8: f64 = coarse_rr.iter().sum::<f64>() * h8_r.pixel_area_sr();
+    assert!((int_h8 - int_h16).abs() / int_h16.abs() < 1.0e-14);
+
+    // Mask & NaN exact child mean: mask 2 children of parent 0, all 4 children of parent 1
+    let mut mask = vec![true; h16_n.npoints];
+    mask[0] = false;
+    mask[2] = false;
+    mask[4..8].fill(false);
+    let coarse_masked = plan_nn.apply_single(&field_hn16, Some(&mask)).unwrap();
+    let want_p0 = 0.5 * (field_hn16[1] + field_hn16[3]);
+    assert!((coarse_masked[0] - want_p0).abs() < 1.0e-14);
+    assert!(coarse_masked[1].is_nan());
+
+    // 2. Refinement H8 -> H16 (bit-exact injection + exact integral conservation!)
+    let plan_ref = ConservativePlan::build(
+        &ConservativeGrid::Healpix(h8_n),
+        &ConservativeGrid::Healpix(h16_n),
+    )
+    .unwrap();
+    assert_eq!(plan_ref.engine_name(), "healpix_quadtree");
+    let refined = plan_ref.apply_single(&coarse_nn, None).unwrap();
+    for p in 0..h8_n.npoints {
+        for c in 0..4 {
+            assert_eq!(refined[4 * p + c], coarse_nn[p]);
+        }
+    }
+    let int_ref: f64 = refined.iter().sum::<f64>() * h16_n.pixel_area_sr();
+    assert!((int_ref - int_h8).abs() / int_h8.abs() < 1.0e-14);
+
+    // 3. Same-nside H8 <-> HN8
+    let reordered = apply_conservative_single(
+        &coarse_rr,
+        &ConservativeGrid::Healpix(h8_r),
+        &ConservativeGrid::Healpix(h8_n),
+        None,
+    )
+    .unwrap();
+    assert_eq!(reordered, coarse_nn);
+
+    // 4. Non-power-of-2 H6 <-> H10 falls back cleanly to SparseCsr with exact conservation!
+    let h6 = HealpixGridSpec::new(6, HealpixOrder::Ring).unwrap();
+    let h10 = HealpixGridSpec::new(10, HealpixOrder::Ring).unwrap();
+    let plan_6_10 = ConservativePlan::build(
+        &ConservativeGrid::Healpix(h6),
+        &ConservativeGrid::Healpix(h10),
+    )
+    .unwrap();
+    assert_eq!(plan_6_10.engine_name(), "sparse_csr");
+    let f_h6: Vec<f64> = (0..h6.npoints)
+        .map(|i| {
+            let (lat, lon) = h6.pix2ang(i).unwrap();
+            250.0 + 20.0 * lat.cos() * lon.cos() + 8.0 * (2.0 * lat).sin()
+        })
+        .collect();
+    let f_h10 = plan_6_10.apply_single(&f_h6, None).unwrap();
+    let int6 = f_h6.iter().sum::<f64>() * h6.pixel_area_sr();
+    let int10 = f_h10.iter().sum::<f64>() * h10.pixel_area_sr();
+    assert!(
+        (int10 - int6).abs() / int6.abs() < 1.0e-13,
+        "H6->H10 conservation failed: {} vs {}",
+        int10,
+        int6
+    );
+    let c_h10 = plan_6_10
+        .apply_single(&vec![13.25_f64; h6.npoints], None)
+        .unwrap();
+    for (i, &v) in c_h10.iter().enumerate() {
+        assert!(
+            (v - 13.25).abs() < 1.0e-14,
+            "H6->H10 constant failed at {i}: {v}"
+        );
+    }
+}
+
+#[test]
+fn phase6_conservative_healpix_latlon_and_gaussian_conservation_and_mask() {
+    let _cache_guard = lock_global_cache_shared();
+    let spec_n32 = GaussianGridSpec::octahedral(32).unwrap();
+    let src_lats = nonuniform_desc_lats_rad(32);
+    let g_n32 = ConservativeGrid::GaussianRings {
+        lats_rad: src_lats.clone(),
+        nloen: spec_n32.nloen.clone(),
+        lon0_rad: 0.0,
+        lat_bounds_rad: None,
+    };
+    let g_ll = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..32)
+            .map(|i| (87.1875 - 5.625 * (i as f64)).to_radians())
+            .collect(),
+        lons_rad: (0..64).map(|i| (5.625 * (i as f64)).to_radians()).collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let h16_r = HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap();
+    let h16_n = HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap();
+    let g_h16_r = ConservativeGrid::Healpix(h16_r);
+    let g_h16_n = ConservativeGrid::Healpix(h16_n);
+
+    // Smooth + localized anomaly field on N32
+    let mut f_n32 = Vec::with_capacity(spec_n32.npoints);
+    for (r, &n) in spec_n32.nloen.iter().enumerate() {
+        let lat = src_lats[r];
+        for c in 0..n {
+            let lon = (c as f64) * (2.0 * PI / (n as f64));
+            f_n32.push(280.0 + 25.0 * lat.cos() * (lon - 0.5).cos() + 10.0 * lat.sin());
+        }
+    }
+    let a_n32 = grid_cell_areas(&g_n32).unwrap();
+    let a_ll = grid_cell_areas(&g_ll).unwrap();
+    let a_h16 = grid_cell_areas(&g_h16_r).unwrap();
+    let int_n32: f64 = f_n32.iter().zip(&a_n32).map(|(v, a)| v * a).sum();
+
+    // 1. N32 -> H16 (Ring & Nested)
+    let f_h16_r = apply_conservative_single(&f_n32, &g_n32, &g_h16_r, None).unwrap();
+    let f_h16_n = apply_conservative_single(&f_n32, &g_n32, &g_h16_n, None).unwrap();
+    let int_h16: f64 = f_h16_r.iter().zip(&a_h16).map(|(v, a)| v * a).sum();
+    assert!(
+        (int_h16 - int_n32).abs() / int_n32.abs() < 1.0e-13,
+        "N32->H16 integral conservation failed: rel={:.3e}",
+        (int_h16 - int_n32).abs() / int_n32.abs()
+    );
+    // Ring vs Nested bit-exact equivalence after reorder
+    for (n, &val_n) in f_h16_n.iter().enumerate() {
+        let r = h16_r.nest_to_ring(n);
+        let scale = f_h16_r[r].abs().max(1.0);
+        assert!(
+            (val_n - f_h16_r[r]).abs() <= 1.0e-14 * scale,
+            "N32->H16 Ring vs Nested mismatch at n={n} (r={r}): nest={val_n} vs ring={} (diff={:.3e})",
+            f_h16_r[r],
+            (val_n - f_h16_r[r]).abs()
+        );
+    }
+
+    // 2. H16 -> N32 & H16 -> LL
+    let back_n32 = apply_conservative_single(&f_h16_r, &g_h16_r, &g_n32, None).unwrap();
+    let int_back_n32: f64 = back_n32.iter().zip(&a_n32).map(|(v, a)| v * a).sum();
+    assert!((int_back_n32 - int_h16).abs() / int_h16.abs() < 1.0e-13);
+
+    let f_ll = apply_conservative_single(&f_h16_r, &g_h16_r, &g_ll, None).unwrap();
+    let int_ll: f64 = f_ll.iter().zip(&a_ll).map(|(v, a)| v * a).sum();
+    assert!((int_ll - int_h16).abs() / int_h16.abs() < 1.0e-13);
+
+    // 3. LL -> H16
+    let back_h16 = apply_conservative_single(&f_ll, &g_ll, &g_h16_r, None).unwrap();
+    let int_back_h16: f64 = back_h16.iter().zip(&a_h16).map(|(v, a)| v * a).sum();
+    assert!((int_back_h16 - int_ll).abs() / int_ll.abs() < 1.0e-13);
+
+    // Constant preservation < 1e-14 on all 4 directions
+    for (name, s_g, t_g) in [
+        ("N32->H16", &g_n32, &g_h16_r),
+        ("H16->N32", &g_h16_r, &g_n32),
+        ("H16->LL", &g_h16_r, &g_ll),
+        ("LL->H16", &g_ll, &g_h16_r),
+    ] {
+        let c_out =
+            apply_conservative_single(&vec![-17.5_f64; s_g.npoints()], s_g, t_g, None).unwrap();
+        for (i, &v) in c_out.iter().enumerate() {
+            assert!(
+                (v - (-17.5)).abs() < 1.0e-14 * 17.5,
+                "{name} constant mismatch at {i}: {v}"
+            );
+        }
+    }
+
+    // 4. Mask & NaN renormalization on H16 -> LL
+    let mut hp_nan = vec![31.25_f64; h16_r.npoints];
+    let mut hp_mask = vec![true; h16_r.npoints];
+    // Mask south hemisphere pixels (z < 0 -> second half of rings)
+    for rpix in (h16_r.npoints / 2)..h16_r.npoints {
+        hp_nan[rpix] = f64::NAN;
+        hp_mask[rpix] = false;
+    }
+    let out_nan = apply_conservative_single(&hp_nan, &g_h16_r, &g_ll, None).unwrap();
+    let out_msk = apply_conservative_single(
+        &vec![31.25_f64; h16_r.npoints],
+        &g_h16_r,
+        &g_ll,
+        Some(&hp_mask),
+    )
+    .unwrap();
+    for i in 0..out_nan.len() {
+        if out_nan[i].is_nan() {
+            assert!(out_msk[i].is_nan());
+        } else {
+            assert!((out_nan[i] - 31.25).abs() < 1.0e-14 * 31.25);
+            assert!((out_msk[i] - 31.25).abs() < 1.0e-14 * 31.25);
+        }
+    }
+    assert!(out_nan[0].is_finite() && out_nan[out_nan.len() - 1].is_nan());
+    assert!(!global_conservative_cache().is_empty());
+}
+
+#[test]
+fn phase6_healpix_horizontal_bilinear_nearest_roundtrip_and_ring_nest_parity() {
+    let _cache_guard = lock_global_cache_shared();
+    let h16_r = HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap();
+    let h16_n = HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap();
+    let h8_r = HealpixGridSpec::new(8, HealpixOrder::Ring).unwrap();
+
+    // Build smooth spherical field on H16 (Ring) and equivalent HN16 (Nested)
+    let eval_fn = |lat: f64, lon: f64| -> f64 {
+        290.0
+            + 18.0 * lat.cos() * lon.cos()
+            + 6.0 * lat.sin()
+            + 3.0 * lat.cos().powi(2) * (2.0 * lon).sin()
+    };
+    let (h16_lats, h16_lons) = healpix_pixel_latlon_rad(h16_r);
+    let f_h16_r: Vec<f64> = h16_lats
+        .iter()
+        .zip(&h16_lons)
+        .map(|(&la, &lo)| eval_fn(la, lo))
+        .collect();
+    let mut f_h16_n = vec![0.0_f64; h16_n.npoints];
+    for n in 0..h16_n.npoints {
+        f_h16_n[n] = f_h16_r[h16_r.nest_to_ring(n)];
+    }
+
+    // 1. Separable 2D target mesh (F16: 32 x 64): Ring source uses compact SeparableRingBilinear
+    // and matches `HealpixGridSpec::ring_bilinear_weights` bit-for-bit (`0.0`) AND matches Nested!
+    let f16_lats = synthetic_desc_lats_rad(32);
+    let f16_lons = regular_lons_rad(64);
+    let (tlats, tlons) = meshgrid(&f16_lats, &f16_lons);
+
+    let plan_ring =
+        HealpixPlan::build(h16_r, &tlats, &tlons, HealpixInterpMethod::Bilinear).unwrap();
+    assert!(plan_ring.is_separable());
+    let out_ring = plan_ring.apply_single(&f_h16_r).unwrap();
+    let out_nest = healpix_interpolate_single(
+        &f_h16_n,
+        h16_n,
+        &tlats,
+        &tlons,
+        HealpixInterpMethod::Bilinear,
+    )
+    .unwrap();
+    assert_eq!(
+        out_ring, out_nest,
+        "Ring vs Nested bilinear must be bit-exact"
+    );
+
+    // Bit-exact vs direct `HealpixGridSpec::ring_bilinear_weights`
+    for i in 0..tlats.len() {
+        let (idx, w) = h16_r.ring_bilinear_weights(tlats[i], tlons[i]);
+        let direct = w[0] * f_h16_r[idx[0]]
+            + w[1] * f_h16_r[idx[1]]
+            + w[2] * f_h16_r[idx[2]]
+            + w[3] * f_h16_r[idx[3]];
+        assert_eq!(
+            out_ring[i], direct,
+            "separable ring bilinear drifted at {i}"
+        );
+    }
+
+    // Nearest Ring vs Nested bit-exact
+    let nn_ring = healpix_interpolate_single(
+        &f_h16_r,
+        h16_r,
+        &tlats,
+        &tlons,
+        HealpixInterpMethod::Nearest,
+    )
+    .unwrap();
+    let nn_nest = healpix_interpolate_single(
+        &f_h16_n,
+        h16_n,
+        &tlats,
+        &tlons,
+        HealpixInterpMethod::Nearest,
+    )
+    .unwrap();
+    assert_eq!(nn_ring, nn_nest);
+
+    // 2. Exact pixel-center recovery on H16 -> H16 coordinates (Bilinear & Nearest)
+    let rec_bilin = healpix_interpolate_single(
+        &f_h16_r,
+        h16_r,
+        &h16_lats,
+        &h16_lons,
+        HealpixInterpMethod::Bilinear,
+    )
+    .unwrap();
+    let rec_nn = healpix_interpolate_single(
+        &f_h16_r,
+        h16_r,
+        &h16_lats,
+        &h16_lons,
+        HealpixInterpMethod::Nearest,
+    )
+    .unwrap();
+    for i in 0..h16_r.npoints {
+        assert!((rec_bilin[i] - f_h16_r[i]).abs() < 1.0e-12);
+        assert_eq!(rec_nn[i], f_h16_r[i]);
+    }
+
+    // 3. Constant-field exactness + H16 <-> H8 + H16 -> HN16 fast reorder + f32 batch parity
+    let c_out = healpix_interpolate_single(
+        &vec![123.45_f64; h16_r.npoints],
+        h16_r,
+        &tlats,
+        &tlons,
+        HealpixInterpMethod::Bilinear,
+    )
+    .unwrap();
+    for &v in &c_out {
+        assert!((v - 123.45).abs() < 1.0e-13);
+    }
+
+    let h16_to_h8 =
+        healpix_to_healpix_batch(&f_h16_r, 1, h16_r, h8_r, HealpixInterpMethod::Bilinear).unwrap();
+    let (h8_lats, h8_lons) = healpix_pixel_latlon_rad(h8_r);
+    for i in 0..h8_r.npoints {
+        let truth = eval_fn(h8_lats[i], h8_lons[i]);
+        assert!((h16_to_h8[i] - truth).abs() < 0.35);
+    }
+
+    let reorder_fast =
+        healpix_to_healpix_batch(&f_h16_r, 1, h16_r, h16_n, HealpixInterpMethod::Bilinear).unwrap();
+    assert_eq!(reorder_fast, f_h16_n);
+
+    // Batch f32 parity
+    let batch_f32: Vec<f32> = (0..4)
+        .flat_map(|_| f_h16_r.iter().map(|&v| v as f32))
+        .collect();
+    let out_b_f32 = healpix_interpolate_batch(
+        &batch_f32,
+        4,
+        h16_r,
+        &tlats,
+        &tlons,
+        HealpixInterpMethod::Bilinear,
+    )
+    .unwrap();
+    for f in 0..4 {
+        let s = &out_b_f32[f * tlats.len()..(f + 1) * tlats.len()];
+        for i in 0..tlats.len() {
+            assert!((f64::from(s[i]) - out_ring[i]).abs() < 1.0e-4);
+        }
+    }
+
+    // 4. Reverse direction: O16 Gaussian -> H16 via `grid_to_healpix_batch`
+    let o16_grid = SourceRowGrid::from(GaussianGridSpec::octahedral(16).unwrap());
+    let o16_lats = nonuniform_desc_lats_rad(16);
+    let mut f_o16 = Vec::with_capacity(o16_grid.npoints);
+    for (r, &n) in o16_grid.nloen.iter().enumerate() {
+        let lat = o16_lats[r];
+        for c in 0..n {
+            let lon = (c as f64) * (2.0 * PI / (n as f64));
+            f_o16.push(eval_fn(lat, lon));
+        }
+    }
+    let o16_to_h16 = grid_to_healpix_batch(
+        &f_o16,
+        1,
+        o16_grid.clone(),
+        &o16_lats,
+        h16_r,
+        HealpixInterpMethod::Bilinear,
+        PolarMode::Slextpol,
+    )
+    .unwrap();
+    for i in 0..h16_r.npoints {
+        assert!((o16_to_h16[i] - f_h16_r[i]).abs() < 0.5);
+    }
+    let o16_to_h16_c = grid_to_healpix_batch(
+        &vec![55.0_f64; o16_grid.npoints],
+        1,
+        o16_grid,
+        &o16_lats,
+        h16_n,
+        HealpixInterpMethod::Nearest,
+        PolarMode::Legacy,
+    )
+    .unwrap();
+    assert!(o16_to_h16_c.iter().all(|&v| v == 55.0));
+    assert!(!global_healpix_cache().is_empty());
+}
+
+#[test]
+fn phase6_conservative_polar_narrow_ring_h1_h2_overlaps() {
+    let _cache_guard = lock_global_cache_shared();
+    let lats_4 = vec![
+        65.0_f64.to_radians(),
+        22.0_f64.to_radians(),
+        (-22.0_f64).to_radians(),
+        (-65.0_f64).to_radians(),
+    ];
+
+    for (g_name, nloen, lon0) in [
+        ("n2_4_4_2_lon0", vec![2, 4, 4, 2], 0.0),
+        ("n2_4_4_2_shifted", vec![2, 4, 4, 2], 0.37),
+        ("n4_4_4_4_lon0", vec![4, 4, 4, 4], 0.0),
+        ("n4_4_4_4_shifted", vec![4, 4, 4, 4], 1.15),
+    ] {
+        let g_gauss = ConservativeGrid::GaussianRings {
+            lats_rad: lats_4.clone(),
+            nloen: nloen.clone(),
+            lon0_rad: lon0,
+            lat_bounds_rad: None,
+        };
+        let a_gauss = grid_cell_areas(&g_gauss).unwrap();
+        let f_gauss: Vec<f64> = (0..g_gauss.npoints())
+            .map(|i| 260.0 + 7.5 * (i as f64) + 12.0 * ((i as f64) * 0.7).sin())
+            .collect();
+        let int_gauss: f64 = f_gauss.iter().zip(&a_gauss).map(|(v, a)| v * a).sum();
+
+        for (nside, order) in [
+            (1, HealpixOrder::Ring),
+            (1, HealpixOrder::Nested),
+            (2, HealpixOrder::Ring),
+            (2, HealpixOrder::Nested),
+        ] {
+            let hp = HealpixGridSpec::new(nside, order).unwrap();
+            let g_hp = ConservativeGrid::Healpix(hp);
+            let a_hp = grid_cell_areas(&g_hp).unwrap();
+
+            // Gauss -> HEALPix
+            let out_hp = apply_conservative_single(&f_gauss, &g_gauss, &g_hp, None).unwrap();
+            assert!(out_hp.iter().all(|v| v.is_finite()));
+            let int_hp: f64 = out_hp.iter().zip(&a_hp).map(|(v, a)| v * a).sum();
+            let rel_err = (int_hp - int_gauss).abs() / int_gauss.abs();
+            assert!(
+                rel_err < 1.0e-13,
+                "{g_name} -> H{nside}({order:?}) conservation failed: rel_err={rel_err:.3e}"
+            );
+            let c_hp = apply_conservative_single(
+                &vec![19.25_f64; g_gauss.npoints()],
+                &g_gauss,
+                &g_hp,
+                None,
+            )
+            .unwrap();
+            for (i, &v) in c_hp.iter().enumerate() {
+                assert!(
+                    (v - 19.25).abs() < 1.0e-14 * 19.25,
+                    "{g_name} -> H{nside}({order:?}) constant failed at {i}: {v}"
+                );
+            }
+
+            // HEALPix -> Gauss
+            let f_hp: Vec<f64> = (0..hp.npoints)
+                .map(|i| 300.0 + 3.25 * (i as f64) - 9.0 * ((i as f64) * 0.4).cos())
+                .collect();
+            let int_hp_in: f64 = f_hp.iter().zip(&a_hp).map(|(v, a)| v * a).sum();
+            let out_g = apply_conservative_single(&f_hp, &g_hp, &g_gauss, None).unwrap();
+            assert!(out_g.iter().all(|v| v.is_finite()));
+            let int_g_out: f64 = out_g.iter().zip(&a_gauss).map(|(v, a)| v * a).sum();
+            let rel_back = (int_g_out - int_hp_in).abs() / int_hp_in.abs();
+            assert!(
+                rel_back < 1.0e-13,
+                "H{nside}({order:?}) -> {g_name} conservation failed: rel_err={rel_back:.3e}"
+            );
+            let c_g = apply_conservative_single(&vec![-8.5_f64; hp.npoints], &g_hp, &g_gauss, None)
+                .unwrap();
+            for (i, &v) in c_g.iter().enumerate() {
+                assert!(
+                    (v - (-8.5)).abs() < 1.0e-14 * 8.5,
+                    "H{nside}({order:?}) -> {g_name} constant failed at {i}: {v}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn phase6_conservative_separable_twotap_identity_and_ring_quadtree_all_orders() {
+    let _cache_guard = lock_global_cache_shared();
+
+    // 1. SeparableRings Identity & TwoTap paths (single + multi-field batch + mask/NaN)
+    let f16_lats = synthetic_desc_lats_rad(16);
+    let g_f16 = ConservativeGrid::GaussianRings {
+        lats_rad: f16_lats.clone(),
+        nloen: vec![32; 16],
+        lon0_rad: 0.0,
+        lat_bounds_rad: None,
+    };
+    let g_ll_fine = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..20)
+            .map(|i| (85.5 - 9.0 * (i as f64)).to_radians())
+            .collect(),
+        lons_rad: (0..40).map(|i| (9.0 * (i as f64)).to_radians()).collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+
+    let f_id: Vec<f64> = (0..g_f16.npoints())
+        .map(|i| 250.0 + 0.1 * (i as f64) + 7.0 * ((i as f64) * 0.2).sin())
+        .collect();
+    let out_id = apply_conservative_single(&f_id, &g_f16, &g_f16, None).unwrap();
+    assert_eq!(
+        out_id, f_id,
+        "SeparableRings Identity path must be bit-exact"
+    );
+
+    // Multi-field batch on TwoTap upsampling (`nloen = 32 -> 40`, every target col hits <= 2 src cols)
+    let nfields = 6_usize;
+    let batch: Vec<f64> = (0..nfields)
+        .flat_map(|f| {
+            let offset = (f as f64) * 17.5;
+            f_id.iter().map(move |&v| v + offset)
+        })
+        .collect();
+    let plan_twotap = ConservativePlan::build(&g_f16, &g_ll_fine).unwrap();
+    assert_eq!(plan_twotap.engine_name(), "separable_rings");
+    let out_batch = plan_twotap.apply_batch(&batch, nfields, None).unwrap();
+    let a_src = grid_cell_areas(&g_f16).unwrap();
+    let a_tgt = grid_cell_areas(&g_ll_fine).unwrap();
+    for f in 0..nfields {
+        let s_f = &batch[f * g_f16.npoints()..(f + 1) * g_f16.npoints()];
+        let o_f = &out_batch[f * g_ll_fine.npoints()..(f + 1) * g_ll_fine.npoints()];
+        let single_f = plan_twotap.apply_single(s_f, None).unwrap();
+        assert_eq!(
+            o_f,
+            single_f.as_slice(),
+            "batch vs single mismatch at f={f}"
+        );
+        let int_s: f64 = s_f.iter().zip(&a_src).map(|(v, a)| v * a).sum();
+        let int_t: f64 = o_f.iter().zip(&a_tgt).map(|(v, a)| v * a).sum();
+        assert!((int_t - int_s).abs() / int_s.abs() < 1.0e-13);
+    }
+
+    // Masked & NaN TwoTap + Identity parity
+    let mut m_f16 = vec![true; g_f16.npoints()];
+    let mut f_nan = f_id.clone();
+    for i in (0..g_f16.npoints()).step_by(7) {
+        m_f16[i] = false;
+        f_nan[i] = f64::NAN;
+    }
+    let id_m = apply_conservative_single(&f_id, &g_f16, &g_f16, Some(&m_f16)).unwrap();
+    let id_n = apply_conservative_single(&f_nan, &g_f16, &g_f16, None).unwrap();
+    for i in 0..g_f16.npoints() {
+        if m_f16[i] {
+            assert_eq!(id_m[i], f_id[i]);
+            assert_eq!(id_n[i], f_id[i]);
+        } else {
+            assert!(id_m[i].is_nan() && id_n[i].is_nan());
+        }
+    }
+    let tt_m = plan_twotap.apply_single(&f_id, Some(&m_f16)).unwrap();
+    let tt_n = plan_twotap.apply_single(&f_nan, None).unwrap();
+    for i in 0..g_ll_fine.npoints() {
+        if tt_m[i].is_nan() {
+            assert!(tt_n[i].is_nan());
+        } else {
+            assert!((tt_m[i] - tt_n[i]).abs() < 1.0e-13);
+        }
+    }
+
+    // 2. All 4 (Ring/Nested x Ring/Nested) order pairs across Coarsen, Refine, SameNside, including nside=1!
+    for &(ns_src, ns_tgt) in &[
+        (16_usize, 8_usize),
+        (16, 4),
+        (4, 1),
+        (1, 4),
+        (4, 16),
+        (8, 8),
+        (1, 1),
+    ] {
+        let s_r = HealpixGridSpec::new(ns_src, HealpixOrder::Ring).unwrap();
+        let s_n = HealpixGridSpec::new(ns_src, HealpixOrder::Nested).unwrap();
+        let t_r = HealpixGridSpec::new(ns_tgt, HealpixOrder::Ring).unwrap();
+        let t_n = HealpixGridSpec::new(ns_tgt, HealpixOrder::Nested).unwrap();
+
+        let f_nest: Vec<f64> = (0..s_n.npoints)
+            .map(|i| 120.0 + 0.25 * (i as f64) + 15.0 * ((i as f64) * 0.17).cos())
+            .collect();
+        let mut f_ring = vec![0.0_f64; s_r.npoints];
+        let mut m_nest = vec![true; s_n.npoints];
+        let mut m_ring = vec![true; s_r.npoints];
+        for n in 0..s_n.npoints {
+            let r = s_r.nest_to_ring(n);
+            f_ring[r] = f_nest[n];
+            if n % 5 == 0 {
+                m_nest[n] = false;
+                m_ring[r] = false;
+            }
+        }
+
+        // Reference: Nested -> Nested
+        let ref_unmasked = apply_conservative_single(
+            &f_nest,
+            &ConservativeGrid::Healpix(s_n),
+            &ConservativeGrid::Healpix(t_n),
+            None,
+        )
+        .unwrap();
+        let ref_masked = apply_conservative_single(
+            &f_nest,
+            &ConservativeGrid::Healpix(s_n),
+            &ConservativeGrid::Healpix(t_n),
+            Some(&m_nest),
+        )
+        .unwrap();
+
+        for (s_spec, s_vals, s_msk) in [(s_r, &f_ring, &m_ring), (s_n, &f_nest, &m_nest)] {
+            for t_spec in [t_r, t_n] {
+                let plan = ConservativePlan::build(
+                    &ConservativeGrid::Healpix(s_spec),
+                    &ConservativeGrid::Healpix(t_spec),
+                )
+                .unwrap();
+                assert_eq!(plan.engine_name(), "healpix_quadtree");
+
+                let out_u = plan.apply_single(s_vals, None).unwrap();
+                let out_m = plan.apply_single(s_vals, Some(s_msk)).unwrap();
+                for p_nest in 0..t_n.npoints {
+                    let t_idx = match t_spec.order {
+                        HealpixOrder::Nested => p_nest,
+                        HealpixOrder::Ring => t_r.nest_to_ring(p_nest),
+                    };
+                    if ns_src <= ns_tgt {
+                        assert_eq!(
+                            out_u[t_idx], ref_unmasked[p_nest],
+                            "quadtree refine/same {ns_src}->{ns_tgt} ({:?}->{:?}) drift at p={p_nest}",
+                            s_spec.order, t_spec.order
+                        );
+                    } else {
+                        assert!(
+                            (out_u[t_idx] - ref_unmasked[p_nest]).abs() < 1.0e-12,
+                            "quadtree coarsen {ns_src}->{ns_tgt} ({:?}->{:?}) drift at p={p_nest}: {} vs {}",
+                            s_spec.order,
+                            t_spec.order,
+                            out_u[t_idx],
+                            ref_unmasked[p_nest]
+                        );
+                    }
+                    if ref_masked[p_nest].is_nan() {
+                        assert!(out_m[t_idx].is_nan());
+                    } else {
+                        assert!(
+                            (out_m[t_idx] - ref_masked[p_nest]).abs() < 1.0e-12,
+                            "quadtree masked {ns_src}->{ns_tgt} ({:?}->{:?}) drift at p={p_nest}",
+                            s_spec.order,
+                            t_spec.order
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn phase6_healpix_nested_separable_plan_bit_exact_and_batch_parity() {
+    let _cache_guard = lock_global_cache_shared();
+    let h16_r = HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap();
+    let h16_n = HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap();
+
+    let (h16_lats, h16_lons) = healpix_pixel_latlon_rad(h16_r);
+    let f_h16_r: Vec<f64> = h16_lats
+        .iter()
+        .zip(&h16_lons)
+        .map(|(&la, &lo)| 285.0 + 16.0 * la.cos() * lo.cos() + 5.0 * (2.0 * la).sin())
+        .collect();
+    let mut f_h16_n = vec![0.0_f64; h16_n.npoints];
+    for n in 0..h16_n.npoints {
+        f_h16_n[n] = f_h16_r[h16_r.nest_to_ring(n)];
+    }
+
+    let f16_lats = synthetic_desc_lats_rad(32);
+    let f16_lons = regular_lons_rad(64);
+    let (tlats, tlons) = meshgrid(&f16_lats, &f16_lons);
+
+    // Nested -> 2D mesh MUST now use compact SeparableRingBilinear (`is_separable() == true`)!
+    let plan_nest =
+        HealpixPlan::build(h16_n, &tlats, &tlons, HealpixInterpMethod::Bilinear).unwrap();
+    assert!(
+        plan_nest.is_separable(),
+        "Nested HEALPix -> 2D mesh must use SeparableRingBilinear"
+    );
+
+    let plan_ring =
+        HealpixPlan::build(h16_r, &tlats, &tlons, HealpixInterpMethod::Bilinear).unwrap();
+    assert!(plan_ring.is_separable());
+
+    // Build unstructured reference for Nested by appending 1 extra point
+    let mut tlats_u = tlats.clone();
+    let mut tlons_u = tlons.clone();
+    tlats_u.push(tlats[0]);
+    tlons_u.push(tlons[0]);
+    let plan_unstruct =
+        HealpixPlan::build(h16_n, &tlats_u, &tlons_u, HealpixInterpMethod::Bilinear).unwrap();
+    assert!(!plan_unstruct.is_separable());
+
+    // 0.0 ULP bit-exact parity: Nested separable == Ring separable == Nested unstructured!
+    let out_nest = plan_nest.apply_single(&f_h16_n).unwrap();
+    let out_ring = plan_ring.apply_single(&f_h16_r).unwrap();
+    let out_unstruct = plan_unstruct.apply_single(&f_h16_n).unwrap();
+    assert_eq!(out_nest, out_ring, "Nested separable != Ring separable");
+    assert_eq!(
+        out_nest.as_slice(),
+        &out_unstruct[..tlats.len()],
+        "Nested separable != Nested unstructured"
+    );
+
+    // Multi-field batch (distinct per-field offsets verifying scratch reset between fields) in f64 & f32
+    let nfields = 6_usize;
+    let batch_n_f64: Vec<f64> = (0..nfields)
+        .flat_map(|f| {
+            let off = (f as f64) * 11.25;
+            f_h16_n.iter().map(move |&v| v + off)
+        })
+        .collect();
+    let batch_r_f64: Vec<f64> = (0..nfields)
+        .flat_map(|f| {
+            let off = (f as f64) * 11.25;
+            f_h16_r.iter().map(move |&v| v + off)
+        })
+        .collect();
+    let out_bn_f64 = plan_nest.apply_batch(&batch_n_f64, nfields).unwrap();
+    let out_br_f64 = plan_ring.apply_batch(&batch_r_f64, nfields).unwrap();
+    assert_eq!(out_bn_f64, out_br_f64);
+
+    let batch_n_f32: Vec<f32> = batch_n_f64.iter().map(|&v| v as f32).collect();
+    let batch_r_f32: Vec<f32> = batch_r_f64.iter().map(|&v| v as f32).collect();
+    let out_bn_f32 = plan_nest.apply_batch(&batch_n_f32, nfields).unwrap();
+    let out_br_f32 = plan_ring.apply_batch(&batch_r_f32, nfields).unwrap();
+    assert_eq!(out_bn_f32, out_br_f32);
+}
+
+#[test]
+fn phase6_conservative_healpix_exact_polar_analytic_and_impulse_conservation() {
+    let _cache_guard = lock_global_cache_shared();
+    use crate::conservative::{debug_check_ring_j_k_to_fij, debug_raw_healpix_ring_overlap_errors};
+
+    // 1. Verify zero-sqrt/zero-asin `(j, k) -> (face, ix, iy)` & nested encoding on arbitrary/power-of-2 nside
+    for nside in [1_usize, 2, 3, 4, 5, 16] {
+        debug_check_ring_j_k_to_fij(HealpixGridSpec::new(nside, HealpixOrder::Ring).unwrap());
+        if nside.is_power_of_two() {
+            debug_check_ring_j_k_to_fij(HealpixGridSpec::new(nside, HealpixOrder::Nested).unwrap());
+        }
+    }
+
+    // Helper ring grids: F32 (64 x 128 regular Gaussian), O16 (reduced octahedral),
+    // LL grids with [0,360), [-180,180), [180,540), [-360,0), reversed lon, and narrow polar rings.
+    let f32_lats = nonuniform_desc_lats_rad(64);
+    let g_f32 = ConservativeGrid::GaussianRings {
+        lats_rad: f32_lats.clone(),
+        nloen: vec![128; 64],
+        lon0_rad: 0.0,
+        lat_bounds_rad: None,
+    };
+    let f16_lats = nonuniform_desc_lats_rad(32);
+    let g_f16 = ConservativeGrid::GaussianRings {
+        lats_rad: f16_lats.clone(),
+        nloen: vec![64; 32],
+        lon0_rad: 0.0,
+        lat_bounds_rad: None,
+    };
+    let o16_spec = GaussianGridSpec::octahedral(32).unwrap();
+    let g_o16 = ConservativeGrid::GaussianRings {
+        lats_rad: f16_lats.clone(),
+        nloen: o16_spec.nloen.clone(),
+        lon0_rad: 0.0,
+        lat_bounds_rad: None,
+    };
+    let g_ll_360 = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..36)
+            .map(|i| (87.5 - 5.0 * (i as f64)).to_radians())
+            .collect(),
+        lons_rad: (0..72).map(|i| (5.0 * (i as f64)).to_radians()).collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let g_ll_m180 = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..24)
+            .map(|i| (-86.25 + 7.5 * (i as f64)).to_radians())
+            .collect(),
+        lons_rad: (0..48)
+            .map(|i| (-176.25 + 7.5 * (i as f64)).to_radians())
+            .collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let g_ll_shifted_hi = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..18)
+            .map(|i| (85.0 - 10.0 * (i as f64)).to_radians())
+            .collect(),
+        lons_rad: (0..36)
+            .map(|i| (185.0 + 10.0 * (i as f64)).to_radians())
+            .collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let g_ll_shifted_lo_rev = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..18)
+            .map(|i| (85.0 - 10.0 * (i as f64)).to_radians())
+            .collect(),
+        lons_rad: (0..36)
+            .map(|i| (-5.0 - 10.0 * (i as f64)).to_radians())
+            .collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let g_narrow_polar = ConservativeGrid::GaussianRings {
+        lats_rad: vec![
+            72.0_f64.to_radians(),
+            36.0_f64.to_radians(),
+            0.0,
+            (-36.0_f64).to_radians(),
+            (-72.0_f64).to_radians(),
+        ],
+        nloen: vec![1, 2, 4, 2, 1],
+        lon0_rad: 0.37,
+        lat_bounds_rad: None,
+    };
+
+    // 2. Raw PRE-SINKHORN analytical overlap exactness:
+    //    - Sum over all target boxes == exact `4π / (12 * nside^2)` per HEALPix pixel (~1e-15)
+    //    - Sum over all HEALPix pixels == exact `(z_hi - z_lo) * Δλ` per target box (~1e-15)
+    for (nside, g_name, ring_grid) in [
+        (1_usize, "F16", &g_f16),
+        (1, "LL_m180", &g_ll_m180),
+        (1, "LL_shifted_hi", &g_ll_shifted_hi),
+        (1, "LL_shifted_lo_rev", &g_ll_shifted_lo_rev),
+        (1, "narrow_polar", &g_narrow_polar),
+        (2, "F16", &g_f16),
+        (2, "narrow_polar", &g_narrow_polar),
+        (3, "F16", &g_f16),
+        (3, "LL_m180", &g_ll_m180),
+        (16, "F32", &g_f32),
+        (16, "O16", &g_o16),
+        (16, "LL_360", &g_ll_360),
+        (16, "LL_m180", &g_ll_m180),
+        (32, "F32", &g_f32),
+        (64, "F32", &g_f32),
+    ] {
+        let hp = HealpixGridSpec::new(nside, HealpixOrder::Ring).unwrap();
+        let (max_hp_err, max_ring_err) = debug_raw_healpix_ring_overlap_errors(hp, ring_grid);
+        assert!(
+            max_hp_err < 5.0e-15,
+            "RAW pre-Sinkhorn HEALPix area error too large for H{nside} vs {g_name}: {max_hp_err:.3e}"
+        );
+        assert!(
+            max_ring_err < 5.0e-14,
+            "RAW pre-Sinkhorn ring box area error too large for H{nside} vs {g_name}: {max_ring_err:.3e}"
+        );
+    }
+
+    // 3. Polar-cap impulse conservation (< 1e-13, down from 7.4e-4!), global integral (< 1e-14),
+    //    and constant field (< 1e-14) across Ring & Nested and BOTH directions (H -> F/LL & F/LL -> H)
+    // Use Neumaier compensated summation so 49k-element dot products don't accumulate O(sqrt(N)*eps) drift.
+    let dot_exact = |vals: &[f64], areas: &[f64]| -> f64 {
+        let mut sum = 0.0_f64;
+        let mut comp = 0.0_f64;
+        for (&v, &a) in vals.iter().zip(areas.iter()) {
+            let term = v * a;
+            let t = sum + term;
+            if sum.abs() >= term.abs() {
+                comp += (sum - t) + term;
+            } else {
+                comp += (term - t) + sum;
+            }
+            sum = t;
+        }
+        sum + comp
+    };
+    let pairs: [(&str, HealpixGridSpec, &ConservativeGrid); 8] = [
+        (
+            "H16_F32",
+            HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap(),
+            &g_f32,
+        ),
+        (
+            "HN16_F32",
+            HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap(),
+            &g_f32,
+        ),
+        (
+            "H32_F32",
+            HealpixGridSpec::new(32, HealpixOrder::Ring).unwrap(),
+            &g_f32,
+        ),
+        (
+            "HN32_F32",
+            HealpixGridSpec::new(32, HealpixOrder::Nested).unwrap(),
+            &g_f32,
+        ),
+        (
+            "H64_F32",
+            HealpixGridSpec::new(64, HealpixOrder::Ring).unwrap(),
+            &g_f32,
+        ),
+        (
+            "H16_LL",
+            HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap(),
+            &g_ll_360,
+        ),
+        (
+            "HN16_LL",
+            HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap(),
+            &g_ll_360,
+        ),
+        (
+            "H3_F16",
+            HealpixGridSpec::new(3, HealpixOrder::Ring).unwrap(),
+            &g_f16,
+        ),
+    ];
+
+    for (label, hp, ring_grid) in pairs {
+        let g_hp = ConservativeGrid::Healpix(hp);
+        let a_hp = grid_cell_areas(&g_hp).unwrap();
+        let a_ring = grid_cell_areas(ring_grid).unwrap();
+
+        // --- Direction A: HEALPix -> Ring ---
+        let plan_h2r = ConservativePlan::build(&g_hp, ring_grid).unwrap();
+        assert_eq!(plan_h2r.engine_name(), "sparse_csr");
+
+        // Constant preservation < 1e-14
+        let c_out = plan_h2r
+            .apply_single(&vec![273.15_f64; hp.npoints], None)
+            .unwrap();
+        let max_c_err = c_out
+            .iter()
+            .map(|&v| (v - 273.15).abs() / 273.15)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_c_err < 1.0e-14,
+            "{label} H->R constant error too large: {max_c_err:.3e}"
+        );
+
+        // Smooth + sharp polar/equatorial field global integral conservation < 1e-14
+        let f_hp: Vec<f64> = (0..hp.npoints)
+            .map(|i| {
+                let (lat, lon) = hp.pix2ang(i).unwrap();
+                260.0 + 30.0 * lat.sin().powi(3) + 15.0 * lat.cos() * (lon - 0.4).cos()
+            })
+            .collect();
+        let int_hp = dot_exact(&f_hp, &a_hp);
+        let out_r = plan_h2r.apply_single(&f_hp, None).unwrap();
+        let int_r = dot_exact(&out_r, &a_ring);
+        let rel_global = (int_r - int_hp).abs() / int_hp.abs();
+        assert!(
+            rel_global < 1.0e-14,
+            "{label} H->R global integral error too large: {rel_global:.3e}"
+        );
+
+        // Impulse localization: npole_ring0, spole_ring_last, transition_n, transition_s, equator
+        let to_user_idx = |rpix: usize| -> usize {
+            match hp.order {
+                HealpixOrder::Ring => rpix,
+                HealpixOrder::Nested => hp.ring_to_nest(rpix),
+            }
+        };
+        let npole_rpix = 0_usize;
+        let spole_rpix = hp.npoints - 1;
+        let trans_n_rpix = hp.ring_offset(hp.nside - 1);
+        let trans_s_rpix = hp.ring_offset(3 * hp.nside - 1);
+        let eq_rpix = hp.ring_offset(2 * hp.nside - 1) + hp.nside;
+        for (imp_name, rpix) in [
+            ("npole_ring0", npole_rpix),
+            ("spole_ring_last", spole_rpix),
+            ("transition_north", trans_n_rpix),
+            ("transition_south", trans_s_rpix),
+            ("equator", eq_rpix),
+        ] {
+            let mut imp = vec![0.0_f64; hp.npoints];
+            let uidx = to_user_idx(rpix);
+            imp[uidx] = 1.0;
+            let out_imp = plan_h2r.apply_single(&imp, None).unwrap();
+            let int_s = a_hp[uidx];
+            let int_t: f64 = out_imp.iter().zip(&a_ring).map(|(v, a)| v * a).sum();
+            let rel_imp = (int_t - int_s).abs() / int_s;
+            assert!(
+                rel_imp < 1.0e-13,
+                "{label} H->R {imp_name} impulse conservation failed: {rel_imp:.3e}"
+            );
+        }
+
+        // --- Direction B: Ring -> HEALPix ---
+        let plan_r2h = ConservativePlan::build(ring_grid, &g_hp).unwrap();
+        assert_eq!(plan_r2h.engine_name(), "sparse_csr");
+
+        // Constant preservation < 1e-14
+        let c_back = plan_r2h
+            .apply_single(&vec![-42.5_f64; ring_grid.npoints()], None)
+            .unwrap();
+        let max_cb_err = c_back
+            .iter()
+            .map(|&v| (v - (-42.5)).abs() / 42.5)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_cb_err < 1.0e-14,
+            "{label} R->H constant error too large: {max_cb_err:.3e}"
+        );
+
+        // Global integral conservation < 1e-14
+        let f_ring: Vec<f64> = (0..ring_grid.npoints())
+            .map(|i| 250.0 + 18.0 * ((i as f64) * 0.07).sin() + 7.0 * ((i as f64) * 0.19).cos())
+            .collect();
+        let int_ring_in = dot_exact(&f_ring, &a_ring);
+        let out_h = plan_r2h.apply_single(&f_ring, None).unwrap();
+        let int_hp_out = dot_exact(&out_h, &a_hp);
+        let rel_back = (int_hp_out - int_ring_in).abs() / int_ring_in.abs();
+        assert!(
+            rel_back < 1.0e-14,
+            "{label} R->H global integral error too large: {rel_back:.3e}"
+        );
+
+        // Impulse conservation at North pole ring, South pole ring, and equator of Ring grid
+        let n_r = ring_grid.npoints();
+        for (imp_name, idx) in [
+            ("npole_ring0", 0_usize),
+            ("spole_ring_last", n_r - 1),
+            ("equator", n_r / 2),
+        ] {
+            let mut imp = vec![0.0_f64; n_r];
+            imp[idx] = 1.0;
+            let out_imp = plan_r2h.apply_single(&imp, None).unwrap();
+            let int_s = a_ring[idx];
+            let int_t: f64 = out_imp.iter().zip(&a_hp).map(|(v, a)| v * a).sum();
+            let rel_imp = (int_t - int_s).abs() / int_s;
+            assert!(
+                rel_imp < 1.0e-13,
+                "{label} R->H {imp_name} impulse conservation failed: {rel_imp:.3e}"
+            );
+        }
+    }
+
+    // 4. Regional prime-meridian-crossing RegularLatLon <-> H16 (non-global, Sinkhorn bypassed):
+    //    exact constant-field preservation < 1e-14 and NaN outside regional footprint
+    let g_reg_pm = ConservativeGrid::RegularLatLon {
+        lats_rad: (0..10)
+            .map(|i| (82.0 - 16.0 * (i as f64)).to_radians())
+            .collect(),
+        lons_rad: (0..12)
+            .map(|i| (-22.0 + 4.0 * (i as f64)).to_radians())
+            .collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let h16 = ConservativeGrid::Healpix(HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap());
+    let reg_from_hp =
+        apply_conservative_single(&vec![14.75_f64; h16.npoints()], &h16, &g_reg_pm, None).unwrap();
+    for (i, &v) in reg_from_hp.iter().enumerate() {
+        assert!(
+            (v - 14.75).abs() < 1.0e-14 * 14.75,
+            "H16->Regional PM constant failed at {i}: {v}"
+        );
+    }
+    let hp_from_reg =
+        apply_conservative_single(&vec![-6.25_f64; g_reg_pm.npoints()], &g_reg_pm, &h16, None)
+            .unwrap();
+    let mut n_fin = 0_usize;
+    let mut n_nan = 0_usize;
+    for &v in &hp_from_reg {
+        if v.is_finite() {
+            assert!((v - (-6.25)).abs() < 1.0e-14 * 6.25);
+            n_fin += 1;
+        } else {
+            assert!(v.is_nan());
+            n_nan += 1;
+        }
+    }
+    assert!(n_fin > 0 && n_nan > 0);
 }

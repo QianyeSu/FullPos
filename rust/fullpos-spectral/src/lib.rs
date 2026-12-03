@@ -8,7 +8,9 @@
 //! - [`legendre`]: `SUPOL` / `SULEG` associated Legendre polynomials and `LEINV` / `LEDIR` GEMM kernels.
 //! - [`fft`]: `FTINV` / `FTDIR` per-latitude-ring real FFT engine for regular & reduced Gaussian grids.
 //! - [`filter`]: `FPFILTER` / `CPFPFILTER` / `SPOS` diagonal, level-specific, and Schmidt-stretched filters.
+//! - [`healpix`]: HEALPix (`RING` and `NESTED`) spherical harmonic synthesis, `VDTUV` wind synthesis, and iterative fit.
 //! - [`helmholtz`]: `FPUV2KP`, Helmholtz decomposition, stretched map-factor scaling, and `SPECNORM` / `FPSPNORMS`.
+//! - [`lam`]: Biperiodic 2D LAM spectral engine (`EDIR_TRANS`, `EINV_TRANS`, `ESPNSDE`, `EUVTVD`, `EVDTUV`).
 //! - [`engine`]: [`SpectralPlan`], [`SpectralPlanCache`], and typed `f32`/`f64` entry points.
 
 pub mod engine;
@@ -16,7 +18,9 @@ pub mod fft;
 pub mod filter;
 pub mod gauss;
 pub mod geometry;
+pub mod healpix;
 pub mod helmholtz;
+pub mod lam;
 pub mod legendre;
 
 pub use engine::{
@@ -35,9 +39,22 @@ pub use gauss::{gaussian_latitudes_ecmwf, sugaw, GaussianQuadrature};
 pub use geometry::{
     fsc_scalar_ew_derivative, fsc_scale_and_ew_derivative, spnsde, uvtvd, vdtuv, SpectralGeometry,
 };
+pub use healpix::{
+    global_healpix_spectral_cache, healpix_fit, healpix_fit_into, healpix_synthesis,
+    healpix_synthesis_into, healpix_vordiv_synthesis, healpix_vordiv_synthesis_into,
+    HealpixSpectralPlan, HealpixSpectralPlanCache, HealpixSpectralPlanKey,
+    DEFAULT_HEALPIX_FIT_ITERATIONS, DEFAULT_MAX_CACHED_HEALPIX_PLANS, MAX_HEALPIX_FIT_ITERATIONS,
+};
 pub use helmholtz::{
     apply_inverse_laplacian_into, apply_laplacian_into, fpuv2kp_spectral, fpuv2kp_spectral_into,
     spectral_norms, stretched_map_factor_grid, stretched_map_factor_per_lat, HelmholtzOutputs,
     MapFactor, SpectralNorms,
+};
+pub use lam::{
+    global_lam_spectral_cache, lam_derivatives, lam_derivatives_spectral, lam_fit,
+    lam_mode_in_ellipse, lam_spectral_filter, lam_spectral_filter_coeffs, lam_spectral_norms,
+    lam_synthesis, lam_uv_to_vordiv, lam_vordiv_to_uv, LamFilterKind, LamSpectralGeometry,
+    LamSpectralNorms, LamSpectralPlan, LamSpectralPlanCache, LamSpectralPlanKey, LamVorDivSpectral,
+    DEFAULT_MAX_CACHED_LAM_PLANS,
 };
 pub use legendre::{ledir, leinv, suleg, suleg_for_geometry, supol, LegendreTable};

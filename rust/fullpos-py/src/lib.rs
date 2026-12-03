@@ -60,6 +60,7 @@ fn backend_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 fn clear_caches() {
     fullpos_horizontal::clear_caches();
     fullpos_spectral::clear_caches();
+    horizontal::clear_local_caches();
 }
 
 /// Python extension entrypoint for `fullpos._fullpos_rs`.

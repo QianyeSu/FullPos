@@ -1,9 +1,10 @@
 """Thin compatibility shim forwarding ``fullpos._ectrans`` to ``fullpos._fullpos_rs``.
 
-Re-exports all 40 horizontal and spectral symbols (including Phase 3A masked
+Re-exports all 62 horizontal and spectral symbols (including Phase 3A masked
 ``SUHOWLSM``/``FPINT4X``, Phase 3C fused/stretched ``FPFILTER``, Phase 4B
-Helmholtz/``FPUV2KP``/``SPECNORM``/stretched map-factor, and Phase 4C physical
-orography/clipping/``FPACHMT``/rotation/projection entry points) plus
+Helmholtz/``FPUV2KP``/``SPECNORM``/stretched map-factor, Phase 4C physical
+orography/clipping/``FPACHMT``/rotation/projection, and Phase 6 ``FPMODPREC``/
+``MIR gridbox`` conservative/``HEALPix``/``LAM etrans`` entry points) plus
 ``gaussian_latitudes_ecmwf``, ``clear_caches``, and ``backend_info`` from the
 standalone Pure-Rust OpenIFS CY49R1 extension module ``fullpos._fullpos_rs``.
 """
@@ -11,11 +12,12 @@ standalone Pure-Rust OpenIFS CY49R1 extension module ``fullpos._fullpos_rs``.
 from __future__ import annotations
 
 from ._fullpos_rs import (
+    apply_conservative_batch,
     apply_stretched_filter_grid,
     apply_stretched_filter_spectral,
     backend_info,
     build_stretched_filter_matrix,
-    clear_caches,
+    clear_caches as _rs_clear_caches,
     clip_physical_field,
     correct_surface_orography,
     diagnose_surface_achmt,
@@ -29,6 +31,16 @@ from ._fullpos_rs import (
     fpuv2kp_grid,
     fpuv2kp_spectral,
     gaussian_latitudes_ecmwf,
+    grid_cell_areas,
+    grid_to_healpix_batch,
+    healpix_fit,
+    healpix_grid_info,
+    healpix_interpolate_batch,
+    healpix_pixel_latlon_rad,
+    healpix_reorder_batch,
+    healpix_synthesis,
+    healpix_to_healpix_batch,
+    healpix_vordiv_synthesis,
     helmholtz_decomposition,
     horizontal_halo_kernel,
     horizontal_halo_kernel_batch,
@@ -37,6 +49,17 @@ from ._fullpos_rs import (
     horizontal_regular_kernel,
     horizontal_regular_kernel_batch,
     horizontal_regular_kernel_batch_field_major,
+    lam_derivatives,
+    lam_derivatives_spectral,
+    lam_fit,
+    lam_geometry_info,
+    lam_spectral_filter,
+    lam_spectral_filter_coeffs,
+    lam_spectral_norms,
+    lam_synthesis,
+    lam_uv_to_vordiv,
+    lam_vordiv_to_uv,
+    modify_precipitation_field,
     projected_grid_forward,
     projected_grid_latlon_and_rotation,
     regrid,
@@ -53,7 +76,17 @@ from ._fullpos_rs import (
     vordiv_synthesis,
 )
 
+
+def clear_caches() -> None:
+    """Clear all native Rust plan caches and Python grid coordinate/geometry caches."""
+    _rs_clear_caches()
+    from .grids import clear_grid_caches
+
+    clear_grid_caches()
+
+
 __all__ = [
+    "apply_conservative_batch",
     "apply_stretched_filter_grid",
     "apply_stretched_filter_spectral",
     "backend_info",
@@ -72,6 +105,16 @@ __all__ = [
     "fpuv2kp_grid",
     "fpuv2kp_spectral",
     "gaussian_latitudes_ecmwf",
+    "grid_cell_areas",
+    "grid_to_healpix_batch",
+    "healpix_fit",
+    "healpix_grid_info",
+    "healpix_interpolate_batch",
+    "healpix_pixel_latlon_rad",
+    "healpix_reorder_batch",
+    "healpix_synthesis",
+    "healpix_to_healpix_batch",
+    "healpix_vordiv_synthesis",
     "helmholtz_decomposition",
     "horizontal_halo_kernel",
     "horizontal_halo_kernel_batch",
@@ -80,6 +123,17 @@ __all__ = [
     "horizontal_regular_kernel",
     "horizontal_regular_kernel_batch",
     "horizontal_regular_kernel_batch_field_major",
+    "lam_derivatives",
+    "lam_derivatives_spectral",
+    "lam_fit",
+    "lam_geometry_info",
+    "lam_spectral_filter",
+    "lam_spectral_filter_coeffs",
+    "lam_spectral_norms",
+    "lam_synthesis",
+    "lam_uv_to_vordiv",
+    "lam_vordiv_to_uv",
+    "modify_precipitation_field",
     "projected_grid_forward",
     "projected_grid_latlon_and_rotation",
     "regrid",

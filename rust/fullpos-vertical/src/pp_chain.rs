@@ -20,17 +20,44 @@
 use fullpos_core::constants::{
     RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPABOV, RPMEPO,
     RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2,
-    RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP, TOPPRES,
-    VP00,
+    RTSTRA, RTSUR, RTT, RTTROP, RV, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP,
+    TOPPRES, VP00,
 };
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
+use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
-    compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point,
+    compute_pp_pressures_col_with_prefix, foealfa, gpgeo_col, gphpre_col_with_prefix, gprcp_point,
     validate_hybrid_ab, HybridTopPrefix, LN_TOP_FLOOR,
 };
 use crate::targets::{is_identity_hybrid_grid, VERTICAL_TILE_COLS};
+
+/// Authentic ECMWF OpenIFS CY49R1 `YOETHF` / `fcttre.func.h` `FOEEWM(T)`:
+/// `R2ES * (FOEALFA(T) * exp(R3LES*(T-RTT)/(T-R4LES)) + (1 - FOEALFA(T)) * exp(R3IES*(T-RTT)/(T-R4IES)))`
+/// where `R2ES = 611.21 * RD / RV` (`suethf.F90`, matching `fpsaturcap.F90` & `gprh.F90`).
+///
+/// Short-circuits unused liquid/ice `exp()` outside the mixed-phase band `(RTT - 23 K, RTT)` with
+/// `0.0` ULP loss, and uses inlineable `<= 1 ULP` [`fast_exp_f64`].
+#[inline]
+pub(crate) fn foeewm_cy49r1(t: f64) -> f64 {
+    const R2ES: f64 = 611.21 * RD / RV;
+    const R3LES: f64 = 17.502;
+    const R4LES: f64 = 32.19;
+    const R3IES: f64 = 22.587;
+    const R4IES: f64 = -0.7;
+    let t_safe = t.max(R4LES + 1.0);
+    let alpha = foealfa(t_safe);
+    if alpha >= 1.0 {
+        R2ES * fast_exp_f64(R3LES * (t_safe - RTT) / (t_safe - R4LES))
+    } else if alpha <= 0.0 {
+        R2ES * fast_exp_f64(R3IES * (t_safe - RTT) / (t_safe - R4IES))
+    } else {
+        let ew = fast_exp_f64(R3LES * (t_safe - RTT) / (t_safe - R4LES));
+        let ei = fast_exp_f64(R3IES * (t_safe - RTT) / (t_safe - R4IES));
+        R2ES * (alpha * ew + (1.0 - alpha) * ei)
+    }
+}
 
 /// Return `true` when `work_items` exceeds [`PAR_WORK_THRESHOLD`] and Rayon has >1 worker thread.
 #[inline]
@@ -1319,6 +1346,247 @@ pub fn ppt_old(
             &mut out[base..base + nout],
             &mut zptf_buf,
         );
+    }
+    Ok(out)
+}
+
+/// Single-column OpenIFS CY49R1 `PP2DINT` (`pp2dint.F90:129-149`): linear interpolation with
+/// linear upward extrapolation above the top full model level (`IBL = MAX(2, KLEVB)`) and
+/// constant bottom full-level clamp below the lowest full level (`LDBELO`).
+///
+/// Operates directly on typed column slices with zero intermediate `col_vals`/`col_out` copies.
+/// `slct == 2` interpolates linearly in `P`; `slct == 4` interpolates linearly in `ln(P)`.
+#[inline]
+pub(crate) fn pp2dint_col<T: FullposFloat>(
+    tables: &PpColTables,
+    brackets: &[PpBracketPoint],
+    target_coord: &[f64],
+    v_slice: &[T],
+    slct: usize,
+    out: &mut [T],
+) {
+    let nlev = tables.nlev;
+    let bot = v_slice[nlev - 1];
+    for (lev, (&b, &coord)) in brackets.iter().zip(target_coord.iter()).enumerate() {
+        if b.ldbelo {
+            out[lev] = bot;
+        } else {
+            let ibl = b.klevb_full.max(2);
+            let iab = ibl - 1;
+            let f_bl = v_slice[ibl - 1].to_f64();
+            let f_ab = v_slice[iab - 1].to_f64();
+            let df = f_bl - f_ab;
+            let dx = coord - tables.prxp(ibl, slct);
+            let val = if df == 0.0 || dx == 0.0 {
+                f_bl
+            } else {
+                f_bl + df * dx * tables.prxpd(iab, slct)
+            };
+            out[lev] = T::from_f64(val);
+        }
+    }
+}
+
+/// 256-column tiled Rayon OpenIFS CY49R1 `PP2DINT` interpolation of `values` `(ncol, nlev)` to
+/// 1D constant pressure `levels` [Pa] (`log_pressure = false` -> linear in `P`, `true` -> linear in `ln(P)`).
+///
+/// Linearly extrapolates above the top model full level and clamps to the lowest model full level
+/// below surface (`pp2dint.F90`), with zero per-column heap allocation and native `f32`/`f64` support.
+#[allow(clippy::too_many_arguments)]
+pub fn pressure_pp2dint<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
+    log_pressure: bool,
+) -> Result<Vec<T>> {
+    let nout = levels.len();
+    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
+    if nlev < 2 {
+        return Err(FullposError::InvalidArgument(format!(
+            "pressure_pp2dint requires at least 2 model levels, got {nlev}"
+        )));
+    }
+    if values.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("values length {} ({ncol}x{nlev})", ncol * nlev),
+            values.len().to_string(),
+        ));
+    }
+    for &p in levels {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "pressure_pp2dint: level pressure must be positive and finite, got {p}"
+            )));
+        }
+    }
+
+    let slct = if log_pressure { 4 } else { 2 };
+    let lnp_levels: Vec<f64> = if log_pressure {
+        levels.iter().map(|&p| p.ln()).collect()
+    } else {
+        Vec::new()
+    };
+    let target_coord: &[f64] = if log_pressure { &lnp_levels } else { levels };
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
+
+    let mut out = vec![T::ZERO; ncol * nout];
+    let make_scratch = || {
+        (
+            vec![0.0_f64; nlev + 1],
+            vec![0.0_f64; nlev],
+            PpColTables::new(nlev),
+            Vec::with_capacity(nout),
+        )
+    };
+    let run_tile = |(presh, presf, tables, brackets): &mut (
+        Vec<f64>,
+        Vec<f64>,
+        PpColTables,
+        Vec<PpBracketPoint>,
+    ),
+                    col_start: usize,
+                    out_chunk: &mut [T]| {
+        let tile_cols = out_chunk.len() / nout;
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, presh, presf);
+            if log_pressure {
+                tables.fill_ln_p_full_with_prefix(presh, presf, &prefix);
+            } else {
+                tables.fill_linear_p_with_prefix(presh, presf, &prefix);
+            }
+            brackets.clear();
+            for &p in levels {
+                brackets.push(ppflev_point(presh, presf, p));
+            }
+            let v_slice = &values[j * nlev..(j + 1) * nlev];
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            pp2dint_col(tables, brackets, target_coord, v_slice, slct, dst);
+        }
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .for_each_init(make_scratch, |scratch, (tile_idx, chunk)| {
+                run_tile(scratch, tile_idx * VERTICAL_TILE_COLS, chunk)
+            });
+    } else {
+        let mut scratch = make_scratch();
+        run_tile(&mut scratch, 0, &mut out);
+    }
+    Ok(out)
+}
+
+/// 256-column tiled Rayon OpenIFS CY49R1 `PP2DINT` interpolation of `values` `(ncol, nlev)` to
+/// per-column target pressures `(ncol, nout)` [Pa] (`log_pressure = false` -> linear in `P`,
+/// `true` -> linear in `ln(P)`), with zero per-column heap allocation and native `f32`/`f64` support.
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_pp2dint<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: &[f64],
+    log_pressure: bool,
+) -> Result<Vec<T>> {
+    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
+    if nlev < 2 {
+        return Err(FullposError::InvalidArgument(format!(
+            "column_pressure_pp2dint requires at least 2 model levels, got {nlev}"
+        )));
+    }
+    if values.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("values length {} ({ncol}x{nlev})", ncol * nlev),
+            values.len().to_string(),
+        ));
+    }
+    if targets.len() != ncol * nout {
+        return Err(FullposError::dim_mismatch(
+            format!("targets length {} ({ncol}x{nout})", ncol * nout),
+            targets.len().to_string(),
+        ));
+    }
+    for &p in targets {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "column_pressure_pp2dint: target pressure must be positive and finite, got {p}"
+            )));
+        }
+    }
+
+    let slct = if log_pressure { 4 } else { 2 };
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
+
+    let mut out = vec![T::ZERO; ncol * nout];
+    let make_scratch = || {
+        (
+            vec![0.0_f64; nlev + 1],
+            vec![0.0_f64; nlev],
+            PpColTables::new(nlev),
+            Vec::with_capacity(nout),
+            if log_pressure {
+                vec![0.0_f64; nout]
+            } else {
+                Vec::new()
+            },
+        )
+    };
+    let run_tile = |(presh, presf, tables, brackets, lnp_col): &mut (
+        Vec<f64>,
+        Vec<f64>,
+        PpColTables,
+        Vec<PpBracketPoint>,
+        Vec<f64>,
+    ),
+                    col_start: usize,
+                    out_chunk: &mut [T]| {
+        let tile_cols = out_chunk.len() / nout;
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, presh, presf);
+            if log_pressure {
+                tables.fill_ln_p_full_with_prefix(presh, presf, &prefix);
+            } else {
+                tables.fill_linear_p_with_prefix(presh, presf, &prefix);
+            }
+            let t_slice = &targets[j * nout..(j + 1) * nout];
+            brackets.clear();
+            let coord_slice: &[f64] = if log_pressure {
+                for (k, &p) in t_slice.iter().enumerate() {
+                    lnp_col[k] = fast_ln_f64(p);
+                    brackets.push(ppflev_point(presh, presf, p));
+                }
+                lnp_col.as_slice()
+            } else {
+                for &p in t_slice {
+                    brackets.push(ppflev_point(presh, presf, p));
+                }
+                t_slice
+            };
+            let v_slice = &values[j * nlev..(j + 1) * nlev];
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            pp2dint_col(tables, brackets, coord_slice, v_slice, slct, dst);
+        }
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            .enumerate()
+            .for_each_init(make_scratch, |scratch, (tile_idx, chunk)| {
+                run_tile(scratch, tile_idx * VERTICAL_TILE_COLS, chunk)
+            });
+    } else {
+        let mut scratch = make_scratch();
+        run_tile(&mut scratch, 0, &mut out);
     }
     Ok(out)
 }
@@ -3162,6 +3430,143 @@ mod tier1_parity_tests {
             assert_eq!(tp_ref.ln_presh, tp_ppt.ln_presh);
             assert_eq!(tp_ref.ln_presf, tp_ppt.ln_presf);
             assert_eq!(tp_ref.inv_dp_f, tp_ppt.inv_dp_f);
+        }
+    }
+
+    #[test]
+    fn test_phase6_pp2dint_tiled_linear_and_logp_parity() {
+        let ak = [0.0, 5_000.0, 20_000.0, 35_000.0, 20_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.0, 0.15, 0.6, 1.0];
+        let nlev = 5;
+        let ncol = 300; // > VERTICAL_TILE_COLS (256) to exercise tiled Rayon execution
+        let ps: Vec<f64> = (0..ncol).map(|j| 95_000.0 + 25.0 * (j as f64)).collect();
+
+        // Target levels span: above top full level (upward linear extrapolation), interior, and below surface (clamp)
+        let levels = [500.0, 2_500.0, 15_000.0, 55_000.0, 108_000.0];
+        let nout = levels.len();
+
+        let mut all_presh = vec![0.0_f64; ncol * (nlev + 1)];
+        let mut all_presf = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            compute_pp_pressures_col(
+                &ak,
+                &bk,
+                ps[j],
+                &mut all_presh[j * (nlev + 1)..(j + 1) * (nlev + 1)],
+                &mut all_presf[j * nlev..(j + 1) * nlev],
+            );
+        }
+        let state = ppinit(&all_presh, &all_presf, ncol, nlev).unwrap();
+        // Exact linear-in-P field and exact linear-in-ln(P) field
+        let mut vals_lin_p = vec![0.0_f64; ncol * nlev];
+        let mut vals_ln_p = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            let slope = 1.0e-4 * (1.0 + 0.002 * (j as f64));
+            let offset = 10.0 + 0.01 * (j as f64);
+            for k in 0..nlev {
+                let p = state.presf[j * nlev + k];
+                vals_lin_p[j * nlev + k] = offset + slope * p;
+                vals_ln_p[j * nlev + k] = offset + 2.5 * p.ln();
+            }
+        }
+
+        // 1. Parity with legacy `pp2dint` (log_pressure = false)
+        let mut targets_2d = vec![0.0_f64; ncol * nout];
+        for j in 0..ncol {
+            targets_2d[j * nout..(j + 1) * nout].copy_from_slice(&levels);
+        }
+        let brackets = ppflev(&state, &targets_2d, nout).unwrap();
+        let legacy = pp2dint(&state, &brackets, &vals_lin_p, &targets_2d).unwrap();
+        let tiled_1d =
+            pressure_pp2dint(&vals_lin_p, ncol, nlev, &ak, &bk, &ps, &levels, false).unwrap();
+        let tiled_2d = column_pressure_pp2dint(
+            &vals_lin_p,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            &targets_2d,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tiled_1d, tiled_2d, "1D vs broadcast 2D pp2dint mismatch");
+        for i in 0..legacy.len() {
+            assert!(
+                (tiled_1d[i] - legacy[i]).abs() <= 1e-13 * legacy[i].abs().max(1.0),
+                "tiled vs legacy pp2dint diff at {i}: {} vs {}",
+                tiled_1d[i],
+                legacy[i]
+            );
+        }
+
+        // Verify upward linear extrapolation at levels[0] = 500 Pa (above top full level = 2500 Pa):
+        // PP2DINT extrapolates linearly to exact `offset + slope * 500.0`, unlike PPQ which clamps to top!
+        let ppq_out = pressure_ppq(&vals_lin_p, ncol, nlev, &ak, &bk, &ps, &levels).unwrap();
+        for j in 0..ncol {
+            let slope = 1.0e-4 * (1.0 + 0.002 * (j as f64));
+            let offset = 10.0 + 0.01 * (j as f64);
+            let expected_top = offset + slope * levels[0];
+            assert!(
+                (tiled_1d[j * nout] - expected_top).abs() <= 1e-12,
+                "upward extrapolation failed at col {j}"
+            );
+            assert!(
+                (tiled_1d[j * nout] - ppq_out[j * nout]).abs() > 0.1,
+                "pp2dint must extrapolate above top rather than clamp like ppq"
+            );
+            // Below-surface clamp at levels[4] = 108_000 Pa
+            assert_eq!(
+                tiled_1d[j * nout + 4],
+                vals_lin_p[j * nlev + (nlev - 1)],
+                "below-surface clamp failed at col {j}"
+            );
+        }
+
+        // 2. Exact linear-in-ln(P) reconstruction (including upward extrapolation!) for log_pressure = true
+        let log_1d =
+            pressure_pp2dint(&vals_ln_p, ncol, nlev, &ak, &bk, &ps, &levels, true).unwrap();
+        let log_2d = column_pressure_pp2dint(
+            &vals_ln_p,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            &targets_2d,
+            true,
+        )
+        .unwrap();
+        for j in 0..ncol {
+            let offset = 10.0 + 0.01 * (j as f64);
+            for (l, &p_t) in levels.iter().enumerate() {
+                let idx = j * nout + l;
+                assert!(
+                    (log_1d[idx] - log_2d[idx]).abs() <= 1e-13 * log_1d[idx].abs().max(1.0),
+                    "log_pressure 1D vs 2D diff at ({j}, {l})"
+                );
+                if l < 4 {
+                    let expected = offset + 2.5 * p_t.ln();
+                    assert!(
+                        (log_1d[idx] - expected).abs() <= 1e-12,
+                        "log_pressure exact linear-in-lnP failed at ({j}, {l}): got={}, exp={}",
+                        log_1d[idx],
+                        expected
+                    );
+                } else {
+                    assert_eq!(log_1d[idx], vals_ln_p[j * nlev + (nlev - 1)]);
+                }
+            }
+        }
+
+        // 3. Native f32 path check
+        let vals_f32: Vec<f32> = vals_lin_p.iter().map(|&x| x as f32).collect();
+        let tiled_f32 =
+            pressure_pp2dint(&vals_f32, ncol, nlev, &ak, &bk, &ps, &levels, false).unwrap();
+        for i in 0..tiled_f32.len() {
+            assert!((tiled_f32[i] as f64 - tiled_1d[i]).abs() <= 1e-4);
         }
     }
 }

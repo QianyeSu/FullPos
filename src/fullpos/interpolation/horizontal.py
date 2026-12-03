@@ -5,17 +5,20 @@ import xarray as xr
 
 from ..grids import (
     GaussianGrid,
+    HealpixGrid,
     ProjectedGrid,
     RegularLatLonGrid,
     gaussian_latitudes,
     grid_latitudes,
     grid_longitudes,
+    is_healpix_grid,
     is_projected_grid,
     is_regular_latlon_grid,
     parse_grid,
     regular_longitudes,
 )
-from ..metadata import append_history, format_regrid_history
+from ..metadata import append_history, format_regrid_history, infer_source_grid
+from .conservative import conservative_interpolate, healpix_interpolate
 from .kernels import (
     horizontal_halo_kernel,
     horizontal_halo_kernel_batch,
@@ -69,6 +72,41 @@ def horizontal_interpolate(
     100% backward compatibility with Phase 2/3). ``"cubic_qm"`` and ``"weno"`` always use
     full across-pole ``SLEXTPOL`` virtual rows.
     """
+    norm_method_early = str(method).strip().lower().replace("-", "_")
+    if norm_method_early in {"conservative", "gridbox", "area_weighted"}:
+        if target_grid is None:
+            raise ValueError("target_grid is required for method='conservative'")
+        return conservative_interpolate(
+            values,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            source_mask=source_mask,
+            axis=-1 if axis is None else axis,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+    src_is_hp = source_grid is not None and is_healpix_grid(source_grid)
+    if not src_is_hp and source_grid is None and isinstance(values, (xr.DataArray, xr.Dataset)):
+        try:
+            src_is_hp = isinstance(infer_source_grid(values), HealpixGrid)
+        except ValueError:
+            src_is_hp = False
+    tgt_is_hp = target_grid is not None and is_healpix_grid(target_grid)
+    if src_is_hp or tgt_is_hp:
+        return healpix_interpolate(
+            values,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            target_lats=target_lats,
+            target_lons=target_lons,
+            method=method,
+            polar_mode=polar_mode,
+            axis=-1 if axis is None else axis,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
     resolved_target = _resolve_target(
         target_lats=target_lats,
         target_lons=target_lons,

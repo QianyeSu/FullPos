@@ -222,14 +222,14 @@ impl SpectralGeometry {
 }
 
 /// Convert spectral vorticity & divergence (`VOR`, `DIV`) to spectral wind components (`U`, `V`)
-/// for a single zonal wavenumber `m` and degrees `n = m..=max_n`, matching ECMWF `VDTUV`.
-///
-/// `vor_m` and `div_m` contain interleaved `(re, im)` pairs for `n = m..=geom.trunc`.
-/// `u_m` and `v_m` receive interleaved `(re, im)` pairs for `n = m..=max_n` (`max_n` is `trunc + 1`
-/// for full exact `ecTrans` synthesis, or `trunc` for truncated buffers).
+/// for a single zonal wavenumber `m` and degrees `n = m..=max_n`, given precomputed `rlapin`
+/// and per-`m` `repsnm_m` (`n = m..=trunc + 2`), matching ECMWF `VDTUV` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn vdtuv_m(
-    geom: &SpectralGeometry,
+pub(crate) fn vdtuv_m_tables(
+    trunc: usize,
+    rlapin: &[f64],
+    repsnm_m: &[f64],
     m: usize,
     vor_m: &[f64],
     div_m: &[f64],
@@ -237,14 +237,20 @@ pub(crate) fn vdtuv_m(
     v_m: &mut [f64],
     max_n: usize,
 ) {
-    let trunc = geom.trunc;
     let mf = m as f64;
+    let epsnm = |n: usize| -> f64 {
+        if n <= m {
+            0.0_f64
+        } else {
+            repsnm_m[n - m]
+        }
+    };
 
     let vor_hat = |n: usize| -> (f64, f64) {
         if n < m || n > trunc {
             (0.0_f64, 0.0_f64)
         } else {
-            let lap = geom.rlapin[n];
+            let lap = rlapin[n];
             let idx = 2 * (n - m);
             if m == 0 {
                 (lap * vor_m[idx], 0.0_f64)
@@ -257,7 +263,7 @@ pub(crate) fn vdtuv_m(
         if n < m || n > trunc {
             (0.0_f64, 0.0_f64)
         } else {
-            let lap = geom.rlapin[n];
+            let lap = rlapin[n];
             let idx = 2 * (n - m);
             if m == 0 {
                 (lap * div_m[idx], 0.0_f64)
@@ -269,8 +275,8 @@ pub(crate) fn vdtuv_m(
 
     for n in m..=max_n {
         let out_idx = 2 * (n - m);
-        let eps_n = geom.epsnm(m, n);
-        let eps_np1 = geom.epsnm(m, n + 1);
+        let eps_n = epsnm(n);
+        let eps_np1 = epsnm(n + 1);
         let nm1 = (n as f64) - 1.0_f64;
         let np2 = (n as f64) + 2.0_f64;
 
@@ -301,6 +307,37 @@ pub(crate) fn vdtuv_m(
             v_m[out_idx + 1] = mf * v_n_r - nm1 * eps_n * d_nm1_i + np2 * eps_np1 * d_np1_i;
         }
     }
+}
+
+/// Convert spectral vorticity & divergence (`VOR`, `DIV`) to spectral wind components (`U`, `V`)
+/// for a single zonal wavenumber `m` and degrees `n = m..=max_n`, matching ECMWF `VDTUV`.
+///
+/// `vor_m` and `div_m` contain interleaved `(re, im)` pairs for `n = m..=geom.trunc`.
+/// `u_m` and `v_m` receive interleaved `(re, im)` pairs for `n = m..=max_n` (`max_n` is `trunc + 1`
+/// for full exact `ecTrans` synthesis, or `trunc` for truncated buffers).
+#[inline]
+pub(crate) fn vdtuv_m(
+    geom: &SpectralGeometry,
+    m: usize,
+    vor_m: &[f64],
+    div_m: &[f64],
+    u_m: &mut [f64],
+    v_m: &mut [f64],
+    max_n: usize,
+) {
+    let off = geom.repsnm_offsets[m];
+    let len = geom.trunc + 3 - m;
+    vdtuv_m_tables(
+        geom.trunc,
+        &geom.rlapin,
+        &geom.repsnm[off..off + len],
+        m,
+        vor_m,
+        div_m,
+        u_m,
+        v_m,
+        max_n,
+    );
 }
 
 /// Convert spectral vorticity & divergence (`VOR`, `DIV`) to spectral wind components (`U`, `V`)

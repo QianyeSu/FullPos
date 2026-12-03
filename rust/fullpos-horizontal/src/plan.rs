@@ -265,7 +265,7 @@ impl CompactTargetKey {
 
 /// Fast, zero-allocation 128-bit fingerprint for cache candidate filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Fingerprint(u64, u64);
+pub(crate) struct Fingerprint(pub(crate) u64, pub(crate) u64);
 
 #[inline]
 fn mix64(mut x: u64) -> u64 {
@@ -3077,12 +3077,14 @@ pub fn global_horizontal_cache() -> &'static HorizontalPlanCache {
     GLOBAL_HORIZONTAL_CACHE.get_or_init(HorizontalPlanCache::new)
 }
 
-/// Clear all cached horizontal interpolation plans (regular, halo, and masked).
+/// Clear all cached horizontal interpolation plans (regular, halo, masked, conservative, and HEALPix).
 pub fn clear_caches() {
     if let Some(cache) = GLOBAL_HORIZONTAL_CACHE.get() {
         cache.clear();
     }
     crate::masked::clear_masked_caches();
+    crate::conservative::clear_conservative_caches();
+    crate::healpix::clear_healpix_caches();
 }
 
 /// High-level single-field regular horizontal interpolation (`SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`).

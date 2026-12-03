@@ -5,14 +5,20 @@
 //! `float32` and `float64` zero-copy input borrowing, direct output streaming, and GIL
 //! release via `py.detach(...)`.
 
-use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec};
+use fullpos_core::{
+    nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec, HealpixGridSpec,
+    HealpixOrder,
+};
 use fullpos_spectral::{
-    fpuv2kp_spectral_into, global_spectral_cache, global_stretched_filter_cache, is_unit_stretch,
-    spectral_norms as rs_spectral_norms, stretched_map_factor_grid, stretched_map_factor_per_lat,
-    sugaw, FilterKind, HelmholtzOutputs, MapFactor, SpectralPlan, StretchedFilterMatrix,
+    fpuv2kp_spectral_into, global_healpix_spectral_cache, global_lam_spectral_cache,
+    global_spectral_cache, global_stretched_filter_cache, is_unit_stretch,
+    lam_spectral_norms as rs_lam_spectral_norms, spectral_norms as rs_spectral_norms,
+    stretched_map_factor_grid, stretched_map_factor_per_lat, sugaw, FilterKind, HelmholtzOutputs,
+    LamFilterKind, LamSpectralGeometry, MapFactor, SpectralPlan, StretchedFilterMatrix,
+    DEFAULT_HEALPIX_FIT_ITERATIONS,
 };
 use numpy::{
-    dtype, Element, IntoPyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn,
+    dtype, Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
     PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
@@ -464,12 +470,7 @@ fn vector_scalar_diagnostics_typed<'py, T: Element + FullposFloat>(
     grid: GaussianGridSpec,
     trunc: usize,
     dtype_name: &str,
-) -> PyResult<(
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-)> {
+) -> PyResult<PyQuad<'py>> {
     let (u_arr, u_ndim, nvordiv, input_points) = extract_1d_or_2d::<T>(
         py,
         u,
@@ -577,12 +578,7 @@ fn vector_scalar_diagnostics<'py>(
     scalars: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
     trunc: i64,
-) -> PyResult<(
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-)> {
+) -> PyResult<PyQuad<'py>> {
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) && is_f32_ndarray(py, scalars) {
@@ -1771,8 +1767,1118 @@ fn stretched_map_factor<'py>(
     Ok(gm.into_pyarray(py))
 }
 
-/// Register all spectral `_ectrans`, `FPFILTER`, and Phase 4B Helmholtz/`FPUV2KP`/`SPECNORM`
-/// functions onto `fullpos._fullpos_rs`.
+// ---------------------------------------------------------------------------
+// Phase 6: Biperiodic 2D LAM (etrans) & HEALPix Spherical Harmonic Bindings
+// ---------------------------------------------------------------------------
+
+type LamGridExtract<'py, T> = (Bound<'py, PyArrayDyn<T>>, usize, usize, usize, usize);
+type PyQuad<'py> = (
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+);
+
+/// Borrow (zero-copy when already C-contiguous with matching dtype) or coerce a 2D/3D
+/// grid array `(ny, nx)` or `(nfields, ny, nx)` of `T`.
+fn extract_2d_or_3d_lam<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    dtype_name: &str,
+    err_msg: &str,
+) -> PyResult<LamGridExtract<'py, T>> {
+    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
+        let ndim = untyped.ndim();
+        if ndim != 2 && ndim != 3 {
+            return Err(PyValueError::new_err(err_msg.to_string()));
+        }
+    }
+    let arr: Bound<'py, PyArrayDyn<T>> = if let Ok(existing) = obj.cast::<PyArrayDyn<T>>() {
+        if existing.is_c_contiguous() {
+            existing.clone()
+        } else {
+            let np = py.import("numpy")?;
+            let dt = np.getattr(dtype_name)?;
+            let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
+            coerced
+                .cast::<PyArrayDyn<T>>()
+                .map_err(|_| PyValueError::new_err(err_msg.to_string()))?
+                .clone()
+        }
+    } else {
+        let np = py.import("numpy")?;
+        let dt = np.getattr(dtype_name)?;
+        let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
+        coerced
+            .cast::<PyArrayDyn<T>>()
+            .map_err(|_| PyValueError::new_err(err_msg.to_string()))?
+            .clone()
+    };
+
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{err_msg} (array must be C-contiguous)"
+        )));
+    }
+    let (ndim, nfld, ny, nx) = {
+        let shape = arr.shape();
+        match shape.len() {
+            2 => (2, 1, shape[0], shape[1]),
+            3 => (3, shape[0], shape[1], shape[2]),
+            _ => return Err(PyValueError::new_err(err_msg.to_string())),
+        }
+    };
+    Ok((arr, ndim, nfld, ny, nx))
+}
+
+fn run_into_2d_or_3d_lam<'py, T, F>(
+    py: Python<'py>,
+    ndim: usize,
+    nfld: usize,
+    ny: usize,
+    nx: usize,
+    op: F,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    T: Element + FullposFloat,
+    F: FnOnce(&mut [T]) -> fullpos_core::Result<()> + Send,
+{
+    if ndim == 2 {
+        let out = PyArray2::<T>::zeros(py, [ny, nx], false);
+        {
+            let mut rw = out.readwrite();
+            let slice = rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| op(slice)).map_err(error_to_py)?;
+        }
+        Ok(out.into_any())
+    } else {
+        let out = PyArray3::<T>::zeros(py, [nfld, ny, nx], false);
+        {
+            let mut rw = out.readwrite();
+            let slice = rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| op(slice)).map_err(error_to_py)?;
+        }
+        Ok(out.into_any())
+    }
+}
+
+fn parse_lam_filter_kind<'py>(
+    py: Python<'py>,
+    kind: &str,
+    cutoff: f64,
+    exponent: f64,
+    order: f64,
+    strength: f64,
+    weights: Option<&Bound<'py, PyAny>>,
+) -> PyResult<LamFilterKind> {
+    if let Some(w_obj) = weights.filter(|o| !o.is_none()) {
+        let np = py.import("numpy")?;
+        let f64_dt = np.getattr("float64")?;
+        let coerced = np.call_method1("ascontiguousarray", (w_obj, f64_dt))?;
+        let arr = coerced
+            .cast::<PyArray1<f64>>()
+            .map_err(|_| PyValueError::new_err("weights must be a 1D float64 array"))?;
+        let ro = arr.readonly();
+        let slice = ro
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(format!("weights must be contiguous: {e}")))?;
+        return Ok(LamFilterKind::Custom(slice.to_vec()));
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "elliptic" | "truncation" | "elliptic_truncation" => Ok(LamFilterKind::EllipticTruncation),
+        "gaussian" | "gauss" => Ok(LamFilterKind::Gaussian { cutoff, exponent }),
+        "exponential" | "exp" => Ok(LamFilterKind::Exponential {
+            cutoff,
+            order,
+            strength,
+        }),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported LAM filter kind {other:?}; expected 'elliptic', 'gaussian', 'exponential', or custom weights"
+        ))),
+    }
+}
+
+fn extract_optional_mean_vec<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    nfields: usize,
+    name: &str,
+) -> PyResult<Option<Vec<f64>>> {
+    let Some(val) = obj.filter(|o| !o.is_none()) else {
+        return Ok(None);
+    };
+    if let Ok(scalar) = val.extract::<f64>() {
+        return Ok(Some(vec![scalar; nfields]));
+    }
+    let np = py.import("numpy")?;
+    let f64_dt = np.getattr("float64")?;
+    let coerced = np.call_method1("ascontiguousarray", (val, f64_dt))?;
+    let arr = coerced.cast::<PyArray1<f64>>().map_err(|_| {
+        PyValueError::new_err(format!("{name} must be a scalar or 1D float64 array"))
+    })?;
+    let ro = arr.readonly();
+    let slice = ro
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("{name} must be contiguous: {e}")))?;
+    if slice.len() != nfields {
+        return Err(PyValueError::new_err(format!(
+            "{name} length ({}) must match nfields ({nfields})",
+            slice.len()
+        )));
+    }
+    Ok(Some(slice.to_vec()))
+}
+
+/// Return LAM elliptic spectral geometry metadata (`nspec2`, `n_modes`, `exwn`, `eywn`, wavenumbers).
+#[pyfunction]
+#[pyo3(signature = (nx, ny, dx, dy, nmsmax, nsmax))]
+fn lam_geometry_info<'py>(
+    py: Python<'py>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let geom = LamSpectralGeometry::new(nx, ny, dx, dy, nmsmax, nsmax).map_err(error_to_py)?;
+    let dict = PyDict::new(py);
+    dict.set_item("nx", geom.nx)?;
+    dict.set_item("ny", geom.ny)?;
+    dict.set_item("dx", geom.dx)?;
+    dict.set_item("dy", geom.dy)?;
+    dict.set_item("nmsmax", geom.nmsmax)?;
+    dict.set_item("nsmax", geom.nsmax)?;
+    dict.set_item("exwn", geom.exwn)?;
+    dict.set_item("eywn", geom.eywn)?;
+    dict.set_item("n_modes", geom.n_modes)?;
+    dict.set_item("nspec2", geom.nspec2)?;
+    let mode_m: Vec<i64> = geom.mode_m.iter().map(|&v| v as i64).collect();
+    let mode_n: Vec<i64> = geom.mode_n.iter().map(|&v| v as i64).collect();
+    dict.set_item("mode_m", PyArray1::from_vec(py, mode_m))?;
+    dict.set_item("mode_n", PyArray1::from_vec(py, mode_n))?;
+    dict.set_item("mode_kx", PyArray1::from_vec(py, geom.mode_kx))?;
+    dict.set_item("mode_ky", PyArray1::from_vec(py, geom.mode_ky))?;
+    dict.set_item("mode_weight", PyArray1::from_vec(py, geom.mode_weight))?;
+    Ok(dict)
+}
+
+fn lam_fit_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, ny, nx) = extract_2d_or_3d_lam::<T>(
+        py,
+        values,
+        dtype_name,
+        "lam_fit values must be 2D (ny, nx) or 3D (nfields, ny, nx)",
+    )?;
+    let plan = py
+        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
+        .map_err(error_to_py)?;
+    let nspec2 = plan.geometry.nspec2;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let out_ndim = if ndim == 2 { 1 } else { 2 };
+    run_into_1d_or_2d::<T, _>(py, out_ndim, nfld, nspec2, |out_slice| {
+        plan.fit_into(in_slice, nfld, out_slice)
+    })
+}
+
+/// Direct 2D biperiodic LAM spectral transform (`EDIR_TRANS`): `(ny, nx)` or `(nfields, ny, nx)` -> elliptic spectrum.
+#[pyfunction]
+#[pyo3(signature = (values, dx, dy, nmsmax, nsmax))]
+fn lam_fit<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    if is_f32_ndarray(py, values) {
+        lam_fit_typed::<f32>(py, values, dx, dy, nmsmax, nsmax, "float32")
+    } else {
+        lam_fit_typed::<f64>(py, values, dx, dy, nmsmax, nsmax, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lam_synthesis_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "lam_synthesis coefficients must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    let plan = py
+        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
+        .map_err(error_to_py)?;
+    if cols != plan.geometry.nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients length ({cols}) does not match LAM nspec2 ({})",
+            plan.geometry.nspec2
+        )));
+    }
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let out_ndim = if ndim == 1 { 2 } else { 3 };
+    run_into_2d_or_3d_lam::<T, _>(py, out_ndim, nfld, ny, nx, |out_slice| {
+        plan.synthesis_into(in_slice, nfld, out_slice)
+    })
+}
+
+/// Inverse 2D biperiodic LAM spectral transform (`EINV_TRANS`): elliptic spectrum -> `(ny, nx)` or `(nfields, ny, nx)`.
+#[pyfunction]
+#[pyo3(signature = (coefficients, nx, ny, dx, dy, nmsmax, nsmax))]
+#[allow(clippy::too_many_arguments)]
+fn lam_synthesis<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    if is_f32_ndarray(py, coefficients) {
+        lam_synthesis_typed::<f32>(py, coefficients, nx, ny, dx, dy, nmsmax, nsmax, "float32")
+    } else {
+        lam_synthesis_typed::<f64>(py, coefficients, nx, ny, dx, dy, nmsmax, nsmax, "float64")
+    }
+}
+
+fn lam_derivatives_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    dtype_name: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let (arr, ndim, nfld, ny, nx) = extract_2d_or_3d_lam::<T>(
+        py,
+        values,
+        dtype_name,
+        "lam_derivatives values must be 2D (ny, nx) or 3D (nfields, ny, nx)",
+    )?;
+    let plan = py
+        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
+        .map_err(error_to_py)?;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+
+    if ndim == 2 {
+        let out_dx = PyArray2::<T>::zeros(py, [ny, nx], false);
+        let out_dy = PyArray2::<T>::zeros(py, [ny, nx], false);
+        {
+            let mut dx_rw = out_dx.readwrite();
+            let mut dy_rw = out_dy.readwrite();
+            let dx_s = dx_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            let dy_s = dy_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| plan.derivatives_grid_into(in_slice, nfld, dx_s, dy_s))
+                .map_err(error_to_py)?;
+        }
+        Ok((out_dx.into_any(), out_dy.into_any()))
+    } else {
+        let out_dx = PyArray3::<T>::zeros(py, [nfld, ny, nx], false);
+        let out_dy = PyArray3::<T>::zeros(py, [nfld, ny, nx], false);
+        {
+            let mut dx_rw = out_dx.readwrite();
+            let mut dy_rw = out_dy.readwrite();
+            let dx_s = dx_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            let dy_s = dy_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| plan.derivatives_grid_into(in_slice, nfld, dx_s, dy_s))
+                .map_err(error_to_py)?;
+        }
+        Ok((out_dx.into_any(), out_dy.into_any()))
+    }
+}
+
+/// Fused grid-space 2D LAM derivatives `(df/dx, df/dy)` (`ESPNSDE` + E-W).
+#[pyfunction]
+#[pyo3(signature = (values, dx, dy, nmsmax, nsmax))]
+fn lam_derivatives<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    if is_f32_ndarray(py, values) {
+        lam_derivatives_typed::<f32>(py, values, dx, dy, nmsmax, nsmax, "float32")
+    } else {
+        lam_derivatives_typed::<f64>(py, values, dx, dy, nmsmax, nsmax, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lam_derivatives_spectral_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    dtype_name: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "lam_derivatives_spectral coefficients must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    let plan = py
+        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
+        .map_err(error_to_py)?;
+    let nspec2 = plan.geometry.nspec2;
+    if cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients length ({cols}) does not match LAM nspec2 ({nspec2})"
+        )));
+    }
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    if ndim == 1 {
+        let out_dx = PyArray1::<T>::zeros(py, [nspec2], false);
+        let out_dy = PyArray1::<T>::zeros(py, [nspec2], false);
+        {
+            let mut dx_rw = out_dx.readwrite();
+            let mut dy_rw = out_dy.readwrite();
+            let dx_s = dx_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            let dy_s = dy_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| plan.derivatives_spectral_into(in_slice, nfld, dx_s, dy_s))
+                .map_err(error_to_py)?;
+        }
+        Ok((out_dx.into_any(), out_dy.into_any()))
+    } else {
+        let out_dx = PyArray2::<T>::zeros(py, [nfld, nspec2], false);
+        let out_dy = PyArray2::<T>::zeros(py, [nfld, nspec2], false);
+        {
+            let mut dx_rw = out_dx.readwrite();
+            let mut dy_rw = out_dy.readwrite();
+            let dx_s = dx_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            let dy_s = dy_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| plan.derivatives_spectral_into(in_slice, nfld, dx_s, dy_s))
+                .map_err(error_to_py)?;
+        }
+        Ok((out_dx.into_any(), out_dy.into_any()))
+    }
+}
+
+/// Spectral-space 2D LAM derivatives `(d/dx, d/dy)` via `i k_x`, `i k_y`.
+#[pyfunction]
+#[pyo3(signature = (coefficients, nx, ny, dx, dy, nmsmax, nsmax))]
+#[allow(clippy::too_many_arguments)]
+fn lam_derivatives_spectral<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    if is_f32_ndarray(py, coefficients) {
+        lam_derivatives_spectral_typed::<f32>(
+            py,
+            coefficients,
+            nx,
+            ny,
+            dx,
+            dy,
+            nmsmax,
+            nsmax,
+            "float32",
+        )
+    } else {
+        lam_derivatives_spectral_typed::<f64>(
+            py,
+            coefficients,
+            nx,
+            ny,
+            dx,
+            dy,
+            nmsmax,
+            nsmax,
+            "float64",
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lam_uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    u_spec: &Bound<'py, PyAny>,
+    v_spec: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    dtype_name: &str,
+) -> PyResult<PyQuad<'py>> {
+    let (u_arr, u_ndim, nfld, u_cols) = extract_1d_or_2d::<T>(
+        py,
+        u_spec,
+        dtype_name,
+        "lam_uv_to_vordiv u_spec must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    let (v_arr, v_ndim, v_nfld, v_cols) = extract_1d_or_2d::<T>(
+        py,
+        v_spec,
+        dtype_name,
+        "lam_uv_to_vordiv v_spec must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    if u_ndim != v_ndim || nfld != v_nfld || u_cols != v_cols {
+        return Err(PyValueError::new_err(
+            "v_spec must have the same shape as u_spec",
+        ));
+    }
+    let plan = py
+        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
+        .map_err(error_to_py)?;
+    let nspec2 = plan.geometry.nspec2;
+    if u_cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "u_spec/v_spec length ({u_cols}) does not match LAM nspec2 ({nspec2})"
+        )));
+    }
+    let u_ro = u_arr.readonly();
+    let v_ro = v_arr.readonly();
+    let u_s = borrow_c_slice(&u_arr, &u_ro, "u_spec")?;
+    let v_s = borrow_c_slice(&v_arr, &v_ro, "v_spec")?;
+    let mut mean_u = vec![0.0_f64; nfld];
+    let mut mean_v = vec![0.0_f64; nfld];
+
+    if u_ndim == 1 {
+        let vor = PyArray1::<T>::zeros(py, [nspec2], false);
+        let div = PyArray1::<T>::zeros(py, [nspec2], false);
+        {
+            let mut vor_rw = vor.readwrite();
+            let mut div_rw = div.readwrite();
+            let vor_s = vor_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            let div_s = div_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| {
+                plan.uv_to_vordiv_spectral_into(
+                    u_s,
+                    v_s,
+                    nfld,
+                    vor_s,
+                    div_s,
+                    &mut mean_u,
+                    &mut mean_v,
+                )
+            })
+            .map_err(error_to_py)?;
+        }
+        Ok((
+            vor.into_any(),
+            div.into_any(),
+            mean_u[0].into_pyobject(py)?.into_any(),
+            mean_v[0].into_pyobject(py)?.into_any(),
+        ))
+    } else {
+        let vor = PyArray2::<T>::zeros(py, [nfld, nspec2], false);
+        let div = PyArray2::<T>::zeros(py, [nfld, nspec2], false);
+        {
+            let mut vor_rw = vor.readwrite();
+            let mut div_rw = div.readwrite();
+            let vor_s = vor_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            let div_s = div_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| {
+                plan.uv_to_vordiv_spectral_into(
+                    u_s,
+                    v_s,
+                    nfld,
+                    vor_s,
+                    div_s,
+                    &mut mean_u,
+                    &mut mean_v,
+                )
+            })
+            .map_err(error_to_py)?;
+        }
+        Ok((
+            vor.into_any(),
+            div.into_any(),
+            PyArray1::from_vec(py, mean_u).into_any(),
+            PyArray1::from_vec(py, mean_v).into_any(),
+        ))
+    }
+}
+
+/// Convert spectral LAM `(u, v)` to `(vorticity, divergence, mean_u, mean_v)` (`EUVTVD`).
+#[pyfunction]
+#[pyo3(signature = (u_spec, v_spec, nx, ny, dx, dy, nmsmax, nsmax))]
+#[allow(clippy::too_many_arguments)]
+fn lam_uv_to_vordiv<'py>(
+    py: Python<'py>,
+    u_spec: &Bound<'py, PyAny>,
+    v_spec: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+) -> PyResult<PyQuad<'py>> {
+    if is_f32_ndarray(py, u_spec) && is_f32_ndarray(py, v_spec) {
+        lam_uv_to_vordiv_typed::<f32>(py, u_spec, v_spec, nx, ny, dx, dy, nmsmax, nsmax, "float32")
+    } else {
+        lam_uv_to_vordiv_typed::<f64>(py, u_spec, v_spec, nx, ny, dx, dy, nmsmax, nsmax, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lam_vordiv_to_uv_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    vor_spec: &Bound<'py, PyAny>,
+    div_spec: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    mean_u: Option<&Bound<'py, PyAny>>,
+    mean_v: Option<&Bound<'py, PyAny>>,
+    dtype_name: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let (vor_arr, vor_ndim, nfld, vor_cols) = extract_1d_or_2d::<T>(
+        py,
+        vor_spec,
+        dtype_name,
+        "lam_vordiv_to_uv vor_spec must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    let (div_arr, div_ndim, div_nfld, div_cols) = extract_1d_or_2d::<T>(
+        py,
+        div_spec,
+        dtype_name,
+        "lam_vordiv_to_uv div_spec must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    if vor_ndim != div_ndim || nfld != div_nfld || vor_cols != div_cols {
+        return Err(PyValueError::new_err(
+            "div_spec must have the same shape as vor_spec",
+        ));
+    }
+    let mu_vec = extract_optional_mean_vec(py, mean_u, nfld, "mean_u")?;
+    let mv_vec = extract_optional_mean_vec(py, mean_v, nfld, "mean_v")?;
+    let plan = py
+        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
+        .map_err(error_to_py)?;
+    let nspec2 = plan.geometry.nspec2;
+    if vor_cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "vor_spec/div_spec length ({vor_cols}) does not match LAM nspec2 ({nspec2})"
+        )));
+    }
+    let vor_ro = vor_arr.readonly();
+    let div_ro = div_arr.readonly();
+    let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vor_spec")?;
+    let div_s = borrow_c_slice(&div_arr, &div_ro, "div_spec")?;
+    let mu_s = mu_vec.as_deref();
+    let mv_s = mv_vec.as_deref();
+
+    if vor_ndim == 1 {
+        let u_out = PyArray1::<T>::zeros(py, [nspec2], false);
+        let v_out = PyArray1::<T>::zeros(py, [nspec2], false);
+        {
+            let mut u_rw = u_out.readwrite();
+            let mut v_rw = v_out.readwrite();
+            let u_s = u_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            let v_s = v_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| plan.vordiv_to_uv_spectral_into(vor_s, div_s, nfld, mu_s, mv_s, u_s, v_s))
+                .map_err(error_to_py)?;
+        }
+        Ok((u_out.into_any(), v_out.into_any()))
+    } else {
+        let u_out = PyArray2::<T>::zeros(py, [nfld, nspec2], false);
+        let v_out = PyArray2::<T>::zeros(py, [nfld, nspec2], false);
+        {
+            let mut u_rw = u_out.readwrite();
+            let mut v_rw = v_out.readwrite();
+            let u_s = u_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            let v_s = v_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+            py.detach(|| plan.vordiv_to_uv_spectral_into(vor_s, div_s, nfld, mu_s, mv_s, u_s, v_s))
+                .map_err(error_to_py)?;
+        }
+        Ok((u_out.into_any(), v_out.into_any()))
+    }
+}
+
+/// Convert spectral LAM `(vorticity, divergence)` + optional `(mean_u, mean_v)` to spectral `(u, v)` (`EVDTUV`).
+#[pyfunction]
+#[pyo3(signature = (vor_spec, div_spec, nx, ny, dx, dy, nmsmax, nsmax, *, mean_u=None, mean_v=None))]
+#[allow(clippy::too_many_arguments)]
+fn lam_vordiv_to_uv<'py>(
+    py: Python<'py>,
+    vor_spec: &Bound<'py, PyAny>,
+    div_spec: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    mean_u: Option<&Bound<'py, PyAny>>,
+    mean_v: Option<&Bound<'py, PyAny>>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    if is_f32_ndarray(py, vor_spec) && is_f32_ndarray(py, div_spec) {
+        lam_vordiv_to_uv_typed::<f32>(
+            py, vor_spec, div_spec, nx, ny, dx, dy, nmsmax, nsmax, mean_u, mean_v, "float32",
+        )
+    } else {
+        lam_vordiv_to_uv_typed::<f64>(
+            py, vor_spec, div_spec, nx, ny, dx, dy, nmsmax, nsmax, mean_u, mean_v, "float64",
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lam_spectral_filter_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    filter_kind: &LamFilterKind,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, ny, nx) = extract_2d_or_3d_lam::<T>(
+        py,
+        values,
+        dtype_name,
+        "lam_spectral_filter values must be 2D (ny, nx) or 3D (nfields, ny, nx)",
+    )?;
+    let plan = py
+        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
+        .map_err(error_to_py)?;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    run_into_2d_or_3d_lam::<T, _>(py, ndim, nfld, ny, nx, |out_slice| {
+        plan.filter_grid_into(in_slice, nfld, filter_kind, out_slice)
+    })
+}
+
+/// Fused grid-space 2D LAM elliptic/Gaussian/exponential/custom spectral filter.
+#[pyfunction]
+#[pyo3(signature = (values, dx, dy, nmsmax, nsmax, *, kind="elliptic", cutoff=0.7, exponent=1.0, order=4.0, strength=36.0, weights=None))]
+#[allow(clippy::too_many_arguments)]
+fn lam_spectral_filter<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    kind: &str,
+    cutoff: f64,
+    exponent: f64,
+    order: f64,
+    strength: f64,
+    weights: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let filter_kind = parse_lam_filter_kind(py, kind, cutoff, exponent, order, strength, weights)?;
+    if is_f32_ndarray(py, values) {
+        lam_spectral_filter_typed::<f32>(py, values, dx, dy, nmsmax, nsmax, &filter_kind, "float32")
+    } else {
+        lam_spectral_filter_typed::<f64>(py, values, dx, dy, nmsmax, nsmax, &filter_kind, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lam_spectral_filter_coeffs_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    filter_kind: &LamFilterKind,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "lam_spectral_filter_coeffs coefficients must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    let plan = py
+        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
+        .map_err(error_to_py)?;
+    let nspec2 = plan.geometry.nspec2;
+    if cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients length ({cols}) does not match LAM nspec2 ({nspec2})"
+        )));
+    }
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    run_into_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
+        plan.filter_spectral_into(in_slice, nfld, filter_kind, out_slice)
+    })
+}
+
+/// Spectral-space 2D LAM elliptic/Gaussian/exponential/custom filter.
+#[pyfunction]
+#[pyo3(signature = (coefficients, nx, ny, dx, dy, nmsmax, nsmax, *, kind="elliptic", cutoff=0.7, exponent=1.0, order=4.0, strength=36.0, weights=None))]
+#[allow(clippy::too_many_arguments)]
+fn lam_spectral_filter_coeffs<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    kind: &str,
+    cutoff: f64,
+    exponent: f64,
+    order: f64,
+    strength: f64,
+    weights: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let filter_kind = parse_lam_filter_kind(py, kind, cutoff, exponent, order, strength, weights)?;
+    if is_f32_ndarray(py, coefficients) {
+        lam_spectral_filter_coeffs_typed::<f32>(
+            py,
+            coefficients,
+            nx,
+            ny,
+            dx,
+            dy,
+            nmsmax,
+            nsmax,
+            &filter_kind,
+            "float32",
+        )
+    } else {
+        lam_spectral_filter_coeffs_typed::<f64>(
+            py,
+            coefficients,
+            nx,
+            ny,
+            dx,
+            dy,
+            nmsmax,
+            nsmax,
+            &filter_kind,
+            "float64",
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lam_spectral_norms_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "lam_spectral_norms coefficients must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    let geom = LamSpectralGeometry::new(nx, ny, dx, dy, nmsmax, nsmax).map_err(error_to_py)?;
+    if cols != geom.nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients length ({cols}) does not match LAM nspec2 ({})",
+            geom.nspec2
+        )));
+    }
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let res = py
+        .detach(|| rs_lam_spectral_norms(in_slice, nfld, &geom))
+        .map_err(error_to_py)?;
+    let dict = PyDict::new(py);
+    if ndim == 1 {
+        dict.set_item("rms", res.rms[0])?;
+        dict.set_item("total_energy", res.total_energy[0])?;
+        dict.set_item("mean", res.mean[0])?;
+        dict.set_item("max_amp", res.max_amp[0])?;
+    } else {
+        dict.set_item("rms", res.rms.into_pyarray(py))?;
+        dict.set_item("total_energy", res.total_energy.into_pyarray(py))?;
+        dict.set_item("mean", res.mean.into_pyarray(py))?;
+        dict.set_item("max_amp", res.max_amp.into_pyarray(py))?;
+    }
+    Ok(dict)
+}
+
+/// Compute exact Parseval L2 RMS, total energy, domain mean, and max mode amplitude for LAM spectra.
+#[pyfunction]
+#[pyo3(signature = (coefficients, nx, ny, dx, dy, nmsmax, nsmax))]
+#[allow(clippy::too_many_arguments)]
+fn lam_spectral_norms<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    nmsmax: usize,
+    nsmax: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    if is_f32_ndarray(py, coefficients) {
+        lam_spectral_norms_typed::<f32>(py, coefficients, nx, ny, dx, dy, nmsmax, nsmax, "float32")
+    } else {
+        lam_spectral_norms_typed::<f64>(py, coefficients, nx, ny, dx, dy, nmsmax, nsmax, "float64")
+    }
+}
+
+fn healpix_synthesis_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    spec: HealpixGridSpec,
+    trunc: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "healpix_synthesis coefficients must be 1D (nspec2,) or 2D (nfields, nspec2)",
+    )?;
+    let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients length ({cols}) does not match truncation T{trunc} (nspec2={nspec2})"
+        )));
+    }
+    let plan = py
+        .detach(|| global_healpix_spectral_cache().get_or_build(spec, trunc))
+        .map_err(error_to_py)?;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    run_into_1d_or_2d::<T, _>(py, ndim, nfld, spec.npoints, |out_slice| {
+        plan.synthesis_into(in_slice, nfld, out_slice)
+    })
+}
+
+/// Synthesize scalar spherical harmonic coefficients `(nfld, nspec2)` onto a HEALPix grid (`H<N>` / `HN<N>`).
+#[pyfunction]
+#[pyo3(signature = (coefficients, nside, trunc, *, order="ring"))]
+fn healpix_synthesis<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    nside: usize,
+    trunc: i64,
+    order: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = parse_trunc(trunc)?;
+    let hp_order = HealpixOrder::parse(order).map_err(error_to_py)?;
+    let spec = HealpixGridSpec::new(nside, hp_order).map_err(error_to_py)?;
+    if is_f32_ndarray(py, coefficients) {
+        healpix_synthesis_typed::<f32>(py, coefficients, spec, trunc, "float32")
+    } else {
+        healpix_synthesis_typed::<f64>(py, coefficients, spec, trunc, "float64")
+    }
+}
+
+fn healpix_vordiv_synthesis_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    spec: HealpixGridSpec,
+    trunc: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (vor_arr, vor_ndim, nvordiv, vor_cols) = extract_1d_or_2d::<T>(
+        py,
+        vorticity,
+        dtype_name,
+        "healpix_vordiv_synthesis vorticity must be 1D (nspec2,) or 2D (nvordiv, nspec2)",
+    )?;
+    let (div_arr, div_ndim, div_nfld, div_cols) = extract_1d_or_2d::<T>(
+        py,
+        divergence,
+        dtype_name,
+        "healpix_vordiv_synthesis divergence must be 1D (nspec2,) or 2D (nvordiv, nspec2)",
+    )?;
+    if vor_ndim != div_ndim || nvordiv != div_nfld || vor_cols != div_cols {
+        return Err(PyValueError::new_err(
+            "divergence must have the same shape as vorticity",
+        ));
+    }
+    if nvordiv == 0 {
+        return Err(PyValueError::new_err(
+            "at least one vorticity/divergence field is required",
+        ));
+    }
+    let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if vor_cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "vorticity/divergence length ({vor_cols}) does not match T{trunc} (nspec2={nspec2})"
+        )));
+    }
+    let plan = py
+        .detach(|| global_healpix_spectral_cache().get_or_build(spec, trunc))
+        .map_err(error_to_py)?;
+    let vor_ro = vor_arr.readonly();
+    let div_ro = div_arr.readonly();
+    let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
+    let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
+
+    let out = PyArray2::<T>::zeros(py, [2 * nvordiv, spec.npoints], false);
+    {
+        let mut out_rw = out.readwrite();
+        let out_s = out_rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+        py.detach(|| plan.vordiv_synthesis_into(vor_s, div_s, nvordiv, out_s))
+            .map_err(error_to_py)?;
+    }
+    Ok(out.into_any())
+}
+
+/// Synthesize horizontal wind `(u, v)` stacked `(2 * nvordiv, npix)` on a HEALPix grid
+/// from spectral `(vorticity, divergence)` (`VDTUV`).
+#[pyfunction]
+#[pyo3(signature = (vorticity, divergence, nside, trunc, *, order="ring"))]
+fn healpix_vordiv_synthesis<'py>(
+    py: Python<'py>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    nside: usize,
+    trunc: i64,
+    order: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = parse_trunc(trunc)?;
+    let hp_order = HealpixOrder::parse(order).map_err(error_to_py)?;
+    let spec = HealpixGridSpec::new(nside, hp_order).map_err(error_to_py)?;
+    if is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence) {
+        healpix_vordiv_synthesis_typed::<f32>(py, vorticity, divergence, spec, trunc, "float32")
+    } else {
+        healpix_vordiv_synthesis_typed::<f64>(py, vorticity, divergence, spec, trunc, "float64")
+    }
+}
+
+fn healpix_fit_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    spec: HealpixGridSpec,
+    trunc: usize,
+    niter: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        values,
+        dtype_name,
+        "healpix_fit values must be 1D (npix,) or 2D (nfields, npix)",
+    )?;
+    if cols != spec.npoints {
+        return Err(PyValueError::new_err(format!(
+            "values length ({cols}) does not match HEALPix npix ({})",
+            spec.npoints
+        )));
+    }
+    let plan = py
+        .detach(|| global_healpix_spectral_cache().get_or_build(spec, trunc))
+        .map_err(error_to_py)?;
+    let nspec2 = plan.nspec2;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    run_into_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
+        plan.fit_into(in_slice, nfld, niter, out_slice)
+    })
+}
+
+/// Direct spherical harmonic analysis (`H<N>` / `HN<N>` -> `SH(T_max)`) with Fourier-space Richardson refinement.
+#[pyfunction]
+#[pyo3(signature = (values, nside, trunc, *, order="ring", niter=None))]
+fn healpix_fit<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    nside: usize,
+    trunc: i64,
+    order: &str,
+    niter: Option<usize>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = parse_trunc(trunc)?;
+    let hp_order = HealpixOrder::parse(order).map_err(error_to_py)?;
+    let spec = HealpixGridSpec::new(nside, hp_order).map_err(error_to_py)?;
+    let nit = niter.unwrap_or(DEFAULT_HEALPIX_FIT_ITERATIONS);
+    if is_f32_ndarray(py, values) {
+        healpix_fit_typed::<f32>(py, values, spec, trunc, nit, "float32")
+    } else {
+        healpix_fit_typed::<f64>(py, values, spec, trunc, nit, "float64")
+    }
+}
+
+/// Register all 31 spectral `_ectrans`, `FPFILTER`, Phase 4B Helmholtz/`FPUV2KP`/`SPECNORM`,
+/// and Phase 6 LAM `etrans` & HEALPix spherical harmonic functions onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit, m)?)?;
     m.add_function(wrap_pyfunction!(synthesis, m)?)?;
@@ -1792,5 +2898,18 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fpuv2kp_grid, m)?)?;
     m.add_function(wrap_pyfunction!(spectral_norms, m)?)?;
     m.add_function(wrap_pyfunction!(stretched_map_factor, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_geometry_info, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_synthesis, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_derivatives, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_derivatives_spectral, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_uv_to_vordiv, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_vordiv_to_uv, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_spectral_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_spectral_filter_coeffs, m)?)?;
+    m.add_function(wrap_pyfunction!(lam_spectral_norms, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_synthesis, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_vordiv_synthesis, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_fit, m)?)?;
     Ok(())
 }

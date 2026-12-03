@@ -1,21 +1,26 @@
 """Thin compatibility shim forwarding ``fullpos._vertical_native`` to ``fullpos._fullpos_rs``.
 
-Re-exports all 30 OpenIFS CY49R1 vertical interpolation and POS diagnostic
-symbols (including Phase 3D ``PPGEOP``/``PPPMER``/``GPRH`` and Phase 4A
-``SEAPRE``/``TROPLEV``/``PPVVEL``/``PPTHPW``/``FPCINCAPE``/``FPCICA``/``FPSRH``)
-from the standalone Pure-Rust extension module ``fullpos._fullpos_rs``.
+Re-exports all 39 OpenIFS CY49R1 vertical interpolation and POS diagnostic
+symbols (including Phase 3D ``PPGEOP``/``PPPMER``/``GPRH``, Phase 4A
+``SEAPRE``/``TROPLEV``/``PPVVEL``/``PPTHPW``/``FPCINCAPE``/``FPCICA``/``FPSRH``,
+and Phase 6 ``PP2DINT``/``FPSATURCAP``/``GPEPT``/``GPIET``/``CTVTOT``) from the
+standalone Pure-Rust extension module ``fullpos._fullpos_rs``.
 """
 
 from __future__ import annotations
 
 from ._fullpos_rs import (
     apache_column_pressure_tuvq,
+    cap_saturation_humidity,
+    cap_saturation_humidity_hybrid,
+    column_pressure_pp2dint,
     column_pressure_ppgeop,
     column_pressure_ppq,
     column_pressure_ppt,
     column_pressure_ppuv,
     column_pressure_ppvvel,
     convert_vertical_velocity,
+    ctvtot,
     diagnose_cape_cin,
     diagnose_msl_pressure,
     diagnose_potential_vorticity,
@@ -24,6 +29,10 @@ from ._fullpos_rs import (
     diagnose_tropopause_pressure,
     diagnose_wet_bulb_potential_temperature,
     eta_pressures,
+    gpept,
+    gpept_hybrid,
+    gpiet,
+    gpiet_hybrid,
     gprcp_kappa,
     height_above_orography_pressures,
     height_above_sea_pressures,
@@ -31,6 +40,7 @@ from ._fullpos_rs import (
     hybrid_pressure_ppt,
     hybrid_pressure_ppuv,
     potential_vorticity_pressures,
+    pressure_pp2dint,
     pressure_ppgeop,
     pressure_ppq,
     pressure_ppt,
@@ -43,12 +53,16 @@ from ._fullpos_rs import (
 
 __all__ = [
     "apache_column_pressure_tuvq",
+    "cap_saturation_humidity",
+    "cap_saturation_humidity_hybrid",
+    "column_pressure_pp2dint",
     "column_pressure_ppgeop",
     "column_pressure_ppq",
     "column_pressure_ppt",
     "column_pressure_ppuv",
     "column_pressure_ppvvel",
     "convert_vertical_velocity",
+    "ctvtot",
     "diagnose_cape_cin",
     "diagnose_msl_pressure",
     "diagnose_potential_vorticity",
@@ -57,6 +71,10 @@ __all__ = [
     "diagnose_tropopause_pressure",
     "diagnose_wet_bulb_potential_temperature",
     "eta_pressures",
+    "gpept",
+    "gpept_hybrid",
+    "gpiet",
+    "gpiet_hybrid",
     "gprcp_kappa",
     "height_above_orography_pressures",
     "height_above_sea_pressures",
@@ -64,6 +82,7 @@ __all__ = [
     "hybrid_pressure_ppt",
     "hybrid_pressure_ppuv",
     "potential_vorticity_pressures",
+    "pressure_pp2dint",
     "pressure_ppgeop",
     "pressure_ppq",
     "pressure_ppt",

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from ._vertical import (
     SUPPORTED_VERTICAL_TARGETS,
+    cap_saturation_humidity,
+    ctvtot,
     diagnose_cape_cin,
     diagnose_geopotential,
     diagnose_msl,
@@ -12,12 +14,18 @@ from ._vertical import (
     diagnose_tropopause,
     diagnose_vertical_velocity,
     diagnose_wet_bulb_potential_temperature,
+    gpept,
+    gpiet,
+    pp2dint,
+    pressure_pp2dint,
     vertical_capabilities,
     vertical_interpolate,
 )
 
 __all__ = [
     "SUPPORTED_VERTICAL_TARGETS",
+    "cap_saturation_humidity",
+    "ctvtot",
     "diagnose_cape_cin",
     "diagnose_geopotential",
     "diagnose_msl",
@@ -28,6 +36,10 @@ __all__ = [
     "diagnose_tropopause",
     "diagnose_vertical_velocity",
     "diagnose_wet_bulb_potential_temperature",
+    "gpept",
+    "gpiet",
+    "pp2dint",
+    "pressure_pp2dint",
     "vertical_capabilities",
     "vertical_interpolate",
 ]

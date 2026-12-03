@@ -13,7 +13,9 @@ use crate::fft::RingFftTable;
 use crate::filter::{global_stretched_filter_cache, StretchedFilterMatrix};
 use crate::gauss::{sugaw, GaussianQuadrature};
 use crate::geometry::{spnsde_m, uvtvd_m, vdtuv_m, SpectralGeometry};
+use crate::healpix::global_healpix_spectral_cache;
 use crate::helmholtz::MapFactor;
+use crate::lam::global_lam_spectral_cache;
 use crate::legendre::{suleg_for_geometry, LegendreTable};
 
 /// Maximum number of [`SpectralPlan`] instances retained in the global LRU cache.
@@ -2918,12 +2920,14 @@ pub fn global_spectral_cache() -> &'static SpectralPlanCache {
     GLOBAL_SPECTRAL_CACHE.get_or_init(SpectralPlanCache::new)
 }
 
-/// Clear all cached spectral transform plans and stretched filter matrices.
+/// Clear all cached spectral transform plans (Gaussian, LAM, and stretched filter matrices).
 pub fn clear_caches() {
     if let Some(cache) = GLOBAL_SPECTRAL_CACHE.get() {
         cache.clear();
     }
     global_stretched_filter_cache().clear();
+    global_lam_spectral_cache().clear();
+    global_healpix_spectral_cache().clear();
 }
 
 /// Transform global Gaussian scalar field(s) `(nfld, npoints)` to ECMWF spectral coefficients `(nfld, nspec2)`.

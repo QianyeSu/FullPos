@@ -7,24 +7,39 @@
 //! - Native `f32` fast paths (never upcasting 137-level `f32` stacks to `f64`).
 //! - GIL release (`py.detach`) + Rayon parallelism + compact cached plans.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use fullpos_core::constants::{RA, RDTDZ1};
-use fullpos_core::FullposError;
+use fullpos_core::{
+    healpix_reorder_batch as rs_healpix_reorder_batch, FullposError, HealpixGridSpec, HealpixOrder,
+};
 use fullpos_horizontal::{
+    apply_conservative_batch as rs_apply_conservative_batch,
+    apply_conservative_single as rs_apply_conservative_single,
     clip_physical_field as rs_clip_physical_field,
     correct_surface_orography as rs_correct_surface_orography,
     diagnose_surface_achmt as rs_diagnose_surface_achmt, fpavg_kernel as rs_fpavg_kernel,
     fphor12_clip as rs_fphor12_clip, fpint12_kernel as rs_fpint12_kernel,
     fpint4_kernel as rs_fpint4_kernel, fpint4x_kernel as rs_fpint4x_kernel,
-    fpnear_kernel as rs_fpnear_kernel, horizontal_halo_kernel_batch_for_grid,
+    fpnear_kernel as rs_fpnear_kernel, grid_cell_areas as rs_grid_cell_areas,
+    grid_to_healpix_batch as rs_grid_to_healpix_batch,
+    healpix_interpolate_batch as rs_healpix_interpolate_batch,
+    healpix_interpolate_single as rs_healpix_interpolate_single,
+    healpix_pixel_latlon_rad as rs_healpix_pixel_latlon_rad,
+    healpix_to_healpix_batch as rs_healpix_to_healpix_batch, horizontal_halo_kernel_batch_for_grid,
     horizontal_halo_kernel_for_grid, horizontal_masked_kernel_batch_field_major_for_grid,
     horizontal_masked_kernel_for_grid,
     horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode,
     horizontal_regular_kernel_batch_for_grid_with_polar_mode,
     horizontal_regular_kernel_for_grid_with_polar_mode,
+    modify_precipitation_field as rs_modify_precipitation_field,
+    modify_precipitation_field_batch as rs_modify_precipitation_field_batch,
     rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
-    AchmtOptions, ClipFieldOptions, Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs,
-    HaloKernelInputs, InterpolationMethod, MaskedApplyOptions, MonotonicMode,
-    OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SourceRowGrid,
+    AchmtOptions, ClipFieldOptions, ConservativeGrid, Fphor12Mode, Fpint12Inputs, Fpint4Inputs,
+    Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, MaskedApplyOptions,
+    MonotonicMode, OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec,
+    SourceRowGrid,
 };
 use numpy::ndarray::{Array2, ArrayD, IxDyn, ShapeBuilder};
 use numpy::{
@@ -1746,14 +1761,12 @@ fn borrow_nd_c<'py, T: Element + Copy>(
     let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
     let arr = coerced.extract::<PyReadonlyArrayDyn<'py, T>>()?;
     let shape = arr.shape().to_vec();
-    let data = if arr.is_c_contiguous() {
-        arr.as_slice()
-            .map(|s| s.to_vec())
-            .unwrap_or_else(|_| arr.as_array().iter().copied().collect())
+    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        Ok(BorrowedNdC::ZeroCopy { arr, shape })
     } else {
-        arr.as_array().iter().copied().collect()
-    };
-    Ok(BorrowedNdC::Owned { data, shape })
+        let data = arr.as_array().iter().copied().collect();
+        Ok(BorrowedNdC::Owned { data, shape })
+    }
 }
 
 fn borrow_opt_nd_c<'py, T: Element + Copy>(
@@ -2612,7 +2625,774 @@ fn projected_grid_forward<'py>(
     ))
 }
 
-/// Register all 20 horizontal interpolation, physical-correction, and projection functions onto `fullpos._fullpos_rs`.
+// ---------------------------------------------------------------------------
+// Phase 6: FPMODPREC, MIR Conservative Gridbox & HEALPix Horizontal Bindings
+// ---------------------------------------------------------------------------
+
+fn parse_healpix_spec(nside: usize, order: &str) -> PyResult<HealpixGridSpec> {
+    let hp_order = HealpixOrder::parse(order).map_err(error_to_py)?;
+    HealpixGridSpec::new(nside, hp_order).map_err(error_to_py)
+}
+
+const MAX_GAUSS_QUAD_CACHE_ENTRIES: usize = 32;
+
+/// Cached ECMWF `SUGAW` Gaussian latitude centers (rad, north-to-south) and quadrature weights.
+struct GaussQuadEntry {
+    lats_rad: Vec<f64>,
+    weights: Vec<f64>,
+}
+
+fn gauss_quad_cache() -> &'static Mutex<HashMap<usize, Arc<GaussQuadEntry>>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, Arc<GaussQuadEntry>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn clear_local_caches() {
+    if let Ok(mut guard) = gauss_quad_cache().lock() {
+        guard.clear();
+    }
+}
+
+fn cached_gauss_quad(py: Python<'_>, nlat: usize) -> PyResult<Arc<GaussQuadEntry>> {
+    {
+        let guard = gauss_quad_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entry) = guard.get(&nlat) {
+            return Ok(Arc::clone(entry));
+        }
+    }
+    let quad = py
+        .detach(|| fullpos_spectral::sugaw(nlat))
+        .map_err(error_to_py)?;
+    let lats_rad: Vec<f64> = quad.mu.iter().map(|&m| m.asin()).collect();
+    let entry = Arc::new(GaussQuadEntry {
+        lats_rad,
+        weights: quad.weights,
+    });
+    let mut guard = gauss_quad_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if guard.len() >= MAX_GAUSS_QUAD_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(nlat, Arc::clone(&entry));
+    Ok(entry)
+}
+
+fn lats_match_gaussian(lats: &[f64], gauss_desc: &[f64]) -> bool {
+    let n = lats.len();
+    if n < 2 || n != gauss_desc.len() {
+        return false;
+    }
+    const TOL: f64 = 1.0e-4;
+    let ascending = lats[1] > lats[0];
+    if ascending {
+        lats.iter()
+            .zip(gauss_desc.iter().rev())
+            .all(|(&a, &b)| (a - b).abs() <= TOL)
+    } else {
+        lats.iter()
+            .zip(gauss_desc.iter())
+            .all(|(&a, &b)| (a - b).abs() <= TOL)
+    }
+}
+
+fn parse_conservative_grid<'py>(
+    py: Python<'py>,
+    grid_obj: &Bound<'py, PyAny>,
+) -> PyResult<ConservativeGrid> {
+    let dict = grid_obj.cast::<PyDict>().map_err(|_| {
+        PyValueError::new_err("grid_spec must be a dict describing a ConservativeGrid")
+    })?;
+    let kind_obj = dict
+        .get_item("kind")?
+        .ok_or_else(|| PyValueError::new_err("grid_spec dict must contain 'kind'"))?;
+    let kind: String = kind_obj.extract()?;
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "healpix" => {
+            let nside: usize = dict
+                .get_item("nside")?
+                .ok_or_else(|| PyValueError::new_err("healpix grid_spec requires 'nside'"))?
+                .extract()?;
+            let order: String = match dict.get_item("order")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => "ring".to_string(),
+            };
+            Ok(ConservativeGrid::Healpix(parse_healpix_spec(
+                nside, &order,
+            )?))
+        }
+        "gaussian" | "gaussian_rings" => {
+            let lats_obj = dict
+                .get_item("lats_rad")?
+                .ok_or_else(|| PyValueError::new_err("gaussian grid_spec requires 'lats_rad'"))?;
+            let nloen_obj = dict
+                .get_item("nloen")?
+                .ok_or_else(|| PyValueError::new_err("gaussian grid_spec requires 'nloen'"))?;
+            let lats_b = borrow_1d::<f64>(py, &lats_obj, "float64")?;
+            let nloen_b = borrow_1d::<i64>(py, &nloen_obj, "int64")?;
+            let mut nloen = Vec::with_capacity(nloen_b.as_slice().len());
+            for (j, &v) in nloen_b.as_slice().iter().enumerate() {
+                if v <= 0 {
+                    return Err(PyValueError::new_err(format!(
+                        "nloen[{j}] must be positive, got {v}"
+                    )));
+                }
+                nloen.push(v as usize);
+            }
+            let lon0_rad: f64 = match dict.get_item("lon0_rad")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => 0.0,
+            };
+            if let Some(w_obj) = dict.get_item("quad_weights")?.filter(|v| !v.is_none()) {
+                let w_b = borrow_1d::<f64>(py, &w_obj, "float64")?;
+                return ConservativeGrid::from_gaussian_with_weights(
+                    lats_b.as_slice().to_vec(),
+                    nloen,
+                    w_b.as_slice(),
+                    lon0_rad,
+                )
+                .map_err(error_to_py);
+            }
+            let lat_bounds_rad = match dict.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
+                Some(b_obj) => Some(borrow_1d::<f64>(py, &b_obj, "float64")?.as_slice().to_vec()),
+                None => None,
+            };
+            if lat_bounds_rad.is_none() {
+                let use_weights: Option<bool> = match dict
+                    .get_item("use_gaussian_weights")?
+                    .filter(|v| !v.is_none())
+                {
+                    Some(v) => Some(v.is_truthy()?),
+                    None => None,
+                };
+                let lats_s = lats_b.as_slice();
+                if use_weights != Some(false) && lats_s.len() >= 2 && lats_s.len() == nloen.len() {
+                    let symmetric_global =
+                        (lats_s[0] + lats_s[lats_s.len() - 1]).abs() < 1.0e-3
+                            && lats_s[0].abs() > 0.5;
+                    if use_weights == Some(true) || symmetric_global {
+                        let entry = cached_gauss_quad(py, lats_s.len())?;
+                        if use_weights == Some(true)
+                            || lats_match_gaussian(lats_s, &entry.lats_rad)
+                        {
+                            return ConservativeGrid::from_gaussian_with_weights(
+                                lats_s.to_vec(),
+                                nloen,
+                                &entry.weights,
+                                lon0_rad,
+                            )
+                            .map_err(error_to_py);
+                        }
+                    }
+                }
+            }
+            Ok(ConservativeGrid::GaussianRings {
+                lats_rad: lats_b.as_slice().to_vec(),
+                nloen,
+                lon0_rad,
+                lat_bounds_rad,
+            })
+        }
+        "regular_ll" | "ll" | "regular_latlon" => {
+            let lats_obj = dict
+                .get_item("lats_rad")?
+                .ok_or_else(|| PyValueError::new_err("regular_ll grid_spec requires 'lats_rad'"))?;
+            let lons_obj = dict
+                .get_item("lons_rad")?
+                .ok_or_else(|| PyValueError::new_err("regular_ll grid_spec requires 'lons_rad'"))?;
+            let lats_b = borrow_1d::<f64>(py, &lats_obj, "float64")?;
+            let lons_b = borrow_1d::<f64>(py, &lons_obj, "float64")?;
+            let lat_bounds_rad = match dict.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
+                Some(b_obj) => Some(borrow_1d::<f64>(py, &b_obj, "float64")?.as_slice().to_vec()),
+                None => None,
+            };
+            let lon_bounds_rad = match dict.get_item("lon_bounds_rad")?.filter(|v| !v.is_none()) {
+                Some(b_obj) => Some(borrow_1d::<f64>(py, &b_obj, "float64")?.as_slice().to_vec()),
+                None => None,
+            };
+            Ok(ConservativeGrid::RegularLatLon {
+                lats_rad: lats_b.as_slice().to_vec(),
+                lons_rad: lons_b.as_slice().to_vec(),
+                lat_bounds_rad,
+                lon_bounds_rad,
+            })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unsupported ConservativeGrid kind {other:?}; expected 'gaussian', 'regular_ll', or 'healpix'"
+        ))),
+    }
+}
+
+fn modify_precipitation_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_pl: Option<&Bound<'py, PyAny>>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+
+    let (grid, nfields) = if let Some(pl_obj) = source_pl.filter(|o| !o.is_none()) {
+        let pl_b = borrow_1d::<i32>(py, pl_obj, "int32")?;
+        let grid = SourceRowGrid::from_nloen_i32(pl_b.as_slice()).map_err(error_to_py)?;
+        let nf = match *shape.as_slice() {
+            [np] => {
+                grid.validate_field_len(np).map_err(error_to_py)?;
+                1usize
+            }
+            [nf, np] => {
+                grid.validate_field_len(np).map_err(error_to_py)?;
+                nf
+            }
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "reduced modify_precipitation_field expects 1D (npoints,) or 2D (nfields, npoints), got shape {shape:?}"
+                )));
+            }
+        };
+        (grid, nf)
+    } else {
+        match *shape.as_slice() {
+            [nlat, nlon] => (
+                SourceRowGrid::from_nloen(vec![nlon; nlat]).map_err(error_to_py)?,
+                1usize,
+            ),
+            [nf, nlat, nlon] => (
+                SourceRowGrid::from_nloen(vec![nlon; nlat]).map_err(error_to_py)?,
+                nf,
+            ),
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "regular modify_precipitation_field expects 2D (nlat, nlon) or 3D (nfields, nlat, nlon), got shape {shape:?}"
+                )));
+            }
+        }
+    };
+
+    let is_single = nfields == 1 && (shape.len() == 1 || (source_pl.is_none() && shape.len() == 2));
+    let out = py
+        .detach(|| {
+            if is_single {
+                rs_modify_precipitation_field(val_s, &grid)
+            } else {
+                rs_modify_precipitation_field_batch(val_s, &grid, nfields)
+            }
+        })
+        .map_err(error_to_py)?;
+    into_c_pyarray_nd(py, out, &shape)
+}
+
+/// Apply OpenIFS CY49R1 `FPMODPREC` precipitation pre-modification prior to horizontal interpolation.
+#[pyfunction]
+#[pyo3(signature = (values, *, source_pl=None))]
+fn modify_precipitation_field<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_pl: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if is_f32_nd(values) {
+        modify_precipitation_typed::<f32>(py, values, source_pl, "float32")
+    } else {
+        modify_precipitation_typed::<f64>(py, values, source_pl, "float64")
+    }
+}
+
+/// Return exact spherical cell solid angles [steradians] for a `ConservativeGrid` specification.
+#[pyfunction]
+#[pyo3(signature = (grid_spec))]
+fn grid_cell_areas<'py>(
+    py: Python<'py>,
+    grid_spec: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let grid = parse_conservative_grid(py, grid_spec)?;
+    let areas = py
+        .detach(|| rs_grid_cell_areas(&grid))
+        .map_err(error_to_py)?;
+    Ok(into_pyarray1(py, areas))
+}
+
+fn apply_conservative_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src: &ConservativeGrid,
+    tgt: &ConservativeGrid,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+    let n_src = src.npoints();
+    let n_tgt = tgt.npoints();
+
+    match *shape.as_slice() {
+        [np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match source grid npoints {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| rs_apply_conservative_single(val_s, src, tgt, mask_s))
+                .map_err(error_to_py)?;
+            Ok(into_pyarray1(py, out))
+        }
+        [nf, np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match source grid npoints {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| rs_apply_conservative_batch(val_s, nf, src, tgt, mask_s))
+                .map_err(error_to_py)?;
+            into_c_pyarray2(py, out, nf, n_tgt)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "apply_conservative_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
+        ))),
+    }
+}
+
+/// First-order area-weighted conservative regridding (`MIR gridbox` + `HEALPixMethod` quadtree).
+#[pyfunction]
+#[pyo3(signature = (values, source_grid, target_grid, *, src_mask=None))]
+fn apply_conservative_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_grid: &Bound<'py, PyAny>,
+    target_grid: &Bound<'py, PyAny>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let src = parse_conservative_grid(py, source_grid)?;
+    let tgt = parse_conservative_grid(py, target_grid)?;
+
+    if is_f32_nd(values) {
+        apply_conservative_typed::<f32>(py, values, &src, &tgt, src_mask, "float32")
+    } else {
+        apply_conservative_typed::<f64>(py, values, &src, &tgt, src_mask, "float64")
+    }
+}
+
+/// Return validated HEALPix grid metadata (`nside`, `order`, `nrings`, `npoints`, `pixel_area_sr`,
+/// `ring_nlons`, `ring_latitudes_deg`, `canonical_name`).
+#[pyfunction]
+#[pyo3(signature = (nside=None, order="ring", *, name=None))]
+fn healpix_grid_info<'py>(
+    py: Python<'py>,
+    nside: Option<usize>,
+    order: &str,
+    name: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = if let Some(grid_name) = name {
+        HealpixGridSpec::parse(grid_name).map_err(error_to_py)?
+    } else if let Some(ns) = nside {
+        parse_healpix_spec(ns, order)?
+    } else {
+        return Err(PyValueError::new_err(
+            "healpix_grid_info requires either `nside` or `name`",
+        ));
+    };
+    let ring_nlons: Vec<i64> = spec.ring_nlons().into_iter().map(|v| v as i64).collect();
+    let ring_lats_deg = spec.ring_latitudes_deg();
+    let dict = PyDict::new(py);
+    dict.set_item("nside", spec.nside)?;
+    dict.set_item("order", spec.order.as_str())?;
+    dict.set_item("canonical_name", spec.canonical_name())?;
+    dict.set_item("nrings", spec.nrings)?;
+    dict.set_item("npoints", spec.npoints)?;
+    dict.set_item("pixel_area_sr", spec.pixel_area_sr())?;
+    dict.set_item("ring_nlons", PyArray1::from_vec(py, ring_nlons))?;
+    dict.set_item("ring_latitudes_deg", PyArray1::from_vec(py, ring_lats_deg))?;
+    Ok(dict)
+}
+
+/// Compute `(lats_rad, lons_rad)` for all pixels of a HEALPix grid in `ring` or `nested` order.
+#[pyfunction]
+#[pyo3(signature = (nside, *, order="ring"))]
+fn healpix_pixel_latlon_rad<'py>(
+    py: Python<'py>,
+    nside: usize,
+    order: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let spec = parse_healpix_spec(nside, order)?;
+    let (lats, lons) = py.detach(|| rs_healpix_pixel_latlon_rad(spec));
+    Ok((into_pyarray1(py, lats), into_pyarray1(py, lons)))
+}
+
+fn healpix_reorder_typed<'py, T: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    spec: HealpixGridSpec,
+    to_order: HealpixOrder,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+    let nfields = match *shape.as_slice() {
+        [np] => {
+            if np != spec.npoints {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match HEALPix npix {}",
+                    spec.npoints
+                )));
+            }
+            1usize
+        }
+        [nf, np] => {
+            if np != spec.npoints {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match HEALPix npix {}",
+                    spec.npoints
+                )));
+            }
+            nf
+        }
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "healpix_reorder_batch expects 1D (npix,) or 2D (nfields, npix), got shape {shape:?}"
+            )));
+        }
+    };
+    let out = py
+        .detach(|| rs_healpix_reorder_batch(val_s, nfields, spec, to_order))
+        .map_err(error_to_py)?;
+    into_c_pyarray_nd(py, out, &shape)
+}
+
+/// Reorder 1D `(npix,)` or 2D `(nfields, npix)` HEALPix fields between `ring` and `nested`.
+#[pyfunction]
+#[pyo3(signature = (values, nside, from_order, to_order))]
+fn healpix_reorder_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    nside: usize,
+    from_order: &str,
+    to_order: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let spec = parse_healpix_spec(nside, from_order)?;
+    let dst_order = HealpixOrder::parse(to_order).map_err(error_to_py)?;
+    if is_f32_nd(values) {
+        healpix_reorder_typed::<f32>(py, values, spec, dst_order, "float32")
+    } else {
+        healpix_reorder_typed::<f64>(py, values, spec, dst_order, "float64")
+    }
+}
+
+fn healpix_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source: HealpixGridSpec,
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_shape: &[usize],
+    method: HealpixInterpMethod,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+    match *shape.as_slice() {
+        [np] => {
+            if np != source.npoints {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match HEALPix npix {}",
+                    source.npoints
+                )));
+            }
+            let out = py
+                .detach(|| {
+                    rs_healpix_interpolate_single(
+                        val_s,
+                        source,
+                        target_lats_rad,
+                        target_lons_rad,
+                        method,
+                    )
+                })
+                .map_err(error_to_py)?;
+            into_c_pyarray_nd(py, out, target_shape)
+        }
+        [nf, np] => {
+            if np != source.npoints {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match HEALPix npix {}",
+                    source.npoints
+                )));
+            }
+            let out = py
+                .detach(|| {
+                    rs_healpix_interpolate_batch(
+                        val_s,
+                        nf,
+                        source,
+                        target_lats_rad,
+                        target_lons_rad,
+                        method,
+                    )
+                })
+                .map_err(error_to_py)?;
+            let mut out_shape = Vec::with_capacity(1 + target_shape.len());
+            out_shape.push(nf);
+            out_shape.extend_from_slice(target_shape);
+            into_c_pyarray_nd(py, out, &out_shape)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "healpix_interpolate_batch expects 1D (npix,) or 2D (nfields, npix), got shape {shape:?}"
+        ))),
+    }
+}
+
+/// Interpolate HEALPix fields (`H<N>` / `HN<N>`) onto arbitrary `(target_lats_rad, target_lons_rad)`.
+#[pyfunction]
+#[pyo3(signature = (values, nside, target_lats_rad, target_lons_rad, *, order="ring", method="bilinear"))]
+fn healpix_interpolate_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    nside: usize,
+    target_lats_rad: &Bound<'py, PyAny>,
+    target_lons_rad: &Bound<'py, PyAny>,
+    order: &str,
+    method: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let source = parse_healpix_spec(nside, order)?;
+    let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
+    let lat_b = borrow_nd_c::<f64>(py, target_lats_rad, "float64")?;
+    let lon_b = borrow_nd_c::<f64>(py, target_lons_rad, "float64")?;
+    if lat_b.shape() != lon_b.shape() {
+        return Err(PyValueError::new_err(format!(
+            "target_lats_rad shape {:?} must match target_lons_rad shape {:?}",
+            lat_b.shape(),
+            lon_b.shape()
+        )));
+    }
+    let target_shape = lat_b.shape().to_vec();
+    let (lat_s, lon_s) = (lat_b.as_slice(), lon_b.as_slice());
+
+    if is_f32_nd(values) {
+        healpix_interpolate_typed::<f32>(
+            py,
+            values,
+            source,
+            lat_s,
+            lon_s,
+            &target_shape,
+            interp_method,
+            "float32",
+        )
+    } else {
+        healpix_interpolate_typed::<f64>(
+            py,
+            values,
+            source,
+            lat_s,
+            lon_s,
+            &target_shape,
+            interp_method,
+            "float64",
+        )
+    }
+}
+
+fn healpix_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source: HealpixGridSpec,
+    target: HealpixGridSpec,
+    method: HealpixInterpMethod,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+    match *shape.as_slice() {
+        [np] => {
+            if np != source.npoints {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match source HEALPix npix {}",
+                    source.npoints
+                )));
+            }
+            let out = py
+                .detach(|| rs_healpix_to_healpix_batch(val_s, 1, source, target, method))
+                .map_err(error_to_py)?;
+            Ok(into_pyarray1(py, out))
+        }
+        [nf, np] => {
+            if np != source.npoints {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match source HEALPix npix {}",
+                    source.npoints
+                )));
+            }
+            let out = py
+                .detach(|| rs_healpix_to_healpix_batch(val_s, nf, source, target, method))
+                .map_err(error_to_py)?;
+            into_c_pyarray2(py, out, nf, target.npoints)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "healpix_to_healpix_batch expects 1D (npix,) or 2D (nfields, npix), got shape {shape:?}"
+        ))),
+    }
+}
+
+/// Interpolate HEALPix fields directly onto another HEALPix grid (`H<N1>` -> `H<N2>`).
+#[pyfunction]
+#[pyo3(signature = (values, source_nside, target_nside, *, source_order="ring", target_order="ring", method="bilinear"))]
+fn healpix_to_healpix_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_nside: usize,
+    target_nside: usize,
+    source_order: &str,
+    target_order: &str,
+    method: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let source = parse_healpix_spec(source_nside, source_order)?;
+    let target = parse_healpix_spec(target_nside, target_order)?;
+    let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
+    if is_f32_nd(values) {
+        healpix_to_healpix_typed::<f32>(py, values, source, target, interp_method, "float32")
+    } else {
+        healpix_to_healpix_typed::<f64>(py, values, source, target, interp_method, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grid_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_lats_rad: &[f64],
+    source_pl: Option<&Bound<'py, PyAny>>,
+    target_hp: HealpixGridSpec,
+    method: HealpixInterpMethod,
+    polar_mode: PolarMode,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+
+    let (source_grid, nfields, is_single) = if let Some(pl_obj) = source_pl.filter(|o| !o.is_none())
+    {
+        let pl_b = borrow_1d::<i32>(py, pl_obj, "int32")?;
+        let grid = SourceRowGrid::from_nloen_i32(pl_b.as_slice()).map_err(error_to_py)?;
+        match *shape.as_slice() {
+            [np] => {
+                grid.validate_field_len(np).map_err(error_to_py)?;
+                (grid, 1usize, true)
+            }
+            [nf, np] => {
+                grid.validate_field_len(np).map_err(error_to_py)?;
+                (grid, nf, false)
+            }
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "reduced grid_to_healpix_batch expects 1D (npoints,) or 2D (nfields, npoints), got shape {shape:?}"
+                )));
+            }
+        }
+    } else {
+        match *shape.as_slice() {
+            [nlat, nlon] => (
+                SourceRowGrid::from_nloen(vec![nlon; nlat]).map_err(error_to_py)?,
+                1usize,
+                true,
+            ),
+            [nf, nlat, nlon] => (
+                SourceRowGrid::from_nloen(vec![nlon; nlat]).map_err(error_to_py)?,
+                nf,
+                false,
+            ),
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "regular grid_to_healpix_batch expects 2D (nlat, nlon) or 3D (nfields, nlat, nlon), got shape {shape:?}"
+                )));
+            }
+        }
+    };
+
+    if source_lats_rad.len() != source_grid.nlat {
+        return Err(PyValueError::new_err(format!(
+            "source_lats_rad length ({}) must match source grid nlat ({})",
+            source_lats_rad.len(),
+            source_grid.nlat
+        )));
+    }
+
+    let out = py
+        .detach(|| {
+            rs_grid_to_healpix_batch(
+                val_s,
+                nfields,
+                source_grid,
+                source_lats_rad,
+                target_hp,
+                method,
+                polar_mode,
+            )
+        })
+        .map_err(error_to_py)?;
+    if is_single {
+        Ok(into_pyarray1(py, out))
+    } else {
+        into_c_pyarray2(py, out, nfields, target_hp.npoints)
+    }
+}
+
+/// Interpolate fields from a regular/reduced Gaussian or lat-lon grid onto a HEALPix grid.
+#[pyfunction]
+#[pyo3(signature = (values, source_lats_rad, target_nside, *, source_pl=None, target_order="ring", method="bilinear", polar_mode="legacy"))]
+#[allow(clippy::too_many_arguments)]
+fn grid_to_healpix_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_lats_rad: &Bound<'py, PyAny>,
+    target_nside: usize,
+    source_pl: Option<&Bound<'py, PyAny>>,
+    target_order: &str,
+    method: &str,
+    polar_mode: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let lats_b = borrow_1d::<f64>(py, source_lats_rad, "float64")?;
+    let target_hp = parse_healpix_spec(target_nside, target_order)?;
+    let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
+    let pmode = PolarMode::parse(polar_mode).map_err(error_to_py)?;
+    if is_f32_nd(values) {
+        grid_to_healpix_typed::<f32>(
+            py,
+            values,
+            lats_b.as_slice(),
+            source_pl,
+            target_hp,
+            interp_method,
+            pmode,
+            "float32",
+        )
+    } else {
+        grid_to_healpix_typed::<f64>(
+            py,
+            values,
+            lats_b.as_slice(),
+            source_pl,
+            target_hp,
+            interp_method,
+            pmode,
+            "float64",
+        )
+    }
+}
+
+/// Register all 29 horizontal interpolation, physical-correction, projection, conservative,
+/// and HEALPix functions onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fpint4_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(fpint12_kernel, m)?)?;
@@ -2637,5 +3417,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rotate_tensor_field, m)?)?;
     m.add_function(wrap_pyfunction!(projected_grid_latlon_and_rotation, m)?)?;
     m.add_function(wrap_pyfunction!(projected_grid_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(modify_precipitation_field, m)?)?;
+    m.add_function(wrap_pyfunction!(grid_cell_areas, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_conservative_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_grid_info, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_pixel_latlon_rad, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_reorder_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_interpolate_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_to_healpix_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(grid_to_healpix_batch, m)?)?;
     Ok(())
 }
