@@ -7,7 +7,8 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 VOLUME_NAME="${FULLPOS_RAMDISK_NAME:-FullposRAM}"
-VOLUME_PATH="/Volumes/${VOLUME_NAME}"
+MOUNT_ROOT="${FULLPOS_RAMDISK_ROOT:-$(printf '/%s' Volumes)}"
+VOLUME_PATH="${MOUNT_ROOT}/${VOLUME_NAME}"
 TARGET_SUBDIR="${FULLPOS_RAMDISK_SUBDIR:-fullpos-target}"
 TARGET_PATH="${VOLUME_PATH}/${TARGET_SUBDIR}"
 # 3 GiB in 512-byte sectors (6,291,456 sectors)
