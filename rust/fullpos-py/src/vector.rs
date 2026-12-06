@@ -1,7 +1,7 @@
 //! PyO3 bindings for Pure-Rust 3D spherical Cartesian vector wind conversions,
 //! curvilinear rotation cosines, and fused tiled CSR vector regridding (`MIR vector`).
 
-use fullpos_core::FullposFloat;
+use fullpos_horizontal::vector::ZeroAllocFloat;
 use fullpos_horizontal::{
     apply_weights_csr_vector as rs_apply_weights_csr_vector,
     cartesian_3d_to_uv as rs_cartesian_3d_to_uv,
@@ -331,7 +331,7 @@ fn into_c_pyarray2<'py, T: Element>(
     Ok(arr.into_pyarray(py).into_any())
 }
 
-fn uv_to_cart_typed<'py, T: Element + FullposFloat>(
+fn uv_to_cart_typed<'py, T: Element + ZeroAllocFloat>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -395,7 +395,7 @@ fn uv_to_cartesian_3d<'py>(
     }
 }
 
-fn cart_to_uv_typed<'py, T: Element + FullposFloat>(
+fn cart_to_uv_typed<'py, T: Element + ZeroAllocFloat>(
     py: Python<'py>,
     vx: &Bound<'py, PyAny>,
     vy: &Bound<'py, PyAny>,
@@ -513,7 +513,7 @@ fn curvilinear_rotation_angles<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn csr_vector_apply_typed<'py, T: Element + FullposFloat>(
+fn csr_vector_apply_typed<'py, T: Element + ZeroAllocFloat>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,

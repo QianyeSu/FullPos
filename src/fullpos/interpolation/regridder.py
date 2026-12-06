@@ -207,6 +207,11 @@ class Regridder:
                 self.method = "conservative_2nd"
         self.method_kwargs = kwargs
         self._fpw: LoadedFpwWeights | None = None
+        self._vec_coord_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._vec_rot_cache: dict[
+            tuple[bool, bool],
+            tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None],
+        ] = {}
 
         is_spectral = (
             self.method == "linear"
@@ -336,6 +341,8 @@ class Regridder:
         obj.missing_value = None
         obj.method_kwargs = dict(loaded.method_kwargs)
         obj._fpw = loaded
+        obj._vec_coord_cache = None
+        obj._vec_rot_cache = {}
 
         if nonlinear is not None or missing_policy is not None:
             resolved_nl = resolve_optional_nonlinear_policy(
@@ -356,6 +363,10 @@ class Regridder:
 
     def close(self) -> None:
         """Close any open ``mmap`` handle backing this regridder."""
+        self._vec_coord_cache = None
+        rot_cache = getattr(self, "_vec_rot_cache", None)
+        if rot_cache is not None:
+            rot_cache.clear()
         if self._fpw is not None:
             self._fpw.close()
 
@@ -379,6 +390,8 @@ class Regridder:
                 "missing_value": self.missing_value,
             }
         state = self.__dict__.copy()
+        state.pop("_vec_coord_cache", None)
+        state.pop("_vec_rot_cache", None)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -397,6 +410,8 @@ class Regridder:
             self.missing_value = state.get("missing_value")
             return
         self.__dict__.update(state)
+        self._vec_coord_cache = None
+        self._vec_rot_cache = {}
 
     @property
     def source_shape(self) -> tuple[int, ...]:
@@ -995,6 +1010,43 @@ class Regridder:
             f"src_mask shape {mask_arr.shape} does not match source shape {expected_shape}"
         )
 
+    def _get_vector_latlon_rad(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cached = getattr(self, "_vec_coord_cache", None)
+        if cached is None:
+            src_lats_rad, src_lons_rad = _target_latlon_rad_1d(self.source_grid)
+            tgt_lats_rad, tgt_lons_rad = _target_latlon_rad_1d(self.target_grid)
+            cached = (src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad)
+            self._vec_coord_cache = cached
+        return cached
+
+    def _get_vector_rot_cos_sin(
+        self,
+        rotate_from_grid: bool,
+        rotate_to_grid: bool,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        key = (bool(rotate_from_grid), bool(rotate_to_grid))
+        if not key[0] and not key[1]:
+            return None, None, None, None
+        rot_cache = getattr(self, "_vec_rot_cache", None)
+        if rot_cache is None:
+            rot_cache = {}
+            self._vec_rot_cache = rot_cache
+        cached = rot_cache.get(key)
+        if cached is None:
+            from .vector import _grid_rotation_cos_sin_1d
+
+            src_ca, src_sa = (
+                _grid_rotation_cos_sin_1d(self.source_grid) if key[0] else (None, None)
+            )
+            tgt_ca, tgt_sa = (
+                _grid_rotation_cos_sin_1d(self.target_grid) if key[1] else (None, None)
+            )
+            cached = (src_ca, src_sa, tgt_ca, tgt_sa)
+            rot_cache[key] = cached
+        return cached
+
     def _apply_vector_numpy(
         self,
         u,
@@ -1006,11 +1058,7 @@ class Regridder:
         axis: int | tuple[int, ...] = -1,
         chunk_size: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        from .vector import (
-            _grid_rotation_cos_sin_1d,
-            _load_vector_fn,
-            _rotate_flat_pair,
-        )
+        from .vector import _load_vector_fn, _rotate_flat_pair
 
         u_arr = np.asarray(u)
         v_arr = np.asarray(v)
@@ -1047,13 +1095,9 @@ class Regridder:
             n_src=n_src,
         )
 
-        src_lats_rad, src_lons_rad = _target_latlon_rad_1d(self.source_grid)
-        tgt_lats_rad, tgt_lons_rad = _target_latlon_rad_1d(self.target_grid)
-        src_ca, src_sa = (
-            _grid_rotation_cos_sin_1d(self.source_grid) if rotate_from_grid else (None, None)
-        )
-        tgt_ca, tgt_sa = (
-            _grid_rotation_cos_sin_1d(self.target_grid) if rotate_to_grid else (None, None)
+        src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad = self._get_vector_latlon_rad()
+        src_ca, src_sa, tgt_ca, tgt_sa = self._get_vector_rot_cos_sin(
+            rotate_from_grid, rotate_to_grid
         )
 
         if self._is_csr_vector_supported():
@@ -1588,15 +1632,15 @@ def _target_latlon_rad_1d(
             _regular_longitudes_ro(grid.work_nlon), lon0=lon0, nextafter_lon=nextafter_lon
         )
         lons = np.deg2rad(lons_deg)
-        lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
-        return np.ascontiguousarray(lat2d.ravel()), np.ascontiguousarray(lon2d.ravel())
+        return np.repeat(lats, lons.size), np.tile(lons, lats.size)
     if isinstance(grid, RegularLatLonGrid):
         lats_deg, lons_deg = _regular_latlon_axes_ro(grid)
         lons_deg = _apply_lon_shift_and_nextafter_deg(
             lons_deg, lon0=lon0, nextafter_lon=nextafter_lon
         )
-        lat2d, lon2d = np.meshgrid(np.deg2rad(lats_deg), np.deg2rad(lons_deg), indexing="ij")
-        return np.ascontiguousarray(lat2d.ravel()), np.ascontiguousarray(lon2d.ravel())
+        return np.repeat(np.deg2rad(lats_deg), lons_deg.size), np.tile(
+            np.deg2rad(lons_deg), lats_deg.size
+        )
     if isinstance(grid, HealpixGrid):
         lats_rad, lons_rad = grid.latlon_rad()
         if lon0 != 0.0 or nextafter_lon:
