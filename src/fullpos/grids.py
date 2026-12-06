@@ -1725,3 +1725,19 @@ def is_unstructured_grid(grid: object) -> bool:
 def is_curvilinear_grid(grid: object) -> bool:
     """Return ``True`` when ``grid`` is a :class:`CurvilinearGrid`."""
     return isinstance(grid, CurvilinearGrid)
+
+
+_LAZY_AREA_EXPORTS: dict[str, tuple[str, str]] = {
+    "crop_area": (".area", "crop_area"),
+    "shift_longitude": (".area", "shift_longitude"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_AREA_EXPORTS.get(name)
+    if target is not None:
+        mod_rel, attr_name = target
+        value = getattr(import_module(mod_rel, __package__), attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

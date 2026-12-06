@@ -16,6 +16,7 @@
 //! - [`fe`]: Authentic ECMWF `MIR 1.30.2` `FiniteElement` unstructured triangle/quad & curvilinear `ORCA` regridding.
 //! - [`frame`]: ECMWF `MIR` `FrameFilter` boundary ring extraction, masking, and expansion (`frame=N`).
 
+pub mod area;
 pub mod conservative;
 pub mod conservative_2nd;
 pub mod fe;
@@ -38,6 +39,14 @@ pub mod weights;
 #[cfg(test)]
 mod tests;
 
+pub use area::{
+    crop_2d_bbox_batch, crop_indexed_1d_batch, crop_reduced_gaussian_batch, crop_regular_2d_batch,
+    materialize_reduced_gaussian_crop_coords, plan_2d_bbox_crop, plan_healpix_crop,
+    plan_indexed_1d_crop, plan_reduced_gaussian_crop, plan_reduced_subgrid_crop,
+    plan_regular_2d_crop, roll_regular_longitude_batch, shift_reduced_gaussian_longitude_batch,
+    wrap_lon_0_360, wrap_lon_from_west, wrap_longitudes_into, AreaBox, Bbox2DCropPlan,
+    ReducedGaussianCropPlan, ReducedGaussianCropRow, Regular2DCropPlan,
+};
 pub use conservative::{
     apply_conservative_batch, apply_conservative_batch_with_mode, apply_conservative_single,
     apply_conservative_single_with_mode, clear_conservative_caches, global_conservative_cache,

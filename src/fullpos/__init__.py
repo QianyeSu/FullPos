@@ -39,6 +39,7 @@ _OBJECT_EXPORTS = {
     "clip_physical_fields": ("fullpos.surface", "clip_physical_fields"),
     "conservative_interpolate": ("fullpos.interpolation", "conservative_interpolate"),
     "correct_surface_orography": ("fullpos.surface", "correct_surface_orography"),
+    "crop_area": ("fullpos.area", "crop_area"),
     "ctvtot": ("fullpos.vertical", "ctvtot"),
     "curvilinear_grid": ("fullpos.grids", "curvilinear_grid"),
     "diagnose_cape_cin": ("fullpos.vertical", "diagnose_cape_cin"),
@@ -157,6 +158,7 @@ _OBJECT_EXPORTS = {
     "schmidt_spectral_regrid": ("fullpos.schmidt", "schmidt_spectral_regrid"),
     "schmidt_spectral_regrid_vector": ("fullpos.schmidt", "schmidt_spectral_regrid_vector"),
     "schmidt_spectral_synthesis": ("fullpos.schmidt", "schmidt_spectral_synthesis"),
+    "shift_longitude": ("fullpos.area", "shift_longitude"),
     "spectral_filter": ("fullpos.filters", "spectral_filter"),
     "spectral_filter_fused": ("fullpos.filters", "spectral_filter_fused"),
     "spectral_fit": ("fullpos.spectral", "spectral_fit"),
@@ -185,6 +187,7 @@ _OBJECT_EXPORTS = {
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
     {
         "api",
+        "area",
         "diagnostics",
         "filters",
         "grids",
