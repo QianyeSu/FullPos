@@ -243,11 +243,9 @@ def environment_info() -> dict[str, str]:
 def load_spectral_fields(path: Path, *, max_levels: int) -> dict[str, np.ndarray]:
     dataset = xr.open_dataset(
         path,
-        engine="cfgrib",
+        engine="gribx",
         backend_kwargs={
             "filter_by_keys": {"shortName": ["t", "vo", "d"]},
-            "indexpath": "",
-            "read_keys": ["gridType", "J", "K", "M"],
         },
         decode_timedelta=False,
     )

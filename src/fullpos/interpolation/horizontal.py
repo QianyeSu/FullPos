@@ -23,7 +23,13 @@ from ..grids import (
     parse_grid,
     regular_longitudes,
 )
-from ..metadata import append_history, format_regrid_history, infer_source_grid
+from ..metadata import (
+    append_history,
+    clear_grid_grib_attrs,
+    format_regrid_history,
+    infer_source_grid,
+    update_target_grid_attrs,
+)
 from .conservative import conservative_interpolate, healpix_interpolate
 from .unstructured import dispatch_unstructured_method, is_unstructured_method
 from .kernels import (
@@ -754,7 +760,7 @@ def _horizontal_interpolate_dataset(
 ) -> xr.Dataset:
     selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
     xr = import_xarray()
-    out = xr.Dataset(attrs=dict(obj.attrs) if keep_attrs else {})
+    out = xr.Dataset(attrs=clear_grid_grib_attrs(obj.attrs) if keep_attrs else {})
     for name, data_array in obj.data_vars.items():
         if name not in selected:
             out[name] = data_array
@@ -1310,52 +1316,13 @@ def _output_attrs(
 ) -> dict:
     out = dict(attrs) if keep_attrs else {}
     if target_grid is None:
-        return out
-    if isinstance(target_grid, UnstructuredGrid):
-        out["GRIB_numberOfPoints"] = target_grid.npoints
-        out["fullpos_grid_kind"] = "unstructured"
-        out.pop("GRIB_gridType", None)
-        out.pop("GRIB_pl", None)
-        out.pop("GRIB_N", None)
-        target_label = target_grid.canonical_name
-    elif isinstance(target_grid, CurvilinearGrid):
-        out["GRIB_numberOfPoints"] = target_grid.npoints
-        out["fullpos_grid_kind"] = "curvilinear"
-        out.pop("GRIB_gridType", None)
-        out.pop("GRIB_pl", None)
-        out.pop("GRIB_N", None)
+        return clear_grid_grib_attrs(out)
+    out = update_target_grid_attrs(out, target_grid)
+    if isinstance(target_grid, (UnstructuredGrid, CurvilinearGrid)):
         target_label = target_grid.canonical_name
     elif isinstance(target_grid, ProjectedGrid):
-        out.update(target_grid.to_grib_attrs())
-        out.pop("GRIB_pl", None)
-        out.pop("GRIB_N", None)
         target_label = target_grid.display_name
-    elif isinstance(target_grid, RegularLatLonGrid):
-        lats = target_grid.lat_values()
-        lons = target_grid.lon_values()
-        out["GRIB_gridType"] = "regular_ll"
-        out["GRIB_numberOfPoints"] = target_grid.size
-        out["GRIB_iDirectionIncrementInDegrees"] = (
-            float(abs(lons[1] - lons[0])) if lons.size > 1 else 360.0
-        )
-        out["GRIB_jDirectionIncrementInDegrees"] = (
-            float(abs(lats[1] - lats[0])) if lats.size > 1 else 180.0
-        )
-        out.pop("GRIB_pl", None)
-        out.pop("GRIB_N", None)
-        target_label = target_grid
-    elif target_grid.is_reduced:
-        assert target_grid.pl is not None
-        out["GRIB_N"] = target_grid.n
-        out["GRIB_gridType"] = "reduced_gg"
-        out["GRIB_numberOfPoints"] = target_grid.size
-        out["GRIB_pl"] = np.asarray(target_grid.pl, dtype=np.int64)
-        target_label = target_grid
     else:
-        out["GRIB_N"] = target_grid.n
-        out["GRIB_gridType"] = "regular_gg"
-        out["GRIB_numberOfPoints"] = target_grid.size
-        out.pop("GRIB_pl", None)
         target_label = target_grid
     return append_history(
         out,

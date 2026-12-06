@@ -74,11 +74,9 @@ Basic xarray Regridding
 
    ds = xr.open_dataset(
        "<path-to-o320-model-level-grib>",
-       engine="cfgrib",
+       engine="gribx",
        backend_kwargs={
-           "indexpath": "",
            "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-           "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
        },
    )
 

@@ -74,17 +74,15 @@ def parse_args() -> argparse.Namespace:
 def _open_field(path: Path, short_name: str, type_of_level: str) -> xr.DataArray:
     if path.suffix.lower() in {".nc", ".nc4"}:
         return xr.open_dataset(path)[short_name]
-    read_keys = ["gridType", "N", "pl", "numberOfPoints", "packingType"]
+    backend_kwargs: dict[str, object] = {
+        "filter_by_keys": {"shortName": short_name, "typeOfLevel": type_of_level},
+    }
     if type_of_level == "hybrid":
-        read_keys.append("pv")
+        backend_kwargs["read_keys"] = ["pv"]
     return xr.open_dataset(
         path,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": short_name, "typeOfLevel": type_of_level},
-            "read_keys": read_keys,
-        },
+        engine="gribx",
+        backend_kwargs=backend_kwargs,
     )[short_name]
 
 

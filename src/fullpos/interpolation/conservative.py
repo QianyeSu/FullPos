@@ -16,12 +16,18 @@ from ..grids import (
     gaussian_latitudes,
     grid_latitudes,
     grid_longitudes,
-    is_healpix_grid,
     parse_grid,
     parse_healpix_grid,
     regular_longitudes,
 )
-from ..metadata import append_history, format_regrid_history, infer_source_grid, preserve_source_grid_attrs
+from ..metadata import (
+    append_history,
+    clear_grid_grib_attrs,
+    format_regrid_history,
+    infer_source_grid,
+    preserve_source_grid_attrs,
+    update_target_grid_attrs,
+)
 from ..native import add_native_runtime_dir
 
 
@@ -277,9 +283,6 @@ def _wrap_da_target(
         coords["values"] = np.arange(target_grid.npoints)
         coords["latitude"] = ("values", target_grid.lat_values())
         coords["longitude"] = ("values", target_grid.lon_values())
-        attrs.update(target_grid.to_grib_attrs())
-        attrs.pop("GRIB_pl", None)
-        attrs.pop("GRIB_N", None)
     elif isinstance(target_grid, GaussianGrid) and target_grid.is_reduced:
         dims = tuple(leading_dims) + ("values",)
         assert target_grid.pl is not None
@@ -288,38 +291,18 @@ def _wrap_da_target(
         coords["values"] = np.arange(target_grid.size)
         coords["latitude"] = ("values", lats)
         coords["longitude"] = ("values", lons)
-        attrs["GRIB_gridType"] = "reduced_gg"
-        attrs["GRIB_N"] = target_grid.n
-        attrs["GRIB_numberOfPoints"] = target_grid.size
-        attrs["GRIB_pl"] = np.asarray(target_grid.pl, dtype=np.int64)
-        attrs.pop("GRIB_Nside", None)
-        attrs.pop("GRIB_orderingConvention", None)
     elif isinstance(target_grid, ProjectedGrid):
         dims = tuple(leading_dims) + ("y", "x")
         coords["y"] = target_grid.y_values()
         coords["x"] = target_grid.x_values()
         coords["latitude"] = (("y", "x"), target_grid.lat_values())
         coords["longitude"] = (("y", "x"), target_grid.lon_values())
-        attrs.update(target_grid.to_grib_attrs())
     else:
         dims = tuple(leading_dims) + ("latitude", "longitude")
         coords["latitude"] = grid_latitudes(target_grid)
         coords["longitude"] = grid_longitudes(target_grid)
-        if isinstance(target_grid, RegularLatLonGrid):
-            attrs["GRIB_gridType"] = "regular_ll"
-            attrs["GRIB_numberOfPoints"] = target_grid.size
-            attrs.pop("GRIB_pl", None)
-            attrs.pop("GRIB_N", None)
-            attrs.pop("GRIB_Nside", None)
-            attrs.pop("GRIB_orderingConvention", None)
-        elif isinstance(target_grid, GaussianGrid):
-            attrs["GRIB_gridType"] = "regular_gg"
-            attrs["GRIB_N"] = target_grid.n
-            attrs["GRIB_numberOfPoints"] = target_grid.size
-            attrs.pop("GRIB_pl", None)
-            attrs.pop("GRIB_Nside", None)
-            attrs.pop("GRIB_orderingConvention", None)
 
+    attrs = update_target_grid_attrs(attrs, target_grid)
     attrs["fullpos_regrid_method"] = method
     attrs = append_history(
         attrs,
@@ -378,7 +361,7 @@ def conservative_interpolate(
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
         for name in selected:
             da = values[name]
             try:
@@ -555,7 +538,7 @@ def healpix_interpolate(
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
         for name in selected:
             da = values[name]
             try:
@@ -738,7 +721,7 @@ def healpix_interpolate(
             dims=tuple(leading_dims) + tgt_dims,
             coords=coords,
             name=values.name,
-            attrs=dict(values.attrs) if keep_attrs else {},
+            attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {},
         )
 
     src_shape = _grid_horiz_shape(src_parsed)

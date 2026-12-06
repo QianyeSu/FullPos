@@ -19,7 +19,13 @@ from ..grids import (
     parse_grid,
     parse_regular_latlon_grid,
 )
-from ..metadata import append_history, format_regrid_history, infer_source_grid, resolve_source_grid
+from ..metadata import (
+    append_history,
+    clear_grid_grib_attrs,
+    format_regrid_history,
+    infer_source_grid,
+    resolve_source_grid,
+)
 from ..surface import masked_regrid_values
 from .conservative import conservative_interpolate, healpix_interpolate
 from .horizontal import horizontal_interpolate
@@ -257,7 +263,7 @@ def regrid(
         missing = [name for name in selected if name not in obj.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=dict(obj.attrs))
+        out = xr.Dataset(attrs=clear_grid_grib_attrs(obj.attrs))
         _copy_safe_coords(obj, out)
         for name in selected:
             data_array = obj[name]
@@ -876,8 +882,9 @@ def _finalize_regular_latlon_output(
 ):
     if is_dataset(out):
         out = _assign_regular_latlon_dims(out, latitudes=latitudes, longitudes=longitudes)
-        attrs = dict(out.attrs) if keep_attrs else {}
-        attrs.update(_regular_ll_attrs(latitudes=latitudes, longitudes=longitudes))
+        ll_attrs = _regular_ll_attrs(latitudes=latitudes, longitudes=longitudes)
+        attrs = clear_grid_grib_attrs(out.attrs) if keep_attrs else {}
+        attrs.update(ll_attrs)
         if keep_attrs:
             attrs = append_history(
                 attrs,
@@ -890,12 +897,12 @@ def _finalize_regular_latlon_output(
         out.attrs = attrs
         for name in out.data_vars:
             if {"latitude", "longitude"}.issubset(out[name].dims):
-                out[name].attrs.update(
-                    _regular_ll_attrs(latitudes=latitudes, longitudes=longitudes)
-                )
+                var_attrs = clear_grid_grib_attrs(out[name].attrs) if keep_attrs else {}
+                var_attrs.update(ll_attrs)
+                out[name].attrs = var_attrs
         return out
     out = _assign_regular_latlon_dims(out, latitudes=latitudes, longitudes=longitudes)
-    attrs = dict(out.attrs) if keep_attrs else {}
+    attrs = clear_grid_grib_attrs(out.attrs) if keep_attrs else {}
     attrs.update(_regular_ll_attrs(latitudes=latitudes, longitudes=longitudes))
     if keep_attrs:
         attrs = append_history(
@@ -921,6 +928,14 @@ def _regular_ll_attrs(*, latitudes: np.ndarray, longitudes: np.ndarray) -> dict:
     return {
         "GRIB_gridType": "regular_ll",
         "GRIB_numberOfPoints": int(latitudes.size * longitudes.size),
+        "GRIB_Ni": int(longitudes.size),
+        "GRIB_Nj": int(latitudes.size),
+        "GRIB_Nx": int(longitudes.size),
+        "GRIB_Ny": int(latitudes.size),
+        "GRIB_latitudeOfFirstGridPointInDegrees": float(latitudes[0]),
+        "GRIB_latitudeOfLastGridPointInDegrees": float(latitudes[-1]),
+        "GRIB_longitudeOfFirstGridPointInDegrees": float(longitudes[0]),
+        "GRIB_longitudeOfLastGridPointInDegrees": float(longitudes[-1]),
         "GRIB_iDirectionIncrementInDegrees": (
             float(abs(longitudes[1] - longitudes[0]))
             if longitudes.size > 1
@@ -931,6 +946,8 @@ def _regular_ll_attrs(*, latitudes: np.ndarray, longitudes: np.ndarray) -> dict:
             if latitudes.size > 1
             else 180.0
         ),
+        "GRIB_iScansNegatively": 1 if (longitudes.size > 1 and longitudes[-1] < longitudes[0]) else 0,
+        "GRIB_jScansPositively": 1 if (latitudes.size > 1 and latitudes[-1] > latitudes[0]) else 0,
     }
 
 

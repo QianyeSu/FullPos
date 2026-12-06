@@ -45,18 +45,16 @@ def _process_variable(args: argparse.Namespace, variable: str) -> dict:
     open_start = perf_counter()
     ds = xr.open_dataset(
         args.path,
-        engine="cfgrib",
+        engine="gribx",
         backend_kwargs={
-            "indexpath": "",
             "filter_by_keys": {
                 "shortName": variable,
                 "typeOfLevel": args.type_of_level,
             },
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
         },
     )
     if variable not in ds:
-        raise KeyError(f"{variable!r} not found after cfgrib open; data_vars={list(ds.data_vars)}")
+        raise KeyError(f"{variable!r} not found after gribx open; data_vars={list(ds.data_vars)}")
     obj = ds[variable]
     if args.time_index is not None and "time" in obj.dims:
         obj = obj.isel(time=args.time_index)

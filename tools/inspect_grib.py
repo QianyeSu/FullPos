@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import eccodes
+import gribx
 import numpy as np
 
 
@@ -13,50 +13,27 @@ DEFAULT_PATH = Path(
 
 
 def inspect(path: Path = DEFAULT_PATH) -> None:
-    keys = [
-        "shortName",
-        "typeOfLevel",
-        "level",
-        "dataDate",
-        "dataTime",
-        "gridType",
-        "N",
-        "Ny",
-        "numberOfPoints",
-        "packingType",
-    ]
+    index = gribx.GribIndex.open(str(path))
+    rows = index.metadata()
     groups: Counter[tuple[object, ...]] = Counter()
     levels: defaultdict[tuple[object, object], set[object]] = defaultdict(set)
     first_pl = None
-    count = 0
 
-    with path.open("rb") as handle:
-        while True:
-            gid = eccodes.codes_grib_new_from_file(handle)
-            if gid is None:
-                break
-            count += 1
-            row = {}
-            for key in keys:
-                try:
-                    row[key] = eccodes.codes_get(gid, key)
-                except Exception:
-                    row[key] = None
-            groups[
-                (
-                    row["shortName"],
-                    row["typeOfLevel"],
-                    row["gridType"],
-                    row["packingType"],
-                )
-            ] += 1
-            levels[(row["shortName"], row["typeOfLevel"])].add(row["level"])
-            if first_pl is None:
-                first_pl = np.asarray(eccodes.codes_get_array(gid, "pl"), dtype=np.int64)
-            eccodes.codes_release(gid)
+    for row in rows:
+        groups[
+            (
+                row.get("shortName"),
+                row.get("typeOfLevel"),
+                row.get("gridType"),
+                row.get("packingType"),
+            )
+        ] += 1
+        levels[(row.get("shortName"), row.get("typeOfLevel"))].add(row.get("level"))
+        if first_pl is None and row.get("pl") is not None:
+            first_pl = np.asarray(row["pl"], dtype=np.int64)
 
     print(f"path: {path}")
-    print(f"messages: {count}")
+    print(f"messages: {len(rows)}")
     print("groups:")
     for key, value in groups.most_common():
         print(f"  {value}: {key}")

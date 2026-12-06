@@ -140,11 +140,9 @@ def environment_info() -> dict[str, str]:
 def load_q(path: Path, *, max_levels: int) -> xr.DataArray:
     ds = xr.open_dataset(
         path,
-        engine="cfgrib",
+        engine="gribx",
         backend_kwargs={
             "filter_by_keys": {"shortName": "q"},
-            "indexpath": "",
-            "read_keys": ["gridType", "pl", "J", "K", "M"],
         },
         decode_timedelta=False,
     )
