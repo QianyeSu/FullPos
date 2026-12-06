@@ -29,6 +29,7 @@ pub mod plan;
 pub mod projection;
 pub mod spatial;
 pub mod suhow;
+pub mod vector;
 pub mod voronoi;
 pub mod weights;
 
@@ -112,6 +113,9 @@ pub use suhow::{
     suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1, suhox1_for_grid,
     InterpolationMethod, MonotonicMode, PolarMode, SourceRowGrid, Suhow1Raw, Suhow1Weights,
     Suhow2Raw, Suhow2Weights, Suhox1Halo,
+};
+pub use vector::{
+    apply_weights_csr_vector, cartesian_3d_to_uv, curvilinear_rotation_angles, uv_to_cartesian_3d,
 };
 pub use voronoi::{
     apply_voronoi_batch, apply_voronoi_batch_with_mode, apply_voronoi_single,

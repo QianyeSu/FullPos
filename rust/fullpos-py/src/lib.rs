@@ -12,6 +12,7 @@ mod lam_ezone;
 mod nabla;
 mod ocean;
 mod spectral;
+mod vector;
 mod vertical;
 
 use fullpos_core::FullposError;
@@ -76,6 +77,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     nabla::register(m)?;
     ocean::register(m)?;
     spectral::register(m)?;
+    vector::register(m)?;
     vertical::register(m)?;
     Ok(())
 }

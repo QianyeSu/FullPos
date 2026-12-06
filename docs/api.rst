@@ -32,6 +32,10 @@ Common imports:
        lam_crop_ci_domain,
        lam_next_fft_size,
        horizontal_interpolate,
+       regrid_vector,
+       vector_interpolate,
+       uv_to_cartesian_3d,
+       cartesian_3d_to_uv,
        land_sea_mask_to_grid,
        masked_surface_interpolate,
        nabla_gradient,
@@ -92,6 +96,9 @@ Horizontal Interpolation
 ------------------------
 
 .. automodule:: fullpos.interpolation.horizontal
+   :members:
+
+.. automodule:: fullpos.interpolation.vector
    :members:
 
 Differential Operators
