@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -1748,8 +1748,8 @@
       </button>
 
       <div class="seg-group" role="group" aria-label="Language switcher">
-        <button type="button" id="lang-zh" class="seg-btn hud-label is-active" data-lang="zh">中文</button>
-        <button type="button" id="lang-en" class="seg-btn hud-label" data-lang="en">EN</button>
+        <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+        <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
       </div>
 
       <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="切换明暗主题 / Toggle Theme">
@@ -2598,19 +2598,19 @@
       // ===================== ZONE 4: Differential Operators & Ocean / ERA6 =====================
       {
         id: 'op_nabla', zone: 'z4', r: 0, c: 0, span: 2,
-        status: 'in_progress', origin: 'mir', issues: [11], prs: [],
-        titleZh: 'MIR NablaFilter 球面有限体积微分算子 (grad / div / curl / laplacian · #11 开发中)',
-        titleEn: 'MIR NablaFilter Spherical FVM Differential Operators (#11)',
-        shortTag: 'nabla_gradient · nabla_divergence · nabla_curl · nabla_laplacian · F/O/N/LL/H/ORCA/Projected · WIP',
-        whatZh: '正在并行开发中！谱微分只能算全球无缺失场；面对带海岸线掩码的海洋曲线网格 (ORCA)、HEALPix、区域投影网格 (ProjectedGrid) 及非结构化三角网格，纯 Rust 球面有限体积 (FVM) Nabla 算子直接在格点空间算出高精度梯度、散度、旋度与拉普拉斯！',
-        whatEn: 'Actively in progress (#11)! Pure-Rust spherical finite-volume differential operators (grad, div, curl, laplacian) working directly in gridpoint space over masked ocean ORCA, HEALPix, ProjectedGrid, RGG, LL, and unstructured meshes.',
-        mathZh: '基于对偶控制体边积分 Gauss–Green 散度定理（∮_∂V f·n ds / A_V），精准处理海陆掩码边界与极点缺失开关（nabla_poles_missing_values 对标 MIR/Atlas）。',
-        mathEn: 'Dual-cell control-volume Gauss–Green flux integration (∮_∂V f·n ds / A_V) with coastal NaN/mask boundary handling and configurable polar missing treatment matching MIR/Atlas.',
+        status: 'implemented', origin: 'mir', issues: [11], prs: [34],
+        titleZh: 'MIR NablaFilter 球面有限体积微分算子 (grad / div / curl / laplacian)',
+        titleEn: 'MIR NablaFilter Spherical FVM Differential Operators',
+        shortTag: 'nabla_gradient · nabla_divergence · nabla_curl · nabla_laplacian · F/O/N/LL/H/ORCA/Projected',
+        whatZh: '已原生落地！谱微分只能算全球无缺失场；面对带海岸线掩码的海洋曲线网格 (ORCA)、HEALPix、4 类区域投影网格 (ProjectedGrid) 及非结构化三角/四边形网格，纯 Rust 球面有限体积 (FVM) Nabla 算子直接在格点空间实现零泄漏、二阶精度的梯度、散度、旋度与拉普拉斯计算。',
+        whatEn: 'Shipped in pure Rust (PR #34, Closes #11)! Spherical finite-volume differential operators (grad, div, curl, laplacian) working directly in gridpoint space over masked ocean ORCA, HEALPix, all 4 ProjectedGrid families, RGG, LL, and unstructured meshes with O(h^2) accuracy and zero-bleed coastal masks.',
+        mathZh: '基于对偶控制体边积分 Gauss–Green 散度定理（∮_∂V f·n ds / A_V），精准处理海陆掩码边界与极点缺失开关（poles_missing_values 对标 MIR/Atlas）。',
+        mathEn: 'Dual-cell control-volume Gauss–Green flux integration (∮_∂V f·n ds / A_V) with zero-bleed coastal NaN/mask boundary handling and configurable polar missing treatment matching MIR/Atlas.',
         upstream: 'ecmwf/mir src/mir/action/filter/NablaFilter{,FVMT}.cc, ecmwf/atlas FVM Nabla',
-        rust: 'rust/fullpos-horizontal/src/nabla.rs (in_progress #11)',
-        api: 'nabla_gradient, nabla_divergence, nabla_curl, nabla_laplacian (#11)',
-        code: '# In-progress API (#11)\ndtdx, dtdy = nabla_gradient(sst_orca, orca_grid)\ndiv = nabla_divergence(u_h128, v_h128, "H128")\ncurl = nabla_curl(u_proj, v_proj, lambert_grid)',
-        keywords: 'NablaFilter nabla gradient divergence curl laplacian FVM Atlas finite-volume #11 WIP'
+        rust: 'rust/fullpos-horizontal/src/nabla.rs + rust/fullpos-py/src/nabla.rs',
+        api: 'nabla_gradient, nabla_divergence, nabla_curl, nabla_laplacian (src/fullpos/operators.py)',
+        code: 'from fullpos import nabla_gradient, nabla_divergence, nabla_curl, nabla_laplacian\ndtdx, dtdy = nabla_gradient(sst_orca, grid=orca_grid)\ndiv = nabla_divergence(u_h64, v_h64, grid="H64")\ncurl = nabla_curl(u_proj, v_proj, grid=lambert_grid)',
+        keywords: 'NablaFilter nabla gradient divergence curl laplacian FVM Atlas finite-volume #11 #34'
       },
       {
         id: 'ocean_arakawa_c', zone: 'z4', r: 1, c: 0, span: 1,
@@ -3003,7 +3003,7 @@
     var WORLD_H = 1136;
 
     var state = {
-      lang: 'zh',
+      lang: 'en',
       theme: document.documentElement.getAttribute('data-theme') || 'light',
       view: 'map',
       statusFilter: 'all',
@@ -4204,8 +4204,9 @@
     }
 
     function applyLanguage(lang) {
-      state.lang = lang === 'en' ? 'en' : 'zh';
+      state.lang = lang === 'zh' ? 'zh' : 'en';
       document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+      try { localStorage.setItem('fullpos-atlas-lang', state.lang); } catch (e) {}
 
       var nodes = document.querySelectorAll('[data-i18n]');
       for (var i = 0; i < nodes.length; i++) {
@@ -4238,7 +4239,12 @@
     function init() {
       applyTheme(state.theme);
       renderConduits();
-      applyLanguage('zh');
+      var savedLang = 'en';
+      try {
+        var stored = localStorage.getItem('fullpos-atlas-lang');
+        if (stored === 'zh' || stored === 'en') savedLang = stored;
+      } catch (e) {}
+      applyLanguage(savedLang);
       bindCanvasEvents();
       fitToViewport(false);
 
