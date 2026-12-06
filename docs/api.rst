@@ -44,6 +44,8 @@ Common imports:
        horizontal_interpolate,
        crop_area,
        shift_longitude,
+       conservative_interpolate,
+       gridbox_statistics,
        regrid_vector,
        vector_interpolate,
        uv_to_cartesian_3d,
@@ -119,6 +121,12 @@ Horizontal Interpolation
 ------------------------
 
 .. automodule:: fullpos.interpolation.horizontal
+   :members:
+
+.. automodule:: fullpos.interpolation.conservative
+   :members:
+
+.. automodule:: fullpos.interpolation.gridbox_stats
    :members:
 
 .. automodule:: fullpos.interpolation.vector

@@ -190,11 +190,18 @@ class Regridder:
         self.polar_mode = polar_mode
         self.missing_value = missing_value
         kwargs = dict(method_kwargs)
+        raw_method_norm = str(method).strip().lower().replace("-", "_")
         self.method, implied_mono = _normalize_method(
             method,
             source_grid=self.source_grid,
             target_grid=self.target_grid,
         )
+        if (
+            raw_method_norm in {"gridbox_statistics", "gridbox_stats"}
+            and kwargs.get("stat") is None
+            and kwargs.get("quantile") is None
+        ):
+            kwargs["stat"] = "mean"
         if implied_mono:
             kwargs.setdefault("shape_preserving", True)
         if "monotonic" in kwargs:
@@ -979,6 +986,14 @@ class Regridder:
             return False
         if self.method == "conservative" and int(self.method_kwargs.get("order", 1)) == 2:
             return False
+        if self.method == "conservative" and (
+            self.method_kwargs.get("stat") is not None
+            or self.method_kwargs.get("quantile") is not None
+        ):
+            stat = self.method_kwargs.get("stat")
+            norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
+            if norm_stat not in {"weighted_mean", "weighted", "area_mean", "gridbox_average"}:
+                return False
         if self.method == "voronoi":
             stat = self.method_kwargs.get("stat")
             norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
@@ -1552,6 +1567,8 @@ def _normalize_method(
         "masked_average": "average",
         "gridbox": "conservative",
         "area_weighted": "conservative",
+        "gridbox_statistics": "conservative",
+        "gridbox_stats": "conservative",
         "conservative2": "conservative_2nd",
         "conservative2nd": "conservative_2nd",
         "gridbox_2nd": "conservative_2nd",
@@ -1720,7 +1737,19 @@ def _extract_csr_for_regridder(
     if method == "conservative":
         from .conservative import grid_to_conservative_spec
 
-        bad_kw = {k for k in kw if k not in {"order", "limiter"}}
+        stat = kw.get("stat")
+        if stat is not None or kw.get("quantile") is not None:
+            norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
+            if norm_stat not in {"weighted_mean", "weighted", "area_mean", "gridbox_average"}:
+                raise ValueError(
+                    f"conservative stat={stat!r} is a non-linear reduction and has no static CSR weight matrix; "
+                    "use stat='weighted_mean' (or omit stat) for CSR extraction and .fpw persistence"
+                )
+        bad_kw = {
+            k
+            for k in kw
+            if k not in {"order", "limiter", "stat", "quantile", "weighted_quantile", "disambiguate_max"}
+        }
         if bad_kw:
             raise TypeError(f"unexpected kwargs for conservative CSR extraction: {sorted(bad_kw)}")
         src_spec = grid_to_conservative_spec(src)

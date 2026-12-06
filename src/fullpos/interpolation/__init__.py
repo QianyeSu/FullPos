@@ -24,6 +24,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "fpint12_kernel": (".kernels", "fpint12_kernel"),
     "fpnear_kernel": (".kernels", "fpnear_kernel"),
     "grid_cell_areas": (".conservative", "grid_cell_areas"),
+    "gridbox_statistics": (".gridbox_stats", "gridbox_statistics"),
     "healpix_interpolate": (".conservative", "healpix_interpolate"),
     "healpix_reorder": (".conservative", "healpix_reorder"),
     "horizontal_halo_kernel": (".kernels", "horizontal_halo_kernel"),
@@ -73,6 +74,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
     {
         "api",
         "conservative",
+        "gridbox_stats",
         "horizontal",
         "kernels",
         "regridder",

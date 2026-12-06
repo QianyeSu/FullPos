@@ -2731,7 +2731,7 @@ fn lats_match_gaussian(lats: &[f64], gauss_desc: &[f64]) -> bool {
     }
 }
 
-fn parse_conservative_grid<'py>(
+pub(crate) fn parse_conservative_grid<'py>(
     py: Python<'py>,
     grid_obj: &Bound<'py, PyAny>,
 ) -> PyResult<ConservativeGrid> {

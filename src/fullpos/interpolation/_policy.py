@@ -19,6 +19,7 @@ _NONLINEAR_ALIASES: dict[str, str] = {
     "missing_if_heaviest": "missing_if_heaviest_missing",
     "missing_if_heaviest_missing": "missing_if_heaviest_missing",
     "heaviest": "heaviest",
+    "strict": "missing_if_any_missing",
 }
 
 SPECTRAL_MISSING_POLICIES: frozenset[str] = frozenset({"error", "ignore", "mask"})
