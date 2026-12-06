@@ -1,0 +1,1700 @@
+"""General atmospheric vertical column integrals (TCWV, IVT, DSE/MSE/KE)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from ..metadata import append_history
+from ..native import add_native_runtime_dir
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+_NATIVE_FN_CACHE: dict[str, Any] = {}
+
+_VERTICAL_DIM_CANDIDATES = (
+    "hybrid",
+    "model_level",
+    "ml",
+    "level",
+    "pressure",
+    "plev",
+    "isobaricInPa",
+    "isobaricInhPa",
+)
+
+_PRESSURE_DIM_NAMES = frozenset({"pressure", "plev", "isobaricInPa", "isobaricInhPa"})
+_HYBRID_DIM_NAMES = frozenset({"hybrid", "model_level", "ml", "level"})
+_HPA_UNITS = frozenset({"hpa", "mb", "millibar", "millibars", "hectopascal", "hectopascals"})
+_STALE_VERTICAL_ATTRS = frozenset(
+    {
+        "GRIB_pv",
+        "GRIB_NV",
+        "GRIB_typeOfLevel",
+        "GRIB_shortName",
+        "GRIB_paramId",
+        "GRIB_units",
+        "GRIB_cfName",
+        "GRIB_cfVarName",
+        "GRIB_name",
+        "standard_name",
+        "long_name",
+        "units",
+    }
+)
+
+
+def _native_col_fn(name: str):
+    cached = _NATIVE_FN_CACHE.get(name)
+    if cached is not None:
+        return cached
+    add_native_runtime_dir()
+    from .. import _vertical_native
+
+    fn = getattr(_vertical_native, name, None)
+    if fn is None:
+        from .. import _fullpos_rs
+
+        fn = getattr(_fullpos_rs, name)
+    _NATIVE_FN_CACHE[name] = fn
+    return fn
+
+
+def _prod(dims: tuple[int, ...]) -> int:
+    out = 1
+    for d in dims:
+        out *= d
+    return out
+
+
+def _view_nd_strided_3d(
+    arr: np.ndarray,
+    axis: int,
+    work_dtype: np.dtype,
+) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...], int]:
+    """Zero-copy 3D `(n_outer, nlev, n_inner)` C-contiguous view for any vertical axis."""
+    ndim = arr.ndim
+    if ndim == 0:
+        raise ValueError("input array must be at least 1D")
+    norm_axis = axis + ndim if axis < 0 else axis
+    if norm_axis < 0 or norm_axis >= ndim:
+        raise ValueError(f"axis {axis} is out of bounds for array of dimension {ndim}")
+    outer_shape = arr.shape[:norm_axis]
+    nlev = arr.shape[norm_axis]
+    inner_shape = arr.shape[norm_axis + 1 :]
+    n_outer = _prod(outer_shape)
+    n_inner = _prod(inner_shape)
+    contig = (
+        arr
+        if (arr.dtype == work_dtype and arr.flags.c_contiguous)
+        else np.ascontiguousarray(arr, dtype=work_dtype)
+    )
+    return contig.reshape((n_outer, nlev, n_inner)), outer_shape, inner_shape, norm_axis
+
+
+def _reshape_collapsed(
+    out_arr: np.ndarray,
+    outer_shape: tuple[int, ...],
+    inner_shape: tuple[int, ...],
+) -> np.ndarray:
+    return np.asarray(out_arr).reshape(outer_shape + inner_shape)
+
+
+def _parse_hybrid_coeffs(source) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(source, tuple) and len(source) == 2:
+        ak = np.asarray(source[0], dtype=np.float64).reshape(-1)
+        bk = np.asarray(source[1], dtype=np.float64).reshape(-1)
+    elif is_dataset(source):
+        if "hyai" in source and "hybi" in source:
+            ak = np.asarray(source["hyai"].values, dtype=np.float64).reshape(-1)
+            bk = np.asarray(source["hybi"].values, dtype=np.float64).reshape(-1)
+        elif "a" in source and "b" in source:
+            ak = np.asarray(source["a"].values, dtype=np.float64).reshape(-1)
+            bk = np.asarray(source["b"].values, dtype=np.float64).reshape(-1)
+        else:
+            raise ValueError("hybrid_coefficients Dataset must contain hyai/hybi or a/b variables")
+    elif isinstance(source, (str, Path)):
+        xr = import_xarray()
+        with xr.open_dataset(Path(source)) as ds:
+            return _parse_hybrid_coeffs(ds)
+    else:
+        raise TypeError(
+            "hybrid_coefficients must be a (ak, bk) tuple, xarray.Dataset, or NetCDF/GRIB path"
+        )
+    if ak.shape != bk.shape or ak.size < 2:
+        raise ValueError(
+            f"hybrid coefficients must have matching lengths >= 2, got {ak.size} and {bk.size}"
+        )
+    return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(bk, dtype=np.float64)
+
+
+def _coefficients_from_grib_pv(pv) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.asarray(pv, dtype=np.float64).reshape(-1)
+    if arr.size == 0 or arr.size % 2 != 0:
+        raise ValueError("GRIB_pv must contain an even number of A/B half-level coefficients")
+    half = arr.size // 2
+    return np.ascontiguousarray(arr[:half], dtype=np.float64), np.ascontiguousarray(
+        arr[half:], dtype=np.float64
+    )
+
+
+def _select_hybrid_subset(
+    obj: xr.DataArray,
+    *,
+    vertical_dim: str,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    expected_half: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if ak.size == expected_half and bk.size == expected_half:
+        return ak, bk
+    if ak.size != bk.size or vertical_dim not in obj.coords:
+        return ak, bk
+    coord = np.asarray(obj.coords[vertical_dim].values)
+    if coord.size + 1 != expected_half:
+        return ak, bk
+    try:
+        levels = coord.astype(np.int64)
+    except (TypeError, ValueError):
+        return ak, bk
+    if not np.allclose(coord, levels):
+        return ak, bk
+    if levels.size == 0 or not np.array_equal(
+        np.diff(levels), np.ones(levels.size - 1, dtype=np.int64)
+    ):
+        return ak, bk
+    candidates = []
+    if levels.min() >= 1:
+        candidates.append((int(levels.min()) - 1, int(levels.max()) + 1))
+    if levels.min() >= 0:
+        candidates.append((int(levels.min()), int(levels.max()) + 2))
+    for start, stop in candidates:
+        if start >= 0 and stop <= ak.size and stop - start == expected_half:
+            return ak[start:stop].copy(), bk[start:stop].copy()
+    return ak, bk
+
+
+def _prepare_numpy_surface_field(
+    val,
+    other_shape: tuple[int, ...],
+    ncol: int,
+    name: str,
+) -> np.ndarray | float | None:
+    if val is None:
+        return None
+    if np.ndim(val) == 0:
+        if name == "surface_pressure":
+            return np.full((ncol,), float(val), dtype=np.float64)
+        return float(val)
+    arr = np.asarray(val, dtype=np.float64)
+    if not other_shape:
+        if arr.size != 1:
+            raise ValueError(
+                f"{name} must be scalar or size-1 for 1D column input, got shape {arr.shape}"
+            )
+        return np.ascontiguousarray(arr.reshape((1,)), dtype=np.float64)
+    if arr.shape != other_shape:
+        raise ValueError(f"{name} shape {arr.shape} must match non-vertical shape {other_shape}")
+    return np.ascontiguousarray(arr, dtype=np.float64).reshape((ncol,))
+
+
+def _prepare_numpy_pressure(
+    p,
+    *,
+    outer_shape: tuple[int, ...],
+    inner_shape: tuple[int, ...],
+    norm_axis: int,
+    expected_n: int,
+    name: str,
+) -> np.ndarray:
+    arr = np.asarray(p)
+    p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    other_shape = outer_shape + inner_shape
+    if arr.ndim == 1:
+        if arr.size != expected_n:
+            raise ValueError(f"{name} length {arr.size} must equal {expected_n}")
+        return (
+            arr
+            if (arr.dtype == p_dtype and arr.flags.c_contiguous)
+            else np.ascontiguousarray(arr, dtype=p_dtype)
+        )
+    if arr.ndim != len(other_shape) + 1:
+        raise ValueError(
+            f"{name} must be 1D or have the same ndim ({len(other_shape) + 1}) as values, got {arr.ndim}D"
+        )
+    p_other = tuple(s for i, s in enumerate(arr.shape) if i != norm_axis)
+    if p_other != other_shape:
+        raise ValueError(
+            f"{name} non-vertical shape {p_other} must match values non-vertical shape {other_shape}"
+        )
+    if arr.shape[norm_axis] != expected_n:
+        raise ValueError(
+            f"{name} axis {norm_axis} size {arr.shape[norm_axis]} must equal {expected_n}"
+        )
+    view_3d, _, _, _ = _view_nd_strided_3d(arr, norm_axis, p_dtype)
+    return view_3d
+
+
+def _resolve_numpy_coord_kwargs(
+    *,
+    pressure,
+    half_pressures,
+    hybrid_coefficients,
+    surface_pressure,
+    p_top,
+    p_bottom,
+    outer_shape: tuple[int, ...],
+    inner_shape: tuple[int, ...],
+    norm_axis: int,
+    nlev: int,
+) -> tuple[dict[str, Any], Any, Any]:
+    other_shape = outer_shape + inner_shape
+    ncol = _prod(other_shape)
+    mode_count = sum(
+        x is not None for x in (pressure, half_pressures, hybrid_coefficients)
+    )
+    if mode_count != 1:
+        raise ValueError(
+            "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
+        )
+
+    pt_arg = _prepare_numpy_surface_field(p_top, other_shape, ncol, "p_top")
+    pb_arg = _prepare_numpy_surface_field(p_bottom, other_shape, ncol, "p_bottom")
+
+    if hybrid_coefficients is not None:
+        if surface_pressure is None:
+            raise ValueError(
+                "surface_pressure is required when hybrid_coefficients is provided"
+            )
+        ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
+        if ak.size != nlev + 1:
+            raise ValueError(
+                f"hybrid coefficients length {ak.size} must equal nlev + 1 ({nlev + 1})"
+            )
+        ps_arg = _prepare_numpy_surface_field(
+            surface_pressure, other_shape, ncol, "surface_pressure"
+        )
+        return {"ak": ak, "bk": bk, "ps": ps_arg}, pt_arg, pb_arg
+
+    ps_arg = _prepare_numpy_surface_field(
+        surface_pressure, other_shape, ncol, "surface_pressure"
+    )
+    if half_pressures is not None:
+        p_in = _prepare_numpy_pressure(
+            half_pressures,
+            outer_shape=outer_shape,
+            inner_shape=inner_shape,
+            norm_axis=norm_axis,
+            expected_n=nlev + 1,
+            name="half_pressures",
+        )
+        return {"p_half": p_in, "ps": ps_arg}, pt_arg, pb_arg
+
+    p_in = _prepare_numpy_pressure(
+        pressure,
+        outer_shape=outer_shape,
+        inner_shape=inner_shape,
+        norm_axis=norm_axis,
+        expected_n=nlev,
+        name="pressure",
+    )
+    return {"p_full": p_in, "ps": ps_arg}, pt_arg, pb_arg
+
+
+# ---------------------------------------------------------------------------
+# xarray helpers (imported lazily on xarray inputs only)
+# ---------------------------------------------------------------------------
+
+
+def _detect_vertical_dim(obj: xr.DataArray, explicit: str | None) -> str:
+    if explicit is not None:
+        if explicit not in obj.dims:
+            raise ValueError(
+                f"vertical_dim {explicit!r} not found in DataArray dimensions {obj.dims}"
+            )
+        return explicit
+    for candidate in _VERTICAL_DIM_CANDIDATES:
+        if candidate in obj.dims:
+            return candidate
+    raise ValueError(
+        f"could not infer vertical dimension from {obj.dims}; pass vertical_dim=... explicitly"
+    )
+
+
+def _pressure_coord_in_pa(coord: xr.DataArray, dim_name: str) -> np.ndarray:
+    vals = np.asarray(coord.values, dtype=np.float64).reshape(-1)
+    units = str(coord.attrs.get("units", "")).strip().lower()
+    if dim_name == "isobaricInhPa" or units in _HPA_UNITS:
+        vals = vals * 100.0
+    return np.ascontiguousarray(vals, dtype=np.float64)
+
+
+def _normalize_xr_surface_field(
+    val,
+    reference: xr.DataArray,
+    vertical_dim: str,
+    name: str,
+    xr_mod,
+    *,
+    allow_lnsp: bool = False,
+):
+    if val is None:
+        return None
+    if not is_dataarray(val):
+        if np.ndim(val) == 0:
+            if name == "surface_pressure":
+                other_dims = tuple(d for d in reference.dims if d != vertical_dim)
+                shape = tuple(reference.sizes[d] for d in other_dims)
+                return xr_mod.DataArray(
+                    np.full(shape, float(val), dtype=np.float64), dims=other_dims
+                )
+            return float(val)
+        other_dims = tuple(d for d in reference.dims if d != vertical_dim)
+        arr = np.asarray(val, dtype=np.float64)
+        expected_shape = tuple(reference.sizes[d] for d in other_dims)
+        if not other_dims and arr.size == 1:
+            return xr_mod.DataArray(arr.reshape(()))
+        if arr.shape != expected_shape:
+            raise ValueError(
+                f"{name} shape {arr.shape} must match non-vertical shape {expected_shape}"
+            )
+        return xr_mod.DataArray(arr, dims=other_dims)
+
+    if allow_lnsp:
+        vname = str(val.name or "").lower()
+        short_name = str(val.attrs.get("GRIB_shortName", "")).lower()
+        if vname == "lnsp" or short_name == "lnsp":
+            val = xr_mod.apply_ufunc(np.exp, val)
+            val.name = "sp"
+
+    if "time" in reference.dims and "time" not in val.dims and val.ndim > 0:
+        # Allow time-invariant 2D surface fields (e.g. orography `z`) when dims match spatial dims,
+        # except surface_pressure which normally varies with time if time is present.
+        if name == "surface_pressure":
+            raise ValueError(
+                "surface_pressure must include a time dimension when values has time"
+            )
+    if "time" in reference.dims and "time" in val.dims:
+        same_time = (
+            "time" in val.coords
+            and "time" in reference.coords
+            and val.sizes["time"] == reference.sizes["time"]
+            and (
+                val.coords["time"].values is reference.coords["time"].values
+                or np.array_equal(val.coords["time"].values, reference.coords["time"].values)
+            )
+            and ("time" not in val.indexes or val.indexes["time"].is_unique)
+        )
+        if not same_time:
+            try:
+                val = val.sel(time=reference["time"])
+            except Exception as exc:
+                raise ValueError(
+                    f"{name} time coordinate does not cover the input field times"
+                ) from exc
+
+    target_dims = tuple(d for d in reference.dims if d != vertical_dim)
+    if val.ndim == 0:
+        if name == "surface_pressure":
+            shape = tuple(reference.sizes[d] for d in target_dims)
+            return xr_mod.DataArray(
+                np.full(shape, float(val.values), dtype=np.float64), dims=target_dims
+            )
+        return float(val.values)
+
+    if set(val.dims) != set(target_dims):
+        # Broadcast spatial-only field (e.g. orography or static mask) across missing leading dims
+        if set(val.dims).issubset(set(target_dims)):
+            for d in val.dims:
+                if val.sizes[d] != reference.sizes[d]:
+                    raise ValueError(
+                        f"{name} dimension {d!r} has size {val.sizes[d]}, expected {reference.sizes[d]}"
+                    )
+            expand_dims = {
+                d: reference.sizes[d] for d in target_dims if d not in val.dims
+            }
+            val = val.expand_dims(expand_dims)
+        else:
+            raise ValueError(
+                f"{name} dims {val.dims} must match non-vertical dims {target_dims}"
+            )
+
+    for d in target_dims:
+        if val.sizes[d] != reference.sizes[d]:
+            raise ValueError(
+                f"{name} dimension {d!r} has size {val.sizes[d]}, expected {reference.sizes[d]}"
+            )
+    return val if val.dims == target_dims else val.transpose(*target_dims)
+
+
+def _align_xr_pressure(
+    p_obj,
+    reference: xr.DataArray,
+    vertical_dim: str,
+    expected_n: int,
+    name: str,
+    xr_mod,
+) -> tuple[bool, Any, str | None]:
+    if not is_dataarray(p_obj):
+        arr = np.asarray(p_obj)
+        p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        if arr.ndim == 1:
+            if arr.size != expected_n:
+                raise ValueError(f"{name} length {arr.size} must equal {expected_n}")
+            out = (
+                arr
+                if (arr.dtype == p_dtype and arr.flags.c_contiguous)
+                else np.ascontiguousarray(arr, dtype=p_dtype)
+            )
+            return True, out, None
+        if arr.ndim != reference.ndim:
+            raise ValueError(
+                f"{name} must be 1D or have the same ndim ({reference.ndim}) as values, got {arr.ndim}D"
+            )
+        v_axis = reference.dims.index(vertical_dim)
+        p_other = tuple(s for i, s in enumerate(arr.shape) if i != v_axis)
+        ref_other = tuple(s for i, s in enumerate(reference.shape) if i != v_axis)
+        if p_other != ref_other:
+            raise ValueError(
+                f"{name} non-vertical shape {p_other} must match values non-vertical shape {ref_other}"
+            )
+        if arr.shape[v_axis] != expected_n:
+            raise ValueError(
+                f"{name} vertical size {arr.shape[v_axis]} must equal {expected_n}"
+            )
+        p_vdim = f"__fullpos_{name}_vdim__"
+        p_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
+        return False, xr_mod.DataArray(arr, dims=p_dims), p_vdim
+
+    if p_obj.ndim == 1:
+        vdim_p = p_obj.dims[0]
+        arr = np.asarray(p_obj.values)
+        units = str(p_obj.attrs.get("units", "")).strip().lower()
+        if vdim_p == "isobaricInhPa" or units in _HPA_UNITS:
+            arr = arr.astype(np.float64) * 100.0
+        p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        if arr.size != expected_n:
+            raise ValueError(f"{name} length {arr.size} must equal {expected_n}")
+        out = (
+            arr
+            if (arr.dtype == p_dtype and arr.flags.c_contiguous)
+            else np.ascontiguousarray(arr, dtype=p_dtype)
+        )
+        return True, out, None
+
+    other_dims = tuple(d for d in reference.dims if d != vertical_dim)
+    extra_dims = [d for d in p_obj.dims if d not in other_dims]
+    if len(extra_dims) != 1 or set(p_obj.dims) - {extra_dims[0]} != set(other_dims):
+        raise ValueError(
+            f"{name} dims {p_obj.dims} must match non-vertical dims {other_dims} plus one vertical dimension"
+        )
+    p_vdim = extra_dims[0]
+    for d in other_dims:
+        if p_obj.sizes[d] != reference.sizes[d]:
+            raise ValueError(
+                f"{name} dimension {d!r} has size {p_obj.sizes[d]}, expected {reference.sizes[d]}"
+            )
+    if p_obj.sizes[p_vdim] != expected_n:
+        raise ValueError(
+            f"{name} dimension {p_vdim!r} has size {p_obj.sizes[p_vdim]}, expected {expected_n}"
+        )
+    desired_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
+    aligned = p_obj if p_obj.dims == desired_dims else p_obj.transpose(*desired_dims)
+    units = str(aligned.attrs.get("units", "")).strip().lower()
+    if units in _HPA_UNITS:
+        aligned = aligned * 100.0
+    return False, aligned, p_vdim
+
+
+def _leading_chunk_selections(
+    obj: xr.DataArray,
+    *,
+    vertical_dim: str,
+    chunks: dict[str, int] | None,
+):
+    if chunks is None:
+        yield {}
+        return
+    unknown = set(chunks) - set(obj.dims)
+    if unknown:
+        raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
+    for size in chunks.values():
+        if int(size) <= 0:
+            raise ValueError("chunk sizes must be positive")
+    chunked = []
+    for dim in obj.dims:
+        if dim == vertical_dim or dim not in chunks:
+            continue
+        size = obj.sizes[dim]
+        step = int(chunks[dim])
+        if step >= size:
+            continue
+        chunked.append(
+            (dim, [slice(start, min(start + step, size)) for start in range(0, size, step)])
+        )
+    if not chunked:
+        yield {}
+        return
+    selections = [{}]
+    for dim, slices in chunked:
+        selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
+    yield from selections
+
+
+def _slice_aligned(obj, selection: dict[str, slice]):
+    if obj is None or not selection or not is_dataarray(obj):
+        return obj
+    sub = {d: s for d, s in selection.items() if d in obj.dims}
+    return obj.isel(sub) if sub else obj
+
+
+def _flatten_surface(obj) -> np.ndarray | float | None:
+    if obj is None:
+        return None
+    if isinstance(obj, (int, float)):
+        return float(obj)
+    raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
+    if raw.dtype == np.float64 and raw.flags.c_contiguous:
+        return raw.reshape(-1)
+    return np.ascontiguousarray(raw, dtype=np.float64).reshape(-1)
+
+
+def _view_da_strided_3d(
+    obj: xr.DataArray, vdim: str, dtype: np.dtype
+) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...]]:
+    v_axis = obj.dims.index(vdim)
+    raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
+    view_3d, outer_shape, inner_shape, _ = _view_nd_strided_3d(raw, v_axis, dtype)
+    return view_3d, outer_shape, inner_shape
+
+
+def _build_collapsed_coords_and_dims(
+    template: xr.DataArray, vertical_dim: str
+) -> tuple[tuple[str, ...], tuple[int, ...], dict[str, Any]]:
+    dims = tuple(d for d in template.dims if d != vertical_dim)
+    shape = tuple(template.sizes[d] for d in dims)
+    coords: dict[str, Any] = {}
+    for d in dims:
+        if d in template.coords and template.coords[d].ndim == 1:
+            c = template.coords[d]
+            coords[d] = (c.dims, c.values, dict(c.attrs))
+    for name, coord in template.coords.items():
+        if name in coords or vertical_dim in coord.dims:
+            continue
+        if all(d in dims for d in coord.dims):
+            coords[name] = (coord.dims, coord.values, dict(coord.attrs))
+    return dims, shape, coords
+
+
+def _build_shared_ds_coords(
+    source,
+    vertical_dim: str,
+    target_dims: tuple[str, ...],
+    xr_mod,
+) -> dict[str, Any]:
+    target_set = set(target_dims)
+    coords: dict[str, Any] = {}
+    for d in target_dims:
+        if d in source.coords and source.coords[d].ndim == 1 and source.coords[d].dims == (d,):
+            c = source.coords[d]
+            coords[d] = xr_mod.IndexVariable(c.dims, c.values, dict(c.attrs))
+    for name, coord in source.coords.items():
+        if name in coords or vertical_dim in coord.dims:
+            continue
+        if all(d in target_set for d in coord.dims):
+            if coord.ndim == 1 and coord.dims == (name,):
+                coords[name] = xr_mod.IndexVariable(coord.dims, coord.values, dict(coord.attrs))
+            else:
+                coords[name] = xr_mod.Variable(coord.dims, coord.values, dict(coord.attrs))
+    return coords
+
+
+def _clean_surface_attrs(attrs: dict, *, keep_attrs: bool) -> dict:
+    if not keep_attrs:
+        return {}
+    return {k: v for k, v in attrs.items() if k not in _STALE_VERTICAL_ATTRS}
+
+
+def _resolve_xr_coord_mode(
+    reference: xr.DataArray,
+    *,
+    vertical_dim: str,
+    pressure,
+    half_pressures,
+    hybrid_coefficients,
+    surface_pressure,
+    ds_context=None,
+    xr_mod,
+):
+    nlev = reference.sizes[vertical_dim]
+    has_explicit_mode = sum(
+        x is not None for x in (pressure, half_pressures, hybrid_coefficients)
+    )
+    if has_explicit_mode > 1:
+        raise ValueError(
+            "specify at most one of pressure, half_pressures, or hybrid_coefficients"
+        )
+
+    use_hybrid = hybrid_coefficients is not None
+    auto_pressure_1d = None
+    if has_explicit_mode == 0:
+        if "GRIB_pv" in reference.attrs and (
+            vertical_dim in _HYBRID_DIM_NAMES or surface_pressure is not None
+        ):
+            use_hybrid = True
+        elif vertical_dim in _PRESSURE_DIM_NAMES and vertical_dim in reference.coords:
+            auto_pressure_1d = _pressure_coord_in_pa(
+                reference.coords[vertical_dim], vertical_dim
+            )
+        elif "pressure" in reference.coords and vertical_dim in reference.coords["pressure"].dims:
+            pressure = reference.coords["pressure"]
+        elif "GRIB_pv" in reference.attrs:
+            use_hybrid = True
+        else:
+            raise ValueError(
+                "could not resolve vertical pressures from DataArray metadata; "
+                "pass pressure=..., half_pressures=..., or hybrid_coefficients=..."
+            )
+
+    if use_hybrid:
+        if hybrid_coefficients is not None:
+            ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
+        else:
+            ak, bk = _coefficients_from_grib_pv(reference.attrs["GRIB_pv"])
+        ak, bk = _select_hybrid_subset(
+            reference, vertical_dim=vertical_dim, ak=ak, bk=bk, expected_half=nlev + 1
+        )
+        if ak.size != nlev + 1 or bk.size != nlev + 1:
+            raise ValueError(
+                f"hybrid coefficients length ({ak.size}, {bk.size}) must equal nlev + 1 ({nlev + 1})"
+            )
+        if surface_pressure is None and ds_context is not None:
+            for sp_cand in ("sp", "lnsp"):
+                if sp_cand in ds_context.data_vars and vertical_dim not in ds_context[sp_cand].dims:
+                    surface_pressure = ds_context[sp_cand]
+                    break
+        if surface_pressure is None:
+            raise ValueError("surface_pressure is required for hybrid column integration")
+        ps = _normalize_xr_surface_field(
+            surface_pressure, reference, vertical_dim, "surface_pressure", xr_mod, allow_lnsp=True
+        )
+        return ("hybrid", ak, bk, ps, True, None, None)
+
+    ps = (
+        None
+        if surface_pressure is None
+        else _normalize_xr_surface_field(
+            surface_pressure, reference, vertical_dim, "surface_pressure", xr_mod, allow_lnsp=True
+        )
+    )
+    if half_pressures is not None:
+        p_1d, p_obj, p_vdim = _align_xr_pressure(
+            half_pressures, reference, vertical_dim, nlev + 1, "half_pressures", xr_mod
+        )
+        return ("p_half", None, None, ps, p_1d, p_obj, p_vdim)
+
+    if auto_pressure_1d is not None:
+        return ("p_full", None, None, ps, True, auto_pressure_1d, None)
+
+    p_1d, p_obj, p_vdim = _align_xr_pressure(
+        pressure, reference, vertical_dim, nlev, "pressure", xr_mod
+    )
+    return ("p_full", None, None, ps, p_1d, p_obj, p_vdim)
+
+
+def _align_xr_matching_da(
+    field,
+    reference: xr.DataArray,
+    vertical_dim: str,
+    name: str,
+    xr_mod,
+) -> xr.DataArray:
+    if not is_dataarray(field):
+        arr = np.asarray(field)
+        if arr.shape != reference.shape:
+            raise ValueError(
+                f"{name} shape {arr.shape} must match reference shape {reference.shape}"
+            )
+        return xr_mod.DataArray(arr, dims=reference.dims, coords=reference.coords)
+    if set(field.dims) != set(reference.dims):
+        raise ValueError(f"{name} dims {field.dims} must match reference dims {reference.dims}")
+    aligned = field if field.dims == reference.dims else field.transpose(*reference.dims)
+    if aligned.shape != reference.shape:
+        raise ValueError(
+            f"{name} shape {aligned.shape} must match reference shape {reference.shape}"
+        )
+    for d in reference.dims:
+        if d in reference.coords and d in aligned.coords:
+            if not np.array_equal(reference.coords[d].values, aligned.coords[d].values):
+                raise ValueError(f"{name} coordinate {d!r} does not match reference")
+    return aligned
+
+
+def _build_coord_kwargs_for_selection(
+    coord_mode: str,
+    ak: np.ndarray | None,
+    bk: np.ndarray | None,
+    ps,
+    p_1d: bool,
+    p_obj,
+    p_vdim: str | None,
+    selection: dict[str, slice],
+) -> dict[str, Any]:
+    ps_flat = _flatten_surface(_slice_aligned(ps, selection))
+    if coord_mode == "hybrid":
+        return {"ak": ak, "bk": bk, "ps": ps_flat}
+    if p_1d:
+        p_in = p_obj
+    else:
+        assert p_vdim is not None
+        p_blk = _slice_aligned(p_obj, selection)
+        p_dtype = np.dtype(np.float32) if p_blk.dtype == np.float32 else np.dtype(np.float64)
+        p_in, _, _ = _view_da_strided_3d(p_blk, p_vdim, p_dtype)
+    key = "p_half" if coord_mode == "p_half" else "p_full"
+    return {key: p_in, "ps": ps_flat}
+
+
+def _run_column_integral_da_values(
+    da: xr.DataArray,
+    *,
+    vertical_dim: str,
+    coord_mode: str,
+    ak: np.ndarray | None,
+    bk: np.ndarray | None,
+    ps,
+    p_1d: bool,
+    p_obj,
+    p_vdim: str | None,
+    pt_da,
+    pb_da,
+    divide_by_g: bool,
+    skipna: bool,
+    chunks: dict[str, int] | None,
+    keep_attrs: bool,
+    extra_attrs: dict[str, Any] | None = None,
+    history_entry: str,
+) -> tuple[tuple[str, ...], np.ndarray, dict[str, Any]]:
+    out_dtype = np.dtype(np.float32) if da.dtype == np.float32 else np.dtype(np.float64)
+    out_dims = tuple(d for d in da.dims if d != vertical_dim)
+    out_shape = tuple(da.sizes[d] for d in out_dims)
+    selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=chunks))
+    single_chunk = len(selections) == 1
+    out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+
+    fn = _native_col_fn("column_integral")
+    for selection in selections:
+        block = da.isel(selection) if selection else da
+        vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
+        coord_kw = _build_coord_kwargs_for_selection(
+            coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
+        )
+        pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
+        pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+        native = fn(
+            vals_3d,
+            **coord_kw,
+            p_top=pt_arg,
+            p_bottom=pb_arg,
+            divide_by_g=bool(divide_by_g),
+            skipna=bool(skipna),
+        )
+        unflat = _reshape_collapsed(native, outer_shape, inner_shape)
+        if single_chunk:
+            out_values = unflat
+        else:
+            assert out_values is not None
+            idx = tuple(selection.get(d, slice(None)) for d in out_dims)
+            out_values[idx] = unflat
+
+    assert out_values is not None
+    attrs = _clean_surface_attrs(da.attrs, keep_attrs=keep_attrs)
+    attrs["vertical_backend"] = "FULLPOS"
+    if extra_attrs:
+        attrs.update(extra_attrs)
+    if keep_attrs:
+        attrs = append_history(attrs, history_entry)
+    return out_dims, out_values, attrs
+
+
+def _run_column_integral_da(
+    da: xr.DataArray,
+    *,
+    vertical_dim: str,
+    coord_mode: str,
+    ak: np.ndarray | None,
+    bk: np.ndarray | None,
+    ps,
+    p_1d: bool,
+    p_obj,
+    p_vdim: str | None,
+    pt_da,
+    pb_da,
+    divide_by_g: bool,
+    skipna: bool,
+    chunks: dict[str, int] | None,
+    keep_attrs: bool,
+    xr_mod,
+    out_name: str | None = None,
+    extra_attrs: dict[str, Any] | None = None,
+    history_entry: str,
+) -> xr.DataArray:
+    _, _, out_coords = _build_collapsed_coords_and_dims(da, vertical_dim)
+    out_dims, out_values, attrs = _run_column_integral_da_values(
+        da,
+        vertical_dim=vertical_dim,
+        coord_mode=coord_mode,
+        ak=ak,
+        bk=bk,
+        ps=ps,
+        p_1d=p_1d,
+        p_obj=p_obj,
+        p_vdim=p_vdim,
+        pt_da=pt_da,
+        pb_da=pb_da,
+        divide_by_g=divide_by_g,
+        skipna=skipna,
+        chunks=chunks,
+        keep_attrs=keep_attrs,
+        extra_attrs=extra_attrs,
+        history_entry=history_entry,
+    )
+    return xr_mod.DataArray(
+        out_values,
+        dims=out_dims,
+        coords=out_coords,
+        attrs=attrs,
+        name=out_name if out_name is not None else da.name,
+    )
+
+
+def _find_dataset_var(ds: xr.Dataset, candidates: tuple[str, ...]) -> str | None:
+    for c in candidates:
+        if c in ds.data_vars:
+            return c
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def column_integral(
+    values,
+    pressure=None,
+    *,
+    half_pressures=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
+    p_top=None,
+    p_bottom=None,
+    divide_by_g: bool = True,
+    skipna: bool = False,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    variables=None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+):
+    """Compute pressure-weighted vertical column integral ``(1/g) * integral X dp``.
+
+    Executes the Pure-Rust, column-tiled, Rayon-parallel vertical integration engine in
+    ``fullpos-vertical`` with native ``float32``/``float64`` support and zero-copy strided
+    ``axis=-1`` / ``axis=0`` dispatch.
+
+    Parameters
+    ----------
+    values : numpy.ndarray, xarray.DataArray, or xarray.Dataset
+        Input vertical field(s).
+    pressure : array-like or xarray.DataArray, optional
+        Full-level pressures [Pa] (1D or N-D, ascending or descending); layer interfaces
+        are placed at midpoints with optional ``surface_pressure`` bottom clipping/extension.
+    half_pressures : array-like or xarray.DataArray, optional
+        Explicit half-level pressure interfaces [Pa] (length ``nlev + 1`` along vertical axis).
+    hybrid_coefficients : tuple[array-like, array-like], xarray.Dataset, or path-like, optional
+        Hybrid ``(ak, bk)`` half-level coefficients; layer thicknesses ``da_k + db_k * sp``
+        are evaluated on the fly with zero 3D pressure allocation.
+    surface_pressure : array-like or xarray.DataArray, optional
+        Surface pressure ``sp`` [Pa] (or ``lnsp`` DataArray). Required for hybrid coordinates;
+        optional bottom bound for pressure-level coordinates.
+    p_top, p_bottom : float or array-like or xarray.DataArray, optional
+        Optional partial-column integration bounds [Pa] with exact fractional layer-overlap
+        clipping (scalar or per-column).
+    divide_by_g : bool, default True
+        Divide the pressure integral by OpenIFS ``YOMCST::RG = 9.80665`` m s-2.
+    skipna : bool, default False
+        If ``False``, propagate ``NaN`` from active layers; if ``True``, skip ``NaN`` layers
+        (returning ``NaN`` only if all active layers in a column are ``NaN``).
+    axis : int, default -1
+        Vertical axis for NumPy array inputs.
+    vertical_dim : str, optional
+        Vertical dimension name for xarray inputs (auto-detected if omitted).
+    variables : sequence of str, optional
+        Variable subset to integrate when ``values`` is an ``xarray.Dataset``.
+    chunks : dict[str, int], optional
+        Optional leading-dimension chunk sizes for bounded-memory xarray processing.
+    keep_attrs : bool, default True
+        Preserve CF attributes, horizontal/CRS ``grid_mapping`` coordinates, and append history.
+    """
+    if is_xarray(values):
+        xr_mod = import_xarray()
+        is_ds = is_dataset(values)
+        if is_ds:
+            if variables is None:
+                if vertical_dim is not None:
+                    selected = tuple(
+                        str(n) for n, da in values.data_vars.items() if vertical_dim in da.dims
+                    )
+                else:
+                    selected = tuple(
+                        str(n)
+                        for n, da in values.data_vars.items()
+                        if any(c in da.dims for c in _VERTICAL_DIM_CANDIDATES)
+                    )
+                if not selected:
+                    raise ValueError(
+                        "Dataset contains no variables with a recognized vertical dimension; "
+                        "pass variables=... and/or vertical_dim=..."
+                    )
+            else:
+                selected = tuple(str(v) for v in variables)
+                missing = [v for v in selected if v not in values.data_vars]
+                if missing:
+                    raise KeyError(f"variables not found in dataset: {missing}")
+                if not selected:
+                    raise ValueError("variables must contain at least one variable name")
+            reference = values[selected[0]]
+        else:
+            selected = ()
+            reference = values
+
+        vdim = _detect_vertical_dim(reference, vertical_dim)
+        if is_ds:
+            for name in selected:
+                da = values[name]
+                if vdim not in da.dims:
+                    raise ValueError(
+                        f"dataset variable {name!r} does not contain vertical dimension {vdim!r}"
+                    )
+                if da.sizes[vdim] != reference.sizes[vdim]:
+                    raise ValueError(
+                        f"dataset variable {name!r} has {vdim}={da.sizes[vdim]}, expected {reference.sizes[vdim]}"
+                    )
+
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+            reference,
+            vertical_dim=vdim,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            ds_context=values if is_ds else None,
+            xr_mod=xr_mod,
+        )
+        pt_da = _normalize_xr_surface_field(p_top, reference, vdim, "p_top", xr_mod)
+        pb_da = _normalize_xr_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
+        hist = f"fullpos column_integral divide_by_g={bool(divide_by_g)} skipna={bool(skipna)}"
+
+        if not is_ds:
+            extra = {}
+            if keep_attrs and divide_by_g:
+                u_str = str(reference.attrs.get("units", "")).strip()
+                if u_str in {"kg kg-1", "kg kg**-1", "kg/kg"}:
+                    extra["units"] = "kg m-2"
+            return _run_column_integral_da(
+                reference,
+                vertical_dim=vdim,
+                coord_mode=coord_mode,
+                ak=ak,
+                bk=bk,
+                ps=ps,
+                p_1d=p_1d,
+                p_obj=p_obj,
+                p_vdim=p_vdim,
+                pt_da=pt_da,
+                pb_da=pb_da,
+                divide_by_g=divide_by_g,
+                skipna=skipna,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                xr_mod=xr_mod,
+                extra_attrs=extra,
+                history_entry=hist,
+            )
+
+        all_out_dims = list(dict.fromkeys(d for name in selected for d in values[name].dims if d != vdim))
+        shared_coords = _build_shared_ds_coords(values, vdim, tuple(all_out_dims), xr_mod)
+        data_vars: dict[str, Any] = {}
+        for name in selected:
+            da = values[name]
+            da_ps = (
+                _normalize_xr_surface_field(
+                    ps, da, vdim, "surface_pressure", xr_mod, allow_lnsp=False
+                )
+                if (ps is not None and da.dims != reference.dims)
+                else ps
+            )
+            da_p_obj = p_obj
+            if not p_1d and da.dims != reference.dims:
+                exp_n = da.sizes[vdim] + (1 if coord_mode == "p_half" else 0)
+                _, da_p_obj, _ = _align_xr_pressure(
+                    p_obj,
+                    da,
+                    vdim,
+                    exp_n,
+                    "pressure",
+                    xr_mod,
+                )
+            da_pt = (
+                _normalize_xr_surface_field(pt_da, da, vdim, "p_top", xr_mod)
+                if (pt_da is not None and da.dims != reference.dims)
+                else pt_da
+            )
+            da_pb = (
+                _normalize_xr_surface_field(pb_da, da, vdim, "p_bottom", xr_mod)
+                if (pb_da is not None and da.dims != reference.dims)
+                else pb_da
+            )
+            extra = {}
+            if keep_attrs and divide_by_g:
+                u_str = str(da.attrs.get("units", "")).strip()
+                if u_str in {"kg kg-1", "kg kg**-1", "kg/kg"}:
+                    extra["units"] = "kg m-2"
+            out_dims, out_arr, var_attrs = _run_column_integral_da_values(
+                da,
+                vertical_dim=vdim,
+                coord_mode=coord_mode,
+                ak=ak,
+                bk=bk,
+                ps=da_ps,
+                p_1d=p_1d,
+                p_obj=da_p_obj,
+                p_vdim=p_vdim,
+                pt_da=da_pt,
+                pb_da=da_pb,
+                divide_by_g=divide_by_g,
+                skipna=skipna,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                extra_attrs=extra,
+                history_entry=hist,
+            )
+            data_vars[name] = xr_mod.Variable(out_dims, out_arr, var_attrs)
+
+        ds_attrs = _clean_surface_attrs(values.attrs, keep_attrs=keep_attrs)
+        ds_attrs["vertical_backend"] = "FULLPOS"
+        if keep_attrs:
+            ds_attrs = append_history(ds_attrs, hist)
+        return xr_mod.Dataset(data_vars, coords=shared_coords, attrs=ds_attrs)
+
+    arr = np.asarray(values)
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
+    nlev = vals_3d.shape[1]
+    coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        pressure=pressure,
+        half_pressures=half_pressures,
+        hybrid_coefficients=hybrid_coefficients,
+        surface_pressure=surface_pressure,
+        p_top=p_top,
+        p_bottom=p_bottom,
+        outer_shape=outer_shape,
+        inner_shape=inner_shape,
+        norm_axis=norm_axis,
+        nlev=nlev,
+    )
+    out = _native_col_fn("column_integral")(
+        vals_3d,
+        **coord_kw,
+        p_top=pt_arg,
+        p_bottom=pb_arg,
+        divide_by_g=bool(divide_by_g),
+        skipna=bool(skipna),
+    )
+    return _reshape_collapsed(out, outer_shape, inner_shape)
+
+
+def diagnose_tcwv(
+    specific_humidity,
+    pressure=None,
+    *,
+    half_pressures=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
+    p_top=None,
+    p_bottom=None,
+    skipna: bool = False,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+):
+    """Diagnose Total Column Water Vapor ``TCWV = (1/g) * integral q dp`` [``kg m-2``]."""
+    if is_xarray(specific_humidity):
+        xr_mod = import_xarray()
+        ds_ctx = specific_humidity if is_dataset(specific_humidity) else None
+        if ds_ctx is not None:
+            q_name = _find_dataset_var(ds_ctx, ("q", "specific_humidity", "hus"))
+            if q_name is None:
+                raise KeyError("Dataset must contain 'q', 'specific_humidity', or 'hus'")
+            q_da = ds_ctx[q_name]
+        else:
+            q_da = specific_humidity
+
+        vdim = _detect_vertical_dim(q_da, vertical_dim)
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+            q_da,
+            vertical_dim=vdim,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            ds_context=ds_ctx,
+            xr_mod=xr_mod,
+        )
+        pt_da = _normalize_xr_surface_field(p_top, q_da, vdim, "p_top", xr_mod)
+        pb_da = _normalize_xr_surface_field(p_bottom, q_da, vdim, "p_bottom", xr_mod)
+        return _run_column_integral_da(
+            q_da,
+            vertical_dim=vdim,
+            coord_mode=coord_mode,
+            ak=ak,
+            bk=bk,
+            ps=ps,
+            p_1d=p_1d,
+            p_obj=p_obj,
+            p_vdim=p_vdim,
+            pt_da=pt_da,
+            pb_da=pb_da,
+            divide_by_g=True,
+            skipna=skipna,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            xr_mod=xr_mod,
+            out_name="tcwv",
+            extra_attrs={
+                "units": "kg m-2",
+                "standard_name": "atmosphere_mass_content_of_water_vapor",
+                "long_name": "Total column water vapor",
+            },
+            history_entry=f"fullpos diagnose_tcwv skipna={bool(skipna)}",
+        )
+
+    arr = np.asarray(specific_humidity)
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    q_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
+    nlev = q_3d.shape[1]
+    coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        pressure=pressure,
+        half_pressures=half_pressures,
+        hybrid_coefficients=hybrid_coefficients,
+        surface_pressure=surface_pressure,
+        p_top=p_top,
+        p_bottom=p_bottom,
+        outer_shape=outer_shape,
+        inner_shape=inner_shape,
+        norm_axis=norm_axis,
+        nlev=nlev,
+    )
+    out = _native_col_fn("diagnose_tcwv")(
+        q_3d,
+        **coord_kw,
+        p_top=pt_arg,
+        p_bottom=pb_arg,
+        skipna=bool(skipna),
+    )
+    return _reshape_collapsed(out, outer_shape, inner_shape)
+
+
+def diagnose_ivt(
+    specific_humidity,
+    u=None,
+    v=None,
+    *,
+    pressure=None,
+    half_pressures=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
+    p_top=None,
+    p_bottom=None,
+    skipna: bool = False,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+):
+    """Diagnose Integrated Vapor Transport ``(ivt_u, ivt_v, ivt)`` [``kg m-1 s-1``] in one fused pass."""
+    if is_xarray(specific_humidity):
+        xr_mod = import_xarray()
+        ds_ctx = specific_humidity if is_dataset(specific_humidity) else None
+        if ds_ctx is not None:
+            if u is None:
+                u_name = _find_dataset_var(ds_ctx, ("u", "eastward_wind", "ua"))
+                if u_name is None:
+                    raise KeyError("Dataset must contain 'u' (or pass u=...)")
+                u = ds_ctx[u_name]
+            if v is None:
+                v_name = _find_dataset_var(ds_ctx, ("v", "northward_wind", "va"))
+                if v_name is None:
+                    raise KeyError("Dataset must contain 'v' (or pass v=...)")
+                v = ds_ctx[v_name]
+            q_name = _find_dataset_var(ds_ctx, ("q", "specific_humidity", "hus"))
+            if q_name is None:
+                raise KeyError("Dataset must contain 'q', 'specific_humidity', or 'hus'")
+            q_da = ds_ctx[q_name]
+        else:
+            if u is None or v is None:
+                raise ValueError("u and v are required for diagnose_ivt")
+            q_da = specific_humidity
+
+        vdim = _detect_vertical_dim(q_da, vertical_dim)
+        u_da = _align_xr_matching_da(u, q_da, vdim, "u", xr_mod)
+        v_da = _align_xr_matching_da(v, q_da, vdim, "v", xr_mod)
+
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+            q_da,
+            vertical_dim=vdim,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            ds_context=ds_ctx,
+            xr_mod=xr_mod,
+        )
+        pt_da = _normalize_xr_surface_field(p_top, q_da, vdim, "p_top", xr_mod)
+        pb_da = _normalize_xr_surface_field(p_bottom, q_da, vdim, "p_bottom", xr_mod)
+
+        out_dtype = (
+            np.dtype(np.float32)
+            if (q_da.dtype == np.float32 and u_da.dtype == np.float32 and v_da.dtype == np.float32)
+            else np.dtype(np.float64)
+        )
+        out_dims = tuple(d for d in q_da.dims if d != vdim)
+        out_shape = tuple(q_da.sizes[d] for d in out_dims)
+        selections = list(_leading_chunk_selections(q_da, vertical_dim=vdim, chunks=chunks))
+        single_chunk = len(selections) == 1
+        iu_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+        iv_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+        im_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+
+        fn = _native_col_fn("diagnose_ivt")
+        for selection in selections:
+            qb = q_da.isel(selection) if selection else q_da
+            ub = u_da.isel(selection) if selection else u_da
+            vb = v_da.isel(selection) if selection else v_da
+            q_3d, outer_shape, inner_shape = _view_da_strided_3d(qb, vdim, out_dtype)
+            u_3d, _, _ = _view_da_strided_3d(ub, vdim, out_dtype)
+            v_3d, _, _ = _view_da_strided_3d(vb, vdim, out_dtype)
+            coord_kw = _build_coord_kwargs_for_selection(
+                coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
+            )
+            pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
+            pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+            ru, rv, rm = fn(
+                q_3d,
+                u_3d,
+                v_3d,
+                **coord_kw,
+                p_top=pt_arg,
+                p_bottom=pb_arg,
+                skipna=bool(skipna),
+            )
+            ru_c = _reshape_collapsed(ru, outer_shape, inner_shape)
+            rv_c = _reshape_collapsed(rv, outer_shape, inner_shape)
+            rm_c = _reshape_collapsed(rm, outer_shape, inner_shape)
+            if single_chunk:
+                iu_out, iv_out, im_out = ru_c, rv_c, rm_c
+            else:
+                assert iu_out is not None and iv_out is not None and im_out is not None
+                idx = tuple(selection.get(d, slice(None)) for d in out_dims)
+                iu_out[idx] = ru_c
+                iv_out[idx] = rv_c
+                im_out[idx] = rm_c
+
+        base_attrs = _clean_surface_attrs(q_da.attrs, keep_attrs=keep_attrs)
+        base_attrs["vertical_backend"] = "FULLPOS"
+        hist = f"fullpos diagnose_ivt skipna={bool(skipna)}"
+
+        def _var_attrs(long_name: str, std_name: str | None = None) -> dict[str, Any]:
+            a = dict(base_attrs)
+            a["units"] = "kg m-1 s-1"
+            a["long_name"] = long_name
+            if std_name is not None:
+                a["standard_name"] = std_name
+            return a
+
+        shared_coords = _build_shared_ds_coords(
+            ds_ctx if ds_ctx is not None else q_da, vdim, out_dims, xr_mod
+        )
+        data_vars = {
+            "ivt_u": xr_mod.Variable(
+                out_dims,
+                iu_out,
+                _var_attrs(
+                    "Eastward vertically integrated water vapor transport",
+                    "atmosphere_eastward_water_vapor_transport",
+                ),
+            ),
+            "ivt_v": xr_mod.Variable(
+                out_dims,
+                iv_out,
+                _var_attrs(
+                    "Northward vertically integrated water vapor transport",
+                    "atmosphere_northward_water_vapor_transport",
+                ),
+            ),
+            "ivt": xr_mod.Variable(
+                out_dims,
+                im_out,
+                _var_attrs("Vertically integrated water vapor transport magnitude"),
+            ),
+        }
+        ds_attrs = _clean_surface_attrs(
+            ds_ctx.attrs if ds_ctx is not None else q_da.attrs, keep_attrs=keep_attrs
+        )
+        ds_attrs["vertical_backend"] = "FULLPOS"
+        if keep_attrs:
+            ds_attrs = append_history(ds_attrs, hist)
+        return xr_mod.Dataset(data_vars, coords=shared_coords, attrs=ds_attrs)
+
+    if u is None or v is None:
+        raise ValueError("u and v are required for diagnose_ivt")
+    q_arr = np.asarray(specific_humidity)
+    u_arr = np.asarray(u)
+    v_arr = np.asarray(v)
+    if u_arr.shape != q_arr.shape or v_arr.shape != q_arr.shape:
+        raise ValueError(
+            f"u {u_arr.shape} and v {v_arr.shape} must match specific_humidity shape {q_arr.shape}"
+        )
+    work_dtype = (
+        np.dtype(np.float32)
+        if (q_arr.dtype == np.float32 and u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    q_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(q_arr, axis, work_dtype)
+    u_3d, _, _, _ = _view_nd_strided_3d(u_arr, axis, work_dtype)
+    v_3d, _, _, _ = _view_nd_strided_3d(v_arr, axis, work_dtype)
+    nlev = q_3d.shape[1]
+    coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        pressure=pressure,
+        half_pressures=half_pressures,
+        hybrid_coefficients=hybrid_coefficients,
+        surface_pressure=surface_pressure,
+        p_top=p_top,
+        p_bottom=p_bottom,
+        outer_shape=outer_shape,
+        inner_shape=inner_shape,
+        norm_axis=norm_axis,
+        nlev=nlev,
+    )
+    ru, rv, rm = _native_col_fn("diagnose_ivt")(
+        q_3d,
+        u_3d,
+        v_3d,
+        **coord_kw,
+        p_top=pt_arg,
+        p_bottom=pb_arg,
+        skipna=bool(skipna),
+    )
+    return (
+        _reshape_collapsed(ru, outer_shape, inner_shape),
+        _reshape_collapsed(rv, outer_shape, inner_shape),
+        _reshape_collapsed(rm, outer_shape, inner_shape),
+    )
+
+
+def diagnose_column_energy(
+    temperature,
+    specific_humidity=None,
+    *,
+    u=None,
+    v=None,
+    geopotential=None,
+    orography_geopotential=None,
+    pressure=None,
+    half_pressures=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
+    p_top=None,
+    p_bottom=None,
+    include_ke: bool | None = None,
+    skipna: bool = False,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+):
+    """Diagnose column-integrated Dry/Moist Static Energy and optional Kinetic Energy [``J m-2``].
+
+    Uses OpenIFS CY49R1 ``YOMCST`` constants (``RCPD``, ``RLVTT``, ``RG``). When
+    ``geopotential`` is omitted, hydrostatic geopotential ``Phi_k`` is integrated on the
+    fly inside each cache-resident tile (``GPHPRE`` + ``GPGEO``) starting from
+    ``orography_geopotential`` (default ``0.0``) with zero 3D ``Phi`` allocation.
+    """
+    if is_xarray(temperature):
+        xr_mod = import_xarray()
+        ds_ctx = temperature if is_dataset(temperature) else None
+        if ds_ctx is not None:
+            t_name = _find_dataset_var(ds_ctx, ("t", "temperature", "ta"))
+            if t_name is None:
+                raise KeyError("Dataset must contain 't', 'temperature', or 'ta'")
+            t_da = ds_ctx[t_name]
+            vdim = _detect_vertical_dim(t_da, vertical_dim)
+            if specific_humidity is None:
+                q_name = _find_dataset_var(ds_ctx, ("q", "specific_humidity", "hus"))
+                if q_name is not None and vdim in ds_ctx[q_name].dims:
+                    specific_humidity = ds_ctx[q_name]
+            if geopotential is None:
+                z_name = _find_dataset_var(ds_ctx, ("z", "geopotential", "phi"))
+                if z_name is not None and vdim in ds_ctx[z_name].dims:
+                    geopotential = ds_ctx[z_name]
+            if orography_geopotential is None and geopotential is None:
+                for oc in ("z", "orog", "orography_geopotential"):
+                    if oc in ds_ctx.data_vars and vdim not in ds_ctx[oc].dims:
+                        orography_geopotential = ds_ctx[oc]
+                        break
+            if include_ke is not False and u is None and v is None:
+                u_name = _find_dataset_var(ds_ctx, ("u", "eastward_wind", "ua"))
+                v_name = _find_dataset_var(ds_ctx, ("v", "northward_wind", "va"))
+                if u_name is not None and v_name is not None:
+                    if vdim in ds_ctx[u_name].dims and vdim in ds_ctx[v_name].dims:
+                        u = ds_ctx[u_name]
+                        v = ds_ctx[v_name]
+        else:
+            t_da = temperature
+            vdim = _detect_vertical_dim(t_da, vertical_dim)
+
+        if include_ke is False:
+            u = None
+            v = None
+        elif (u is None) != (v is None):
+            raise ValueError("u and v must both be provided together to compute kinetic energy")
+        elif include_ke is True and (u is None or v is None):
+            raise ValueError("include_ke=True requires both u and v")
+
+        q_da = (
+            None
+            if specific_humidity is None
+            else _align_xr_matching_da(specific_humidity, t_da, vdim, "specific_humidity", xr_mod)
+        )
+        phi_da = (
+            None
+            if geopotential is None
+            else _align_xr_matching_da(geopotential, t_da, vdim, "geopotential", xr_mod)
+        )
+        u_da = None if u is None else _align_xr_matching_da(u, t_da, vdim, "u", xr_mod)
+        v_da = None if v is None else _align_xr_matching_da(v, t_da, vdim, "v", xr_mod)
+
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+            t_da,
+            vertical_dim=vdim,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            ds_context=ds_ctx,
+            xr_mod=xr_mod,
+        )
+        orog_da = _normalize_xr_surface_field(
+            orography_geopotential, t_da, vdim, "orography_geopotential", xr_mod
+        )
+        pt_da = _normalize_xr_surface_field(p_top, t_da, vdim, "p_top", xr_mod)
+        pb_da = _normalize_xr_surface_field(p_bottom, t_da, vdim, "p_bottom", xr_mod)
+
+        out_dtype = (
+            np.dtype(np.float32)
+            if (
+                t_da.dtype == np.float32
+                and (q_da is None or q_da.dtype == np.float32)
+                and (phi_da is None or phi_da.dtype == np.float32)
+                and (u_da is None or u_da.dtype == np.float32)
+                and (v_da is None or v_da.dtype == np.float32)
+            )
+            else np.dtype(np.float64)
+        )
+        out_dims = tuple(d for d in t_da.dims if d != vdim)
+        out_shape = tuple(t_da.sizes[d] for d in out_dims)
+        selections = list(_leading_chunk_selections(t_da, vertical_dim=vdim, chunks=chunks))
+        single_chunk = len(selections) == 1
+        dse_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+        mse_out = None if (single_chunk or q_da is None) else np.empty(out_shape, dtype=out_dtype)
+        ke_out = None if (single_chunk or u_da is None) else np.empty(out_shape, dtype=out_dtype)
+
+        fn = _native_col_fn("diagnose_column_energy")
+        for selection in selections:
+            tb = t_da.isel(selection) if selection else t_da
+            qb = None if q_da is None else (q_da.isel(selection) if selection else q_da)
+            pb = None if phi_da is None else (phi_da.isel(selection) if selection else phi_da)
+            ub = None if u_da is None else (u_da.isel(selection) if selection else u_da)
+            vb = None if v_da is None else (v_da.isel(selection) if selection else v_da)
+            t_3d, outer_shape, inner_shape = _view_da_strided_3d(tb, vdim, out_dtype)
+            q_3d = None if qb is None else _view_da_strided_3d(qb, vdim, out_dtype)[0]
+            phi_3d = None if pb is None else _view_da_strided_3d(pb, vdim, out_dtype)[0]
+            u_3d = None if ub is None else _view_da_strided_3d(ub, vdim, out_dtype)[0]
+            v_3d = None if vb is None else _view_da_strided_3d(vb, vdim, out_dtype)[0]
+            coord_kw = _build_coord_kwargs_for_selection(
+                coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
+            )
+            orog_arg = _flatten_surface(_slice_aligned(orog_da, selection))
+            pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
+            pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+            rd, rm, rk = fn(
+                t_3d,
+                q_3d,
+                phi=phi_3d,
+                u=u_3d,
+                v=v_3d,
+                orog=orog_arg,
+                **coord_kw,
+                p_top=pt_arg,
+                p_bottom=pb_arg,
+                skipna=bool(skipna),
+            )
+            rd_c = _reshape_collapsed(rd, outer_shape, inner_shape)
+            rm_c = None if rm is None else _reshape_collapsed(rm, outer_shape, inner_shape)
+            rk_c = None if rk is None else _reshape_collapsed(rk, outer_shape, inner_shape)
+            if single_chunk:
+                dse_out, mse_out, ke_out = rd_c, rm_c, rk_c
+            else:
+                assert dse_out is not None
+                idx = tuple(selection.get(d, slice(None)) for d in out_dims)
+                dse_out[idx] = rd_c
+                if mse_out is not None and rm_c is not None:
+                    mse_out[idx] = rm_c
+                if ke_out is not None and rk_c is not None:
+                    ke_out[idx] = rk_c
+
+        base_attrs = _clean_surface_attrs(t_da.attrs, keep_attrs=keep_attrs)
+        base_attrs["vertical_backend"] = "FULLPOS"
+        hist = (
+            f"fullpos diagnose_column_energy hydrostatic_phi={phi_da is None} "
+            f"ke={u_da is not None} skipna={bool(skipna)}"
+        )
+
+        def _e_attrs(long_name: str) -> dict[str, Any]:
+            a = dict(base_attrs)
+            a["units"] = "J m-2"
+            a["long_name"] = long_name
+            return a
+
+        shared_coords = _build_shared_ds_coords(
+            ds_ctx if ds_ctx is not None else t_da, vdim, out_dims, xr_mod
+        )
+        data_vars: dict[str, Any] = {
+            "dse": xr_mod.Variable(
+                out_dims,
+                dse_out,
+                _e_attrs("Vertically integrated dry static energy"),
+            )
+        }
+        if mse_out is not None:
+            data_vars["mse"] = xr_mod.Variable(
+                out_dims,
+                mse_out,
+                _e_attrs("Vertically integrated moist static energy"),
+            )
+        if ke_out is not None:
+            data_vars["ke"] = xr_mod.Variable(
+                out_dims,
+                ke_out,
+                _e_attrs("Vertically integrated kinetic energy"),
+            )
+        ds_attrs = _clean_surface_attrs(
+            ds_ctx.attrs if ds_ctx is not None else t_da.attrs, keep_attrs=keep_attrs
+        )
+        ds_attrs["vertical_backend"] = "FULLPOS"
+        if keep_attrs:
+            ds_attrs = append_history(ds_attrs, hist)
+        return xr_mod.Dataset(data_vars, coords=shared_coords, attrs=ds_attrs)
+
+    if include_ke is False:
+        u = None
+        v = None
+    elif (u is None) != (v is None):
+        raise ValueError("u and v must both be provided together to compute kinetic energy")
+    elif include_ke is True and (u is None or v is None):
+        raise ValueError("include_ke=True requires both u and v")
+
+    t_arr = np.asarray(temperature)
+    q_arr = None if specific_humidity is None else np.asarray(specific_humidity)
+    phi_arr = None if geopotential is None else np.asarray(geopotential)
+    u_arr = None if u is None else np.asarray(u)
+    v_arr = None if v is None else np.asarray(v)
+    for name, other in (
+        ("specific_humidity", q_arr),
+        ("geopotential", phi_arr),
+        ("u", u_arr),
+        ("v", v_arr),
+    ):
+        if other is not None and other.shape != t_arr.shape:
+            raise ValueError(f"{name} shape {other.shape} must match temperature shape {t_arr.shape}")
+
+    work_dtype = (
+        np.dtype(np.float32)
+        if (
+            t_arr.dtype == np.float32
+            and (q_arr is None or q_arr.dtype == np.float32)
+            and (phi_arr is None or phi_arr.dtype == np.float32)
+            and (u_arr is None or u_arr.dtype == np.float32)
+            and (v_arr is None or v_arr.dtype == np.float32)
+        )
+        else np.dtype(np.float64)
+    )
+    t_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(t_arr, axis, work_dtype)
+    nlev = t_3d.shape[1]
+    q_3d = None if q_arr is None else _view_nd_strided_3d(q_arr, axis, work_dtype)[0]
+    phi_3d = None if phi_arr is None else _view_nd_strided_3d(phi_arr, axis, work_dtype)[0]
+    u_3d = None if u_arr is None else _view_nd_strided_3d(u_arr, axis, work_dtype)[0]
+    v_3d = None if v_arr is None else _view_nd_strided_3d(v_arr, axis, work_dtype)[0]
+    other_shape = outer_shape + inner_shape
+    ncol = _prod(other_shape)
+
+    coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        pressure=pressure,
+        half_pressures=half_pressures,
+        hybrid_coefficients=hybrid_coefficients,
+        surface_pressure=surface_pressure,
+        p_top=p_top,
+        p_bottom=p_bottom,
+        outer_shape=outer_shape,
+        inner_shape=inner_shape,
+        norm_axis=norm_axis,
+        nlev=nlev,
+    )
+    orog_arg = _prepare_numpy_surface_field(
+        orography_geopotential, other_shape, ncol, "orography_geopotential"
+    )
+    rd, rm, rk = _native_col_fn("diagnose_column_energy")(
+        t_3d,
+        q_3d,
+        phi=phi_3d,
+        u=u_3d,
+        v=v_3d,
+        orog=orog_arg,
+        **coord_kw,
+        p_top=pt_arg,
+        p_bottom=pb_arg,
+        skipna=bool(skipna),
+    )
+    dse_c = _reshape_collapsed(rd, outer_shape, inner_shape)
+    mse_c = None if rm is None else _reshape_collapsed(rm, outer_shape, inner_shape)
+    ke_c = None if rk is None else _reshape_collapsed(rk, outer_shape, inner_shape)
+    if mse_c is not None and ke_c is not None:
+        return (dse_c, mse_c, ke_c)
+    if mse_c is not None:
+        return (dse_c, mse_c)
+    if ke_c is not None:
+        return (dse_c, ke_c)
+    return dse_c
+
+
+__all__ = [
+    "column_integral",
+    "diagnose_column_energy",
+    "diagnose_ivt",
+    "diagnose_tcwv",
+]
