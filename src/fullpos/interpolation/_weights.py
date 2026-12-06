@@ -17,7 +17,7 @@ import os
 import struct
 import sys
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -362,6 +362,7 @@ class LoadedFpwWeights:
     col_idx: np.ndarray
     weights: np.ndarray
     mmap_enabled: bool
+    weight_metadata: dict[str, Any] = field(default_factory=dict)
     _mmap_file: Any = None
     _mmap_buf: Any = None
 
@@ -400,6 +401,7 @@ def write_fpw(
     n_src: int,
     n_tgt: int,
     fullpos_version: str,
+    weight_metadata: dict[str, Any] | None = None,
 ) -> Path:
     """Atomically write CSR weights and metadata to a 64-byte-aligned ``.fpw`` file."""
     if sys.byteorder != "little":
@@ -434,6 +436,8 @@ def write_fpw(
         "n_tgt": int(n_tgt),
         "nnz": nnz,
     }
+    if weight_metadata:
+        meta_skeleton["weight_metadata"] = _json_safe_value(weight_metadata)
     meta_bytes_pre = json.dumps(meta_skeleton, sort_keys=True, separators=(",", ":")).encode("utf-8")
     # Compute 64-byte-aligned offsets from pre-sized metadata, then finalize offsets in metadata.
     # Offsets are fixed-width numbers inside JSON? No, embedding offsets in JSON changes meta_len!
@@ -684,6 +688,7 @@ def read_fpw(
             col_idx=col_idx,
             weights=weights,
             mmap_enabled=bool(mmap_mode),
+            weight_metadata=_restore_json_value(meta.get("weight_metadata", {})),
             _mmap_file=f,
             _mmap_buf=mm,
         )

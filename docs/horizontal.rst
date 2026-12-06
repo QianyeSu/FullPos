@@ -359,3 +359,42 @@ Arctic north-fold continuity (``north_fold="none" | "T" | "F"``):
    div_t = cgrid_divergence(u_c, v_c, cgrid)
    vort_f = cgrid_vorticity(u_c, v_c, cgrid, coastline="free_slip")
    u_ll, v_ll = regrid_staggered_vector(u_c, v_c, source_grid=cgrid, target_grid="LL0.25")
+
+ESMF / SCRIP / CDO Sparse Weight Interoperability
+-------------------------------------------------
+
+``Regridder.from_esmf_weights``, ``Regridder.from_scrip_weights``,
+``Regridder.to_esmf_weights``, and ``Regridder.to_scrip_weights`` (plus
+``load_esmf_weights``, ``load_scrip_weights``, ``save_esmf_weights``, and
+``save_scrip_weights``) provide pure-Rust interoperability with external
+ESMF, SCRIP, and CDO sparse NetCDF weight files and in-memory ``xarray.Dataset``
+matrices:
+
+* **Zero-``scipy`` Rust 2-pass COO<->CSR conversion**: validates 1-based indices,
+  sorts columns per row, coalesces duplicate ``(row, col)`` entries, and
+  handles empty ``nnz == 0`` matrices natively in Rust.
+* **Automatic format, unit & grid inference**: auto-detects ESMF
+  (``row``/``col``/``S``) and SCRIP/CDO (``dst_address``/``src_address``/
+  ``remap_matrix``), converts ``radians``/``degrees`` coordinates, infers
+  ``RegularLatLonGrid``, ``CurvilinearGrid``, or ``UnstructuredGrid`` from
+  ``*_grid_dims`` and center coordinates, and preserves optional
+  ``area_a``/``area_b``, ``frac_a``/``frac_b``, and ``mask_a``/``mask_b``
+  attributes.
+* **Full ``Regridder`` feature parity**: imported regridders support scalar
+  ``apply``, 3D Cartesian ``apply_vector``, ``.fpw`` read-only ``mmap``
+  persistence (``save_weights``), ``to_scipy_csr``, ``MIR NonLinear``
+  missing-value policies, native ``float32``/``float64`` batches, and lazy
+  ``dask.array.map_blocks``.
+
+.. code-block:: python
+
+   from fullpos import Regridder
+
+   # Load an external SCRIP / CDO or ESMF NetCDF weight file
+   rg = Regridder.from_scrip_weights("weights_scrip.nc")
+   out = rg(ds["tos"])
+
+   # Export FullPos weights to ESMF or SCRIP/CDO NetCDF (or in-memory Dataset)
+   rg_cons = Regridder("O320", "LL0.25", method="conservative")
+   rg_cons.to_esmf_weights("weights_esmf.nc")
+   ds_scrip = rg_cons.to_scrip_weights()
