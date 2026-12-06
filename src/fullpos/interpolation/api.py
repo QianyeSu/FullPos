@@ -265,19 +265,27 @@ def regrid(
             raise KeyError(f"variables not found in dataset: {missing}")
         out = xr.Dataset(attrs=clear_grid_grib_attrs(obj.attrs))
         _copy_safe_coords(obj, out)
+        regridder_cache: dict[tuple[object, object], Regridder] = {}
+        from ..metadata import resolve_source_grid, resolve_target_grid
+
         for name in selected:
             data_array = obj[name]
             try:
-                regridder = Regridder.from_dataarray(
-                    data_array,
-                    target_grid=target_grid,
-                    source_grid=source_grid,
-                    ntrunc=ntrunc,
-                    chunk_size=chunk_size,
-                    missing_policy=missing_policy,
-                    method=method,
-                    missing_value=missing_value,
-                )
+                resolved_src = resolve_source_grid(data_array, source_grid)
+                resolved_tgt = resolve_target_grid(data_array, target_grid)
+                cache_key = (resolved_src, resolved_tgt)
+                regridder = regridder_cache.get(cache_key)
+                if regridder is None:
+                    regridder = Regridder(
+                        resolved_src,
+                        resolved_tgt,
+                        ntrunc=ntrunc,
+                        chunk_size=chunk_size,
+                        missing_policy=missing_policy,
+                        method=method,
+                        missing_value=missing_value,
+                    )
+                    regridder_cache[cache_key] = regridder
                 variable_source_grid = regridder.source_grid
             except ValueError as exc:
                 if variables is None and skip_non_horizontal:

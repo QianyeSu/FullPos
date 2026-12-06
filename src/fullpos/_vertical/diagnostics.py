@@ -5,7 +5,13 @@ from dataclasses import dataclass
 import numpy as np
 import xarray as xr
 
-from ..grids import GaussianGrid, gaussian_latitudes, infer_grid_name_from_shape, parse_grid
+from ..grids import (
+    GaussianGrid,
+    _native_pl_i32,
+    gaussian_latitudes,
+    infer_grid_name_from_shape,
+    parse_grid,
+)
 from ..metadata import append_history, resolve_source_grid
 from ..native import add_native_runtime_dir
 from .pressure import (
@@ -13,6 +19,7 @@ from .pressure import (
     _find_hybrid_dim,
     _flatten_hybrid_columns,
     _flatten_surface_columns,
+    _get_vertical_native,
     _leading_chunk_selections,
     _normalize_surface_pressure,
     _output_selection,
@@ -27,19 +34,35 @@ from .pressure import (
 
 DERIVED_POS_VARIABLES = frozenset({"z", "gh", "r", "rh"})
 _PRESSURE_DIM_NAMES = ("pressure", "plev", "isobaricInhPa", "isobaricInPa")
+_NATIVE_VERTICAL_FN_CACHE: dict[str, object] = {}
+_ECTRANS_MOD = None
+
+
+def _get_ectrans_mod():
+    global _ECTRANS_MOD
+    if _ECTRANS_MOD is None:
+        add_native_runtime_dir()
+        from fullpos import _ectrans
+
+        _ECTRANS_MOD = _ectrans
+    return _ECTRANS_MOD
 
 
 def _native_vertical_fn(name: str):
     """Resolve a native vertical Rust symbol from `_vertical_native` or `_fullpos_rs`."""
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
-
+    cached = _NATIVE_VERTICAL_FN_CACHE.get(name)
+    if cached is not None:
+        return cached
+    _vertical_native = _get_vertical_native()
     fn = getattr(_vertical_native, name, None)
     if fn is not None:
+        _NATIVE_VERTICAL_FN_CACHE[name] = fn
         return fn
     from fullpos import _fullpos_rs
 
-    return getattr(_fullpos_rs, name)
+    fn = getattr(_fullpos_rs, name)
+    _NATIVE_VERTICAL_FN_CACHE[name] = fn
+    return fn
 
 
 @dataclass(frozen=True)
@@ -181,8 +204,7 @@ def diagnose_potential_vorticity(
         keep_attrs=keep_attrs,
     )
 
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
+    _vertical_native = _get_vertical_native()
 
     pv_native, theta_native = _vertical_native.diagnose_potential_vorticity(
         _flatten_hybrid_columns(u, hybrid_dim),
@@ -305,18 +327,24 @@ def _prepare_ectrans_diagnostics(
     """Prepare ECTRANS diagnostics in Python before native FULLPOS calls."""
     _validate_spectral_chunks(temperature, hybrid_dim=hybrid_dim, horizontal_dims=horizontal_dims, chunks=chunks)
     ntrunc = _normalize_ntrunc(grid, ntrunc)
-    rel_vort_values = np.empty(temperature.shape, dtype=np.float64)
-    tm_values = np.empty(temperature.shape, dtype=np.float64)
-    tl_values = np.empty(temperature.shape, dtype=np.float64)
-    spm_values = np.empty(surface_pressure.shape, dtype=np.float64)
-    spl_values = np.empty(surface_pressure.shape, dtype=np.float64)
+    selections = list(
+        _spectral_chunk_selections(
+            temperature, hybrid_dim=hybrid_dim, horizontal_dims=horizontal_dims, chunks=chunks
+        )
+    )
+    single_chunk = len(selections) == 1
+    rel_vort_values = None if single_chunk else np.empty(temperature.shape, dtype=np.float64)
+    tm_values = None if single_chunk else np.empty(temperature.shape, dtype=np.float64)
+    tl_values = None if single_chunk else np.empty(temperature.shape, dtype=np.float64)
+    spm_values = None if single_chunk else np.empty(surface_pressure.shape, dtype=np.float64)
+    spl_values = None if single_chunk else np.empty(surface_pressure.shape, dtype=np.float64)
 
-    for selection in _spectral_chunk_selections(temperature, hybrid_dim=hybrid_dim, horizontal_dims=horizontal_dims, chunks=chunks):
+    for selection in selections:
         u_block = u.isel(selection) if selection else u
         v_block = v.isel(selection) if selection else v
         t_block = temperature.isel(selection) if selection else temperature
         sp_block = _surface_selection(surface_pressure, selection)
-        block = _run_ectrans_diagnostics_block(
+        rv_b, tm_b, tl_b, spm_b, spl_b = _run_ectrans_diagnostics_block(
             u_block,
             v_block,
             t_block,
@@ -326,11 +354,35 @@ def _prepare_ectrans_diagnostics(
             hybrid_dim=hybrid_dim,
             ntrunc=ntrunc,
         )
-        rel_vort_values[_array_selection(selection, temperature)] = block.relative_vorticity.values
-        tm_values[_array_selection(selection, temperature)] = block.temperature_meridional_gradient.values
-        tl_values[_array_selection(selection, temperature)] = block.temperature_zonal_gradient.values
-        spm_values[_array_selection(selection, surface_pressure)] = block.surface_pressure_meridional_gradient.values
-        spl_values[_array_selection(selection, surface_pressure)] = block.surface_pressure_zonal_gradient.values
+        if single_chunk:
+            rel_vort_values = rv_b
+            tm_values = tm_b
+            tl_values = tl_b
+            spm_values = spm_b
+            spl_values = spl_b
+        else:
+            assert (
+                rel_vort_values is not None
+                and tm_values is not None
+                and tl_values is not None
+                and spm_values is not None
+                and spl_values is not None
+            )
+            t_idx = _array_selection(selection, temperature)
+            sp_idx = _array_selection(selection, surface_pressure)
+            rel_vort_values[t_idx] = rv_b
+            tm_values[t_idx] = tm_b
+            tl_values[t_idx] = tl_b
+            spm_values[sp_idx] = spm_b
+            spl_values[sp_idx] = spl_b
+
+    assert (
+        rel_vort_values is not None
+        and tm_values is not None
+        and tl_values is not None
+        and spm_values is not None
+        and spl_values is not None
+    )
 
     return _PreparedPvFields(
         relative_vorticity=_wrap_prepared_like(
@@ -381,10 +433,9 @@ def _run_ectrans_diagnostics_block(
     horizontal_dims: tuple[str, ...],
     hybrid_dim: str,
     ntrunc: int,
-) -> _PreparedPvFields:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run one native ECTRANS diagnostic block for PV preparation."""
-    add_native_runtime_dir()
-    from fullpos import _ectrans
+    _ectrans = _get_ectrans_mod()
 
     leading_dims = [dim for dim in temperature.dims if dim != hybrid_dim and dim not in horizontal_dims]
     horizontal_shape = tuple(temperature.sizes[dim] for dim in horizontal_dims)
@@ -416,8 +467,8 @@ def _run_ectrans_diagnostics_block(
     spm_flat = np.asarray(scalar_ns_flat[scalar_count_3d:], dtype=np.float64) * sp_flat
     spl_flat = np.asarray(scalar_ew_flat[scalar_count_3d:], dtype=np.float64) * sp_flat
 
-    return _PreparedPvFields(
-        relative_vorticity=_unflatten_hybrid_grid(
+    return (
+        _unflatten_hybrid_grid(
             np.asarray(vort_flat, dtype=np.float64),
             template=temperature,
             leading_dims=leading_dims,
@@ -426,7 +477,7 @@ def _run_ectrans_diagnostics_block(
             leading_shape=leading_shape,
             horizontal_shape=horizontal_shape,
         ),
-        temperature_meridional_gradient=_unflatten_hybrid_grid(
+        _unflatten_hybrid_grid(
             tm_flat,
             template=temperature,
             leading_dims=leading_dims,
@@ -435,7 +486,7 @@ def _run_ectrans_diagnostics_block(
             leading_shape=leading_shape,
             horizontal_shape=horizontal_shape,
         ),
-        temperature_zonal_gradient=_unflatten_hybrid_grid(
+        _unflatten_hybrid_grid(
             tl_flat,
             template=temperature,
             leading_dims=leading_dims,
@@ -444,7 +495,7 @@ def _run_ectrans_diagnostics_block(
             leading_shape=leading_shape,
             horizontal_shape=horizontal_shape,
         ),
-        surface_pressure_meridional_gradient=_unflatten_surface_grid(
+        _unflatten_surface_grid(
             spm_flat,
             template=surface_pressure,
             leading_dims=leading_dims,
@@ -452,7 +503,7 @@ def _run_ectrans_diagnostics_block(
             leading_shape=leading_shape,
             horizontal_shape=horizontal_shape,
         ),
-        surface_pressure_zonal_gradient=_unflatten_surface_grid(
+        _unflatten_surface_grid(
             spl_flat,
             template=surface_pressure,
             leading_dims=leading_dims,
@@ -500,15 +551,23 @@ def _compute_gprcp_kappa(
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Compute kappa with the native FULLPOS GPRCP kernel."""
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
+    _vertical_native = _get_vertical_native()
 
-    values = np.empty(specific_humidity.shape, dtype=np.float64)
-    for selection in _leading_chunk_selections(specific_humidity, hybrid_dim=hybrid_dim, chunks=chunks):
+    selections = list(_leading_chunk_selections(specific_humidity, hybrid_dim=hybrid_dim, chunks=chunks))
+    single_chunk = len(selections) == 1
+    values = None if single_chunk else np.empty(specific_humidity.shape, dtype=np.float64)
+    nlev = specific_humidity.sizes[hybrid_dim]
+    for selection in selections:
         block = specific_humidity.isel(selection) if selection else specific_humidity
         native = _vertical_native.gprcp_kappa(_flatten_hybrid_columns(block, hybrid_dim))
-        target = _output_selection(selection, specific_humidity, hybrid_dim=hybrid_dim, nlevels=specific_humidity.sizes[hybrid_dim])
-        values[target] = _unflatten_output_columns(native, block, hybrid_dim, specific_humidity.sizes[hybrid_dim])
+        unflat = _unflatten_output_columns(native, block, hybrid_dim, nlev)
+        if single_chunk:
+            values = unflat
+        else:
+            assert values is not None
+            target = _output_selection(selection, specific_humidity, hybrid_dim=hybrid_dim, nlevels=nlev)
+            values[target] = unflat
+    assert values is not None
     return _wrap_prepared_like(
         specific_humidity,
         values,
@@ -596,9 +655,7 @@ def _normalize_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
 
 def _native_pl(grid: GaussianGrid) -> np.ndarray:
     """Build the native PL array expected by ECTRANS."""
-    if grid.pl is None:
-        return np.full(grid.nlat, grid.work_nlon, dtype=np.int32)
-    return np.asarray(grid.pl, dtype=np.int32)
+    return _native_pl_i32(grid)
 
 
 def _validate_spectral_chunks(
@@ -628,24 +685,32 @@ def _spectral_chunk_selections(
     chunks: dict[str, int] | None,
 ):
     """Yield leading-dimension selections for native spectral diagnostics."""
+    if chunks is None:
+        yield {}
+        return
     leading_dims = [dim for dim in obj.dims if dim != hybrid_dim and dim not in horizontal_dims]
     if not leading_dims:
         yield {}
         return
     selections = [{}]
     for dim in leading_dims:
+        if dim not in chunks:
+            continue
         size = obj.sizes[dim]
-        step = size if chunks is None or dim not in chunks else int(chunks[dim])
+        step = int(chunks[dim])
         if step <= 0:
             raise ValueError(f"chunks[{dim!r}] must be a positive integer")
+        if step >= size:
+            continue
         slices = [slice(start, min(start + step, size)) for start in range(0, size, step)]
         selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
-    for selection in selections:
-        yield selection
+    yield from selections
 
 
 def _surface_selection(obj: xr.DataArray, selection: dict[str, slice]) -> xr.DataArray:
     """Select a surface field chunk matching a spectral selection."""
+    if not selection:
+        return obj
     surface_selection = {dim: slc for dim, slc in selection.items() if dim in obj.dims}
     return obj.isel(surface_selection) if surface_selection else obj
 
@@ -662,12 +727,18 @@ def _flatten_hybrid_grid(
     hybrid_dim: str,
     horizontal_dims: tuple[str, ...],
 ) -> np.ndarray:
-    """Flatten a hybrid grid to the native ECTRANS column layout."""
-    transposed = obj.transpose(*leading_dims, hybrid_dim, *horizontal_dims)
-    nlev = obj.sizes[hybrid_dim]
+    """Flatten a hybrid grid to the native ECTRANS column layout without xarray round-trips."""
+    target_dims = (*leading_dims, hybrid_dim, *horizontal_dims)
+    raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
+    if obj.dims != target_dims:
+        perm = tuple(obj.dims.index(d) for d in target_dims)
+        moved = np.transpose(raw, perm)
+    else:
+        moved = raw
     point_count = int(np.prod([obj.sizes[dim] for dim in horizontal_dims], dtype=np.int64))
-    arr = np.asarray(transposed.values, dtype=np.float64)
-    return np.ascontiguousarray(arr.reshape((-1, nlev, point_count)).reshape((-1, point_count)))
+    if moved.dtype == np.float64 and moved.flags.c_contiguous:
+        return moved.reshape((-1, point_count))
+    return np.ascontiguousarray(moved, dtype=np.float64).reshape((-1, point_count))
 
 
 def _flatten_surface_grid(
@@ -676,11 +747,18 @@ def _flatten_surface_grid(
     leading_dims: list[str],
     horizontal_dims: tuple[str, ...],
 ) -> np.ndarray:
-    """Flatten a surface field to the native ECTRANS surface layout."""
-    transposed = obj.transpose(*leading_dims, *horizontal_dims)
+    """Flatten a surface field to the native ECTRANS surface layout without xarray round-trips."""
+    target_dims = (*leading_dims, *horizontal_dims)
+    raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
+    if obj.dims != target_dims:
+        perm = tuple(obj.dims.index(d) for d in target_dims)
+        moved = np.transpose(raw, perm)
+    else:
+        moved = raw
     point_count = int(np.prod([obj.sizes[dim] for dim in horizontal_dims], dtype=np.int64))
-    arr = np.asarray(transposed.values, dtype=np.float64)
-    return np.ascontiguousarray(arr.reshape((-1, point_count)))
+    if moved.dtype == np.float64 and moved.flags.c_contiguous:
+        return moved.reshape((-1, point_count))
+    return np.ascontiguousarray(moved, dtype=np.float64).reshape((-1, point_count))
 
 
 def _unflatten_hybrid_grid(
@@ -692,12 +770,15 @@ def _unflatten_hybrid_grid(
     horizontal_dims: tuple[str, ...],
     leading_shape: tuple[int, ...],
     horizontal_shape: tuple[int, ...],
-) -> xr.DataArray:
-    """Restore a native hybrid-grid block to the original xarray layout."""
+) -> np.ndarray:
+    """Restore a native hybrid-grid block to the original dimension order."""
     nlev = template.sizes[hybrid_dim]
     arr = np.asarray(values, dtype=np.float64).reshape(leading_shape + (nlev,) + horizontal_shape)
-    dims = tuple(leading_dims) + (hybrid_dim,) + tuple(horizontal_dims)
-    return xr.DataArray(arr, dims=dims).transpose(*template.dims)
+    dims = (*leading_dims, hybrid_dim, *horizontal_dims)
+    if dims == template.dims:
+        return arr
+    perm = tuple(dims.index(d) for d in template.dims)
+    return np.transpose(arr, perm)
 
 
 def _unflatten_surface_grid(
@@ -708,11 +789,14 @@ def _unflatten_surface_grid(
     horizontal_dims: tuple[str, ...],
     leading_shape: tuple[int, ...],
     horizontal_shape: tuple[int, ...],
-) -> xr.DataArray:
-    """Restore a native surface-grid block to the original xarray layout."""
+) -> np.ndarray:
+    """Restore a native surface-grid block to the original dimension order."""
     arr = np.asarray(values, dtype=np.float64).reshape(leading_shape + horizontal_shape)
-    dims = tuple(leading_dims) + tuple(horizontal_dims)
-    return xr.DataArray(arr, dims=dims).transpose(*template.dims)
+    dims = (*leading_dims, *horizontal_dims)
+    if dims == template.dims:
+        return arr
+    perm = tuple(dims.index(d) for d in template.dims)
+    return np.transpose(arr, perm)
 
 
 def _wrap_prepared_like(
@@ -784,10 +868,13 @@ def _flatten_vertical_columns_typed(
     dtype: np.dtype,
 ) -> np.ndarray:
     """Pack `(..., vertical_dim, ...)` columns into C-contiguous `(ncol, nlev)` preserving dtype."""
-    other_dims = [dim for dim in obj.dims if dim != vertical_dim]
-    transposed = obj.transpose(*other_dims, vertical_dim)
-    arr = np.asarray(transposed.values, dtype=dtype)
-    return np.ascontiguousarray(arr.reshape((-1, obj.sizes[vertical_dim])))
+    v_axis = obj.dims.index(vertical_dim)
+    raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
+    moved = raw if v_axis == raw.ndim - 1 else np.moveaxis(raw, v_axis, -1)
+    nlev = raw.shape[v_axis]
+    if moved.dtype == dtype and moved.flags.c_contiguous:
+        return moved.reshape((-1, nlev))
+    return np.ascontiguousarray(moved, dtype=dtype).reshape((-1, nlev))
 
 
 def _unflatten_vertical_columns_typed(
@@ -799,12 +886,18 @@ def _unflatten_vertical_columns_typed(
     dtype: np.dtype,
 ) -> np.ndarray:
     """Restore `(ncol, nlevels)` native output to `source_block`'s dimension order."""
-    other_dims = [dim for dim in source_block.dims if dim != vertical_dim]
-    shape_other = tuple(source_block.sizes[dim] for dim in other_dims)
-    arr = np.asarray(native, dtype=dtype).reshape(shape_other + (nlevels,))
-    dims_other_vert = tuple(other_dims) + (out_vertical_dim,)
-    target_dims = tuple(out_vertical_dim if dim == vertical_dim else dim for dim in source_block.dims)
-    return xr.DataArray(arr, dims=dims_other_vert).transpose(*target_dims).values
+    _ = out_vertical_dim
+    v_axis = source_block.dims.index(vertical_dim)
+    shape_other = tuple(s for i, s in enumerate(source_block.shape) if i != v_axis)
+    arr = (
+        native
+        if (isinstance(native, np.ndarray) and native.dtype == dtype)
+        else np.asarray(native, dtype=dtype)
+    )
+    arr = arr.reshape(shape_other + (nlevels,))
+    if v_axis == source_block.ndim - 1:
+        return arr
+    return np.moveaxis(arr, -1, v_axis)
 
 
 def _align_orography_field(
@@ -821,10 +914,21 @@ def _align_orography_field(
     orog = orography_geopotential
     if "time" in reference.dims:
         if "time" in orog.dims:
-            try:
-                orog = orog.sel(time=reference["time"])
-            except Exception as exc:
-                raise ValueError("orography_geopotential time coordinate does not cover input times") from exc
+            same_time = (
+                "time" in orog.coords
+                and "time" in reference.coords
+                and orog.sizes["time"] == reference.sizes["time"]
+                and (
+                    orog.coords["time"].values is reference.coords["time"].values
+                    or np.array_equal(orog.coords["time"].values, reference.coords["time"].values)
+                )
+                and ("time" not in orog.indexes or orog.indexes["time"].is_unique)
+            )
+            if not same_time:
+                try:
+                    orog = orog.sel(time=reference["time"])
+                except Exception as exc:
+                    raise ValueError("orography_geopotential time coordinate does not cover input times") from exc
         else:
             orog = orog.expand_dims({"time": reference["time"]})
     ref_horizontal = tuple(dim for dim in reference.dims if dim != hybrid_dim and dim != "time")
@@ -840,7 +944,7 @@ def _align_orography_field(
                 f"orography_geopotential dimension {dim!r} has size {orog.sizes[dim]}, expected {reference.sizes[dim]}"
             )
     target_dims = tuple(dim for dim in reference.dims if dim != hybrid_dim)
-    return orog.transpose(*target_dims)
+    return orog if orog.dims == target_dims else orog.transpose(*target_dims)
 
 
 def _normalize_diagnostic_pressure_levels(levels) -> np.ndarray:
@@ -911,10 +1015,12 @@ def diagnose_geopotential(
         normalized_levels.size if dim == hybrid_dim else temperature.sizes[dim]
         for dim in temperature.dims
     )
-    out_values = np.empty(out_shape, dtype=out_dtype)
+    selections = list(_leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks))
+    single_chunk = len(selections) == 1
+    out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
 
     ppgeop_fn = _native_vertical_fn("pressure_ppgeop")
-    for selection in _leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks):
+    for selection in selections:
         t_block = temperature.isel(selection) if selection else temperature
         q_block = (
             specific_humidity.isel(selection)
@@ -935,8 +1041,7 @@ def diagnose_geopotential(
             else _flatten_vertical_columns_typed(q_block, hybrid_dim, out_dtype),
             bool(height),
         )
-        target = _output_selection(selection, temperature, hybrid_dim=hybrid_dim, nlevels=normalized_levels.size)
-        out_values[target] = _unflatten_vertical_columns_typed(
+        unflat = _unflatten_vertical_columns_typed(
             native,
             t_block,
             hybrid_dim,
@@ -944,6 +1049,13 @@ def diagnose_geopotential(
             normalized_levels.size,
             out_dtype,
         )
+        if single_chunk:
+            out_values = unflat
+        else:
+            assert out_values is not None
+            target = _output_selection(selection, temperature, hybrid_dim=hybrid_dim, nlevels=normalized_levels.size)
+            out_values[target] = unflat
+    assert out_values is not None
 
     return _wrap_geopotential_output(
         temperature,
@@ -1072,19 +1184,22 @@ def diagnose_msl(
         and t_star.dtype == np.float32
     )
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
-    out_values = np.empty(ps.shape, dtype=out_dtype)
-
     msl_fn = _native_vertical_fn("diagnose_msl_pressure")
-    # Build leading chunk selections over surface dims
-    chunked_dims = []
-    for dim in ps.dims:
-        size = ps.sizes[dim]
-        step = size if chunks is None or dim not in chunks else int(chunks[dim])
-        chunked_dims.append((dim, [slice(start, min(start + step, size)) for start in range(0, size, step)]))
+    # Build leading chunk selections over surface dims (omit full-span dims to skip .isel())
     selections: list[dict[str, slice]] = [{}]
-    for dim, slices in chunked_dims:
-        selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
+    if chunks is not None:
+        for dim in ps.dims:
+            if dim not in chunks:
+                continue
+            size = ps.sizes[dim]
+            step = int(chunks[dim])
+            if step >= size:
+                continue
+            slices = [slice(start, min(start + step, size)) for start in range(0, size, step)]
+            selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
 
+    single_chunk = len(selections) == 1
+    out_values = None if single_chunk else np.empty(ps.shape, dtype=out_dtype)
     for selection in selections:
         ps_block = ps.isel(selection) if selection else ps
         orog_block = orog.isel(selection) if selection else orog
@@ -1094,17 +1209,36 @@ def diagnose_msl(
             if (bottom_level_pressure is not None and selection)
             else bottom_level_pressure
         )
-        ps_flat = np.ascontiguousarray(np.asarray(ps_block.values, dtype=out_dtype).reshape(-1))
-        orog_flat = np.ascontiguousarray(np.asarray(orog_block.values, dtype=out_dtype).reshape(-1))
-        ts_flat = np.ascontiguousarray(np.asarray(ts_block.values, dtype=out_dtype).reshape(-1))
-        pbot_flat = (
-            None
-            if pbot_block is None
-            else np.ascontiguousarray(np.asarray(pbot_block.values, dtype=np.float64).reshape(-1))
+        ps_raw = ps_block.data if isinstance(ps_block.data, np.ndarray) else np.asarray(ps_block.values)
+        orog_raw = orog_block.data if isinstance(orog_block.data, np.ndarray) else np.asarray(orog_block.values)
+        ts_raw = ts_block.data if isinstance(ts_block.data, np.ndarray) else np.asarray(ts_block.values)
+        ps_flat = (
+            ps_raw.reshape(-1)
+            if (ps_raw.dtype == out_dtype and ps_raw.flags.c_contiguous)
+            else np.ascontiguousarray(ps_raw, dtype=out_dtype).reshape(-1)
         )
+        orog_flat = (
+            orog_raw.reshape(-1)
+            if (orog_raw.dtype == out_dtype and orog_raw.flags.c_contiguous)
+            else np.ascontiguousarray(orog_raw, dtype=out_dtype).reshape(-1)
+        )
+        ts_flat = (
+            ts_raw.reshape(-1)
+            if (ts_raw.dtype == out_dtype and ts_raw.flags.c_contiguous)
+            else np.ascontiguousarray(ts_raw, dtype=out_dtype).reshape(-1)
+        )
+        pbot_flat = None if pbot_block is None else _flatten_surface_columns(pbot_block)
         native = msl_fn(ps_flat, orog_flat, ts_flat, None, pbot_flat, bool(qnh))
-        idx = tuple(selection.get(dim, slice(None)) for dim in ps.dims)
-        out_values[idx] = np.asarray(native, dtype=out_dtype).reshape(ps_block.shape)
+        reshaped = (
+            native if (isinstance(native, np.ndarray) and native.dtype == out_dtype) else np.asarray(native, dtype=out_dtype)
+        ).reshape(ps_block.shape)
+        if single_chunk:
+            out_values = reshaped
+        else:
+            assert out_values is not None
+            idx = tuple(selection.get(dim, slice(None)) for dim in ps.dims)
+            out_values[idx] = reshaped
+    assert out_values is not None
 
     coords = {
         dim: ps.coords[dim].values
@@ -1174,7 +1308,7 @@ def diagnose_relative_humidity(
     pressure_dim = next((d for d in _PRESSURE_DIM_NAMES if d in temperature.dims), None)
     use_f32 = temperature.dtype == np.float32 and specific_humidity.dtype == np.float32
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
-    out_values = np.empty(temperature.shape, dtype=out_dtype)
+    out_values: np.ndarray | None = None
     rh_fn = _native_vertical_fn("diagnose_relative_humidity")
 
     # Mode 1: explicit pressure array (1-D or matching N-D)
@@ -1182,7 +1316,12 @@ def diagnose_relative_humidity(
         if isinstance(pressure, xr.DataArray):
             if pressure.dims == temperature.dims and pressure.shape == temperature.shape:
                 vert_dim = hybrid_dim or pressure_dim or temperature.dims[0]
-                for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+                selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
+                single_chunk = len(selections) == 1
+                if not single_chunk:
+                    out_values = np.empty(temperature.shape, dtype=out_dtype)
+                nlev = temperature.sizes[vert_dim]
+                for selection in selections:
                     t_block = temperature.isel(selection) if selection else temperature
                     q_block = specific_humidity.isel(selection) if selection else specific_humidity
                     p_block = pressure.isel(selection) if selection else pressure
@@ -1198,14 +1337,24 @@ def diagnose_relative_humidity(
                         float(rh_min),
                         float(rh_max),
                     )
-                    target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=temperature.sizes[vert_dim])
-                    out_values[target] = _unflatten_vertical_columns_typed(
-                        native, t_block, vert_dim, vert_dim, temperature.sizes[vert_dim], out_dtype
+                    unflat = _unflatten_vertical_columns_typed(
+                        native, t_block, vert_dim, vert_dim, nlev, out_dtype
                     )
+                    if single_chunk:
+                        out_values = unflat
+                    else:
+                        assert out_values is not None
+                        target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=nlev)
+                        out_values[target] = unflat
             elif pressure.ndim == 1 and pressure.dims[0] in temperature.dims:
                 vert_dim = pressure.dims[0]
                 p_1d = _pressure_coord_in_pa(pressure, vert_dim)
-                for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+                selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
+                single_chunk = len(selections) == 1
+                if not single_chunk:
+                    out_values = np.empty(temperature.shape, dtype=out_dtype)
+                nlev = temperature.sizes[vert_dim]
+                for selection in selections:
                     t_block = temperature.isel(selection) if selection else temperature
                     q_block = specific_humidity.isel(selection) if selection else specific_humidity
                     native = rh_fn(
@@ -1220,10 +1369,15 @@ def diagnose_relative_humidity(
                         float(rh_min),
                         float(rh_max),
                     )
-                    target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=temperature.sizes[vert_dim])
-                    out_values[target] = _unflatten_vertical_columns_typed(
-                        native, t_block, vert_dim, vert_dim, temperature.sizes[vert_dim], out_dtype
+                    unflat = _unflatten_vertical_columns_typed(
+                        native, t_block, vert_dim, vert_dim, nlev, out_dtype
                     )
+                    if single_chunk:
+                        out_values = unflat
+                    else:
+                        assert out_values is not None
+                        target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=nlev)
+                        out_values[target] = unflat
             else:
                 raise ValueError(
                     "pressure DataArray must either match temperature dims/shape or be 1-D along a dimension of temperature"
@@ -1237,7 +1391,12 @@ def diagnose_relative_humidity(
                         f"1-D pressure length ({p_arr.size}) does not match vertical dimension {vert_dim!r} ({temperature.sizes[vert_dim]})"
                     )
                 p_1d = np.ascontiguousarray(p_arr, dtype=np.float64)
-                for selection in _leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks):
+                selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
+                single_chunk = len(selections) == 1
+                if not single_chunk:
+                    out_values = np.empty(temperature.shape, dtype=out_dtype)
+                nlev = temperature.sizes[vert_dim]
+                for selection in selections:
                     t_block = temperature.isel(selection) if selection else temperature
                     q_block = specific_humidity.isel(selection) if selection else specific_humidity
                     native = rh_fn(
@@ -1252,10 +1411,15 @@ def diagnose_relative_humidity(
                         float(rh_min),
                         float(rh_max),
                     )
-                    target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=temperature.sizes[vert_dim])
-                    out_values[target] = _unflatten_vertical_columns_typed(
-                        native, t_block, vert_dim, vert_dim, temperature.sizes[vert_dim], out_dtype
+                    unflat = _unflatten_vertical_columns_typed(
+                        native, t_block, vert_dim, vert_dim, nlev, out_dtype
                     )
+                    if single_chunk:
+                        out_values = unflat
+                    else:
+                        assert out_values is not None
+                        target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=nlev)
+                        out_values[target] = unflat
             elif p_arr.shape == temperature.shape:
                 p_da = xr.DataArray(p_arr, dims=temperature.dims, coords=temperature.coords)
                 return diagnose_relative_humidity(
@@ -1291,7 +1455,12 @@ def diagnose_relative_humidity(
                 f"expected {expected_half} half levels, got {ak.size} A and {bk.size} B values"
             )
         ps = _resolve_surface_pressure(temperature, surface_pressure=surface_pressure)
-        for selection in _leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks):
+        selections = list(_leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks))
+        single_chunk = len(selections) == 1
+        if not single_chunk:
+            out_values = np.empty(temperature.shape, dtype=out_dtype)
+        nlev = temperature.sizes[hybrid_dim]
+        for selection in selections:
             t_block = temperature.isel(selection) if selection else temperature
             q_block = specific_humidity.isel(selection) if selection else specific_humidity
             ps_block = _surface_block(ps, selection)
@@ -1307,16 +1476,26 @@ def diagnose_relative_humidity(
                 float(rh_min),
                 float(rh_max),
             )
-            target = _output_selection(selection, temperature, hybrid_dim=hybrid_dim, nlevels=temperature.sizes[hybrid_dim])
-            out_values[target] = _unflatten_vertical_columns_typed(
-                native, t_block, hybrid_dim, hybrid_dim, temperature.sizes[hybrid_dim], out_dtype
+            unflat = _unflatten_vertical_columns_typed(
+                native, t_block, hybrid_dim, hybrid_dim, nlev, out_dtype
             )
+            if single_chunk:
+                out_values = unflat
+            else:
+                assert out_values is not None
+                target = _output_selection(selection, temperature, hybrid_dim=hybrid_dim, nlevels=nlev)
+                out_values[target] = unflat
     # Mode 3: pressure-level DataArray
     elif pressure_dim is not None:
         if pressure_dim not in temperature.coords:
             raise ValueError(f"pressure dimension {pressure_dim!r} has no coordinate values; pass pressure=...")
         p_1d = _pressure_coord_in_pa(temperature.coords[pressure_dim], pressure_dim)
-        for selection in _leading_chunk_selections(temperature, hybrid_dim=pressure_dim, chunks=chunks):
+        selections = list(_leading_chunk_selections(temperature, hybrid_dim=pressure_dim, chunks=chunks))
+        single_chunk = len(selections) == 1
+        if not single_chunk:
+            out_values = np.empty(temperature.shape, dtype=out_dtype)
+        nlev = temperature.sizes[pressure_dim]
+        for selection in selections:
             t_block = temperature.isel(selection) if selection else temperature
             q_block = specific_humidity.isel(selection) if selection else specific_humidity
             native = rh_fn(
@@ -1331,16 +1510,22 @@ def diagnose_relative_humidity(
                 float(rh_min),
                 float(rh_max),
             )
-            target = _output_selection(selection, temperature, hybrid_dim=pressure_dim, nlevels=temperature.sizes[pressure_dim])
-            out_values[target] = _unflatten_vertical_columns_typed(
-                native, t_block, pressure_dim, pressure_dim, temperature.sizes[pressure_dim], out_dtype
+            unflat = _unflatten_vertical_columns_typed(
+                native, t_block, pressure_dim, pressure_dim, nlev, out_dtype
             )
+            if single_chunk:
+                out_values = unflat
+            else:
+                assert out_values is not None
+                target = _output_selection(selection, temperature, hybrid_dim=pressure_dim, nlevels=nlev)
+                out_values[target] = unflat
     else:
         raise ValueError(
             "diagnose_relative_humidity requires either a hybrid dimension (with surface_pressure), "
             "a pressure coordinate ('pressure'/'plev'/'isobaricInhPa'), or explicit pressure=..."
         )
 
+    assert out_values is not None
     if percent:
         out_values = out_values * np.asarray(100.0, dtype=out_dtype)
 
@@ -1567,10 +1752,12 @@ def _compute_derived_geopotential_column_target(
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
     out_dims = tuple(target_dim if dim == hybrid_dim else dim for dim in temperature.dims)
     out_shape = tuple(levels.size if dim == hybrid_dim else temperature.sizes[dim] for dim in temperature.dims)
-    out_values = np.empty(out_shape, dtype=np.float64)
+    selections = list(_leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks))
+    single_chunk = len(selections) == 1
+    out_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
     col_ppgeop = _native_vertical_fn("column_pressure_ppgeop")
 
-    for selection in _leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks):
+    for selection in selections:
         t_block = temperature.isel(selection) if selection else temperature
         q_block = (
             specific_humidity.isel(selection)
@@ -1590,8 +1777,14 @@ def _compute_derived_geopotential_column_target(
             None if q_block is None else _flatten_hybrid_columns(q_block, hybrid_dim),
             bool(height),
         )
-        target = _output_selection(selection, temperature, hybrid_dim=hybrid_dim, nlevels=levels.size)
-        out_values[target] = _unflatten_output_columns(native, t_block, hybrid_dim, levels.size)
+        unflat = _unflatten_output_columns(native, t_block, hybrid_dim, levels.size)
+        if single_chunk:
+            out_values = unflat
+        else:
+            assert out_values is not None
+            target = _output_selection(selection, temperature, hybrid_dim=hybrid_dim, nlevels=levels.size)
+            out_values[target] = unflat
+    assert out_values is not None
 
     return _wrap_geopotential_output(
         temperature,

@@ -34,7 +34,7 @@ class SpectralFilter:
         *,
         cutoff: int | None = None,
         exponent: float = 1.0,
-    ) -> "SpectralFilter":
+    ) -> SpectralFilter:
         """Create a reusable FULLPOS-style Gaussian spectral filter."""
         return cls(
             fpfilter_profile(
@@ -56,7 +56,7 @@ class SpectralFilter:
         cutoff: int,
         selectivity: float = 1.0,
         exponent: float = 1.0,
-    ) -> "SpectralFilter":
+    ) -> SpectralFilter:
         """Create a reusable FULLPOS-style low-pass/THX spectral filter."""
         return cls(
             fpfilter_profile(
@@ -73,7 +73,7 @@ class SpectralFilter:
         )
 
     @classmethod
-    def from_profile(cls, profile, *, kind: str = "custom") -> "SpectralFilter":
+    def from_profile(cls, profile, *, kind: str = "custom") -> SpectralFilter:
         """Create a filter from explicit total-wave-number weights."""
         return cls(np.asarray(profile, dtype=np.float64), kind=str(kind))
 
@@ -87,10 +87,18 @@ class SpectralFilter:
         """Number of real-valued ECTRANS coefficients for this truncation."""
         return (self.ntrunc + 1) * (self.ntrunc + 2)
 
+    def _coefficient_weights_ro(self) -> np.ndarray:
+        cached = self.__dict__.get("_cached_coeff_weights")
+        if cached is None:
+            cached = expand_profile_to_coefficients(self.profile)
+            cached.setflags(write=False)
+            object.__setattr__(self, "_cached_coeff_weights", cached)
+        return cached
+
     @property
     def coefficient_weights(self) -> np.ndarray:
         """Profile expanded to the ECTRANS real/imag coefficient layout."""
-        return expand_profile_to_coefficients(self.profile)
+        return self._coefficient_weights_ro().copy()
 
     def apply_coefficients(self, coefficients, *, axis: int = -1) -> np.ndarray:
         """Apply this diagonal filter to spectral coefficients."""
@@ -107,7 +115,7 @@ class SpectralFilter:
             raise ValueError(f"filter is T{self.ntrunc}, but coefficients are T{actual}")
         shape = [1] * arr.ndim
         shape[coeff_axis] = self.nspec2
-        return arr * self.coefficient_weights.reshape(shape)
+        return arr * self._coefficient_weights_ro().reshape(shape)
 
     def apply(
         self,

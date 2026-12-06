@@ -3,7 +3,13 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
-from ..grids import GaussianGrid, gaussian_latitudes, regular_longitudes
+from ..grids import (
+    GaussianGrid,
+    _packed_latitudes_ro,
+    _packed_longitudes_ro,
+    gaussian_latitudes,
+    regular_longitudes,
+)
 from ..metadata import (
     append_history,
     format_regrid_history,
@@ -25,17 +31,22 @@ def regrid_data_array(
 ) -> xr.DataArray:
     """Regrid an ``xarray.DataArray`` between supported Gaussian grids."""
     if source_grid.is_reduced:
-        horizontal_dim = _find_packed_dim(obj, source_grid)
-        leading_dims = [dim for dim in obj.dims if dim != horizontal_dim]
+        horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, source_grid),)
+        leading_dims = [dim for dim in obj.dims if dim != horizontal_dims[0]]
     else:
-        horizontal_dim = None
         leading_dims = [dim for dim in obj.dims if dim not in {"latitude", "longitude"}]
         if "latitude" not in obj.dims or "longitude" not in obj.dims:
             raise ValueError("regular Gaussian input must have latitude and longitude dims")
+        horizontal_dims = ("latitude", "longitude")
 
-    transposed = obj.transpose(*leading_dims, *(_horizontal_dims(obj, source_grid)))
+    target_dims = (*leading_dims, *horizontal_dims)
+    transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
-    flat = np.asarray(transposed.values).reshape((-1, source_grid.size))
+    raw_vals = np.asarray(transposed.values)
+    if not raw_vals.flags.c_contiguous:
+        work_dtype = np.float32 if raw_vals.dtype == np.float32 else np.float64
+        raw_vals = np.ascontiguousarray(raw_vals, dtype=work_dtype)
+    flat = raw_vals.reshape((-1, source_grid.size))
     batched = spectral_regrid_chunks(
         flat,
         source_grid=source_grid,
@@ -92,25 +103,20 @@ def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
 
 
 def _leading_coords(obj: xr.DataArray, leading_dims: list[str]) -> dict:
-    coords = {}
-    for name, coord in obj.coords.items():
-        if set(coord.dims).issubset(set(leading_dims)):
-            coords[name] = coord
-    return coords
+    leading_set = set(leading_dims)
+    return {
+        name: coord
+        for name, coord in obj.coords.items()
+        if set(coord.dims).issubset(leading_set)
+    }
 
 
 def _packed_latitudes(grid: GaussianGrid) -> np.ndarray:
-    assert grid.pl is not None
-    lats = gaussian_latitudes(grid.nlat)
-    return np.repeat(lats, np.asarray(grid.pl, dtype=np.int64))
+    return _packed_latitudes_ro(grid).copy()
 
 
 def _packed_longitudes(grid: GaussianGrid) -> np.ndarray:
-    assert grid.pl is not None
-    rows = []
-    for row_nlon in grid.pl:
-        rows.append(regular_longitudes(int(row_nlon)))
-    return np.concatenate(rows)
+    return _packed_longitudes_ro(grid).copy()
 
 
 def _output_attrs(

@@ -4,7 +4,14 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ..grids import GaussianGrid, gaussian_latitudes, parse_grid, regular_longitudes
+from ..grids import (
+    GaussianGrid,
+    _packed_latitudes_ro,
+    _packed_longitudes_ro,
+    gaussian_latitudes,
+    parse_grid,
+    regular_longitudes,
+)
 from ..metadata import resolve_source_grid, resolve_target_grid
 from .native import spectral_regrid_chunks
 from .surface import masked_regrid_data_array, masked_regrid_values
@@ -56,7 +63,7 @@ class Regridder:
         missing_policy: str = "error",
         method: str = "linear",
         missing_value=None,
-    ) -> "Regridder":
+    ) -> Regridder:
         """Build a regridder by inferring the source grid from a DataArray."""
         return cls(
             resolve_source_grid(obj, source_grid),
@@ -80,7 +87,7 @@ class Regridder:
         missing_policy: str = "error",
         method: str = "linear",
         missing_value=None,
-    ) -> "Regridder":
+    ) -> Regridder:
         """Build a regridder by inferring the source grid from a Dataset."""
         return cls(
             resolve_source_grid(obj, source_grid),
@@ -166,6 +173,9 @@ class Regridder:
 
         horizontal_ndim = len(expected_shape)
         arr, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
+        if not arr.flags.c_contiguous:
+            work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+            arr = np.ascontiguousarray(arr, dtype=work_dtype)
         flat = arr.reshape((-1, self.source_grid.size))
         out = spectral_regrid_chunks(
             flat,
@@ -247,15 +257,11 @@ def _horizontal_dims(grid: GaussianGrid) -> tuple[str, ...]:
 
 
 def _packed_latitudes(grid: GaussianGrid) -> np.ndarray:
-    assert grid.pl is not None
-    lats = gaussian_latitudes(grid.nlat)
-    return np.repeat(lats, np.asarray(grid.pl, dtype=np.int64))
+    return _packed_latitudes_ro(grid).copy()
 
 
 def _packed_longitudes(grid: GaussianGrid) -> np.ndarray:
-    assert grid.pl is not None
-    rows = [regular_longitudes(int(row_nlon)) for row_nlon in grid.pl]
-    return np.concatenate(rows)
+    return _packed_longitudes_ro(grid).copy()
 
 
 def _move_horizontal_to_end(
@@ -285,10 +291,12 @@ def _move_horizontal_to_end(
     if actual_shape != expected_shape:
         raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
     leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-    moved = np.transpose(arr, leading_axes + axes)
+    perm = leading_axes + axes
+    if perm == tuple(range(arr.ndim)):
+        leading_shape = arr.shape[: arr.ndim - horizontal_ndim]
+        return arr, leading_shape, None
+    moved = np.transpose(arr, perm)
     leading_shape = moved.shape[: arr.ndim - horizontal_ndim]
-    if axes == tuple(range(arr.ndim - horizontal_ndim, arr.ndim)):
-        return moved, leading_shape, None
     return moved, leading_shape, axes
 
 

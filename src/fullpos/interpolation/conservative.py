@@ -13,12 +13,17 @@ from ..grids import (
     HealpixGrid,
     ProjectedGrid,
     RegularLatLonGrid,
-    gaussian_latitudes,
+    _cached_healpix_latlon_rad,
+    _gaussian_latitudes_ecmwf_ro,
+    _native_pl_i32,
+    _packed_latitudes_ro,
+    _packed_latlon_rad_2pi_ro,
+    _packed_longitudes_ro,
+    _regular_latlon_axes_ro,
     grid_latitudes,
     grid_longitudes,
     parse_grid,
     parse_healpix_grid,
-    regular_longitudes,
 )
 from ..metadata import (
     append_history,
@@ -35,7 +40,13 @@ if TYPE_CHECKING:
     import xarray as xr
 
 
+_NATIVE_FN_CACHE: dict[str, object] = {}
+
+
 def _load_native_fn(name: str):
+    cached = _NATIVE_FN_CACHE.get(name)
+    if cached is not None:
+        return cached
     add_native_runtime_dir()
     from .. import _ectrans
 
@@ -44,6 +55,7 @@ def _load_native_fn(name: str):
         from .. import _fullpos_rs
 
         fn = getattr(_fullpos_rs, name)
+    _NATIVE_FN_CACHE[name] = fn
     return fn
 
 
@@ -62,7 +74,7 @@ def grid_to_conservative_spec(grid) -> dict[str, object]:
     if isinstance(parsed, HealpixGrid):
         return parsed.to_conservative_spec()
     if isinstance(parsed, GaussianGrid):
-        lats_rad = np.deg2rad(gaussian_latitudes(parsed.nlat))
+        lats_rad = np.deg2rad(_gaussian_latitudes_ecmwf_ro(parsed.nlat))
         nloen = (
             np.asarray(parsed.pl, dtype=np.int64)
             if parsed.is_reduced
@@ -76,10 +88,11 @@ def grid_to_conservative_spec(grid) -> dict[str, object]:
             "use_gaussian_weights": True,
         }
     if isinstance(parsed, RegularLatLonGrid):
+        lats_deg, lons_deg = _regular_latlon_axes_ro(parsed)
         return {
             "kind": "regular_ll",
-            "lats_rad": np.deg2rad(parsed.lat_values()),
-            "lons_rad": np.deg2rad(parsed.lon_values()),
+            "lats_rad": np.deg2rad(lats_deg),
+            "lons_rad": np.deg2rad(lons_deg),
         }
     raise ValueError(
         f"conservative regridding supports Gaussian (F/O/N), RegularLatLon (LL), and HealpixGrid (H/HN), got {type(parsed).__name__}"
@@ -112,24 +125,21 @@ def _grid_size(grid) -> int:
 def _grid_packed_latlon_rad(grid) -> tuple[np.ndarray, np.ndarray]:
     """Return target ``(lats_rad, lons_rad)`` applying ``deg2rad`` on 1D axes before meshgrid."""
     if isinstance(grid, HealpixGrid):
-        return grid.latlon_rad()
+        return _cached_healpix_latlon_rad(grid.nside, grid.order)
     if isinstance(grid, GaussianGrid):
-        lats_1d = np.deg2rad(gaussian_latitudes(grid.nlat))
         if grid.is_reduced:
-            assert grid.pl is not None
-            lats = np.repeat(lats_1d, np.asarray(grid.pl, dtype=np.int64))
-            lons = np.concatenate(
-                [np.arange(int(n), dtype=np.float64) * (2.0 * np.pi / int(n)) for n in grid.pl]
-            )
-            return lats, lons
+            return _packed_latlon_rad_2pi_ro(grid)
+        lats_1d = np.deg2rad(_gaussian_latitudes_ecmwf_ro(grid.nlat))
         lons_1d = np.arange(grid.work_nlon, dtype=np.float64) * (2.0 * np.pi / grid.work_nlon)
         return np.meshgrid(lats_1d, lons_1d, indexing="ij")
     if isinstance(grid, RegularLatLonGrid):
-        lats_1d = np.deg2rad(grid.lat_values())
-        lons_1d = np.deg2rad(grid.lon_values())
+        lats_deg, lons_deg = _regular_latlon_axes_ro(grid)
+        lats_1d = np.deg2rad(lats_deg)
+        lons_1d = np.deg2rad(lons_deg)
         return np.meshgrid(lats_1d, lons_1d, indexing="ij")
     if isinstance(grid, ProjectedGrid):
-        return np.deg2rad(grid.lat_values()), np.deg2rad(grid.lon_values())
+        lats_deg, lons_deg, _, _, _ = grid.latlon_and_rotation()
+        return np.deg2rad(lats_deg), np.deg2rad(lons_deg)
     raise ValueError(f"unsupported grid type: {type(grid).__name__}")
 
 
@@ -269,10 +279,11 @@ def _wrap_da_target(
     method: str,
     keep_attrs: bool,
 ) -> xr.DataArray:
+    leading_set = set(leading_dims)
     coords = {
         name: coord
         for name, coord in source_da.coords.items()
-        if set(coord.dims).issubset(set(leading_dims))
+        if set(coord.dims).issubset(leading_set)
     }
     attrs = dict(source_da.attrs) if keep_attrs else {}
     if isinstance(source_grid, GaussianGrid):
@@ -285,12 +296,9 @@ def _wrap_da_target(
         coords["longitude"] = ("values", target_grid.lon_values())
     elif isinstance(target_grid, GaussianGrid) and target_grid.is_reduced:
         dims = tuple(leading_dims) + ("values",)
-        assert target_grid.pl is not None
-        lats = np.repeat(gaussian_latitudes(target_grid.nlat), np.asarray(target_grid.pl, dtype=np.int64))
-        lons = np.concatenate([regular_longitudes(int(n)) for n in target_grid.pl])
         coords["values"] = np.arange(target_grid.size)
-        coords["latitude"] = ("values", lats)
-        coords["longitude"] = ("values", lons)
+        coords["latitude"] = ("values", _packed_latitudes_ro(target_grid).copy())
+        coords["longitude"] = ("values", _packed_longitudes_ro(target_grid).copy())
     elif isinstance(target_grid, ProjectedGrid):
         dims = tuple(leading_dims) + ("y", "x")
         coords["y"] = target_grid.y_values()
@@ -355,41 +363,16 @@ def conservative_interpolate(
     tgt_shape = _grid_horiz_shape(tgt_parsed)
     fn = _load_native_fn("apply_conservative_batch")
 
-    if is_dataset(values):
-        xr = import_xarray()
-        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in values.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
-        for name in selected:
-            da = values[name]
-            try:
-                src_parsed = _resolve_source_for_obj(da, source_grid)
-                _extract_da_horiz_dims(da, src_parsed)
-            except ValueError:
-                if variables is None and skip_non_horizontal:
-                    continue
-                raise
-            out[name] = conservative_interpolate(
-                da,
-                source_grid=src_parsed,
-                target_grid=tgt_parsed,
-                src_mask=raw_mask,
-                keep_attrs=keep_attrs,
-            )
-        if variables is None and skip_non_horizontal:
-            for name, da in values.data_vars.items():
-                if name not in out.data_vars:
-                    out[name] = da
-        return out
-
-    if is_dataarray(values):
-        src_parsed = _resolve_source_for_obj(values, source_grid)
-        src_spec = grid_to_conservative_spec(src_parsed)
+    def _run_da(
+        da: xr.DataArray,
+        src_parsed,
+        src_spec: dict[str, object],
+        hdims: tuple[str, ...],
+        leading_dims: list[str],
+    ) -> xr.DataArray:
         src_shape = _grid_horiz_shape(src_parsed)
-        hdims, leading_dims = _extract_da_horiz_dims(values, src_parsed)
-        transposed = values.transpose(*leading_dims, *hdims)
+        target_dims = (*leading_dims, *hdims)
+        transposed = da if da.dims == target_dims else da.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
         arr, _ = _ensure_contiguous_typed(np.asarray(transposed.values))
         n_src = _grid_size(src_parsed)
@@ -399,7 +382,7 @@ def conservative_interpolate(
             src_shape=src_shape,
             leading_shape=leading_shape,
             n_src=n_src,
-            da_dims=values.dims,
+            da_dims=da.dims,
             leading_dims=leading_dims,
             hdims=hdims,
         )
@@ -407,13 +390,52 @@ def conservative_interpolate(
         out_arr = np.asarray(out_raw).reshape(leading_shape + tgt_shape)
         return _wrap_da_target(
             out_arr,
-            values,
+            da,
             leading_dims,
             src_parsed,
             tgt_parsed,
             method="conservative",
             keep_attrs=keep_attrs,
         )
+
+    if is_dataset(values):
+        xr = import_xarray()
+        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
+        missing = [name for name in selected if name not in values.data_vars]
+        if missing:
+            raise KeyError(f"variables not found in dataset: {missing}")
+        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
+        src_spec_cache: dict[object, dict[str, object]] = {}
+        explicit_src = parse_grid(source_grid) if source_grid is not None else None
+        for name in selected:
+            da = values[name]
+            try:
+                src_parsed = (
+                    explicit_src
+                    if explicit_src is not None
+                    else _resolve_source_for_obj(da, None)
+                )
+                hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
+            except ValueError:
+                if variables is None and skip_non_horizontal:
+                    continue
+                raise
+            src_spec = src_spec_cache.get(src_parsed)
+            if src_spec is None:
+                src_spec = grid_to_conservative_spec(src_parsed)
+                src_spec_cache[src_parsed] = src_spec
+            out[name] = _run_da(da, src_parsed, src_spec, hdims, leading_dims)
+        if variables is None and skip_non_horizontal:
+            for name, da in values.data_vars.items():
+                if name not in out.data_vars:
+                    out[name] = da
+        return out
+
+    if is_dataarray(values):
+        src_parsed = _resolve_source_for_obj(values, source_grid)
+        src_spec = grid_to_conservative_spec(src_parsed)
+        hdims, leading_dims = _extract_da_horiz_dims(values, src_parsed)
+        return _run_da(values, src_parsed, src_spec, hdims, leading_dims)
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
     src_spec = grid_to_conservative_spec(src_parsed)
@@ -458,7 +480,8 @@ def healpix_reorder(
             src_hp = parse_healpix_grid(inferred)
         dst_hp = HealpixGrid(nside=src_hp.nside, order=to_order)
         hdims, leading_dims = _extract_da_horiz_dims(values, src_hp)
-        transposed = values.transpose(*leading_dims, *hdims)
+        target_dims = (*leading_dims, *hdims)
+        transposed = values if values.dims == target_dims else values.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
         arr, _ = _ensure_contiguous_typed(np.asarray(transposed.values))
         flat = arr.reshape((src_hp.npoints,)) if not leading_shape else arr.reshape((-1, src_hp.npoints))
@@ -532,44 +555,15 @@ def healpix_interpolate(
             f"HEALPix horizontal interpolation supports 'bilinear', 'nearest', or 'conservative', got {method!r}"
         )
 
-    if is_dataset(values):
-        xr = import_xarray()
-        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in values.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
-        for name in selected:
-            da = values[name]
-            try:
-                src_parsed = _resolve_source_for_obj(da, source_grid)
-                _extract_da_horiz_dims(da, src_parsed)
-            except ValueError:
-                if variables is None and skip_non_horizontal:
-                    continue
-                raise
-            out[name] = healpix_interpolate(
-                da,
-                source_grid=src_parsed,
-                target_grid=target_grid,
-                target_lats=target_lats,
-                target_lons=target_lons,
-                method=norm_method,
-                polar_mode=polar_mode,
-                keep_attrs=keep_attrs,
-            )
-        if variables is None and skip_non_horizontal:
-            for name, da in values.data_vars.items():
-                if name not in out.data_vars:
-                    out[name] = da
-        return out
-
-    src_parsed = _resolve_source_for_obj(values, source_grid)
     tgt_parsed = parse_grid(target_grid) if target_grid is not None else None
     if tgt_parsed is None and (target_lats is None or target_lons is None):
         raise ValueError("either target_grid or both target_lats and target_lons are required")
 
-    def _run_core(flat_in: np.ndarray, is_single: bool) -> tuple[np.ndarray, tuple[int, ...]]:
+    target_rad_cache: tuple[np.ndarray, np.ndarray, tuple[int, ...]] | None = None
+    hp_deg_cache: tuple[np.ndarray, np.ndarray] | None = None
+
+    def _run_core(src_parsed, flat_in: np.ndarray, is_single: bool) -> tuple[np.ndarray, tuple[int, ...]]:
+        nonlocal target_rad_cache, hp_deg_cache
         # Case 1: HEALPix -> HEALPix
         if isinstance(src_parsed, HealpixGrid) and isinstance(tgt_parsed, HealpixGrid):
             fn = _load_native_fn("healpix_to_healpix_batch")
@@ -586,13 +580,16 @@ def healpix_interpolate(
         # Case 2: HEALPix -> arbitrary target (F/O/N/LL/Projected or explicit target_lats/lons)
         if isinstance(src_parsed, HealpixGrid):
             fn = _load_native_fn("healpix_interpolate_batch")
-            if tgt_parsed is not None:
-                t_lats_rad, t_lons_rad = _grid_packed_latlon_rad(tgt_parsed)
-                t_shape = _grid_horiz_shape(tgt_parsed)
-            else:
-                t_lats_rad = np.deg2rad(np.asarray(target_lats, dtype=np.float64))
-                t_lons_rad = np.deg2rad(np.asarray(target_lons, dtype=np.float64))
-                t_shape = t_lats_rad.shape
+            if target_rad_cache is None:
+                if tgt_parsed is not None:
+                    t_lats_rad, t_lons_rad = _grid_packed_latlon_rad(tgt_parsed)
+                    t_shape = _grid_horiz_shape(tgt_parsed)
+                else:
+                    t_lats_rad = np.deg2rad(np.asarray(target_lats, dtype=np.float64))
+                    t_lons_rad = np.deg2rad(np.asarray(target_lons, dtype=np.float64))
+                    t_shape = t_lats_rad.shape
+                target_rad_cache = (t_lats_rad, t_lons_rad, t_shape)
+            t_lats_rad, t_lons_rad, t_shape = target_rad_cache
             out = fn(
                 flat_in,
                 src_parsed.nside,
@@ -607,8 +604,8 @@ def healpix_interpolate(
         if isinstance(tgt_parsed, HealpixGrid):
             fn = _load_native_fn("grid_to_healpix_batch")
             if isinstance(src_parsed, GaussianGrid):
-                src_lats_rad = np.deg2rad(gaussian_latitudes(src_parsed.nlat))
-                src_pl = np.asarray(src_parsed.pl, dtype=np.int32) if src_parsed.is_reduced else None
+                src_lats_rad = np.deg2rad(_gaussian_latitudes_ecmwf_ro(src_parsed.nlat))
+                src_pl = _native_pl_i32(src_parsed) if src_parsed.is_reduced else None
                 inp = (
                     flat_in
                     if src_parsed.is_reduced
@@ -640,8 +637,9 @@ def healpix_interpolate(
                     if is_single
                     else flat_in.reshape((-1, src_parsed.nlat, src_parsed.nlon))
                 )
+                s_lats_deg, s_lons_deg = _regular_latlon_axes_ro(src_parsed)
                 norm_arr, norm_lats_deg, lon0_deg, _ = _normalize_regular_coords_and_values(
-                    inp, src_parsed.lat_values(), src_parsed.lon_values()
+                    inp, s_lats_deg, s_lons_deg
                 )
                 if abs(lon0_deg % 360.0) < 1.0e-12:
                     norm_c, _ = _ensure_contiguous_typed(norm_arr)
@@ -657,7 +655,9 @@ def healpix_interpolate(
                     return np.asarray(out), (tgt_parsed.npoints,)
 
                 # Non-zero lon0 regular LL -> normalize & honor polar_mode via regular/halo kernel
-                t_lats_deg, t_lons_deg = tgt_parsed.lat_values(), tgt_parsed.lon_values()
+                if hp_deg_cache is None:
+                    hp_deg_cache = (tgt_parsed.lat_values(), tgt_parsed.lon_values())
+                t_lats_deg, t_lons_deg = hp_deg_cache
                 inp_3d = norm_arr[None, :, :] if is_single else norm_arr
                 norm_lons_deg = lon0_deg + np.arange(norm_arr.shape[-1], dtype=np.float64) * (
                     360.0 / norm_arr.shape[-1]
@@ -689,30 +689,36 @@ def healpix_interpolate(
 
         raise ValueError("healpix_interpolate requires at least one of source_grid or target_grid to be HEALPix")
 
-    if is_dataarray(values):
-        hdims, leading_dims = _extract_da_horiz_dims(values, src_parsed)
-        transposed = values.transpose(*leading_dims, *hdims)
+    def _run_da_hp(
+        da: xr.DataArray,
+        src_parsed,
+        hdims: tuple[str, ...],
+        leading_dims: list[str],
+    ) -> xr.DataArray:
+        target_dims = (*leading_dims, *hdims)
+        transposed = da if da.dims == target_dims else da.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
         arr, _ = _ensure_contiguous_typed(np.asarray(transposed.values))
         n_src = _grid_size(src_parsed)
         is_single = not leading_shape
         flat = arr.reshape((n_src,)) if is_single else arr.reshape((-1, n_src))
-        out_raw, tgt_shape = _run_core(flat, is_single)
+        out_raw, tgt_shape = _run_core(src_parsed, flat, is_single)
         out_arr = out_raw.reshape(leading_shape + tgt_shape)
         if tgt_parsed is not None:
             return _wrap_da_target(
                 out_arr,
-                values,
+                da,
                 leading_dims,
                 src_parsed,
                 tgt_parsed,
                 method=norm_method,
                 keep_attrs=keep_attrs,
             )
+        leading_set = set(leading_dims)
         coords = {
             name: coord
-            for name, coord in values.coords.items()
-            if set(coord.dims).issubset(set(leading_dims))
+            for name, coord in da.coords.items()
+            if set(coord.dims).issubset(leading_set)
         }
         tgt_dims = tuple(f"target_{i}" for i in range(len(tgt_shape)))
         xr = import_xarray()
@@ -720,9 +726,42 @@ def healpix_interpolate(
             out_arr,
             dims=tuple(leading_dims) + tgt_dims,
             coords=coords,
-            name=values.name,
-            attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {},
+            name=da.name,
+            attrs=clear_grid_grib_attrs(da.attrs) if keep_attrs else {},
         )
+
+    if is_dataset(values):
+        xr = import_xarray()
+        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
+        missing = [name for name in selected if name not in values.data_vars]
+        if missing:
+            raise KeyError(f"variables not found in dataset: {missing}")
+        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
+        explicit_src = parse_grid(source_grid) if source_grid is not None else None
+        for name in selected:
+            da = values[name]
+            try:
+                src_parsed = (
+                    explicit_src
+                    if explicit_src is not None
+                    else _resolve_source_for_obj(da, None)
+                )
+                hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
+            except ValueError:
+                if variables is None and skip_non_horizontal:
+                    continue
+                raise
+            out[name] = _run_da_hp(da, src_parsed, hdims, leading_dims)
+        if variables is None and skip_non_horizontal:
+            for name, da in values.data_vars.items():
+                if name not in out.data_vars:
+                    out[name] = da
+        return out
+
+    src_parsed = _resolve_source_for_obj(values, source_grid)
+    if is_dataarray(values):
+        hdims, leading_dims = _extract_da_horiz_dims(values, src_parsed)
+        return _run_da_hp(values, src_parsed, hdims, leading_dims)
 
     src_shape = _grid_horiz_shape(src_parsed)
     n_src = _grid_size(src_parsed)
@@ -731,7 +770,7 @@ def healpix_interpolate(
     moved_c, _ = _ensure_contiguous_typed(moved)
     is_single = not leading_shape
     flat = moved_c.reshape((n_src,)) if is_single else moved_c.reshape((-1, n_src))
-    out_raw, tgt_shape = _run_core(flat, is_single)
+    out_raw, tgt_shape = _run_core(src_parsed, flat, is_single)
     result = out_raw.reshape(leading_shape + tgt_shape)
     return _restore_horiz_axes(result, tgt_shape, orig_axes, len(src_shape))
 

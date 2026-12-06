@@ -9,6 +9,40 @@ import xarray as xr
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
 
+_VERTICAL_NATIVE_MOD = None
+_TP_CACHE_MAX_BYTES = 128 * 1024 * 1024
+
+
+def _get_vertical_native():
+    global _VERTICAL_NATIVE_MOD
+    if _VERTICAL_NATIVE_MOD is None:
+        add_native_runtime_dir()
+        from fullpos import _vertical_native
+
+        _VERTICAL_NATIVE_MOD = _vertical_native
+    return _VERTICAL_NATIVE_MOD
+
+
+class _TargetPressureCache:
+    """Bounded per-Dataset cache mapping chunk selection slices to target pressures."""
+
+    __slots__ = ("_entries", "_nbytes")
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple, np.ndarray] = {}
+        self._nbytes: int = 0
+
+    def get_or_compute(self, selection: dict[str, slice], compute_fn) -> np.ndarray:
+        key = tuple((k, v.start, v.stop, v.step) for k, v in selection.items()) if selection else ()
+        cached = self._entries.get(key)
+        if cached is not None:
+            return cached
+        arr = compute_fn()
+        if self._nbytes + arr.nbytes <= _TP_CACHE_MAX_BYTES:
+            self._entries[key] = arr
+            self._nbytes += arr.nbytes
+        return arr
+
 
 @dataclass(frozen=True)
 class PressureRequest:
@@ -161,8 +195,7 @@ def interpolate_to_pressure(
                     ).rename(name)
                 else:
                     if rh_interp_cache is None:
-                        add_native_runtime_dir()
-                        from fullpos import _vertical_native
+                        _vertical_native = _get_vertical_native()
 
                         temp = _resolve_derived_temperature(
                             values, reference, temperature=temperature, chunks=chunks
@@ -254,8 +287,7 @@ def _interpolate_apache_tuvq(
     lescale: bool,
 ) -> dict[str, xr.DataArray]:
     """Run the native APACHE pressure interpolation for t/u/v/q."""
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
+    _vertical_native = _get_vertical_native()
 
     t = obj["t"]
     u = obj["u"]
@@ -269,7 +301,6 @@ def _interpolate_apache_tuvq(
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in t.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
-    output_values = {name: np.empty(out_shape, dtype=np.float64) for name in ("t", "u", "v", "q")}
 
     effective_chunks = _auto_chunks_for_pressure(
         t,
@@ -277,14 +308,27 @@ def _interpolate_apache_tuvq(
         chunks=chunks,
         bk0=float(request.bk[0]),
     )
-    for selection in _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks):
+    selections = list(_leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks))
+    single_chunk = len(selections) == 1
+    output_values = (
+        {}
+        if single_chunk
+        else {name: np.empty(out_shape, dtype=np.float64) for name in ("t", "u", "v", "q")}
+    )
+    same_target_ps = target_surface_pressure is request.surface_pressure
+    for selection in selections:
         t_block = t.isel(selection) if selection else t
         u_block = u.isel(selection) if selection else u
         v_block = v.isel(selection) if selection else v
         q_block = q.isel(selection) if selection else q
         ps_block = _surface_block(request.surface_pressure, selection)
-        target_ps_block = _surface_block(target_surface_pressure, selection)
-        target_pressures = _column_target_pressures(_flatten_surface_columns(ps_block).size, request.levels)
+        ps_flat = _flatten_surface_columns(ps_block)
+        if same_target_ps:
+            target_ps_flat = ps_flat
+        else:
+            target_ps_block = _surface_block(target_surface_pressure, selection)
+            target_ps_flat = _flatten_surface_columns(target_ps_block)
+        target_pressures = _column_target_pressures(ps_flat.size, request.levels)
         native_t, native_u, native_v, native_q = _vertical_native.apache_column_pressure_tuvq(
             _flatten_hybrid_columns(t_block, hybrid_dim),
             _flatten_hybrid_columns(u_block, hybrid_dim),
@@ -292,14 +336,18 @@ def _interpolate_apache_tuvq(
             _flatten_hybrid_columns(q_block, hybrid_dim),
             request.ak,
             request.bk,
-            _flatten_surface_columns(ps_block),
+            ps_flat,
             target_pressures,
-            _flatten_surface_columns(target_ps_block),
+            target_ps_flat,
             bool(lescale),
         )
-        target = _output_selection(selection, t, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-        for name, native in (("t", native_t), ("u", native_u), ("v", native_v), ("q", native_q)):
-            output_values[name][target] = _unflatten_output_columns(native, t_block, hybrid_dim, request.levels.size)
+        if single_chunk:
+            for name, native in (("t", native_t), ("u", native_u), ("v", native_v), ("q", native_q)):
+                output_values[name] = _unflatten_output_columns(native, t_block, hybrid_dim, request.levels.size)
+        else:
+            target = _output_selection(selection, t, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
+            for name, native in (("t", native_t), ("u", native_u), ("v", native_v), ("q", native_q)):
+                output_values[name][target] = _unflatten_output_columns(native, t_block, hybrid_dim, request.levels.size)
 
     outputs: dict[str, xr.DataArray] = {}
     for name, values in output_values.items():
@@ -333,8 +381,7 @@ def _interpolate_data_array(
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Dispatch one scalar field to the native pressure PPT/PPQ kernel."""
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
+    _vertical_native = _get_vertical_native()
 
     kernel = _vertical_native.pressure_ppt if _is_temperature_name(variable_name, obj) else _vertical_native.pressure_ppq
     return _apply_native_scalar_kernel(
@@ -355,8 +402,7 @@ def _interpolate_wind_pair(
     keep_attrs: bool,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch one wind pair to the native pressure PPUV kernel."""
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
+    _vertical_native = _get_vertical_native()
 
     if u.dims != v.dims or u.shape != v.shape:
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
@@ -364,15 +410,17 @@ def _interpolate_wind_pair(
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in u.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
-    u_values = np.empty(out_shape, dtype=np.float64)
-    v_values = np.empty(out_shape, dtype=np.float64)
     effective_chunks = _auto_chunks_for_pressure(
         u,
         hybrid_dim=hybrid_dim,
         chunks=chunks,
         bk0=float(request.bk[0]),
     )
-    for selection in _leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=effective_chunks):
+    selections = list(_leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=effective_chunks))
+    single_chunk = len(selections) == 1
+    u_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
+    v_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
+    for selection in selections:
         u_block = u.isel(selection) if selection else u
         v_block = v.isel(selection) if selection else v
         ps_block = _surface_block(request.surface_pressure, selection)
@@ -384,9 +432,17 @@ def _interpolate_wind_pair(
             _flatten_surface_columns(ps_block),
             request.levels,
         )
-        target = _output_selection(selection, u, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-        u_values[target] = _unflatten_output_columns(u_native, u_block, hybrid_dim, request.levels.size)
-        v_values[target] = _unflatten_output_columns(v_native, v_block, hybrid_dim, request.levels.size)
+        u_unflat = _unflatten_output_columns(u_native, u_block, hybrid_dim, request.levels.size)
+        v_unflat = _unflatten_output_columns(v_native, v_block, hybrid_dim, request.levels.size)
+        if single_chunk:
+            u_values = u_unflat
+            v_values = v_unflat
+        else:
+            assert u_values is not None and v_values is not None
+            target = _output_selection(selection, u, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
+            u_values[target] = u_unflat
+            v_values[target] = v_unflat
+    assert u_values is not None and v_values is not None
     return (
         _wrap_pressure_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs),
         _wrap_pressure_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs),
@@ -405,14 +461,16 @@ def _apply_native_scalar_kernel(
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
-    out_values = np.empty(out_shape, dtype=np.float64)
     effective_chunks = _auto_chunks_for_pressure(
         obj,
         hybrid_dim=hybrid_dim,
         chunks=chunks,
         bk0=float(request.bk[0]),
     )
-    for selection in _leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=effective_chunks):
+    selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=effective_chunks))
+    single_chunk = len(selections) == 1
+    out_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
+    for selection in selections:
         block = obj.isel(selection) if selection else obj
         ps_block = _surface_block(request.surface_pressure, selection)
         native = kernel(
@@ -422,8 +480,14 @@ def _apply_native_scalar_kernel(
             _flatten_surface_columns(ps_block),
             request.levels,
         )
-        target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-        out_values[target] = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
+        unflat = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
+        if single_chunk:
+            out_values = unflat
+        else:
+            assert out_values is not None
+            target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
+            out_values[target] = unflat
+    assert out_values is not None
     return _wrap_pressure_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs)
 
 
@@ -463,41 +527,52 @@ def _leading_chunk_selections(
     chunks: dict[str, int] | None,
 ):
     """Yield leading-dimension selections without splitting the hybrid column."""
-    leading_dims = [dim for dim in obj.dims if dim != hybrid_dim]
+    if chunks is None:
+        yield {}
+        return
     chunked = []
-    for dim in leading_dims:
+    for dim in obj.dims:
+        if dim == hybrid_dim or dim not in chunks:
+            continue
         size = obj.sizes[dim]
-        step = size if chunks is None or dim not in chunks else int(chunks[dim])
-        starts = range(0, size, step)
-        chunked.append((dim, [slice(start, min(start + step, size)) for start in starts]))
+        step = int(chunks[dim])
+        if step >= size:
+            continue
+        chunked.append((dim, [slice(start, min(start + step, size)) for start in range(0, size, step)]))
     if not chunked:
         yield {}
         return
     selections = [{}]
     for dim, slices in chunked:
         selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
-    for selection in selections:
-        yield selection
+    yield from selections
 
 
 def _surface_block(ps: xr.DataArray, selection: dict[str, slice]) -> xr.DataArray:
     """Select the matching surface-pressure block for one leading chunk."""
+    if not selection:
+        return ps
     ps_selection = {dim: value for dim, value in selection.items() if dim in ps.dims}
     return ps.isel(ps_selection) if ps_selection else ps
 
 
 def _flatten_hybrid_columns(obj: xr.DataArray, hybrid_dim: str) -> np.ndarray:
-    """Pack hybrid columns into the 2-D layout expected by native FULLPOS."""
-    other_dims = [dim for dim in obj.dims if dim != hybrid_dim]
-    transposed = obj.transpose(*other_dims, hybrid_dim)
-    arr = np.asarray(transposed.values, dtype=np.float64)
-    return np.ascontiguousarray(arr.reshape((-1, obj.sizes[hybrid_dim])))
+    """Pack hybrid columns into the 2-D C-contiguous float64 layout expected by native FULLPOS."""
+    h_axis = obj.dims.index(hybrid_dim)
+    raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
+    moved = raw if h_axis == raw.ndim - 1 else np.moveaxis(raw, h_axis, -1)
+    nlev = raw.shape[h_axis]
+    if moved.dtype == np.float64 and moved.flags.c_contiguous:
+        return moved.reshape((-1, nlev))
+    return np.ascontiguousarray(moved, dtype=np.float64).reshape((-1, nlev))
 
 
 def _flatten_surface_columns(ps: xr.DataArray) -> np.ndarray:
-    """Pack a surface field into the 1-D layout expected by native FULLPOS."""
-    arr = np.asarray(ps.values, dtype=np.float64)
-    return np.ascontiguousarray(arr.reshape(-1))
+    """Pack a surface field into the 1-D C-contiguous float64 layout expected by native FULLPOS."""
+    raw = ps.data if isinstance(ps.data, np.ndarray) else np.asarray(ps.values)
+    if raw.dtype == np.float64 and raw.flags.c_contiguous:
+        return raw.reshape(-1)
+    return np.ascontiguousarray(raw, dtype=np.float64).reshape(-1)
 
 
 def _column_target_pressures(ncol: int, levels: np.ndarray) -> np.ndarray:
@@ -511,13 +586,18 @@ def _unflatten_output_columns(
     hybrid_dim: str,
     nlevels: int,
 ) -> np.ndarray:
-    """Restore native output columns to the original xarray dimension order."""
-    other_dims = [dim for dim in source_block.dims if dim != hybrid_dim]
-    shape_other = tuple(source_block.sizes[dim] for dim in other_dims)
-    arr = np.asarray(native, dtype=np.float64).reshape(shape_other + (nlevels,))
-    dims_other_pressure = tuple(other_dims) + ("pressure",)
-    target_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in source_block.dims)
-    return xr.DataArray(arr, dims=dims_other_pressure).transpose(*target_dims).values
+    """Restore native output columns to the original xarray dimension order without xarray round-trips."""
+    h_axis = source_block.dims.index(hybrid_dim)
+    shape_other = tuple(s for i, s in enumerate(source_block.shape) if i != h_axis)
+    arr = (
+        native
+        if (isinstance(native, np.ndarray) and native.dtype == np.float64)
+        else np.asarray(native, dtype=np.float64)
+    )
+    arr = arr.reshape(shape_other + (nlevels,))
+    if h_axis == source_block.ndim - 1:
+        return arr
+    return np.moveaxis(arr, -1, h_axis)
 
 
 def _output_selection(
@@ -560,9 +640,15 @@ def _wrap_pressure_output(
 
 def _validate_same_coords(a: xr.DataArray, b: xr.DataArray) -> None:
     """Require paired arrays to share identical coordinate values."""
+    a_coords = a.coords
+    b_coords = b.coords
     for dim in a.dims:
-        if dim in a.coords and dim in b.coords and a.coords[dim].ndim == 1:
-            if not np.array_equal(a.coords[dim].values, b.coords[dim].values):
+        if dim in a_coords and dim in b_coords and a_coords[dim].ndim == 1:
+            av = a_coords[dim].values
+            bv = b_coords[dim].values
+            if av is bv and np.issubdtype(av.dtype, np.integer):
+                continue
+            if not np.array_equal(av, bv):
                 raise ValueError(f"u and v coordinate {dim!r} must match")
 
 
@@ -866,15 +952,27 @@ def _align_surface_pressure(
     """Align surface pressure to the horizontal grid used by the target field."""
     ref = reference
     ps = surface_pressure
+    hybrid_dim = _find_hybrid_dim(ref)
     if "time" in ref.dims:
         if "time" not in ps.dims:
             raise ValueError("surface_pressure must include a time dimension when the input field has time")
-        try:
-            ps = ps.sel(time=ref["time"])
-        except Exception as exc:
-            raise ValueError("surface_pressure time coordinate does not cover the input field times") from exc
+        same_time = (
+            "time" in ps.coords
+            and "time" in ref.coords
+            and ps.sizes["time"] == ref.sizes["time"]
+            and (
+                ps.coords["time"].values is ref.coords["time"].values
+                or np.array_equal(ps.coords["time"].values, ref.coords["time"].values)
+            )
+            and ("time" not in ps.indexes or ps.indexes["time"].is_unique)
+        )
+        if not same_time:
+            try:
+                ps = ps.sel(time=ref["time"])
+            except Exception as exc:
+                raise ValueError("surface_pressure time coordinate does not cover the input field times") from exc
 
-    ref_horizontal_dims = tuple(dim for dim in ref.dims if dim != _find_hybrid_dim(ref) and dim != "time")
+    ref_horizontal_dims = tuple(dim for dim in ref.dims if dim != hybrid_dim and dim != "time")
     ps_dims = tuple(dim for dim in ps.dims if dim != "time")
     if ps_dims != ref_horizontal_dims:
         raise ValueError(
@@ -886,4 +984,5 @@ def _align_surface_pressure(
             raise ValueError(
                 f"surface_pressure dimension {dim!r} has size {ps.sizes[dim]}, expected {ref.sizes[dim]}"
             )
-    return ps.transpose(*([dim for dim in ref.dims if dim != _find_hybrid_dim(ref)]))
+    target_dims = tuple(dim for dim in ref.dims if dim != hybrid_dim)
+    return ps if ps.dims == target_dims else ps.transpose(*target_dims)

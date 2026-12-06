@@ -8,6 +8,8 @@ from ._xarray_compat import import_xarray
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
+    _packed_latitudes_ro,
+    _packed_longitudes_ro,
     gaussian_latitudes,
     parse_grid,
     regular_longitudes,
@@ -115,8 +117,13 @@ def land_sea_mask_to_grid(
         if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid))
         else parse_grid(target_grid)
     )
-    target_lats, target_lons, dims, coords = _target_points(grid)
-    values = _sample_regular_ll_nearest(lsm, target_lats, target_lons)
+    (target_lats, target_lons), dims, coords = _target_points(grid)
+    values = _sample_regular_ll_nearest(
+        lsm,
+        target_lats,
+        target_lons,
+        separable=(len(dims) == 2),
+    )
     normalized = str(kind).lower()
     if normalized == "sea":
         mask = values < float(sea_threshold)
@@ -136,37 +143,45 @@ def _target_points(grid: GaussianGrid | RegularLatLonGrid):
     if isinstance(grid, RegularLatLonGrid):
         lats = grid.lat_values()
         lons = grid.lon_values()
-        lat_2d, lon_2d = np.meshgrid(lats, lons, indexing="ij")
         coords = {"latitude": lats, "longitude": lons}
-        return lat_2d, lon_2d, ("latitude", "longitude"), coords
+        return (lats, lons), ("latitude", "longitude"), coords
 
-    lats = gaussian_latitudes(grid.nlat)
     if grid.is_reduced:
-        pl = np.asarray(grid.pl, dtype=np.int64)
-        lat_values = np.repeat(lats, pl)
-        lon_values = np.concatenate([regular_longitudes(int(nlon)) for nlon in pl])
+        lat_values = _packed_latitudes_ro(grid).copy()
+        lon_values = _packed_longitudes_ro(grid).copy()
         coords = {
             "values": np.arange(grid.size),
             "latitude": ("values", lat_values),
             "longitude": ("values", lon_values),
         }
-        return lat_values, lon_values, ("values",), coords
+        return (lat_values, lon_values), ("values",), coords
 
+    lats = gaussian_latitudes(grid.nlat)
     lons = regular_longitudes(grid.work_nlon)
-    lat_2d, lon_2d = np.meshgrid(lats, lons, indexing="ij")
     coords = {"latitude": lats, "longitude": lons}
-    return lat_2d, lon_2d, ("latitude", "longitude"), coords
+    return (lats, lons), ("latitude", "longitude"), coords
 
 
-def _sample_regular_ll_nearest(lsm: xr.DataArray, target_lats: np.ndarray, target_lons: np.ndarray) -> np.ndarray:
+def _sample_regular_ll_nearest(
+    lsm: xr.DataArray,
+    target_lats: np.ndarray,
+    target_lons: np.ndarray,
+    *,
+    separable: bool = False,
+) -> np.ndarray:
     if "latitude" not in lsm.dims or "longitude" not in lsm.dims:
         raise ValueError("lsm must have latitude and longitude dimensions")
-    source = lsm.transpose("latitude", "longitude")
+    source = lsm if lsm.dims == ("latitude", "longitude") else lsm.transpose("latitude", "longitude")
     src_lats = np.asarray(source["latitude"].values, dtype=np.float64)
     src_lons = np.asarray(source["longitude"].values, dtype=np.float64)
     values = np.asarray(source.values, dtype=np.float64)
     if values.ndim != 2:
         raise ValueError("lsm must be a 2D DataArray")
+
+    if separable:
+        lat_idx = _nearest_lat_indices(src_lats, np.asarray(target_lats, dtype=np.float64))
+        lon_idx = _nearest_periodic_lon_indices(src_lons, np.asarray(target_lons, dtype=np.float64))
+        return values[np.ix_(lat_idx, lon_idx)]
 
     lat_idx = _nearest_lat_indices(src_lats, np.asarray(target_lats, dtype=np.float64).reshape(-1))
     lon_idx = _nearest_periodic_lon_indices(src_lons, np.asarray(target_lons, dtype=np.float64).reshape(-1))

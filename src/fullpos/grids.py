@@ -29,6 +29,10 @@ class GaussianGrid:
     work_nlon: int
     pl: tuple[int, ...] | None = None
 
+    def __post_init__(self) -> None:
+        total = self.nlat * self.work_nlon if self.pl is None else int(sum(self.pl))
+        object.__setattr__(self, "_cached_size", total)
+
     @property
     def is_reduced(self) -> bool:
         """Whether this grid is stored as a reduced packed Gaussian grid."""
@@ -42,6 +46,9 @@ class GaussianGrid:
     @property
     def size(self) -> int:
         """Total number of horizontal grid points."""
+        cached = self.__dict__.get("_cached_size")
+        if cached is not None:
+            return cached
         if self.pl is None:
             return self.nlat * self.work_nlon
         return int(sum(self.pl))
@@ -103,22 +110,15 @@ class RegularLatLonGrid:
 
     def lat_values(self) -> np.ndarray:
         """Return 1D latitude coordinates in degrees."""
-        if self.latitudes is not None:
-            return np.asarray(self.latitudes, dtype=np.float64)
-        assert self.lat_step is not None
-        return 90.0 - (np.arange(self.nlat, dtype=np.float64) + 0.5) * float(self.lat_step)
+        return _regular_latlon_axes_ro(self)[0].copy()
 
     def lon_values(self) -> np.ndarray:
         """Return 1D longitude coordinates in degrees."""
-        if self.longitudes is not None:
-            return np.asarray(self.longitudes, dtype=np.float64)
-        assert self.lon_step is not None
-        return np.arange(self.nlon, dtype=np.float64) * float(self.lon_step)
+        return _regular_latlon_axes_ro(self)[1].copy()
 
     def to_grib_attrs(self) -> dict[str, object]:
         """Return WMO GRIB2 regular latitude/longitude metadata attributes."""
-        lats = self.lat_values()
-        lons = self.lon_values()
+        lats, lons = _regular_latlon_axes_ro(self)
         return {
             "GRIB_gridType": "regular_ll",
             "GRIB_numberOfPoints": int(self.size),
@@ -223,29 +223,51 @@ def is_regular_latlon_grid(spec) -> bool:
     return False
 
 
+@lru_cache(maxsize=64)
+def _regular_latlon_axes_ro(grid: RegularLatLonGrid) -> tuple[np.ndarray, np.ndarray]:
+    if grid.latitudes is not None:
+        lats = np.asarray(grid.latitudes, dtype=np.float64)
+    else:
+        assert grid.lat_step is not None
+        lats = 90.0 - (np.arange(grid.nlat, dtype=np.float64) + 0.5) * float(grid.lat_step)
+    if grid.longitudes is not None:
+        lons = np.asarray(grid.longitudes, dtype=np.float64)
+    else:
+        assert grid.lon_step is not None
+        lons = np.arange(grid.nlon, dtype=np.float64) * float(grid.lon_step)
+    lats.setflags(write=False)
+    lons.setflags(write=False)
+    return lats, lons
+
+
+@lru_cache(maxsize=128)
+def _parse_regular_latlon_str(spec: str) -> RegularLatLonGrid:
+    text = spec.strip()
+    upper = text.upper()
+    if not upper.startswith("LL"):
+        raise ValueError(f"invalid regular lat/lon grid name: {spec!r}")
+    value = upper[2:].lstrip("_")
+    if not value:
+        raise ValueError(
+            "regular latitude/longitude grid must include a resolution, e.g. 'LL1.0'"
+        )
+    if "X" in value:
+        parts = value.split("X")
+        if len(parts) != 2:
+            raise ValueError(f"invalid regular lat/lon grid name: {spec!r}")
+        lat_step = float(parts[0])
+        lon_step = float(parts[1])
+        return regular_latlon_grid(lat_step=lat_step, lon_step=lon_step)
+    resolution = float(value)
+    return regular_latlon_grid(resolution=resolution)
+
+
 def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
     """Parse a regular latitude/longitude grid spec such as ``'LL1.0'`` or ``'LL0.25'``."""
     if isinstance(spec, RegularLatLonGrid):
         return spec
     if isinstance(spec, str):
-        text = spec.strip()
-        upper = text.upper()
-        if not upper.startswith("LL"):
-            raise ValueError(f"invalid regular lat/lon grid name: {spec!r}")
-        value = upper[2:].lstrip("_")
-        if not value:
-            raise ValueError(
-                "regular latitude/longitude grid must include a resolution, e.g. 'LL1.0'"
-            )
-        if "X" in value:
-            parts = value.split("X")
-            if len(parts) != 2:
-                raise ValueError(f"invalid regular lat/lon grid name: {spec!r}")
-            lat_step = float(parts[0])
-            lon_step = float(parts[1])
-            return regular_latlon_grid(lat_step=lat_step, lon_step=lon_step)
-        resolution = float(value)
-        return regular_latlon_grid(resolution=resolution)
+        return _parse_regular_latlon_str(spec)
     if isinstance(spec, Mapping):
         kind = str(spec.get("type", spec.get("grid_type", ""))).lower()
         if kind not in {"regular_ll", "latlon", "regular_latlon"}:
@@ -351,79 +373,123 @@ def classic_reduced_grid_from_pl(n: int, pl) -> GaussianGrid:
     )
 
 
-def gaussian_latitudes_ecmwf(nlat: int) -> np.ndarray:
-    """Return ECMWF ``SUGAW`` Gaussian latitudes in degrees (north-to-south)."""
+@lru_cache(maxsize=64)
+def _gaussian_latitudes_ecmwf_ro(nlat: int) -> np.ndarray:
     if nlat <= 0:
         raise ValueError("nlat must be positive")
+    arr: np.ndarray | None = None
     try:
         from . import _ectrans
 
         fn = getattr(_ectrans, "gaussian_latitudes_ecmwf", None)
         if callable(fn):
-            return np.asarray(fn(int(nlat)), dtype=np.float64)
+            arr = np.asarray(fn(int(nlat)), dtype=np.float64)
     except Exception:
-        pass
-    nodes, _weights = np.polynomial.legendre.leggauss(nlat)
-    return np.rad2deg(np.arcsin(nodes))[::-1]
+        arr = None
+    if arr is None:
+        nodes, _weights = np.polynomial.legendre.leggauss(nlat)
+        arr = np.ascontiguousarray(np.rad2deg(np.arcsin(nodes))[::-1], dtype=np.float64)
+    else:
+        arr = np.ascontiguousarray(arr, dtype=np.float64)
+    arr.setflags(write=False)
+    return arr
+
+
+def gaussian_latitudes_ecmwf(nlat: int) -> np.ndarray:
+    """Return ECMWF ``SUGAW`` Gaussian latitudes in degrees (north-to-south)."""
+    return _gaussian_latitudes_ecmwf_ro(int(nlat)).copy()
 
 
 def gaussian_latitudes(nlat: int) -> np.ndarray:
     """Return Gaussian latitude coordinates in north-to-south order."""
-    return gaussian_latitudes_ecmwf(nlat)
+    return _gaussian_latitudes_ecmwf_ro(int(nlat)).copy()
+
+
+@lru_cache(maxsize=64)
+def _regular_longitudes_ro(nlon: int) -> np.ndarray:
+    if nlon <= 0:
+        raise ValueError("nlon must be positive")
+    arr = np.arange(nlon, dtype=np.float64) * (360.0 / nlon)
+    arr.setflags(write=False)
+    return arr
 
 
 def regular_longitudes(nlon: int) -> np.ndarray:
     """Return regular longitude coordinates in degrees east."""
-    if nlon <= 0:
-        raise ValueError("nlon must be positive")
-    return np.arange(nlon, dtype=np.float64) * (360.0 / nlon)
+    return _regular_longitudes_ro(int(nlon)).copy()
 
 
-def parse_grid(
-    name: str
-    | GaussianGrid
-    | RegularLatLonGrid
-    | ProjectedGrid
-    | HealpixGrid
-    | UnstructuredGrid
-    | CurvilinearGrid
-    | Mapping,
-) -> (
-    GaussianGrid
-    | RegularLatLonGrid
-    | ProjectedGrid
-    | HealpixGrid
-    | UnstructuredGrid
-    | CurvilinearGrid
-):
-    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, ``H32``, ``HN64``,
-    or pass through a parsed grid object (including ``UnstructuredGrid`` and ``CurvilinearGrid``)."""
-    if isinstance(
-        name,
-        (
-            GaussianGrid,
-            RegularLatLonGrid,
-            ProjectedGrid,
-            HealpixGrid,
-            UnstructuredGrid,
-            CurvilinearGrid,
-        ),
-    ):
-        return name
-    if isinstance(name, Mapping):
-        if str(name.get("gridType", name.get("kind", ""))).strip().lower() == "healpix" or (
-            "nside" in name or "Nside" in name
-        ):
-            return parse_healpix_grid(name)
-        return parse_regular_latlon_grid(name)
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("grid name must be a non-empty string")
+@lru_cache(maxsize=64)
+def _native_pl_i32(grid: GaussianGrid) -> np.ndarray:
+    if grid.is_reduced:
+        assert grid.pl is not None
+        arr = np.asarray(grid.pl, dtype=np.int32)
+    else:
+        arr = np.full(grid.nlat, grid.work_nlon, dtype=np.int32)
+    arr = np.ascontiguousarray(arr, dtype=np.int32)
+    arr.setflags(write=False)
+    return arr
 
+
+@lru_cache(maxsize=8)
+def _packed_latitudes_ro(grid: GaussianGrid) -> np.ndarray:
+    if not grid.is_reduced or grid.pl is None:
+        raise ValueError(f"grid {grid.name!r} is not a reduced Gaussian grid")
+    lats = _gaussian_latitudes_ecmwf_ro(grid.nlat)
+    arr = np.repeat(lats, grid.pl)
+    arr.setflags(write=False)
+    return arr
+
+
+@lru_cache(maxsize=8)
+def _packed_longitudes_ro(grid: GaussianGrid) -> np.ndarray:
+    if not grid.is_reduced or grid.pl is None:
+        raise ValueError(f"grid {grid.name!r} is not a reduced Gaussian grid")
+    row_cache: dict[int, np.ndarray] = {}
+    rows: list[np.ndarray] = []
+    for row_nlon in grid.pl:
+        n = int(row_nlon)
+        row = row_cache.get(n)
+        if row is None:
+            row = np.arange(n, dtype=np.float64) * (360.0 / n)
+            row_cache[n] = row
+        rows.append(row)
+    arr = np.concatenate(rows)
+    arr.setflags(write=False)
+    return arr
+
+
+@lru_cache(maxsize=8)
+def _packed_latlon_rad_2pi_ro(grid: GaussianGrid) -> tuple[np.ndarray, np.ndarray]:
+    if not grid.is_reduced or grid.pl is None:
+        raise ValueError(f"grid {grid.name!r} is not a reduced Gaussian grid")
+    lats_1d = np.deg2rad(_gaussian_latitudes_ecmwf_ro(grid.nlat))
+    lats = np.repeat(lats_1d, np.asarray(grid.pl, dtype=np.int64))
+    row_cache: dict[int, np.ndarray] = {}
+    rows: list[np.ndarray] = []
+    two_pi = 2.0 * np.pi
+    for row_nlon in grid.pl:
+        n = int(row_nlon)
+        row = row_cache.get(n)
+        if row is None:
+            row = np.arange(n, dtype=np.float64) * (two_pi / n)
+            row_cache[n] = row
+        rows.append(row)
+    lons = np.concatenate(rows)
+    lats.setflags(write=False)
+    lons.setflags(write=False)
+    return lats, lons
+
+
+@lru_cache(maxsize=128)
+def _parse_grid_str(name: str) -> GaussianGrid | RegularLatLonGrid | HealpixGrid:
     normalized = name.strip().upper()
+    if not normalized:
+        raise ValueError("grid name must be a non-empty string")
     if normalized.startswith("LL"):
-        return parse_regular_latlon_grid(name)
+        return _parse_regular_latlon_str(name)
     if normalized.startswith("H"):
-        return parse_healpix_grid(name)
+        return _parse_healpix_str(name)
 
     prefix = normalized[0]
     if prefix not in {"O", "F", "N"}:
@@ -459,6 +525,48 @@ def parse_grid(
         work_nlon=4 * n,
         pl=None,
     )
+
+
+def parse_grid(
+    name: str
+    | GaussianGrid
+    | RegularLatLonGrid
+    | ProjectedGrid
+    | HealpixGrid
+    | UnstructuredGrid
+    | CurvilinearGrid
+    | Mapping,
+) -> (
+    GaussianGrid
+    | RegularLatLonGrid
+    | ProjectedGrid
+    | HealpixGrid
+    | UnstructuredGrid
+    | CurvilinearGrid
+):
+    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, ``H32``, ``HN64``,
+    or pass through a parsed grid object (including ``UnstructuredGrid`` and ``CurvilinearGrid``)."""
+    if isinstance(
+        name,
+        (
+            GaussianGrid,
+            RegularLatLonGrid,
+            ProjectedGrid,
+            HealpixGrid,
+            UnstructuredGrid,
+            CurvilinearGrid,
+        ),
+    ):
+        return name
+    if isinstance(name, str):
+        return _parse_grid_str(name)
+    if isinstance(name, Mapping):
+        if str(name.get("gridType", name.get("kind", ""))).strip().lower() == "healpix" or (
+            "nside" in name or "Nside" in name
+        ):
+            return parse_healpix_grid(name)
+        return parse_regular_latlon_grid(name)
+    raise ValueError("grid name must be a non-empty string")
 
 
 def infer_grid_from_attrs(attrs: Mapping | None) -> str | GaussianGrid:
@@ -848,16 +956,25 @@ class ProjectedGrid:
         return attrs
 
 
+_PROJECTION_FN_CACHE: dict[str, object] = {}
+
+
 def _load_projection_fn(name: str):
+    cached = _PROJECTION_FN_CACHE.get(name)
+    if cached is not None:
+        return cached
     try:
         mod = import_module("fullpos._ectrans")
         fn = getattr(mod, name, None)
         if fn is not None:
+            _PROJECTION_FN_CACHE[name] = fn
             return fn
     except Exception:
         pass
     mod = import_module("fullpos._fullpos_rs")
-    return getattr(mod, name)
+    fn = getattr(mod, name)
+    _PROJECTION_FN_CACHE[name] = fn
+    return fn
 
 
 @lru_cache(maxsize=16)
@@ -865,7 +982,7 @@ def _cached_projected_geometry(
     grid: ProjectedGrid,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     fn = _load_projection_fn("projected_grid_latlon_and_rotation")
-    return fn(
+    result = fn(
         grid.projection,
         int(grid.nx),
         int(grid.ny),
@@ -888,6 +1005,10 @@ def _cached_projected_geometry(
         float(grid.dlon),
         float(grid.earth_radius),
     )
+    arrays = tuple(np.asarray(arr, dtype=np.float64) for arr in result)
+    for arr in arrays:
+        arr.setflags(write=False)
+    return arrays  # type: ignore[return-value]
 
 
 def is_projected_grid(grid: object) -> bool:
@@ -1110,13 +1231,11 @@ class HealpixGrid:
 
     def ring_nlons(self) -> np.ndarray:
         """Return 1D integer array of longitude pixel counts per iso-latitude ring."""
-        info = _load_projection_fn("healpix_grid_info")(nside=self.nside, order=self.order)
-        return np.asarray(info["ring_nlons"], dtype=np.int64)
+        return _cached_healpix_grid_info(self.nside, self.order)[0].copy()
 
     def ring_latitudes_deg(self) -> np.ndarray:
         """Return 1D north-to-south ring latitudes in degrees (length ``4 * nside - 1``)."""
-        info = _load_projection_fn("healpix_grid_info")(nside=self.nside, order=self.order)
-        return np.asarray(info["ring_latitudes_deg"], dtype=np.float64)
+        return _cached_healpix_grid_info(self.nside, self.order)[1].copy()
 
     def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
         """Return per-pixel ``(lats_rad, lons_rad)`` in this grid's ordering."""
@@ -1147,17 +1266,42 @@ class HealpixGrid:
         }
 
 
+@lru_cache(maxsize=16)
+def _cached_healpix_grid_info(nside: int, order: str) -> tuple[np.ndarray, np.ndarray]:
+    info = _load_projection_fn("healpix_grid_info")(nside=int(nside), order=order)
+    ring_nlons = np.ascontiguousarray(info["ring_nlons"], dtype=np.int64)
+    ring_lats = np.ascontiguousarray(info["ring_latitudes_deg"], dtype=np.float64)
+    ring_nlons.setflags(write=False)
+    ring_lats.setflags(write=False)
+    return ring_nlons, ring_lats
+
+
 @lru_cache(maxsize=4)
 def _cached_healpix_latlon_rad(nside: int, order: str) -> tuple[np.ndarray, np.ndarray]:
     fn = _load_projection_fn("healpix_pixel_latlon_rad")
     lats, lons = fn(int(nside), order=order)
-    return np.asarray(lats, dtype=np.float64), np.asarray(lons, dtype=np.float64)
+    lat_arr = np.ascontiguousarray(lats, dtype=np.float64)
+    lon_arr = np.ascontiguousarray(lons, dtype=np.float64)
+    lat_arr.setflags(write=False)
+    lon_arr.setflags(write=False)
+    return lat_arr, lon_arr
 
 
 def clear_grid_caches() -> None:
-    """Clear bounded Python-side HEALPix and projected-grid coordinate caches."""
+    """Clear bounded Python-side grid parsing, latitude/longitude, HEALPix, and projected caches."""
     _cached_healpix_latlon_rad.cache_clear()
+    _cached_healpix_grid_info.cache_clear()
     _cached_projected_geometry.cache_clear()
+    _gaussian_latitudes_ecmwf_ro.cache_clear()
+    _regular_longitudes_ro.cache_clear()
+    _regular_latlon_axes_ro.cache_clear()
+    _native_pl_i32.cache_clear()
+    _packed_latitudes_ro.cache_clear()
+    _packed_longitudes_ro.cache_clear()
+    _packed_latlon_rad_2pi_ro.cache_clear()
+    _parse_grid_str.cache_clear()
+    _parse_regular_latlon_str.cache_clear()
+    _parse_healpix_str.cache_clear()
 
 
 def healpix_grid(nside: int, order: str = "ring") -> HealpixGrid:
@@ -1186,26 +1330,11 @@ def is_healpix_grid(grid: object) -> bool:
     return False
 
 
-def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
-    """Parse ``H<N>``, ``HR<N>``, ``H<N>R`` (ring), ``HN<N>``, ``H<N>N`` (nested),
-    or a mapping with ``nside`` and optional ``order`` / ``orderingConvention``."""
-    if isinstance(spec, HealpixGrid):
-        return spec
-    if isinstance(spec, Mapping):
-        nside = _int_attr(spec, "nside", "Nside", "GRIB_Nside", "GRIB_nside")
-        if nside is None:
-            raise ValueError("HEALPix mapping specification requires 'nside'")
-        order = _string_attr(
-            spec,
-            "order",
-            "orderingConvention",
-            "GRIB_orderingConvention",
-            "ordering",
-        )
-        return HealpixGrid(nside=nside, order=order or "ring")
-    if not isinstance(spec, str) or not spec.strip():
-        raise ValueError(f"invalid HEALPix grid specifier: {spec!r}")
+@lru_cache(maxsize=128)
+def _parse_healpix_str(spec: str) -> HealpixGrid:
     upper = spec.strip().upper()
+    if not upper:
+        raise ValueError(f"invalid HEALPix grid specifier: {spec!r}")
     if not upper.startswith("H"):
         raise ValueError(f"invalid HEALPix grid specifier {spec!r}: must start with 'H'")
     rest = upper[1:]
@@ -1222,6 +1351,28 @@ def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
     if not digits or not digits.isdigit():
         raise ValueError(f"invalid HEALPix grid specifier {spec!r}")
     return HealpixGrid(nside=int(digits), order=order)
+
+
+def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
+    """Parse ``H<N>``, ``HR<N>``, ``H<N>R`` (ring), ``HN<N>``, ``H<N>N`` (nested),
+    or a mapping with ``nside`` and optional ``order`` / ``orderingConvention``."""
+    if isinstance(spec, HealpixGrid):
+        return spec
+    if isinstance(spec, str):
+        return _parse_healpix_str(spec)
+    if isinstance(spec, Mapping):
+        nside = _int_attr(spec, "nside", "Nside", "GRIB_Nside", "GRIB_nside")
+        if nside is None:
+            raise ValueError("HEALPix mapping specification requires 'nside'")
+        order = _string_attr(
+            spec,
+            "order",
+            "orderingConvention",
+            "GRIB_orderingConvention",
+            "ordering",
+        )
+        return HealpixGrid(nside=nside, order=order or "ring")
+    raise ValueError(f"invalid HEALPix grid specifier: {spec!r}")
 
 
 def _coerce_u32_connectivity(
