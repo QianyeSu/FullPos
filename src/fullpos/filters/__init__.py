@@ -16,6 +16,9 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "expand_profile_to_coefficients": (".profiles", "expand_profile_to_coefficients"),
     "filter_spectral_coefficients": (".spectral", "filter_spectral_coefficients"),
     "fpfilter_profile": (".profiles", "fpfilter_profile"),
+    "frame_expand": (".frame", "frame_expand"),
+    "frame_filter": (".frame", "frame_filter"),
+    "frame_indices": (".frame", "frame_indices"),
     "gaussian_filter_profile": (".profiles", "gaussian_filter_profile"),
     "generic_spectral_filter": (".spectral", "generic_spectral_filter"),
     "infer_ntrunc_from_nspec2": (".profiles", "infer_ntrunc_from_nspec2"),
@@ -29,7 +32,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "spectral_filter_fused": (".spectral", "spectral_filter_fused"),
 }
 
-_LAZY_SUBMODULES: frozenset[str] = frozenset({"core", "io", "profiles", "spectral"})
+_LAZY_SUBMODULES: frozenset[str] = frozenset({"core", "frame", "io", "profiles", "spectral"})
 
 __all__ = sorted(_OBJECT_EXPORTS)
 
