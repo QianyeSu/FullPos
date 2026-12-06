@@ -9,6 +9,7 @@
 //! - [`apache`]: `APACHE` coupled `(T, U, V, Q)` interpolation and `LESCALE` PBL scaling.
 
 pub mod apache;
+pub mod column_integral;
 pub mod conservative_remap;
 pub mod diagnostics;
 pub(crate) mod fast_math;
@@ -17,6 +18,11 @@ pub mod pp_chain;
 pub mod targets;
 
 pub use apache::{apache, apache_pressure_interpolate, lescale, ApacheResult};
+pub use column_integral::{
+    column_integral, column_integral_strided, diagnose_column_energy,
+    diagnose_column_energy_strided, diagnose_ivt, diagnose_ivt_strided, diagnose_tcwv,
+    diagnose_tcwv_strided, BoundSpec, ColumnEnergyResult, ColumnIntegralConfig, VerticalCoord,
+};
 pub use conservative_remap::{
     conservative_remap_hybrid_to_hybrid, conservative_remap_hybrid_to_hybrid_strided,
     conservative_remap_hybrid_to_pressures, conservative_remap_hybrid_to_pressures_strided,

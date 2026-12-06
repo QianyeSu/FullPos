@@ -8,6 +8,7 @@
 //! - [`vertical`]: 18 OpenIFS vertical interpolation & diagnostic entry points (`_vertical_native` shim).
 
 mod area;
+mod column_integral;
 mod frame;
 mod gridbox_stats;
 mod horizontal;
@@ -83,6 +84,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     frame::register(m)?;
     gridbox_stats::register(m)?;
     horizontal::register(m)?;
+    column_integral::register(m)?;
     lam_ezone::register(m)?;
     nabla::register(m)?;
     ocean::register(m)?;

@@ -310,6 +310,37 @@ weather diagnostics supporting both NumPy arrays (arbitrary strided axis) and
   (``cc > 0.5``) height/pressure diagnostics with optional surface LCL
   fallback when ``temperature`` and ``specific_humidity`` are supplied.
 
+Mass-Weighted Vertical Column Integrals (``TCWV``, ``IVT``, ``DSE``/``MSE``/``KE``)
+-------------------------------------------------------------------------------------
+
+``column_integral(...)`` computes general mass-weighted vertical column integrals
+:math:`\frac{1}{g}\int_{p_{\mathrm{top}}}^{p_{\mathrm{bottom}}} X\,\mathrm{d}p`
+using OpenIFS ``YOMCST::RG`` in cache-resident Rayon tiles with zero 3D intermediate
+pressure allocations on hybrid ``(ak, bk, sp)`` grids and native strided
+``axis=-1`` / ``axis=0`` dispatch. Fused single-pass convenience diagnostics avoid
+3D temporary flux or energy buffers:
+
+* **``diagnose_tcwv``**: Total Column Water Vapor (``kg m-2``).
+* **``diagnose_ivt``**: Integrated Vapor Transport ``(ivt_u, ivt_v, ivt)``
+  (``kg m-1 s-1``) in one pass over ``(q, u, v)``.
+* **``diagnose_column_energy``**: Dry Static Energy (``DSE = c_p T + \Phi``),
+  Moist Static Energy (``MSE = DSE + L_v q``), and optional Kinetic Energy
+  (``\frac{1}{2}(u^2 + v^2)``) column integrals (``J m-2``) using OpenIFS ``YOMCST``
+  constants (``RCPD``, ``RLVTT``, ``RG``); on-the-fly hydrostatic ``GPHPRE`` +
+  ``GPGEO`` is computed inside each tile when ``geopotential`` is omitted.
+
+.. code-block:: python
+
+   from fullpos import column_integral, diagnose_column_energy, diagnose_ivt, diagnose_tcwv
+
+   tcwv = diagnose_tcwv(ds["q"], hybrid_coefficients=(ak137, bk137), surface_pressure=surface_ds["sp"])
+   ivt = diagnose_ivt(ds["q"], ds["u"], ds["v"], hybrid_coefficients=(ak137, bk137), surface_pressure=surface_ds["sp"])
+   energy = diagnose_column_energy(
+       ds["t"], ds["q"], u=ds["u"], v=ds["v"],
+       hybrid_coefficients=(ak137, bk137), surface_pressure=surface_ds["sp"],
+   )
+   col_o3 = column_integral(ds["o3"], pressure=plev, p_top=10000.0, p_bottom=50000.0, skipna=True)
+
 Validation Helpers
 ------------------
 
