@@ -1,11 +1,12 @@
 """Thin compatibility shim forwarding ``fullpos._ectrans`` to ``fullpos._fullpos_rs``.
 
-Re-exports all 68 horizontal and spectral symbols (including Phase 3A masked
+Re-exports all 74 horizontal and spectral symbols (including Phase 3A masked
 ``SUHOWLSM``/``FPINT4X``, Phase 3C fused/stretched ``FPFILTER``, Phase 4B
 Helmholtz/``FPUV2KP``/``SPECNORM``/stretched map-factor, Phase 4C physical
 orography/clipping/``FPACHMT``/rotation/projection, Phase 6 ``FPMODPREC``/
-``MIR gridbox`` conservative/``HEALPix``/``LAM etrans``, and Phase 7 ``MIR 1.30.2``
-``KNN``/``Restructure``/``Voronoi``/``FiniteElement`` entry points) plus
+``MIR gridbox`` conservative/``HEALPix``/``LAM etrans``, Phase 7 ``MIR 1.30.2``
+``KNN``/``Restructure``/``Voronoi``/``FiniteElement``, and MIR spectral
+``CesaroSummationFilter``/``Bandpass``/``kinetic_energy_spectrum`` entry points) plus
 ``gaussian_latitudes_ecmwf``, ``clear_caches``, and ``backend_info`` from the
 standalone Pure-Rust OpenIFS CY49R1 extension module ``fullpos._fullpos_rs``.
 """
@@ -13,11 +14,15 @@ standalone Pure-Rust OpenIFS CY49R1 extension module ``fullpos._fullpos_rs``.
 from __future__ import annotations
 
 from ._fullpos_rs import (
+    apply_bandpass_spectral,
+    apply_cesaro_spectral,
     apply_conservative_batch,
     apply_stretched_filter_grid,
     apply_stretched_filter_spectral,
     backend_info,
+    bandpass_filter_fused,
     build_stretched_filter_matrix,
+    cesaro_filter_profile,
     clear_caches as _rs_clear_caches,
     clip_physical_field,
     correct_surface_orography,
@@ -52,6 +57,8 @@ from ._fullpos_rs import (
     horizontal_regular_kernel,
     horizontal_regular_kernel_batch,
     horizontal_regular_kernel_batch_field_major,
+    kinetic_energy_spectrum_grid,
+    kinetic_energy_spectrum_spectral,
     knn_interpolate_batch,
     lam_derivatives,
     lam_derivatives_spectral,
@@ -93,11 +100,15 @@ def clear_caches() -> None:
 
 
 __all__ = [
+    "apply_bandpass_spectral",
+    "apply_cesaro_spectral",
     "apply_conservative_batch",
     "apply_stretched_filter_grid",
     "apply_stretched_filter_spectral",
     "backend_info",
+    "bandpass_filter_fused",
     "build_stretched_filter_matrix",
+    "cesaro_filter_profile",
     "clear_caches",
     "clip_physical_field",
     "correct_surface_orography",
@@ -132,6 +143,8 @@ __all__ = [
     "horizontal_regular_kernel",
     "horizontal_regular_kernel_batch",
     "horizontal_regular_kernel_batch_field_major",
+    "kinetic_energy_spectrum_grid",
+    "kinetic_energy_spectrum_spectral",
     "knn_interpolate_batch",
     "lam_derivatives",
     "lam_derivatives_spectral",

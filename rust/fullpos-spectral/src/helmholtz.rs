@@ -10,6 +10,8 @@
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/spnormd_mod.F90`
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/spnorm_ctl_mod.F90`
 
+use core::mem::MaybeUninit;
+
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Par};
 use fullpos_core::constants::RA;
@@ -227,7 +229,8 @@ pub fn fpuv2kp_spectral_into<T: FullposFloat>(
     Ok(())
 }
 
-/// Convert spectral `(vorticity, divergence)` to newly allocated spectral `(psi, chi)`.
+/// Convert spectral `(vorticity, divergence)` to newly allocated spectral `(psi, chi)` in a
+/// single fused pass without redundant pre-zero-fill.
 pub fn fpuv2kp_spectral<T: FullposFloat>(
     vorticity: &[T],
     divergence: &[T],
@@ -235,9 +238,89 @@ pub fn fpuv2kp_spectral<T: FullposFloat>(
     trunc: usize,
 ) -> Result<(Vec<T>, Vec<T>)> {
     let nspec2 = nspec2_for_truncation(trunc)?;
-    let mut psi = vec![T::ZERO; nfld * nspec2];
-    let mut chi = vec![T::ZERO; nfld * nspec2];
-    fpuv2kp_spectral_into(vorticity, divergence, nfld, trunc, &mut psi, &mut chi)?;
+    let total = nfld.checked_mul(nspec2).ok_or_else(|| {
+        FullposError::InvalidArgument("spectral buffer size overflow".to_string())
+    })?;
+    if vorticity.len() != total || divergence.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} spectral values ({nfld} x {nspec2})"),
+            format!("vor={}, div={}", vorticity.len(), divergence.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let ra2 = RA * RA;
+    let mut rlapin = vec![0.0_f64; trunc + 1];
+    for (n, slot) in rlapin.iter_mut().enumerate().skip(1) {
+        let nf = n as f64;
+        *slot = -ra2 / (nf * (nf + 1.0_f64));
+    }
+
+    let mut psi = Vec::<T>::with_capacity(total);
+    let mut chi = Vec::<T>::with_capacity(total);
+    let psi_spare = &mut psi.spare_capacity_mut()[..total];
+    let chi_spare = &mut chi.spare_capacity_mut()[..total];
+
+    let apply_field =
+        |vor_f: &[T], div_f: &[T], psi_f: &mut [MaybeUninit<T>], chi_f: &mut [MaybeUninit<T>]| {
+            let mut pos = 0_usize;
+            // m = 0: imaginary part strictly zero matching OpenIFS `FPUV2KP`.
+            for &scale in &rlapin[0..=trunc] {
+                psi_f[pos].write(T::from_f64(vor_f[pos].to_f64() * scale));
+                psi_f[pos + 1].write(T::ZERO);
+                chi_f[pos].write(T::from_f64(div_f[pos].to_f64() * scale));
+                chi_f[pos + 1].write(T::ZERO);
+                pos += 2;
+            }
+            // m >= 1: scale both real and imaginary parts.
+            for m in 1..=trunc {
+                let scales = &rlapin[m..=trunc];
+                let len2 = scales.len() * 2;
+                let vor_m = &vor_f[pos..pos + len2];
+                let div_m = &div_f[pos..pos + len2];
+                let psi_m = &mut psi_f[pos..pos + len2];
+                let chi_m = &mut chi_f[pos..pos + len2];
+                for (k, &scale) in scales.iter().enumerate() {
+                    let j = 2 * k;
+                    psi_m[j].write(T::from_f64(vor_m[j].to_f64() * scale));
+                    psi_m[j + 1].write(T::from_f64(vor_m[j + 1].to_f64() * scale));
+                    chi_m[j].write(T::from_f64(div_m[j].to_f64() * scale));
+                    chi_m[j + 1].write(T::from_f64(div_m[j + 1].to_f64() * scale));
+                }
+                pos += len2;
+            }
+            debug_assert_eq!(pos, nspec2);
+        };
+
+    if should_parallelize(total.saturating_mul(2)) && nfld > 1 {
+        vorticity
+            .par_chunks_exact(nspec2)
+            .zip(divergence.par_chunks_exact(nspec2))
+            .zip(
+                psi_spare
+                    .par_chunks_exact_mut(nspec2)
+                    .zip(chi_spare.par_chunks_exact_mut(nspec2)),
+            )
+            .for_each(|((v, d), (p, c))| apply_field(v, d, p, c));
+    } else {
+        vorticity
+            .chunks_exact(nspec2)
+            .zip(divergence.chunks_exact(nspec2))
+            .zip(
+                psi_spare
+                    .chunks_exact_mut(nspec2)
+                    .zip(chi_spare.chunks_exact_mut(nspec2)),
+            )
+            .for_each(|((v, d), (p, c))| apply_field(v, d, p, c));
+    }
+
+    // SAFETY: Every element in `0..total` of `psi` and `chi` was initialized by `apply_field`.
+    unsafe {
+        psi.set_len(total);
+        chi.set_len(total);
+    }
     Ok((psi, chi))
 }
 
@@ -390,6 +473,124 @@ pub fn spectral_norms<T: FullposFloat>(
     })
 }
 
+/// Compute 2D total-wavenumber kinetic energy spectra `(total, rotational, divergent)` in `f64`
+/// from spectral `(vorticity, divergence)` coefficients `(nfld, nspec2)`.
+///
+/// Under ECMWF `ecTrans` normalization (`0.5 * integral_{-1}^1 [P_n^m]^2 dmu = 1`), for `n >= 1`:
+/// - `E_rot[n] = 0.5 * (RA^2 / (n*(n+1))) * (Re(vor_{n,0})^2 + 2 * sum_{m=1..n} |vor_{n,m}|^2)`
+/// - `E_div[n] = 0.5 * (RA^2 / (n*(n+1))) * (Re(div_{n,0})^2 + 2 * sum_{m=1..n} |div_{n,m}|^2)`
+/// - `E_tot[n] = E_rot[n] + E_div[n]` (bit-exact)
+/// - `E_tot[0] = E_rot[0] = E_div[0] = 0.0`
+///
+/// Satisfies the exact global Parseval identity:
+/// `sum_{n=0}^{trunc} E_tot[n] == (1 / (4*pi)) * integral_{S^2} 0.5 * (u^2 + v^2) dOmega`.
+pub fn kinetic_energy_spectrum_spectral<T: FullposFloat>(
+    vor_spec: &[T],
+    div_spec: &[T],
+    nfld: usize,
+    trunc: usize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    let total_in = nfld.checked_mul(nspec2).ok_or_else(|| {
+        FullposError::InvalidArgument("spectral buffer size overflow".to_string())
+    })?;
+    if vor_spec.len() != total_in || div_spec.len() != total_in {
+        return Err(FullposError::dim_mismatch(
+            format!("{total_in} spectral values ({nfld} x {nspec2})"),
+            format!("vor={}, div={}", vor_spec.len(), div_spec.len()),
+        ));
+    }
+    let stride = trunc + 1;
+    let total_out = nfld.checked_mul(stride).ok_or_else(|| {
+        FullposError::InvalidArgument("kinetic energy spectrum size overflow".to_string())
+    })?;
+    if nfld == 0 {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+
+    let half_ra2 = 0.5_f64 * RA * RA;
+    let mut ke_scale = vec![0.0_f64; stride];
+    for (n, slot) in ke_scale.iter_mut().enumerate().skip(1) {
+        let nf = n as f64;
+        *slot = half_ra2 / (nf * (nf + 1.0_f64));
+    }
+
+    let mut total = vec![0.0_f64; total_out];
+    let mut rotational = vec![0.0_f64; total_out];
+    let mut divergent = vec![0.0_f64; total_out];
+
+    let compute_field =
+        |vor_f: &[T], div_f: &[T], tot_f: &mut [f64], rot_f: &mut [f64], div_out_f: &mut [f64]| {
+            // m = 0: weight 1.0, real part only (matches `ecTrans` `SPNORMD`).
+            let mut pos = 0_usize;
+            for n in 0..=trunc {
+                let vr = vor_f[pos].to_f64();
+                let dr = div_f[pos].to_f64();
+                rot_f[n] = vr * vr;
+                div_out_f[n] = dr * dr;
+                pos += 2;
+            }
+
+            // m >= 1: weight 2.0 * (re^2 + im^2).
+            for m in 1..=trunc {
+                let count = trunc + 1 - m;
+                let len2 = 2 * count;
+                let vor_m = &vor_f[pos..pos + len2];
+                let div_m = &div_f[pos..pos + len2];
+                for k in 0..count {
+                    let j = 2 * k;
+                    let n = m + k;
+                    let vr = vor_m[j].to_f64();
+                    let vi = vor_m[j + 1].to_f64();
+                    let dr = div_m[j].to_f64();
+                    let di = div_m[j + 1].to_f64();
+                    rot_f[n] += 2.0_f64 * (vr * vr + vi * vi);
+                    div_out_f[n] += 2.0_f64 * (dr * dr + di * di);
+                }
+                pos += len2;
+            }
+            debug_assert_eq!(pos, nspec2);
+
+            rot_f[0] = 0.0_f64;
+            div_out_f[0] = 0.0_f64;
+            tot_f[0] = 0.0_f64;
+            for n in 1..=trunc {
+                let s = ke_scale[n];
+                let er = rot_f[n] * s;
+                let ed = div_out_f[n] * s;
+                rot_f[n] = er;
+                div_out_f[n] = ed;
+                tot_f[n] = er + ed;
+            }
+        };
+
+    if should_parallelize(total_in.saturating_mul(2)) && nfld > 1 {
+        vor_spec
+            .par_chunks_exact(nspec2)
+            .zip(div_spec.par_chunks_exact(nspec2))
+            .zip(
+                total
+                    .par_chunks_exact_mut(stride)
+                    .zip(rotational.par_chunks_exact_mut(stride))
+                    .zip(divergent.par_chunks_exact_mut(stride)),
+            )
+            .for_each(|((v, d), ((t, r), dv))| compute_field(v, d, t, r, dv));
+    } else {
+        vor_spec
+            .chunks_exact(nspec2)
+            .zip(div_spec.chunks_exact(nspec2))
+            .zip(
+                total
+                    .chunks_exact_mut(stride)
+                    .zip(rotational.chunks_exact_mut(stride))
+                    .zip(divergent.chunks_exact_mut(stride)),
+            )
+            .for_each(|((v, d), ((t, r), dv))| compute_field(v, d, t, r, dv));
+    }
+
+    Ok((total, rotational, divergent))
+}
+
 /// Optional mutable output slice targets for [`SpectralPlan::helmholtz_decompose_into`].
 ///
 /// Only the fields whose slot is `Some(...)` are synthesized, avoiding wasted `LEINV` / `FTINV`
@@ -423,6 +624,18 @@ struct UvToVorDivScratch {
     uv_asym: ScratchMat,
     u_m: Vec<f64>,
     v_m: Vec<f64>,
+}
+
+#[derive(Default)]
+struct KeSpectrumScratch {
+    b_sym: ScratchMat,
+    b_asym: ScratchMat,
+    uv_sym: ScratchMat,
+    uv_asym: ScratchMat,
+    u_m: Vec<f64>,
+    v_m: Vec<f64>,
+    vor_m: Vec<f64>,
+    div_m: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -1385,6 +1598,325 @@ impl SpectralPlan {
             },
         )
     }
+
+    /// Single-pass bounded-chunk fused grid-point kinetic energy spectrum `(total, rotational, divergent)`
+    /// directly from `(u, v)` `(nfld, npoints)` via `FTDIR -> LEDIR -> UVTVD -> Parseval KE reduction`,
+    /// writing into caller-supplied `(nfld, trunc + 1)` slices without allocating full-3D spectral
+    /// `(vor_spec, div_spec)` arrays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kinetic_energy_spectrum_grid_into<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        nfld: usize,
+        gm: MapFactor<'_>,
+        out_total: &mut [f64],
+        out_rot: &mut [f64],
+        out_div: &mut [f64],
+    ) -> Result<()> {
+        let npoints = self.geometry.grid.npoints;
+        let nlat = self.geometry.grid.nlat;
+        let trunc = self.geometry.trunc;
+        let nspec2 = self.geometry.nspec2;
+        let stride = trunc + 1;
+        let expected_in = nfld.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument("wind buffer size overflow".to_string())
+        })?;
+        let expected_out = nfld.checked_mul(stride).ok_or_else(|| {
+            FullposError::InvalidArgument("kinetic energy spectrum size overflow".to_string())
+        })?;
+
+        if u.len() != expected_in || v.len() != expected_in {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_in} wind grid points ({nfld} x {npoints})"),
+                format!("u={}, v={}", u.len(), v.len()),
+            ));
+        }
+        if out_total.len() != expected_out
+            || out_rot.len() != expected_out
+            || out_div.len() != expected_out
+        {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_out} spectrum values ({nfld} x {stride})"),
+                format!(
+                    "total={}, rot={}, div={}",
+                    out_total.len(),
+                    out_rot.len(),
+                    out_div.len()
+                ),
+            ));
+        }
+        if nfld == 0 {
+            return Ok(());
+        }
+
+        let half_ra2 = 0.5_f64 * RA * RA;
+        let mut ke_scale = vec![0.0_f64; stride];
+        for (n, slot) in ke_scale.iter_mut().enumerate().skip(1) {
+            let nf = n as f64;
+            *slot = half_ra2 / (nf * (nf + 1.0_f64));
+        }
+
+        // Factor 3 keeps Fourier (u, v) + per-m energy scratch strictly <= TARGET_FOURIER_SCRATCH_BYTES.
+        let pair_chunk = self.choose_field_chunk(nfld, 3);
+        let mut p0 = 0_usize;
+        while p0 < nfld {
+            let p1 = (p0 + pair_chunk).min(nfld);
+            let cnt = p1 - p0;
+            let nfld_uv = 2 * cnt;
+
+            let (fourier_u, fourier_v) = self.ftdir_pair_chunk_with_inv_gm(
+                &u[p0 * npoints..p1 * npoints],
+                &v[p0 * npoints..p1 * npoints],
+                cnt,
+                gm,
+            )?;
+
+            let use_par = should_parallelize(
+                nfld_uv
+                    .saturating_mul(nspec2)
+                    .saturating_mul(self.legendre.ndgnh),
+            );
+
+            let compute_m = |s: &mut KeSpectrumScratch, m: usize| -> (Vec<f64>, Vec<f64>) {
+                let n_deg = trunc + 1 - m;
+                let mut rot_m = vec![0.0_f64; cnt * n_deg];
+                let mut div_m = vec![0.0_f64; cnt * n_deg];
+                let idglu = self.geometry.ndglu[m];
+                if idglu == 0 {
+                    return (rot_m, div_m);
+                }
+                let isl = self.geometry.lat_starts[m];
+                let n_sym_ext = self.legendre.n_sym_ext(m);
+                let n_asym_ext = self.legendre.n_asym_ext(m);
+                let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
+
+                {
+                    let mut b_sym_t = s.b_sym.as_mut_sub(kifc, idglu);
+                    let mut b_asym_t = s.b_asym.as_mut_sub(kifc, idglu);
+                    let m_base = m * cnt;
+                    for j in 0..idglu {
+                        let jgl_n = isl + j;
+                        let jgl_s = nlat - 1 - jgl_n;
+                        let rw = self.quadrature.racthe[jgl_n] * self.quadrature.weights[jgl_n];
+                        let un = &fourier_u[jgl_n][m_base..m_base + cnt];
+                        let us = &fourier_u[jgl_s][m_base..m_base + cnt];
+                        let vn = &fourier_v[jgl_n][m_base..m_base + cnt];
+                        let vs = &fourier_v[jgl_s][m_base..m_base + cnt];
+
+                        if m == 0 {
+                            for lp in 0..cnt {
+                                let fu = lp;
+                                let fv = cnt + lp;
+                                let unr = un[lp].re;
+                                let usr = us[lp].re;
+                                let vnr = vn[lp].re;
+                                let vsr = vs[lp].re;
+                                b_sym_t[(fu, j)] = (unr + usr) * rw;
+                                b_asym_t[(fu, j)] = (unr - usr) * rw;
+                                b_sym_t[(fv, j)] = (vnr + vsr) * rw;
+                                b_asym_t[(fv, j)] = (vnr - vsr) * rw;
+                            }
+                        } else {
+                            for lp in 0..cnt {
+                                let fu = lp;
+                                let fv = cnt + lp;
+                                let unc = un[lp];
+                                let usc = us[lp];
+                                let vnc = vn[lp];
+                                let vsc = vs[lp];
+                                b_sym_t[(2 * fu, j)] = (unc.re + usc.re) * rw;
+                                b_sym_t[(2 * fu + 1, j)] = (unc.im + usc.im) * rw;
+                                b_asym_t[(2 * fu, j)] = (unc.re - usc.re) * rw;
+                                b_asym_t[(2 * fu + 1, j)] = (unc.im - usc.im) * rw;
+                                b_sym_t[(2 * fv, j)] = (vnc.re + vsc.re) * rw;
+                                b_sym_t[(2 * fv + 1, j)] = (vnc.im + vsc.im) * rw;
+                                b_asym_t[(2 * fv, j)] = (vnc.re - vsc.re) * rw;
+                                b_asym_t[(2 * fv + 1, j)] = (vnc.im - vsc.im) * rw;
+                            }
+                        }
+                    }
+                }
+
+                matmul(
+                    s.uv_sym.as_mut_sub(n_sym_ext, kifc),
+                    Accum::Replace,
+                    self.legendre.sym_blocks[m].as_ref().transpose(),
+                    s.b_sym.as_ref_sub(kifc, idglu).transpose(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                matmul(
+                    s.uv_asym.as_mut_sub(n_asym_ext, kifc),
+                    Accum::Replace,
+                    self.legendre.asym_blocks[m].as_ref().transpose(),
+                    s.b_asym.as_ref_sub(kifc, idglu).transpose(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+
+                let ext_len = 2 * (trunc + 2 - m);
+                let std_len = 2 * n_deg;
+                if s.u_m.len() < ext_len {
+                    s.u_m.resize(ext_len, 0.0_f64);
+                }
+                if s.v_m.len() < ext_len {
+                    s.v_m.resize(ext_len, 0.0_f64);
+                }
+                if s.vor_m.len() < std_len {
+                    s.vor_m.resize(std_len, 0.0_f64);
+                }
+                if s.div_m.len() < std_len {
+                    s.div_m.resize(std_len, 0.0_f64);
+                }
+
+                let u_v_sym = s.uv_sym.as_ref_sub(n_sym_ext, kifc);
+                let u_v_asym = s.uv_asym.as_ref_sub(n_asym_ext, kifc);
+                let u_m = &mut s.u_m[..ext_len];
+                let v_m = &mut s.v_m[..ext_len];
+                let vor_m = &mut s.vor_m[..std_len];
+                let div_m_buf = &mut s.div_m[..std_len];
+
+                for lp in 0..cnt {
+                    let fu = lp;
+                    let fv = cnt + lp;
+                    if m == 0 {
+                        for k in 0..n_sym_ext {
+                            u_m[4 * k] = u_v_sym[(k, fu)];
+                            u_m[4 * k + 1] = 0.0_f64;
+                            v_m[4 * k] = u_v_sym[(k, fv)];
+                            v_m[4 * k + 1] = 0.0_f64;
+                        }
+                        for k in 0..n_asym_ext {
+                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, fu)];
+                            u_m[2 * (2 * k + 1) + 1] = 0.0_f64;
+                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, fv)];
+                            v_m[2 * (2 * k + 1) + 1] = 0.0_f64;
+                        }
+                    } else {
+                        for k in 0..n_sym_ext {
+                            u_m[4 * k] = u_v_sym[(k, 2 * fu)];
+                            u_m[4 * k + 1] = u_v_sym[(k, 2 * fu + 1)];
+                            v_m[4 * k] = u_v_sym[(k, 2 * fv)];
+                            v_m[4 * k + 1] = u_v_sym[(k, 2 * fv + 1)];
+                        }
+                        for k in 0..n_asym_ext {
+                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fu)];
+                            u_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fu + 1)];
+                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fv)];
+                            v_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fv + 1)];
+                        }
+                    }
+
+                    uvtvd_m(&self.geometry, m, u_m, v_m, trunc + 1, vor_m, div_m_buf);
+
+                    let rot_lp = &mut rot_m[lp * n_deg..(lp + 1) * n_deg];
+                    let div_lp = &mut div_m[lp * n_deg..(lp + 1) * n_deg];
+                    if m == 0 {
+                        for k in 0..n_deg {
+                            let vr = vor_m[2 * k];
+                            let dr = div_m_buf[2 * k];
+                            rot_lp[k] = vr * vr;
+                            div_lp[k] = dr * dr;
+                        }
+                    } else {
+                        for k in 0..n_deg {
+                            let vr = vor_m[2 * k];
+                            let vi = vor_m[2 * k + 1];
+                            let dr = div_m_buf[2 * k];
+                            let di = div_m_buf[2 * k + 1];
+                            rot_lp[k] = 2.0_f64 * (vr * vr + vi * vi);
+                            div_lp[k] = 2.0_f64 * (dr * dr + di * di);
+                        }
+                    }
+                }
+                (rot_m, div_m)
+            };
+
+            let per_m: Vec<(Vec<f64>, Vec<f64>)> =
+                map_wavenumbers_balanced::<KeSpectrumScratch, _, _>(trunc, use_par, compute_m);
+            drop(fourier_u);
+            drop(fourier_v);
+
+            // Deterministic m = 0..=trunc accumulation matching `kinetic_energy_spectrum_spectral` bit-for-bit.
+            let tot_chunk = &mut out_total[p0 * stride..p1 * stride];
+            let rot_chunk = &mut out_rot[p0 * stride..p1 * stride];
+            let div_chunk = &mut out_div[p0 * stride..p1 * stride];
+
+            let reduce_field =
+                |lp: usize, tot_f: &mut [f64], rot_f: &mut [f64], div_f: &mut [f64]| {
+                    rot_f.copy_from_slice(&per_m[0].0[lp * stride..(lp + 1) * stride]);
+                    div_f.copy_from_slice(&per_m[0].1[lp * stride..(lp + 1) * stride]);
+                    for (m, (rm, dm)) in per_m.iter().enumerate().skip(1) {
+                        let n_deg = trunc + 1 - m;
+                        let r_src = &rm[lp * n_deg..(lp + 1) * n_deg];
+                        let d_src = &dm[lp * n_deg..(lp + 1) * n_deg];
+                        for k in 0..n_deg {
+                            rot_f[m + k] += r_src[k];
+                            div_f[m + k] += d_src[k];
+                        }
+                    }
+                    rot_f[0] = 0.0_f64;
+                    div_f[0] = 0.0_f64;
+                    tot_f[0] = 0.0_f64;
+                    for n in 1..=trunc {
+                        let s = ke_scale[n];
+                        let er = rot_f[n] * s;
+                        let ed = div_f[n] * s;
+                        rot_f[n] = er;
+                        div_f[n] = ed;
+                        tot_f[n] = er + ed;
+                    }
+                };
+
+            if use_par && cnt > 1 {
+                tot_chunk
+                    .par_chunks_exact_mut(stride)
+                    .zip(rot_chunk.par_chunks_exact_mut(stride))
+                    .zip(div_chunk.par_chunks_exact_mut(stride))
+                    .enumerate()
+                    .for_each(|(lp, ((t, r), d))| reduce_field(lp, t, r, d));
+            } else {
+                tot_chunk
+                    .chunks_exact_mut(stride)
+                    .zip(rot_chunk.chunks_exact_mut(stride))
+                    .zip(div_chunk.chunks_exact_mut(stride))
+                    .enumerate()
+                    .for_each(|(lp, ((t, r), d))| reduce_field(lp, t, r, d));
+            }
+
+            p0 = p1;
+        }
+        Ok(())
+    }
+
+    /// Single-pass bounded-chunk fused grid-point kinetic energy spectrum `(total, rotational, divergent)`
+    /// returning newly allocated `(nfld, trunc + 1)` `f64` vectors.
+    pub fn kinetic_energy_spectrum_grid<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        nfld: usize,
+        gm: MapFactor<'_>,
+    ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let stride = self.geometry.trunc + 1;
+        let total_out = nfld.checked_mul(stride).ok_or_else(|| {
+            FullposError::InvalidArgument("kinetic energy spectrum size overflow".to_string())
+        })?;
+        let mut total = vec![0.0_f64; total_out];
+        let mut rotational = vec![0.0_f64; total_out];
+        let mut divergent = vec![0.0_f64; total_out];
+        self.kinetic_energy_spectrum_grid_into(
+            u,
+            v,
+            nfld,
+            gm,
+            &mut total,
+            &mut rotational,
+            &mut divergent,
+        )?;
+        Ok((total, rotational, divergent))
+    }
 }
 
 #[cfg(test)]
@@ -1792,5 +2324,210 @@ mod tests {
                 "field {f}: spec={spec_mean_speed_sq:e}, gp={gp_mean_speed_sq:e}"
             );
         }
+    }
+
+    #[test]
+    fn kinetic_energy_spectrum_parseval_and_fused_grid_parity() {
+        let cases = [
+            (GaussianGridSpec::regular(32, 64).unwrap(), 15_usize, "F16"),
+            (GaussianGridSpec::octahedral(32).unwrap(), 15_usize, "O16"),
+            (GaussianGridSpec::octahedral(64).unwrap(), 31_usize, "O32"),
+        ];
+
+        for (grid, trunc, label) in cases {
+            let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+            let npoints = grid.npoints;
+            let nspec2 = plan.geometry.nspec2;
+            let stride = trunc + 1;
+            let nfld = 4_usize;
+            let (vor_s, div_s) = synthetic_bandlimited_vordiv(trunc, nfld);
+            let zero_s = vec![0.0_f64; nfld * nspec2];
+
+            // 1. Mixed rotational + divergent wind: exact Parseval + bit-exact E_tot == E_rot + E_div.
+            let uv = plan.vordiv_synthesis(&vor_s, &div_s, nfld).unwrap();
+            let u = &uv[..nfld * npoints];
+            let v = &uv[nfld * npoints..];
+            let u_rms = plan.grid_area_rms(u, nfld).unwrap();
+            let v_rms = plan.grid_area_rms(v, nfld).unwrap();
+
+            let (tot_s, rot_s, div_e_s) =
+                kinetic_energy_spectrum_spectral(&vor_s, &div_s, nfld, trunc).unwrap();
+            let (tot_g, rot_g, div_e_g) = plan
+                .kinetic_energy_spectrum_grid(u, v, nfld, MapFactor::Uniform)
+                .unwrap();
+
+            // Check fused gridpath matches uv_to_vordiv -> spectral bit-for-bit in f64.
+            let mut vor_rt = vec![0.0_f64; nfld * nspec2];
+            let mut div_rt = vec![0.0_f64; nfld * nspec2];
+            plan.uv_to_vordiv_spectral_into(
+                u,
+                v,
+                nfld,
+                MapFactor::Uniform,
+                &mut vor_rt,
+                &mut div_rt,
+            )
+            .unwrap();
+            let (tot_rt, rot_rt, div_e_rt) =
+                kinetic_energy_spectrum_spectral(&vor_rt, &div_rt, nfld, trunc).unwrap();
+            assert_eq!(
+                tot_g, tot_rt,
+                "{label}: fused grid total != uv_to_vordiv->spec"
+            );
+            assert_eq!(
+                rot_g, rot_rt,
+                "{label}: fused grid rot != uv_to_vordiv->spec"
+            );
+            assert_eq!(
+                div_e_g, div_e_rt,
+                "{label}: fused grid div != uv_to_vordiv->spec"
+            );
+
+            for f in 0..nfld {
+                let r = f * stride..(f + 1) * stride;
+                assert_eq!(tot_s[r.start], 0.0);
+                assert_eq!(rot_s[r.start], 0.0);
+                assert_eq!(div_e_s[r.start], 0.0);
+                assert_eq!(tot_g[r.start], 0.0);
+                for n in 0..stride {
+                    assert_eq!(
+                        tot_s[r.start + n],
+                        rot_s[r.start + n] + div_e_s[r.start + n]
+                    );
+                    assert_eq!(
+                        tot_g[r.start + n],
+                        rot_g[r.start + n] + div_e_g[r.start + n]
+                    );
+                }
+                let gp_mean_ke = 0.5 * (u_rms[f] * u_rms[f] + v_rms[f] * v_rms[f]);
+                let sum_spec: f64 = tot_s[r.clone()].iter().sum();
+                let sum_grid: f64 = tot_g[r].iter().sum();
+                assert!(
+                    (sum_spec - gp_mean_ke).abs() / gp_mean_ke < 1e-13,
+                    "{label} f={f}: spec Parseval rel={:e}",
+                    (sum_spec - gp_mean_ke).abs() / gp_mean_ke
+                );
+                assert!(
+                    (sum_grid - gp_mean_ke).abs() / gp_mean_ke < 1e-13,
+                    "{label} f={f}: grid Parseval rel={:e}",
+                    (sum_grid - gp_mean_ke).abs() / gp_mean_ke
+                );
+            }
+
+            // 2. Pure rotational wind: E_div ~ 0, Parseval < 1e-13.
+            let uv_rot = plan.vordiv_synthesis(&vor_s, &zero_s, nfld).unwrap();
+            let u_r = &uv_rot[..nfld * npoints];
+            let v_r = &uv_rot[nfld * npoints..];
+            let ur_rms = plan.grid_area_rms(u_r, nfld).unwrap();
+            let vr_rms = plan.grid_area_rms(v_r, nfld).unwrap();
+            let (pr_tot, pr_rot, pr_div) = plan
+                .kinetic_energy_spectrum_grid(u_r, v_r, nfld, MapFactor::Uniform)
+                .unwrap();
+            for f in 0..nfld {
+                let r = f * stride..(f + 1) * stride;
+                let gp_ke = 0.5 * (ur_rms[f] * ur_rms[f] + vr_rms[f] * vr_rms[f]);
+                let sum_tot: f64 = pr_tot[r.clone()].iter().sum();
+                let sum_rot: f64 = pr_rot[r.clone()].iter().sum();
+                let sum_div: f64 = pr_div[r].iter().sum();
+                assert!((sum_tot - gp_ke).abs() / gp_ke < 1e-13);
+                assert!((sum_rot - gp_ke).abs() / gp_ke < 1e-13);
+                assert!(
+                    sum_div / gp_ke < 1e-24,
+                    "{label} f={f}: pure-rot div leakage = {:e}",
+                    sum_div / gp_ke
+                );
+            }
+
+            // 3. Pure divergent wind: E_rot ~ 0, Parseval < 1e-13.
+            let uv_div = plan.vordiv_synthesis(&zero_s, &div_s, nfld).unwrap();
+            let u_d = &uv_div[..nfld * npoints];
+            let v_d = &uv_div[nfld * npoints..];
+            let ud_rms = plan.grid_area_rms(u_d, nfld).unwrap();
+            let vd_rms = plan.grid_area_rms(v_d, nfld).unwrap();
+            let (pd_tot, pd_rot, pd_div) = plan
+                .kinetic_energy_spectrum_grid(u_d, v_d, nfld, MapFactor::Uniform)
+                .unwrap();
+            for f in 0..nfld {
+                let r = f * stride..(f + 1) * stride;
+                let gp_ke = 0.5 * (ud_rms[f] * ud_rms[f] + vd_rms[f] * vd_rms[f]);
+                let sum_tot: f64 = pd_tot[r.clone()].iter().sum();
+                let sum_rot: f64 = pd_rot[r.clone()].iter().sum();
+                let sum_div: f64 = pd_div[r].iter().sum();
+                assert!((sum_tot - gp_ke).abs() / gp_ke < 1e-13);
+                assert!((sum_div - gp_ke).abs() / gp_ke < 1e-13);
+                assert!(
+                    sum_rot / gp_ke < 1e-24,
+                    "{label} f={f}: pure-div rot leakage = {:e}",
+                    sum_rot / gp_ke
+                );
+            }
+
+            // 4. Native f32 parity for spectral & fused grid paths.
+            let vor_f32: Vec<f32> = vor_s.iter().map(|&x| x as f32).collect();
+            let div_f32: Vec<f32> = div_s.iter().map(|&x| x as f32).collect();
+            let u_f32: Vec<f32> = u.iter().map(|&x| x as f32).collect();
+            let v_f32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+            let (t32_s, _, _) =
+                kinetic_energy_spectrum_spectral(&vor_f32, &div_f32, nfld, trunc).unwrap();
+            let (t32_g, _, _) = plan
+                .kinetic_energy_spectrum_grid(&u_f32, &v_f32, nfld, MapFactor::Uniform)
+                .unwrap();
+            let peak = tot_s.iter().copied().fold(1e-30_f64, f64::max);
+            let max_s = t32_s
+                .iter()
+                .zip(&tot_s)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let max_g = t32_g
+                .iter()
+                .zip(&tot_g)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_s / peak < 1e-5,
+                "{label}: f32 spec rel = {:e}",
+                max_s / peak
+            );
+            assert!(
+                max_g / peak < 1e-5,
+                "{label}: f32 grid rel = {:e}",
+                max_g / peak
+            );
+        }
+
+        // 5. Analytic solid-body rotation u = u0 * cos(lat), v = 0 => E_rot[1] == u0^2 / 3.
+        let grid = GaussianGridSpec::regular(32, 64).unwrap();
+        let plan = SpectralPlan::build(grid.clone(), 15).unwrap();
+        let u0 = 30.0_f64;
+        let mut u = Vec::with_capacity(grid.npoints);
+        let v = vec![0.0_f64; grid.npoints];
+        for (jgl, &nlon) in grid.nloen.iter().enumerate() {
+            let mu = plan.quadrature.mu[jgl];
+            let cos_lat = (1.0 - mu * mu).sqrt();
+            for _ in 0..nlon {
+                u.push(u0 * cos_lat);
+            }
+        }
+        let (tot, rot, div_e) = plan
+            .kinetic_energy_spectrum_grid(&u, &v, 1, MapFactor::Uniform)
+            .unwrap();
+        let exact_ke = u0 * u0 / 3.0;
+        assert!((rot[1] - exact_ke).abs() / exact_ke < 1e-13);
+        assert!((tot[1] - exact_ke).abs() / exact_ke < 1e-13);
+        for n in 0..=15 {
+            assert!(div_e[n] < 1e-24);
+            if n != 1 {
+                assert!(rot[n] < 1e-24);
+            }
+        }
+
+        // 6. fpuv2kp_spectral fused zero-init path matches fpuv2kp_spectral_into bit-for-bit.
+        let (vor_s, div_s) = synthetic_bandlimited_vordiv(15, 3);
+        let (psi_a, chi_a) = fpuv2kp_spectral(&vor_s, &div_s, 3, 15).unwrap();
+        let mut psi_b = vec![0.0_f64; vor_s.len()];
+        let mut chi_b = vec![0.0_f64; div_s.len()];
+        fpuv2kp_spectral_into(&vor_s, &div_s, 3, 15, &mut psi_b, &mut chi_b).unwrap();
+        assert_eq!(psi_a, psi_b);
+        assert_eq!(chi_a, chi_b);
     }
 }

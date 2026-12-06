@@ -10,13 +10,18 @@ use fullpos_core::{
     HealpixOrder,
 };
 use fullpos_spectral::{
-    fpuv2kp_spectral_into, global_healpix_spectral_cache, global_lam_spectral_cache,
-    global_spectral_cache, global_stretched_filter_cache, is_unit_stretch,
+    apply_bandpass_spectral as rs_apply_bandpass_spectral,
+    apply_cesaro_spectral as rs_apply_cesaro_spectral,
+    cesaro_filter_profile as rs_cesaro_filter_profile, fpuv2kp_spectral as rs_fpuv2kp_spectral,
+    global_healpix_spectral_cache, global_lam_spectral_cache, global_spectral_cache,
+    global_stretched_filter_cache, is_unit_stretch,
+    kinetic_energy_spectrum_spectral as rs_kinetic_energy_spectrum_spectral,
     lam_spectral_norms as rs_lam_spectral_norms, spectral_norms as rs_spectral_norms,
     stretched_map_factor_grid, stretched_map_factor_per_lat, sugaw, FilterKind, HelmholtzOutputs,
     LamFilterKind, LamSpectralGeometry, MapFactor, SpectralPlan, StretchedFilterMatrix,
     DEFAULT_HEALPIX_FIT_ITERATIONS,
 };
+use numpy::ndarray::Array2;
 use numpy::{
     dtype, Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
     PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
@@ -599,6 +604,37 @@ fn gaussian_latitudes_ecmwf<'py>(
         .detach(|| fullpos_spectral::gaussian_latitudes_ecmwf(nlat))
         .map_err(error_to_py)?;
     Ok(lats.into_pyarray(py))
+}
+
+/// Validate a signed integer argument into `usize` (rejecting negatives as `ValueError`).
+fn parse_nonneg(val: i64, name: &str) -> PyResult<usize> {
+    if val < 0 {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be non-negative, got {val}"
+        )));
+    }
+    usize::try_from(val).map_err(|_| PyValueError::new_err(format!("{name} {val} overflows usize")))
+}
+
+/// Transfer ownership of a flat row-major `Vec<T>` into a 1D `(cols,)` or 2D `(nfld, cols)`
+/// C-contiguous NumPy array with zero copy and zero redundant pre-zero-fill.
+fn into_pyarray_1d_or_2d<'py, T: Element>(
+    py: Python<'py>,
+    data: Vec<T>,
+    ndim: usize,
+    nfld: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    if ndim == 1 {
+        Ok(data.into_pyarray(py).into_any())
+    } else {
+        let arr = Array2::from_shape_vec((nfld, cols), data).map_err(|e| {
+            PyValueError::new_err(format!(
+                "failed to shape ({nfld}, {cols}) output array: {e}"
+            ))
+        })?;
+        Ok(arr.into_pyarray(py).into_any())
+    }
 }
 
 /// Validate an optional signed integer cutoff/truncation argument into `Option<usize>`.
@@ -1271,21 +1307,12 @@ fn fpuv2kp_spectral_typed<'py, T: Element + FullposFloat>(
     let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
     let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
 
-    let psi_out = alloc_c_output_dyn::<T>(py, vor_ndim, nfld, nspec2)?;
-    let chi_out = alloc_c_output_dyn::<T>(py, vor_ndim, nfld, nspec2)?;
-    {
-        let mut psi_rw = psi_out.readwrite();
-        let mut chi_rw = chi_out.readwrite();
-        let psi_s = psi_rw
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(format!("psi output error: {e}")))?;
-        let chi_s = chi_rw
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(format!("chi output error: {e}")))?;
-        py.detach(|| fpuv2kp_spectral_into(vor_s, div_s, nfld, trunc, psi_s, chi_s))
-            .map_err(error_to_py)?;
-    }
-    Ok((psi_out.into_any(), chi_out.into_any()))
+    let (psi_vec, chi_vec) = py
+        .detach(|| rs_fpuv2kp_spectral(vor_s, div_s, nfld, trunc))
+        .map_err(error_to_py)?;
+    let psi_out = into_pyarray_1d_or_2d(py, psi_vec, vor_ndim, nfld, nspec2)?;
+    let chi_out = into_pyarray_1d_or_2d(py, chi_vec, vor_ndim, nfld, nspec2)?;
+    Ok((psi_out, chi_out))
 }
 
 /// Convert spectral `(vorticity, divergence)` to spectral `(psi, chi)` via `FPUV2KP` (`* RLAPIN`).
@@ -1701,27 +1728,9 @@ fn spectral_norms_typed<'py, T: Element + FullposFloat>(
         dict.set_item("rms_by_n", res.rms_by_n.into_pyarray(py))?;
         dict.set_item("energy_by_m", res.energy_by_m.into_pyarray(py))?;
     } else {
-        let e_n = PyArray2::<f64>::from_vec2(
-            py,
-            &res.energy_by_n
-                .chunks_exact(stride)
-                .map(|r| r.to_vec())
-                .collect::<Vec<_>>(),
-        )?;
-        let r_n = PyArray2::<f64>::from_vec2(
-            py,
-            &res.rms_by_n
-                .chunks_exact(stride)
-                .map(|r| r.to_vec())
-                .collect::<Vec<_>>(),
-        )?;
-        let e_m = PyArray2::<f64>::from_vec2(
-            py,
-            &res.energy_by_m
-                .chunks_exact(stride)
-                .map(|r| r.to_vec())
-                .collect::<Vec<_>>(),
-        )?;
+        let e_n = into_pyarray_1d_or_2d(py, res.energy_by_n, 2, nfld, stride)?;
+        let r_n = into_pyarray_1d_or_2d(py, res.rms_by_n, 2, nfld, stride)?;
+        let e_m = into_pyarray_1d_or_2d(py, res.energy_by_m, 2, nfld, stride)?;
         dict.set_item("rms", res.rms.into_pyarray(py))?;
         dict.set_item("total_energy", res.total_energy.into_pyarray(py))?;
         dict.set_item("energy_by_n", e_n)?;
@@ -1765,6 +1774,372 @@ fn stretched_map_factor<'py>(
         })
         .map_err(error_to_py)?;
     Ok(gm.into_pyarray(py))
+}
+
+// ---------------------------------------------------------------------------
+// ECMWF MIR CesaroSummationFilter, Bandpass & Kinetic Energy Spectrum Bindings
+// ---------------------------------------------------------------------------
+
+/// Build an ECMWF MIR `CesaroSummationFilter` 1D profile `(trunc + 1,)` in `float64`.
+#[pyfunction]
+#[pyo3(signature = (trunc, k=2.0, tmin=1))]
+fn cesaro_filter_profile<'py>(
+    py: Python<'py>,
+    trunc: i64,
+    k: f64,
+    tmin: i64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let trunc = parse_trunc(trunc)?;
+    let tmin = parse_nonneg(tmin, "tmin")?;
+    let profile = py
+        .detach(|| rs_cesaro_filter_profile(trunc, k, tmin))
+        .map_err(error_to_py)?;
+    Ok(profile.into_pyarray(py))
+}
+
+fn apply_cesaro_spectral_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    trunc: usize,
+    k: f64,
+    tmin: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "coefficients must be 1D or 2D with shape (nfield, nspec2)",
+    )?;
+    let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients has {cols} values per field, truncation T{trunc} expects {nspec2}"
+        )));
+    }
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let out_vec = py
+        .detach(|| rs_apply_cesaro_spectral(in_slice, nfld, trunc, k, tmin))
+        .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(py, out_vec, ndim, nfld, nspec2)
+}
+
+/// Apply ECMWF MIR `CesaroSummationFilter` directly to spectral coefficients `(nfld, nspec2)`.
+#[pyfunction]
+#[pyo3(signature = (coefficients, trunc, k=2.0, tmin=1))]
+fn apply_cesaro_spectral<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    trunc: i64,
+    k: f64,
+    tmin: i64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = parse_trunc(trunc)?;
+    let tmin = parse_nonneg(tmin, "tmin")?;
+    if is_f32_ndarray(py, coefficients) {
+        apply_cesaro_spectral_typed::<f32>(py, coefficients, trunc, k, tmin, "float32")
+    } else {
+        apply_cesaro_spectral_typed::<f64>(py, coefficients, trunc, k, tmin, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_bandpass_spectral_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    trunc: usize,
+    min_m: usize,
+    max_m: usize,
+    min_n: usize,
+    max_n: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, cols) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "coefficients must be 1D or 2D with shape (nfield, nspec2)",
+    )?;
+    let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients has {cols} values per field, truncation T{trunc} expects {nspec2}"
+        )));
+    }
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let out_vec = py
+        .detach(|| rs_apply_bandpass_spectral(in_slice, nfld, trunc, min_m, max_m, min_n, max_n))
+        .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(py, out_vec, ndim, nfld, nspec2)
+}
+
+/// Apply ECMWF MIR `Bandpass` (`min_m <= m <= max_m && min_n <= n <= max_n`) directly to
+/// spectral coefficients `(nfld, nspec2)`.
+#[pyfunction]
+#[pyo3(signature = (coefficients, trunc, min_m=0, max_m=None, min_n=0, max_n=None))]
+fn apply_bandpass_spectral<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    trunc: i64,
+    min_m: i64,
+    max_m: Option<i64>,
+    min_n: i64,
+    max_n: Option<i64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = parse_trunc(trunc)?;
+    let min_m = parse_nonneg(min_m, "min_m")?;
+    let max_m = parse_opt_nonneg(max_m, "max_m")?.unwrap_or(trunc);
+    let min_n = parse_nonneg(min_n, "min_n")?;
+    let max_n = parse_opt_nonneg(max_n, "max_n")?.unwrap_or(trunc);
+    if is_f32_ndarray(py, coefficients) {
+        apply_bandpass_spectral_typed::<f32>(
+            py,
+            coefficients,
+            trunc,
+            min_m,
+            max_m,
+            min_n,
+            max_n,
+            "float32",
+        )
+    } else {
+        apply_bandpass_spectral_typed::<f64>(
+            py,
+            coefficients,
+            trunc,
+            min_m,
+            max_m,
+            min_n,
+            max_n,
+            "float64",
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bandpass_filter_fused_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    trunc: usize,
+    min_m: usize,
+    max_m: usize,
+    min_n: usize,
+    max_n: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, ndim, nfld, input_points) = extract_1d_or_2d::<T>(
+        py,
+        values,
+        dtype_name,
+        "values must be 1D or 2D; pl must be a 1D array",
+    )?;
+    if input_points != grid.npoints {
+        return Err(PyValueError::new_err(format!(
+            "values has {input_points} points per field, grid expects {}",
+            grid.npoints
+        )));
+    }
+    let plan = py
+        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+        .map_err(error_to_py)?;
+    let npoints = plan.geometry.grid.npoints;
+    let ro = arr.readonly();
+    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let out_vec = py
+        .detach(|| plan.filter_bandpass(in_slice, nfld, min_m, max_m, min_n, max_n))
+        .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(py, out_vec, ndim, nfld, npoints)
+}
+
+/// Fused single-pass grid-point ECMWF MIR `Bandpass` spectral filter (`grid -> bandpass -> grid`)
+/// reusing the cached `SpectralPlan` in one GIL-released Rust pass.
+#[pyfunction]
+#[pyo3(signature = (values, pl, trunc, min_m=0, max_m=None, min_n=0, max_n=None))]
+#[allow(clippy::too_many_arguments)]
+fn bandpass_filter_fused<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    min_m: i64,
+    max_m: Option<i64>,
+    min_n: i64,
+    max_n: Option<i64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = parse_trunc(trunc)?;
+    let min_m = parse_nonneg(min_m, "min_m")?;
+    let max_m = parse_opt_nonneg(max_m, "max_m")?.unwrap_or(trunc);
+    let min_n = parse_nonneg(min_n, "min_n")?;
+    let max_n = parse_opt_nonneg(max_n, "max_n")?.unwrap_or(trunc);
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, values) {
+        bandpass_filter_fused_typed::<f32>(
+            py, values, grid, trunc, min_m, max_m, min_n, max_n, "float32",
+        )
+    } else {
+        bandpass_filter_fused_typed::<f64>(
+            py, values, grid, trunc, min_m, max_m, min_n, max_n, "float64",
+        )
+    }
+}
+
+fn kinetic_energy_spectrum_dict<'py>(
+    py: Python<'py>,
+    total: Vec<f64>,
+    rotational: Vec<f64>,
+    divergent: Vec<f64>,
+    ndim: usize,
+    nfld: usize,
+    trunc: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let stride = trunc + 1;
+    let wavenumbers: Vec<i64> = (0..=trunc as i64).collect();
+    let dict = PyDict::new(py);
+    dict.set_item("wavenumber", wavenumbers.into_pyarray(py))?;
+    dict.set_item(
+        "total",
+        into_pyarray_1d_or_2d(py, total, ndim, nfld, stride)?,
+    )?;
+    dict.set_item(
+        "rotational",
+        into_pyarray_1d_or_2d(py, rotational, ndim, nfld, stride)?,
+    )?;
+    dict.set_item(
+        "divergent",
+        into_pyarray_1d_or_2d(py, divergent, ndim, nfld, stride)?,
+    )?;
+    Ok(dict)
+}
+
+fn kinetic_energy_spectrum_spectral_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    trunc: usize,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (vor_arr, vor_ndim, nfld, vor_cols) = extract_1d_or_2d::<T>(
+        py,
+        vorticity,
+        dtype_name,
+        "vorticity/divergence must be 1D or 2D spectral arrays",
+    )?;
+    let (div_arr, div_ndim, div_nfld, div_cols) = extract_1d_or_2d::<T>(
+        py,
+        divergence,
+        dtype_name,
+        "vorticity/divergence must be 1D or 2D spectral arrays",
+    )?;
+    if vor_ndim != div_ndim || nfld != div_nfld || vor_cols != div_cols {
+        return Err(PyValueError::new_err(
+            "divergence must have the same shape as vorticity",
+        ));
+    }
+    let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if vor_cols != nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "vorticity/divergence have {vor_cols} values per field, truncation T{trunc} expects {nspec2}"
+        )));
+    }
+    let vor_ro = vor_arr.readonly();
+    let div_ro = div_arr.readonly();
+    let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
+    let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
+    let (total, rotational, divergent) = py
+        .detach(|| rs_kinetic_energy_spectrum_spectral(vor_s, div_s, nfld, trunc))
+        .map_err(error_to_py)?;
+    kinetic_energy_spectrum_dict(py, total, rotational, divergent, vor_ndim, nfld, trunc)
+}
+
+/// Compute total, rotational, and divergent 2D wavenumber kinetic energy spectra in `float64`
+/// from spectral `(vorticity, divergence)`.
+#[pyfunction]
+#[pyo3(signature = (vorticity, divergence, trunc))]
+fn kinetic_energy_spectrum_spectral<'py>(
+    py: Python<'py>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    trunc: i64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = parse_trunc(trunc)?;
+    if is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence) {
+        kinetic_energy_spectrum_spectral_typed::<f32>(py, vorticity, divergence, trunc, "float32")
+    } else {
+        kinetic_energy_spectrum_spectral_typed::<f64>(py, vorticity, divergence, trunc, "float64")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kinetic_energy_spectrum_grid_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    trunc: usize,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (u_arr, u_ndim, nfld, input_points) = extract_1d_or_2d::<T>(
+        py,
+        u,
+        dtype_name,
+        "u/v must be 1D or 2D arrays; pl must be a 1D array",
+    )?;
+    let (v_arr, v_ndim, v_nfld, v_points) = extract_1d_or_2d::<T>(
+        py,
+        v,
+        dtype_name,
+        "u/v must be 1D or 2D arrays; pl must be a 1D array",
+    )?;
+    if u_ndim != v_ndim || nfld != v_nfld || input_points != v_points {
+        return Err(PyValueError::new_err("v must have the same shape as u"));
+    }
+    if input_points != grid.npoints {
+        return Err(PyValueError::new_err(format!(
+            "u/v have {input_points} points per field, grid expects {}",
+            grid.npoints
+        )));
+    }
+    let plan = py
+        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+        .map_err(error_to_py)?;
+    let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
+    let u_ro = u_arr.readonly();
+    let v_ro = v_arr.readonly();
+    let u_slice = borrow_c_slice(&u_arr, &u_ro, "u")?;
+    let v_slice = borrow_c_slice(&v_arr, &v_ro, "v")?;
+    let (total, rotational, divergent) = py
+        .detach(|| {
+            plan.kinetic_energy_spectrum_grid(u_slice, v_slice, nfld, map_factor.as_map_factor())
+        })
+        .map_err(error_to_py)?;
+    kinetic_energy_spectrum_dict(py, total, rotational, divergent, u_ndim, nfld, trunc)
+}
+
+/// Fused single-pass grid-point `(u, v) -> kinetic energy spectrum` (`total`, `rotational`,
+/// `divergent`, `wavenumber`) without allocating intermediate full-3D spectral arrays.
+#[pyfunction]
+#[pyo3(signature = (u, v, pl, trunc, *, gm=None, rstret=None))]
+fn kinetic_energy_spectrum_grid<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    gm: Option<&Bound<'py, PyAny>>,
+    rstret: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
+        kinetic_energy_spectrum_grid_typed::<f32>(py, u, v, grid, trunc, gm, rstret, "float32")
+    } else {
+        kinetic_energy_spectrum_grid_typed::<f64>(py, u, v, grid, trunc, gm, rstret, "float64")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2898,6 +3273,12 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fpuv2kp_grid, m)?)?;
     m.add_function(wrap_pyfunction!(spectral_norms, m)?)?;
     m.add_function(wrap_pyfunction!(stretched_map_factor, m)?)?;
+    m.add_function(wrap_pyfunction!(cesaro_filter_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_cesaro_spectral, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_bandpass_spectral, m)?)?;
+    m.add_function(wrap_pyfunction!(bandpass_filter_fused, m)?)?;
+    m.add_function(wrap_pyfunction!(kinetic_energy_spectrum_spectral, m)?)?;
+    m.add_function(wrap_pyfunction!(kinetic_energy_spectrum_grid, m)?)?;
     m.add_function(wrap_pyfunction!(lam_geometry_info, m)?)?;
     m.add_function(wrap_pyfunction!(lam_fit, m)?)?;
     m.add_function(wrap_pyfunction!(lam_synthesis, m)?)?;

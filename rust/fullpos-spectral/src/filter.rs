@@ -8,6 +8,7 @@
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/suleg_mod.F90` (Schmidt
 //!   conformal stretching latitude map `ZSTRETMU`)
 
+use core::mem::MaybeUninit;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use faer::linalg::matmul::matmul;
@@ -46,6 +47,9 @@ pub enum FilterKind {
         selectivity: f64,
         exponent: f64,
     },
+    /// ECMWF MIR `CesaroSummationFilter` (`filter.sh-cesaro-summation-filter`):
+    /// `f[n] = 1` for `n < tmin`, `f[n] = f[n - 1] * (T - n + 1) / (T - n + 1 + k)` for `tmin <= n <= T`.
+    Cesaro { k: f64, tmin: usize },
     /// Explicit total-wavenumber weights `w[0..=max_trunc]`.
     Custom(Vec<f64>),
 }
@@ -127,6 +131,355 @@ pub fn low_pass_filter_profile(
     Ok(profile)
 }
 
+/// Build an ECMWF MIR `CesaroSummationFilter` (`filter.sh-cesaro-summation-filter`) profile
+/// of length `trunc + 1` matching `ecmwf/mir` `src/mir/action/filter/CesaroSummationFilter.cc`
+/// verbatim:
+/// - `filter[n] = 1.0` for `0 <= n < tmin`
+/// - `filter[n] = filter[n - 1] * (trunc - n + 1) / (trunc - n + 1 + k)` for `tmin <= n <= trunc`
+///
+/// Requires finite `k >= 0.0` and `1 <= tmin <= trunc`.
+pub fn cesaro_filter_profile(trunc: usize, k: f64, tmin: usize) -> Result<Vec<f64>> {
+    if !k.is_finite() || k < 0.0_f64 {
+        return Err(FullposError::InvalidArgument(format!(
+            "cesaro filter k must be finite and >= 0.0, got {k}"
+        )));
+    }
+    if tmin < 1 || tmin > trunc {
+        return Err(FullposError::InvalidArgument(format!(
+            "cesaro filter tmin ({tmin}) must satisfy 1 <= tmin <= trunc ({trunc})"
+        )));
+    }
+    let mut filter = vec![1.0_f64; trunc + 1];
+    for n in tmin..=trunc {
+        let a = (trunc - n + 1) as f64;
+        let f = filter[n - 1];
+        filter[n] = f * a / (a + k);
+    }
+    Ok(filter)
+}
+
+/// Apply ECMWF MIR `CesaroSummationFilter` (`filter.sh-cesaro-summation-filter`) directly to
+/// spectral coefficients `(nfld, nspec2)`, writing into caller-supplied `out`.
+pub fn apply_cesaro_spectral_into<T: FullposFloat>(
+    coeffs: &[T],
+    nfld: usize,
+    trunc: usize,
+    k: f64,
+    tmin: usize,
+    out: &mut [T],
+) -> Result<()> {
+    let profile = cesaro_filter_profile(trunc, k, tmin)?;
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    let total = nfld.checked_mul(nspec2).ok_or_else(|| {
+        FullposError::InvalidArgument("spectral buffer size overflow".to_string())
+    })?;
+    if coeffs.len() != total || out.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} spectral values ({nfld} x {nspec2})"),
+            format!("in={}, out={}", coeffs.len(), out.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(());
+    }
+
+    let apply_field = |(src, dst): (&[T], &mut [T])| {
+        let mut pos = 0_usize;
+        for m in 0..=trunc {
+            let prof_m = &profile[m..=trunc];
+            let len2 = prof_m.len() * 2;
+            let src_m = &src[pos..pos + len2];
+            let dst_m = &mut dst[pos..pos + len2];
+            for (k, &w) in prof_m.iter().enumerate() {
+                let j = 2 * k;
+                dst_m[j] = T::from_f64(src_m[j].to_f64() * w);
+                dst_m[j + 1] = T::from_f64(src_m[j + 1].to_f64() * w);
+            }
+            pos += len2;
+        }
+        debug_assert_eq!(pos, nspec2);
+    };
+
+    if should_parallelize(total) && nfld > 1 {
+        coeffs
+            .par_chunks_exact(nspec2)
+            .zip(out.par_chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    } else {
+        coeffs
+            .chunks_exact(nspec2)
+            .zip(out.chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    }
+    Ok(())
+}
+
+/// Apply ECMWF MIR `CesaroSummationFilter` (`filter.sh-cesaro-summation-filter`) directly to
+/// spectral coefficients `(nfld, nspec2)`, returning a newly allocated vector without pre-zero-fill.
+pub fn apply_cesaro_spectral<T: FullposFloat>(
+    coeffs: &[T],
+    nfld: usize,
+    trunc: usize,
+    k: f64,
+    tmin: usize,
+) -> Result<Vec<T>> {
+    let profile = cesaro_filter_profile(trunc, k, tmin)?;
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    let total = nfld.checked_mul(nspec2).ok_or_else(|| {
+        FullposError::InvalidArgument("spectral buffer size overflow".to_string())
+    })?;
+    if coeffs.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} spectral values ({nfld} x {nspec2})"),
+            format!("{} spectral values", coeffs.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::<T>::with_capacity(total);
+    let spare = &mut out.spare_capacity_mut()[..total];
+
+    let apply_field = |(src, dst): (&[T], &mut [MaybeUninit<T>])| {
+        let mut pos = 0_usize;
+        for m in 0..=trunc {
+            let prof_m = &profile[m..=trunc];
+            let len2 = prof_m.len() * 2;
+            let src_m = &src[pos..pos + len2];
+            let dst_m = &mut dst[pos..pos + len2];
+            for (k, &w) in prof_m.iter().enumerate() {
+                let j = 2 * k;
+                dst_m[j].write(T::from_f64(src_m[j].to_f64() * w));
+                dst_m[j + 1].write(T::from_f64(src_m[j + 1].to_f64() * w));
+            }
+            pos += len2;
+        }
+        debug_assert_eq!(pos, nspec2);
+    };
+
+    if should_parallelize(total) && nfld > 1 {
+        coeffs
+            .par_chunks_exact(nspec2)
+            .zip(spare.par_chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    } else {
+        coeffs
+            .chunks_exact(nspec2)
+            .zip(spare.chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    }
+
+    // SAFETY: Every element in `0..total` was initialized by `apply_field` across all `nfld` chunks.
+    unsafe {
+        out.set_len(total);
+    }
+    Ok(out)
+}
+
+/// Validate ECMWF MIR `Bandpass` (`filter.sh-bandpass`) wavenumber bounds:
+/// `0 <= min_m <= max_m <= trunc` and `0 <= min_n <= max_n <= trunc`.
+pub fn validate_bandpass_bounds(
+    trunc: usize,
+    min_m: usize,
+    max_m: usize,
+    min_n: usize,
+    max_n: usize,
+) -> Result<()> {
+    if min_m > max_m || max_m > trunc {
+        return Err(FullposError::InvalidArgument(format!(
+            "bandpass zonal bounds must satisfy 0 <= min_m <= max_m <= trunc ({trunc}), \
+             got min_m={min_m}, max_m={max_m}"
+        )));
+    }
+    if min_n > max_n || max_n > trunc {
+        return Err(FullposError::InvalidArgument(format!(
+            "bandpass total bounds must satisfy 0 <= min_n <= max_n <= trunc ({trunc}), \
+             got min_n={min_n}, max_n={max_n}"
+        )));
+    }
+    Ok(())
+}
+
+/// Return the starting real-element offset of zonal wavenumber `m` (`0..=trunc + 1`) in `nspec2`.
+#[inline]
+fn spectral_m_offset(trunc: usize, m: usize) -> usize {
+    m * (2 * trunc + 3 - m)
+}
+
+/// Apply ECMWF MIR `Bandpass` (`filter.sh-bandpass`, `src/mir/action/filter/Bandpass.cc`)
+/// directly to spectral coefficients `(nfld, nspec2)`, writing into caller-supplied `out`.
+///
+/// Copies `(re, im)` verbatim iff `min_m <= m <= max_m && min_n <= n <= max_n`, else `0.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_bandpass_spectral_into<T: FullposFloat>(
+    coeffs: &[T],
+    nfld: usize,
+    trunc: usize,
+    min_m: usize,
+    max_m: usize,
+    min_n: usize,
+    max_n: usize,
+    out: &mut [T],
+) -> Result<()> {
+    validate_bandpass_bounds(trunc, min_m, max_m, min_n, max_n)?;
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    let total = nfld.checked_mul(nspec2).ok_or_else(|| {
+        FullposError::InvalidArgument("spectral buffer size overflow".to_string())
+    })?;
+    if coeffs.len() != total || out.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} spectral values ({nfld} x {nspec2})"),
+            format!("in={}, out={}", coeffs.len(), out.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(());
+    }
+
+    let active_max_m = max_m.min(max_n);
+    let apply_field = |(src, dst): (&[T], &mut [T])| {
+        if min_m > active_max_m {
+            dst.fill(T::ZERO);
+            return;
+        }
+        let prefix_end = spectral_m_offset(trunc, min_m);
+        if prefix_end > 0 {
+            dst[..prefix_end].fill(T::ZERO);
+        }
+        let mut pos = prefix_end;
+        for m in min_m..=active_max_m {
+            let len2 = 2 * (trunc + 1 - m);
+            let n_lo = min_n.max(m);
+            let n_hi = max_n;
+            let dst_m = &mut dst[pos..pos + len2];
+            let src_m = &src[pos..pos + len2];
+            if n_lo > n_hi {
+                dst_m.fill(T::ZERO);
+            } else {
+                let keep_start = 2 * (n_lo - m);
+                let keep_end = 2 * (n_hi - m + 1);
+                if keep_start > 0 {
+                    dst_m[..keep_start].fill(T::ZERO);
+                }
+                dst_m[keep_start..keep_end].copy_from_slice(&src_m[keep_start..keep_end]);
+                if keep_end < len2 {
+                    dst_m[keep_end..].fill(T::ZERO);
+                }
+            }
+            pos += len2;
+        }
+        if pos < nspec2 {
+            dst[pos..].fill(T::ZERO);
+        }
+    };
+
+    if should_parallelize(total) && nfld > 1 {
+        coeffs
+            .par_chunks_exact(nspec2)
+            .zip(out.par_chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    } else {
+        coeffs
+            .chunks_exact(nspec2)
+            .zip(out.chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    }
+    Ok(())
+}
+
+/// Apply ECMWF MIR `Bandpass` (`filter.sh-bandpass`, `src/mir/action/filter/Bandpass.cc`)
+/// directly to spectral coefficients `(nfld, nspec2)`, returning a newly allocated vector
+/// without single-threaded pre-zero-fill.
+pub fn apply_bandpass_spectral<T: FullposFloat>(
+    coeffs: &[T],
+    nfld: usize,
+    trunc: usize,
+    min_m: usize,
+    max_m: usize,
+    min_n: usize,
+    max_n: usize,
+) -> Result<Vec<T>> {
+    validate_bandpass_bounds(trunc, min_m, max_m, min_n, max_n)?;
+    let nspec2 = nspec2_for_truncation(trunc)?;
+    let total = nfld.checked_mul(nspec2).ok_or_else(|| {
+        FullposError::InvalidArgument("spectral buffer size overflow".to_string())
+    })?;
+    if coeffs.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} spectral values ({nfld} x {nspec2})"),
+            format!("{} spectral values", coeffs.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(Vec::new());
+    }
+
+    let active_max_m = max_m.min(max_n);
+    if min_m > active_max_m {
+        return Ok(vec![T::ZERO; total]);
+    }
+
+    let mut out = Vec::<T>::with_capacity(total);
+    let spare = &mut out.spare_capacity_mut()[..total];
+    let zero_mu = MaybeUninit::new(T::ZERO);
+
+    let apply_field = |(src, dst): (&[T], &mut [MaybeUninit<T>])| {
+        let prefix_end = spectral_m_offset(trunc, min_m);
+        if prefix_end > 0 {
+            dst[..prefix_end].fill(zero_mu);
+        }
+        let mut pos = prefix_end;
+        for m in min_m..=active_max_m {
+            let len2 = 2 * (trunc + 1 - m);
+            let n_lo = min_n.max(m);
+            let n_hi = max_n;
+            let dst_m = &mut dst[pos..pos + len2];
+            let src_m = &src[pos..pos + len2];
+            if n_lo > n_hi {
+                dst_m.fill(zero_mu);
+            } else {
+                let keep_start = 2 * (n_lo - m);
+                let keep_end = 2 * (n_hi - m + 1);
+                if keep_start > 0 {
+                    dst_m[..keep_start].fill(zero_mu);
+                }
+                for (d, &s) in dst_m[keep_start..keep_end]
+                    .iter_mut()
+                    .zip(&src_m[keep_start..keep_end])
+                {
+                    d.write(s);
+                }
+                if keep_end < len2 {
+                    dst_m[keep_end..].fill(zero_mu);
+                }
+            }
+            pos += len2;
+        }
+        if pos < nspec2 {
+            dst[pos..].fill(zero_mu);
+        }
+    };
+
+    if should_parallelize(total) && nfld > 1 {
+        coeffs
+            .par_chunks_exact(nspec2)
+            .zip(spare.par_chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    } else {
+        coeffs
+            .chunks_exact(nspec2)
+            .zip(spare.chunks_exact_mut(nspec2))
+            .for_each(apply_field);
+    }
+
+    // SAFETY: Every element in `0..total` was initialized by `apply_field` across all `nfld` chunks.
+    unsafe {
+        out.set_len(total);
+    }
+    Ok(out)
+}
+
 /// Build a 1D diagonal filter profile of length `max_trunc + 1` from [`FilterKind`].
 pub fn build_filter_profile(max_trunc: usize, kind: &FilterKind) -> Result<Vec<f64>> {
     match kind {
@@ -139,6 +492,7 @@ pub fn build_filter_profile(max_trunc: usize, kind: &FilterKind) -> Result<Vec<f
             selectivity,
             exponent,
         } => low_pass_filter_profile(max_trunc, *cutoff, *selectivity, *exponent),
+        FilterKind::Cesaro { k, tmin } => cesaro_filter_profile(max_trunc, *k, *tmin),
         FilterKind::Custom(weights) => {
             if weights.len() != max_trunc + 1 {
                 return Err(FullposError::dim_mismatch(
@@ -1182,5 +1536,172 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn cesaro_filter_profile_matches_mir_recurrence_and_edge_cases() {
+        // Exact analytical values for T=4, k=2.0, tmin=1: [1, 4/6, 2/5, 1/5, 1/15].
+        let p = cesaro_filter_profile(4, 2.0, 1).unwrap();
+        assert_eq!(p.len(), 5);
+        assert_eq!(p[0], 1.0);
+        let expected = [
+            1.0_f64,
+            1.0 * 4.0 / 6.0,
+            (1.0 * 4.0 / 6.0) * 3.0 / 5.0,
+            ((1.0 * 4.0 / 6.0) * 3.0 / 5.0) * 2.0 / 4.0,
+            (((1.0 * 4.0 / 6.0) * 3.0 / 5.0) * 2.0 / 4.0) * 1.0 / 3.0,
+        ];
+        assert_eq!(p, expected);
+
+        // k = 0.0 is exact identity.
+        let id = cesaro_filter_profile(16, 0.0, 1).unwrap();
+        assert!(id.iter().all(|&v| v == 1.0));
+
+        // tmin > 1 keeps [0..tmin] identically 1.0 and decays monotonically from tmin..=T.
+        let p_tmin = cesaro_filter_profile(10, 1.5, 4).unwrap();
+        assert!(p_tmin[..4].iter().all(|&v| v == 1.0));
+        for n in 4..=10 {
+            assert!(p_tmin[n] < p_tmin[n - 1] && p_tmin[n] > 0.0);
+        }
+
+        // tmin == trunc.
+        let p_edge = cesaro_filter_profile(5, 2.0, 5).unwrap();
+        assert!(p_edge[..5].iter().all(|&v| v == 1.0));
+        assert_eq!(p_edge[5], 1.0 / 3.0);
+
+        // Invalid parameters must error.
+        assert!(cesaro_filter_profile(5, -0.1, 1).is_err());
+        assert!(cesaro_filter_profile(5, f64::NAN, 1).is_err());
+        assert!(cesaro_filter_profile(5, f64::INFINITY, 1).is_err());
+        assert!(cesaro_filter_profile(5, 2.0, 0).is_err());
+        assert!(cesaro_filter_profile(5, 2.0, 6).is_err());
+        assert!(cesaro_filter_profile(0, 2.0, 1).is_err());
+    }
+
+    #[test]
+    fn apply_cesaro_spectral_matches_mir_f64_and_f32() {
+        let trunc = 12_usize;
+        let nspec2 = nspec2_for_truncation(trunc).unwrap();
+        let nfld = 4_usize;
+        let coeffs_f64: Vec<f64> = (0..nfld * nspec2)
+            .map(|i| ((i as f64) * 0.137).sin() * 2.5 - 0.3)
+            .collect();
+        let profile = cesaro_filter_profile(trunc, 2.0, 3).unwrap();
+
+        // Direct MIR reference loop.
+        let mut expected = coeffs_f64.clone();
+        for f in 0..nfld {
+            let base = f * nspec2;
+            let mut k = 0_usize;
+            for m in 0..=trunc {
+                for &w in &profile[m..=trunc] {
+                    expected[base + k] *= w;
+                    expected[base + k + 1] *= w;
+                    k += 2;
+                }
+            }
+        }
+
+        let got = apply_cesaro_spectral(&coeffs_f64, nfld, trunc, 2.0, 3).unwrap();
+        assert_eq!(got, expected);
+
+        let mut got_into = vec![0.0_f64; nfld * nspec2];
+        apply_cesaro_spectral_into(&coeffs_f64, nfld, trunc, 2.0, 3, &mut got_into).unwrap();
+        assert_eq!(got_into, expected);
+
+        // Native f32 parity.
+        let coeffs_f32: Vec<f32> = coeffs_f64.iter().map(|&v| v as f32).collect();
+        let got_f32 = apply_cesaro_spectral(&coeffs_f32, nfld, trunc, 2.0, 3).unwrap();
+        let max_err = got_f32
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| (f64::from(a) - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-6, "cesaro f32 max_err = {max_err:e}");
+
+        // Empty batch & dim mismatch.
+        assert!(apply_cesaro_spectral::<f64>(&[], 0, trunc, 2.0, 1)
+            .unwrap()
+            .is_empty());
+        assert!(apply_cesaro_spectral(&coeffs_f64[..nspec2 - 2], 1, trunc, 2.0, 1).is_err());
+    }
+
+    #[test]
+    fn apply_bandpass_spectral_matches_mir_edge_cases() {
+        let trunc = 12_usize;
+        let nspec2 = nspec2_for_truncation(trunc).unwrap();
+        let nfld = 4_usize;
+        let coeffs_f64: Vec<f64> = (0..nfld * nspec2)
+            .map(|i| ((i as f64) * 0.211).cos() * 3.0 + 0.5)
+            .collect();
+
+        let cases = [
+            (0_usize, trunc, 0_usize, trunc),
+            (2, 7, 4, 10),
+            (3, 3, 5, 5),
+            (0, 0, 1, 1),
+            (8, 12, 0, 5), // empty band (min_m > max_n)
+        ];
+        for (min_m, max_m, min_n, max_n) in cases {
+            let mut expected = vec![0.0_f64; nfld * nspec2];
+            for f in 0..nfld {
+                let base = f * nspec2;
+                let mut j = 0_usize;
+                for m in 0..=trunc {
+                    for n in m..=trunc {
+                        if min_m <= m && m <= max_m && min_n <= n && n <= max_n {
+                            expected[base + j] = coeffs_f64[base + j];
+                            expected[base + j + 1] = coeffs_f64[base + j + 1];
+                        }
+                        j += 2;
+                    }
+                }
+            }
+            let got = apply_bandpass_spectral(&coeffs_f64, nfld, trunc, min_m, max_m, min_n, max_n)
+                .unwrap();
+            assert_eq!(got, expected, "bandpass ({min_m},{max_m},{min_n},{max_n})");
+
+            let mut got_into = vec![99.0_f64; nfld * nspec2];
+            apply_bandpass_spectral_into(
+                &coeffs_f64,
+                nfld,
+                trunc,
+                min_m,
+                max_m,
+                min_n,
+                max_n,
+                &mut got_into,
+            )
+            .unwrap();
+            assert_eq!(got_into, expected);
+        }
+
+        // f32 bit-exact copy inside kept band.
+        let coeffs_f32: Vec<f32> = coeffs_f64.iter().map(|&v| v as f32).collect();
+        let got_f32 = apply_bandpass_spectral(&coeffs_f32, nfld, trunc, 2, 7, 4, 10).unwrap();
+        let mut j = 0_usize;
+        for m in 0..=trunc {
+            for n in m..=trunc {
+                let keep = (2..=7).contains(&m) && (4..=10).contains(&n);
+                if keep {
+                    assert_eq!(got_f32[j], coeffs_f32[j]);
+                    assert_eq!(got_f32[j + 1], coeffs_f32[j + 1]);
+                } else {
+                    assert_eq!(got_f32[j], 0.0);
+                    assert_eq!(got_f32[j + 1], 0.0);
+                }
+                j += 2;
+            }
+        }
+
+        // trunc == 0 valid case.
+        let t0 = apply_bandpass_spectral(&[3.5_f64, 0.0], 1, 0, 0, 0, 0, 0).unwrap();
+        assert_eq!(t0, vec![3.5_f64, 0.0]);
+
+        // Invalid bounds must error.
+        assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 5, 3, 0, trunc).is_err());
+        assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc + 1, 0, trunc).is_err());
+        assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc, 6, 4).is_err());
+        assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc, 0, trunc + 1).is_err());
     }
 }

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from .filters import (
     SpectralFilter,
+    bandpass_spectral_filter,
+    cesaro_filter_profile,
+    cesaro_summation_filter,
     filter_spectral_coefficients,
     fpfilter_profile,
     gaussian_filter_profile,
@@ -25,7 +28,10 @@ __all__ = [
     "SpectralFilter",
     "StretchedSpectralFilter",
     "apply_stretched_filter",
+    "bandpass_spectral_filter",
     "build_stretched_filter_matrix",
+    "cesaro_filter_profile",
+    "cesaro_summation_filter",
     "filter_spectral_coefficients",
     "fpfilter_profile",
     "gaussian_filter_profile",

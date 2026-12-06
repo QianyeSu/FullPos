@@ -128,6 +128,37 @@ wind-potential and diagnostic transforms:
 * **``spectral_norms``** (PyO3 ``spectral_norms``): ECMWF ``SPECNORM`` /
   ``FPSPNORMS`` total RMS, total energy, per-total-wavenumber ``n`` and
   per-zonal-wavenumber ``m`` spectra (with optional KE / Laplacian metric).
+* **``kinetic_energy_spectrum``** (PyO3 ``kinetic_energy_spectrum_spectral``,
+  ``kinetic_energy_spectrum_grid``): 2D total-wavenumber kinetic energy spectrum
+  decomposing total ``E(n)`` into rotational ``E_psi(n)`` and divergent
+  ``E_chi(n)`` components with exact Parseval conservation against global
+  area-weighted ``0.5 * (u^2 + v^2)`` (single-pass fused gridpoint path avoids
+  returning full-3D spectral arrays to Python).
 * **``stretched_map_factor``** (PyO3 ``stretched_map_factor``): cancellation-free
   conformal Schmidt map factor ``M(mu') = 0.5 * (c*(1+mu') + (1-mu')/c)`` for
   ``RSTRET >= 1.0`` (``HPOS_DYN``).
+
+ECMWF MIR Spectral Filters & Kinetic Energy Spectrum
+----------------------------------------------------
+
+.. code-block:: python
+
+   from fullpos import (
+       bandpass_spectral_filter,
+       cesaro_filter_profile,
+       cesaro_summation_filter,
+       kinetic_energy_spectrum,
+   )
+
+   # 1. ECMWF MIR CesaroSummationFilter (Gibbs ringing suppression)
+   weights = cesaro_filter_profile(319, k=2.0, tmin=1)
+   smooth = cesaro_summation_filter(values, grid="O320", ntrunc=319, k=2.0, tmin=1)
+
+   # 2. ECMWF MIR Bandpass filter (exact (m, n) wavenumber scale separation)
+   synoptic = bandpass_spectral_filter(
+       values, grid="O320", ntrunc=319, min_m=4, max_m=15, min_n=4, max_n=20
+   )
+
+   # 3. Rotational/divergent 2D wavenumber kinetic energy spectrum
+   ke = kinetic_energy_spectrum(u, v, grid="O320", ntrunc=319)
+   # ke["wavenumber"], ke["total"], ke["rotational"], ke["divergent"]

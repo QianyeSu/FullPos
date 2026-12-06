@@ -106,3 +106,35 @@ Phase 3C — Native Fused ``FPFILTER`` & Schmidt Stretched-Geometry Filtering
    # Schmidt stretched-geometry filter (RSTRET = 2.0)
    stretched = build_stretched_filter_matrix(ntrunc=63, stretching_factor=2.0, filter_kind="gaussian", cutoff=32)
    out = apply_stretched_filter(values, stretched, grid="O64")
+
+ECMWF MIR ``CesaroSummationFilter`` & ``Bandpass`` Filters
+----------------------------------------------------------
+
+``fullpos.filters`` also provides bit-exact Pure-Rust implementations of two
+ECMWF MIR spherical-harmonic filters:
+
+* **``cesaro_filter_profile`` & ``cesaro_summation_filter``** (ECMWF MIR
+  ``filter.sh-cesaro-summation-filter``): computes
+  ``f[n] = 1`` for ``n < tmin`` and
+  ``f[n] = f[n - 1] * (T - n + 1) / (T - n + 1 + k)`` for ``tmin <= n <= T``,
+  supporting both direct spectral coefficient scaling and single-pass fused
+  grid-point filtering (plus ``xarray.DataArray``).
+* **``bandpass_spectral_filter``** (ECMWF MIR ``filter.sh-bandpass``): exact
+  ``(m, n)`` scale separation retaining ``min_m <= m <= max_m`` and
+  ``min_n <= n <= max_n`` in spectral space or in a single fused
+  band-restricted grid-point pass (skipping inactive zonal wavenumbers and
+  Legendre degrees).
+
+.. code-block:: python
+
+   from fullpos import (
+       bandpass_spectral_filter,
+       cesaro_filter_profile,
+       cesaro_summation_filter,
+   )
+
+   profile = cesaro_filter_profile(319, k=2.0, tmin=1)
+   damped = cesaro_summation_filter(values, grid="O320", ntrunc=319, k=2.0, tmin=1)
+   band = bandpass_spectral_filter(
+       values, grid="O320", ntrunc=319, min_m=4, max_m=15, min_n=4, max_n=20
+   )
