@@ -126,7 +126,7 @@ def interpolate_to_pressure(
                 obj for obj in values.data_vars.values() if _find_hybrid_dim(obj) is not None
             )
 
-        if lescale and not _can_use_apache_tuvq(values, source_selected):
+        if lescale and not _can_use_apache_coupled(values, source_selected):
             raise ValueError("lescale=True requires Dataset input containing t, u, v, and q for native FULLPOS APACHE")
         target_ps = _resolve_target_surface_pressure(
             reference,
@@ -135,8 +135,8 @@ def interpolate_to_pressure(
         )
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if _can_use_apache_tuvq(values, source_selected):
-            apache_outputs = _interpolate_apache_tuvq(
+        if _can_use_apache_coupled(values, source_selected):
+            apache_outputs = _interpolate_pressure_coupled(
                 values,
                 request=request,
                 chunks=chunks,
@@ -271,13 +271,13 @@ def pressure_capabilities() -> dict[str, str]:
     }
 
 
-def _can_use_apache_tuvq(obj: xr.Dataset, selected: tuple[str, ...]) -> bool:
+def _can_use_apache_coupled(obj: xr.Dataset, selected: tuple[str, ...]) -> bool:
     """Check whether the selected Dataset variables can use native APACHE."""
     required = {"t", "u", "v", "q"}
     return required.issubset(obj.data_vars) and any(name in required for name in selected)
 
 
-def _interpolate_apache_tuvq(
+def _interpolate_pressure_coupled(
     obj: xr.Dataset,
     *,
     request: PressureRequest,
@@ -329,7 +329,7 @@ def _interpolate_apache_tuvq(
             target_ps_block = _surface_block(target_surface_pressure, selection)
             target_ps_flat = _flatten_surface_columns(target_ps_block)
         target_pressures = _column_target_pressures(ps_flat.size, request.levels)
-        native_t, native_u, native_v, native_q = _vertical_native.apache_column_pressure_tuvq(
+        native_t, native_u, native_v, native_q = _vertical_native.apache_pressure_interpolate(
             _flatten_hybrid_columns(t_block, hybrid_dim),
             _flatten_hybrid_columns(u_block, hybrid_dim),
             _flatten_hybrid_columns(v_block, hybrid_dim),

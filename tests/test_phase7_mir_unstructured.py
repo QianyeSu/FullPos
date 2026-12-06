@@ -28,7 +28,7 @@ from fullpos import (
     regrid,
     regrid_values,
     restructure_interpolate,
-    spectral_interpolate,
+    spectral_regrid,
     unstructured_grid,
     voronoi_interpolate,
 )
@@ -130,7 +130,7 @@ def test_unstructured_and_curvilinear_grid_classes_and_validation():
     assert fullpos.grids.parse_grid(cg) is cg
 
     with pytest.raises(ValueError, match="only supports Gaussian"):
-        spectral_interpolate(
+        spectral_regrid(
             xr.DataArray(np.ones((6, 12), dtype=np.float32), dims=("y", "x")),
             source_grid=cg,
             target_grid="F4",

@@ -20,7 +20,7 @@
   <a href="https://github.com/QianyeSu/FullPos/actions/workflows/ci.yml"><img src="https://github.com/QianyeSu/FullPos/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://pypi.org/project/fullpos/"><img src="https://img.shields.io/pypi/v/fullpos?style=flat-square&color=1D4ED8" alt="PyPI version" /></a>
   <a href="https://pypi.org/project/fullpos/"><img src="https://img.shields.io/pypi/pyversions/fullpos?style=flat-square&color=0EA5E9" alt="Python versions" /></a>
-  <a href="https://pypi.org/project/fullpos/#files"><img src="https://img.shields.io/badge/wheels-28_binary_wheels-0284C7?style=flat-square" alt="28 binary wheels" /></a>
+  <a href="https://pypi.org/project/fullpos/#files"><img src="https://img.shields.io/badge/wheels-24_binary_wheels-0284C7?style=flat-square" alt="24 binary wheels" /></a>
   <img src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-111827?style=flat-square" alt="Linux · macOS · Windows" />
   <img src="https://img.shields.io/badge/Pure_Rust-OpenIFS_CY49R1-EA580C?style=flat-square" alt="Pure Rust OpenIFS CY49R1" />
   <a href="extern/fullpos/NOTICE"><img src="https://img.shields.io/badge/license-Apache--2.0-4B5563?style=flat-square" alt="License: Apache-2.0" /></a>
@@ -41,7 +41,7 @@
 <a id="why-fullpos"></a>
 ## Why FullPos
 
-- **Standalone ~2.35 MiB Binary Wheel**: Prebuilt for Python **3.9–3.15** across Linux `manylinux2014` (`glibc >= 2.17`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI dependencies.
+- **Standalone ~2.35 MiB Binary Wheel**: Prebuilt for Python **3.10–3.15** across Linux `manylinux2014` (`glibc >= 2.17`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI dependencies.
 - **Authentic OpenIFS CY49R1 Numerics**: Direct Pure-Rust port verified across **375** golden and unmodified `gfortran` oracle checks (`0` outliers, `0.0` bit-exact to `<= 2.7e-13` rel in `float64`), resolving 5 legacy C/Fortran wrapper bugs (`RA = 6,371,229 m`, `RKAPPA = 2/7`, `APACHE` moist `GPRCP`, `SLEXTPOL` North Pole clamping, zero-initialized masked columns).
 - **Up to 95.7× Faster &amp; −94.8% Peak Memory**: Zero-copy NumPy borrowing, GIL release (`py.detach`), adaptive `rayon` multithreading, `faer` DGEMM Legendre transforms, `realfft` per-ring FFTs, rolling L2 zonal caches, and cache-resident column tiling.
 - **Native `float32` &amp; `float64` End-to-End**: Full `f64` internal Legendre quadrature and thermodynamic recurrences with native `f32` I/O buffers (`~1e-8` relative accuracy at ~50% peak RSS).
@@ -253,11 +253,11 @@ pip install -e ".[dev]"  --no-build-isolation
 pip install -e ".[docs]" --no-build-isolation
 ```
 
-On macOS, local Rust checks can route Cargo targets through the APFS RAM-disk helper to avoid SSD wear:
+Run the Rust workspace test suite and Python tests:
 
 ```bash
-CARGO_INCREMENTAL=0 RUSTFLAGS="-D warnings" \
-  ./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude fullpos-py
+RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py
+PYTHONDONTWRITEBYTECODE=1 python -B -m pytest --noconftest -p no:cacheprovider -q tests/
 ```
 
 > [!NOTE]

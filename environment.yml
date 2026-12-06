@@ -1,22 +1,13 @@
-name: skyborn_dev
+name: fullpos-dev
 channels:
   - conda-forge
-  - defaults
 dependencies:
-  - python>=3.9
-  - numpy
+  - python>=3.10
+  - numpy>=1.24
   - xarray
-  - skyborn
   - netcdf4
   - h5netcdf
-  - eccodes
-  - cfgrib
-  - gfortran
-  - gcc
-  - pkg-config
-  - meson
-  - meson-python
-  - ninja
+  - maturin>=1.0,<2.0
   - pytest
   - pytest-cov
   - build

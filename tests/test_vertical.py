@@ -543,7 +543,7 @@ def test_native_apache_column_pressure_returns_dry_tuvq() -> None:
     v = np.asfortranarray(np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64))
     q = np.zeros((2, 3), dtype=np.float64, order="F")
 
-    apache_t, apache_u, apache_v, apache_q = _vertical_native.apache_column_pressure_tuvq(
+    apache_t, apache_u, apache_v, apache_q = _vertical_native.apache_pressure_interpolate(
         t, u, v, q, ak, bk, ps, targets
     )
 
@@ -566,7 +566,7 @@ def test_native_apache_column_pressure_accepts_lescale_option() -> None:
     v = np.asfortranarray(np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64))
     q = np.asfortranarray(np.array([[0.001, 0.002, 0.003], [0.004, 0.005, 0.006]], dtype=np.float64))
 
-    out = _vertical_native.apache_column_pressure_tuvq(t, u, v, q, ak, bk, ps, targets, True)
+    out = _vertical_native.apache_pressure_interpolate(t, u, v, q, ak, bk, ps, targets, True)
 
     assert len(out) == 4
     for arr in out:
@@ -587,8 +587,8 @@ def test_native_apache_lescale_uses_target_surface_pressure() -> None:
     v = np.asfortranarray(np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64))
     q = np.asfortranarray(np.array([[0.001, 0.002, 0.003], [0.004, 0.005, 0.006]], dtype=np.float64))
 
-    baseline = _vertical_native.apache_column_pressure_tuvq(t, u, v, q, ak, bk, ps, targets, None, False)
-    lescale = _vertical_native.apache_column_pressure_tuvq(t, u, v, q, ak, bk, ps, targets, target_ps, True)
+    baseline = _vertical_native.apache_pressure_interpolate(t, u, v, q, ak, bk, ps, targets, None, False)
+    lescale = _vertical_native.apache_pressure_interpolate(t, u, v, q, ak, bk, ps, targets, target_ps, True)
 
     max_diffs = []
     for base, scaled in zip(baseline, lescale):

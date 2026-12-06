@@ -10,7 +10,7 @@ standalone Pure-Rust extension module ``fullpos._fullpos_rs``.
 from __future__ import annotations
 
 from ._fullpos_rs import (
-    apache_column_pressure_tuvq,
+    apache_pressure_interpolate,
     cap_saturation_humidity,
     cap_saturation_humidity_hybrid,
     column_pressure_pp2dint,
@@ -52,7 +52,7 @@ from ._fullpos_rs import (
 )
 
 __all__ = [
-    "apache_column_pressure_tuvq",
+    "apache_pressure_interpolate",
     "cap_saturation_humidity",
     "cap_saturation_humidity_hybrid",
     "column_pressure_pp2dint",

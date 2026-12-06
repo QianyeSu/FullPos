@@ -12,8 +12,9 @@ Standalone Pure-Rust Backend (v0.2.0a0)
 Standard Install from Source
 ----------------------------
 
-Ensure a recent Rust toolchain (``rustc >= 1.80``, tested with ``rustc 1.100.1``)
-and ``maturin`` are available, then build and install:
+Requires **Python >= 3.10** (prebuilt wheels cover Python 3.10–3.15). Ensure a
+recent Rust toolchain (``rustc >= 1.80``, tested with ``rustc 1.100.1``) and
+``maturin`` are available, then build and install:
 
 .. code-block:: bash
 
@@ -42,21 +43,6 @@ For pure-Rust GRIB1/GRIB2 reading and writing, install ``gribx>=0.4.0`` alongsid
 .. code-block:: bash
 
    python -m pip install "gribx>=0.4.0"
-
-Local macOS Zero-SSD-TBW RAM-Disk Build
----------------------------------------
-
-On macOS machines with unified memory, route ``CARGO_TARGET_DIR`` and ``TMPDIR``
-through ``tools/with_ramdisk.sh`` (mounted APFS RAM-disk build directory) so
-local Cargo builds never write a ``target/`` directory to SSD:
-
-.. code-block:: bash
-
-   CARGO_INCREMENTAL=0 RUSTFLAGS="-D warnings" \
-     ./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude fullpos-py
-
-   PYO3_PYTHON="$(which python3)" CARGO_INCREMENTAL=0 RUSTFLAGS="-D warnings" \
-     ./tools/with_ramdisk.sh cargo check --profile fast-test --workspace
 
 HPC / CentOS 7 (glibc 2.17) Compute-Node Build
 ----------------------------------------------

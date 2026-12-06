@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .._grid_utils import _grid_name
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     GaussianGrid,
@@ -477,7 +478,7 @@ def regrid_values(
     return regridder.regrid_values(values, axis=axis)
 
 
-def spectral_interpolate(
+def spectral_regrid(
     obj,
     *,
     source_grid=None,
@@ -490,12 +491,12 @@ def spectral_interpolate(
     keep_attrs=True,
     skip_non_horizontal=True,
 ):
-    """Interpolate xarray data between Gaussian grids with native ECTRANS.
+    """Regrid xarray data between Gaussian grids with native ECTRANS.
 
-    This is the explicit spectral-interpolation spelling for the Gaussian
-    ``O*``/``F*``/``N*`` path. It is equivalent to ``regrid(...,
+    This is the explicit spectral-regridding entry point for Gaussian
+    ``O*``/``F*``/``N*`` grids. It is equivalent to ``regrid(...,
     method="spectral")`` for Gaussian targets, but rejects regular
-    latitude/longitude and regional projection targets.
+    latitude/longitude, regional projection, unstructured, and curvilinear grids.
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
@@ -510,7 +511,7 @@ def spectral_interpolate(
         or (source_grid is not None and is_regular_latlon_grid(source_grid))
     ):
         raise ValueError(
-            "spectral_interpolate only supports Gaussian O*/F*/N* grids; "
+            "spectral_regrid only supports Gaussian O*/F*/N* grids; "
             "use regrid(...) or horizontal_interpolate(...) for LL, ProjectedGrid, UnstructuredGrid, or CurvilinearGrid"
         )
     return regrid(
@@ -528,76 +529,6 @@ def spectral_interpolate(
     )
 
 
-def spectral_regrid(
-    obj,
-    *,
-    source_grid=None,
-    target_grid=None,
-    variables=None,
-    missing_value=None,
-    ntrunc=None,
-    chunk_size=DEFAULT_CHUNK_SIZE,
-    missing_policy="error",
-    keep_attrs=True,
-    skip_non_horizontal=True,
-):
-    """Regrid xarray data between Gaussian grids with native ECTRANS/FIAT.
-
-    This is a semantic alias of ``spectral_interpolate``. It is kept separate
-    from ``regrid`` so users can explicitly request the Gaussian spectral path.
-    """
-    return spectral_interpolate(
-        obj,
-        source_grid=source_grid,
-        target_grid=target_grid,
-        variables=variables,
-        missing_value=missing_value,
-        ntrunc=ntrunc,
-        chunk_size=chunk_size,
-        missing_policy=missing_policy,
-        keep_attrs=keep_attrs,
-        skip_non_horizontal=skip_non_horizontal,
-    )
-
-
-def spectral_interpolate_values(
-    values,
-    *,
-    source_grid,
-    target_grid,
-    ntrunc=None,
-    axis=-1,
-    chunk_size=DEFAULT_CHUNK_SIZE,
-    missing_policy="error",
-    missing_value=None,
-):
-    """Interpolate NumPy-like values between Gaussian grids with ECTRANS."""
-    if (
-        is_projected_grid(target_grid)
-        or (source_grid is not None and is_projected_grid(source_grid))
-        or is_unstructured_grid(target_grid)
-        or (source_grid is not None and is_unstructured_grid(source_grid))
-        or is_curvilinear_grid(target_grid)
-        or (source_grid is not None and is_curvilinear_grid(source_grid))
-        or _parse_regular_latlon_target(target_grid) is not None
-        or (source_grid is not None and is_regular_latlon_grid(source_grid))
-    ):
-        raise ValueError(
-            "spectral_interpolate_values only supports Gaussian O*/F*/N* grids"
-        )
-    return regrid_values(
-        values,
-        source_grid=source_grid,
-        target_grid=target_grid,
-        ntrunc=ntrunc,
-        axis=axis,
-        chunk_size=chunk_size,
-        missing_policy=missing_policy,
-        method="spectral",
-        missing_value=missing_value,
-    )
-
-
 def spectral_regrid_values(
     values,
     *,
@@ -609,8 +540,21 @@ def spectral_regrid_values(
     missing_policy="error",
     missing_value=None,
 ):
-    """Regrid NumPy-like values between Gaussian grids with ECTRANS/FIAT."""
-    return spectral_interpolate_values(
+    """Regrid NumPy-like values between Gaussian grids with native ECTRANS."""
+    if (
+        is_projected_grid(target_grid)
+        or (source_grid is not None and is_projected_grid(source_grid))
+        or is_unstructured_grid(target_grid)
+        or (source_grid is not None and is_unstructured_grid(source_grid))
+        or is_curvilinear_grid(target_grid)
+        or (source_grid is not None and is_curvilinear_grid(source_grid))
+        or _parse_regular_latlon_target(target_grid) is not None
+        or (source_grid is not None and is_regular_latlon_grid(source_grid))
+    ):
+        raise ValueError(
+            "spectral_regrid_values only supports Gaussian O*/F*/N* grids"
+        )
+    return regrid_values(
         values,
         source_grid=source_grid,
         target_grid=target_grid,
@@ -618,6 +562,7 @@ def spectral_regrid_values(
         axis=axis,
         chunk_size=chunk_size,
         missing_policy=missing_policy,
+        method="spectral",
         missing_value=missing_value,
     )
 
@@ -964,9 +909,6 @@ def _regular_ll_history(*, source_grid, target_name: str, method: str) -> str:
         f"fullpos regrid source_grid={_grid_name(source_grid)} "
         f"target_grid={target_name} method={method}"
     )
-
-def _grid_name(grid) -> str:
-    return getattr(grid, "name", str(grid))
 
 
 def _copy_safe_coords(source: xr.Dataset, target: xr.Dataset) -> None:

@@ -1,18 +1,15 @@
 from __future__ import annotations
 
+import argparse
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import gribx
 import numpy as np
 
 
-DEFAULT_PATH = Path(
-    r"L:\ERA5_test\era5_reanalysis_model_level_20250102_packing_CCSDS_O320.grib2"
-)
+def inspect(path: Path) -> None:
+    import gribx
 
-
-def inspect(path: Path = DEFAULT_PATH) -> None:
     index = gribx.GribIndex.open(str(path))
     rows = index.metadata()
     groups: Counter[tuple[object, ...]] = Counter()
@@ -51,5 +48,11 @@ def inspect(path: Path = DEFAULT_PATH) -> None:
         print(f"  last 20: {first_pl[-20:].tolist()}")
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Inspect GRIB messages and reduced-grid pl layout.")
+    parser.add_argument("path", type=Path, help="Path to the GRIB file to inspect")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    inspect()
+    inspect(_parse_args().path)

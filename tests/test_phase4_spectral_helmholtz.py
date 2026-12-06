@@ -8,7 +8,6 @@ from fullpos.grids import gaussian_latitudes, parse_grid
 from fullpos.spectral import (
     fpuv2kp,
     helmholtz_decomposition,
-    spectral_fit,
     spectral_norms,
     spectral_streamfunction_velocity_potential,
     spectral_synthesis,

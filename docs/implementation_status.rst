@@ -224,8 +224,8 @@ Phase 6 Completed (CY49R1 Edge Kernels, ``MIR 1.30.2`` Conservative, LAM ``etran
     ``ESPNSDE``/``EUVTVD``/``EVDTUV`` ``1.76e-15 .. 4.18e-15`` ``5/5``).
 
 * **Track 6A — CY49R1 Edge Kernels & Accelerated ``MUCAPE``**:
-  ``cap_saturation_humidity`` (``FPSATURCAP``), ``pressure_pp2dint`` /
-  ``pp2dint`` (``PP2DINT`` linear-in-P & linear-in-lnP), ``gpept`` (``GPEPT``),
+  ``cap_saturation_humidity`` (``FPSATURCAP``), ``pressure_pp2dint``
+  (``PP2DINT`` linear-in-P & linear-in-lnP), ``gpept`` (``GPEPT``),
   ``gpiet`` (``GPIET``), ``ctvtot`` (``CTVTOT``), ``modify_precipitation_field``
   (``FPMODPREC``), and 7.14x-accelerated ``diagnose_cape_cin`` ``MUCAPE``
   (``101.28 s -> 14.190 s`` on ERA5 ``542k×137L``; ``SBCAPE`` ``3.81 s -> 1.510 s``).

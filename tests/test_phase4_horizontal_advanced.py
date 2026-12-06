@@ -21,7 +21,7 @@ from fullpos.grids import (
     regular_longitudes,
     rotated_latlon_grid,
 )
-from fullpos.interpolation.api import regrid, regrid_values, spectral_interpolate
+from fullpos.interpolation.api import regrid, regrid_values, spectral_regrid
 from fullpos.interpolation.horizontal import (
     horizontal_interpolate,
     rotate_tensor_field,
@@ -307,7 +307,14 @@ def test_regional_projected_grids_roundtrip_o16_regrid_and_wind_rotation(proj_gr
 
     # Global O16 -> regional projection via both horizontal_interpolate (cubic_qm/weno) and regrid()
     pl, src_lats, src_lons = _packed_o_grid_coords(16)
-    f_true = lambda la, lo: 280.0 + 12.0 * np.cos(np.deg2rad(la)) * np.cos(np.deg2rad(lo)) + 4.0 * np.sin(np.deg2rad(la))
+
+    def f_true(la, lo):
+        return (
+            280.0
+            + 12.0 * np.cos(np.deg2rad(la)) * np.cos(np.deg2rad(lo))
+            + 4.0 * np.sin(np.deg2rad(la))
+        )
+
     da_t = xr.DataArray(
         f_true(src_lats, src_lons),
         dims=("values",),
@@ -332,9 +339,9 @@ def test_regional_projected_grids_roundtrip_o16_regrid_and_wind_rotation(proj_gr
     np.testing.assert_allclose(u_geo, 10.0, atol=1.0e-12)
     np.testing.assert_allclose(v_geo, -5.0, atol=1.0e-12)
 
-    # spectral_interpolate rejects ProjectedGrid cleanly
+    # spectral_regrid rejects ProjectedGrid cleanly
     with pytest.raises(ValueError, match="only supports Gaussian"):
-        spectral_interpolate(da_t, source_grid="O16", target_grid=proj_grid)
+        spectral_regrid(da_t, source_grid="O16", target_grid=proj_grid)
 
 
 @pytest.mark.parametrize(

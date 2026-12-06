@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .._grid_utils import _move_horizontal_from_end
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     CurvilinearGrid,
@@ -2047,36 +2048,6 @@ def _move_source_to_end(
     moved = np.transpose(arr, perm)
     leading_shape = moved.shape[: arr.ndim - len(expected_shape)]
     return moved, leading_shape, axes
-
-
-def _move_horizontal_from_end(
-    arr: np.ndarray,
-    target_horizontal_shape: tuple[int, ...],
-    original_axes: tuple[int, int],
-    source_horizontal_ndim: int,
-) -> np.ndarray:
-    leading_count = arr.ndim - len(target_horizontal_shape)
-    input_ndim = leading_count + source_horizontal_ndim
-    source_axes = tuple(axis if axis >= 0 else axis + input_ndim for axis in original_axes)
-    leading_source_axes = [axis for axis in range(input_ndim) if axis not in source_axes]
-    leading_result_axes = list(range(leading_count))
-    target_result_axes = list(range(leading_count, arr.ndim))
-    result_axis_by_label = dict(zip(leading_source_axes, leading_result_axes))
-    insert_at = min(source_axes)
-    desired_labels = []
-    inserted_target = False
-    for axis in range(input_ndim):
-        if axis == insert_at:
-            desired_labels.extend(("target", idx) for idx in range(len(target_horizontal_shape)))
-            inserted_target = True
-        if axis not in source_axes:
-            desired_labels.append(("leading", axis))
-    if not inserted_target:
-        desired_labels.extend(("target", idx) for idx in range(len(target_horizontal_shape)))
-    output_order = []
-    for kind, value in desired_labels:
-        output_order.append(target_result_axes[value] if kind == "target" else result_axis_by_label[value])
-    return np.transpose(arr, output_order)
 
 
 def rotate_vector_field(u, v, cos_alpha, sin_alpha, *, inverse: bool = False):

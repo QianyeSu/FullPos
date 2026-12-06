@@ -97,9 +97,8 @@ on the same O96 grid for ``t/u/v/q`` at 200, 300, 400, and 500 hPa:
    q overall RMSE: 4.00771e-06,    max_abs: 5.84819e-04
    200 hPa t/u/v RMSE: 0.04056 / 0.03458 / 0.03500
 
-The full JSON metric record from this run was written as a project-local
-metrics artifact, and a Panoply-readable NetCDF sample was also produced for
-the same pressure-grid comparison.
+The full JSON metric record and NetCDF comparison output from this run were
+recorded as project-local validation artifacts.
 
 For reduced Gaussian inputs, validate the native spectral regrid first, then
 apply user-level horizontal interpolation only after the field has been
@@ -174,8 +173,8 @@ orography:
    pressure strictly decreases with height fraction: 1.0
    target pressure range: 33238.64 .. 104378.45 Pa
 
-The Panoply-readable sample output was recorded as a project-local NetCDF
-artifact with a matching metrics JSON file.
+The sample NetCDF output and matching metrics JSON file were recorded as
+project-local validation artifacts.
 
 Native height-above-sea target-pressure calculation is covered by the same
 low-level and Dataset-level checks. The low-level check verifies finite
@@ -196,8 +195,8 @@ sea level:
    target pressure range: 64941.76 .. 105808.47 Pa
    surface height range: -100.54 .. 5535.45 m
 
-The Panoply-readable sample output was recorded as a project-local NetCDF
-artifact with a matching metrics JSON file.
+The sample NetCDF output and matching metrics JSON file were recorded as
+project-local validation artifacts.
 
 Native flight-level interpolation is covered by a Dataset-level check that
 compares ``target="flight_level"`` against the equivalent
@@ -219,73 +218,33 @@ The same ERA5 O96 sample was processed at ``FL100``, ``FL200``, ``FL300``, and
    equivalence RMSE: 0.0 for t/u/v/q
    equivalence max_abs: 0.0 for t/u/v/q
 
-The Panoply-readable sample output was recorded as a project-local NetCDF
-artifact with a matching metrics JSON file.
-
-Skyborn's compiled ``interp_hybrid_to_pressure`` path was then used as a
-development reference on the same O96 packed ERA5 input. For ERA5 the helper
-uses ``p0=1`` because the hybrid ``A`` coefficients are pressure-unit
-``ap/hyam`` values:
-
-.. code-block:: text
-
-   input:  <o96-model-level-grib>
-   field:  t(time, hybrid, values)
-   levels: [100000, 85000, 50000] Pa
-   p0:     1.0
-   output: t(time=4, plev=3, values=40320)
-   finite: 418732 / 483840
-   100000 Pa finite: 103890 / 161280
-   85000 Pa finite:  153562 / 161280
-   50000 Pa finite:  161280 / 161280
-
-The NaNs at 1000 hPa and part of 850 hPa are expected when
-``extrapolate=False`` because some reduced-grid points sit above those target
-pressure surfaces.
+The sample NetCDF output and matching metrics JSON file were recorded as
+project-local validation artifacts.
 
 Validation Tools
 ----------------
 
 Roundtrip validation:
 
-.. code-block:: powershell
+.. code-block:: bash
 
-   python tools/roundtrip_error.py --max-levels 4 --chunk-size 4
+   python tools/roundtrip_error.py --path model.grib2 --max-levels 4 --chunk-size 4
 
 Chunk-size benchmark:
 
-.. code-block:: powershell
+.. code-block:: bash
 
-   python tools/benchmark_chunks.py --chunk-size 16 64 none
+   python tools/benchmark_chunks.py --path model.grib2 --chunk-size 16 64 none
 
 Regression threshold check:
 
-.. code-block:: powershell
+.. code-block:: bash
 
    python tools/check_regression.py
-
-Skyborn vertical reference:
-
-.. code-block:: powershell
-
-   python tools/skyborn_pressure_reference.py model.grib2 surface.grib --variables t --levels 100000 85000 50000
-
-Compare Skyborn reference against an official pressure-level product:
-
-.. code-block:: powershell
-
-   python tools/compare_pressure_reference.py model.grib2 surface.grib truth.grib2 --variables t u v q --levels-hpa 300 400 500 --method log --max-rmse 1
 
 Compare native FULLPOS pressure output against an official pressure-level
 product:
 
-.. code-block:: powershell
+.. code-block:: bash
 
    python tools/compare_native_pressure_reference.py model.grib2 surface.grib truth.grib2 --variables t u v q --levels-hpa 200 300 400 500 --output-json native_metrics.json
-
-Compare a native FULLPOS vertical NetCDF output against the Skyborn development
-reference:
-
-.. code-block:: powershell
-
-   python tools/compare_pressure_to_skyborn.py model.grib2 surface.grib candidate.nc --variables t u v q --levels 30000 40000 50000 --method log

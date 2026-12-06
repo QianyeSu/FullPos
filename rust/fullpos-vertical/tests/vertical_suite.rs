@@ -11,7 +11,7 @@
 
 use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RDTDZ1, RETV, RG, RHYDR0, RKAPPA, RTT, RV};
 use fullpos_vertical::{
-    apache_column_pressure_tuvq, column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt,
+    apache_pressure_interpolate, column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt,
     column_pressure_ppuv, column_pressure_ppvvel, convert_vertical_velocity,
     convert_vertical_velocity_hybrid, ctstar_point, diagnose_msl, diagnose_potential_vorticity,
     diagnose_srh_geopotential, diagnose_srh_hybrid, diagnose_tropopause_hybrid,
@@ -798,7 +798,7 @@ fn test_apache_dry_parity_and_lescale_blending() {
     ];
 
     // Dry q=0, lescale=false must match column_pressure_pp{t,uv,q} bit-closely!
-    let res_dry = apache_column_pressure_tuvq(
+    let res_dry = apache_pressure_interpolate(
         2, 4, 4, &t, &u, &v, &q_zero, &ak, &bk, &ps, &targets, None, false,
     )
     .unwrap();
@@ -820,7 +820,7 @@ fn test_apache_dry_parity_and_lescale_blending() {
     // Moist LESCALE with distinct target_ps:
     // Upper targets (< min(ps, target_ps)) get w = 1.0 (System 1),
     // Near-surface target (96000 > target_ps[0]=94000) gets w = 0.0 (System ESCALE)!
-    let res_no_ls = apache_column_pressure_tuvq(
+    let res_no_ls = apache_pressure_interpolate(
         2,
         4,
         4,
@@ -836,7 +836,7 @@ fn test_apache_dry_parity_and_lescale_blending() {
         false,
     )
     .unwrap();
-    let res_ls = apache_column_pressure_tuvq(
+    let res_ls = apache_pressure_interpolate(
         2,
         4,
         4,
@@ -902,7 +902,7 @@ fn test_apache_dry_parity_and_lescale_blending() {
     let u32: Vec<f32> = u.iter().map(|&x| x as f32).collect();
     let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
     let q32: Vec<f32> = q_moist.iter().map(|&x| x as f32).collect();
-    let res32 = apache_column_pressure_tuvq(
+    let res32 = apache_pressure_interpolate(
         2,
         4,
         4,
@@ -977,7 +977,7 @@ fn test_parallel_tiled_execution_matches_single_column_bit_for_bit() {
     let ppq_par = pressure_ppq(&q, ncol, nlev, &ak, &bk, &ps, &p_levels).unwrap();
     let ppt_par = pressure_ppt(&t, ncol, nlev, &ak, &bk, &ps, &p_levels).unwrap();
     let (ppu_par, ppv_par) = pressure_ppuv(&u, &v, ncol, nlev, &ak, &bk, &ps, &p_levels).unwrap();
-    let ap_par = apache_column_pressure_tuvq(
+    let ap_par = apache_pressure_interpolate(
         ncol,
         nlev,
         nout,
@@ -1028,7 +1028,7 @@ fn test_parallel_tiled_execution_matches_single_column_bit_for_bit() {
             &p_levels,
         )
         .unwrap();
-        let ap1 = apache_column_pressure_tuvq(
+        let ap1 = apache_pressure_interpolate(
             1,
             nlev,
             nout,
@@ -1139,7 +1139,7 @@ fn test_apache_lescale_target_ps_greater_than_ps_uses_cy49r1_moist_zre() {
     // Target at 92000 Pa lies strictly between ps (90000) and target_ps (96000): w = 0, interior in ESCALE
     let targets = [50000.0, 92000.0, 99000.0];
 
-    let res_moist = apache_column_pressure_tuvq(
+    let res_moist = apache_pressure_interpolate(
         1,
         10,
         3,
@@ -1155,7 +1155,7 @@ fn test_apache_lescale_target_ps_greater_than_ps_uses_cy49r1_moist_zre() {
         true,
     )
     .unwrap();
-    let res_dry = apache_column_pressure_tuvq(
+    let res_dry = apache_pressure_interpolate(
         1,
         10,
         3,

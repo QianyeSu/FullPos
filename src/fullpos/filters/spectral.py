@@ -6,13 +6,21 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .._grid_utils import (
+    _chunk_slices,
+    _find_packed_dim,
+    _horizontal_shape,
+    _leading_coords,
+    _move_horizontal_to_end_inv_perm as _move_horizontal_to_end,
+    _native_pl,
+    _packed_latitudes,
+    _packed_longitudes,
+    _resolve_horizontal_axes,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..errors import FullposBackendError
 from ..grids import (
     GaussianGrid,
-    _native_pl_i32,
-    _packed_latitudes_ro,
-    _packed_longitudes_ro,
     gaussian_latitudes,
     parse_grid,
     regular_longitudes,
@@ -85,16 +93,6 @@ def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
     return parse_grid(grid)
 
 
-def _native_pl(grid: GaussianGrid) -> np.ndarray:
-    return _native_pl_i32(grid)
-
-
-def _horizontal_shape(grid: GaussianGrid) -> tuple[int, ...]:
-    if grid.is_reduced:
-        return (grid.size,)
-    return (grid.nlat, grid.work_nlon)
-
-
 def _default_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
     max_ntrunc = grid.n - 1
     if ntrunc is None:
@@ -149,63 +147,6 @@ def _validate_grid_batch(
             f"found {missing_count} non-finite value(s) out of {arr.size}. "
             "Pass missing_policy='ignore' only to preserve NaN-propagating behavior."
         )
-
-
-def _chunk_slices(nfield: int, chunk_size: int | None):
-    if chunk_size is None:
-        yield 0, nfield
-        return
-    chunk = int(chunk_size)
-    if chunk <= 0:
-        raise ValueError("chunk_size must be a positive integer or None")
-    for start in range(0, nfield, chunk):
-        yield start, min(start + chunk, nfield)
-
-
-def _resolve_horizontal_axes(
-    arr: np.ndarray,
-    expected_shape: tuple[int, ...],
-    axis: int | tuple[int, ...],
-) -> tuple[int, ...]:
-    horizontal_ndim = len(expected_shape)
-    if horizontal_ndim == 1:
-        axes = (int(axis),)
-    else:
-        if not isinstance(axis, tuple):
-            if int(axis) != -1:
-                raise ValueError(
-                    "regular Gaussian input uses two horizontal dimensions; "
-                    "pass axis=(lat_axis, lon_axis)"
-                )
-            axes = tuple(range(arr.ndim - horizontal_ndim, arr.ndim))
-        else:
-            axes = tuple(int(v) for v in axis)
-    axes = tuple(a + arr.ndim if a < 0 else a for a in axes)
-    if len(axes) != horizontal_ndim or len(set(axes)) != horizontal_ndim:
-        raise ValueError(f"axis must identify {horizontal_ndim} horizontal dimension(s)")
-    if any(a < 0 or a >= arr.ndim for a in axes):
-        raise ValueError("axis is out of bounds")
-    actual_shape = tuple(arr.shape[a] for a in axes)
-    if actual_shape != expected_shape:
-        raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
-    return axes
-
-
-def _move_horizontal_to_end(
-    arr: np.ndarray,
-    expected_shape: tuple[int, ...],
-    axis: int | tuple[int, ...],
-) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
-    axes = _resolve_horizontal_axes(arr, expected_shape, axis)
-    leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-    perm = leading_axes + axes
-    if perm == tuple(range(arr.ndim)):
-        leading_shape = arr.shape[: len(leading_axes)]
-        return arr, leading_shape, None
-    moved = np.transpose(arr, perm)
-    leading_shape = moved.shape[: len(leading_axes)]
-    inv_perm = tuple(int(v) for v in np.argsort(perm))
-    return moved, leading_shape, inv_perm
 
 
 def _build_diagonal_profile(
@@ -303,30 +244,6 @@ def _fused_diagonal_chunks(
             ) from exc
         out[start:stop] = np.asarray(out_chunk, dtype=work_dtype)
     return out
-
-
-def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
-    for dim in obj.dims:
-        if obj.sizes[dim] == grid.size:
-            return dim
-    raise ValueError(f"could not find packed reduced dimension with size {grid.size}")
-
-
-def _leading_coords(obj: xr.DataArray, leading_dims: list[str]) -> dict:
-    leading_set = set(leading_dims)
-    return {
-        name: coord
-        for name, coord in obj.coords.items()
-        if set(coord.dims).issubset(leading_set)
-    }
-
-
-def _packed_latitudes(grid: GaussianGrid) -> np.ndarray:
-    return _packed_latitudes_ro(grid).copy()
-
-
-def _packed_longitudes(grid: GaussianGrid) -> np.ndarray:
-    return _packed_longitudes_ro(grid).copy()
 
 
 def _filter_data_array_fused(

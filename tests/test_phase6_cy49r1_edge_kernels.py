@@ -14,7 +14,6 @@ from fullpos import (
     gpept,
     gpiet,
     modify_precipitation_field,
-    pp2dint,
     pressure_pp2dint,
 )
 
@@ -98,7 +97,7 @@ def test_pressure_pp2dint_linear_and_log_pressure(dtype):
     # Exact linear-in-ln(P) field with per-column target pressures
     field_log = (10.0 + 5.0 * np.log(p_full)).astype(dtype)
     col_targets = np.stack([p_full[:, 3], 0.5 * (p_full[:, 5] + p_full[:, 6]), p_full[:, 9]], axis=-1)
-    out_log = pp2dint(
+    out_log = pressure_pp2dint(
         field_log,
         target_pressures=col_targets,
         hybrid_coefficients=(ak, bk),
