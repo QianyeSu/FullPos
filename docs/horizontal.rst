@@ -324,3 +324,38 @@ reductions over exact spherical cell-overlap footprints reused from
        weighted_quantile=True,
    )
    std_ll1 = regrid(t2m_o320, target_grid="LL1.0", method="conservative", stat="stddev")
+
+Arakawa-C Staggered Ocean Grid Operators & Flux-Conservative Vector Regridding
+------------------------------------------------------------------------------
+
+:class:`~fullpos.ocean_cgrid.ArakawaCGrid` represents staggered ``T`` / ``U`` / ``V`` / ``F``
+ocean meshes (``NEMO`` / ``ORCA``, ``MITgcm``, ``MOM6``) with automatic spherical
+great-circle metric inference (``e1t/e2t/e1u/e2u/e1v/e2v/e1f/e2f``), coastline land-sea
+masks (``tmask/umask/vmask/fmask``), zonal periodicity (``periodic_x``), and tripolar
+Arctic north-fold continuity (``north_fold="none" | "T" | "F"``):
+
+* :func:`~fullpos.ocean_cgrid.cgrid_divergence`: exact finite-volume ``T``-cell divergence
+  with optional vertical ``e3u/e3v/e3t`` volume-transport weighting and zero-flux coastlines.
+* :func:`~fullpos.ocean_cgrid.cgrid_vorticity`: exact ``F``-point Kelvin–Stokes relative
+  vorticity with ``fmask`` and ``free_slip`` / ``no_slip`` / ``masked`` coastline options.
+* :func:`~fullpos.ocean_cgrid.cgrid_to_agrid` & :func:`~fullpos.ocean_cgrid.agrid_to_cgrid`:
+  flux/metric-weighted face-to-center and 3D spherical center-to-face reconstruction with
+  zero cross-coastline bleeding and tripolar north-fold vector sign handling.
+* :func:`~fullpos.ocean_cgrid.regrid_staggered_vector`: coastline-masked wet-only flux
+  conversion, 3D spherical Cartesian vector rotation, and conservative / horizontal remapping
+  onto any ``FullPos`` A-grid or target :class:`~fullpos.ocean_cgrid.ArakawaCGrid` (``C -> A``
+  and ``C -> C``).
+
+.. code-block:: python
+
+   from fullpos import (
+       ArakawaCGrid,
+       cgrid_divergence,
+       cgrid_vorticity,
+       regrid_staggered_vector,
+   )
+
+   cgrid = ArakawaCGrid(t_lat, t_lon, tmask=tmask, periodic_x=True, north_fold="F")
+   div_t = cgrid_divergence(u_c, v_c, cgrid)
+   vort_f = cgrid_vorticity(u_c, v_c, cgrid, coastline="free_slip")
+   u_ll, v_ll = regrid_staggered_vector(u_c, v_c, source_grid=cgrid, target_grid="LL0.25")

@@ -1,0 +1,1642 @@
+"""Native Arakawa-C staggered ocean grid operators and flux-conservative vector regridding.
+
+Provides Pure-Rust, Rayon-parallel, native ``float32`` / ``float64`` staggered ocean
+kinematics and coastline-aware vector remapping for ``NEMO`` / ``ORCA``, ``MITgcm``,
+``MOM6``, and coupled ERA6 ocean-atmosphere grids:
+
+- :class:`ArakawaCGrid` — validated staggered ``T`` / ``U`` / ``V`` / ``F`` mesh with
+  automatic 3D spherical great-circle metric inference (``e1t/e2t/e1u/e2u/e1v/e2v/e1f/e2f``),
+  land-sea coastline masks (``tmask/umask/vmask/fmask``), zonal periodicity (``periodic_x``),
+  and tripolar Arctic north-fold seam handling (``north_fold="none" | "T" | "F"``).
+- :func:`cgrid_divergence` — exact finite-volume ``T``-cell divergence with optional
+  vertical ``e3u/e3v/e3t`` volume-transport weighting and zero-flux dry coastlines.
+- :func:`cgrid_vorticity` — exact ``F``-point Kelvin–Stokes relative vorticity with
+  ``fmask`` and ``free_slip`` / ``no_slip`` / ``masked`` coastline options.
+- :func:`cgrid_to_agrid` & :func:`agrid_to_cgrid` — flux/metric-weighted staggered
+  face-to-center and center-to-face vector reconstruction with zero cross-coastline
+  bleeding, tripolar north-fold vector continuity, and optional 3D spherical rotation.
+- :func:`regrid_staggered_vector` — coastline-masked wet-only flux conversion, 3D
+  spherical Cartesian vector rotation, and conservative / horizontal remapping onto
+  any ``FullPos`` A-grid or target :class:`ArakawaCGrid`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from ._grid_utils import (
+    _leading_coords,
+    _move_horizontal_from_end,
+    _move_horizontal_to_end,
+    _referenced_grid_mapping_names,
+    is_grid_mapping_coord,
+)
+from ._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .grids import (
+    EARTH_RADIUS_ECMWF,
+    CurvilinearGrid,
+    GaussianGrid,
+    HealpixGrid,
+    ProjectedGrid,
+    RegularLatLonGrid,
+    UnstructuredGrid,
+    curvilinear_grid,
+    parse_grid,
+)
+from .metadata import (
+    append_history,
+    clear_grid_grib_attrs,
+    format_regrid_history,
+    update_target_grid_attrs,
+)
+from .native import add_native_runtime_dir
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+_NATIVE_MOD: Any = None
+
+_CANONICAL_CGRID_PAIRS: tuple[tuple[str, str], ...] = (
+    ("uo", "vo"),
+    ("vozocrtx", "vomecrty"),
+    ("u", "v"),
+    ("u_c", "v_c"),
+    ("u_t", "v_t"),
+    ("u_vel", "v_vel"),
+    ("eastward_sea_water_velocity", "northward_sea_water_velocity"),
+)
+
+__all__ = [
+    "ArakawaCGrid",
+    "agrid_to_cgrid",
+    "cgrid_divergence",
+    "cgrid_to_agrid",
+    "cgrid_vorticity",
+    "regrid_staggered_vector",
+]
+
+
+def _get_native() -> Any:
+    global _NATIVE_MOD
+    if _NATIVE_MOD is None:
+        add_native_runtime_dir()
+        from . import _fullpos_rs
+
+        _NATIVE_MOD = _fullpos_rs
+    return _NATIVE_MOD
+
+
+def _normalize_north_fold(north_fold: str) -> str:
+    key = str(north_fold).strip().lower().replace("-", "_")
+    if key in {"none", "off", "false", ""}:
+        return "none"
+    if key in {"t", "t_pivot", "tpivot"}:
+        return "T"
+    if key in {"f", "f_pivot", "fpivot"}:
+        return "F"
+    raise ValueError(f"unknown north_fold {north_fold!r}; expected 'none', 'T', or 'F'")
+
+
+def _extract_grid_latlon_deg(grid_obj: Any, expected_shape: tuple[int, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(grid_obj, CurvilinearGrid):
+        la, lo = grid_obj.lats_2d, grid_obj.lons_2d
+    elif isinstance(grid_obj, ProjectedGrid):
+        la, lo, _, _, _ = grid_obj.latlon_and_rotation()
+    elif isinstance(grid_obj, RegularLatLonGrid):
+        la_1d = grid_obj.lat_values()
+        lo_1d = grid_obj.lon_values()
+        la, lo = np.meshgrid(la_1d, lo_1d, indexing="ij")
+    else:
+        raise TypeError(
+            f"expected 2D CurvilinearGrid, ProjectedGrid, or RegularLatLonGrid, got {type(grid_obj).__name__}"
+        )
+    la = np.ascontiguousarray(la, dtype=np.float64)
+    lo = np.ascontiguousarray(lo, dtype=np.float64)
+    if expected_shape is not None and (la.shape != expected_shape or lo.shape != expected_shape):
+        raise ValueError(f"grid shape {la.shape} does not match expected shape {expected_shape}")
+    return la, lo
+
+
+def _coerce_2d_f64(val: Any, name: str, expected_shape: tuple[int, int]) -> np.ndarray:
+    arr = np.ascontiguousarray(np.asarray(val.values if is_dataarray(val) else val, dtype=np.float64))
+    if arr.shape != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
+    return arr
+
+
+def _coerce_2d_bool(val: Any, name: str, expected_shape: tuple[int, int]) -> np.ndarray:
+    raw = val.values if is_dataarray(val) else val
+    arr = np.ascontiguousarray(np.asarray(raw, dtype=bool))
+    if arr.shape != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
+    return arr
+
+
+def _ro_f64(arr: np.ndarray) -> np.ndarray:
+    out = np.ascontiguousarray(arr, dtype=np.float64)
+    out.setflags(write=False)
+    return out
+
+
+def _ro_bool(arr: np.ndarray) -> np.ndarray:
+    out = np.ascontiguousarray(arr, dtype=bool)
+    out.setflags(write=False)
+    return out
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class ArakawaCGrid:
+    """2D Arakawa-C staggered spherical ocean grid (``T`` / ``U`` / ``V`` / ``F`` points).
+
+    Follows standard NEMO / ``ORCA`` / ``MITgcm`` / ``MOM6`` staggered indexing:
+    - ``T(j, i)``: tracer / cell center ``(j, i)``.
+    - ``U(j, i)``: east cell face ``(j, i + 1/2)`` between ``T(j, i)`` and ``T(j, i+1)``.
+    - ``V(j, i)``: north cell face ``(j + 1/2, i)`` between ``T(j, i)`` and ``T(j+1, i)``.
+    - ``F(j, i)``: northeast vorticity corner ``(j + 1/2, i + 1/2)``.
+
+    Omitted ``U``/``V``/``F`` coordinates are inferred on the 3D unit sphere, omitted
+    scale factors ``e1*/e2*`` [m] are inferred via exact spherical great-circle arc
+    distances, and omitted ``umask``/``vmask``/``fmask`` are derived from ``tmask``.
+    """
+
+    t_lat: np.ndarray
+    t_lon: np.ndarray
+    u_lat: np.ndarray | None = None
+    u_lon: np.ndarray | None = None
+    v_lat: np.ndarray | None = None
+    v_lon: np.ndarray | None = None
+    f_lat: np.ndarray | None = None
+    f_lon: np.ndarray | None = None
+    e1t: np.ndarray | None = None
+    e2t: np.ndarray | None = None
+    e1u: np.ndarray | None = None
+    e2u: np.ndarray | None = None
+    e1v: np.ndarray | None = None
+    e2v: np.ndarray | None = None
+    e1f: np.ndarray | None = None
+    e2f: np.ndarray | None = None
+    tmask: np.ndarray | None = None
+    umask: np.ndarray | None = None
+    vmask: np.ndarray | None = None
+    fmask: np.ndarray | None = None
+    periodic_x: bool = False
+    north_fold: str = "none"
+    radius: float = EARTH_RADIUS_ECMWF
+    name: str = "arakawa_c"
+
+    def __init__(
+        self,
+        t_lat=None,
+        t_lon=None,
+        *,
+        t_grid=None,
+        u_grid=None,
+        v_grid=None,
+        f_grid=None,
+        u_lat=None,
+        u_lon=None,
+        v_lat=None,
+        v_lon=None,
+        f_lat=None,
+        f_lon=None,
+        e1t=None,
+        e2t=None,
+        e1u=None,
+        e2u=None,
+        e1v=None,
+        e2v=None,
+        e1f=None,
+        e2f=None,
+        tmask=None,
+        umask=None,
+        vmask=None,
+        fmask=None,
+        periodic_x: bool = False,
+        north_fold: str = "none",
+        radius: float = EARTH_RADIUS_ECMWF,
+        name: str = "arakawa_c",
+    ) -> None:
+        if t_grid is not None:
+            if t_lat is not None or t_lon is not None:
+                raise ValueError("pass either t_lat/t_lon or t_grid, not both")
+            t_la_arr, t_lo_arr = _extract_grid_latlon_deg(t_grid)
+            if isinstance(t_grid, CurvilinearGrid):
+                periodic_x = periodic_x or bool(t_grid.periodic_x)
+                if north_fold == "none" and t_grid.tripolar_north:
+                    north_fold = "F"
+        elif isinstance(t_lat, (CurvilinearGrid, ProjectedGrid, RegularLatLonGrid)) and t_lon is None:
+            t_la_arr, t_lo_arr = _extract_grid_latlon_deg(t_lat)
+            if isinstance(t_lat, CurvilinearGrid):
+                periodic_x = periodic_x or bool(t_lat.periodic_x)
+                if north_fold == "none" and t_lat.tripolar_north:
+                    north_fold = "F"
+        else:
+            if t_lat is None or t_lon is None:
+                raise ValueError("t_lat and t_lon (or t_grid) are required")
+            t_la_raw = t_lat.values if is_dataarray(t_lat) else t_lat
+            t_lo_raw = t_lon.values if is_dataarray(t_lon) else t_lon
+            t_la_arr = np.ascontiguousarray(np.asarray(t_la_raw, dtype=np.float64))
+            t_lo_arr = np.ascontiguousarray(np.asarray(t_lo_raw, dtype=np.float64))
+
+        if t_la_arr.ndim != 2 or t_lo_arr.ndim != 2 or t_la_arr.shape != t_lo_arr.shape:
+            raise ValueError(
+                f"ArakawaCGrid requires matching 2D t_lat and t_lon arrays, got {t_la_arr.shape} and {t_lo_arr.shape}"
+            )
+        ny, nx = int(t_la_arr.shape[0]), int(t_la_arr.shape[1])
+        if ny < 2 or nx < 2:
+            raise ValueError(f"ArakawaCGrid requires ny >= 2 and nx >= 2, got {(ny, nx)}")
+        shape = (ny, nx)
+
+        norm_fold = _normalize_north_fold(north_fold)
+        eff_periodic_x = bool(periodic_x)
+        if norm_fold != "none" and not eff_periodic_x:
+            raise ValueError("tripolar north_fold ('T' or 'F') requires periodic_x=True")
+        eff_radius = float(radius)
+        if not np.isfinite(eff_radius) or eff_radius <= 0.0:
+            raise ValueError(f"radius must be finite and positive, got {radius}")
+
+        if u_grid is not None:
+            u_lat, u_lon = _extract_grid_latlon_deg(u_grid, shape)
+        if v_grid is not None:
+            v_lat, v_lon = _extract_grid_latlon_deg(v_grid, shape)
+        if f_grid is not None:
+            f_lat, f_lon = _extract_grid_latlon_deg(f_grid, shape)
+
+        if (u_lat is None) != (u_lon is None):
+            raise ValueError("u_lat and u_lon must both be provided or both None")
+        if (v_lat is None) != (v_lon is None):
+            raise ValueError("v_lat and v_lon must both be provided or both None")
+        if (f_lat is None) != (f_lon is None):
+            raise ValueError("f_lat and f_lon must both be provided or both None")
+
+        t_lat_rad = np.ascontiguousarray(np.deg2rad(t_la_arr), dtype=np.float64)
+        t_lon_rad = np.ascontiguousarray(np.deg2rad(t_lo_arr), dtype=np.float64)
+
+        u_lat_rad_in = (
+            np.deg2rad(_coerce_2d_f64(u_lat, "u_lat", shape)) if u_lat is not None else None
+        )
+        u_lon_rad_in = (
+            np.deg2rad(_coerce_2d_f64(u_lon, "u_lon", shape)) if u_lon is not None else None
+        )
+        v_lat_rad_in = (
+            np.deg2rad(_coerce_2d_f64(v_lat, "v_lat", shape)) if v_lat is not None else None
+        )
+        v_lon_rad_in = (
+            np.deg2rad(_coerce_2d_f64(v_lon, "v_lon", shape)) if v_lon is not None else None
+        )
+        f_lat_rad_in = (
+            np.deg2rad(_coerce_2d_f64(f_lat, "f_lat", shape)) if f_lat is not None else None
+        )
+        f_lon_rad_in = (
+            np.deg2rad(_coerce_2d_f64(f_lon, "f_lon", shape)) if f_lon is not None else None
+        )
+
+        inferred = _get_native().cgrid_infer_geometry(
+            t_lat_rad,
+            t_lon_rad,
+            u_lat_rad=u_lat_rad_in,
+            u_lon_rad=u_lon_rad_in,
+            v_lat_rad=v_lat_rad_in,
+            v_lon_rad=v_lon_rad_in,
+            f_lat_rad=f_lat_rad_in,
+            f_lon_rad=f_lon_rad_in,
+            e1t=_coerce_2d_f64(e1t, "e1t", shape) if e1t is not None else None,
+            e2t=_coerce_2d_f64(e2t, "e2t", shape) if e2t is not None else None,
+            e1u=_coerce_2d_f64(e1u, "e1u", shape) if e1u is not None else None,
+            e2u=_coerce_2d_f64(e2u, "e2u", shape) if e2u is not None else None,
+            e1v=_coerce_2d_f64(e1v, "e1v", shape) if e1v is not None else None,
+            e2v=_coerce_2d_f64(e2v, "e2v", shape) if e2v is not None else None,
+            e1f=_coerce_2d_f64(e1f, "e1f", shape) if e1f is not None else None,
+            e2f=_coerce_2d_f64(e2f, "e2f", shape) if e2f is not None else None,
+            tmask=_coerce_2d_bool(tmask, "tmask", shape) if tmask is not None else None,
+            umask=_coerce_2d_bool(umask, "umask", shape) if umask is not None else None,
+            vmask=_coerce_2d_bool(vmask, "vmask", shape) if vmask is not None else None,
+            fmask=_coerce_2d_bool(fmask, "fmask", shape) if fmask is not None else None,
+            periodic_x=eff_periodic_x,
+            north_fold=norm_fold,
+            radius=eff_radius,
+        )
+
+        u_la_deg = (
+            _coerce_2d_f64(u_lat, "u_lat", shape)
+            if u_lat is not None
+            else np.rad2deg(inferred["u_lat_rad"])
+        )
+        u_lo_deg = (
+            _coerce_2d_f64(u_lon, "u_lon", shape)
+            if u_lon is not None
+            else np.rad2deg(inferred["u_lon_rad"])
+        )
+        v_la_deg = (
+            _coerce_2d_f64(v_lat, "v_lat", shape)
+            if v_lat is not None
+            else np.rad2deg(inferred["v_lat_rad"])
+        )
+        v_lo_deg = (
+            _coerce_2d_f64(v_lon, "v_lon", shape)
+            if v_lon is not None
+            else np.rad2deg(inferred["v_lon_rad"])
+        )
+        f_la_deg = (
+            _coerce_2d_f64(f_lat, "f_lat", shape)
+            if f_lat is not None
+            else np.rad2deg(inferred["f_lat_rad"])
+        )
+        f_lo_deg = (
+            _coerce_2d_f64(f_lon, "f_lon", shape)
+            if f_lon is not None
+            else np.rad2deg(inferred["f_lon_rad"])
+        )
+
+        object.__setattr__(self, "t_lat", _ro_f64(t_la_arr))
+        object.__setattr__(self, "t_lon", _ro_f64(t_lo_arr))
+        object.__setattr__(self, "u_lat", _ro_f64(u_la_deg))
+        object.__setattr__(self, "u_lon", _ro_f64(u_lo_deg))
+        object.__setattr__(self, "v_lat", _ro_f64(v_la_deg))
+        object.__setattr__(self, "v_lon", _ro_f64(v_lo_deg))
+        object.__setattr__(self, "f_lat", _ro_f64(f_la_deg))
+        object.__setattr__(self, "f_lon", _ro_f64(f_lo_deg))
+
+        object.__setattr__(self, "_t_lat_rad", _ro_f64(t_lat_rad))
+        object.__setattr__(self, "_t_lon_rad", _ro_f64(t_lon_rad))
+        object.__setattr__(self, "_u_lat_rad", _ro_f64(inferred["u_lat_rad"]))
+        object.__setattr__(self, "_u_lon_rad", _ro_f64(inferred["u_lon_rad"]))
+        object.__setattr__(self, "_v_lat_rad", _ro_f64(inferred["v_lat_rad"]))
+        object.__setattr__(self, "_v_lon_rad", _ro_f64(inferred["v_lon_rad"]))
+        object.__setattr__(self, "_f_lat_rad", _ro_f64(inferred["f_lat_rad"]))
+        object.__setattr__(self, "_f_lon_rad", _ro_f64(inferred["f_lon_rad"]))
+
+        for k in ("e1t", "e2t", "e1u", "e2u", "e1v", "e2v", "e1f", "e2f"):
+            object.__setattr__(self, k, _ro_f64(inferred[k]))
+        for k in ("tmask", "umask", "vmask", "fmask"):
+            object.__setattr__(self, k, _ro_bool(inferred[k]))
+
+        object.__setattr__(self, "periodic_x", eff_periodic_x)
+        object.__setattr__(self, "north_fold", norm_fold)
+        object.__setattr__(self, "radius", eff_radius)
+        object.__setattr__(self, "name", str(name))
+
+    @classmethod
+    def from_xarray(
+        cls,
+        ds: xr.Dataset,
+        *,
+        periodic_x: bool = False,
+        north_fold: str = "none",
+        radius: float = EARTH_RADIUS_ECMWF,
+        name: str = "arakawa_c",
+    ) -> ArakawaCGrid:
+        """Construct an :class:`ArakawaCGrid` from a NEMO/ORCA-like ``xarray.Dataset``."""
+
+        def _pick(*candidates: str):
+            for c in candidates:
+                if c in ds.coords:
+                    return ds.coords[c]
+                if c in ds.data_vars:
+                    return ds.data_vars[c]
+            return None
+
+        t_lat = _pick("t_lat", "gphit", "nav_lat_t", "nav_lat", "latitude", "lat")
+        t_lon = _pick("t_lon", "glamt", "nav_lon_t", "nav_lon", "longitude", "lon")
+        if t_lat is None or t_lon is None:
+            raise ValueError("could not locate 2D T-point latitude/longitude in Dataset")
+        return cls(
+            t_lat=t_lat,
+            t_lon=t_lon,
+            u_lat=_pick("u_lat", "gphiu", "nav_lat_u", "latitude_u"),
+            u_lon=_pick("u_lon", "glamu", "nav_lon_u", "longitude_u"),
+            v_lat=_pick("v_lat", "gphiv", "nav_lat_v", "latitude_v"),
+            v_lon=_pick("v_lon", "glamv", "nav_lon_v", "longitude_v"),
+            f_lat=_pick("f_lat", "gphif", "nav_lat_f"),
+            f_lon=_pick("f_lon", "glamf", "nav_lon_f"),
+            e1t=_pick("e1t"),
+            e2t=_pick("e2t"),
+            e1u=_pick("e1u"),
+            e2u=_pick("e2u"),
+            e1v=_pick("e1v"),
+            e2v=_pick("e2v"),
+            e1f=_pick("e1f"),
+            e2f=_pick("e2f"),
+            tmask=_pick("tmask"),
+            umask=_pick("umask"),
+            vmask=_pick("vmask"),
+            fmask=_pick("fmask"),
+            periodic_x=periodic_x,
+            north_fold=north_fold,
+            radius=radius,
+            name=name,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"ArakawaCGrid(shape={self.shape}, periodic_x={self.periodic_x}, "
+            f"north_fold={self.north_fold!r}, name={self.name!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ArakawaCGrid):
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self.periodic_x == other.periodic_x
+            and self.north_fold == other.north_fold
+            and self.radius == other.radius
+            and np.array_equal(self.t_lat, other.t_lat)
+            and np.array_equal(self.t_lon, other.t_lon)
+            and np.array_equal(self.u_lat, other.u_lat)
+            and np.array_equal(self.u_lon, other.u_lon)
+            and np.array_equal(self.v_lat, other.v_lat)
+            and np.array_equal(self.v_lon, other.v_lon)
+            and np.array_equal(self.f_lat, other.f_lat)
+            and np.array_equal(self.f_lon, other.f_lon)
+            and np.array_equal(self.e1t, other.e1t)
+            and np.array_equal(self.e2t, other.e2t)
+            and np.array_equal(self.e1u, other.e1u)
+            and np.array_equal(self.e2u, other.e2u)
+            and np.array_equal(self.e1v, other.e1v)
+            and np.array_equal(self.e2v, other.e2v)
+            and np.array_equal(self.e1f, other.e1f)
+            and np.array_equal(self.e2f, other.e2f)
+            and np.array_equal(self.tmask, other.tmask)
+            and np.array_equal(self.umask, other.umask)
+            and np.array_equal(self.vmask, other.vmask)
+            and np.array_equal(self.fmask, other.fmask)
+        )
+
+    @property
+    def canonical_name(self) -> str:
+        return self.name
+
+    @property
+    def kind(self) -> str:
+        return "arakawa_c"
+
+    @property
+    def ny(self) -> int:
+        return int(self.t_lat.shape[0])
+
+    @property
+    def nx(self) -> int:
+        return int(self.t_lat.shape[1])
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.ny, self.nx)
+
+    @property
+    def size(self) -> int:
+        return self.ny * self.nx
+
+    @property
+    def npoints(self) -> int:
+        return self.size
+
+    @property
+    def cell_areas(self) -> np.ndarray:
+        """Return ``T``-cell areas ``e1t * e2t`` in square meters [m^2]."""
+        return self.e1t * self.e2t
+
+    @property
+    def t_grid(self) -> CurvilinearGrid:
+        return curvilinear_grid(
+            self.t_lat,
+            self.t_lon,
+            periodic_x=self.periodic_x,
+            tripolar_north=self.north_fold == "F",
+            cell_areas=self.cell_areas,
+            name=f"{self.name}_T",
+        )
+
+    @property
+    def u_grid(self) -> CurvilinearGrid:
+        assert self.u_lat is not None and self.u_lon is not None
+        assert self.e1u is not None and self.e2u is not None
+        return curvilinear_grid(
+            self.u_lat,
+            self.u_lon,
+            periodic_x=self.periodic_x,
+            tripolar_north=self.north_fold == "F",
+            cell_areas=self.e1u * self.e2u,
+            name=f"{self.name}_U",
+        )
+
+    @property
+    def v_grid(self) -> CurvilinearGrid:
+        assert self.v_lat is not None and self.v_lon is not None
+        assert self.e1v is not None and self.e2v is not None
+        return curvilinear_grid(
+            self.v_lat,
+            self.v_lon,
+            periodic_x=self.periodic_x,
+            tripolar_north=self.north_fold == "F",
+            cell_areas=self.e1v * self.e2v,
+            name=f"{self.name}_V",
+        )
+
+    @property
+    def f_grid(self) -> CurvilinearGrid:
+        assert self.f_lat is not None and self.f_lon is not None
+        assert self.e1f is not None and self.e2f is not None
+        return curvilinear_grid(
+            self.f_lat,
+            self.f_lon,
+            periodic_x=self.periodic_x,
+            tripolar_north=self.north_fold == "F",
+            cell_areas=self.e1f * self.e2f,
+            name=f"{self.name}_F",
+        )
+
+    def lat_values(self) -> np.ndarray:
+        return self.t_lat.copy()
+
+    def lon_values(self) -> np.ndarray:
+        return self.t_lon.copy()
+
+    def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        return self._t_lat_rad.copy(), self._t_lon_rad.copy()
+
+
+def _ensure_cgrid(grid: Any) -> ArakawaCGrid:
+    if isinstance(grid, ArakawaCGrid):
+        return grid
+    if isinstance(grid, (CurvilinearGrid, ProjectedGrid, RegularLatLonGrid)):
+        return ArakawaCGrid(grid)
+    raise TypeError(f"expected ArakawaCGrid, got {type(grid).__name__}")
+
+
+def _resolve_dataset_pair(
+    ds: xr.Dataset,
+    u_name: str | None,
+    v_name: str | None,
+) -> tuple[str, str]:
+    if (u_name is None) != (v_name is None):
+        raise ValueError("both u_name and v_name must be provided together")
+    if u_name is not None and v_name is not None:
+        uk, vk = str(u_name), str(v_name)
+        missing = [k for k in (uk, vk) if k not in ds.data_vars]
+        if missing:
+            raise KeyError(f"vector variable(s) not found in Dataset: {missing}")
+        return uk, vk
+    matches = [
+        (un, vn)
+        for un, vn in _CANONICAL_CGRID_PAIRS
+        if un in ds.data_vars and vn in ds.data_vars
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(
+            f"multiple vector pairs found in Dataset {matches}; specify u_name= and v_name="
+        )
+    raise ValueError(
+        "could not infer ocean vector pair from Dataset; specify u_name= and v_name="
+    )
+
+
+def _extract_cgrid_da_dims(da: xr.DataArray, shape: tuple[int, int]) -> tuple[tuple[str, str], list[str]]:
+    if da.ndim < 2 or da.shape[-2:] != shape:
+        for i in range(da.ndim - 1):
+            for j in range(i + 1, da.ndim):
+                if (da.shape[i], da.shape[j]) == shape:
+                    hdims = (str(da.dims[i]), str(da.dims[j]))
+                    leading = [str(d) for d in da.dims if d not in hdims]
+                    return hdims, leading
+        raise ValueError(
+            f"DataArray shape {da.shape} (dims={da.dims}) does not contain 2D shape {shape}"
+        )
+    hdims = (str(da.dims[-2]), str(da.dims[-1]))
+    leading = [str(d) for d in da.dims[:-2]]
+    return hdims, leading
+
+
+def _prepare_uv_numpy(
+    u: Any,
+    v: Any,
+    shape: tuple[int, int],
+    axis: int | tuple[int, ...],
+) -> tuple[np.ndarray, np.ndarray, tuple[int, ...], tuple[int, ...] | None, np.dtype]:
+    u_arr = np.asarray(u)
+    v_arr = np.asarray(v)
+    if u_arr.shape != v_arr.shape:
+        raise ValueError(f"u shape {u_arr.shape} does not match v shape {v_arr.shape}")
+    u_m, leading_shape, moved_back = _move_horizontal_to_end(u_arr, shape, axis)
+    v_m, _, _ = _move_horizontal_to_end(v_arr, shape, axis)
+    work_dtype = (
+        np.dtype(np.float32)
+        if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    if not u_m.flags.c_contiguous or u_m.dtype != work_dtype:
+        u_m = np.ascontiguousarray(u_m, dtype=work_dtype)
+    if not v_m.flags.c_contiguous or v_m.dtype != work_dtype:
+        v_m = np.ascontiguousarray(v_m, dtype=work_dtype)
+    return u_m, v_m, leading_shape, moved_back, work_dtype
+
+
+def _prepare_e3_numpy(
+    e3: Any,
+    *,
+    shape: tuple[int, int],
+    leading_shape: tuple[int, ...],
+    axis: int | tuple[int, ...],
+    da_leading_dims: list[str] | None = None,
+    da_hdims: tuple[str, str] | None = None,
+    da_shape: tuple[int, ...] | None = None,
+    da_haxis: tuple[int, int] | None = None,
+    name: str = "e3",
+) -> np.ndarray | None:
+    if e3 is None:
+        return None
+    if is_dataarray(e3):
+        if (
+            da_leading_dims is not None
+            and da_hdims is not None
+            and set(e3.dims) == set(da_leading_dims) | set(da_hdims)
+        ):
+            arr = np.asarray(e3.transpose(*da_leading_dims, *da_hdims).values, dtype=np.float64)
+        elif da_hdims is not None and set(e3.dims) == set(da_hdims):
+            arr = np.asarray(e3.transpose(*da_hdims).values, dtype=np.float64)
+        else:
+            arr = np.asarray(e3.values, dtype=np.float64)
+        return np.ascontiguousarray(arr, dtype=np.float64)
+
+    arr = np.asarray(e3, dtype=np.float64)
+    if arr.shape == shape:
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    if (
+        da_shape is not None
+        and da_haxis is not None
+        and arr.shape == da_shape
+        and da_haxis != (arr.ndim - 2, arr.ndim - 1)
+    ):
+        moved = np.moveaxis(arr, da_haxis, (-2, -1))
+        if moved.shape == leading_shape + shape:
+            return np.ascontiguousarray(moved, dtype=np.float64)
+    if arr.shape == leading_shape + shape:
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    if leading_shape and arr.ndim == len(leading_shape) + 2:
+        eff_axis = da_haxis if da_haxis is not None else axis
+        moved, m_lead, _ = _move_horizontal_to_end(arr, shape, eff_axis)
+        if m_lead == leading_shape:
+            return np.ascontiguousarray(moved, dtype=np.float64)
+    raise ValueError(
+        f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}"
+    )
+
+
+def _cgrid_coords_and_gm(
+    src_da: xr.DataArray,
+    leading_dims: list[str],
+    lat2d: np.ndarray,
+    lon2d: np.ndarray,
+    *,
+    keep_attrs: bool,
+    lat_name: str = "latitude",
+    lon_name: str = "longitude",
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    coords = _leading_coords(src_da, leading_dims, drop_grid_mapping=not keep_attrs)
+    coords["y"] = np.arange(lat2d.shape[0])
+    coords["x"] = np.arange(lat2d.shape[1])
+    coords[lat_name] = (
+        ("y", "x"),
+        lat2d,
+        {"standard_name": "latitude", "units": "degrees_north"},
+    )
+    coords[lon_name] = (
+        ("y", "x"),
+        lon2d,
+        {"standard_name": "longitude", "units": "degrees_east"},
+    )
+    gm_name = src_da.attrs.get("grid_mapping") if keep_attrs else None
+    attrs = dict(src_da.attrs) if keep_attrs else {}
+    return coords, attrs, gm_name if isinstance(gm_name, str) else None
+
+
+def _preserve_ds_gm_coords(
+    src_ds: xr.Dataset,
+    dst_coords: dict[str, Any],
+    keep_attrs: bool,
+) -> None:
+    if not keep_attrs:
+        return
+    referenced = _referenced_grid_mapping_names(src_ds)
+    for cname, coord in src_ds.coords.items():
+        if coord.ndim == 0 and is_grid_mapping_coord(
+            cname, coord, referenced_names=referenced
+        ):
+            dst_coords[cname] = getattr(coord, "variable", coord)
+
+
+def cgrid_divergence(
+    u,
+    v=None,
+    grid=None,
+    *,
+    e3u=None,
+    e3v=None,
+    e3t=None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+):
+    """Compute exact finite-volume ``T``-cell horizontal divergence on an :class:`ArakawaCGrid`.
+
+    Evaluates ``((u*e2u*e3u)_i - (u*e2u*e3u)_{i-1} + (v*e1v*e3v)_j - (v*e1v*e3v)_{j-1}) / (e1t*e2t*e3t)``
+    in native ``float32`` / ``float64`` with Rayon parallelism, zero 3D intermediate scratch,
+    impermeable dry coastlines (dry ``umask`` / ``vmask`` faces never read), and tripolar
+    north-fold continuity.
+    """
+    if grid is None:
+        raise ValueError("grid (ArakawaCGrid) is required for cgrid_divergence")
+    cg = _ensure_cgrid(grid)
+
+    if is_dataset(u):
+        if v is not None:
+            raise ValueError("pass v=None when u is an xarray.Dataset")
+        un, vn = _resolve_dataset_pair(u, u_name, v_name)
+        e3u_in = u[e3u] if isinstance(e3u, str) else e3u
+        e3v_in = u[e3v] if isinstance(e3v, str) else e3v
+        e3t_in = u[e3t] if isinstance(e3t, str) else e3t
+        return cgrid_divergence(
+            u[un],
+            u[vn],
+            cg,
+            e3u=e3u_in,
+            e3v=e3v_in,
+            e3t=e3t_in,
+            keep_attrs=keep_attrs,
+        )
+
+    if is_dataarray(u) or is_dataarray(v):
+        if not (is_dataarray(u) and is_dataarray(v)):
+            raise TypeError("u and v must both be xarray.DataArray")
+        hdims_u, lead_u = _extract_cgrid_da_dims(u, cg.shape)
+        hdims_v, lead_v = _extract_cgrid_da_dims(v, cg.shape)
+        if lead_u != lead_v:
+            raise ValueError(f"u leading dims {lead_u} do not match v leading dims {lead_v}")
+        u_t = u if tuple(u.dims) == (*lead_u, *hdims_u) else u.transpose(*lead_u, *hdims_u)
+        v_t = v if tuple(v.dims) == (*lead_v, *hdims_v) else v.transpose(*lead_v, *hdims_v)
+        lead_shape = u_t.shape[:-2]
+        haxis_u = (u.dims.index(hdims_u[0]), u.dims.index(hdims_u[1]))
+        haxis_v = (v.dims.index(hdims_v[0]), v.dims.index(hdims_v[1]))
+        e3u_arr = _prepare_e3_numpy(
+            e3u,
+            shape=cg.shape,
+            leading_shape=lead_shape,
+            axis=haxis_u,
+            da_leading_dims=lead_u,
+            da_hdims=hdims_u,
+            da_shape=u.shape,
+            da_haxis=haxis_u,
+            name="e3u",
+        )
+        e3v_arr = _prepare_e3_numpy(
+            e3v,
+            shape=cg.shape,
+            leading_shape=lead_shape,
+            axis=haxis_v,
+            da_leading_dims=lead_v,
+            da_hdims=hdims_v,
+            da_shape=v.shape,
+            da_haxis=haxis_v,
+            name="e3v",
+        )
+        e3t_arr = _prepare_e3_numpy(
+            e3t,
+            shape=cg.shape,
+            leading_shape=lead_shape,
+            axis=haxis_u,
+            da_leading_dims=lead_u,
+            da_hdims=hdims_u,
+            da_shape=u.shape,
+            da_haxis=haxis_u,
+            name="e3t",
+        )
+        div_arr = cgrid_divergence(
+            np.asarray(u_t.values),
+            np.asarray(v_t.values),
+            cg,
+            e3u=e3u_arr,
+            e3v=e3v_arr,
+            e3t=e3t_arr,
+            axis=(-2, -1),
+        )
+        xr = import_xarray()
+        coords, attrs, _ = _cgrid_coords_and_gm(u_t, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs)
+        attrs["standard_name"] = "divergence_of_sea_water_velocity"
+        attrs["long_name"] = "Horizontal divergence on Arakawa-C T-grid"
+        attrs["units"] = "s-1"
+        attrs["fullpos_grid_kind"] = "arakawa_c"
+        attrs = append_history(
+            attrs, f"fullpos cgrid_divergence grid={cg.name} north_fold={cg.north_fold}"
+        )
+        return xr.DataArray(
+            div_arr,
+            dims=(*lead_u, "y", "x"),
+            coords=coords,
+            name="divergence",
+            attrs=attrs,
+        )
+
+    if v is None:
+        raise ValueError("v is required when u is an array")
+    u_m, v_m, leading_shape, moved_back, _ = _prepare_uv_numpy(u, v, cg.shape, axis)
+    e3u_arr = _prepare_e3_numpy(e3u, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3u")
+    e3v_arr = _prepare_e3_numpy(e3v, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3v")
+    e3t_arr = _prepare_e3_numpy(e3t, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3t")
+
+    out = np.asarray(
+        _get_native().cgrid_divergence(
+            u_m,
+            v_m,
+            cg.e1t,
+            cg.e2t,
+            cg.e2u,
+            cg.e1v,
+            cg.tmask,
+            cg.umask,
+            cg.vmask,
+            periodic_x=cg.periodic_x,
+            north_fold=cg.north_fold,
+            e3u=e3u_arr,
+            e3v=e3v_arr,
+            e3t=e3t_arr,
+        )
+    )
+    if moved_back is None:
+        return out
+    return _move_horizontal_from_end(out, cg.shape, moved_back, 2)
+
+
+def cgrid_vorticity(
+    u,
+    v=None,
+    grid=None,
+    *,
+    coastline: str = "free_slip",
+    slip: str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+):
+    """Compute exact ``F``-point Kelvin–Stokes relative vorticity on an :class:`ArakawaCGrid`.
+
+    Evaluates ``((v*e2v)_{i+1} - (v*e2v)_i - (u*e1u)_{j+1} + (u*e1u)_j) / (e1f*e2f)``
+    consistent with ``fmask`` and ``coastline="free_slip" | "no_slip" | "masked"``.
+    """
+    if grid is None:
+        raise ValueError("grid (ArakawaCGrid) is required for cgrid_vorticity")
+    cg = _ensure_cgrid(grid)
+    eff_coastline = slip if slip is not None else coastline
+
+    if is_dataset(u):
+        if v is not None:
+            raise ValueError("pass v=None when u is an xarray.Dataset")
+        un, vn = _resolve_dataset_pair(u, u_name, v_name)
+        return cgrid_vorticity(
+            u[un],
+            u[vn],
+            cg,
+            coastline=eff_coastline,
+            keep_attrs=keep_attrs,
+        )
+
+    if is_dataarray(u) or is_dataarray(v):
+        if not (is_dataarray(u) and is_dataarray(v)):
+            raise TypeError("u and v must both be xarray.DataArray")
+        hdims_u, lead_u = _extract_cgrid_da_dims(u, cg.shape)
+        hdims_v, lead_v = _extract_cgrid_da_dims(v, cg.shape)
+        if lead_u != lead_v:
+            raise ValueError(f"u leading dims {lead_u} do not match v leading dims {lead_v}")
+        u_t = u if tuple(u.dims) == (*lead_u, *hdims_u) else u.transpose(*lead_u, *hdims_u)
+        v_t = v if tuple(v.dims) == (*lead_v, *hdims_v) else v.transpose(*lead_v, *hdims_v)
+        vort_arr = cgrid_vorticity(
+            np.asarray(u_t.values),
+            np.asarray(v_t.values),
+            cg,
+            coastline=eff_coastline,
+            axis=(-2, -1),
+        )
+        xr = import_xarray()
+        assert cg.f_lat is not None and cg.f_lon is not None
+        coords, attrs, _ = _cgrid_coords_and_gm(u_t, lead_u, cg.f_lat, cg.f_lon, keep_attrs=keep_attrs)
+        attrs["standard_name"] = "ocean_relative_vorticity"
+        attrs["long_name"] = "Relative vorticity on Arakawa-C F-grid"
+        attrs["units"] = "s-1"
+        attrs["fullpos_grid_kind"] = "arakawa_c"
+        attrs = append_history(
+            attrs,
+            f"fullpos cgrid_vorticity grid={cg.name} coastline={eff_coastline} north_fold={cg.north_fold}",
+        )
+        return xr.DataArray(
+            vort_arr,
+            dims=(*lead_u, "y", "x"),
+            coords=coords,
+            name="vorticity",
+            attrs=attrs,
+        )
+
+    if v is None:
+        raise ValueError("v is required when u is an array")
+    u_m, v_m, _, moved_back, _ = _prepare_uv_numpy(u, v, cg.shape, axis)
+    out = np.asarray(
+        _get_native().cgrid_vorticity(
+            u_m,
+            v_m,
+            cg.e1f,
+            cg.e2f,
+            cg.e1u,
+            cg.e2v,
+            cg.umask,
+            cg.vmask,
+            cg.fmask,
+            periodic_x=cg.periodic_x,
+            north_fold=cg.north_fold,
+            coastline=eff_coastline,
+        )
+    )
+    if moved_back is None:
+        return out
+    return _move_horizontal_from_end(out, cg.shape, moved_back, 2)
+
+
+def cgrid_to_agrid(
+    u,
+    v=None,
+    grid=None,
+    *,
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    rotate_to_geographic: bool = False,
+    e3u=None,
+    e3v=None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+):
+    """Reconstruct collocated ``T``-point vectors ``(u_t, v_t)`` from staggered ``(u_c, v_c)``.
+
+    Supports flux/metric/arithmetic weighting, zero-flux or wet-only coastline handling
+    (zero cross-coastline bleeding), tripolar north-fold continuity, and optional 3D
+    spherical rotation into geographic ``(eastward, northward)`` components.
+    """
+    if grid is None:
+        raise ValueError("grid (ArakawaCGrid) is required for cgrid_to_agrid")
+    cg = _ensure_cgrid(grid)
+
+    if is_dataset(u):
+        if v is not None:
+            raise ValueError("pass v=None when u is an xarray.Dataset")
+        xr = import_xarray()
+        un, vn = _resolve_dataset_pair(u, u_name, v_name)
+        e3u_in = u[e3u] if isinstance(e3u, str) else e3u
+        e3v_in = u[e3v] if isinstance(e3v, str) else e3v
+        uo_da, vo_da = cgrid_to_agrid(
+            u[un],
+            u[vn],
+            cg,
+            weighting=weighting,
+            coastline_mode=coastline_mode,
+            rotate_to_geographic=rotate_to_geographic,
+            e3u=e3u_in,
+            e3v=e3v_in,
+            keep_attrs=keep_attrs,
+        )
+        ds_attrs = dict(u.attrs) if keep_attrs else {}
+        ds_attrs["fullpos_grid_kind"] = "arakawa_c_agrid"
+        ds_attrs["GRIB_uvRelativeToGrid"] = 0 if rotate_to_geographic else 1
+        ds_attrs = append_history(
+            ds_attrs,
+            f"fullpos cgrid_to_agrid grid={cg.name} weighting={weighting} rotate={rotate_to_geographic}",
+        )
+        out = xr.Dataset({un: uo_da, vn: vo_da}, attrs=ds_attrs)
+        _preserve_ds_gm_coords(u, out.coords, keep_attrs)
+        return out
+
+    if is_dataarray(u) or is_dataarray(v):
+        if not (is_dataarray(u) and is_dataarray(v)):
+            raise TypeError("u and v must both be xarray.DataArray")
+        hdims_u, lead_u = _extract_cgrid_da_dims(u, cg.shape)
+        hdims_v, lead_v = _extract_cgrid_da_dims(v, cg.shape)
+        if lead_u != lead_v:
+            raise ValueError(f"u leading dims {lead_u} do not match v leading dims {lead_v}")
+        u_t = u if tuple(u.dims) == (*lead_u, *hdims_u) else u.transpose(*lead_u, *hdims_u)
+        v_t = v if tuple(v.dims) == (*lead_v, *hdims_v) else v.transpose(*lead_v, *hdims_v)
+        lead_shape = u_t.shape[:-2]
+        haxis_u = (u.dims.index(hdims_u[0]), u.dims.index(hdims_u[1]))
+        haxis_v = (v.dims.index(hdims_v[0]), v.dims.index(hdims_v[1]))
+        e3u_arr = _prepare_e3_numpy(
+            e3u,
+            shape=cg.shape,
+            leading_shape=lead_shape,
+            axis=haxis_u,
+            da_leading_dims=lead_u,
+            da_hdims=hdims_u,
+            da_shape=u.shape,
+            da_haxis=haxis_u,
+            name="e3u",
+        )
+        e3v_arr = _prepare_e3_numpy(
+            e3v,
+            shape=cg.shape,
+            leading_shape=lead_shape,
+            axis=haxis_v,
+            da_leading_dims=lead_v,
+            da_hdims=hdims_v,
+            da_shape=v.shape,
+            da_haxis=haxis_v,
+            name="e3v",
+        )
+        ua, va = cgrid_to_agrid(
+            np.asarray(u_t.values),
+            np.asarray(v_t.values),
+            cg,
+            weighting=weighting,
+            coastline_mode=coastline_mode,
+            rotate_to_geographic=rotate_to_geographic,
+            e3u=e3u_arr,
+            e3v=e3v_arr,
+            axis=(-2, -1),
+        )
+        xr = import_xarray()
+        hist = f"fullpos cgrid_to_agrid grid={cg.name} weighting={weighting} rotate={rotate_to_geographic}"
+
+        def _make_da(src_da: xr.DataArray, arr: np.ndarray, default_name: str) -> xr.DataArray:
+            coords, attrs, _ = _cgrid_coords_and_gm(src_da, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs)
+            attrs["GRIB_uvRelativeToGrid"] = 0 if rotate_to_geographic else 1
+            attrs["fullpos_grid_kind"] = "arakawa_c_agrid"
+            attrs = append_history(attrs, hist)
+            return xr.DataArray(
+                arr, dims=(*lead_u, "y", "x"), coords=coords, name=src_da.name or default_name, attrs=attrs
+            )
+
+        return _make_da(u_t, ua, "u"), _make_da(v_t, va, "v")
+
+    if v is None:
+        raise ValueError("v is required when u is an array")
+    u_m, v_m, leading_shape, moved_back, _ = _prepare_uv_numpy(u, v, cg.shape, axis)
+    e3u_arr = _prepare_e3_numpy(e3u, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3u")
+    e3v_arr = _prepare_e3_numpy(e3v, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3v")
+
+    ua, va = _get_native().cgrid_to_agrid(
+        u_m,
+        v_m,
+        cg._t_lat_rad,
+        cg._t_lon_rad,
+        cg.e1u,
+        cg.e2u,
+        cg.e1v,
+        cg.e2v,
+        cg.tmask,
+        cg.umask,
+        cg.vmask,
+        periodic_x=cg.periodic_x,
+        north_fold=cg.north_fold,
+        weighting=weighting,
+        coastline_mode=coastline_mode,
+        rotate_to_geographic=bool(rotate_to_geographic),
+        e3u=e3u_arr,
+        e3v=e3v_arr,
+        u_lat_rad=cg._u_lat_rad,
+        u_lon_rad=cg._u_lon_rad,
+        v_lat_rad=cg._v_lat_rad,
+        v_lon_rad=cg._v_lon_rad,
+    )
+    ua_arr = np.asarray(ua)
+    va_arr = np.asarray(va)
+    if moved_back is None:
+        return ua_arr, va_arr
+    return (
+        _move_horizontal_from_end(ua_arr, cg.shape, moved_back, 2),
+        _move_horizontal_from_end(va_arr, cg.shape, moved_back, 2),
+    )
+
+
+def agrid_to_cgrid(
+    u,
+    v=None,
+    grid=None,
+    *,
+    geographic: bool = False,
+    weighting: str = "area",
+    dry_value: float = float("nan"),
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    _staggered_ds_coords: bool = False,
+):
+    """Project collocated ``T``-point vectors ``(u_t, v_t)`` onto staggered ``(U, V)`` faces.
+
+    Performs 3D spherical Cartesian averaging and projection onto exact ``U``/``V`` face
+    tangent vectors, enforcing target ``umask``/``vmask`` coastline masking and tripolar
+    north-fold sign symmetry.
+    """
+    if grid is None:
+        raise ValueError("grid (ArakawaCGrid) is required for agrid_to_cgrid")
+    cg = _ensure_cgrid(grid)
+
+    if is_dataset(u):
+        if v is not None:
+            raise ValueError("pass v=None when u is an xarray.Dataset")
+        xr = import_xarray()
+        un, vn = _resolve_dataset_pair(u, u_name, v_name)
+        uc_da, vc_da = agrid_to_cgrid(
+            u[un],
+            u[vn],
+            cg,
+            geographic=geographic,
+            weighting=weighting,
+            dry_value=dry_value,
+            keep_attrs=keep_attrs,
+            _staggered_ds_coords=True,
+        )
+        ds_attrs = dict(u.attrs) if keep_attrs else {}
+        ds_attrs["fullpos_grid_kind"] = "arakawa_c"
+        ds_attrs["GRIB_uvRelativeToGrid"] = 1
+        ds_attrs = append_history(
+            ds_attrs, f"fullpos agrid_to_cgrid grid={cg.name} geographic={geographic}"
+        )
+        out = xr.Dataset({un: uc_da, vn: vc_da}, attrs=ds_attrs)
+        _preserve_ds_gm_coords(u, out.coords, keep_attrs)
+        return out
+
+    if is_dataarray(u) or is_dataarray(v):
+        if not (is_dataarray(u) and is_dataarray(v)):
+            raise TypeError("u and v must both be xarray.DataArray")
+        hdims_u, lead_u = _extract_cgrid_da_dims(u, cg.shape)
+        hdims_v, lead_v = _extract_cgrid_da_dims(v, cg.shape)
+        if lead_u != lead_v:
+            raise ValueError(f"u leading dims {lead_u} do not match v leading dims {lead_v}")
+        u_t = u if tuple(u.dims) == (*lead_u, *hdims_u) else u.transpose(*lead_u, *hdims_u)
+        v_t = v if tuple(v.dims) == (*lead_v, *hdims_v) else v.transpose(*lead_v, *hdims_v)
+        uc, vc = agrid_to_cgrid(
+            np.asarray(u_t.values),
+            np.asarray(v_t.values),
+            cg,
+            geographic=geographic,
+            weighting=weighting,
+            dry_value=dry_value,
+            axis=(-2, -1),
+        )
+        xr = import_xarray()
+        assert cg.u_lat is not None and cg.u_lon is not None
+        assert cg.v_lat is not None and cg.v_lon is not None
+        hist = f"fullpos agrid_to_cgrid grid={cg.name} geographic={geographic}"
+        u_lat_n, u_lon_n = ("latitude_u", "longitude_u") if _staggered_ds_coords else ("latitude", "longitude")
+        v_lat_n, v_lon_n = ("latitude_v", "longitude_v") if _staggered_ds_coords else ("latitude", "longitude")
+        c_u, a_u, _ = _cgrid_coords_and_gm(
+            u_t, lead_u, cg.u_lat, cg.u_lon, keep_attrs=keep_attrs, lat_name=u_lat_n, lon_name=u_lon_n
+        )
+        c_v, a_v, _ = _cgrid_coords_and_gm(
+            v_t, lead_v, cg.v_lat, cg.v_lon, keep_attrs=keep_attrs, lat_name=v_lat_n, lon_name=v_lon_n
+        )
+        for attrs in (a_u, a_v):
+            attrs["GRIB_uvRelativeToGrid"] = 1
+            attrs["fullpos_grid_kind"] = "arakawa_c"
+        if _staggered_ds_coords:
+            a_u["coordinates"] = f"{u_lat_n} {u_lon_n}"
+            a_v["coordinates"] = f"{v_lat_n} {v_lon_n}"
+        a_u = append_history(a_u, hist)
+        a_v = append_history(a_v, hist)
+        return (
+            xr.DataArray(uc, dims=(*lead_u, "y", "x"), coords=c_u, name=u_t.name or "u", attrs=a_u),
+            xr.DataArray(vc, dims=(*lead_v, "y", "x"), coords=c_v, name=v_t.name or "v", attrs=a_v),
+        )
+
+    if v is None:
+        raise ValueError("v is required when u is an array")
+    u_m, v_m, _, moved_back, _ = _prepare_uv_numpy(u, v, cg.shape, axis)
+    uc, vc = _get_native().agrid_to_cgrid(
+        u_m,
+        v_m,
+        cg._t_lat_rad,
+        cg._t_lon_rad,
+        cg._u_lat_rad,
+        cg._u_lon_rad,
+        cg._v_lat_rad,
+        cg._v_lon_rad,
+        cg.e1t,
+        cg.e2t,
+        cg.tmask,
+        cg.umask,
+        cg.vmask,
+        periodic_x=cg.periodic_x,
+        north_fold=cg.north_fold,
+        geographic=bool(geographic),
+        weighting=weighting,
+        dry_value=float(dry_value),
+    )
+    uc_arr = np.asarray(uc)
+    vc_arr = np.asarray(vc)
+    if moved_back is None:
+        return uc_arr, vc_arr
+    return (
+        _move_horizontal_from_end(uc_arr, cg.shape, moved_back, 2),
+        _move_horizontal_from_end(vc_arr, cg.shape, moved_back, 2),
+    )
+
+
+def _resolve_target_payload(
+    target_grid: Any,
+    *,
+    rotate_to_grid: bool,
+) -> dict[str, Any]:
+    if isinstance(target_grid, ArakawaCGrid):
+        return {
+            "kind": "cgrid",
+            "parsed": target_grid,
+            "shape": target_grid.shape,
+            "dims": ("y", "x"),
+            "lats_rad": np.ascontiguousarray(target_grid._t_lat_rad.ravel(), dtype=np.float64),
+            "lons_rad": np.ascontiguousarray(target_grid._t_lon_rad.ravel(), dtype=np.float64),
+            "spec": None,
+            "periodic_x": target_grid.periodic_x,
+            "north_fold": target_grid.north_fold,
+            "cos_alpha": None,
+            "sin_alpha": None,
+            "coords": {
+                "y": np.arange(target_grid.ny),
+                "x": np.arange(target_grid.nx),
+                "latitude": (("y", "x"), target_grid.t_lat),
+                "longitude": (("y", "x"), target_grid.t_lon),
+            },
+        }
+
+    from .interpolation.regridder import Regridder, _target_latlon_rad_1d
+
+    parsed = parse_grid(target_grid)
+    rg_dummy = Regridder.__new__(Regridder)
+    rg_dummy.target_grid = parsed
+    tgt_shape = tuple(int(d) for d in rg_dummy.target_shape)
+    tgt_dims = rg_dummy.target_dims
+    tgt_coords = rg_dummy.target_coords
+    lats_rad, lons_rad = _target_latlon_rad_1d(parsed)
+    lats_1d = np.ascontiguousarray(lats_rad.ravel(), dtype=np.float64)
+    lons_1d = np.ascontiguousarray(lons_rad.ravel(), dtype=np.float64)
+
+    if isinstance(parsed, (RegularLatLonGrid, GaussianGrid, HealpixGrid)):
+        from .interpolation.conservative import grid_to_conservative_spec
+
+        return {
+            "kind": "conservative_spec",
+            "parsed": parsed,
+            "shape": tgt_shape,
+            "dims": tgt_dims,
+            "lats_rad": lats_1d,
+            "lons_rad": lons_1d,
+            "spec": grid_to_conservative_spec(parsed),
+            "periodic_x": False,
+            "north_fold": "none",
+            "cos_alpha": None,
+            "sin_alpha": None,
+            "coords": tgt_coords,
+        }
+
+    if isinstance(parsed, ProjectedGrid):
+        ca = sa = None
+        if rotate_to_grid:
+            _, _, ca_2d, sa_2d, _ = parsed.latlon_and_rotation()
+            ca = np.ascontiguousarray(ca_2d.ravel(), dtype=np.float64)
+            sa = np.ascontiguousarray(sa_2d.ravel(), dtype=np.float64)
+        return {
+            "kind": "curvilinear",
+            "parsed": parsed,
+            "shape": tgt_shape,
+            "dims": tgt_dims,
+            "lats_rad": lats_1d,
+            "lons_rad": lons_1d,
+            "spec": None,
+            "periodic_x": False,
+            "north_fold": "none",
+            "cos_alpha": ca,
+            "sin_alpha": sa,
+            "coords": tgt_coords,
+        }
+
+    if isinstance(parsed, CurvilinearGrid):
+        ca = sa = None
+        if rotate_to_grid:
+            from .interpolation.vector import _grid_rotation_cos_sin_1d
+
+            ca, sa = _grid_rotation_cos_sin_1d(parsed)
+        return {
+            "kind": "curvilinear",
+            "parsed": parsed,
+            "shape": tgt_shape,
+            "dims": tgt_dims,
+            "lats_rad": lats_1d,
+            "lons_rad": lons_1d,
+            "spec": None,
+            "periodic_x": bool(parsed.periodic_x),
+            "north_fold": "F" if parsed.tripolar_north else "none",
+            "cos_alpha": ca,
+            "sin_alpha": sa,
+            "coords": tgt_coords,
+        }
+
+    if isinstance(parsed, UnstructuredGrid):
+        return {
+            "kind": "points",
+            "parsed": parsed,
+            "shape": tgt_shape,
+            "dims": tgt_dims,
+            "lats_rad": lats_1d,
+            "lons_rad": lons_1d,
+            "spec": None,
+            "periodic_x": False,
+            "north_fold": "none",
+            "cos_alpha": None,
+            "sin_alpha": None,
+            "coords": tgt_coords,
+        }
+
+    raise TypeError(f"unsupported target_grid type: {type(parsed).__name__}")
+
+
+def regrid_staggered_vector(
+    u,
+    v=None,
+    *,
+    source_grid,
+    target_grid,
+    method: str = "conservative",
+    nonlinear: str | None = None,
+    missing_policy: str | None = None,
+    rotate_to_grid: bool = False,
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    target_weighting: str = "area",
+    dry_value: float = float("nan"),
+    e3u=None,
+    e3v=None,
+    target_mask=None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    _staggered_ds_coords: bool = False,
+):
+    """Remap staggered Arakawa-C vectors ``(u_c, v_c)`` onto an A-grid or target ``ArakawaCGrid``.
+
+    Executes coastline-masked wet-only flux conversion -> 3D spherical Cartesian vector
+    rotation -> conservative spherical quad-overlap (or ``fe`` / ``bilinear`` / ``nearest`` /
+    ``knn`` / ``voronoi``) with coupled ``(u, v)`` wet-mask normalization (zero land
+    bleeding) -> geographic A-grid or target ``ArakawaCGrid`` ``(U, V)`` face projection
+    with target coastline masking and tripolar north-fold symmetry.
+    """
+    if source_grid is None:
+        raise ValueError("source_grid (ArakawaCGrid) is required")
+    if target_grid is None:
+        raise ValueError("target_grid is required")
+    src = _ensure_cgrid(source_grid)
+    eff_missing = nonlinear or missing_policy or "missing_if_all_missing"
+    tgt_info = _resolve_target_payload(target_grid, rotate_to_grid=rotate_to_grid)
+    parsed_tgt = tgt_info["parsed"]
+    tgt_shape = tgt_info["shape"]
+
+    if is_dataset(u):
+        if v is not None:
+            raise ValueError("pass v=None when u is an xarray.Dataset")
+        xr = import_xarray()
+        un, vn = _resolve_dataset_pair(u, u_name, v_name)
+        e3u_in = u[e3u] if isinstance(e3u, str) else e3u
+        e3v_in = u[e3v] if isinstance(e3v, str) else e3v
+        u_out_da, v_out_da = regrid_staggered_vector(
+            u[un],
+            u[vn],
+            source_grid=src,
+            target_grid=target_grid,
+            method=method,
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            rotate_to_grid=rotate_to_grid,
+            weighting=weighting,
+            coastline_mode=coastline_mode,
+            target_weighting=target_weighting,
+            dry_value=dry_value,
+            e3u=e3u_in,
+            e3v=e3v_in,
+            target_mask=target_mask,
+            keep_attrs=keep_attrs,
+            _staggered_ds_coords=True,
+        )
+        ds_attrs = clear_grid_grib_attrs(u.attrs) if keep_attrs else {}
+        if isinstance(parsed_tgt, ArakawaCGrid):
+            ds_attrs["GRIB_numberOfPoints"] = int(parsed_tgt.size)
+            ds_attrs["fullpos_grid_kind"] = "arakawa_c"
+            ds_attrs["GRIB_uvRelativeToGrid"] = 1
+        else:
+            ds_attrs = update_target_grid_attrs(ds_attrs, parsed_tgt)
+        ds_attrs = append_history(
+            ds_attrs,
+            format_regrid_history(
+                source_grid=src,
+                target_grid=parsed_tgt,
+                method=f"{method}:cgrid_vector_3d",
+                variables=[un, vn],
+            ),
+        )
+        out = xr.Dataset(attrs=ds_attrs)
+        referenced = _referenced_grid_mapping_names(u)
+        _, src_lead = _extract_cgrid_da_dims(u[un], src.shape)
+        lead_set = set(src_lead)
+        for cname, coord in u.coords.items():
+            if not set(coord.dims).issubset(lead_set):
+                continue
+            if coord.ndim == 0 and is_grid_mapping_coord(cname, coord, referenced_names=referenced):
+                continue
+            out.coords[cname] = getattr(coord, "variable", coord)
+        out[un] = u_out_da
+        out[vn] = v_out_da
+        return out
+
+    if is_dataarray(u) or is_dataarray(v):
+        if not (is_dataarray(u) and is_dataarray(v)):
+            raise TypeError("u and v must both be xarray.DataArray")
+        hdims_u, lead_u = _extract_cgrid_da_dims(u, src.shape)
+        hdims_v, lead_v = _extract_cgrid_da_dims(v, src.shape)
+        if lead_u != lead_v:
+            raise ValueError(f"u leading dims {lead_u} do not match v leading dims {lead_v}")
+        u_t = u if tuple(u.dims) == (*lead_u, *hdims_u) else u.transpose(*lead_u, *hdims_u)
+        v_t = v if tuple(v.dims) == (*lead_v, *hdims_v) else v.transpose(*lead_v, *hdims_v)
+        lead_shape = u_t.shape[:-2]
+        haxis_u = (u.dims.index(hdims_u[0]), u.dims.index(hdims_u[1]))
+        haxis_v = (v.dims.index(hdims_v[0]), v.dims.index(hdims_v[1]))
+        e3u_arr = _prepare_e3_numpy(
+            e3u,
+            shape=src.shape,
+            leading_shape=lead_shape,
+            axis=haxis_u,
+            da_leading_dims=lead_u,
+            da_hdims=hdims_u,
+            da_shape=u.shape,
+            da_haxis=haxis_u,
+            name="e3u",
+        )
+        e3v_arr = _prepare_e3_numpy(
+            e3v,
+            shape=src.shape,
+            leading_shape=lead_shape,
+            axis=haxis_v,
+            da_leading_dims=lead_v,
+            da_hdims=hdims_v,
+            da_shape=v.shape,
+            da_haxis=haxis_v,
+            name="e3v",
+        )
+        u_arr, v_arr = regrid_staggered_vector(
+            np.asarray(u_t.values),
+            np.asarray(v_t.values),
+            source_grid=src,
+            target_grid=target_grid,
+            method=method,
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            rotate_to_grid=rotate_to_grid,
+            weighting=weighting,
+            coastline_mode=coastline_mode,
+            target_weighting=target_weighting,
+            dry_value=dry_value,
+            e3u=e3u_arr,
+            e3v=e3v_arr,
+            target_mask=target_mask,
+            axis=(-2, -1),
+        )
+        xr = import_xarray()
+        out_dims = (*lead_u, *tgt_info["dims"])
+        hist_entry = format_regrid_history(
+            source_grid=src,
+            target_grid=parsed_tgt,
+            method=f"{method}:cgrid_vector_3d",
+        )
+
+        def _build_out_da(src_da: xr.DataArray, arr: np.ndarray, default_name: str, is_u: bool) -> xr.DataArray:
+            coords = _leading_coords(src_da, lead_u, drop_grid_mapping=True)
+            if isinstance(parsed_tgt, ArakawaCGrid):
+                coords["y"] = np.arange(parsed_tgt.ny)
+                coords["x"] = np.arange(parsed_tgt.nx)
+                lat2d = parsed_tgt.u_lat if is_u else parsed_tgt.v_lat
+                lon2d = parsed_tgt.u_lon if is_u else parsed_tgt.v_lon
+                if _staggered_ds_coords:
+                    lat_n, lon_n = ("latitude_u", "longitude_u") if is_u else ("latitude_v", "longitude_v")
+                else:
+                    lat_n, lon_n = ("latitude", "longitude")
+                coords[lat_n] = (("y", "x"), lat2d, {"standard_name": "latitude", "units": "degrees_north"})
+                coords[lon_n] = (("y", "x"), lon2d, {"standard_name": "longitude", "units": "degrees_east"})
+            else:
+                coords.update(tgt_info["coords"])
+
+            attrs = dict(src_da.attrs) if keep_attrs else {}
+            if isinstance(parsed_tgt, ArakawaCGrid):
+                attrs = clear_grid_grib_attrs(attrs)
+                attrs["GRIB_numberOfPoints"] = int(parsed_tgt.size)
+                attrs["fullpos_grid_kind"] = "arakawa_c"
+                attrs["GRIB_uvRelativeToGrid"] = 1
+                if _staggered_ds_coords:
+                    attrs["coordinates"] = "latitude_u longitude_u" if is_u else "latitude_v longitude_v"
+            else:
+                attrs = update_target_grid_attrs(attrs, parsed_tgt)
+                if isinstance(parsed_tgt, (ProjectedGrid, CurvilinearGrid)):
+                    attrs["GRIB_uvRelativeToGrid"] = 1 if rotate_to_grid else 0
+            attrs["fullpos_regrid_method"] = method
+            attrs["fullpos_vector_space"] = "cartesian_3d"
+            attrs = append_history(attrs, hist_entry)
+            return xr.DataArray(
+                arr,
+                dims=out_dims,
+                coords=coords,
+                name=src_da.name or default_name,
+                attrs=attrs,
+            )
+
+        return _build_out_da(u_t, u_arr, "u", True), _build_out_da(v_t, v_arr, "v", False)
+
+    if v is None:
+        raise ValueError("v is required when u is an array")
+    u_m, v_m, leading_shape, moved_back, _ = _prepare_uv_numpy(u, v, src.shape, axis)
+    e3u_arr = _prepare_e3_numpy(e3u, shape=src.shape, leading_shape=leading_shape, axis=axis, name="e3u")
+    e3v_arr = _prepare_e3_numpy(e3v, shape=src.shape, leading_shape=leading_shape, axis=axis, name="e3v")
+
+    tmask_arr = None
+    if target_mask is not None:
+        tmask_arr = np.ascontiguousarray(
+            np.asarray(target_mask.values if is_dataarray(target_mask) else target_mask, dtype=bool)
+        )
+        if tmask_arr.shape != tgt_shape and tmask_arr.shape != (int(np.prod(tgt_shape)),):
+            raise ValueError(
+                f"target_mask shape {tmask_arr.shape} does not match target shape {tgt_shape}"
+            )
+
+    cgrid_kwargs: dict[str, Any] = {}
+    if isinstance(parsed_tgt, ArakawaCGrid):
+        cgrid_kwargs = {
+            "tgt_u_lat_rad": parsed_tgt._u_lat_rad,
+            "tgt_u_lon_rad": parsed_tgt._u_lon_rad,
+            "tgt_v_lat_rad": parsed_tgt._v_lat_rad,
+            "tgt_v_lon_rad": parsed_tgt._v_lon_rad,
+            "tgt_f_lat_rad": parsed_tgt._f_lat_rad,
+            "tgt_f_lon_rad": parsed_tgt._f_lon_rad,
+            "tgt_e1t": parsed_tgt.e1t,
+            "tgt_e2t": parsed_tgt.e2t,
+            "tgt_tmask": parsed_tgt.tmask,
+            "tgt_umask": parsed_tgt.umask,
+            "tgt_vmask": parsed_tgt.vmask,
+        }
+
+    uo, vo = _get_native().regrid_cgrid_vector(
+        u_m,
+        v_m,
+        src._t_lat_rad,
+        src._t_lon_rad,
+        src._u_lat_rad,
+        src._u_lon_rad,
+        src._v_lat_rad,
+        src._v_lon_rad,
+        src._f_lat_rad,
+        src._f_lon_rad,
+        src.e1t,
+        src.e2t,
+        src.e1u,
+        src.e2u,
+        src.e1v,
+        src.e2v,
+        src.tmask,
+        src.umask,
+        src.vmask,
+        src.periodic_x,
+        src.north_fold,
+        tgt_info["kind"],
+        tgt_info["lats_rad"],
+        tgt_info["lons_rad"],
+        list(tgt_shape),
+        tgt_spec=tgt_info["spec"],
+        tgt_periodic_x=tgt_info["periodic_x"],
+        tgt_north_fold=tgt_info["north_fold"],
+        tgt_cos_alpha=tgt_info["cos_alpha"],
+        tgt_sin_alpha=tgt_info["sin_alpha"],
+        method=method,
+        missing_mode=eff_missing,
+        weighting=weighting,
+        coastline_mode=coastline_mode,
+        target_weighting=target_weighting,
+        dry_value=float(dry_value),
+        e3u=e3u_arr,
+        e3v=e3v_arr,
+        tgt_mask=tmask_arr,
+        **cgrid_kwargs,
+    )
+    u_out = np.asarray(uo)
+    v_out = np.asarray(vo)
+    if moved_back is None:
+        return u_out, v_out
+    return (
+        _move_horizontal_from_end(u_out, tgt_shape, moved_back, 2),
+        _move_horizontal_from_end(v_out, tgt_shape, moved_back, 2),
+    )

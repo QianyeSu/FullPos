@@ -110,9 +110,15 @@ _TARGET_PREF_DEFAULTS: dict[str, float] = {
 }
 
 __all__ = [
+    "ArakawaCGrid",
+    "agrid_to_cgrid",
+    "cgrid_divergence",
+    "cgrid_to_agrid",
+    "cgrid_vorticity",
     "ocean_potential_density",
     "ocean_sigma_to_depth",
     "ocean_vertical_interpolate",
+    "regrid_staggered_vector",
 ]
 
 
@@ -1383,3 +1389,13 @@ def ocean_vertical_interpolate(
     ds_attrs = dict(ds.attrs) if keep_attrs else {}
     ds_attrs = append_history(ds_attrs, _history_entry(out_vars.keys()))
     return xr.Dataset(out_vars, coords=ds_coords, attrs=ds_attrs)
+
+
+from .ocean_cgrid import (  # noqa: E402
+    ArakawaCGrid,
+    agrid_to_cgrid,
+    cgrid_divergence,
+    cgrid_to_agrid,
+    cgrid_vorticity,
+    regrid_staggered_vector,
+)
