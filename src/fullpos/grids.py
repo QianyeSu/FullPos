@@ -395,13 +395,8 @@ def _gaussian_latitudes_ecmwf_ro(nlat: int) -> np.ndarray:
     return arr
 
 
-def gaussian_latitudes_ecmwf(nlat: int) -> np.ndarray:
-    """Return ECMWF ``SUGAW`` Gaussian latitudes in degrees (north-to-south)."""
-    return _gaussian_latitudes_ecmwf_ro(int(nlat)).copy()
-
-
 def gaussian_latitudes(nlat: int) -> np.ndarray:
-    """Return Gaussian latitude coordinates in north-to-south order."""
+    """Return ECMWF ``SUGAW`` Gaussian latitudes in degrees (north-to-south)."""
     return _gaussian_latitudes_ecmwf_ro(int(nlat)).copy()
 
 
@@ -1730,6 +1725,3 @@ def is_unstructured_grid(grid: object) -> bool:
 def is_curvilinear_grid(grid: object) -> bool:
     """Return ``True`` when ``grid`` is a :class:`CurvilinearGrid`."""
     return isinstance(grid, CurvilinearGrid)
-
-
-parse_grid_name = parse_grid

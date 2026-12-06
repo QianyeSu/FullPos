@@ -15,7 +15,7 @@ pub mod hydrostatic;
 pub mod pp_chain;
 pub mod targets;
 
-pub use apache::{apache, apache_column_pressure_tuvq, lescale, ApacheTuvqResult};
+pub use apache::{apache, apache_pressure_interpolate, lescale, ApacheResult};
 pub use diagnostics::{
     cap_saturation_humidity, cap_saturation_humidity_hybrid, column_pressure_ppvvel,
     convert_vertical_velocity, convert_vertical_velocity_hybrid, ctvtot, ctvtot_point,

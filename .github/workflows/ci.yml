@@ -275,8 +275,6 @@ jobs:
                   text = path.read_text(encoding="utf-8", errors="ignore")
                   for lineno, line in enumerate(text.splitlines(), 1):
                       if users_prefix in line or vols_prefix in line:
-                          if path.name == "with_ramdisk.sh" and vols_prefix in line:
-                              continue
                           leaks.append(f"{path}:{lineno}: {line.strip()}")
           assert not leaks, "Leaked local paths found:\n" + "\n".join(leaks)
           print("PRIVACY_PATHS_CLEAN")

@@ -14,35 +14,29 @@ from fullpos import (
     spectral_filter,
     vertical_interpolate,
 )
-from fullpos._vertical.pressure import (
-    _infer_reference_pressure_from_ak,
-    _midlevel_coefficients_from_half_levels,
-    prepare_pressure_request,
-)
 from fullpos._vertical.validation import pressure_metric_summary
 
 
-REAL_O320 = Path(
-    r"L:\ERA5_test\era5_reanalysis_model_level_20250102_packing_CCSDS_O320.grib2"
-)
-REAL_SURFACE_O96 = Path(
-    r"L:\ERA5_Complete\Reanalysis\surface\ERA5_Reanalysis_surface_19950710_hourly_O96.grib"
-)
-REAL_SURFACE_O96_MATCHING = Path(
-    r"L:\ERA5_Complete\Reanalysis\surface\ERA5_Reanalysis_surface_19781201_hourly_O96.grib"
-)
-REAL_OROGRAPHY_O96 = Path(
-    r"L:\ERA5_Complete\ERA5_Reanalysis_surface_geopotential_O96.grib"
-)
-REAL_LSM = Path(
-    r"L:\ERA5_Complete\ERA5_Land_Sea_Mask.grib"
-)
-REAL_MODEL_O96 = Path(
-    r"L:\ERA5_Complete\Reanalysis\model_level\ERA5_Reanalysis_19781201_6hourly_ml1-137_O96.grib2"
-)
-REAL_MODEL_F96 = Path(
-    r"L:\ERA5_test\era5_reanalysis_model_level_20250101_packing_CCSDS_F96.grib2"
-)
+def _resolve_optional_path(env_var: str, relative_name: str) -> Path | None:
+    explicit = os.environ.get(env_var)
+    if explicit:
+        path = Path(explicit)
+        return path if path.exists() else None
+    data_dir = os.environ.get("FULLPOS_TEST_DATA_DIR")
+    if data_dir:
+        path = Path(data_dir) / relative_name
+        return path if path.exists() else None
+    return None
+
+
+def _require_optional_path(env_var: str, relative_name: str, label: str) -> Path:
+    path = _resolve_optional_path(env_var, relative_name)
+    if path is None:
+        pytest.skip(
+            f"optional real-data {label} input not found; set {env_var} "
+            f"or FULLPOS_TEST_DATA_DIR/{relative_name}"
+        )
+    return path
 
 
 def _open_grib_dataset(
@@ -64,20 +58,27 @@ def _open_grib_dataset(
 
 def _optional_real_era5_pressure_paths() -> tuple[Path, Path]:
     pytest.importorskip("gribx")
-    model = Path(os.environ.get("FULLPOS_ERA5_MODEL_FILE") or REAL_MODEL_O96)
-    surface = Path(os.environ.get("FULLPOS_ERA5_SURFACE_FILE") or REAL_SURFACE_O96_MATCHING)
-    if not model.exists() or not surface.exists():
-        pytest.skip(
-            "local ERA5 pressure smoke inputs not found; set FULLPOS_ERA5_MODEL_FILE "
-            "and FULLPOS_ERA5_SURFACE_FILE or place the expected O96 samples locally"
-        )
+    model = _require_optional_path(
+        "FULLPOS_ERA5_MODEL_FILE",
+        "era5_o96_model_level.grib2",
+        "ERA5 O96 model-level",
+    )
+    surface = _require_optional_path(
+        "FULLPOS_ERA5_SURFACE_FILE",
+        "era5_o96_surface.grib",
+        "ERA5 O96 surface",
+    )
     return model, surface
 
 
-@pytest.mark.skipif(not REAL_O320.exists(), reason="local ERA5 O320 GRIB sample not found")
 def test_real_o320_temperature_to_o480_has_finite_packed_output() -> None:
+    o320_path = _require_optional_path(
+        "FULLPOS_ERA5_O320_FILE",
+        "era5_o320_model_level.grib2",
+        "ERA5 O320 model-level",
+    )
     ds = _open_grib_dataset(
-        REAL_O320,
+        o320_path,
         filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
     )
     field = ds["t"].isel(time=0, hybrid=0)
@@ -89,10 +90,14 @@ def test_real_o320_temperature_to_o480_has_finite_packed_output() -> None:
     assert np.isfinite(out.values).all()
 
 
-@pytest.mark.skipif(not REAL_O320.exists(), reason="local ERA5 O320 GRIB sample not found")
 def test_real_o320_temperature_to_ll1_has_regular_latlon_output() -> None:
+    o320_path = _require_optional_path(
+        "FULLPOS_ERA5_O320_FILE",
+        "era5_o320_model_level.grib2",
+        "ERA5 O320 model-level",
+    )
     ds = _open_grib_dataset(
-        REAL_O320,
+        o320_path,
         filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
     )
     field = ds["t"].isel(time=0, hybrid=0)
@@ -107,10 +112,14 @@ def test_real_o320_temperature_to_ll1_has_regular_latlon_output() -> None:
     assert np.isfinite(out.values).all()
 
 
-@pytest.mark.skipif(not REAL_SURFACE_O96.exists(), reason="local ERA5 O96 surface GRIB sample not found")
 def test_real_o96_sst_bitmap_is_rejected_for_spectral_regridding() -> None:
+    surface_path = _require_optional_path(
+        "FULLPOS_ERA5_O96_SURFACE_FILE",
+        "era5_o96_sst_surface.grib",
+        "ERA5 O96 SST surface",
+    )
     ds = _open_grib_dataset(
-        REAL_SURFACE_O96,
+        surface_path,
         filter_by_keys={"shortName": "sst", "typeOfLevel": "surface"},
         read_keys=["bitmapPresent", "numberOfMissing"],
     )
@@ -122,10 +131,14 @@ def test_real_o96_sst_bitmap_is_rejected_for_spectral_regridding() -> None:
         regrid(field, target_grid="N160")
 
 
-@pytest.mark.skipif(not REAL_SURFACE_O96.exists(), reason="local ERA5 O96 surface GRIB sample not found")
 def test_real_o96_sst_masked_regridding_has_finite_sea_points() -> None:
+    surface_path = _require_optional_path(
+        "FULLPOS_ERA5_O96_SURFACE_FILE",
+        "era5_o96_sst_surface.grib",
+        "ERA5 O96 SST surface",
+    )
     ds = _open_grib_dataset(
-        REAL_SURFACE_O96,
+        surface_path,
         filter_by_keys={"shortName": "sst", "typeOfLevel": "surface"},
         read_keys=["bitmapPresent"],
     )
@@ -139,18 +152,24 @@ def test_real_o96_sst_masked_regridding_has_finite_sea_points() -> None:
     assert np.isnan(out.values).any()
 
 
-@pytest.mark.skipif(
-    not (REAL_SURFACE_O96_MATCHING.exists() and REAL_LSM.exists()),
-    reason="local ERA5 O96 SST and land-sea-mask GRIB samples not found",
-)
 def test_real_o96_sst_land_sea_masked_average_to_f160_preserves_sea_only_output() -> None:
+    surface_path = _require_optional_path(
+        "FULLPOS_ERA5_SURFACE_FILE",
+        "era5_o96_surface.grib",
+        "ERA5 O96 surface",
+    )
+    lsm_path = _require_optional_path(
+        "FULLPOS_ERA5_LSM_FILE",
+        "era5_land_sea_mask.grib",
+        "ERA5 land-sea mask",
+    )
     surface = _open_grib_dataset(
-        REAL_SURFACE_O96_MATCHING,
+        surface_path,
         filter_by_keys={"shortName": "sst", "typeOfLevel": "surface"},
         read_keys=["bitmapPresent"],
     )
     lsm = _open_grib_dataset(
-        REAL_LSM,
+        lsm_path,
         filter_by_keys={"shortName": "lsm"},
     )
     field = surface["sst"].isel(time=0) if "time" in surface["sst"].dims else surface["sst"]
@@ -178,10 +197,14 @@ def test_real_o96_sst_land_sea_masked_average_to_f160_preserves_sea_only_output(
     assert 250.0 < float(np.nanmax(out.values)) < 320.0
 
 
-@pytest.mark.skipif(not REAL_MODEL_O96.exists(), reason="local ERA5 O96 model-level GRIB sample not found")
 def test_real_o96_temperature_spectral_filter_has_finite_output() -> None:
+    model_path = _require_optional_path(
+        "FULLPOS_ERA5_MODEL_FILE",
+        "era5_o96_model_level.grib2",
+        "ERA5 O96 model-level",
+    )
     ds = _open_grib_dataset(
-        REAL_MODEL_O96,
+        model_path,
         filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
     )
     field = ds["t"].isel(time=0, hybrid=0)
@@ -195,10 +218,14 @@ def test_real_o96_temperature_spectral_filter_has_finite_output() -> None:
     assert 0.0 < float(np.nanmean(np.abs(diff))) < 10.0
 
 
-@pytest.mark.skipif(not REAL_MODEL_F96.exists(), reason="local ERA5 F96 model-level GRIB sample not found")
 def test_real_f96_temperature_fullpos_horizontal_interpolation_matches_grid_points() -> None:
+    model_path = _require_optional_path(
+        "FULLPOS_ERA5_F96_MODEL_FILE",
+        "era5_f96_model_level.grib2",
+        "ERA5 F96 model-level",
+    )
     ds = _open_grib_dataset(
-        REAL_MODEL_F96,
+        model_path,
         filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
     )
     field = ds["t"].isel(time=0, hybrid=0).load()
@@ -236,18 +263,15 @@ def test_real_f96_temperature_fullpos_horizontal_interpolation_matches_grid_poin
     np.testing.assert_allclose(averaged.values, expected_average, atol=1.0e-10)
 
 
-@pytest.mark.skipif(
-    not (REAL_MODEL_O96.exists() and REAL_SURFACE_O96_MATCHING.exists()),
-    reason="local ERA5 O96 model/surface GRIB samples not found",
-)
 def test_real_o96_pressure_interpolation_uses_native_fullpos_backend() -> None:
+    model_path, surface_path = _optional_real_era5_pressure_paths()
     model = _open_grib_dataset(
-        REAL_MODEL_O96,
+        model_path,
         filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
         read_keys=["pv"],
     )["t"].load()
     surface = _open_grib_dataset(
-        REAL_SURFACE_O96_MATCHING,
+        surface_path,
         filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
     )["sp"].load()
 
@@ -317,18 +341,15 @@ def test_real_era5_pressure_vertical_dataset_smoke_uses_apache_for_tuvq() -> Non
         assert metrics["overall"]["max_abs"] <= 1.0e-8
 
 
-@pytest.mark.skipif(
-    not (REAL_MODEL_O96.exists() and REAL_SURFACE_O96_MATCHING.exists()),
-    reason="local ERA5 O96 model/surface GRIB samples not found",
-)
 def test_real_o96_pressure_dataset_uses_apache_lescale() -> None:
+    model_path, surface_path = _optional_real_era5_pressure_paths()
     model = _open_grib_dataset(
-        REAL_MODEL_O96,
+        model_path,
         filter_by_keys={"typeOfLevel": "hybrid"},
         read_keys=["pv"],
     )[["t", "u", "v", "q"]].isel(time=slice(0, 1)).load()
     surface = _open_grib_dataset(
-        REAL_SURFACE_O96_MATCHING,
+        surface_path,
         filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
     )["sp"].sel(time=model["time"]).load()
     target_surface = surface * 0.95
@@ -367,22 +388,24 @@ def test_real_o96_pressure_dataset_uses_apache_lescale() -> None:
         assert metrics["overall"]["max_abs"] <= 1.0e-8
 
 
-@pytest.mark.skipif(
-    not (REAL_MODEL_O96.exists() and REAL_SURFACE_O96_MATCHING.exists() and REAL_OROGRAPHY_O96.exists()),
-    reason="local ERA5 O96 model/surface/orography GRIB samples not found",
-)
 def test_real_o96_flight_level_matches_equivalent_height_above_sea() -> None:
+    model_path, surface_path = _optional_real_era5_pressure_paths()
+    orography_path = _require_optional_path(
+        "FULLPOS_ERA5_OROGRAPHY_FILE",
+        "era5_o96_orography.grib",
+        "ERA5 O96 orography",
+    )
     model = _open_grib_dataset(
-        REAL_MODEL_O96,
+        model_path,
         filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
         read_keys=["pv"],
     )["t"].isel(time=slice(0, 1)).load()
     surface = _open_grib_dataset(
-        REAL_SURFACE_O96_MATCHING,
+        surface_path,
         filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
     )["sp"].sel(time=model["time"]).load()
     orography = _open_grib_dataset(
-        REAL_OROGRAPHY_O96,
+        orography_path,
         filter_by_keys={"shortName": "z", "typeOfLevel": "surface"},
     )["z"].load()
     if "time" in orography.dims:
@@ -413,66 +436,3 @@ def test_real_o96_flight_level_matches_equivalent_height_above_sea() -> None:
     assert np.isfinite(flight.values).all()
     np.testing.assert_allclose(flight["flight_level"].values, [100.0, 200.0, 300.0, 350.0])
     np.testing.assert_allclose(flight.values, height.values)
-
-
-@pytest.mark.skipif(
-    not (REAL_MODEL_O96.exists() and REAL_SURFACE_O96_MATCHING.exists()),
-    reason="local ERA5 O96 model/surface GRIB samples not found",
-)
-def test_real_o96_skyborn_pressure_reference_runs_on_packed_era5_input() -> None:
-    pytest.importorskip("skyborn.interp.interpolation")
-    from skyborn.interp.interpolation import interp_hybrid_to_pressure
-
-    model = _open_grib_dataset(
-        REAL_MODEL_O96,
-        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
-        read_keys=["pv"],
-    )["t"].load()
-    surface = _open_grib_dataset(
-        REAL_SURFACE_O96_MATCHING,
-        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
-    )["sp"].load()
-
-    request = prepare_pressure_request(
-        model,
-        levels=[100000.0, 85000.0, 50000.0],
-        surface_pressure=surface,
-    )
-    hyam_values, hybm_values = _midlevel_coefficients_from_half_levels(
-        request.ak,
-        request.bk,
-    )
-    p0 = _infer_reference_pressure_from_ak(request.ak)
-    hyam = xr.DataArray(
-        hyam_values,
-        dims=(request.hybrid_dim,),
-        coords={request.hybrid_dim: model[request.hybrid_dim].values},
-        name="hyam",
-    )
-    hybm = xr.DataArray(
-        hybm_values,
-        dims=(request.hybrid_dim,),
-        coords={request.hybrid_dim: model[request.hybrid_dim].values},
-        name="hybm",
-    )
-
-    out = interp_hybrid_to_pressure(
-        data=model,
-        ps=request.surface_pressure,
-        hyam=hyam,
-        hybm=hybm,
-        p0=p0,
-        new_levels=request.levels,
-        lev_dim=request.hybrid_dim,
-        method="linear",
-    )
-
-    assert out.dims == ("time", "plev", "values")
-    assert out.shape == (4, 3, 40320)
-    assert p0 == 1.0
-    np.testing.assert_allclose(out["plev"].values, request.levels)
-    assert out.attrs["GRIB_gridType"] == "reduced_gg"
-    finite_counts = [int(np.isfinite(out.isel(plev=index).values).sum()) for index in range(out.sizes["plev"])]
-    assert 0 < finite_counts[0] < out.isel(plev=0).size
-    assert finite_counts[0] < finite_counts[1] < finite_counts[2]
-    assert finite_counts[2] == out.isel(plev=2).size

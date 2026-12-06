@@ -19,7 +19,7 @@ from fullpos.grids import (
     regular_latlon_grid,
     regular_longitudes,
 )
-from fullpos.interpolation.api import regrid, regrid_values, spectral_interpolate
+from fullpos.interpolation.api import regrid, regrid_values, spectral_regrid
 from fullpos.interpolation.horizontal import horizontal_interpolate
 from fullpos.interpolation.kernels import (
     fpint4x_kernel,
@@ -487,7 +487,7 @@ def test_unified_reduced_gg_to_reduced_gg_and_classic_n_native(method: str) -> N
     assert np.isfinite(out_masked.values).any()
 
 
-def test_spectral_interpolate_rejects_ll_source_grid() -> None:
+def test_spectral_regrid_rejects_ll_source_grid() -> None:
     ll5 = parse_grid("LL5.0")
     da = xr.DataArray(
         np.ones((ll5.nlat, ll5.nlon), dtype=np.float32),
@@ -495,7 +495,7 @@ def test_spectral_interpolate_rejects_ll_source_grid() -> None:
         coords={"latitude": ll5.lat_values(), "longitude": ll5.lon_values()},
     )
     with pytest.raises(ValueError, match="only supports Gaussian"):
-        spectral_interpolate(da, source_grid="LL5.0", target_grid="F16")
+        spectral_regrid(da, source_grid="LL5.0", target_grid="F16")
 
 
 @pytest.mark.parametrize(

@@ -22,7 +22,7 @@ pip install "gribx>=0.4.0"
 
 ## Requirements
 
-- Python >= 3.9
+- Python >= 3.10
 - NumPy >= 1.24, xarray
 
 ## License

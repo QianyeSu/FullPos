@@ -21,7 +21,7 @@ use crate::targets::{fpview_col, fpview_weights, VERTICAL_TILE_COLS};
 
 /// Coupled `(T, U, V, Q)` output returned by OpenIFS CY49R1 `APACHE`.
 #[derive(Debug, Clone)]
-pub struct ApacheTuvqResult<T: FullposFloat> {
+pub struct ApacheResult<T: FullposFloat> {
     /// Interpolated temperature `(ncol, nout)` [K].
     pub temperature: Vec<T>,
     /// Interpolated zonal wind `(ncol, nout)` [m s-1].
@@ -66,7 +66,7 @@ pub fn apache<T: FullposFloat>(
     targets: &[f64],
     target_ps: Option<&[f64]>,
     enable_lescale: bool,
-) -> Result<ApacheTuvqResult<T>> {
+) -> Result<ApacheResult<T>> {
     if ncol == 0 || nlev <= 1 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(
             "apache requires ncol >= 1, nlev >= 2, nout >= 1; got ({ncol}, {nlev}, {nout})"
@@ -434,7 +434,7 @@ pub fn apache<T: FullposFloat>(
         run_tile(0, &mut t_out, &mut u_out, &mut v_out, &mut q_out)?;
     }
 
-    Ok(ApacheTuvqResult {
+    Ok(ApacheResult {
         temperature: t_out,
         u: u_out,
         v: v_out,
@@ -442,9 +442,9 @@ pub fn apache<T: FullposFloat>(
     })
 }
 
-/// Convenience alias matching `_vertical_native.apache_column_pressure_tuvq`.
+/// Convenience alias matching `_vertical_native.apache_pressure_interpolate`.
 #[allow(clippy::too_many_arguments)]
-pub fn apache_column_pressure_tuvq<T: FullposFloat>(
+pub fn apache_pressure_interpolate<T: FullposFloat>(
     ncol: usize,
     nlev: usize,
     nout: usize,
@@ -458,7 +458,7 @@ pub fn apache_column_pressure_tuvq<T: FullposFloat>(
     targets: &[f64],
     target_ps: Option<&[f64]>,
     enable_lescale: bool,
-) -> Result<ApacheTuvqResult<T>> {
+) -> Result<ApacheResult<T>> {
     apache(
         ncol,
         nlev,

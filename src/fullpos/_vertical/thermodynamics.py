@@ -1685,9 +1685,6 @@ def pressure_pp2dint(
     return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
 
 
-pp2dint = pressure_pp2dint
-
-
 def gpept(
     temperature,
     *,

@@ -337,7 +337,7 @@ fn pressure_ppuv<'py>(
 #[pyfunction]
 #[pyo3(signature = (t, u, v, q, ak, bk, ps, targets, target_ps=None, enable_lescale=None))]
 #[allow(clippy::too_many_arguments)]
-fn apache_column_pressure_tuvq<'py>(
+fn apache_pressure_interpolate<'py>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     u: &Bound<'py, PyAny>,
@@ -402,7 +402,7 @@ fn apache_column_pressure_tuvq<'py>(
         let q_s = q_b.as_slice();
         let res = py
             .detach(|| {
-                fullpos_vertical::apache_column_pressure_tuvq(
+                fullpos_vertical::apache_pressure_interpolate(
                     ncol,
                     nlev,
                     nout,
@@ -444,7 +444,7 @@ fn apache_column_pressure_tuvq<'py>(
         let q_s = q_b.as_slice();
         let res = py
             .detach(|| {
-                fullpos_vertical::apache_column_pressure_tuvq(
+                fullpos_vertical::apache_pressure_interpolate(
                     ncol,
                     nlev,
                     nout,
@@ -3552,7 +3552,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pressure_ppt, m)?)?;
     m.add_function(wrap_pyfunction!(pressure_ppuv, m)?)?;
     m.add_function(wrap_pyfunction!(pressure_pp2dint, m)?)?;
-    m.add_function(wrap_pyfunction!(apache_column_pressure_tuvq, m)?)?;
+    m.add_function(wrap_pyfunction!(apache_pressure_interpolate, m)?)?;
     m.add_function(wrap_pyfunction!(column_pressure_ppq, m)?)?;
     m.add_function(wrap_pyfunction!(column_pressure_ppt, m)?)?;
     m.add_function(wrap_pyfunction!(column_pressure_ppuv, m)?)?;

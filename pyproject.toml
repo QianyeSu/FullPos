@@ -9,7 +9,7 @@ description = "Atmospheric post-processing for Python"
 readme = "README_PYPI.md"
 license = "Apache-2.0"
 authors = [{ name = "Qianye Su" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "xarray",

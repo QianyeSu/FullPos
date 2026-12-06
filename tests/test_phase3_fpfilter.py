@@ -14,7 +14,7 @@ from fullpos import (
     spectral_synthesis,
 )
 from fullpos import _fullpos_rs
-from fullpos.filtering import (
+from fullpos.filters import (
     StretchedSpectralFilter,
     apply_stretched_filter,
     build_stretched_filter_matrix,

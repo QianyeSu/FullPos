@@ -12,11 +12,6 @@ from fullpos import Regridder
 from fullpos.grids import infer_grid_name_from_attrs
 
 
-DEFAULT_PATH = Path(
-    r"L:\ERA5_test\era5_reanalysis_model_level_20250102_packing_CCSDS_O320.grib2"
-)
-
-
 def main() -> None:
     args = _parse_args()
     t0 = perf_counter()
@@ -128,7 +123,7 @@ def _parse_chunk_size(value: str) -> int | None:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run O/N Gaussian roundtrip error analysis.")
-    parser.add_argument("--path", type=Path, default=DEFAULT_PATH)
+    parser.add_argument("--path", type=Path, required=True, help="Path to model-level GRIB input")
     parser.add_argument("--short-name", default="t")
     parser.add_argument("--type-of-level", default="hybrid")
     parser.add_argument("--time-index", type=int, default=0)

@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ._grid_utils import _grid_name
 from ._xarray_compat import import_xarray
 from .grids import (
     GaussianGrid,
@@ -133,10 +134,6 @@ def land_sea_mask_to_grid(
         raise ValueError("kind must be 'sea' or 'land'")
     xr = import_xarray()
     return xr.DataArray(mask, dims=dims, coords=coords, name=f"{normalized}_mask")
-
-
-def _grid_name(grid: str | GaussianGrid | RegularLatLonGrid) -> str:
-    return grid.name if isinstance(grid, (GaussianGrid, RegularLatLonGrid)) else str(grid)
 
 
 def _target_points(grid: GaussianGrid | RegularLatLonGrid):

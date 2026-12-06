@@ -5,9 +5,9 @@ from dataclasses import dataclass
 import numpy as np
 import xarray as xr
 
+from .._grid_utils import _find_packed_dim, _native_pl
 from ..grids import (
     GaussianGrid,
-    _native_pl_i32,
     gaussian_latitudes,
     infer_grid_name_from_shape,
     parse_grid,
@@ -604,14 +604,6 @@ def _horizontal_dims(obj: xr.DataArray, grid: GaussianGrid) -> tuple[str, ...]:
     return ("latitude", "longitude")
 
 
-def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
-    """Find the packed horizontal dimension for a reduced Gaussian grid."""
-    for dim in obj.dims:
-        if obj.sizes[dim] == grid.size:
-            return dim
-    raise ValueError(f"could not find packed reduced dimension with size {grid.size}")
-
-
 def _auto_coriolis(
     reference: xr.DataArray,
     *,
@@ -651,11 +643,6 @@ def _normalize_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
     if value < 0 or value > max_ntrunc:
         raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
     return value
-
-
-def _native_pl(grid: GaussianGrid) -> np.ndarray:
-    """Build the native PL array expected by ECTRANS."""
-    return _native_pl_i32(grid)
 
 
 def _validate_spectral_chunks(

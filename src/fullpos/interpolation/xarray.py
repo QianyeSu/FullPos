@@ -3,10 +3,14 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
+from .._grid_utils import (
+    _find_packed_dim,
+    _leading_coords,
+    _packed_latitudes,
+    _packed_longitudes,
+)
 from ..grids import (
     GaussianGrid,
-    _packed_latitudes_ro,
-    _packed_longitudes_ro,
     gaussian_latitudes,
     regular_longitudes,
 )
@@ -16,7 +20,7 @@ from ..metadata import (
     preserve_source_grid_attrs,
     update_target_grid_attrs,
 )
-from .native import spectral_regrid_chunks
+from ..spectral import spectral_regrid_chunks
 
 
 def regrid_data_array(
@@ -93,30 +97,6 @@ def _horizontal_dims(obj: xr.DataArray, grid: GaussianGrid) -> tuple[str, ...]:
     if grid.is_reduced:
         return (_find_packed_dim(obj, grid),)
     return ("latitude", "longitude")
-
-
-def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
-    for dim in obj.dims:
-        if obj.sizes[dim] == grid.size:
-            return dim
-    raise ValueError(f"could not find packed reduced dimension with size {grid.size}")
-
-
-def _leading_coords(obj: xr.DataArray, leading_dims: list[str]) -> dict:
-    leading_set = set(leading_dims)
-    return {
-        name: coord
-        for name, coord in obj.coords.items()
-        if set(coord.dims).issubset(leading_set)
-    }
-
-
-def _packed_latitudes(grid: GaussianGrid) -> np.ndarray:
-    return _packed_latitudes_ro(grid).copy()
-
-
-def _packed_longitudes(grid: GaussianGrid) -> np.ndarray:
-    return _packed_longitudes_ro(grid).copy()
 
 
 def _output_attrs(

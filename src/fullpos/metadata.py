@@ -4,6 +4,7 @@ from datetime import datetime
 
 import numpy as np
 
+from ._grid_utils import _grid_name
 from ._xarray_compat import is_dataarray, is_dataset
 from .grids import (
     CurvilinearGrid,
@@ -253,10 +254,6 @@ def format_regrid_history(
     if variables is not None:
         parts.append("variables=" + ",".join(str(v) for v in variables))
     return " ".join(parts)
-
-
-def _grid_name(grid) -> str:
-    return getattr(grid, "name", str(grid))
 
 
 def _resolution_from_name(name: str) -> int | None:

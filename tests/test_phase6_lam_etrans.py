@@ -7,7 +7,6 @@ import pytest
 
 from fullpos import (
     LamSpectralTransform,
-    lam_derivatives,
     lam_derivatives_spectral,
     lam_fit,
     lam_geometry_info,
