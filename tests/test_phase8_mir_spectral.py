@@ -464,12 +464,26 @@ def test_kinetic_energy_spectrum_exact_parseval_and_decomposition(
         rel_err = np.abs(np.sum(res["total"], axis=-1) - mean_ke) / mean_ke
         assert float(np.max(rel_err)) < 1.0e-13
 
-    # Fused gridpath matches spectral_vordiv -> kinetic_energy_spectrum bit-exact in f64.
+    # Fused gridpath matches spectral_vordiv -> kinetic_energy_spectrum bit-exact
+    # in f64 when given the same chunk size, and within 1e-13 across different
+    # GEMM chunk sizes (different BLAS/faer SIMD blocking on ARM64 vs x86_64).
+    vor_rt_c2, div_rt_c2 = spectral_vordiv(
+        u, v, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=2
+    )
+    ke_rt_c2 = kinetic_energy_spectrum(vor_rt_c2, div_rt_c2, ntrunc=ntrunc, spectral_input=True)
+    np.testing.assert_array_equal(ke_grid["total"], ke_rt_c2["total"])
+    np.testing.assert_array_equal(ke_grid["rotational"], ke_rt_c2["rotational"])
+    np.testing.assert_array_equal(ke_grid["divergent"], ke_rt_c2["divergent"])
+
     vor_rt, div_rt = spectral_vordiv(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis)
     ke_rt = kinetic_energy_spectrum(vor_rt, div_rt, ntrunc=ntrunc, spectral_input=True)
-    np.testing.assert_array_equal(ke_grid["total"], ke_rt["total"])
-    np.testing.assert_array_equal(ke_grid["rotational"], ke_rt["rotational"])
-    np.testing.assert_array_equal(ke_grid["divergent"], ke_rt["divergent"])
+    np.testing.assert_allclose(ke_grid["total"], ke_rt["total"], rtol=1.0e-13, atol=1.0e-13)
+    np.testing.assert_allclose(
+        ke_grid["rotational"], ke_rt["rotational"], rtol=1.0e-13, atol=1.0e-13
+    )
+    np.testing.assert_allclose(
+        ke_grid["divergent"], ke_rt["divergent"], rtol=1.0e-13, atol=1.0e-13
+    )
 
     # 2. Pure rotational wind: E_div == 0 (< 1e-24 rel), Parseval < 1e-13.
     u_rot, v_rot = spectral_wind_synthesis(vor_s, zero_s, grid=grid_name, ntrunc=ntrunc)
