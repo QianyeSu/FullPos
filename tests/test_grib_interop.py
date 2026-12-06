@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import importlib
 import os
 import subprocess
@@ -26,10 +27,14 @@ from fullpos.grids import (
     rotated_latlon_grid,
     unstructured_grid,
 )
-from fullpos.interpolation.api import _finalize_regular_latlon_output
+from fullpos.interpolation.api import _copy_safe_coords, _finalize_regular_latlon_output
 from fullpos.interpolation.horizontal import _output_attrs as _horizontal_output_attrs
 from fullpos.interpolation.xarray import _output_attrs as _spectral_output_attrs
-from fullpos.metadata import clear_grid_grib_attrs, update_target_grid_attrs
+from fullpos.metadata import (
+    clear_grid_grib_attrs,
+    is_grid_mapping_coord,
+    update_target_grid_attrs,
+)
 from fullpos.surface import _output_attrs as _surface_output_attrs
 
 
@@ -60,6 +65,7 @@ def _stale_source_grib_attrs() -> dict[str, object]:
         "GRIB_dataDate": 20250102,
         "GRIB_dataTime": 0,
         "GRIB_centre": "ecmf",
+        "GRIB_missingValue": float(np.finfo(np.float32).max),
         "GRIB_pv": [0.0, 20000.0, 0.0, 1.0],
         "GRIB_NV": 4,
         "units": "K",
@@ -109,6 +115,9 @@ def _stale_source_grib_attrs() -> dict[str, object]:
         "GRIB_M": 639,
         "fullpos_projection": "lambert_conformal",
         "fullpos_grid_kind": "unstructured",
+        "grid_mapping": "crs",
+        "crs_wkt": 'GEOGCRS["undefined"]',
+        "spatial_ref": 'GEOGCS["undefined"]',
     }
 
 
@@ -117,6 +126,7 @@ def _assert_preserved_non_grid_attrs(attrs: dict[str, object]) -> None:
     assert attrs["GRIB_paramId"] == 130
     assert attrs["GRIB_dataDate"] == 20250102
     assert attrs["GRIB_centre"] == "ecmf"
+    assert attrs["GRIB_missingValue"] == pytest.approx(float(np.finfo(np.float32).max))
     assert attrs["GRIB_pv"] == [0.0, 20000.0, 0.0, 1.0]
     assert attrs["GRIB_NV"] == 4
     assert attrs["units"] == "K"
@@ -156,6 +166,13 @@ blocked = sorted(
 assert not blocked, f"unexpected eager imports: {blocked}"
 assert "to_grib" not in fullpos.__all__
 assert "grib" not in fullpos._LAZY_SUBMODULES
+
+import fullpos._grid_utils
+grid_utils_blocked = sorted(
+    {"xarray", "pandas", "gribx", "eccodes", "cfgrib", "fullpos._fullpos_rs"}
+    & set(sys.modules)
+)
+assert not grid_utils_blocked, f"unexpected eager imports in _grid_utils: {grid_utils_blocked}"
 """
     proc = subprocess.run(
         [sys.executable, "-B", "-c", code],
@@ -208,8 +225,106 @@ def test_clear_grid_grib_attrs_strips_stale_geometry_and_preserves_field_metadat
         "GRIB_J",
         "fullpos_projection",
         "fullpos_grid_kind",
+        "grid_mapping",
+        "crs_wkt",
+        "spatial_ref",
     ):
         assert key not in cleaned
+
+
+def test_is_grid_mapping_coord_detection() -> None:
+    crs_gm = xr.Variable((), np.int32(0), {"grid_mapping_name": "latitude_longitude"})
+    crs_wkt = xr.Variable((), np.int32(0), {"crs_wkt": 'GEOGCRS["undefined"]'})
+    crs_sr = xr.Variable((), np.int32(0), {"spatial_ref": 'GEOGCS["undefined"]'})
+    crs_custom = xr.Variable((), np.int32(0), {"earth_radius": 6371229.0})
+    scalar_time = xr.Variable((), np.datetime64("2025-01-02T00:00:00"))
+    scalar_step = xr.Variable((), np.timedelta64(6, "h"))
+    scalar_level = xr.Variable((), np.float64(500.0), {"units": "hPa"})
+    coord_1d = xr.Variable(("x",), np.arange(4), {"crs_wkt": 'GEOGCRS["undefined"]'})
+
+    assert is_grid_mapping_coord("crs", crs_gm) is True
+    assert is_grid_mapping_coord("crs_1", crs_wkt) is True
+    assert is_grid_mapping_coord("spatial_ref", crs_sr) is True
+    assert is_grid_mapping_coord("my_crs", crs_custom) is False
+    assert is_grid_mapping_coord("my_crs", crs_custom, referenced_names={"my_crs"}) is True
+    assert is_grid_mapping_coord("time", scalar_time, referenced_names={"crs"}) is False
+    assert is_grid_mapping_coord("step", scalar_step, referenced_names={"crs"}) is False
+    assert is_grid_mapping_coord("level", scalar_level, referenced_names={"crs"}) is False
+    assert is_grid_mapping_coord("x", coord_1d, referenced_names={"x"}) is False
+
+
+def test_leading_coords_and_copy_safe_coords_cf_grid_mapping_hygiene() -> None:
+    from fullpos._grid_utils import _leading_coords
+
+    crs_var = (
+        (),
+        np.int32(0),
+        {
+            "grid_mapping_name": "rotated_latitude_longitude",
+            "crs_wkt": 'GEOGCRS["rotated"]',
+        },
+    )
+    custom_crs = ((), np.int32(0), {"earth_radius": 6371229.0})
+    da = xr.DataArray(
+        np.zeros((2, 3, 4), dtype=np.float64),
+        dims=("time", "latitude", "longitude"),
+        coords={
+            "time": np.array(["2025-01-01", "2025-01-02"], dtype="datetime64[D]"),
+            "latitude": np.array([30.0, 0.0, -30.0]),
+            "longitude": np.array([0.0, 90.0, 180.0, 270.0]),
+            "step": np.timedelta64(6, "h"),
+            "valid_time": np.datetime64("2025-01-01T06:00:00"),
+            "level": 500.0,
+            "number": 0,
+            "surface": 0.0,
+            "crs": crs_var,
+            "custom_proj": custom_crs,
+        },
+        attrs={"grid_mapping": "custom_proj: latitude longitude"},
+        name="t",
+    )
+
+    dropped = _leading_coords(da, ["time"], drop_grid_mapping=True)
+    assert "crs" not in dropped
+    assert "custom_proj" not in dropped
+    for keep in ("time", "step", "valid_time", "level", "number", "surface"):
+        assert keep in dropped
+
+    kept = _leading_coords(da, ["time"], drop_grid_mapping=False)
+    assert "crs" in kept
+    assert "custom_proj" in kept
+    for keep in ("time", "step", "valid_time", "level", "number", "surface"):
+        assert keep in kept
+
+    ds = xr.Dataset({"t": da})
+    target_ds = xr.Dataset()
+    _copy_safe_coords(ds, target_ds)
+    assert "crs" not in target_ds.coords
+    assert "custom_proj" not in target_ds.coords
+    for keep in ("time", "step", "valid_time", "level", "number", "surface"):
+        assert keep in target_ds.coords
+
+    ll30 = regular_latlon_grid(resolution=30.0)
+    da_ll = xr.DataArray(
+        np.zeros((ll30.nlat, ll30.nlon), dtype=np.float64),
+        dims=("latitude", "longitude"),
+        coords={"step": np.timedelta64(3, "h"), "crs": crs_var},
+        attrs=_stale_source_grib_attrs(),
+    )
+    finalized = _finalize_regular_latlon_output(
+        da_ll,
+        latitudes=ll30.lat_values(),
+        longitudes=ll30.lon_values(),
+        source_grid="O8",
+        target_name="LL30",
+        method="linear",
+        keep_attrs=True,
+    )
+    assert "crs" not in finalized.coords
+    assert "step" in finalized.coords
+    assert "grid_mapping" not in finalized.attrs
+    assert "crs_wkt" not in finalized.attrs
+    assert "spatial_ref" not in finalized.attrs
 
 
 def test_update_target_grid_attrs_all_grid_families() -> None:
@@ -677,3 +792,502 @@ def test_fullpos_regrid_to_gribx_roundtrip_clears_stale_section3_bounds(tmp_path
         np.testing.assert_array_equal(np.isnan(rt_bm["t"].values), np.isnan(out_masked.values))
         finite = np.isfinite(out_masked.values)
         np.testing.assert_array_equal(rt_bm["t"].values[finite], out_masked.values[finite])
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+def test_horizontal_regrid_strips_cf_grid_mapping_and_preserves_scalars() -> None:
+    from fullpos import (
+        bandpass_spectral_filter,
+        cesaro_summation_filter,
+        conservative_interpolate,
+        horizontal_interpolate,
+        knn_interpolate,
+        masked_surface_interpolate,
+        regrid,
+        spectral_filter,
+        vertical_interpolate,
+    )
+
+    crs_geo = (
+        (),
+        np.int32(0),
+        {
+            "grid_mapping_name": "latitude_longitude",
+            "crs_wkt": 'GEOGCRS["undefined"]',
+        },
+    )
+    crs_rot = (
+        (),
+        np.int32(0),
+        {
+            "grid_mapping_name": "rotated_latitude_longitude",
+            "crs_wkt": 'GEOGCRS["rotated"]',
+        },
+    )
+    scalar_coords = {
+        "time": np.datetime64("2025-01-02T00:00:00"),
+        "step": np.timedelta64(6, "h"),
+        "valid_time": np.datetime64("2025-01-02T06:00:00"),
+        "level": np.float64(500.0),
+        "number": np.int64(1),
+        "surface": np.float64(0.0),
+    }
+
+    o8 = parse_grid("O8")
+    assert o8.pl is not None
+    o8_lats = np.repeat(gaussian_latitudes(o8.nlat), np.asarray(o8.pl, dtype=np.int64))
+    o8_lons = np.concatenate([regular_longitudes(int(n)) for n in o8.pl])
+    o8_vals = 280.0 + 5.0 * np.cos(np.deg2rad(o8_lats)) + np.sin(np.deg2rad(o8_lons))
+    o8_attrs = {
+        "GRIB_shortName": "t",
+        "GRIB_typeOfLevel": "surface",
+        "GRIB_missingValue": float(np.finfo(np.float32).max),
+        "units": "K",
+        "grid_mapping": "crs",
+        "crs_wkt": 'GEOGCRS["undefined"]',
+        "spatial_ref": 'GEOGCS["undefined"]',
+        **o8.to_grib_attrs(),
+    }
+    da_o8 = xr.DataArray(
+        o8_vals,
+        dims=("values",),
+        coords={
+            "values": np.arange(o8.size),
+            "latitude": ("values", o8_lats),
+            "longitude": ("values", o8_lons),
+            **scalar_coords,
+            "crs": crs_geo,
+        },
+        name="t",
+        attrs=o8_attrs,
+    )
+    ds_o8 = xr.Dataset(
+        {
+            "t": da_o8,
+            "ak": xr.DataArray(
+                np.array([0.0, 20000.0], dtype=np.float64),
+                dims=("coeff",),
+                coords={"coeff": np.arange(2)},
+            ),
+        },
+        attrs={"grid_mapping": "crs", "crs_wkt": 'GEOGCRS["undefined"]'},
+    )
+
+    f8 = parse_grid("F8")
+    f8_lats = gaussian_latitudes(f8.nlat)
+    f8_lons = regular_longitudes(f8.work_nlon)
+    f8_vals = (
+        280.0
+        + 4.0 * np.cos(np.deg2rad(f8_lats))[:, None]
+        + np.sin(np.deg2rad(f8_lons))[None, :]
+    )
+    da_f8 = xr.DataArray(
+        f8_vals,
+        dims=("latitude", "longitude"),
+        coords={
+            "latitude": f8_lats,
+            "longitude": f8_lons,
+            **scalar_coords,
+            "crs": crs_geo,
+        },
+        name="t",
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            "GRIB_missingValue": float(np.finfo(np.float32).max),
+            "units": "K",
+            "grid_mapping": "crs",
+            "crs_wkt": 'GEOGCRS["undefined"]',
+            "spatial_ref": 'GEOGCS["undefined"]',
+            **f8.to_grib_attrs(),
+        },
+    )
+    ds_f8 = xr.Dataset(
+        {
+            "t": da_f8,
+            "ak": xr.DataArray(
+                np.array([0.0, 20000.0], dtype=np.float64),
+                dims=("coeff",),
+                coords={"coeff": np.arange(2)},
+            ),
+        },
+        attrs={"grid_mapping": "crs", "spatial_ref": 'GEOGCS["undefined"]'},
+    )
+
+    def _assert_hygiene(obj: xr.DataArray | xr.Dataset) -> None:
+        assert "crs" not in obj.coords
+        if isinstance(obj, xr.Dataset):
+            assert "crs" not in obj.variables
+            assert "grid_mapping" not in obj.attrs
+            assert "crs_wkt" not in obj.attrs
+            assert "spatial_ref" not in obj.attrs
+            var = obj["t"]
+        else:
+            var = obj
+        assert "crs" not in var.coords
+        assert "grid_mapping" not in var.attrs
+        assert "crs_wkt" not in var.attrs
+        assert "spatial_ref" not in var.attrs
+        assert var.attrs["GRIB_missingValue"] == pytest.approx(float(np.finfo(np.float32).max))
+        assert var.attrs["units"] == "K"
+        for name in scalar_coords:
+            assert name in obj.coords
+            assert name in var.coords
+
+    # 1. Spectral Gaussian O8 -> F16 (DataArray & Dataset)
+    _assert_hygiene(regrid(da_o8, target_grid="F16", keep_attrs=True))
+    _assert_hygiene(regrid(ds_o8, target_grid="F16", keep_attrs=True))
+
+    # 2. Regular lat/lon F8 -> LL30.0 (DataArray & Dataset)
+    _assert_hygiene(regrid(da_f8, target_grid="LL30.0", keep_attrs=True))
+    _assert_hygiene(regrid(ds_f8, target_grid="LL30.0", keep_attrs=True))
+
+    # 3. HEALPix F8 -> H4 (DataArray & Dataset)
+    _assert_hygiene(regrid(da_f8, target_grid="H4", keep_attrs=True))
+    _assert_hygiene(regrid(ds_f8, target_grid="H4", keep_attrs=True))
+
+    # 4. Conservative O8 -> F8 (DataArray & Dataset)
+    _assert_hygiene(conservative_interpolate(da_o8, target_grid="F8", keep_attrs=True))
+    _assert_hygiene(conservative_interpolate(ds_o8, target_grid="F8", keep_attrs=True))
+
+    # 5. Horizontal F8 -> ProjectedGrid (DataArray & Dataset)
+    lcc = lambert_conformal_grid(
+        nx=5, ny=4, dx=25_000.0, dy=25_000.0, lat1=35.0, lat2=55.0, lon0=10.0
+    )
+    _assert_hygiene(horizontal_interpolate(da_f8, target_grid=lcc, method="bilinear", keep_attrs=True))
+    _assert_hygiene(horizontal_interpolate(ds_f8, target_grid=lcc, method="bilinear", keep_attrs=True))
+
+    # 6. Unstructured / KNN (rotated ProjectedGrid -> LL30.0 & F8 -> UnstructuredGrid)
+    rot = rotated_latlon_grid(
+        nx=5, ny=4, dlat=2.0, dlon=2.0, south_pole_lat=-35.0, south_pole_lon=15.0
+    )
+    da_rot = xr.DataArray(
+        275.0 + np.arange(rot.size, dtype=np.float64).reshape(rot.ny, rot.nx),
+        dims=("y", "x"),
+        coords={
+            "y": rot.y_values(),
+            "x": rot.x_values(),
+            "latitude": (("y", "x"), rot.lat_values()),
+            "longitude": (("y", "x"), rot.lon_values()),
+            **scalar_coords,
+            "crs": crs_rot,
+        },
+        name="t",
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_missingValue": float(np.finfo(np.float32).max),
+            "units": "K",
+            "grid_mapping": "crs",
+            "crs_wkt": 'GEOGCRS["rotated"]',
+            **rot.to_grib_attrs(),
+        },
+    )
+    ds_rot = xr.Dataset(
+        {
+            "t": da_rot,
+            "ak": xr.DataArray(np.array([0.0, 1.0]), dims=("coeff",)),
+        },
+        attrs={"grid_mapping": "crs"},
+    )
+    ug = unstructured_grid(np.array([0.0, 15.0, -15.0]), np.array([10.0, 20.0, 30.0]))
+    _assert_hygiene(knn_interpolate(da_rot, source_grid=rot, target_grid="LL30.0", k=4, keep_attrs=True))
+    _assert_hygiene(knn_interpolate(ds_rot, source_grid=rot, target_grid="LL30.0", k=4, keep_attrs=True))
+    _assert_hygiene(knn_interpolate(da_f8, source_grid="F8", target_grid=ug, k=4, keep_attrs=True))
+
+    # 7. Masked surface regridding (method="masked" & masked_surface_interpolate)
+    _assert_hygiene(regrid(da_o8, target_grid="F8", method="masked", keep_attrs=True))
+    _assert_hygiene(regrid(ds_o8, target_grid="F8", method="masked", keep_attrs=True))
+    ll30 = regular_latlon_grid(resolution=30.0)
+    lsm = xr.DataArray(
+        np.zeros((ll30.nlat, ll30.nlon), dtype=np.float64),
+        dims=("latitude", "longitude"),
+        coords={"latitude": ll30.lat_values(), "longitude": ll30.lon_values()},
+    )
+    _assert_hygiene(
+        masked_surface_interpolate(
+            da_o8,
+            land_sea_mask=lsm,
+            source_grid="O8",
+            target_grid="F8",
+            kind="sea",
+            keep_attrs=True,
+        )
+    )
+
+    # 8. Same-grid operations MUST preserve valid horizontal CRS coords & grid_mapping attr
+    sf_da = spectral_filter(da_o8, grid="O8", ntrunc=4, keep_attrs=True)
+    assert "crs" in sf_da.coords
+    assert sf_da.attrs["grid_mapping"] == "crs"
+    assert sf_da.coords["crs"].attrs["grid_mapping_name"] == "latitude_longitude"
+
+    sf_ds = spectral_filter(ds_o8, grid="O8", ntrunc=4, keep_attrs=True)
+    assert "crs" in sf_ds.coords
+    assert sf_ds["t"].attrs["grid_mapping"] == "crs"
+
+    ces_da = cesaro_summation_filter(da_o8, grid="O8", ntrunc=4, keep_attrs=True)
+    assert "crs" in ces_da.coords
+    assert ces_da.attrs["grid_mapping"] == "crs"
+
+    bp_da = bandpass_spectral_filter(da_o8, grid="O8", ntrunc=4, min_n=1, max_n=3, keep_attrs=True)
+    assert "crs" in bp_da.coords
+    assert bp_da.attrs["grid_mapping"] == "crs"
+
+    # Same-grid vertical_interpolate preserves valid horizontal CRS coord & grid_mapping attr
+    pv = np.array([0.0, 20000.0, 50000.0, 0.0, 0.0, 0.2, 0.6, 1.0], dtype=np.float64)
+    da_ml = xr.DataArray(
+        np.broadcast_to(np.array([250.0, 270.0, 290.0])[:, None], (3, o8.size)).copy(),
+        dims=("hybrid", "values"),
+        coords={
+            "hybrid": np.array([1, 2, 3], dtype=np.int32),
+            "values": np.arange(o8.size),
+            "latitude": ("values", o8_lats),
+            "longitude": ("values", o8_lons),
+            "step": np.timedelta64(6, "h"),
+            "crs": crs_geo,
+        },
+        name="t",
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_pv": pv,
+            "grid_mapping": "crs",
+            **o8.to_grib_attrs(),
+        },
+    )
+    sp_o8 = xr.DataArray(
+        np.full((o8.size,), 100000.0, dtype=np.float64),
+        dims=("values",),
+        coords={"values": np.arange(o8.size)},
+        name="sp",
+    )
+    out_p = vertical_interpolate(
+        da_ml,
+        target="pressure",
+        levels=[50000.0, 85000.0],
+        surface_pressure=sp_o8,
+        keep_attrs=True,
+    )
+    assert "crs" in out_p.coords
+    assert out_p.coords["crs"].attrs["grid_mapping_name"] == "latitude_longitude"
+    assert out_p.attrs["grid_mapping"] == "crs"
+    assert "step" in out_p.coords
+    assert "latitude" in out_p.coords and "longitude" in out_p.coords
+
+
+def _require_gribx_v050():
+    gribx = pytest.importorskip("gribx")
+    if _gribx_version_tuple(gribx) < (0, 5, 0) or getattr(gribx, "GribWriter", None) is None:
+        pytest.skip("requires gribx>=0.5.0")
+    return gribx
+
+
+def _write_toy_o8_and_f8_grib2(gribx, tmp_path: Path) -> tuple[Path, Path]:
+    o8 = parse_grid("O8")
+    assert o8.pl is not None
+    o8_lats = np.repeat(gaussian_latitudes(o8.nlat), np.asarray(o8.pl, dtype=np.int64))
+    o8_lons = np.concatenate([regular_longitudes(int(n)) for n in o8.pl])
+    o8_vals = 280.0 + 8.0 * np.cos(np.deg2rad(o8_lats)) + 1.5 * np.sin(np.deg2rad(o8_lons))
+    da_o8 = xr.DataArray(
+        o8_vals,
+        dims=("values",),
+        coords={
+            "values": np.arange(o8.size),
+            "latitude": ("values", o8_lats),
+            "longitude": ("values", o8_lons),
+        },
+        name="t",
+        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **o8.to_grib_attrs()},
+    )
+    o8_path = tmp_path / "src_o8.grib2"
+    gribx.to_grib(da_o8, o8_path, packing="ieee", precision=2, no_warn=True)
+
+    f8 = parse_grid("F8")
+    f8_lats = gaussian_latitudes(f8.nlat)
+    f8_lons = regular_longitudes(f8.work_nlon)
+    f8_vals = (
+        278.0
+        + 6.0 * np.cos(np.deg2rad(f8_lats))[:, None]
+        + 2.0 * np.sin(np.deg2rad(f8_lons))[None, :]
+    )
+    da_f8 = xr.DataArray(
+        f8_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": f8_lats, "longitude": f8_lons},
+        name="t",
+        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **f8.to_grib_attrs()},
+    )
+    f8_path = tmp_path / "src_f8.grib2"
+    gribx.to_grib(da_f8, f8_path, packing="ieee", precision=2, no_warn=True)
+    return o8_path, f8_path
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+def test_gribx_v050_cf_grid_mapping_and_streaming_writer_roundtrip(tmp_path: Path) -> None:
+    gribx = _require_gribx_v050()
+    from fullpos import horizontal_interpolate, regrid
+
+    o8_path, f8_path = _write_toy_o8_and_f8_grib2(gribx, tmp_path)
+
+    ds_o8 = xr.open_dataset(
+        o8_path,
+        engine="gribx",
+        backend_kwargs={"cf_grid_mapping": True, "values_dtype": np.float64},
+    )
+    ds_f8 = xr.open_dataset(
+        f8_path,
+        engine="gribx",
+        backend_kwargs={"cf_grid_mapping": True, "values_dtype": np.float64},
+    )
+    src_o8 = ds_o8["t"].load()
+    src_f8 = ds_f8["t"].load()
+    assert "crs" in src_o8.coords and src_o8.attrs.get("grid_mapping") == "crs"
+    assert src_o8.coords["crs"].attrs["grid_mapping_name"] == "latitude_longitude"
+    assert "crs" in src_f8.coords and src_f8.attrs.get("grid_mapping") == "crs"
+
+    lcc = lambert_conformal_grid(
+        nx=5, ny=4, dx=25_000.0, dy=25_000.0, lat1=35.0, lat2=55.0, lon0=10.0
+    )
+    rot = rotated_latlon_grid(
+        nx=5, ny=4, dlat=2.0, dlon=2.0, south_pole_lat=-35.0, south_pole_lon=15.0
+    )
+
+    cases = [
+        ("o8_to_f8", regrid(src_o8, target_grid="F8", keep_attrs=True), "latitude_longitude", {}),
+        ("f8_to_ll30", regrid(src_f8, target_grid="LL30.0", keep_attrs=True), "latitude_longitude", {}),
+        (
+            "f8_to_h4",
+            regrid(src_f8, target_grid="H4", keep_attrs=True),
+            "healpix",
+            {"healpix_nside": 4, "indexing_scheme": "ring"},
+        ),
+        (
+            "f8_to_lcc",
+            horizontal_interpolate(src_f8, target_grid=lcc, method="bilinear", keep_attrs=True),
+            "lambert_conformal_conic",
+            {},
+        ),
+        (
+            "f8_to_rot",
+            horizontal_interpolate(src_f8, target_grid=rot, method="bilinear", keep_attrs=True),
+            "rotated_latitude_longitude",
+            {},
+        ),
+    ]
+
+    for label, out_da, expected_gm_name, extra_crs_checks in cases:
+        src_ref = src_o8 if label.startswith("o8_") else src_f8
+        # Stale source CRS coordinate and grid_mapping attr must be stripped
+        assert "crs" not in out_da.coords, f"{label} leaked stale source crs coord"
+        assert "grid_mapping" not in out_da.attrs, f"{label} leaked stale grid_mapping attr"
+        for keep_scalar in ("time", "step", "valid_time", "surface"):
+            if keep_scalar in src_ref.coords:
+                assert keep_scalar in out_da.coords, f"{label} dropped scalar coord {keep_scalar}"
+
+        # Round-trip via gribx.to_grib AND streaming gribx.GribWriter
+        to_grib_path = tmp_path / f"{label}_to_grib.grib2"
+        gribx.to_grib(out_da, to_grib_path, packing="ieee", precision=2, no_warn=True)
+
+        stream_path = tmp_path / f"{label}_stream.grib2"
+        with gribx.GribWriter(stream_path, packing="ieee", precision=2, no_warn=True) as writer:
+            writer.write_array(out_da)
+
+        for written in (to_grib_path, stream_path):
+            rt = xr.open_dataset(
+                written,
+                engine="gribx",
+                backend_kwargs={"cf_grid_mapping": True, "values_dtype": np.float64},
+            )
+            rt_t = rt["t"].load()
+            assert rt_t.attrs.get("grid_mapping") == "crs"
+            assert "crs" in rt_t.coords
+            crs_attrs = rt_t.coords["crs"].attrs
+            assert crs_attrs["grid_mapping_name"] == expected_gm_name
+            assert "crs_wkt" in crs_attrs and isinstance(crs_attrs["crs_wkt"], str)
+            for k, v in extra_crs_checks.items():
+                assert crs_attrs[k] == v
+            max_abs = float(np.max(np.abs(rt_t.values - out_da.values)))
+            assert max_abs == 0.0, f"{label} ({written.name}) max_abs={max_abs}"
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+def test_gribx_v050_compressed_gz_read_regrid_roundtrip(tmp_path: Path) -> None:
+    gribx = _require_gribx_v050()
+    from fullpos import regrid
+
+    o8_path, _ = _write_toy_o8_and_f8_grib2(gribx, tmp_path)
+    gz_path = tmp_path / "src_o8.grib2.gz"
+    gz_path.write_bytes(gzip.compress(o8_path.read_bytes()))
+
+    ds_gz = xr.open_dataset(
+        gz_path,
+        engine="gribx",
+        backend_kwargs={"cf_grid_mapping": True, "values_dtype": np.float64},
+    )
+    src_t = ds_gz["t"].load()
+    assert "crs" in src_t.coords and src_t.attrs.get("grid_mapping") == "crs"
+
+    out_f8 = regrid(src_t, target_grid="F8", keep_attrs=True)
+    assert "crs" not in out_f8.coords
+    assert "grid_mapping" not in out_f8.attrs
+
+    out_path = tmp_path / "from_gz_f8.grib2"
+    with gribx.GribWriter(out_path, packing="ieee", precision=2, no_warn=True) as writer:
+        writer.write_array(out_f8)
+    rt = xr.open_dataset(
+        out_path,
+        engine="gribx",
+        backend_kwargs={"cf_grid_mapping": True, "values_dtype": np.float64},
+    )
+    rt_t = rt["t"].load()
+    assert rt_t.attrs["GRIB_gridType"] == "regular_gg"
+    assert rt_t.attrs["GRIB_N"] == 8
+    assert rt_t.coords["crs"].attrs["grid_mapping_name"] == "latitude_longitude"
+    assert float(np.max(np.abs(rt_t.values - out_f8.values))) == 0.0
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+def test_gribx_v050_missing_value_and_masked_surface_roundtrip(tmp_path: Path) -> None:
+    gribx = _require_gribx_v050()
+    from fullpos import regrid
+
+    o8_path, _ = _write_toy_o8_and_f8_grib2(gribx, tmp_path)
+    ds_src = xr.open_dataset(
+        o8_path,
+        engine="gribx",
+        backend_kwargs={"cf_grid_mapping": True, "values_dtype": np.float64},
+    )
+    src_t = ds_src["t"].load()
+    f32_max = float(np.finfo(np.float32).max)
+    assert src_t.attrs.get("GRIB_missingValue") == pytest.approx(f32_max)
+
+    masked_vals = src_t.values.copy()
+    masked_vals[::4] = np.nan
+    masked_src = src_t.copy(data=masked_vals)
+    out_masked = regrid(masked_src, target_grid="F8", method="masked", keep_attrs=True)
+    assert "crs" not in out_masked.coords
+    assert "grid_mapping" not in out_masked.attrs
+    assert out_masked.attrs.get("GRIB_missingValue") == pytest.approx(f32_max)
+
+    out_vals = out_masked.values.copy()
+    out_vals[0, 0] = np.nan
+    out_vals[-1, -1] = np.nan
+    out_masked = out_masked.copy(data=out_vals)
+
+    bm_path = tmp_path / "masked_v050.grib2"
+    gribx.to_grib(out_masked, bm_path, packing="ieee", precision=2, no_warn=True)
+    rt = xr.open_dataset(
+        bm_path,
+        engine="gribx",
+        backend_kwargs={
+            "cf_grid_mapping": True,
+            "values_dtype": np.float64,
+            "read_keys": ["bitmapPresent", "numberOfMissing"],
+        },
+    )
+    rt_t = rt["t"].load()
+    assert rt_t.attrs.get("GRIB_bitmapPresent") == 1
+    assert rt_t.attrs.get("GRIB_numberOfMissing") == int(np.isnan(out_masked.values).sum())
+    assert rt_t.attrs.get("GRIB_missingValue") == pytest.approx(f32_max)
+    assert rt_t.coords["crs"].attrs["grid_mapping_name"] == "latitude_longitude"
+    np.testing.assert_array_equal(np.isnan(rt_t.values), np.isnan(out_masked.values))
+    finite = np.isfinite(out_masked.values)
+    assert float(np.max(np.abs(rt_t.values[finite] - out_masked.values[finite]))) == 0.0

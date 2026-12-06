@@ -92,8 +92,11 @@ GRIB Interoperability
 ---------------------
 
 GRIB1/GRIB2 reading and writing are handled by the companion pure-Rust
-``gribx>=0.4.0`` package rather than ``fullpos`` itself. See :doc:`grib` for
-the ``gribx`` + ``fullpos`` workflow.
+``gribx>=0.5.0`` package rather than ``fullpos`` itself (including CF-1.8
+``cf_grid_mapping=True`` CRS hygiene on regridding, streaming ``GribWriter`` /
+multi-message template cloning, transparent compressed/archive reads, and
+``GribCatalog`` discovery). See :doc:`grib` for the ``gribx`` + ``fullpos``
+workflow.
 
 Low-Level Native Kernels
 ------------------------

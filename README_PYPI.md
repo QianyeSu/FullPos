@@ -14,10 +14,10 @@ Optional extras:
 pip install "fullpos[io]"
 ```
 
-For pure-Rust GRIB1/GRIB2 reading and writing alongside `fullpos`, install `gribx>=0.4.0`:
+For pure-Rust GRIB1/GRIB2 reading and writing alongside `fullpos` (including CF-1.8 `cf_grid_mapping=True` hygiene, streaming `GribWriter`, transparent compressed/archive reads, and `GribCatalog`), install `gribx>=0.5.0`:
 
 ```bash
-pip install "gribx>=0.4.0"
+pip install "gribx>=0.5.0"
 ```
 
 ## Requirements

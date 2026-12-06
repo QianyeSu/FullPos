@@ -4,7 +4,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .._grid_utils import _grid_name
+from .._grid_utils import (
+    _grid_name,
+    _referenced_grid_mapping_names,
+    _strip_grid_mapping_coords,
+    is_grid_mapping_coord,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     GaussianGrid,
@@ -307,9 +312,14 @@ def regrid(
                     f"from {variable_source_grid!r} to {target_grid!r}: {exc}"
                 ) from exc
         if variables is None and skip_non_horizontal:
+            ds_refs = _referenced_grid_mapping_names(obj)
             for name, data_array in obj.data_vars.items():
                 if name not in out.data_vars:
-                    out[name] = data_array
+                    if is_grid_mapping_coord(name, data_array, referenced_names=ds_refs):
+                        continue
+                    out[name] = _strip_grid_mapping_coords(
+                        data_array, referenced_names=ds_refs
+                    )
         out.attrs = append_history(
             out.attrs,
             format_regrid_history(
@@ -833,6 +843,8 @@ def _finalize_regular_latlon_output(
     method: str,
     keep_attrs: bool,
 ):
+    refs = _referenced_grid_mapping_names(out)
+    out = _strip_grid_mapping_coords(out, referenced_names=refs)
     if is_dataset(out):
         out = _assign_regular_latlon_dims(out, latitudes=latitudes, longitudes=longitudes)
         ll_attrs = _regular_ll_attrs(latitudes=latitudes, longitudes=longitudes)
@@ -912,9 +924,15 @@ def _regular_ll_history(*, source_grid, target_name: str, method: str) -> str:
 
 
 def _copy_safe_coords(source: xr.Dataset, target: xr.Dataset) -> None:
+    referenced = _referenced_grid_mapping_names(source)
     for name, coord in source.coords.items():
-        if set(coord.dims).isdisjoint(_HORIZONTAL_DIM_NAMES):
-            target.coords[name] = coord
+        if not set(coord.dims).isdisjoint(_HORIZONTAL_DIM_NAMES):
+            continue
+        if coord.ndim == 0 and is_grid_mapping_coord(
+            name, coord, referenced_names=referenced
+        ):
+            continue
+        target.coords[name] = getattr(coord, "variable", coord)
 
 
 def _has_horizontal_dims(obj: xr.DataArray, source_grid) -> bool:

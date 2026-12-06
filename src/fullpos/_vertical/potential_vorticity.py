@@ -7,6 +7,7 @@ import xarray as xr
 
 from ..grids import GaussianGrid, _gaussian_latitudes_ecmwf_ro, parse_grid
 from ..metadata import append_history
+from .common import build_vertical_coords
 from .pressure import (
     _TargetPressureCache,
     _find_hybrid_dim,
@@ -722,12 +723,7 @@ def _wrap_pv_output(
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native PV interpolation."""
-    coords = {}
-    for old_dim, new_dim in zip(template.dims, dims):
-        if new_dim == "potential_vorticity":
-            coords[new_dim] = levels
-        elif old_dim in template.coords and template.coords[old_dim].ndim == 1:
-            coords[new_dim] = template.coords[old_dim].values
+    coords = build_vertical_coords(template, dims, "potential_vorticity", levels)
     attrs = dict(template.attrs) if keep_attrs else {}
     attrs["vertical_target"] = "potential_vorticity"
     attrs["vertical_backend"] = "FULLPOS"

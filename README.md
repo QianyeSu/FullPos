@@ -127,7 +127,7 @@ Optional extras and companion pure-Rust GRIB I/O:
 
 ```bash
 pip install "fullpos[io]"     # netCDF4 + h5netcdf
-pip install "gribx>=0.4.0"    # pure-Rust GRIB1/GRIB2 reader & writer (optional companion)
+pip install "gribx>=0.5.0"    # pure-Rust GRIB1/GRIB2 reader & writer (optional companion)
 ```
 
 Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores).
@@ -222,7 +222,7 @@ smooth_np = spectral_filter_fused(t_np, grid="O320", ntrunc=159, chunk_size=64)
 helm = helmholtz_decomposition(u_gg, v_gg, grid="F480", ntrunc=319)
 ```
 
-### 5. Diagnostics &amp; GRIB Export (`gribx>=0.4.0`)
+### 5. Diagnostics &amp; GRIB Export (`gribx>=0.5.0`)
 
 ```python
 import gribx
@@ -232,8 +232,12 @@ print(backend_info())
 report = doctor()
 assert report["ok"], report
 
-# Template-free pure-Rust GRIB2 write (or pass template=... for template cloning)
+# Template-free pure-Rust GRIB2 write, multi-message template cloning, or streaming GribWriter
+# (stale CF-1.8 grid_mapping/CRS coords from cf_grid_mapping=True are cleared on horizontal regrid;
+# compressed .grib2.gz/.zst/.zip/.tar inputs and GribCatalog queries feed directly into fullpos)
 gribx.to_grib(out, "t_o480.grib2", packing="ccsds")
+with gribx.GribWriter("t_o480_stream.grib2", packing="ccsds") as writer:
+    writer.write_array(out)
 ```
 
 ---

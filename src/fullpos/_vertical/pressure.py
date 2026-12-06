@@ -8,6 +8,7 @@ import xarray as xr
 
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
+from .common import build_vertical_coords
 
 _VERTICAL_NATIVE_MOD = None
 _TP_CACHE_MAX_BYTES = 128 * 1024 * 1024
@@ -620,12 +621,7 @@ def _wrap_pressure_output(
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native pressure interpolation."""
-    coords = {}
-    for old_dim, new_dim in zip(template.dims, dims):
-        if new_dim == "pressure":
-            coords[new_dim] = levels
-        elif old_dim in template.coords and template.coords[old_dim].ndim == 1:
-            coords[new_dim] = template.coords[old_dim].values
+    coords = build_vertical_coords(template, dims, "pressure", levels)
     attrs = dict(template.attrs) if keep_attrs else {}
     attrs["vertical_target"] = "pressure"
     attrs["vertical_backend"] = "FULLPOS"
