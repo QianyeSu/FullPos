@@ -49,8 +49,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${REPO_PRIVATE}" = "false" ] || { [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_FULL_MATRIX}" = "true" ]; }; then
-            echo 'rust_os_matrix=["ubuntu-24.04","macos-15","windows-latest"]' >> "$GITHUB_OUTPUT"
-            echo 'python_matrix=[{"os":"ubuntu-24.04","python-version":"3.10"},{"os":"ubuntu-24.04","python-version":"3.12"},{"os":"ubuntu-24.04","python-version":"3.14"},{"os":"macos-15","python-version":"3.12"},{"os":"windows-latest","python-version":"3.12"}]' >> "$GITHUB_OUTPUT"
+            echo 'rust_os_matrix=["ubuntu-24.04","ubuntu-24.04-arm","macos-15","windows-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'python_matrix=[{"os":"ubuntu-24.04","python-version":"3.10"},{"os":"ubuntu-24.04","python-version":"3.12"},{"os":"ubuntu-24.04","python-version":"3.14"},{"os":"ubuntu-24.04-arm","python-version":"3.12"},{"os":"macos-15","python-version":"3.12"},{"os":"windows-latest","python-version":"3.12"}]' >> "$GITHUB_OUTPUT"
           else
             echo 'rust_os_matrix=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
             echo 'python_matrix=[{"os":"ubuntu-24.04","python-version":"3.12"}]' >> "$GITHUB_OUTPUT"

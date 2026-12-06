@@ -8,6 +8,8 @@ Atmospheric post-processing for Python.
 pip install fullpos
 ```
 
+Prebuilt standalone binary wheels are available for Python 3.10–3.15 on Linux (`manylinux2014_x86_64` and `manylinux2014_aarch64`, `glibc >= 2.17`), macOS 11+ (`arm64` and `x86_64`), and Windows (`x86_64`).
+
 Optional extras:
 
 ```bash
