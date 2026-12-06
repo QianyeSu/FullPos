@@ -141,7 +141,7 @@ impl ConservativeGrid {
         }
     }
 
-    fn fingerprint(&self) -> Fingerprint {
+    pub(crate) fn fingerprint(&self) -> Fingerprint {
         let mut h1 = 0x517c_c1b7_2722_0a95_u64;
         let mut h2 = 0x9e37_79b9_7f4a_7c15_u64;
         let mix_u64 = |h1: &mut u64, h2: &mut u64, v: u64| {
@@ -217,7 +217,7 @@ impl ConservativeGrid {
         Fingerprint(h1, h2)
     }
 
-    fn exact_eq(&self, other: &Self) -> bool {
+    pub(crate) fn exact_eq(&self, other: &Self) -> bool {
         let slice_bits_eq = |a: &[f64], b: &[f64]| -> bool {
             a.len() == b.len()
                 && a.iter()
@@ -278,7 +278,7 @@ impl ConservativeGrid {
 
 /// Normalized descending-latitude ring geometry for `GaussianRings` and `RegularLatLon`.
 #[derive(Debug, Clone)]
-enum RingLonSpec {
+pub(crate) enum RingLonSpec {
     /// Uniform global periodic ring: column `c in 0..n` spans `[lon0 + (c - 0.5)*dlon, lon0 + (c + 0.5)*dlon]`.
     UniformPeriodic { lon0_rad: f64 },
     /// Explicit ascending longitude edges `edges[0..=nlon]` (all rows share `nlon`).
@@ -289,23 +289,23 @@ enum RingLonSpec {
 }
 
 #[derive(Debug, Clone)]
-struct RingGridDesc {
-    nlat: usize,
-    npoints: usize,
+pub(crate) struct RingGridDesc {
+    pub(crate) nlat: usize,
+    pub(crate) npoints: usize,
     /// Descending north-to-south `z = sin(lat)` upper edge for each internal row `0..nlat`.
-    z_hi: Vec<f64>,
+    pub(crate) z_hi: Vec<f64>,
     /// Descending north-to-south `z = sin(lat)` lower edge for each internal row `0..nlat`.
-    z_lo: Vec<f64>,
+    pub(crate) z_lo: Vec<f64>,
     /// Starting flat index in caller's input/output slice for internal row `r`.
-    user_row_offsets: Vec<usize>,
+    pub(crate) user_row_offsets: Vec<usize>,
     /// Longitude count per internal row `r`.
-    nloen: Vec<usize>,
-    lon_spec: RingLonSpec,
-    is_global: bool,
+    pub(crate) nloen: Vec<usize>,
+    pub(crate) lon_spec: RingLonSpec,
+    pub(crate) is_global: bool,
 }
 
 impl RingGridDesc {
-    fn from_conservative_grid(grid: &ConservativeGrid) -> Result<Self> {
+    pub(crate) fn from_conservative_grid(grid: &ConservativeGrid) -> Result<Self> {
         match grid {
             ConservativeGrid::GaussianRings {
                 lats_rad,
@@ -434,7 +434,7 @@ impl RingGridDesc {
     }
 
     #[inline]
-    fn cell_lon_bounds(&self, r: usize, c_internal: usize) -> (f64, f64, usize) {
+    pub(crate) fn cell_lon_bounds(&self, r: usize, c_internal: usize) -> (f64, f64, usize) {
         let n = self.nloen[r];
         match &self.lon_spec {
             RingLonSpec::UniformPeriodic { lon0_rad } => {
@@ -457,7 +457,7 @@ impl RingGridDesc {
         }
     }
 
-    fn cell_areas_user_order(&self) -> Vec<f64> {
+    pub(crate) fn cell_areas_user_order(&self) -> Vec<f64> {
         let mut areas = vec![0.0_f64; self.npoints];
         for r in 0..self.nlat {
             let dz = self.z_hi[r] - self.z_lo[r];
@@ -1152,6 +1152,9 @@ impl SepModeScratch {
     }
 }
 
+/// Opaque reusable per-worker scratch for `ConservativePlan::apply_field_into_with_scratch`.
+pub(crate) struct ConservativePlanScratch(Option<SepRingsScratch>);
+
 /// Reusable per-worker scratch buffers for `SeparableRings` (zero per-field heap allocations across batches).
 struct SepRingsScratch {
     cache: SepRingZonalCache,
@@ -1195,14 +1198,14 @@ impl SepRingsScratch {
 /// Stack-allocated 2D polygon in `(λ, z)` coordinates for `Quad2D` vs `Quad2D` clipping
 /// (intersection of two convex quads has at most 8 vertices; 12-slot buffer is 200 B).
 #[derive(Clone, Copy)]
-struct Poly2D {
-    pts: [(f64, f64); 12],
-    len: usize,
+pub(crate) struct Poly2D {
+    pub(crate) pts: [(f64, f64); 12],
+    pub(crate) len: usize,
 }
 
 impl Poly2D {
     #[inline]
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             pts: [(0.0, 0.0); 12],
             len: 0,
@@ -1233,7 +1236,7 @@ impl Poly2D {
 
 /// Clip `poly` against a half-plane (`eval(p) >= 0.0` is inside) into `out` (stack-only).
 #[inline]
-fn clip_halfplane<F>(poly: &Poly2D, out: &mut Poly2D, eval: F)
+pub(crate) fn clip_halfplane<F>(poly: &Poly2D, out: &mut Poly2D, eval: F)
 where
     F: Fn((f64, f64)) -> f64,
 {
@@ -1276,14 +1279,14 @@ where
 
 /// Compact stack-allocated convex polygon with at most 4 vertices (`72 B`).
 #[derive(Clone, Copy)]
-struct Quad2D {
-    pts: [(f64, f64); 4],
-    len: u8,
+pub(crate) struct Quad2D {
+    pub(crate) pts: [(f64, f64); 4],
+    pub(crate) len: u8,
 }
 
 impl Quad2D {
     #[inline]
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             pts: [(0.0, 0.0); 4],
             len: 0,
@@ -1291,14 +1294,14 @@ impl Quad2D {
     }
 
     #[inline]
-    fn push(&mut self, p: (f64, f64)) {
+    pub(crate) fn push(&mut self, p: (f64, f64)) {
         debug_assert!((self.len as usize) < 4);
         self.pts[self.len as usize] = p;
         self.len += 1;
     }
 
     #[inline]
-    fn bbox(&self) -> (f64, f64, f64, f64) {
+    pub(crate) fn bbox(&self) -> (f64, f64, f64, f64) {
         let mut x_min = f64::INFINITY;
         let mut x_max = f64::NEG_INFINITY;
         let mut y_min = f64::INFINITY;
@@ -1354,7 +1357,7 @@ fn clip_quad_to_convex_quad_area(subject: &Quad2D, clipper: &Quad2D, clip_shift_
 }
 
 #[inline]
-fn unwrap_lon_near(mut lam: f64, center_lon: f64) -> f64 {
+pub(crate) fn unwrap_lon_near(mut lam: f64, center_lon: f64) -> f64 {
     while lam - center_lon > PI {
         lam -= TWO_PI;
     }
@@ -1376,7 +1379,7 @@ fn unwrap_lon_near(mut lam: f64, center_lon: f64) -> f64 {
 /// - On the equatorial belt (`|z| <= 2/3`), `r(s) = r_tip + sign * s` (`r = 2 N_s - 1.5 N_s z`,
 ///   `|dz| = (2/(3 N_s)) ds`) and both edges are exact linear functions `λ(s) = lam_tip ± step * s`.
 #[derive(Clone, Copy)]
-enum HealpixAnalyticHalf {
+pub(crate) enum HealpixAnalyticHalf {
     NorthCap {
         r_tip: f64,
         sign: f64,
@@ -1554,18 +1557,18 @@ impl ClippedHpHalf {
 /// Precomputed HEALPix `r`/`m` coordinates for one descending latitude band `[z_lo, z_hi]`
 /// of a `RingGridDesc`, hoisting all `sqrt()` evaluations out of the per-pixel inner loop.
 #[derive(Clone, Copy)]
-struct RingBandR {
-    r_north_hi: f64,
-    r_north_lo: f64,
-    m_south_lo: f64,
-    m_south_hi: f64,
-    r_eq_hi: f64,
-    r_eq_lo: f64,
+pub(crate) struct RingBandR {
+    pub(crate) r_north_hi: f64,
+    pub(crate) r_north_lo: f64,
+    pub(crate) m_south_lo: f64,
+    pub(crate) m_south_hi: f64,
+    pub(crate) r_eq_hi: f64,
+    pub(crate) r_eq_lo: f64,
 }
 
 impl RingBandR {
     #[inline]
-    fn from_z_band(zl: f64, zh: f64, ns_f: f64) -> Self {
+    pub(crate) fn from_z_band(zl: f64, zh: f64, ns_f: f64) -> Self {
         const TWO_THIRDS: f64 = 2.0 / 3.0;
         let r_north_hi = if zh >= 1.0 {
             0.0
@@ -1622,7 +1625,12 @@ impl RingBandR {
 
 impl HealpixAnalyticHalf {
     #[inline]
-    fn clip_s_interval(r_tip: f64, sign: f64, band_lo: f64, band_hi: f64) -> Option<(f64, f64)> {
+    pub(crate) fn clip_s_interval(
+        r_tip: f64,
+        sign: f64,
+        band_lo: f64,
+        band_hi: f64,
+    ) -> Option<(f64, f64)> {
         if sign > 0.0 {
             let v0 = r_tip.max(band_lo);
             let v1 = (r_tip + 1.0).min(band_hi);
@@ -1740,12 +1748,12 @@ impl HealpixAnalyticHalf {
 
 /// Exact analytical decomposition of one HEALPix pixel into top + bottom halves in `(λ, z)`.
 #[derive(Clone, Copy)]
-struct HealpixAnalyticPixel {
-    halves: [HealpixAnalyticHalf; 2],
-    x_min: f64,
-    x_max: f64,
-    y_min: f64,
-    y_max: f64,
+pub(crate) struct HealpixAnalyticPixel {
+    pub(crate) halves: [HealpixAnalyticHalf; 2],
+    pub(crate) x_min: f64,
+    pub(crate) x_max: f64,
+    pub(crate) y_min: f64,
+    pub(crate) y_max: f64,
 }
 
 impl HealpixAnalyticPixel {
@@ -1867,7 +1875,7 @@ impl HealpixAnalyticPixel {
     }
 
     #[inline]
-    fn from_fij(ns: usize, face: usize, ix: usize, iy: usize) -> Self {
+    pub(crate) fn from_fij(ns: usize, face: usize, ix: usize, iy: usize) -> Self {
         let f_row = face >> 2;
         let pll = HP_PLL[face] as f64;
         let jr_min = (f_row + 2) * ns - (ix + iy + 2);
@@ -1892,7 +1900,11 @@ impl HealpixAnalyticPixel {
 /// Exact general Górski `(face, ix, iy)` for 0-based ring `j` and longitude index `k_lon`,
 /// valid for ANY `nside >= 1` (power-of-2 or arbitrary/odd) with zero `sqrt` and zero `asin`.
 #[inline]
-fn healpix_ring_j_k_to_fij(hp: HealpixGridSpec, j: usize, k_lon: usize) -> (usize, usize, usize) {
+pub(crate) fn healpix_ring_j_k_to_fij(
+    hp: HealpixGridSpec,
+    j: usize,
+    k_lon: usize,
+) -> (usize, usize, usize) {
     let ns = hp.nside;
     if j + 1 < ns {
         let ir = j + 1;
@@ -1937,7 +1949,7 @@ fn healpix_ring_j_k_to_fij(hp: HealpixGridSpec, j: usize, k_lon: usize) -> (usiz
 
 /// Build convex `(λ, z)` sub-quads (1 quad for regular pixels, 2 convex pieces for pole-touching pixels)
 /// for general non-power-of-2 `Healpix <-> Healpix` polygon-vs-polygon clipping.
-fn healpix_convex_pieces_ring(hp: HealpixGridSpec, rpix: usize) -> ([Quad2D; 2], u8) {
+pub(crate) fn healpix_convex_pieces_ring(hp: HealpixGridSpec, rpix: usize) -> ([Quad2D; 2], u8) {
     let ns = hp.nside;
     let (j, k_lon, _, _) = hp.ring_pix_coords(rpix);
     let center_lon = hp.ring_lon0_rad(j) + (k_lon as f64) * hp.ring_dlon_rad(j);
@@ -1992,14 +2004,14 @@ fn healpix_convex_pieces_ring(hp: HealpixGridSpec, rpix: usize) -> ([Quad2D; 2],
 
 /// Zero-allocation cell area descriptor (`Uniform` avoids `vec![area; npix]` for equal-area HEALPix).
 #[derive(Clone, Copy)]
-enum AreaSpec<'a> {
+pub(crate) enum AreaSpec<'a> {
     Uniform(f64),
     PerCell(&'a [f64]),
 }
 
 impl AreaSpec<'_> {
     #[inline]
-    fn get(self, idx: usize) -> f64 {
+    pub(crate) fn get(self, idx: usize) -> f64 {
         match self {
             Self::Uniform(a) => a,
             Self::PerCell(s) => s[idx],
@@ -2013,7 +2025,7 @@ impl AreaSpec<'_> {
 /// - `sum_s weights[t, s] == 1.0` (`< 1e-15`, exact constant-field preservation), AND
 /// - `sum_t A_tgt[t] * weights[t, s] == A_src[s]` (`< 1e-14`, exact global integral conservation).
 #[allow(clippy::too_many_arguments)]
-fn finalize_csr_weights(
+pub(crate) fn finalize_csr_weights(
     n_src: usize,
     n_tgt: usize,
     row_ptr: &[usize],
@@ -2031,7 +2043,7 @@ fn finalize_csr_weights(
                 col_buf[c as usize] += w;
             }
             if col_buf.iter().all(|&v| v > 0.0) {
-                const MAX_ITERS: usize = 64;
+                const MAX_ITERS: usize = 4096;
                 for iter in 0..MAX_ITERS {
                     // Column scaling -> sum_t W[t, s] = A_src[s]
                     // Reuse initial `col_buf` sums on `iter == 0`; precompute `col_scale[c]`
@@ -2481,7 +2493,7 @@ fn build_general_hp_to_hp_csr(
 
 /// Convert unsorted `(tgt_idx, src_idx, area)` triplets into canonical sorted CSR, summing duplicates,
 /// consuming and freeing the temporary triplet buffer immediately upon completion.
-fn triplets_to_csr(
+pub(crate) fn triplets_to_csr(
     n_tgt: usize,
     mut triplets: Vec<(u32, u32, f64)>,
 ) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
@@ -2522,7 +2534,7 @@ fn triplets_to_csr(
 // Fast Path B Helpers: Zero-isqrt O(1)-RAM Direct HEALPix Quadtree Mapping
 // ============================================================================
 
-const HP_PLL: [isize; 12] = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];
+pub(crate) const HP_PLL: [isize; 12] = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];
 
 const HP_NEST_MASKS: [u64; 6] = [
     0x0000_0000_ffff_ffff,
@@ -2556,12 +2568,12 @@ fn hp_nest_decode_bits(n: usize) -> usize {
 }
 
 #[inline]
-fn hp_fij_to_nest(f: usize, i: usize, j: usize, k_shift: u32) -> usize {
+pub(crate) fn hp_fij_to_nest(f: usize, i: usize, j: usize, k_shift: u32) -> usize {
     (f << (2 * k_shift)) + hp_nest_encode_bits(i) + (hp_nest_encode_bits(j) << 1)
 }
 
 #[inline]
-fn hp_nest_to_fij(mut n: usize, k_shift: u32) -> (usize, usize, usize) {
+pub(crate) fn hp_nest_to_fij(mut n: usize, k_shift: u32) -> (usize, usize, usize) {
     let f = n >> (2 * k_shift);
     n &= (1_usize << (2 * k_shift)) - 1;
     let i = hp_nest_decode_bits(n);
@@ -2571,7 +2583,7 @@ fn hp_nest_to_fij(mut n: usize, k_shift: u32) -> (usize, usize, usize) {
 
 /// Exact direct `(face, ix, iy) -> Ring pixel index` for power-of-2 `hp.nside` (zero Morton decode).
 #[inline]
-fn hp_fij_to_ring(hp: HealpixGridSpec, f: usize, i: usize, j: usize) -> usize {
+pub(crate) fn hp_fij_to_ring(hp: HealpixGridSpec, f: usize, i: usize, j: usize) -> usize {
     let ns = hp.nside;
     if ns == 1 {
         return f;
@@ -2613,7 +2625,7 @@ fn hp_fij_to_ring(hp: HealpixGridSpec, f: usize, i: usize, j: usize) -> usize {
 /// Visit every pixel `(k_lon, face, ix, iy)` on 0-based ring `j_ring` of a power-of-2 HEALPix grid
 /// with zero `isqrt`, zero integer division, and zero Morton bit operations.
 #[inline]
-fn for_each_ring_pixel_fij<F>(hp: HealpixGridSpec, j_ring: usize, mut body: F)
+pub(crate) fn for_each_ring_pixel_fij<F>(hp: HealpixGridSpec, j_ring: usize, mut body: F)
 where
     F: FnMut(usize, usize, usize, usize),
 {
@@ -2676,8 +2688,12 @@ where
 }
 
 /// Apply `f(j_ring, out_ring_slice)` across all rings of `t_hp`, optionally parallelized in strips.
-fn apply_hp_target_rings<T, F>(t_hp: HealpixGridSpec, out: &mut [T], parallelize_inner: bool, f: F)
-where
+pub(crate) fn apply_hp_target_rings<T, F>(
+    t_hp: HealpixGridSpec,
+    out: &mut [T],
+    parallelize_inner: bool,
+    f: F,
+) where
     T: FullposFloat,
     F: Fn(usize, &mut [T]) + Sync,
 {
@@ -3671,7 +3687,7 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
 // ============================================================================
 
 #[derive(Debug, Clone)]
-enum QuadtreeMode {
+pub(crate) enum QuadtreeMode {
     SameNside {
         src: HealpixGridSpec,
         tgt: HealpixGridSpec,
@@ -4081,6 +4097,53 @@ impl ConservativePlan {
         }
     }
 
+    pub(crate) fn new_scratch(&self) -> ConservativePlanScratch {
+        match &self.kernel {
+            ConservativeKernel::SeparableRings { max_tgt_cols, .. } => {
+                ConservativePlanScratch(Some(SepRingsScratch::new(*max_tgt_cols)))
+            }
+            _ => ConservativePlanScratch(None),
+        }
+    }
+
+    pub(crate) fn apply_field_into_with_scratch<T: FullposFloat>(
+        &self,
+        src: &[T],
+        src_mask: Option<&[bool]>,
+        out: &mut [T],
+        missing_mode: MissingValueMode,
+        scratch: &mut ConservativePlanScratch,
+        parallelize_inner: bool,
+    ) {
+        if let ConservativeKernel::SeparableRings {
+            rows,
+            lon_tables,
+            max_tgt_cols,
+            ..
+        } = &self.kernel
+        {
+            let par_strips = parallelize_inner
+                && should_parallelize(self.n_tgt)
+                && rows.len() > CONSERVATIVE_STRIP_ROWS;
+            if !par_strips {
+                let s = scratch
+                    .0
+                    .get_or_insert_with(|| SepRingsScratch::new(*max_tgt_cols));
+                apply_separable_seq_with_scratch(
+                    rows,
+                    lon_tables,
+                    src,
+                    src_mask,
+                    out,
+                    s,
+                    missing_mode,
+                );
+                return;
+            }
+        }
+        self.apply_field_into(src, src_mask, out, missing_mode, parallelize_inner);
+    }
+
     /// Apply conservative regridding to a single field (`len == n_src`) with optional `src_mask`.
     pub fn apply_single<T: FullposFloat>(
         &self,
@@ -4391,6 +4454,7 @@ pub fn clear_conservative_caches() {
     if let Some(cache) = GLOBAL_CONSERVATIVE_CACHE.get() {
         cache.clear();
     }
+    crate::conservative_2nd::clear_conservative_2nd_caches();
 }
 
 #[cold]

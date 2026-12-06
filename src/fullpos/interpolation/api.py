@@ -46,6 +46,36 @@ if TYPE_CHECKING:
 
 _HORIZONTAL_DIM_NAMES = {"values", "latitude", "longitude"}
 
+_CONSERVATIVE_1ST_METHODS = frozenset({"conservative", "gridbox", "area_weighted"})
+_CONSERVATIVE_2ND_METHODS = frozenset(
+    {"conservative_2nd", "conservative2nd", "gridbox_2nd", "area_weighted_2nd"}
+)
+
+
+def _extract_conservative_kwargs(
+    normalized: str,
+    method: str,
+    method_kwargs: dict,
+    *,
+    caller: str,
+) -> tuple[int, str | None, object, object]:
+    order = method_kwargs.pop("order", None)
+    limiter = method_kwargs.pop("limiter", "barth_jespersen")
+    src_mask = method_kwargs.pop("src_mask", None)
+    source_mask = method_kwargs.pop("source_mask", None)
+    if method_kwargs:
+        bad = ", ".join(sorted(method_kwargs))
+        raise TypeError(
+            f"{caller}() got unexpected keyword argument(s) for method={method!r}: {bad}"
+        )
+    if normalized in _CONSERVATIVE_2ND_METHODS:
+        if order is not None and int(order) != 2:
+            raise ValueError(f"method={method!r} requires order=2, got order={order!r}")
+        resolved_order = 2
+    else:
+        resolved_order = 1 if order is None else int(order)
+    return resolved_order, limiter, src_mask, source_mask
+
 
 def regrid(
     obj,
@@ -82,7 +112,8 @@ def regrid(
         ``"linear"``/``"spectral"`` uses the native ECTRANS spectral path for Gaussian pairs.
         ``"masked"`` uses the NaN-aware surface helper for fields with bitmaps.
         Native horizontal methods ``"nearest"``, ``"bilinear"``, ``"quadratic12"``,
-        ``"cubic_qm"``, ``"weno"``, ``"average"``, ``"conservative"``, and Phase 7 MIR
+        ``"cubic_qm"``, ``"weno"``, ``"average"``, ``"conservative"``, ``"conservative_2nd"``,
+        and Phase 7 MIR
         unstructured methods ``"knn"``, ``"nearest_lsm"``, ``"voronoi"``, ``"fe"`` /
         ``"finite_element"``, and ``"restructure"`` are supported directly.
     polar_mode:
@@ -164,10 +195,10 @@ def regrid(
             f"unstructured/curvilinear source_grid does not support method={method!r}; "
             "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
         )
-    if method_kwargs:
-        bad = ", ".join(sorted(method_kwargs))
-        raise TypeError(f"regrid() got unexpected keyword argument(s) for method={method!r}: {bad}")
-    if normalized_top in {"conservative", "gridbox", "area_weighted"}:
+    if normalized_top in _CONSERVATIVE_1ST_METHODS or normalized_top in _CONSERVATIVE_2ND_METHODS:
+        resolved_order, limiter, src_mask, source_mask = _extract_conservative_kwargs(
+            normalized_top, method, method_kwargs, caller="regrid"
+        )
         policy = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
             missing_policy=missing_policy,
@@ -177,11 +208,18 @@ def regrid(
             obj,
             source_grid=source_grid,
             target_grid=target_grid,
+            order=resolved_order,
+            limiter=limiter,
+            src_mask=src_mask,
+            source_mask=source_mask,
             missing_policy=policy,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
         )
+    if method_kwargs:
+        bad = ", ".join(sorted(method_kwargs))
+        raise TypeError(f"regrid() got unexpected keyword argument(s) for method={method!r}: {bad}")
     src_is_hp = source_grid is not None and is_healpix_grid(source_grid)
     if not src_is_hp and source_grid is None and is_xarray(obj):
         try:
@@ -468,13 +506,10 @@ def regrid_values(
             f"unstructured/curvilinear source_grid does not support method={method!r}; "
             "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
         )
-    if normalized in {"conservative", "gridbox", "area_weighted"}:
-        src_mask = method_kwargs.pop("src_mask", None)
-        if method_kwargs:
-            bad = ", ".join(sorted(method_kwargs))
-            raise TypeError(
-                f"regrid_values() got unexpected keyword argument(s) for method={method!r}: {bad}"
-            )
+    if normalized in _CONSERVATIVE_1ST_METHODS or normalized in _CONSERVATIVE_2ND_METHODS:
+        resolved_order, limiter, src_mask, source_mask = _extract_conservative_kwargs(
+            normalized, method, method_kwargs, caller="regrid_values"
+        )
         policy = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
             missing_policy=missing_policy,
@@ -484,7 +519,10 @@ def regrid_values(
             values,
             source_grid=source_grid,
             target_grid=target_grid,
+            order=resolved_order,
+            limiter=limiter,
             src_mask=src_mask,
+            source_mask=source_mask,
             missing_policy=policy,
             axis=axis,
         )
