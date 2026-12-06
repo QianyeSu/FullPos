@@ -1,0 +1,415 @@
+"""Comprehensive tests for OpenIFS weather diagnostics (Issue #24):
+- diagnose_freezing_level (FPZ0)
+- diagnose_wind_gust (FPGUST / FG10)
+- diagnose_precipitation_type (PTYPE / WMO 4.201)
+- diagnose_cloud_base (cloud base, BKN ceiling, LCL fallback)
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from fullpos import (
+    diagnose_cloud_base,
+    diagnose_freezing_level,
+    diagnose_precipitation_type,
+    diagnose_wind_gust,
+)
+
+_RD = 287.0596736665907
+_RG = 9.80665
+
+
+def _make_hybrid_l20(p_top: float = 1000.0) -> tuple[np.ndarray, np.ndarray]:
+    nlev = 20
+    eta = np.linspace(0.0, 1.0, nlev + 1)
+    bk = np.maximum(0.0, (eta - 0.2) / 0.8) ** 1.5
+    ak = p_top * (1.0 - bk) + 100000.0 * (eta - bk) * (eta > 0.0)
+    ak[0] = p_top
+    ak[-1] = 0.0
+    bk[0] = 0.0
+    bk[-1] = 1.0
+    return ak, bk
+
+
+def test_pep562_lazy_import_and_exports() -> None:
+    """``import fullpos`` must remain lazy and expose all 4 weather diagnostics."""
+    repo_src = Path(__file__).resolve().parents[1] / "src"
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    code = """
+import sys
+import fullpos
+
+blocked = sorted(
+    {"numpy", "xarray", "pandas", "gribx", "fullpos._fullpos_rs", "fullpos._vertical.weather"}
+    & set(sys.modules)
+)
+assert not blocked, f"unexpected eager imports: {blocked}"
+syms = (
+    "diagnose_freezing_level",
+    "diagnose_wind_gust",
+    "diagnose_precipitation_type",
+    "diagnose_cloud_base",
+)
+for sym in syms:
+    assert sym in fullpos.__all__
+    assert sym in fullpos.vertical.__all__
+    assert getattr(fullpos, sym) is getattr(fullpos.vertical, sym)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_freezing_level_analytical_hydrostatic_and_pressure_modes() -> None:
+    """Verify FPZ0 against analytical hydrostatic lapse-rate atmosphere on hybrid & pressure levels."""
+    gamma = 0.0065  # K m-1
+    t_sfc = 292.65  # +19.5 C -> 0 C exactly at 3000 m AGL
+    z_sfc = np.array([0.0, 500.0], dtype=np.float64)
+    p_sfc = np.array([101325.0, 95500.0], dtype=np.float64)
+
+    # 1) Pressure levels (top-to-bottom and reversed bottom-to-top)
+    z_grid = np.linspace(8000.0, 0.0, 41)  # 200 m spacing
+    t_1d = t_sfc - gamma * z_grid
+    p_1d = 101325.0 * (t_1d / t_sfc) ** (_RG / (_RD * gamma))
+
+    t_2d = np.stack([t_1d, t_1d], axis=0)  # (ncol=2, nlev=41)
+    gh_2d = np.stack([z_grid + z_sfc[0], z_grid + z_sfc[1]], axis=0)
+    res_p = diagnose_freezing_level(
+        t_2d,
+        pressure=p_1d,
+        geopotential_height=gh_2d,
+        z_sfc=z_sfc,
+        axis=-1,
+    )
+    expected_z_agl = (t_sfc - 273.15) / gamma  # 3000.0 m
+    expected_p = 101325.0 * (273.15 / t_sfc) ** (_RG / (_RD * gamma))
+    np.testing.assert_allclose(res_p["height_above_orography"], expected_z_agl, atol=1.0e-9)
+    np.testing.assert_allclose(res_p["height"], z_sfc + expected_z_agl, atol=1.0e-9)
+    np.testing.assert_allclose(res_p["pressure"], expected_p, rtol=1.0e-4)
+
+    # Reversed vertical pressure axis (bottom-to-top) + reconstructed hydrostatic height
+    res_rev = diagnose_freezing_level(
+        t_2d[:, ::-1],
+        pressure=p_1d[::-1],
+        z_sfc=z_sfc,
+        axis=-1,
+    )
+    np.testing.assert_allclose(res_rev["height_above_orography"], expected_z_agl, atol=1.5)
+    np.testing.assert_allclose(res_rev["pressure"], expected_p, rtol=1.0e-4)
+
+    # 2) Hybrid model levels with GPGEO hydrostatic height & f32 parity
+    ak, bk = _make_hybrid_l20()
+    p_half = ak[:, None] + bk[:, None] * p_sfc[None, :]
+    p_full = 0.5 * (p_half[:-1] + p_half[1:])  # (nlev, ncol)
+    t_hyb = t_sfc * (p_full / p_sfc[None, :]) ** (_RD * gamma / _RG)  # (nlev, ncol)
+    q_hyb = np.zeros_like(t_hyb)
+
+    res_h64 = diagnose_freezing_level(
+        t_hyb,
+        ak=ak,
+        bk=bk,
+        surface_pressure=p_sfc,
+        specific_humidity=q_hyb,
+        z_sfc=z_sfc,
+        axis=0,
+    )
+    res_h32 = diagnose_freezing_level(
+        t_hyb.astype(np.float32),
+        ak=ak,
+        bk=bk,
+        surface_pressure=p_sfc.astype(np.float32),
+        z_sfc=z_sfc.astype(np.float32),
+        axis=0,
+    )
+    assert res_h32["height"].dtype == np.float32
+    np.testing.assert_allclose(res_h64["height_above_orography"], expected_z_agl, atol=15.0)
+    np.testing.assert_allclose(res_h32["height"], res_h64["height"], rtol=1.0e-5)
+
+
+def test_freezing_level_inversions_subfreezing_and_nan_masking() -> None:
+    """Verify FPZ0 multiple-inversion modes, subfreezing clamping, and NaN masking."""
+    # Profile with elevated warm nose:
+    # z = [4000, 3000, 2000, 1000, 0] m
+    # T = [-10,  -4,   +3,   -2,  +5] C
+    z = np.array([4000.0, 3000.0, 2000.0, 1000.0, 0.0], dtype=np.float64)
+    p = np.array([61600.0, 70100.0, 79500.0, 89900.0, 101325.0], dtype=np.float64)
+    t_inv = 273.15 + np.array([-10.0, -4.0, 3.0, -2.0, 5.0], dtype=np.float64)
+    t_sub = 273.15 + np.array([-15.0, -10.0, -6.0, -3.0, -1.0], dtype=np.float64)
+    t_warm_nose_cold_sfc = 273.15 + np.array([-10.0, -4.0, 3.0, -2.0, -1.0], dtype=np.float64)
+    t_nan = np.full_like(t_inv, np.nan)
+
+    # Shape (2, 5, 2) with vertical axis=1 (arbitrary strided layout!)
+    t_3d = np.zeros((2, 5, 2), dtype=np.float64)
+    t_3d[0, :, 0] = t_inv
+    t_3d[0, :, 1] = t_sub
+    t_3d[1, :, 0] = t_warm_nose_cold_sfc
+    t_3d[1, :, 1] = t_nan
+
+    z_3d = np.broadcast_to(z[None, :, None], t_3d.shape).copy()
+
+    res_hi = diagnose_freezing_level(
+        t_3d, pressure=p, geopotential_height=z_3d, axis=1, crossing_mode="highest", subfreezing_mode="nan"
+    )
+    # Highest crossing in [3000 (-4), 2000 (+3)] -> 2000 + (3/7)*1000 = 2428.5714 m
+    assert res_hi["height"].shape == (2, 2)
+    np.testing.assert_allclose(res_hi["height"][0, 0], 2000.0 + 3000.0 / 7.0, atol=1.0e-9)
+    assert np.isnan(res_hi["height"][0, 1])
+    np.testing.assert_allclose(res_hi["height"][1, 0], 2000.0 + 3000.0 / 7.0, atol=1.0e-9)
+    assert np.isnan(res_hi["height"][1, 1])
+
+    res_lo = diagnose_freezing_level(
+        t_3d, pressure=p, geopotential_height=z_3d, axis=1, crossing_mode="lowest", subfreezing_mode="surface"
+    )
+    # Lowest crossing in [1000 (-2), 0 (+5)] -> 0 + (5/7)*1000 = 714.2857 m
+    np.testing.assert_allclose(res_lo["height"][0, 0], 5000.0 / 7.0, atol=1.0e-9)
+    # Entirely subfreezing clamps to surface (0 m, 101325 Pa)
+    np.testing.assert_allclose(res_lo["height"][0, 1], 0.0)
+    np.testing.assert_allclose(res_lo["pressure"][0, 1], 101325.0)
+    assert np.isnan(res_lo["height"][1, 1])
+
+    res_sz = diagnose_freezing_level(
+        t_3d, pressure=p, geopotential_height=z_3d, axis=1, crossing_mode="surface_zero"
+    )
+    # Warm surface falls back to lowest crossing; subfreezing surface immediately returns 0 m
+    np.testing.assert_allclose(res_sz["height"][0, 0], 5000.0 / 7.0, atol=1.0e-9)
+    np.testing.assert_allclose(res_sz["height"][1, 0], 0.0)
+    np.testing.assert_allclose(res_sz["pressure"][1, 0], 101325.0)
+
+
+def test_wind_gust_monotonic_stability_and_convective_shear() -> None:
+    """Verify FPGUST monotonic scaling, stability effects, convective shear boost, and gust >= |u10|."""
+    u10 = np.array([0.0, 5.0, 12.0, 20.0, np.nan], dtype=np.float64)
+    v10 = np.array([0.0, 0.0, 5.0, -15.0, 3.0], dtype=np.float64)
+    spd10 = np.hypot(u10, v10)
+
+    g_neutral = diagnose_wind_gust(u10, v10)
+    assert np.isnan(g_neutral[-1])
+    assert np.all(g_neutral[:-1] >= spd10[:-1])
+    # Strictly increasing with wind speed
+    assert np.all(np.diff(g_neutral[:-1]) > 0.0)
+    # Calm wind has zero turbulent gust
+    np.testing.assert_allclose(g_neutral[0], 0.0)
+
+    # Unstable boundary layer (L < 0) enhances gust over neutral (with explicit u_star)
+    ustar = np.full_like(u10, 0.6)
+    g_ust_neutral = diagnose_wind_gust(u10, v10, u_star=ustar)
+    g_unstable = diagnose_wind_gust(u10, v10, u_star=ustar, obukhov_length=np.full_like(u10, -25.0))
+    g_stable = diagnose_wind_gust(u10, v10, u_star=ustar, obukhov_length=np.full_like(u10, 50.0))
+    assert np.all(g_unstable[:-1] > g_ust_neutral[:-1])
+    np.testing.assert_allclose(g_stable[:-1], g_ust_neutral[:-1])
+
+    # Thermal t2m/t_skin proxy: t_skin > t2m enhances gust vs t_skin < t2m
+    g_warm_sfc = diagnose_wind_gust(
+        u10, v10, t2m=np.full_like(u10, 290.0), t_skin=np.full_like(u10, 296.0)
+    )
+    g_cool_sfc = diagnose_wind_gust(
+        u10, v10, t2m=np.full_like(u10, 290.0), t_skin=np.full_like(u10, 284.0)
+    )
+    assert np.all(g_warm_sfc[1:-1] > g_cool_sfc[1:-1])
+
+    # Deep-convective downdraft gust boost gated by convective_precip
+    u850 = np.full_like(u10, 25.0)
+    u950 = np.full_like(u10, 10.0)
+    cp = np.array([0.0, 0.0, 1.0e-3, 1.0e-3, 0.0], dtype=np.float64)
+    g_conv = diagnose_wind_gust(
+        u10, v10, u_star=ustar, u850=u850, u950=u950, convective_precip=cp
+    )
+    np.testing.assert_allclose(g_conv[1], g_ust_neutral[1])  # dry -> no boost
+    np.testing.assert_allclose(g_conv[2] - g_ust_neutral[2], 0.6 * 15.0)  # wet -> +0.6*(25-10)
+
+    # Native float32 preservation
+    g32 = diagnose_wind_gust(u10[:-1].astype(np.float32), v10[:-1].astype(np.float32))
+    assert g32.dtype == np.float32
+    np.testing.assert_allclose(g32, g_neutral[:-1], rtol=1.0e-5)
+
+
+def test_precipitation_type_all_wmo_regimes_and_wet_bulb() -> None:
+    """Verify PTYPE WMO 4.201 classification across rain, snow, wet snow, sleet, freezing rain, ice pellets."""
+    p = np.array([50000.0, 70000.0, 75000.0, 85000.0, 92500.0, 100000.0], dtype=np.float64)
+
+    # 1) Rain (warm lower column)
+    t_rain = 273.15 + np.array([-15.0, 1.0, 4.0, 8.0, 11.0, 14.0])
+    # 2) Freezing rain (classic elevated warm nose +4/+2 C over shallow -2 C surface layer)
+    t_fzra = 273.15 + np.array([-15.0, -1.0, 2.5, 4.0, -2.5, -2.0])
+    # 3) Snow (sub-freezing throughout)
+    t_snow = 273.15 + np.array([-25.0, -12.0, -9.0, -6.0, -4.0, -2.0])
+    # 4) Wet snow (marginal +0.7 C near surface)
+    t_wsnow = 273.15 + np.array([-20.0, -10.0, -7.0, -4.0, -1.0, 0.7])
+    # 5) Mixture rain & snow / sleet (moderate melting energy PA ~ 10 J kg-1)
+    t_sleet = 273.15 + np.array([-18.0, -8.0, -5.0, -2.0, -1.0, 1.6])
+    # 6) Ice pellets (warm nose +2.5 C over deep frigid -9 C surface dome)
+    t_ipel = 273.15 + np.array([-16.0, -2.0, 2.5, -6.0, -9.0, -8.5])
+    # 7) Dry column (precip = 0)
+    t_dry = t_rain.copy()
+
+    t_all = np.stack([t_rain, t_fzra, t_snow, t_wsnow, t_sleet, t_ipel, t_dry], axis=0)
+    precip = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0], dtype=np.float64)
+
+    ptype = diagnose_precipitation_type(t_all, pressure=p, precip=precip, axis=-1)
+    assert ptype.dtype == np.int32
+    np.testing.assert_array_equal(ptype, [1, 3, 5, 6, 7, 8, 0])
+
+    # Wet-bulb evaporative cooling: T = +1.6 C with very dry air (q = 1e-4 kg/kg -> Tw < 0 C) -> snow (5)
+    t_evap = 273.15 + np.array([-18.0, -10.0, -6.0, -3.0, -1.0, 1.6])
+    q_dry = np.full_like(t_evap, 1.0e-4)
+    ptype_tw = diagnose_precipitation_type(
+        t_evap, pressure=p, specific_humidity=q_dry, use_wet_bulb=True, axis=0
+    )
+    ptype_drybulb = diagnose_precipitation_type(
+        t_evap, pressure=p, specific_humidity=q_dry, use_wet_bulb=False, axis=0
+    )
+    assert int(ptype_tw) == 5
+    assert int(ptype_drybulb) == 7
+
+
+def test_cloud_base_ceiling_and_lcl_fallback() -> None:
+    """Verify cloud base (0.01), BKN ceiling (> 0.5), clear-sky NaN, and LCL fallback."""
+    z = np.array([5000.0, 3000.0, 1500.0, 800.0, 200.0], dtype=np.float64)
+    p = np.array([54000.0, 70000.0, 84500.0, 92000.0, 99000.0], dtype=np.float64)
+    z_sfc = np.array([100.0, 100.0, 100.0, 100.0], dtype=np.float64)
+
+    # Col 0: SCT at 800 m (0.50 -> base, NOT ceiling since 0.50 <= 0.5), BKN at 3000 m (0.70 -> ceiling)
+    # Col 1: OVC at 1500 m (0.85 -> both base and ceiling)
+    # Col 2: Clear sky (all 0.0 -> NaN by default, or LCL when lcl_fallback=True)
+    # Col 3: Masked NaN
+    cc = np.array(
+        [
+            [0.0, 0.70, 0.20, 0.50, 0.0],
+            [0.0, 0.0, 0.85, 0.005, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [np.nan, np.nan, np.nan, np.nan, np.nan],
+        ],
+        dtype=np.float64,
+    )
+
+    out = diagnose_cloud_base(cc, height=z, z_sfc=z_sfc, axis=-1)
+    np.testing.assert_allclose(out["cloud_base"][:2], [800.0, 1500.0])
+    np.testing.assert_allclose(out["cloud_base_above_orography"][:2], [700.0, 1400.0])
+    np.testing.assert_allclose(out["ceiling"][:2], [3000.0, 1500.0])
+    assert np.isnan(out["cloud_base"][2])
+    assert np.isnan(out["ceiling"][2])
+    assert np.isnan(out["cloud_base"][3])
+
+    # LCL fallback when thermodynamic profile is provided
+    t = np.broadcast_to(np.array([255.0, 270.0, 282.0, 288.0, 293.0]), cc.shape).copy()
+    q = np.broadcast_to(np.array([1.0e-3, 3.0e-3, 6.0e-3, 8.0e-3, 1.0e-2]), cc.shape).copy()
+    out_lcl = diagnose_cloud_base(
+        cc,
+        pressure=p,
+        height=z,
+        temperature=t,
+        specific_humidity=q,
+        z_sfc=z_sfc,
+        lcl_fallback=True,
+        axis=-1,
+    )
+    assert np.isfinite(out_lcl["cloud_base"][2])
+    assert out_lcl["cloud_base"][2] > z[-1]
+    assert np.isnan(out_lcl["ceiling"][2])
+
+    with pytest.raises(ValueError, match="lcl_fallback=True requires"):
+        diagnose_cloud_base(cc, height=z, lcl_fallback=True, axis=-1)
+
+
+def test_xarray_dataset_metadata_curvilinear_coords_and_grid_mapping() -> None:
+    """Verify xarray DataArray & Dataset preserve CF attrs, 2D coords, grid_mapping, and history."""
+    xr = pytest.importorskip("xarray")
+
+    ny, nx, nz = 3, 4, 5
+    lat2d = np.linspace(40.0, 50.0, ny * nx).reshape(ny, nx)
+    lon2d = np.linspace(-5.0, 5.0, ny * nx).reshape(ny, nx)
+    p = np.array([50000.0, 70000.0, 85000.0, 92500.0, 100000.0], dtype=np.float64)
+    z = np.broadcast_to(np.array([5500.0, 3000.0, 1500.0, 750.0, 100.0])[:, None, None], (nz, ny, nx))
+    t = np.broadcast_to((273.15 + np.array([-20.0, -5.0, 4.0, 9.0, 14.0]))[:, None, None], (nz, ny, nx))
+    cc = np.zeros((nz, ny, nx), dtype=np.float64)
+    cc[2, :, :] = 0.25
+    cc[1, :, :] = 0.75
+
+    crs_var = xr.DataArray(np.int32(0), attrs={"grid_mapping_name": "lambert_conformal_conic"})
+    ds = xr.Dataset(
+        data_vars={
+            "t": (("pressure", "y", "x"), t, {"units": "K", "grid_mapping": "crs"}),
+            "gh": (("pressure", "y", "x"), z, {"units": "m", "grid_mapping": "crs"}),
+            "cc": (("pressure", "y", "x"), cc, {"units": "1", "grid_mapping": "crs"}),
+            "u10": (("y", "x"), np.full((ny, nx), 8.0), {"units": "m s-1", "grid_mapping": "crs"}),
+            "v10": (("y", "x"), np.full((ny, nx), 6.0), {"units": "m s-1", "grid_mapping": "crs"}),
+            "crs": crs_var,
+        },
+        coords={
+            "pressure": ("pressure", p / 100.0, {"units": "hPa"}),
+            "lat": (("y", "x"), lat2d),
+            "lon": (("y", "x"), lon2d),
+        },
+        attrs={"history": "synthetic"},
+    )
+
+    fz = diagnose_freezing_level(ds)
+    assert isinstance(fz, xr.Dataset)
+    assert fz["height"].dims == ("y", "x")
+    assert fz["height"].attrs["standard_name"] == "freezing_level_altitude"
+    assert fz["height"].attrs["units"] == "m"
+    assert fz["pressure"].attrs["units"] == "Pa"
+    assert fz["height"].attrs["grid_mapping"] == "crs"
+    assert "crs" in fz.data_vars
+    assert "lat" in fz.coords and fz.coords["lat"].dims == ("y", "x")
+    assert "diagnose_freezing_level" in fz.attrs["history"]
+
+    gust = diagnose_wind_gust(ds)
+    assert isinstance(gust, xr.DataArray)
+    assert gust.attrs["standard_name"] == "wind_speed_of_gust"
+    assert gust.attrs["units"] == "m s-1"
+    assert gust.attrs["grid_mapping"] == "crs"
+    assert np.all(gust.values > 10.0)
+
+    pt = diagnose_precipitation_type(ds)
+    assert isinstance(pt, xr.DataArray)
+    assert pt.dtype == np.int32
+    assert pt.attrs["standard_name"] == "precipitation_type"
+    assert np.all(pt.values == 1)
+
+    cb = diagnose_cloud_base(ds)
+    assert isinstance(cb, xr.Dataset)
+    assert cb["cloud_base"].attrs["standard_name"] == "cloud_base_altitude"
+    assert cb["ceiling"].attrs["standard_name"] == "cloud_ceiling_altitude"
+    np.testing.assert_allclose(cb["cloud_base"].values, 1500.0)
+    np.testing.assert_allclose(cb["ceiling"].values, 3000.0)
+
+
+def test_bottom_to_top_terrain_masked_nan_endpoints() -> None:
+    """Ensure reversed bottom-to-top pressure/height columns with surface NaNs detect orientation."""
+    p = np.array([np.nan, 92500.0, 85000.0, 70000.0, 50000.0], dtype=np.float64)
+    z = np.array([np.nan, 750.0, 1500.0, 3000.0, 5500.0], dtype=np.float64)
+    t_rain = np.array([np.nan, 285.15, 279.15, 269.15, 255.15], dtype=np.float64)
+    cc = np.array([np.nan, 0.0, 0.2, 0.8, 0.0], dtype=np.float64)
+    t_inv = np.array([np.nan, 278.15, 271.15, 276.15, 266.15], dtype=np.float64)
+
+    pt = diagnose_precipitation_type(t_rain, pressure=p, axis=0)
+    assert int(pt) == 1
+
+    cb = diagnose_cloud_base(cc, pressure=p, height=z, axis=0)
+    np.testing.assert_allclose(cb["cloud_base"], 1500.0)
+    np.testing.assert_allclose(cb["ceiling"], 3000.0)
+
+    fz_hi = diagnose_freezing_level(
+        t_inv, pressure=p, geopotential_height=z, crossing_mode="highest", axis=0
+    )
+    fz_lo = diagnose_freezing_level(
+        t_inv, pressure=p, geopotential_height=z, crossing_mode="lowest", axis=0
+    )
+    np.testing.assert_allclose(fz_hi["height"], 3750.0)
+    np.testing.assert_allclose(fz_lo["height"], 750.0 + 3750.0 / 7.0)

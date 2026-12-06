@@ -62,3 +62,11 @@ pub use ocean::{
     ocean_vertical_interp_sigma_strided, IsopycnalInversionMode, OceanDepthMethod, OceanEos,
     OceanExtrapolateMode, StridedLayout, SurfaceLayout,
 };
+
+pub mod weather;
+pub use weather::{
+    diagnose_cloud_base_hybrid, diagnose_cloud_base_pressure, diagnose_freezing_level_hybrid,
+    diagnose_freezing_level_pressure, diagnose_precipitation_type_hybrid,
+    diagnose_precipitation_type_pressure, diagnose_wind_gust, CloudBaseResult,
+    FreezingCrossingMode, FreezingLevelResult, SubfreezingMode,
+};
