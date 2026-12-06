@@ -9,6 +9,21 @@ Standalone Pure-Rust Backend (v0.2.0a0)
 **zero** external Fortran, C, FIAT, ``ecTrans``, OpenBLAS, MSYS2, or
 ``skyborn-*`` runtime libraries on Linux, macOS, or Windows.
 
+Prebuilt Binary Wheels
+----------------------
+
+Install directly from PyPI with ``pip`` (no Rust toolchain required):
+
+.. code-block:: bash
+
+   python -m pip install fullpos
+
+Prebuilt standalone binary wheels cover **Python 3.10–3.15** across:
+
+* **Linux**: ``manylinux2014_x86_64`` and ``manylinux2014_aarch64`` (ARM64; ``glibc >= 2.17``)
+* **macOS 11+**: ``arm64`` (Apple Silicon) and ``x86_64``
+* **Windows**: ``x86_64`` (``win_amd64``)
+
 Standard Install from Source
 ----------------------------
 
@@ -47,8 +62,9 @@ For pure-Rust GRIB1/GRIB2 reading and writing, install ``gribx>=0.5.0`` alongsid
 HPC / CentOS 7 (glibc 2.17) Compute-Node Build
 ----------------------------------------------
 
-Prebuilt Linux CI wheels target ``manylinux2014`` (glibc 2.17 / CentOS 7
-compatible). For air-gapped or institutional HPC clusters:
+Prebuilt Linux CI wheels target ``manylinux2014`` (``manylinux2014_x86_64`` and
+``manylinux2014_aarch64``, glibc 2.17 / CentOS 7 compatible). For air-gapped or
+institutional HPC clusters:
 
 1. Vendor Rust crate dependencies locally (``cargo vendor``) and transfer the
    source tree plus vendor bundle to your compute workspace.

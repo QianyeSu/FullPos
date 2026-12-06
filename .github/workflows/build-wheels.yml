@@ -176,6 +176,119 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  build_linux_aarch64:
+    name: Build Linux wheels (manylinux2014 aarch64)
+    needs: preflight
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build wheels in manylinux2014_aarch64 container (CentOS 7 / glibc 2.17)
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="quay.io/pypa/manylinux2014_aarch64:latest"
+          for attempt in 1 2 3; do
+            if docker pull "$IMAGE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          docker run --rm \
+            -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
+            -e CARGO_TARGET_DIR="/tmp/cargo-target" \
+            -e CARGO_TERM_COLOR="always" \
+            -v "$PWD:/io" \
+            -w /io \
+            "$IMAGE" \
+            bash -euxo pipefail -c '
+              curl --tlsv1.2 -sSf --retry 5 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+              rustc --version
+              cargo --version
+              /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
+              /opt/python/cp312-cp312/bin/maturin --version
+              if [ "$FULL_MATRIX" = "true" ]; then
+                TAGS="cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
+              else
+                TAGS="cp312-cp312"
+              fi
+              INTERPS=()
+              for tag in $TAGS; do
+                py="/opt/python/${tag}/bin/python"
+                if [ -x "$py" ]; then
+                  INTERPS+=("$py")
+                elif [ "$tag" = "cp312-cp312" ]; then
+                  echo "Missing required interpreter $py" >&2
+                  ls -la /opt/python >&2
+                  exit 1
+                else
+                  echo "Skipping unavailable container ABI: $tag" >&2
+                fi
+              done
+              test "${#INTERPS[@]}" -gt 0
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              chmod -R a+rX dist
+            '
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test Linux aarch64 wheel, real kernel call & zero external Fortran/BLAS linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh dist/*.whl
+          python -m venv "$RUNNER_TEMP/verify-venv"
+          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
+          WHL=$(find dist -name 'fullpos-*-cp312-*manylinux*aarch64*.whl' | head -n 1)
+          test -n "$WHL"
+          echo "Testing $WHL ($(stat -c%s "$WHL") bytes)"
+          "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          "$RUNNER_TEMP/verify-venv/bin/python" -B - <<'PY'
+          import pathlib, platform, re, subprocess
+          import numpy as np
+          import fullpos
+          import fullpos._fullpos_rs as rs
+
+          arch = platform.machine()
+          assert arch == "aarch64", f"Expected native aarch64 runner, got {arch!r}"
+          info = rs.backend_info()
+          print("arch:", arch, "version:", fullpos.__version__, "backend_info:", info)
+          assert info["backend"] == "rust" and info["standalone"] is True, info
+
+          lats = fullpos.grid_latitudes("N32")
+          assert len(lats) == 64 and abs(float(lats[0]) + float(lats[-1])) < 1e-12
+          lats_rs = rs.gaussian_latitudes_ecmwf(32)
+          assert len(lats_rs) == 32 and abs(float(lats_rs[0]) + float(lats_rs[-1])) < 1e-12
+          out = fullpos.regrid_values(np.ones((32, 64), dtype=np.float64), source_grid="F16", target_grid="O16")
+          assert np.allclose(out, 1.0, atol=1e-12)
+
+          so_path = pathlib.Path(rs.__file__)
+          ldd_out = subprocess.check_output(["ldd", str(so_path)], text=True)
+          print(ldd_out)
+          for line in ldd_out.splitlines():
+              for forbidden in ("libgfortran", "libopenblas", "libtrans", "libfiat"):
+                  assert not re.search(rf"(^|[\s/]){re.escape(forbidden)}", line), (
+                      f"unexpected runtime dependency {forbidden!r} in: {line}"
+                  )
+          print("LINUX_AARCH64_WHEEL_SMOKE_OK")
+          PY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-linux-aarch64
+          path: dist/*.whl
+          retention-days: 14
+          if-no-files-found: error
+
   build_macos:
     name: Build macOS wheels (${{ matrix.target }})
     needs: preflight
@@ -415,7 +528,7 @@ jobs:
   publish:
     name: Verify binary-only wheels, create GitHub Release & publish to PyPI
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
-    needs: [preflight, build_linux, build_macos, build_windows]
+    needs: [preflight, build_linux, build_linux_aarch64, build_macos, build_windows]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -448,6 +561,7 @@ jobs:
           names = [p.name for p in files]
           required_globs = [
               "*manylinux2014_x86_64*.whl",
+              "*manylinux2014_aarch64*.whl",
               "*macosx_*_arm64.whl",
               "*macosx_*_x86_64.whl",
               "*win_amd64.whl",
