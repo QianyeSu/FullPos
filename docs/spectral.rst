@@ -162,3 +162,43 @@ ECMWF MIR Spectral Filters & Kinetic Energy Spectrum
    # 3. Rotational/divergent 2D wavenumber kinetic energy spectrum
    ke = kinetic_energy_spectrum(u, v, grid="O320", ntrunc=319)
    # ke["wavenumber"], ke["total"], ke["rotational"], ke["divergent"]
+
+Limited-Area Model (LAM) Bi-Periodic Extension Zone (``E-zone``, ``FPGELZ0``)
+-----------------------------------------------------------------------------
+
+Non-periodic regional fields defined on a physical ``C+I`` (Central +
+Intermediate) grid can be smoothly bi-periodicized onto a ``C+I+E`` domain via
+Pure-Rust OpenIFS/ALADIN/HARMONIE ``FPGELZ0`` / ``EBI_GRID`` / ``EBOYD``
+extension builders prior to 2D Bi-Fourier spectral transforms
+(:class:`fullpos.spectral.LamSpectralTransform`):
+
+* **``lam_extend_ezone``**: extends ``(..., ny, nx)`` NumPy arrays or
+  ``xarray.DataArray`` objects using Boyd (2005) ``C^inf`` error-function
+  (``method="boyd"``) or hyperbolic-tangent (``method="boyd_tanh"``) windowing,
+  authentic OpenIFS ``FPGELZ0`` ``C^1`` cubic Hermite spline
+  (``method="spline"``), or Davies (1976) cosine-bell blending
+  (``method="cosine"`` / ``"davies"``). Preserves the physical ``C+I`` interior
+  bit-for-bit (``max_abs == 0.0``) and optionally selects even ``2^a 3^b 5^c``
+  FFT-friendly ``C+I+E`` dimensions automatically (:func:`lam_next_fft_size`).
+* **``lam_crop_ci_domain``**: Rayon-parallel inverse crop restoring the
+  physical ``C+I`` subdomain (reading ``fullpos_ezone_*`` attributes
+  automatically on ``xarray.DataArray`` inputs).
+* **``LamSpectralTransform.with_ezone``**: constructs a ``C+I+E`` Bi-Fourier
+  transform directly from a ``C+I`` grid with end-to-end non-periodic
+  ``filter_ci``, ``derivatives_ci``, and ``vordiv_ci`` helpers.
+
+.. code-block:: python
+
+   from fullpos import LamSpectralTransform, lam_crop_ci_domain, lam_extend_ezone
+
+   # Direct extend -> filter -> crop workflow (auto FFT-friendly C+I+E size)
+   ext = lam_extend_ezone(field_ci, method="boyd")
+   ci_again = lam_crop_ci_domain(ext, field_ci.shape[-2:])  # zero-arg for xarray
+
+   # End-to-end non-periodic regional filtering, derivatives & vorticity/divergence
+   lam = LamSpectralTransform.with_ezone(
+       nx_ci=256, ny_ci=256, dx=2500.0, dy=2500.0, method="boyd"
+   )
+   smooth_ci = lam.filter_ci(field_ci, kind="gaussian", cutoff=0.75)
+   df_dx, df_dy = lam.derivatives_ci(field_ci)
+   vor_ci, div_ci = lam.vordiv_ci(u_ci, v_ci)

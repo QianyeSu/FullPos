@@ -11,6 +11,7 @@
 //! - [`healpix`]: HEALPix (`RING` and `NESTED`) spherical harmonic synthesis, `VDTUV` wind synthesis, and iterative fit.
 //! - [`helmholtz`]: `FPUV2KP`, Helmholtz decomposition, stretched map-factor scaling, and `SPECNORM` / `FPSPNORMS`.
 //! - [`lam`]: Biperiodic 2D LAM spectral engine (`EDIR_TRANS`, `EINV_TRANS`, `ESPNSDE`, `EUVTVD`, `EVDTUV`).
+//! - [`lam_ezone`]: Biperiodic LAM extension zone (`E-zone`, `FPGELZ0` / `EBI_GRID` / Boyd & Davies blending).
 //! - [`engine`]: [`SpectralPlan`], [`SpectralPlanCache`], and typed `f32`/`f64` entry points.
 
 pub mod engine;
@@ -21,6 +22,7 @@ pub mod geometry;
 pub mod healpix;
 pub mod helmholtz;
 pub mod lam;
+pub mod lam_ezone;
 pub mod legendre;
 
 pub use engine::{
@@ -59,5 +61,10 @@ pub use lam::{
     lam_synthesis, lam_uv_to_vordiv, lam_vordiv_to_uv, LamFilterKind, LamSpectralGeometry,
     LamSpectralNorms, LamSpectralPlan, LamSpectralPlanCache, LamSpectralPlanKey, LamVorDivSpectral,
     DEFAULT_MAX_CACHED_LAM_PLANS,
+};
+pub use lam_ezone::{
+    auto_ezone_total_dim, is_fft_smooth, lam_crop_ci_domain, lam_crop_ci_domain_into,
+    lam_extend_ezone, lam_extend_ezone_into, next_fft_smooth, EzoneMethod, LamEzoneGeometry,
+    LamEzonePlan, DEFAULT_BOYD_SCALE, DEFAULT_MIN_EZONE_WIDTH,
 };
 pub use legendre::{ledir, leinv, suleg, suleg_for_geometry, supol, LegendreTable};

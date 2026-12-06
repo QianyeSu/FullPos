@@ -27,6 +27,10 @@ Common imports:
        cesaro_summation_filter,
        bandpass_spectral_filter,
        kinetic_energy_spectrum,
+       LamSpectralTransform,
+       lam_extend_ezone,
+       lam_crop_ci_domain,
+       lam_next_fft_size,
        horizontal_interpolate,
        land_sea_mask_to_grid,
        masked_surface_interpolate,
@@ -71,6 +75,9 @@ Spectral Module
 ---------------
 
 .. automodule:: fullpos.spectral
+   :members:
+
+.. automodule:: fullpos.lam_ezone
    :members:
 
 Filters

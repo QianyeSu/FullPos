@@ -1837,6 +1837,66 @@ class LamSpectralTransform:
         self.nmsmax = self.nx // 2 if nmsmax is None else int(nmsmax)
         self.nsmax = self.ny // 2 if nsmax is None else int(nsmax)
         self.geometry = lam_geometry_info(self.nx, self.ny, self.dx, self.dy, self.nmsmax, self.nsmax)
+        self.nx_ci = self.nx
+        self.ny_ci = self.ny
+        self.ex = 0
+        self.ey = 0
+        self.ezone_method = "boyd"
+        self.boyd_scale: float | None = None
+
+    @classmethod
+    def with_ezone(
+        cls,
+        nx_ci: int,
+        ny_ci: int,
+        dx: float,
+        dy: float,
+        *,
+        e_width: int | tuple[int, int] | None = None,
+        target_shape: tuple[int, int] | None = None,
+        method: str = "boyd",
+        boyd_scale: float | None = None,
+        fft_friendly: bool | None = None,
+        nmsmax: int | None = None,
+        nsmax: int | None = None,
+    ) -> LamSpectralTransform:
+        """Construct a :class:`LamSpectralTransform` on the bi-periodic ``C+I+E`` domain for a ``C+I`` grid."""
+        from .lam_ezone import _canonical_method, _resolve_ezone_dims
+
+        canon = _canonical_method(method)
+        scale_arg = None if boyd_scale is None else float(boyd_scale)
+        if scale_arg is not None and (not np.isfinite(scale_arg) or scale_arg <= 0.0):
+            raise ValueError(f"boyd_scale must be finite and > 0, got {boyd_scale!r}")
+        ey, ex, ny_ext, nx_ext = _resolve_ezone_dims(
+            int(ny_ci),
+            int(nx_ci),
+            e_width=e_width,
+            target_shape=target_shape,
+            fft_friendly=fft_friendly,
+        )
+        obj = cls(nx_ext, ny_ext, dx, dy, nmsmax=nmsmax, nsmax=nsmax)
+        obj.nx_ci = int(nx_ci)
+        obj.ny_ci = int(ny_ci)
+        obj.ex = int(ex)
+        obj.ey = int(ey)
+        obj.ezone_method = canon
+        obj.boyd_scale = scale_arg
+        return obj
+
+    @property
+    def ci_shape(self) -> tuple[int, int]:
+        """Physical ``C+I`` spatial shape ``(ny_ci, nx_ci)``."""
+        return (self.ny_ci, self.nx_ci)
+
+    @property
+    def ext_shape(self) -> tuple[int, int]:
+        """Extended ``C+I+E`` spatial shape ``(ny, nx)``."""
+        return (self.ny, self.nx)
+
+    @property
+    def ezone_width(self) -> tuple[int, int]:
+        """E-zone width ``(ey, ex)``."""
+        return (self.ey, self.ex)
 
     @property
     def nspec2(self) -> int:
@@ -1967,6 +2027,297 @@ class LamSpectralTransform:
             nsmax=self.nsmax,
         )
 
+    def extend_ezone(
+        self,
+        values,
+        *,
+        method: str | None = None,
+        boyd_scale: float | None = None,
+        dims: tuple[str, str] | None = None,
+    ):
+        """Extend a ``C+I`` field to this transform's bi-periodic ``C+I+E`` shape ``(ny, nx)``."""
+        from .lam_ezone import lam_extend_ezone
+
+        return lam_extend_ezone(
+            values,
+            target_shape=(self.ny, self.nx),
+            method=self.ezone_method if method is None else method,
+            boyd_scale=self.boyd_scale if boyd_scale is None else boyd_scale,
+            fft_friendly=False,
+            dims=dims,
+        )
+
+    def crop_ci(
+        self,
+        values,
+        ci_shape: tuple[int, int] | None = None,
+        *,
+        offset: tuple[int, int] = (0, 0),
+        dims: tuple[str, str] | None = None,
+    ):
+        """Crop a ``C+I+E`` field back to ``ci_shape`` (defaulting to ``self.ci_shape``)."""
+        from .lam_ezone import lam_crop_ci_domain
+
+        return lam_crop_ci_domain(
+            values,
+            ci_shape=self.ci_shape if ci_shape is None else ci_shape,
+            offset=offset,
+            dims=dims,
+        )
+
+    def filter_ci(
+        self,
+        values,
+        *,
+        kind: str = "elliptic",
+        cutoff: float = 0.7,
+        exponent: float = 1.0,
+        order: float = 4.0,
+        strength: float = 36.0,
+        weights: np.ndarray | None = None,
+        method: str | None = None,
+        boyd_scale: float | None = None,
+        dims: tuple[str, str] | None = None,
+    ):
+        """End-to-end non-periodic regional filtering: ``extend_ezone -> filter -> crop_ci``."""
+        from ._xarray_compat import import_xarray, is_dataarray
+        from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
+        from .metadata import append_history
+
+        use_method = self.ezone_method if method is None else method
+        use_scale = self.boyd_scale if boyd_scale is None else boyd_scale
+
+        if is_dataarray(values):
+            xr = import_xarray()
+            da = values
+            y_dim, x_dim = _detect_spatial_dims(da, dims=dims, attrs_hint=False)
+            orig_dims = tuple(da.dims)
+            lead_dims = tuple(d for d in orig_dims if d not in (y_dim, x_dim))
+            ordered_dims = lead_dims + (y_dim, x_dim)
+            da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
+            ny_in, nx_in = int(da_ord.sizes[y_dim]), int(da_ord.sizes[x_dim])
+            ext = lam_extend_ezone(
+                np.asarray(da_ord.data),
+                target_shape=(self.ny, self.nx),
+                method=use_method,
+                boyd_scale=use_scale,
+                fft_friendly=False,
+            )
+            filt_ext = self.filter(
+                ext,
+                kind=kind,
+                cutoff=cutoff,
+                exponent=exponent,
+                order=order,
+                strength=strength,
+                weights=weights,
+            )
+            ci_out = lam_crop_ci_domain(filt_ext, (ny_in, nx_in))
+            attrs = append_history(
+                da.attrs,
+                f"fullpos LamSpectralTransform.filter_ci kind={kind} ezone={use_method}",
+            )
+            out_da = xr.DataArray(
+                ci_out,
+                dims=ordered_dims,
+                coords=da_ord.coords,
+                name=da.name,
+                attrs=attrs,
+            )
+            return out_da if ordered_dims == orig_dims else out_da.transpose(*orig_dims)
+
+        arr = np.asarray(values)
+        if arr.ndim < 2:
+            raise ValueError("filter_ci expects at least a 2D array (..., ny, nx)")
+        ny_in, nx_in = int(arr.shape[-2]), int(arr.shape[-1])
+        ext = lam_extend_ezone(
+            arr,
+            target_shape=(self.ny, self.nx),
+            method=use_method,
+            boyd_scale=use_scale,
+            fft_friendly=False,
+        )
+        filt_ext = self.filter(
+            ext,
+            kind=kind,
+            cutoff=cutoff,
+            exponent=exponent,
+            order=order,
+            strength=strength,
+            weights=weights,
+        )
+        return lam_crop_ci_domain(filt_ext, (ny_in, nx_in))
+
+    def derivatives_ci(
+        self,
+        values,
+        *,
+        method: str | None = None,
+        boyd_scale: float | None = None,
+        dims: tuple[str, str] | None = None,
+    ):
+        """End-to-end non-periodic regional spectral derivatives: ``extend_ezone -> derivatives -> crop_ci``."""
+        from ._xarray_compat import import_xarray, is_dataarray
+        from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
+        from .metadata import append_history
+
+        use_method = self.ezone_method if method is None else method
+        use_scale = self.boyd_scale if boyd_scale is None else boyd_scale
+
+        if is_dataarray(values):
+            xr = import_xarray()
+            da = values
+            y_dim, x_dim = _detect_spatial_dims(da, dims=dims, attrs_hint=False)
+            orig_dims = tuple(da.dims)
+            lead_dims = tuple(d for d in orig_dims if d not in (y_dim, x_dim))
+            ordered_dims = lead_dims + (y_dim, x_dim)
+            da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
+            ny_in, nx_in = int(da_ord.sizes[y_dim]), int(da_ord.sizes[x_dim])
+            ext = lam_extend_ezone(
+                np.asarray(da_ord.data),
+                target_shape=(self.ny, self.nx),
+                method=use_method,
+                boyd_scale=use_scale,
+                fft_friendly=False,
+            )
+            df_dx_ext, df_dy_ext = self.derivatives(ext)
+            dx_ci = lam_crop_ci_domain(df_dx_ext, (ny_in, nx_in))
+            dy_ci = lam_crop_ci_domain(df_dy_ext, (ny_in, nx_in))
+            attrs = append_history(
+                da.attrs,
+                f"fullpos LamSpectralTransform.derivatives_ci ezone={use_method}",
+            )
+            out_dx = xr.DataArray(
+                dx_ci,
+                dims=ordered_dims,
+                coords=da_ord.coords,
+                name=None if da.name is None else f"d{da.name}_dx",
+                attrs=attrs,
+            )
+            out_dy = xr.DataArray(
+                dy_ci,
+                dims=ordered_dims,
+                coords=da_ord.coords,
+                name=None if da.name is None else f"d{da.name}_dy",
+                attrs=attrs,
+            )
+            if ordered_dims != orig_dims:
+                out_dx = out_dx.transpose(*orig_dims)
+                out_dy = out_dy.transpose(*orig_dims)
+            return out_dx, out_dy
+
+        arr = np.asarray(values)
+        if arr.ndim < 2:
+            raise ValueError("derivatives_ci expects at least a 2D array (..., ny, nx)")
+        ny_in, nx_in = int(arr.shape[-2]), int(arr.shape[-1])
+        ext = lam_extend_ezone(
+            arr,
+            target_shape=(self.ny, self.nx),
+            method=use_method,
+            boyd_scale=use_scale,
+            fft_friendly=False,
+        )
+        df_dx_ext, df_dy_ext = self.derivatives(ext)
+        return (
+            lam_crop_ci_domain(df_dx_ext, (ny_in, nx_in)),
+            lam_crop_ci_domain(df_dy_ext, (ny_in, nx_in)),
+        )
+
+    def vordiv_ci(
+        self,
+        u,
+        v,
+        *,
+        method: str | None = None,
+        boyd_scale: float | None = None,
+        dims: tuple[str, str] | None = None,
+    ):
+        """End-to-end non-periodic regional wind vorticity/divergence: ``extend_ezone -> EUVTVD -> synthesis -> crop_ci``."""
+        from ._xarray_compat import import_xarray, is_dataarray
+        from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
+        from .metadata import append_history
+
+        use_method = self.ezone_method if method is None else method
+        use_scale = self.boyd_scale if boyd_scale is None else boyd_scale
+
+        if is_dataarray(u) or is_dataarray(v):
+            if not (is_dataarray(u) and is_dataarray(v)):
+                raise ValueError("u and v must both be xarray.DataArray or both be NumPy arrays")
+            xr = import_xarray()
+            y_dim, x_dim = _detect_spatial_dims(u, dims=dims, attrs_hint=False)
+            orig_dims = tuple(u.dims)
+            if tuple(v.dims) != orig_dims or u.shape != v.shape:
+                raise ValueError("u and v DataArrays must have identical dims and shape")
+            lead_dims = tuple(d for d in orig_dims if d not in (y_dim, x_dim))
+            ordered_dims = lead_dims + (y_dim, x_dim)
+            u_ord = u if ordered_dims == orig_dims else u.transpose(*ordered_dims)
+            v_ord = v if ordered_dims == orig_dims else v.transpose(*ordered_dims)
+            ny_in, nx_in = int(u_ord.sizes[y_dim]), int(u_ord.sizes[x_dim])
+            u_ext = lam_extend_ezone(
+                np.asarray(u_ord.data),
+                target_shape=(self.ny, self.nx),
+                method=use_method,
+                boyd_scale=use_scale,
+                fft_friendly=False,
+            )
+            v_ext = lam_extend_ezone(
+                np.asarray(v_ord.data),
+                target_shape=(self.ny, self.nx),
+                method=use_method,
+                boyd_scale=use_scale,
+                fft_friendly=False,
+            )
+            vor_spec, div_spec, _, _ = self.uv_to_vordiv(self.fit(u_ext), self.fit(v_ext))
+            vor_ci = lam_crop_ci_domain(self.synthesis(vor_spec), (ny_in, nx_in))
+            div_ci = lam_crop_ci_domain(self.synthesis(div_spec), (ny_in, nx_in))
+            base_attrs = append_history(
+                u.attrs,
+                f"fullpos LamSpectralTransform.vordiv_ci ezone={use_method}",
+            )
+            vor_da = xr.DataArray(
+                vor_ci,
+                dims=ordered_dims,
+                coords=u_ord.coords,
+                name="vorticity",
+                attrs={**base_attrs, "units": "s-1", "standard_name": "atmosphere_relative_vorticity"},
+            )
+            div_da = xr.DataArray(
+                div_ci,
+                dims=ordered_dims,
+                coords=u_ord.coords,
+                name="divergence",
+                attrs={**base_attrs, "units": "s-1", "standard_name": "divergence_of_wind"},
+            )
+            if ordered_dims != orig_dims:
+                vor_da = vor_da.transpose(*orig_dims)
+                div_da = div_da.transpose(*orig_dims)
+            return vor_da, div_da
+
+        u_arr = np.asarray(u)
+        v_arr = np.asarray(v)
+        if u_arr.ndim < 2 or u_arr.shape != v_arr.shape:
+            raise ValueError("vordiv_ci expects u and v with identical >=2D shapes (..., ny, nx)")
+        ny_in, nx_in = int(u_arr.shape[-2]), int(u_arr.shape[-1])
+        u_ext = lam_extend_ezone(
+            u_arr,
+            target_shape=(self.ny, self.nx),
+            method=use_method,
+            boyd_scale=use_scale,
+            fft_friendly=False,
+        )
+        v_ext = lam_extend_ezone(
+            v_arr,
+            target_shape=(self.ny, self.nx),
+            method=use_method,
+            boyd_scale=use_scale,
+            fft_friendly=False,
+        )
+        vor_spec, div_spec, _, _ = self.uv_to_vordiv(self.fit(u_ext), self.fit(v_ext))
+        return (
+            lam_crop_ci_domain(self.synthesis(vor_spec), (ny_in, nx_in)),
+            lam_crop_ci_domain(self.synthesis(div_spec), (ny_in, nx_in)),
+        )
+
 
 def _resolve_healpix_grid(grid):
     from .grids import parse_healpix_grid
@@ -2089,6 +2440,9 @@ _LAZY_FILTER_EXPORTS = {
     "bandpass_spectral_filter": (".filters.spectral", "bandpass_spectral_filter"),
     "cesaro_filter_profile": (".filters.profiles", "cesaro_filter_profile"),
     "cesaro_summation_filter": (".filters.spectral", "cesaro_summation_filter"),
+    "lam_crop_ci_domain": (".lam_ezone", "lam_crop_ci_domain"),
+    "lam_extend_ezone": (".lam_ezone", "lam_extend_ezone"),
+    "lam_next_fft_size": (".lam_ezone", "lam_next_fft_size"),
 }
 
 

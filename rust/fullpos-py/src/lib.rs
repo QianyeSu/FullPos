@@ -8,6 +8,7 @@
 //! - [`vertical`]: 18 OpenIFS vertical interpolation & diagnostic entry points (`_vertical_native` shim).
 
 mod horizontal;
+mod lam_ezone;
 mod nabla;
 mod spectral;
 mod vertical;
@@ -70,6 +71,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
     horizontal::register(m)?;
+    lam_ezone::register(m)?;
     nabla::register(m)?;
     spectral::register(m)?;
     vertical::register(m)?;
