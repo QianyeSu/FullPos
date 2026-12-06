@@ -71,23 +71,23 @@ measuring wall-clock time and Linux kernel peak RSS (`VmHWM`):
 ### Five Legacy C / Fortran / Wrapper Bugs Fixed by Pure-Rust CY49R1
 
 1. **`transi` Earth radius mismatch (`RA = 6,371,220 m` -> `6,371,229 m`)**:
-   `legacy/src/_ectrans.c` did not call `trans_set_radius(6371229.0)`, inheriting the
+   `tools/archive/src/_ectrans.c` did not call `trans_set_radius(6371229.0)`, inheriting the
    historical `6,371,220.0 m` default in `transi_module.F90:114` (`9 m` / `1.4126e-6`
    off from authentic OpenIFS `YOMCST::RA = 6,371,229.0 m` and `setup_trans0.F90:124`).
    Pure-Rust uses `6,371,229.0 m` consistently.
 2. **Legacy dry `RCPD` constant typo (`1004.7095955714683` -> `3.5 * RD`)**:
-   `legacy/src/_vertical_native_wrappers.F90` hardcoded an off-by-`7.4e-4` value for
+   `tools/archive/src/_vertical_native_wrappers.F90` hardcoded an off-by-`7.4e-4` value for
    `RCPD`, causing `theta_pressures(q=None)` to diverge by `~3.5e-6` relative (`~4.8e-6`
    on synthetic tests) from `GPRCP(q=0)`. Pure-Rust uses exact `YOMCST::RKAPPA = 2/7`,
    making `theta_pressures(q=None)` bit-identical (`0.0`) to `theta_pressures(q=0.0)`.
 3. **Legacy `APACHE` System ESCALE moist-gas stub bug (`ygfl%yq%lthermact = .false.`)**:
-   In `legacy/src/_vertical_support.F90:62`, `yq%lthermact` defaulted to `.false.`,
+   In `tools/archive/src/_vertical_support.F90:62`, `yq%lthermact` defaulted to `.false.`,
    causing pre-CY49R1 `GPRCP` inside `APACHE` System ESCALE (`apache.F90:466`) to use
    dry `ZRE = RD` whenever `target_ps > ps` (up to `3.32e-2 K` bias vs moist System 1).
    Pure-Rust follows authentic OpenIFS CY49R1 `gprcp.F90:276` (`LTHERMACT = .TRUE.`
    default -> moist `ZRE = RD + (RV - RD) * q`).
 4. **Legacy `SUHOX1` North Pole out-of-bounds stack read (`kdgsa = 1`)**:
-   `legacy/src/_fpint_wrappers.F90:203-215` omitted OpenIFS `SLEXTPOL` polar halo
+   `tools/archive/src/_fpint_wrappers.F90:203-215` omitted OpenIFS `SLEXTPOL` polar halo
    rows (`KDGSA <= 0`), causing `suhox1.F90:79` to read out-of-bounds stack slots
    `ZLSDEPI(0/-1)` (`0.0` under gfortran) and collapse all North Pole halo longitudes
    to Greenwich `col = 0`. Pure-Rust enforces memory-safe clamping `row.clamp(1, nlat)`

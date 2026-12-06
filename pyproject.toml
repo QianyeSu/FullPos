@@ -44,7 +44,6 @@ manifest-path = "rust/fullpos-py/Cargo.toml"
 module-name = "fullpos._fullpos_rs"
 exclude = [
     "extern/**",
-    "legacy/**",
     "tools/**",
     "docs/**",
     "README.md",

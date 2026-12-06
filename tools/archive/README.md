@@ -5,7 +5,7 @@ This directory archives the original CY48R1.1 / CY49R1 Meson + CPython C-API + F
 ## Purpose
 
 - Retained **strictly** as a reference and differential verification oracle while migrating `fullpos` to a standalone, authentic ECMWF OpenIFS CY49R1 Pure-Rust + PyO3 + maturin architecture (`fullpos._fullpos_rs`).
-- **Excluded** from Pure-Rust wheels via `[tool.maturin] exclude = ["legacy/**", ...]` in `pyproject.toml`.
+- **Excluded** from Pure-Rust wheels via `[tool.maturin] exclude = ["tools/**", ...]` in `pyproject.toml`.
 
 ## Archived Contents
 

@@ -73,7 +73,7 @@ src/fullpos/
   api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs
   _ectrans.py          Thin shim forwarding spectral & horizontal kernels to fullpos._fullpos_rs
   _vertical_native.py  Thin shim forwarding vertical kernels to fullpos._fullpos_rs
-legacy/                Archived Meson/C/Fortran glue (differential oracle only; excluded from wheels)
+tools/archive/         Archived Meson/C/Fortran glue (differential oracle only; excluded from wheels)
 ```
 
 ---

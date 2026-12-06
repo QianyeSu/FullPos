@@ -44,7 +44,7 @@ All numerical kernels live in a single PyO3 compiled extension module
 
 Compatibility shims ``src/fullpos/_ectrans.py`` and
 ``src/fullpos/_vertical_native.py`` forward seamlessly to ``fullpos._fullpos_rs``.
-The legacy v0.1 Meson/C/Fortran/FIAT/ecTrans glue is archived in ``legacy/``
+The legacy v0.1 Meson/C/Fortran/FIAT/ecTrans glue is archived in ``tools/archive/``
 strictly as a differential verification oracle and excluded from wheels.
 
 Phase 2 Verified (100% Green on 40-Core x86_64 Linux HPC Node)
