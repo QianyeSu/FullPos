@@ -9,6 +9,7 @@
 
 mod area;
 mod frame;
+mod gridbox_stats;
 mod horizontal;
 mod lam_ezone;
 mod nabla;
@@ -79,6 +80,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
     area::register(m)?;
     frame::register(m)?;
+    gridbox_stats::register(m)?;
     horizontal::register(m)?;
     lam_ezone::register(m)?;
     nabla::register(m)?;

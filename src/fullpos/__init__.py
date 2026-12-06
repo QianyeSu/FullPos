@@ -75,6 +75,7 @@ _OBJECT_EXPORTS = {
     "gpept": ("fullpos.vertical", "gpept"),
     "gpiet": ("fullpos.vertical", "gpiet"),
     "grid_cell_areas": ("fullpos.interpolation", "grid_cell_areas"),
+    "gridbox_statistics": ("fullpos.interpolation", "gridbox_statistics"),
     "grid_latitudes": ("fullpos.grids", "grid_latitudes"),
     "grid_longitudes": ("fullpos.grids", "grid_longitudes"),
     "healpix_fit": ("fullpos.spectral", "healpix_fit"),

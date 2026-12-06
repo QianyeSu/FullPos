@@ -392,6 +392,10 @@ def conservative_interpolate(
     target_grid,
     order: int = 1,
     limiter: str | None = "barth_jespersen",
+    stat: str | None = None,
+    quantile: float | None = None,
+    weighted_quantile: bool = False,
+    disambiguate_max: bool = True,
     src_mask=None,
     source_mask=None,
     missing_policy: str | None = None,
@@ -406,6 +410,8 @@ def conservative_interpolate(
     Supports Regular/Reduced Gaussian (``F``/``O``/``N``), Regular Lat-Lon (``LL``),
     and HEALPix (``H<N>`` / ``HN<N>``) source and target grids, with optional boolean
     ``src_mask``/``source_mask`` and automatic NaN weight renormalization.
+    When ``stat`` is provided (e.g. ``"max"``, ``"min"``, ``"stddev"``, ``"median"``,
+    ``"quantile"``), delegates to :func:`gridbox_statistics` over ``order=1`` cell overlaps.
     Preserves native ``float32`` and ``float64`` dtypes without silent upcasting.
     """
     if target_grid is None:
@@ -413,6 +419,30 @@ def conservative_interpolate(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     resolved_order, norm_limiter = _normalize_conservative_order_and_limiter(order, limiter)
+    if stat is not None or quantile is not None:
+        if resolved_order != 1:
+            raise ValueError(
+                "conservative_interpolate with stat/quantile only supports order=1"
+            )
+        from .gridbox_stats import gridbox_statistics
+
+        return gridbox_statistics(
+            values,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            stat=stat,
+            quantile=quantile,
+            weighted_quantile=weighted_quantile,
+            disambiguate_max=disambiguate_max,
+            src_mask=src_mask,
+            source_mask=source_mask,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            axis=axis,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,

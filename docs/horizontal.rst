@@ -288,3 +288,39 @@ families (``F``/``O``/``N``, ``LL``, ``H``/``HN``, ``ProjectedGrid``,
 
    # Shift global fields from [0, 360) to [-180, 180) in a single Rayon pass
    ds_pm180 = shift_longitude(ds_f480, convention="[-180, 180)")
+
+ECMWF MIR ``GridBoxStatistics`` Area-Overlap Statistical Reductions
+-------------------------------------------------------------------
+
+``gridbox_statistics``, ``conservative_interpolate(..., stat=...)``, and
+``regrid(..., method="conservative", stat=...)`` compute cell-level statistical
+reductions over exact spherical cell-overlap footprints reused from
+``ConservativePlan`` across ``F``/``O``/``N`` Gaussian, Regular Lat-Lon
+(``LL``), and HEALPix (``H``/``HN``) grids:
+
+* **All 13 ECMWF MIR 1.30.2 reductions**: ``"mean"``, ``"weighted_mean"``
+  (delegated to ``ConservativePlan`` tiled SpMM), ``"sum"``, ``"min"``,
+  ``"max"``, ``"count"``, ``"variance"``, ``"stddev"``, ``"median"``,
+  ``"median_integral"``, ``"mode"``, ``"mode_integral"``, and
+  ``"mode_boolean"``.
+* **Continuous & area-weighted quantiles**: ``stat="quantile", quantile=q``
+  (``0.0 <= q <= 1.0``) with both unweighted sample quantiles
+  (``weighted_quantile=False``) and spherical overlap-area-weighted quantiles
+  (``weighted_quantile=True``).
+* **Full ``MissingValueMode`` support**: ``"missing_if_all_missing"`` /
+  ``"renormalize"``, ``"missing_if_any_missing"`` / ``"strict"``,
+  ``"missing_if_heaviest_missing"``, and ``"heaviest"``.
+
+.. code-block:: python
+
+   from fullpos import conservative_interpolate, gridbox_statistics, regrid
+
+   tmax_ll1 = gridbox_statistics(t2m_o320, target_grid="LL1.0", stat="max")
+   p95_ll1 = conservative_interpolate(
+       precip_o320,
+       target_grid="LL1.0",
+       stat="quantile",
+       quantile=0.95,
+       weighted_quantile=True,
+   )
+   std_ll1 = regrid(t2m_o320, target_grid="LL1.0", method="conservative", stat="stddev")

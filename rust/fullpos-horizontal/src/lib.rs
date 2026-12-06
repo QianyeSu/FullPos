@@ -9,6 +9,7 @@
 //! - [`projection`]: Vector & 2nd-order tensor rotation (`FPTENSOR`/`FPGEO`) and regional map projection grids (Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon).
 //! - [`conservative`]: Authentic ECMWF `MIR` first-order area-weighted conservative regridding (`gridbox` + `HEALPixMethod` power-of-2 quadtree).
 //! - [`conservative_2nd`]: Second-order monotone area-weighted conservative spherical remapping with Barth–Jespersen slope limiting.
+//! - [`gridbox_stats`]: Authentic ECMWF `MIR 1.30.2` `GridBoxStatistics` area-overlap statistical reductions (all 13 `MIR` stats + unweighted/area-weighted `quantile`).
 //! - [`healpix`]: High-speed, low-memory HEALPix (`H<N>`/`HN<N>`) bilinear & nearest horizontal interpolation.
 //! - [`spatial`]: Flat leaf-bucketed 3D unit-sphere KD-tree ([`SphereKdTree`]) and `eckit`/`MIR` spherical distance conversions.
 //! - [`knn`]: Authentic ECMWF `MIR 1.30.2` `KNearest`, coastal LSM weighting, and `Restructure`.
@@ -21,6 +22,7 @@ pub mod conservative;
 pub mod conservative_2nd;
 pub mod fe;
 pub mod frame;
+pub mod gridbox_stats;
 pub mod healpix;
 pub mod kernels;
 pub mod knn;
@@ -68,6 +70,11 @@ pub use frame::{
     frame_count_2d, frame_count_reduced, frame_expand_2d_batch, frame_expand_reduced_batch,
     frame_extract_2d_batch, frame_extract_reduced_batch, frame_indices_2d, frame_indices_reduced,
     frame_mask_2d_batch, frame_mask_reduced_batch,
+};
+pub use gridbox_stats::{
+    apply_gridbox_stats_batch, apply_gridbox_stats_batch_with_mode, apply_gridbox_stats_single,
+    apply_gridbox_stats_single_with_mode, clear_gridbox_stats_caches, global_gridbox_stats_cache,
+    GridBoxStat, GridBoxStatsOptions, GridBoxStatsPlan, GridBoxStatsPlanCache,
 };
 pub use healpix::{
     clear_healpix_caches, global_healpix_cache, grid_to_healpix_batch, healpix_interpolate_batch,

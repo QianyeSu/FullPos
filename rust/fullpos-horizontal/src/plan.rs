@@ -3085,6 +3085,7 @@ pub fn clear_caches() {
     }
     crate::masked::clear_masked_caches();
     crate::conservative::clear_conservative_caches();
+    crate::gridbox_stats::clear_gridbox_stats_caches();
     crate::healpix::clear_healpix_caches();
     crate::knn::clear_knn_caches();
     crate::knn::clear_restructure_caches();

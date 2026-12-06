@@ -3937,6 +3937,20 @@ impl ConservativePlan {
         }
     }
 
+    /// Borrow the underlying CSR `(row_ptr, col_idx, weights)` directly when this plan uses
+    /// [`ConservativeKernel::SparseCsr`], avoiding any materialization copy.
+    #[inline]
+    pub(crate) fn sparse_csr(&self) -> Option<(&[usize], &[u32], &[f64])> {
+        match &self.kernel {
+            ConservativeKernel::SparseCsr {
+                row_ptr,
+                col_idx,
+                weights,
+            } => Some((row_ptr, col_idx, weights)),
+            _ => None,
+        }
+    }
+
     fn apply_field_into<T: FullposFloat>(
         &self,
         src: &[T],

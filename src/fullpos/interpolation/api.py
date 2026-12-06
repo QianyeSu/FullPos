@@ -52,7 +52,9 @@ if TYPE_CHECKING:
 
 _HORIZONTAL_DIM_NAMES = {"values", "latitude", "longitude"}
 
-_CONSERVATIVE_1ST_METHODS = frozenset({"conservative", "gridbox", "area_weighted"})
+_CONSERVATIVE_1ST_METHODS = frozenset(
+    {"conservative", "gridbox", "area_weighted", "gridbox_statistics", "gridbox_stats"}
+)
 _CONSERVATIVE_2ND_METHODS = frozenset(
     {"conservative_2nd", "conservative2nd", "gridbox_2nd", "area_weighted_2nd"}
 )
@@ -106,11 +108,15 @@ def _extract_conservative_kwargs(
     method_kwargs: dict,
     *,
     caller: str,
-) -> tuple[int, str | None, object, object]:
+) -> tuple[int, str | None, object, object, str | None, float | None, bool, bool]:
     order = method_kwargs.pop("order", None)
     limiter = method_kwargs.pop("limiter", "barth_jespersen")
     src_mask = method_kwargs.pop("src_mask", None)
     source_mask = method_kwargs.pop("source_mask", None)
+    stat = method_kwargs.pop("stat", None)
+    quantile = method_kwargs.pop("quantile", None)
+    weighted_quantile = bool(method_kwargs.pop("weighted_quantile", False))
+    disambiguate_max = bool(method_kwargs.pop("disambiguate_max", True))
     if method_kwargs:
         bad = ", ".join(sorted(method_kwargs))
         raise TypeError(
@@ -119,10 +125,25 @@ def _extract_conservative_kwargs(
     if normalized in _CONSERVATIVE_2ND_METHODS:
         if order is not None and int(order) != 2:
             raise ValueError(f"method={method!r} requires order=2, got order={order!r}")
+        if stat is not None or quantile is not None:
+            raise ValueError(
+                f"method={method!r} (order=2) does not support stat/quantile; use method='conservative'"
+            )
         resolved_order = 2
     else:
         resolved_order = 1 if order is None else int(order)
-    return resolved_order, limiter, src_mask, source_mask
+        if normalized in {"gridbox_statistics", "gridbox_stats"} and stat is None and quantile is None:
+            stat = "mean"
+    return (
+        resolved_order,
+        limiter,
+        src_mask,
+        source_mask,
+        stat,
+        quantile,
+        weighted_quantile,
+        disambiguate_max,
+    )
 
 
 def regrid(
@@ -266,7 +287,16 @@ def regrid(
             "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
         )
     if normalized_top in _CONSERVATIVE_1ST_METHODS or normalized_top in _CONSERVATIVE_2ND_METHODS:
-        resolved_order, limiter, src_mask, source_mask = _extract_conservative_kwargs(
+        (
+            resolved_order,
+            limiter,
+            src_mask,
+            source_mask,
+            stat,
+            quantile,
+            weighted_quantile,
+            disambiguate_max,
+        ) = _extract_conservative_kwargs(
             normalized_top, method, method_kwargs, caller="regrid"
         )
         policy = resolve_optional_nonlinear_policy(
@@ -280,6 +310,10 @@ def regrid(
             target_grid=target_grid,
             order=resolved_order,
             limiter=limiter,
+            stat=stat,
+            quantile=quantile,
+            weighted_quantile=weighted_quantile,
+            disambiguate_max=disambiguate_max,
             src_mask=src_mask,
             source_mask=source_mask,
             missing_policy=policy,
@@ -616,7 +650,16 @@ def regrid_values(
             "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
         )
     if normalized in _CONSERVATIVE_1ST_METHODS or normalized in _CONSERVATIVE_2ND_METHODS:
-        resolved_order, limiter, src_mask, source_mask = _extract_conservative_kwargs(
+        (
+            resolved_order,
+            limiter,
+            src_mask,
+            source_mask,
+            stat,
+            quantile,
+            weighted_quantile,
+            disambiguate_max,
+        ) = _extract_conservative_kwargs(
             normalized, method, method_kwargs, caller="regrid_values"
         )
         policy = resolve_optional_nonlinear_policy(
@@ -630,6 +673,10 @@ def regrid_values(
             target_grid=target_grid,
             order=resolved_order,
             limiter=limiter,
+            stat=stat,
+            quantile=quantile,
+            weighted_quantile=weighted_quantile,
+            disambiguate_max=disambiguate_max,
             src_mask=src_mask,
             source_mask=source_mask,
             missing_policy=policy,

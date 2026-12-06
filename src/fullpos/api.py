@@ -45,6 +45,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "gpept": (".vertical", "gpept"),
     "gpiet": (".vertical", "gpiet"),
     "grid_cell_areas": (".interpolation.conservative", "grid_cell_areas"),
+    "gridbox_statistics": (".interpolation.gridbox_stats", "gridbox_statistics"),
     "grid_latitudes": (".grids", "grid_latitudes"),
     "grid_longitudes": (".grids", "grid_longitudes"),
     "healpix_fit": (".spectral", "healpix_fit"),
