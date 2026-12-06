@@ -252,3 +252,39 @@ reduced ``N*``):
    lbc = frame_filter(da_proj, frame=4, mode="compact")
    idx = frame_indices(proj_grid, frame=4)
    restored = frame_expand(lbc, grid=proj_grid)
+
+Geographic Area Cropping & Longitude Shifting (``MIR area`` / ``shift``)
+------------------------------------------------------------------------
+
+``crop_area(obj, area=(north, west, south, east), ...)`` and
+``shift_longitude(obj, ...)`` implement Pure-Rust ECMWF ``MIR`` geographic
+bounding-box subsetting and longitude convention shifting across all 6 grid
+families (``F``/``O``/``N``, ``LL``, ``H``/``HN``, ``ProjectedGrid``,
+``CurvilinearGrid``, and ``UnstructuredGrid``):
+
+* **Zero-meshgrid regular 2D & zero-allocation reduced Gaussian kernels**:
+  regular ``LL``/``F*`` grids resolve ``O(nlat + nlon)`` row/column slices and
+  fuse cyclic seam wraps into a single Rayon pass; reduced Gaussian ``O*``/``N*``
+  grids compute per-ring longitude runs in ``O(nlat)`` without materializing
+  global 1D coordinates and emit updated ``GRIB_pl`` row counts.
+* **Prime-meridian & antimeridian wrapping, polar caps & full-longitude bands**:
+  handles ``0°``/``360°`` and ``±180°`` crossings cleanly, returning monotonic
+  west-to-east longitude coordinates and updated ``GRIB_*`` Section 3 metadata
+  compatible with ``gribx>=0.6.0``.
+* **2D curvilinear/projected cutouts**: supports both tight 2D bounding-index
+  cutouts (``mode="bbox"``, with optional ``mask_outside=True`` and periodic
+  ``periodic_x`` seam wrapping while preserving CF ``grid_mapping``) and 1D
+  packed exact cutouts (``mode="packed"``).
+* **Fused longitude shifting**: ``shift_longitude`` converts ``[0, 360) <-> [-180, 180)``
+  or arbitrary western boundary ``west`` / ``shift`` offsets in a single Rayon
+  pass without intermediate ``np.roll`` copies.
+
+.. code-block:: python
+
+   from fullpos import crop_area, shift_longitude
+
+   # Antimeridian-crossing Pacific cutout on an octahedral reduced Gaussian Dataset
+   pacific = crop_area(ds_o320, area=(60.0, 140.0, -60.0, -120.0))
+
+   # Shift global fields from [0, 360) to [-180, 180) in a single Rayon pass
+   ds_pm180 = shift_longitude(ds_f480, convention="[-180, 180)")

@@ -14,6 +14,8 @@ from .grids import (
     ProjectedGrid,
     RegularLatLonGrid,
     UnstructuredGrid,
+    _int_attr,
+    _normalize_grib_lon,
     classic_reduced_grid_from_pl,
     infer_grid_from_attrs,
     infer_grid_name_from_shape,
@@ -209,6 +211,173 @@ def update_target_grid_attrs(attrs, target_grid) -> dict:
     return out
 
 
+_CRS_PRESERVE_KEYS: tuple[str, ...] = ("grid_mapping", "crs_wkt", "spatial_ref")
+
+
+def _preserve_crs_attrs(src_attrs, dst_attrs: dict) -> dict:
+    for key in _CRS_PRESERVE_KEYS:
+        if key in src_attrs:
+            dst_attrs[key] = src_attrs[key]
+    return dst_attrs
+
+
+def update_cropped_grid_attrs(
+    attrs,
+    *,
+    grid_kind: str,
+    lats=None,
+    lons=None,
+    pl=None,
+    grid=None,
+    keep_crs: bool = False,
+) -> dict:
+    """Update GRIB2 Section 3 and CF metadata cleanly after ``crop_area``.
+
+    Clears stale uncropped Section 3 hashes/dimensions while updating point
+    counts, ``Ni``/``Nj``/``Nx``/``Ny``, ``pl``, and bounding corner degrees for
+    compatibility with ``gribx>=0.6.0``.
+    """
+    out = clear_grid_grib_attrs(attrs)
+    if keep_crs:
+        _preserve_crs_attrs(attrs, out)
+
+    if grid_kind in {"regular_ll", "regular_gg"}:
+        assert lats is not None and lons is not None
+        lat_arr = np.asarray(lats, dtype=np.float64).reshape(-1)
+        lon_arr = np.asarray(lons, dtype=np.float64).reshape(-1)
+        nlat = int(lat_arr.size)
+        nlon = int(lon_arr.size)
+        out["GRIB_gridType"] = grid_kind
+        out["GRIB_Ni"] = nlon
+        out["GRIB_Nx"] = nlon
+        out["GRIB_Nj"] = nlat
+        out["GRIB_Ny"] = nlat
+        out["GRIB_numberOfPoints"] = nlat * nlon
+        out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_arr[0])
+        out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_arr[-1])
+        out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0]))
+        out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1]))
+        out["GRIB_iScansNegatively"] = 0
+        out["GRIB_jScansPositively"] = 1 if (nlat > 1 and float(lat_arr[-1]) > float(lat_arr[0])) else 0
+        if nlon > 1:
+            out["GRIB_iDirectionIncrementInDegrees"] = float(abs(lon_arr[1] - lon_arr[0]))
+        if grid_kind == "regular_ll":
+            if nlat > 1:
+                out["GRIB_jDirectionIncrementInDegrees"] = float(abs(lat_arr[1] - lat_arr[0]))
+        else:
+            n_val = (
+                int(grid.n)
+                if isinstance(grid, GaussianGrid)
+                else (_int_attr(attrs, "GRIB_N", "N") or (nlat // 2))
+            )
+            if n_val > 0:
+                out["GRIB_N"] = n_val
+            if nlon <= 1 and n_val > 0:
+                out["GRIB_iDirectionIncrementInDegrees"] = float(360.0 / (4 * n_val))
+        return out
+
+    if grid_kind == "reduced_gg":
+        assert lats is not None and lons is not None and pl is not None
+        pl_arr = np.asarray(pl, dtype=np.int64).reshape(-1)
+        lat_arr = np.asarray(lats, dtype=np.float64).reshape(-1)
+        lon_arr = np.asarray(lons, dtype=np.float64).reshape(-1)
+        nlat = int(pl_arr.size)
+        npts = int(pl_arr.sum())
+        out["GRIB_gridType"] = "reduced_gg"
+        n_val = int(grid.n) if isinstance(grid, GaussianGrid) else _int_attr(attrs, "GRIB_N", "N")
+        if n_val is not None and n_val > 0:
+            out["GRIB_N"] = n_val
+        out["GRIB_pl"] = pl_arr
+        out["GRIB_PLPresent"] = 1
+        out["GRIB_Nj"] = nlat
+        out["GRIB_Ny"] = nlat
+        out["GRIB_numberOfPoints"] = npts
+        out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_arr[0])
+        out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_arr[-1])
+        out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0]))
+        out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1]))
+        out["GRIB_iScansNegatively"] = 0
+        out["GRIB_jScansPositively"] = 1 if (lat_arr.size > 1 and float(lat_arr[-1]) > float(lat_arr[0])) else 0
+        return out
+
+    if grid_kind == "projected":
+        if isinstance(grid, ProjectedGrid):
+            out.update(grid.to_grib_attrs())
+        if lats is not None and lons is not None and (
+            not isinstance(grid, ProjectedGrid) or grid.projection != "rotated_latlon"
+        ):
+            lat_arr = np.asarray(lats, dtype=np.float64)
+            lon_arr = np.asarray(lons, dtype=np.float64)
+            ny, nx = lat_arr.shape
+            out["GRIB_Ni"] = nx
+            out["GRIB_Nx"] = nx
+            out["GRIB_Nj"] = ny
+            out["GRIB_Ny"] = ny
+            out["GRIB_numberOfPoints"] = ny * nx
+            out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_arr[0, 0])
+            out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0, 0]))
+            out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_arr[-1, -1])
+            out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1, -1]))
+        return out
+
+    if grid_kind == "curvilinear":
+        assert lats is not None and lons is not None
+        lat_arr = np.asarray(lats, dtype=np.float64)
+        lon_arr = np.asarray(lons, dtype=np.float64)
+        ny, nx = lat_arr.shape
+        out["GRIB_Ni"] = nx
+        out["GRIB_Nx"] = nx
+        out["GRIB_Nj"] = ny
+        out["GRIB_Ny"] = ny
+        out["GRIB_numberOfPoints"] = ny * nx
+        out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_arr[0, 0])
+        out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0, 0]))
+        out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_arr[-1, -1])
+        out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1, -1]))
+        out["fullpos_grid_kind"] = "curvilinear"
+        return out
+
+    # Unstructured / packed cutout (including cropped HEALPix and mode="packed")
+    assert lats is not None
+    npts = int(np.asarray(lats).size)
+    src_gtype = attrs.get("GRIB_gridType")
+    if src_gtype in {"unstructured_grid", "triangular_grid", "irregular_latlon"}:
+        out["GRIB_gridType"] = src_gtype
+    out["GRIB_numberOfPoints"] = npts
+    out["fullpos_grid_kind"] = "unstructured"
+    return out
+
+
+def update_shifted_longitude_attrs(
+    attrs,
+    *,
+    grid_kind: str,
+    lons=None,
+    grid=None,
+    keep_crs: bool = True,
+) -> dict:
+    """Update GRIB2 longitude bounds and clear stale Section 3 hash after ``shift_longitude``."""
+    out = dict(attrs)
+    out.pop("GRIB_md5GridSection", None)
+    if not keep_crs:
+        for key in _CRS_PRESERVE_KEYS:
+            out.pop(key, None)
+
+    if isinstance(grid, (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid)):
+        # Preserve existing GRIB metadata while updating shifted longitude bounds
+        for k, v in grid.to_grib_attrs().items():
+            out.setdefault(k, v)
+
+    if lons is not None and grid_kind in {"regular_ll", "regular_gg", "reduced_gg", "curvilinear", "projected"}:
+        lon_arr = np.asarray(lons, dtype=np.float64).reshape(-1)
+        if lon_arr.size > 0:
+            out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0]))
+            out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1]))
+        if grid_kind in {"regular_ll", "regular_gg", "reduced_gg"}:
+            out["GRIB_iScansNegatively"] = 0
+    return out
+
+
 def has_grid_metadata(attrs) -> bool:
     """Return whether attributes contain enough grid hints to attempt inference."""
     keys = {
@@ -260,6 +429,36 @@ def format_regrid_history(
     if variables is not None:
         parts.append("variables=" + ",".join(str(v) for v in variables))
     return " ".join(parts)
+
+
+def format_area_history(
+    *,
+    area: tuple[float, float, float, float],
+    grid_label: str,
+    mode: str | None = None,
+    mask_outside: bool = False,
+) -> str:
+    """Format a compact history string for ``crop_area``."""
+    n, w, s, e = area
+    parts = [
+        "fullpos crop_area",
+        f"area=({n:g},{w:g},{s:g},{e:g})",
+        f"grid={grid_label}",
+    ]
+    if mode is not None:
+        parts.append(f"mode={mode}")
+    if mask_outside:
+        parts.append("mask_outside=True")
+    return " ".join(parts)
+
+
+def format_shift_longitude_history(
+    *,
+    target_west: float,
+    grid_label: str,
+) -> str:
+    """Format a compact history string for ``shift_longitude``."""
+    return f"fullpos shift_longitude west={target_west:g} grid={grid_label}"
 
 
 def _resolution_from_name(name: str) -> int | None:

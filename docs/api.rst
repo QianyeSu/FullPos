@@ -42,6 +42,8 @@ Common imports:
        schmidt_spectral_regrid,
        schmidt_spectral_regrid_vector,
        horizontal_interpolate,
+       crop_area,
+       shift_longitude,
        regrid_vector,
        vector_interpolate,
        uv_to_cartesian_3d,
@@ -120,6 +122,9 @@ Horizontal Interpolation
    :members:
 
 .. automodule:: fullpos.interpolation.vector
+   :members:
+
+.. automodule:: fullpos.area
    :members:
 
 Differential Operators
