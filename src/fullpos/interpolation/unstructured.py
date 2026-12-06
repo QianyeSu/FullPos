@@ -56,12 +56,33 @@ from ..metadata import (
     preserve_source_grid_attrs,
     update_target_grid_attrs,
 )
+from ._policy import normalize_nonlinear_policy
 from .conservative import (
     _ensure_contiguous_typed,
     _load_native_fn,
     _move_horiz_to_end,
     _restore_horiz_axes,
 )
+
+
+def _resolve_unstructured_policy(
+    *,
+    missing_mode: str,
+    missing_policy: str | None,
+    nonlinear: str | None,
+    default_mode: str = "missing_if_heaviest",
+) -> str:
+    if nonlinear is not None or missing_policy is not None:
+        policy = normalize_nonlinear_policy(nonlinear=nonlinear, missing_policy=missing_policy)
+        if missing_mode != default_mode:
+            norm_mm = normalize_nonlinear_policy(missing_mode)
+            if norm_mm != policy:
+                raise ValueError(
+                    f"conflicting missing_mode={missing_mode!r} and "
+                    f"nonlinear/missing_policy={policy!r}"
+                )
+        return policy
+    return normalize_nonlinear_policy(missing_mode)
 
 
 if TYPE_CHECKING:
@@ -707,6 +728,8 @@ def knn_interpolate(
     src_mask=None,
     source_mask=None,
     missing_mode: str = "missing_if_heaviest",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     variables=None,
@@ -727,6 +750,12 @@ def knn_interpolate(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     raw_mask = src_mask if src_mask is not None else source_mask
+    policy = _resolve_unstructured_policy(
+        missing_mode=missing_mode,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
+        default_mode="missing_if_heaviest",
+    )
 
     tgt = _resolve_target_geometry(
         target_grid=target_grid, target_lats=target_lats, target_lons=target_lons
@@ -779,7 +808,7 @@ def knn_interpolate(
                 tgt_lsm=t_lsm,
                 lsm_adjustment=float(lsm_adjustment),
                 src_mask=mask_arg,
-                missing_mode=missing_mode,
+                missing_mode=policy,
             ),
         )
 
@@ -894,6 +923,8 @@ def voronoi_interpolate(
     tgt_lsm=None,
     src_mask=None,
     source_mask=None,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
     max_distance_m: float | None = None,
     fill_unassigned_nearest: bool | None = None,
     mir_tie_tolerance_m: float | None = None,
@@ -920,6 +951,11 @@ def voronoi_interpolate(
     if src_areas is not None and src_weights is not None:
         raise ValueError("pass either src_areas or src_weights, not both")
     raw_mask = src_mask if src_mask is not None else source_mask
+    policy = normalize_nonlinear_policy(
+        nonlinear=nonlinear,
+        missing_policy=missing_policy,
+        default="missing_if_all_missing",
+    )
 
     tgt = _resolve_target_geometry(
         target_grid=target_grid, target_lats=target_lats, target_lons=target_lons
@@ -982,6 +1018,7 @@ def voronoi_interpolate(
                     src_lsm=s_lsm,
                     tgt_lsm=t_lsm,
                     src_mask=mask_arg,
+                    missing_mode=policy,
                     max_distance_m=max_distance_m,
                     fill_unassigned_nearest=fill_unassigned_nearest,
                     mir_tie_tolerance_m=mir_tie_tolerance_m,
@@ -1011,6 +1048,7 @@ def voronoi_interpolate(
                 src_lsm=s_lsm,
                 tgt_lsm=t_lsm,
                 src_mask=mask_arg,
+                missing_mode=policy,
                 max_distance_m=max_distance_m,
                 fill_unassigned_nearest=fill_unassigned_nearest,
                 mir_tie_tolerance_m=mir_tie_tolerance_m,
@@ -1173,6 +1211,8 @@ def fe_interpolate(
     quad_mode: str = "isoparametric",
     projection_fail: str = "missing_value",
     missing_mode: str = "missing_if_heaviest",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0,
     validate_mesh: bool = False,
     axis: int | tuple[int, ...] = -1,
@@ -1190,6 +1230,12 @@ def fe_interpolate(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     raw_mask = src_mask if src_mask is not None else source_mask
+    policy = _resolve_unstructured_policy(
+        missing_mode=missing_mode,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
+        default_mode="missing_if_heaviest",
+    )
 
     tgt = _resolve_target_geometry(
         target_grid=target_grid, target_lats=target_lats, target_lons=target_lons
@@ -1248,7 +1294,7 @@ def fe_interpolate(
                 src_mask=mask_arg,
                 quad_mode=quad_mode,
                 projection_fail=projection_fail,
-                missing_mode=missing_mode,
+                missing_mode=policy,
                 lsm_weight_adjustment=float(lsm_weight_adjustment),
                 validate_mesh=bool(validate_mesh),
             ),
@@ -1331,6 +1377,8 @@ def dispatch_unstructured_method(
     target_lats=None,
     target_lons=None,
     source_mask=None,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     variables=None,
@@ -1354,13 +1402,19 @@ def dispatch_unstructured_method(
     if source_mask is not None and "src_mask" not in kwargs and "source_mask" not in kwargs:
         common["src_mask"] = source_mask
 
+    if canonical == "restructure":
+        if nonlinear is not None or (missing_policy is not None and missing_policy != "error"):
+            raise ValueError("nonlinear/missing_policy is not supported for method='restructure'")
+        return restructure_interpolate(values, **common, **kwargs)
+    if missing_policy is not None:
+        common["missing_policy"] = missing_policy
+    if nonlinear is not None:
+        common["nonlinear"] = nonlinear
     if canonical == "knn":
         return knn_interpolate(values, **common, **kwargs)
     if canonical in {"nearest_lsm", "nearest_lsm_lowest_index"}:
         kwargs.setdefault("weighting", canonical)
         return knn_interpolate(values, **common, **kwargs)
-    if canonical == "restructure":
-        return restructure_interpolate(values, **common, **kwargs)
     if canonical == "voronoi":
         return voronoi_interpolate(values, **common, **kwargs)
     return fe_interpolate(values, **common, **kwargs)

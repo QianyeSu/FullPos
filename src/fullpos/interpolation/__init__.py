@@ -37,6 +37,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "masked_regrid_values": ("fullpos.surface", "masked_regrid_values"),
     "masked_surface_interpolate": ("fullpos.masks", "masked_surface_interpolate"),
     "nearest_interpolate": (".horizontal", "nearest_interpolate"),
+    "normalize_nonlinear_policy": ("._policy", "normalize_nonlinear_policy"),
     "projected_grid_forward_kernel": (".kernels", "projected_grid_forward_kernel"),
     "projected_grid_latlon_and_rotation_kernel": (
         ".kernels",

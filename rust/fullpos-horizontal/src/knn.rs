@@ -21,7 +21,8 @@
 //!     separation with exact fallback to unadjusted weights if all candidates have opposite mask).
 //! - **Missing-value treatments** (`src/mir/method/nonlinear/*`):
 //!   - [`MissingValueMode::Renormalize`], [`MissingValueMode::MissingIfAll`],
-//!     [`MissingValueMode::MissingIfAny`], [`MissingValueMode::MissingIfHeaviest`].
+//!     [`MissingValueMode::MissingIfAny`], [`MissingValueMode::MissingIfHeaviest`],
+//!     [`MissingValueMode::Heaviest`].
 //! - **`Restructure` (`ecmwf/mir#102`)**:
 //!   - Builds a [`SphereKdTree`] on target points, maps each source point to its nearest target
 //!     (`NearestLowestIndex`, optional `max_distance_m`), first source wins on collisions, and
@@ -44,7 +45,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::nonlinear::heaviest_weight_index;
 use crate::plan::{should_parallelize, MAX_CACHED_PLANS};
+
+pub use crate::nonlinear::MissingValueMode;
 use crate::spatial::{
     approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch, SphereKdTree,
     EARTH_RADIUS_M,
@@ -111,6 +115,17 @@ fn eval_uniform_row_checked<T: FullposFloat>(
     missing_mode: MissingValueMode,
     nan: T,
 ) -> T {
+    if row_cols.is_empty() {
+        return nan;
+    }
+    if missing_mode == MissingValueMode::Heaviest {
+        let c0 = row_cols[0] as usize;
+        if src_mask.is_some_and(|m| !m[c0]) {
+            return nan;
+        }
+        let v = src[c0];
+        return if v.to_f64().is_finite() { v } else { nan };
+    }
     let mut acc = 0.0_f64;
     let mut valid_cnt = 0_usize;
     let mut any_missing = false;
@@ -138,6 +153,7 @@ fn eval_uniform_row_checked<T: FullposFloat>(
         MissingValueMode::MissingIfAny => any_missing,
         MissingValueMode::MissingIfHeaviest => valid_cnt == 0 || first_missing,
         MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => valid_cnt == 0,
+        MissingValueMode::Heaviest => unreachable!(),
     };
     if force_nan {
         nan
@@ -166,6 +182,16 @@ fn eval_sparse_row_missing_cold<T: FullposFloat>(
     missing_mode: MissingValueMode,
     nan: T,
 ) -> T {
+    if missing_mode == MissingValueMode::Heaviest {
+        return heaviest_weight_index(row_weights).map_or(nan, |idx| {
+            let v = src[row_cols[idx] as usize];
+            if v.to_f64().is_finite() {
+                v
+            } else {
+                nan
+            }
+        });
+    }
     if missing_mode == MissingValueMode::MissingIfAny {
         let mut acc = 0.0_f64;
         for (&c_u32, &w) in row_cols.iter().zip(row_weights.iter()) {
@@ -557,23 +583,6 @@ impl LsmWeightConfig {
         h.mix_bools(&self.src_lsm);
         h.mix_bools(&self.tgt_lsm);
     }
-}
-
-/// Missing-value / `NaN` treatment policy matching `MIR` `src/mir/method/nonlinear/*`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum MissingValueMode {
-    /// Zero-weight missing inputs and linearly renormalize valid weights; output `NaN` only if all
-    /// stencil inputs are missing (or valid weight sum is ~0).
-    Renormalize,
-    /// Output `NaN` if ANY stencil input is missing (`missing-if-any-missing`).
-    MissingIfAny,
-    /// Output `NaN` if the heaviest-weighted stencil input (or all inputs) is missing; otherwise
-    /// renormalize over valid inputs (`missing-if-heaviest-missing`, `MIR` default).
-    #[default]
-    MissingIfHeaviest,
-    /// Output `NaN` only if ALL stencil inputs are missing; otherwise renormalize over valid
-    /// inputs (`missing-if-all-missing`).
-    MissingIfAll,
 }
 
 #[derive(Debug, Clone)]
@@ -1636,7 +1645,24 @@ impl KnnPlan {
             }
             KnnKernel::UniformCsr { row_ptr, col_idx } => {
                 let eval_range = |base: usize, out_slice: &mut [T]| {
-                    if let Some(mask) = src_mask {
+                    if missing_mode == MissingValueMode::Heaviest {
+                        for (k, dst) in out_slice.iter_mut().enumerate() {
+                            let t = base + k;
+                            let start = row_ptr[t] as usize;
+                            let end = row_ptr[t + 1] as usize;
+                            if start == end {
+                                *dst = nan;
+                                continue;
+                            }
+                            let c0 = col_idx[start] as usize;
+                            if src_mask.is_some_and(|m| !m[c0]) {
+                                *dst = nan;
+                                continue;
+                            }
+                            let v = src[c0];
+                            *dst = if v.to_f64().is_finite() { v } else { nan };
+                        }
+                    } else if let Some(mask) = src_mask {
                         for (k, dst) in out_slice.iter_mut().enumerate() {
                             let t = base + k;
                             let start = row_ptr[t] as usize;
@@ -1699,7 +1725,26 @@ impl KnnPlan {
                 weights,
             } => {
                 let eval_range = |base: usize, out_slice: &mut [T]| {
-                    if let Some(mask) = src_mask {
+                    if missing_mode == MissingValueMode::Heaviest {
+                        for (k, dst) in out_slice.iter_mut().enumerate() {
+                            let t = base + k;
+                            let start = row_ptr[t] as usize;
+                            let end = row_ptr[t + 1] as usize;
+                            *dst = heaviest_weight_index(&weights[start..end]).map_or(nan, |off| {
+                                let c = col_idx[start + off] as usize;
+                                if src_mask.is_some_and(|m| !m[c]) {
+                                    nan
+                                } else {
+                                    let v = src[c];
+                                    if v.to_f64().is_finite() {
+                                        v
+                                    } else {
+                                        nan
+                                    }
+                                }
+                            });
+                        }
+                    } else if let Some(mask) = src_mask {
                         if missing_mode == MissingValueMode::MissingIfAny {
                             for (k, dst) in out_slice.iter_mut().enumerate() {
                                 let t = base + k;
@@ -3438,6 +3483,21 @@ mod tests {
             assert!(plan.apply_single(&all_nan, None, mode).unwrap()[0].is_nan());
         }
 
+        // Case D: Heaviest snaps unconditionally to heaviest neighbor (even when all finite!)
+        let all_finite = [10.0_f64, 20.0, 30.0];
+        let h_fin = plan
+            .apply_single(&all_finite, None, MissingValueMode::Heaviest)
+            .unwrap()[0];
+        assert!((h_fin - 10.0).abs() < 1.0e-15);
+        assert!(plan
+            .apply_single(&vals_heavy_nan, None, MissingValueMode::Heaviest)
+            .unwrap()[0]
+            .is_nan());
+        let h_light_nan = plan
+            .apply_single(&vals_light_nan, None, MissingValueMode::Heaviest)
+            .unwrap()[0];
+        assert!((h_light_nan - 100.0).abs() < 1.0e-15);
+
         // Native f32 vs f64 multi-field batch parity
         let batch_f64 = vec![10.0_f64, 20.0, 30.0, 40.0, 50.0, 60.0];
         let batch_f32: Vec<f32> = batch_f64.iter().map(|&v| v as f32).collect();
@@ -3616,6 +3676,20 @@ mod tests {
             .apply_single(&v_third_nan, None, MissingValueMode::MissingIfHeaviest)
             .unwrap()[0];
         assert!((v_heav_ok - 70.0 / 3.0).abs() < 1.0e-14);
+
+        // Heaviest on UniformCsr picks offset 0 (nearest neighbor) unconditionally
+        assert!(
+            (p_uni
+                .apply_single(&v_third_nan, None, MissingValueMode::Heaviest)
+                .unwrap()[0]
+                - 10.0)
+                .abs()
+                < 1.0e-14
+        );
+        assert!(p_uni
+            .apply_single(&v_first_nan, None, MissingValueMode::Heaviest)
+            .unwrap()[0]
+            .is_nan());
 
         // Case C: all-valid batch f32 vs f64 parity
         let b64 = [1.0_f64, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];

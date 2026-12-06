@@ -154,3 +154,26 @@ Phase 4C — Physical Corrections, Rotation, Bicubic QM / WENO & Projected Grids
   ``clip_physical_fields`` (``FPCLIPHY``/``FPCORDYN``/``FPHOR12``), and
   ``diagnose_surface_achmt`` (Louis 1979 / Geleyn 1988 ``FPACHMT`` 2m/10m
   surface diagnostics).
+
+ECMWF MIR ``NonLinear`` Missing-Value Policies
+----------------------------------------------
+
+Weighted horizontal methods (``conservative``, ``bilinear`` / ``quadratic12`` /
+``average``, ``voronoi``, ``knn``, and ``fe``) accept unified ``nonlinear=`` /
+``missing_policy=`` options matching ECMWF ``MIR 1.30.2``
+``src/mir/method/nonlinear/*.cc``:
+
+* ``"missing_if_all_missing"`` (``"missing_if_all"`` / ``"renormalize"``):
+  zero-weights missing entries and renormalizes over valid contributing
+  weights; emits ``NaN`` only when all contributing weights are missing.
+* ``"missing_if_any_missing"`` (``"missing_if_any"``): emits ``NaN`` if any
+  nonzero-weight stencil source entry is missing or masked.
+* ``"missing_if_heaviest_missing"`` (``"missing_if_heaviest"``): emits ``NaN``
+  if the heaviest-weighted stencil entry (strict ``<`` tie-break) is missing;
+  otherwise renormalizes over valid weights.
+* ``"heaviest"``: snaps unconditionally to the single stencil source entry with
+  the largest weight (weight ``1.0`` for heaviest, ``0.0`` for others), even
+  when all inputs are finite; emits ``NaN`` if that entry is missing.
+
+Spectral regridding (``method="linear"`` / ``"spectral"`` on Gaussian pairs)
+preserves ``missing_policy="error" | "ignore"`` for backward compatibility.

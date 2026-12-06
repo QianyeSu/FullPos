@@ -15,14 +15,15 @@ use fullpos_core::{
     healpix_reorder_batch as rs_healpix_reorder_batch, FullposError, HealpixGridSpec, HealpixOrder,
 };
 use fullpos_horizontal::{
-    apply_conservative_batch as rs_apply_conservative_batch,
-    apply_conservative_single as rs_apply_conservative_single,
+    apply_conservative_batch_with_mode as rs_apply_conservative_batch_with_mode,
+    apply_conservative_single_with_mode as rs_apply_conservative_single_with_mode,
     apply_knn_batch as rs_apply_knn_batch, apply_knn_single as rs_apply_knn_single,
     apply_restructure_batch as rs_apply_restructure_batch,
     apply_restructure_single as rs_apply_restructure_single,
-    apply_voronoi_batch as rs_apply_voronoi_batch, apply_voronoi_single as rs_apply_voronoi_single,
-    apply_voronoi_stats_batch as rs_apply_voronoi_stats_batch,
-    apply_voronoi_stats_single as rs_apply_voronoi_stats_single,
+    apply_voronoi_batch_with_mode as rs_apply_voronoi_batch_with_mode,
+    apply_voronoi_single_with_mode as rs_apply_voronoi_single_with_mode,
+    apply_voronoi_stats_batch_with_mode as rs_apply_voronoi_stats_batch_with_mode,
+    apply_voronoi_stats_single_with_mode as rs_apply_voronoi_stats_single_with_mode,
     calculate_cell_longest_diagonal as rs_calculate_cell_longest_diagonal,
     clip_physical_field as rs_clip_physical_field,
     correct_surface_orography as rs_correct_surface_orography,
@@ -43,13 +44,12 @@ use fullpos_horizontal::{
     modify_precipitation_field as rs_modify_precipitation_field,
     modify_precipitation_field_batch as rs_modify_precipitation_field_batch,
     rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
-    AchmtOptions, ClipFieldOptions, ConservativeGrid, DistanceWeighting, FeMesh, FeMissingMode,
-    FeOptions, FePlan, FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs,
-    Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, KnnPick,
-    LsmWeightConfig, MaskedApplyOptions, MissingValueMode, MonotonicMode,
-    OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SourceRowGrid,
-    VoronoiConfig, VoronoiStat, DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
-    DEFAULT_MAX_CACHED_FE_PLANS,
+    AchmtOptions, ClipFieldOptions, ConservativeGrid, DistanceWeighting, FeMesh, FeOptions, FePlan,
+    FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs,
+    HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, KnnPick, LsmWeightConfig,
+    MaskedApplyOptions, MissingValueMode, MonotonicMode, OrographyCorrectionOptions,
+    PhysicalFieldKind, PolarMode, ProjectionSpec, SourceRowGrid, VoronoiConfig, VoronoiStat,
+    DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT, DEFAULT_MAX_CACHED_FE_PLANS,
 };
 use numpy::ndarray::{Array2, ArrayD, IxDyn, ShapeBuilder};
 use numpy::{
@@ -1529,7 +1529,8 @@ fn parse_masked_options(
     target_mask=None,
     missing_value=None,
     fallback_radius=0,
-    fill_value=f64::NAN
+    fill_value=f64::NAN,
+    missing_mode="renormalize"
 ))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_masked_regular_kernel<'py>(
@@ -1547,7 +1548,9 @@ fn horizontal_masked_regular_kernel<'py>(
     missing_value: Option<f64>,
     fallback_radius: i32,
     fill_value: f64,
+    missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
     let (parsed_method, mono, kslw, fb_rad) =
         parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -1564,6 +1567,7 @@ fn horizontal_masked_regular_kernel<'py>(
         missing_value,
         fallback_radius: fb_rad,
         fill_value,
+        missing_mode: miss_enum,
     };
 
     if is_f32_array(values, 1) {
@@ -1623,7 +1627,8 @@ fn horizontal_masked_regular_kernel<'py>(
     target_mask=None,
     missing_value=None,
     fallback_radius=0,
-    fill_value=f64::NAN
+    fill_value=f64::NAN,
+    missing_mode="renormalize"
 ))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_masked_regular_kernel_batch<'py>(
@@ -1641,7 +1646,9 @@ fn horizontal_masked_regular_kernel_batch<'py>(
     missing_value: Option<f64>,
     fallback_radius: i32,
     fill_value: f64,
+    missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
     let (parsed_method, mono, kslw, fb_rad) =
         parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -1668,6 +1675,7 @@ fn horizontal_masked_regular_kernel_batch<'py>(
             missing_value,
             fallback_radius: fb_rad,
             fill_value,
+            missing_mode: miss_enum,
         };
         let vals = vals_b.as_row_major_slice();
         let out = py
@@ -1703,6 +1711,7 @@ fn horizontal_masked_regular_kernel_batch<'py>(
             missing_value,
             fallback_radius: fb_rad,
             fill_value,
+            missing_mode: miss_enum,
         };
         let vals = vals_b.as_row_major_slice();
         let out = py
@@ -2936,6 +2945,7 @@ fn apply_conservative_typed<'py, T: Element + fullpos_core::FullposFloat>(
     src: &ConservativeGrid,
     tgt: &ConservativeGrid,
     src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: MissingValueMode,
     dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
@@ -2954,7 +2964,7 @@ fn apply_conservative_typed<'py, T: Element + fullpos_core::FullposFloat>(
             let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
             let out = py
-                .detach(|| rs_apply_conservative_single(val_s, src, tgt, mask_s))
+                .detach(|| rs_apply_conservative_single_with_mode(val_s, src, tgt, mask_s, missing_mode))
                 .map_err(error_to_py)?;
             Ok(into_pyarray1(py, out))
         }
@@ -2967,7 +2977,9 @@ fn apply_conservative_typed<'py, T: Element + fullpos_core::FullposFloat>(
             let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
             let out = py
-                .detach(|| rs_apply_conservative_batch(val_s, nf, src, tgt, mask_s))
+                .detach(|| {
+                    rs_apply_conservative_batch_with_mode(val_s, nf, src, tgt, mask_s, missing_mode)
+                })
                 .map_err(error_to_py)?;
             into_c_pyarray2(py, out, nf, n_tgt)
         }
@@ -2979,21 +2991,23 @@ fn apply_conservative_typed<'py, T: Element + fullpos_core::FullposFloat>(
 
 /// First-order area-weighted conservative regridding (`MIR gridbox` + `HEALPixMethod` quadtree).
 #[pyfunction]
-#[pyo3(signature = (values, source_grid, target_grid, *, src_mask=None))]
+#[pyo3(signature = (values, source_grid, target_grid, *, src_mask=None, missing_mode="renormalize"))]
 fn apply_conservative_batch<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source_grid: &Bound<'py, PyAny>,
     target_grid: &Bound<'py, PyAny>,
     src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
     let src = parse_conservative_grid(py, source_grid)?;
     let tgt = parse_conservative_grid(py, target_grid)?;
 
     if is_f32_nd(values) {
-        apply_conservative_typed::<f32>(py, values, &src, &tgt, src_mask, "float32")
+        apply_conservative_typed::<f32>(py, values, &src, &tgt, src_mask, miss_enum, "float32")
     } else {
-        apply_conservative_typed::<f64>(py, values, &src, &tgt, src_mask, "float64")
+        apply_conservative_typed::<f64>(py, values, &src, &tgt, src_mask, miss_enum, "float64")
     }
 }
 
@@ -3511,8 +3525,9 @@ fn parse_missing_value_mode(mode: &str) -> PyResult<MissingValueMode> {
             Ok(MissingValueMode::MissingIfHeaviest)
         }
         "missing_if_all" | "missing_if_all_missing" => Ok(MissingValueMode::MissingIfAll),
+        "heaviest" => Ok(MissingValueMode::Heaviest),
         other => Err(PyValueError::new_err(format!(
-            "unknown missing_mode {other:?}; expected 'renormalize', 'missing_if_any', 'missing_if_heaviest', or 'missing_if_all'"
+            "unknown missing_mode {other:?}; expected 'renormalize', 'missing_if_all_missing', 'missing_if_any_missing', 'missing_if_heaviest_missing', or 'heaviest'"
         ))),
     }
 }
@@ -3539,21 +3554,6 @@ fn parse_fe_projection_fail(mode: &str) -> PyResult<FeProjectionFail> {
         "error" | "raise" => Ok(FeProjectionFail::Error),
         other => Err(PyValueError::new_err(format!(
             "unknown projection_fail {other:?}; expected 'missing_value', 'increase_epsilon', 'nearest_valid', or 'error'"
-        ))),
-    }
-}
-
-fn parse_fe_missing_mode(mode: &str) -> PyResult<FeMissingMode> {
-    let key = mode.trim().to_ascii_lowercase().replace('-', "_");
-    match key.as_str() {
-        "missing_if_heaviest" | "missing_if_heaviest_missing" => {
-            Ok(FeMissingMode::MissingIfHeaviest)
-        }
-        "renormalize" => Ok(FeMissingMode::Renormalize),
-        "missing_if_any" | "missing_if_any_missing" => Ok(FeMissingMode::MissingIfAny),
-        "missing_if_all" | "missing_if_all_missing" => Ok(FeMissingMode::MissingIfAll),
-        other => Err(PyValueError::new_err(format!(
-            "unknown missing_mode {other:?}; expected 'missing_if_heaviest', 'renormalize', 'missing_if_any', or 'missing_if_all'"
         ))),
     }
 }
@@ -4031,6 +4031,7 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
     src_mask: Option<&Bound<'py, PyAny>>,
     config: &VoronoiConfig,
     stat: Option<VoronoiStat>,
+    missing_mode: MissingValueMode,
     dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let n_src = src_lats.len();
@@ -4053,7 +4054,7 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
                     let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
                     let input = masked.as_deref().unwrap_or(val_s);
                     match stat {
-                        Some(st) => rs_apply_voronoi_stats_single(
+                        Some(st) => rs_apply_voronoi_stats_single_with_mode(
                             input,
                             src_lats,
                             src_lons,
@@ -4064,8 +4065,9 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
                             tgt_lsm,
                             config,
                             st,
+                            missing_mode,
                         ),
-                        None => rs_apply_voronoi_single(
+                        None => rs_apply_voronoi_single_with_mode(
                             input,
                             src_lats,
                             src_lons,
@@ -4075,6 +4077,7 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
                             src_lsm,
                             tgt_lsm,
                             config,
+                            missing_mode,
                         ),
                     }
                 })
@@ -4094,7 +4097,7 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
                     let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
                     let input = masked.as_deref().unwrap_or(val_s);
                     match stat {
-                        Some(st) => rs_apply_voronoi_stats_batch(
+                        Some(st) => rs_apply_voronoi_stats_batch_with_mode(
                             input,
                             nf,
                             src_lats,
@@ -4106,8 +4109,9 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
                             tgt_lsm,
                             config,
                             st,
+                            missing_mode,
                         ),
-                        None => rs_apply_voronoi_batch(
+                        None => rs_apply_voronoi_batch_with_mode(
                             input,
                             nf,
                             src_lats,
@@ -4118,6 +4122,7 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
                             src_lsm,
                             tgt_lsm,
                             config,
+                            missing_mode,
                         ),
                     }
                 })
@@ -4144,6 +4149,7 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
     src_lsm=None,
     tgt_lsm=None,
     src_mask=None,
+    missing_mode="renormalize",
     max_distance_m=None,
     fill_unassigned_nearest=None,
     mir_tie_tolerance_m=None,
@@ -4164,6 +4170,7 @@ fn voronoi_interpolate_batch<'py>(
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
     src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: &str,
     max_distance_m: Option<f64>,
     fill_unassigned_nearest: Option<bool>,
     mir_tie_tolerance_m: Option<f64>,
@@ -4171,6 +4178,7 @@ fn voronoi_interpolate_batch<'py>(
     disambiguate_max: Option<bool>,
     mir_default: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
     let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
     let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
@@ -4213,6 +4221,7 @@ fn voronoi_interpolate_batch<'py>(
             src_mask,
             &cfg,
             None,
+            miss_enum,
             "float32",
         )
     } else {
@@ -4229,6 +4238,7 @@ fn voronoi_interpolate_batch<'py>(
             src_mask,
             &cfg,
             None,
+            miss_enum,
             "float64",
         )
     }
@@ -4249,6 +4259,7 @@ fn voronoi_interpolate_batch<'py>(
     src_lsm=None,
     tgt_lsm=None,
     src_mask=None,
+    missing_mode="renormalize",
     max_distance_m=None,
     fill_unassigned_nearest=None,
     mir_tie_tolerance_m=None,
@@ -4270,6 +4281,7 @@ fn voronoi_stats_batch<'py>(
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
     src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: &str,
     max_distance_m: Option<f64>,
     fill_unassigned_nearest: Option<bool>,
     mir_tie_tolerance_m: Option<f64>,
@@ -4277,6 +4289,7 @@ fn voronoi_stats_batch<'py>(
     disambiguate_max: Option<bool>,
     mir_default: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
     let parsed_stat = VoronoiStat::parse(stat).map_err(error_to_py)?;
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
     let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
@@ -4320,6 +4333,7 @@ fn voronoi_stats_batch<'py>(
             src_mask,
             &cfg,
             Some(parsed_stat),
+            miss_enum,
             "float32",
         )
     } else {
@@ -4336,6 +4350,7 @@ fn voronoi_stats_batch<'py>(
             src_mask,
             &cfg,
             Some(parsed_stat),
+            miss_enum,
             "float64",
         )
     }
@@ -5346,7 +5361,7 @@ fn fe_interpolate_batch<'py>(
     let options = FeOptions {
         quad_mode: parse_fe_quad_mode(quad_mode)?,
         projection_fail: parse_fe_projection_fail(projection_fail)?,
-        missing_mode: parse_fe_missing_mode(missing_mode)?,
+        missing_mode: parse_missing_value_mode(missing_mode)?,
         lsm_weight_adjustment,
         validate_mesh,
     };

@@ -234,6 +234,7 @@ def horizontal_masked_regular_kernel(
     missing_value=None,
     fallback_radius: int = 0,
     fill_value: float = float("nan"),
+    missing_mode: str = "renormalize",
 ) -> np.ndarray:
     """Call native OpenIFS CY49R1 mask-aware horizontal interpolation for a single field.
 
@@ -288,6 +289,7 @@ def horizontal_masked_regular_kernel(
         None if missing_value is None else float(missing_value),
         int(fallback_radius),
         float(fill_value),
+        str(missing_mode),
     )
     return np.asarray(out, dtype=field.dtype).reshape(tgt_lats.shape)
 
@@ -309,6 +311,7 @@ def horizontal_masked_regular_kernel_batch(
     missing_value=None,
     fallback_radius: int = 0,
     fill_value: float = float("nan"),
+    missing_mode: str = "renormalize",
 ) -> np.ndarray:
     """Call native OpenIFS CY49R1 mask-aware horizontal interpolation for a field-major batch."""
     add_native_runtime_dir()
@@ -357,6 +360,7 @@ def horizontal_masked_regular_kernel_batch(
         None if missing_value is None else float(missing_value),
         int(fallback_radius),
         float(fill_value),
+        str(missing_mode),
     )
     return np.asarray(out, dtype=fields.dtype).reshape((fields.shape[0],) + tgt_lats.shape)
 
@@ -721,6 +725,7 @@ def _horizontal_masked_regular_kernel_single_prepared(
     missing_value: float | None,
     fallback_radius: int,
     fill_value: float,
+    missing_mode: str = "renormalize",
 ) -> np.ndarray:
     fn = _load_native_fn("horizontal_masked_regular_kernel")
     out = fn(
@@ -737,6 +742,7 @@ def _horizontal_masked_regular_kernel_single_prepared(
         None if missing_value is None else float(missing_value),
         int(fallback_radius),
         float(fill_value),
+        str(missing_mode),
     )
     out_arr = out if (isinstance(out, np.ndarray) and out.dtype == field.dtype) else np.asarray(out, dtype=field.dtype)
     return out_arr.reshape(target_shape)
@@ -810,6 +816,7 @@ def _horizontal_masked_regular_kernel_batch_prepared(
     missing_value: float | None,
     fallback_radius: int,
     fill_value: float,
+    missing_mode: str = "renormalize",
 ) -> np.ndarray:
     fn = _load_native_fn("horizontal_masked_regular_kernel_batch")
     out = fn(
@@ -826,6 +833,7 @@ def _horizontal_masked_regular_kernel_batch_prepared(
         None if missing_value is None else float(missing_value),
         int(fallback_radius),
         float(fill_value),
+        str(missing_mode),
     )
     out_arr = out if (isinstance(out, np.ndarray) and out.dtype == fields.dtype) else np.asarray(out, dtype=fields.dtype)
     return out_arr.reshape((fields.shape[0],) + target_shape)

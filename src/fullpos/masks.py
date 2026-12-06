@@ -33,6 +33,8 @@ def masked_surface_interpolate(
     shape_preserving: bool = False,
     fallback_radius: int | None = None,
     sea_threshold: float = 0.5,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
 ):
@@ -72,6 +74,8 @@ def masked_surface_interpolate(
         shape_preserving=shape_preserving,
         average_radius=average_radius,
         fallback_radius=eff_fallback,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
         source_mask=source_mask,
         target_mask=target_mask,
         chunks=chunks,

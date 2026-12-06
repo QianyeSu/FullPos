@@ -6,10 +6,10 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use fullpos_core::{GaussianGridSpec, HealpixGridSpec, HealpixOrder};
 
 use crate::{
-    apply_conservative_batch, apply_conservative_single, clear_caches, fpavg_kernel,
-    fpint12_kernel, fpint4_kernel, fpint4x_kernel, fpnear_kernel, global_conservative_cache,
-    global_healpix_cache, global_horizontal_cache, global_masked_cache, grid_cell_areas,
-    grid_to_healpix_batch, healpix_interpolate_batch, healpix_interpolate_single,
+    apply_conservative_batch, apply_conservative_single, apply_conservative_single_with_mode,
+    clear_caches, fpavg_kernel, fpint12_kernel, fpint4_kernel, fpint4x_kernel, fpnear_kernel,
+    global_conservative_cache, global_healpix_cache, global_horizontal_cache, global_masked_cache,
+    grid_cell_areas, grid_to_healpix_batch, healpix_interpolate_batch, healpix_interpolate_single,
     healpix_pixel_latlon_rad, healpix_to_healpix_batch, horizontal_halo_kernel,
     horizontal_halo_kernel_batch, horizontal_masked_kernel_batch_field_major_for_grid,
     horizontal_masked_kernel_for_grid, horizontal_regular_kernel, horizontal_regular_kernel_batch,
@@ -19,8 +19,8 @@ use crate::{
     suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1, ConservativeGrid,
     ConservativePlan, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloHorizontalPlan,
     HaloKernelInputs, HealpixInterpMethod, HealpixPlan, HorizontalPlanCache, InterpolationMethod,
-    MaskedApplyOptions, MaskedPlanCache, MonotonicMode, PolarMode, RegularHorizontalPlan,
-    SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS, MIR_351_TOL_RAD,
+    MaskedApplyOptions, MaskedPlanCache, MissingValueMode, MonotonicMode, PolarMode,
+    RegularHorizontalPlan, SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS, MIR_351_TOL_RAD,
 };
 
 /// Coordinates process-wide plan-cache tests under high-thread-count `cargo test`:
@@ -1506,6 +1506,7 @@ fn masked_sst_zero_land_bleed_and_nearest_valid_fallback() {
                 missing_value: None,
                 fallback_radius: 0,
                 fill_value: f64::NAN,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1525,6 +1526,7 @@ fn masked_sst_zero_land_bleed_and_nearest_valid_fallback() {
                 missing_value: None,
                 fallback_radius: 4,
                 fill_value: f64::NAN,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1545,6 +1547,7 @@ fn masked_sst_zero_land_bleed_and_nearest_valid_fallback() {
                 missing_value: None,
                 fallback_radius: 4,
                 fill_value: f64::NAN,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1791,6 +1794,7 @@ fn masked_separable_vs_unstructured_and_per_field_mask_missing_sentinel() {
                     missing_value: Some(-9999.0),
                     fallback_radius: 2,
                     fill_value: f64::NAN,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1804,6 +1808,7 @@ fn masked_separable_vs_unstructured_and_per_field_mask_missing_sentinel() {
                     missing_value: Some(-9999.0),
                     fallback_radius: 2,
                     fill_value: f64::NAN,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4430,4 +4435,262 @@ fn phase6_conservative_healpix_exact_polar_analytic_and_impulse_conservation() {
         }
     }
     assert!(n_fin > 0 && n_nan > 0);
+}
+
+#[test]
+fn test_conservative_all_three_kernels_missing_value_modes() {
+    use crate::conservative::apply_conservative_batch_with_mode;
+
+    // 1. SeparableRings: LL 4x8 -> LL 2x4 (each target cell covers a 2x2 block)
+    let src_ll = ConservativeGrid::RegularLatLon {
+        lats_rad: [67.5_f64, 22.5, -22.5, -67.5]
+            .into_iter()
+            .map(f64::to_radians)
+            .collect(),
+        lons_rad: [22.5_f64, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5]
+            .into_iter()
+            .map(f64::to_radians)
+            .collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let tgt_ll = ConservativeGrid::RegularLatLon {
+        lats_rad: [45.0_f64, -45.0].into_iter().map(f64::to_radians).collect(),
+        lons_rad: [45.0_f64, 135.0, 225.0, 315.0]
+            .into_iter()
+            .map(f64::to_radians)
+            .collect(),
+        lat_bounds_rad: None,
+        lon_bounds_rad: None,
+    };
+    let mut vals_sep = vec![10.0_f64; 32];
+    // In target cell (0, 0), rows 0 & 1, cols 0 & 1 contribute; row 1 is closer to equator so larger cos(phi)*dphi!
+    vals_sep[0] = 100.0;
+    vals_sep[1] = 200.0;
+    vals_sep[8] = f64::NAN; // heaviest (row 1, col 0)
+    vals_sep[9] = 400.0;
+    // In target cell (0, 1), only lighter row 0 col 2 is NaN
+    vals_sep[2] = f64::NAN;
+    vals_sep[3] = 20.0;
+    vals_sep[10] = 30.0;
+    vals_sep[11] = 40.0;
+
+    let out_any = apply_conservative_single_with_mode(
+        &vals_sep,
+        &src_ll,
+        &tgt_ll,
+        None,
+        MissingValueMode::MissingIfAny,
+    )
+    .unwrap();
+    assert!(out_any[0].is_nan() && out_any[1].is_nan() && (out_any[2] - 10.0).abs() < 1e-13);
+
+    let out_mh = apply_conservative_single_with_mode(
+        &vals_sep,
+        &src_ll,
+        &tgt_ll,
+        None,
+        MissingValueMode::MissingIfHeaviest,
+    )
+    .unwrap();
+    assert!(out_mh[0].is_nan() && out_mh[1].is_finite() && (out_mh[2] - 10.0).abs() < 1e-13);
+
+    let out_all = apply_conservative_single_with_mode(
+        &vals_sep,
+        &src_ll,
+        &tgt_ll,
+        None,
+        MissingValueMode::MissingIfAll,
+    )
+    .unwrap();
+    assert!(out_all[0].is_finite() && out_all[1].is_finite());
+
+    let out_heav = apply_conservative_single_with_mode(
+        &vals_sep,
+        &src_ll,
+        &tgt_ll,
+        None,
+        MissingValueMode::Heaviest,
+    )
+    .unwrap();
+    assert!(out_heav[0].is_nan()); // row 1 col 0 is heaviest -> NaN
+    assert!((out_heav[1] - 30.0).abs() < 1e-13); // row 1 col 2 is heaviest -> 30.0
+
+    // 2. HealpixQuadtree (H4 Nested -> H2 Nested, 4 children per target)
+    let h4 = ConservativeGrid::Healpix(HealpixGridSpec::new(4, HealpixOrder::Nested).unwrap());
+    let h2 = ConservativeGrid::Healpix(HealpixGridSpec::new(2, HealpixOrder::Nested).unwrap());
+    let mut hp_vals = vec![5.0_f64; h4.npoints()];
+    hp_vals[0] = f64::NAN; // child 0 (heaviest tie-break) of target 0
+    hp_vals[1] = 10.0;
+    hp_vals[2] = 20.0;
+    hp_vals[3] = 30.0;
+    hp_vals[4] = 100.0;
+    hp_vals[5] = 200.0;
+    hp_vals[6] = 300.0;
+    hp_vals[7] = f64::NAN; // child 3 of target 1
+
+    let hp_any = apply_conservative_single_with_mode(
+        &hp_vals,
+        &h4,
+        &h2,
+        None,
+        MissingValueMode::MissingIfAny,
+    )
+    .unwrap();
+    assert!(hp_any[0].is_nan() && hp_any[1].is_nan() && (hp_any[2] - 5.0).abs() < 1e-14);
+    let hp_mh = apply_conservative_single_with_mode(
+        &hp_vals,
+        &h4,
+        &h2,
+        None,
+        MissingValueMode::MissingIfHeaviest,
+    )
+    .unwrap();
+    assert!(hp_mh[0].is_nan() && (hp_mh[1] - 200.0).abs() < 1e-14);
+    let hp_heav =
+        apply_conservative_single_with_mode(&hp_vals, &h4, &h2, None, MissingValueMode::Heaviest)
+            .unwrap();
+    assert!(
+        hp_heav[0].is_nan()
+            && (hp_heav[1] - 100.0).abs() < 1e-14
+            && (hp_heav[2] - 5.0).abs() < 1e-14
+    );
+
+    // 3. SparseCsr (H4 Ring -> LL 2x4) in f32 batch
+    let hp_f32: Vec<f32> = (0..h4.npoints()).map(|i| (i as f32) + 1.0).collect();
+    let mut hp_batch = Vec::with_capacity(2 * h4.npoints());
+    hp_batch.extend_from_slice(&hp_f32);
+    hp_batch.extend_from_slice(&hp_f32);
+    hp_batch[0] = f32::NAN;
+    let csr_any = apply_conservative_batch_with_mode(
+        &hp_batch,
+        2,
+        &ConservativeGrid::Healpix(HealpixGridSpec::new(4, HealpixOrder::Ring).unwrap()),
+        &tgt_ll,
+        None,
+        MissingValueMode::MissingIfAny,
+    )
+    .unwrap();
+    let csr_heav = apply_conservative_batch_with_mode(
+        &hp_batch,
+        2,
+        &ConservativeGrid::Healpix(HealpixGridSpec::new(4, HealpixOrder::Ring).unwrap()),
+        &tgt_ll,
+        None,
+        MissingValueMode::Heaviest,
+    )
+    .unwrap();
+    assert_eq!(csr_any.len(), 2 * 8);
+    assert_eq!(csr_heav.len(), 2 * 8);
+    assert!(csr_heav.iter().all(|v| v.is_finite() || v.is_nan()));
+}
+
+#[test]
+fn test_masked_horizontal_all_missing_value_modes() {
+    let grid = SourceRowGrid::from_nloen(vec![8, 8, 8, 8]).unwrap();
+    let src_lats: Vec<f64> = [60.0_f64, 20.0, -20.0, -60.0]
+        .iter()
+        .map(|d| d.to_radians())
+        .collect();
+    // Target point (30N, 10E) sits inside row 0 (60N) and row 1 (20N), cols 0 (0E) and 1 (45E):
+    // closest & heaviest corner is SW = (20N, 0E) -> index 8 (zdlat = 0.75, d1=d2=10/45=2/9).
+    let tlats = vec![30.0_f64.to_radians()];
+    let tlons = vec![10.0_f64.to_radians()];
+    let mut vals = vec![0.0_f64; 32];
+    vals[0] = 10.0; // NW (w = (7/9)*0.25)
+    vals[1] = 20.0; // NE (w = (2/9)*0.25)
+    vals[8] = 30.0; // SW (heaviest! w = (7/9)*0.75)
+    vals[9] = 40.0; // SE (w = (2/9)*0.75)
+
+    // Heaviest on all-finite snaps to SW = 30.0
+    let out_h = horizontal_masked_kernel_for_grid(
+        &vals,
+        grid.clone(),
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Bilinear,
+        MonotonicMode::Off,
+        1,
+        MaskedApplyOptions {
+            missing_mode: MissingValueMode::Heaviest,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((out_h[0] - 30.0).abs() < 1e-13);
+
+    // Mask out lightest corner (NE = idx 1)
+    let mut vals_light_nan = vals.clone();
+    vals_light_nan[1] = f64::NAN;
+    let out_any = horizontal_masked_kernel_for_grid(
+        &vals_light_nan,
+        grid.clone(),
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Bilinear,
+        MonotonicMode::Off,
+        1,
+        MaskedApplyOptions {
+            missing_mode: MissingValueMode::MissingIfAny,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(out_any[0].is_nan());
+
+    let out_mh = horizontal_masked_kernel_for_grid(
+        &vals_light_nan,
+        grid.clone(),
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Bilinear,
+        MonotonicMode::Off,
+        1,
+        MaskedApplyOptions {
+            missing_mode: MissingValueMode::MissingIfHeaviest,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(out_mh[0].is_finite());
+
+    // Mask out heaviest corner (SW = idx 8)
+    let mut vals_heavy_nan = vals.clone();
+    vals_heavy_nan[8] = f64::NAN;
+    let out_mh_nan = horizontal_masked_kernel_for_grid(
+        &vals_heavy_nan,
+        grid.clone(),
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Bilinear,
+        MonotonicMode::Off,
+        1,
+        MaskedApplyOptions {
+            missing_mode: MissingValueMode::MissingIfHeaviest,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(out_mh_nan[0].is_nan());
+
+    let out_all_ok = horizontal_masked_kernel_for_grid(
+        &vals_heavy_nan,
+        grid,
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Bilinear,
+        MonotonicMode::Off,
+        1,
+        MaskedApplyOptions {
+            missing_mode: MissingValueMode::MissingIfAll,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(out_all_ok[0].is_finite());
 }

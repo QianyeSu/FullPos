@@ -29,6 +29,7 @@ use fullpos_core::{
 };
 use rayon::prelude::*;
 
+use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{should_parallelize, Fingerprint, MAX_CACHED_PLANS};
 
 const PI: f64 = core::f64::consts::PI;
@@ -1135,11 +1136,28 @@ impl SepRingZonalCache {
     }
 }
 
+struct SepModeScratch {
+    best_w: Vec<f64>,
+    best_val: Vec<f64>,
+    flags: Vec<u8>,
+}
+
+impl SepModeScratch {
+    fn new(max_nt: usize) -> Self {
+        Self {
+            best_w: vec![f64::NEG_INFINITY; max_nt],
+            best_val: vec![f64::NAN; max_nt],
+            flags: vec![0_u8; max_nt],
+        }
+    }
+}
+
 /// Reusable per-worker scratch buffers for `SeparableRings` (zero per-field heap allocations across batches).
 struct SepRingsScratch {
     cache: SepRingZonalCache,
     num_buf: Vec<f64>,
     den_buf: Vec<f64>,
+    mode: Option<SepModeScratch>,
 }
 
 impl SepRingsScratch {
@@ -1148,12 +1166,25 @@ impl SepRingsScratch {
             cache: SepRingZonalCache::new(max_nt),
             num_buf: vec![0.0_f64; max_nt],
             den_buf: vec![0.0_f64; max_nt],
+            mode: None,
         }
     }
 
     #[inline]
     fn reset_for_field(&mut self) {
         self.cache.reset();
+    }
+
+    #[inline]
+    fn ensure_mode(&mut self, min_len: usize) -> &mut SepModeScratch {
+        let cap = self.num_buf.len().max(min_len);
+        let m = self.mode.get_or_insert_with(|| SepModeScratch::new(cap));
+        if m.best_w.len() < min_len {
+            m.best_w.resize(min_len, f64::NEG_INFINITY);
+            m.best_val.resize(min_len, f64::NAN);
+            m.flags.resize(min_len, 0);
+        }
+        m
     }
 }
 
@@ -2688,11 +2719,11 @@ fn eval_separable_target_row<T: FullposFloat>(
     row: &SepLatTargetRow,
     out_row: &mut [T],
     scratch: &mut SepRingsScratch,
-) {
+) -> bool {
     let nt = row.n_tgt_cols;
     if row.overlaps.is_empty() || row.dz_cov <= 0.0 {
         out_row.fill(T::from_f64(f64::NAN));
-        return;
+        return true;
     }
     // Fast single-overlap shortcut (~50% of rows during upsampling): skip `num_buf`/`den_buf`
     // and `dz_ov / dz_ov` round-trip completely!
@@ -2733,7 +2764,7 @@ fn eval_separable_target_row<T: FullposFloat>(
                 };
             }
         }
-        return;
+        return row_valid;
     }
 
     let num = &mut scratch.num_buf[..nt];
@@ -2741,6 +2772,7 @@ fn eval_separable_target_row<T: FullposFloat>(
 
     // Check whether fast all-valid unmasked path applies for this target row
     let mut fast_mode = src_mask.is_none() && row.all_tables_full_cov;
+    let mut all_rows_valid = src_mask.is_none();
     let mut den_initialized = false;
     let mut dz_accum = 0.0_f64;
 
@@ -2751,6 +2783,7 @@ fn eval_separable_target_row<T: FullposFloat>(
         let (z_num, z_den, row_valid) = scratch
             .cache
             .get_or_compute(rs, s_row, m_row, tab_idx, table);
+        all_rows_valid &= row_valid;
 
         if fast_mode && !row_valid {
             // Transition cleanly from fast mode to masked/NaN mode
@@ -2818,6 +2851,293 @@ fn eval_separable_target_row<T: FullposFloat>(
             };
         }
     }
+    all_rows_valid
+}
+
+#[inline]
+fn sep_cell_valid_val<T: FullposFloat>(
+    s_row: &[T],
+    m_row: Option<&[bool]>,
+    col: usize,
+) -> (bool, f64) {
+    if m_row.is_some_and(|m| !m[col]) {
+        return (false, f64::NAN);
+    }
+    let v = s_row[col].to_f64();
+    if v.is_finite() {
+        (true, v)
+    } else {
+        (false, f64::NAN)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn eval_separable_target_row_mode_cold<T: FullposFloat>(
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    lon_tables: &[LonOverlapTable],
+    row: &SepLatTargetRow,
+    out_row: &mut [T],
+    scratch: &mut SepRingsScratch,
+    missing_mode: MissingValueMode,
+) {
+    let nt = row.n_tgt_cols;
+    let nan = T::from_f64(f64::NAN);
+    if row.overlaps.is_empty() || row.dz_cov <= 0.0 {
+        out_row.fill(nan);
+        return;
+    }
+    let mscratch = scratch.ensure_mode(nt);
+    match missing_mode {
+        MissingValueMode::Heaviest => {
+            mscratch.best_w[..nt].fill(f64::NEG_INFINITY);
+            mscratch.best_val[..nt].fill(f64::NAN);
+            for &(_, s_off, s_n, dz_ov, tab_idx) in &row.overlaps {
+                if dz_ov <= 0.0 {
+                    continue;
+                }
+                let s_row = &src[s_off..s_off + s_n];
+                let m_row = src_mask.map(|m| &m[s_off..s_off + s_n]);
+                match &lon_tables[tab_idx as usize].kind {
+                    LonTableKind::Identity => {
+                        for ct in 0..nt {
+                            if mscratch.best_w[ct] < dz_ov {
+                                mscratch.best_w[ct] = dz_ov;
+                                mscratch.best_val[ct] = sep_cell_valid_val(s_row, m_row, ct).1;
+                            }
+                        }
+                    }
+                    LonTableKind::TwoTap { c0, c1, w0, w1 } => {
+                        for ct in 0..nt {
+                            let wt0 = dz_ov * w0[ct];
+                            if w0[ct] > 0.0 && mscratch.best_w[ct] < wt0 {
+                                mscratch.best_w[ct] = wt0;
+                                mscratch.best_val[ct] =
+                                    sep_cell_valid_val(s_row, m_row, c0[ct] as usize).1;
+                            }
+                            if w1[ct] > 0.0 {
+                                let wt1 = dz_ov * w1[ct];
+                                if mscratch.best_w[ct] < wt1 {
+                                    mscratch.best_w[ct] = wt1;
+                                    mscratch.best_val[ct] =
+                                        sep_cell_valid_val(s_row, m_row, c1[ct] as usize).1;
+                                }
+                            }
+                        }
+                    }
+                    LonTableKind::Csr {
+                        col_ptr,
+                        src_col,
+                        w_lon,
+                        ..
+                    } => {
+                        for ct in 0..nt {
+                            let start = col_ptr[ct] as usize;
+                            let end = col_ptr[ct + 1] as usize;
+                            for k in start..end {
+                                if w_lon[k] > 0.0 {
+                                    let wt = dz_ov * w_lon[k];
+                                    if mscratch.best_w[ct] < wt {
+                                        mscratch.best_w[ct] = wt;
+                                        mscratch.best_val[ct] =
+                                            sep_cell_valid_val(s_row, m_row, src_col[k] as usize).1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if row.tgt_lon_reversed {
+                for ct in 0..nt {
+                    out_row[nt - 1 - ct] = T::from_f64(mscratch.best_val[ct]);
+                }
+            } else {
+                for ct in 0..nt {
+                    out_row[ct] = T::from_f64(mscratch.best_val[ct]);
+                }
+            }
+        }
+        MissingValueMode::MissingIfAny => {
+            mscratch.flags[..nt].fill(0);
+            for &(_, s_off, s_n, dz_ov, tab_idx) in &row.overlaps {
+                if dz_ov <= 0.0 {
+                    continue;
+                }
+                let s_row = &src[s_off..s_off + s_n];
+                let m_row = src_mask.map(|m| &m[s_off..s_off + s_n]);
+                if m_row.is_none() && s_row.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                match &lon_tables[tab_idx as usize].kind {
+                    LonTableKind::Identity => {
+                        for (ct, flag) in mscratch.flags[..nt].iter_mut().enumerate() {
+                            if !sep_cell_valid_val(s_row, m_row, ct).0 {
+                                *flag = 1;
+                            }
+                        }
+                    }
+                    LonTableKind::TwoTap { c0, c1, w0, w1 } => {
+                        for ct in 0..nt {
+                            if (w0[ct] > 0.0
+                                && !sep_cell_valid_val(s_row, m_row, c0[ct] as usize).0)
+                                || (w1[ct] > 0.0
+                                    && !sep_cell_valid_val(s_row, m_row, c1[ct] as usize).0)
+                            {
+                                mscratch.flags[ct] = 1;
+                            }
+                        }
+                    }
+                    LonTableKind::Csr {
+                        col_ptr,
+                        src_col,
+                        w_lon,
+                        ..
+                    } => {
+                        for ct in 0..nt {
+                            let start = col_ptr[ct] as usize;
+                            let end = col_ptr[ct + 1] as usize;
+                            for k in start..end {
+                                if w_lon[k] > 0.0
+                                    && !sep_cell_valid_val(s_row, m_row, src_col[k] as usize).0
+                                {
+                                    mscratch.flags[ct] = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if row.tgt_lon_reversed {
+                for ct in 0..nt {
+                    if mscratch.flags[ct] != 0 {
+                        out_row[nt - 1 - ct] = nan;
+                    }
+                }
+            } else {
+                for ct in 0..nt {
+                    if mscratch.flags[ct] != 0 {
+                        out_row[ct] = nan;
+                    }
+                }
+            }
+        }
+        MissingValueMode::MissingIfHeaviest => {
+            mscratch.best_w[..nt].fill(f64::NEG_INFINITY);
+            mscratch.flags[..nt].fill(0);
+            for &(_, s_off, s_n, dz_ov, tab_idx) in &row.overlaps {
+                if dz_ov <= 0.0 {
+                    continue;
+                }
+                let s_row = &src[s_off..s_off + s_n];
+                let m_row = src_mask.map(|m| &m[s_off..s_off + s_n]);
+                match &lon_tables[tab_idx as usize].kind {
+                    LonTableKind::Identity => {
+                        for ct in 0..nt {
+                            if mscratch.best_w[ct] < dz_ov {
+                                mscratch.best_w[ct] = dz_ov;
+                                mscratch.flags[ct] =
+                                    u8::from(sep_cell_valid_val(s_row, m_row, ct).0);
+                            }
+                        }
+                    }
+                    LonTableKind::TwoTap { c0, c1, w0, w1 } => {
+                        for ct in 0..nt {
+                            let wt0 = dz_ov * w0[ct];
+                            if w0[ct] > 0.0 && mscratch.best_w[ct] < wt0 {
+                                mscratch.best_w[ct] = wt0;
+                                mscratch.flags[ct] =
+                                    u8::from(sep_cell_valid_val(s_row, m_row, c0[ct] as usize).0);
+                            }
+                            if w1[ct] > 0.0 {
+                                let wt1 = dz_ov * w1[ct];
+                                if mscratch.best_w[ct] < wt1 {
+                                    mscratch.best_w[ct] = wt1;
+                                    mscratch.flags[ct] = u8::from(
+                                        sep_cell_valid_val(s_row, m_row, c1[ct] as usize).0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    LonTableKind::Csr {
+                        col_ptr,
+                        src_col,
+                        w_lon,
+                        ..
+                    } => {
+                        for ct in 0..nt {
+                            let start = col_ptr[ct] as usize;
+                            let end = col_ptr[ct + 1] as usize;
+                            for k in start..end {
+                                if w_lon[k] > 0.0 {
+                                    let wt = dz_ov * w_lon[k];
+                                    if mscratch.best_w[ct] < wt {
+                                        mscratch.best_w[ct] = wt;
+                                        mscratch.flags[ct] = u8::from(
+                                            sep_cell_valid_val(s_row, m_row, src_col[k] as usize).0,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if row.tgt_lon_reversed {
+                for ct in 0..nt {
+                    if mscratch.flags[ct] == 0 {
+                        out_row[nt - 1 - ct] = nan;
+                    }
+                }
+            } else {
+                for ct in 0..nt {
+                    if mscratch.flags[ct] == 0 {
+                        out_row[ct] = nan;
+                    }
+                }
+            }
+        }
+        MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {}
+    }
+}
+
+#[inline]
+fn eval_separable_target_row_with_mode<T: FullposFloat>(
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    lon_tables: &[LonOverlapTable],
+    row: &SepLatTargetRow,
+    out_row: &mut [T],
+    scratch: &mut SepRingsScratch,
+    missing_mode: MissingValueMode,
+) {
+    if missing_mode == MissingValueMode::Heaviest {
+        eval_separable_target_row_mode_cold(
+            src,
+            src_mask,
+            lon_tables,
+            row,
+            out_row,
+            scratch,
+            missing_mode,
+        );
+        return;
+    }
+    let all_valid = eval_separable_target_row(src, src_mask, lon_tables, row, out_row, scratch);
+    if !missing_mode.is_renormalize() && !all_valid {
+        eval_separable_target_row_mode_cold(
+            src,
+            src_mask,
+            lon_tables,
+            row,
+            out_row,
+            scratch,
+            missing_mode,
+        );
+    }
 }
 
 #[inline]
@@ -2828,11 +3148,27 @@ fn apply_separable_seq_with_scratch<T: FullposFloat>(
     src_mask: Option<&[bool]>,
     out: &mut [T],
     scratch: &mut SepRingsScratch,
+    missing_mode: MissingValueMode,
 ) {
     scratch.reset_for_field();
-    for row in rows {
-        let out_row = &mut out[row.tgt_user_off..row.tgt_user_off + row.n_tgt_cols];
-        eval_separable_target_row(src, src_mask, lon_tables, row, out_row, scratch);
+    if missing_mode.is_renormalize() {
+        for row in rows {
+            let out_row = &mut out[row.tgt_user_off..row.tgt_user_off + row.n_tgt_cols];
+            let _ = eval_separable_target_row(src, src_mask, lon_tables, row, out_row, scratch);
+        }
+    } else {
+        for row in rows {
+            let out_row = &mut out[row.tgt_user_off..row.tgt_user_off + row.n_tgt_cols];
+            eval_separable_target_row_with_mode(
+                src,
+                src_mask,
+                lon_tables,
+                row,
+                out_row,
+                scratch,
+                missing_mode,
+            );
+        }
     }
 }
 
@@ -2842,6 +3178,7 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
     src: &[T],
     src_mask: Option<&[bool]>,
     out: &mut [T],
+    missing_mode: MissingValueMode,
     parallelize_inner: bool,
 ) {
     match mode {
@@ -2940,6 +3277,11 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
             let inv_children = 1.0 / (n_children as f64);
             let par = parallelize_inner && should_parallelize(t_hp.npoints);
 
+            if missing_mode == MissingValueMode::Heaviest {
+                eval_healpix_coarsen_heaviest(*s_hp, *t_hp, shift, src, src_mask, out, par);
+                return;
+            }
+
             let mean_slice_unmasked = |chunk: &[T]| -> T {
                 let mut sum = 0.0_f64;
                 for &v in chunk {
@@ -2947,6 +3289,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 }
                 if sum.is_finite() {
                     return T::from_f64(sum * inv_children);
+                }
+                if missing_mode == MissingValueMode::MissingIfAny
+                    || (missing_mode == MissingValueMode::MissingIfHeaviest
+                        && !chunk[0].to_f64().is_finite())
+                {
+                    return T::from_f64(f64::NAN);
                 }
                 let mut s_val = 0.0_f64;
                 let mut cnt = 0_usize;
@@ -2965,16 +3313,26 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
             };
 
             let mean_slice_masked = |chunk: &[T], m_chunk: &[bool]| -> T {
+                if missing_mode == MissingValueMode::MissingIfHeaviest
+                    && (!m_chunk[0] || !chunk[0].to_f64().is_finite())
+                {
+                    return T::from_f64(f64::NAN);
+                }
                 let mut s_val = 0.0_f64;
                 let mut cnt = 0_usize;
                 for (&v, &m) in chunk.iter().zip(m_chunk.iter()) {
                     if !m {
+                        if missing_mode == MissingValueMode::MissingIfAny {
+                            return T::from_f64(f64::NAN);
+                        }
                         continue;
                     }
                     let vf = v.to_f64();
                     if vf.is_finite() {
                         s_val += vf;
                         cnt += 1;
+                    } else if missing_mode == MissingValueMode::MissingIfAny {
+                        return T::from_f64(f64::NAN);
                     }
                 }
                 if cnt > 0 {
@@ -2996,16 +3354,27 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 if sum.is_finite() {
                     return T::from_f64(sum * inv_children);
                 }
+                if missing_mode == MissingValueMode::MissingIfAny {
+                    return T::from_f64(f64::NAN);
+                }
                 let mut s_val = 0.0_f64;
                 let mut cnt = 0_usize;
+                let mut min_s = usize::MAX;
                 for sy in sy0..sy0 + ratio {
                     for sx in sx0..sx0 + ratio {
-                        let vf = src[hp_fij_to_ring(*s_hp, f, sx, sy)].to_f64();
+                        let s_idx = hp_fij_to_ring(*s_hp, f, sx, sy);
+                        min_s = min_s.min(s_idx);
+                        let vf = src[s_idx].to_f64();
                         if vf.is_finite() {
                             s_val += vf;
                             cnt += 1;
                         }
                     }
+                }
+                if missing_mode == MissingValueMode::MissingIfHeaviest
+                    && !src[min_s].to_f64().is_finite()
+                {
+                    return T::from_f64(f64::NAN);
                 }
                 if cnt > 0 {
                     T::from_f64(s_val / (cnt as f64))
@@ -3019,18 +3388,30 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 let sy0 = ty << lr;
                 let mut s_val = 0.0_f64;
                 let mut cnt = 0_usize;
+                let mut min_s = usize::MAX;
                 for sy in sy0..sy0 + ratio {
                     for sx in sx0..sx0 + ratio {
                         let s_idx = hp_fij_to_ring(*s_hp, f, sx, sy);
+                        min_s = min_s.min(s_idx);
                         if !mask[s_idx] {
+                            if missing_mode == MissingValueMode::MissingIfAny {
+                                return T::from_f64(f64::NAN);
+                            }
                             continue;
                         }
                         let vf = src[s_idx].to_f64();
                         if vf.is_finite() {
                             s_val += vf;
                             cnt += 1;
+                        } else if missing_mode == MissingValueMode::MissingIfAny {
+                            return T::from_f64(f64::NAN);
                         }
                     }
+                }
+                if missing_mode == MissingValueMode::MissingIfHeaviest
+                    && (!mask[min_s] || !src[min_s].to_f64().is_finite())
+                {
+                    return T::from_f64(f64::NAN);
                 }
                 if cnt > 0 {
                     T::from_f64(s_val / (cnt as f64))
@@ -3545,6 +3926,7 @@ impl ConservativePlan {
         src: &[T],
         src_mask: Option<&[bool]>,
         out: &mut [T],
+        missing_mode: MissingValueMode,
         parallelize_inner: bool,
     ) {
         debug_assert_eq!(src.len(), self.n_src);
@@ -3576,13 +3958,14 @@ impl ConservativePlan {
                         |scratch, (strip_idx, out_strip)| {
                             let base_rt = strip_idx * CONSERVATIVE_STRIP_ROWS;
                             for (ly, out_row) in out_strip.chunks_exact_mut(*tgt_nlon).enumerate() {
-                                eval_separable_target_row(
+                                eval_separable_target_row_with_mode(
                                     src,
                                     src_mask,
                                     lon_tables,
                                     &rows[base_rt + ly],
                                     out_row,
                                     scratch,
+                                    missing_mode,
                                 );
                             }
                         },
@@ -3614,13 +3997,14 @@ impl ConservativePlan {
                             |scratch, (strip_idx, slice_chunk)| {
                                 let base_rt = strip_idx * CONSERVATIVE_STRIP_ROWS;
                                 for (ly, out_row) in slice_chunk.iter_mut().enumerate() {
-                                    eval_separable_target_row(
+                                    eval_separable_target_row_with_mode(
                                         src,
                                         src_mask,
                                         lon_tables,
                                         &rows[base_rt + ly],
                                         out_row,
                                         scratch,
+                                        missing_mode,
                                     );
                                 }
                             },
@@ -3634,69 +4018,64 @@ impl ConservativePlan {
                         src_mask,
                         out,
                         &mut scratch,
+                        missing_mode,
                     );
                 }
             }
             ConservativeKernel::HealpixQuadtree(mode) => {
-                apply_healpix_quadtree_into(mode, src, src_mask, out, parallelize_inner);
+                apply_healpix_quadtree_into(
+                    mode,
+                    src,
+                    src_mask,
+                    out,
+                    missing_mode,
+                    parallelize_inner,
+                );
             }
             ConservativeKernel::SparseCsr {
                 row_ptr,
                 col_idx,
                 weights,
             } => {
-                let all_valid = src_mask.is_none() && src.iter().all(|v| v.is_finite());
-                let eval_range = |base: usize, out_slice: &mut [T]| {
-                    if all_valid {
-                        for (k, dst) in out_slice.iter_mut().enumerate() {
-                            let t = base + k;
-                            let start = row_ptr[t];
-                            let end = row_ptr[t + 1];
-                            if start == end {
-                                *dst = T::from_f64(f64::NAN);
-                                continue;
-                            }
-                            let mut acc = 0.0_f64;
-                            for j in start..end {
-                                acc += weights[j] * src[col_idx[j] as usize].to_f64();
-                            }
-                            *dst = T::from_f64(acc);
+                let all_valid = missing_mode != MissingValueMode::Heaviest
+                    && src_mask.is_none()
+                    && src.iter().all(|v| v.is_finite());
+                if !all_valid {
+                    eval_sparse_csr_slow(
+                        row_ptr,
+                        col_idx,
+                        weights,
+                        src,
+                        src_mask,
+                        out,
+                        self.n_tgt,
+                        missing_mode,
+                        parallelize_inner,
+                    );
+                    return;
+                }
+                let eval_fast = |base: usize, out_slice: &mut [T]| {
+                    for (k, dst) in out_slice.iter_mut().enumerate() {
+                        let t = base + k;
+                        let start = row_ptr[t];
+                        let end = row_ptr[t + 1];
+                        if start == end {
+                            *dst = T::from_f64(f64::NAN);
+                            continue;
                         }
-                    } else {
-                        for (k, dst) in out_slice.iter_mut().enumerate() {
-                            let t = base + k;
-                            let start = row_ptr[t];
-                            let end = row_ptr[t + 1];
-                            let mut acc = 0.0_f64;
-                            let mut wsum = 0.0_f64;
-                            for j in start..end {
-                                let c = col_idx[j] as usize;
-                                if let Some(m) = src_mask {
-                                    if !m[c] {
-                                        continue;
-                                    }
-                                }
-                                let v = src[c].to_f64();
-                                if v.is_finite() {
-                                    let w = weights[j];
-                                    acc += w * v;
-                                    wsum += w;
-                                }
-                            }
-                            *dst = if wsum > 0.0 {
-                                T::from_f64(acc / wsum)
-                            } else {
-                                T::from_f64(f64::NAN)
-                            };
+                        let mut acc = 0.0_f64;
+                        for j in start..end {
+                            acc += weights[j] * src[col_idx[j] as usize].to_f64();
                         }
+                        *dst = T::from_f64(acc);
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_tgt) {
                     out.par_chunks_mut(TARGET_TILE_SIZE)
                         .enumerate()
-                        .for_each(|(c_idx, chunk)| eval_range(c_idx * TARGET_TILE_SIZE, chunk));
+                        .for_each(|(c_idx, chunk)| eval_fast(c_idx * TARGET_TILE_SIZE, chunk));
                 } else {
-                    eval_range(0, out);
+                    eval_fast(0, out);
                 }
             }
         }
@@ -3707,6 +4086,17 @@ impl ConservativePlan {
         &self,
         values: &[T],
         src_mask: Option<&[bool]>,
+    ) -> Result<Vec<T>> {
+        self.apply_single_with_mode(values, src_mask, MissingValueMode::Renormalize)
+    }
+
+    /// Apply conservative regridding to a single field (`len == n_src`) with optional `src_mask`
+    /// and explicit [`MissingValueMode`].
+    pub fn apply_single_with_mode<T: FullposFloat>(
+        &self,
+        values: &[T],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
     ) -> Result<Vec<T>> {
         if values.len() != self.n_src {
             return Err(FullposError::dim_mismatch(
@@ -3723,7 +4113,7 @@ impl ConservativePlan {
             }
         }
         let mut out = vec![T::ZERO; self.n_tgt];
-        self.apply_field_into(values, src_mask, &mut out, true);
+        self.apply_field_into(values, src_mask, &mut out, missing_mode, true);
         Ok(out)
     }
 
@@ -3734,6 +4124,18 @@ impl ConservativePlan {
         values: &[T],
         nfields: usize,
         src_mask: Option<&[bool]>,
+    ) -> Result<Vec<T>> {
+        self.apply_batch_with_mode(values, nfields, src_mask, MissingValueMode::Renormalize)
+    }
+
+    /// Apply conservative regridding to a C-contiguous field-major batch `(nfields, n_src) -> (nfields, n_tgt)`
+    /// with optional `src_mask` and explicit [`MissingValueMode`].
+    pub fn apply_batch_with_mode<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
     ) -> Result<Vec<T>> {
         if nfields == 0 {
             return Err(FullposError::InvalidArgument(
@@ -3797,7 +4199,13 @@ impl ConservativePlan {
                                     }
                                 });
                                 apply_separable_seq_with_scratch(
-                                    rows, lon_tables, src_f, mask_f, out_f, scratch,
+                                    rows,
+                                    lon_tables,
+                                    src_f,
+                                    mask_f,
+                                    out_f,
+                                    scratch,
+                                    missing_mode,
                                 );
                             },
                         );
@@ -3815,7 +4223,7 @@ impl ConservativePlan {
                             m
                         }
                     });
-                    self.apply_field_into(src_f, mask_f, out_f, par_inner);
+                    self.apply_field_into(src_f, mask_f, out_f, missing_mode, par_inner);
                 });
         } else if nfields > 1 {
             if let ConservativeKernel::SeparableRings {
@@ -3845,6 +4253,7 @@ impl ConservativePlan {
                         mask_f,
                         out_f,
                         &mut scratch,
+                        missing_mode,
                     );
                 }
                 return Ok(out);
@@ -3861,10 +4270,10 @@ impl ConservativePlan {
                         m
                     }
                 });
-                self.apply_field_into(src_f, mask_f, out_f, false);
+                self.apply_field_into(src_f, mask_f, out_f, missing_mode, false);
             }
         } else {
-            self.apply_field_into(values, src_mask, &mut out, true);
+            self.apply_field_into(values, src_mask, &mut out, missing_mode, true);
         }
         Ok(out)
     }
@@ -3984,6 +4393,234 @@ pub fn clear_conservative_caches() {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_healpix_coarsen_heaviest<T: FullposFloat>(
+    s_hp: HealpixGridSpec,
+    t_hp: HealpixGridSpec,
+    shift: u32,
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    out: &mut [T],
+    par: bool,
+) {
+    let lr = shift / 2;
+    let ratio = 1_usize << lr;
+    let nan = T::from_f64(f64::NAN);
+    let pick_slice = |c0: usize| -> T {
+        let v = src[c0];
+        if src_mask.is_none_or(|m| m[c0]) && v.to_f64().is_finite() {
+            v
+        } else {
+            nan
+        }
+    };
+    let pick_ring_block = |f: usize, tx: usize, ty: usize| -> T {
+        let sx0 = tx << lr;
+        let sy0 = ty << lr;
+        let mut min_s = usize::MAX;
+        for sy in sy0..sy0 + ratio {
+            for sx in sx0..sx0 + ratio {
+                min_s = min_s.min(hp_fij_to_ring(s_hp, f, sx, sy));
+            }
+        }
+        let v = src[min_s];
+        if src_mask.is_none_or(|m| m[min_s]) && v.to_f64().is_finite() {
+            v
+        } else {
+            nan
+        }
+    };
+    match (s_hp.order, t_hp.order) {
+        (HealpixOrder::Nested, HealpixOrder::Nested) => {
+            if par {
+                out.par_chunks_mut(TARGET_TILE_SIZE)
+                    .enumerate()
+                    .for_each(|(c_idx, chunk)| {
+                        let base = c_idx * TARGET_TILE_SIZE;
+                        for (k, dst) in chunk.iter_mut().enumerate() {
+                            *dst = pick_slice((base + k) << shift);
+                        }
+                    });
+            } else {
+                for (t_nest, dst) in out.iter_mut().enumerate() {
+                    *dst = pick_slice(t_nest << shift);
+                }
+            }
+        }
+        (HealpixOrder::Ring, HealpixOrder::Ring) => {
+            apply_hp_target_rings(t_hp, out, par, |j_ring, row_out| {
+                for_each_ring_pixel_fij(t_hp, j_ring, |k_lon, f, tx, ty| {
+                    row_out[k_lon] = pick_ring_block(f, tx, ty);
+                });
+            });
+        }
+        (HealpixOrder::Nested, HealpixOrder::Ring) => {
+            let t_k = t_hp.nside.trailing_zeros();
+            apply_hp_target_rings(t_hp, out, par, |j_ring, row_out| {
+                for_each_ring_pixel_fij(t_hp, j_ring, |k_lon, f, tx, ty| {
+                    let p_nest = hp_fij_to_nest(f, tx, ty, t_k);
+                    row_out[k_lon] = pick_slice(p_nest << shift);
+                });
+            });
+        }
+        (HealpixOrder::Ring, HealpixOrder::Nested) => {
+            let t_k = t_hp.nside.trailing_zeros();
+            if par {
+                out.par_chunks_mut(TARGET_TILE_SIZE)
+                    .enumerate()
+                    .for_each(|(c_idx, chunk)| {
+                        let base = c_idx * TARGET_TILE_SIZE;
+                        for (k, dst) in chunk.iter_mut().enumerate() {
+                            let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
+                            *dst = pick_ring_block(f, tx, ty);
+                        }
+                    });
+            } else {
+                for (p_nest, dst) in out.iter_mut().enumerate() {
+                    let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
+                    *dst = pick_ring_block(f, tx, ty);
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_sparse_csr_slow<T: FullposFloat>(
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    weights: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    out: &mut [T],
+    n_tgt: usize,
+    missing_mode: MissingValueMode,
+    parallelize_inner: bool,
+) {
+    let eval_range = |base: usize, out_slice: &mut [T]| {
+        eval_sparse_csr_range_slow(
+            row_ptr,
+            col_idx,
+            weights,
+            src,
+            src_mask,
+            base,
+            out_slice,
+            missing_mode,
+        );
+    };
+    if parallelize_inner && should_parallelize(n_tgt) {
+        out.par_chunks_mut(TARGET_TILE_SIZE)
+            .enumerate()
+            .for_each(|(c_idx, chunk)| eval_range(c_idx * TARGET_TILE_SIZE, chunk));
+    } else {
+        eval_range(0, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_sparse_csr_range_slow<T: FullposFloat>(
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    weights: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    base: usize,
+    out_slice: &mut [T],
+    missing_mode: MissingValueMode,
+) {
+    let nan = T::from_f64(f64::NAN);
+    if missing_mode == MissingValueMode::Heaviest {
+        for (k, dst) in out_slice.iter_mut().enumerate() {
+            let t = base + k;
+            let start = row_ptr[t];
+            let end = row_ptr[t + 1];
+            *dst = heaviest_weight_index(&weights[start..end]).map_or(nan, |off| {
+                let c = col_idx[start + off] as usize;
+                if src_mask.is_some_and(|m| !m[c]) {
+                    nan
+                } else {
+                    let v = src[c];
+                    if v.to_f64().is_finite() {
+                        v
+                    } else {
+                        nan
+                    }
+                }
+            });
+        }
+    } else if missing_mode == MissingValueMode::MissingIfAny {
+        for (k, dst) in out_slice.iter_mut().enumerate() {
+            let t = base + k;
+            let start = row_ptr[t];
+            let end = row_ptr[t + 1];
+            let mut acc = 0.0_f64;
+            let mut wsum = 0.0_f64;
+            let mut any_missing = false;
+            for j in start..end {
+                let w = weights[j];
+                if w <= 0.0 {
+                    continue;
+                }
+                let c = col_idx[j] as usize;
+                if src_mask.is_some_and(|m| !m[c]) {
+                    any_missing = true;
+                    break;
+                }
+                let v = src[c].to_f64();
+                if !v.is_finite() {
+                    any_missing = true;
+                    break;
+                }
+                acc += w * v;
+                wsum += w;
+            }
+            *dst = if !any_missing && wsum > 0.0 {
+                T::from_f64(acc / wsum)
+            } else {
+                nan
+            };
+        }
+    } else {
+        let check_heaviest = missing_mode == MissingValueMode::MissingIfHeaviest;
+        for (k, dst) in out_slice.iter_mut().enumerate() {
+            let t = base + k;
+            let start = row_ptr[t];
+            let end = row_ptr[t + 1];
+            let mut acc = 0.0_f64;
+            let mut wsum = 0.0_f64;
+            let mut heaviest_w = f64::NEG_INFINITY;
+            let mut heaviest_missing = false;
+            for j in start..end {
+                let c = col_idx[j] as usize;
+                let w = weights[j];
+                let masked_out = src_mask.is_some_and(|m| !m[c]);
+                let v = src[c].to_f64();
+                let miss = masked_out || !v.is_finite();
+                if !miss {
+                    acc += w * v;
+                    wsum += w;
+                }
+                if check_heaviest && heaviest_w < w {
+                    heaviest_w = w;
+                    heaviest_missing = miss;
+                }
+            }
+            *dst = if wsum > 0.0 && !(check_heaviest && heaviest_missing) {
+                T::from_f64(acc / wsum)
+            } else {
+                nan
+            };
+        }
+    }
+}
+
 /// High-level batched first-order area-weighted conservative regridding
 /// `(nfields, n_src) -> (nfields, n_tgt)` with cached plan reuse, native `f32`/`f64`,
 /// and NaN/mask weight renormalization.
@@ -3994,8 +4631,27 @@ pub fn apply_conservative_batch<T: FullposFloat>(
     tgt: &ConservativeGrid,
     src_mask: Option<&[bool]>,
 ) -> Result<Vec<T>> {
+    apply_conservative_batch_with_mode(
+        values,
+        nfields,
+        src,
+        tgt,
+        src_mask,
+        MissingValueMode::Renormalize,
+    )
+}
+
+/// High-level batched first-order area-weighted conservative regridding with explicit [`MissingValueMode`].
+pub fn apply_conservative_batch_with_mode<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    src: &ConservativeGrid,
+    tgt: &ConservativeGrid,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
     let plan = global_conservative_cache().get_or_build(src, tgt)?;
-    plan.apply_batch(values, nfields, src_mask)
+    plan.apply_batch_with_mode(values, nfields, src_mask, missing_mode)
 }
 
 /// High-level single-field first-order area-weighted conservative regridding.
@@ -4005,6 +4661,17 @@ pub fn apply_conservative_single<T: FullposFloat>(
     tgt: &ConservativeGrid,
     src_mask: Option<&[bool]>,
 ) -> Result<Vec<T>> {
+    apply_conservative_single_with_mode(values, src, tgt, src_mask, MissingValueMode::Renormalize)
+}
+
+/// High-level single-field first-order area-weighted conservative regridding with explicit [`MissingValueMode`].
+pub fn apply_conservative_single_with_mode<T: FullposFloat>(
+    values: &[T],
+    src: &ConservativeGrid,
+    tgt: &ConservativeGrid,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
     let plan = global_conservative_cache().get_or_build(src, tgt)?;
-    plan.apply_single(values, src_mask)
+    plan.apply_single_with_mode(values, src_mask, missing_mode)
 }
