@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{should_parallelize, Fingerprint};
 use crate::spatial::{
     dist2_xyz, latlon_to_unit_xyz, unit_chord2_to_arc_m, KdScratch, SphereKdTree, EARTH_RADIUS_M,
@@ -547,23 +548,8 @@ pub enum FeProjectionFail {
 }
 
 /// Missing-value (`NaN`) handling mode during field evaluation, matching `MIR 1.30.2`
-/// `mir/method/nonlinear/MissingIf{All,Any,Heaviest}Missing.cc`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum FeMissingMode {
-    /// Force `NaN` if all stencil vertices are `NaN` OR the heaviest-weighted stencil vertex is
-    /// `NaN` (strict `<` tie-break matching `MIR` default `missing-if-heaviest-missing`);
-    /// otherwise linearly renormalize remaining finite weights.
-    #[default]
-    MissingIfHeaviest,
-    /// Linearly renormalize weights over all finite stencil vertices; output `NaN` only if all
-    /// stencil vertices are `NaN` (or remaining finite weight sum is zero).
-    Renormalize,
-    /// Output `NaN` if ANY stencil vertex is `NaN` (`MIR` `missing-if-any-missing`).
-    MissingIfAny,
-    /// Alias matching `MIR` `missing-if-all-missing` (renormalizes over finite vertices; outputs
-    /// `NaN` only if all stencil vertices are `NaN`).
-    MissingIfAll,
-}
+/// `mir/method/nonlinear/*.cc`.
+pub type FeMissingMode = MissingValueMode;
 
 /// Configuration options for FiniteElement plan construction and application.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1934,6 +1920,27 @@ impl FePlan {
                     T::from_f64(finite_val_sum / finite_w_sum)
                 }
             }
+            FeMissingMode::Heaviest => {
+                let mut best_k = None;
+                let mut best_w = f64::NEG_INFINITY;
+                for k in 0..4 {
+                    if idx[k] != EMPTY_VERTEX && best_w < w[k] {
+                        best_w = w[k];
+                        best_k = Some(k);
+                    }
+                }
+                match best_k {
+                    Some(k) => {
+                        let v = src[idx[k] as usize];
+                        if v.to_f64().is_finite() {
+                            v
+                        } else {
+                            T::from_f64(f64::NAN)
+                        }
+                    }
+                    None => T::from_f64(f64::NAN),
+                }
+            }
             FeMissingMode::Renormalize | FeMissingMode::MissingIfAll => {
                 if finite_w_sum <= f64::EPSILON {
                     T::from_f64(f64::NAN)
@@ -1953,6 +1960,61 @@ impl FePlan {
         kind: FeStencilKind,
         mode: FeMissingMode,
     ) {
+        if mode == FeMissingMode::Heaviest {
+            let nan = T::from_f64(f64::NAN);
+            match kind {
+                FeStencilKind::AllQuads => {
+                    for ((&idx, &w), dst) in idx_slice
+                        .iter()
+                        .zip(w_slice.iter())
+                        .zip(out_slice.iter_mut())
+                    {
+                        let k = heaviest_weight_index(&w).unwrap_or(0);
+                        let v = src[idx[k] as usize];
+                        *dst = if v.to_f64().is_finite() { v } else { nan };
+                    }
+                }
+                FeStencilKind::AllTriangles => {
+                    for ((&idx, &w), dst) in idx_slice
+                        .iter()
+                        .zip(w_slice.iter())
+                        .zip(out_slice.iter_mut())
+                    {
+                        let k = heaviest_weight_index(&w[..3]).unwrap_or(0);
+                        let v = src[idx[k] as usize];
+                        *dst = if v.to_f64().is_finite() { v } else { nan };
+                    }
+                }
+                FeStencilKind::General => {
+                    for ((&idx, &w), dst) in idx_slice
+                        .iter()
+                        .zip(w_slice.iter())
+                        .zip(out_slice.iter_mut())
+                    {
+                        let mut best_k = None;
+                        let mut best_w = f64::NEG_INFINITY;
+                        for k in 0..4 {
+                            if idx[k] != EMPTY_VERTEX && best_w < w[k] {
+                                best_w = w[k];
+                                best_k = Some(k);
+                            }
+                        }
+                        *dst = match best_k {
+                            Some(k) => {
+                                let v = src[idx[k] as usize];
+                                if v.to_f64().is_finite() {
+                                    v
+                                } else {
+                                    nan
+                                }
+                            }
+                            None => nan,
+                        };
+                    }
+                }
+            }
+            return;
+        }
         match kind {
             FeStencilKind::AllQuads => {
                 // Zero stencil-length branches: straight-line 4-tap FMA + single IEEE-754 guard!
@@ -2942,20 +3004,73 @@ mod tests {
 
         // Case C: all NaN -> every mode returns NaN
         let vals_all_nan = vec![f64::NAN; 4];
-        let r_all_nan = apply_fe_single(
-            &vals_all_nan,
+        for mode in [
+            FeMissingMode::Renormalize,
+            FeMissingMode::MissingIfAny,
+            FeMissingMode::MissingIfHeaviest,
+            FeMissingMode::MissingIfAll,
+            FeMissingMode::Heaviest,
+        ] {
+            let r_all_nan = apply_fe_single(
+                &vals_all_nan,
+                &q_mesh,
+                &t_lat,
+                &t_lon,
+                None,
+                None,
+                FeOptions {
+                    missing_mode: mode,
+                    ..FeOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(r_all_nan[0].is_nan());
+        }
+
+        // Case D: Heaviest snaps unconditionally to vertex 0 (w0 ~ 0.64)
+        let vals_all_fin = vec![10.0_f64, 20.0, 30.0, 40.0];
+        let r_heaviest_fin = apply_fe_single(
+            &vals_all_fin,
             &q_mesh,
             &t_lat,
             &t_lon,
             None,
             None,
             FeOptions {
-                missing_mode: FeMissingMode::Renormalize,
+                missing_mode: FeMissingMode::Heaviest,
                 ..FeOptions::default()
             },
         )
         .unwrap();
-        assert!(r_all_nan[0].is_nan());
+        assert!((r_heaviest_fin[0] - 10.0).abs() < 1e-14);
+        let r_heaviest_nan0 = apply_fe_single(
+            &vals_heav_nan,
+            &q_mesh,
+            &t_lat,
+            &t_lon,
+            None,
+            None,
+            FeOptions {
+                missing_mode: FeMissingMode::Heaviest,
+                ..FeOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(r_heaviest_nan0[0].is_nan());
+        let r_heaviest_nan2 = apply_fe_single(
+            &vals_light_nan,
+            &q_mesh,
+            &t_lat,
+            &t_lon,
+            None,
+            None,
+            FeOptions {
+                missing_mode: FeMissingMode::Heaviest,
+                ..FeOptions::default()
+            },
+        )
+        .unwrap();
+        assert!((r_heaviest_nan2[0] - 10.0).abs() < 1e-14);
     }
 
     #[test]

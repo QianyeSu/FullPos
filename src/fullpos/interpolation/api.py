@@ -33,6 +33,7 @@ from ..metadata import (
     resolve_source_grid,
 )
 from ..surface import masked_regrid_values
+from ._policy import resolve_optional_nonlinear_policy
 from .conservative import conservative_interpolate, healpix_interpolate
 from .horizontal import horizontal_interpolate
 from .regridder import DEFAULT_CHUNK_SIZE, Regridder
@@ -59,6 +60,7 @@ def regrid(
     chunk_size=DEFAULT_CHUNK_SIZE,
     chunks: dict[str, int] | None = None,
     missing_policy="error",
+    nonlinear: str | None = None,
     keep_attrs=True,
     skip_non_horizontal=True,
     **method_kwargs,
@@ -105,6 +107,13 @@ def regrid(
         raise ValueError("target_grid is required")
     normalized_top = str(method).strip().lower().replace("-", "_")
     if is_unstructured_method(normalized_top):
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
+        if policy is not None:
+            method_kwargs["missing_policy"] = policy
         return dispatch_unstructured_method(
             obj,
             method=method,
@@ -118,6 +127,13 @@ def regrid(
     if source_grid is not None and (
         is_unstructured_grid(source_grid) or is_curvilinear_grid(source_grid)
     ):
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
+        if policy is not None:
+            method_kwargs["missing_policy"] = policy
         if normalized_top in {"linear", "bilinear"} and (
             is_curvilinear_grid(source_grid) or source_grid.has_connectivity
         ):
@@ -152,10 +168,16 @@ def regrid(
         bad = ", ".join(sorted(method_kwargs))
         raise TypeError(f"regrid() got unexpected keyword argument(s) for method={method!r}: {bad}")
     if normalized_top in {"conservative", "gridbox", "area_weighted"}:
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         return conservative_interpolate(
             obj,
             source_grid=source_grid,
             target_grid=target_grid,
+            missing_policy=policy,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
@@ -168,12 +190,18 @@ def regrid(
             src_is_hp = False
     if src_is_hp or is_healpix_grid(target_grid):
         hp_method = "bilinear" if normalized_top in {"linear", "masked"} else method
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         return healpix_interpolate(
             obj,
             source_grid=source_grid,
             target_grid=target_grid,
             method=hp_method,
             polar_mode=polar_mode,
+            missing_policy=policy,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
@@ -188,6 +216,11 @@ def regrid(
             raise ValueError(
                 "regional ProjectedGrid / UnstructuredGrid / CurvilinearGrid targets use native horizontal methods, not method='spectral'"
             )
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         horiz_method = "bilinear" if normalized in {"linear", "masked"} else method
         return horizontal_interpolate(
             obj,
@@ -198,6 +231,7 @@ def regrid(
             missing_value=missing_value
             if normalized != "masked"
             else (missing_value if missing_value is not None else float("nan")),
+            missing_policy=policy,
             variables=variables,
             chunks=chunks,
             keep_attrs=keep_attrs,
@@ -216,12 +250,18 @@ def regrid(
             ntrunc=ntrunc,
             chunk_size=chunk_size,
             missing_policy=missing_policy,
+            nonlinear=nonlinear,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
         )
     ll_source = _detect_regular_latlon_source(obj, source_grid)
     if ll_source is not None:
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         return _regrid_from_regular_latlon(
             obj,
             source_grid=ll_source,
@@ -230,11 +270,27 @@ def regrid(
             polar_mode=polar_mode,
             variables=variables,
             missing_value=missing_value,
+            missing_policy=policy,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
         )
-    if str(method).lower().replace("-", "_") in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno"}:
+    if normalized_top in {
+        "bilinear",
+        "quadratic12",
+        "quadratic12_monotonic",
+        "average",
+        "cubic_qm",
+        "bicubic_qm",
+        "laqmlimiter",
+        "weno",
+        "laitri_weno",
+    }:
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         return horizontal_interpolate(
             obj,
             source_grid=source_grid,
@@ -242,6 +298,7 @@ def regrid(
             method=method,
             polar_mode=polar_mode,
             missing_value=missing_value,
+            missing_policy=policy,
             variables=variables,
             chunks=chunks,
             keep_attrs=keep_attrs,
@@ -258,6 +315,7 @@ def regrid(
             ntrunc=ntrunc,
             chunk_size=chunk_size,
             missing_policy=missing_policy,
+            nonlinear=nonlinear,
             method=method,
             missing_value=missing_value,
         )
@@ -288,6 +346,7 @@ def regrid(
                         ntrunc=ntrunc,
                         chunk_size=chunk_size,
                         missing_policy=missing_policy,
+                        nonlinear=nonlinear,
                         method=method,
                         missing_value=missing_value,
                     )
@@ -345,6 +404,7 @@ def regrid_values(
     axis=-1,
     chunk_size=DEFAULT_CHUNK_SIZE,
     missing_policy="error",
+    nonlinear: str | None = None,
     method="linear",
     polar_mode="legacy",
     missing_value=None,
@@ -359,6 +419,13 @@ def regrid_values(
     """
     normalized = str(method).strip().lower().replace("-", "_")
     if is_unstructured_method(normalized):
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
+        if policy is not None:
+            method_kwargs["missing_policy"] = policy
         return dispatch_unstructured_method(
             values,
             method=method,
@@ -368,6 +435,13 @@ def regrid_values(
             **method_kwargs,
         )
     if is_unstructured_grid(source_grid) or is_curvilinear_grid(source_grid):
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
+        if policy is not None:
+            method_kwargs["missing_policy"] = policy
         if normalized in {"linear", "bilinear"} and (
             is_curvilinear_grid(source_grid) or source_grid.has_connectivity
         ):
@@ -394,26 +468,45 @@ def regrid_values(
             f"unstructured/curvilinear source_grid does not support method={method!r}; "
             "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
         )
+    if normalized in {"conservative", "gridbox", "area_weighted"}:
+        src_mask = method_kwargs.pop("src_mask", None)
+        if method_kwargs:
+            bad = ", ".join(sorted(method_kwargs))
+            raise TypeError(
+                f"regrid_values() got unexpected keyword argument(s) for method={method!r}: {bad}"
+            )
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
+        return conservative_interpolate(
+            values,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            src_mask=src_mask,
+            missing_policy=policy,
+            axis=axis,
+        )
     if method_kwargs:
         bad = ", ".join(sorted(method_kwargs))
         raise TypeError(
             f"regrid_values() got unexpected keyword argument(s) for method={method!r}: {bad}"
         )
-    if normalized in {"conservative", "gridbox", "area_weighted"}:
-        return conservative_interpolate(
-            values,
-            source_grid=source_grid,
-            target_grid=target_grid,
-            axis=axis,
-        )
     if is_healpix_grid(source_grid) or is_healpix_grid(target_grid):
         hp_method = "bilinear" if normalized in {"linear", "masked"} else method
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         return healpix_interpolate(
             values,
             source_grid=source_grid,
             target_grid=target_grid,
             method=hp_method,
             polar_mode=polar_mode,
+            missing_policy=policy,
             axis=axis,
         )
     if (
@@ -425,6 +518,11 @@ def regrid_values(
             raise ValueError(
                 "regional ProjectedGrid / UnstructuredGrid / CurvilinearGrid targets use native horizontal methods, not method='spectral'"
             )
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         horiz_method = "bilinear" if normalized in {"linear", "masked"} else method
         return horizontal_interpolate(
             values,
@@ -436,6 +534,7 @@ def regrid_values(
             missing_value=missing_value
             if normalized != "masked"
             else (missing_value if missing_value is not None else float("nan")),
+            missing_policy=policy,
         )
     if is_regular_latlon_grid(source_grid) or is_regular_latlon_grid(target_grid):
         if normalized == "spectral":
@@ -443,6 +542,11 @@ def regrid_values(
                 "regular latitude/longitude grids use native FULLPOS horizontal "
                 "methods, not method='spectral'"
             )
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         src_parsed = parse_grid(source_grid)
         tgt_parsed = parse_grid(target_grid)
         if normalized == "masked":
@@ -453,6 +557,7 @@ def regrid_values(
                 axis=axis,
                 chunk_size=chunk_size,
                 missing_value=missing_value,
+                missing_policy=policy,
             )
         horiz_method = "bilinear" if normalized == "linear" else method
         return horizontal_interpolate(
@@ -463,8 +568,24 @@ def regrid_values(
             polar_mode=polar_mode,
             axis=axis,
             missing_value=missing_value,
+            missing_policy=policy,
         )
-    if normalized in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno"}:
+    if normalized in {
+        "bilinear",
+        "quadratic12",
+        "quadratic12_monotonic",
+        "average",
+        "cubic_qm",
+        "bicubic_qm",
+        "laqmlimiter",
+        "weno",
+        "laitri_weno",
+    }:
+        policy = resolve_optional_nonlinear_policy(
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            allow_spectral_default=True,
+        )
         return horizontal_interpolate(
             values,
             source_grid=parse_grid(source_grid),
@@ -473,6 +594,7 @@ def regrid_values(
             polar_mode=polar_mode,
             axis=axis,
             missing_value=missing_value,
+            missing_policy=policy,
         )
     if method not in {"linear", "spectral", "masked"}:
         raise ValueError("method must be 'linear', 'spectral', 'masked', 'cubic_qm', or 'weno'")
@@ -482,6 +604,7 @@ def regrid_values(
         ntrunc=ntrunc,
         chunk_size=chunk_size,
         missing_policy=missing_policy,
+        nonlinear=nonlinear,
         method=method,
         missing_value=missing_value,
     )
@@ -498,6 +621,7 @@ def spectral_regrid(
     ntrunc=None,
     chunk_size=DEFAULT_CHUNK_SIZE,
     missing_policy="error",
+    nonlinear: str | None = None,
     keep_attrs=True,
     skip_non_horizontal=True,
 ):
@@ -608,6 +732,7 @@ def _regrid_from_regular_latlon(
     polar_mode: str = "legacy",
     variables,
     missing_value,
+    missing_policy: str | None = None,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     skip_non_horizontal: bool,
@@ -633,6 +758,7 @@ def _regrid_from_regular_latlon(
             method="bilinear",
             polar_mode=polar_mode,
             missing_value=missing_value,
+            missing_policy=missing_policy,
             variables=variables,
             chunks=chunks,
             keep_attrs=keep_attrs,
@@ -648,6 +774,7 @@ def _regrid_from_regular_latlon(
         method=horizontal_method,
         polar_mode=polar_mode,
         missing_value=missing_value,
+        missing_policy=missing_policy,
         variables=variables,
         chunks=chunks,
         keep_attrs=keep_attrs,
@@ -667,6 +794,7 @@ def _regrid_regular_latlon(
     ntrunc=None,
     chunk_size=DEFAULT_CHUNK_SIZE,
     missing_policy: str = "error",
+    nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
@@ -677,6 +805,11 @@ def _regrid_regular_latlon(
             "regular latitude/longitude targets use native FULLPOS horizontal "
             "methods, not method='spectral'"
         )
+    policy = resolve_optional_nonlinear_policy(
+        nonlinear=nonlinear,
+        missing_policy=missing_policy,
+        allow_spectral_default=True,
+    )
     if not is_xarray(obj):
         raise TypeError(
             "regular latitude/longitude regridding requires xarray DataArray "
@@ -709,6 +842,7 @@ def _regrid_regular_latlon(
 
     if (
         not is_masked
+        and policy is None
         and str(polar_mode).lower() == "legacy"
         and horizontal_method not in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno"}
         and isinstance(resolved_source_grid, GaussianGrid)
@@ -720,7 +854,7 @@ def _regrid_regular_latlon(
             variables=variables,
             ntrunc=ntrunc,
             chunk_size=chunk_size,
-            missing_policy=missing_policy,
+            missing_policy="ignore" if missing_policy == "ignore" else "error",
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
         )
@@ -733,6 +867,7 @@ def _regrid_regular_latlon(
         method=horizontal_method,
         polar_mode=polar_mode,
         missing_value=missing_value if not is_masked else (missing_value if missing_value is not None else float("nan")),
+        missing_policy=policy,
         variables=variables,
         chunks=chunks,
         keep_attrs=keep_attrs,

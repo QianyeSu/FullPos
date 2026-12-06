@@ -20,6 +20,7 @@ pub mod healpix;
 pub mod kernels;
 pub mod knn;
 pub mod masked;
+pub mod nonlinear;
 pub mod physical;
 pub mod plan;
 pub mod projection;
@@ -31,9 +32,9 @@ pub mod voronoi;
 mod tests;
 
 pub use conservative::{
-    apply_conservative_batch, apply_conservative_single, clear_conservative_caches,
-    global_conservative_cache, grid_cell_areas, ConservativeGrid, ConservativePlan,
-    ConservativePlanCache, MIR_351_TOL_RAD,
+    apply_conservative_batch, apply_conservative_batch_with_mode, apply_conservative_single,
+    apply_conservative_single_with_mode, clear_conservative_caches, global_conservative_cache,
+    grid_cell_areas, ConservativeGrid, ConservativePlan, ConservativePlanCache, MIR_351_TOL_RAD,
 };
 pub use fe::{
     apply_fe_batch, apply_fe_single, calculate_cell_longest_diagonal, clear_fe_caches,
@@ -98,7 +99,8 @@ pub use suhow::{
     Suhow2Raw, Suhow2Weights, Suhox1Halo,
 };
 pub use voronoi::{
-    apply_voronoi_batch, apply_voronoi_single, apply_voronoi_stats_batch,
-    apply_voronoi_stats_single, clear_voronoi_caches, global_voronoi_cache, VoronoiConfig,
-    VoronoiPlan, VoronoiPlanCache, VoronoiStat,
+    apply_voronoi_batch, apply_voronoi_batch_with_mode, apply_voronoi_single,
+    apply_voronoi_single_with_mode, apply_voronoi_stats_batch, apply_voronoi_stats_batch_with_mode,
+    apply_voronoi_stats_single, apply_voronoi_stats_single_with_mode, clear_voronoi_caches,
+    global_voronoi_cache, VoronoiConfig, VoronoiPlan, VoronoiPlanCache, VoronoiStat,
 };

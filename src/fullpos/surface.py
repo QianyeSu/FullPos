@@ -60,6 +60,8 @@ def masked_regrid_values(
     target_mask=None,
     average_radius: int = 1,
     fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
 ) -> np.ndarray:
     """Regrid NumPy-like values with native Pure-Rust OpenIFS CY49R1 mask-aware interpolation.
 
@@ -101,6 +103,8 @@ def masked_regrid_values(
         target_mask=target_mask,
         average_radius=average_radius,
         fallback_radius=fallback_radius,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
     )
     target_shape = _horizontal_shape(tgt_grid)
     result = out.reshape(leading_shape + target_shape)
@@ -123,6 +127,8 @@ def masked_regrid_data_array(
     target_mask=None,
     average_radius: int = 1,
     fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
 ) -> xr.DataArray:
     """Regrid an xarray DataArray with native Pure-Rust OpenIFS mask-aware interpolation."""
     src_grid = _ensure_surface_grid(source_grid)
@@ -167,6 +173,8 @@ def masked_regrid_data_array(
         target_mask=target_mask,
         average_radius=average_radius,
         fallback_radius=fallback_radius,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
     )
     target_shape = _horizontal_shape(tgt_grid)
     stacked = out.reshape(leading_shape + target_shape)
@@ -213,8 +221,17 @@ def masked_regrid_chunks(
     target_mask=None,
     average_radius: int = 1,
     fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
 ) -> np.ndarray:
     """Chunk a flattened field batch for native Pure-Rust masked horizontal interpolation."""
+    from .interpolation._policy import normalize_nonlinear_policy
+
+    resolved_missing_mode = normalize_nonlinear_policy(
+        nonlinear=nonlinear,
+        missing_policy=missing_policy,
+        default="missing_if_all_missing",
+    )
     src_grid = _ensure_surface_grid(source_grid)
     tgt_grid = _ensure_surface_grid(target_grid)
     arr = np.asarray(values)
@@ -359,6 +376,7 @@ def masked_regrid_chunks(
             missing_value=missing_value,
             fallback_radius=int(fallback_radius),
             fill_value=float("nan"),
+            missing_mode=resolved_missing_mode,
         )
         if single_chunk:
             return chunk_out

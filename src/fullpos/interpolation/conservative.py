@@ -40,6 +40,7 @@ from ..metadata import (
     update_target_grid_attrs,
 )
 from ..native import add_native_runtime_dir
+from ._policy import normalize_nonlinear_policy
 
 
 if TYPE_CHECKING:
@@ -342,6 +343,8 @@ def conservative_interpolate(
     target_grid,
     src_mask=None,
     source_mask=None,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     variables=None,
@@ -359,6 +362,11 @@ def conservative_interpolate(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     raw_mask = src_mask if src_mask is not None else source_mask
+    policy = normalize_nonlinear_policy(
+        nonlinear=nonlinear,
+        missing_policy=missing_policy,
+        default="missing_if_all_missing",
+    )
     tgt_parsed = parse_grid(target_grid)
     tgt_spec = grid_to_conservative_spec(tgt_parsed)
     tgt_shape = _grid_horiz_shape(tgt_parsed)
@@ -387,7 +395,7 @@ def conservative_interpolate(
             leading_dims=leading_dims,
             hdims=hdims,
         )
-        out_raw = fn(flat, src_spec, tgt_spec, src_mask=mask_arg)
+        out_raw = fn(flat, src_spec, tgt_spec, src_mask=mask_arg, missing_mode=policy)
         out_arr = np.asarray(out_raw).reshape(leading_shape + tgt_shape)
         return _wrap_da_target(
             out_arr,
@@ -456,7 +464,7 @@ def conservative_interpolate(
         n_src=n_src,
         axis=axis,
     )
-    out_raw = fn(flat, src_spec, tgt_spec, src_mask=mask_arg)
+    out_raw = fn(flat, src_spec, tgt_spec, src_mask=mask_arg, missing_mode=policy)
     result = np.asarray(out_raw).reshape(leading_shape + tgt_shape)
     return _restore_horiz_axes(result, tgt_shape, orig_axes, len(src_shape))
 
@@ -526,6 +534,8 @@ def healpix_interpolate(
     target_lons=None,
     method: str = "bilinear",
     polar_mode: str = "legacy",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     variables=None,
@@ -545,10 +555,16 @@ def healpix_interpolate(
             values,
             source_grid=source_grid,
             target_grid=target_grid,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
             axis=axis,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+        )
+    if nonlinear is not None or (missing_policy is not None and missing_policy != "error"):
+        raise ValueError(
+            "nonlinear/missing_policy is only supported for HEALPix with method='conservative'"
         )
     if norm_method in {"linear", "fpint4"}:
         norm_method = "bilinear"

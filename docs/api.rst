@@ -41,8 +41,13 @@ paths that are wired today, including the reduced-Gaussian note that user-level
 horizontal interpolation should follow native spectral regridding.
 
 For the explicit native ECTRANS/FIAT spectral path, use
-``spectral_regrid(...)`` and ``spectral_regrid_values(...)``.
-``regrid(...)`` remains available as the broader compatibility entry point.
+``spectral_regrid(...)`` and ``spectral_regrid_values(...)`` (preserving
+``missing_policy="error" | "ignore"``). ``regrid(...)`` and ``Regridder(...)``
+also support weighted horizontal methods (``"conservative"``, ``"bilinear"``,
+``"voronoi"``, ``"knn"``, ``"fe"``) with unified ``nonlinear=`` /
+``missing_policy=`` ECMWF ``MIR 1.30.2`` policies (``"missing_if_all_missing"``,
+``"missing_if_any_missing"``, ``"missing_if_heaviest_missing"``,
+``"heaviest"``).
 
 ``regrid(...)`` also accepts regular latitude/longitude targets such as
 ``target_grid="LL1.0"`` and ``target_grid="LL0.25"`` for xarray inputs. Those

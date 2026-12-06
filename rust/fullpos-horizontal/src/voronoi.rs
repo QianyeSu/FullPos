@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
+use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{should_parallelize, MAX_CACHED_PLANS};
 use crate::spatial::{
     approx_eq_d2, arc_m_to_unit_chord2, chord_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch,
@@ -989,22 +990,42 @@ impl VoronoiPlan {
 
     /// Apply default Voronoi aggregation to a single field (`WeightedMean` when weighted, else `Mean`).
     pub fn apply_single<T: FullposFloat>(&self, values: &[T]) -> Result<Vec<T>> {
+        self.apply_single_with_mode(values, MissingValueMode::Renormalize)
+    }
+
+    /// Apply default Voronoi aggregation to a single field with an explicit [`MissingValueMode`].
+    pub fn apply_single_with_mode<T: FullposFloat>(
+        &self,
+        values: &[T],
+        missing_mode: MissingValueMode,
+    ) -> Result<Vec<T>> {
         let stat = if self.is_weighted() {
             VoronoiStat::WeightedMean
         } else {
             VoronoiStat::Mean
         };
-        self.apply_stats_single(values, stat)
+        self.apply_stats_single_with_mode(values, stat, missing_mode)
     }
 
     /// Apply default Voronoi aggregation to a C-contiguous batch `(nfields, n_src) -> (nfields, n_tgt)`.
     pub fn apply_batch<T: FullposFloat>(&self, values: &[T], nfields: usize) -> Result<Vec<T>> {
+        self.apply_batch_with_mode(values, nfields, MissingValueMode::Renormalize)
+    }
+
+    /// Apply default Voronoi aggregation to a C-contiguous batch `(nfields, n_src) -> (nfields, n_tgt)`
+    /// with an explicit [`MissingValueMode`].
+    pub fn apply_batch_with_mode<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        missing_mode: MissingValueMode,
+    ) -> Result<Vec<T>> {
         let stat = if self.is_weighted() {
             VoronoiStat::WeightedMean
         } else {
             VoronoiStat::Mean
         };
-        self.apply_stats_batch(values, nfields, stat)
+        self.apply_stats_batch_with_mode(values, nfields, stat, missing_mode)
     }
 
     /// Apply a specific [`VoronoiStat`] reduction to a single field `(n_src,) -> (n_tgt,)`.
@@ -1012,6 +1033,16 @@ impl VoronoiPlan {
         &self,
         values: &[T],
         stat: VoronoiStat,
+    ) -> Result<Vec<T>> {
+        self.apply_stats_single_with_mode(values, stat, MissingValueMode::Renormalize)
+    }
+
+    /// Apply a specific [`VoronoiStat`] reduction to a single field with an explicit [`MissingValueMode`].
+    pub fn apply_stats_single_with_mode<T: FullposFloat>(
+        &self,
+        values: &[T],
+        stat: VoronoiStat,
+        missing_mode: MissingValueMode,
     ) -> Result<Vec<T>> {
         if values.len() != self.n_src {
             return Err(FullposError::dim_mismatch(
@@ -1026,7 +1057,13 @@ impl VoronoiPlan {
             stat
         };
         let work = self.n_tgt.max(self.src_idx.len());
-        self.apply_field_into(values, &mut out, eff_stat, should_parallelize(work));
+        self.apply_field_into(
+            values,
+            &mut out,
+            eff_stat,
+            missing_mode,
+            should_parallelize(work),
+        );
         Ok(out)
     }
 
@@ -1037,6 +1074,18 @@ impl VoronoiPlan {
         values: &[T],
         nfields: usize,
         stat: VoronoiStat,
+    ) -> Result<Vec<T>> {
+        self.apply_stats_batch_with_mode(values, nfields, stat, MissingValueMode::Renormalize)
+    }
+
+    /// Apply a specific [`VoronoiStat`] reduction to a C-contiguous field-major batch
+    /// `(nfields, n_src) -> (nfields, n_tgt)` with an explicit [`MissingValueMode`].
+    pub fn apply_stats_batch_with_mode<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        stat: VoronoiStat,
+        missing_mode: MissingValueMode,
     ) -> Result<Vec<T>> {
         if nfields == 0 {
             return Err(FullposError::InvalidArgument(
@@ -1075,7 +1124,7 @@ impl VoronoiPlan {
                 out.par_chunks_exact_mut(self.n_tgt)
                     .zip(values.par_chunks_exact(self.n_src))
                     .for_each(|(out_f, src_f)| {
-                        self.apply_field_into(src_f, out_f, eff_stat, true);
+                        self.apply_field_into(src_f, out_f, eff_stat, missing_mode, true);
                     });
             } else {
                 // Allocate per-worker scratch ONCE across all fields in the batch!
@@ -1084,7 +1133,14 @@ impl VoronoiPlan {
                     .for_each_init(
                         || StatScratch::for_stat(eff_stat),
                         |scratch, (out_f, src_f)| {
-                            self.eval_range_with_scratch(src_f, out_f, 0, eff_stat, scratch);
+                            self.eval_range_with_mode(
+                                src_f,
+                                out_f,
+                                0,
+                                eff_stat,
+                                missing_mode,
+                                scratch,
+                            );
                         },
                     );
             }
@@ -1094,10 +1150,16 @@ impl VoronoiPlan {
                 .chunks_exact_mut(self.n_tgt)
                 .zip(values.chunks_exact(self.n_src))
             {
-                self.eval_range_with_scratch(src_f, out_f, 0, eff_stat, &mut scratch);
+                self.eval_range_with_mode(src_f, out_f, 0, eff_stat, missing_mode, &mut scratch);
             }
         } else {
-            self.apply_field_into(values, &mut out, eff_stat, should_parallelize(field_work));
+            self.apply_field_into(
+                values,
+                &mut out,
+                eff_stat,
+                missing_mode,
+                should_parallelize(field_work),
+            );
         }
 
         Ok(out)
@@ -1108,6 +1170,7 @@ impl VoronoiPlan {
         src: &[T],
         out: &mut [T],
         stat: VoronoiStat,
+        missing_mode: MissingValueMode,
         par_tiles: bool,
     ) {
         if par_tiles && self.n_tgt > 1 {
@@ -1121,14 +1184,131 @@ impl VoronoiPlan {
                 out.par_chunks_mut(tile).enumerate().for_each_init(
                     || StatScratch::for_stat(stat),
                     |scratch, (ti, chunk)| {
-                        self.eval_range_with_scratch(src, chunk, ti * tile, stat, scratch);
+                        self.eval_range_with_mode(
+                            src,
+                            chunk,
+                            ti * tile,
+                            stat,
+                            missing_mode,
+                            scratch,
+                        );
                     },
                 );
                 return;
             }
         }
         let mut scratch = StatScratch::for_stat(stat);
-        self.eval_range_with_scratch(src, out, 0, stat, &mut scratch);
+        self.eval_range_with_mode(src, out, 0, stat, missing_mode, &mut scratch);
+    }
+
+    #[inline]
+    fn eval_range_with_mode<T: FullposFloat>(
+        &self,
+        src: &[T],
+        dst: &mut [T],
+        row_start: usize,
+        stat: VoronoiStat,
+        missing_mode: MissingValueMode,
+        scratch: &mut StatScratch,
+    ) {
+        if missing_mode.is_renormalize() {
+            self.eval_range_with_scratch(src, dst, row_start, stat, scratch);
+            return;
+        }
+        if missing_mode == MissingValueMode::Heaviest {
+            let row_ptr = &self.row_ptr;
+            let src_idx = &self.src_idx;
+            let weights = &self.weights;
+            let nan = T::from_f64(f64::NAN);
+            for (local_i, out_cell) in dst.iter_mut().enumerate() {
+                let i = row_start + local_i;
+                let s = row_ptr[i] as usize;
+                let e = row_ptr[i + 1] as usize;
+                if s == e {
+                    *out_cell = if stat == VoronoiStat::Count {
+                        T::ZERO
+                    } else {
+                        nan
+                    };
+                    continue;
+                }
+                let best_off = if weights.is_empty() {
+                    0
+                } else {
+                    heaviest_weight_index(&weights[s..e]).unwrap_or(0)
+                };
+                let v = src[src_idx[s + best_off] as usize];
+                let vf = v.to_f64();
+                *out_cell = if !vf.is_finite() {
+                    if stat == VoronoiStat::Count {
+                        T::ZERO
+                    } else {
+                        nan
+                    }
+                } else {
+                    match stat {
+                        VoronoiStat::Count => T::from_f64(1.0),
+                        VoronoiStat::Variance | VoronoiStat::StdDev => T::ZERO,
+                        VoronoiStat::MedianIntegral | VoronoiStat::ModeIntegral => {
+                            T::from_f64((vf.round() as i64) as f64)
+                        }
+                        VoronoiStat::Mode => T::from_f64(if vf == 0.0 { 0.0 } else { vf }),
+                        VoronoiStat::ModeBoolean => T::from_f64(if vf >= 0.5 { 1.0 } else { 0.0 }),
+                        _ => v,
+                    }
+                };
+            }
+            return;
+        }
+
+        self.eval_range_with_scratch(src, dst, row_start, stat, scratch);
+        let row_ptr = &self.row_ptr;
+        let src_idx = &self.src_idx;
+        let weights = &self.weights;
+        let nan = T::from_f64(f64::NAN);
+        match missing_mode {
+            MissingValueMode::MissingIfAny => {
+                for (local_i, out_cell) in dst.iter_mut().enumerate() {
+                    let i = row_start + local_i;
+                    let s = row_ptr[i] as usize;
+                    let e = row_ptr[i + 1] as usize;
+                    let any_missing = if weights.is_empty() {
+                        src_idx[s..e]
+                            .iter()
+                            .any(|&j| !src[j as usize].to_f64().is_finite())
+                    } else {
+                        src_idx[s..e]
+                            .iter()
+                            .zip(&weights[s..e])
+                            .any(|(&j, &w)| w > 0.0 && !src[j as usize].to_f64().is_finite())
+                    };
+                    if any_missing {
+                        *out_cell = nan;
+                    }
+                }
+            }
+            MissingValueMode::MissingIfHeaviest => {
+                for (local_i, out_cell) in dst.iter_mut().enumerate() {
+                    let i = row_start + local_i;
+                    let s = row_ptr[i] as usize;
+                    let e = row_ptr[i + 1] as usize;
+                    if s == e {
+                        continue;
+                    }
+                    let best_off = if weights.is_empty() {
+                        0
+                    } else {
+                        heaviest_weight_index(&weights[s..e]).unwrap_or(0)
+                    };
+                    if !src[src_idx[s + best_off] as usize].to_f64().is_finite() {
+                        *out_cell = nan;
+                    }
+                }
+            }
+            MissingValueMode::Renormalize
+            | MissingValueMode::MissingIfAll
+            | MissingValueMode::Heaviest => unreachable!(),
+        }
     }
 
     #[inline]
@@ -1890,6 +2070,34 @@ pub fn apply_voronoi_single<T: FullposFloat>(
     tgt_lsm: Option<&[bool]>,
     config: &VoronoiConfig,
 ) -> Result<Vec<T>> {
+    apply_voronoi_single_with_mode(
+        values,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        src_weights,
+        src_lsm,
+        tgt_lsm,
+        config,
+        MissingValueMode::Renormalize,
+    )
+}
+
+/// Single-field Voronoi aggregation with explicit [`MissingValueMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_voronoi_single_with_mode<T: FullposFloat>(
+    values: &[T],
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    src_weights: Option<&[f64]>,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    config: &VoronoiConfig,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
     let plan = global_voronoi_cache().get_or_build(
         src_lats_rad,
         src_lons_rad,
@@ -1900,7 +2108,7 @@ pub fn apply_voronoi_single<T: FullposFloat>(
         tgt_lsm,
         config,
     )?;
-    plan.apply_single(values)
+    plan.apply_single_with_mode(values, missing_mode)
 }
 
 /// Multi-field Voronoi aggregation `(nfields, n_src) -> (nfields, n_tgt)` using the global
@@ -1918,6 +2126,36 @@ pub fn apply_voronoi_batch<T: FullposFloat>(
     tgt_lsm: Option<&[bool]>,
     config: &VoronoiConfig,
 ) -> Result<Vec<T>> {
+    apply_voronoi_batch_with_mode(
+        values,
+        nfields,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        src_weights,
+        src_lsm,
+        tgt_lsm,
+        config,
+        MissingValueMode::Renormalize,
+    )
+}
+
+/// Multi-field Voronoi aggregation with explicit [`MissingValueMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_voronoi_batch_with_mode<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    src_weights: Option<&[f64]>,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    config: &VoronoiConfig,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
     let plan = global_voronoi_cache().get_or_build(
         src_lats_rad,
         src_lons_rad,
@@ -1928,7 +2166,7 @@ pub fn apply_voronoi_batch<T: FullposFloat>(
         tgt_lsm,
         config,
     )?;
-    plan.apply_batch(values, nfields)
+    plan.apply_batch_with_mode(values, nfields, missing_mode)
 }
 
 /// Single-field [`VoronoiStat`] reduction (`VoronoiStatistics`) using the global bounded
@@ -1946,6 +2184,36 @@ pub fn apply_voronoi_stats_single<T: FullposFloat>(
     config: &VoronoiConfig,
     stat: VoronoiStat,
 ) -> Result<Vec<T>> {
+    apply_voronoi_stats_single_with_mode(
+        values,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        src_weights,
+        src_lsm,
+        tgt_lsm,
+        config,
+        stat,
+        MissingValueMode::Renormalize,
+    )
+}
+
+/// Single-field [`VoronoiStat`] reduction with explicit [`MissingValueMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_voronoi_stats_single_with_mode<T: FullposFloat>(
+    values: &[T],
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    src_weights: Option<&[f64]>,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    config: &VoronoiConfig,
+    stat: VoronoiStat,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
     let plan = global_voronoi_cache().get_or_build(
         src_lats_rad,
         src_lons_rad,
@@ -1956,7 +2224,7 @@ pub fn apply_voronoi_stats_single<T: FullposFloat>(
         tgt_lsm,
         config,
     )?;
-    plan.apply_stats_single(values, stat)
+    plan.apply_stats_single_with_mode(values, stat, missing_mode)
 }
 
 /// Multi-field [`VoronoiStat`] reduction `(nfields, n_src) -> (nfields, n_tgt)` using the global
@@ -1975,6 +2243,38 @@ pub fn apply_voronoi_stats_batch<T: FullposFloat>(
     config: &VoronoiConfig,
     stat: VoronoiStat,
 ) -> Result<Vec<T>> {
+    apply_voronoi_stats_batch_with_mode(
+        values,
+        nfields,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        src_weights,
+        src_lsm,
+        tgt_lsm,
+        config,
+        stat,
+        MissingValueMode::Renormalize,
+    )
+}
+
+/// Multi-field [`VoronoiStat`] reduction with explicit [`MissingValueMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_voronoi_stats_batch_with_mode<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    src_weights: Option<&[f64]>,
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    config: &VoronoiConfig,
+    stat: VoronoiStat,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
     let plan = global_voronoi_cache().get_or_build(
         src_lats_rad,
         src_lons_rad,
@@ -1985,7 +2285,7 @@ pub fn apply_voronoi_stats_batch<T: FullposFloat>(
         tgt_lsm,
         config,
     )?;
-    plan.apply_stats_batch(values, nfields, stat)
+    plan.apply_stats_batch_with_mode(values, nfields, stat, missing_mode)
 }
 
 // ===========================================================================
@@ -2796,5 +3096,76 @@ mod tests {
             !p_nomismatch.is_weighted(),
             "zero-mismatch LSM must skip weights allocation (0 B weights)"
         );
+    }
+
+    #[test]
+    fn test_voronoi_all_missing_value_modes() {
+        let tlat = vec![deg2rad(0.0)];
+        let tlon = vec![deg2rad(0.0)];
+        let slat = vec![deg2rad(0.1), deg2rad(-0.1), deg2rad(0.2)];
+        let slon = vec![deg2rad(0.1), deg2rad(-0.1), deg2rad(0.0)];
+        let weights = [5.0_f64, 2.0, 1.0];
+        let plan = VoronoiPlan::build(
+            &slat,
+            &slon,
+            &tlat,
+            &tlon,
+            Some(&weights),
+            None,
+            None,
+            &VoronoiConfig::default(),
+        )
+        .unwrap();
+
+        // All finite: weighted mean vs Heaviest (snaps to index 0 -> 10.0)
+        let all_fin = [10.0_f64, 20.0, 40.0];
+        let wmean = plan
+            .apply_single_with_mode(&all_fin, MissingValueMode::MissingIfHeaviest)
+            .unwrap()[0];
+        assert!((wmean - (50.0 + 40.0 + 40.0) / 8.0).abs() <= 1.0e-14);
+        let h_fin = plan
+            .apply_single_with_mode(&all_fin, MissingValueMode::Heaviest)
+            .unwrap()[0];
+        assert!((h_fin - 10.0).abs() <= 1.0e-14);
+
+        // Lightest missing (index 2): MissingIfAny -> NaN; MissingIfHeaviest -> renorm; Heaviest -> 10.0
+        let light_nan = [10.0_f64, 20.0, f64::NAN];
+        assert!(plan
+            .apply_single_with_mode(&light_nan, MissingValueMode::MissingIfAny)
+            .unwrap()[0]
+            .is_nan());
+        let mh_light = plan
+            .apply_single_with_mode(&light_nan, MissingValueMode::MissingIfHeaviest)
+            .unwrap()[0];
+        assert!((mh_light - 90.0 / 7.0).abs() <= 1.0e-14);
+        assert!(
+            (plan
+                .apply_single_with_mode(&light_nan, MissingValueMode::Heaviest)
+                .unwrap()[0]
+                - 10.0)
+                .abs()
+                <= 1.0e-14
+        );
+
+        // Heaviest missing (index 0): MissingIfHeaviest/Heaviest/MissingIfAny -> NaN; MissingIfAll -> renorm
+        let heavy_nan = [f64::NAN, 20.0, 40.0];
+        for m in [
+            MissingValueMode::MissingIfAny,
+            MissingValueMode::MissingIfHeaviest,
+            MissingValueMode::Heaviest,
+        ] {
+            assert!(plan.apply_single_with_mode(&heavy_nan, m).unwrap()[0].is_nan());
+        }
+        let all_m = plan
+            .apply_single_with_mode(&heavy_nan, MissingValueMode::MissingIfAll)
+            .unwrap()[0];
+        assert!((all_m - 80.0 / 3.0).abs() <= 1.0e-14);
+
+        // Batch f32 + stats MissingIfAny
+        let b32 = [10.0_f32, 20.0, f32::NAN, 10.0, 20.0, 40.0];
+        let stats_any = plan
+            .apply_stats_batch_with_mode(&b32, 2, VoronoiStat::Sum, MissingValueMode::MissingIfAny)
+            .unwrap();
+        assert!(stats_any[0].is_nan() && (stats_any[1] - 70.0).abs() <= 1e-5);
     }
 }

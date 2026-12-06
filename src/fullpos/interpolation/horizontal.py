@@ -43,6 +43,7 @@ from ..metadata import (
     infer_source_grid,
     update_target_grid_attrs,
 )
+from ._policy import resolve_optional_nonlinear_policy
 from .conservative import conservative_interpolate, healpix_interpolate
 from .unstructured import dispatch_unstructured_method, is_unstructured_method
 from .kernels import (
@@ -111,6 +112,8 @@ def horizontal_interpolate(
     target_mask=None,
     average_radius: int = 1,
     fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     variables=None,
@@ -141,11 +144,18 @@ def horizontal_interpolate(
     full across-pole ``SLEXTPOL`` virtual rows.
     """
     norm_method_early = str(method).strip().lower().replace("-", "_")
+    policy = resolve_optional_nonlinear_policy(
+        nonlinear=nonlinear,
+        missing_policy=missing_policy,
+        allow_spectral_default=False,
+    )
     if is_unstructured_method(norm_method_early):
         if target_mask is not None:
             raise ValueError(
                 f"use src_lsm/tgt_lsm rather than target_mask with method={method!r}"
             )
+        if policy is not None:
+            method_kwargs["missing_policy"] = policy
         return dispatch_unstructured_method(
             values,
             method=method,
@@ -172,6 +182,8 @@ def horizontal_interpolate(
                 raise ValueError(
                     "use src_lsm/tgt_lsm rather than target_mask for FiniteElement interpolation"
                 )
+            if policy is not None:
+                method_kwargs["missing_policy"] = policy
             return dispatch_unstructured_method(
                 values,
                 method="fe",
@@ -193,6 +205,8 @@ def horizontal_interpolate(
                 )
             method_kwargs.setdefault("pick", "nearest_lowest_index")
             method_kwargs.setdefault("weighting", "nearest_neighbour")
+            if policy is not None:
+                method_kwargs["missing_policy"] = policy
             return dispatch_unstructured_method(
                 values,
                 method="knn",
@@ -228,6 +242,7 @@ def horizontal_interpolate(
             source_grid=source_grid,
             target_grid=target_grid,
             source_mask=source_mask,
+            missing_policy=policy,
             axis=-1 if axis is None else axis,
             keep_attrs=keep_attrs,
             variables=variables,
@@ -249,6 +264,7 @@ def horizontal_interpolate(
             target_lons=target_lons,
             method=method,
             polar_mode=polar_mode,
+            missing_policy=policy,
             axis=-1 if axis is None else axis,
             keep_attrs=keep_attrs,
             variables=variables,
@@ -294,6 +310,7 @@ def horizontal_interpolate(
             source_mask=source_mask,
             target_mask=target_mask,
             missing_value=missing_value,
+            missing_mode=policy,
         )
     if is_dataarray(values):
         return _horizontal_interpolate_data_array(
@@ -311,6 +328,7 @@ def horizontal_interpolate(
             source_mask=source_mask,
             target_mask=target_mask,
             missing_value=missing_value,
+            missing_mode=policy,
             pre_resolved_source=validated_sources,
         )
     return _horizontal_interpolate_numpy(
@@ -327,6 +345,7 @@ def horizontal_interpolate(
         source_mask=source_mask,
         target_mask=target_mask,
         missing_value=missing_value,
+        missing_mode=policy,
     )
 
 
@@ -373,18 +392,26 @@ def _should_use_masked_engine(
     target_mask,
     missing_value,
     fallback_radius: int,
+    missing_mode: str | None = None,
     source_grid=None,
     src_lats=None,
     attrs=None,
 ) -> bool:
     normalized = _normalize_method(method)
     if normalized in {"cubic_qm", "weno"}:
-        if source_mask is not None or missing_value is not None or int(fallback_radius) > 0:
+        if (
+            source_mask is not None
+            or missing_value is not None
+            or int(fallback_radius) > 0
+            or missing_mode is not None
+        ):
             raise ValueError(
-                f"source_mask/missing_value/fallback_radius are not supported with method={method!r}; "
-                "use 'bilinear', 'quadratic12', 'average', or 'nearest' for masked interpolation"
+                f"source_mask/missing_value/fallback_radius/nonlinear are not supported with method={method!r}; "
+                "use 'bilinear', 'quadratic12', 'average', or 'nearest' for masked/nonlinear interpolation"
             )
         return False
+    if missing_mode == "heaviest":
+        return True
     if (
         source_mask is not None
         or target_mask is not None
@@ -521,6 +548,7 @@ def _horizontal_interpolate_numpy(
     source_mask,
     target_mask,
     missing_value,
+    missing_mode: str | None = None,
 ) -> np.ndarray:
     arr = np.asarray(values)
     nloen = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
@@ -553,9 +581,13 @@ def _horizontal_interpolate_numpy(
         target_mask=target_mask,
         missing_value=missing_value,
         fallback_radius=fallback_radius,
+        missing_mode=missing_mode,
         source_grid=source_grid,
         src_lats=src_lats,
     )
+    if not use_masked and missing_mode is not None and not np.isfinite(flat).all():
+        use_masked = True
+    eff_missing_mode = missing_mode or "renormalize"
     normalized_method = _normalize_method(method)
     mono = bool(shape_preserving or _method_implies_shape_preserving(method))
     kslw = int(average_radius) if normalized_method in {"nearest", "average"} else 1
@@ -643,6 +675,7 @@ def _horizontal_interpolate_numpy(
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
                     fill_value=float("nan"),
+                    missing_mode=eff_missing_mode,
                 ).reshape((1,) + tgt_shape)
             else:
                 out = _horizontal_masked_regular_kernel_batch_prepared(
@@ -660,6 +693,7 @@ def _horizontal_interpolate_numpy(
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
                     fill_value=float("nan"),
+                    missing_mode=eff_missing_mode,
                 )
         elif use_prepared_regular:
             norm_m = _normalize_regular_method(normalized_method)
@@ -740,6 +774,7 @@ def _horizontal_interpolate_numpy(
                     target_mask=tgt_mask_arr,
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
+                    missing_mode=eff_missing_mode,
                 ).reshape((1,) + tgt_shape)
             else:
                 batch_in = flat if nloen is not None else flat.reshape((flat.shape[0],) + source_shape)
@@ -767,6 +802,7 @@ def _horizontal_interpolate_numpy(
                     target_mask=tgt_mask_arr,
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
+                    missing_mode=eff_missing_mode,
                 )
         elif flat.shape[0] == 1:
             field_in = flat[0] if nloen is not None else flat[0].reshape(source_shape)
@@ -820,6 +856,7 @@ def _horizontal_interpolate_data_array(
     source_mask=None,
     target_mask=None,
     missing_value=None,
+    missing_mode: str | None = None,
     pre_resolved_source: dict | None = None,
 ) -> xr.DataArray:
     source = (
@@ -850,10 +887,15 @@ def _horizontal_interpolate_data_array(
         target_mask=target_mask,
         missing_value=missing_value,
         fallback_radius=fallback_radius,
+        missing_mode=missing_mode,
         source_grid=source_grid,
         src_lats=src_lats,
         attrs=obj.attrs,
     )
+    data_arr = np.asarray(transposed.values)
+    if not use_masked and missing_mode is not None and not np.isfinite(data_arr).all():
+        use_masked = True
+    eff_missing_mode = missing_mode or "renormalize"
     normalized_method = _normalize_method(method)
     mono = bool(shape_preserving or _method_implies_shape_preserving(method))
     kslw = int(average_radius) if normalized_method in {"nearest", "average"} else 1
@@ -905,8 +947,6 @@ def _horizontal_interpolate_data_array(
     else:
         tgt_lats_deg, tgt_lons_deg = _target_deg_arrays(resolved_target)
 
-    data_arr = np.asarray(transposed.values)
-
     if not leading_dims:
         if use_prepared:
             if nloen is None and (flip_lat or flip_lon or drop_seam):
@@ -950,6 +990,7 @@ def _horizontal_interpolate_data_array(
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
                     fill_value=float("nan"),
+                    missing_mode=eff_missing_mode,
                 )
             elif use_prepared_regular:
                 out_values = _horizontal_regular_kernel_single_prepared(
@@ -1005,6 +1046,7 @@ def _horizontal_interpolate_data_array(
                     target_mask=tgt_mask_arr,
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
+                    missing_mode=eff_missing_mode,
                 )
             else:
                 out_values = kernel(
@@ -1091,6 +1133,7 @@ def _horizontal_interpolate_data_array(
                             missing_value=missing_value,
                             fallback_radius=fallback_radius,
                             fill_value=float("nan"),
+                            missing_mode=eff_missing_mode,
                         ).reshape((1,) + tgt_shape)
                     else:
                         block_out = _horizontal_masked_regular_kernel_batch_prepared(
@@ -1108,6 +1151,7 @@ def _horizontal_interpolate_data_array(
                             missing_value=missing_value,
                             fallback_radius=fallback_radius,
                             fill_value=float("nan"),
+                            missing_mode=eff_missing_mode,
                         )
                 elif use_prepared_regular:
                     if fields_c.shape[0] == 1:
@@ -1178,6 +1222,7 @@ def _horizontal_interpolate_data_array(
                         target_mask=tgt_mask_arr,
                         missing_value=missing_value,
                         fallback_radius=fallback_radius,
+                        missing_mode=eff_missing_mode,
                     ).reshape((1,) + tgt_shape)
                 else:
                     block_out = horizontal_masked_regular_kernel_batch(
@@ -1194,6 +1239,7 @@ def _horizontal_interpolate_data_array(
                         target_mask=tgt_mask_arr,
                         missing_value=missing_value,
                         fallback_radius=fallback_radius,
+                        missing_mode=eff_missing_mode,
                     )
             elif flat.shape[0] == 1:
                 block_out = kernel(
@@ -1268,6 +1314,7 @@ def _horizontal_interpolate_dataset(
     source_mask,
     target_mask,
     missing_value,
+    missing_mode: str | None = None,
 ) -> xr.Dataset:
     selected_set = set(obj.data_vars) if variables is None else {str(v) for v in variables}
     xr = import_xarray()
@@ -1298,6 +1345,7 @@ def _horizontal_interpolate_dataset(
             source_mask=source_mask,
             target_mask=target_mask,
             missing_value=missing_value,
+            missing_mode=missing_mode,
             pre_resolved_source=pre_source,
         )
     return out

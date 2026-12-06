@@ -15,6 +15,7 @@ use core::f64::consts::PI;
 use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
 use rayon::prelude::*;
 
+use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
     clamp_fpint12_mono, detect_separable_mesh, fingerprint_inputs, should_parallelize, wrap_next,
     wrap_plus2, wrap_prev, CompactTargetKey, Fingerprint, RingLonTable, MAX_CACHED_PLANS,
@@ -49,6 +50,8 @@ pub struct MaskedApplyOptions<'a> {
     pub fallback_radius: usize,
     /// Fill value written to masked or unresolved target points (default `f64::NAN`).
     pub fill_value: f64,
+    /// ECMWF `MIR 1.30.2` `NonLinear` missing-value handling policy (default `Renormalize`).
+    pub missing_mode: MissingValueMode,
 }
 
 impl<'a> Default for MaskedApplyOptions<'a> {
@@ -59,6 +62,7 @@ impl<'a> Default for MaskedApplyOptions<'a> {
             missing_value: None,
             fallback_radius: 0,
             fill_value: f64::NAN,
+            missing_mode: MissingValueMode::Renormalize,
         }
     }
 }
@@ -924,6 +928,7 @@ impl MaskedHorizontalPlan {
         let missing_val = opts.missing_value;
         let fallback_radius = opts.fallback_radius;
         let tgt_mask = opts.target_mask;
+        let missing_mode = opts.missing_mode;
         let monotonic = self.monotonic == MonotonicMode::Clamp4Point;
         let method = self.method;
 
@@ -954,6 +959,7 @@ impl MaskedHorizontalPlan {
                             missing_val,
                             fallback_radius,
                             fill,
+                            missing_mode,
                             out_row,
                         ),
                         InterpolationMethod::Quadratic12 => eval_masked_separable_quad12_row(
@@ -970,6 +976,7 @@ impl MaskedHorizontalPlan {
                             missing_val,
                             fallback_radius,
                             fill,
+                            missing_mode,
                             out_row,
                         ),
                         _ => unreachable!(),
@@ -991,64 +998,41 @@ impl MaskedHorizontalPlan {
                 target_lats,
                 target_lons,
             } => {
-                let eval_chunk = |base: usize,
-                                  out_c: &mut [T],
-                                  idx_c: &[[u32; 4]],
-                                  crd_c: &[[f64; 3]]| {
-                    for k in 0..out_c.len() {
-                        let j = base + k;
-                        if let Some(tm) = tgt_mask {
-                            if !tm[j] {
-                                out_c[k] = fill;
-                                continue;
-                            }
-                        }
-                        let idx = &idx_c[k];
-                        let [zdlat, d1, d2] = crd_c[k];
-                        let i0 = idx[0] as usize;
-                        let i1 = idx[1] as usize;
-                        let i2 = idx[2] as usize;
-                        let i3 = idx[3] as usize;
-                        let v = [src[i0], src[i1], src[i2], src[i3]];
-                        let val_f = [v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()];
-                        let valid = [
-                            is_source_valid(i0, val_f[0], src_mask, missing_val),
-                            is_source_valid(i1, val_f[1], src_mask, missing_val),
-                            is_source_valid(i2, val_f[2], src_mask, missing_val),
-                            is_source_valid(i3, val_f[3], src_mask, missing_val),
-                        ];
-                        if valid[0] && valid[1] && valid[2] && valid[3] {
-                            let zcy = 1.0 - zdlat;
-                            let sum = (1.0 - d1) * zcy * val_f[0]
-                                + d1 * zcy * val_f[1]
-                                + (1.0 - d2) * zdlat * val_f[2]
-                                + d2 * zdlat * val_f[3];
-                            out_c[k] = T::from_f64(sum);
-                        } else if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
-                            let mut sum = 0.0_f64;
-                            for m in 0..4 {
-                                if valid[m] {
-                                    sum += w[m] * val_f[m];
+                let eval_chunk =
+                    |base: usize, out_c: &mut [T], idx_c: &[[u32; 4]], crd_c: &[[f64; 3]]| {
+                        for k in 0..out_c.len() {
+                            let j = base + k;
+                            if let Some(tm) = tgt_mask {
+                                if !tm[j] {
+                                    out_c[k] = fill;
+                                    continue;
                                 }
                             }
-                            out_c[k] = T::from_f64(sum);
-                        } else if fallback_radius > 0 {
-                            out_c[k] = nearest_valid_in_halo(
+                            let idx = &idx_c[k];
+                            let [zdlat, d1, d2] = crd_c[k];
+                            out_c[k] = eval_masked_bilinear_point(
                                 &self.source_grid,
                                 &self.source_lats,
                                 src,
                                 src_mask,
                                 missing_val,
+                                fallback_radius,
+                                fill,
+                                missing_mode,
+                                [
+                                    idx[0] as usize,
+                                    idx[1] as usize,
+                                    idx[2] as usize,
+                                    idx[3] as usize,
+                                ],
+                                zdlat,
+                                d1,
+                                d2,
                                 target_lats[j],
                                 target_lons[j],
-                                fallback_radius,
-                            )
-                            .unwrap_or(fill);
-                        } else {
-                            out_c[k] = fill;
+                            );
                         }
-                    }
-                };
+                    };
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     out.par_chunks_mut(TARGET_TILE_SIZE)
                         .zip(indices.par_chunks(TARGET_TILE_SIZE))
@@ -1084,69 +1068,39 @@ impl MaskedHorizontalPlan {
                             }
                         }
                         let idx = &idx_c[k];
-                        let mut v = [T::ZERO; 12];
-                        let mut val_f = [0.0_f64; 12];
-                        let mut valid = [false; 12];
-                        let mut all_valid = true;
-                        for m in 0..12 {
-                            let si = idx[m] as usize;
-                            let vm = src[si];
-                            let vf = vm.to_f64();
-                            let ok = is_source_valid(si, vf, src_mask, missing_val);
-                            v[m] = vm;
-                            val_f[m] = vf;
-                            valid[m] = ok;
-                            all_valid &= ok;
-                        }
-                        if all_valid {
-                            let w = &wc[k];
-                            let mut sum = 0.0_f64;
-                            for m in 0..12 {
-                                sum += w[m] * val_f[m];
-                            }
-                            let mut res = T::from_f64(sum);
-                            if monotonic {
-                                res = clamp_fpint12_mono(
-                                    res,
-                                    [v[0], v[1], v[2], v[3]],
-                                    [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]],
-                                    w,
-                                );
-                            }
-                            out_c[k] = res;
-                        } else {
-                            let [zdy, zdy10, zdy21, zdy32] = yc[k];
-                            let [d0, d1, d2, d3] = xc[k];
-                            if let Some(w) = suhowlsm_quadratic12_weights(
-                                zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, valid,
-                            ) {
-                                let mut sum = 0.0_f64;
-                                for m in 0..12 {
-                                    if valid[m] {
-                                        sum += w[m] * val_f[m];
-                                    }
-                                }
-                                let mut res = T::from_f64(sum);
-                                if monotonic {
-                                    res = clamp_masked_quad12_mono(res, &v, &valid, &w);
-                                }
-                                out_c[k] = res;
-                            } else if fallback_radius > 0 {
-                                out_c[k] = nearest_valid_in_halo(
-                                    &self.source_grid,
-                                    &self.source_lats,
-                                    src,
-                                    src_mask,
-                                    missing_val,
-                                    target_lats[j],
-                                    target_lons[j],
-                                    fallback_radius,
-                                )
-                                .unwrap_or(fill);
-                            } else {
-                                out_c[k] = fill;
-                            }
-                        }
+                        let idx_usize = [
+                            idx[0] as usize,
+                            idx[1] as usize,
+                            idx[2] as usize,
+                            idx[3] as usize,
+                            idx[4] as usize,
+                            idx[5] as usize,
+                            idx[6] as usize,
+                            idx[7] as usize,
+                            idx[8] as usize,
+                            idx[9] as usize,
+                            idx[10] as usize,
+                            idx[11] as usize,
+                        ];
+                        let [zdy, zdy10, zdy21, zdy32] = yc[k];
+                        let [d0, d1, d2, d3] = xc[k];
+                        out_c[k] = eval_masked_quad12_point(
+                            &self.source_grid,
+                            &self.source_lats,
+                            src,
+                            src_mask,
+                            missing_val,
+                            fallback_radius,
+                            fill,
+                            monotonic,
+                            missing_mode,
+                            idx_usize,
+                            &wc[k],
+                            [zdy, zdy10, zdy21, zdy32],
+                            [d0, d1, d2, d3],
+                            target_lats[j],
+                            target_lons[j],
+                        );
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
@@ -1185,8 +1139,22 @@ impl MaskedHorizontalPlan {
                                         continue;
                                     }
                                 }
-                                let mut found: Option<T> = None;
-                                for &(jla, dlon) in offsets {
+                                let found = if missing_mode.is_renormalize() {
+                                    let mut res: Option<T> = None;
+                                    for &(jla, dlon) in offsets {
+                                        let n = row.src_n[jla] as isize;
+                                        let lon0 = lon_tables[row.lon_table_idx[jla] as usize][tx]
+                                            as isize;
+                                        let col = (lon0 + dlon).rem_euclid(n) as usize;
+                                        let idx = row.src_off[jla] + col;
+                                        let v = src[idx];
+                                        if is_source_valid(idx, v.to_f64(), src_mask, missing_val) {
+                                            res = Some(v);
+                                            break;
+                                        }
+                                    }
+                                    res
+                                } else if let Some(&(jla, dlon)) = offsets.first() {
                                     let n = row.src_n[jla] as isize;
                                     let lon0 =
                                         lon_tables[row.lon_table_idx[jla] as usize][tx] as isize;
@@ -1194,10 +1162,13 @@ impl MaskedHorizontalPlan {
                                     let idx = row.src_off[jla] + col;
                                     let v = src[idx];
                                     if is_source_valid(idx, v.to_f64(), src_mask, missing_val) {
-                                        found = Some(v);
-                                        break;
+                                        Some(v)
+                                    } else {
+                                        None
                                     }
-                                }
+                                } else {
+                                    None
+                                };
                                 *out_val = match found {
                                     Some(v) => v,
                                     None if fallback_radius > 0 => nearest_valid_in_halo(
@@ -1225,20 +1196,57 @@ impl MaskedHorizontalPlan {
                                 }
                                 let mut sum = 0.0_f64;
                                 let mut cnt = 0_u32;
-                                for &(jla, dlon) in offsets {
+                                let mut first_val: Option<f64> = None;
+                                let mut first_valid = false;
+                                let mut any_invalid = false;
+                                for (k_off, &(jla, dlon)) in offsets.iter().enumerate() {
                                     let n = row.src_n[jla] as isize;
                                     let lon0 =
                                         lon_tables[row.lon_table_idx[jla] as usize][tx] as isize;
                                     let col = (lon0 + dlon).rem_euclid(n) as usize;
                                     let idx = row.src_off[jla] + col;
                                     let vf = src[idx].to_f64();
-                                    if is_source_valid(idx, vf, src_mask, missing_val) {
+                                    let ok = is_source_valid(idx, vf, src_mask, missing_val);
+                                    if k_off == 0 {
+                                        first_valid = ok;
+                                        if ok {
+                                            first_val = Some(vf);
+                                        }
+                                    }
+                                    if ok {
                                         sum += vf;
                                         cnt += 1;
+                                    } else {
+                                        any_invalid = true;
                                     }
                                 }
-                                *out_val = if cnt > 0 {
-                                    T::from_f64(sum / (cnt as f64))
+                                let avg_val = match missing_mode {
+                                    MissingValueMode::Heaviest => first_val,
+                                    MissingValueMode::MissingIfAny => {
+                                        if !any_invalid && cnt > 0 {
+                                            Some(sum / (cnt as f64))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    MissingValueMode::MissingIfHeaviest => {
+                                        if first_valid && cnt > 0 {
+                                            Some(sum / (cnt as f64))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    MissingValueMode::Renormalize
+                                    | MissingValueMode::MissingIfAll => {
+                                        if cnt > 0 {
+                                            Some(sum / (cnt as f64))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                *out_val = if let Some(val) = avg_val {
+                                    T::from_f64(val)
                                 } else if fallback_radius > 0 {
                                     nearest_valid_in_halo(
                                         &self.source_grid,
@@ -1287,15 +1295,28 @@ impl MaskedHorizontalPlan {
                         }
                         match method {
                             InterpolationMethod::Nearest => {
-                                let mut found: Option<T> = None;
-                                for &idx_u32 in s {
+                                let found = if missing_mode.is_renormalize() {
+                                    let mut res: Option<T> = None;
+                                    for &idx_u32 in s {
+                                        let idx = idx_u32 as usize;
+                                        let v = src[idx];
+                                        if is_source_valid(idx, v.to_f64(), src_mask, missing_val) {
+                                            res = Some(v);
+                                            break;
+                                        }
+                                    }
+                                    res
+                                } else if let Some(&idx_u32) = s.first() {
                                     let idx = idx_u32 as usize;
                                     let v = src[idx];
                                     if is_source_valid(idx, v.to_f64(), src_mask, missing_val) {
-                                        found = Some(v);
-                                        break;
+                                        Some(v)
+                                    } else {
+                                        None
                                     }
-                                }
+                                } else {
+                                    None
+                                };
                                 *o = match found {
                                     Some(v) => v,
                                     None if fallback_radius > 0 => nearest_valid_in_halo(
@@ -1315,16 +1336,53 @@ impl MaskedHorizontalPlan {
                             InterpolationMethod::Average => {
                                 let mut sum = 0.0_f64;
                                 let mut cnt = 0_u32;
-                                for &idx_u32 in s {
+                                let mut first_val: Option<f64> = None;
+                                let mut first_valid = false;
+                                let mut any_invalid = false;
+                                for (k_off, &idx_u32) in s.iter().enumerate() {
                                     let idx = idx_u32 as usize;
                                     let vf = src[idx].to_f64();
-                                    if is_source_valid(idx, vf, src_mask, missing_val) {
+                                    let ok = is_source_valid(idx, vf, src_mask, missing_val);
+                                    if k_off == 0 {
+                                        first_valid = ok;
+                                        if ok {
+                                            first_val = Some(vf);
+                                        }
+                                    }
+                                    if ok {
                                         sum += vf;
                                         cnt += 1;
+                                    } else {
+                                        any_invalid = true;
                                     }
                                 }
-                                *o = if cnt > 0 {
-                                    T::from_f64(sum / (cnt as f64))
+                                let avg_val = match missing_mode {
+                                    MissingValueMode::Heaviest => first_val,
+                                    MissingValueMode::MissingIfAny => {
+                                        if !any_invalid && cnt > 0 {
+                                            Some(sum / (cnt as f64))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    MissingValueMode::MissingIfHeaviest => {
+                                        if first_valid && cnt > 0 {
+                                            Some(sum / (cnt as f64))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    MissingValueMode::Renormalize
+                                    | MissingValueMode::MissingIfAll => {
+                                        if cnt > 0 {
+                                            Some(sum / (cnt as f64))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                *o = if let Some(val) = avg_val {
+                                    T::from_f64(val)
                                 } else if fallback_radius > 0 {
                                     nearest_valid_in_halo(
                                         &self.source_grid,
@@ -1446,6 +1504,350 @@ fn clamp_masked_quad12_mono<T: FullposFloat>(
     }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_masked_bilinear_point<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    missing_val: Option<f64>,
+    fallback_radius: usize,
+    fill: T,
+    missing_mode: MissingValueMode,
+    idx: [usize; 4],
+    zdlat: f64,
+    d1: f64,
+    d2: f64,
+    plat: f64,
+    plon: f64,
+) -> T {
+    let f0 = src[idx[0]].to_f64();
+    let f1 = src[idx[1]].to_f64();
+    let f2 = src[idx[2]].to_f64();
+    let f3 = src[idx[3]].to_f64();
+
+    let v0 = is_source_valid(idx[0], f0, src_mask, missing_val);
+    let v1 = is_source_valid(idx[1], f1, src_mask, missing_val);
+    let v2 = is_source_valid(idx[2], f2, src_mask, missing_val);
+    let v3 = is_source_valid(idx[3], f3, src_mask, missing_val);
+
+    if missing_mode != MissingValueMode::Heaviest && v0 && v1 && v2 && v3 {
+        let zcy = 1.0 - zdlat;
+        let sum = (1.0 - d1) * zcy * f0 + d1 * zcy * f1 + (1.0 - d2) * zdlat * f2 + d2 * zdlat * f3;
+        return T::from_f64(sum);
+    }
+
+    eval_masked_bilinear_point_slow(
+        grid,
+        source_lats,
+        src,
+        src_mask,
+        missing_val,
+        fallback_radius,
+        fill,
+        missing_mode,
+        [f0, f1, f2, f3],
+        [v0, v1, v2, v3],
+        zdlat,
+        d1,
+        d2,
+        plat,
+        plon,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_masked_bilinear_point_slow<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    missing_val: Option<f64>,
+    fallback_radius: usize,
+    fill: T,
+    missing_mode: MissingValueMode,
+    vals: [f64; 4],
+    valid: [bool; 4],
+    zdlat: f64,
+    d1: f64,
+    d2: f64,
+    plat: f64,
+    plon: f64,
+) -> T {
+    let zcy = 1.0 - zdlat;
+    let raw_w = [(1.0 - d1) * zcy, d1 * zcy, (1.0 - d2) * zdlat, d2 * zdlat];
+
+    match missing_mode {
+        MissingValueMode::Heaviest => {
+            let k = heaviest_weight_index(&raw_w).unwrap_or(0);
+            if valid[k] {
+                return T::from_f64(vals[k]);
+            }
+        }
+        MissingValueMode::MissingIfAny => {
+            let any_contrib_missing = (0..4).any(|m| raw_w[m] > 0.0 && !valid[m]);
+            if !any_contrib_missing {
+                let mut sum = 0.0_f64;
+                for m in 0..4 {
+                    if valid[m] {
+                        sum += raw_w[m] * vals[m];
+                    }
+                }
+                return T::from_f64(sum);
+            }
+        }
+        MissingValueMode::MissingIfHeaviest => {
+            let k = heaviest_weight_index(&raw_w).unwrap_or(0);
+            if valid[k] {
+                if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
+                    let mut sum = 0.0_f64;
+                    for m in 0..4 {
+                        if valid[m] {
+                            sum += w[m] * vals[m];
+                        }
+                    }
+                    return T::from_f64(sum);
+                }
+            }
+        }
+        MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {
+            if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
+                let mut sum = 0.0_f64;
+                for m in 0..4 {
+                    if valid[m] {
+                        sum += w[m] * vals[m];
+                    }
+                }
+                return T::from_f64(sum);
+            }
+        }
+    }
+
+    if fallback_radius > 0 {
+        nearest_valid_in_halo(
+            grid,
+            source_lats,
+            src,
+            src_mask,
+            missing_val,
+            plat,
+            plon,
+            fallback_radius,
+        )
+        .unwrap_or(fill)
+    } else {
+        fill
+    }
+}
+
+#[inline]
+fn compute_quad12_unmasked_weights(zwy: [f64; 4], d0: f64, d1: f64, d2: f64, d3: f64) -> [f64; 12] {
+    let zwxn3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
+    let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) / 2.0;
+    let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) / 2.0;
+    let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
+
+    let zwxs3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
+    let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) / 2.0;
+    let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
+    let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
+
+    [
+        zwxn1 * zwy[1],
+        zwxn2 * zwy[1],
+        zwxs1 * zwy[2],
+        zwxs2 * zwy[2],
+        (1.0 - d0) * zwy[0],
+        d0 * zwy[0],
+        zwxn0 * zwy[1],
+        zwxn3 * zwy[1],
+        zwxs0 * zwy[2],
+        zwxs3 * zwy[2],
+        (1.0 - d3) * zwy[3],
+        d3 * zwy[3],
+    ]
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_masked_quad12_point<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    missing_val: Option<f64>,
+    fallback_radius: usize,
+    fill: T,
+    monotonic: bool,
+    missing_mode: MissingValueMode,
+    idx: [usize; 12],
+    unmasked_w: &[f64; 12],
+    y_params: [f64; 4],
+    x_params: [f64; 4],
+    plat: f64,
+    plon: f64,
+) -> T {
+    let mut v = [T::ZERO; 12];
+    let mut vf = [0.0_f64; 12];
+    let mut valid = [false; 12];
+    let mut all_valid = true;
+    for m in 0..12 {
+        let si = idx[m];
+        let vm = src[si];
+        let f = vm.to_f64();
+        let ok = is_source_valid(si, f, src_mask, missing_val);
+        v[m] = vm;
+        vf[m] = f;
+        valid[m] = ok;
+        all_valid &= ok;
+    }
+
+    if missing_mode != MissingValueMode::Heaviest && all_valid {
+        let mut sum = 0.0_f64;
+        for m in 0..12 {
+            sum += unmasked_w[m] * vf[m];
+        }
+        let mut res = T::from_f64(sum);
+        if monotonic {
+            res = clamp_fpint12_mono(
+                res,
+                [v[0], v[1], v[2], v[3]],
+                [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]],
+                unmasked_w,
+            );
+        }
+        return res;
+    }
+
+    eval_masked_quad12_point_slow(
+        grid,
+        source_lats,
+        src,
+        src_mask,
+        missing_val,
+        fallback_radius,
+        fill,
+        monotonic,
+        missing_mode,
+        &v,
+        &vf,
+        &valid,
+        unmasked_w,
+        y_params,
+        x_params,
+        plat,
+        plon,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_masked_quad12_point_slow<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    missing_val: Option<f64>,
+    fallback_radius: usize,
+    fill: T,
+    monotonic: bool,
+    missing_mode: MissingValueMode,
+    v: &[T; 12],
+    vf: &[f64; 12],
+    valid: &[bool; 12],
+    unmasked_w: &[f64; 12],
+    y_params: [f64; 4],
+    x_params: [f64; 4],
+    plat: f64,
+    plon: f64,
+) -> T {
+    match missing_mode {
+        MissingValueMode::Heaviest => {
+            let k = heaviest_weight_index(unmasked_w).unwrap_or(0);
+            if valid[k] {
+                return v[k];
+            }
+        }
+        MissingValueMode::MissingIfAny => {
+            let any_contrib_missing = (0..12).any(|m| unmasked_w[m] != 0.0 && !valid[m]);
+            if !any_contrib_missing {
+                let mut sum = 0.0_f64;
+                for m in 0..12 {
+                    if valid[m] {
+                        sum += unmasked_w[m] * vf[m];
+                    }
+                }
+                let mut res = T::from_f64(sum);
+                if monotonic {
+                    res = clamp_masked_quad12_mono(res, v, valid, unmasked_w);
+                }
+                return res;
+            }
+        }
+        MissingValueMode::MissingIfHeaviest => {
+            let k = heaviest_weight_index(unmasked_w).unwrap_or(0);
+            if valid[k] {
+                let [zdy, zdy10, zdy21, zdy32] = y_params;
+                let [d0, d1, d2, d3] = x_params;
+                if let Some(w) =
+                    suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, *valid)
+                {
+                    let mut sum = 0.0_f64;
+                    for m in 0..12 {
+                        if valid[m] {
+                            sum += w[m] * vf[m];
+                        }
+                    }
+                    let mut res = T::from_f64(sum);
+                    if monotonic {
+                        res = clamp_masked_quad12_mono(res, v, valid, &w);
+                    }
+                    return res;
+                }
+            }
+        }
+        MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {
+            let [zdy, zdy10, zdy21, zdy32] = y_params;
+            let [d0, d1, d2, d3] = x_params;
+            if let Some(w) =
+                suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, *valid)
+            {
+                let mut sum = 0.0_f64;
+                for m in 0..12 {
+                    if valid[m] {
+                        sum += w[m] * vf[m];
+                    }
+                }
+                let mut res = T::from_f64(sum);
+                if monotonic {
+                    res = clamp_masked_quad12_mono(res, v, valid, &w);
+                }
+                return res;
+            }
+        }
+    }
+
+    if fallback_radius > 0 {
+        nearest_valid_in_halo(
+            grid,
+            source_lats,
+            src,
+            src_mask,
+            missing_val,
+            plat,
+            plon,
+            fallback_radius,
+        )
+        .unwrap_or(fill)
+    } else {
+        fill
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_masked_separable_bilinear_row<T: FullposFloat>(
@@ -1461,6 +1863,7 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
     missing_val: Option<f64>,
     fallback_radius: usize,
     fill: T,
+    missing_mode: MissingValueMode,
     out_row: &mut [T],
 ) {
     let off1 = row.src_off[1];
@@ -1472,8 +1875,6 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
     let t2 = &ring_tables[row.ring_idx[2] as usize];
 
     let zdlat = row.zdlat;
-    let zcy = row.zwy[1];
-    let zwy = row.zwy[2];
 
     for (tx, out_val) in out_row.iter_mut().enumerate() {
         if let Some(tm) = row_tmask {
@@ -1487,51 +1888,28 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
         let c2 = t2.col_base[tx] as usize;
         let d2 = t2.zdlo[tx];
 
-        let i0 = off1 + c1;
-        let i1 = off1 + wrap_next(c1, n1);
-        let i2 = off2 + c2;
-        let i3 = off2 + wrap_next(c2, n2);
-
-        let f0 = src[i0].to_f64();
-        let f1 = src[i1].to_f64();
-        let f2 = src[i2].to_f64();
-        let f3 = src[i3].to_f64();
-
-        let v0 = is_source_valid(i0, f0, src_mask, missing_val);
-        let v1 = is_source_valid(i1, f1, src_mask, missing_val);
-        let v2 = is_source_valid(i2, f2, src_mask, missing_val);
-        let v3 = is_source_valid(i3, f3, src_mask, missing_val);
-
-        if v0 && v1 && v2 && v3 {
-            let sum = (1.0 - d1) * zcy * f0 + d1 * zcy * f1 + (1.0 - d2) * zwy * f2 + d2 * zwy * f3;
-            *out_val = T::from_f64(sum);
-        } else {
-            let valid = [v0, v1, v2, v3];
-            let vals = [f0, f1, f2, f3];
-            if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
-                let mut sum = 0.0_f64;
-                for m in 0..4 {
-                    if valid[m] {
-                        sum += w[m] * vals[m];
-                    }
-                }
-                *out_val = T::from_f64(sum);
-            } else if fallback_radius > 0 {
-                *out_val = nearest_valid_in_halo(
-                    grid,
-                    source_lats,
-                    src,
-                    src_mask,
-                    missing_val,
-                    plat,
-                    unique_lons[tx],
-                    fallback_radius,
-                )
-                .unwrap_or(fill);
-            } else {
-                *out_val = fill;
-            }
-        }
+        let idx = [
+            off1 + c1,
+            off1 + wrap_next(c1, n1),
+            off2 + c2,
+            off2 + wrap_next(c2, n2),
+        ];
+        *out_val = eval_masked_bilinear_point(
+            grid,
+            source_lats,
+            src,
+            src_mask,
+            missing_val,
+            fallback_radius,
+            fill,
+            missing_mode,
+            idx,
+            zdlat,
+            d1,
+            d2,
+            plat,
+            unique_lons[tx],
+        );
     }
 }
 
@@ -1551,6 +1929,7 @@ fn eval_masked_separable_quad12_row<T: FullposFloat>(
     missing_val: Option<f64>,
     fallback_radius: usize,
     fill: T,
+    missing_mode: MissingValueMode,
     out_row: &mut [T],
 ) {
     let o0 = row.src_off[0];
@@ -1567,10 +1946,8 @@ fn eval_masked_separable_quad12_row<T: FullposFloat>(
     let t2 = &ring_tables[row.ring_idx[2] as usize];
     let t3 = &ring_tables[row.ring_idx[3] as usize];
 
-    let zwy0 = row.zwy[0];
-    let zwy1 = row.zwy[1];
-    let zwy2 = row.zwy[2];
-    let zwy3 = row.zwy[3];
+    let zwy = row.zwy;
+    let y_params = [row.zdy, row.zdy10, row.zdy21, row.zdy32];
 
     for (tx, out_val) in out_row.iter_mut().enumerate() {
         if let Some(tm) = row_tmask {
@@ -1603,90 +1980,24 @@ fn eval_masked_separable_quad12_row<T: FullposFloat>(
             o3 + c3,
             o3 + wrap_next(c3, n3),
         ];
-
-        let mut v = [T::ZERO; 12];
-        let mut vf = [0.0_f64; 12];
-        let mut valid = [false; 12];
-        let mut all_valid = true;
-        for m in 0..12 {
-            let si = idx[m];
-            let vm = src[si];
-            let f = vm.to_f64();
-            let ok = is_source_valid(si, f, src_mask, missing_val);
-            v[m] = vm;
-            vf[m] = f;
-            valid[m] = ok;
-            all_valid &= ok;
-        }
-
-        if all_valid {
-            let zwxn3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
-            let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) / 2.0;
-            let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) / 2.0;
-            let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
-
-            let zwxs3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
-            let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) / 2.0;
-            let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
-            let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
-
-            let w = [
-                zwxn1 * zwy1,
-                zwxn2 * zwy1,
-                zwxs1 * zwy2,
-                zwxs2 * zwy2,
-                (1.0 - d0) * zwy0,
-                d0 * zwy0,
-                zwxn0 * zwy1,
-                zwxn3 * zwy1,
-                zwxs0 * zwy2,
-                zwxs3 * zwy2,
-                (1.0 - d3) * zwy3,
-                d3 * zwy3,
-            ];
-            let mut sum = 0.0_f64;
-            for m in 0..12 {
-                sum += w[m] * vf[m];
-            }
-            let mut res = T::from_f64(sum);
-            if monotonic {
-                res = clamp_fpint12_mono(
-                    res,
-                    [v[0], v[1], v[2], v[3]],
-                    [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]],
-                    &w,
-                );
-            }
-            *out_val = res;
-        } else if let Some(w) = suhowlsm_quadratic12_weights(
-            row.zdy, row.zdy10, row.zdy21, row.zdy32, d0, d1, d2, d3, valid,
-        ) {
-            let mut sum = 0.0_f64;
-            for m in 0..12 {
-                if valid[m] {
-                    sum += w[m] * vf[m];
-                }
-            }
-            let mut res = T::from_f64(sum);
-            if monotonic {
-                res = clamp_masked_quad12_mono(res, &v, &valid, &w);
-            }
-            *out_val = res;
-        } else if fallback_radius > 0 {
-            *out_val = nearest_valid_in_halo(
-                grid,
-                source_lats,
-                src,
-                src_mask,
-                missing_val,
-                plat,
-                unique_lons[tx],
-                fallback_radius,
-            )
-            .unwrap_or(fill);
-        } else {
-            *out_val = fill;
-        }
+        let unmasked_w = compute_quad12_unmasked_weights(zwy, d0, d1, d2, d3);
+        *out_val = eval_masked_quad12_point(
+            grid,
+            source_lats,
+            src,
+            src_mask,
+            missing_val,
+            fallback_radius,
+            fill,
+            monotonic,
+            missing_mode,
+            idx,
+            &unmasked_w,
+            y_params,
+            [d0, d1, d2, d3],
+            plat,
+            unique_lons[tx],
+        );
     }
 }
 
