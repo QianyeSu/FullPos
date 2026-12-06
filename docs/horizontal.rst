@@ -217,3 +217,38 @@ full-grid Cartesian intermediate allocations:
 
    rg = Regridder("O320", proj_grid, method="bilinear")
    u_grid, v_grid = rg.apply_vector(u_o320, v_o320, rotate_to_grid=True)
+
+ECMWF MIR ``FrameFilter`` Boundary Ring Extraction (``frame=N``)
+----------------------------------------------------------------
+
+Limited-area NWP lateral boundary conditions (LBCs) only require an outer
+perimeter ring of ``frame`` grid rows/columns rather than the full interior
+domain. ``frame_filter``, ``frame_indices``, and ``frame_expand`` implement
+ECMWF ``MIR`` ``FrameFilter`` semantics in Pure Rust across 2D structured
+grids (``LL*``, ``F*``, all 4 ``ProjectedGrid`` projections, and
+``CurvilinearGrid``) and packed reduced Gaussian grids (``O*`` and classic
+reduced ``N*``):
+
+* **``mode="mask"`` (default)**: preserves the full domain shape and fills
+  interior points with ``fill_value`` (``NaN`` by default) in a single
+  Rayon-parallel pass without allocating a boolean mask.
+* **``mode="compact"``**: extracts only the boundary-ring points in
+  deterministic row-major order ``(..., n_frame)``, alongside boundary
+  indices and ``(latitude, longitude)`` coordinates via ``frame_indices``.
+* **``frame_expand``**: scatters compact boundary-ring values back onto the
+  full 2D or reduced Gaussian grid domain.
+* **Edge-case preservation**: when ``2 * frame >= ny`` or ``2 * frame >= nx``
+  (or ``2 * frame >= pl[j]`` on a reduced Gaussian ring), all points along that
+  axis or ring are preserved verbatim.
+
+.. code-block:: python
+
+   from fullpos import frame_expand, frame_filter, frame_indices
+
+   # Mask interior of a regional ProjectedGrid field keeping a 4-row LBC frame
+   masked = frame_filter(da_proj, frame=4)
+
+   # Extract compact 1D LBC values + coordinates and scatter back bit-exact
+   lbc = frame_filter(da_proj, frame=4, mode="compact")
+   idx = frame_indices(proj_grid, frame=4)
+   restored = frame_expand(lbc, grid=proj_grid)

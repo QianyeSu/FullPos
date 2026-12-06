@@ -14,10 +14,12 @@
 //! - [`knn`]: Authentic ECMWF `MIR 1.30.2` `KNearest`, coastal LSM weighting, and `Restructure`.
 //! - [`voronoi`]: Authentic ECMWF `MIR 1.30.2` `VoronoiMethod` & `VoronoiStatistics`.
 //! - [`fe`]: Authentic ECMWF `MIR 1.30.2` `FiniteElement` unstructured triangle/quad & curvilinear `ORCA` regridding.
+//! - [`frame`]: ECMWF `MIR` `FrameFilter` boundary ring extraction, masking, and expansion (`frame=N`).
 
 pub mod conservative;
 pub mod conservative_2nd;
 pub mod fe;
+pub mod frame;
 pub mod healpix;
 pub mod kernels;
 pub mod knn;
@@ -52,6 +54,11 @@ pub use fe::{
     global_fe_cache, FeConnectivity, FeMesh, FeMissingMode, FeOptions, FePlan, FePlanCache,
     FeProjectionFail, FeQuadMode, DEFAULT_FE_EPSILON, DEFAULT_MAX_CACHED_FE_PLANS,
     MAX_FE_EPSILON_ATTEMPTS,
+};
+pub use frame::{
+    frame_count_2d, frame_count_reduced, frame_expand_2d_batch, frame_expand_reduced_batch,
+    frame_extract_2d_batch, frame_extract_reduced_batch, frame_indices_2d, frame_indices_reduced,
+    frame_mask_2d_batch, frame_mask_reduced_batch,
 };
 pub use healpix::{
     clear_healpix_caches, global_healpix_cache, grid_to_healpix_batch, healpix_interpolate_batch,

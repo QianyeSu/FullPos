@@ -26,6 +26,9 @@ Common imports:
        cesaro_filter_profile,
        cesaro_summation_filter,
        bandpass_spectral_filter,
+       frame_filter,
+       frame_indices,
+       frame_expand,
        kinetic_energy_spectrum,
        LamSpectralTransform,
        lam_extend_ezone,
@@ -105,6 +108,9 @@ Filters
 -------
 
 .. automodule:: fullpos.filters
+   :members:
+
+.. automodule:: fullpos.filters.frame
    :members:
 
 Horizontal Interpolation

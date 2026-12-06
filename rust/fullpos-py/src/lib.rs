@@ -7,6 +7,7 @@
 //! - [`spectral`]: 5 `ecTrans` spectral entry points + `gaussian_latitudes_ecmwf` (`_ectrans` shim).
 //! - [`vertical`]: 18 OpenIFS vertical interpolation & diagnostic entry points (`_vertical_native` shim).
 
+mod frame;
 mod horizontal;
 mod lam_ezone;
 mod nabla;
@@ -75,6 +76,7 @@ fn clear_caches() {
 fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
+    frame::register(m)?;
     horizontal::register(m)?;
     lam_ezone::register(m)?;
     nabla::register(m)?;
