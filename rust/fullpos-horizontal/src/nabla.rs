@@ -1,0 +1,6661 @@
+//! Pure-Rust ECMWF `MIR` `NablaFilter` / `Atlas` `fvm::Nabla` spherical finite-volume
+//! differential operators (`nabla_gradient`, `nabla_divergence`, `nabla_curl`, `nabla_laplacian`).
+//!
+//! Reference upstream designs (`ecmwf/mir` & `ecmwf/atlas`):
+//! - `src/mir/action/filter/NablaFilter.{h,cc}` (`nabla-poles-missing-values`)
+//! - `src/mir/action/filter/NablaFilterFVMT.{h,cc}`
+//! - `atlas/numerics/fvm/Nabla.{h,cc}` (median-dual finite-volume differential operators)
+//!
+//! # Supported Grid Families & Engines
+//! - **Regular Gaussian (`F*`) & Regular Lat-Lon (`LL*`)** ([`NablaGrid::RegularGaussian`],
+//!   [`NablaGrid::RegularLatLon`]): `O(nlat + nlon)` separable finite-volume stencil plan
+//!   (`< 64 KiB` even on `F480`), exact Gauss-Green spherical band areas matching
+//!   [`crate::grid_cell_areas`], across-pole $O(h^2)$ gradient, exact polar-cap closure,
+//!   compact 5-point conservative Laplacian, and exact global conservation
+//!   ($\sum A_i \nabla\cdot\mathbf{v}_i = 0$, $\sum A_i \zeta_i = 0$, $\sum A_i \nabla^2 f_i = 0$).
+//! - **Reduced Gaussian (`O*`, `N*`)** ([`NablaGrid::ReducedGaussian`]): exact zonal-band
+//!   overlapping-interface spherical FVM with 5-point trigonometric ring interpolation,
+//!   $m=0,1,2$ trigonometrically exact zonal stencils, Gauss-Legendre sub-face quadrature,
+//!   and lazily built (`OnceLock`) compact CSR operators; matches [`crate::grid_cell_areas`]
+//!   bit-for-bit with $O(h^2)$ accuracy and exact global conservation.
+//! - **HEALPix (`H*`, `HN*`)** ([`NablaGrid::Healpix`]): quadratic geodesic WLS gradient over
+//!   each pixel's corner-sharing Moore neighborhood paired with exact geodesic-diamond FVM
+//!   divergence/curl and conservative `div(grad)` Laplacian, Ring & Nested support, and zero
+//!   polar singularity.
+//! - **Curvilinear (`ORCA` / `ProjectedGrid`) & Unstructured Meshes** ([`NablaGrid::Curvilinear`],
+//!   [`NablaGrid::UnstructuredMesh`]): 3D embedded-sphere element-based median-dual CVFEM
+//!   (coordinate-free tangent vectors, immune to antimeridian wraps, poles, and Arctic tripolar
+//!   folds; compact Q1 CVFEM Laplacian on closed quads and conservative `div(grad)` Laplacian on
+//!   triangular/mixed meshes).
+//! - **Connectivity-Free Unstructured Point Clouds** ([`NablaGrid::UnstructuredPoints`]):
+//!   geodesic normal-coordinate quadratic weighted least-squares (WLS) with exact Levi-Civita
+//!   parallel transport via [`SphereKdTree`].
+//!
+//! # Performance & Masking Guarantees
+//! - All plans are cached on the unit sphere ($R = 1$) in a bounded LRU [`NablaPlanCache`]
+//!   cleared by [`clear_nabla_caches`] / [`crate::clear_caches`], so varying `radius` or
+//!   `poles_missing_values` reuses the exact same cached plan with zero rebuilds.
+//! - Zero-branch finite fast path when `src_mask.is_none()` and all inputs are finite; clean
+//!   zero-bleed coastal boundary handling when `src_mask` or `NaN` values are present.
+//! - Native `f32` and `f64` execution with Rayon parallelism across fields and spatial tiles.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use fullpos_core::{
+    fij_corner_to_z_lon, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
+};
+use rayon::prelude::*;
+
+use crate::conservative::MIR_351_TOL_RAD;
+use crate::fe::{FeConnectivity, FeMesh};
+use crate::plan::{should_parallelize, Fingerprint};
+use crate::spatial::{
+    chord2_to_arc_rad, dist2_xyz, latlon_to_unit_xyz, KdScratch, SphereKdTree, EARTH_RADIUS_M,
+};
+
+const PI: f64 = core::f64::consts::PI;
+const HALF_PI: f64 = 0.5 * PI;
+const TWO_PI: f64 = 2.0 * PI;
+
+/// Default maximum cached [`NablaPlan`] entries in [`NablaPlanCache`].
+pub const DEFAULT_MAX_CACHED_NABLA_PLANS: usize = 4;
+
+/// Tolerance for recognizing an exact North/South pole latitude (`|lat| >= pi/2 - POLE_TOL_RAD`).
+const POLE_TOL_RAD: f64 = 1.0e-7;
+
+/// Tolerance for recognizing coincident vertices on the unit sphere.
+const COINCIDENT_D2: f64 = 1.0e-22;
+
+/// Target point count per parallel tile for single-field CSR SpMV execution.
+const NABLA_TILE_SIZE: usize = 4_096;
+
+/// Target row strip size for single-field regular-grid parallel execution.
+const REGULAR_STRIP_ROWS: usize = 16;
+
+/// Adaptive tile size saturating Rayon cores without oversplitting.
+#[inline]
+fn adaptive_tile(n_items: usize) -> usize {
+    (n_items / (rayon::current_num_threads() * 4).max(1)).clamp(512, NABLA_TILE_SIZE)
+}
+
+/// Shared 1-output parallel chunk driver (instantiated once per `T`, keeping binary size lean).
+fn run_chunks_1<T: FullposFloat>(
+    out: &mut [T],
+    chunk_len: usize,
+    parallel: bool,
+    f: &(dyn Fn(usize, &mut [T]) + Sync),
+) {
+    if parallel {
+        out.par_chunks_mut(chunk_len)
+            .enumerate()
+            .for_each(|(c_idx, chunk)| f(c_idx, chunk));
+    } else {
+        for (c_idx, chunk) in out.chunks_mut(chunk_len).enumerate() {
+            f(c_idx, chunk);
+        }
+    }
+}
+
+type DualSliceFn<'a, T> = dyn Fn(usize, &mut [T], &mut [T]) + Sync + 'a;
+
+/// Shared 2-output parallel chunk driver (instantiated once per `T`, keeping binary size lean).
+fn run_chunks_2<T: FullposFloat>(
+    out_x: &mut [T],
+    out_y: &mut [T],
+    chunk_len: usize,
+    parallel: bool,
+    f: &DualSliceFn<'_, T>,
+) {
+    if parallel {
+        out_x
+            .par_chunks_mut(chunk_len)
+            .zip(out_y.par_chunks_mut(chunk_len))
+            .enumerate()
+            .for_each(|(c_idx, (cx, cy))| f(c_idx, cx, cy));
+    } else {
+        for (c_idx, (cx, cy)) in out_x
+            .chunks_mut(chunk_len)
+            .zip(out_y.chunks_mut(chunk_len))
+            .enumerate()
+        {
+            f(c_idx, cx, cy);
+        }
+    }
+}
+
+/// Zero-allocation in-place 1-output parallel ring driver for `ReducedRingsPlan`.
+fn run_rings_1<T: FullposFloat>(
+    out: &mut [T],
+    nloen_desc: &[usize],
+    lat_asc: bool,
+    parallel: bool,
+    f: &(dyn Fn(usize, &mut [T]) + Sync),
+) {
+    let nlat = nloen_desc.len();
+    let mut slices: Vec<(usize, &mut [T])> = Vec::with_capacity(nlat);
+    let mut rem = out;
+    if !lat_asc {
+        for (r, &n) in nloen_desc.iter().enumerate() {
+            let (head, tail) = rem.split_at_mut(n);
+            slices.push((r, head));
+            rem = tail;
+        }
+    } else {
+        for r in (0..nlat).rev() {
+            let (head, tail) = rem.split_at_mut(nloen_desc[r]);
+            slices.push((r, head));
+            rem = tail;
+        }
+    }
+    if parallel {
+        slices.into_par_iter().for_each(|(r, dst)| f(r, dst));
+    } else {
+        for (r, dst) in slices {
+            f(r, dst);
+        }
+    }
+}
+
+/// Zero-allocation in-place 2-output parallel ring driver for `ReducedRingsPlan`.
+fn run_rings_2<T: FullposFloat>(
+    out_x: &mut [T],
+    out_y: &mut [T],
+    nloen_desc: &[usize],
+    lat_asc: bool,
+    parallel: bool,
+    f: &DualSliceFn<'_, T>,
+) {
+    let nlat = nloen_desc.len();
+    let mut slices: Vec<(usize, &mut [T], &mut [T])> = Vec::with_capacity(nlat);
+    let mut rem_x = out_x;
+    let mut rem_y = out_y;
+    if !lat_asc {
+        for (r, &n) in nloen_desc.iter().enumerate() {
+            let (hx, tx) = rem_x.split_at_mut(n);
+            let (hy, ty) = rem_y.split_at_mut(n);
+            slices.push((r, hx, hy));
+            rem_x = tx;
+            rem_y = ty;
+        }
+    } else {
+        for r in (0..nlat).rev() {
+            let n = nloen_desc[r];
+            let (hx, tx) = rem_x.split_at_mut(n);
+            let (hy, ty) = rem_y.split_at_mut(n);
+            slices.push((r, hx, hy));
+            rem_x = tx;
+            rem_y = ty;
+        }
+    }
+    if parallel {
+        slices.into_par_iter().for_each(|(r, dx, dy)| f(r, dx, dy));
+    } else {
+        for (r, dx, dy) in slices {
+            f(r, dx, dy);
+        }
+    }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn mix_u64(h1: &mut u64, h2: &mut u64, v: u64) {
+    *h1 = h1.rotate_left(13).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
+    *h2 = h2
+        .rotate_left(7)
+        .wrapping_add(v.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+}
+
+// ---------------------------------------------------------------------------
+// 3D unit-sphere geometry & Levi-Civita parallel transport helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+#[inline]
+fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = norm3(a);
+    if n > 1.0e-15 && n.is_finite() {
+        let inv = 1.0 / n;
+        Some([a[0] * inv, a[1] * inv, a[2] * inv])
+    } else {
+        None
+    }
+}
+
+/// Orthonormal local geographic basis `(e_lon, e_lat, r_hat)` at `(lat_rad, lon_rad)`.
+#[inline]
+fn geo_basis(lat_rad: f64, lon_rad: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let (slat, clat) = lat_rad.sin_cos();
+    let (slon, clon) = lon_rad.sin_cos();
+    let e_lon = [-slon, clon, 0.0];
+    let e_lat = [-slat * clon, -slat * slon, clat];
+    let r_hat = [clat * clon, clat * slon, slat];
+    (e_lon, e_lat, r_hat)
+}
+
+/// Exact Van Oosterom–Strackee spherical triangle solid angle [sr] for unit-sphere vertices.
+#[inline]
+fn sph_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let num = dot3(a, cross3(b, c)).abs();
+    let den = 1.0 + dot3(a, b) + dot3(b, c) + dot3(c, a);
+    2.0 * num.atan2(den.max(1.0e-30))
+}
+
+/// Exact great-circle arc length [rad] between two unit-sphere points.
+#[inline]
+fn sph_arc_rad(a: [f64; 3], b: [f64; 3]) -> f64 {
+    chord2_to_arc_rad(dist2_xyz(a, b))
+}
+
+/// Exact Levi-Civita parallel transport of tangent vector `v_src` (orthogonal to `p_src`)
+/// along the shortest geodesic from unit vector `p_src` to unit vector `p_tgt`.
+#[inline]
+fn parallel_transport(v_src: [f64; 3], p_src: [f64; 3], p_tgt: [f64; 3]) -> [f64; 3] {
+    let denom = 1.0 + dot3(p_src, p_tgt);
+    if denom > 1.0e-12 {
+        let k = dot3(v_src, p_tgt) / denom;
+        [
+            v_src[0] - k * (p_tgt[0] + p_src[0]),
+            v_src[1] - k * (p_tgt[1] + p_src[1]),
+            v_src[2] - k * (p_tgt[2] + p_src[2]),
+        ]
+    } else {
+        v_src
+    }
+}
+
+/// Geodesic normal coordinates `(x, y)` of unit point `p_nbr` in the tangent frame
+/// `(e_x, e_y, p_center)` at `p_center` on the unit sphere.
+#[inline]
+fn geodesic_normal_xy(
+    p_center: [f64; 3],
+    e_x: [f64; 3],
+    e_y: [f64; 3],
+    p_nbr: [f64; 3],
+) -> Option<(f64, f64)> {
+    let d2 = dist2_xyz(p_center, p_nbr);
+    if d2 <= COINCIDENT_D2 {
+        return None;
+    }
+    let theta = chord2_to_arc_rad(d2);
+    let diff = sub3(p_nbr, p_center);
+    let radial = dot3(diff, p_center);
+    let tang = sub3(diff, scale3(p_center, radial));
+    let t_hat = normalize3(tang)?;
+    Some((theta * dot3(t_hat, e_x), theta * dot3(t_hat, e_y)))
+}
+
+/// Integrated outward normal vector on the unit sphere for geodesic arc `start -> end`,
+/// pointing to the RIGHT of `start -> end` when viewed from outside the sphere
+/// (i.e. `outward = (tangent x midpoint) * arc_length`).
+#[inline]
+fn geodesic_arc_normal_right(start: [f64; 3], end: [f64; 3]) -> [f64; 3] {
+    let d2 = dist2_xyz(start, end);
+    if d2 <= COINCIDENT_D2 {
+        return [0.0, 0.0, 0.0];
+    }
+    let arc = chord2_to_arc_rad(d2);
+    let mid = match normalize3(add3(start, end)) {
+        Some(m) => m,
+        None => return [0.0, 0.0, 0.0],
+    };
+    let diff = sub3(end, start);
+    let tang = sub3(diff, scale3(mid, dot3(diff, mid)));
+    let t_hat = match normalize3(tang) {
+        Some(t) => t,
+        None => return [0.0, 0.0, 0.0],
+    };
+    scale3(cross3(t_hat, mid), arc)
+}
+
+/// Return `true` when spherical polygon `poly` (ordered CCW on unit sphere) strictly
+/// contains unit vector `probe` (used to detect cells covering the North or South pole).
+fn sph_polygon_contains_point(poly: &[[f64; 3]], probe: [f64; 3]) -> bool {
+    let k = poly.len();
+    if k < 3 {
+        return false;
+    }
+    // Quick hemisphere guard
+    let mut avg = [0.0; 3];
+    for &p in poly {
+        avg = add3(avg, p);
+    }
+    if dot3(avg, probe) <= 0.0 {
+        return false;
+    }
+    for idx in 0..k {
+        let a = poly[idx];
+        let b = poly[(idx + 1) % k];
+        let n = cross3(a, b);
+        if dot3(n, probe) < -1.0e-12 {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Public configuration & grid specification
+// ---------------------------------------------------------------------------
+
+/// Runtime options for spherical finite-volume differential operators.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NablaOptions {
+    /// Sphere radius [m] (default: ECMWF `YOMCST::RA = 6_371_229.0`).
+    pub radius: f64,
+    /// When `true` (matching ECMWF MIR `nabla-poles-missing-values`), polar boundary
+    /// points/rows emit `NaN`; when `false`, regular spherical FVM polar treatment applies.
+    pub poles_missing_values: bool,
+}
+
+impl Default for NablaOptions {
+    fn default() -> Self {
+        Self {
+            radius: EARTH_RADIUS_M,
+            poles_missing_values: false,
+        }
+    }
+}
+
+impl NablaOptions {
+    /// Validate radius positivity and finiteness.
+    pub fn validate(&self) -> Result<()> {
+        if !self.radius.is_finite() || self.radius <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "nabla radius must be positive and finite, got {}",
+                self.radius
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Grid geometry specification for [`NablaPlan`] and spherical FVM operators.
+#[derive(Debug, Clone)]
+pub enum NablaGrid {
+    /// Regular Gaussian grid (`F*`): `nlat` rings × `nlon` uniform periodic longitudes.
+    RegularGaussian {
+        /// Ring center latitudes [radians], strictly monotonic (ascending or descending).
+        lats_rad: Vec<f64>,
+        /// Number of equally spaced longitudes per ring (`>= 3`).
+        nlon: usize,
+        /// Starting longitude [radians] of column 0 (typically `0.0`).
+        lon0_rad: f64,
+        /// Optional `nlat + 1` latitude band edges [radians] (same direction as `lats_rad`).
+        lat_bounds_rad: Option<Vec<f64>>,
+    },
+    /// Reduced Gaussian grid (`O*`, `N*`): `nlat` rings with per-ring `nloen[j]` uniform longitudes.
+    ReducedGaussian {
+        /// Ring center latitudes [radians], strictly monotonic (ascending or descending).
+        lats_rad: Vec<f64>,
+        /// Longitude counts per ring (same order as `lats_rad`).
+        nloen: Vec<usize>,
+        /// Starting longitude [radians] of column 0 on every ring (typically `0.0`).
+        lon0_rad: f64,
+        /// Optional `nlat + 1` latitude band edges [radians] (same direction as `lats_rad`).
+        lat_bounds_rad: Option<Vec<f64>>,
+    },
+    /// Regular latitude-longitude grid (`LL*`), global or regional, ascending or descending,
+    /// with or without exact pole rows.
+    RegularLatLon {
+        /// 1D latitude centers [radians], strictly monotonic.
+        lats_rad: Vec<f64>,
+        /// 1D longitude centers [radians], strictly monotonic.
+        lons_rad: Vec<f64>,
+        /// Optional `nlat + 1` latitude band edges [radians].
+        lat_bounds_rad: Option<Vec<f64>>,
+        /// Optional `nlon + 1` longitude band edges [radians].
+        lon_bounds_rad: Option<Vec<f64>>,
+    },
+    /// Global equal-area HEALPix grid (`H<N>` Ring or `HN<N>` Nested).
+    Healpix(HealpixGridSpec),
+    /// 2D curvilinear mesh (`ORCA` / NEMO ocean grids, or regional `ProjectedGrid` 2D lat/lon).
+    Curvilinear {
+        /// Flattened row-major latitudes [radians] of length `ny * nx`.
+        lats_rad: Vec<f64>,
+        /// Flattened row-major longitudes [radians] of length `ny * nx`.
+        lons_rad: Vec<f64>,
+        /// Number of grid rows (`>= 2`).
+        ny: usize,
+        /// Number of grid columns (`>= 2`).
+        nx: usize,
+        /// Close east-west periodic seam between columns `nx - 1` and `0`.
+        periodic_x: bool,
+        /// Close northern Arctic tripolar fold along row `ny - 1`.
+        tripolar_north: bool,
+    },
+    /// Unstructured spherical triangle, quad, or mixed CSR mesh.
+    UnstructuredMesh(FeMesh),
+    /// Connectivity-free unstructured point cloud on the sphere (geodesic WLS stencil).
+    UnstructuredPoints {
+        /// Node latitudes [radians] of length `npoints`.
+        lats_rad: Vec<f64>,
+        /// Node longitudes [radians] of length `npoints`.
+        lons_rad: Vec<f64>,
+    },
+}
+
+impl NablaGrid {
+    /// Construct a `RegularGaussian` or `ReducedGaussian` grid with exact cumulative
+    /// Gaussian-quadrature latitude band edges matching [`crate::ConservativeGrid::from_gaussian_with_weights`].
+    pub fn from_gaussian_with_weights(
+        lats_rad: Vec<f64>,
+        nloen: Vec<usize>,
+        quad_weights: &[f64],
+        lon0_rad: f64,
+    ) -> Result<Self> {
+        let nlat = lats_rad.len();
+        if nlat < 2 || nloen.len() != nlat || quad_weights.len() != nlat {
+            return Err(FullposError::InvalidGrid(
+                "Gaussian NablaGrid requires nlat >= 2 and matching lats_rad, nloen, quad_weights"
+                    .to_string(),
+            ));
+        }
+        let ascending = lats_rad[1] > lats_rad[0];
+        let w_sum: f64 = quad_weights.iter().copied().sum();
+        if !w_sum.is_finite() || w_sum <= 0.0 {
+            return Err(FullposError::InvalidGrid(
+                "Gaussian quadrature weights must sum to a positive finite value".to_string(),
+            ));
+        }
+        let scale = 2.0 / w_sum;
+        let mut edges = Vec::with_capacity(nlat + 1);
+        if ascending {
+            let mut z = -1.0_f64;
+            edges.push(-HALF_PI);
+            for (i, &w) in quad_weights.iter().enumerate() {
+                z = if i + 1 == nlat {
+                    1.0
+                } else {
+                    (z + w * scale).clamp(-1.0, 1.0)
+                };
+                edges.push(z.asin());
+            }
+        } else {
+            let mut z = 1.0_f64;
+            edges.push(HALF_PI);
+            for (i, &w) in quad_weights.iter().enumerate() {
+                z = if i + 1 == nlat {
+                    -1.0
+                } else {
+                    (z - w * scale).clamp(-1.0, 1.0)
+                };
+                edges.push(z.asin());
+            }
+        }
+        let first = nloen[0];
+        if nloen.iter().all(|&n| n == first) {
+            Ok(Self::RegularGaussian {
+                lats_rad,
+                nlon: first,
+                lon0_rad,
+                lat_bounds_rad: Some(edges),
+            })
+        } else {
+            Ok(Self::ReducedGaussian {
+                lats_rad,
+                nloen,
+                lon0_rad,
+                lat_bounds_rad: Some(edges),
+            })
+        }
+    }
+
+    /// Total number of horizontal grid points.
+    pub fn npoints(&self) -> usize {
+        match self {
+            Self::RegularGaussian { lats_rad, nlon, .. } => lats_rad.len().saturating_mul(*nlon),
+            Self::ReducedGaussian { nloen, .. } => nloen.iter().copied().sum(),
+            Self::RegularLatLon {
+                lats_rad, lons_rad, ..
+            } => lats_rad.len().saturating_mul(lons_rad.len()),
+            Self::Healpix(hp) => hp.npoints,
+            Self::Curvilinear { ny, nx, .. } => ny.saturating_mul(*nx),
+            Self::UnstructuredMesh(mesh) => mesh.lats_rad.len(),
+            Self::UnstructuredPoints { lats_rad, .. } => lats_rad.len(),
+        }
+    }
+
+    fn fingerprint(&self) -> Fingerprint {
+        let mut h1 = 0x517c_c1b7_2722_0a95_u64;
+        let mut h2 = 0x9e37_79b9_7f4a_7c15_u64;
+        let mix_f64s = |h1: &mut u64, h2: &mut u64, s: &[f64]| {
+            mix_u64(h1, h2, s.len() as u64);
+            for &v in s {
+                mix_u64(h1, h2, v.to_bits());
+            }
+        };
+        match self {
+            Self::RegularGaussian {
+                lats_rad,
+                nlon,
+                lon0_rad,
+                lat_bounds_rad,
+            } => {
+                mix_u64(&mut h1, &mut h2, 1);
+                mix_u64(&mut h1, &mut h2, *nlon as u64);
+                mix_u64(&mut h1, &mut h2, lon0_rad.to_bits());
+                mix_f64s(&mut h1, &mut h2, lats_rad);
+                if let Some(b) = lat_bounds_rad {
+                    mix_f64s(&mut h1, &mut h2, b);
+                }
+            }
+            Self::ReducedGaussian {
+                lats_rad,
+                nloen,
+                lon0_rad,
+                lat_bounds_rad,
+            } => {
+                mix_u64(&mut h1, &mut h2, 2);
+                mix_u64(&mut h1, &mut h2, lon0_rad.to_bits());
+                mix_f64s(&mut h1, &mut h2, lats_rad);
+                mix_u64(&mut h1, &mut h2, nloen.len() as u64);
+                for &n in nloen {
+                    mix_u64(&mut h1, &mut h2, n as u64);
+                }
+                if let Some(b) = lat_bounds_rad {
+                    mix_f64s(&mut h1, &mut h2, b);
+                }
+            }
+            Self::RegularLatLon {
+                lats_rad,
+                lons_rad,
+                lat_bounds_rad,
+                lon_bounds_rad,
+            } => {
+                mix_u64(&mut h1, &mut h2, 3);
+                mix_f64s(&mut h1, &mut h2, lats_rad);
+                mix_f64s(&mut h1, &mut h2, lons_rad);
+                if let Some(b) = lat_bounds_rad {
+                    mix_f64s(&mut h1, &mut h2, b);
+                }
+                if let Some(b) = lon_bounds_rad {
+                    mix_f64s(&mut h1, &mut h2, b);
+                }
+            }
+            Self::Healpix(hp) => {
+                mix_u64(&mut h1, &mut h2, 4);
+                mix_u64(&mut h1, &mut h2, hp.nside as u64);
+                mix_u64(
+                    &mut h1,
+                    &mut h2,
+                    match hp.order {
+                        HealpixOrder::Ring => 1,
+                        HealpixOrder::Nested => 2,
+                    },
+                );
+            }
+            Self::Curvilinear {
+                lats_rad,
+                lons_rad,
+                ny,
+                nx,
+                periodic_x,
+                tripolar_north,
+            } => {
+                mix_u64(&mut h1, &mut h2, 5);
+                mix_u64(&mut h1, &mut h2, *ny as u64);
+                mix_u64(&mut h1, &mut h2, *nx as u64);
+                mix_u64(
+                    &mut h1,
+                    &mut h2,
+                    ((*periodic_x as u64) << 1) | (*tripolar_north as u64),
+                );
+                mix_f64s(&mut h1, &mut h2, lats_rad);
+                mix_f64s(&mut h1, &mut h2, lons_rad);
+            }
+            Self::UnstructuredMesh(mesh) => {
+                mix_u64(&mut h1, &mut h2, 6);
+                mix_f64s(&mut h1, &mut h2, &mesh.lats_rad);
+                mix_f64s(&mut h1, &mut h2, &mesh.lons_rad);
+                match &mesh.connectivity {
+                    FeConnectivity::Triangles(t) => {
+                        mix_u64(&mut h1, &mut h2, 11);
+                        mix_u64(&mut h1, &mut h2, t.len() as u64);
+                        for tri in t {
+                            mix_u64(
+                                &mut h1,
+                                &mut h2,
+                                (tri[0] as u64) ^ ((tri[1] as u64) << 21) ^ ((tri[2] as u64) << 42),
+                            );
+                        }
+                    }
+                    FeConnectivity::Quads(q) => {
+                        mix_u64(&mut h1, &mut h2, 12);
+                        mix_u64(&mut h1, &mut h2, q.len() as u64);
+                        for quad in q {
+                            mix_u64(
+                                &mut h1,
+                                &mut h2,
+                                (quad[0] as u64) | ((quad[1] as u64) << 32),
+                            );
+                            mix_u64(
+                                &mut h1,
+                                &mut h2,
+                                (quad[2] as u64) | ((quad[3] as u64) << 32),
+                            );
+                        }
+                    }
+                    FeConnectivity::Mixed { offsets, vertices } => {
+                        mix_u64(&mut h1, &mut h2, 13);
+                        mix_u64(&mut h1, &mut h2, offsets.len() as u64);
+                        for &o in offsets {
+                            mix_u64(&mut h1, &mut h2, o as u64);
+                        }
+                        mix_u64(&mut h1, &mut h2, vertices.len() as u64);
+                        for &v in vertices {
+                            mix_u64(&mut h1, &mut h2, v as u64);
+                        }
+                    }
+                }
+            }
+            Self::UnstructuredPoints { lats_rad, lons_rad } => {
+                mix_u64(&mut h1, &mut h2, 7);
+                mix_f64s(&mut h1, &mut h2, lats_rad);
+                mix_f64s(&mut h1, &mut h2, lons_rad);
+            }
+        }
+        Fingerprint(mix64(h1), mix64(h2))
+    }
+
+    fn exact_eq(&self, other: &Self) -> bool {
+        let slice_bits_eq = |a: &[f64], b: &[f64]| -> bool {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        let opt_bits_eq = |a: &Option<Vec<f64>>, b: &Option<Vec<f64>>| -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(x), Some(y)) => slice_bits_eq(x, y),
+                _ => false,
+            }
+        };
+        match (self, other) {
+            (
+                Self::RegularGaussian {
+                    lats_rad: la,
+                    nlon: na,
+                    lon0_rad: l0a,
+                    lat_bounds_rad: ba,
+                },
+                Self::RegularGaussian {
+                    lats_rad: lb,
+                    nlon: nb,
+                    lon0_rad: l0b,
+                    lat_bounds_rad: bb,
+                },
+            ) => {
+                na == nb
+                    && l0a.to_bits() == l0b.to_bits()
+                    && slice_bits_eq(la, lb)
+                    && opt_bits_eq(ba, bb)
+            }
+            (
+                Self::ReducedGaussian {
+                    lats_rad: la,
+                    nloen: na,
+                    lon0_rad: l0a,
+                    lat_bounds_rad: ba,
+                },
+                Self::ReducedGaussian {
+                    lats_rad: lb,
+                    nloen: nb,
+                    lon0_rad: l0b,
+                    lat_bounds_rad: bb,
+                },
+            ) => {
+                na == nb
+                    && l0a.to_bits() == l0b.to_bits()
+                    && slice_bits_eq(la, lb)
+                    && opt_bits_eq(ba, bb)
+            }
+            (
+                Self::RegularLatLon {
+                    lats_rad: la,
+                    lons_rad: loa,
+                    lat_bounds_rad: lba,
+                    lon_bounds_rad: loba,
+                },
+                Self::RegularLatLon {
+                    lats_rad: lb,
+                    lons_rad: lob,
+                    lat_bounds_rad: lbb,
+                    lon_bounds_rad: lobb,
+                },
+            ) => {
+                slice_bits_eq(la, lb)
+                    && slice_bits_eq(loa, lob)
+                    && opt_bits_eq(lba, lbb)
+                    && opt_bits_eq(loba, lobb)
+            }
+            (Self::Healpix(a), Self::Healpix(b)) => a == b,
+            (
+                Self::Curvilinear {
+                    lats_rad: la,
+                    lons_rad: loa,
+                    ny: nya,
+                    nx: nxa,
+                    periodic_x: pa,
+                    tripolar_north: ta,
+                },
+                Self::Curvilinear {
+                    lats_rad: lb,
+                    lons_rad: lob,
+                    ny: nyb,
+                    nx: nxb,
+                    periodic_x: pb,
+                    tripolar_north: tb,
+                },
+            ) => {
+                nya == nyb
+                    && nxa == nxb
+                    && pa == pb
+                    && ta == tb
+                    && slice_bits_eq(la, lb)
+                    && slice_bits_eq(loa, lob)
+            }
+            (Self::UnstructuredMesh(a), Self::UnstructuredMesh(b)) => {
+                a.connectivity == b.connectivity
+                    && slice_bits_eq(&a.lats_rad, &b.lats_rad)
+                    && slice_bits_eq(&a.lons_rad, &b.lons_rad)
+            }
+            (
+                Self::UnstructuredPoints {
+                    lats_rad: la,
+                    lons_rad: loa,
+                },
+                Self::UnstructuredPoints {
+                    lats_rad: lb,
+                    lons_rad: lob,
+                },
+            ) => slice_bits_eq(la, lb) && slice_bits_eq(loa, lob),
+            _ => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monotonicity & band-edge helpers (aligned with conservative.rs)
+// ---------------------------------------------------------------------------
+
+fn check_monotonic_lats(lats: &[f64]) -> Result<bool> {
+    if lats.len() < 2 {
+        return Err(FullposError::InvalidGrid(
+            "regular/reduced lat grid requires at least 2 latitude rings".to_string(),
+        ));
+    }
+    if lats.iter().any(|v| !v.is_finite()) {
+        return Err(FullposError::InvalidGrid(
+            "latitudes must be finite".to_string(),
+        ));
+    }
+    let asc = lats[1] > lats[0];
+    for w in lats.windows(2) {
+        if (asc && w[1] <= w[0]) || (!asc && w[1] >= w[0]) {
+            return Err(FullposError::InvalidGrid(
+                "latitudes must be strictly monotonic".to_string(),
+            ));
+        }
+    }
+    Ok(asc)
+}
+
+fn check_monotonic_lons(lons: &[f64]) -> Result<bool> {
+    if lons.len() < 2 {
+        return Err(FullposError::InvalidGrid(
+            "regular lat/lon grid requires at least 2 longitudes".to_string(),
+        ));
+    }
+    if lons.iter().any(|v| !v.is_finite()) {
+        return Err(FullposError::InvalidGrid(
+            "longitudes must be finite".to_string(),
+        ));
+    }
+    let desc = lons[1] < lons[0];
+    for w in lons.windows(2) {
+        if (desc && w[1] >= w[0]) || (!desc && w[1] <= w[0]) {
+            return Err(FullposError::InvalidGrid(
+                "longitudes must be strictly monotonic".to_string(),
+            ));
+        }
+    }
+    Ok(desc)
+}
+
+fn infer_gaussian_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
+    let n = desc_lats.len();
+    let mut edges = Vec::with_capacity(n + 1);
+    edges.push(HALF_PI);
+    for i in 0..(n - 1) {
+        edges.push(0.5 * (desc_lats[i] + desc_lats[i + 1]));
+    }
+    edges.push(-HALF_PI);
+    edges
+}
+
+fn infer_regular_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
+    let n = desc_lats.len();
+    let mut edges = Vec::with_capacity(n + 1);
+    let top_half = 0.5 * (desc_lats[0] - desc_lats[1]);
+    let bot_half = 0.5 * (desc_lats[n - 2] - desc_lats[n - 1]);
+    edges.push((desc_lats[0] + top_half).min(HALF_PI));
+    for i in 0..(n - 1) {
+        edges.push(0.5 * (desc_lats[i] + desc_lats[i + 1]));
+    }
+    edges.push((desc_lats[n - 1] - bot_half).max(-HALF_PI));
+    edges
+}
+
+fn infer_regular_lon_bounds_asc(asc_lons: &[f64]) -> Result<Vec<f64>> {
+    let n = asc_lons.len();
+    let mut edges = Vec::with_capacity(n + 1);
+    let left_half = 0.5 * (asc_lons[1] - asc_lons[0]);
+    let right_half = 0.5 * (asc_lons[n - 1] - asc_lons[n - 2]);
+    edges.push(asc_lons[0] - left_half);
+    for i in 0..(n - 1) {
+        edges.push(0.5 * (asc_lons[i] + asc_lons[i + 1]));
+    }
+    edges.push(asc_lons[n - 1] + right_half);
+    let span = edges[n] - edges[0];
+    if span > TWO_PI + MIR_351_TOL_RAD {
+        return Err(FullposError::InvalidGrid(format!(
+            "longitude span {:.6} deg exceeds 360 deg",
+            span.to_degrees()
+        )));
+    }
+    Ok(edges)
+}
+
+fn normalize_explicit_lat_bounds_desc(
+    bounds: &[f64],
+    nlat: usize,
+    lat_asc: bool,
+) -> Result<Vec<f64>> {
+    if bounds.len() != nlat + 1 {
+        return Err(FullposError::dim_mismatch(
+            format!("{} latitude bounds", nlat + 1),
+            format!("{} latitude bounds", bounds.len()),
+        ));
+    }
+    if bounds.iter().any(|v| !v.is_finite()) {
+        return Err(FullposError::InvalidGrid(
+            "latitude bounds must be finite".to_string(),
+        ));
+    }
+    let desc: Vec<f64> = if lat_asc {
+        bounds.iter().rev().copied().collect()
+    } else {
+        bounds.to_vec()
+    };
+    for w in desc.windows(2) {
+        if w[0] <= w[1] {
+            return Err(FullposError::InvalidGrid(
+                "latitude bounds must be strictly monotonic".to_string(),
+            ));
+        }
+    }
+    Ok(desc)
+}
+
+fn normalize_explicit_lon_bounds_asc(
+    bounds: &[f64],
+    nlon: usize,
+    lon_desc: bool,
+) -> Result<Vec<f64>> {
+    if bounds.len() != nlon + 1 {
+        return Err(FullposError::dim_mismatch(
+            format!("{} longitude bounds", nlon + 1),
+            format!("{} longitude bounds", bounds.len()),
+        ));
+    }
+    if bounds.iter().any(|v| !v.is_finite()) {
+        return Err(FullposError::InvalidGrid(
+            "longitude bounds must be finite".to_string(),
+        ));
+    }
+    let asc: Vec<f64> = if lon_desc {
+        bounds.iter().rev().copied().collect()
+    } else {
+        bounds.to_vec()
+    };
+    for w in asc.windows(2) {
+        if w[1] <= w[0] {
+            return Err(FullposError::InvalidGrid(
+                "longitude bounds must be strictly monotonic".to_string(),
+            ));
+        }
+    }
+    Ok(asc)
+}
+
+// ---------------------------------------------------------------------------
+// Compact CSR sparse operator structures
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CsrScalar {
+    row_ptr: Vec<u32>,
+    col_idx: Vec<u32>,
+    w: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct CsrPair {
+    row_ptr: Vec<u32>,
+    col_idx: Vec<u32>,
+    w: Vec<[f64; 2]>,
+}
+
+#[inline]
+fn add_or_push_scalar(row: &mut Vec<(u32, f64)>, col: u32, val: f64) {
+    if val == 0.0 {
+        return;
+    }
+    for entry in row.iter_mut() {
+        if entry.0 == col {
+            entry.1 += val;
+            return;
+        }
+    }
+    row.push((col, val));
+}
+
+#[inline]
+fn add_or_push_pair(row: &mut Vec<(u32, [f64; 2])>, col: u32, val: [f64; 2]) {
+    if val[0] == 0.0 && val[1] == 0.0 {
+        return;
+    }
+    for entry in row.iter_mut() {
+        if entry.0 == col {
+            entry.1[0] += val[0];
+            entry.1[1] += val[1];
+            return;
+        }
+    }
+    row.push((col, val));
+}
+
+fn build_csr_scalar_from_rows(mut rows: Vec<Vec<(u32, f64)>>, drop_diag: bool) -> CsrScalar {
+    let nrows = rows.len();
+    let mut total_nnz = 0_usize;
+    for (row_idx, row) in rows.iter_mut().enumerate() {
+        row.sort_unstable_by_key(|&(c, _)| c);
+        let mut write = 0_usize;
+        let mut idx = 0_usize;
+        while idx < row.len() {
+            let col = row[idx].0;
+            let mut sum = row[idx].1;
+            idx += 1;
+            while idx < row.len() && row[idx].0 == col {
+                sum += row[idx].1;
+                idx += 1;
+            }
+            if sum != 0.0 && (!drop_diag || col as usize != row_idx) {
+                row[write] = (col, sum);
+                write += 1;
+            }
+        }
+        row.truncate(write);
+        total_nnz += write;
+    }
+    let mut row_ptr = Vec::with_capacity(nrows + 1);
+    let mut col_idx = Vec::with_capacity(total_nnz);
+    let mut w = Vec::with_capacity(total_nnz);
+    row_ptr.push(0);
+    for row in &rows {
+        for &(c, val) in row {
+            col_idx.push(c);
+            w.push(val);
+        }
+        row_ptr.push(col_idx.len() as u32);
+    }
+    CsrScalar {
+        row_ptr,
+        col_idx,
+        w,
+    }
+}
+
+fn build_csr_pair_from_rows(mut rows: Vec<Vec<(u32, [f64; 2])>>, drop_diag: bool) -> CsrPair {
+    let nrows = rows.len();
+    let mut total_nnz = 0_usize;
+    for (row_idx, row) in rows.iter_mut().enumerate() {
+        row.sort_unstable_by_key(|&(c, _)| c);
+        let mut write = 0_usize;
+        let mut idx = 0_usize;
+        while idx < row.len() {
+            let col = row[idx].0;
+            let mut s0 = row[idx].1[0];
+            let mut s1 = row[idx].1[1];
+            idx += 1;
+            while idx < row.len() && row[idx].0 == col {
+                s0 += row[idx].1[0];
+                s1 += row[idx].1[1];
+                idx += 1;
+            }
+            if (s0 != 0.0 || s1 != 0.0) && (!drop_diag || col as usize != row_idx) {
+                row[write] = (col, [s0, s1]);
+                write += 1;
+            }
+        }
+        row.truncate(write);
+        total_nnz += write;
+    }
+    let mut row_ptr = Vec::with_capacity(nrows + 1);
+    let mut col_idx = Vec::with_capacity(total_nnz);
+    let mut w = Vec::with_capacity(total_nnz);
+    row_ptr.push(0);
+    for row in &rows {
+        for &(c, val) in row {
+            col_idx.push(c);
+            w.push(val);
+        }
+        row_ptr.push(col_idx.len() as u32);
+    }
+    CsrPair {
+        row_ptr,
+        col_idx,
+        w,
+    }
+}
+
+/// Permute row & column indices of a `CsrPair` using `perm[old] = new`.
+fn permute_csr_pair(csr: &CsrPair, perm: &[u32]) -> CsrPair {
+    let n = perm.len();
+    let mut rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::new(); n];
+    for (old_r, &new_r_u32) in perm.iter().enumerate() {
+        let s = csr.row_ptr[old_r] as usize;
+        let e = csr.row_ptr[old_r + 1] as usize;
+        let dst = &mut rows[new_r_u32 as usize];
+        dst.reserve(e - s);
+        for p in s..e {
+            dst.push((perm[csr.col_idx[p] as usize], csr.w[p]));
+        }
+    }
+    build_csr_pair_from_rows(rows, false)
+}
+
+// ---------------------------------------------------------------------------
+// Small dense linear solvers & geodesic normal-coordinate WLS
+// ---------------------------------------------------------------------------
+
+/// Solve `A * x = b` for an `M x M` matrix (`M <= 5`) using Gaussian elimination with
+/// partial pivoting. Returns `None` if singular or ill-conditioned.
+fn solve_small_system<const M: usize>(mut a: [[f64; M]; M], mut b: [f64; M]) -> Option<[f64; M]> {
+    for k in 0..M {
+        let mut piv = k;
+        let mut max_val = a[k][k].abs();
+        for (i, row) in a.iter().enumerate().skip(k + 1) {
+            let v = row[k].abs();
+            if v > max_val {
+                max_val = v;
+                piv = i;
+            }
+        }
+        if !max_val.is_finite() || max_val < 1.0e-13 {
+            return None;
+        }
+        if piv != k {
+            a.swap(k, piv);
+            b.swap(k, piv);
+        }
+        let inv_diag = 1.0 / a[k][k];
+        for i in (k + 1)..M {
+            let factor = a[i][k] * inv_diag;
+            if factor == 0.0 {
+                continue;
+            }
+            for j in (k + 1)..M {
+                a[i][j] -= factor * a[k][j];
+            }
+            b[i] -= factor * b[k];
+        }
+    }
+    let mut x = [0.0; M];
+    for k in (0..M).rev() {
+        let mut sum = b[k];
+        for j in (k + 1)..M {
+            sum -= a[k][j] * x[j];
+        }
+        x[k] = sum / a[k][k];
+        if !x[k].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+/// Invert a symmetric `M x M` normal matrix (`M <= 5`) by solving `M` RHS columns.
+fn invert_small_matrix<const M: usize>(a: [[f64; M]; M]) -> Option<[[f64; M]; M]> {
+    let mut inv = [[0.0; M]; M];
+    for col in 0..M {
+        let mut e = [0.0; M];
+        e[col] = 1.0;
+        let sol = solve_small_system(a, e)?;
+        for row in 0..M {
+            inv[row][col] = sol[row];
+        }
+    }
+    Some(inv)
+}
+
+/// Result of a geodesic normal-coordinate WLS stencil fit around node `i`.
+struct LocalWlsWeights {
+    /// Neighbor indices (excluding center `i`).
+    nbrs: Vec<u32>,
+    /// Gradient weights `(w_gx, w_gy)` applied to `(f_j - f_i)` on the unit sphere.
+    grad: Vec<[f64; 2]>,
+    /// Optional Laplacian weights `w_lap` applied to `(f_j - f_i)` on the unit sphere.
+    lap: Option<Vec<f64>>,
+    /// Parallel-transported divergence/curl coefficients `(w_du, w_dv)` applied to `(u_j, v_j)`
+    /// plus center self-weights `(self_du, self_dv)` for `(u_i, v_i)`.
+    div: Vec<[f64; 2]>,
+    div_self: [f64; 2],
+}
+
+/// Compute geodesic normal-coordinate WLS differential weights around `center_idx` using
+/// neighbor indices `candidates` (excluding `center_idx`).
+///
+/// Uses quadratic 5-basis `[x, y, 0.5 x^2, xy, 0.5 y^2]` when `>= 6` well-conditioned
+/// neighbors exist (producing `O(h^2)` gradient, divergence, curl, and direct Laplacian),
+/// cleanly falling back to linear 2-basis `[x, y]` (or 1D directional projection for a
+/// single valid coastal neighbor).
+fn compute_geodesic_wls_weights(
+    center_lat: f64,
+    center_lon: f64,
+    candidates: &[(u32, f64, f64)],
+    need_div: bool,
+    need_lap: bool,
+) -> Option<LocalWlsWeights> {
+    let (e_lon_i, e_lat_i, p_i) = geo_basis(center_lat, center_lon);
+    let mut nbrs = Vec::with_capacity(candidates.len());
+    let mut xy = Vec::with_capacity(candidates.len());
+    let mut nbr_latlon = Vec::with_capacity(candidates.len());
+    let mut h_sum = 0.0_f64;
+
+    for &(j, lat_j, lon_j) in candidates {
+        let p_j = latlon_to_unit_xyz(lat_j, lon_j);
+        if let Some((x, y)) = geodesic_normal_xy(p_i, e_lon_i, e_lat_i, p_j) {
+            let r = (x * x + y * y).sqrt();
+            if r > 1.0e-12 && r.is_finite() {
+                nbrs.push(j);
+                xy.push((x, y, r));
+                nbr_latlon.push((lat_j, lon_j));
+                h_sum += r;
+            }
+        }
+    }
+
+    let m = nbrs.len();
+    if m == 0 {
+        return None;
+    }
+    let h = (h_sum / (m as f64)).max(1.0e-12);
+    let inv_h = 1.0 / h;
+    let inv_h2 = inv_h * inv_h;
+
+    let mut grad = vec![[0.0_f64; 2]; m];
+    let mut lap: Option<Vec<f64>> = None;
+
+    let mut solved_quad = false;
+    if m >= 6 {
+        let mut ata = [[0.0_f64; 5]; 5];
+        let mut basis = Vec::with_capacity(m);
+        let mut weights = Vec::with_capacity(m);
+        for &(x, y, r) in &xy {
+            let xs = x * inv_h;
+            let ys = y * inv_h;
+            let b = [xs, ys, 0.5 * xs * xs, xs * ys, 0.5 * ys * ys];
+            let rs = r * inv_h;
+            let w = 1.0 / (rs * rs + 0.05);
+            basis.push(b);
+            weights.push(w);
+            for r_idx in 0..5 {
+                let wb = w * b[r_idx];
+                for c_idx in 0..5 {
+                    ata[r_idx][c_idx] += wb * b[c_idx];
+                }
+            }
+        }
+        if let Some(inv_a) = invert_small_matrix::<5>(ata) {
+            let mut lap_vec = if need_lap {
+                vec![0.0_f64; m]
+            } else {
+                Vec::new()
+            };
+            let mut ok = true;
+            for k in 0..m {
+                let b = basis[k];
+                let w = weights[k];
+                let mut gx = 0.0;
+                let mut gy = 0.0;
+                let mut lp = 0.0;
+                for q in 0..5 {
+                    let wbq = w * b[q];
+                    gx += inv_a[0][q] * wbq;
+                    gy += inv_a[1][q] * wbq;
+                    if need_lap {
+                        lp += (inv_a[2][q] + inv_a[4][q]) * wbq;
+                    }
+                }
+                let gx_u = gx * inv_h;
+                let gy_u = gy * inv_h;
+                if !gx_u.is_finite() || !gy_u.is_finite() {
+                    ok = false;
+                    break;
+                }
+                grad[k] = [gx_u, gy_u];
+                if need_lap {
+                    let lp_u = lp * inv_h2;
+                    if !lp_u.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    lap_vec[k] = lp_u;
+                }
+            }
+            // Guard against wild extrapolation weights on near-collinear coastal stencils
+            let max_g = grad
+                .iter()
+                .map(|g| g[0].abs().max(g[1].abs()))
+                .fold(0.0_f64, f64::max);
+            if ok && max_g <= 50.0 * inv_h {
+                solved_quad = true;
+                if need_lap {
+                    lap = Some(lap_vec);
+                }
+            }
+        }
+    }
+
+    if !solved_quad {
+        // 2x2 linear WLS fallback
+        let mut a00 = 0.0;
+        let mut a01 = 0.0;
+        let mut a11 = 0.0;
+        let mut weights = Vec::with_capacity(m);
+        for &(x, y, r) in &xy {
+            let xs = x * inv_h;
+            let ys = y * inv_h;
+            let rs = r * inv_h;
+            let w = 1.0 / (rs * rs + 0.05);
+            weights.push(w);
+            a00 += w * xs * xs;
+            a01 += w * xs * ys;
+            a11 += w * ys * ys;
+        }
+        let det = a00 * a11 - a01 * a01;
+        if det > 1.0e-10 * (a00 + a11).powi(2).max(1.0e-20) {
+            let inv_det = 1.0 / det;
+            let i00 = a11 * inv_det;
+            let i01 = -a01 * inv_det;
+            let i11 = a00 * inv_det;
+            for k in 0..m {
+                let xs = xy[k].0 * inv_h;
+                let ys = xy[k].1 * inv_h;
+                let w = weights[k];
+                grad[k] = [
+                    (i00 * xs + i01 * ys) * w * inv_h,
+                    (i01 * xs + i11 * ys) * w * inv_h,
+                ];
+            }
+        } else {
+            // Rank-1 collinear coastal fallback: project along dominant neighbor direction
+            let (x0, y0, r0) = xy[0];
+            let inv_r2 = 1.0 / (r0 * r0);
+            grad.fill([0.0, 0.0]);
+            grad[0] = [x0 * inv_r2, y0 * inv_r2];
+        }
+    }
+
+    let mut div = Vec::new();
+    let mut div_self = [0.0_f64; 2];
+    if need_div {
+        div.resize(m, [0.0, 0.0]);
+        for k in 0..m {
+            let (lat_j, lon_j) = nbr_latlon[k];
+            let (e_lon_j, e_lat_j, p_j) = geo_basis(lat_j, lon_j);
+            let e_lon_tr = parallel_transport(e_lon_j, p_j, p_i);
+            let e_lat_tr = parallel_transport(e_lat_j, p_j, p_i);
+            let c_uu = dot3(e_lon_tr, e_lon_i);
+            let c_uv = dot3(e_lat_tr, e_lon_i);
+            let c_vu = dot3(e_lon_tr, e_lat_i);
+            let c_vv = dot3(e_lat_tr, e_lat_i);
+            let [gx, gy] = grad[k];
+            div[k] = [gx * c_uu + gy * c_vu, gx * c_uv + gy * c_vv];
+            div_self[0] -= gx;
+            div_self[1] -= gy;
+        }
+    }
+
+    Some(LocalWlsWeights {
+        nbrs,
+        grad,
+        lap,
+        div,
+        div_self,
+    })
+}
+
+/// Evaluate local coastal gradient `(df_dx, df_dy)` on the unit sphere at valid node `i`
+/// using only its valid neighbors `valid_nbrs: &[(lat_j, lon_j, f_j)]`.
+fn eval_coastal_grad_wls(
+    lat_i: f64,
+    lon_i: f64,
+    f_i: f64,
+    valid_nbrs: &[(f64, f64, f64)],
+) -> (f64, f64) {
+    if valid_nbrs.is_empty() {
+        return (f64::NAN, f64::NAN);
+    }
+    let cands: Vec<(u32, f64, f64)> = valid_nbrs
+        .iter()
+        .enumerate()
+        .map(|(k, &(la, lo, _))| (k as u32, la, lo))
+        .collect();
+    let Some(wls) = compute_geodesic_wls_weights(lat_i, lon_i, &cands, false, false) else {
+        return (f64::NAN, f64::NAN);
+    };
+    let mut gx = 0.0;
+    let mut gy = 0.0;
+    for (idx, &k_u32) in wls.nbrs.iter().enumerate() {
+        let df = valid_nbrs[k_u32 as usize].2 - f_i;
+        gx += wls.grad[idx][0] * df;
+        gy += wls.grad[idx][1] * df;
+    }
+    (gx, gy)
+}
+
+/// Evaluate local coastal divergence on the unit sphere at valid node `i` using only
+/// its valid neighbors `valid_nbrs: &[(lat_j, lon_j, u_j, v_j)]`.
+fn eval_coastal_div_wls(
+    lat_i: f64,
+    lon_i: f64,
+    u_i: f64,
+    v_i: f64,
+    valid_nbrs: &[(f64, f64, f64, f64)],
+) -> f64 {
+    if valid_nbrs.is_empty() {
+        return f64::NAN;
+    }
+    let cands: Vec<(u32, f64, f64)> = valid_nbrs
+        .iter()
+        .enumerate()
+        .map(|(k, &(la, lo, _, _))| (k as u32, la, lo))
+        .collect();
+    let Some(wls) = compute_geodesic_wls_weights(lat_i, lon_i, &cands, true, false) else {
+        return f64::NAN;
+    };
+    let mut acc = wls.div_self[0] * u_i + wls.div_self[1] * v_i;
+    for (idx, &k_u32) in wls.nbrs.iter().enumerate() {
+        let (_, _, uj, vj) = valid_nbrs[k_u32 as usize];
+        acc += wls.div[idx][0] * uj + wls.div[idx][1] * vj;
+    }
+    acc
+}
+
+/// Evaluate local coastal Laplacian on the unit sphere at valid node `i` using valid
+/// neighbors `valid_nbrs: &[(lat_j, lon_j, f_j)]`. Uses quadratic 5x5 WLS when enough
+/// well-conditioned valid neighbors exist, falling back to isotropic valid-neighbor
+/// diffusion (constant-exact, zero invalid bleed).
+fn eval_coastal_lap_wls(lat_i: f64, lon_i: f64, f_i: f64, valid_nbrs: &[(f64, f64, f64)]) -> f64 {
+    if valid_nbrs.is_empty() {
+        return f64::NAN;
+    }
+    let cands: Vec<(u32, f64, f64)> = valid_nbrs
+        .iter()
+        .enumerate()
+        .map(|(k, &(la, lo, _))| (k as u32, la, lo))
+        .collect();
+    if let Some(wls) = compute_geodesic_wls_weights(lat_i, lon_i, &cands, false, true) {
+        if let Some(lap_w) = wls.lap {
+            let mut acc = 0.0;
+            for (idx, &k_u32) in wls.nbrs.iter().enumerate() {
+                acc += lap_w[idx] * (valid_nbrs[k_u32 as usize].2 - f_i);
+            }
+            return acc;
+        }
+    }
+    // Fallback Neumann-consistent isotropic difference when < 6 valid neighbors
+    let p_i = latlon_to_unit_xyz(lat_i, lon_i);
+    let mut acc = 0.0;
+    let mut w_sum = 0.0;
+    for &(la, lo, fj) in valid_nbrs {
+        let d = sph_arc_rad(p_i, latlon_to_unit_xyz(la, lo));
+        if d > 1.0e-12 {
+            let inv_d2 = 1.0 / (d * d);
+            acc += inv_d2 * (fj - f_i);
+            w_sum += 1.0;
+        }
+    }
+    if w_sum > 0.0 {
+        (4.0 / w_sum) * acc
+    } else {
+        f64::NAN
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine 1: Separable Regular Grid Plan (F* and LL*)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RegularPlan {
+    nlat: usize,
+    nlon: usize,
+    npoints: usize,
+    lat_asc: bool,
+    lon_desc: bool,
+    is_periodic_lon: bool,
+    has_north_pole_row: bool,
+    has_south_pole_row: bool,
+    north_polar_boundary: bool,
+    south_polar_boundary: bool,
+    /// Descending north-to-south latitudes [rad] (length `nlat`).
+    lats_desc: Vec<f64>,
+    /// `cos(lats_desc[r])` (length `nlat`).
+    cos_lat: Vec<f64>,
+    /// Ascending west-to-east longitudes [rad] (length `nlon`).
+    lons_asc: Vec<f64>,
+    /// Latitude band edges [rad], descending (length `nlat + 1`).
+    lat_edges_desc: Vec<f64>,
+    /// `sin(edge_n) - sin(edge_s)` per descending row (length `nlat`).
+    dz: Vec<f64>,
+    /// `edge_n - edge_s` [rad] per descending row (length `nlat`).
+    dphi_band: Vec<f64>,
+    /// Longitude cell width `lon_edges[c+1] - lon_edges[c]` [rad] (length `nlon`).
+    dlon_cell: Vec<f64>,
+    /// Distance between adjacent longitude centers `lons_asc[c+1] - lons_asc[c]` (length `nlon`,
+    /// where entry `nlon - 1` is the periodic wrap step if `is_periodic_lon`, else `0.0`).
+    dlon_step: Vec<f64>,
+    /// Exact linear interpolation weight on the interior interface `r <-> r+1` for row `r+1`
+    /// (`alpha = (lat[r] - edge_s[r]) / (lat[r] - lat[r+1])`, length `nlat - 1`).
+    ns_alpha: Vec<f64>,
+    /// Exact across-pole longitude shift info for each column `c` (`lon + pi`):
+    /// `(c0, c1, frac)` where `val(lon + pi) = (1-frac)*v[c0] + frac*v[c1]`.
+    opp_lon: Vec<(usize, usize, f64)>,
+    /// Exact `+pi/2` and `-pi/2` longitude shift info for exact pole row `df_dx`.
+    plus90_lon: Vec<(usize, usize, f64)>,
+    minus90_lon: Vec<(usize, usize, f64)>,
+    /// Polar boundary user flat indices (for `poles_missing_values = true`).
+    polar_nodes: Vec<u32>,
+}
+
+impl RegularPlan {
+    fn build_gaussian(
+        lats_rad: &[f64],
+        nlon: usize,
+        lon0_rad: f64,
+        lat_bounds_rad: Option<&[f64]>,
+    ) -> Result<Self> {
+        if nlon < 3 {
+            return Err(FullposError::InvalidGrid(format!(
+                "regular Gaussian grid requires nlon >= 3, got {nlon}"
+            )));
+        }
+        let dlon = TWO_PI / (nlon as f64);
+        let lons_rad: Vec<f64> = (0..nlon).map(|k| lon0_rad + (k as f64) * dlon).collect();
+        let lon_bounds: Vec<f64> = (0..=nlon)
+            .map(|k| lon0_rad + (k as f64 - 0.5) * dlon)
+            .collect();
+        Self::build_common(lats_rad, &lons_rad, lat_bounds_rad, Some(&lon_bounds), true)
+    }
+
+    fn build_latlon(
+        lats_rad: &[f64],
+        lons_rad: &[f64],
+        lat_bounds_rad: Option<&[f64]>,
+        lon_bounds_rad: Option<&[f64]>,
+    ) -> Result<Self> {
+        Self::build_common(lats_rad, lons_rad, lat_bounds_rad, lon_bounds_rad, false)
+    }
+
+    fn build_common(
+        lats_rad: &[f64],
+        lons_rad: &[f64],
+        lat_bounds_rad: Option<&[f64]>,
+        lon_bounds_rad: Option<&[f64]>,
+        is_gaussian: bool,
+    ) -> Result<Self> {
+        let lat_asc = check_monotonic_lats(lats_rad)?;
+        let lon_desc = check_monotonic_lons(lons_rad)?;
+        let nlat = lats_rad.len();
+        let nlon = lons_rad.len();
+        let npoints = nlat
+            .checked_mul(nlon)
+            .ok_or_else(|| FullposError::InvalidGrid("RegularPlan npoints overflow".to_string()))?;
+        if npoints > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "RegularPlan npoints exceeds u32 index limit".to_string(),
+            ));
+        }
+
+        let lats_desc: Vec<f64> = if lat_asc {
+            lats_rad.iter().rev().copied().collect()
+        } else {
+            lats_rad.to_vec()
+        };
+        let lons_asc: Vec<f64> = if lon_desc {
+            lons_rad.iter().rev().copied().collect()
+        } else {
+            lons_rad.to_vec()
+        };
+
+        let lat_edges_desc = match lat_bounds_rad {
+            Some(b) => normalize_explicit_lat_bounds_desc(b, nlat, lat_asc)?,
+            None => {
+                if is_gaussian {
+                    infer_gaussian_lat_bounds_desc(&lats_desc)
+                } else {
+                    infer_regular_lat_bounds_desc(&lats_desc)
+                }
+            }
+        };
+        let lon_edges_asc = match lon_bounds_rad {
+            Some(b) => normalize_explicit_lon_bounds_asc(b, nlon, lon_desc)?,
+            None => infer_regular_lon_bounds_asc(&lons_asc)?,
+        };
+
+        let total_dlon = lon_edges_asc[nlon] - lon_edges_asc[0];
+        let is_periodic_lon = (total_dlon - TWO_PI).abs() <= MIR_351_TOL_RAD && nlon >= 3;
+
+        let cos_lat: Vec<f64> = lats_desc
+            .iter()
+            .map(|&phi| {
+                if (HALF_PI - phi.abs()).abs() <= POLE_TOL_RAD {
+                    0.0
+                } else {
+                    phi.cos()
+                }
+            })
+            .collect();
+        let dz: Vec<f64> = (0..nlat)
+            .map(|r| (lat_edges_desc[r].sin() - lat_edges_desc[r + 1].sin()).max(0.0))
+            .collect();
+        let dphi_band: Vec<f64> = (0..nlat)
+            .map(|r| lat_edges_desc[r] - lat_edges_desc[r + 1])
+            .collect();
+        let dlon_cell: Vec<f64> = (0..nlon)
+            .map(|c| lon_edges_asc[c + 1] - lon_edges_asc[c])
+            .collect();
+        let mut dlon_step = vec![0.0_f64; nlon];
+        for c in 0..(nlon - 1) {
+            dlon_step[c] = lons_asc[c + 1] - lons_asc[c];
+        }
+        if is_periodic_lon {
+            dlon_step[nlon - 1] = (lons_asc[0] + TWO_PI) - lons_asc[nlon - 1];
+        }
+
+        let ns_alpha: Vec<f64> = (0..(nlat - 1))
+            .map(|r| {
+                let denom = lats_desc[r] - lats_desc[r + 1];
+                ((lats_desc[r] - lat_edges_desc[r + 1]) / denom).clamp(0.0, 1.0)
+            })
+            .collect();
+
+        let has_north_pole_row = (HALF_PI - lats_desc[0]).abs() <= POLE_TOL_RAD;
+        let has_south_pole_row = (HALF_PI + lats_desc[nlat - 1]).abs() <= POLE_TOL_RAD;
+        let north_polar_boundary = (HALF_PI - lat_edges_desc[0]).abs() <= 1.0e-6;
+        let south_polar_boundary = (HALF_PI + lat_edges_desc[nlat]).abs() <= 1.0e-6;
+
+        let build_lon_shift = |shift: f64| -> Vec<(usize, usize, f64)> {
+            if !is_periodic_lon {
+                return Vec::new();
+            }
+            let lon0 = lons_asc[0];
+            (0..nlon)
+                .map(|c| {
+                    let target = (lons_asc[c] + shift - lon0).rem_euclid(TWO_PI);
+                    // Locate bracketing columns in ascending periodic `lons_asc - lon0`
+                    let mut c0 = nlon - 1;
+                    for k in 0..(nlon - 1) {
+                        let a = lons_asc[k] - lon0;
+                        let b = lons_asc[k + 1] - lon0;
+                        if target >= a - 1.0e-12 && target <= b + 1.0e-12 {
+                            c0 = k;
+                            break;
+                        }
+                    }
+                    let c1 = (c0 + 1) % nlon;
+                    let a = lons_asc[c0] - lon0;
+                    let step = dlon_step[c0].max(1.0e-15);
+                    let frac = ((target - a).rem_euclid(TWO_PI) / step).clamp(0.0, 1.0);
+                    if frac < 1.0e-12 {
+                        (c0, c0, 0.0)
+                    } else if (1.0 - frac) < 1.0e-12 {
+                        (c1, c1, 0.0)
+                    } else {
+                        (c0, c1, frac)
+                    }
+                })
+                .collect()
+        };
+
+        let opp_lon = build_lon_shift(PI);
+        let plus90_lon = build_lon_shift(HALF_PI);
+        let minus90_lon = build_lon_shift(-HALF_PI);
+
+        let mut polar_nodes = Vec::new();
+        if north_polar_boundary {
+            let ur = if lat_asc { nlat - 1 } else { 0 };
+            for c in 0..nlon {
+                polar_nodes.push((ur * nlon + c) as u32);
+            }
+        }
+        if south_polar_boundary {
+            let ur = if lat_asc { 0 } else { nlat - 1 };
+            for c in 0..nlon {
+                polar_nodes.push((ur * nlon + c) as u32);
+            }
+        }
+
+        Ok(Self {
+            nlat,
+            nlon,
+            npoints,
+            lat_asc,
+            lon_desc,
+            is_periodic_lon,
+            has_north_pole_row,
+            has_south_pole_row,
+            north_polar_boundary,
+            south_polar_boundary,
+            lats_desc,
+            cos_lat,
+            lons_asc,
+            lat_edges_desc,
+            dz,
+            dphi_band,
+            dlon_cell,
+            dlon_step,
+            ns_alpha,
+            opp_lon,
+            plus90_lon,
+            minus90_lon,
+            polar_nodes,
+        })
+    }
+
+    #[inline]
+    fn user_idx(&self, r_desc: usize, c_asc: usize) -> usize {
+        let ur = if self.lat_asc {
+            self.nlat - 1 - r_desc
+        } else {
+            r_desc
+        };
+        let uc = if self.lon_desc {
+            self.nlon - 1 - c_asc
+        } else {
+            c_asc
+        };
+        ur * self.nlon + uc
+    }
+
+    fn cell_areas_unit(&self) -> Vec<f64> {
+        let mut areas = vec![0.0_f64; self.npoints];
+        for r in 0..self.nlat {
+            let dz_r = self.dz[r];
+            for c in 0..self.nlon {
+                areas[self.user_idx(r, c)] = dz_r * self.dlon_cell[c];
+            }
+        }
+        areas
+    }
+
+    #[inline]
+    fn sample_shifted_asc(row: &[f64], shift: &[(usize, usize, f64)], c: usize) -> f64 {
+        let (c0, c1, frac) = shift[c];
+        let v0 = row[c0];
+        if frac == 0.0 {
+            v0
+        } else {
+            v0 + frac * (row[c1] - v0)
+        }
+    }
+
+    #[inline]
+    fn sample_shifted_masked(
+        &self,
+        f: &[f64],
+        mask: Option<&[bool]>,
+        r: usize,
+        shift: &[(usize, usize, f64)],
+        c: usize,
+    ) -> Option<f64> {
+        let (c0, c1, frac) = shift[c];
+        let i0 = self.user_idx(r, c0);
+        if !point_valid_scalar(f, mask, i0) {
+            return None;
+        }
+        let v0 = f[i0];
+        if frac == 0.0 {
+            Some(v0)
+        } else {
+            let i1 = self.user_idx(r, c1);
+            if !point_valid_scalar(f, mask, i1) {
+                return None;
+            }
+            Some(v0 + frac * (f[i1] - v0))
+        }
+    }
+
+    fn load_row_asc_f64<T: FullposFloat>(&self, f: &[T], r_desc: usize) -> Vec<f64> {
+        let ur = if self.lat_asc {
+            self.nlat - 1 - r_desc
+        } else {
+            r_desc
+        };
+        let row = &f[ur * self.nlon..(ur + 1) * self.nlon];
+        if self.lon_desc {
+            row.iter().rev().map(|v| v.to_f64()).collect()
+        } else {
+            row.iter().map(|v| v.to_f64()).collect()
+        }
+    }
+
+    fn store_row_asc_f64<T: FullposFloat>(&self, src_asc: &[f64], dst_row: &mut [T]) {
+        if self.lon_desc {
+            for (dst, &v) in dst_row.iter_mut().rev().zip(src_asc.iter()) {
+                *dst = T::from_f64(v);
+            }
+        } else {
+            for (dst, &v) in dst_row.iter_mut().zip(src_asc.iter()) {
+                *dst = T::from_f64(v);
+            }
+        }
+    }
+
+    /// 3-point non-uniform Lagrange derivative at `x0` in exact difference form
+    /// (bit-exact `0.0` on constant fields).
+    #[inline]
+    fn lagrange3_deriv(f_plus: f64, f_mid: f64, f_minus: f64, hp: f64, hm: f64) -> f64 {
+        let sum = hp + hm;
+        (hm / (hp * sum)) * (f_plus - f_mid) + (hp / (hm * sum)) * (f_mid - f_minus)
+    }
+
+    /// 3-point one-sided derivative at left boundary `x0` in exact difference form
+    /// (bit-exact `0.0` on constant fields).
+    #[inline]
+    fn lagrange3_left(f0: f64, f1: f64, f2: f64, h1: f64, h2: f64) -> f64 {
+        let w1 = h2 / (h1 * (h2 - h1));
+        let w2 = -h1 / (h2 * (h2 - h1));
+        w1 * (f1 - f0) + w2 * (f2 - f0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn eval_grad_boundary_row_f64(
+        &self,
+        is_top: bool,
+        r0: &[f64],
+        r1: &[f64],
+        r2: &[f64],
+        inv_r: f64,
+        gx_asc: &mut [f64],
+        gy_asc: &mut [f64],
+    ) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let r = if is_top { 0 } else { nlat - 1 };
+        let is_pole = if is_top {
+            self.has_north_pole_row
+        } else {
+            self.has_south_pole_row
+        };
+        let cos_r = self.cos_lat[r];
+        let inv_cos_r = if cos_r > 0.0 { 1.0 / cos_r } else { 0.0 };
+
+        for c in 0..nlon {
+            let fc = r0[c];
+            let df_dx = if is_pole {
+                if self.is_periodic_lon {
+                    let dphi = if is_top {
+                        HALF_PI - self.lats_desc[1]
+                    } else {
+                        self.lats_desc[nlat - 2] + HALF_PI
+                    };
+                    let fp = Self::sample_shifted_asc(r1, &self.plus90_lon, c);
+                    let fm = Self::sample_shifted_asc(r1, &self.minus90_lon, c);
+                    (fp - fm) / (2.0 * dphi)
+                } else {
+                    f64::NAN
+                }
+            } else if self.is_periodic_lon {
+                let c_w = if c == 0 { nlon - 1 } else { c - 1 };
+                let c_e = if c + 1 == nlon { 0 } else { c + 1 };
+                Self::lagrange3_deriv(r0[c_e], fc, r0[c_w], self.dlon_step[c], self.dlon_step[c_w])
+                    * inv_cos_r
+            } else if c == 0 {
+                let h1 = self.dlon_step[0];
+                if nlon >= 3 {
+                    Self::lagrange3_left(fc, r0[1], r0[2], h1, self.lons_asc[2] - self.lons_asc[0])
+                        * inv_cos_r
+                } else {
+                    ((r0[1] - fc) / h1) * inv_cos_r
+                }
+            } else if c + 1 == nlon {
+                let h1 = self.dlon_step[nlon - 2];
+                if nlon >= 3 {
+                    let h2 = self.lons_asc[nlon - 1] - self.lons_asc[nlon - 3];
+                    -Self::lagrange3_left(fc, r0[nlon - 2], r0[nlon - 3], h1, h2) * inv_cos_r
+                } else {
+                    ((fc - r0[nlon - 2]) / h1) * inv_cos_r
+                }
+            } else {
+                Self::lagrange3_deriv(
+                    r0[c + 1],
+                    fc,
+                    r0[c - 1],
+                    self.dlon_step[c],
+                    self.dlon_step[c - 1],
+                ) * inv_cos_r
+            };
+
+            let df_dy = if is_top {
+                let hm = self.lats_desc[0] - self.lats_desc[1];
+                if is_pole {
+                    if self.is_periodic_lon {
+                        let dphi = HALF_PI - self.lats_desc[1];
+                        (Self::sample_shifted_asc(r1, &self.opp_lon, c) - r1[c]) / (2.0 * dphi)
+                    } else {
+                        (fc - r1[c]) / hm
+                    }
+                } else if self.north_polar_boundary && self.is_periodic_lon {
+                    let hp = 2.0 * (HALF_PI - self.lats_desc[0]);
+                    let f_opp = Self::sample_shifted_asc(r0, &self.opp_lon, c);
+                    Self::lagrange3_deriv(f_opp, fc, r1[c], hp, hm)
+                } else if nlat >= 3 {
+                    -Self::lagrange3_left(
+                        fc,
+                        r1[c],
+                        r2[c],
+                        hm,
+                        self.lats_desc[0] - self.lats_desc[2],
+                    )
+                } else {
+                    (fc - r1[c]) / hm
+                }
+            } else {
+                let hp = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
+                if is_pole {
+                    if self.is_periodic_lon {
+                        let dphi = self.lats_desc[nlat - 2] + HALF_PI;
+                        (r1[c] - Self::sample_shifted_asc(r1, &self.opp_lon, c)) / (2.0 * dphi)
+                    } else {
+                        (r1[c] - fc) / hp
+                    }
+                } else if self.south_polar_boundary && self.is_periodic_lon {
+                    let hm = 2.0 * (HALF_PI + self.lats_desc[nlat - 1]);
+                    let f_opp = Self::sample_shifted_asc(r0, &self.opp_lon, c);
+                    Self::lagrange3_deriv(r1[c], fc, f_opp, hp, hm)
+                } else if nlat >= 3 {
+                    let h2 = self.lats_desc[nlat - 3] - self.lats_desc[nlat - 1];
+                    Self::lagrange3_left(fc, r1[c], r2[c], hp, h2)
+                } else {
+                    (r1[c] - fc) / hp
+                }
+            };
+
+            gx_asc[c] = df_dx * inv_r;
+            gy_asc[c] = df_dy * inv_r;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn eval_div_boundary_row_f64(
+        &self,
+        is_top: bool,
+        u0: &[f64],
+        v0: &[f64],
+        v1: &[f64],
+        inv_r: f64,
+        out_asc: &mut [f64],
+    ) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let r = if is_top { 0 } else { nlat - 1 };
+        let is_pole = if is_top {
+            self.has_north_pole_row
+        } else {
+            self.has_south_pole_row
+        };
+
+        if is_pole {
+            let cos_f = if is_top {
+                self.lat_edges_desc[1].cos()
+            } else {
+                self.lat_edges_desc[r].cos()
+            };
+            let alpha = if is_top {
+                self.ns_alpha[0]
+            } else {
+                self.ns_alpha[r - 1]
+            };
+            let mut flux_sum = 0.0_f64;
+            let mut area_sum = 0.0_f64;
+            let dz_r = self.dz[r];
+            for c in 0..nlon {
+                let v_face = if is_top {
+                    (1.0 - alpha) * v0[c] + alpha * v1[c]
+                } else {
+                    (1.0 - alpha) * v1[c] + alpha * v0[c]
+                };
+                if is_top {
+                    flux_sum -= self.dlon_cell[c] * cos_f * v_face;
+                } else {
+                    flux_sum += self.dlon_cell[c] * cos_f * v_face;
+                }
+                area_sum += dz_r * self.dlon_cell[c];
+            }
+            out_asc.fill((flux_sum / area_sum) * inv_r);
+            return;
+        }
+
+        let dz_r = self.dz[r];
+        let dphi_r = self.dphi_band[r];
+        let cos_n = if is_top && self.north_polar_boundary {
+            0.0
+        } else {
+            self.lat_edges_desc[r].cos()
+        };
+        let cos_s = if !is_top && self.south_polar_boundary {
+            0.0
+        } else {
+            self.lat_edges_desc[r + 1].cos()
+        };
+
+        for c in 0..nlon {
+            let dlon_c = self.dlon_cell[c];
+            let inv_area = 1.0 / (dz_r * dlon_c);
+            let ew_div = if self.is_periodic_lon {
+                let cw = if c == 0 { nlon - 1 } else { c - 1 };
+                let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                dphi_r * 0.5 * (u0[ce] - u0[cw]) * inv_area
+            } else if c == 0 {
+                dphi_r * (u0[1] - u0[0]) * inv_area
+            } else if c + 1 == nlon {
+                dphi_r * (u0[nlon - 1] - u0[nlon - 2]) * inv_area
+            } else {
+                dphi_r * 0.5 * (u0[c + 1] - u0[c - 1]) * inv_area
+            };
+            let (flux_n, flux_s) = if is_top {
+                let a = self.ns_alpha[0];
+                let fs = dlon_c * cos_s * ((1.0 - a) * v0[c] + a * v1[c]);
+                let fn_ = if self.north_polar_boundary {
+                    0.0
+                } else {
+                    let v_ext = v0[c]
+                        + (self.lat_edges_desc[0] - self.lats_desc[0])
+                            / (self.lats_desc[0] - self.lats_desc[1])
+                            * (v0[c] - v1[c]);
+                    dlon_c * cos_n * v_ext
+                };
+                (fn_, fs)
+            } else {
+                let a = self.ns_alpha[nlat - 2];
+                let fn_ = dlon_c * cos_n * ((1.0 - a) * v1[c] + a * v0[c]);
+                let fs = if self.south_polar_boundary {
+                    0.0
+                } else {
+                    let v_ext = v0[c]
+                        + (self.lat_edges_desc[nlat] - self.lats_desc[nlat - 1])
+                            / (self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1])
+                            * (v1[c] - v0[c]);
+                    dlon_c * cos_s * v_ext
+                };
+                (fn_, fs)
+            };
+            out_asc[c] = (ew_div + (flux_n - flux_s) * inv_area) * inv_r;
+        }
+    }
+
+    #[inline(never)]
+    fn eval_lap_boundary_row_f64(
+        &self,
+        is_top: bool,
+        r0: &[f64],
+        r1: &[f64],
+        r2: &[f64],
+        inv_r2: f64,
+        out_asc: &mut [f64],
+    ) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let r = if is_top { 0 } else { nlat - 1 };
+        let is_pole = if is_top {
+            self.has_north_pole_row
+        } else {
+            self.has_south_pole_row
+        };
+        if is_pole {
+            let cos_f = if is_top {
+                self.lat_edges_desc[1].cos()
+            } else {
+                self.lat_edges_desc[r].cos()
+            };
+            let dphi = if is_top {
+                self.lats_desc[0] - self.lats_desc[1]
+            } else {
+                self.lats_desc[r - 1] - self.lats_desc[r]
+            };
+            let mut flux_sum = 0.0_f64;
+            let mut area_sum = 0.0_f64;
+            let dz_r = self.dz[r];
+            for c in 0..nlon {
+                flux_sum += (self.dlon_cell[c] * cos_f / dphi) * (r1[c] - r0[c]);
+                area_sum += dz_r * self.dlon_cell[c];
+            }
+            out_asc.fill((flux_sum / area_sum) * inv_r2);
+            return;
+        }
+
+        let dz_r = self.dz[r];
+        let dphi_r = self.dphi_band[r];
+        let inv_cos_r = if self.cos_lat[r] > 0.0 {
+            1.0 / self.cos_lat[r]
+        } else {
+            0.0
+        };
+        let cos_n = if is_top && self.north_polar_boundary {
+            0.0
+        } else {
+            self.lat_edges_desc[r].cos()
+        };
+        let cos_s = if !is_top && self.south_polar_boundary {
+            0.0
+        } else {
+            self.lat_edges_desc[r + 1].cos()
+        };
+
+        for c in 0..nlon {
+            let fc = r0[c];
+            let dlon_c = self.dlon_cell[c];
+            let area = dz_r * dlon_c;
+            let mut flux = 0.0_f64;
+            if self.is_periodic_lon {
+                let cw = if c == 0 { nlon - 1 } else { c - 1 };
+                let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c]) * (r0[ce] - fc)
+                    + ((dphi_r * inv_cos_r) / self.dlon_step[cw]) * (r0[cw] - fc);
+            } else if c > 0 && c + 1 < nlon {
+                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c]) * (r0[c + 1] - fc)
+                    + ((dphi_r * inv_cos_r) / self.dlon_step[c - 1]) * (r0[c - 1] - fc);
+            } else if c == 0 && nlon >= 3 {
+                let h1 = self.dlon_step[0];
+                let h2 = self.dlon_step[1];
+                let d2f = 2.0 * ((r0[2] - r0[1]) / h2 - (r0[1] - fc) / h1) / (h1 + h2);
+                flux += area * d2f * inv_cos_r * inv_cos_r;
+            } else if c + 1 == nlon && nlon >= 3 {
+                let h1 = self.dlon_step[nlon - 2];
+                let h2 = self.dlon_step[nlon - 3];
+                let d2f = 2.0 * ((fc - r0[nlon - 2]) / h1 - (r0[nlon - 2] - r0[nlon - 3]) / h2)
+                    / (h1 + h2);
+                flux += area * d2f * inv_cos_r * inv_cos_r;
+            }
+
+            if is_top {
+                let gs = dlon_c * cos_s / (self.lats_desc[0] - self.lats_desc[1]);
+                flux += gs * (r1[c] - fc);
+                if !self.north_polar_boundary && nlat >= 3 {
+                    let h1 = self.lats_desc[0] - self.lats_desc[1];
+                    let h2 = self.lats_desc[1] - self.lats_desc[2];
+                    let d_s = (fc - r1[c]) / h1;
+                    let d_s2 = (r1[c] - r2[c]) / h2;
+                    let d2 = 2.0 * (d_s - d_s2) / (h1 + h2);
+                    let df_n = d_s + 0.5 * (self.lat_edges_desc[0] - self.lat_edges_desc[1]) * d2;
+                    flux += dlon_c * cos_n * df_n;
+                }
+            } else {
+                let gn = dlon_c * cos_n / (self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1]);
+                flux += gn * (r1[c] - fc);
+                if !self.south_polar_boundary && nlat >= 3 {
+                    let h1 = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
+                    let h2 = self.lats_desc[nlat - 3] - self.lats_desc[nlat - 2];
+                    let d_n = (r1[c] - fc) / h1;
+                    let d_n2 = (r2[c] - r1[c]) / h2;
+                    let d2 = 2.0 * (d_n2 - d_n) / (h1 + h2);
+                    let df_s = d_n
+                        - 0.5 * (self.lat_edges_desc[nlat - 1] - self.lat_edges_desc[nlat]) * d2;
+                    flux -= dlon_c * cos_s * df_s;
+                }
+            }
+            out_asc[c] = (flux / area) * inv_r2;
+        }
+    }
+
+    fn apply_gradient_single<T: FullposFloat>(
+        &self,
+        f: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r: f64,
+        out_x: &mut [T],
+        out_y: &mut [T],
+    ) {
+        if all_valid {
+            self.apply_gradient_finite(f, inv_r, out_x, out_y);
+        } else {
+            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+            let mut gx64 = vec![0.0_f64; self.npoints];
+            let mut gy64 = vec![0.0_f64; self.npoints];
+            self.apply_gradient_masked_f64(&f64_in, mask, inv_r, &mut gx64, &mut gy64);
+            for ((ox, oy), (&gx, &gy)) in out_x
+                .iter_mut()
+                .zip(out_y.iter_mut())
+                .zip(gx64.iter().zip(gy64.iter()))
+            {
+                *ox = T::from_f64(gx);
+                *oy = T::from_f64(gy);
+            }
+        }
+    }
+
+    fn apply_gradient_finite<T: FullposFloat>(
+        &self,
+        f: &[T],
+        inv_r: f64,
+        out_x: &mut [T],
+        out_y: &mut [T],
+    ) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let strip = REGULAR_STRIP_ROWS;
+
+        run_chunks_2(
+            out_x,
+            out_y,
+            strip * nlon,
+            should_parallelize(self.npoints),
+            &|chunk_idx, gx_chunk, gy_chunk| {
+                let ur_start = chunk_idx * strip;
+                let nrows = gx_chunk.len() / nlon;
+                for dr in 0..nrows {
+                    let ur = ur_start + dr;
+                    let r = if self.lat_asc { nlat - 1 - ur } else { ur };
+                    let s = dr * nlon;
+                    let gx_row = &mut gx_chunk[s..s + nlon];
+                    let gy_row = &mut gy_chunk[s..s + nlon];
+
+                    if r == 0 || r + 1 == nlat {
+                        let is_top = r == 0;
+                        let r0 = self.load_row_asc_f64(f, r);
+                        let r1 = self.load_row_asc_f64(f, if is_top { 1 } else { nlat - 2 });
+                        let r2 = if nlat >= 3 {
+                            self.load_row_asc_f64(f, if is_top { 2 } else { nlat - 3 })
+                        } else {
+                            Vec::new()
+                        };
+                        let mut gx_asc = vec![0.0_f64; nlon];
+                        let mut gy_asc = vec![0.0_f64; nlon];
+                        self.eval_grad_boundary_row_f64(
+                            is_top,
+                            &r0,
+                            &r1,
+                            &r2,
+                            inv_r,
+                            &mut gx_asc,
+                            &mut gy_asc,
+                        );
+                        self.store_row_asc_f64(&gx_asc, gx_row);
+                        self.store_row_asc_f64(&gy_asc, gy_row);
+                        continue;
+                    }
+
+                    // Interior row `1 <= r <= nlat - 2`: zero-branch hot loop
+                    let inv_cos_r = (1.0 / self.cos_lat[r]) * inv_r;
+                    let hp = self.lats_desc[r - 1] - self.lats_desc[r];
+                    let hm = self.lats_desc[r] - self.lats_desc[r + 1];
+                    let sum = hp + hm;
+                    let wn_y = (hm / (hp * sum)) * inv_r;
+                    let ws_y = (hp / (hm * sum)) * inv_r;
+                    let rn_off = (if self.lat_asc { nlat - r } else { r - 1 }) * nlon;
+                    let rc_off = ur * nlon;
+                    let rs_off = (if self.lat_asc { nlat - 2 - r } else { r + 1 }) * nlon;
+                    let row_n = &f[rn_off..rn_off + nlon];
+                    let row_c = &f[rc_off..rc_off + nlon];
+                    let row_s = &f[rs_off..rs_off + nlon];
+
+                    for c in 0..nlon {
+                        let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                        let fc = row_c[uc].to_f64();
+                        let df_dy =
+                            wn_y * (row_n[uc].to_f64() - fc) + ws_y * (fc - row_s[uc].to_f64());
+
+                        let df_dx = if self.is_periodic_lon {
+                            let cw = if c == 0 { nlon - 1 } else { c - 1 };
+                            let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                            let uw = if self.lon_desc { nlon - 1 - cw } else { cw };
+                            let ue = if self.lon_desc { nlon - 1 - ce } else { ce };
+                            Self::lagrange3_deriv(
+                                row_c[ue].to_f64(),
+                                fc,
+                                row_c[uw].to_f64(),
+                                self.dlon_step[c],
+                                self.dlon_step[cw],
+                            ) * inv_cos_r
+                        } else if c == 0 {
+                            let u1 = if self.lon_desc { nlon - 2 } else { 1 };
+                            let h1 = self.dlon_step[0];
+                            if nlon >= 3 {
+                                let u2 = if self.lon_desc { nlon - 3 } else { 2 };
+                                Self::lagrange3_left(
+                                    fc,
+                                    row_c[u1].to_f64(),
+                                    row_c[u2].to_f64(),
+                                    h1,
+                                    self.lons_asc[2] - self.lons_asc[0],
+                                ) * inv_cos_r
+                            } else {
+                                ((row_c[u1].to_f64() - fc) / h1) * inv_cos_r
+                            }
+                        } else if c + 1 == nlon {
+                            let u1 = if self.lon_desc { 1 } else { nlon - 2 };
+                            let h1 = self.dlon_step[nlon - 2];
+                            if nlon >= 3 {
+                                let u2 = if self.lon_desc { 2 } else { nlon - 3 };
+                                -Self::lagrange3_left(
+                                    fc,
+                                    row_c[u1].to_f64(),
+                                    row_c[u2].to_f64(),
+                                    h1,
+                                    self.lons_asc[nlon - 1] - self.lons_asc[nlon - 3],
+                                ) * inv_cos_r
+                            } else {
+                                ((fc - row_c[u1].to_f64()) / h1) * inv_cos_r
+                            }
+                        } else {
+                            let uw = if self.lon_desc { nlon - c } else { c - 1 };
+                            let ue = if self.lon_desc { nlon - 2 - c } else { c + 1 };
+                            Self::lagrange3_deriv(
+                                row_c[ue].to_f64(),
+                                fc,
+                                row_c[uw].to_f64(),
+                                self.dlon_step[c],
+                                self.dlon_step[c - 1],
+                            ) * inv_cos_r
+                        };
+
+                        gx_row[uc] = T::from_f64(df_dx);
+                        gy_row[uc] = T::from_f64(df_dy);
+                    }
+                }
+            },
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_gradient_masked_f64(
+        &self,
+        f: &[f64],
+        mask: Option<&[bool]>,
+        inv_r: f64,
+        out_x: &mut [f64],
+        out_y: &mut [f64],
+    ) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let strip = REGULAR_STRIP_ROWS;
+
+        run_chunks_2(
+            out_x,
+            out_y,
+            strip * nlon,
+            should_parallelize(self.npoints),
+            &|chunk_idx, gx_chunk, gy_chunk| {
+                let ur_start = chunk_idx * strip;
+                let nrows = gx_chunk.len() / nlon;
+                for dr in 0..nrows {
+                    let ur = ur_start + dr;
+                    let r = if self.lat_asc { nlat - 1 - ur } else { ur };
+                    let s = dr * nlon;
+                    let gx_row = &mut gx_chunk[s..s + nlon];
+                    let gy_row = &mut gy_chunk[s..s + nlon];
+
+                    let is_np = r == 0 && self.has_north_pole_row;
+                    let is_sp = r == nlat - 1 && self.has_south_pole_row;
+                    let cos_r = self.cos_lat[r];
+                    let inv_cos_r = if cos_r > 0.0 { 1.0 / cos_r } else { 0.0 };
+
+                    for c in 0..nlon {
+                        let idx = self.user_idx(r, c);
+                        let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                        if !point_valid_scalar(f, mask, idx) {
+                            gx_row[uc] = f64::NAN;
+                            gy_row[uc] = f64::NAN;
+                            continue;
+                        }
+                        let fc = f[idx];
+
+                        let df_dx = if is_np {
+                            if self.is_periodic_lon {
+                                let dphi = HALF_PI - self.lats_desc[1];
+                                match (
+                                    self.sample_shifted_masked(f, mask, 1, &self.plus90_lon, c),
+                                    self.sample_shifted_masked(f, mask, 1, &self.minus90_lon, c),
+                                ) {
+                                    (Some(fp), Some(fm)) => (fp - fm) / (2.0 * dphi),
+                                    (Some(fp), None) => (fp - fc) / dphi,
+                                    (None, Some(fm)) => (fc - fm) / dphi,
+                                    (None, None) => f64::NAN,
+                                }
+                            } else {
+                                f64::NAN
+                            }
+                        } else if is_sp {
+                            if self.is_periodic_lon {
+                                let dphi = self.lats_desc[nlat - 2] + HALF_PI;
+                                match (
+                                    self.sample_shifted_masked(
+                                        f,
+                                        mask,
+                                        nlat - 2,
+                                        &self.plus90_lon,
+                                        c,
+                                    ),
+                                    self.sample_shifted_masked(
+                                        f,
+                                        mask,
+                                        nlat - 2,
+                                        &self.minus90_lon,
+                                        c,
+                                    ),
+                                ) {
+                                    (Some(fp), Some(fm)) => (fp - fm) / (2.0 * dphi),
+                                    (Some(fp), None) => (fp - fc) / dphi,
+                                    (None, Some(fm)) => (fc - fm) / dphi,
+                                    (None, None) => f64::NAN,
+                                }
+                            } else {
+                                f64::NAN
+                            }
+                        } else if self.is_periodic_lon {
+                            let c_w = if c == 0 { nlon - 1 } else { c - 1 };
+                            let c_e = if c + 1 == nlon { 0 } else { c + 1 };
+                            let hp = self.dlon_step[c];
+                            let hm = self.dlon_step[c_w];
+                            let ie = self.user_idx(r, c_e);
+                            let iw = self.user_idx(r, c_w);
+                            let ve = point_valid_scalar(f, mask, ie).then(|| f[ie]);
+                            let vw = point_valid_scalar(f, mask, iw).then(|| f[iw]);
+                            match (ve, vw) {
+                                (Some(fe), Some(fw)) => {
+                                    Self::lagrange3_deriv(fe, fc, fw, hp, hm) * inv_cos_r
+                                }
+                                (Some(fe), None) => ((fe - fc) / hp) * inv_cos_r,
+                                (None, Some(fw)) => ((fc - fw) / hm) * inv_cos_r,
+                                (None, None) => f64::NAN,
+                            }
+                        } else if c == 0 {
+                            let i1 = self.user_idx(r, 1);
+                            let h1 = self.dlon_step[0];
+                            if point_valid_scalar(f, mask, i1) {
+                                if nlon >= 3 && point_valid_scalar(f, mask, self.user_idx(r, 2)) {
+                                    let i2 = self.user_idx(r, 2);
+                                    let h2 = self.lons_asc[2] - self.lons_asc[0];
+                                    Self::lagrange3_left(fc, f[i1], f[i2], h1, h2) * inv_cos_r
+                                } else {
+                                    ((f[i1] - fc) / h1) * inv_cos_r
+                                }
+                            } else {
+                                f64::NAN
+                            }
+                        } else if c + 1 == nlon {
+                            let i1 = self.user_idx(r, nlon - 2);
+                            let h1 = self.dlon_step[nlon - 2];
+                            if point_valid_scalar(f, mask, i1) {
+                                if nlon >= 3
+                                    && point_valid_scalar(f, mask, self.user_idx(r, nlon - 3))
+                                {
+                                    let i2 = self.user_idx(r, nlon - 3);
+                                    let h2 = self.lons_asc[nlon - 1] - self.lons_asc[nlon - 3];
+                                    -Self::lagrange3_left(fc, f[i1], f[i2], h1, h2) * inv_cos_r
+                                } else {
+                                    ((fc - f[i1]) / h1) * inv_cos_r
+                                }
+                            } else {
+                                f64::NAN
+                            }
+                        } else {
+                            let ie = self.user_idx(r, c + 1);
+                            let iw = self.user_idx(r, c - 1);
+                            let hp = self.dlon_step[c];
+                            let hm = self.dlon_step[c - 1];
+                            let ve = point_valid_scalar(f, mask, ie).then(|| f[ie]);
+                            let vw = point_valid_scalar(f, mask, iw).then(|| f[iw]);
+                            match (ve, vw) {
+                                (Some(fe), Some(fw)) => {
+                                    Self::lagrange3_deriv(fe, fc, fw, hp, hm) * inv_cos_r
+                                }
+                                (Some(fe), None) => ((fe - fc) / hp) * inv_cos_r,
+                                (None, Some(fw)) => ((fc - fw) / hm) * inv_cos_r,
+                                (None, None) => f64::NAN,
+                            }
+                        };
+
+                        let df_dy = if is_np {
+                            if self.is_periodic_lon {
+                                let dphi = HALF_PI - self.lats_desc[1];
+                                let i_s = self.user_idx(1, c);
+                                let vn = self.sample_shifted_masked(f, mask, 1, &self.opp_lon, c);
+                                let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s]);
+                                match (vn, vs) {
+                                    (Some(fn_), Some(fs)) => (fn_ - fs) / (2.0 * dphi),
+                                    (Some(fn_), None) => (fn_ - fc) / dphi,
+                                    (None, Some(fs)) => (fc - fs) / dphi,
+                                    (None, None) => f64::NAN,
+                                }
+                            } else {
+                                let i_s = self.user_idx(1, c);
+                                if point_valid_scalar(f, mask, i_s) {
+                                    (fc - f[i_s]) / (self.lats_desc[0] - self.lats_desc[1])
+                                } else {
+                                    f64::NAN
+                                }
+                            }
+                        } else if is_sp {
+                            if self.is_periodic_lon {
+                                let dphi = self.lats_desc[nlat - 2] + HALF_PI;
+                                let i_n = self.user_idx(nlat - 2, c);
+                                let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n]);
+                                let vs =
+                                    self.sample_shifted_masked(f, mask, nlat - 2, &self.opp_lon, c);
+                                match (vn, vs) {
+                                    (Some(fn_), Some(fs)) => (fn_ - fs) / (2.0 * dphi),
+                                    (Some(fn_), None) => (fn_ - fc) / dphi,
+                                    (None, Some(fs)) => (fc - fs) / dphi,
+                                    (None, None) => f64::NAN,
+                                }
+                            } else {
+                                let i_n = self.user_idx(nlat - 2, c);
+                                if point_valid_scalar(f, mask, i_n) {
+                                    (f[i_n] - fc)
+                                        / (self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1])
+                                } else {
+                                    f64::NAN
+                                }
+                            }
+                        } else if r == 0 {
+                            let i_s = self.user_idx(1, c);
+                            let hm = self.lats_desc[0] - self.lats_desc[1];
+                            if self.north_polar_boundary && self.is_periodic_lon {
+                                let hp = 2.0 * (HALF_PI - self.lats_desc[0]);
+                                let vn = self.sample_shifted_masked(f, mask, 0, &self.opp_lon, c);
+                                let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s]);
+                                match (vn, vs) {
+                                    (Some(fn_), Some(fs)) => {
+                                        Self::lagrange3_deriv(fn_, fc, fs, hp, hm)
+                                    }
+                                    (Some(fn_), None) => (fn_ - fc) / hp,
+                                    (None, Some(fs)) => (fc - fs) / hm,
+                                    (None, None) => f64::NAN,
+                                }
+                            } else if point_valid_scalar(f, mask, i_s) {
+                                if nlat >= 3 && point_valid_scalar(f, mask, self.user_idx(2, c)) {
+                                    let i_s2 = self.user_idx(2, c);
+                                    let h2 = self.lats_desc[0] - self.lats_desc[2];
+                                    -Self::lagrange3_left(fc, f[i_s], f[i_s2], hm, h2)
+                                } else {
+                                    (fc - f[i_s]) / hm
+                                }
+                            } else {
+                                f64::NAN
+                            }
+                        } else if r + 1 == nlat {
+                            let i_n = self.user_idx(nlat - 2, c);
+                            let hp = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
+                            if self.south_polar_boundary && self.is_periodic_lon {
+                                let hm = 2.0 * (HALF_PI + self.lats_desc[nlat - 1]);
+                                let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n]);
+                                let vs =
+                                    self.sample_shifted_masked(f, mask, nlat - 1, &self.opp_lon, c);
+                                match (vn, vs) {
+                                    (Some(fn_), Some(fs)) => {
+                                        Self::lagrange3_deriv(fn_, fc, fs, hp, hm)
+                                    }
+                                    (Some(fn_), None) => (fn_ - fc) / hp,
+                                    (None, Some(fs)) => (fc - fs) / hm,
+                                    (None, None) => f64::NAN,
+                                }
+                            } else if point_valid_scalar(f, mask, i_n) {
+                                if nlat >= 3
+                                    && point_valid_scalar(f, mask, self.user_idx(nlat - 3, c))
+                                {
+                                    let i_n2 = self.user_idx(nlat - 3, c);
+                                    let h2 = self.lats_desc[nlat - 3] - self.lats_desc[nlat - 1];
+                                    Self::lagrange3_left(fc, f[i_n], f[i_n2], hp, h2)
+                                } else {
+                                    (f[i_n] - fc) / hp
+                                }
+                            } else {
+                                f64::NAN
+                            }
+                        } else {
+                            let i_n = self.user_idx(r - 1, c);
+                            let i_s = self.user_idx(r + 1, c);
+                            let hp = self.lats_desc[r - 1] - self.lats_desc[r];
+                            let hm = self.lats_desc[r] - self.lats_desc[r + 1];
+                            let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n]);
+                            let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s]);
+                            match (vn, vs) {
+                                (Some(fn_), Some(fs)) => Self::lagrange3_deriv(fn_, fc, fs, hp, hm),
+                                (Some(fn_), None) => (fn_ - fc) / hp,
+                                (None, Some(fs)) => (fc - fs) / hm,
+                                (None, None) => f64::NAN,
+                            }
+                        };
+
+                        gx_row[uc] = df_dx * inv_r;
+                        gy_row[uc] = df_dy * inv_r;
+                    }
+                }
+            },
+        );
+    }
+
+    /// Unified conservative spherical FVM divergence (`curl_mode = false`: `div(u, v)`) and
+    /// curl (`curl_mode = true`: `curl(u, v) = div(v, -u)`).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_div_or_curl_single<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [T],
+    ) {
+        if all_valid {
+            self.apply_div_or_curl_finite(u, v, inv_r, curl_mode, out);
+        } else {
+            let u64: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+            let v64: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
+            let mut out64 = vec![0.0_f64; self.npoints];
+            self.apply_div_or_curl_masked_f64(&u64, &v64, mask, inv_r, curl_mode, &mut out64);
+            for (o, &val) in out.iter_mut().zip(out64.iter()) {
+                *o = T::from_f64(val);
+            }
+        }
+    }
+
+    fn apply_div_or_curl_finite<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [T],
+    ) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let strip = REGULAR_STRIP_ROWS;
+
+        run_chunks_1(
+            out,
+            strip * nlon,
+            should_parallelize(self.npoints),
+            &|chunk_idx, out_chunk| {
+                let ur_start = chunk_idx * strip;
+                let nrows = out_chunk.len() / nlon;
+                for dr in 0..nrows {
+                    let ur = ur_start + dr;
+                    let r = if self.lat_asc { nlat - 1 - ur } else { ur };
+                    let s = dr * nlon;
+                    let out_row = &mut out_chunk[s..s + nlon];
+
+                    if r == 0 || r + 1 == nlat {
+                        let is_top = r == 0;
+                        let r1_idx = if is_top { 1 } else { nlat - 2 };
+                        let (u0, v0, v1) = if curl_mode {
+                            let u0 = self.load_row_asc_f64(v, r);
+                            let mut v0 = self.load_row_asc_f64(u, r);
+                            let mut v1 = self.load_row_asc_f64(u, r1_idx);
+                            for x in &mut v0 {
+                                *x = -*x;
+                            }
+                            for x in &mut v1 {
+                                *x = -*x;
+                            }
+                            (u0, v0, v1)
+                        } else {
+                            (
+                                self.load_row_asc_f64(u, r),
+                                self.load_row_asc_f64(v, r),
+                                self.load_row_asc_f64(v, r1_idx),
+                            )
+                        };
+                        let mut out_asc = vec![0.0_f64; nlon];
+                        self.eval_div_boundary_row_f64(is_top, &u0, &v0, &v1, inv_r, &mut out_asc);
+                        self.store_row_asc_f64(&out_asc, out_row);
+                        continue;
+                    }
+
+                    // Interior row `1 <= r <= nlat - 2`
+                    let dz_r = self.dz[r];
+                    let dphi_r = self.dphi_band[r];
+                    let cos_n = self.lat_edges_desc[r].cos();
+                    let cos_s = self.lat_edges_desc[r + 1].cos();
+                    let an = self.ns_alpha[r - 1];
+                    let a_s = self.ns_alpha[r];
+                    let rn_off = (if self.lat_asc { nlat - r } else { r - 1 }) * nlon;
+                    let rc_off = ur * nlon;
+                    let rs_off = (if self.lat_asc { nlat - 2 - r } else { r + 1 }) * nlon;
+
+                    let (u_row, vn_row, vc_row, vs_row, sign_v) = if curl_mode {
+                        (
+                            &v[rc_off..rc_off + nlon],
+                            &u[rn_off..rn_off + nlon],
+                            &u[rc_off..rc_off + nlon],
+                            &u[rs_off..rs_off + nlon],
+                            -1.0_f64,
+                        )
+                    } else {
+                        (
+                            &u[rc_off..rc_off + nlon],
+                            &v[rn_off..rn_off + nlon],
+                            &v[rc_off..rc_off + nlon],
+                            &v[rs_off..rs_off + nlon],
+                            1.0_f64,
+                        )
+                    };
+
+                    for c in 0..nlon {
+                        let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                        let dlon_c = self.dlon_cell[c];
+                        let inv_area = 1.0 / (dz_r * dlon_c);
+                        let ew_div = if self.is_periodic_lon {
+                            let cw = if c == 0 { nlon - 1 } else { c - 1 };
+                            let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                            let uw = if self.lon_desc { nlon - 1 - cw } else { cw };
+                            let ue = if self.lon_desc { nlon - 1 - ce } else { ce };
+                            dphi_r * 0.5 * (u_row[ue].to_f64() - u_row[uw].to_f64()) * inv_area
+                        } else if c == 0 {
+                            let u1 = if self.lon_desc { nlon - 2 } else { 1 };
+                            dphi_r * (u_row[u1].to_f64() - u_row[uc].to_f64()) * inv_area
+                        } else if c + 1 == nlon {
+                            let u1 = if self.lon_desc { 1 } else { nlon - 2 };
+                            dphi_r * (u_row[uc].to_f64() - u_row[u1].to_f64()) * inv_area
+                        } else {
+                            let uw = if self.lon_desc { nlon - c } else { c - 1 };
+                            let ue = if self.lon_desc { nlon - 2 - c } else { c + 1 };
+                            dphi_r * 0.5 * (u_row[ue].to_f64() - u_row[uw].to_f64()) * inv_area
+                        };
+                        let vn = sign_v * vn_row[uc].to_f64();
+                        let vc = sign_v * vc_row[uc].to_f64();
+                        let vs = sign_v * vs_row[uc].to_f64();
+                        let ns_div = (cos_n * ((1.0 - an) * vn + an * vc)
+                            - cos_s * ((1.0 - a_s) * vc + a_s * vs))
+                            / dz_r;
+                        out_row[uc] = T::from_f64((ew_div + ns_div) * inv_r);
+                    }
+                }
+            },
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_div_or_curl_masked_f64(
+        &self,
+        u: &[f64],
+        v: &[f64],
+        mask: Option<&[bool]>,
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [f64],
+    ) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+
+        #[inline]
+        fn eff_uv(u: &[f64], v: &[f64], idx: usize, curl_mode: bool) -> (f64, f64) {
+            if curl_mode {
+                (v[idx], -u[idx])
+            } else {
+                (u[idx], v[idx])
+            }
+        }
+
+        let np_val = if self.has_north_pole_row {
+            let cos_s = self.lat_edges_desc[1].cos();
+            let alpha = self.ns_alpha[0];
+            let mut flux_sum = 0.0_f64;
+            let mut area_sum = 0.0_f64;
+            let dz0 = self.dz[0];
+            for c in 0..nlon {
+                let i0 = self.user_idx(0, c);
+                let i1 = self.user_idx(1, c);
+                if point_valid_vec(u, v, mask, i0) && point_valid_vec(u, v, mask, i1) {
+                    let (_, v0) = eff_uv(u, v, i0, curl_mode);
+                    let (_, v1) = eff_uv(u, v, i1, curl_mode);
+                    flux_sum -= self.dlon_cell[c] * cos_s * ((1.0 - alpha) * v0 + alpha * v1);
+                    area_sum += dz0 * self.dlon_cell[c];
+                }
+            }
+            if area_sum > 0.0 {
+                (flux_sum / area_sum) * inv_r
+            } else {
+                f64::NAN
+            }
+        } else {
+            0.0
+        };
+
+        let sp_val = if self.has_south_pole_row {
+            let r = nlat - 1;
+            let cos_n = self.lat_edges_desc[r].cos();
+            let alpha = self.ns_alpha[r - 1];
+            let mut flux_sum = 0.0_f64;
+            let mut area_sum = 0.0_f64;
+            let dz_r = self.dz[r];
+            for c in 0..nlon {
+                let in_ = self.user_idx(r - 1, c);
+                let is_ = self.user_idx(r, c);
+                if point_valid_vec(u, v, mask, in_) && point_valid_vec(u, v, mask, is_) {
+                    let (_, vn) = eff_uv(u, v, in_, curl_mode);
+                    let (_, vs) = eff_uv(u, v, is_, curl_mode);
+                    flux_sum += self.dlon_cell[c] * cos_n * ((1.0 - alpha) * vn + alpha * vs);
+                    area_sum += dz_r * self.dlon_cell[c];
+                }
+            }
+            if area_sum > 0.0 {
+                (flux_sum / area_sum) * inv_r
+            } else {
+                f64::NAN
+            }
+        } else {
+            0.0
+        };
+
+        let strip = REGULAR_STRIP_ROWS;
+        run_chunks_1(
+            out,
+            strip * nlon,
+            should_parallelize(self.npoints),
+            &|chunk_idx, out_chunk| {
+                let ur_start = chunk_idx * strip;
+                let nrows = out_chunk.len() / nlon;
+                for dr in 0..nrows {
+                    let ur = ur_start + dr;
+                    let r = if self.lat_asc { nlat - 1 - ur } else { ur };
+                    let s = dr * nlon;
+                    let out_row = &mut out_chunk[s..s + nlon];
+
+                    if r == 0 && self.has_north_pole_row {
+                        for c in 0..nlon {
+                            let idx = self.user_idx(0, c);
+                            let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                            out_row[uc] = if !point_valid_vec(u, v, mask, idx) {
+                                f64::NAN
+                            } else {
+                                np_val
+                            };
+                        }
+                        continue;
+                    }
+                    if r == nlat - 1 && self.has_south_pole_row {
+                        for c in 0..nlon {
+                            let idx = self.user_idx(r, c);
+                            let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                            out_row[uc] = if !point_valid_vec(u, v, mask, idx) {
+                                f64::NAN
+                            } else {
+                                sp_val
+                            };
+                        }
+                        continue;
+                    }
+
+                    let dz_r = self.dz[r];
+                    let dphi_r = self.dphi_band[r];
+                    let cos_n = if r == 0 && self.north_polar_boundary {
+                        0.0
+                    } else {
+                        self.lat_edges_desc[r].cos()
+                    };
+                    let cos_s = if r + 1 == nlat && self.south_polar_boundary {
+                        0.0
+                    } else {
+                        self.lat_edges_desc[r + 1].cos()
+                    };
+                    let cos_c = self.cos_lat[r];
+                    let sin_c = self.lats_desc[r].sin();
+
+                    for c in 0..nlon {
+                        let idx = self.user_idx(r, c);
+                        let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                        if !point_valid_vec(u, v, mask, idx) {
+                            out_row[uc] = f64::NAN;
+                            continue;
+                        }
+                        let (u_c, v_c) = eff_uv(u, v, idx, curl_mode);
+                        let dlon_c = self.dlon_cell[c];
+                        let inv_area = 1.0 / (dz_r * dlon_c);
+                        let mut valid_axes = 0_u8;
+
+                        let ie = if self.is_periodic_lon {
+                            Some(self.user_idx(r, if c + 1 == nlon { 0 } else { c + 1 }))
+                        } else {
+                            (c + 1 < nlon).then(|| self.user_idx(r, c + 1))
+                        };
+                        let iw = if self.is_periodic_lon {
+                            Some(self.user_idx(r, if c == 0 { nlon - 1 } else { c - 1 }))
+                        } else {
+                            (c > 0).then(|| self.user_idx(r, c - 1))
+                        };
+                        let ve = ie.and_then(|i| {
+                            point_valid_vec(u, v, mask, i).then(|| eff_uv(u, v, i, curl_mode).0)
+                        });
+                        let vw = iw.and_then(|i| {
+                            point_valid_vec(u, v, mask, i).then(|| eff_uv(u, v, i, curl_mode).0)
+                        });
+                        let ew_div = match (ve, vw) {
+                            (Some(ue), Some(uw)) => {
+                                valid_axes += 1;
+                                dphi_r * 0.5 * (ue - uw) * inv_area
+                            }
+                            (Some(ue), None) => {
+                                valid_axes += 1;
+                                dphi_r * (ue - u_c) * inv_area
+                            }
+                            (None, Some(uw)) => {
+                                valid_axes += 1;
+                                dphi_r * (u_c - uw) * inv_area
+                            }
+                            (None, None) => 0.0,
+                        };
+
+                        let vn_opt = (r > 0).then(|| self.user_idx(r - 1, c)).and_then(|i| {
+                            point_valid_vec(u, v, mask, i).then(|| eff_uv(u, v, i, curl_mode).1)
+                        });
+                        let vs_opt =
+                            (r + 1 < nlat)
+                                .then(|| self.user_idx(r + 1, c))
+                                .and_then(|i| {
+                                    point_valid_vec(u, v, mask, i)
+                                        .then(|| eff_uv(u, v, i, curl_mode).1)
+                                });
+                        let has_north_pole_cap = r == 0 && self.north_polar_boundary;
+                        let has_south_pole_cap = r + 1 == nlat && self.south_polar_boundary;
+
+                        let ns_div = match (vn_opt, vs_opt) {
+                            (Some(vn), Some(vs)) => {
+                                valid_axes += 1;
+                                let an = self.ns_alpha[r - 1];
+                                let a_s = self.ns_alpha[r];
+                                let fn_ = dlon_c * cos_n * ((1.0 - an) * vn + an * v_c);
+                                let fs_ = dlon_c * cos_s * ((1.0 - a_s) * v_c + a_s * vs);
+                                (fn_ - fs_) * inv_area
+                            }
+                            (None, Some(vs)) if has_north_pole_cap => {
+                                valid_axes += 1;
+                                let a_s = self.ns_alpha[r];
+                                let fs_ = dlon_c * cos_s * ((1.0 - a_s) * v_c + a_s * vs);
+                                (-fs_) * inv_area
+                            }
+                            (Some(vn), None) if has_south_pole_cap => {
+                                valid_axes += 1;
+                                let an = self.ns_alpha[r - 1];
+                                let fn_ = dlon_c * cos_n * ((1.0 - an) * vn + an * v_c);
+                                fn_ * inv_area
+                            }
+                            (Some(vn), None) => {
+                                valid_axes += 1;
+                                let an = self.ns_alpha[r - 1];
+                                let v_face = (1.0 - an) * vn + an * v_c;
+                                let dz_half = (self.lat_edges_desc[r].sin() - sin_c).max(1.0e-15);
+                                (cos_n * v_face - cos_c * v_c) / dz_half
+                            }
+                            (None, Some(vs)) => {
+                                valid_axes += 1;
+                                let a_s = self.ns_alpha[r];
+                                let v_face = (1.0 - a_s) * v_c + a_s * vs;
+                                let dz_half =
+                                    (sin_c - self.lat_edges_desc[r + 1].sin()).max(1.0e-15);
+                                (cos_c * v_c - cos_s * v_face) / dz_half
+                            }
+                            (None, None) => 0.0,
+                        };
+
+                        out_row[uc] = if valid_axes == 0 {
+                            f64::NAN
+                        } else {
+                            (ew_div + ns_div) * inv_r
+                        };
+                    }
+                }
+            },
+        );
+    }
+
+    /// Compact 5-point conservative spherical FVM Laplacian.
+    fn apply_laplacian_single<T: FullposFloat>(
+        &self,
+        f: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r2: f64,
+        out: &mut [T],
+    ) {
+        if all_valid {
+            self.apply_laplacian_finite(f, inv_r2, out);
+        } else {
+            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+            let mut out64 = vec![0.0_f64; self.npoints];
+            self.apply_laplacian_masked_f64(&f64_in, mask, inv_r2, &mut out64);
+            for (o, &val) in out.iter_mut().zip(out64.iter()) {
+                *o = T::from_f64(val);
+            }
+        }
+    }
+
+    fn apply_laplacian_finite<T: FullposFloat>(&self, f: &[T], inv_r2: f64, out: &mut [T]) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let strip = REGULAR_STRIP_ROWS;
+
+        run_chunks_1(
+            out,
+            strip * nlon,
+            should_parallelize(self.npoints),
+            &|chunk_idx, out_chunk| {
+                let ur_start = chunk_idx * strip;
+                let nrows = out_chunk.len() / nlon;
+                for dr in 0..nrows {
+                    let ur = ur_start + dr;
+                    let r = if self.lat_asc { nlat - 1 - ur } else { ur };
+                    let s = dr * nlon;
+                    let out_row = &mut out_chunk[s..s + nlon];
+
+                    if r == 0 || r + 1 == nlat {
+                        let is_top = r == 0;
+                        let r0 = self.load_row_asc_f64(f, r);
+                        let r1 = self.load_row_asc_f64(f, if is_top { 1 } else { nlat - 2 });
+                        let r2 = if nlat >= 3 {
+                            self.load_row_asc_f64(f, if is_top { 2 } else { nlat - 3 })
+                        } else {
+                            Vec::new()
+                        };
+                        let mut out_asc = vec![0.0_f64; nlon];
+                        self.eval_lap_boundary_row_f64(is_top, &r0, &r1, &r2, inv_r2, &mut out_asc);
+                        self.store_row_asc_f64(&out_asc, out_row);
+                        continue;
+                    }
+
+                    // Interior row `1 <= r <= nlat - 2`
+                    let dz_r = self.dz[r];
+                    let inv_dz_r = 1.0 / dz_r;
+                    let dphi_inv_cos = self.dphi_band[r] / self.cos_lat[r];
+                    let gn_base =
+                        self.lat_edges_desc[r].cos() / (self.lats_desc[r - 1] - self.lats_desc[r]);
+                    let gs_base = self.lat_edges_desc[r + 1].cos()
+                        / (self.lats_desc[r] - self.lats_desc[r + 1]);
+                    let rn_off = (if self.lat_asc { nlat - r } else { r - 1 }) * nlon;
+                    let rc_off = ur * nlon;
+                    let rs_off = (if self.lat_asc { nlat - 2 - r } else { r + 1 }) * nlon;
+                    let row_n = &f[rn_off..rn_off + nlon];
+                    let row_c = &f[rc_off..rc_off + nlon];
+                    let row_s = &f[rs_off..rs_off + nlon];
+
+                    for c in 0..nlon {
+                        let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                        let fc = row_c[uc].to_f64();
+                        let dlon_c = self.dlon_cell[c];
+                        let ns_lap = (gn_base * (row_n[uc].to_f64() - fc)
+                            + gs_base * (row_s[uc].to_f64() - fc))
+                            * inv_dz_r;
+
+                        let ew_lap = if self.is_periodic_lon {
+                            let cw = if c == 0 { nlon - 1 } else { c - 1 };
+                            let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                            let uw = if self.lon_desc { nlon - 1 - cw } else { cw };
+                            let ue = if self.lon_desc { nlon - 1 - ce } else { ce };
+                            (dphi_inv_cos / (dz_r * dlon_c))
+                                * ((row_c[ue].to_f64() - fc) / self.dlon_step[c]
+                                    + (row_c[uw].to_f64() - fc) / self.dlon_step[cw])
+                        } else if c > 0 && c + 1 < nlon {
+                            let uw = if self.lon_desc { nlon - c } else { c - 1 };
+                            let ue = if self.lon_desc { nlon - 2 - c } else { c + 1 };
+                            (dphi_inv_cos / (dz_r * dlon_c))
+                                * ((row_c[ue].to_f64() - fc) / self.dlon_step[c]
+                                    + (row_c[uw].to_f64() - fc) / self.dlon_step[c - 1])
+                        } else if c == 0 && nlon >= 3 {
+                            let u1 = if self.lon_desc { nlon - 2 } else { 1 };
+                            let u2 = if self.lon_desc { nlon - 3 } else { 2 };
+                            let h1 = self.dlon_step[0];
+                            let h2 = self.dlon_step[1];
+                            let inv_c2 = 1.0 / (self.cos_lat[r] * self.cos_lat[r]);
+                            2.0 * ((row_c[u2].to_f64() - row_c[u1].to_f64()) / h2
+                                - (row_c[u1].to_f64() - fc) / h1)
+                                / (h1 + h2)
+                                * inv_c2
+                        } else if c + 1 == nlon && nlon >= 3 {
+                            let u1 = if self.lon_desc { 1 } else { nlon - 2 };
+                            let u2 = if self.lon_desc { 2 } else { nlon - 3 };
+                            let h1 = self.dlon_step[nlon - 2];
+                            let h2 = self.dlon_step[nlon - 3];
+                            let inv_c2 = 1.0 / (self.cos_lat[r] * self.cos_lat[r]);
+                            2.0 * ((fc - row_c[u1].to_f64()) / h1
+                                - (row_c[u1].to_f64() - row_c[u2].to_f64()) / h2)
+                                / (h1 + h2)
+                                * inv_c2
+                        } else {
+                            0.0
+                        };
+
+                        out_row[uc] = T::from_f64((ew_lap + ns_lap) * inv_r2);
+                    }
+                }
+            },
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_laplacian_masked_f64(
+        &self,
+        f: &[f64],
+        mask: Option<&[bool]>,
+        inv_r2: f64,
+        out: &mut [f64],
+    ) {
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+
+        let np_val = if self.has_north_pole_row {
+            let cos_s = self.lat_edges_desc[1].cos();
+            let dphi = self.lats_desc[0] - self.lats_desc[1];
+            let mut flux_sum = 0.0_f64;
+            let mut area_sum = 0.0_f64;
+            let dz0 = self.dz[0];
+            for c in 0..nlon {
+                let i0 = self.user_idx(0, c);
+                let i1 = self.user_idx(1, c);
+                if point_valid_scalar(f, mask, i0) && point_valid_scalar(f, mask, i1) {
+                    flux_sum += (self.dlon_cell[c] * cos_s / dphi) * (f[i1] - f[i0]);
+                    area_sum += dz0 * self.dlon_cell[c];
+                }
+            }
+            if area_sum > 0.0 {
+                (flux_sum / area_sum) * inv_r2
+            } else {
+                f64::NAN
+            }
+        } else {
+            0.0
+        };
+
+        let sp_val = if self.has_south_pole_row {
+            let r = nlat - 1;
+            let cos_n = self.lat_edges_desc[r].cos();
+            let dphi = self.lats_desc[r - 1] - self.lats_desc[r];
+            let mut flux_sum = 0.0_f64;
+            let mut area_sum = 0.0_f64;
+            let dz_r = self.dz[r];
+            for c in 0..nlon {
+                let in_ = self.user_idx(r - 1, c);
+                let is_ = self.user_idx(r, c);
+                if point_valid_scalar(f, mask, in_) && point_valid_scalar(f, mask, is_) {
+                    flux_sum += (self.dlon_cell[c] * cos_n / dphi) * (f[in_] - f[is_]);
+                    area_sum += dz_r * self.dlon_cell[c];
+                }
+            }
+            if area_sum > 0.0 {
+                (flux_sum / area_sum) * inv_r2
+            } else {
+                f64::NAN
+            }
+        } else {
+            0.0
+        };
+
+        let strip = REGULAR_STRIP_ROWS;
+        run_chunks_1(
+            out,
+            strip * nlon,
+            should_parallelize(self.npoints),
+            &|chunk_idx, out_chunk| {
+                let ur_start = chunk_idx * strip;
+                let nrows = out_chunk.len() / nlon;
+                for dr in 0..nrows {
+                    let ur = ur_start + dr;
+                    let r = if self.lat_asc { nlat - 1 - ur } else { ur };
+                    let s = dr * nlon;
+                    let out_row = &mut out_chunk[s..s + nlon];
+
+                    if r == 0 && self.has_north_pole_row {
+                        for c in 0..nlon {
+                            let idx = self.user_idx(0, c);
+                            let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                            out_row[uc] = if !point_valid_scalar(f, mask, idx) {
+                                f64::NAN
+                            } else {
+                                np_val
+                            };
+                        }
+                        continue;
+                    }
+                    if r == nlat - 1 && self.has_south_pole_row {
+                        for c in 0..nlon {
+                            let idx = self.user_idx(r, c);
+                            let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                            out_row[uc] = if !point_valid_scalar(f, mask, idx) {
+                                f64::NAN
+                            } else {
+                                sp_val
+                            };
+                        }
+                        continue;
+                    }
+
+                    let dz_r = self.dz[r];
+                    let dphi_r = self.dphi_band[r];
+                    let inv_cos_r = if self.cos_lat[r] > 0.0 {
+                        1.0 / self.cos_lat[r]
+                    } else {
+                        0.0
+                    };
+                    let cos_n = if r == 0 && self.north_polar_boundary {
+                        0.0
+                    } else {
+                        self.lat_edges_desc[r].cos()
+                    };
+                    let cos_s = if r + 1 == nlat && self.south_polar_boundary {
+                        0.0
+                    } else {
+                        self.lat_edges_desc[r + 1].cos()
+                    };
+
+                    for c in 0..nlon {
+                        let idx = self.user_idx(r, c);
+                        let uc = if self.lon_desc { nlon - 1 - c } else { c };
+                        if !point_valid_scalar(f, mask, idx) {
+                            out_row[uc] = f64::NAN;
+                            continue;
+                        }
+                        let fc = f[idx];
+                        let dlon_c = self.dlon_cell[c];
+                        let area = dz_r * dlon_c;
+                        let mut flux = 0.0_f64;
+                        let mut valid_nbrs = 0_u8;
+
+                        if self.is_periodic_lon {
+                            let c_w = if c == 0 { nlon - 1 } else { c - 1 };
+                            let c_e = if c + 1 == nlon { 0 } else { c + 1 };
+                            let ie = self.user_idx(r, c_e);
+                            let iw = self.user_idx(r, c_w);
+                            if point_valid_scalar(f, mask, ie) {
+                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c]) * (f[ie] - fc);
+                                valid_nbrs += 1;
+                            }
+                            if point_valid_scalar(f, mask, iw) {
+                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c_w]) * (f[iw] - fc);
+                                valid_nbrs += 1;
+                            }
+                        } else if c > 0 && c + 1 < nlon {
+                            let ie = self.user_idx(r, c + 1);
+                            let iw = self.user_idx(r, c - 1);
+                            if point_valid_scalar(f, mask, ie) {
+                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c]) * (f[ie] - fc);
+                                valid_nbrs += 1;
+                            }
+                            if point_valid_scalar(f, mask, iw) {
+                                flux +=
+                                    ((dphi_r * inv_cos_r) / self.dlon_step[c - 1]) * (f[iw] - fc);
+                                valid_nbrs += 1;
+                            }
+                        } else if c == 0 && nlon >= 3 {
+                            let i1 = self.user_idx(r, 1);
+                            let i2 = self.user_idx(r, 2);
+                            if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
+                                let h1 = self.dlon_step[0];
+                                let h2 = self.dlon_step[1];
+                                let d2f =
+                                    2.0 * ((f[i2] - f[i1]) / h2 - (f[i1] - fc) / h1) / (h1 + h2);
+                                flux += area * d2f * inv_cos_r * inv_cos_r;
+                                valid_nbrs += 2;
+                            }
+                        } else if c + 1 == nlon && nlon >= 3 {
+                            let i1 = self.user_idx(r, nlon - 2);
+                            let i2 = self.user_idx(r, nlon - 3);
+                            if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
+                                let h1 = self.dlon_step[nlon - 2];
+                                let h2 = self.dlon_step[nlon - 3];
+                                let d2f =
+                                    2.0 * ((fc - f[i1]) / h1 - (f[i1] - f[i2]) / h2) / (h1 + h2);
+                                flux += area * d2f * inv_cos_r * inv_cos_r;
+                                valid_nbrs += 2;
+                            }
+                        }
+
+                        if r > 0 {
+                            let in_ = self.user_idx(r - 1, c);
+                            if point_valid_scalar(f, mask, in_) {
+                                let gn =
+                                    dlon_c * cos_n / (self.lats_desc[r - 1] - self.lats_desc[r]);
+                                flux += gn * (f[in_] - fc);
+                                valid_nbrs += 1;
+                            }
+                        } else if !self.north_polar_boundary && nlat >= 3 {
+                            let i1 = self.user_idx(1, c);
+                            let i2 = self.user_idx(2, c);
+                            if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
+                                let h1 = self.lats_desc[0] - self.lats_desc[1];
+                                let h2 = self.lats_desc[1] - self.lats_desc[2];
+                                let d_s = (fc - f[i1]) / h1;
+                                let d_s2 = (f[i1] - f[i2]) / h2;
+                                let d2 = 2.0 * (d_s - d_s2) / (h1 + h2);
+                                let df_n = d_s
+                                    + 0.5 * (self.lat_edges_desc[0] - self.lat_edges_desc[1]) * d2;
+                                flux += dlon_c * cos_n * df_n;
+                                valid_nbrs += 1;
+                            }
+                        }
+
+                        if r + 1 < nlat {
+                            let is_ = self.user_idx(r + 1, c);
+                            if point_valid_scalar(f, mask, is_) {
+                                let gs =
+                                    dlon_c * cos_s / (self.lats_desc[r] - self.lats_desc[r + 1]);
+                                flux += gs * (f[is_] - fc);
+                                valid_nbrs += 1;
+                            }
+                        } else if !self.south_polar_boundary && nlat >= 3 {
+                            let i1 = self.user_idx(nlat - 2, c);
+                            let i2 = self.user_idx(nlat - 3, c);
+                            if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
+                                let h1 = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
+                                let h2 = self.lats_desc[nlat - 3] - self.lats_desc[nlat - 2];
+                                let d_n = (f[i1] - fc) / h1;
+                                let d_n2 = (f[i2] - f[i1]) / h2;
+                                let d2 = 2.0 * (d_n2 - d_n) / (h1 + h2);
+                                let df_s = d_n
+                                    - 0.5
+                                        * (self.lat_edges_desc[nlat - 1]
+                                            - self.lat_edges_desc[nlat])
+                                        * d2;
+                                flux -= dlon_c * cos_s * df_s;
+                                valid_nbrs += 1;
+                            }
+                        }
+
+                        out_row[uc] = if valid_nbrs == 0 {
+                            f64::NAN
+                        } else {
+                            (flux / area) * inv_r2
+                        };
+                    }
+                }
+            },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine 2: Reduced Gaussian Rings Plan (O*, N*)
+// ---------------------------------------------------------------------------
+
+/// 5-point (exact for zonal wavenumbers `m = 0, 1, 2` when `n >= 5`) or 3-point (`m = 0, 1`
+/// when `n = 3, 4`) trigonometric Lagrange periodic interpolation stencil at longitude `lon_rel`
+/// relative to `lon0` on a ring of `n` equally spaced points.
+#[inline]
+fn periodic_ring_interp_weights(
+    n: usize,
+    lon_rel: f64,
+    row_offset: usize,
+) -> ([(u32, f64); 5], usize) {
+    let dlon = TWO_PI / (n as f64);
+    let pos = (lon_rel.rem_euclid(TWO_PI)) / dlon;
+    let i_near = pos.round() as isize;
+    let u = pos - (i_near as f64);
+    let i0 = i_near.rem_euclid(n as isize) as usize;
+    if u.abs() < 1.0e-13 {
+        return (
+            [
+                ((row_offset + i0) as u32, 1.0),
+                (0, 0.0),
+                (0, 0.0),
+                (0, 0.0),
+                (0, 0.0),
+            ],
+            1,
+        );
+    }
+
+    if n >= 48 {
+        // 4-point symmetric cubic Lagrange on offsets {-1, 0, +1, +2} around floor(pos):
+        // O(dlon^4) -> full O(h^2) for Laplacian, O(h^3) for gradient, zero sin() overhead.
+        let i_fl = pos.floor() as isize;
+        let t = pos - (i_fl as f64);
+        let om = 1.0 - t;
+        let tm2 = 2.0 - t;
+        let tp1 = 1.0 + t;
+        let w0 = -(t * om * tm2) * (1.0 / 6.0);
+        let w1 = (tp1 * om * tm2) * 0.5;
+        let w2 = (tp1 * t * tm2) * 0.5;
+        let w3 = -(tp1 * t * om) * (1.0 / 6.0);
+        let i_base = i_fl.rem_euclid(n as isize) as usize;
+        let im1 = if i_base == 0 { n - 1 } else { i_base - 1 };
+        let ip1 = if i_base + 1 == n { 0 } else { i_base + 1 };
+        let ip2 = if ip1 + 1 == n { 0 } else { ip1 + 1 };
+        return (
+            [
+                ((row_offset + im1) as u32, w0),
+                ((row_offset + i_base) as u32, w1),
+                ((row_offset + ip1) as u32, w2),
+                ((row_offset + ip2) as u32, w3),
+                (0, 0.0),
+            ],
+            4,
+        );
+    }
+
+    let half_d = PI / (n as f64);
+    if n < 5 {
+        // 3-point trigonometric Lagrange on offsets {-1, 0, +1}: exact for m = 0, 1
+        let s1 = half_d.sin();
+        let s2 = (2.0 * half_d).sin();
+        let sn = [
+            ((u + 1.0) * half_d).sin(),
+            (u * half_d).sin(),
+            ((u - 1.0) * half_d).sin(),
+        ];
+        let den = [s1 * s2, -(s1 * s1), s1 * s2];
+        let mut w = [
+            (sn[1] * sn[2]) / den[0],
+            (sn[0] * sn[2]) / den[1],
+            (sn[0] * sn[1]) / den[2],
+        ];
+        let inv_sum = 1.0 / (w[0] + w[1] + w[2]);
+        for wi in &mut w {
+            *wi *= inv_sum;
+        }
+        let im1 = if i0 == 0 { n - 1 } else { i0 - 1 };
+        let ip1 = if i0 + 1 == n { 0 } else { i0 + 1 };
+        return (
+            [
+                ((row_offset + im1) as u32, w[0]),
+                ((row_offset + i0) as u32, w[1]),
+                ((row_offset + ip1) as u32, w[2]),
+                (0, 0.0),
+                (0, 0.0),
+            ],
+            3,
+        );
+    }
+
+    // 5-point trigonometric Lagrange on offsets {-2, -1, 0, +1, +2}: exact for m = 0, 1, 2
+    let s1 = half_d.sin();
+    let s2 = (2.0 * half_d).sin();
+    let s3 = (3.0 * half_d).sin();
+    let s4 = (4.0 * half_d).sin();
+    let sn = [
+        ((u + 2.0) * half_d).sin(),
+        ((u + 1.0) * half_d).sin(),
+        (u * half_d).sin(),
+        ((u - 1.0) * half_d).sin(),
+        ((u - 2.0) * half_d).sin(),
+    ];
+    let den = [
+        s1 * s2 * s3 * s4,
+        -(s1 * s1 * s2 * s3),
+        s1 * s1 * s2 * s2,
+        -(s1 * s1 * s2 * s3),
+        s1 * s2 * s3 * s4,
+    ];
+    let mut w = [
+        (sn[1] * sn[2] * sn[3] * sn[4]) / den[0],
+        (sn[0] * sn[2] * sn[3] * sn[4]) / den[1],
+        (sn[0] * sn[1] * sn[3] * sn[4]) / den[2],
+        (sn[0] * sn[1] * sn[2] * sn[4]) / den[3],
+        (sn[0] * sn[1] * sn[2] * sn[3]) / den[4],
+    ];
+    let inv_sum = 1.0 / (w[0] + w[1] + w[2] + w[3] + w[4]);
+    for wi in &mut w {
+        *wi *= inv_sum;
+    }
+    let im2 = (i0 + n - 2) % n;
+    let im1 = if i0 == 0 { n - 1 } else { i0 - 1 };
+    let ip1 = if i0 + 1 == n { 0 } else { i0 + 1 };
+    let ip2 = (i0 + 2) % n;
+    (
+        [
+            ((row_offset + im2) as u32, w[0]),
+            ((row_offset + im1) as u32, w[1]),
+            ((row_offset + i0) as u32, w[2]),
+            ((row_offset + ip1) as u32, w[3]),
+            ((row_offset + ip2) as u32, w[4]),
+        ],
+        5,
+    )
+}
+
+/// Zonal gradient coefficients `(a1, a2)` (already divided by `cos_lat`) for
+/// `df_dx = a1 * (f[k+1] - f[k-1]) + a2 * (f[k+2] - f[k-2])`.
+/// Exact for zonal wavenumbers `m = 0, 1, 2` at any `n >= 5` (including polar ring `n = 20`),
+/// reducing to the 4th-order central stencil as `n -> inf`.
+#[inline]
+fn ring_grad_x_coeffs(n: usize, cos_lat: f64) -> (f64, f64) {
+    let inv_c = 1.0 / cos_lat;
+    let t = PI / (n as f64); // d / 2
+    if n >= 5 {
+        let s3 = (3.0 * t).sin();
+        let a1 = (t.cos() / s3) * inv_c;
+        let a2 = (-t.sin() / (2.0 * (4.0 * t).sin() * s3)) * inv_c;
+        (a1, a2)
+    } else {
+        (0.5 / ((2.0 * t).sin() * cos_lat), 0.0)
+    }
+}
+
+/// Conservative zonal flux-difference coefficients `(c1, c2)` (already scaled by
+/// `dphi_band / (dz * dlon)`) for `ew_div = c1 * (u[k+1] - u[k-1]) + c2 * (u[k+2] - u[k-2])`.
+/// Telescopes to bit-exact `0.0` around every latitude ring and is exact for `m = 0, 1, 2`
+/// at any `n >= 5`.
+#[inline]
+fn ring_div_u_coeffs(n: usize, dphi_band: f64, dz: f64) -> (f64, f64) {
+    let dlon = TWO_PI / (n as f64);
+    let ew_scale = dphi_band / (dz * dlon);
+    let t = PI / (n as f64);
+    if n >= 5 {
+        let den_cos = 2.0 * (1.5 * t).cos();
+        let c1 = ((2.5 * t).sin() / ((2.0 * t).sin() * den_cos)) * ew_scale;
+        let c2 = (-(0.5 * t).sin() / ((4.0 * t).sin() * den_cos)) * ew_scale;
+        (c1, c2)
+    } else {
+        ((0.5 / t.cos()) * ew_scale, 0.0)
+    }
+}
+
+/// Conservative zonal diffusive-flux coefficients `(b1, b2)` (already scaled by
+/// `dphi_band / (dz * cos_lat * dlon)`) for
+/// `ew_lap = b1 * (f[k+1] - 2*f[k] + f[k-1]) + b2 * (f[k+2] - 2*f[k] + f[k-2])`.
+/// Sums to bit-exact `0.0` around every ring, annihilates constants bit-exactly, and is exact
+/// for `m = 0, 1, 2` at any `n >= 5`.
+#[inline]
+fn ring_lap_x_coeffs(n: usize, dphi_band: f64, dz: f64, cos_lat: f64) -> (f64, f64) {
+    let dlon = TWO_PI / (n as f64);
+    let ew_scale = dphi_band / (dz * cos_lat * dlon);
+    let t = PI / (n as f64);
+    if n >= 5 {
+        let ch = (0.5 * t).cos();
+        let ct = t.cos();
+        let b2_raw = -1.0 / (16.0 * ch * ch * ct * (3.0 * t).sin());
+        let b1_raw = 0.5 / t.sin() - 4.0 * b2_raw * ct * ct;
+        (b1_raw * ew_scale, b2_raw * ew_scale)
+    } else {
+        ((0.5 / t.sin()) * ew_scale, 0.0)
+    }
+}
+
+#[derive(Debug)]
+struct ReducedRingsPlan {
+    nlat: usize,
+    npoints: usize,
+    lat_asc: bool,
+    /// Descending north-to-south ring latitudes [rad].
+    lats_desc: Vec<f64>,
+    cos_lat: Vec<f64>,
+    /// Longitude counts per descending ring.
+    nloen_desc: Vec<usize>,
+    /// Starting flat index in caller's buffer for each descending ring.
+    user_offsets_desc: Vec<usize>,
+    /// Descending latitude band edges [rad] (`nlat + 1`).
+    lat_edges_desc: Vec<f64>,
+    dz: Vec<f64>,
+    dphi_band: Vec<f64>,
+    ns_alpha: Vec<f64>,
+    /// Exact per-node `(lat_rad, lon_rad)` in caller order (for masked coastal fallback).
+    node_lats: Vec<f64>,
+    node_lons: Vec<f64>,
+    /// Polar boundary flat indices (northernmost & southernmost rings).
+    polar_nodes: Vec<u32>,
+    /// Lazily constructed meridional gradient CSR (`df_dy`, unit sphere, diagonal dropped).
+    grad_y: OnceLock<CsrScalar>,
+    /// Lazily constructed meridional divergence CSR (`div_v`, unit sphere).
+    div_v: OnceLock<CsrScalar>,
+    /// Lazily constructed meridional Laplacian CSR (`lap_ns`, unit sphere, diagonal dropped).
+    lap_ns: OnceLock<CsrScalar>,
+}
+
+impl ReducedRingsPlan {
+    fn build(
+        lats_rad: &[f64],
+        nloen: &[usize],
+        lon0_rad: f64,
+        lat_bounds_rad: Option<&[f64]>,
+    ) -> Result<Self> {
+        let lat_asc = check_monotonic_lats(lats_rad)?;
+        let nlat = lats_rad.len();
+        if nloen.len() != nlat {
+            return Err(FullposError::dim_mismatch(
+                format!("{nlat} nloen entries"),
+                format!("{} nloen entries", nloen.len()),
+            ));
+        }
+        let mut user_offsets_raw = Vec::with_capacity(nlat);
+        let mut acc = 0_usize;
+        for (j, &n) in nloen.iter().enumerate() {
+            if n < 3 {
+                return Err(FullposError::InvalidGrid(format!(
+                    "reduced Gaussian ring {j} requires nloen >= 3, got {n}"
+                )));
+            }
+            user_offsets_raw.push(acc);
+            acc = acc.checked_add(n).ok_or_else(|| {
+                FullposError::InvalidGrid("reduced Gaussian npoints overflow".to_string())
+            })?;
+        }
+        if acc > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "reduced Gaussian npoints exceeds u32 index limit".to_string(),
+            ));
+        }
+
+        let (lats_desc, nloen_desc, user_offsets_desc) = if lat_asc {
+            (
+                lats_rad.iter().rev().copied().collect::<Vec<_>>(),
+                nloen.iter().rev().copied().collect::<Vec<_>>(),
+                user_offsets_raw.into_iter().rev().collect::<Vec<_>>(),
+            )
+        } else {
+            (lats_rad.to_vec(), nloen.to_vec(), user_offsets_raw)
+        };
+
+        let lat_edges_desc = match lat_bounds_rad {
+            Some(b) => normalize_explicit_lat_bounds_desc(b, nlat, lat_asc)?,
+            None => infer_gaussian_lat_bounds_desc(&lats_desc),
+        };
+        let cos_lat: Vec<f64> = lats_desc.iter().map(|&p| p.cos()).collect();
+        let dz: Vec<f64> = (0..nlat)
+            .map(|r| (lat_edges_desc[r].sin() - lat_edges_desc[r + 1].sin()).max(0.0))
+            .collect();
+        let dphi_band: Vec<f64> = (0..nlat)
+            .map(|r| lat_edges_desc[r] - lat_edges_desc[r + 1])
+            .collect();
+        let ns_alpha: Vec<f64> = (0..(nlat - 1))
+            .map(|r| {
+                let denom = lats_desc[r] - lats_desc[r + 1];
+                ((lats_desc[r] - lat_edges_desc[r + 1]) / denom).clamp(0.0, 1.0)
+            })
+            .collect();
+
+        let mut node_lats = vec![0.0_f64; acc];
+        let mut node_lons = vec![0.0_f64; acc];
+        for r in 0..nlat {
+            let lat = lats_desc[r];
+            let n = nloen_desc[r];
+            let off = user_offsets_desc[r];
+            let dlon = TWO_PI / (n as f64);
+            for k in 0..n {
+                node_lats[off + k] = lat;
+                node_lons[off + k] = lon0_rad + (k as f64) * dlon;
+            }
+        }
+
+        let mut polar_nodes = Vec::with_capacity(nloen_desc[0] + nloen_desc[nlat - 1]);
+        let off0 = user_offsets_desc[0];
+        for k in 0..nloen_desc[0] {
+            polar_nodes.push((off0 + k) as u32);
+        }
+        let off_last = user_offsets_desc[nlat - 1];
+        for k in 0..nloen_desc[nlat - 1] {
+            polar_nodes.push((off_last + k) as u32);
+        }
+
+        Ok(Self {
+            nlat,
+            npoints: acc,
+            lat_asc,
+            lats_desc,
+            cos_lat,
+            nloen_desc,
+            user_offsets_desc,
+            lat_edges_desc,
+            dz,
+            dphi_band,
+            ns_alpha,
+            node_lats,
+            node_lons,
+            polar_nodes,
+            grad_y: OnceLock::new(),
+            div_v: OnceLock::new(),
+            lap_ns: OnceLock::new(),
+        })
+    }
+
+    fn cell_areas_unit(&self) -> Vec<f64> {
+        let mut areas = vec![0.0_f64; self.npoints];
+        for r in 0..self.nlat {
+            let off = self.user_offsets_desc[r];
+            let n = self.nloen_desc[r];
+            let a = self.dz[r] * (TWO_PI / (n as f64));
+            areas[off..off + n].fill(a);
+        }
+        areas
+    }
+
+    fn get_grad_y(&self) -> &CsrScalar {
+        self.grad_y.get_or_init(|| self.build_grad_y_csr())
+    }
+
+    fn get_div_v(&self) -> &CsrScalar {
+        self.div_v.get_or_init(|| self.build_ns_flux_csr(false))
+    }
+
+    fn get_lap_ns(&self) -> &CsrScalar {
+        self.lap_ns.get_or_init(|| self.build_ns_flux_csr(true))
+    }
+
+    fn build_grad_y_csr(&self) -> CsrScalar {
+        let nlat = self.nlat;
+        let mut row_ptr = Vec::with_capacity(self.npoints + 1);
+        let mut col_idx = Vec::with_capacity(self.npoints * 8);
+        let mut w = Vec::with_capacity(self.npoints * 8);
+        let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(12);
+        row_ptr.push(0);
+
+        for step in 0..nlat {
+            let r = if !self.lat_asc { step } else { nlat - 1 - step };
+            let n = self.nloen_desc[r];
+            let off = self.user_offsets_desc[r];
+            let dlon = TWO_PI / (n as f64);
+
+            for k in 0..n {
+                let idx = off + k;
+                let lon_rel = (k as f64) * dlon;
+                row_buf.clear();
+
+                let (hp, hm, (n_pts, n_len), (s_pts, s_len)) = if r == 0 {
+                    let hp = 2.0 * (HALF_PI - self.lats_desc[0]);
+                    let hm = self.lats_desc[0] - self.lats_desc[1];
+                    let n_st = periodic_ring_interp_weights(n, lon_rel + PI, off);
+                    let s_st = periodic_ring_interp_weights(
+                        self.nloen_desc[1],
+                        lon_rel,
+                        self.user_offsets_desc[1],
+                    );
+                    (hp, hm, n_st, s_st)
+                } else if r + 1 == nlat {
+                    let hp = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
+                    let hm = 2.0 * (HALF_PI + self.lats_desc[nlat - 1]);
+                    let n_st = periodic_ring_interp_weights(
+                        self.nloen_desc[nlat - 2],
+                        lon_rel,
+                        self.user_offsets_desc[nlat - 2],
+                    );
+                    let s_st = periodic_ring_interp_weights(n, lon_rel + PI, off);
+                    (hp, hm, n_st, s_st)
+                } else {
+                    let hp = self.lats_desc[r - 1] - self.lats_desc[r];
+                    let hm = self.lats_desc[r] - self.lats_desc[r + 1];
+                    let n_st = periodic_ring_interp_weights(
+                        self.nloen_desc[r - 1],
+                        lon_rel,
+                        self.user_offsets_desc[r - 1],
+                    );
+                    let s_st = periodic_ring_interp_weights(
+                        self.nloen_desc[r + 1],
+                        lon_rel,
+                        self.user_offsets_desc[r + 1],
+                    );
+                    (hp, hm, n_st, s_st)
+                };
+
+                let sum = hp + hm;
+                let wn = hm / (hp * sum);
+                let ws = -hp / (hm * sum);
+
+                for &(col, wt) in &n_pts[..n_len] {
+                    add_or_push_scalar(&mut row_buf, col, wn * wt);
+                }
+                for &(col, wt) in &s_pts[..s_len] {
+                    add_or_push_scalar(&mut row_buf, col, ws * wt);
+                }
+                row_buf.sort_unstable_by_key(|&(c, _)| c);
+                for &(col, val) in &row_buf {
+                    if val != 0.0 && col as usize != idx {
+                        col_idx.push(col);
+                        w.push(val);
+                    }
+                }
+                row_ptr.push(col_idx.len() as u32);
+            }
+        }
+        col_idx.shrink_to_fit();
+        w.shrink_to_fit();
+        // Diagonal dropped; SpMV evaluates `sum w * (f[col] - f[i])` (bit-exact 0 on constants)
+        CsrScalar {
+            row_ptr,
+            col_idx,
+            w,
+        }
+    }
+
+    /// Build exact overlapping-subface conservative meridional CSR for `div_v` (`is_lap = false`)
+    /// or `lap_ns` (`is_lap = true`) using a streaming 2-ring window (O(max_nloen) temp RAM).
+    fn build_ns_flux_csr(&self, is_lap: bool) -> CsrScalar {
+        let nlat = self.nlat;
+        let mut row_ptr = Vec::with_capacity(self.npoints + 1);
+        let mut col_idx = Vec::with_capacity(self.npoints * 12);
+        let mut w = Vec::with_capacity(self.npoints * 12);
+        row_ptr.push(0);
+
+        let r0 = if !self.lat_asc { 0 } else { nlat - 1 };
+        let mut curr_ring: Vec<Vec<(u32, f64)>> = vec![Vec::new(); self.nloen_desc[r0]];
+        let mut breaks: Vec<f64> = Vec::new();
+
+        for step in 0..nlat {
+            let r = if !self.lat_asc { step } else { nlat - 1 - step };
+            let mut next_ring: Vec<Vec<(u32, f64)>> = if step + 1 < nlat {
+                let r_next = if !self.lat_asc {
+                    step + 1
+                } else {
+                    nlat - 2 - step
+                };
+                vec![Vec::new(); self.nloen_desc[r_next]]
+            } else {
+                Vec::new()
+            };
+
+            if step + 1 < nlat {
+                let pair_r = if !self.lat_asc { r } else { r - 1 };
+                let n_n = self.nloen_desc[pair_r];
+                let n_s = self.nloen_desc[pair_r + 1];
+                let off_n = self.user_offsets_desc[pair_r];
+                let off_s = self.user_offsets_desc[pair_r + 1];
+                let dlon_n = TWO_PI / (n_n as f64);
+                let dlon_s = TWO_PI / (n_s as f64);
+                let inv_area_n = 1.0 / (self.dz[pair_r] * dlon_n);
+                let inv_area_s = 1.0 / (self.dz[pair_r + 1] * dlon_s);
+                let cos_face = self.lat_edges_desc[pair_r + 1].cos();
+                let dphi_ns = self.lats_desc[pair_r] - self.lats_desc[pair_r + 1];
+                let alpha = self.ns_alpha[pair_r];
+                let use_gl3 = n_n.min(n_s) <= 40;
+
+                breaks.clear();
+                breaks.reserve(n_n + n_s + 2);
+                breaks.push(0.0_f64);
+                breaks.push(TWO_PI);
+                for k in 0..n_n {
+                    breaks.push(((k as f64 - 0.5) * dlon_n).rem_euclid(TWO_PI));
+                }
+                for k in 0..n_s {
+                    breaks.push(((k as f64 - 0.5) * dlon_s).rem_euclid(TWO_PI));
+                }
+                breaks.sort_unstable_by(|a, b| a.total_cmp(b));
+
+                let (north_buf, south_buf) = if !self.lat_asc {
+                    (&mut curr_ring, &mut next_ring)
+                } else {
+                    (&mut next_ring, &mut curr_ring)
+                };
+
+                for w_seg in breaks.windows(2) {
+                    let a = w_seg[0];
+                    let b = w_seg[1];
+                    let width = b - a;
+                    if width <= 1.0e-14 {
+                        continue;
+                    }
+                    let mid = 0.5 * (a + b);
+                    let kn = (((mid / dlon_n) + 0.5).floor() as usize) % n_n;
+                    let ks = (((mid / dlon_s) + 0.5).floor() as usize) % n_s;
+
+                    let (q_pts, q_len): ([(f64, f64); 3], usize) = if use_gl3 {
+                        let xi = 0.387_298_334_620_741_7 * width;
+                        (
+                            [
+                                (mid - xi, width * (5.0 / 18.0)),
+                                (mid, width * (8.0 / 18.0)),
+                                (mid + xi, width * (5.0 / 18.0)),
+                            ],
+                            3,
+                        )
+                    } else {
+                        let xi = 0.288_675_134_594_812_9 * width;
+                        (
+                            [(mid - xi, 0.5 * width), (mid + xi, 0.5 * width), (0.0, 0.0)],
+                            2,
+                        )
+                    };
+
+                    for &(q_lon, q_w) in &q_pts[..q_len] {
+                        let (n_pts, n_len) = periodic_ring_interp_weights(n_n, q_lon, off_n);
+                        let (s_pts, s_len) = periodic_ring_interp_weights(n_s, q_lon, off_s);
+
+                        if is_lap {
+                            let c_face = q_w * cos_face / dphi_ns;
+                            let c_n = -c_face * inv_area_n;
+                            let c_s = c_face * inv_area_s;
+                            let rn = &mut north_buf[kn];
+                            for &(col, wt) in &n_pts[..n_len] {
+                                add_or_push_scalar(rn, col, c_n * wt);
+                            }
+                            for &(col, wt) in &s_pts[..s_len] {
+                                add_or_push_scalar(rn, col, -c_n * wt);
+                            }
+                            let rs = &mut south_buf[ks];
+                            for &(col, wt) in &n_pts[..n_len] {
+                                add_or_push_scalar(rs, col, c_s * wt);
+                            }
+                            for &(col, wt) in &s_pts[..s_len] {
+                                add_or_push_scalar(rs, col, -c_s * wt);
+                            }
+                        } else {
+                            let c_face = q_w * cos_face;
+                            let wn_face = (1.0 - alpha) * c_face;
+                            let ws_face = alpha * c_face;
+                            let rn = &mut north_buf[kn];
+                            for &(col, wt) in &n_pts[..n_len] {
+                                add_or_push_scalar(rn, col, -wn_face * inv_area_n * wt);
+                            }
+                            for &(col, wt) in &s_pts[..s_len] {
+                                add_or_push_scalar(rn, col, -ws_face * inv_area_n * wt);
+                            }
+                            let rs = &mut south_buf[ks];
+                            for &(col, wt) in &n_pts[..n_len] {
+                                add_or_push_scalar(rs, col, wn_face * inv_area_s * wt);
+                            }
+                            for &(col, wt) in &s_pts[..s_len] {
+                                add_or_push_scalar(rs, col, ws_face * inv_area_s * wt);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let off_r = self.user_offsets_desc[r];
+            for (k, row) in curr_ring.iter_mut().enumerate() {
+                let idx = off_r + k;
+                row.sort_unstable_by_key(|&(c, _)| c);
+                for &(col, val) in row.iter() {
+                    if val != 0.0 && (!is_lap || col as usize != idx) {
+                        col_idx.push(col);
+                        w.push(val);
+                    }
+                }
+                row_ptr.push(col_idx.len() as u32);
+            }
+            curr_ring = next_ring;
+        }
+        col_idx.shrink_to_fit();
+        w.shrink_to_fit();
+        CsrScalar {
+            row_ptr,
+            col_idx,
+            w,
+        }
+    }
+
+    fn apply_gradient_single<T: FullposFloat>(
+        &self,
+        f: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r: f64,
+        out_x: &mut [T],
+        out_y: &mut [T],
+    ) {
+        if all_valid {
+            self.apply_gradient_finite(f, inv_r, out_x, out_y);
+        } else {
+            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+            let mut gx64 = vec![0.0_f64; self.npoints];
+            let mut gy64 = vec![0.0_f64; self.npoints];
+            self.apply_gradient_masked_f64(&f64_in, mask, inv_r, &mut gx64, &mut gy64);
+            for ((ox, oy), (&gx, &gy)) in out_x
+                .iter_mut()
+                .zip(out_y.iter_mut())
+                .zip(gx64.iter().zip(gy64.iter()))
+            {
+                *ox = T::from_f64(gx);
+                *oy = T::from_f64(gy);
+            }
+        }
+    }
+
+    fn apply_gradient_finite<T: FullposFloat>(
+        &self,
+        f: &[T],
+        inv_r: f64,
+        out_x: &mut [T],
+        out_y: &mut [T],
+    ) {
+        let gy_csr = self.get_grad_y();
+
+        let compute_ring = |r: usize, gx_ring: &mut [T], gy_ring: &mut [T]| {
+            let n = self.nloen_desc[r];
+            let off = self.user_offsets_desc[r];
+            let (a1, a2) = ring_grad_x_coeffs(n, self.cos_lat[r]);
+            let use_4pt = a2 != 0.0;
+
+            for k in 0..n {
+                let idx = off + k;
+                let kw = if k == 0 { n - 1 } else { k - 1 };
+                let ke = if k + 1 == n { 0 } else { k + 1 };
+                let mut df_dx = a1 * (f[off + ke].to_f64() - f[off + kw].to_f64());
+                if use_4pt {
+                    let kw2 = if kw == 0 { n - 1 } else { kw - 1 };
+                    let ke2 = if ke + 1 == n { 0 } else { ke + 1 };
+                    df_dx += a2 * (f[off + ke2].to_f64() - f[off + kw2].to_f64());
+                }
+
+                let fc = f[idx].to_f64();
+                let s = gy_csr.row_ptr[idx] as usize;
+                let e = gy_csr.row_ptr[idx + 1] as usize;
+                let mut df_dy = 0.0_f64;
+                for p in s..e {
+                    df_dy += gy_csr.w[p] * (f[gy_csr.col_idx[p] as usize].to_f64() - fc);
+                }
+                gx_ring[k] = T::from_f64(df_dx * inv_r);
+                gy_ring[k] = T::from_f64(df_dy * inv_r);
+            }
+        };
+
+        run_rings_2(
+            out_x,
+            out_y,
+            &self.nloen_desc,
+            self.lat_asc,
+            should_parallelize(self.npoints),
+            &compute_ring,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_gradient_masked_f64(
+        &self,
+        f: &[f64],
+        mask: Option<&[bool]>,
+        inv_r: f64,
+        out_x: &mut [f64],
+        out_y: &mut [f64],
+    ) {
+        let gy_csr = self.get_grad_y();
+
+        let compute_ring = |r: usize, gx_ring: &mut [f64], gy_ring: &mut [f64]| {
+            let n = self.nloen_desc[r];
+            let off = self.user_offsets_desc[r];
+            let dlon = TWO_PI / (n as f64);
+            let inv_dlon_cos = 1.0 / (dlon * self.cos_lat[r]);
+            let (a1, a2) = ring_grad_x_coeffs(n, self.cos_lat[r]);
+            let use_4pt = a2 != 0.0;
+
+            for k in 0..n {
+                let idx = off + k;
+                if !point_valid_scalar(f, mask, idx) {
+                    gx_ring[k] = f64::NAN;
+                    gy_ring[k] = f64::NAN;
+                    continue;
+                }
+                let kw = if k == 0 { n - 1 } else { k - 1 };
+                let ke = if k + 1 == n { 0 } else { k + 1 };
+                let kw2 = if kw == 0 { n - 1 } else { kw - 1 };
+                let ke2 = if ke + 1 == n { 0 } else { ke + 1 };
+                let iw = off + kw;
+                let ie = off + ke;
+                let iw2 = off + kw2;
+                let ie2 = off + ke2;
+
+                let s = gy_csr.row_ptr[idx] as usize;
+                let e = gy_csr.row_ptr[idx + 1] as usize;
+                let all_gy_ok =
+                    (s..e).all(|p| point_valid_scalar(f, mask, gy_csr.col_idx[p] as usize));
+                let ew_ok = point_valid_scalar(f, mask, ie)
+                    && point_valid_scalar(f, mask, iw)
+                    && (!use_4pt
+                        || (point_valid_scalar(f, mask, ie2) && point_valid_scalar(f, mask, iw2)));
+
+                if all_gy_ok && ew_ok {
+                    let fc = f[idx];
+                    let mut df_dx = a1 * (f[ie] - f[iw]);
+                    if use_4pt {
+                        df_dx += a2 * (f[ie2] - f[iw2]);
+                    }
+                    let mut df_dy = 0.0_f64;
+                    for p in s..e {
+                        df_dy += gy_csr.w[p] * (f[gy_csr.col_idx[p] as usize] - fc);
+                    }
+                    gx_ring[k] = df_dx * inv_r;
+                    gy_ring[k] = df_dy * inv_r;
+                } else if all_gy_ok
+                    && (point_valid_scalar(f, mask, ie) || point_valid_scalar(f, mask, iw))
+                {
+                    let fc = f[idx];
+                    let df_dx =
+                        if point_valid_scalar(f, mask, ie) && point_valid_scalar(f, mask, iw) {
+                            0.5 * (f[ie] - f[iw]) * inv_dlon_cos
+                        } else if point_valid_scalar(f, mask, ie) {
+                            (f[ie] - fc) * inv_dlon_cos
+                        } else {
+                            (fc - f[iw]) * inv_dlon_cos
+                        };
+                    let mut df_dy = 0.0_f64;
+                    for p in s..e {
+                        df_dy += gy_csr.w[p] * (f[gy_csr.col_idx[p] as usize] - fc);
+                    }
+                    gx_ring[k] = df_dx * inv_r;
+                    gy_ring[k] = df_dy * inv_r;
+                } else {
+                    let mut valid_nbrs = Vec::with_capacity((e - s) + 2);
+                    for &nb in &[iw, ie] {
+                        if nb != idx && point_valid_scalar(f, mask, nb) {
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                        }
+                    }
+                    for &col_u32 in &gy_csr.col_idx[s..e] {
+                        let nb = col_u32 as usize;
+                        if nb != idx && nb != iw && nb != ie && point_valid_scalar(f, mask, nb) {
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                        }
+                    }
+                    let (gx, gy) = eval_coastal_grad_wls(
+                        self.node_lats[idx],
+                        self.node_lons[idx],
+                        f[idx],
+                        &valid_nbrs,
+                    );
+                    gx_ring[k] = gx * inv_r;
+                    gy_ring[k] = gy * inv_r;
+                }
+            }
+        };
+
+        run_rings_2(
+            out_x,
+            out_y,
+            &self.nloen_desc,
+            self.lat_asc,
+            should_parallelize(self.npoints),
+            &compute_ring,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_div_or_curl_single<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [T],
+    ) {
+        if all_valid {
+            self.apply_div_or_curl_finite(u, v, inv_r, curl_mode, out);
+        } else {
+            let u64: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+            let v64: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
+            let mut out64 = vec![0.0_f64; self.npoints];
+            self.apply_div_or_curl_masked_f64(&u64, &v64, mask, inv_r, curl_mode, &mut out64);
+            for (o, &val) in out.iter_mut().zip(out64.iter()) {
+                *o = T::from_f64(val);
+            }
+        }
+    }
+
+    fn apply_div_or_curl_finite<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [T],
+    ) {
+        let dv_csr = self.get_div_v();
+
+        #[inline]
+        fn eff_uv<T: FullposFloat>(u: &[T], v: &[T], idx: usize, curl_mode: bool) -> (f64, f64) {
+            if curl_mode {
+                (v[idx].to_f64(), -u[idx].to_f64())
+            } else {
+                (u[idx].to_f64(), v[idx].to_f64())
+            }
+        }
+
+        let compute_ring = |r: usize, dst: &mut [T]| {
+            let n = self.nloen_desc[r];
+            let off = self.user_offsets_desc[r];
+            let (c1, c2) = ring_div_u_coeffs(n, self.dphi_band[r], self.dz[r]);
+            let use_4pt = c2 != 0.0;
+
+            for (k, dst_k) in dst.iter_mut().enumerate().take(n) {
+                let idx = off + k;
+                let kw = if k == 0 { n - 1 } else { k - 1 };
+                let ke = if k + 1 == n { 0 } else { k + 1 };
+                let (ue, _) = eff_uv(u, v, off + ke, curl_mode);
+                let (uw, _) = eff_uv(u, v, off + kw, curl_mode);
+                let mut val = c1 * (ue - uw);
+                if use_4pt {
+                    let kw2 = if kw == 0 { n - 1 } else { kw - 1 };
+                    let ke2 = if ke + 1 == n { 0 } else { ke + 1 };
+                    let (ue2, _) = eff_uv(u, v, off + ke2, curl_mode);
+                    let (uw2, _) = eff_uv(u, v, off + kw2, curl_mode);
+                    val += c2 * (ue2 - uw2);
+                }
+
+                let s = dv_csr.row_ptr[idx] as usize;
+                let e = dv_csr.row_ptr[idx + 1] as usize;
+                for p in s..e {
+                    let col = dv_csr.col_idx[p] as usize;
+                    let (_, vc) = eff_uv(u, v, col, curl_mode);
+                    val += dv_csr.w[p] * vc;
+                }
+                *dst_k = T::from_f64(val * inv_r);
+            }
+        };
+
+        run_rings_1(
+            out,
+            &self.nloen_desc,
+            self.lat_asc,
+            should_parallelize(self.npoints),
+            &compute_ring,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_div_or_curl_masked_f64(
+        &self,
+        u: &[f64],
+        v: &[f64],
+        mask: Option<&[bool]>,
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [f64],
+    ) {
+        let dv_csr = self.get_div_v();
+
+        #[inline]
+        fn eff_uv(u: &[f64], v: &[f64], idx: usize, curl_mode: bool) -> (f64, f64) {
+            if curl_mode {
+                (v[idx], -u[idx])
+            } else {
+                (u[idx], v[idx])
+            }
+        }
+
+        let compute_ring = |r: usize, dst: &mut [f64]| {
+            let n = self.nloen_desc[r];
+            let off = self.user_offsets_desc[r];
+            let (c1, c2) = ring_div_u_coeffs(n, self.dphi_band[r], self.dz[r]);
+            let use_4pt = c2 != 0.0;
+
+            for (k, dst_k) in dst.iter_mut().enumerate().take(n) {
+                let idx = off + k;
+                if !point_valid_vec(u, v, mask, idx) {
+                    *dst_k = f64::NAN;
+                    continue;
+                }
+                let kw = if k == 0 { n - 1 } else { k - 1 };
+                let ke = if k + 1 == n { 0 } else { k + 1 };
+                let kw2 = if kw == 0 { n - 1 } else { kw - 1 };
+                let ke2 = if ke + 1 == n { 0 } else { ke + 1 };
+                let iw = off + kw;
+                let ie = off + ke;
+                let iw2 = off + kw2;
+                let ie2 = off + ke2;
+                let s = dv_csr.row_ptr[idx] as usize;
+                let e = dv_csr.row_ptr[idx + 1] as usize;
+
+                let all_ok = point_valid_vec(u, v, mask, ie)
+                    && point_valid_vec(u, v, mask, iw)
+                    && (!use_4pt
+                        || (point_valid_vec(u, v, mask, ie2) && point_valid_vec(u, v, mask, iw2)))
+                    && (s..e).all(|p| point_valid_vec(u, v, mask, dv_csr.col_idx[p] as usize));
+                if all_ok {
+                    let (ue, _) = eff_uv(u, v, ie, curl_mode);
+                    let (uw, _) = eff_uv(u, v, iw, curl_mode);
+                    let mut val = c1 * (ue - uw);
+                    if use_4pt {
+                        let (ue2, _) = eff_uv(u, v, ie2, curl_mode);
+                        let (uw2, _) = eff_uv(u, v, iw2, curl_mode);
+                        val += c2 * (ue2 - uw2);
+                    }
+                    for p in s..e {
+                        let col = dv_csr.col_idx[p] as usize;
+                        let (_, vc) = eff_uv(u, v, col, curl_mode);
+                        val += dv_csr.w[p] * vc;
+                    }
+                    *dst_k = val * inv_r;
+                } else {
+                    let mut valid_nbrs = Vec::with_capacity((e - s) + 2);
+                    for &nb in &[iw, ie] {
+                        if nb != idx && point_valid_vec(u, v, mask, nb) {
+                            let (un, vn) = eff_uv(u, v, nb, curl_mode);
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], un, vn));
+                        }
+                    }
+                    for &col_u32 in &dv_csr.col_idx[s..e] {
+                        let nb = col_u32 as usize;
+                        if nb != idx && nb != iw && nb != ie && point_valid_vec(u, v, mask, nb) {
+                            let (un, vn) = eff_uv(u, v, nb, curl_mode);
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], un, vn));
+                        }
+                    }
+                    let (uc, vc) = eff_uv(u, v, idx, curl_mode);
+                    let div_u = eval_coastal_div_wls(
+                        self.node_lats[idx],
+                        self.node_lons[idx],
+                        uc,
+                        vc,
+                        &valid_nbrs,
+                    );
+                    *dst_k = div_u * inv_r;
+                }
+            }
+        };
+
+        run_rings_1(
+            out,
+            &self.nloen_desc,
+            self.lat_asc,
+            should_parallelize(self.npoints),
+            &compute_ring,
+        );
+    }
+
+    fn apply_laplacian_single<T: FullposFloat>(
+        &self,
+        f: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r2: f64,
+        out: &mut [T],
+    ) {
+        if all_valid {
+            self.apply_laplacian_finite(f, inv_r2, out);
+        } else {
+            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+            let mut out64 = vec![0.0_f64; self.npoints];
+            self.apply_laplacian_masked_f64(&f64_in, mask, inv_r2, &mut out64);
+            for (o, &val) in out.iter_mut().zip(out64.iter()) {
+                *o = T::from_f64(val);
+            }
+        }
+    }
+
+    fn apply_laplacian_finite<T: FullposFloat>(&self, f: &[T], inv_r2: f64, out: &mut [T]) {
+        let lap_csr = self.get_lap_ns();
+
+        let compute_ring = |r: usize, dst: &mut [T]| {
+            let n = self.nloen_desc[r];
+            let off = self.user_offsets_desc[r];
+            let (b1, b2) = ring_lap_x_coeffs(n, self.dphi_band[r], self.dz[r], self.cos_lat[r]);
+            let use_5pt = b2 != 0.0;
+
+            for (k, dst_k) in dst.iter_mut().enumerate().take(n) {
+                let idx = off + k;
+                let fc = f[idx].to_f64();
+                let kw = if k == 0 { n - 1 } else { k - 1 };
+                let ke = if k + 1 == n { 0 } else { k + 1 };
+                let mut val = b1 * ((f[off + ke].to_f64() - fc) + (f[off + kw].to_f64() - fc));
+                if use_5pt {
+                    let kw2 = if kw == 0 { n - 1 } else { kw - 1 };
+                    let ke2 = if ke + 1 == n { 0 } else { ke + 1 };
+                    val += b2 * ((f[off + ke2].to_f64() - fc) + (f[off + kw2].to_f64() - fc));
+                }
+
+                let s = lap_csr.row_ptr[idx] as usize;
+                let e = lap_csr.row_ptr[idx + 1] as usize;
+                for p in s..e {
+                    val += lap_csr.w[p] * (f[lap_csr.col_idx[p] as usize].to_f64() - fc);
+                }
+                *dst_k = T::from_f64(val * inv_r2);
+            }
+        };
+
+        run_rings_1(
+            out,
+            &self.nloen_desc,
+            self.lat_asc,
+            should_parallelize(self.npoints),
+            &compute_ring,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_laplacian_masked_f64(
+        &self,
+        f: &[f64],
+        mask: Option<&[bool]>,
+        inv_r2: f64,
+        out: &mut [f64],
+    ) {
+        let lap_csr = self.get_lap_ns();
+
+        let compute_ring = |r: usize, dst: &mut [f64]| {
+            let n = self.nloen_desc[r];
+            let off = self.user_offsets_desc[r];
+            let (b1, b2) = ring_lap_x_coeffs(n, self.dphi_band[r], self.dz[r], self.cos_lat[r]);
+            let use_5pt = b2 != 0.0;
+
+            for (k, dst_k) in dst.iter_mut().enumerate().take(n) {
+                let idx = off + k;
+                if !point_valid_scalar(f, mask, idx) {
+                    *dst_k = f64::NAN;
+                    continue;
+                }
+                let kw = if k == 0 { n - 1 } else { k - 1 };
+                let ke = if k + 1 == n { 0 } else { k + 1 };
+                let kw2 = if kw == 0 { n - 1 } else { kw - 1 };
+                let ke2 = if ke + 1 == n { 0 } else { ke + 1 };
+                let iw = off + kw;
+                let ie = off + ke;
+                let iw2 = off + kw2;
+                let ie2 = off + ke2;
+                let s = lap_csr.row_ptr[idx] as usize;
+                let e = lap_csr.row_ptr[idx + 1] as usize;
+
+                let all_ok = point_valid_scalar(f, mask, ie)
+                    && point_valid_scalar(f, mask, iw)
+                    && (!use_5pt
+                        || (point_valid_scalar(f, mask, ie2) && point_valid_scalar(f, mask, iw2)))
+                    && (s..e).all(|p| point_valid_scalar(f, mask, lap_csr.col_idx[p] as usize));
+                if all_ok {
+                    let fc = f[idx];
+                    let mut val = b1 * ((f[ie] - fc) + (f[iw] - fc));
+                    if use_5pt {
+                        val += b2 * ((f[ie2] - fc) + (f[iw2] - fc));
+                    }
+                    for p in s..e {
+                        val += lap_csr.w[p] * (f[lap_csr.col_idx[p] as usize] - fc);
+                    }
+                    *dst_k = val * inv_r2;
+                } else {
+                    let mut valid_nbrs = Vec::with_capacity((e - s) + 2);
+                    for &nb in &[iw, ie] {
+                        if nb != idx && point_valid_scalar(f, mask, nb) {
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                        }
+                    }
+                    for &col_u32 in &lap_csr.col_idx[s..e] {
+                        let nb = col_u32 as usize;
+                        if nb != idx && nb != iw && nb != ie && point_valid_scalar(f, mask, nb) {
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                        }
+                    }
+                    let lap_u = eval_coastal_lap_wls(
+                        self.node_lats[idx],
+                        self.node_lons[idx],
+                        f[idx],
+                        &valid_nbrs,
+                    );
+                    *dst_k = lap_u * inv_r2;
+                }
+            }
+        };
+
+        run_rings_1(
+            out,
+            &self.nloen_desc,
+            self.lat_asc,
+            should_parallelize(self.npoints),
+            &compute_ring,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine 3 & 4: General CSR Spherical FVM Plan (HEALPix, Curvilinear, Unstructured)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct MeshCsrPlan {
+    npoints: usize,
+    node_lats: Vec<f64>,
+    node_lons: Vec<f64>,
+    area_unit: Vec<f64>,
+    polar_nodes: Vec<u32>,
+    grad: CsrPair,
+    div: CsrPair,
+    /// Compact 1-pass Laplacian CSR (used for HEALPix diamond-edge FVM, Curvilinear Q1 CVFEM,
+    /// and PointCloud WLS). When `None`, `apply_laplacian` executes conservative two-pass `div(grad)`.
+    lap: Option<CsrScalar>,
+}
+
+/// Exact integer corner key for HEALPix `(face, ix, iy)` matching `fij_corner_to_z_lon`.
+#[inline]
+fn healpix_corner_key(nside: usize, face: usize, ix: usize, iy: usize) -> (u32, u32) {
+    const PLL: [isize; 12] = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];
+    let ns = nside as isize;
+    let jr = ((face >> 2) + 2) as isize * ns - (ix as isize) - (iy as isize);
+    if jr == 0 {
+        return (0, 0);
+    }
+    if jr == 4 * ns {
+        return ((4 * nside) as u32, 0);
+    }
+    let nr = if jr < ns {
+        jr
+    } else if jr > 3 * ns {
+        4 * ns - jr
+    } else {
+        ns
+    };
+    let jp_half = PLL[face] * nr + (ix as isize) - (iy as isize);
+    let jp_mod = jp_half.rem_euclid(8 * nr) as u32;
+    (jr as u32, jp_mod)
+}
+
+/// Linear-reproducing weights `alpha` (`sum(alpha) == 1`, `sum(alpha_r * d_r) == 0`) at a
+/// corner `c_xyz` from `K in {3, 4}` surrounding pixel centers `pix_xyz`.
+fn linear_reproducing_corner_weights(c_xyz: [f64; 3], pix_xyz: &[[f64; 3]]) -> [f64; 4] {
+    let k = pix_xyz.len();
+    debug_assert!(k == 3 || k == 4);
+    let axis = if c_xyz[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let e1 = normalize3(cross3(axis, c_xyz)).unwrap_or([1.0, 0.0, 0.0]);
+    let e2 = cross3(c_xyz, e1);
+
+    let mut dx = [0.0_f64; 4];
+    let mut dy = [0.0_f64; 4];
+    for r in 0..k {
+        if let Some((x, y)) = geodesic_normal_xy(c_xyz, e1, e2, pix_xyz[r]) {
+            dx[r] = x;
+            dy[r] = y;
+        }
+    }
+
+    if k == 3 {
+        // Exact 3-point barycentric coordinates of origin `(0, 0)` in triangle `(d0, d1, d2)`
+        let det = (dx[1] - dx[0]) * (dy[2] - dy[0]) - (dx[2] - dx[0]) * (dy[1] - dy[0]);
+        if det.abs() > 1.0e-20 {
+            let a0 = (dx[1] * dy[2] - dx[2] * dy[1]) / det;
+            let a1 = (dx[2] * dy[0] - dx[0] * dy[2]) / det;
+            let a2 = 1.0 - a0 - a1;
+            if a0.is_finite() && a1.is_finite() && a2.is_finite() {
+                return [a0, a1, a2, 0.0];
+            }
+        }
+        return [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0];
+    }
+
+    // K == 4: minimum-norm perturbation around `1/4` satisfying `sum(a) = 1`, `sum(a*dx) = 0`, `sum(a*dy) = 0`
+    let mx = 0.25 * (dx[0] + dx[1] + dx[2] + dx[3]);
+    let my = 0.25 * (dy[0] + dy[1] + dy[2] + dy[3]);
+    let mut cx = [0.0; 4];
+    let mut cy = [0.0; 4];
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    let mut syy = 0.0;
+    for r in 0..4 {
+        cx[r] = dx[r] - mx;
+        cy[r] = dy[r] - my;
+        sxx += cx[r] * cx[r];
+        sxy += cx[r] * cy[r];
+        syy += cy[r] * cy[r];
+    }
+    let det = sxx * syy - sxy * sxy;
+    if det.abs() > 1.0e-24 {
+        let inv_det = 1.0 / det;
+        let lx = (syy * (-mx) - sxy * (-my)) * inv_det;
+        let ly = (-sxy * (-mx) + sxx * (-my)) * inv_det;
+        let mut out = [0.0; 4];
+        for r in 0..4 {
+            out[r] = 0.25 + lx * cx[r] + ly * cy[r];
+        }
+        if out.iter().all(|v| v.is_finite()) {
+            return out;
+        }
+    }
+    [0.25, 0.25, 0.25, 0.25]
+}
+
+impl MeshCsrPlan {
+    /// Build exact geodesic-diamond FVM plan for HEALPix (`H<N>` Ring or `HN<N>` Nested).
+    fn build_healpix(spec: HealpixGridSpec) -> Result<Self> {
+        let np = spec.npoints;
+        if np > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "HEALPix npoints exceeds u32 index limit".to_string(),
+            ));
+        }
+        let ns = spec.nside;
+
+        // Build all geometry in Ring order first, then permute to Nested if requested.
+        let mut ring_lats = vec![0.0_f64; np];
+        let mut ring_lons = vec![0.0_f64; np];
+        let mut ring_xyz = vec![[0.0_f64; 3]; np];
+        let mut basis_lon = vec![[0.0_f64; 3]; np];
+        let mut basis_lat = vec![[0.0_f64; 3]; np];
+        for p in 0..np {
+            let (_, _, lat, lon) = spec.ring_pix_coords(p);
+            ring_lats[p] = lat;
+            ring_lons[p] = lon;
+            let (el, ep, rh) = geo_basis(lat, lon);
+            ring_xyz[p] = rh;
+            basis_lon[p] = el;
+            basis_lat[p] = ep;
+        }
+
+        // Exact integer corner table: map `(jr, jp_mod)` -> `corner_id`
+        let n_corners_est = np + 2;
+        let mut corner_map: HashMap<(u32, u32), u32> = HashMap::with_capacity(n_corners_est * 2);
+        let mut corner_xyz: Vec<[f64; 3]> = Vec::with_capacity(n_corners_est);
+        let mut corner_pix: Vec<Vec<u32>> = Vec::with_capacity(n_corners_est);
+        // Per pixel: 4 corners `[N, W, S, E]`
+        let mut pix_corners: Vec<[u32; 4]> = vec![[0; 4]; np];
+
+        for (p, pc_slot) in pix_corners.iter_mut().enumerate() {
+            let (face, ix, iy) = spec.ring_pix_to_fij_general(p);
+            let corner_coords = [
+                (ix + 1, iy + 1), // N
+                (ix, iy + 1),     // W
+                (ix, iy),         // S
+                (ix + 1, iy),     // E
+            ];
+            let mut cids = [0_u32; 4];
+            for (slot, &(cx, cy)) in corner_coords.iter().enumerate() {
+                let key = healpix_corner_key(ns, face, cx, cy);
+                let cid = if let Some(&existing) = corner_map.get(&key) {
+                    existing
+                } else {
+                    let id = corner_xyz.len() as u32;
+                    let (z, lam) = fij_corner_to_z_lon(ns, face, cx, cy);
+                    let lat = z.clamp(-1.0, 1.0).asin();
+                    corner_xyz.push(latlon_to_unit_xyz(lat, lam));
+                    corner_pix.push(Vec::with_capacity(4));
+                    corner_map.insert(key, id);
+                    id
+                };
+                cids[slot] = cid;
+                corner_pix[cid as usize].push(p as u32);
+            }
+            *pc_slot = cids;
+        }
+
+        let n_corners = corner_xyz.len();
+        let mut corner_weights: Vec<[f64; 4]> = vec![[0.0; 4]; n_corners];
+        for cid in 0..n_corners {
+            let plist = &corner_pix[cid];
+            let pxyz: Vec<[f64; 3]> = plist.iter().map(|&p| ring_xyz[p as usize]).collect();
+            corner_weights[cid] = linear_reproducing_corner_weights(corner_xyz[cid], &pxyz);
+        }
+
+        // Exact geodesic quad area per pixel
+        let mut area_unit = vec![0.0_f64; np];
+        for p in 0..np {
+            let [cn, cw, cs, ce] = pix_corners[p];
+            let pn = corner_xyz[cn as usize];
+            let pw = corner_xyz[cw as usize];
+            let ps = corner_xyz[cs as usize];
+            let pe = corner_xyz[ce as usize];
+            area_unit[p] = sph_tri_area(pn, pw, ps) + sph_tri_area(pn, ps, pe);
+        }
+
+        // Collect unique undirected pixel edges `(min(c1, c2), max(c1, c2)) -> (q, c1, c2)`
+        // where `c1 -> c2` is CCW around `q` (so right-hand normal points from `q` to `p`)
+        // to assemble exact conservative diamond-edge FVM divergence/curl.
+        let mut edge_owner: HashMap<(u32, u32), (u32, u32, u32)> = HashMap::with_capacity(np * 3);
+        let mut div_rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::with_capacity(12); np];
+
+        for p in 0..np {
+            let corners = pix_corners[p];
+            for e in 0..4 {
+                let c1 = corners[e];
+                let c2 = corners[(e + 1) % 4];
+                let key = if c1 < c2 { (c1, c2) } else { (c2, c1) };
+                if let Some((q_u32, oc1, oc2)) = edge_owner.remove(&key) {
+                    let q = q_u32 as usize;
+                    let pc1 = corner_xyz[oc1 as usize];
+                    let pc2 = corner_xyz[oc2 as usize];
+                    let mut s_vec = geodesic_arc_normal_right(pc1, pc2);
+                    if dot3(s_vec, sub3(ring_xyz[p], ring_xyz[q])) < 0.0 {
+                        s_vec = scale3(s_vec, -1.0);
+                    }
+
+                    let inv_aq = 1.0 / area_unit[q];
+                    let inv_ap = 1.0 / area_unit[p];
+
+                    // Assemble edge value `V_e = 0.5 * (V(c1) + V(c2))`
+                    let mut edge_terms: [(u32, f64); 8] = [(0, 0.0); 8];
+                    let mut n_terms = 0_usize;
+                    for &cid in &[oc1, oc2] {
+                        let plist = &corner_pix[cid as usize];
+                        let wts = corner_weights[cid as usize];
+                        for (slot, &pix_r) in plist.iter().enumerate() {
+                            edge_terms[n_terms] = (pix_r, 0.5 * wts[slot]);
+                            n_terms += 1;
+                        }
+                    }
+
+                    // Divergence contributions: `+V_e · S_e / A_q` to `q`, `-V_e · S_e / A_p` to `p`
+                    for &(pix_r, wt) in &edge_terms[..n_terms] {
+                        let r_idx = pix_r as usize;
+                        let flux_u = wt * dot3(basis_lon[r_idx], s_vec);
+                        let flux_v = wt * dot3(basis_lat[r_idx], s_vec);
+                        div_rows[q].push((pix_r, [flux_u * inv_aq, flux_v * inv_aq]));
+                        div_rows[p].push((pix_r, [-flux_u * inv_ap, -flux_v * inv_ap]));
+                    }
+                } else {
+                    edge_owner.insert(key, (p as u32, c1, c2));
+                }
+            }
+        }
+
+        // Quadratic 5-basis geodesic WLS gradient over each pixel's 7-8 corner-sharing Moore
+        // neighbors: exact O(h^2) everywhere including |z| = 2/3 transition seam & polar caps.
+        let build_pix_grad = |p: usize| -> Vec<(u32, [f64; 2])> {
+            let mut nbr_ids = [0_u32; 8];
+            let mut n_nbrs = 0_usize;
+            for &cid in &pix_corners[p] {
+                for &q in &corner_pix[cid as usize] {
+                    if q as usize != p && !nbr_ids[..n_nbrs].contains(&q) && n_nbrs < 8 {
+                        nbr_ids[n_nbrs] = q;
+                        n_nbrs += 1;
+                    }
+                }
+            }
+            let mut cands = Vec::with_capacity(n_nbrs);
+            for &q in &nbr_ids[..n_nbrs] {
+                cands.push((q, ring_lats[q as usize], ring_lons[q as usize]));
+            }
+            let mut row = Vec::with_capacity(n_nbrs);
+            if let Some(wls) =
+                compute_geodesic_wls_weights(ring_lats[p], ring_lons[p], &cands, false, false)
+            {
+                for (&nb, &gw) in wls.nbrs.iter().zip(wls.grad.iter()) {
+                    row.push((nb, gw));
+                }
+            }
+            row
+        };
+        let grad_rows: Vec<Vec<(u32, [f64; 2])>> = if should_parallelize(np) {
+            (0..np).into_par_iter().map(build_pix_grad).collect()
+        } else {
+            (0..np).map(build_pix_grad).collect()
+        };
+
+        let mut grad = build_csr_pair_from_rows(grad_rows, true);
+        let mut div = build_csr_pair_from_rows(div_rows, false);
+
+        // Ring 0 (first 4 pixels) and last ring (last 4 pixels) are the polar cap rings
+        let mut polar_nodes: Vec<u32> = Vec::with_capacity(8);
+        for p in 0..4.min(np) {
+            polar_nodes.push(p as u32);
+        }
+        if np >= 8 {
+            for p in (np - 4)..np {
+                polar_nodes.push(p as u32);
+            }
+        }
+
+        if spec.order == HealpixOrder::Nested {
+            let perm: Vec<u32> = (0..np).map(|r| spec.ring_to_nest(r) as u32).collect();
+            grad = permute_csr_pair(&grad, &perm);
+            div = permute_csr_pair(&div, &perm);
+            let mut nest_lats = vec![0.0_f64; np];
+            let mut nest_lons = vec![0.0_f64; np];
+            let mut nest_areas = vec![0.0_f64; np];
+            for r in 0..np {
+                let n_idx = perm[r] as usize;
+                nest_lats[n_idx] = ring_lats[r];
+                nest_lons[n_idx] = ring_lons[r];
+                nest_areas[n_idx] = area_unit[r];
+            }
+            for p in &mut polar_nodes {
+                *p = perm[*p as usize];
+            }
+            polar_nodes.sort_unstable();
+            return Ok(Self {
+                npoints: np,
+                node_lats: nest_lats,
+                node_lons: nest_lons,
+                area_unit: nest_areas,
+                polar_nodes,
+                grad,
+                div,
+                lap: None,
+            });
+        }
+
+        Ok(Self {
+            npoints: np,
+            node_lats: ring_lats,
+            node_lons: ring_lons,
+            area_unit,
+            polar_nodes,
+            grad,
+            div,
+            lap: None,
+        })
+    }
+
+    /// Build 3D embedded-sphere element-based median-dual CVFEM plan for an arbitrary
+    /// triangle/quad/mixed [`FeMesh`] (used by both [`NablaGrid::Curvilinear`] and
+    /// [`NablaGrid::UnstructuredMesh`]).
+    fn build_from_fe_mesh(mesh: &FeMesh, try_compact_cvfem_lap: bool) -> Result<Self> {
+        let np = mesh.lats_rad.len();
+        if np < 3 {
+            return Err(FullposError::InvalidGrid(format!(
+                "mesh NablaPlan requires at least 3 nodes, got {np}"
+            )));
+        }
+        if np > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "mesh NablaPlan node count exceeds u32 index limit".to_string(),
+            ));
+        }
+
+        let mut node_xyz = vec![[0.0_f64; 3]; np];
+        let mut basis_lon = vec![[0.0_f64; 3]; np];
+        let mut basis_lat = vec![[0.0_f64; 3]; np];
+        for i in 0..np {
+            let (el, ep, rh) = geo_basis(mesh.lats_rad[i], mesh.lons_rad[i]);
+            node_xyz[i] = rh;
+            basis_lon[i] = el;
+            basis_lat[i] = ep;
+        }
+
+        // Normalize cells: deduplicate collapsed vertices, orient CCW from outside sphere
+        let n_cells = mesh.connectivity.n_cells();
+        let mut cells: Vec<([u32; 4], usize)> = Vec::with_capacity(n_cells);
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(n_cells * 3);
+        let mut polar_flags = vec![false; np];
+        for i in 0..np {
+            if (HALF_PI - mesh.lats_rad[i].abs()).abs() <= POLE_TOL_RAD {
+                polar_flags[i] = true;
+            }
+        }
+
+        let extract_cell = |e: usize| -> ([u32; 4], usize) {
+            match &mesh.connectivity {
+                FeConnectivity::Triangles(t) => ([t[e][0], t[e][1], t[e][2], u32::MAX], 3),
+                FeConnectivity::Quads(q) => (q[e], 4),
+                FeConnectivity::Mixed { offsets, vertices } => {
+                    let s = offsets[e] as usize;
+                    let len = (offsets[e + 1] as usize) - s;
+                    if len == 3 {
+                        ([vertices[s], vertices[s + 1], vertices[s + 2], u32::MAX], 3)
+                    } else {
+                        (
+                            [
+                                vertices[s],
+                                vertices[s + 1],
+                                vertices[s + 2],
+                                vertices[s + 3],
+                            ],
+                            4,
+                        )
+                    }
+                }
+            }
+        };
+
+        for e in 0..n_cells {
+            let (raw_v, raw_k) = extract_cell(e);
+            // Remove consecutive coincident/duplicate vertices (handles Arctic fold pivot quads)
+            let mut v = [0_u32; 4];
+            let mut k = 0_usize;
+            for &vid in &raw_v[..raw_k] {
+                if k == 0
+                    || (vid != v[k - 1]
+                        && dist2_xyz(node_xyz[vid as usize], node_xyz[v[k - 1] as usize])
+                            > COINCIDENT_D2)
+                {
+                    v[k] = vid;
+                    k += 1;
+                }
+            }
+            if k > 1
+                && (v[k - 1] == v[0]
+                    || dist2_xyz(node_xyz[v[k - 1] as usize], node_xyz[v[0] as usize])
+                        <= COINCIDENT_D2)
+            {
+                k -= 1;
+            }
+            if k < 3 {
+                continue;
+            }
+            // Check CCW orientation on unit sphere using outward signed volume
+            let p0 = node_xyz[v[0] as usize];
+            let p1 = node_xyz[v[1] as usize];
+            let p2 = node_xyz[v[2] as usize];
+            let orient = dot3(cross3(sub3(p1, p0), sub3(p2, p0)), add3(add3(p0, p1), p2));
+            if orient.abs() <= 1.0e-24 {
+                continue;
+            }
+            if orient < 0.0 {
+                v[..k].reverse();
+            }
+
+            // Detect cells enclosing North or South pole (stack array: zero heap allocs)
+            let mut poly = [[0.0_f64; 3]; 4];
+            for a in 0..k {
+                poly[a] = node_xyz[v[a] as usize];
+            }
+            if sph_polygon_contains_point(&poly[..k], [0.0, 0.0, 1.0])
+                || sph_polygon_contains_point(&poly[..k], [0.0, 0.0, -1.0])
+            {
+                for &vid in &v[..k] {
+                    polar_flags[vid as usize] = true;
+                }
+            }
+
+            for a in 0..k {
+                let u = v[a];
+                let w = v[(a + 1) % k];
+                let key = if u < w { (u, w) } else { (w, u) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
+            cells.push((v, k));
+        }
+
+        let mut is_boundary_node = vec![false; np];
+        for (&(u, w), &cnt) in &edge_counts {
+            if cnt == 1 {
+                is_boundary_node[u as usize] = true;
+                is_boundary_node[w as usize] = true;
+            }
+        }
+        let has_open_boundary = is_boundary_node.iter().any(|&b| b);
+
+        // Pass 1: Dual areas and raw 3D flux accumulations (dedup-on-push keeps rows <= ~9 entries)
+        let mut area_unit = vec![0.0_f64; np];
+        let mut grad_rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::with_capacity(9); np];
+        let mut div_rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::with_capacity(9); np];
+        let use_cvfem_lap = try_compact_cvfem_lap;
+        let mut lap_rows: Vec<Vec<(u32, f64)>> = if use_cvfem_lap {
+            vec![Vec::with_capacity(9); np]
+        } else {
+            Vec::new()
+        };
+
+        // First accumulate exact dual-cell areas so we can divide flux weights directly
+        for &(v, k) in &cells {
+            let mut sum_p = [0.0_f64; 3];
+            for &vid in &v[..k] {
+                sum_p = add3(sum_p, node_xyz[vid as usize]);
+            }
+            let Some(center) = normalize3(sum_p) else {
+                continue;
+            };
+            let mut mids = [[0.0_f64; 3]; 4];
+            for a in 0..k {
+                let pa = node_xyz[v[a] as usize];
+                let pb = node_xyz[v[(a + 1) % k] as usize];
+                mids[a] = normalize3(add3(pa, pb)).unwrap_or(center);
+            }
+            for a in 0..k {
+                let pa = node_xyz[v[a] as usize];
+                let m_next = mids[a];
+                let m_prev = mids[(a + k - 1) % k];
+                let scv_area = sph_tri_area(pa, m_next, center) + sph_tri_area(pa, center, m_prev);
+                area_unit[v[a] as usize] += scv_area;
+            }
+        }
+
+        // Second pass: assemble exact sub-control-volume face fluxes
+        for &(v, k) in &cells {
+            let mut sum_p = [0.0_f64; 3];
+            for &vid in &v[..k] {
+                sum_p = add3(sum_p, node_xyz[vid as usize]);
+            }
+            let Some(center) = normalize3(sum_p) else {
+                continue;
+            };
+            let mut mids = [[0.0_f64; 3]; 4];
+            for a in 0..k {
+                let pa = node_xyz[v[a] as usize];
+                let pb = node_xyz[v[(a + 1) % k] as usize];
+                mids[a] = normalize3(add3(pa, pb)).unwrap_or(center);
+            }
+
+            // Internal sub-faces `mids[a] -> center` separating vertex `a` (left) and `b = (a+1)%k` (right)
+            let mut s_vecs = [[0.0_f64; 3]; 4];
+            for a in 0..k {
+                let b = (a + 1) % k;
+                let va = v[a] as usize;
+                let vb = v[b] as usize;
+                let s_vec = geodesic_arc_normal_right(mids[a], center);
+                s_vecs[a] = s_vec;
+
+                // Linear / bilinear interpolation weights at sub-face midpoint `(mids[a] + center)/2`
+                let mut wts = [0.0_f64; 4];
+                if k == 3 {
+                    let c = (a + 2) % 3;
+                    wts[a] = 5.0 / 12.0;
+                    wts[b] = 5.0 / 12.0;
+                    wts[c] = 2.0 / 12.0;
+                } else {
+                    let c = (a + 2) % 4;
+                    let d = (a + 3) % 4;
+                    wts[a] = 3.0 / 8.0;
+                    wts[b] = 3.0 / 8.0;
+                    wts[c] = 1.0 / 8.0;
+                    wts[d] = 1.0 / 8.0;
+                }
+
+                let inv_aa = if area_unit[va] > 0.0 {
+                    1.0 / area_unit[va]
+                } else {
+                    0.0
+                };
+                let inv_ab = if area_unit[vb] > 0.0 {
+                    1.0 / area_unit[vb]
+                } else {
+                    0.0
+                };
+
+                // Gradient: `+(f_q - f_a) * S` to `a`, `-(f_q - f_b) * S` to `b`
+                let sa_x = dot3(s_vec, basis_lon[va]) * inv_aa;
+                let sa_y = dot3(s_vec, basis_lat[va]) * inv_aa;
+                let sb_x = -dot3(s_vec, basis_lon[vb]) * inv_ab;
+                let sb_y = -dot3(s_vec, basis_lat[vb]) * inv_ab;
+
+                let ga = &mut grad_rows[va];
+                add_or_push_pair(ga, v[a], [-sa_x, -sa_y]);
+                for r in 0..k {
+                    add_or_push_pair(ga, v[r], [sa_x * wts[r], sa_y * wts[r]]);
+                }
+                let gb = &mut grad_rows[vb];
+                add_or_push_pair(gb, v[b], [-sb_x, -sb_y]);
+                for r in 0..k {
+                    add_or_push_pair(gb, v[r], [sb_x * wts[r], sb_y * wts[r]]);
+                }
+
+                // Divergence: `+V_q · S / A_a` to `a`, `-V_q · S / A_b` to `b`
+                for r in 0..k {
+                    let vr = v[r] as usize;
+                    let fu = wts[r] * dot3(basis_lon[vr], s_vec);
+                    let fv = wts[r] * dot3(basis_lat[vr], s_vec);
+                    add_or_push_pair(&mut div_rows[va], v[r], [fu * inv_aa, fv * inv_aa]);
+                    add_or_push_pair(&mut div_rows[vb], v[r], [-fu * inv_ab, -fv * inv_ab]);
+                }
+
+                // Boundary half-edges when `(v[a], v[b])` is an open domain boundary edge
+                let ekey = if v[a] < v[b] {
+                    (v[a], v[b])
+                } else {
+                    (v[b], v[a])
+                };
+                if edge_counts.get(&ekey).copied() == Some(1) {
+                    // Half-edge `pa -> mids[a]` belongs to dual cell `va` (outward normal = right of `pa -> mids[a]`)
+                    let s_ba = geodesic_arc_normal_right(node_xyz[va], mids[a]);
+                    let sba_x = dot3(s_ba, basis_lon[va]) * inv_aa;
+                    let sba_y = dot3(s_ba, basis_lat[va]) * inv_aa;
+                    // Midpoint value `0.75 * f_a + 0.25 * f_b` -> `(f_mid - f_a) = 0.25 * (f_b - f_a)`
+                    let ga = &mut grad_rows[va];
+                    add_or_push_pair(ga, v[a], [-0.25 * sba_x, -0.25 * sba_y]);
+                    add_or_push_pair(ga, v[b], [0.25 * sba_x, 0.25 * sba_y]);
+                    let da = &mut div_rows[va];
+                    add_or_push_pair(
+                        da,
+                        v[a],
+                        [
+                            0.75 * dot3(basis_lon[va], s_ba) * inv_aa,
+                            0.75 * dot3(basis_lat[va], s_ba) * inv_aa,
+                        ],
+                    );
+                    add_or_push_pair(
+                        da,
+                        v[b],
+                        [
+                            0.25 * dot3(basis_lon[vb], s_ba) * inv_aa,
+                            0.25 * dot3(basis_lat[vb], s_ba) * inv_aa,
+                        ],
+                    );
+
+                    // Half-edge `mids[a] -> pb` belongs to dual cell `vb`
+                    let s_bb = geodesic_arc_normal_right(mids[a], node_xyz[vb]);
+                    let sbb_x = dot3(s_bb, basis_lon[vb]) * inv_ab;
+                    let sbb_y = dot3(s_bb, basis_lat[vb]) * inv_ab;
+                    let gb = &mut grad_rows[vb];
+                    add_or_push_pair(gb, v[b], [-0.25 * sbb_x, -0.25 * sbb_y]);
+                    add_or_push_pair(gb, v[a], [0.25 * sbb_x, 0.25 * sbb_y]);
+                    let db = &mut div_rows[vb];
+                    add_or_push_pair(
+                        db,
+                        v[a],
+                        [
+                            0.25 * dot3(basis_lon[va], s_bb) * inv_ab,
+                            0.25 * dot3(basis_lat[va], s_bb) * inv_ab,
+                        ],
+                    );
+                    add_or_push_pair(
+                        db,
+                        v[b],
+                        [
+                            0.75 * dot3(basis_lon[vb], s_bb) * inv_ab,
+                            0.75 * dot3(basis_lat[vb], s_bb) * inv_ab,
+                        ],
+                    );
+                }
+            }
+
+            // Compact P1 (triangle) & Q1 (quad) CVFEM conservative diffusive flux
+            if use_cvfem_lap {
+                let axis = if center[2].abs() < 0.9 {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                if let Some(e1) = normalize3(cross3(axis, center)) {
+                    let e2 = cross3(center, e1);
+                    let mut qx = [0.0_f64; 4];
+                    let mut qy = [0.0_f64; 4];
+                    let mut ok = true;
+                    for r in 0..k {
+                        if let Some((x, y)) =
+                            geodesic_normal_xy(center, e1, e2, node_xyz[v[r] as usize])
+                        {
+                            qx[r] = x;
+                            qy[r] = y;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && k == 3 {
+                        // Linear P1 triangle gradient (cotangent-equivalent conservative CVFEM)
+                        let det =
+                            (qx[1] - qx[0]) * (qy[2] - qy[0]) - (qx[2] - qx[0]) * (qy[1] - qy[0]);
+                        if det.abs() > 1.0e-24 {
+                            let inv_det = 1.0 / det;
+                            let gx_tri = [
+                                (qy[1] - qy[2]) * inv_det,
+                                (qy[2] - qy[0]) * inv_det,
+                                (qy[0] - qy[1]) * inv_det,
+                            ];
+                            let gy_tri = [
+                                (qx[2] - qx[1]) * inv_det,
+                                (qx[0] - qx[2]) * inv_det,
+                                (qx[1] - qx[0]) * inv_det,
+                            ];
+                            for a in 0..3 {
+                                let b = (a + 1) % 3;
+                                let va = v[a] as usize;
+                                let vb = v[b] as usize;
+                                let s_vec = s_vecs[a];
+                                let se1 = dot3(s_vec, e1);
+                                let se2 = dot3(s_vec, e2);
+                                let inv_aa = if area_unit[va] > 0.0 {
+                                    1.0 / area_unit[va]
+                                } else {
+                                    0.0
+                                };
+                                let inv_ab = if area_unit[vb] > 0.0 {
+                                    1.0 / area_unit[vb]
+                                } else {
+                                    0.0
+                                };
+                                for r in 0..3 {
+                                    let flux_r = gx_tri[r] * se1 + gy_tri[r] * se2;
+                                    add_or_push_scalar(&mut lap_rows[va], v[r], flux_r * inv_aa);
+                                    add_or_push_scalar(&mut lap_rows[vb], v[r], -flux_r * inv_ab);
+                                }
+                            }
+                        }
+                    } else if ok && k == 4 {
+                        // Reference quad corners: v0=(0,0), v1=(1,0), v2=(1,1), v3=(0,1)
+                        // Sub-face midpoints `(xi, eta)` for internal sub-faces a=0..4:
+                        const SCVF_XI_ETA: [(f64, f64); 4] = [
+                            (0.5, 0.25), // edge 0-1
+                            (0.75, 0.5), // edge 1-2
+                            (0.5, 0.75), // edge 2-3
+                            (0.25, 0.5), // edge 3-0
+                        ];
+                        for a in 0..4 {
+                            let b = (a + 1) % 4;
+                            let va = v[a] as usize;
+                            let vb = v[b] as usize;
+                            let (xi, eta) = SCVF_XI_ETA[a];
+                            let dndxi = [-(1.0 - eta), 1.0 - eta, eta, -eta];
+                            let dndeta = [-(1.0 - xi), -xi, xi, 1.0 - xi];
+                            let mut j00 = 0.0;
+                            let mut j01 = 0.0;
+                            let mut j10 = 0.0;
+                            let mut j11 = 0.0;
+                            for r in 0..4 {
+                                j00 += dndxi[r] * qx[r];
+                                j01 += dndeta[r] * qx[r];
+                                j10 += dndxi[r] * qy[r];
+                                j11 += dndeta[r] * qy[r];
+                            }
+                            let det = j00 * j11 - j01 * j10;
+                            if det.abs() <= 1.0e-24 {
+                                continue;
+                            }
+                            let inv_det = 1.0 / det;
+                            let s_vec = s_vecs[a];
+                            let se1 = dot3(s_vec, e1);
+                            let se2 = dot3(s_vec, e2);
+                            let inv_aa = if area_unit[va] > 0.0 {
+                                1.0 / area_unit[va]
+                            } else {
+                                0.0
+                            };
+                            let inv_ab = if area_unit[vb] > 0.0 {
+                                1.0 / area_unit[vb]
+                            } else {
+                                0.0
+                            };
+                            for r in 0..4 {
+                                let gx_r = (j11 * dndxi[r] - j10 * dndeta[r]) * inv_det;
+                                let gy_r = (-j01 * dndxi[r] + j00 * dndeta[r]) * inv_det;
+                                let flux_r = gx_r * se1 + gy_r * se2;
+                                add_or_push_scalar(&mut lap_rows[va], v[r], flux_r * inv_aa);
+                                add_or_push_scalar(&mut lap_rows[vb], v[r], -flux_r * inv_ab);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(edge_counts);
+        drop(cells);
+        drop(basis_lon);
+        drop(basis_lat);
+
+        // For open regional meshes (`ProjectedGrid` / regional `CurvilinearGrid` / open unstructured),
+        // replace open boundary rows of `lap_rows` with 2nd-order geodesic WLS using a 2-ring
+        // neighborhood so open boundary nodes do not suffer artificial zero-Neumann flux error.
+        let lap_opt = if use_cvfem_lap {
+            if has_open_boundary {
+                let kd = SphereKdTree::build(&mesh.lats_rad, &mesh.lons_rad)?;
+                let mut scratch = KdScratch::new();
+                let k_query = np.min(16);
+                let mut knn_buf: Vec<(u32, f64)> = Vec::with_capacity(k_query);
+                for (i, &is_bnd) in is_boundary_node.iter().enumerate() {
+                    if !is_bnd {
+                        continue;
+                    }
+                    kd.k_nearest(node_xyz[i], k_query, &mut scratch, &mut knn_buf);
+                    let cands: Vec<(u32, f64, f64)> = knn_buf
+                        .iter()
+                        .copied()
+                        .filter(|&(j, _)| j as usize != i)
+                        .map(|(j, _)| (j, mesh.lats_rad[j as usize], mesh.lons_rad[j as usize]))
+                        .collect();
+                    if let Some(wls) = compute_geodesic_wls_weights(
+                        mesh.lats_rad[i],
+                        mesh.lons_rad[i],
+                        &cands,
+                        false,
+                        true,
+                    ) {
+                        if let Some(lw) = wls.lap {
+                            let row = &mut lap_rows[i];
+                            row.clear();
+                            let mut self_w = 0.0_f64;
+                            for (&nb, &w_nb) in wls.nbrs.iter().zip(lw.iter()) {
+                                row.push((nb, w_nb));
+                                self_w -= w_nb;
+                            }
+                            row.push((i as u32, self_w));
+                        }
+                    }
+                }
+            }
+            Some(build_csr_scalar_from_rows(lap_rows, true))
+        } else {
+            None
+        };
+
+        let polar_nodes: Vec<u32> = polar_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &flag)| flag.then_some(i as u32))
+            .collect();
+
+        Ok(Self {
+            npoints: np,
+            node_lats: mesh.lats_rad.clone(),
+            node_lons: mesh.lons_rad.clone(),
+            area_unit,
+            polar_nodes,
+            grad: build_csr_pair_from_rows(grad_rows, true),
+            div: build_csr_pair_from_rows(div_rows, false),
+            lap: lap_opt,
+        })
+    }
+
+    /// Build geodesic normal-coordinate quadratic WLS plan for a connectivity-free point cloud.
+    fn build_point_cloud(lats_rad: &[f64], lons_rad: &[f64]) -> Result<Self> {
+        let np = lats_rad.len();
+        if lons_rad.len() != np {
+            return Err(FullposError::dim_mismatch(
+                format!("{np} latitudes"),
+                format!("{} longitudes", lons_rad.len()),
+            ));
+        }
+        if np < 3 {
+            return Err(FullposError::InvalidGrid(format!(
+                "unstructured point cloud requires at least 3 points, got {np}"
+            )));
+        }
+        if np > u32::MAX as usize {
+            return Err(FullposError::InvalidGrid(
+                "unstructured point cloud exceeds u32 index limit".to_string(),
+            ));
+        }
+        let kd = SphereKdTree::build(lats_rad, lons_rad)?;
+        let k_query = np.min(16);
+
+        let build_node = |i: usize, scratch: &mut KdScratch, knn_buf: &mut Vec<(u32, f64)>| {
+            let p_i = latlon_to_unit_xyz(lats_rad[i], lons_rad[i]);
+            kd.k_nearest(p_i, k_query, scratch, knn_buf);
+            let mut cands = Vec::with_capacity(k_query);
+            let mut nearest_r = 0.0_f64;
+            for &(j, d2) in knn_buf.iter() {
+                if j as usize == i || d2 <= COINCIDENT_D2 {
+                    continue;
+                }
+                if nearest_r == 0.0 {
+                    nearest_r = chord2_to_arc_rad(d2);
+                }
+                cands.push((j, lats_rad[j as usize], lons_rad[j as usize]));
+            }
+            let est_area = if nearest_r > 0.0 {
+                0.25 * PI * nearest_r * nearest_r
+            } else {
+                4.0 * PI / (np as f64)
+            };
+
+            let mut g_row = Vec::with_capacity(cands.len() + 1);
+            let mut d_row = Vec::with_capacity(cands.len() + 1);
+            let mut l_row = Vec::with_capacity(cands.len() + 1);
+
+            if let Some(wls) =
+                compute_geodesic_wls_weights(lats_rad[i], lons_rad[i], &cands, true, true)
+            {
+                let mut sgx = 0.0;
+                let mut sgy = 0.0;
+                for (&nb, &[gx, gy]) in wls.nbrs.iter().zip(wls.grad.iter()) {
+                    g_row.push((nb, [gx, gy]));
+                    sgx -= gx;
+                    sgy -= gy;
+                }
+                g_row.push((i as u32, [sgx, sgy]));
+
+                d_row.push((i as u32, wls.div_self));
+                for (&nb, &dw) in wls.nbrs.iter().zip(wls.div.iter()) {
+                    d_row.push((nb, dw));
+                }
+
+                if let Some(lw) = wls.lap {
+                    let mut sl = 0.0;
+                    for (&nb, &w_nb) in wls.nbrs.iter().zip(lw.iter()) {
+                        l_row.push((nb, w_nb));
+                        sl -= w_nb;
+                    }
+                    l_row.push((i as u32, sl));
+                }
+            }
+            (est_area, g_row, d_row, l_row)
+        };
+
+        type NodeStencils = (
+            f64,
+            Vec<(u32, [f64; 2])>,
+            Vec<(u32, [f64; 2])>,
+            Vec<(u32, f64)>,
+        );
+        let results: Vec<NodeStencils> = if should_parallelize(np) {
+            (0..np)
+                .into_par_iter()
+                .map_init(
+                    || (KdScratch::new(), Vec::with_capacity(k_query)),
+                    |(scratch, knn_buf), i| build_node(i, scratch, knn_buf),
+                )
+                .collect()
+        } else {
+            let mut scratch = KdScratch::new();
+            let mut knn_buf = Vec::with_capacity(k_query);
+            (0..np)
+                .map(|i| build_node(i, &mut scratch, &mut knn_buf))
+                .collect()
+        };
+
+        let mut area_unit = Vec::with_capacity(np);
+        let mut grad_rows = Vec::with_capacity(np);
+        let mut div_rows = Vec::with_capacity(np);
+        let mut lap_rows = Vec::with_capacity(np);
+        let mut has_all_lap = true;
+        for (a, g, d, l) in results {
+            area_unit.push(a);
+            grad_rows.push(g);
+            div_rows.push(d);
+            if l.is_empty() {
+                has_all_lap = false;
+            }
+            lap_rows.push(l);
+        }
+
+        let polar_nodes: Vec<u32> = lats_rad
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &la)| ((HALF_PI - la.abs()).abs() <= POLE_TOL_RAD).then_some(i as u32))
+            .collect();
+
+        Ok(Self {
+            npoints: np,
+            node_lats: lats_rad.to_vec(),
+            node_lons: lons_rad.to_vec(),
+            area_unit,
+            polar_nodes,
+            grad: build_csr_pair_from_rows(grad_rows, true),
+            div: build_csr_pair_from_rows(div_rows, false),
+            lap: has_all_lap.then(|| build_csr_scalar_from_rows(lap_rows, true)),
+        })
+    }
+
+    fn apply_gradient_single<T: FullposFloat>(
+        &self,
+        f: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r: f64,
+        out_x: &mut [T],
+        out_y: &mut [T],
+    ) {
+        if all_valid {
+            self.apply_gradient_finite(f, inv_r, out_x, out_y);
+        } else {
+            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+            let mut gx64 = vec![0.0_f64; self.npoints];
+            let mut gy64 = vec![0.0_f64; self.npoints];
+            self.apply_gradient_masked_f64(&f64_in, mask, inv_r, &mut gx64, &mut gy64);
+            for ((ox, oy), (&gx, &gy)) in out_x
+                .iter_mut()
+                .zip(out_y.iter_mut())
+                .zip(gx64.iter().zip(gy64.iter()))
+            {
+                *ox = T::from_f64(gx);
+                *oy = T::from_f64(gy);
+            }
+        }
+    }
+
+    fn apply_gradient_finite<T: FullposFloat>(
+        &self,
+        f: &[T],
+        inv_r: f64,
+        out_x: &mut [T],
+        out_y: &mut [T],
+    ) {
+        let rp = &self.grad.row_ptr;
+        let ci = &self.grad.col_idx;
+        let w = &self.grad.w;
+
+        let eval_range = |start: usize, gx_slice: &mut [T], gy_slice: &mut [T]| {
+            for (loc, (ox, oy)) in gx_slice.iter_mut().zip(gy_slice.iter_mut()).enumerate() {
+                let i = start + loc;
+                let fi = f[i].to_f64();
+                let s = rp[i] as usize;
+                let e = rp[i + 1] as usize;
+                let mut ax = 0.0_f64;
+                let mut ay = 0.0_f64;
+                for p in s..e {
+                    let df = f[ci[p] as usize].to_f64() - fi;
+                    let [wx, wy] = w[p];
+                    ax += wx * df;
+                    ay += wy * df;
+                }
+                *ox = T::from_f64(ax * inv_r);
+                *oy = T::from_f64(ay * inv_r);
+            }
+        };
+
+        let tile = adaptive_tile(self.npoints);
+        run_chunks_2(
+            out_x,
+            out_y,
+            tile,
+            should_parallelize(self.npoints),
+            &|t_idx, gx_c, gy_c| eval_range(t_idx * tile, gx_c, gy_c),
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_gradient_masked_f64(
+        &self,
+        f: &[f64],
+        mask: Option<&[bool]>,
+        inv_r: f64,
+        out_x: &mut [f64],
+        out_y: &mut [f64],
+    ) {
+        let rp = &self.grad.row_ptr;
+        let ci = &self.grad.col_idx;
+        let w = &self.grad.w;
+
+        let eval_range = |start: usize, gx_slice: &mut [f64], gy_slice: &mut [f64]| {
+            let mut valid_nbrs = Vec::with_capacity(16);
+            for (loc, (ox, oy)) in gx_slice.iter_mut().zip(gy_slice.iter_mut()).enumerate() {
+                let i = start + loc;
+                if !point_valid_scalar(f, mask, i) {
+                    *ox = f64::NAN;
+                    *oy = f64::NAN;
+                    continue;
+                }
+                let fi = f[i];
+                let s = rp[i] as usize;
+                let e = rp[i + 1] as usize;
+                let row_ok = (s..e).all(|p| point_valid_scalar(f, mask, ci[p] as usize));
+                if row_ok {
+                    let mut ax = 0.0_f64;
+                    let mut ay = 0.0_f64;
+                    for p in s..e {
+                        let df = f[ci[p] as usize] - fi;
+                        let [wx, wy] = w[p];
+                        ax += wx * df;
+                        ay += wy * df;
+                    }
+                    *ox = ax * inv_r;
+                    *oy = ay * inv_r;
+                } else {
+                    valid_nbrs.clear();
+                    for &col_u32 in &ci[s..e] {
+                        let nb = col_u32 as usize;
+                        if nb != i && point_valid_scalar(f, mask, nb) {
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                        }
+                    }
+                    let (gx, gy) = eval_coastal_grad_wls(
+                        self.node_lats[i],
+                        self.node_lons[i],
+                        fi,
+                        &valid_nbrs,
+                    );
+                    *ox = gx * inv_r;
+                    *oy = gy * inv_r;
+                }
+            }
+        };
+
+        let tile = adaptive_tile(self.npoints);
+        run_chunks_2(
+            out_x,
+            out_y,
+            tile,
+            should_parallelize(self.npoints),
+            &|t_idx, gx_c, gy_c| eval_range(t_idx * tile, gx_c, gy_c),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_div_or_curl_single<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [T],
+    ) {
+        if all_valid {
+            self.apply_div_or_curl_finite(u, v, inv_r, curl_mode, out);
+        } else {
+            let u64: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+            let v64: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
+            let mut out64 = vec![0.0_f64; self.npoints];
+            self.apply_div_or_curl_masked_f64(&u64, &v64, mask, inv_r, curl_mode, &mut out64);
+            for (o, &val) in out.iter_mut().zip(out64.iter()) {
+                *o = T::from_f64(val);
+            }
+        }
+    }
+
+    fn apply_div_or_curl_finite<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [T],
+    ) {
+        let rp = &self.div.row_ptr;
+        let ci = &self.div.col_idx;
+        let w = &self.div.w;
+
+        let eval_range = |start: usize, dst: &mut [T]| {
+            if !curl_mode {
+                for (loc, slot) in dst.iter_mut().enumerate() {
+                    let i = start + loc;
+                    let s = rp[i] as usize;
+                    let e = rp[i + 1] as usize;
+                    let mut acc = 0.0_f64;
+                    for p in s..e {
+                        let c = ci[p] as usize;
+                        let [wu, wv] = w[p];
+                        acc += wu * u[c].to_f64() + wv * v[c].to_f64();
+                    }
+                    *slot = T::from_f64(acc * inv_r);
+                }
+            } else {
+                for (loc, slot) in dst.iter_mut().enumerate() {
+                    let i = start + loc;
+                    let s = rp[i] as usize;
+                    let e = rp[i + 1] as usize;
+                    let mut acc = 0.0_f64;
+                    for p in s..e {
+                        let c = ci[p] as usize;
+                        let [wu, wv] = w[p];
+                        acc += wu * v[c].to_f64() - wv * u[c].to_f64();
+                    }
+                    *slot = T::from_f64(acc * inv_r);
+                }
+            }
+        };
+
+        let tile = adaptive_tile(self.npoints);
+        run_chunks_1(
+            out,
+            tile,
+            should_parallelize(self.npoints),
+            &|t_idx, chunk| eval_range(t_idx * tile, chunk),
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_div_or_curl_masked_f64(
+        &self,
+        u: &[f64],
+        v: &[f64],
+        mask: Option<&[bool]>,
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [f64],
+    ) {
+        let rp = &self.div.row_ptr;
+        let ci = &self.div.col_idx;
+        let w = &self.div.w;
+
+        let eval_range = |start: usize, dst: &mut [f64]| {
+            let mut valid_nbrs = Vec::with_capacity(16);
+            for (loc, slot) in dst.iter_mut().enumerate() {
+                let i = start + loc;
+                if !point_valid_vec(u, v, mask, i) {
+                    *slot = f64::NAN;
+                    continue;
+                }
+                let s = rp[i] as usize;
+                let e = rp[i + 1] as usize;
+                let row_ok = (s..e).all(|p| point_valid_vec(u, v, mask, ci[p] as usize));
+                if row_ok {
+                    let mut acc = 0.0_f64;
+                    if !curl_mode {
+                        for p in s..e {
+                            let c = ci[p] as usize;
+                            let [wu, wv] = w[p];
+                            acc += wu * u[c] + wv * v[c];
+                        }
+                    } else {
+                        for p in s..e {
+                            let c = ci[p] as usize;
+                            let [wu, wv] = w[p];
+                            acc += wu * v[c] - wv * u[c];
+                        }
+                    }
+                    *slot = acc * inv_r;
+                } else {
+                    valid_nbrs.clear();
+                    for &col_u32 in &ci[s..e] {
+                        let nb = col_u32 as usize;
+                        if nb != i && point_valid_vec(u, v, mask, nb) {
+                            let (un, vn) = if curl_mode {
+                                (v[nb], -u[nb])
+                            } else {
+                                (u[nb], v[nb])
+                            };
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], un, vn));
+                        }
+                    }
+                    let (uc, vc) = if curl_mode {
+                        (v[i], -u[i])
+                    } else {
+                        (u[i], v[i])
+                    };
+                    let val = eval_coastal_div_wls(
+                        self.node_lats[i],
+                        self.node_lons[i],
+                        uc,
+                        vc,
+                        &valid_nbrs,
+                    );
+                    *slot = val * inv_r;
+                }
+            }
+        };
+
+        let tile = adaptive_tile(self.npoints);
+        run_chunks_1(
+            out,
+            tile,
+            should_parallelize(self.npoints),
+            &|t_idx, chunk| eval_range(t_idx * tile, chunk),
+        );
+    }
+
+    fn apply_laplacian_single<T: FullposFloat>(
+        &self,
+        f: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r2: f64,
+        out: &mut [T],
+    ) {
+        if let Some(ref lap_csr) = self.lap {
+            if all_valid {
+                self.apply_laplacian_csr_finite(lap_csr, f, inv_r2, out);
+            } else {
+                let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+                let mut out64 = vec![0.0_f64; self.npoints];
+                self.apply_laplacian_csr_masked_f64(lap_csr, &f64_in, mask, inv_r2, &mut out64);
+                for (o, &v) in out.iter_mut().zip(out64.iter()) {
+                    *o = T::from_f64(v);
+                }
+            }
+        } else {
+            let f64_buf: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+            let mut lap_f64 = vec![0.0_f64; self.npoints];
+            self.apply_laplacian_two_pass_f64(&f64_buf, mask, all_valid, inv_r2, &mut lap_f64);
+            for (o, &v) in out.iter_mut().zip(lap_f64.iter()) {
+                *o = T::from_f64(v);
+            }
+        }
+    }
+
+    fn apply_laplacian_csr_finite<T: FullposFloat>(
+        &self,
+        lap_csr: &CsrScalar,
+        f: &[T],
+        inv_r2: f64,
+        out: &mut [T],
+    ) {
+        let rp = &lap_csr.row_ptr;
+        let ci = &lap_csr.col_idx;
+        let w = &lap_csr.w;
+
+        let eval_range = |start: usize, dst: &mut [T]| {
+            for (loc, slot) in dst.iter_mut().enumerate() {
+                let i = start + loc;
+                let fi = f[i].to_f64();
+                let s = rp[i] as usize;
+                let e = rp[i + 1] as usize;
+                let mut acc = 0.0_f64;
+                for p in s..e {
+                    acc += w[p] * (f[ci[p] as usize].to_f64() - fi);
+                }
+                *slot = T::from_f64(acc * inv_r2);
+            }
+        };
+
+        let tile = adaptive_tile(self.npoints);
+        run_chunks_1(
+            out,
+            tile,
+            should_parallelize(self.npoints),
+            &|t_idx, chunk| eval_range(t_idx * tile, chunk),
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_laplacian_csr_masked_f64(
+        &self,
+        lap_csr: &CsrScalar,
+        f: &[f64],
+        mask: Option<&[bool]>,
+        inv_r2: f64,
+        out: &mut [f64],
+    ) {
+        let rp = &lap_csr.row_ptr;
+        let ci = &lap_csr.col_idx;
+        let w = &lap_csr.w;
+
+        let eval_range = |start: usize, dst: &mut [f64]| {
+            let mut valid_nbrs = Vec::with_capacity(16);
+            for (loc, slot) in dst.iter_mut().enumerate() {
+                let i = start + loc;
+                if !point_valid_scalar(f, mask, i) {
+                    *slot = f64::NAN;
+                    continue;
+                }
+                let fi = f[i];
+                let s = rp[i] as usize;
+                let e = rp[i + 1] as usize;
+                let row_ok = (s..e).all(|p| point_valid_scalar(f, mask, ci[p] as usize));
+                if row_ok {
+                    let mut acc = 0.0_f64;
+                    for p in s..e {
+                        acc += w[p] * (f[ci[p] as usize] - fi);
+                    }
+                    *slot = acc * inv_r2;
+                } else {
+                    valid_nbrs.clear();
+                    for &col_u32 in &ci[s..e] {
+                        let nb = col_u32 as usize;
+                        if nb != i && point_valid_scalar(f, mask, nb) {
+                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                        }
+                    }
+                    let val =
+                        eval_coastal_lap_wls(self.node_lats[i], self.node_lons[i], fi, &valid_nbrs);
+                    *slot = val * inv_r2;
+                }
+            }
+        };
+
+        let tile = adaptive_tile(self.npoints);
+        run_chunks_1(
+            out,
+            tile,
+            should_parallelize(self.npoints),
+            &|t_idx, chunk| eval_range(t_idx * tile, chunk),
+        );
+    }
+
+    /// Conservative two-pass `div(grad(f))` matching ECMWF Atlas `fvm::Nabla::laplacian`.
+    #[inline(never)]
+    fn apply_laplacian_two_pass_f64(
+        &self,
+        f: &[f64],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r2: f64,
+        out: &mut [f64],
+    ) {
+        let mut gx = vec![0.0_f64; self.npoints];
+        let mut gy = vec![0.0_f64; self.npoints];
+        if all_valid {
+            self.apply_gradient_finite(f, 1.0, &mut gx, &mut gy);
+            self.apply_div_or_curl_finite(&gx, &gy, inv_r2, false, out);
+        } else {
+            self.apply_gradient_masked_f64(f, mask, 1.0, &mut gx, &mut gy);
+            self.apply_div_or_curl_masked_f64(&gx, &gy, mask, inv_r2, false, out);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Point validity & mask slicing helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn point_valid_scalar<T: FullposFloat>(f: &[T], mask: Option<&[bool]>, idx: usize) -> bool {
+    if let Some(m) = mask {
+        if !m[idx] {
+            return false;
+        }
+    }
+    f[idx].is_finite()
+}
+
+#[inline]
+fn point_valid_vec<T: FullposFloat>(u: &[T], v: &[T], mask: Option<&[bool]>, idx: usize) -> bool {
+    if let Some(m) = mask {
+        if !m[idx] {
+            return false;
+        }
+    }
+    u[idx].is_finite() && v[idx].is_finite()
+}
+
+fn validate_mask_slice(
+    src_mask: Option<&[bool]>,
+    nfields: usize,
+    npoints: usize,
+) -> Result<(Option<&[bool]>, bool)> {
+    let Some(m) = src_mask else {
+        return Ok((None, false));
+    };
+    if m.len() == npoints {
+        Ok((Some(m), false))
+    } else if m.len() == nfields.saturating_mul(npoints) {
+        Ok((Some(m), true))
+    } else {
+        Err(FullposError::dim_mismatch(
+            format!("src_mask length {npoints} or {}", nfields * npoints),
+            format!("{} mask entries", m.len()),
+        ))
+    }
+}
+
+#[inline]
+fn field_mask_slice(
+    mask: Option<&[bool]>,
+    per_field: bool,
+    field_idx: usize,
+    npoints: usize,
+) -> Option<&[bool]> {
+    let m = mask?;
+    if per_field {
+        let s = field_idx * npoints;
+        Some(&m[s..s + npoints])
+    } else {
+        Some(m)
+    }
+}
+
+#[inline]
+fn apply_poles_missing<T: FullposFloat>(buf: &mut [T], polar_nodes: &[u32]) {
+    let nan_t = T::from_f64(f64::NAN);
+    for &idx in polar_nodes {
+        buf[idx as usize] = nan_t;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified NablaPlan & Bounded LRU Cache
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum NablaPlanKind {
+    Regular(RegularPlan),
+    ReducedRings(ReducedRingsPlan),
+    Mesh(MeshCsrPlan),
+}
+
+/// Reusable cached spherical finite-volume differential operator plan on the unit sphere.
+///
+/// Built once per [`NablaGrid`] geometry and reused across repeated calls, multi-level
+/// batches, differing planetary radii (`radius`), and both `poles_missing_values` modes.
+#[derive(Debug)]
+pub struct NablaPlan {
+    npoints: usize,
+    kind: NablaPlanKind,
+}
+
+impl NablaPlan {
+    /// Build a reusable [`NablaPlan`] for any supported [`NablaGrid`].
+    pub fn build(grid: &NablaGrid) -> Result<Self> {
+        let kind = match grid {
+            NablaGrid::RegularGaussian {
+                lats_rad,
+                nlon,
+                lon0_rad,
+                lat_bounds_rad,
+            } => NablaPlanKind::Regular(RegularPlan::build_gaussian(
+                lats_rad,
+                *nlon,
+                *lon0_rad,
+                lat_bounds_rad.as_deref(),
+            )?),
+            NablaGrid::ReducedGaussian {
+                lats_rad,
+                nloen,
+                lon0_rad,
+                lat_bounds_rad,
+            } => {
+                // Auto-upgrade uniform reduced Gaussian specs to the O(nlat) Regular engine
+                let first = nloen.first().copied().unwrap_or(0);
+                if !nloen.is_empty() && nloen.iter().all(|&n| n == first) {
+                    NablaPlanKind::Regular(RegularPlan::build_gaussian(
+                        lats_rad,
+                        first,
+                        *lon0_rad,
+                        lat_bounds_rad.as_deref(),
+                    )?)
+                } else {
+                    NablaPlanKind::ReducedRings(ReducedRingsPlan::build(
+                        lats_rad,
+                        nloen,
+                        *lon0_rad,
+                        lat_bounds_rad.as_deref(),
+                    )?)
+                }
+            }
+            NablaGrid::RegularLatLon {
+                lats_rad,
+                lons_rad,
+                lat_bounds_rad,
+                lon_bounds_rad,
+            } => NablaPlanKind::Regular(RegularPlan::build_latlon(
+                lats_rad,
+                lons_rad,
+                lat_bounds_rad.as_deref(),
+                lon_bounds_rad.as_deref(),
+            )?),
+            NablaGrid::Healpix(spec) => NablaPlanKind::Mesh(MeshCsrPlan::build_healpix(*spec)?),
+            NablaGrid::Curvilinear {
+                lats_rad,
+                lons_rad,
+                ny,
+                nx,
+                periodic_x,
+                tripolar_north,
+            } => {
+                let fe_mesh = FeMesh::from_curvilinear_2d(
+                    lats_rad,
+                    lons_rad,
+                    *ny,
+                    *nx,
+                    *periodic_x,
+                    *tripolar_north,
+                )?;
+                NablaPlanKind::Mesh(MeshCsrPlan::build_from_fe_mesh(&fe_mesh, true)?)
+            }
+            NablaGrid::UnstructuredMesh(mesh) => {
+                NablaPlanKind::Mesh(MeshCsrPlan::build_from_fe_mesh(mesh, true)?)
+            }
+            NablaGrid::UnstructuredPoints { lats_rad, lons_rad } => {
+                NablaPlanKind::Mesh(MeshCsrPlan::build_point_cloud(lats_rad, lons_rad)?)
+            }
+        };
+
+        let npoints = match &kind {
+            NablaPlanKind::Regular(p) => p.npoints,
+            NablaPlanKind::ReducedRings(p) => p.npoints,
+            NablaPlanKind::Mesh(p) => p.npoints,
+        };
+        Ok(Self { npoints, kind })
+    }
+
+    /// Number of horizontal grid points.
+    #[inline]
+    pub fn npoints(&self) -> usize {
+        self.npoints
+    }
+
+    /// Unit-sphere dual/cell control-volume solid angles [steradians] (sum = `4*pi` on global closed grids).
+    pub fn cell_areas_unit(&self) -> Vec<f64> {
+        match &self.kind {
+            NablaPlanKind::Regular(p) => p.cell_areas_unit(),
+            NablaPlanKind::ReducedRings(p) => p.cell_areas_unit(),
+            NablaPlanKind::Mesh(p) => p.area_unit.clone(),
+        }
+    }
+
+    /// Polar boundary flat node indices masked to `NaN` when `poles_missing_values = true`.
+    #[inline]
+    pub fn polar_indices(&self) -> &[u32] {
+        match &self.kind {
+            NablaPlanKind::Regular(p) => &p.polar_nodes,
+            NablaPlanKind::ReducedRings(p) => &p.polar_nodes,
+            NablaPlanKind::Mesh(p) => &p.polar_nodes,
+        }
+    }
+
+    /// Compute spherical gradient `(df_dx, df_dy)` for a single field.
+    pub fn gradient_single<T: FullposFloat>(
+        &self,
+        values: &[T],
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+    ) -> Result<(Vec<T>, Vec<T>)> {
+        self.gradient_batch(values, 1, src_mask, options)
+    }
+
+    /// Compute spherical gradient `(df_dx, df_dy)` for a batch of `nfields` contiguous fields.
+    pub fn gradient_batch<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+    ) -> Result<(Vec<T>, Vec<T>)> {
+        options.validate()?;
+        let np = self.npoints;
+        let total = nfields
+            .checked_mul(np)
+            .ok_or_else(|| FullposError::InvalidArgument("nabla batch size overflow".into()))?;
+        if values.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("{total} elements ({nfields} x {np})"),
+                format!("{} elements", values.len()),
+            ));
+        }
+        let (mask_opt, per_field) = validate_mask_slice(src_mask, nfields, np)?;
+        if nfields == 0 || np == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let inv_r = 1.0 / options.radius;
+        let polar_nodes = self.polar_indices();
+        let mut out_x = vec![T::ZERO; total];
+        let mut out_y = vec![T::ZERO; total];
+
+        // Eagerly initialize lazy ReducedRings CSR before parallel field loop
+        if let NablaPlanKind::ReducedRings(p) = &self.kind {
+            let _ = p.get_grad_y();
+        }
+
+        let run_field = |f_idx: usize, ox: &mut [T], oy: &mut [T]| {
+            let s = f_idx * np;
+            let f_slice = &values[s..s + np];
+            let fm = field_mask_slice(mask_opt, per_field, f_idx, np);
+            let all_valid = fm.is_none() && f_slice.iter().all(|v| v.is_finite());
+            match &self.kind {
+                NablaPlanKind::Regular(p) => {
+                    p.apply_gradient_single(f_slice, fm, all_valid, inv_r, ox, oy)
+                }
+                NablaPlanKind::ReducedRings(p) => {
+                    p.apply_gradient_single(f_slice, fm, all_valid, inv_r, ox, oy)
+                }
+                NablaPlanKind::Mesh(p) => {
+                    p.apply_gradient_single(f_slice, fm, all_valid, inv_r, ox, oy)
+                }
+            }
+            if options.poles_missing_values && !polar_nodes.is_empty() {
+                apply_poles_missing(ox, polar_nodes);
+                apply_poles_missing(oy, polar_nodes);
+            }
+        };
+
+        run_chunks_2(
+            &mut out_x,
+            &mut out_y,
+            np,
+            nfields > 1 && should_parallelize(total),
+            &run_field,
+        );
+        Ok((out_x, out_y))
+    }
+
+    /// Compute spherical divergence `div(u, v)` for a single vector field.
+    pub fn divergence_single<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+    ) -> Result<Vec<T>> {
+        self.div_or_curl_batch(u, v, 1, src_mask, options, false)
+    }
+
+    /// Compute spherical divergence `div(u, v)` for a batch of `nfields` vector fields.
+    pub fn divergence_batch<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+    ) -> Result<Vec<T>> {
+        self.div_or_curl_batch(u, v, nfields, src_mask, options, false)
+    }
+
+    /// Compute spherical vertical curl / relative vorticity `curl(u, v)` for a single vector field.
+    pub fn curl_single<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+    ) -> Result<Vec<T>> {
+        self.div_or_curl_batch(u, v, 1, src_mask, options, true)
+    }
+
+    /// Compute spherical vertical curl / relative vorticity `curl(u, v)` for a batch of `nfields` vector fields.
+    pub fn curl_batch<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+    ) -> Result<Vec<T>> {
+        self.div_or_curl_batch(u, v, nfields, src_mask, options, true)
+    }
+
+    fn div_or_curl_batch<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+        curl_mode: bool,
+    ) -> Result<Vec<T>> {
+        options.validate()?;
+        let np = self.npoints;
+        let total = nfields
+            .checked_mul(np)
+            .ok_or_else(|| FullposError::InvalidArgument("nabla batch size overflow".into()))?;
+        if u.len() != total || v.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("{total} elements ({nfields} x {np})"),
+                format!("u={}, v={}", u.len(), v.len()),
+            ));
+        }
+        let (mask_opt, per_field) = validate_mask_slice(src_mask, nfields, np)?;
+        if nfields == 0 || np == 0 {
+            return Ok(Vec::new());
+        }
+
+        let inv_r = 1.0 / options.radius;
+        let polar_nodes = self.polar_indices();
+        let mut out = vec![T::ZERO; total];
+
+        if let NablaPlanKind::ReducedRings(p) = &self.kind {
+            let _ = p.get_div_v();
+        }
+
+        let run_field = |f_idx: usize, dst: &mut [T]| {
+            let s = f_idx * np;
+            let us = &u[s..s + np];
+            let vs = &v[s..s + np];
+            let fm = field_mask_slice(mask_opt, per_field, f_idx, np);
+            let all_valid = fm.is_none()
+                && us.iter().all(|x| x.is_finite())
+                && vs.iter().all(|x| x.is_finite());
+            match &self.kind {
+                NablaPlanKind::Regular(p) => {
+                    p.apply_div_or_curl_single(us, vs, fm, all_valid, inv_r, curl_mode, dst)
+                }
+                NablaPlanKind::ReducedRings(p) => {
+                    p.apply_div_or_curl_single(us, vs, fm, all_valid, inv_r, curl_mode, dst)
+                }
+                NablaPlanKind::Mesh(p) => {
+                    p.apply_div_or_curl_single(us, vs, fm, all_valid, inv_r, curl_mode, dst)
+                }
+            }
+            if options.poles_missing_values && !polar_nodes.is_empty() {
+                apply_poles_missing(dst, polar_nodes);
+            }
+        };
+
+        run_chunks_1(
+            &mut out,
+            np,
+            nfields > 1 && should_parallelize(total),
+            &run_field,
+        );
+        Ok(out)
+    }
+
+    /// Compute spherical scalar Laplacian `nabla^2 f` for a single field.
+    pub fn laplacian_single<T: FullposFloat>(
+        &self,
+        values: &[T],
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+    ) -> Result<Vec<T>> {
+        self.laplacian_batch(values, 1, src_mask, options)
+    }
+
+    /// Compute spherical scalar Laplacian `nabla^2 f` for a batch of `nfields` fields.
+    pub fn laplacian_batch<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        options: NablaOptions,
+    ) -> Result<Vec<T>> {
+        options.validate()?;
+        let np = self.npoints;
+        let total = nfields
+            .checked_mul(np)
+            .ok_or_else(|| FullposError::InvalidArgument("nabla batch size overflow".into()))?;
+        if values.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("{total} elements ({nfields} x {np})"),
+                format!("{} elements", values.len()),
+            ));
+        }
+        let (mask_opt, per_field) = validate_mask_slice(src_mask, nfields, np)?;
+        if nfields == 0 || np == 0 {
+            return Ok(Vec::new());
+        }
+
+        let inv_r2 = 1.0 / (options.radius * options.radius);
+        let polar_nodes = self.polar_indices();
+        let mut out = vec![T::ZERO; total];
+
+        if let NablaPlanKind::ReducedRings(p) = &self.kind {
+            let _ = p.get_lap_ns();
+        }
+
+        let run_field = |f_idx: usize, dst: &mut [T]| {
+            let s = f_idx * np;
+            let fs = &values[s..s + np];
+            let fm = field_mask_slice(mask_opt, per_field, f_idx, np);
+            let all_valid = fm.is_none() && fs.iter().all(|v| v.is_finite());
+            match &self.kind {
+                NablaPlanKind::Regular(p) => {
+                    p.apply_laplacian_single(fs, fm, all_valid, inv_r2, dst)
+                }
+                NablaPlanKind::ReducedRings(p) => {
+                    p.apply_laplacian_single(fs, fm, all_valid, inv_r2, dst)
+                }
+                NablaPlanKind::Mesh(p) => p.apply_laplacian_single(fs, fm, all_valid, inv_r2, dst),
+            }
+            if options.poles_missing_values && !polar_nodes.is_empty() {
+                apply_poles_missing(dst, polar_nodes);
+            }
+        };
+
+        run_chunks_1(
+            &mut out,
+            np,
+            nfields > 1 && should_parallelize(total),
+            &run_field,
+        );
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded LRU Plan Cache & Module Convenience Entrypoints
+// ---------------------------------------------------------------------------
+
+struct NablaCacheEntry {
+    fp: Fingerprint,
+    grid: NablaGrid,
+    plan: Arc<NablaPlan>,
+}
+
+/// Bounded LRU cache of unit-sphere [`NablaPlan`] instances.
+pub struct NablaPlanCache {
+    capacity: usize,
+    entries: Mutex<Vec<NablaCacheEntry>>,
+}
+
+impl NablaPlanCache {
+    /// Create a [`NablaPlanCache`] with default capacity ([`DEFAULT_MAX_CACHED_NABLA_PLANS`]).
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_MAX_CACHED_NABLA_PLANS)
+    }
+
+    /// Create a [`NablaPlanCache`] retaining at most `capacity` plans.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Retrieve a cached [`NablaPlan`] for `grid` or build and insert it cleanly.
+    pub fn get_or_build(&self, grid: &NablaGrid) -> Result<Arc<NablaPlan>> {
+        let fp = grid.fingerprint();
+        {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(pos) = guard
+                .iter()
+                .position(|e| e.fp == fp && e.grid.exact_eq(grid))
+            {
+                let entry = guard.remove(pos);
+                let plan = Arc::clone(&entry.plan);
+                guard.push(entry);
+                return Ok(plan);
+            }
+        }
+        let plan = Arc::new(NablaPlan::build(grid)?);
+        {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(pos) = guard
+                .iter()
+                .position(|e| e.fp == fp && e.grid.exact_eq(grid))
+            {
+                let entry = guard.remove(pos);
+                let existing = Arc::clone(&entry.plan);
+                guard.push(entry);
+                return Ok(existing);
+            }
+            if guard.len() >= self.capacity {
+                guard.remove(0);
+            }
+            guard.push(NablaCacheEntry {
+                fp,
+                grid: grid.clone(),
+                plan: Arc::clone(&plan),
+            });
+        }
+        Ok(plan)
+    }
+
+    /// Number of currently cached plans.
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+
+    /// Return `true` when no plans are cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Clear all cached plans.
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
+}
+
+impl Default for NablaPlanCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static GLOBAL_NABLA_CACHE: OnceLock<NablaPlanCache> = OnceLock::new();
+
+/// Access the process-wide bounded LRU [`NablaPlanCache`].
+pub fn global_nabla_cache() -> &'static NablaPlanCache {
+    GLOBAL_NABLA_CACHE.get_or_init(NablaPlanCache::new)
+}
+
+/// Clear all cached [`NablaPlan`] instances (also invoked by [`crate::clear_caches`]).
+pub fn clear_nabla_caches() {
+    if let Some(cache) = GLOBAL_NABLA_CACHE.get() {
+        cache.clear();
+    }
+}
+
+/// Cached spherical finite-volume gradient `(df_dx, df_dy)` over a batch of `nfields` fields.
+pub fn nabla_gradient<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    grid: &NablaGrid,
+    src_mask: Option<&[bool]>,
+    options: NablaOptions,
+) -> Result<(Vec<T>, Vec<T>)> {
+    let plan = global_nabla_cache().get_or_build(grid)?;
+    plan.gradient_batch(values, nfields, src_mask, options)
+}
+
+/// Cached spherical finite-volume divergence `div(u, v)` over a batch of `nfields` vector fields.
+pub fn nabla_divergence<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    nfields: usize,
+    grid: &NablaGrid,
+    src_mask: Option<&[bool]>,
+    options: NablaOptions,
+) -> Result<Vec<T>> {
+    let plan = global_nabla_cache().get_or_build(grid)?;
+    plan.divergence_batch(u, v, nfields, src_mask, options)
+}
+
+/// Cached spherical finite-volume curl / vorticity `curl(u, v)` over a batch of `nfields` vector fields.
+pub fn nabla_curl<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    nfields: usize,
+    grid: &NablaGrid,
+    src_mask: Option<&[bool]>,
+    options: NablaOptions,
+) -> Result<Vec<T>> {
+    let plan = global_nabla_cache().get_or_build(grid)?;
+    plan.curl_batch(u, v, nfields, src_mask, options)
+}
+
+/// Cached spherical finite-volume Laplacian `nabla^2 f` over a batch of `nfields` scalar fields.
+pub fn nabla_laplacian<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    grid: &NablaGrid,
+    src_mask: Option<&[bool]>,
+    options: NablaOptions,
+) -> Result<Vec<T>> {
+    let plan = global_nabla_cache().get_or_build(grid)?;
+    plan.laplacian_batch(values, nfields, src_mask, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn regular_ll_grid(nlat: usize, nlon: usize, include_poles: bool) -> NablaGrid {
+        let lats_rad: Vec<f64> = if include_poles {
+            (0..nlat)
+                .map(|j| HALF_PI - (j as f64) * PI / ((nlat - 1) as f64))
+                .collect()
+        } else {
+            let dphi = PI / (nlat as f64);
+            (0..nlat)
+                .map(|j| HALF_PI - (j as f64 + 0.5) * dphi)
+                .collect()
+        };
+        let dlon = TWO_PI / (nlon as f64);
+        let lons_rad: Vec<f64> = (0..nlon).map(|k| (k as f64) * dlon).collect();
+        NablaGrid::RegularLatLon {
+            lats_rad,
+            lons_rad,
+            lat_bounds_rad: None,
+            lon_bounds_rad: None,
+        }
+    }
+
+    fn y21_field(lats: &[f64], lons: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        // Y_2^1 = sin(phi) * cos(phi) * cos(lambda)
+        // df/dx = (1/(R cos phi)) (-sin phi cos phi sin lambda) = -(sin phi sin lambda)/R
+        // df/dy = (1/R) (cos^2 phi - sin^2 phi) cos lambda = cos(2 phi) cos(lambda) / R
+        // lap   = -6 / R^2 * Y_2^1
+        let mut f = Vec::with_capacity(lats.len());
+        let mut gx = Vec::with_capacity(lats.len());
+        let mut gy = Vec::with_capacity(lats.len());
+        let mut lap = Vec::with_capacity(lats.len());
+        for (&phi, &lam) in lats.iter().zip(lons.iter()) {
+            let (sp, cp) = phi.sin_cos();
+            let (sl, cl) = lam.sin_cos();
+            let val = sp * cp * cl;
+            f.push(val);
+            gx.push(-sp * sl);
+            gy.push((cp * cp - sp * sp) * cl);
+            lap.push(-6.0 * val);
+        }
+        (f, gx, gy, lap)
+    }
+
+    fn rel_l2(actual: &[f64], expected: &[f64], areas: &[f64]) -> f64 {
+        let mut err2 = 0.0;
+        let mut ref2 = 0.0;
+        for ((&a, &e), &w) in actual.iter().zip(expected.iter()).zip(areas.iter()) {
+            err2 += w * (a - e) * (a - e);
+            ref2 += w * e * e;
+        }
+        (err2 / ref2.max(1.0e-30)).sqrt()
+    }
+
+    #[test]
+    fn test_regular_ll_convergence_and_conservation() {
+        let opts = NablaOptions {
+            radius: 1.0,
+            poles_missing_values: false,
+        };
+        let mut errs_g = Vec::new();
+        let mut errs_l = Vec::new();
+        for &(nlat, nlon) in &[(16, 32), (32, 64), (64, 128)] {
+            let grid = regular_ll_grid(nlat, nlon, false);
+            let plan = NablaPlan::build(&grid).unwrap();
+            let areas = plan.cell_areas_unit();
+            assert!((areas.iter().sum::<f64>() - 4.0 * PI).abs() < 1.0e-12);
+
+            let (lats_1d, lons_1d) = match &grid {
+                NablaGrid::RegularLatLon {
+                    lats_rad, lons_rad, ..
+                } => (lats_rad, lons_rad),
+                _ => unreachable!(),
+            };
+            let mut lats = Vec::with_capacity(nlat * nlon);
+            let mut lons = Vec::with_capacity(nlat * nlon);
+            for &la in lats_1d {
+                for &lo in lons_1d {
+                    lats.push(la);
+                    lons.push(lo);
+                }
+            }
+            let (f, gx_ref, gy_ref, lap_ref) = y21_field(&lats, &lons);
+            let (gx, gy) = plan.gradient_single(&f, None, opts).unwrap();
+            let lap = plan.laplacian_single(&f, None, opts).unwrap();
+            let div = plan
+                .divergence_single(&gx_ref, &gy_ref, None, opts)
+                .unwrap();
+            let curl = plan.curl_single(&gx_ref, &gy_ref, None, opts).unwrap();
+
+            // Global conservation to machine precision
+            let int_lap: f64 = areas.iter().zip(lap.iter()).map(|(a, v)| a * v).sum();
+            let int_div: f64 = areas.iter().zip(div.iter()).map(|(a, v)| a * v).sum();
+            let int_curl: f64 = areas.iter().zip(curl.iter()).map(|(a, v)| a * v).sum();
+            assert!(int_lap.abs() < 1.0e-13, "int_lap={int_lap}");
+            assert!(int_div.abs() < 1.0e-13, "int_div={int_div}");
+            assert!(int_curl.abs() < 1.0e-13, "int_curl={int_curl}");
+
+            // Curl of exact gradient should vanish to O(h^2)
+            let curl_l2 = (areas
+                .iter()
+                .zip(curl.iter())
+                .map(|(a, v)| a * v * v)
+                .sum::<f64>()
+                / (4.0 * PI))
+                .sqrt();
+            assert!(curl_l2 < 5.0e-2, "curl_l2={curl_l2}");
+
+            errs_g.push(rel_l2(&gx, &gx_ref, &areas).max(rel_l2(&gy, &gy_ref, &areas)));
+            errs_l.push(rel_l2(&lap, &lap_ref, &areas));
+        }
+        // O(h^2) refinement ratio (exact L2 ratio on m=1 with polar log factor is ~3.65 for 32->64)
+        assert!(errs_g[0] / errs_g[1] > 3.5, "grad ratios: {errs_g:?}");
+        assert!(errs_g[1] / errs_g[2] > 3.7, "grad ratios: {errs_g:?}");
+        assert!(errs_l[0] / errs_l[1] > 3.5, "lap ratios: {errs_l:?}");
+        assert!(errs_l[1] / errs_l[2] > 3.6, "lap ratios: {errs_l:?}");
+    }
+
+    #[test]
+    fn test_healpix_y21_convergence_and_conservation() {
+        let opts = NablaOptions {
+            radius: 1.0,
+            poles_missing_values: false,
+        };
+        let mut errs_g = Vec::new();
+        let mut errs_l = Vec::new();
+        for &nside in &[8_usize, 16, 32] {
+            let spec = HealpixGridSpec::new(nside, HealpixOrder::Ring).unwrap();
+            let grid = NablaGrid::Healpix(spec);
+            let plan = NablaPlan::build(&grid).unwrap();
+            let areas = plan.cell_areas_unit();
+            assert!((areas.iter().sum::<f64>() - 4.0 * PI).abs() < 1.0e-11);
+
+            let mut lats = Vec::with_capacity(spec.npoints);
+            let mut lons = Vec::with_capacity(spec.npoints);
+            for p in 0..spec.npoints {
+                let (_, _, la, lo) = spec.ring_pix_coords(p);
+                lats.push(la);
+                lons.push(lo);
+            }
+            let (f, gx_ref, gy_ref, lap_ref) = y21_field(&lats, &lons);
+            let (gx, gy) = plan.gradient_single(&f, None, opts).unwrap();
+            let lap = plan.laplacian_single(&f, None, opts).unwrap();
+            let div = plan
+                .divergence_single(&gx_ref, &gy_ref, None, opts)
+                .unwrap();
+
+            let int_lap: f64 = areas.iter().zip(lap.iter()).map(|(a, v)| a * v).sum();
+            let int_div: f64 = areas.iter().zip(div.iter()).map(|(a, v)| a * v).sum();
+            assert!(int_lap.abs() < 1.0e-12, "HP int_lap={int_lap}");
+            assert!(int_div.abs() < 1.0e-12, "HP int_div={int_div}");
+
+            errs_g.push(rel_l2(&gx, &gx_ref, &areas).max(rel_l2(&gy, &gy_ref, &areas)));
+            errs_l.push(rel_l2(&lap, &lap_ref, &areas));
+        }
+        assert!(errs_g[0] / errs_g[1] > 3.2, "HP grad ratios: {errs_g:?}");
+        assert!(errs_g[1] / errs_g[2] > 3.5, "HP grad ratios: {errs_g:?}");
+        assert!(errs_l[0] / errs_l[1] > 3.2, "HP lap ratios: {errs_l:?}");
+        assert!(errs_l[1] / errs_l[2] > 3.5, "HP lap ratios: {errs_l:?}");
+    }
+
+    #[test]
+    fn test_solid_body_rotation_and_poles_missing() {
+        let grid = regular_ll_grid(19, 36, true);
+        let plan = NablaPlan::build(&grid).unwrap();
+        let (lats_1d, lons_1d) = match &grid {
+            NablaGrid::RegularLatLon {
+                lats_rad, lons_rad, ..
+            } => (lats_rad, lons_rad),
+            _ => unreachable!(),
+        };
+        let nlat = lats_1d.len();
+        let nlon = lons_1d.len();
+        let mut u = Vec::with_capacity(nlat * nlon);
+        let v = vec![0.0_f64; nlat * nlon];
+        let mut zeta_ref = Vec::with_capacity(nlat * nlon);
+        for &phi in lats_1d {
+            for _ in 0..nlon {
+                u.push(phi.cos());
+                zeta_ref.push(2.0 * phi.sin() / EARTH_RADIUS_M);
+            }
+        }
+        let div = plan
+            .divergence_single(&u, &v, None, NablaOptions::default())
+            .unwrap();
+        let curl = plan
+            .curl_single(&u, &v, None, NablaOptions::default())
+            .unwrap();
+        assert!(div.iter().all(|&x| x.abs() < 1.0e-18));
+        for (&c, &r) in curl.iter().zip(zeta_ref.iter()) {
+            assert!((c - r).abs() < 2.0e-2 / EARTH_RADIUS_M, "c={c}, r={r}");
+        }
+
+        // poles_missing_values = true masks pole rows cleanly
+        let opts_pm = NablaOptions {
+            radius: EARTH_RADIUS_M,
+            poles_missing_values: true,
+        };
+        let curl_pm = plan.curl_single(&u, &v, None, opts_pm).unwrap();
+        assert!(curl_pm[..nlon].iter().all(|x| x.is_nan()));
+        assert!(curl_pm[(nlat - 1) * nlon..].iter().all(|x| x.is_nan()));
+        assert!(curl_pm[nlon..(nlat - 1) * nlon]
+            .iter()
+            .all(|x| x.is_finite()));
+    }
+}

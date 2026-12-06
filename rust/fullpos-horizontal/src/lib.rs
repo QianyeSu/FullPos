@@ -20,6 +20,7 @@ pub mod healpix;
 pub mod kernels;
 pub mod knn;
 pub mod masked;
+pub mod nabla;
 pub mod nonlinear;
 pub mod physical;
 pub mod plan;
@@ -62,6 +63,11 @@ pub use knn::{
 pub use masked::{
     clear_masked_caches, global_masked_cache, horizontal_masked_kernel_batch_field_major_for_grid,
     horizontal_masked_kernel_for_grid, MaskedApplyOptions, MaskedHorizontalPlan, MaskedPlanCache,
+};
+pub use nabla::{
+    clear_nabla_caches, global_nabla_cache, nabla_curl, nabla_divergence, nabla_gradient,
+    nabla_laplacian, NablaGrid, NablaOptions, NablaPlan, NablaPlanCache,
+    DEFAULT_MAX_CACHED_NABLA_PLANS,
 };
 pub use physical::{
     clip_physical_field, correct_surface_orography, diagnose_surface_achmt, foealfa, fphor12_clip,

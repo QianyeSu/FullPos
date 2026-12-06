@@ -18,6 +18,7 @@ the documentation marks it as not implemented.
    spectral
    filtering
    horizontal
+   operators
    vertical
    grib
    metadata_history

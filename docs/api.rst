@@ -30,6 +30,10 @@ Common imports:
        horizontal_interpolate,
        land_sea_mask_to_grid,
        masked_surface_interpolate,
+       nabla_gradient,
+       nabla_divergence,
+       nabla_curl,
+       nabla_laplacian,
        capabilities,
        diagnose_potential_vorticity,
        vertical_interpolate,
@@ -79,6 +83,12 @@ Horizontal Interpolation
 ------------------------
 
 .. automodule:: fullpos.interpolation.horizontal
+   :members:
+
+Differential Operators
+----------------------
+
+.. automodule:: fullpos.operators
    :members:
 
 Surface Masks
