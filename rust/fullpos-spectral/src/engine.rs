@@ -10,7 +10,9 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use crate::fft::RingFftTable;
-use crate::filter::{global_stretched_filter_cache, StretchedFilterMatrix};
+use crate::filter::{
+    global_stretched_filter_cache, validate_bandpass_bounds, StretchedFilterMatrix,
+};
 use crate::gauss::{sugaw, GaussianQuadrature};
 use crate::geometry::{spnsde_m, uvtvd_m, vdtuv_m, SpectralGeometry};
 use crate::healpix::global_healpix_spectral_cache;
@@ -1685,6 +1687,470 @@ impl SpectralPlan {
     ) -> Result<Vec<T>> {
         let mut out = vec![T::ZERO; nfld * self.geometry.grid.npoints];
         self.filter_diagonal_into(values, nfld, profiles, &mut out)?;
+        Ok(out)
+    }
+
+    /// Fused single-pass `LEDIR -> bandpass mask [min_m..=max_m, min_n..=max_n] -> LEINV`
+    /// computing ONLY active zonal wavenumbers `m in min_m..=active_max_m` and ONLY the
+    /// active symmetric/antisymmetric Legendre degree columns inside `[min_n, max_n]`.
+    fn le_filter_bandpass_chunk(
+        &self,
+        fourier_by_lat: &[Vec<Complex64>],
+        chunk_nfld: usize,
+        min_m: usize,
+        active_max_m: usize,
+        min_n: usize,
+        max_n: usize,
+    ) -> Vec<Vec<Complex64>> {
+        debug_assert!(min_m <= active_max_m);
+        let nlat = self.geometry.grid.nlat;
+        let n_active_m = active_max_m - min_m + 1;
+        let band_n = max_n - min_n + 1;
+        let use_par = should_parallelize(
+            chunk_nfld
+                .saturating_mul(n_active_m)
+                .saturating_mul(band_n)
+                .saturating_mul(self.legendre.ndgnh),
+        );
+
+        let compute_m = |s: &mut LeFilterDiagScratch, idx: usize| -> Vec<Complex64> {
+            let m = min_m + idx;
+            let idglu = self.geometry.ndglu[m];
+            if idglu == 0 {
+                return Vec::new();
+            }
+            let isl = self.geometry.lat_starts[m];
+            let n_sym = self.legendre.n_sym_scalar(m);
+            let n_asym = self.legendre.n_asym_scalar(m);
+
+            // Active symmetric degree slice `n = m + 2 * k` inside `[min_n, max_n]`.
+            let k_sym_lo = min_n.saturating_sub(m).div_ceil(2);
+            let k_sym_hi = ((max_n - m) / 2 + 1).min(n_sym);
+            let sym_cnt = k_sym_hi.saturating_sub(k_sym_lo);
+
+            // Active antisymmetric degree slice `n = m + 1 + 2 * k` inside `[min_n, max_n]`.
+            let (k_asym_lo, asym_cnt) = if max_n > m && n_asym > 0 {
+                let lo = min_n.saturating_sub(m + 1).div_ceil(2);
+                let hi = ((max_n - m - 1) / 2 + 1).min(n_asym);
+                (lo, hi.saturating_sub(lo))
+            } else {
+                (0, 0)
+            };
+
+            if sym_cnt == 0 && asym_cnt == 0 {
+                return Vec::new();
+            }
+
+            let kifc = if m == 0 { chunk_nfld } else { 2 * chunk_nfld };
+
+            // 1. N/S hemispheric fold weighted by IFS quadrature weights (only active parities).
+            {
+                let mut b_sym_t = if sym_cnt > 0 {
+                    Some(s.b_sym.as_mut_sub(kifc, idglu))
+                } else {
+                    None
+                };
+                let mut b_asym_t = if asym_cnt > 0 {
+                    Some(s.b_asym.as_mut_sub(kifc, idglu))
+                } else {
+                    None
+                };
+                let m_base = m * chunk_nfld;
+
+                for j in 0..idglu {
+                    let jgl_n = isl + j;
+                    let jgl_s = nlat - 1 - jgl_n;
+                    let w = self.quadrature.weights[jgl_n];
+                    let fn_m = &fourier_by_lat[jgl_n][m_base..m_base + chunk_nfld];
+                    let fs_m = &fourier_by_lat[jgl_s][m_base..m_base + chunk_nfld];
+
+                    if m == 0 {
+                        for f in 0..chunk_nfld {
+                            let fn_r = fn_m[f].re;
+                            let fs_r = fs_m[f].re;
+                            if let Some(bs) = b_sym_t.as_mut() {
+                                bs[(f, j)] = (fn_r + fs_r) * w;
+                            }
+                            if let Some(ba) = b_asym_t.as_mut() {
+                                ba[(f, j)] = (fn_r - fs_r) * w;
+                            }
+                        }
+                    } else {
+                        for f in 0..chunk_nfld {
+                            let fn_c = fn_m[f];
+                            let fs_c = fs_m[f];
+                            if let Some(bs) = b_sym_t.as_mut() {
+                                bs[(2 * f, j)] = (fn_c.re + fs_c.re) * w;
+                                bs[(2 * f + 1, j)] = (fn_c.im + fs_c.im) * w;
+                            }
+                            if let Some(ba) = b_asym_t.as_mut() {
+                                ba[(2 * f, j)] = (fn_c.re - fs_c.re) * w;
+                                ba[(2 * f + 1, j)] = (fn_c.im - fs_c.im) * w;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Band-restricted LEDIR + LEINV DGEMMs using only active Legendre columns.
+            if sym_cnt > 0 {
+                let p_sym = self.legendre.sym_blocks[m]
+                    .as_ref()
+                    .subcols(k_sym_lo, sym_cnt);
+                matmul(
+                    s.c_sym.as_mut_sub(sym_cnt, kifc),
+                    Accum::Replace,
+                    p_sym.transpose(),
+                    s.b_sym.as_ref_sub(kifc, idglu).transpose(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                matmul(
+                    s.b_sym.as_mut_sub(idglu, kifc),
+                    Accum::Replace,
+                    p_sym,
+                    s.c_sym.as_ref_sub(sym_cnt, kifc),
+                    1.0_f64,
+                    Par::Seq,
+                );
+            }
+            if asym_cnt > 0 {
+                let p_asym = self.legendre.asym_blocks[m]
+                    .as_ref()
+                    .subcols(k_asym_lo, asym_cnt);
+                matmul(
+                    s.c_asym.as_mut_sub(asym_cnt, kifc),
+                    Accum::Replace,
+                    p_asym.transpose(),
+                    s.b_asym.as_ref_sub(kifc, idglu).transpose(),
+                    1.0_f64,
+                    Par::Seq,
+                );
+                matmul(
+                    s.b_asym.as_mut_sub(idglu, kifc),
+                    Accum::Replace,
+                    p_asym,
+                    s.c_asym.as_ref_sub(asym_cnt, kifc),
+                    1.0_f64,
+                    Par::Seq,
+                );
+            }
+
+            // 3. Unfold N/S symmetric + antisymmetric Fourier modes.
+            let out_sym = if sym_cnt > 0 {
+                Some(s.b_sym.as_ref_sub(idglu, kifc))
+            } else {
+                None
+            };
+            let out_asym = if asym_cnt > 0 {
+                Some(s.b_asym.as_ref_sub(idglu, kifc))
+            } else {
+                None
+            };
+
+            let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
+            for f in 0..chunk_nfld {
+                let nh_base = f * 2 * idglu;
+                let sh_base = nh_base + idglu;
+                if m == 0 {
+                    match (out_sym, out_asym) {
+                        (Some(os), Some(oa)) => {
+                            for j in 0..idglu {
+                                let sv = os[(j, f)];
+                                let av = oa[(j, f)];
+                                fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
+                                fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
+                            }
+                        }
+                        (Some(os), None) => {
+                            for j in 0..idglu {
+                                let sv = os[(j, f)];
+                                fourier_m[nh_base + j] = Complex64::new(sv, 0.0_f64);
+                                fourier_m[sh_base + j] = Complex64::new(sv, 0.0_f64);
+                            }
+                        }
+                        (None, Some(oa)) => {
+                            for j in 0..idglu {
+                                let av = oa[(j, f)];
+                                fourier_m[nh_base + j] = Complex64::new(av, 0.0_f64);
+                                fourier_m[sh_base + j] = Complex64::new(-av, 0.0_f64);
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                } else {
+                    match (out_sym, out_asym) {
+                        (Some(os), Some(oa)) => {
+                            for j in 0..idglu {
+                                let sr = os[(j, 2 * f)];
+                                let si = os[(j, 2 * f + 1)];
+                                let ar = oa[(j, 2 * f)];
+                                let ai = oa[(j, 2 * f + 1)];
+                                fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
+                                fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
+                            }
+                        }
+                        (Some(os), None) => {
+                            for j in 0..idglu {
+                                let sr = os[(j, 2 * f)];
+                                let si = os[(j, 2 * f + 1)];
+                                fourier_m[nh_base + j] = Complex64::new(sr, si);
+                                fourier_m[sh_base + j] = Complex64::new(sr, si);
+                            }
+                        }
+                        (None, Some(oa)) => {
+                            for j in 0..idglu {
+                                let ar = oa[(j, 2 * f)];
+                                let ai = oa[(j, 2 * f + 1)];
+                                fourier_m[nh_base + j] = Complex64::new(ar, ai);
+                                fourier_m[sh_base + j] = Complex64::new(-ar, -ai);
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            fourier_m
+        };
+
+        map_wavenumbers_balanced::<LeFilterDiagScratch, _, _>(n_active_m - 1, use_par, compute_m)
+    }
+
+    /// Sparse-band `FTINV` gathering only active zonal wavenumbers `m in min_m..=active_max_m`
+    /// from `fourier_by_m` (indexed by `m - min_m`), skipping inverse FFTs on polar rings whose
+    /// `nmen[jgl] < min_m`.
+    fn ftinv_from_m_chunk_bandpass<T: FullposFloat>(
+        &self,
+        fourier_by_m: &[Vec<Complex64>],
+        chunk_nfld: usize,
+        min_m: usize,
+        active_max_m: usize,
+        out_gp: &mut [T],
+    ) -> Result<()> {
+        if chunk_nfld == 0 {
+            return Ok(());
+        }
+        let trunc = self.geometry.trunc;
+        if min_m == 0 && active_max_m == trunc {
+            return self.ftinv_from_m_chunk(fourier_by_m, 0, chunk_nfld, FscMode::None, out_gp);
+        }
+
+        let grid = &self.geometry.grid;
+        let nlat = grid.nlat;
+        let ndgnh = self.legendre.ndgnh;
+        let npoints = grid.npoints;
+        let use_par = should_parallelize(chunk_nfld.saturating_mul(npoints));
+
+        let synth_ring = |f: usize,
+                          jgl: usize,
+                          ring_out: &mut [T],
+                          spec_buf: &mut Vec<Complex64>,
+                          fft_scratch: &mut Vec<Complex64>,
+                          ring_f64: &mut Vec<f64>|
+         -> Result<()> {
+            let nloen = grid.nloen[jgl];
+            let spec_len = nloen / 2 + 1;
+            let fill_len = (self.geometry.nmen[jgl] + 1).min(spec_len);
+            let m_end = (active_max_m + 1).min(fill_len);
+            if min_m >= m_end {
+                ring_out.fill(T::ZERO);
+                return Ok(());
+            }
+
+            if spec_buf.len() < spec_len {
+                spec_buf.resize(spec_len, Complex64::new(0.0_f64, 0.0_f64));
+            }
+            let spec_slice = &mut spec_buf[..spec_len];
+            spec_slice.fill(Complex64::new(0.0_f64, 0.0_f64));
+
+            let is_south = jgl >= ndgnh;
+            let nh_idx = if is_south { nlat - 1 - jgl } else { jgl };
+            for (m, slot) in (min_m..m_end).zip(&mut spec_slice[min_m..m_end]) {
+                let fm = &fourier_by_m[m - min_m];
+                if fm.is_empty() {
+                    continue;
+                }
+                let idglu = self.geometry.ndglu[m];
+                let isl = self.geometry.lat_starts[m];
+                let j_local = nh_idx - isl;
+                let row = if is_south { idglu + j_local } else { j_local };
+                *slot = fm[f * 2 * idglu + row];
+            }
+
+            if ring_f64.len() < nloen {
+                ring_f64.resize(nloen, 0.0_f64);
+            }
+            let ring_slice = &mut ring_f64[..nloen];
+            self.fft
+                .inverse_ring_from_spec_lat(jgl, spec_slice, fft_scratch, ring_slice)?;
+            for (dst, &src) in ring_out.iter_mut().zip(ring_slice.iter()) {
+                *dst = T::from_f64(src);
+            }
+            Ok(())
+        };
+
+        if !use_par {
+            let (mut spec_buf, mut fft_scratch, mut ring_f64) =
+                (Vec::new(), Vec::new(), Vec::new());
+            for (f, field_out) in out_gp.chunks_exact_mut(npoints).enumerate() {
+                for jgl in 0..nlat {
+                    let row_start = grid.row_offsets[jgl];
+                    let nloen = grid.nloen[jgl];
+                    synth_ring(
+                        f,
+                        jgl,
+                        &mut field_out[row_start..row_start + nloen],
+                        &mut spec_buf,
+                        &mut fft_scratch,
+                        &mut ring_f64,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
+        if chunk_nfld >= 2 * rayon::current_num_threads() {
+            return out_gp
+                .par_chunks_exact_mut(npoints)
+                .enumerate()
+                .try_for_each_init(
+                    || (Vec::new(), Vec::new(), Vec::new()),
+                    |(spec_buf, fft_scratch, ring_f64), (f, field_out)| {
+                        for jgl in 0..nlat {
+                            let row_start = grid.row_offsets[jgl];
+                            let nloen = grid.nloen[jgl];
+                            synth_ring(
+                                f,
+                                jgl,
+                                &mut field_out[row_start..row_start + nloen],
+                                spec_buf,
+                                fft_scratch,
+                                ring_f64,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                );
+        }
+
+        let mut rings: Vec<(usize, usize, &mut [T])> =
+            Vec::with_capacity(chunk_nfld.saturating_mul(nlat));
+        for (f, field_buf) in out_gp.chunks_exact_mut(npoints).enumerate() {
+            let mut rest = field_buf;
+            for (jgl, &nloen) in grid.nloen.iter().enumerate() {
+                let (head, tail) = rest.split_at_mut(nloen);
+                rings.push((f, jgl, head));
+                rest = tail;
+            }
+        }
+        rings.into_par_iter().try_for_each_init(
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |(spec_buf, fft_scratch, ring_f64), (f, jgl, ring_out)| {
+                synth_ring(f, jgl, ring_out, spec_buf, fft_scratch, ring_f64)
+            },
+        )
+    }
+
+    /// Execute a fused single-pass ECMWF MIR `Bandpass` spectral filter
+    /// (`min_m <= m <= max_m && min_n <= n <= max_n`) directly on grid values `(nfld, npoints)`,
+    /// writing into `out` with bounded Fourier scratch and zero full-3D spectral allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn filter_bandpass_into<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        min_m: usize,
+        max_m: usize,
+        min_n: usize,
+        max_n: usize,
+        out: &mut [T],
+    ) -> Result<()> {
+        let trunc = self.geometry.trunc;
+        validate_bandpass_bounds(trunc, min_m, max_m, min_n, max_n)?;
+        let npoints = self.geometry.grid.npoints;
+        let total = nfld.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument("grid buffer size overflow".to_string())
+        })?;
+        if values.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("{total} grid points ({nfld} x {npoints})"),
+                format!("{} grid points", values.len()),
+            ));
+        }
+        if out.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("{total} grid points ({nfld} x {npoints})"),
+                format!("{} grid points", out.len()),
+            ));
+        }
+        if nfld == 0 {
+            return Ok(());
+        }
+
+        let active_max_m = max_m.min(max_n);
+        if min_m > active_max_m {
+            out.fill(T::ZERO);
+            return Ok(());
+        }
+
+        let chunk = self.choose_field_chunk(nfld, 2);
+        let mut f0 = 0_usize;
+        while f0 < nfld {
+            let f1 = (f0 + chunk).min(nfld);
+            let cnt = f1 - f0;
+            let fourier_by_lat = self.ftdir_chunk(&values[f0 * npoints..f1 * npoints], cnt)?;
+            let fourier_by_m = self.le_filter_bandpass_chunk(
+                &fourier_by_lat,
+                cnt,
+                min_m,
+                active_max_m,
+                min_n,
+                max_n,
+            );
+            drop(fourier_by_lat);
+            self.ftinv_from_m_chunk_bandpass(
+                &fourier_by_m,
+                cnt,
+                min_m,
+                active_max_m,
+                &mut out[f0 * npoints..f1 * npoints],
+            )?;
+            f0 = f1;
+        }
+        Ok(())
+    }
+
+    /// Execute a fused single-pass ECMWF MIR `Bandpass` spectral filter returning a new grid buffer.
+    pub fn filter_bandpass<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        min_m: usize,
+        max_m: usize,
+        min_n: usize,
+        max_n: usize,
+    ) -> Result<Vec<T>> {
+        let trunc = self.geometry.trunc;
+        validate_bandpass_bounds(trunc, min_m, max_m, min_n, max_n)?;
+        let npoints = self.geometry.grid.npoints;
+        let total = nfld.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument("grid buffer size overflow".to_string())
+        })?;
+        if values.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("{total} grid points ({nfld} x {npoints})"),
+                format!("{} grid points", values.len()),
+            ));
+        }
+        if nfld == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![T::ZERO; total];
+        let active_max_m = max_m.min(max_n);
+        if min_m > active_max_m {
+            return Ok(out);
+        }
+        self.filter_bandpass_into(values, nfld, min_m, max_m, min_n, max_n, &mut out)?;
         Ok(out)
     }
 
@@ -4154,6 +4620,79 @@ mod tests {
                 assert!(rel_diff(&vo[r.clone()], &vo1) < 1e-14, "{label} f={f}: vo");
                 assert!(rel_diff(&dv[r.clone()], &dv1) < 1e-14, "{label} f={f}: dv");
             }
+        }
+    }
+
+    #[test]
+    fn fused_bandpass_grid_matches_fit_bandpass_synthesis() {
+        use crate::filter::apply_bandpass_spectral;
+
+        let grids = [
+            (GaussianGridSpec::regular(32, 64).unwrap(), 15_usize, "F16"),
+            (GaussianGridSpec::octahedral(32).unwrap(), 15_usize, "O16"),
+        ];
+        let cases = [
+            (0_usize, 15_usize, 0_usize, 15_usize),
+            (2, 7, 4, 11),
+            (3, 3, 3, 3),     // symmetric only
+            (3, 3, 4, 4),     // antisymmetric only
+            (0, 0, 1, 1),     // m=0 antisymmetric only
+            (10, 15, 10, 15), // high-m skipping polar reduced rings
+            (10, 12, 0, 5),   // empty band
+        ];
+
+        for (grid, trunc, label) in grids {
+            let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+            let nspec2 = plan.geometry.nspec2;
+            let nfld = 3_usize;
+            let mut coeffs = vec![0.0_f64; nfld * nspec2];
+            for f in 0..nfld {
+                let mut pos = 0_usize;
+                for m in 0..=trunc {
+                    for n in m..=trunc {
+                        let phase = (f as f64 + 1.0) * 0.61 + (m as f64) * 0.37 + (n as f64) * 0.23;
+                        coeffs[f * nspec2 + pos] = phase.sin() / ((n + 1) as f64);
+                        if m > 0 {
+                            coeffs[f * nspec2 + pos + 1] = phase.cos() / ((n + 1) as f64);
+                        }
+                        pos += 2;
+                    }
+                }
+            }
+            let gp = plan.synthesis(&coeffs, nfld).unwrap();
+            let scale = gp.iter().map(|x| x.abs()).fold(1.0_f64, f64::max);
+
+            for &(min_m, max_m, min_n, max_n) in &cases {
+                let fitted = plan.fit(&gp, nfld).unwrap();
+                let masked =
+                    apply_bandpass_spectral(&fitted, nfld, trunc, min_m, max_m, min_n, max_n)
+                        .unwrap();
+                let expected = plan.synthesis(&masked, nfld).unwrap();
+                let fused = plan
+                    .filter_bandpass(&gp, nfld, min_m, max_m, min_n, max_n)
+                    .unwrap();
+                let diff = max_abs_diff(&fused, &expected);
+                assert!(
+                    diff / scale < 1e-13,
+                    "{label} band=({min_m},{max_m},{min_n},{max_n}): rel diff = {:e}",
+                    diff / scale
+                );
+            }
+
+            // Native f32 fused bandpass matches f64 to < 1e-5 relative.
+            let gp_f32: Vec<f32> = gp.iter().map(|&v| v as f32).collect();
+            let fused_f64 = plan.filter_bandpass(&gp, nfld, 2, 7, 4, 11).unwrap();
+            let fused_f32 = plan.filter_bandpass(&gp_f32, nfld, 2, 7, 4, 11).unwrap();
+            let diff_f32 = fused_f32
+                .iter()
+                .zip(&fused_f64)
+                .map(|(&a, &b)| (f64::from(a) - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                diff_f32 / scale < 1e-5,
+                "{label} f32 rel diff = {:e}",
+                diff_f32 / scale
+            );
         }
     }
 }

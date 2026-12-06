@@ -26,7 +26,12 @@ from ..metadata import (
 )
 from ..native import add_native_runtime_dir
 from .core import SpectralFilter
-from .profiles import expand_profile_to_coefficients, fpfilter_profile, infer_ntrunc_from_nspec2
+from .profiles import (
+    cesaro_filter_profile,
+    expand_profile_to_coefficients,
+    fpfilter_profile,
+    infer_ntrunc_from_nspec2,
+)
 
 
 if TYPE_CHECKING:
@@ -34,6 +39,19 @@ if TYPE_CHECKING:
 
 
 _NATIVE_FILTER_BACKEND = None
+_NATIVE_CESARO_SPECTRAL_FN = None
+_NATIVE_BANDPASS_SPECTRAL_FN = None
+_NATIVE_BANDPASS_FUSED_FN = None
+
+
+def _get_native_filter_fn(attr: str):
+    backend = _import_native_filter_backend()
+    fn = getattr(backend, attr, None)
+    if fn is None:
+        raise FullposBackendError(
+            f"native FULLPOS/ECTRANS spectral filter backend does not expose {attr!r}"
+        )
+    return fn
 
 
 def _import_native_filter_backend():
@@ -1156,3 +1174,472 @@ def filter_spectral_coefficients(
     shape = [1] * arr.ndim
     shape[coeff_axis] = weights.size
     return arr * weights.reshape(shape)
+
+
+def _try_infer_dataarray_grid(obj: xr.DataArray, grid) -> GaussianGrid | None:
+    if grid is not None:
+        return _ensure_grid(grid)
+    try:
+        return _ensure_grid(resolve_source_grid(obj, None))
+    except ValueError:
+        return None
+
+
+def _validate_bandpass_bounds(
+    ntrunc: int,
+    min_m: int,
+    max_m: int,
+    min_n: int,
+    max_n: int,
+) -> tuple[int, int, int, int]:
+    lo_m = int(min_m)
+    hi_m = int(max_m)
+    lo_n = int(min_n)
+    hi_n = int(max_n)
+    if lo_m < 0 or lo_m > hi_m or hi_m > ntrunc:
+        raise ValueError(
+            f"bandpass zonal bounds must satisfy 0 <= min_m <= max_m <= {ntrunc}, "
+            f"got min_m={min_m}, max_m={max_m}"
+        )
+    if lo_n < 0 or lo_n > hi_n or hi_n > ntrunc:
+        raise ValueError(
+            f"bandpass total bounds must satisfy 0 <= min_n <= max_n <= {ntrunc}, "
+            f"got min_n={min_n}, max_n={max_n}"
+        )
+    return lo_m, hi_m, lo_n, hi_n
+
+
+def _fused_bandpass_chunks(
+    flat: np.ndarray,
+    *,
+    grid: GaussianGrid,
+    ntrunc: int,
+    min_m: int,
+    max_m: int,
+    min_n: int,
+    max_n: int,
+    chunk_size: int | None,
+    missing_policy: str,
+) -> np.ndarray:
+    """Run fused Rust ``bandpass_filter_fused`` over a ``(nfield, npoints)`` batch."""
+    global _NATIVE_BANDPASS_FUSED_FN
+    _validate_grid_batch(flat, grid, missing_policy=missing_policy)
+    fn = _NATIVE_BANDPASS_FUSED_FN
+    if fn is None:
+        fn = _get_native_filter_fn("bandpass_filter_fused")
+        _NATIVE_BANDPASS_FUSED_FN = fn
+    pl = _native_pl(grid)
+    arr = np.asarray(flat)
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+
+    slices = list(_chunk_slices(arr.shape[0], chunk_size))
+    if len(slices) == 1:
+        start, stop = slices[0]
+        chunk_view = arr[start:stop]
+        chunk_in = (
+            chunk_view
+            if (chunk_view.dtype == work_dtype and chunk_view.flags.c_contiguous)
+            else np.ascontiguousarray(chunk_view, dtype=work_dtype)
+        )
+        out_chunk = fn(
+            chunk_in,
+            pl,
+            int(ntrunc),
+            int(min_m),
+            int(max_m),
+            int(min_n),
+            int(max_n),
+        )
+        return out_chunk if out_chunk.dtype == work_dtype else np.asarray(out_chunk, dtype=work_dtype)
+
+    out = np.empty((arr.shape[0], arr.shape[1]), dtype=work_dtype)
+    for start, stop in slices:
+        chunk_view = arr[start:stop]
+        chunk_in = (
+            chunk_view
+            if (chunk_view.dtype == work_dtype and chunk_view.flags.c_contiguous)
+            else np.ascontiguousarray(chunk_view, dtype=work_dtype)
+        )
+        out_chunk = fn(
+            chunk_in,
+            pl,
+            int(ntrunc),
+            int(min_m),
+            int(max_m),
+            int(min_n),
+            int(max_n),
+        )
+        out[start:stop] = (
+            out_chunk if out_chunk.dtype == work_dtype else np.asarray(out_chunk, dtype=work_dtype)
+        )
+    return out
+
+
+def _filter_data_array_bandpass(
+    obj: xr.DataArray,
+    *,
+    grid: GaussianGrid,
+    ntrunc: int,
+    min_m: int,
+    max_m: int,
+    min_n: int,
+    max_n: int,
+    chunk_size: int | None,
+    missing_policy: str,
+    keep_attrs: bool,
+) -> xr.DataArray:
+    if grid.is_reduced:
+        horizontal_dims = (_find_packed_dim(obj, grid),)
+        leading_dims = [dim for dim in obj.dims if dim != horizontal_dims[0]]
+    else:
+        if "latitude" not in obj.dims or "longitude" not in obj.dims:
+            raise ValueError("regular Gaussian input must have latitude and longitude dims")
+        horizontal_dims = ("latitude", "longitude")
+        leading_dims = [dim for dim in obj.dims if dim not in {"latitude", "longitude"}]
+
+    target_dims = (*leading_dims, *horizontal_dims)
+    transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
+    leading_shape = transposed.shape[: len(leading_dims)]
+    vals = np.asarray(transposed.values)
+    work_dtype = np.float32 if vals.dtype == np.float32 else np.float64
+    if not vals.flags.c_contiguous:
+        vals = np.ascontiguousarray(vals, dtype=work_dtype)
+    flat = vals.reshape((-1, grid.size))
+    batched = _fused_bandpass_chunks(
+        flat,
+        grid=grid,
+        ntrunc=ntrunc,
+        min_m=min_m,
+        max_m=max_m,
+        min_n=min_n,
+        max_n=max_n,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+    )
+    stacked = batched.reshape(leading_shape + _horizontal_shape(grid))
+
+    coords = _leading_coords(obj, leading_dims)
+    if grid.is_reduced:
+        out_dims = tuple(leading_dims) + ("values",)
+        coords["values"] = np.arange(grid.size)
+        coords["latitude"] = ("values", _packed_latitudes(grid))
+        coords["longitude"] = ("values", _packed_longitudes(grid))
+    else:
+        out_dims = tuple(leading_dims) + ("latitude", "longitude")
+        coords["latitude"] = gaussian_latitudes(grid.nlat)
+        coords["longitude"] = regular_longitudes(grid.work_nlon)
+
+    attrs = dict(obj.attrs) if keep_attrs else {}
+    attrs = preserve_source_grid_attrs(attrs, grid)
+    attrs["GRIB_N"] = grid.n
+    attrs["GRIB_gridType"] = "reduced_gg" if grid.is_reduced else "regular_gg"
+    attrs["GRIB_numberOfPoints"] = grid.size
+    if grid.is_reduced:
+        attrs["GRIB_pl"] = np.asarray(grid.pl, dtype=np.int64)
+    else:
+        attrs.pop("GRIB_pl", None)
+    attrs = append_history(
+        attrs,
+        format_regrid_history(
+            source_grid=grid,
+            target_grid=grid,
+            method="bandpass_spectral_filter",
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+        ),
+    )
+
+    xr = import_xarray()
+    return xr.DataArray(
+        stacked,
+        dims=out_dims,
+        coords=coords,
+        name=obj.name,
+        attrs=attrs,
+    )
+
+
+def cesaro_summation_filter(
+    values_or_coeffs,
+    *,
+    k: float = 2.0,
+    tmin: int = 1,
+    grid=None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+):
+    """Apply the ECMWF MIR ``CesaroSummationFilter`` in spectral or fused grid-point space.
+
+    Matches ``ecmwf/mir`` ``src/mir/action/filter/CesaroSummationFilter.cc``
+    (``filter.sh-cesaro-summation-filter``) verbatim:
+
+    - When ``grid is None`` (and an ``xarray.DataArray`` carries no GRIB Gaussian grid
+      metadata): interprets input as ECTRANS spectral coefficients along ``axis`` and
+      scales in one GIL-released Rust pass.
+    - When ``grid`` is given (or inferred from ``xarray.DataArray`` GRIB attributes):
+      executes a single fused ``FTDIR -> LEDIR -> Cesaro weights -> LEINV -> FTINV`` pass
+      with zero intermediate full-3D spectral array returned to Python.
+    """
+    global _NATIVE_CESARO_SPECTRAL_FN
+
+    if is_dataarray(values_or_coeffs):
+        resolved_grid = _try_infer_dataarray_grid(values_or_coeffs, grid)
+        if resolved_grid is not None:
+            resolved_ntrunc = _default_ntrunc(resolved_grid, ntrunc)
+            profile = cesaro_filter_profile(resolved_ntrunc, k=k, tmin=tmin)
+            return _filter_data_array_fused(
+                values_or_coeffs,
+                grid=resolved_grid,
+                ntrunc=resolved_ntrunc,
+                weights=profile,
+                chunk_size=chunk_size,
+                missing_policy=missing_policy,
+                keep_attrs=keep_attrs,
+                history_method="cesaro_summation_filter",
+            )
+        filtered = cesaro_summation_filter(
+            np.asarray(values_or_coeffs.values),
+            k=k,
+            tmin=tmin,
+            grid=None,
+            ntrunc=ntrunc,
+            axis=axis,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+        )
+        xr = import_xarray()
+        return xr.DataArray(
+            filtered,
+            dims=values_or_coeffs.dims,
+            coords=values_or_coeffs.coords,
+            name=values_or_coeffs.name,
+            attrs=dict(values_or_coeffs.attrs) if keep_attrs else {},
+        )
+
+    if grid is None:
+        arr = np.asarray(values_or_coeffs)
+        if arr.ndim == 0:
+            raise ValueError("coefficients must have at least one dimension")
+        if isinstance(axis, tuple):
+            raise ValueError("spectral axis must be an integer")
+        coeff_axis = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
+        if coeff_axis < 0 or coeff_axis >= arr.ndim:
+            raise ValueError("axis is out of bounds")
+        nspec2 = arr.shape[coeff_axis]
+        resolved_ntrunc = infer_ntrunc_from_nspec2(nspec2) if ntrunc is None else int(ntrunc)
+        expected = (resolved_ntrunc + 1) * (resolved_ntrunc + 2)
+        if nspec2 != expected:
+            raise ValueError(
+                f"coefficients have {nspec2} values, but T{resolved_ntrunc} expects {expected}"
+            )
+        fn = _NATIVE_CESARO_SPECTRAL_FN
+        if fn is None:
+            fn = _get_native_filter_fn("apply_cesaro_spectral")
+            _NATIVE_CESARO_SPECTRAL_FN = fn
+
+        work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        if coeff_axis == arr.ndim - 1 and arr.ndim <= 2:
+            arr_c = (
+                arr
+                if (arr.dtype == work_dtype and arr.flags.c_contiguous)
+                else np.ascontiguousarray(arr, dtype=work_dtype)
+            )
+            out = fn(arr_c, int(resolved_ntrunc), float(k), int(tmin))
+            return out if out.dtype == work_dtype else np.asarray(out, dtype=work_dtype)
+
+        moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
+        leading_shape = moved.shape[:-1]
+        flat = (
+            moved
+            if (moved.dtype == work_dtype and moved.flags.c_contiguous)
+            else np.ascontiguousarray(moved, dtype=work_dtype)
+        ).reshape((-1, nspec2))
+        out_flat = fn(flat, int(resolved_ntrunc), float(k), int(tmin))
+        out_typed = (
+            out_flat if out_flat.dtype == work_dtype else np.asarray(out_flat, dtype=work_dtype)
+        ).reshape(leading_shape + (nspec2,))
+        return out_typed if coeff_axis == arr.ndim - 1 else np.moveaxis(out_typed, -1, coeff_axis)
+
+    source_grid = _ensure_grid(grid)
+    resolved_ntrunc = _default_ntrunc(source_grid, ntrunc)
+    profile = cesaro_filter_profile(resolved_ntrunc, k=k, tmin=tmin)
+    arr = np.asarray(values_or_coeffs)
+    expected_shape = _horizontal_shape(source_grid)
+    moved, leading_shape, inv_perm = _move_horizontal_to_end(arr, expected_shape, axis)
+    work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+    if not moved.flags.c_contiguous:
+        moved = np.ascontiguousarray(moved, dtype=work_dtype)
+    flat = moved.reshape((-1, source_grid.size))
+
+    out_flat = _fused_diagonal_chunks(
+        flat,
+        grid=source_grid,
+        ntrunc=resolved_ntrunc,
+        weights=profile,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+    )
+    result = out_flat.reshape(leading_shape + expected_shape)
+    if inv_perm is not None:
+        result = np.transpose(result, inv_perm)
+    return result
+
+
+def bandpass_spectral_filter(
+    values_or_coeffs,
+    *,
+    min_m: int = 0,
+    max_m: int | None = None,
+    min_n: int = 0,
+    max_n: int | None = None,
+    grid=None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+):
+    """Apply the ECMWF MIR spherical-harmonic ``Bandpass`` filter in spectral or fused grid space.
+
+    Matches ``ecmwf/mir`` ``src/mir/action/filter/Bandpass.cc`` (``filter.sh-bandpass``)
+    verbatim: retains modes with ``min_m <= m <= max_m`` and ``min_n <= n <= max_n`` and
+    zeroes all others.
+
+    - When ``grid is None`` (and an ``xarray.DataArray`` carries no GRIB Gaussian grid
+      metadata): filters ECTRANS spectral coefficients along ``axis`` in one GIL-released pass.
+    - When ``grid`` is given (or inferred from ``xarray.DataArray`` GRIB attributes):
+      executes a single fused ``FTDIR -> band-restricted LEDIR/LEINV -> sparse FTINV`` pass
+      reusing the cached Rust ``SpectralPlan``.
+    """
+    global _NATIVE_BANDPASS_SPECTRAL_FN
+
+    if is_dataarray(values_or_coeffs):
+        resolved_grid = _try_infer_dataarray_grid(values_or_coeffs, grid)
+        if resolved_grid is not None:
+            resolved_ntrunc = _default_ntrunc(resolved_grid, ntrunc)
+            lo_m, hi_m, lo_n, hi_n = _validate_bandpass_bounds(
+                resolved_ntrunc,
+                min_m,
+                resolved_ntrunc if max_m is None else max_m,
+                min_n,
+                resolved_ntrunc if max_n is None else max_n,
+            )
+            return _filter_data_array_bandpass(
+                values_or_coeffs,
+                grid=resolved_grid,
+                ntrunc=resolved_ntrunc,
+                min_m=lo_m,
+                max_m=hi_m,
+                min_n=lo_n,
+                max_n=hi_n,
+                chunk_size=chunk_size,
+                missing_policy=missing_policy,
+                keep_attrs=keep_attrs,
+            )
+        filtered = bandpass_spectral_filter(
+            np.asarray(values_or_coeffs.values),
+            min_m=min_m,
+            max_m=max_m,
+            min_n=min_n,
+            max_n=max_n,
+            grid=None,
+            ntrunc=ntrunc,
+            axis=axis,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+        )
+        xr = import_xarray()
+        return xr.DataArray(
+            filtered,
+            dims=values_or_coeffs.dims,
+            coords=values_or_coeffs.coords,
+            name=values_or_coeffs.name,
+            attrs=dict(values_or_coeffs.attrs) if keep_attrs else {},
+        )
+
+    if grid is None:
+        arr = np.asarray(values_or_coeffs)
+        if arr.ndim == 0:
+            raise ValueError("coefficients must have at least one dimension")
+        if isinstance(axis, tuple):
+            raise ValueError("spectral axis must be an integer")
+        coeff_axis = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
+        if coeff_axis < 0 or coeff_axis >= arr.ndim:
+            raise ValueError("axis is out of bounds")
+        nspec2 = arr.shape[coeff_axis]
+        resolved_ntrunc = infer_ntrunc_from_nspec2(nspec2) if ntrunc is None else int(ntrunc)
+        expected = (resolved_ntrunc + 1) * (resolved_ntrunc + 2)
+        if nspec2 != expected:
+            raise ValueError(
+                f"coefficients have {nspec2} values, but T{resolved_ntrunc} expects {expected}"
+            )
+        lo_m, hi_m, lo_n, hi_n = _validate_bandpass_bounds(
+            resolved_ntrunc,
+            min_m,
+            resolved_ntrunc if max_m is None else max_m,
+            min_n,
+            resolved_ntrunc if max_n is None else max_n,
+        )
+        fn = _NATIVE_BANDPASS_SPECTRAL_FN
+        if fn is None:
+            fn = _get_native_filter_fn("apply_bandpass_spectral")
+            _NATIVE_BANDPASS_SPECTRAL_FN = fn
+
+        work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        if coeff_axis == arr.ndim - 1 and arr.ndim <= 2:
+            arr_c = (
+                arr
+                if (arr.dtype == work_dtype and arr.flags.c_contiguous)
+                else np.ascontiguousarray(arr, dtype=work_dtype)
+            )
+            out = fn(arr_c, int(resolved_ntrunc), lo_m, hi_m, lo_n, hi_n)
+            return out if out.dtype == work_dtype else np.asarray(out, dtype=work_dtype)
+
+        moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
+        leading_shape = moved.shape[:-1]
+        flat = (
+            moved
+            if (moved.dtype == work_dtype and moved.flags.c_contiguous)
+            else np.ascontiguousarray(moved, dtype=work_dtype)
+        ).reshape((-1, nspec2))
+        out_flat = fn(flat, int(resolved_ntrunc), lo_m, hi_m, lo_n, hi_n)
+        out_typed = (
+            out_flat if out_flat.dtype == work_dtype else np.asarray(out_flat, dtype=work_dtype)
+        ).reshape(leading_shape + (nspec2,))
+        return out_typed if coeff_axis == arr.ndim - 1 else np.moveaxis(out_typed, -1, coeff_axis)
+
+    source_grid = _ensure_grid(grid)
+    resolved_ntrunc = _default_ntrunc(source_grid, ntrunc)
+    lo_m, hi_m, lo_n, hi_n = _validate_bandpass_bounds(
+        resolved_ntrunc,
+        min_m,
+        resolved_ntrunc if max_m is None else max_m,
+        min_n,
+        resolved_ntrunc if max_n is None else max_n,
+    )
+    arr = np.asarray(values_or_coeffs)
+    expected_shape = _horizontal_shape(source_grid)
+    moved, leading_shape, inv_perm = _move_horizontal_to_end(arr, expected_shape, axis)
+    work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+    if not moved.flags.c_contiguous:
+        moved = np.ascontiguousarray(moved, dtype=work_dtype)
+    flat = moved.reshape((-1, source_grid.size))
+
+    out_flat = _fused_bandpass_chunks(
+        flat,
+        grid=source_grid,
+        ntrunc=resolved_ntrunc,
+        min_m=lo_m,
+        max_m=hi_m,
+        min_n=lo_n,
+        max_n=hi_n,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+    )
+    result = out_flat.reshape(leading_shape + expected_shape)
+    if inv_perm is not None:
+        result = np.transpose(result, inv_perm)
+    return result

@@ -1386,6 +1386,183 @@ def spectral_norms(
     }
 
 
+def kinetic_energy_spectrum(
+    u_or_vor: np.ndarray,
+    v_or_div: np.ndarray,
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    spectral_input: bool = False,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    missing_policy: str = "error",
+    gm: np.ndarray | None = None,
+    rstret: float | None = None,
+) -> dict[str, np.ndarray]:
+    """Compute 2D total-wavenumber kinetic energy spectra ``(total, rotational, divergent)``.
+
+    Decomposes horizontal kinetic energy by total spherical-harmonic wavenumber ``n = 0..ntrunc``
+    into rotational (``E_psi(n)``) and divergent (``E_chi(n)``) components using exact ECMWF
+    ``ecTrans`` normalization and OpenIFS radius ``RA = 6,371,229.0 m``:
+
+    .. code-block:: text
+
+       sum_n total[n] == (1 / (4*pi)) * integral_{S^2} 0.5 * (u^2 + v^2) dOmega
+       total[n] == rotational[n] + divergent[n]  (bit-exact)
+
+    - When ``spectral_input=True`` or ``grid is None``: interprets inputs as spectral
+      ``(vorticity, divergence)`` along ``axis``.
+    - When ``grid`` is provided and ``spectral_input=False``: transforms grid-point ``(u, v)``
+      in a single fused bounded-chunk Rust pass without allocating full-3D intermediate
+      spectral arrays in Python.
+
+    Returns a dictionary with keys ``"wavenumber"`` (1D ``int64``), ``"total"``,
+    ``"rotational"``, and ``"divergent"`` (``float64``, shape ``leading_shape + (ntrunc + 1,)``).
+    """
+    backend = _import_helmholtz_backend()
+    if spectral_input or grid is None:
+        vor_arr = np.asarray(u_or_vor)
+        div_arr = np.asarray(v_or_div)
+        if vor_arr.ndim == 0 or vor_arr.shape != div_arr.shape:
+            raise ValueError(
+                "spectral vorticity and divergence must have identical non-scalar shapes"
+            )
+        if isinstance(axis, tuple):
+            raise ValueError("spectral axis must be an integer")
+        coeff_axis = int(axis) + vor_arr.ndim if int(axis) < 0 else int(axis)
+        if coeff_axis < 0 or coeff_axis >= vor_arr.ndim:
+            raise ValueError("axis is out of bounds")
+        nspec2 = vor_arr.shape[coeff_axis]
+        resolved_ntrunc = _default_coefficient_ntrunc(ntrunc, nspec2)
+        work_dtype = (
+            np.dtype(np.float32)
+            if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32)
+            else np.dtype(np.float64)
+        )
+        if coeff_axis == vor_arr.ndim - 1 and vor_arr.ndim <= 2:
+            vor_c = (
+                vor_arr
+                if (vor_arr.dtype == work_dtype and vor_arr.flags.c_contiguous)
+                else np.ascontiguousarray(vor_arr, dtype=work_dtype)
+            )
+            div_c = (
+                div_arr
+                if (div_arr.dtype == work_dtype and div_arr.flags.c_contiguous)
+                else np.ascontiguousarray(div_arr, dtype=work_dtype)
+            )
+            raw = backend.kinetic_energy_spectrum_spectral(vor_c, div_c, int(resolved_ntrunc))
+            return {
+                "wavenumber": np.asarray(raw["wavenumber"], dtype=np.int64),
+                "total": np.asarray(raw["total"], dtype=np.float64),
+                "rotational": np.asarray(raw["rotational"], dtype=np.float64),
+                "divergent": np.asarray(raw["divergent"], dtype=np.float64),
+            }
+
+        vor_moved = vor_arr if coeff_axis == vor_arr.ndim - 1 else np.moveaxis(vor_arr, coeff_axis, -1)
+        div_moved = div_arr if coeff_axis == div_arr.ndim - 1 else np.moveaxis(div_arr, coeff_axis, -1)
+        leading_shape = vor_moved.shape[:-1]
+        vor_c = (
+            vor_moved
+            if (vor_moved.dtype == work_dtype and vor_moved.flags.c_contiguous)
+            else np.ascontiguousarray(vor_moved, dtype=work_dtype)
+        ).reshape((-1, nspec2))
+        div_c = (
+            div_moved
+            if (div_moved.dtype == work_dtype and div_moved.flags.c_contiguous)
+            else np.ascontiguousarray(div_moved, dtype=work_dtype)
+        ).reshape((-1, nspec2))
+        raw = backend.kinetic_energy_spectrum_spectral(vor_c, div_c, int(resolved_ntrunc))
+        stride = resolved_ntrunc + 1
+        out_shape = leading_shape + (stride,)
+        return {
+            "wavenumber": np.asarray(raw["wavenumber"], dtype=np.int64),
+            "total": np.asarray(raw["total"], dtype=np.float64).reshape(out_shape),
+            "rotational": np.asarray(raw["rotational"], dtype=np.float64).reshape(out_shape),
+            "divergent": np.asarray(raw["divergent"], dtype=np.float64).reshape(out_shape),
+        }
+
+    source_grid = _ensure_grid(grid)
+    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+    u_flat, v_flat, leading_shape, _inv_perm, work_dtype = _prepare_wind_pair(
+        u_or_vor, v_or_div, grid=source_grid, axis=axis, missing_policy=missing_policy
+    )
+    gm_arg = _prepare_gm_arg(gm, source_grid)
+    pl = _native_pl(source_grid)
+    stride = resolved_ntrunc + 1
+    out_shape = leading_shape + (stride,)
+
+    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
+    if len(slices) == 1:
+        start, stop = slices[0]
+        u_slice = u_flat[start:stop]
+        v_slice = v_flat[start:stop]
+        u_c = (
+            u_slice
+            if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+            else np.ascontiguousarray(u_slice, dtype=work_dtype)
+        )
+        v_c = (
+            v_slice
+            if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+            else np.ascontiguousarray(v_slice, dtype=work_dtype)
+        )
+        raw = backend.kinetic_energy_spectrum_grid(
+            u_c,
+            v_c,
+            pl,
+            int(resolved_ntrunc),
+            gm=gm_arg,
+            rstret=None if rstret is None else float(rstret),
+        )
+        return {
+            "wavenumber": np.asarray(raw["wavenumber"], dtype=np.int64),
+            "total": np.asarray(raw["total"], dtype=np.float64).reshape(out_shape),
+            "rotational": np.asarray(raw["rotational"], dtype=np.float64).reshape(out_shape),
+            "divergent": np.asarray(raw["divergent"], dtype=np.float64).reshape(out_shape),
+        }
+
+    nfield = u_flat.shape[0]
+    tot_all = np.empty((nfield, stride), dtype=np.float64)
+    rot_all = np.empty((nfield, stride), dtype=np.float64)
+    div_all = np.empty((nfield, stride), dtype=np.float64)
+    wavenumbers: np.ndarray | None = None
+    for start, stop in slices:
+        u_slice = u_flat[start:stop]
+        v_slice = v_flat[start:stop]
+        u_c = (
+            u_slice
+            if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+            else np.ascontiguousarray(u_slice, dtype=work_dtype)
+        )
+        v_c = (
+            v_slice
+            if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+            else np.ascontiguousarray(v_slice, dtype=work_dtype)
+        )
+        raw = backend.kinetic_energy_spectrum_grid(
+            u_c,
+            v_c,
+            pl,
+            int(resolved_ntrunc),
+            gm=gm_arg,
+            rstret=None if rstret is None else float(rstret),
+        )
+        if wavenumbers is None:
+            wavenumbers = np.asarray(raw["wavenumber"], dtype=np.int64)
+        tot_all[start:stop] = np.asarray(raw["total"], dtype=np.float64)
+        rot_all[start:stop] = np.asarray(raw["rotational"], dtype=np.float64)
+        div_all[start:stop] = np.asarray(raw["divergent"], dtype=np.float64)
+
+    return {
+        "wavenumber": (
+            np.arange(stride, dtype=np.int64) if wavenumbers is None else wavenumbers
+        ),
+        "total": tot_all.reshape(out_shape),
+        "rotational": rot_all.reshape(out_shape),
+        "divergent": div_all.reshape(out_shape),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Phase 6: Biperiodic 2D LAM (etrans) & HEALPix Spherical Harmonic API
 # ---------------------------------------------------------------------------
@@ -1976,3 +2153,22 @@ def healpix_fit(
     )
     reshaped = out if not lead_shape else out.reshape(lead_shape + (out.shape[-1],))
     return np.moveaxis(reshaped, -1, ax) if ax != arr.ndim - 1 else reshaped
+
+
+_LAZY_FILTER_EXPORTS = {
+    "bandpass_spectral_filter": (".filters.spectral", "bandpass_spectral_filter"),
+    "cesaro_filter_profile": (".filters.profiles", "cesaro_filter_profile"),
+    "cesaro_summation_filter": (".filters.spectral", "cesaro_summation_filter"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_FILTER_EXPORTS.get(name)
+    if target is not None:
+        from importlib import import_module
+
+        mod_rel, attr_name = target
+        value = getattr(import_module(mod_rel, __package__), attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
