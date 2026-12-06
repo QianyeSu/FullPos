@@ -44,3 +44,13 @@ pub use targets::{
     potential_vorticity_pressures, ppleta, pplteta, ppltp, ppltp_full, ppltw,
     temperature_pressures, theta_pressures,
 };
+
+pub mod ocean;
+pub use ocean::{
+    ocean_conservative_remap_depth, ocean_conservative_remap_depth_strided,
+    ocean_potential_density, ocean_potential_density_point, ocean_potential_density_typed,
+    ocean_sigma_to_depth_strided, ocean_vertical_interp_depth, ocean_vertical_interp_depth_strided,
+    ocean_vertical_interp_isopycnal, ocean_vertical_interp_isopycnal_strided,
+    ocean_vertical_interp_sigma_strided, IsopycnalInversionMode, OceanDepthMethod, OceanEos,
+    OceanExtrapolateMode, StridedLayout, SurfaceLayout,
+};

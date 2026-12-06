@@ -9,6 +9,7 @@
 
 mod horizontal;
 mod nabla;
+mod ocean;
 mod spectral;
 mod vertical;
 
@@ -71,6 +72,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
     horizontal::register(m)?;
     nabla::register(m)?;
+    ocean::register(m)?;
     spectral::register(m)?;
     vertical::register(m)?;
     Ok(())

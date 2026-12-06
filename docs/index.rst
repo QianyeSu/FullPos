@@ -20,6 +20,7 @@ the documentation marks it as not implemented.
    horizontal
    operators
    vertical
+   ocean
    grib
    metadata_history
    validation

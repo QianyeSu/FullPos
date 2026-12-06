@@ -36,6 +36,8 @@ Common imports:
        nabla_laplacian,
        capabilities,
        diagnose_potential_vorticity,
+       ocean_potential_density,
+       ocean_vertical_interpolate,
        vertical_interpolate,
    )
 
@@ -101,6 +103,12 @@ Vertical Interpolation
 ----------------------
 
 .. automodule:: fullpos.vertical
+   :members:
+
+Ocean Vertical Interpolation & Density
+--------------------------------------
+
+.. automodule:: fullpos.ocean
    :members:
 
 GRIB Interoperability
