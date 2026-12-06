@@ -51,6 +51,8 @@ Common imports:
        crop_area,
        shift_longitude,
        conservative_interpolate,
+       mass_weighted_conservative_interpolate,
+       caas_filter,
        gridbox_statistics,
        load_esmf_weights,
        load_scrip_weights,

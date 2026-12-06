@@ -9,6 +9,7 @@
 //! - [`projection`]: Vector & 2nd-order tensor rotation (`FPTENSOR`/`FPGEO`) and regional map projection grids (Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon).
 //! - [`conservative`]: Authentic ECMWF `MIR` first-order area-weighted conservative regridding (`gridbox` + `HEALPixMethod` power-of-2 quadtree).
 //! - [`conservative_2nd`]: Second-order monotone area-weighted conservative spherical remapping with Barth–Jespersen slope limiting.
+//! - [`conservative_fct`]: Positive-definite flux-corrected (FCT, Zalesak 1979) and Clip-And-Assured-Sum (CAAS, Bradley et al. 2019) property-preserving conservative remapping.
 //! - [`gridbox_stats`]: Authentic ECMWF `MIR 1.30.2` `GridBoxStatistics` area-overlap statistical reductions (all 13 `MIR` stats + unweighted/area-weighted `quantile`).
 //! - [`healpix`]: High-speed, low-memory HEALPix (`H<N>`/`HN<N>`) bilinear & nearest horizontal interpolation.
 //! - [`spatial`]: Flat leaf-bucketed 3D unit-sphere KD-tree ([`SphereKdTree`]) and `eckit`/`MIR` spherical distance conversions.
@@ -20,6 +21,7 @@
 pub mod area;
 pub mod conservative;
 pub mod conservative_2nd;
+pub mod conservative_fct;
 pub mod cubed_sphere;
 pub mod fe;
 pub mod frame;
@@ -62,6 +64,12 @@ pub use conservative_2nd::{
     apply_mass_weighted_conservative_batch, clear_conservative_2nd_caches,
     global_conservative_2nd_cache, Conservative2ndPlan, Conservative2ndPlanCache,
     MassWeightDpInput, SlopeLimiter,
+};
+pub use conservative_fct::{
+    apply_caas_filter_batch, apply_conservative_fct_batch,
+    apply_mass_weighted_conservative_fct_batch, clear_conservative_fct_caches,
+    global_conservative_fct_cache, ConservativeFctPlan, ConservativeFctPlanCache, ExtremaBounds,
+    PropertyPreservation, PropertyPreservationOptions,
 };
 pub use cubed_sphere::{
     build_cubed_sphere_conservative_csr, clear_cubed_sphere_caches,

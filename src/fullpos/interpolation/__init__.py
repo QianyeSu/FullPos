@@ -10,6 +10,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "Regridder": (".regridder", "Regridder"),
     "average_interpolate": (".horizontal", "average_interpolate"),
     "bilinear_interpolate": (".horizontal", "bilinear_interpolate"),
+    "caas_filter": (".conservative", "caas_filter"),
     "cartesian_3d_to_uv": (".vector", "cartesian_3d_to_uv"),
     "clip_physical_field_kernel": (".kernels", "clip_physical_field_kernel"),
     "conservative_interpolate": (".conservative", "conservative_interpolate"),
