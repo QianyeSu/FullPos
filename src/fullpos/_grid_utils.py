@@ -51,13 +51,103 @@ def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
     raise ValueError(f"could not find packed reduced dimension with size {grid.size}")
 
 
-def _leading_coords(obj: xr.DataArray, leading_dims: list[str]) -> dict:
-    leading_set = set(leading_dims)
-    return {
-        name: coord
+def _parse_grid_mapping_names(raw: object) -> set[str]:
+    """Extract CF-1.8 ``grid_mapping`` coordinate names from simple or extended strings."""
+    if not isinstance(raw, str):
+        return set()
+    text = raw.strip()
+    if not text:
+        return set()
+    tokens = text.split()
+    if len(tokens) == 1:
+        name = tokens[0].rstrip(":")
+        return {name} if name else set()
+    colon_names = {tok[:-1] for tok in tokens if tok.endswith(":") and len(tok) > 1}
+    if colon_names:
+        return colon_names
+    return set(tokens)
+
+
+def _referenced_grid_mapping_names(obj) -> set[str] | None:
+    """Collect any CF-1.8 ``grid_mapping`` coord names referenced by ``obj`` (or ``None``)."""
+    refs: set[str] | None = None
+
+    def _collect(mapping) -> None:
+        nonlocal refs
+        if not mapping:
+            return
+        raw = mapping.get("grid_mapping")
+        if raw is None:
+            return
+        names = _parse_grid_mapping_names(raw)
+        if names:
+            if refs is None:
+                refs = set(names)
+            else:
+                refs.update(names)
+
+    _collect(getattr(obj, "attrs", None))
+    _collect(getattr(obj, "encoding", None))
+    data_vars = getattr(obj, "data_vars", None)
+    if data_vars is not None:
+        for da in data_vars.values():
+            _collect(getattr(da, "attrs", None))
+            _collect(getattr(da, "encoding", None))
+    return refs
+
+
+def is_grid_mapping_coord(
+    name: str,
+    coord,
+    *,
+    referenced_names: set[str] | None = None,
+) -> bool:
+    """Return whether ``coord`` is a 0-D CF-1.8 ``grid_mapping`` / CRS scalar coordinate."""
+    if getattr(coord, "ndim", None) != 0:
+        return False
+    attrs = getattr(coord, "attrs", None)
+    if attrs and (
+        "grid_mapping_name" in attrs
+        or "crs_wkt" in attrs
+        or "spatial_ref" in attrs
+    ):
+        return True
+    return bool(referenced_names and name in referenced_names)
+
+
+def _strip_grid_mapping_coords(obj, referenced_names: set[str] | None = None):
+    """Drop stale 0-D CF-1.8 ``grid_mapping``/CRS coordinates from an xarray object."""
+    stale = [
+        name
         for name, coord in obj.coords.items()
-        if set(coord.dims).issubset(leading_set)
-    }
+        if coord.ndim == 0
+        and is_grid_mapping_coord(name, coord, referenced_names=referenced_names)
+    ]
+    if not stale:
+        return obj
+    return obj.drop_vars(stale)
+
+
+def _leading_coords(
+    obj: xr.DataArray,
+    leading_dims: list[str],
+    *,
+    drop_grid_mapping: bool = True,
+) -> dict:
+    leading_set = set(leading_dims)
+    referenced = _referenced_grid_mapping_names(obj) if drop_grid_mapping else None
+    coords = {}
+    for name, coord in obj.coords.items():
+        if not set(coord.dims).issubset(leading_set):
+            continue
+        if (
+            drop_grid_mapping
+            and coord.ndim == 0
+            and is_grid_mapping_coord(name, coord, referenced_names=referenced)
+        ):
+            continue
+        coords[name] = getattr(coord, "variable", coord)
+    return coords
 
 
 def _packed_latitudes(grid: GaussianGrid) -> np.ndarray:

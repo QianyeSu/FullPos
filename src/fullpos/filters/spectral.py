@@ -280,7 +280,7 @@ def _filter_data_array_fused(
     )
     stacked = batched.reshape(leading_shape + _horizontal_shape(grid))
 
-    coords = _leading_coords(obj, leading_dims)
+    coords = _leading_coords(obj, leading_dims, drop_grid_mapping=False)
     if grid.is_reduced:
         out_dims = tuple(leading_dims) + ("values",)
         coords["values"] = np.arange(grid.size)
@@ -1235,7 +1235,7 @@ def _filter_data_array_bandpass(
     )
     stacked = batched.reshape(leading_shape + _horizontal_shape(grid))
 
-    coords = _leading_coords(obj, leading_dims)
+    coords = _leading_coords(obj, leading_dims, drop_grid_mapping=False)
     if grid.is_reduced:
         out_dims = tuple(leading_dims) + ("values",)
         coords["values"] = np.arange(grid.size)

@@ -6,6 +6,7 @@ import numpy as np
 import xarray as xr
 
 from ..metadata import append_history
+from .common import build_vertical_coords
 from .potential_temperature import _resolve_temperature
 from .pressure import (
     _TargetPressureCache,
@@ -798,12 +799,7 @@ def _wrap_height_output(
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native height interpolation."""
-    coords = {}
-    for old_dim, new_dim in zip(template.dims, dims):
-        if new_dim == target_name:
-            coords[new_dim] = levels
-        elif old_dim in template.coords and template.coords[old_dim].ndim == 1:
-            coords[new_dim] = template.coords[old_dim].values
+    coords = build_vertical_coords(template, dims, target_name, levels)
     attrs = dict(template.attrs) if keep_attrs else {}
     attrs["vertical_target"] = target_name
     attrs["vertical_backend"] = "FULLPOS"

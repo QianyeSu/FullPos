@@ -4,6 +4,7 @@ import numpy as np
 import xarray as xr
 
 from ..metadata import append_history
+from .common import build_vertical_coords
 from .potential_temperature import (
     PotentialTemperatureRequest,
     _resolve_temperature,
@@ -421,12 +422,7 @@ def _wrap_temperature_output(
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native FULLPOS temperature interpolation."""
-    coords = {}
-    for old_dim, new_dim in zip(template.dims, dims):
-        if new_dim == "temperature":
-            coords[new_dim] = levels
-        elif old_dim in template.coords and template.coords[old_dim].ndim == 1:
-            coords[new_dim] = template.coords[old_dim].values
+    coords = build_vertical_coords(template, dims, "temperature", levels)
     attrs = dict(template.attrs) if keep_attrs else {}
     attrs["vertical_target"] = "temperature"
     attrs["vertical_backend"] = "FULLPOS"

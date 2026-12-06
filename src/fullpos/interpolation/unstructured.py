@@ -24,6 +24,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .._grid_utils import (
+    _leading_coords,
+    _referenced_grid_mapping_names,
+    _strip_grid_mapping_coords,
+    is_grid_mapping_coord,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..grids import (
     CurvilinearGrid,
@@ -463,11 +469,7 @@ def _wrap_da_output(
     method: str,
     keep_attrs: bool,
 ) -> xr.DataArray:
-    coords = {
-        name: coord
-        for name, coord in source_da.coords.items()
-        if set(coord.dims).issubset(set(leading_dims))
-    }
+    coords = _leading_coords(source_da, leading_dims)
     attrs = dict(source_da.attrs) if keep_attrs else {}
     if isinstance(source_grid, GaussianGrid):
         attrs = preserve_source_grid_attrs(attrs, source_grid)
@@ -605,9 +607,12 @@ def _run_dataset_loop(
             raise
         out[name] = per_var_fn(da, src_info, hdims, leading_dims)
     if variables is None and skip_non_horizontal:
+        ds_refs = _referenced_grid_mapping_names(ds)
         for name, da in ds.data_vars.items():
             if name not in out.data_vars:
-                out[name] = da
+                if is_grid_mapping_coord(name, da, referenced_names=ds_refs):
+                    continue
+                out[name] = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
     return out
 
 

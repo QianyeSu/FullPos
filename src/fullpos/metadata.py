@@ -5,6 +5,7 @@ from datetime import datetime
 import numpy as np
 
 from ._grid_utils import _grid_name
+from ._grid_utils import is_grid_mapping_coord as is_grid_mapping_coord
 from ._xarray_compat import is_dataarray, is_dataset
 from .grids import (
     CurvilinearGrid,
@@ -171,17 +172,22 @@ _STALE_GRIB_GRID_ATTRS: frozenset[str] = frozenset(
         # FullPos target-grid markers from an earlier regrid step
         "fullpos_projection",
         "fullpos_grid_kind",
+        # CF-1.8 / GDAL / rioxarray horizontal CRS references
+        "grid_mapping",
+        "crs_wkt",
+        "spatial_ref",
     }
 )
 
 
 def clear_grid_grib_attrs(attrs) -> dict:
-    """Return a shallow copy of ``attrs`` with source-grid horizontal GRIB geometry removed.
+    """Return a shallow copy of ``attrs`` with source-grid horizontal GRIB/CRS geometry removed.
 
-    Non-grid GRIB metadata (parameter identity, vertical ``GRIB_pv``/``GRIB_NV``,
-    timestamps, centre codes, CF attributes, and ``fullpos_source_*`` context) is
-    preserved intact so downstream writers such as ``gribx.to_grib`` never inherit
-    stale Section 3 bounds or dimensions after regridding.
+    Non-grid GRIB metadata (parameter identity, ``GRIB_missingValue``, vertical
+    ``GRIB_pv``/``GRIB_NV``, timestamps, centre codes, non-grid CF attributes, and
+    ``fullpos_source_*`` context) is preserved intact so downstream writers such as
+    ``gribx.to_grib`` never inherit stale Section 3 bounds, dimensions, or CF-1.8
+    ``grid_mapping`` references after horizontal regridding.
     """
     return {k: v for k, v in attrs.items() if k not in _STALE_GRIB_GRID_ATTRS}
 

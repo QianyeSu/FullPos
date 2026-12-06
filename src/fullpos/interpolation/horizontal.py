@@ -4,7 +4,13 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .._grid_utils import _move_horizontal_from_end
+from .._grid_utils import (
+    _leading_coords,
+    _move_horizontal_from_end,
+    _referenced_grid_mapping_names,
+    _strip_grid_mapping_coords,
+    is_grid_mapping_coord,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     CurvilinearGrid,
@@ -1266,13 +1272,16 @@ def _horizontal_interpolate_dataset(
     selected_set = set(obj.data_vars) if variables is None else {str(v) for v in variables}
     xr = import_xarray()
     out = xr.Dataset(attrs=clear_grid_grib_attrs(obj.attrs) if keep_attrs else {})
+    ds_refs = _referenced_grid_mapping_names(obj)
     for name, data_array in obj.data_vars.items():
         if name not in selected_set:
             out[name] = data_array
             continue
         pre_source = validated_sources.get(name)
         if pre_source is None:
-            out[name] = data_array
+            if is_grid_mapping_coord(name, data_array, referenced_names=ds_refs):
+                continue
+            out[name] = _strip_grid_mapping_coords(data_array, referenced_names=ds_refs)
             continue
         out[name] = _horizontal_interpolate_data_array(
             data_array,
@@ -1776,11 +1785,7 @@ def _target_dims_and_coords(
     resolved_target: dict,
     target_grid: GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
 ) -> tuple[tuple[str, ...], dict]:
-    coords = {}
-    leading_set = set(leading_dims)
-    for name, coord in obj.coords.items():
-        if set(coord.dims).issubset(leading_set):
-            coords[name] = coord
+    coords = _leading_coords(obj, leading_dims)
     if target_grid is not None:
         if isinstance(target_grid, UnstructuredGrid):
             dims = tuple(leading_dims) + ("values",)

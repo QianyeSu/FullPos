@@ -37,12 +37,12 @@ Optional Extras
    python -m pip install -e ".[docs]" --no-build-isolation   # Sphinx docs
    python -m pip install -e ".[dev]"  --no-build-isolation   # pytest + maturin
 
-For pure-Rust GRIB1/GRIB2 reading and writing, install ``gribx>=0.4.0`` alongside
+For pure-Rust GRIB1/GRIB2 reading and writing, install ``gribx>=0.5.0`` alongside
 ``fullpos`` (see :doc:`grib`):
 
 .. code-block:: bash
 
-   python -m pip install "gribx>=0.4.0"
+   python -m pip install "gribx>=0.5.0"
 
 HPC / CentOS 7 (glibc 2.17) Compute-Node Build
 ----------------------------------------------

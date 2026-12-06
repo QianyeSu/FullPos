@@ -7,6 +7,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .._grid_utils import (
+    _leading_coords,
+    _referenced_grid_mapping_names,
+    _strip_grid_mapping_coords,
+    is_grid_mapping_coord,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     GaussianGrid,
@@ -279,12 +285,7 @@ def _wrap_da_target(
     method: str,
     keep_attrs: bool,
 ) -> xr.DataArray:
-    leading_set = set(leading_dims)
-    coords = {
-        name: coord
-        for name, coord in source_da.coords.items()
-        if set(coord.dims).issubset(leading_set)
-    }
+    coords = _leading_coords(source_da, leading_dims)
     attrs = dict(source_da.attrs) if keep_attrs else {}
     if isinstance(source_grid, GaussianGrid):
         attrs = preserve_source_grid_attrs(attrs, source_grid)
@@ -426,9 +427,12 @@ def conservative_interpolate(
                 src_spec_cache[src_parsed] = src_spec
             out[name] = _run_da(da, src_parsed, src_spec, hdims, leading_dims)
         if variables is None and skip_non_horizontal:
+            ds_refs = _referenced_grid_mapping_names(values)
             for name, da in values.data_vars.items():
                 if name not in out.data_vars:
-                    out[name] = da
+                    if is_grid_mapping_coord(name, da, referenced_names=ds_refs):
+                        continue
+                    out[name] = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
         return out
 
     if is_dataarray(values):
@@ -714,12 +718,7 @@ def healpix_interpolate(
                 method=norm_method,
                 keep_attrs=keep_attrs,
             )
-        leading_set = set(leading_dims)
-        coords = {
-            name: coord
-            for name, coord in da.coords.items()
-            if set(coord.dims).issubset(leading_set)
-        }
+        coords = _leading_coords(da, leading_dims)
         tgt_dims = tuple(f"target_{i}" for i in range(len(tgt_shape)))
         xr = import_xarray()
         return xr.DataArray(
@@ -753,9 +752,12 @@ def healpix_interpolate(
                 raise
             out[name] = _run_da_hp(da, src_parsed, hdims, leading_dims)
         if variables is None and skip_non_horizontal:
+            ds_refs = _referenced_grid_mapping_names(values)
             for name, da in values.data_vars.items():
                 if name not in out.data_vars:
-                    out[name] = da
+                    if is_grid_mapping_coord(name, da, referenced_names=ds_refs):
+                        continue
+                    out[name] = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
         return out
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
