@@ -362,22 +362,22 @@ pub(crate) struct RingLonTable {
 
 /// Compact per-latitude-row descriptor for separable regular horizontal interpolation.
 #[derive(Debug, Clone, Copy)]
-struct SeparableLatRow {
+pub(crate) struct SeparableLatRow {
     /// Starting flat offsets in source field for rows `(r0, r1, r2, r3)`.
-    src_off: [usize; 4],
+    pub(crate) src_off: [usize; 4],
     /// Ring longitude counts `nloen` for rows `(r0, r1, r2, r3)`.
-    src_n: [usize; 4],
+    pub(crate) src_n: [usize; 4],
     /// Index into `ring_tables` for rows `(r0, r1, r2, r3)`.
-    ring_idx: [u32; 4],
+    pub(crate) ring_idx: [u32; 4],
     /// Latitude weights:
     /// - For `Bilinear`: `[0.0, 1.0 - zdlat, zdlat, 0.0]`
     /// - For `Quadratic12`: `[zwy0, zwy1, zwy2, zwy3]`
-    zwy: [f64; 4],
+    pub(crate) zwy: [f64; 4],
 }
 
 /// Row execution mode in a separable regular horizontal plan.
 #[derive(Debug, Clone, Copy)]
-enum SeparableRowKind {
+pub(crate) enum SeparableRowKind {
     /// Interior row (`source_lats[nlat-3] <= lat <= source_lats[2]`): exact `FPINT4`/`FPINT12`.
     Interior(SeparableLatRow),
     /// Polar guard row (`~safe`): native Rust nearest-row copy matching legacy `fullpos` 1:1.
@@ -389,7 +389,7 @@ enum SeparableRowKind {
 
 /// One target latitude row in a compact separable 6-row OpenIFS `LAITRI_WENO` mesh plan.
 #[derive(Debug, Clone)]
-struct SeparableWenoLatRow {
+pub(crate) struct SeparableWenoLatRow {
     /// Starting flat source index of each of the 6 bracketing latitude rings.
     src_off: [usize; 6],
     /// Longitude count `NLOEN` of each of the 6 bracketing latitude rings.
@@ -404,7 +404,7 @@ struct SeparableWenoLatRow {
 
 /// Compact unstructured target-point descriptor for 2D tensor-product OpenIFS `LAITRI_WENO`.
 #[derive(Debug, Clone)]
-struct UnstructuredWenoPoint {
+pub(crate) struct UnstructuredWenoPoint {
     src_off: [u32; 6],
     src_n: [u32; 6],
     col_base: [u32; 6],
@@ -415,7 +415,7 @@ struct UnstructuredWenoPoint {
 
 /// Internal storage backend for [`RegularHorizontalPlan`].
 #[derive(Debug, Clone)]
-enum RegularPlanKernel {
+pub(crate) enum RegularPlanKernel {
     /// Compact separable mesh plan (e.g. `N320 -> F480`: ~4 MB total instead of ~265 MB)
     /// supporting `Bilinear`, `Quadratic12`, and 16-point `CubicQm`.
     Separable {
@@ -464,7 +464,7 @@ pub struct RegularHorizontalPlan {
     /// Polar treatment policy (`Legacy` guard rows vs `Slextpol` across-pole virtual rows).
     pub polar_mode: PolarMode,
     /// Compact execution table (separable when target is a 2D mesh, compact unstructured otherwise).
-    kernel: RegularPlanKernel,
+    pub(crate) kernel: RegularPlanKernel,
 }
 
 impl RegularHorizontalPlan {
@@ -2277,18 +2277,18 @@ fn eval_separable_bilinear_row_cached<T: FullposFloat>(
 
 /// Per-target-latitude row descriptor for separable halo interpolation (`SUHOX1` + `FPNEAR`/`FPAVG`).
 #[derive(Debug, Clone)]
-struct SeparableHaloLatRow {
+pub(crate) struct SeparableHaloLatRow {
     /// Source row flat offset for each `slot in 0..2*kslwide`.
-    src_off: Vec<usize>,
+    pub(crate) src_off: Vec<usize>,
     /// Source ring length `nloen` for each `slot in 0..2*kslwide`.
-    src_n: Vec<usize>,
+    pub(crate) src_n: Vec<usize>,
     /// Index into `lon_tables` for each `slot in 0..2*kslwide`.
-    lon_table_idx: Vec<u32>,
+    pub(crate) lon_table_idx: Vec<u32>,
 }
 
 /// Internal storage backend for [`HaloHorizontalPlan`].
 #[derive(Debug, Clone)]
-enum HaloPlanKernel {
+pub(crate) enum HaloPlanKernel {
     /// Compact separable mesh halo plan (`~1.5 MB` for `N320 -> F480`).
     Separable {
         n_tlon: usize,
@@ -2319,7 +2319,7 @@ pub struct HaloHorizontalPlan {
     /// Halo half-width (`KSLWIDE`).
     pub kslwide: usize,
     /// Compact halo execution table.
-    kernel: HaloPlanKernel,
+    pub(crate) kernel: HaloPlanKernel,
 }
 
 impl HaloHorizontalPlan {

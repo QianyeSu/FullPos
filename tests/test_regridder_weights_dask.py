@@ -1,0 +1,427 @@
+from __future__ import annotations
+
+import importlib.util
+import multiprocessing as mp
+import pickle
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from fullpos import Regridder, load_weights, regrid, regrid_values, save_weights
+from fullpos.grids import (
+    classic_reduced_grid_from_pl,
+    curvilinear_grid,
+    healpix_grid,
+    lambert_conformal_grid,
+    mercator_grid,
+    octahedral_pl,
+    polar_stereographic_grid,
+    regular_latlon_grid,
+    rotated_latlon_grid,
+    unstructured_grid,
+)
+from fullpos.interpolation._weights import FPW_HEADER_SIZE, FPW_MAGIC
+
+
+def _spawn_worker_apply(payload: tuple[bytes, np.ndarray]) -> np.ndarray:
+    rg_bytes, arr = payload
+    rg = pickle.loads(rg_bytes)
+    try:
+        return rg(arr)
+    finally:
+        rg.close()
+
+
+def test_pep562_lazy_import_keeps_dask_scipy_and_rs_unloaded() -> None:
+    code = """
+import sys
+import fullpos
+assert "fullpos._fullpos_rs" not in sys.modules
+assert "dask" not in sys.modules
+assert "scipy" not in sys.modules
+assert "xarray" not in sys.modules
+assert callable(fullpos.save_weights)
+assert callable(fullpos.load_weights)
+from fullpos.interpolation import Regridder
+rg = Regridder("O4", "LL45.0", method="bilinear")
+rp, ci, w, shape = rg.weights_csr()
+assert shape == (32, 208)
+assert "scipy" not in sys.modules
+assert "dask" not in sys.modules
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_regridder_metadata_and_call_across_all_grid_families() -> None:
+    g_oct = "O8"
+    g_reg = "F8"
+    g_ll = "LL30.0"
+    g_hp = healpix_grid(4, order="nested")
+    g_proj = lambert_conformal_grid(nx=8, ny=6, dx=10_000.0, dy=10_000.0, lat1=30.0, lat2=60.0, lat0=45.0, lon0=10.0)
+    g_merc = mercator_grid(nx=6, ny=5, dx=10_000.0, dy=10_000.0, lat_ts=20.0, lat0=0.0, lon0=100.0)
+    g_ps = polar_stereographic_grid(nx=6, ny=5, dx=10_000.0, dy=10_000.0, lat_ts=60.0, lon0=0.0)
+    g_rot = rotated_latlon_grid(nx=6, ny=5, dlat=1.0, dlon=1.0, rlat_start=-2.0, rlon_start=-2.0, south_pole_lat=-35.0, south_pole_lon=15.0)
+    lats_2d, lons_2d = np.meshgrid(np.linspace(-20.0, 20.0, 5), np.linspace(10.0, 50.0, 6), indexing="ij")
+    g_curv = curvilinear_grid(lats_2d, lons_2d, periodic_x=False, name="orca_mini")
+    g_unstr = unstructured_grid(
+        np.array([0.0, 0.0, 10.0, 10.0]),
+        np.array([0.0, 10.0, 10.0, 0.0]),
+        quads=np.array([[0, 1, 2, 3]], dtype=np.uint32),
+        name="quad_mini",
+    )
+
+    pairs = [
+        (g_oct, g_ll, "bilinear", (544,), (6, 12), ("values",), ("latitude", "longitude"), {"latitude", "longitude"}),
+        (g_reg, g_hp, "bilinear", (16, 32), (192,), ("latitude", "longitude"), ("values",), {"values", "latitude", "longitude"}),
+        (g_ll, g_proj, "bilinear", (6, 12), (6, 8), ("latitude", "longitude"), ("y", "x"), {"y", "x", "latitude", "longitude"}),
+        (g_ll, g_merc, "bilinear", (6, 12), (5, 6), ("latitude", "longitude"), ("y", "x"), {"y", "x", "latitude", "longitude"}),
+        (g_ll, g_ps, "bilinear", (6, 12), (5, 6), ("latitude", "longitude"), ("y", "x"), {"y", "x", "latitude", "longitude"}),
+        (g_ll, g_rot, "bilinear", (6, 12), (5, 6), ("latitude", "longitude"), ("y", "x"), {"y", "x", "latitude", "longitude"}),
+        (g_curv, g_ll, "fe", (5, 6), (6, 12), ("y", "x"), ("latitude", "longitude"), {"latitude", "longitude"}),
+        (g_unstr, g_curv, "knn", (4,), (5, 6), ("values",), ("y", "x"), {"y", "x", "latitude", "longitude"}),
+        (g_ll, g_unstr, "bilinear", (6, 12), (4,), ("latitude", "longitude"), ("values",), {"values", "latitude", "longitude"}),
+    ]
+    for src, tgt, meth, exp_ss, exp_ts, exp_sd, exp_td, exp_coord_keys in pairs:
+        rg = Regridder(src, tgt, method=meth)
+        assert rg.source_shape == exp_ss
+        assert rg.target_shape == exp_ts
+        assert rg.source_dims == exp_sd
+        assert rg.target_dims == exp_td
+        assert set(rg.target_coords) == exp_coord_keys
+        arr = np.ones((2, *exp_ss), dtype=np.float64)
+        out = rg(arr)
+        assert out.shape == (2, *exp_ts)
+
+        da = xr.DataArray(arr, dims=("time", *exp_sd))
+        out_da = rg(da)
+        assert out_da.dims == ("time", *exp_td)
+        assert out_da.shape == (2, *exp_ts)
+
+        ds = xr.Dataset({"t": da, "scalar": xr.DataArray(np.array([1.0, 2.0]), dims=("time",))})
+        out_ds = rg(ds)
+        assert isinstance(out_ds, xr.Dataset)
+        assert out_ds["t"].shape == (2, *exp_ts)
+        assert out_ds["scalar"].dims == ("time",)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_csr_weights_fpw_mmap_and_scipy_parity_across_methods(
+    tmp_path: Path, dtype: np.dtype
+) -> None:
+    rng = np.random.default_rng(42)
+    classic_n8 = classic_reduced_grid_from_pl(8, octahedral_pl(8))
+    curv_lats, curv_lons = np.meshgrid(np.linspace(-30.0, 30.0, 6), np.linspace(0.0, 60.0, 8), indexing="ij")
+    g_curv = curvilinear_grid(curv_lats, curv_lons, periodic_x=False, name="curv6x8")
+    g_unstr = unstructured_grid(
+        np.array([-20.0, -20.0, 20.0, 20.0, 0.0]),
+        np.array([10.0, 50.0, 50.0, 10.0, 30.0]),
+        triangles=np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.uint32),
+        cell_areas=np.array([1.0, 1.0, 1.0, 1.0, 0.5]),
+        name="tri5",
+    )
+    custom_ll = regular_latlon_grid(
+        latitudes=np.linspace(-67.5, 67.5, 4),
+        longitudes=np.linspace(-180.0, 135.0, 8),
+        name="custom_ll",
+    )
+    g_proj = lambert_conformal_grid(nx=7, ny=5, dx=25_000.0, dy=25_000.0, lat1=30.0, lat2=60.0, lat0=45.0, lon0=10.0)
+
+    cases = [
+        ("O8", "LL30.0", "bilinear", {}),
+        ("O8", "LL30.0", "fpint4", {"polar_mode": "slextpol"}),
+        ("O8", "F8", "quadratic12", {"polar_mode": "legacy"}),
+        ("O8", "F8", "fpint12", {"polar_mode": "slextpol"}),
+        ("O8", "LL30.0", "nearest", {}),
+        ("F8", "LL30.0", "average", {"average_radius": 2}),
+        (custom_ll, "F8", "bilinear", {}),
+        ("O8", "LL30.0", "conservative", {}),
+        ("O8", "H4", "conservative", {}),
+        ("H4", "LL30.0", "conservative", {}),
+        ("HN8", "H4", "conservative", {}),
+        ("H4", "H3", "conservative", {}),
+        (classic_n8, "H4", "bilinear", {}),
+        ("H4", "HN4", "bilinear", {}),
+        ("HN8", "LL30.0", "bilinear", {}),
+        ("H8", g_proj, "nearest", {}),
+        ("F8", "H4", "bilinear", {}),
+        (g_unstr, "LL30.0", "knn", {"k": 3, "weighting": "inverse_distance"}),
+        (g_unstr, "LL30.0", "voronoi", {}),
+        (g_unstr, g_curv, "fe", {}),
+        (g_curv, "LL30.0", "bilinear", {}),
+        (g_unstr, "LL30.0", "restructure", {}),
+    ]
+
+    tol = 1.0e-5 if dtype == np.float32 else 1.0e-12
+    for idx, (src, tgt, meth, kw) in enumerate(cases):
+        rg = Regridder(src, tgt, method=meth, **kw)
+        x = rng.normal(loc=10.0, scale=3.0, size=(2, *rg.source_shape)).astype(dtype)
+
+        ref = rg(x)
+        wpath = tmp_path / f"weights_{idx}.fpw"
+        saved = save_weights(rg, wpath)
+        assert saved == wpath
+
+        with open(wpath, "rb") as f:
+            hdr = f.read(FPW_HEADER_SIZE)
+        magic, ver, _, n_src, n_tgt, nnz, _, _, rp_off, ci_off, w_off, total_sz = struct.unpack(
+            "<8sIIQQQQQQQQQ", hdr[:88]
+        )
+        assert magic == FPW_MAGIC
+        assert ver == 1
+        assert rp_off % 64 == 0 and ci_off % 64 == 0 and w_off % 64 == 0
+        assert total_sz == wpath.stat().st_size
+
+        rg_mmap = load_weights(wpath, mmap=True)
+        rg_mem = load_weights(wpath, mmap=False)
+        try:
+            out_mmap = rg_mmap(x)
+            out_mem = rg_mem(x)
+            assert out_mmap.dtype == dtype
+            assert out_mem.dtype == dtype
+            np.testing.assert_allclose(out_mmap, ref, rtol=tol, atol=tol, equal_nan=True)
+            np.testing.assert_allclose(out_mem, ref, rtol=tol, atol=tol, equal_nan=True)
+
+            if dtype == np.float64 and importlib.util.find_spec("scipy") is not None:
+                sp_mat = rg.to_scipy_csr()
+                assert sp_mat.shape == (n_tgt, n_src)
+                flat_x = x.reshape((2, n_src))
+                sp_out = (sp_mat @ flat_x.T).T.reshape((2, *rg.target_shape))
+                # Empty rows in SciPy CSR produce 0.0 whereas FullPos outputs NaN
+                valid = np.diff(rg.weights_csr()[0]) > 0
+                valid_2d = np.broadcast_to(valid.reshape(rg.target_shape), out_mmap.shape)
+                np.testing.assert_allclose(
+                    out_mmap[valid_2d], sp_out[valid_2d], rtol=1.0e-12, atol=1.0e-12
+                )
+        finally:
+            rg_mmap.close()
+            rg_mem.close()
+
+
+def test_non_matrix_methods_reject_csr_extraction() -> None:
+    curv_lats, curv_lons = np.meshgrid(np.linspace(-10.0, 10.0, 4), np.linspace(0.0, 30.0, 5), indexing="ij")
+    g_curv = curvilinear_grid(curv_lats, curv_lons, periodic_x=False)
+    for rg in [
+        Regridder("O4", "F4", method="spectral"),
+        Regridder("O4", "F4", method="masked"),
+        Regridder("O4", "LL45.0", method="cubic_qm"),
+        Regridder("O4", "LL45.0", method="weno"),
+        Regridder("O4", "LL45.0", method="quadratic12", shape_preserving=True),
+        Regridder("O4", "LL45.0", method="conservative_2nd"),
+        Regridder("O4", "LL45.0", method="conservative", order=2),
+        Regridder(g_curv, "LL45.0", method="voronoi", stat="max"),
+    ]:
+        with pytest.raises(ValueError):
+            rg.to_csr_buffers()
+        with pytest.raises(ValueError):
+            rg.to_scipy_csr()
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "missing_if_all_missing",
+        "missing_if_any_missing",
+        "missing_if_heaviest_missing",
+        "heaviest",
+    ],
+)
+def test_mmap_regridder_honors_runtime_missing_policies(tmp_path: Path, policy: str) -> None:
+    rg_base = Regridder("F4", "LL45.0", method="bilinear", polar_mode="slextpol")
+    wpath = tmp_path / "f4_ll45_bilinear.fpw"
+    rg_base.save_weights(wpath)
+
+    x = np.arange(8 * 16, dtype=np.float64).reshape((8, 16))
+    x[1, 1] = np.nan
+    x[5, 7] = np.nan
+
+    rg_eager = Regridder("F4", "LL45.0", method="bilinear", polar_mode="slextpol", nonlinear=policy)
+    rg_mmap = Regridder.from_weights(wpath, mmap=True, nonlinear=policy)
+    try:
+        np.testing.assert_allclose(rg_mmap(x), rg_eager(x), rtol=1e-13, atol=1e-13, equal_nan=True)
+    finally:
+        rg_mmap.close()
+
+
+def test_fpw_integrity_rejects_corruption_and_truncation(tmp_path: Path) -> None:
+    rg = Regridder("O4", "LL45.0", method="bilinear")
+    wpath = tmp_path / "valid.fpw"
+    rg.save_weights(wpath)
+    raw = bytearray(wpath.read_bytes())
+
+    # Truncated
+    trunc = tmp_path / "trunc.fpw"
+    trunc.write_bytes(raw[:-16])
+    with pytest.raises(ValueError, match="truncated|corrupt"):
+        load_weights(trunc)
+
+    # Bad magic
+    bad_magic = tmp_path / "bad_magic.fpw"
+    b1 = bytearray(raw)
+    b1[0:4] = b"NOPE"
+    bad_magic.write_bytes(b1)
+    with pytest.raises(ValueError, match="magic"):
+        load_weights(bad_magic)
+
+    # Corrupted payload weight byte
+    bad_payload = tmp_path / "bad_payload.fpw"
+    b2 = bytearray(raw)
+    b2[-16] ^= 0xFF
+    bad_payload.write_bytes(b2)
+    with pytest.raises(ValueError, match="checksum"):
+        load_weights(bad_payload)
+
+
+def test_mmap_regridder_spawn_multiprocessing_and_pickle_size(tmp_path: Path) -> None:
+    rg = Regridder("O16", "LL10.0", method="bilinear")
+    wpath = tmp_path / "o16_ll10.fpw"
+    rg.save_weights(wpath)
+
+    rg_mmap = load_weights(wpath, mmap=True)
+    try:
+        pickled = pickle.dumps(rg_mmap)
+        # Descriptor pickle must be tiny compared to the binary weight file.
+        assert len(pickled) < 4096
+        assert len(pickled) < wpath.stat().st_size
+
+        x = np.ones((2, *rg.source_shape), dtype=np.float32) * 3.25
+        expected = rg_mmap(x)
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(processes=2) as pool:
+            outs = pool.map(_spawn_worker_apply, [(pickled, x), (pickled, x)])
+        for out in outs:
+            np.testing.assert_allclose(out, expected, rtol=1e-6, atol=1e-6)
+    finally:
+        rg_mmap.close()
+
+
+def test_dask_map_blocks_lazy_regridding_and_parity(tmp_path: Path) -> None:
+    da = pytest.importorskip("dask.array")
+    dask = pytest.importorskip("dask")
+
+    # 1. NumPy vs Dask array with split horizontal chunks + non-trailing axis + f32/f64
+    rng = np.random.default_rng(7)
+    raw = rng.normal(size=(4, 8, 16, 3)).astype(np.float32)
+    # Intentionally split BOTH leading and horizontal dimensions!
+    d_arr = da.from_array(raw, chunks=(2, 4, 8, 2))
+
+    rg = Regridder("F4", "LL45.0", method="bilinear")
+    wpath = tmp_path / "f4_ll45_dask.fpw"
+    rg.save_weights(wpath)
+    rg_mmap = load_weights(wpath, mmap=True)
+
+    try:
+        lazy_out = rg.regrid_values(d_arr, axis=(1, 2))
+        lazy_mmap = rg_mmap.regrid_values(d_arr, axis=(1, 2))
+        assert dask.is_dask_collection(lazy_out)
+        assert dask.is_dask_collection(lazy_mmap)
+        assert lazy_out.dtype == np.float32
+        assert lazy_out.shape == (4, 4, 8, 3)
+        # Leading chunks (2,) and (2, 1) must be preserved, horizontal dims coalesced to (4,), (8,)
+        assert lazy_out.chunks == ((2, 2), (4,), (8,), (2, 1))
+
+        eager_ref = rg.regrid_values(raw, axis=(1, 2))
+        np.testing.assert_allclose(lazy_out.compute(), eager_ref, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(lazy_mmap.compute(), eager_ref, rtol=1e-6, atol=1e-6)
+    finally:
+        rg_mmap.close()
+
+    # 2. xarray DataArray & Dataset lazy Dask execution via Regridder & top-level regrid()
+    x_oct = rng.normal(size=(4, 2, 208)).astype(np.float64)
+    d_oct = da.from_array(x_oct, chunks=(2, 1, 104))
+    da_xr = xr.DataArray(
+        d_oct,
+        dims=("time", "hybrid", "values"),
+        coords={"time": np.arange(4), "hybrid": [1, 2]},
+        attrs={
+            "GRIB_gridType": "reduced_gg",
+            "GRIB_N": 4,
+            "GRIB_pl": octahedral_pl(4),
+            "units": "K",
+        },
+        name="t",
+    )
+    ds_xr = xr.Dataset({"t": da_xr, "ps_scalar": xr.DataArray(da.ones((4,), chunks=(2,)), dims=("time",))})
+
+    rg_cons = Regridder("O4", "LL45.0", method="conservative")
+    out_da_lazy = rg_cons(da_xr)
+    out_ds_lazy = rg_cons(ds_xr)
+    out_top_lazy = regrid(ds_xr, target_grid="LL45.0", method="conservative")
+
+    assert out_da_lazy.chunks is not None
+    assert out_ds_lazy["t"].chunks is not None
+    assert out_top_lazy["t"].chunks is not None
+    assert out_da_lazy.chunks[:2] == ((2, 2), (1, 1))
+    assert out_da_lazy.chunks[2:] == ((4,), (8,))
+
+    eager_da = rg_cons(da_xr.compute())
+    np.testing.assert_allclose(out_da_lazy.compute().values, eager_da.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_ds_lazy["t"].compute().values, eager_da.values, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        out_top_lazy["t"].compute().values, eager_da.values, rtol=1e-12, atol=1e-12
+    )
+
+    # 3. Verify spectral Gaussian Regridder also preserves Dask laziness
+    rg_spec = Regridder("O4", "F4", method="spectral", chunk_size=1)
+    out_spec_lazy = rg_spec(da_xr)
+    assert out_spec_lazy.chunks is not None
+    assert out_spec_lazy.shape == (4, 2, 8, 16)
+    np.testing.assert_allclose(
+        out_spec_lazy.compute().values,
+        rg_spec(da_xr.compute()).values,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    # 4. Verify regrid_values() top-level preserves Dask laziness
+    out_rv_lazy = regrid_values(d_oct, source_grid="O4", target_grid="F4", method="bilinear")
+    assert dask.is_dask_collection(out_rv_lazy)
+    np.testing.assert_allclose(
+        out_rv_lazy.compute(),
+        regrid_values(x_oct, source_grid="O4", target_grid="F4", method="bilinear"),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_gribx_preferred_chunks_lazy_e2e(tmp_path: Path) -> None:
+    gribx = pytest.importorskip("gribx")
+    pytest.importorskip("dask.array")
+
+    grib_path = tmp_path / "sample_o8.grib2"
+    da_src = xr.DataArray(
+        np.linspace(250.0, 300.0, 544, dtype=np.float32),
+        dims=("values",),
+        attrs={
+            "GRIB_gridType": "reduced_gg",
+            "GRIB_N": 8,
+            "GRIB_pl": octahedral_pl(8),
+            "GRIB_shortName": "t",
+            "GRIB_paramId": 130,
+        },
+        name="t",
+    )
+    gribx.to_grib(da_src, grib_path)
+
+    ds = xr.open_dataset(grib_path, engine="gribx", chunks="auto")
+    assert ds["t"].chunks is not None
+    rg = Regridder.from_dataset(ds, target_grid="LL30.0", method="bilinear")
+    out_ds = rg(ds)
+    assert out_ds["t"].chunks is not None
+    computed = out_ds.compute()
+    assert computed["t"].shape == (6, 12)
+    assert np.all(np.isfinite(computed["t"].values))
+    assert float(computed["t"].min()) >= 249.9
+    assert float(computed["t"].max()) <= 300.1

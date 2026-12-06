@@ -1,0 +1,1959 @@
+//! Pure-Rust Compressed Sparse Row (CSR) weight extraction and batch execution engine.
+//!
+//! Provides zero-copy execution over read-only `mmap`ped or in-memory `(row_ptr: &[u64],
+//! col_idx: &[u32], weights: &[f64])` buffers (`apply_csr_batch`) with full support for
+//! `f32`/`f64`, Rayon parallelism, IEEE-754 finite fast path, and all ECMWF MIR `NonLinear`
+//! missing-value policies, plus exact (`< 1e-15` / bit-exact) CSR extraction (`to_csr`) from
+//! all linear spatial interpolation plans.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rayon::prelude::*;
+
+use fullpos_core::{
+    FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result, PAR_WORK_THRESHOLD,
+};
+
+use crate::conservative::{
+    for_each_ring_pixel_fij, hp_fij_to_ring, hp_nest_to_fij, ConservativeKernel, ConservativePlan,
+    LonOverlapTable, LonTableKind, QuadtreeMode,
+};
+use crate::fe::{FePlan, EMPTY_VERTEX};
+use crate::healpix::{HealpixPlan, HealpixPlanKernel};
+use crate::knn::{KnnKernel, KnnPlan, RestructurePlan};
+use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
+use crate::plan::{
+    should_parallelize, HaloHorizontalPlan, HaloPlanKernel, RegularHorizontalPlan,
+    RegularPlanKernel, SeparableRowKind,
+};
+use crate::suhow::{InterpolationMethod, MonotonicMode};
+use crate::voronoi::VoronoiPlan;
+
+const TARGET_TILE_SIZE: usize = 4_096;
+
+/// Extracted Compressed Sparse Row (CSR) weight matrix of shape `(n_tgt, n_src)`.
+#[derive(Debug, Clone)]
+pub struct CsrWeights {
+    /// Number of target grid points (`row_ptr.len() - 1`).
+    pub n_tgt: usize,
+    /// Number of source grid points (column domain `0..n_src`).
+    pub n_src: usize,
+    /// CSR row pointers of length `n_tgt + 1`.
+    pub row_ptr: Vec<u64>,
+    /// Source column indices (`0 <= col < n_src`) of length `nnz`.
+    pub col_idx: Vec<u32>,
+    /// Interpolation weights of length `nnz`.
+    pub weights: Vec<f64>,
+}
+
+/// Merge duplicate column indices inside a small row buffer (preserving first-seen order)
+/// and skip exact `0.0` weights, appending into `(out_col, out_w)`.
+#[inline]
+fn push_dedup_nonzero_row(entries: &[(u32, f64)], out_col: &mut Vec<u32>, out_w: &mut Vec<f64>) {
+    let row_start = out_col.len();
+    for &(col, w) in entries {
+        if w == 0.0 {
+            continue;
+        }
+        if let Some(pos) = out_col[row_start..].iter().position(|&c| c == col) {
+            out_w[row_start + pos] += w;
+        } else {
+            out_col.push(col);
+            out_w.push(w);
+        }
+    }
+    // Drop any pair whose merged weights cancelled out to exact zero.
+    let mut write_pos = row_start;
+    for read_pos in row_start..out_col.len() {
+        if out_w[read_pos] != 0.0 {
+            if write_pos != read_pos {
+                out_col[write_pos] = out_col[read_pos];
+                out_w[write_pos] = out_w[read_pos];
+            }
+            write_pos += 1;
+        }
+    }
+    out_col.truncate(write_pos);
+    out_w.truncate(write_pos);
+}
+
+impl RegularHorizontalPlan {
+    /// Extract an exact CSR weight matrix representing this linear horizontal plan.
+    ///
+    /// Returns an error for data-dependent / non-linear schemes (`CubicQm`, `Weno`, or
+    /// `Quadratic12` with `MonotonicMode::Clamp4Point`).
+    pub fn to_csr(&self) -> Result<CsrWeights> {
+        match self.method {
+            InterpolationMethod::CubicQm | InterpolationMethod::Weno => {
+                return Err(FullposError::InvalidArgument(format!(
+                    "{:?} is a non-linear data-dependent method and cannot be represented as a static CSR weight matrix",
+                    self.method
+                )));
+            }
+            InterpolationMethod::Quadratic12 if self.monotonic == MonotonicMode::Clamp4Point => {
+                return Err(FullposError::InvalidArgument(
+                    "quadratic12 with monotonic=True is non-linear (data-dependent clamping) and cannot be represented as a static CSR weight matrix; use monotonic=False for linear quadratic12"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        let n_src = self.source_grid.npoints;
+        let n_tgt = self.n_targets;
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        row_ptr.push(0_u64);
+
+        match &self.kernel {
+            RegularPlanKernel::Separable {
+                n_tlon,
+                rows,
+                ring_tables,
+                polar_lon_tables,
+            } => {
+                let est_per_pt = if self.method == InterpolationMethod::Quadratic12 {
+                    12
+                } else {
+                    4
+                };
+                let mut col_idx = Vec::with_capacity(n_tgt * est_per_pt);
+                let mut weights = Vec::with_capacity(n_tgt * est_per_pt);
+                let mut scratch = [(0_u32, 0.0_f64); 12];
+
+                for row_kind in rows {
+                    match row_kind {
+                        SeparableRowKind::PolarNearest {
+                            src_off,
+                            polar_lon_table_idx,
+                        } => {
+                            let cols = &polar_lon_tables[*polar_lon_table_idx as usize][..*n_tlon];
+                            for &c in cols {
+                                col_idx.push((*src_off + c as usize) as u32);
+                                weights.push(1.0);
+                                row_ptr.push(col_idx.len() as u64);
+                            }
+                        }
+                        SeparableRowKind::Interior(row) => {
+                            if self.method == InterpolationMethod::Bilinear {
+                                let t1 = &ring_tables[row.ring_idx[1] as usize];
+                                let t2 = &ring_tables[row.ring_idx[2] as usize];
+                                let o1 = row.src_off[1];
+                                let n1 = row.src_n[1];
+                                let o2 = row.src_off[2];
+                                let n2 = row.src_n[2];
+                                let wy1 = row.zwy[1];
+                                let wy2 = row.zwy[2];
+                                for tx in 0..*n_tlon {
+                                    let c1 = t1.col_base[tx] as usize;
+                                    let d1 = t1.zdlo[tx];
+                                    let c2 = t2.col_base[tx] as usize;
+                                    let d2 = t2.zdlo[tx];
+                                    scratch[0] = ((o1 + c1) as u32, (1.0 - d1) * wy1);
+                                    scratch[1] = ((o1 + ((c1 + 1) % n1)) as u32, d1 * wy1);
+                                    scratch[2] = ((o2 + c2) as u32, (1.0 - d2) * wy2);
+                                    scratch[3] = ((o2 + ((c2 + 1) % n2)) as u32, d2 * wy2);
+                                    push_dedup_nonzero_row(
+                                        &scratch[..4],
+                                        &mut col_idx,
+                                        &mut weights,
+                                    );
+                                    row_ptr.push(col_idx.len() as u64);
+                                }
+                            } else {
+                                // Unclamped Quadratic12 (12-point stencil)
+                                let t0 = &ring_tables[row.ring_idx[0] as usize];
+                                let t1 = &ring_tables[row.ring_idx[1] as usize];
+                                let t2 = &ring_tables[row.ring_idx[2] as usize];
+                                let t3 = &ring_tables[row.ring_idx[3] as usize];
+                                let [o0, o1, o2, o3] = row.src_off;
+                                let [n0, n1, n2, n3] = row.src_n;
+                                let [wy0, wy1, wy2, wy3] = row.zwy;
+                                for tx in 0..*n_tlon {
+                                    let c0 = t0.col_base[tx] as usize;
+                                    let d0 = t0.zdlo[tx];
+                                    let c1 = t1.col_base[tx] as usize;
+                                    let d1 = t1.zdlo[tx];
+                                    let c2 = t2.col_base[tx] as usize;
+                                    let d2 = t2.zdlo[tx];
+                                    let c3 = t3.col_base[tx] as usize;
+                                    let d3 = t3.zdlo[tx];
+
+                                    let wx1_3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
+                                    let wx1_2 = -((1.0 + d1) * d1 * (d1 - 2.0)) * 0.5;
+                                    let wx1_1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) * 0.5;
+                                    let wx1_0 = 1.0 - wx1_1 - wx1_2 - wx1_3;
+
+                                    let wx2_3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
+                                    let wx2_2 = -((1.0 + d2) * d2 * (d2 - 2.0)) * 0.5;
+                                    let wx2_1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) * 0.5;
+                                    let wx2_0 = 1.0 - wx2_1 - wx2_2 - wx2_3;
+
+                                    // Core 4 entries first, then outer 8 entries (matching FPINT12 order)
+                                    scratch[0] = ((o1 + c1) as u32, wx1_1 * wy1);
+                                    scratch[1] = ((o1 + ((c1 + 1) % n1)) as u32, wx1_2 * wy1);
+                                    scratch[2] = ((o2 + c2) as u32, wx2_1 * wy2);
+                                    scratch[3] = ((o2 + ((c2 + 1) % n2)) as u32, wx2_2 * wy2);
+                                    scratch[4] = ((o0 + c0) as u32, (1.0 - d0) * wy0);
+                                    scratch[5] = ((o0 + ((c0 + 1) % n0)) as u32, d0 * wy0);
+                                    scratch[6] = ((o1 + ((c1 + n1 - 1) % n1)) as u32, wx1_0 * wy1);
+                                    scratch[7] = ((o1 + ((c1 + 2) % n1)) as u32, wx1_3 * wy1);
+                                    scratch[8] = ((o2 + ((c2 + n2 - 1) % n2)) as u32, wx2_0 * wy2);
+                                    scratch[9] = ((o2 + ((c2 + 2) % n2)) as u32, wx2_3 * wy2);
+                                    scratch[10] = ((o3 + c3) as u32, (1.0 - d3) * wy3);
+                                    scratch[11] = ((o3 + ((c3 + 1) % n3)) as u32, d3 * wy3);
+                                    push_dedup_nonzero_row(
+                                        &scratch[..12],
+                                        &mut col_idx,
+                                        &mut weights,
+                                    );
+                                    row_ptr.push(col_idx.len() as u64);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr,
+                    col_idx,
+                    weights,
+                })
+            }
+            RegularPlanKernel::UnstructuredBilinear {
+                indices,
+                weights: ws,
+            } => {
+                let mut col_idx = Vec::with_capacity(n_tgt * 4);
+                let mut weights = Vec::with_capacity(n_tgt * 4);
+                for (idx, w) in indices.iter().zip(ws.iter()) {
+                    let pairs = [
+                        (idx[0], w[0]),
+                        (idx[1], w[1]),
+                        (idx[2], w[2]),
+                        (idx[3], w[3]),
+                    ];
+                    push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                    row_ptr.push(col_idx.len() as u64);
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr,
+                    col_idx,
+                    weights,
+                })
+            }
+            RegularPlanKernel::UnstructuredQuadratic12 {
+                indices,
+                weights: ws,
+            } => {
+                let mut col_idx = Vec::with_capacity(n_tgt * 12);
+                let mut weights = Vec::with_capacity(n_tgt * 12);
+                let mut pairs = [(0_u32, 0.0_f64); 12];
+                for (idx, w) in indices.iter().zip(ws.iter()) {
+                    for k in 0..12 {
+                        pairs[k] = (idx[k], w[k]);
+                    }
+                    push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                    row_ptr.push(col_idx.len() as u64);
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr,
+                    col_idx,
+                    weights,
+                })
+            }
+            RegularPlanKernel::SeparableWeno { .. }
+            | RegularPlanKernel::UnstructuredCubicQm { .. }
+            | RegularPlanKernel::UnstructuredWeno { .. } => unreachable!(),
+        }
+    }
+}
+
+impl HaloHorizontalPlan {
+    /// Extract a CSR weight matrix for `Nearest` or `Average` halo plans.
+    pub fn to_csr(&self) -> Result<CsrWeights> {
+        let n_src = self.source_grid.npoints;
+        let n_tgt = self.n_targets;
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        row_ptr.push(0_u64);
+
+        match &self.kernel {
+            HaloPlanKernel::Separable {
+                n_tlon,
+                rows,
+                lon_tables,
+                offsets,
+            } => {
+                let n_tlon = *n_tlon;
+                match self.method {
+                    InterpolationMethod::Nearest => {
+                        let (jla, dlon) = offsets[0];
+                        let mut col_idx = Vec::with_capacity(n_tgt);
+                        let mut weights = Vec::with_capacity(n_tgt);
+                        for row in rows {
+                            let n = row.src_n[jla] as isize;
+                            let off = row.src_off[jla];
+                            let lons = &lon_tables[row.lon_table_idx[jla] as usize][..n_tlon];
+                            for &lon0 in lons {
+                                let col = (lon0 as isize + dlon).rem_euclid(n) as usize;
+                                col_idx.push((off + col) as u32);
+                                weights.push(1.0);
+                                row_ptr.push(col_idx.len() as u64);
+                            }
+                        }
+                        Ok(CsrWeights {
+                            n_tgt,
+                            n_src,
+                            row_ptr,
+                            col_idx,
+                            weights,
+                        })
+                    }
+                    InterpolationMethod::Average => {
+                        let slen = offsets.len();
+                        let w_each = 1.0 / (slen as f64);
+                        let mut col_idx = Vec::with_capacity(n_tgt * slen);
+                        let mut weights = Vec::with_capacity(n_tgt * slen);
+                        let mut buf = Vec::with_capacity(slen);
+                        for row in rows {
+                            for tx in 0..n_tlon {
+                                buf.clear();
+                                for &(jla, dlon) in offsets {
+                                    let n = row.src_n[jla] as isize;
+                                    let lon0 =
+                                        lon_tables[row.lon_table_idx[jla] as usize][tx] as isize;
+                                    let col = (lon0 + dlon).rem_euclid(n) as usize;
+                                    buf.push(((row.src_off[jla] + col) as u32, w_each));
+                                }
+                                push_dedup_nonzero_row(&buf, &mut col_idx, &mut weights);
+                                row_ptr.push(col_idx.len() as u64);
+                            }
+                        }
+                        Ok(CsrWeights {
+                            n_tgt,
+                            n_src,
+                            row_ptr,
+                            col_idx,
+                            weights,
+                        })
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            HaloPlanKernel::Unstructured {
+                stencil_len,
+                stencils,
+            } => {
+                let slen = *stencil_len;
+                match self.method {
+                    InterpolationMethod::Nearest => {
+                        let mut col_idx = Vec::with_capacity(n_tgt);
+                        let mut weights = Vec::with_capacity(n_tgt);
+                        for s in stencils.chunks_exact(slen) {
+                            col_idx.push(s[0]);
+                            weights.push(1.0);
+                            row_ptr.push(col_idx.len() as u64);
+                        }
+                        Ok(CsrWeights {
+                            n_tgt,
+                            n_src,
+                            row_ptr,
+                            col_idx,
+                            weights,
+                        })
+                    }
+                    InterpolationMethod::Average => {
+                        let w_each = 1.0 / (slen as f64);
+                        let mut col_idx = Vec::with_capacity(n_tgt * slen);
+                        let mut weights = Vec::with_capacity(n_tgt * slen);
+                        let mut buf = Vec::with_capacity(slen);
+                        for s in stencils.chunks_exact(slen) {
+                            buf.clear();
+                            for &idx in s {
+                                buf.push((idx, w_each));
+                            }
+                            push_dedup_nonzero_row(&buf, &mut col_idx, &mut weights);
+                            row_ptr.push(col_idx.len() as u64);
+                        }
+                        Ok(CsrWeights {
+                            n_tgt,
+                            n_src,
+                            row_ptr,
+                            col_idx,
+                            weights,
+                        })
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+impl HealpixPlan {
+    /// Extract an exact CSR weight matrix from a [`HealpixPlan`] (`Bilinear` or `Nearest`).
+    pub fn to_csr(&self) -> Result<CsrWeights> {
+        let n_src = self.source.npoints;
+        let n_tgt = self.n_targets;
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        row_ptr.push(0_u64);
+
+        match &self.kernel {
+            HealpixPlanKernel::SeparableRingBilinear {
+                n_tlon,
+                rows,
+                ring_tables,
+                ring_to_nest_lut,
+                ..
+            } => {
+                let n_tlon = *n_tlon;
+                let lut = ring_to_nest_lut.as_deref();
+                let mut col_idx = Vec::with_capacity(n_tgt * 4);
+                let mut weights = Vec::with_capacity(n_tgt * 4);
+                for row in rows {
+                    let t_n = &ring_tables[row.tab_n as usize];
+                    let t_s = &ring_tables[row.tab_s as usize];
+                    let wn = row.w_n;
+                    let ws = row.w_s;
+                    let off_n = row.off_n;
+                    let off_s = row.off_s;
+                    for tx in 0..n_tlon {
+                        let fn_hi = t_n.frac[tx];
+                        let fn_lo = 1.0 - fn_hi;
+                        let fs_hi = t_s.frac[tx];
+                        let fs_lo = 1.0 - fs_hi;
+                        let map_col = |ring_idx: usize| -> u32 {
+                            match lut {
+                                Some(l) => l[ring_idx],
+                                None => ring_idx as u32,
+                            }
+                        };
+                        let pairs = [
+                            (map_col(off_n + t_n.col0[tx] as usize), wn * fn_lo),
+                            (map_col(off_n + t_n.col1[tx] as usize), wn * fn_hi),
+                            (map_col(off_s + t_s.col0[tx] as usize), ws * fs_lo),
+                            (map_col(off_s + t_s.col1[tx] as usize), ws * fs_hi),
+                        ];
+                        push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                        row_ptr.push(col_idx.len() as u64);
+                    }
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr,
+                    col_idx,
+                    weights,
+                })
+            }
+            HealpixPlanKernel::UnstructuredBilinear {
+                indices,
+                weights: ws,
+            } => {
+                let mut col_idx = Vec::with_capacity(n_tgt * 4);
+                let mut weights = Vec::with_capacity(n_tgt * 4);
+                for (idx, w) in indices.iter().zip(ws.iter()) {
+                    let pairs = [
+                        (idx[0], w[0]),
+                        (idx[1], w[1]),
+                        (idx[2], w[2]),
+                        (idx[3], w[3]),
+                    ];
+                    push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                    row_ptr.push(col_idx.len() as u64);
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr,
+                    col_idx,
+                    weights,
+                })
+            }
+            HealpixPlanKernel::Nearest { indices } => {
+                let mut col_idx = Vec::with_capacity(n_tgt);
+                let mut weights = Vec::with_capacity(n_tgt);
+                for &c in indices {
+                    col_idx.push(c);
+                    weights.push(1.0);
+                    row_ptr.push(col_idx.len() as u64);
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr,
+                    col_idx,
+                    weights,
+                })
+            }
+        }
+    }
+}
+
+/// Extract an identity/reorder CSR weight matrix for same-nside HEALPix -> HEALPix.
+pub fn extract_healpix_same_nside_csr(
+    src: HealpixGridSpec,
+    tgt: HealpixGridSpec,
+) -> Result<CsrWeights> {
+    if src.nside != tgt.nside {
+        return Err(FullposError::InvalidArgument(
+            "extract_healpix_same_nside_csr requires matching nside".to_string(),
+        ));
+    }
+    let n = src.npoints;
+    let mut row_ptr = Vec::with_capacity(n + 1);
+    let mut col_idx = Vec::with_capacity(n);
+    let weights = vec![1.0_f64; n];
+    row_ptr.push(0_u64);
+    match (src.order, tgt.order) {
+        (HealpixOrder::Ring, HealpixOrder::Ring) | (HealpixOrder::Nested, HealpixOrder::Nested) => {
+            for i in 0..n {
+                col_idx.push(i as u32);
+                row_ptr.push((i + 1) as u64);
+            }
+        }
+        (HealpixOrder::Ring, HealpixOrder::Nested) => {
+            for t_nest in 0..n {
+                col_idx.push(src.nest_to_ring(t_nest) as u32);
+                row_ptr.push((t_nest + 1) as u64);
+            }
+        }
+        (HealpixOrder::Nested, HealpixOrder::Ring) => {
+            for t_ring in 0..n {
+                col_idx.push(src.ring_to_nest(t_ring) as u32);
+                row_ptr.push((t_ring + 1) as u64);
+            }
+        }
+    }
+    Ok(CsrWeights {
+        n_tgt: n,
+        n_src: n,
+        row_ptr,
+        col_idx,
+        weights,
+    })
+}
+
+/// Helper to query longitude overlap column coverage & entries for `SeparableRings`.
+#[inline]
+fn push_lon_table_entries(
+    table: &LonOverlapTable,
+    s_off: usize,
+    ct: usize,
+    lat_scale: f64,
+    out: &mut Vec<(u32, f64)>,
+) {
+    match &table.kind {
+        LonTableKind::Identity => {
+            out.push(((s_off + ct) as u32, lat_scale));
+        }
+        LonTableKind::TwoTap { c0, c1, w0, w1 } => {
+            if w0[ct] != 0.0 {
+                out.push(((s_off + c0[ct] as usize) as u32, lat_scale * w0[ct]));
+            }
+            if w1[ct] != 0.0 {
+                out.push(((s_off + c1[ct] as usize) as u32, lat_scale * w1[ct]));
+            }
+        }
+        LonTableKind::Csr {
+            col_ptr,
+            src_col,
+            w_lon,
+            ..
+        } => {
+            let start = col_ptr[ct] as usize;
+            let end = col_ptr[ct + 1] as usize;
+            for k in start..end {
+                let w = lat_scale * w_lon[k];
+                if w != 0.0 {
+                    out.push(((s_off + src_col[k] as usize) as u32, w));
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn lon_table_cov_frac(table: &LonOverlapTable, ct: usize) -> f64 {
+    if table.full_coverage {
+        return 1.0;
+    }
+    match &table.kind {
+        LonTableKind::Identity | LonTableKind::TwoTap { .. } => 1.0,
+        LonTableKind::Csr { tgt_cov_frac, .. } => {
+            if tgt_cov_frac.is_empty() {
+                1.0
+            } else {
+                tgt_cov_frac[ct]
+            }
+        }
+    }
+}
+
+impl ConservativePlan {
+    /// Extract an exact CSR weight matrix from a [`ConservativePlan`] (`SparseCsr`,
+    /// `HealpixQuadtree`, or `SeparableRings`).
+    pub fn to_csr(&self) -> Result<CsrWeights> {
+        let n_src = self.n_src;
+        let n_tgt = self.n_tgt;
+        match &self.kernel {
+            ConservativeKernel::SparseCsr {
+                row_ptr,
+                col_idx,
+                weights,
+            } => Ok(CsrWeights {
+                n_tgt,
+                n_src,
+                row_ptr: row_ptr.iter().map(|&v| v as u64).collect(),
+                col_idx: col_idx.clone(),
+                weights: weights.clone(),
+            }),
+            ConservativeKernel::HealpixQuadtree(mode) => {
+                let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+                row_ptr.push(0_u64);
+                match mode {
+                    QuadtreeMode::SameNside { src, tgt } => {
+                        return extract_healpix_same_nside_csr(*src, *tgt);
+                    }
+                    QuadtreeMode::Coarsen { src, tgt, shift } => {
+                        let lr = shift / 2;
+                        let ratio = 1_usize << lr;
+                        let n_children = 1_usize << shift;
+                        let inv_children = 1.0 / (n_children as f64);
+                        let mut col_idx = Vec::with_capacity(n_tgt * n_children);
+                        let weights = vec![inv_children; n_tgt * n_children];
+                        match (src.order, tgt.order) {
+                            (HealpixOrder::Nested, HealpixOrder::Nested) => {
+                                for t in 0..n_tgt {
+                                    let c0 = t << shift;
+                                    for c in c0..c0 + n_children {
+                                        col_idx.push(c as u32);
+                                    }
+                                    row_ptr.push(col_idx.len() as u64);
+                                }
+                            }
+                            (HealpixOrder::Nested, HealpixOrder::Ring) => {
+                                let t_k = tgt.nside.trailing_zeros();
+                                for t_ring in 0..n_tgt {
+                                    let t_nest = tgt.ring_to_nest(t_ring);
+                                    let _ = t_k;
+                                    let c0 = t_nest << shift;
+                                    for c in c0..c0 + n_children {
+                                        col_idx.push(c as u32);
+                                    }
+                                    row_ptr.push(col_idx.len() as u64);
+                                }
+                            }
+                            (HealpixOrder::Ring, HealpixOrder::Ring) => {
+                                let mut row_cols = vec![0_u32; n_children];
+                                for j_ring in 0..tgt.nrings {
+                                    let nt = tgt.ring_nlon(j_ring);
+                                    let mut ring_children: Vec<Vec<u32>> = vec![Vec::new(); nt];
+                                    for_each_ring_pixel_fij(*tgt, j_ring, |k_lon, f, tx, ty| {
+                                        let sx0 = tx << lr;
+                                        let sy0 = ty << lr;
+                                        let mut idx = 0_usize;
+                                        for sy in sy0..sy0 + ratio {
+                                            for sx in sx0..sx0 + ratio {
+                                                row_cols[idx] =
+                                                    hp_fij_to_ring(*src, f, sx, sy) as u32;
+                                                idx += 1;
+                                            }
+                                        }
+                                        row_cols.sort_unstable();
+                                        ring_children[k_lon] = row_cols.clone();
+                                    });
+                                    for ch in ring_children {
+                                        col_idx.extend_from_slice(&ch);
+                                        row_ptr.push(col_idx.len() as u64);
+                                    }
+                                }
+                            }
+                            (HealpixOrder::Ring, HealpixOrder::Nested) => {
+                                let t_k = tgt.nside.trailing_zeros();
+                                let mut row_cols = vec![0_u32; n_children];
+                                for p_nest in 0..n_tgt {
+                                    let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
+                                    let sx0 = tx << lr;
+                                    let sy0 = ty << lr;
+                                    let mut idx = 0_usize;
+                                    for sy in sy0..sy0 + ratio {
+                                        for sx in sx0..sx0 + ratio {
+                                            row_cols[idx] = hp_fij_to_ring(*src, f, sx, sy) as u32;
+                                            idx += 1;
+                                        }
+                                    }
+                                    row_cols.sort_unstable();
+                                    col_idx.extend_from_slice(&row_cols);
+                                    row_ptr.push(col_idx.len() as u64);
+                                }
+                            }
+                        }
+                        Ok(CsrWeights {
+                            n_tgt,
+                            n_src,
+                            row_ptr,
+                            col_idx,
+                            weights,
+                        })
+                    }
+                    QuadtreeMode::Refine { src, tgt, shift } => {
+                        let lr = shift / 2;
+                        let mut col_idx = Vec::with_capacity(n_tgt);
+                        let weights = vec![1.0_f64; n_tgt];
+                        match (src.order, tgt.order) {
+                            (HealpixOrder::Nested, HealpixOrder::Nested) => {
+                                for t in 0..n_tgt {
+                                    col_idx.push((t >> shift) as u32);
+                                    row_ptr.push((t + 1) as u64);
+                                }
+                            }
+                            (HealpixOrder::Nested, HealpixOrder::Ring) => {
+                                for t_ring in 0..n_tgt {
+                                    let t_nest = tgt.ring_to_nest(t_ring);
+                                    col_idx.push((t_nest >> shift) as u32);
+                                    row_ptr.push((t_ring + 1) as u64);
+                                }
+                            }
+                            (HealpixOrder::Ring, HealpixOrder::Ring) => {
+                                for j_ring in 0..tgt.nrings {
+                                    let nt = tgt.ring_nlon(j_ring);
+                                    let mut row_cols = vec![0_u32; nt];
+                                    for_each_ring_pixel_fij(*tgt, j_ring, |k_lon, f, tx, ty| {
+                                        row_cols[k_lon] =
+                                            hp_fij_to_ring(*src, f, tx >> lr, ty >> lr) as u32;
+                                    });
+                                    for c in row_cols {
+                                        col_idx.push(c);
+                                        row_ptr.push(col_idx.len() as u64);
+                                    }
+                                }
+                            }
+                            (HealpixOrder::Ring, HealpixOrder::Nested) => {
+                                for p_nest in 0..n_tgt {
+                                    col_idx.push(src.nest_to_ring(p_nest >> shift) as u32);
+                                    row_ptr.push((p_nest + 1) as u64);
+                                }
+                            }
+                        }
+                        Ok(CsrWeights {
+                            n_tgt,
+                            n_src,
+                            row_ptr,
+                            col_idx,
+                            weights,
+                        })
+                    }
+                }
+            }
+            ConservativeKernel::SeparableRings {
+                rows, lon_tables, ..
+            } => {
+                let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+                row_ptr.push(0_u64);
+                let mut col_idx = Vec::with_capacity(n_tgt * 4);
+                let mut weights = Vec::with_capacity(n_tgt * 4);
+
+                let ascending_user =
+                    rows.len() <= 1 || rows[0].tgt_user_off <= rows[rows.len() - 1].tgt_user_off;
+                let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(16);
+
+                let process_row =
+                    |row: &crate::conservative::SepLatTargetRow,
+                     row_ptr: &mut Vec<u64>,
+                     col_idx: &mut Vec<u32>,
+                     weights: &mut Vec<f64>,
+                     row_buf: &mut Vec<(u32, f64)>| {
+                        let nt = row.n_tgt_cols;
+                        if row.overlaps.is_empty() || row.dz_cov <= 0.0 {
+                            for _ in 0..nt {
+                                row_ptr.push(col_idx.len() as u64);
+                            }
+                            return;
+                        }
+                        let cols_iter: Vec<usize> = if row.tgt_lon_reversed {
+                            (0..nt).rev().collect()
+                        } else {
+                            (0..nt).collect()
+                        };
+                        if row.overlaps.len() == 1 {
+                            let &(_, s_off, _, _, tab_idx) = &row.overlaps[0];
+                            let table = &lon_tables[tab_idx as usize];
+                            for ct in cols_iter {
+                                row_buf.clear();
+                                let cov = lon_table_cov_frac(table, ct);
+                                if cov > 0.0 {
+                                    let scale = if table.full_coverage { 1.0 } else { 1.0 / cov };
+                                    push_lon_table_entries(table, s_off, ct, scale, row_buf);
+                                }
+                                for &(c, w) in row_buf.iter() {
+                                    col_idx.push(c);
+                                    weights.push(w);
+                                }
+                                row_ptr.push(col_idx.len() as u64);
+                            }
+                        } else {
+                            for ct in cols_iter {
+                                row_buf.clear();
+                                let den = if row.all_tables_full_cov {
+                                    row.dz_cov
+                                } else {
+                                    row.overlaps
+                                        .iter()
+                                        .map(|&(_, _, _, dz_ov, tab_idx)| {
+                                            dz_ov
+                                                * lon_table_cov_frac(
+                                                    &lon_tables[tab_idx as usize],
+                                                    ct,
+                                                )
+                                        })
+                                        .sum()
+                                };
+                                if den > 0.0 {
+                                    let inv_den = 1.0 / den;
+                                    for &(_, s_off, _, dz_ov, tab_idx) in &row.overlaps {
+                                        let table = &lon_tables[tab_idx as usize];
+                                        push_lon_table_entries(
+                                            table,
+                                            s_off,
+                                            ct,
+                                            dz_ov * inv_den,
+                                            row_buf,
+                                        );
+                                    }
+                                }
+                                for &(c, w) in row_buf.iter() {
+                                    col_idx.push(c);
+                                    weights.push(w);
+                                }
+                                row_ptr.push(col_idx.len() as u64);
+                            }
+                        }
+                    };
+
+                if ascending_user {
+                    for row in rows {
+                        process_row(row, &mut row_ptr, &mut col_idx, &mut weights, &mut row_buf);
+                    }
+                } else {
+                    for row in rows.iter().rev() {
+                        process_row(row, &mut row_ptr, &mut col_idx, &mut weights, &mut row_buf);
+                    }
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr,
+                    col_idx,
+                    weights,
+                })
+            }
+        }
+    }
+}
+
+impl KnnPlan {
+    /// Extract an exact CSR weight matrix from a [`KnnPlan`].
+    pub fn to_csr(&self) -> Result<CsrWeights> {
+        let n_src = self.n_src;
+        let n_tgt = self.n_tgt;
+        match &self.kernel {
+            KnnKernel::NearestMap(map) => {
+                let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+                let mut col_idx = Vec::with_capacity(n_tgt);
+                let mut weights = Vec::with_capacity(n_tgt);
+                row_ptr.push(0_u64);
+                for &c in map {
+                    if c != u32::MAX {
+                        col_idx.push(c);
+                        weights.push(1.0);
+                    }
+                    row_ptr.push(col_idx.len() as u64);
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr,
+                    col_idx,
+                    weights,
+                })
+            }
+            KnnKernel::UniformCsr { row_ptr, col_idx } => {
+                let mut weights = Vec::with_capacity(col_idx.len());
+                for t in 0..n_tgt {
+                    let len = (row_ptr[t + 1] - row_ptr[t]) as usize;
+                    if len > 0 {
+                        let w = 1.0 / (len as f64);
+                        weights.resize(weights.len() + len, w);
+                    }
+                }
+                Ok(CsrWeights {
+                    n_tgt,
+                    n_src,
+                    row_ptr: row_ptr.iter().map(|&v| v as u64).collect(),
+                    col_idx: col_idx.clone(),
+                    weights,
+                })
+            }
+            KnnKernel::SparseCsr {
+                row_ptr,
+                col_idx,
+                weights,
+            } => Ok(CsrWeights {
+                n_tgt,
+                n_src,
+                row_ptr: row_ptr.iter().map(|&v| v as u64).collect(),
+                col_idx: col_idx.clone(),
+                weights: weights.clone(),
+            }),
+        }
+    }
+}
+
+impl RestructurePlan {
+    /// Extract an exact CSR weight matrix from a [`RestructurePlan`].
+    pub fn to_csr(&self) -> Result<CsrWeights> {
+        let mut row_ptr = Vec::with_capacity(self.n_tgt + 1);
+        let mut col_idx = Vec::with_capacity(self.pairs.len());
+        let weights = vec![1.0_f64; self.pairs.len()];
+        row_ptr.push(0_u64);
+        let mut cur_t = 0_usize;
+        for &(t_u32, s_u32) in &self.pairs {
+            let t = t_u32 as usize;
+            while cur_t < t {
+                cur_t += 1;
+                row_ptr.push(col_idx.len() as u64);
+            }
+            col_idx.push(s_u32);
+        }
+        while cur_t < self.n_tgt {
+            cur_t += 1;
+            row_ptr.push(col_idx.len() as u64);
+        }
+        Ok(CsrWeights {
+            n_tgt: self.n_tgt,
+            n_src: self.n_src,
+            row_ptr,
+            col_idx,
+            weights,
+        })
+    }
+}
+
+impl VoronoiPlan {
+    /// Extract an exact CSR weight matrix from a [`VoronoiPlan`] (`Mean` / `WeightedMean`).
+    pub fn to_csr(&self) -> Result<CsrWeights> {
+        let weights = if self.weights.is_empty() {
+            let mut w = Vec::with_capacity(self.src_idx.len());
+            for t in 0..self.n_tgt {
+                let len = (self.row_ptr[t + 1] - self.row_ptr[t]) as usize;
+                if len > 0 {
+                    w.resize(w.len() + len, 1.0 / (len as f64));
+                }
+            }
+            w
+        } else {
+            self.weights.clone()
+        };
+        Ok(CsrWeights {
+            n_tgt: self.n_tgt,
+            n_src: self.n_src,
+            row_ptr: self.row_ptr.iter().map(|&v| v as u64).collect(),
+            col_idx: self.src_idx.clone(),
+            weights,
+        })
+    }
+}
+
+impl FePlan {
+    /// Extract an exact CSR weight matrix from a [`FePlan`].
+    pub fn to_csr(&self) -> Result<CsrWeights> {
+        let mut row_ptr = Vec::with_capacity(self.n_tgt + 1);
+        let mut col_idx = Vec::with_capacity(self.n_tgt * 4);
+        let mut weights = Vec::with_capacity(self.n_tgt * 4);
+        row_ptr.push(0_u64);
+        for (idx, w) in self.stencil_idx.iter().zip(self.stencil_w.iter()) {
+            for k in 0..4 {
+                if idx[k] == EMPTY_VERTEX {
+                    break;
+                }
+                col_idx.push(idx[k]);
+                weights.push(w[k]);
+            }
+            row_ptr.push(col_idx.len() as u64);
+        }
+        Ok(CsrWeights {
+            n_tgt: self.n_tgt,
+            n_src: self.n_src,
+            row_ptr,
+            col_idx,
+            weights,
+        })
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn eval_csr_row_cold<T: FullposFloat>(
+    src: &[T],
+    mask: Option<&[bool]>,
+    cols: &[u32],
+    ws: &[f64],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+) -> T {
+    if cols.is_empty() {
+        return nan;
+    }
+    if mode == MissingValueMode::Heaviest {
+        let Some(off) = heaviest_weight_index(ws) else {
+            return nan;
+        };
+        let c = cols[off] as usize;
+        let Some(&v) = src.get(c) else {
+            oob.store(true, Ordering::Relaxed);
+            return nan;
+        };
+        if mask.is_some_and(|m| !m[c]) {
+            return nan;
+        }
+        return if v.to_f64().is_finite() { v } else { nan };
+    }
+    if mode == MissingValueMode::MissingIfAny {
+        let mut acc = 0.0_f64;
+        for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = c_u32 as usize;
+            let Some(&raw_v) = src.get(c) else {
+                oob.store(true, Ordering::Relaxed);
+                return nan;
+            };
+            if w == 0.0 {
+                continue;
+            }
+            if mask.is_some_and(|m| !m[c]) {
+                return nan;
+            }
+            let v = raw_v.to_f64();
+            if !v.is_finite() {
+                return nan;
+            }
+            acc += w * v;
+        }
+        return T::from_f64(acc);
+    }
+
+    let check_heaviest = mode == MissingValueMode::MissingIfHeaviest;
+    let mut acc = 0.0_f64;
+    let mut wsum = 0.0_f64;
+    let mut n_missing = 0_usize;
+    let mut heaviest_w = f64::NEG_INFINITY;
+    let mut heaviest_missing = false;
+
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = c_u32 as usize;
+        let Some(&raw_v) = src.get(c) else {
+            oob.store(true, Ordering::Relaxed);
+            return nan;
+        };
+        let v = raw_v.to_f64();
+        let miss = mask.is_some_and(|m| !m[c]) || !v.is_finite();
+        if miss {
+            n_missing += 1;
+        } else {
+            acc += w * v;
+            wsum += w;
+        }
+        if check_heaviest && heaviest_w < w {
+            heaviest_w = w;
+            heaviest_missing = miss;
+        }
+    }
+
+    if n_missing == 0 {
+        return T::from_f64(acc);
+    }
+    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || wsum.abs() <= 1.0e-15 {
+        nan
+    } else {
+        T::from_f64(acc / wsum)
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_csr_field_range<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    src: &[T],
+    mask: Option<&[bool]>,
+    base: usize,
+    out_slice: &mut [T],
+    mode: MissingValueMode,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let nan = T::from_f64(f64::NAN);
+    if mode == MissingValueMode::Heaviest || mask.is_some() {
+        for (k, dst) in out_slice.iter_mut().enumerate() {
+            let t = base + k;
+            let start_u64 = row_ptr[t];
+            let end_u64 = row_ptr[t + 1];
+            if start_u64 > end_u64 || end_u64 > nnz_u64 {
+                bad_rp.store(true, Ordering::Relaxed);
+                return;
+            }
+            let start = start_u64 as usize;
+            let end = end_u64 as usize;
+            *dst = eval_csr_row_cold(
+                src,
+                mask,
+                &col_idx[start..end],
+                &weights[start..end],
+                mode,
+                nan,
+                oob,
+            );
+        }
+        return;
+    }
+
+    // Zero pre-scan IEEE-754 fast path: any NaN/±Inf in a row makes `acc` non-finite
+    // (including `0.0 * NaN == NaN`) and dispatches to the cold missing-value handler.
+    let n_src = src.len();
+    for (k, dst) in out_slice.iter_mut().enumerate() {
+        let t = base + k;
+        let start_u64 = row_ptr[t];
+        let end_u64 = row_ptr[t + 1];
+        if start_u64 > end_u64 || end_u64 > nnz_u64 {
+            bad_rp.store(true, Ordering::Relaxed);
+            return;
+        }
+        let start = start_u64 as usize;
+        let end = end_u64 as usize;
+        if start == end {
+            *dst = nan;
+            continue;
+        }
+        let cols = &col_idx[start..end];
+        let ws = &weights[start..end];
+        let mut acc = 0.0_f64;
+        for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = col_u32 as usize;
+            if c < n_src {
+                acc += w * src[c].to_f64();
+            } else {
+                oob.store(true, Ordering::Relaxed);
+                acc = f64::NAN;
+                break;
+            }
+        }
+        *dst = if acc.is_finite() {
+            T::from_f64(acc)
+        } else {
+            eval_csr_row_cold(src, None, cols, ws, mode, nan, oob)
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_csr_field<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    src: &[T],
+    mask: Option<&[bool]>,
+    out: &mut [T],
+    mode: MissingValueMode,
+    parallelize_inner: bool,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let n_tgt = out.len();
+    if parallelize_inner && should_parallelize(n_tgt) {
+        out.par_chunks_mut(TARGET_TILE_SIZE)
+            .enumerate()
+            .for_each(|(c_idx, chunk)| {
+                eval_csr_field_range(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    src,
+                    mask,
+                    c_idx * TARGET_TILE_SIZE,
+                    chunk,
+                    mode,
+                    oob,
+                    bad_rp,
+                );
+            });
+    } else {
+        eval_csr_field_range(
+            row_ptr, col_idx, weights, nnz_u64, src, mask, 0, out, mode, oob, bad_rp,
+        );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_csr_tile_strip_const<T: FullposFloat, const K: usize>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    t0: usize,
+    tile_len: usize,
+    srcs: [&[T]; K],
+    outs: &mut [&mut [T]],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let n_src = srcs[0].len();
+    for local_t in 0..tile_len {
+        let t = t0 + local_t;
+        let start_u64 = row_ptr[t];
+        let end_u64 = row_ptr[t + 1];
+        if start_u64 > end_u64 || end_u64 > nnz_u64 {
+            bad_rp.store(true, Ordering::Relaxed);
+            return;
+        }
+        let start = start_u64 as usize;
+        let end = end_u64 as usize;
+        if start == end {
+            for out_f in outs[..K].iter_mut() {
+                out_f[local_t] = nan;
+            }
+            continue;
+        }
+        let cols = &col_idx[start..end];
+        let ws = &weights[start..end];
+        let mut acc = [0.0_f64; K];
+        let mut row_oob = false;
+        for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = col_u32 as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                row_oob = true;
+                break;
+            }
+            for k in 0..K {
+                acc[k] += w * srcs[k][c].to_f64();
+            }
+        }
+        if row_oob {
+            for out_f in outs[..K].iter_mut() {
+                out_f[local_t] = nan;
+            }
+            continue;
+        }
+        let mut acc_sum = 0.0_f64;
+        for k in 0..K {
+            acc_sum += acc[k];
+        }
+        if acc_sum.is_finite() {
+            for k in 0..K {
+                outs[k][local_t] = T::from_f64(acc[k]);
+            }
+        } else {
+            for k in 0..K {
+                let a = acc[k];
+                outs[k][local_t] = if a.is_finite() {
+                    T::from_f64(a)
+                } else {
+                    eval_csr_row_cold(srcs[k], None, cols, ws, mode, nan, oob)
+                };
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_csr_tile_all_fields<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    t0: usize,
+    tile_len: usize,
+    values: &[T],
+    n_src: usize,
+    outs: &mut [&mut [T]],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let nfields = outs.len();
+    let mut f = 0_usize;
+    while f + 8 <= nfields {
+        let b = f * n_src;
+        let srcs: [&[T]; 8] = [
+            &values[b..b + n_src],
+            &values[b + n_src..b + 2 * n_src],
+            &values[b + 2 * n_src..b + 3 * n_src],
+            &values[b + 3 * n_src..b + 4 * n_src],
+            &values[b + 4 * n_src..b + 5 * n_src],
+            &values[b + 5 * n_src..b + 6 * n_src],
+            &values[b + 6 * n_src..b + 7 * n_src],
+            &values[b + 7 * n_src..b + 8 * n_src],
+        ];
+        eval_csr_tile_strip_const::<T, 8>(
+            row_ptr,
+            col_idx,
+            weights,
+            nnz_u64,
+            t0,
+            tile_len,
+            srcs,
+            &mut outs[f..f + 8],
+            mode,
+            nan,
+            oob,
+            bad_rp,
+        );
+        f += 8;
+    }
+    if f + 4 <= nfields {
+        let b = f * n_src;
+        let srcs: [&[T]; 4] = [
+            &values[b..b + n_src],
+            &values[b + n_src..b + 2 * n_src],
+            &values[b + 2 * n_src..b + 3 * n_src],
+            &values[b + 3 * n_src..b + 4 * n_src],
+        ];
+        eval_csr_tile_strip_const::<T, 4>(
+            row_ptr,
+            col_idx,
+            weights,
+            nnz_u64,
+            t0,
+            tile_len,
+            srcs,
+            &mut outs[f..f + 4],
+            mode,
+            nan,
+            oob,
+            bad_rp,
+        );
+        f += 4;
+    }
+    if f + 2 <= nfields {
+        let b = f * n_src;
+        let srcs: [&[T]; 2] = [&values[b..b + n_src], &values[b + n_src..b + 2 * n_src]];
+        eval_csr_tile_strip_const::<T, 2>(
+            row_ptr,
+            col_idx,
+            weights,
+            nnz_u64,
+            t0,
+            tile_len,
+            srcs,
+            &mut outs[f..f + 2],
+            mode,
+            nan,
+            oob,
+            bad_rp,
+        );
+        f += 2;
+    }
+    if f < nfields {
+        let b = f * n_src;
+        let srcs: [&[T]; 1] = [&values[b..b + n_src]];
+        eval_csr_tile_strip_const::<T, 1>(
+            row_ptr,
+            col_idx,
+            weights,
+            nnz_u64,
+            t0,
+            tile_len,
+            srcs,
+            &mut outs[f..f + 1],
+            mode,
+            nan,
+            oob,
+            bad_rp,
+        );
+    }
+}
+
+/// Apply a precomputed CSR weight matrix `(row_ptr, col_idx, weights)` of shape `(n_tgt, n_src)`
+/// to a C-contiguous field-major batch `(nfields, n_src) -> (nfields, n_tgt)` in native `f32` or
+/// `f64`, with optional shared `(n_src,)` or per-field `(nfields, n_src)` `src_mask` and full
+/// [`MissingValueMode`] support.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_csr_batch<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
+    if row_ptr.is_empty() {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must have length >= 1".to_string(),
+        ));
+    }
+    if row_ptr[0] != 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "row_ptr[0] must be 0, got {}",
+            row_ptr[0]
+        )));
+    }
+    let n_tgt = row_ptr.len() - 1;
+    let nnz_u64 = row_ptr[n_tgt];
+    let nnz = usize::try_from(nnz_u64)
+        .map_err(|_| FullposError::InvalidArgument("CSR nnz exceeds platform usize".to_string()))?;
+    if col_idx.len() != nnz || weights.len() != nnz {
+        return Err(FullposError::dim_mismatch(
+            format!("col_idx and weights length {nnz}"),
+            format!("({}, {})", col_idx.len(), weights.len()),
+        ));
+    }
+    if nfields == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nfields must be positive".to_string(),
+        ));
+    }
+    let expected_in = n_src.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("CSR batch input size overflows usize".to_string())
+    })?;
+    if values.len() != expected_in {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_in} elements ({nfields} fields x {n_src} source points)"),
+            format!("{} elements", values.len()),
+        ));
+    }
+    let per_field_mask = match src_mask {
+        None => false,
+        Some(m) if m.len() == n_src => false,
+        Some(m) if m.len() == expected_in => true,
+        Some(m) => {
+            return Err(FullposError::dim_mismatch(
+                format!("{n_src} or {expected_in} mask entries"),
+                format!("{} mask entries", m.len()),
+            ));
+        }
+    };
+    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("CSR batch output size overflows usize".to_string())
+    })?;
+    let mut out = vec![T::ZERO; out_len];
+    if n_tgt == 0 {
+        return Ok(out);
+    }
+
+    let oob = AtomicBool::new(false);
+    let bad_rp = AtomicBool::new(false);
+    let nan = T::from_f64(f64::NAN);
+
+    // Target-row-tiled SpMM fast path: reads `(row_ptr, col_idx, weights)` once in L2-resident
+    // `TARGET_TILE_SIZE` tiles and register-blocks `8/4/2/1` fields simultaneously, eliminating
+    // both `nfields`-fold CSR DRAM re-reads and the serial `row_ptr` monotonicity pre-scan.
+    if nfields >= 2 && src_mask.is_none() && missing_mode != MissingValueMode::Heaviest {
+        let n_tiles = n_tgt.div_ceil(TARGET_TILE_SIZE);
+        let mut tiles: Vec<(usize, usize, Vec<&mut [T]>)> = Vec::with_capacity(n_tiles);
+        let mut rem_rows: Vec<&mut [T]> = out.chunks_exact_mut(n_tgt).collect();
+        for t0 in (0..n_tgt).step_by(TARGET_TILE_SIZE) {
+            let tile_len = (n_tgt - t0).min(TARGET_TILE_SIZE);
+            let mut tile_outs = Vec::with_capacity(nfields);
+            for row in rem_rows.iter_mut() {
+                let slice = core::mem::take(row);
+                let (head, tail) = slice.split_at_mut(tile_len);
+                *row = tail;
+                tile_outs.push(head);
+            }
+            tiles.push((t0, tile_len, tile_outs));
+        }
+        if should_parallelize(out_len) {
+            tiles
+                .into_par_iter()
+                .for_each(|(t0, tile_len, mut tile_outs)| {
+                    eval_csr_tile_all_fields(
+                        row_ptr,
+                        col_idx,
+                        weights,
+                        nnz_u64,
+                        t0,
+                        tile_len,
+                        values,
+                        n_src,
+                        &mut tile_outs,
+                        missing_mode,
+                        nan,
+                        &oob,
+                        &bad_rp,
+                    );
+                });
+        } else {
+            for (t0, tile_len, mut tile_outs) in tiles {
+                eval_csr_tile_all_fields(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    t0,
+                    tile_len,
+                    values,
+                    n_src,
+                    &mut tile_outs,
+                    missing_mode,
+                    nan,
+                    &oob,
+                    &bad_rp,
+                );
+            }
+        }
+    } else {
+        let n_threads = rayon::current_num_threads();
+        if nfields > 1 && should_parallelize(out_len) {
+            let par_inner = nfields < n_threads && n_tgt >= PAR_WORK_THRESHOLD;
+            out.par_chunks_exact_mut(n_tgt)
+                .zip(values.par_chunks_exact(n_src))
+                .enumerate()
+                .for_each(|(f, (out_f, src_f))| {
+                    let mask_f = src_mask.map(|m| {
+                        if per_field_mask {
+                            &m[f * n_src..(f + 1) * n_src]
+                        } else {
+                            m
+                        }
+                    });
+                    eval_csr_field(
+                        row_ptr,
+                        col_idx,
+                        weights,
+                        nnz_u64,
+                        src_f,
+                        mask_f,
+                        out_f,
+                        missing_mode,
+                        par_inner,
+                        &oob,
+                        &bad_rp,
+                    );
+                });
+        } else {
+            for (f, (out_f, src_f)) in out
+                .chunks_exact_mut(n_tgt)
+                .zip(values.chunks_exact(n_src))
+                .enumerate()
+            {
+                let mask_f = src_mask.map(|m| {
+                    if per_field_mask {
+                        &m[f * n_src..(f + 1) * n_src]
+                    } else {
+                        m
+                    }
+                });
+                eval_csr_field(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    src_f,
+                    mask_f,
+                    out_f,
+                    missing_mode,
+                    nfields == 1,
+                    &oob,
+                    &bad_rp,
+                );
+            }
+        }
+    }
+
+    if bad_rp.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must be monotonically non-decreasing and bounded by nnz".to_string(),
+        ));
+    }
+    if oob.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(format!(
+            "CSR column index out of bounds for n_src={n_src}"
+        )));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conservative::ConservativeGrid;
+    use crate::fe::{FeMesh, FeOptions};
+    use crate::knn::{DistanceWeighting, KnnPick};
+    use crate::suhow::{PolarMode, SourceRowGrid};
+    use crate::voronoi::VoronoiConfig;
+    use fullpos_core::{octahedral_pl, GaussianGridSpec, HealpixOrder};
+
+    fn synth_lats_rad(nlat: usize) -> Vec<f64> {
+        (0..nlat)
+            .map(|i| (80.0 - 160.0 * (i as f64) / ((nlat - 1) as f64)).to_radians())
+            .collect()
+    }
+
+    #[test]
+    fn regular_bilinear_and_quad12_csr_match_plan_bit_exact() {
+        let src_spec = GaussianGridSpec::octahedral(8).unwrap();
+        let src_lats = synth_lats_rad(src_spec.nlat);
+        let n_tlat = 9;
+        let n_tlon = 18;
+        let mut t_lats = Vec::with_capacity(n_tlat * n_tlon);
+        let mut t_lons = Vec::with_capacity(n_tlat * n_tlon);
+        for iy in 0..n_tlat {
+            let lat = (80.0 - 20.0 * (iy as f64)).to_radians();
+            for ix in 0..n_tlon {
+                t_lats.push(lat);
+                t_lons.push((ix as f64 * 20.0).to_radians());
+            }
+        }
+        let field: Vec<f64> = (0..src_spec.npoints)
+            .map(|i| ((i * 17) % 97) as f64 * 0.13 - 2.5)
+            .collect();
+
+        for (method, polar) in [
+            (InterpolationMethod::Bilinear, PolarMode::Legacy),
+            (InterpolationMethod::Bilinear, PolarMode::Slextpol),
+            (InterpolationMethod::Quadratic12, PolarMode::Legacy),
+            (InterpolationMethod::Quadratic12, PolarMode::Slextpol),
+        ] {
+            let plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                SourceRowGrid::from(&src_spec),
+                &src_lats,
+                &t_lats,
+                &t_lons,
+                method,
+                MonotonicMode::Off,
+                polar,
+            )
+            .unwrap();
+            let direct = plan.apply_single(&field).unwrap();
+            let csr = plan.to_csr().unwrap();
+            let via_csr = apply_csr_batch(
+                &csr.row_ptr,
+                &csr.col_idx,
+                &csr.weights,
+                csr.n_src,
+                &field,
+                1,
+                None,
+                MissingValueMode::MissingIfAny,
+            )
+            .unwrap();
+            assert_eq!(direct.len(), via_csr.len());
+            for (a, b) in direct.iter().zip(via_csr.iter()) {
+                assert!((a - b).abs() < 1.0e-14, "mismatch {a} vs {b}");
+            }
+        }
+
+        let mono_plan = RegularHorizontalPlan::build_for_grid(
+            SourceRowGrid::from(src_spec),
+            &src_lats,
+            &t_lats,
+            &t_lons,
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Clamp4Point,
+        )
+        .unwrap();
+        assert!(mono_plan.to_csr().is_err());
+    }
+
+    #[test]
+    fn halo_nearest_and_average_csr_match_plan() {
+        let src_spec = GaussianGridSpec::regular(8, 16).unwrap();
+        let src_lats = synth_lats_rad(src_spec.nlat);
+        let t_lats = vec![0.5, -0.3, 1.1];
+        let t_lons = vec![0.2, 2.7, 5.1];
+        let field: Vec<f64> = (0..src_spec.npoints)
+            .map(|i| (i as f64) * 0.25 + 1.0)
+            .collect();
+
+        for method in [InterpolationMethod::Nearest, InterpolationMethod::Average] {
+            let plan =
+                HaloHorizontalPlan::build(src_spec.clone(), &src_lats, &t_lats, &t_lons, method, 1)
+                    .unwrap();
+            let direct = plan.apply_single(&field).unwrap();
+            let csr = plan.to_csr().unwrap();
+            let via_csr = apply_csr_batch(
+                &csr.row_ptr,
+                &csr.col_idx,
+                &csr.weights,
+                csr.n_src,
+                &field,
+                1,
+                None,
+                MissingValueMode::MissingIfAny,
+            )
+            .unwrap();
+            for (a, b) in direct.iter().zip(via_csr.iter()) {
+                assert!((a - b).abs() < 1.0e-15, "mismatch {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn conservative_all_three_kernels_csr_match_plan() {
+        let g_oct = ConservativeGrid::GaussianRings {
+            lats_rad: synth_lats_rad(8),
+            nloen: octahedral_pl(8).unwrap(),
+            lon0_rad: 0.0,
+            lat_bounds_rad: None,
+        };
+        let g_ll = ConservativeGrid::RegularLatLon {
+            lats_rad: (0..9)
+                .map(|i| (80.0 - 20.0 * i as f64).to_radians())
+                .collect(),
+            lons_rad: (0..18).map(|i| (i as f64 * 20.0).to_radians()).collect(),
+            lat_bounds_rad: None,
+            lon_bounds_rad: None,
+        };
+        let g_hp1 = ConservativeGrid::Healpix(HealpixGridSpec::new(8, HealpixOrder::Ring).unwrap());
+        let g_hp2 =
+            ConservativeGrid::Healpix(HealpixGridSpec::new(4, HealpixOrder::Nested).unwrap());
+        let g_hp3 = ConservativeGrid::Healpix(HealpixGridSpec::new(3, HealpixOrder::Ring).unwrap());
+
+        for (src, tgt) in [
+            (&g_oct, &g_ll),
+            (&g_oct, &g_hp1),
+            (&g_hp1, &g_ll),
+            (&g_hp1, &g_hp2),
+            (&g_hp1, &g_hp3),
+        ] {
+            let plan = ConservativePlan::build(src, tgt).unwrap();
+            let field: Vec<f64> = (0..plan.n_src).map(|i| ((i % 31) as f64) + 1.0).collect();
+            let direct = plan.apply_single(&field, None).unwrap();
+            let csr = plan.to_csr().unwrap();
+            let via_csr = apply_csr_batch(
+                &csr.row_ptr,
+                &csr.col_idx,
+                &csr.weights,
+                csr.n_src,
+                &field,
+                1,
+                None,
+                MissingValueMode::MissingIfAll,
+            )
+            .unwrap();
+            for (a, b) in direct.iter().zip(via_csr.iter()) {
+                assert!((a - b).abs() < 1.0e-14, "mismatch {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn healpix_knn_voronoi_fe_restructure_csr_match_plans() {
+        let hp_src = HealpixGridSpec::new(4, HealpixOrder::Nested).unwrap();
+        let t_lats = vec![0.1, -0.5, 1.2];
+        let t_lons = vec![0.4, 2.2, 4.9];
+        let hp_field: Vec<f64> = (0..hp_src.npoints).map(|i| (i as f64) * 0.5).collect();
+        let hp_plan = HealpixPlan::build(
+            hp_src,
+            &t_lats,
+            &t_lons,
+            crate::healpix::HealpixInterpMethod::Bilinear,
+        )
+        .unwrap();
+        let hp_csr = hp_plan.to_csr().unwrap();
+        let hp_direct = hp_plan.apply_single(&hp_field).unwrap();
+        let hp_via_csr = apply_csr_batch(
+            &hp_csr.row_ptr,
+            &hp_csr.col_idx,
+            &hp_csr.weights,
+            hp_csr.n_src,
+            &hp_field,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        for (a, b) in hp_direct.iter().zip(hp_via_csr.iter()) {
+            assert!((a - b).abs() < 1.0e-15);
+        }
+
+        let s_lats = vec![0.0_f64, 0.0, 0.2, 0.2];
+        let s_lons = vec![0.0_f64, 0.2, 0.2, 0.0];
+        let u_field = vec![10.0_f64, 20.0, 30.0, 40.0];
+        let q_lats = vec![0.05_f64, 0.15];
+        let q_lons = vec![0.05_f64, 0.15];
+
+        let knn = KnnPlan::build(
+            &s_lats,
+            &s_lons,
+            &q_lats,
+            &q_lons,
+            KnnPick::NClosest(3),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap();
+        let knn_csr = knn.to_csr().unwrap();
+        let knn_direct = knn
+            .apply_single(&u_field, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap();
+        let knn_via_csr = apply_csr_batch(
+            &knn_csr.row_ptr,
+            &knn_csr.col_idx,
+            &knn_csr.weights,
+            knn_csr.n_src,
+            &u_field,
+            1,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+        )
+        .unwrap();
+        for (a, b) in knn_direct.iter().zip(knn_via_csr.iter()) {
+            assert!((a - b).abs() < 1.0e-15);
+        }
+
+        let vor = VoronoiPlan::build(
+            &s_lats,
+            &s_lons,
+            &q_lats,
+            &q_lons,
+            None,
+            None,
+            None,
+            &VoronoiConfig::default(),
+        )
+        .unwrap();
+        let vor_csr = vor.to_csr().unwrap();
+        let vor_direct = vor.apply_single(&u_field).unwrap();
+        let vor_via_csr = apply_csr_batch(
+            &vor_csr.row_ptr,
+            &vor_csr.col_idx,
+            &vor_csr.weights,
+            vor_csr.n_src,
+            &u_field,
+            1,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+        )
+        .unwrap();
+        for (a, b) in vor_direct.iter().zip(vor_via_csr.iter()) {
+            if a.is_nan() {
+                assert!(b.is_nan());
+            } else {
+                assert!((a - b).abs() < 1.0e-15);
+            }
+        }
+
+        let mesh = FeMesh::from_quads(s_lats.clone(), s_lons.clone(), vec![[0, 1, 2, 3]]).unwrap();
+        let fe = FePlan::build(&mesh, &q_lats, &q_lons, None, None, FeOptions::default()).unwrap();
+        let fe_csr = fe.to_csr().unwrap();
+        let fe_direct = fe.apply_single(&u_field).unwrap();
+        let fe_via_csr = apply_csr_batch(
+            &fe_csr.row_ptr,
+            &fe_csr.col_idx,
+            &fe_csr.weights,
+            fe_csr.n_src,
+            &u_field,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        for (a, b) in fe_direct.iter().zip(fe_via_csr.iter()) {
+            assert!((a - b).abs() < 1.0e-15);
+        }
+
+        let rest = RestructurePlan::build(&s_lats, &s_lons, &q_lats, &q_lons, None).unwrap();
+        let rest_csr = rest.to_csr().unwrap();
+        let rest_direct = rest.apply_single(&u_field, None, f64::NAN).unwrap();
+        let rest_via_csr = apply_csr_batch(
+            &rest_csr.row_ptr,
+            &rest_csr.col_idx,
+            &rest_csr.weights,
+            rest_csr.n_src,
+            &u_field,
+            1,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+        )
+        .unwrap();
+        for (a, b) in rest_direct.iter().zip(rest_via_csr.iter()) {
+            if a.is_nan() {
+                assert!(b.is_nan());
+            } else {
+                assert!((a - b).abs() < 1.0e-15);
+            }
+        }
+    }
+
+    #[test]
+    fn spmm_tiled_multifield_matches_single_field_and_rejects_bad_row_ptr() {
+        let row_ptr = vec![0_u64, 2, 2, 5]; // includes an empty row at target index 1
+        let col_idx = vec![0_u32, 2, 1, 3, 0];
+        let weights = vec![0.4_f64, 0.6, 0.25, 0.5, 0.25];
+        let n_src = 4_usize;
+        let nfields = 13_usize; // exercises 8 + 4 + 1 strips
+
+        let mut values = Vec::with_capacity(nfields * n_src);
+        for f in 0..nfields {
+            for c in 0..n_src {
+                let v = if f == 5 && c == 1 {
+                    f64::NAN
+                } else {
+                    (f * 10 + c + 1) as f64 * 0.5
+                };
+                values.push(v);
+            }
+        }
+
+        for mode in [
+            MissingValueMode::Renormalize,
+            MissingValueMode::MissingIfAny,
+            MissingValueMode::MissingIfHeaviest,
+            MissingValueMode::Heaviest,
+        ] {
+            let batched = apply_csr_batch(
+                &row_ptr, &col_idx, &weights, n_src, &values, nfields, None, mode,
+            )
+            .unwrap();
+            for f in 0..nfields {
+                let single = apply_csr_batch(
+                    &row_ptr,
+                    &col_idx,
+                    &weights,
+                    n_src,
+                    &values[f * n_src..(f + 1) * n_src],
+                    1,
+                    None,
+                    mode,
+                )
+                .unwrap();
+                for (a, b) in batched[f * 3..(f + 1) * 3].iter().zip(single.iter()) {
+                    if a.is_nan() {
+                        assert!(b.is_nan());
+                    } else {
+                        assert!((a - b).abs() <= 1.0e-15);
+                    }
+                }
+            }
+        }
+
+        let bad_rp = vec![0_u64, 3, 2, 5];
+        assert!(apply_csr_batch(
+            &bad_rp,
+            &col_idx,
+            &weights,
+            n_src,
+            &values,
+            nfields,
+            None,
+            MissingValueMode::Renormalize,
+        )
+        .is_err());
+    }
+}
