@@ -14,7 +14,12 @@ from .grids import (
     parse_grid,
     regular_longitudes,
 )
-from .metadata import append_history, format_regrid_history, preserve_source_grid_attrs
+from .metadata import (
+    append_history,
+    format_regrid_history,
+    preserve_source_grid_attrs,
+    update_target_grid_attrs,
+)
 
 
 if TYPE_CHECKING:
@@ -400,27 +405,7 @@ def _output_attrs(
     out = dict(attrs) if keep_attrs else {}
     if isinstance(source_grid, GaussianGrid):
         out = preserve_source_grid_attrs(out, source_grid)
-    if isinstance(target_grid, RegularLatLonGrid):
-        lats = target_grid.lat_values()
-        lons = target_grid.lon_values()
-        out["GRIB_gridType"] = "regular_ll"
-        out["GRIB_numberOfPoints"] = target_grid.size
-        out["GRIB_iDirectionIncrementInDegrees"] = (
-            float(abs(lons[1] - lons[0])) if lons.size > 1 else 360.0
-        )
-        out["GRIB_jDirectionIncrementInDegrees"] = (
-            float(abs(lats[1] - lats[0])) if lats.size > 1 else 180.0
-        )
-        out.pop("GRIB_pl", None)
-        out.pop("GRIB_N", None)
-    else:
-        out["GRIB_N"] = target_grid.n
-        out["GRIB_gridType"] = "reduced_gg" if target_grid.is_reduced else "regular_gg"
-        out["GRIB_numberOfPoints"] = target_grid.size
-        if target_grid.is_reduced:
-            out["GRIB_pl"] = np.asarray(target_grid.pl, dtype=np.int64)
-        else:
-            out.pop("GRIB_pl", None)
+    out = update_target_grid_attrs(out, target_grid)
     out["fullpos_regrid_method"] = method
     out = append_history(
         out,

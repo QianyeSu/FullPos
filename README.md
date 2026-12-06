@@ -53,7 +53,7 @@
 
 ```mermaid
 flowchart LR
-    PY["Python API (xarray / NumPy / cfgrib)"] --> RS["fullpos._fullpos_rs (PyO3, GIL-free)"]
+    PY["Python API (xarray / NumPy / gribx)"] --> RS["fullpos._fullpos_rs (PyO3, GIL-free)"]
     RS --> H["fullpos-horizontal (SUHOW, FPINT, WENO, Masks, Projections)"]
     RS --> S["fullpos-spectral (SUGAW/SULEG, faer DGEMM, realfft, FPFILTER, FPUV2KP)"]
     RS --> V["fullpos-vertical (APACHE/LESCALE, PP-chain, CAPE/CIN, SRH, PPTHPW)"]
@@ -123,11 +123,11 @@ Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N
 pip install fullpos
 ```
 
-Optional extras:
+Optional extras and companion pure-Rust GRIB I/O:
 
 ```bash
-pip install "fullpos[grib]"   # cfgrib + eccodes for GRIB I/O
 pip install "fullpos[io]"     # netCDF4 + h5netcdf
+pip install "gribx>=0.4.0"    # pure-Rust GRIB1/GRIB2 reader & writer (optional companion)
 ```
 
 Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores).
@@ -140,11 +140,9 @@ from fullpos import Regridder, regrid, spectral_wind_synthesis
 
 ds = xr.open_dataset(
     "path/to/model-level-o320.grib2",
-    engine="cfgrib",
+    engine="gribx",
     backend_kwargs={
-        "indexpath": "",
         "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-        "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
     },
 )
 
@@ -224,16 +222,18 @@ smooth_np = spectral_filter_fused(t_np, grid="O320", ntrunc=159, chunk_size=64)
 helm = helmholtz_decomposition(u_gg, v_gg, grid="F480", ntrunc=319)
 ```
 
-### 5. Diagnostics &amp; GRIB Export
+### 5. Diagnostics &amp; GRIB Export (`gribx>=0.4.0`)
 
 ```python
-from fullpos import backend_info, doctor, to_grib
+import gribx
+from fullpos import backend_info, doctor
 
 print(backend_info())
 report = doctor()
 assert report["ok"], report
 
-to_grib(out, "t_o480.grib2", template="template_o480_t.grib2")
+# Template-free pure-Rust GRIB2 write (or pass template=... for template cloning)
+gribx.to_grib(out, "t_o480.grib2", packing="ccsds")
 ```
 
 ---
@@ -248,7 +248,6 @@ pip install maturin
 maturin develop --release
 
 # Optional extras
-pip install -e ".[grib]" --no-build-isolation
 pip install -e ".[io]"   --no-build-isolation
 pip install -e ".[dev]"  --no-build-isolation
 pip install -e ".[docs]" --no-build-isolation

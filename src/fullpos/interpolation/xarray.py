@@ -4,7 +4,12 @@ import numpy as np
 import xarray as xr
 
 from ..grids import GaussianGrid, gaussian_latitudes, regular_longitudes
-from ..metadata import append_history, format_regrid_history, preserve_source_grid_attrs
+from ..metadata import (
+    append_history,
+    format_regrid_history,
+    preserve_source_grid_attrs,
+    update_target_grid_attrs,
+)
 from .native import spectral_regrid_chunks
 
 
@@ -119,13 +124,7 @@ def _output_attrs(
 ) -> dict:
     out = dict(attrs) if keep_attrs else {}
     out = preserve_source_grid_attrs(out, source_grid)
-    out["GRIB_N"] = target_grid.n
-    out["GRIB_gridType"] = "reduced_gg" if target_grid.is_reduced else "regular_gg"
-    out["GRIB_numberOfPoints"] = target_grid.size
-    if target_grid.is_reduced:
-        out["GRIB_pl"] = np.asarray(target_grid.pl, dtype=np.int64)
-    else:
-        out.pop("GRIB_pl", None)
+    out = update_target_grid_attrs(out, target_grid)
     out = append_history(
         out,
         format_regrid_history(

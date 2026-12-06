@@ -13,11 +13,9 @@ PATH = Path(r"L:\ERA5_test\era5_reanalysis_model_level_20250102_packing_CCSDS_O3
 def main() -> None:
     ds = xr.open_dataset(
         PATH,
-        engine="cfgrib",
+        engine="gribx",
         backend_kwargs={
-            "indexpath": "",
             "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
         },
     )
     field = ds["t"].isel(time=0, hybrid=0)

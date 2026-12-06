@@ -30,7 +30,6 @@ Common imports:
        masked_surface_interpolate,
        capabilities,
        diagnose_potential_vorticity,
-       to_grib,
        vertical_interpolate,
    )
 
@@ -88,11 +87,12 @@ Vertical Interpolation
 .. automodule:: fullpos.vertical
    :members:
 
-GRIB I/O
---------
+GRIB Interoperability
+---------------------
 
-.. automodule:: fullpos.grib
-   :members:
+GRIB1/GRIB2 reading and writing are handled by the companion pure-Rust
+``gribx>=0.4.0`` package rather than ``fullpos`` itself. See :doc:`grib` for
+the ``gribx`` + ``fullpos`` workflow.
 
 Low-Level Native Kernels
 ------------------------

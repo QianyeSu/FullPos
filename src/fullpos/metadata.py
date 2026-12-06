@@ -102,6 +102,106 @@ def preserve_source_grid_attrs(attrs, source_grid: GaussianGrid) -> dict:
     return out
 
 
+_STALE_GRIB_GRID_ATTRS: frozenset[str] = frozenset(
+    {
+        # Grid identity, section hash, and point counts
+        "GRIB_gridType",
+        "GRIB_gridDefinitionDescription",
+        "GRIB_md5GridSection",
+        "GRIB_numberOfPoints",
+        "GRIB_Ni",
+        "GRIB_Nj",
+        "GRIB_Nx",
+        "GRIB_Ny",
+        # Gaussian / reduced Gaussian
+        "GRIB_N",
+        "GRIB_pl",
+        "GRIB_PLPresent",
+        # HEALPix
+        "GRIB_Nside",
+        "GRIB_nside",
+        "GRIB_orderingConvention",
+        "GRIB_ordering",
+        "GRIB_gridPointPosition",
+        # Spatial bounds, increments, and scanning flags
+        "GRIB_latitudeOfFirstGridPointInDegrees",
+        "GRIB_latitudeOfLastGridPointInDegrees",
+        "GRIB_longitudeOfFirstGridPointInDegrees",
+        "GRIB_longitudeOfLastGridPointInDegrees",
+        "GRIB_iDirectionIncrementInDegrees",
+        "GRIB_jDirectionIncrementInDegrees",
+        "GRIB_iScansNegatively",
+        "GRIB_jScansPositively",
+        "GRIB_jPointsAreConsecutive",
+        "GRIB_alternativeRowScanning",
+        "GRIB_scanningMode",
+        "GRIB_uvRelativeToGrid",
+        # Rotated / stretched / map-projection parameters
+        "GRIB_latitudeOfSouthernPoleInDegrees",
+        "GRIB_longitudeOfSouthernPoleInDegrees",
+        "GRIB_angleOfRotationInDegrees",
+        "GRIB_LaDInDegrees",
+        "GRIB_LoVInDegrees",
+        "GRIB_Latin1InDegrees",
+        "GRIB_Latin2InDegrees",
+        "GRIB_DxInMetres",
+        "GRIB_DyInMetres",
+        "GRIB_DiInMetres",
+        "GRIB_DjInMetres",
+        "GRIB_orientationOfTheGridInDegrees",
+        "GRIB_orientationOfGridInDegrees",
+        "GRIB_projectionCentreFlag",
+        "GRIB_southPoleOnPlane",
+        "GRIB_standardParallelInDegrees",
+        "GRIB_centralLongitudeInDegrees",
+        "GRIB_stretchingFactor",
+        "GRIB_latitudeOfStretchingPoleInDegrees",
+        "GRIB_longitudeOfStretchingPoleInDegrees",
+        # Spectral / unstructured / extended Section 3 descriptors
+        "GRIB_J",
+        "GRIB_K",
+        "GRIB_M",
+        "GRIB_pentagonalResolutionParameterJ",
+        "GRIB_pentagonalResolutionParameterK",
+        "GRIB_pentagonalResolutionParameterM",
+        "GRIB_uuidOfHGrid",
+        "GRIB_numberOfGridUsed",
+        "GRIB_numberOfGridInReference",
+        # FullPos target-grid markers from an earlier regrid step
+        "fullpos_projection",
+        "fullpos_grid_kind",
+    }
+)
+
+
+def clear_grid_grib_attrs(attrs) -> dict:
+    """Return a shallow copy of ``attrs`` with source-grid horizontal GRIB geometry removed.
+
+    Non-grid GRIB metadata (parameter identity, vertical ``GRIB_pv``/``GRIB_NV``,
+    timestamps, centre codes, CF attributes, and ``fullpos_source_*`` context) is
+    preserved intact so downstream writers such as ``gribx.to_grib`` never inherit
+    stale Section 3 bounds or dimensions after regridding.
+    """
+    return {k: v for k, v in attrs.items() if k not in _STALE_GRIB_GRID_ATTRS}
+
+
+def update_target_grid_attrs(attrs, target_grid) -> dict:
+    """Strip stale source-grid GRIB geometry attrs and apply ``target_grid`` metadata."""
+    out = clear_grid_grib_attrs(attrs)
+    if isinstance(
+        target_grid,
+        (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid),
+    ):
+        out.update(target_grid.to_grib_attrs())
+    elif isinstance(target_grid, UnstructuredGrid):
+        out["GRIB_numberOfPoints"] = int(target_grid.npoints)
+        out["fullpos_grid_kind"] = "unstructured"
+    elif isinstance(target_grid, CurvilinearGrid):
+        out["GRIB_numberOfPoints"] = int(target_grid.npoints)
+        out["fullpos_grid_kind"] = "curvilinear"
+    return out
+
+
 def has_grid_metadata(attrs) -> bool:
     """Return whether attributes contain enough grid hints to attempt inference."""
     keys = {

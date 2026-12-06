@@ -11,8 +11,13 @@ pip install fullpos
 Optional extras:
 
 ```bash
-pip install "fullpos[grib]"
 pip install "fullpos[io]"
+```
+
+For pure-Rust GRIB1/GRIB2 reading and writing alongside `fullpos`, install `gribx>=0.4.0`:
+
+```bash
+pip install "gribx>=0.4.0"
 ```
 
 ## Requirements

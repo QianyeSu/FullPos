@@ -38,11 +38,11 @@
   <!-- Card 4: Grids & I/O -->
   <rect x="458" y="174" width="414" height="140" rx="6" fill="#ffffff" stroke="#101014" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="458" y="174" width="414" height="4" rx="2" fill="#334155"/>
-  <text x="474" y="198" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#334155">04 · GRIDS &amp; I/O</text>
+  <text x="474" y="198" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#334155">04 · GRIDS &amp; INTEROP</text>
   <line x1="474" y1="207" x2="856" y2="207" stroke="#101014" stroke-opacity="0.10" stroke-width="1"/>
   <text x="474" y="226" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#101014" fill-opacity="0.78">Gaussian F/O/N · Regular LL · Lambert · Mercator · Polar</text>
   <text x="474" y="243" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#101014" fill-opacity="0.78">Rotated LL · Zero-copy xarray/NumPy · 70 PyO3 bindings</text>
-  <text x="474" y="272" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#334155">regular_latlon_grid · lambert_conformal_grid · to_grib</text>
+  <text x="474" y="272" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#334155">regular_latlon_grid · lambert_conformal_grid · healpix_grid</text>
   <text x="474" y="290" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#334155">land_sea_mask_to_grid · backend_info · doctor</text>
 
   <!-- Quiet footer divider & text -->

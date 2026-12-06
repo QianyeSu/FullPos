@@ -45,8 +45,25 @@ REAL_MODEL_F96 = Path(
 )
 
 
+def _open_grib_dataset(
+    path: Path,
+    *,
+    filter_by_keys: dict[str, object],
+    read_keys: list[str] | None = None,
+) -> xr.Dataset:
+    pytest.importorskip("gribx")
+    backend_kwargs: dict[str, object] = {"filter_by_keys": filter_by_keys}
+    if read_keys:
+        backend_kwargs["read_keys"] = list(read_keys)
+    return xr.open_dataset(
+        path,
+        engine="gribx",
+        backend_kwargs=backend_kwargs,
+    )
+
+
 def _optional_real_era5_pressure_paths() -> tuple[Path, Path]:
-    pytest.importorskip("cfgrib")
+    pytest.importorskip("gribx")
     model = Path(os.environ.get("FULLPOS_ERA5_MODEL_FILE") or REAL_MODEL_O96)
     surface = Path(os.environ.get("FULLPOS_ERA5_SURFACE_FILE") or REAL_SURFACE_O96_MATCHING)
     if not model.exists() or not surface.exists():
@@ -59,14 +76,9 @@ def _optional_real_era5_pressure_paths() -> tuple[Path, Path]:
 
 @pytest.mark.skipif(not REAL_O320.exists(), reason="local ERA5 O320 GRIB sample not found")
 def test_real_o320_temperature_to_o480_has_finite_packed_output() -> None:
-    ds = xr.open_dataset(
+    ds = _open_grib_dataset(
         REAL_O320,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
-        },
+        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
     )
     field = ds["t"].isel(time=0, hybrid=0)
 
@@ -79,14 +91,9 @@ def test_real_o320_temperature_to_o480_has_finite_packed_output() -> None:
 
 @pytest.mark.skipif(not REAL_O320.exists(), reason="local ERA5 O320 GRIB sample not found")
 def test_real_o320_temperature_to_ll1_has_regular_latlon_output() -> None:
-    ds = xr.open_dataset(
+    ds = _open_grib_dataset(
         REAL_O320,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
-        },
+        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
     )
     field = ds["t"].isel(time=0, hybrid=0)
 
@@ -102,21 +109,10 @@ def test_real_o320_temperature_to_ll1_has_regular_latlon_output() -> None:
 
 @pytest.mark.skipif(not REAL_SURFACE_O96.exists(), reason="local ERA5 O96 surface GRIB sample not found")
 def test_real_o96_sst_bitmap_is_rejected_for_spectral_regridding() -> None:
-    ds = xr.open_dataset(
+    ds = _open_grib_dataset(
         REAL_SURFACE_O96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "sst", "typeOfLevel": "surface"},
-            "read_keys": [
-                "gridType",
-                "N",
-                "pl",
-                "numberOfPoints",
-                "bitmapPresent",
-                "numberOfMissing",
-            ],
-        },
+        filter_by_keys={"shortName": "sst", "typeOfLevel": "surface"},
+        read_keys=["bitmapPresent", "numberOfMissing"],
     )
     field = ds["sst"].isel(time=0) if "time" in ds["sst"].dims else ds["sst"]
 
@@ -128,14 +124,10 @@ def test_real_o96_sst_bitmap_is_rejected_for_spectral_regridding() -> None:
 
 @pytest.mark.skipif(not REAL_SURFACE_O96.exists(), reason="local ERA5 O96 surface GRIB sample not found")
 def test_real_o96_sst_masked_regridding_has_finite_sea_points() -> None:
-    ds = xr.open_dataset(
+    ds = _open_grib_dataset(
         REAL_SURFACE_O96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "sst", "typeOfLevel": "surface"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "bitmapPresent"],
-        },
+        filter_by_keys={"shortName": "sst", "typeOfLevel": "surface"},
+        read_keys=["bitmapPresent"],
     )
     field = ds["sst"].isel(time=0) if "time" in ds["sst"].dims else ds["sst"]
 
@@ -152,23 +144,14 @@ def test_real_o96_sst_masked_regridding_has_finite_sea_points() -> None:
     reason="local ERA5 O96 SST and land-sea-mask GRIB samples not found",
 )
 def test_real_o96_sst_land_sea_masked_average_to_f160_preserves_sea_only_output() -> None:
-    surface = xr.open_dataset(
+    surface = _open_grib_dataset(
         REAL_SURFACE_O96_MATCHING,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "sst", "typeOfLevel": "surface"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "bitmapPresent"],
-        },
+        filter_by_keys={"shortName": "sst", "typeOfLevel": "surface"},
+        read_keys=["bitmapPresent"],
     )
-    lsm = xr.open_dataset(
+    lsm = _open_grib_dataset(
         REAL_LSM,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "lsm"},
-            "read_keys": ["gridType", "N", "numberOfPoints"],
-        },
+        filter_by_keys={"shortName": "lsm"},
     )
     field = surface["sst"].isel(time=0) if "time" in surface["sst"].dims else surface["sst"]
     land_sea_mask = lsm["lsm"].isel(time=0) if "time" in lsm["lsm"].dims else lsm["lsm"]
@@ -197,14 +180,9 @@ def test_real_o96_sst_land_sea_masked_average_to_f160_preserves_sea_only_output(
 
 @pytest.mark.skipif(not REAL_MODEL_O96.exists(), reason="local ERA5 O96 model-level GRIB sample not found")
 def test_real_o96_temperature_spectral_filter_has_finite_output() -> None:
-    ds = xr.open_dataset(
+    ds = _open_grib_dataset(
         REAL_MODEL_O96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
-        },
+        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
     )
     field = ds["t"].isel(time=0, hybrid=0)
 
@@ -219,14 +197,9 @@ def test_real_o96_temperature_spectral_filter_has_finite_output() -> None:
 
 @pytest.mark.skipif(not REAL_MODEL_F96.exists(), reason="local ERA5 F96 model-level GRIB sample not found")
 def test_real_f96_temperature_fullpos_horizontal_interpolation_matches_grid_points() -> None:
-    ds = xr.open_dataset(
+    ds = _open_grib_dataset(
         REAL_MODEL_F96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "numberOfPoints", "packingType"],
-        },
+        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
     )
     field = ds["t"].isel(time=0, hybrid=0).load()
     lats = field.latitude.values
@@ -268,23 +241,14 @@ def test_real_f96_temperature_fullpos_horizontal_interpolation_matches_grid_poin
     reason="local ERA5 O96 model/surface GRIB samples not found",
 )
 def test_real_o96_pressure_interpolation_uses_native_fullpos_backend() -> None:
-    model = xr.open_dataset(
+    model = _open_grib_dataset(
         REAL_MODEL_O96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "pv", "packingType"],
-        },
+        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
+        read_keys=["pv"],
     )["t"].load()
-    surface = xr.open_dataset(
+    surface = _open_grib_dataset(
         REAL_SURFACE_O96_MATCHING,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "sp", "typeOfLevel": "surface"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints"],
-        },
+        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
     )["sp"].load()
 
     out = vertical_interpolate(
@@ -307,23 +271,14 @@ def test_real_o96_pressure_interpolation_uses_native_fullpos_backend() -> None:
 def test_real_era5_pressure_vertical_dataset_smoke_uses_apache_for_tuvq() -> None:
     model_path, surface_path = _optional_real_era5_pressure_paths()
 
-    model = xr.open_dataset(
+    model = _open_grib_dataset(
         model_path,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "pv", "packingType"],
-        },
+        filter_by_keys={"typeOfLevel": "hybrid"},
+        read_keys=["pv"],
     )[["t", "u", "v", "q"]].isel(time=slice(0, 1)).load()
-    surface = xr.open_dataset(
+    surface = _open_grib_dataset(
         surface_path,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "sp", "typeOfLevel": "surface"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints"],
-        },
+        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
     )["sp"].sel(time=model["time"]).load()
 
     levels = [20000.0, 30000.0, 50000.0]
@@ -367,23 +322,14 @@ def test_real_era5_pressure_vertical_dataset_smoke_uses_apache_for_tuvq() -> Non
     reason="local ERA5 O96 model/surface GRIB samples not found",
 )
 def test_real_o96_pressure_dataset_uses_apache_lescale() -> None:
-    model = xr.open_dataset(
+    model = _open_grib_dataset(
         REAL_MODEL_O96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "pv", "packingType"],
-        },
+        filter_by_keys={"typeOfLevel": "hybrid"},
+        read_keys=["pv"],
     )[["t", "u", "v", "q"]].isel(time=slice(0, 1)).load()
-    surface = xr.open_dataset(
+    surface = _open_grib_dataset(
         REAL_SURFACE_O96_MATCHING,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "sp", "typeOfLevel": "surface"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints"],
-        },
+        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
     )["sp"].sel(time=model["time"]).load()
     target_surface = surface * 0.95
 
@@ -426,32 +372,18 @@ def test_real_o96_pressure_dataset_uses_apache_lescale() -> None:
     reason="local ERA5 O96 model/surface/orography GRIB samples not found",
 )
 def test_real_o96_flight_level_matches_equivalent_height_above_sea() -> None:
-    model = xr.open_dataset(
+    model = _open_grib_dataset(
         REAL_MODEL_O96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "pv", "packingType"],
-        },
+        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
+        read_keys=["pv"],
     )["t"].isel(time=slice(0, 1)).load()
-    surface = xr.open_dataset(
+    surface = _open_grib_dataset(
         REAL_SURFACE_O96_MATCHING,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "sp", "typeOfLevel": "surface"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints"],
-        },
+        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
     )["sp"].sel(time=model["time"]).load()
-    orography = xr.open_dataset(
+    orography = _open_grib_dataset(
         REAL_OROGRAPHY_O96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "z", "typeOfLevel": "surface"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints"],
-        },
+        filter_by_keys={"shortName": "z", "typeOfLevel": "surface"},
     )["z"].load()
     if "time" in orography.dims:
         orography = orography.isel(time=0, drop=True)
@@ -491,23 +423,14 @@ def test_real_o96_skyborn_pressure_reference_runs_on_packed_era5_input() -> None
     pytest.importorskip("skyborn.interp.interpolation")
     from skyborn.interp.interpolation import interp_hybrid_to_pressure
 
-    model = xr.open_dataset(
+    model = _open_grib_dataset(
         REAL_MODEL_O96,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "t", "typeOfLevel": "hybrid"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "pv", "packingType"],
-        },
+        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
+        read_keys=["pv"],
     )["t"].load()
-    surface = xr.open_dataset(
+    surface = _open_grib_dataset(
         REAL_SURFACE_O96_MATCHING,
-        engine="cfgrib",
-        backend_kwargs={
-            "indexpath": "",
-            "filter_by_keys": {"shortName": "sp", "typeOfLevel": "surface"},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints"],
-        },
+        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
     )["sp"].load()
 
     request = prepare_pressure_request(

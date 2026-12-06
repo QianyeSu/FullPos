@@ -40,9 +40,11 @@ from ..grids import (
 )
 from ..metadata import (
     append_history,
+    clear_grid_grib_attrs,
     format_regrid_history,
     infer_source_grid,
     preserve_source_grid_attrs,
+    update_target_grid_attrs,
 )
 from .conservative import (
     _ensure_contiguous_typed,
@@ -488,22 +490,14 @@ def _wrap_da_output(
         coords["values"] = np.arange(target_grid.npoints)
         coords["latitude"] = ("values", target_grid.lat_values())
         coords["longitude"] = ("values", target_grid.lon_values())
-        attrs.update(target_grid.to_grib_attrs())
-        attrs.pop("GRIB_pl", None)
-        attrs.pop("GRIB_N", None)
+        attrs = update_target_grid_attrs(attrs, target_grid)
         target_label = target_grid
     elif isinstance(target_grid, UnstructuredGrid):
         dims = tuple(leading_dims) + ("values",)
         coords["values"] = np.arange(target_grid.npoints)
         coords["latitude"] = ("values", target_grid.lat_values())
         coords["longitude"] = ("values", target_grid.lon_values())
-        attrs["GRIB_numberOfPoints"] = target_grid.npoints
-        attrs["fullpos_grid_kind"] = "unstructured"
-        attrs.pop("GRIB_gridType", None)
-        attrs.pop("GRIB_pl", None)
-        attrs.pop("GRIB_N", None)
-        attrs.pop("GRIB_Nside", None)
-        attrs.pop("GRIB_orderingConvention", None)
+        attrs = update_target_grid_attrs(attrs, target_grid)
         target_label = target_grid.canonical_name
     elif isinstance(target_grid, CurvilinearGrid):
         dims = tuple(leading_dims) + ("y", "x")
@@ -511,13 +505,7 @@ def _wrap_da_output(
         coords["x"] = np.arange(target_grid.nx)
         coords["latitude"] = (("y", "x"), target_grid.lat_values())
         coords["longitude"] = (("y", "x"), target_grid.lon_values())
-        attrs["GRIB_numberOfPoints"] = target_grid.npoints
-        attrs["fullpos_grid_kind"] = "curvilinear"
-        attrs.pop("GRIB_gridType", None)
-        attrs.pop("GRIB_pl", None)
-        attrs.pop("GRIB_N", None)
-        attrs.pop("GRIB_Nside", None)
-        attrs.pop("GRIB_orderingConvention", None)
+        attrs = update_target_grid_attrs(attrs, target_grid)
         target_label = target_grid.canonical_name
     elif isinstance(target_grid, GaussianGrid) and target_grid.is_reduced:
         dims = tuple(leading_dims) + ("values",)
@@ -529,12 +517,7 @@ def _wrap_da_output(
         coords["values"] = np.arange(target_grid.size)
         coords["latitude"] = ("values", lats)
         coords["longitude"] = ("values", lons)
-        attrs["GRIB_gridType"] = "reduced_gg"
-        attrs["GRIB_N"] = target_grid.n
-        attrs["GRIB_numberOfPoints"] = target_grid.size
-        attrs["GRIB_pl"] = np.asarray(target_grid.pl, dtype=np.int64)
-        attrs.pop("GRIB_Nside", None)
-        attrs.pop("GRIB_orderingConvention", None)
+        attrs = update_target_grid_attrs(attrs, target_grid)
         target_label = target_grid
     elif isinstance(target_grid, ProjectedGrid):
         dims = tuple(leading_dims) + ("y", "x")
@@ -542,29 +525,19 @@ def _wrap_da_output(
         coords["x"] = target_grid.x_values()
         coords["latitude"] = (("y", "x"), target_grid.lat_values())
         coords["longitude"] = (("y", "x"), target_grid.lon_values())
-        attrs.update(target_grid.to_grib_attrs())
+        attrs = update_target_grid_attrs(attrs, target_grid)
         target_label = target_grid.display_name
     elif isinstance(target_grid, RegularLatLonGrid):
         dims = tuple(leading_dims) + ("latitude", "longitude")
         coords["latitude"] = grid_latitudes(target_grid)
         coords["longitude"] = grid_longitudes(target_grid)
-        attrs["GRIB_gridType"] = "regular_ll"
-        attrs["GRIB_numberOfPoints"] = target_grid.size
-        attrs.pop("GRIB_pl", None)
-        attrs.pop("GRIB_N", None)
-        attrs.pop("GRIB_Nside", None)
-        attrs.pop("GRIB_orderingConvention", None)
+        attrs = update_target_grid_attrs(attrs, target_grid)
         target_label = target_grid
     elif isinstance(target_grid, GaussianGrid):
         dims = tuple(leading_dims) + ("latitude", "longitude")
         coords["latitude"] = grid_latitudes(target_grid)
         coords["longitude"] = grid_longitudes(target_grid)
-        attrs["GRIB_gridType"] = "regular_gg"
-        attrs["GRIB_N"] = target_grid.n
-        attrs["GRIB_numberOfPoints"] = target_grid.size
-        attrs.pop("GRIB_pl", None)
-        attrs.pop("GRIB_Nside", None)
-        attrs.pop("GRIB_orderingConvention", None)
+        attrs = update_target_grid_attrs(attrs, target_grid)
         target_label = target_grid
     else:
         lats_deg = tgt["lats_deg"]
@@ -579,6 +552,7 @@ def _wrap_da_output(
         dims = tuple(leading_dims) + tgt_dims
         coords["latitude"] = (tgt_dims, lats_deg)
         coords["longitude"] = (tgt_dims, lons_deg)
+        attrs = clear_grid_grib_attrs(attrs)
         target_label = f"points({lats_deg.size})"
 
     attrs["fullpos_regrid_method"] = method
@@ -611,7 +585,7 @@ def _run_dataset_loop(
     missing = [name for name in selected if name not in ds.data_vars]
     if missing:
         raise KeyError(f"variables not found in dataset: {missing}")
-    out = xr.Dataset(attrs=dict(ds.attrs) if keep_attrs else {})
+    out = xr.Dataset(attrs=clear_grid_grib_attrs(ds.attrs) if keep_attrs else {})
     for name in selected:
         da = ds[name]
         try:

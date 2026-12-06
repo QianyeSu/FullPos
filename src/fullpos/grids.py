@@ -10,6 +10,14 @@ import numpy as np
 EARTH_RADIUS_ECMWF = 6_371_229.0
 
 
+def _normalize_grib_lon(lon: float) -> float:
+    """Normalize a longitude in degrees to the WMO GRIB2 ``[0.0, 360.0)`` range."""
+    norm = float(lon) % 360.0
+    if norm == 360.0 or norm == 0.0:
+        return 0.0
+    return norm
+
+
 @dataclass(frozen=True)
 class GaussianGrid:
     """Description of a supported ECMWF Gaussian grid."""
@@ -37,6 +45,22 @@ class GaussianGrid:
         if self.pl is None:
             return self.nlat * self.work_nlon
         return int(sum(self.pl))
+
+    def to_grib_attrs(self) -> dict[str, object]:
+        """Return WMO GRIB2 Gaussian grid metadata attributes."""
+        if self.is_reduced:
+            assert self.pl is not None
+            return {
+                "GRIB_gridType": "reduced_gg",
+                "GRIB_N": int(self.n),
+                "GRIB_numberOfPoints": int(self.size),
+                "GRIB_pl": np.asarray(self.pl, dtype=np.int64),
+            }
+        return {
+            "GRIB_gridType": "regular_gg",
+            "GRIB_N": int(self.n),
+            "GRIB_numberOfPoints": int(self.size),
+        }
 
 
 @dataclass(frozen=True)
@@ -90,6 +114,31 @@ class RegularLatLonGrid:
             return np.asarray(self.longitudes, dtype=np.float64)
         assert self.lon_step is not None
         return np.arange(self.nlon, dtype=np.float64) * float(self.lon_step)
+
+    def to_grib_attrs(self) -> dict[str, object]:
+        """Return WMO GRIB2 regular latitude/longitude metadata attributes."""
+        lats = self.lat_values()
+        lons = self.lon_values()
+        return {
+            "GRIB_gridType": "regular_ll",
+            "GRIB_numberOfPoints": int(self.size),
+            "GRIB_Ni": int(self.nlon),
+            "GRIB_Nj": int(self.nlat),
+            "GRIB_Nx": int(self.nlon),
+            "GRIB_Ny": int(self.nlat),
+            "GRIB_latitudeOfFirstGridPointInDegrees": float(lats[0]),
+            "GRIB_latitudeOfLastGridPointInDegrees": float(lats[-1]),
+            "GRIB_longitudeOfFirstGridPointInDegrees": float(lons[0]),
+            "GRIB_longitudeOfLastGridPointInDegrees": float(lons[-1]),
+            "GRIB_iDirectionIncrementInDegrees": (
+                float(abs(lons[1] - lons[0])) if lons.size > 1 else 360.0
+            ),
+            "GRIB_jDirectionIncrementInDegrees": (
+                float(abs(lats[1] - lats[0])) if lats.size > 1 else 180.0
+            ),
+            "GRIB_iScansNegatively": 1 if (lons.size > 1 and lons[-1] < lons[0]) else 0,
+            "GRIB_jScansPositively": 1 if (lats.size > 1 and lats[-1] > lats[0]) else 0,
+        }
 
 
 def regular_latlon_grid(
@@ -749,34 +798,53 @@ class ProjectedGrid:
             "GRIB_gridType": grib_type,
             "GRIB_Nx": int(self.nx),
             "GRIB_Ny": int(self.ny),
+            "GRIB_Ni": int(self.nx),
+            "GRIB_Nj": int(self.ny),
             "GRIB_numberOfPoints": int(self.size),
             "fullpos_projection": self.projection,
         }
         if self.projection == "lambert_conformal":
+            attrs["GRIB_LaDInDegrees"] = float(self.lat0)
             attrs["GRIB_Latin1InDegrees"] = float(self.lat1 if self.lat1 is not None else self.lat0)
             attrs["GRIB_Latin2InDegrees"] = float(
                 self.lat2 if self.lat2 is not None else (self.lat1 if self.lat1 is not None else self.lat0)
             )
             attrs["GRIB_LoVInDegrees"] = float(self.lon0)
-            attrs["GRIB_DxInMetres"] = float(self.dx)
-            attrs["GRIB_DyInMetres"] = float(self.dy)
+            attrs["GRIB_DxInMetres"] = float(abs(self.dx))
+            attrs["GRIB_DyInMetres"] = float(abs(self.dy))
+            attrs["GRIB_iScansNegatively"] = 0 if self.dx >= 0.0 else 1
+            attrs["GRIB_jScansPositively"] = 1 if self.dy > 0.0 else 0
         elif self.projection == "mercator":
             attrs["GRIB_LaDInDegrees"] = float(self.lat_ts)
             attrs["GRIB_LoVInDegrees"] = float(self.lon0)
-            attrs["GRIB_DiInMetres"] = float(self.dx)
-            attrs["GRIB_DjInMetres"] = float(self.dy)
+            attrs["GRIB_DiInMetres"] = float(abs(self.dx))
+            attrs["GRIB_DjInMetres"] = float(abs(self.dy))
+            attrs["GRIB_iScansNegatively"] = 0 if self.dx >= 0.0 else 1
+            attrs["GRIB_jScansPositively"] = 1 if self.dy > 0.0 else 0
         elif self.projection == "polar_stereographic":
             attrs["GRIB_LaDInDegrees"] = float(self.lat_ts)
             attrs["GRIB_orientationOfTheGridInDegrees"] = float(self.lon0)
             attrs["GRIB_projectionCentreFlag"] = 0 if self.north_pole else 128
-            attrs["GRIB_DxInMetres"] = float(self.dx)
-            attrs["GRIB_DyInMetres"] = float(self.dy)
+            attrs["GRIB_DxInMetres"] = float(abs(self.dx))
+            attrs["GRIB_DyInMetres"] = float(abs(self.dy))
+            attrs["GRIB_iScansNegatively"] = 0 if self.dx >= 0.0 else 1
+            attrs["GRIB_jScansPositively"] = 1 if self.dy > 0.0 else 0
         elif self.projection == "rotated_latlon":
             attrs["GRIB_latitudeOfSouthernPoleInDegrees"] = float(self.south_pole_lat)
             attrs["GRIB_longitudeOfSouthernPoleInDegrees"] = float(self.south_pole_lon)
             attrs["GRIB_angleOfRotationInDegrees"] = float(self.angle_of_rotation)
             attrs["GRIB_iDirectionIncrementInDegrees"] = float(abs(self.dlon))
             attrs["GRIB_jDirectionIncrementInDegrees"] = float(abs(self.dlat))
+            attrs["GRIB_latitudeOfFirstGridPointInDegrees"] = float(self.rlat_start)
+            attrs["GRIB_latitudeOfLastGridPointInDegrees"] = float(
+                self.rlat_start + (self.ny - 1) * self.dlat
+            )
+            attrs["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(self.rlon_start)
+            attrs["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(
+                self.rlon_start + (self.nx - 1) * self.dlon
+            )
+            attrs["GRIB_iScansNegatively"] = 0 if self.dlon >= 0.0 else 1
+            attrs["GRIB_jScansPositively"] = 1 if self.dlat > 0.0 else 0
         return attrs
 
 

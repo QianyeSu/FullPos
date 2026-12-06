@@ -104,11 +104,9 @@ def export_surface_sample() -> None:
 def _open_variable(path: Path, short_name: str, type_of_level: str) -> xr.DataArray:
     ds = xr.open_dataset(
         path,
-        engine="cfgrib",
+        engine="gribx",
         backend_kwargs={
-            "indexpath": "",
             "filter_by_keys": {"shortName": short_name, "typeOfLevel": type_of_level},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
         },
     )
     if short_name not in ds:

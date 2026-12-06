@@ -32,10 +32,16 @@ Optional Extras
 
 .. code-block:: bash
 
-   python -m pip install -e ".[grib]" --no-build-isolation   # cfgrib + eccodes
    python -m pip install -e ".[io]"   --no-build-isolation   # netCDF4 + h5netcdf
    python -m pip install -e ".[docs]" --no-build-isolation   # Sphinx docs
    python -m pip install -e ".[dev]"  --no-build-isolation   # pytest + maturin
+
+For pure-Rust GRIB1/GRIB2 reading and writing, install ``gribx>=0.4.0`` alongside
+``fullpos`` (see :doc:`grib`):
+
+.. code-block:: bash
+
+   python -m pip install "gribx>=0.4.0"
 
 Local macOS Zero-SSD-TBW RAM-Disk Build
 ---------------------------------------

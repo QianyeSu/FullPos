@@ -60,11 +60,9 @@ def main() -> None:
 def _open_field(path: Path, short_name: str, type_of_level: str, time_index: int) -> xr.DataArray:
     ds = xr.open_dataset(
         path,
-        engine="cfgrib",
+        engine="gribx",
         backend_kwargs={
-            "indexpath": "",
             "filter_by_keys": {"shortName": short_name, "typeOfLevel": type_of_level},
-            "read_keys": ["gridType", "N", "pl", "numberOfPoints", "packingType"],
         },
     )
     obj = ds[short_name]
