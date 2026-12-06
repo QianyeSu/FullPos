@@ -167,8 +167,9 @@ __all__ = sorted((*_OBJECT_EXPORTS, "__version__"))
 
 
 def __getattr__(name: str) -> Any:
-    if name in _OBJECT_EXPORTS:
-        module_name, object_name = _OBJECT_EXPORTS[name]
+    target = _OBJECT_EXPORTS.get(name)
+    if target is not None:
+        module_name, object_name = target
         value = getattr(import_module(module_name), object_name)
         globals()[name] = value
         return value

@@ -5,13 +5,14 @@ from dataclasses import dataclass
 import numpy as np
 import xarray as xr
 
-from ..grids import GaussianGrid, gaussian_latitudes, parse_grid
+from ..grids import GaussianGrid, _gaussian_latitudes_ecmwf_ro, parse_grid
 from ..metadata import append_history
-from ..native import add_native_runtime_dir
 from .pressure import (
+    _TargetPressureCache,
     _find_hybrid_dim,
     _flatten_hybrid_columns,
     _flatten_surface_columns,
+    _get_vertical_native,
     _leading_chunk_selections,
     _output_selection,
     _resolve_hybrid_coefficients,
@@ -101,6 +102,7 @@ def interpolate_to_potential_vorticity(
             allow_surface_z_override=(orography_geopotential is not None),
         )
         source_selected = tuple(name for name in selected if name not in derived)
+        tp_cache = _TargetPressureCache()
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
         if "u" in source_selected and "v" in source_selected:
@@ -110,6 +112,7 @@ def interpolate_to_potential_vorticity(
                 request=request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
+                tp_cache=tp_cache,
             )
             outputs["u"] = u_out
             outputs["v"] = v_out
@@ -148,11 +151,14 @@ def interpolate_to_potential_vorticity(
                         target_dim="potential_vorticity",
                         target_name="potential_vorticity",
                         levels=request.levels,
-                        target_pressures_fn=lambda sel, _t, ps_b, _q, _o: _pv_target_pressures(
-                            request.potential_vorticity.isel(sel) if sel else request.potential_vorticity,
-                            request=request,
-                            ps_block=ps_b,
-                            coriolis_block=request.coriolis.isel(sel) if sel else request.coriolis,
+                        target_pressures_fn=lambda sel, _t, ps_b, _q, _o: tp_cache.get_or_compute(
+                            sel,
+                            lambda: _pv_target_pressures(
+                                request.potential_vorticity.isel(sel) if sel else request.potential_vorticity,
+                                request=request,
+                                ps_block=ps_b,
+                                coriolis_block=request.coriolis.isel(sel) if sel else request.coriolis,
+                            ),
                         ),
                         chunks=chunks,
                         height=(name == "gh"),
@@ -161,8 +167,7 @@ def interpolate_to_potential_vorticity(
                     )
                 else:
                     if rh_interp_cache is None:
-                        add_native_runtime_dir()
-                        from fullpos import _vertical_native
+                        _vertical_native = _get_vertical_native()
 
                         temp = _resolve_derived_temperature(
                             values, request.potential_vorticity, temperature=temperature, chunks=chunks
@@ -191,6 +196,7 @@ def interpolate_to_potential_vorticity(
                             chunks=chunks,
                             keep_attrs=keep_attrs,
                             kernel=_vertical_native.column_pressure_ppq,
+                            tp_cache=tp_cache,
                         )
                     outputs[name] = _finalize_derived_rh_output(
                         rh_interp_cache,
@@ -205,6 +211,7 @@ def interpolate_to_potential_vorticity(
                 chunks=chunks,
                 variable_name=name,
                 keep_attrs=keep_attrs,
+                tp_cache=tp_cache,
             )
         out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
@@ -502,7 +509,7 @@ def _infer_coriolis_from_grid(
 ) -> xr.DataArray | None:
     """Infer a Coriolis field from the declared Gaussian grid."""
     grid = source_grid if isinstance(source_grid, GaussianGrid) else parse_grid(str(source_grid))
-    lats = gaussian_latitudes(grid.nlat)
+    lats = _gaussian_latitudes_ecmwf_ro(grid.nlat)
     base = reference.isel({hybrid_dim: 0}, drop=True)
     if grid.is_reduced:
         assert grid.pl is not None
@@ -557,10 +564,10 @@ def _interpolate_data_array(
     chunks: dict[str, int] | None,
     variable_name: str,
     keep_attrs: bool,
+    tp_cache: _TargetPressureCache | None = None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native iso-PV pressure kernel."""
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
+    _vertical_native = _get_vertical_native()
 
     kernel = _vertical_native.column_pressure_ppt if str(variable_name or "").lower() in {"t", "temperature"} else _vertical_native.column_pressure_ppq
     return _apply_native_scalar_kernel(
@@ -569,6 +576,7 @@ def _interpolate_data_array(
         chunks=chunks,
         keep_attrs=keep_attrs,
         kernel=kernel,
+        tp_cache=tp_cache,
     )
 
 
@@ -579,10 +587,10 @@ def _interpolate_wind_pair(
     request: PotentialVorticityRequest,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
+    tp_cache: _TargetPressureCache | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native iso-PV PPUV kernel."""
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
+    _vertical_native = _get_vertical_native()
 
     if u.dims != v.dims or u.shape != v.shape:
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
@@ -590,26 +598,45 @@ def _interpolate_wind_pair(
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("potential_vorticity" if dim == hybrid_dim else dim for dim in u.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
-    u_values = np.empty(out_shape, dtype=np.float64)
-    v_values = np.empty(out_shape, dtype=np.float64)
-    for selection in _leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks):
+    selections = list(_leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks))
+    single_chunk = len(selections) == 1
+    u_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
+    v_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
+    for selection in selections:
         u_block = u.isel(selection) if selection else u
         v_block = v.isel(selection) if selection else v
         ps_block = _surface_block(request.surface_pressure, selection)
-        pv_block = request.potential_vorticity.isel(selection) if selection else request.potential_vorticity
-        corio_block = request.coriolis.isel(selection) if selection else request.coriolis
-        target_pressures = _pv_target_pressures(pv_block, request=request, ps_block=ps_block, coriolis_block=corio_block)
+        ps_flat = _flatten_surface_columns(ps_block)
+
+        def _compute_tp(sel=selection, psb=ps_block, psf=ps_flat):
+            pv_block = request.potential_vorticity.isel(sel) if sel else request.potential_vorticity
+            corio_block = request.coriolis.isel(sel) if sel else request.coriolis
+            return _pv_target_pressures(
+                pv_block, request=request, ps_block=psb, coriolis_block=corio_block, ps_flat=psf
+            )
+
+        target_pressures = (
+            tp_cache.get_or_compute(selection, _compute_tp) if tp_cache is not None else _compute_tp()
+        )
         u_native, v_native = _vertical_native.column_pressure_ppuv(
             _flatten_hybrid_columns(u_block, hybrid_dim),
             _flatten_hybrid_columns(v_block, hybrid_dim),
             request.ak,
             request.bk,
-            _flatten_surface_columns(ps_block),
+            ps_flat,
             target_pressures,
         )
-        target = _output_selection(selection, u, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-        u_values[target] = _unflatten_output_columns(u_native, u_block, hybrid_dim, request.levels.size)
-        v_values[target] = _unflatten_output_columns(v_native, v_block, hybrid_dim, request.levels.size)
+        u_unflat = _unflatten_output_columns(u_native, u_block, hybrid_dim, request.levels.size)
+        v_unflat = _unflatten_output_columns(v_native, v_block, hybrid_dim, request.levels.size)
+        if single_chunk:
+            u_values = u_unflat
+            v_values = v_unflat
+        else:
+            assert u_values is not None and v_values is not None
+            target = _output_selection(selection, u, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
+            u_values[target] = u_unflat
+            v_values[target] = v_unflat
+    assert u_values is not None and v_values is not None
     return (
         _wrap_pv_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs),
         _wrap_pv_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs),
@@ -623,27 +650,45 @@ def _apply_native_scalar_kernel(
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     kernel,
+    tp_cache: _TargetPressureCache | None = None,
 ) -> xr.DataArray:
     """Apply a native scalar iso-PV kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("potential_vorticity" if dim == hybrid_dim else dim for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
-    out_values = np.empty(out_shape, dtype=np.float64)
-    for selection in _leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks):
+    selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
+    single_chunk = len(selections) == 1
+    out_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
+    for selection in selections:
         block = obj.isel(selection) if selection else obj
         ps_block = _surface_block(request.surface_pressure, selection)
-        pv_block = request.potential_vorticity.isel(selection) if selection else request.potential_vorticity
-        corio_block = request.coriolis.isel(selection) if selection else request.coriolis
-        target_pressures = _pv_target_pressures(pv_block, request=request, ps_block=ps_block, coriolis_block=corio_block)
+        ps_flat = _flatten_surface_columns(ps_block)
+
+        def _compute_tp(sel=selection, psb=ps_block, psf=ps_flat):
+            pv_block = request.potential_vorticity.isel(sel) if sel else request.potential_vorticity
+            corio_block = request.coriolis.isel(sel) if sel else request.coriolis
+            return _pv_target_pressures(
+                pv_block, request=request, ps_block=psb, coriolis_block=corio_block, ps_flat=psf
+            )
+
+        target_pressures = (
+            tp_cache.get_or_compute(selection, _compute_tp) if tp_cache is not None else _compute_tp()
+        )
         native = kernel(
             _flatten_hybrid_columns(block, hybrid_dim),
             request.ak,
             request.bk,
-            _flatten_surface_columns(ps_block),
+            ps_flat,
             target_pressures,
         )
-        target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-        out_values[target] = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
+        unflat = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
+        if single_chunk:
+            out_values = unflat
+        else:
+            assert out_values is not None
+            target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
+            out_values[target] = unflat
+    assert out_values is not None
     return _wrap_pv_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs)
 
 
@@ -653,15 +698,16 @@ def _pv_target_pressures(
     request: PotentialVorticityRequest,
     ps_block: xr.DataArray,
     coriolis_block: xr.DataArray,
+    ps_flat: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute native target pressures for iso-PV surfaces."""
-    from fullpos import _vertical_native
+    _vertical_native = _get_vertical_native()
 
     return _vertical_native.potential_vorticity_pressures(
         _flatten_hybrid_columns(pv, request.hybrid_dim),
         request.ak,
         request.bk,
-        _flatten_surface_columns(ps_block),
+        ps_flat if ps_flat is not None else _flatten_surface_columns(ps_block),
         _flatten_surface_columns(coriolis_block),
         request.levels,
     )

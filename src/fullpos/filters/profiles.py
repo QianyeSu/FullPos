@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 
@@ -63,13 +65,14 @@ def expand_profile_to_coefficients(profile: np.ndarray) -> np.ndarray:
     if weights.ndim != 1 or weights.size == 0:
         raise ValueError("profile must be a non-empty 1D array")
     ntrunc = weights.size - 1
+    doubled = np.repeat(weights, 2)
     coeff_weights = np.empty((ntrunc + 1) * (ntrunc + 2), dtype=np.float64)
     pos = 0
+    end = 2 * (ntrunc + 1)
     for m in range(ntrunc + 1):
-        for n in range(m, ntrunc + 1):
-            coeff_weights[pos] = weights[n]
-            coeff_weights[pos + 1] = weights[n]
-            pos += 2
+        n_elems = end - 2 * m
+        coeff_weights[pos : pos + n_elems] = doubled[2 * m :]
+        pos += n_elems
     return coeff_weights
 
 
@@ -78,7 +81,7 @@ def infer_ntrunc_from_nspec2(nspec2: int) -> int:
     nspec2 = int(nspec2)
     if nspec2 <= 0:
         raise ValueError("coefficient count must be positive")
-    ntrunc = int((np.sqrt(1 + 4 * nspec2) - 3) / 2)
+    ntrunc = (math.isqrt(1 + 4 * nspec2) - 3) // 2
     if (ntrunc + 1) * (ntrunc + 2) != nspec2:
         raise ValueError("coefficient count is not a triangular spectral layout")
     return ntrunc

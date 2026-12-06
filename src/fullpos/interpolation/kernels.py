@@ -7,30 +7,53 @@ import numpy as np
 from ..grids import (
     GaussianGrid,
     RegularLatLonGrid,
-    gaussian_latitudes,
+    _gaussian_latitudes_ecmwf_ro,
+    _native_pl_i32,
+    _regular_latlon_axes_ro,
+    _regular_longitudes_ro,
     grid_latitudes,
     grid_longitudes,
     parse_grid,
 )
 from ..native import add_native_runtime_dir
 
+_ECTRANS_MOD = None
+_NATIVE_FN_CACHE: dict[str, object] = {}
+
 
 def _load_ectrans():
-    return import_module("fullpos._ectrans")
+    global _ECTRANS_MOD
+    if _ECTRANS_MOD is None:
+        add_native_runtime_dir()
+        _ECTRANS_MOD = import_module("fullpos._ectrans")
+    return _ECTRANS_MOD
 
 
 def _load_native_fn(name: str):
+    cached = _NATIVE_FN_CACHE.get(name)
+    if cached is not None:
+        return cached
     _ectrans = _load_ectrans()
     fn = getattr(_ectrans, name, None)
     if fn is not None:
+        _NATIVE_FN_CACHE[name] = fn
         return fn
     _rs = import_module("fullpos._fullpos_rs")
-    return getattr(_rs, name)
+    fn = getattr(_rs, name)
+    _NATIVE_FN_CACHE[name] = fn
+    return fn
 
 
 def _resolve_value_dtype(values) -> np.dtype:
     arr = np.asarray(values)
     return np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+
+
+def _as_value_array(values) -> tuple[np.ndarray, np.dtype]:
+    raw = np.asarray(values)
+    val_dtype = np.dtype(np.float32) if raw.dtype == np.float32 else np.dtype(np.float64)
+    arr = raw if raw.dtype == val_dtype else raw.astype(val_dtype)
+    return arr, val_dtype
 
 
 def fpint4_kernel(
@@ -635,6 +658,232 @@ def _normalize_regular_coords_and_values(
     return arr, lats, lon0, mask_arr
 
 
+def _prepare_regular_source_meta(
+    src_lats: np.ndarray,
+    src_lons: np.ndarray,
+) -> tuple[bool, bool, bool, np.ndarray, float, np.ndarray, int, int]:
+    """Validate and normalize regular 1D source axes once for reuse across chunks."""
+    lats = np.asarray(src_lats, dtype=np.float64)
+    lons = np.asarray(src_lons, dtype=np.float64)
+    if lats.ndim != 1 or lons.ndim != 1:
+        raise ValueError("source_lats and source_lons must be 1D arrays")
+    if lats.size < 1 or lons.size < 1:
+        raise ValueError("source_lats and source_lons must be non-empty")
+
+    flip_lat = False
+    if lats.size >= 2:
+        diffs = np.diff(lats)
+        if np.all(diffs > 0.0):
+            flip_lat = True
+            lats = lats[::-1].copy()
+        elif not np.all(diffs < 0.0):
+            raise ValueError("source_lats must be strictly monotonic (ascending or descending)")
+
+    flip_lon = False
+    if lons.size >= 2 and lons[1] < lons[0]:
+        flip_lon = True
+        lons = lons[::-1].copy()
+
+    drop_seam = False
+    if lons.size >= 3 and np.isclose(abs(lons[-1] - lons[0]), 360.0, rtol=0.0, atol=1.0e-5):
+        drop_seam = True
+        lons = lons[:-1]
+
+    if lons.size >= 2:
+        expected_step = 360.0 / float(lons.size)
+        lon_diffs = np.diff(lons)
+        if not np.allclose(lon_diffs, expected_step, rtol=1.0e-4, atol=1.0e-4):
+            raise ValueError(
+                "regular horizontal source_lons must be uniformly spaced over 360 degrees"
+            )
+
+    lon0 = float(lons[0])
+    if abs(lon0) <= 1.0e-12:
+        lon0 = 0.0
+    src_lats_rad = np.ascontiguousarray(np.deg2rad(lats), dtype=np.float64)
+    nloen_i32 = np.full(lats.size, lons.size, dtype=np.int32)
+    return flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, int(lats.size), int(lons.size)
+
+
+def _horizontal_masked_regular_kernel_single_prepared(
+    field: np.ndarray,
+    nloen_i32: np.ndarray,
+    src_lats_rad: np.ndarray,
+    flat_tgt_lats_rad: np.ndarray,
+    flat_tgt_lons_rad: np.ndarray,
+    target_shape: tuple[int, ...],
+    *,
+    normalized_method: str,
+    monotonic: bool,
+    kslwide: int,
+    flat_src_mask: np.ndarray | None,
+    flat_tgt_mask: np.ndarray | None,
+    missing_value: float | None,
+    fallback_radius: int,
+    fill_value: float,
+) -> np.ndarray:
+    fn = _load_native_fn("horizontal_masked_regular_kernel")
+    out = fn(
+        field,
+        nloen_i32,
+        src_lats_rad,
+        flat_tgt_lats_rad,
+        flat_tgt_lons_rad,
+        normalized_method,
+        int(bool(monotonic)),
+        int(kslwide),
+        flat_src_mask,
+        flat_tgt_mask,
+        None if missing_value is None else float(missing_value),
+        int(fallback_radius),
+        float(fill_value),
+    )
+    out_arr = out if (isinstance(out, np.ndarray) and out.dtype == field.dtype) else np.asarray(out, dtype=field.dtype)
+    return out_arr.reshape(target_shape)
+
+
+def _horizontal_regular_kernel_single_prepared(
+    field: np.ndarray,
+    nloen_i32: np.ndarray,
+    src_lats_rad: np.ndarray,
+    flat_tgt_lats_rad: np.ndarray,
+    flat_tgt_lons_rad: np.ndarray,
+    target_shape: tuple[int, ...],
+    *,
+    normalized_method: str,
+    monotonic: bool,
+    normalized_polar: str,
+) -> np.ndarray:
+    fn = _load_native_fn("horizontal_regular_kernel")
+    out = fn(
+        field,
+        nloen_i32,
+        src_lats_rad,
+        flat_tgt_lats_rad,
+        flat_tgt_lons_rad,
+        normalized_method,
+        int(bool(monotonic)),
+        normalized_polar,
+    )
+    out_arr = out if (isinstance(out, np.ndarray) and out.dtype == field.dtype) else np.asarray(out, dtype=field.dtype)
+    return out_arr.reshape(target_shape)
+
+
+def _horizontal_halo_kernel_single_prepared(
+    field: np.ndarray,
+    nloen_i32: np.ndarray,
+    src_lats_rad: np.ndarray,
+    flat_tgt_lats_rad: np.ndarray,
+    flat_tgt_lons_rad: np.ndarray,
+    target_shape: tuple[int, ...],
+    *,
+    normalized_method: str,
+    kslwide: int,
+) -> np.ndarray:
+    fn = _load_native_fn("horizontal_halo_kernel")
+    out = fn(
+        field,
+        nloen_i32,
+        src_lats_rad,
+        flat_tgt_lats_rad,
+        flat_tgt_lons_rad,
+        normalized_method,
+        int(kslwide),
+    )
+    out_arr = out if (isinstance(out, np.ndarray) and out.dtype == field.dtype) else np.asarray(out, dtype=field.dtype)
+    return out_arr.reshape(target_shape)
+
+
+def _horizontal_masked_regular_kernel_batch_prepared(
+    fields: np.ndarray,
+    nloen_i32: np.ndarray,
+    src_lats_rad: np.ndarray,
+    flat_tgt_lats_rad: np.ndarray,
+    flat_tgt_lons_rad: np.ndarray,
+    target_shape: tuple[int, ...],
+    *,
+    normalized_method: str,
+    monotonic: bool,
+    kslwide: int,
+    flat_src_mask: np.ndarray | None,
+    flat_tgt_mask: np.ndarray | None,
+    missing_value: float | None,
+    fallback_radius: int,
+    fill_value: float,
+) -> np.ndarray:
+    fn = _load_native_fn("horizontal_masked_regular_kernel_batch")
+    out = fn(
+        fields,
+        nloen_i32,
+        src_lats_rad,
+        flat_tgt_lats_rad,
+        flat_tgt_lons_rad,
+        normalized_method,
+        int(bool(monotonic)),
+        int(kslwide),
+        flat_src_mask,
+        flat_tgt_mask,
+        None if missing_value is None else float(missing_value),
+        int(fallback_radius),
+        float(fill_value),
+    )
+    out_arr = out if (isinstance(out, np.ndarray) and out.dtype == fields.dtype) else np.asarray(out, dtype=fields.dtype)
+    return out_arr.reshape((fields.shape[0],) + target_shape)
+
+
+def _horizontal_regular_kernel_batch_prepared(
+    fields: np.ndarray,
+    nloen_i32: np.ndarray,
+    src_lats_rad: np.ndarray,
+    flat_tgt_lats_rad: np.ndarray,
+    flat_tgt_lons_rad: np.ndarray,
+    target_shape: tuple[int, ...],
+    *,
+    normalized_method: str,
+    monotonic: bool,
+    normalized_polar: str,
+) -> np.ndarray:
+    fn = _load_native_fn("horizontal_regular_kernel_batch_field_major")
+    out = fn(
+        fields,
+        nloen_i32,
+        src_lats_rad,
+        flat_tgt_lats_rad,
+        flat_tgt_lons_rad,
+        normalized_method,
+        int(bool(monotonic)),
+        normalized_polar,
+    )
+    out_arr = out if (isinstance(out, np.ndarray) and out.dtype == fields.dtype) else np.asarray(out, dtype=fields.dtype)
+    return out_arr.reshape((fields.shape[0],) + target_shape)
+
+
+def _horizontal_halo_kernel_batch_prepared(
+    fields: np.ndarray,
+    nloen_i32: np.ndarray,
+    src_lats_rad: np.ndarray,
+    flat_tgt_lats_rad: np.ndarray,
+    flat_tgt_lons_rad: np.ndarray,
+    target_shape: tuple[int, ...],
+    *,
+    normalized_method: str,
+    kslwide: int,
+) -> np.ndarray:
+    fn = _load_native_fn("horizontal_halo_kernel_batch")
+    flat = np.asfortranarray(fields.T, dtype=fields.dtype)
+    out = fn(
+        flat,
+        nloen_i32,
+        src_lats_rad,
+        flat_tgt_lats_rad,
+        flat_tgt_lons_rad,
+        normalized_method,
+        int(kslwide),
+    )
+    out_arr = out if (isinstance(out, np.ndarray) and out.dtype == fields.dtype) else np.asarray(out, dtype=fields.dtype)
+    return out_arr.T.reshape((fields.shape[0],) + target_shape)
+
+
 def _prepare_horizontal_rows_ext(
     values,
     *,
@@ -644,8 +893,7 @@ def _prepare_horizontal_rows_ext(
     source_grid: str | GaussianGrid | RegularLatLonGrid | None,
     source_mask=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray | None]:
-    val_dtype = _resolve_value_dtype(values)
-    arr = np.asarray(values, dtype=val_dtype)
+    arr, val_dtype = _as_value_array(values)
     nloen = _resolve_nloen(source_pl=source_pl, source_grid=source_grid)
     if nloen is None:
         if (source_lats is None or source_lons is None) and source_grid is not None:
@@ -654,10 +902,22 @@ def _prepare_horizontal_rows_ext(
                 if isinstance(source_grid, (GaussianGrid, RegularLatLonGrid))
                 else parse_grid(source_grid)
             )
-            if source_lats is None:
-                source_lats = grid_latitudes(parsed)
-            if source_lons is None:
-                source_lons = grid_longitudes(parsed)
+            if isinstance(parsed, RegularLatLonGrid):
+                g_lats, g_lons = _regular_latlon_axes_ro(parsed)
+                if source_lats is None:
+                    source_lats = g_lats
+                if source_lons is None:
+                    source_lons = g_lons
+            elif isinstance(parsed, GaussianGrid):
+                if source_lats is None:
+                    source_lats = _gaussian_latitudes_ecmwf_ro(parsed.nlat)
+                if source_lons is None:
+                    source_lons = _regular_longitudes_ro(parsed.work_nlon)
+            else:
+                if source_lats is None:
+                    source_lats = grid_latitudes(parsed)
+                if source_lons is None:
+                    source_lons = grid_longitudes(parsed)
         src_lats = np.asarray(source_lats, dtype=np.float64)
         src_lons = np.asarray(source_lons, dtype=np.float64)
         if src_lats.ndim != 1 or src_lons.ndim != 1:
@@ -686,10 +946,15 @@ def _prepare_horizontal_rows_ext(
 
     if arr.ndim != 1:
         raise ValueError("packed reduced values must be a 1D array")
-    if arr.size != int(nloen.sum()):
-        raise ValueError(f"packed field has {arr.size} points, expected {int(nloen.sum())}")
+    expected_pts = (
+        source_grid.size
+        if (source_pl is None and isinstance(source_grid, GaussianGrid))
+        else int(nloen.sum())
+    )
+    if arr.size != expected_pts:
+        raise ValueError(f"packed field has {arr.size} points, expected {expected_pts}")
     src_lats = (
-        gaussian_latitudes(nloen.size)
+        _gaussian_latitudes_ecmwf_ro(nloen.size)
         if source_lats is None
         else np.asarray(source_lats, dtype=np.float64)
     )
@@ -715,8 +980,7 @@ def _prepare_horizontal_row_batch_ext(
     source_grid: str | GaussianGrid | RegularLatLonGrid | None,
     source_mask=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray | None]:
-    val_dtype = _resolve_value_dtype(values)
-    arr = np.asarray(values, dtype=val_dtype)
+    arr, val_dtype = _as_value_array(values)
     nloen = _resolve_nloen(source_pl=source_pl, source_grid=source_grid)
     if nloen is None:
         if (source_lats is None or source_lons is None) and source_grid is not None:
@@ -725,10 +989,22 @@ def _prepare_horizontal_row_batch_ext(
                 if isinstance(source_grid, (GaussianGrid, RegularLatLonGrid))
                 else parse_grid(source_grid)
             )
-            if source_lats is None:
-                source_lats = grid_latitudes(parsed)
-            if source_lons is None:
-                source_lons = grid_longitudes(parsed)
+            if isinstance(parsed, RegularLatLonGrid):
+                g_lats, g_lons = _regular_latlon_axes_ro(parsed)
+                if source_lats is None:
+                    source_lats = g_lats
+                if source_lons is None:
+                    source_lons = g_lons
+            elif isinstance(parsed, GaussianGrid):
+                if source_lats is None:
+                    source_lats = _gaussian_latitudes_ecmwf_ro(parsed.nlat)
+                if source_lons is None:
+                    source_lons = _regular_longitudes_ro(parsed.work_nlon)
+            else:
+                if source_lats is None:
+                    source_lats = grid_latitudes(parsed)
+                if source_lons is None:
+                    source_lons = grid_longitudes(parsed)
         src_lats = np.asarray(source_lats, dtype=np.float64)
         src_lons = np.asarray(source_lons, dtype=np.float64)
         if src_lats.ndim != 1 or src_lons.ndim != 1:
@@ -761,10 +1037,15 @@ def _prepare_horizontal_row_batch_ext(
         arr = arr.reshape(1, -1)
     if arr.ndim != 2:
         raise ValueError("packed reduced batch values must have shape (nfields, nsrc_points)")
-    if arr.shape[1] != int(nloen.sum()):
-        raise ValueError(f"packed batch has {arr.shape[1]} points per field, expected {int(nloen.sum())}")
+    expected_pts = (
+        source_grid.size
+        if (source_pl is None and isinstance(source_grid, GaussianGrid))
+        else int(nloen.sum())
+    )
+    if arr.shape[1] != expected_pts:
+        raise ValueError(f"packed batch has {arr.shape[1]} points per field, expected {expected_pts}")
     src_lats = (
-        gaussian_latitudes(nloen.size)
+        _gaussian_latitudes_ecmwf_ro(nloen.size)
         if source_lats is None
         else np.asarray(source_lats, dtype=np.float64)
     )
@@ -843,18 +1124,18 @@ def _resolve_nloen(
     )
     if grid.pl is None:
         return None
-    return np.asarray(grid.pl, dtype=np.int32)
+    return _native_pl_i32(grid)
 
 
 def _default_pwxy(kfproma: int, pwxy, dtype: np.dtype = np.dtype(np.float64)) -> np.ndarray:
     if pwxy is None:
-        return np.asfortranarray(np.zeros((kfproma, 12), dtype=dtype))
+        return np.zeros((kfproma, 12), dtype=dtype, order="F")
     return np.asfortranarray(pwxy, dtype=dtype)
 
 
 def _default_int_array(values, size: int, fill: int) -> np.ndarray:
     if values is None:
-        return np.asfortranarray(np.full(size, fill, dtype=np.int32))
+        return np.full(size, fill, dtype=np.int32)
     return np.asfortranarray(values, dtype=np.int32)
 
 

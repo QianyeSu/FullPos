@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..errors import FullposBackendError
-from ..grids import GaussianGrid, gaussian_latitudes, parse_grid, regular_longitudes
+from ..grids import (
+    GaussianGrid,
+    _native_pl_i32,
+    _packed_latitudes_ro,
+    _packed_longitudes_ro,
+    gaussian_latitudes,
+    parse_grid,
+    regular_longitudes,
+)
 from ..interpolation import DEFAULT_CHUNK_SIZE
 from ..metadata import (
     append_history,
@@ -24,19 +33,27 @@ if TYPE_CHECKING:
     import xarray as xr
 
 
+_NATIVE_FILTER_BACKEND = None
+
+
 def _import_native_filter_backend():
     """Return the native Pure-Rust module exposing fused `FPFILTER` kernels."""
+    global _NATIVE_FILTER_BACKEND
+    if _NATIVE_FILTER_BACKEND is not None:
+        return _NATIVE_FILTER_BACKEND
     add_native_runtime_dir()
     try:
         from .. import _ectrans
 
         if hasattr(_ectrans, "spectral_filter_fused"):
+            _NATIVE_FILTER_BACKEND = _ectrans
             return _ectrans
     except Exception:
         pass
     try:
         from .. import _fullpos_rs
 
+        _NATIVE_FILTER_BACKEND = _fullpos_rs
         return _fullpos_rs
     except Exception as exc:
         raise FullposBackendError(
@@ -51,9 +68,7 @@ def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
 
 
 def _native_pl(grid: GaussianGrid) -> np.ndarray:
-    if grid.pl is None:
-        return np.full(grid.nlat, grid.work_nlon, dtype=np.int32)
-    return np.asarray(grid.pl, dtype=np.int32)
+    return _native_pl_i32(grid)
 
 
 def _horizontal_shape(grid: GaussianGrid) -> tuple[int, ...]:
@@ -79,6 +94,22 @@ def _normalize_missing_policy(missing_policy: str) -> str:
     return policy
 
 
+def _has_nonfinite(arr: np.ndarray) -> bool:
+    if arr.size == 0 or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_:
+        return False
+    if arr.flags.c_contiguous or arr.flags.f_contiguous:
+        flat = arr.ravel(order="K")
+        n = flat.size
+        tile = 65536
+        for start in range(0, n, tile):
+            if not bool(np.isfinite(flat[start : start + tile]).all()):
+                return True
+        return False
+    if np.issubdtype(arr.dtype, np.floating):
+        return not (math.isfinite(float(arr.min())) and math.isfinite(float(arr.max())))
+    return not bool(np.isfinite(arr).all())
+
+
 def _validate_grid_batch(
     values: np.ndarray,
     grid: GaussianGrid,
@@ -93,15 +124,13 @@ def _validate_grid_batch(
     if arr.shape[1] != grid.size:
         raise ValueError(f"batch fields have {arr.shape[1]} points, expected {grid.size}")
     policy = _normalize_missing_policy(missing_policy)
-    if policy == "error":
-        finite = np.isfinite(arr)
-        if not bool(finite.all()):
-            missing_count = int(arr.size - finite.sum())
-            raise ValueError(
-                "spectral filtering requires finite input; "
-                f"found {missing_count} non-finite value(s) out of {arr.size}. "
-                "Pass missing_policy='ignore' only to preserve NaN-propagating behavior."
-            )
+    if policy == "error" and _has_nonfinite(arr):
+        missing_count = int(arr.size - np.isfinite(arr).sum())
+        raise ValueError(
+            "spectral filtering requires finite input; "
+            f"found {missing_count} non-finite value(s) out of {arr.size}. "
+            "Pass missing_policy='ignore' only to preserve NaN-propagating behavior."
+        )
 
 
 def _chunk_slices(nfield: int, chunk_size: int | None):
@@ -231,8 +260,9 @@ def _fused_diagonal_chunks(
     else:
         weights_c = None
 
-    chunks = []
-    for start, stop in _chunk_slices(arr.shape[0], chunk_size):
+    slices = list(_chunk_slices(arr.shape[0], chunk_size))
+    if len(slices) == 1:
+        start, stop = slices[0]
         chunk_in = np.ascontiguousarray(arr[start:stop], dtype=work_dtype)
         chunk_w = weights_c[start:stop] if per_field_weights else weights_c
         try:
@@ -241,10 +271,20 @@ def _fused_diagonal_chunks(
             raise FullposBackendError(
                 "native FULLPOS/ECTRANS backend failed during fused spectral filtering"
             ) from exc
-        chunks.append(np.asarray(out_chunk, dtype=work_dtype))
-    if len(chunks) == 1:
-        return chunks[0]
-    return np.concatenate(chunks, axis=0)
+        return np.asarray(out_chunk, dtype=work_dtype)
+
+    out = np.empty((arr.shape[0], arr.shape[1]), dtype=work_dtype)
+    for start, stop in slices:
+        chunk_in = np.ascontiguousarray(arr[start:stop], dtype=work_dtype)
+        chunk_w = weights_c[start:stop] if per_field_weights else weights_c
+        try:
+            out_chunk = backend.spectral_filter_fused(chunk_in, pl, int(ntrunc), chunk_w)
+        except Exception as exc:
+            raise FullposBackendError(
+                "native FULLPOS/ECTRANS backend failed during fused spectral filtering"
+            ) from exc
+        out[start:stop] = np.asarray(out_chunk, dtype=work_dtype)
+    return out
 
 
 def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
@@ -264,14 +304,11 @@ def _leading_coords(obj: xr.DataArray, leading_dims: list[str]) -> dict:
 
 
 def _packed_latitudes(grid: GaussianGrid) -> np.ndarray:
-    assert grid.pl is not None
-    lats = gaussian_latitudes(grid.nlat)
-    return np.repeat(lats, np.asarray(grid.pl, dtype=np.int64))
+    return _packed_latitudes_ro(grid).copy()
 
 
 def _packed_longitudes(grid: GaussianGrid) -> np.ndarray:
-    assert grid.pl is not None
-    return np.concatenate([regular_longitudes(int(row_nlon)) for row_nlon in grid.pl])
+    return _packed_longitudes_ro(grid).copy()
 
 
 def _filter_data_array_fused(
@@ -294,7 +331,8 @@ def _filter_data_array_fused(
         horizontal_dims = ("latitude", "longitude")
         leading_dims = [dim for dim in obj.dims if dim not in {"latitude", "longitude"}]
 
-    transposed = obj.transpose(*leading_dims, *horizontal_dims)
+    target_dims = (*leading_dims, *horizontal_dims)
+    transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
     flat = np.asarray(transposed.values).reshape((-1, grid.size))
     batched = _fused_diagonal_chunks(
@@ -602,7 +640,8 @@ def level_specific_spectral_filter(
             raise ValueError("level_axis must not overlap horizontal dimensions")
 
         other_dims = [d for d in values.dims if d != level_dim and d not in horizontal_dims]
-        transposed = values.transpose(*other_dims, level_dim, *horizontal_dims)
+        target_dims = (*other_dims, level_dim, *horizontal_dims)
+        transposed = values if values.dims == target_dims else values.transpose(*target_dims)
         lvl_pos = len(other_dims)
         horiz_axis: int | tuple[int, ...] = (
             -1 if resolved_grid.is_reduced else (-2, -1)
@@ -630,7 +669,9 @@ def level_specific_spectral_filter(
             coords=transposed.coords,
             name=values.name,
             attrs=dict(values.attrs) if keep_attrs else {},
-        ).transpose(*values.dims)
+        )
+        if out_da.dims != values.dims:
+            out_da = out_da.transpose(*values.dims)
         out_da.attrs = append_history(
             out_da.attrs,
             format_regrid_history(
@@ -985,16 +1026,16 @@ def apply_stretched_filter(
                 f"stretched filter is T{mat_nsmax}, but coefficients are T{inferred_nsmax}"
             )
 
-        moved = np.moveaxis(arr, coeff_axis, -1)
+        moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
         leading_shape = moved.shape[:-1]
         work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
-        flat = np.ascontiguousarray(moved.reshape((-1, nspec2)), dtype=work_dtype)
+        flat = np.ascontiguousarray(moved, dtype=work_dtype).reshape((-1, nspec2))
         out_flat = np.asarray(
             backend.apply_stretched_filter_spectral(flat, int(mat_nsmax), packed),
             dtype=work_dtype,
         )
         reshaped = out_flat.reshape(leading_shape + (nspec2,))
-        return np.moveaxis(reshaped, -1, coeff_axis)
+        return reshaped if coeff_axis == arr.ndim - 1 else np.moveaxis(reshaped, -1, coeff_axis)
 
     # Fused grid-space application (`grid -> F^(m) -> grid`).
     source_grid = _ensure_grid(grid)
@@ -1006,7 +1047,10 @@ def apply_stretched_filter(
     _validate_grid_batch(flat, source_grid, missing_policy=missing_policy)
     work_dtype = np.float32 if flat.dtype == np.float32 else np.float64
 
-    chunks = []
+    slices = list(_chunk_slices(flat.shape[0], chunk_size))
+    single_chunk = len(slices) == 1
+    out_flat = None if single_chunk else np.empty((flat.shape[0], flat.shape[1]), dtype=work_dtype)
+
     if filter_matrix is not None:
         if isinstance(filter_matrix, StretchedSpectralFilter):
             packed = filter_matrix.packed_matrix
@@ -1017,12 +1061,17 @@ def apply_stretched_filter(
         else:
             raise TypeError("filter_matrix must be a StretchedSpectralFilter or dict")
         resolved_nsmax = _default_ntrunc(source_grid, mat_nsmax)
-        for start, stop in _chunk_slices(flat.shape[0], chunk_size):
+        for start, stop in slices:
             chunk_in = np.ascontiguousarray(flat[start:stop], dtype=work_dtype)
-            out_chunk = backend.apply_stretched_filter_grid(
-                chunk_in, pl, int(resolved_nsmax), packed
+            out_chunk = np.asarray(
+                backend.apply_stretched_filter_grid(chunk_in, pl, int(resolved_nsmax), packed),
+                dtype=work_dtype,
             )
-            chunks.append(np.asarray(out_chunk, dtype=work_dtype))
+            if single_chunk:
+                out_flat = out_chunk
+            else:
+                assert out_flat is not None
+                out_flat[start:stop] = out_chunk
     else:
         if rstret is None:
             raise ValueError("filter_matrix or rstret must be provided")
@@ -1036,25 +1085,32 @@ def apply_stretched_filter(
         profile_c = (
             None if profile_arg is None else np.ascontiguousarray(profile_arg, dtype=np.float64)
         )
-        for start, stop in _chunk_slices(flat.shape[0], chunk_size):
+        for start, stop in slices:
             chunk_in = np.ascontiguousarray(flat[start:stop], dtype=work_dtype)
-            out_chunk = backend.stretched_filter_fused(
-                chunk_in,
-                pl,
-                int(resolved_nsmax),
-                float(rstret),
-                profile=profile_c,
-                filter_kind=kind_str,
-                cutoff=None if cutoff is None else int(cutoff),
-                selectivity=float(selectivity),
-                low_pass_exponent=float(low_pass_exponent),
-                gaussian_exponent=float(gaussian_exponent),
-                kfpcmax=None if kfpcmax is None else int(kfpcmax),
-                max_deviation=None if max_deviation is None else float(max_deviation),
+            out_chunk = np.asarray(
+                backend.stretched_filter_fused(
+                    chunk_in,
+                    pl,
+                    int(resolved_nsmax),
+                    float(rstret),
+                    profile=profile_c,
+                    filter_kind=kind_str,
+                    cutoff=None if cutoff is None else int(cutoff),
+                    selectivity=float(selectivity),
+                    low_pass_exponent=float(low_pass_exponent),
+                    gaussian_exponent=float(gaussian_exponent),
+                    kfpcmax=None if kfpcmax is None else int(kfpcmax),
+                    max_deviation=None if max_deviation is None else float(max_deviation),
+                ),
+                dtype=work_dtype,
             )
-            chunks.append(np.asarray(out_chunk, dtype=work_dtype))
+            if single_chunk:
+                out_flat = out_chunk
+            else:
+                assert out_flat is not None
+                out_flat[start:stop] = out_chunk
 
-    out_flat = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    assert out_flat is not None
     result = out_flat.reshape(leading_shape + expected_shape)
     if inv_perm is not None:
         result = np.transpose(result, inv_perm)

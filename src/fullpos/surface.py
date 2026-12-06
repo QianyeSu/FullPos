@@ -8,11 +8,15 @@ from ._xarray_compat import import_xarray, is_dataarray, is_dataset
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
-    gaussian_latitudes,
+    _gaussian_latitudes_ecmwf_ro,
+    _native_pl_i32,
+    _packed_latitudes_ro,
+    _packed_longitudes_ro,
+    _regular_latlon_axes_ro,
+    _regular_longitudes_ro,
     grid_latitudes,
     grid_longitudes,
     parse_grid,
-    regular_longitudes,
 )
 from .metadata import (
     append_history,
@@ -122,9 +126,14 @@ def masked_regrid_data_array(
         if "latitude" not in obj.dims or "longitude" not in obj.dims:
             raise ValueError("regular input must have latitude and longitude dims")
 
-    transposed = obj.transpose(*leading_dims, *horizontal_dims)
+    target_dims = (*leading_dims, *horizontal_dims)
+    transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
-    flat = np.asarray(transposed.values).reshape((-1, src_grid.size))
+    raw_vals = np.asarray(transposed.values)
+    if not raw_vals.flags.c_contiguous:
+        val_dtype = np.float32 if raw_vals.dtype == np.float32 else np.float64
+        raw_vals = np.ascontiguousarray(raw_vals, dtype=val_dtype)
+    flat = raw_vals.reshape((-1, src_grid.size))
 
     flat_src_mask = None
     if source_mask is not None:
@@ -206,79 +215,148 @@ def masked_regrid_chunks(
     if arr.shape[0] == 0:
         raise ValueError("cannot regrid an empty field batch")
 
-    val_dtype = np.float32 if arr.dtype == np.float32 else np.float64
-    source_lats = grid_latitudes(src_grid)
-    source_lons = None if src_grid.is_reduced else grid_longitudes(src_grid)
-    source_pl = np.asarray(src_grid.pl, dtype=np.int32) if src_grid.is_reduced else None
+    val_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    from .interpolation.kernels import (
+        _horizontal_masked_regular_kernel_batch_prepared,
+        _normalize_any_method,
+        _prepare_regular_source_meta,
+    )
 
+    normalized_method = _normalize_any_method(method)
+    normalized_raw = str(method).lower().replace("-", "_")
+    monotonic = bool(
+        shape_preserving
+        or normalized_raw in {"fpint12_monotonic", "monotonic", "monotonic12", "quadratic12_monotonic"}
+    )
+    if monotonic and normalized_method != "quadratic12":
+        raise ValueError("monotonic=True is only supported with method='quadratic12'")
+    kslwide = int(average_radius)
+
+    if src_grid.is_reduced:
+        nloen_i32 = _native_pl_i32(src_grid)
+        src_lats_rad = np.ascontiguousarray(
+            np.deg2rad(_gaussian_latitudes_ecmwf_ro(src_grid.nlat)), dtype=np.float64
+        )
+        flip_lat = flip_lon = drop_seam = False
+        lon0 = 0.0
+        nsrc_n = src_grid.size
+    else:
+        if isinstance(src_grid, RegularLatLonGrid):
+            src_lats_deg, src_lons_deg = _regular_latlon_axes_ro(src_grid)
+        else:
+            src_lats_deg = _gaussian_latitudes_ecmwf_ro(src_grid.nlat)
+            src_lons_deg = _regular_longitudes_ro(src_grid.work_nlon)
+        flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nlat_n, nlon_n = (
+            _prepare_regular_source_meta(src_lats_deg, src_lons_deg)
+        )
+        nsrc_n = nlat_n * nlon_n
+
+    nextafter_lon = normalized_method in {"nearest", "average"}
     if tgt_grid.is_reduced:
-        tgt_lats = _packed_latitudes(tgt_grid)
-        tgt_lons = _packed_longitudes(tgt_grid)
+        tgt_lats_deg = _packed_latitudes_ro(tgt_grid)
+        tgt_lons_deg = _packed_longitudes_ro(tgt_grid)
+        eff_tgt_lons = np.mod(tgt_lons_deg - lon0, 360.0) if lon0 != 0.0 else tgt_lons_deg
+        if nextafter_lon:
+            eff_tgt_lons = np.nextafter(eff_tgt_lons, np.inf)
+        flat_tgt_lats_rad = np.ascontiguousarray(np.deg2rad(tgt_lats_deg), dtype=np.float64)
+        flat_tgt_lons_rad = np.ascontiguousarray(np.deg2rad(eff_tgt_lons), dtype=np.float64)
         tgt_shape = (tgt_grid.size,)
     else:
-        tlat_1d = grid_latitudes(tgt_grid)
-        tlon_1d = grid_longitudes(tgt_grid)
-        tgt_lats, tgt_lons = np.meshgrid(tlat_1d, tlon_1d, indexing="ij")
+        if isinstance(tgt_grid, RegularLatLonGrid):
+            tlat_1d, tlon_1d = _regular_latlon_axes_ro(tgt_grid)
+        else:
+            tlat_1d = _gaussian_latitudes_ecmwf_ro(tgt_grid.nlat)
+            tlon_1d = _regular_longitudes_ro(tgt_grid.work_nlon)
+        eff_tlon_1d = np.mod(tlon_1d - lon0, 360.0) if lon0 != 0.0 else tlon_1d
+        if nextafter_lon:
+            eff_tlon_1d = np.nextafter(eff_tlon_1d, np.inf)
+        flat_tgt_lats_rad = np.repeat(np.deg2rad(tlat_1d), tlon_1d.size)
+        flat_tgt_lons_rad = np.tile(np.deg2rad(eff_tlon_1d), tlat_1d.size)
         tgt_shape = (tgt_grid.nlat, tgt_grid.work_nlon)
 
-    tgt_mask_arr = None
+    flat_tgt_mask = None
     if target_mask is not None:
         raw_tm = target_mask.values if is_dataarray(target_mask) else target_mask
         tgt_mask_arr = np.asarray(raw_tm, dtype=bool).reshape(tgt_shape)
-
-    normalized = str(method).lower().replace("-", "_")
-    monotonic = bool(
-        shape_preserving
-        or normalized in {"fpint12_monotonic", "monotonic", "monotonic12", "quadratic12_monotonic"}
-    )
-    kslwide = int(average_radius)
+        flat_tgt_mask = np.ascontiguousarray(tgt_mask_arr.reshape(-1), dtype=bool)
 
     src_mask_arr = None if source_mask is None else np.asarray(source_mask, dtype=bool)
     per_field_mask = src_mask_arr is not None and src_mask_arr.ndim == 2
-
-    from .interpolation.kernels import horizontal_masked_regular_kernel_batch
-
-    chunks = []
-    for start, stop in _chunk_slices(arr.shape[0], chunk_size):
-        block = np.ascontiguousarray(arr[start:stop], dtype=val_dtype)
-        if src_grid.is_reduced:
-            block_in = block
-            block_mask = (
-                None
-                if src_mask_arr is None
-                else (src_mask_arr[start:stop] if per_field_mask else src_mask_arr)
-            )
+    flat_static_mask = None
+    if src_mask_arr is not None and not per_field_mask:
+        if not src_grid.is_reduced and (flip_lat or flip_lon or drop_seam):
+            m = src_mask_arr.reshape((src_grid.nlat, src_grid.work_nlon))
+            if flip_lat:
+                m = m[::-1, :]
+            if flip_lon:
+                m = m[:, ::-1]
+            if drop_seam:
+                m = m[:, :-1]
+            flat_static_mask = np.ascontiguousarray(m, dtype=bool).reshape(-1)
         else:
-            block_in = block.reshape((stop - start, src_grid.nlat, src_grid.work_nlon))
-            if src_mask_arr is None:
-                block_mask = None
-            elif per_field_mask:
-                block_mask = src_mask_arr[start:stop].reshape(
-                    (stop - start, src_grid.nlat, src_grid.work_nlon)
-                )
-            else:
-                block_mask = src_mask_arr.reshape((src_grid.nlat, src_grid.work_nlon))
+            flat_static_mask = np.ascontiguousarray(src_mask_arr, dtype=bool).reshape(-1)
 
-        chunk_out = horizontal_masked_regular_kernel_batch(
+    slices = list(_chunk_slices(arr.shape[0], chunk_size))
+    single_chunk = len(slices) == 1
+    out_all = None if single_chunk else np.empty((arr.shape[0],) + tgt_shape, dtype=val_dtype)
+    for start, stop in slices:
+        chunk_view = arr[start:stop]
+        if not src_grid.is_reduced and (flip_lat or flip_lon or drop_seam):
+            reg = chunk_view.reshape((stop - start, src_grid.nlat, src_grid.work_nlon))
+            if flip_lat:
+                reg = reg[:, ::-1, :]
+            if flip_lon:
+                reg = reg[:, :, ::-1]
+            if drop_seam:
+                reg = reg[:, :, :-1]
+            block_in = np.ascontiguousarray(reg, dtype=val_dtype).reshape((stop - start, nsrc_n))
+            if per_field_mask:
+                assert src_mask_arr is not None
+                mreg = src_mask_arr[start:stop].reshape((stop - start, src_grid.nlat, src_grid.work_nlon))
+                if flip_lat:
+                    mreg = mreg[:, ::-1, :]
+                if flip_lon:
+                    mreg = mreg[:, :, ::-1]
+                if drop_seam:
+                    mreg = mreg[:, :, :-1]
+                block_mask = np.ascontiguousarray(mreg, dtype=bool).reshape((stop - start, nsrc_n))
+            else:
+                block_mask = flat_static_mask
+        else:
+            block_in = (
+                chunk_view
+                if (chunk_view.dtype == val_dtype and chunk_view.flags.c_contiguous)
+                else np.ascontiguousarray(chunk_view, dtype=val_dtype)
+            )
+            if per_field_mask:
+                assert src_mask_arr is not None
+                block_mask = np.ascontiguousarray(src_mask_arr[start:stop], dtype=bool)
+            else:
+                block_mask = flat_static_mask
+
+        chunk_out = _horizontal_masked_regular_kernel_batch_prepared(
             block_in,
-            source_lats=source_lats,
-            source_lons=source_lons,
-            source_pl=source_pl,
-            target_lats=tgt_lats,
-            target_lons=tgt_lons,
-            method=method,
+            nloen_i32,
+            src_lats_rad,
+            flat_tgt_lats_rad,
+            flat_tgt_lons_rad,
+            tgt_shape,
+            normalized_method=normalized_method,
             monotonic=monotonic,
             kslwide=kslwide,
-            source_mask=block_mask,
-            target_mask=tgt_mask_arr,
+            flat_src_mask=block_mask,
+            flat_tgt_mask=flat_tgt_mask,
             missing_value=missing_value,
             fallback_radius=int(fallback_radius),
+            fill_value=float("nan"),
         )
-        chunks.append(chunk_out)
+        if single_chunk:
+            return chunk_out
+        assert out_all is not None
+        out_all[start:stop] = chunk_out
 
-    if len(chunks) == 1:
-        return chunks[0]
-    return np.concatenate(chunks, axis=0)
+    assert out_all is not None
+    return out_all
 
 
 def _chunk_slices(nfield: int, chunk_size: int | None):
@@ -324,10 +402,12 @@ def _move_horizontal_to_end(
     if actual_shape != expected_shape:
         raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
     leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-    moved = np.transpose(arr, leading_axes + axes)
+    perm = leading_axes + axes
+    if perm == tuple(range(arr.ndim)):
+        leading_shape = arr.shape[: arr.ndim - horizontal_ndim]
+        return arr, leading_shape, None
+    moved = np.transpose(arr, perm)
     leading_shape = moved.shape[: arr.ndim - horizontal_ndim]
-    if axes == tuple(range(arr.ndim - horizontal_ndim, arr.ndim)):
-        return moved, leading_shape, None
     return moved, leading_shape, axes
 
 
@@ -374,23 +454,20 @@ def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
 
 
 def _leading_coords(obj: xr.DataArray, leading_dims: list[str]) -> dict:
-    coords = {}
-    for name, coord in obj.coords.items():
-        if set(coord.dims).issubset(set(leading_dims)):
-            coords[name] = coord
-    return coords
+    leading_set = set(leading_dims)
+    return {
+        name: coord
+        for name, coord in obj.coords.items()
+        if set(coord.dims).issubset(leading_set)
+    }
 
 
 def _packed_latitudes(grid: GaussianGrid) -> np.ndarray:
-    assert grid.pl is not None
-    lats = gaussian_latitudes(grid.nlat)
-    return np.repeat(lats, np.asarray(grid.pl, dtype=np.int64))
+    return _packed_latitudes_ro(grid).copy()
 
 
 def _packed_longitudes(grid: GaussianGrid) -> np.ndarray:
-    assert grid.pl is not None
-    rows = [regular_longitudes(int(row_nlon)) for row_nlon in grid.pl]
-    return np.concatenate(rows)
+    return _packed_longitudes_ro(grid).copy()
 
 
 def _output_attrs(
@@ -675,7 +752,8 @@ def modify_precipitation_field(
             if not hdims:
                 raise ValueError(f"could not locate packed dimension of size {npts} in {values.dims}")
             leading_dims = [d for d in values.dims if d not in hdims]
-            transposed = values.transpose(*leading_dims, *hdims)
+            target_dims = (*leading_dims, *hdims)
+            transposed = values if values.dims == target_dims else values.transpose(*target_dims)
             lead_shape = transposed.shape[: len(leading_dims)]
             raw = np.asarray(transposed.values)
             work_dtype = np.float32 if raw.dtype == np.float32 else np.float64
@@ -692,7 +770,8 @@ def modify_precipitation_field(
             else:
                 raise ValueError("regular modify_precipitation_field requires at least 2D input")
             leading_dims = [d for d in values.dims if d not in hdims]
-            transposed = values.transpose(*leading_dims, *hdims)
+            target_dims = (*leading_dims, *hdims)
+            transposed = values if values.dims == target_dims else values.transpose(*target_dims)
             lead_shape = transposed.shape[: len(leading_dims)]
             nlat, nlon = transposed.shape[-2], transposed.shape[-1]
             raw = np.asarray(transposed.values)
@@ -709,7 +788,7 @@ def modify_precipitation_field(
             name=values.name,
             attrs=dict(values.attrs) if keep_attrs else {},
         )
-        return out_da.transpose(*values.dims)
+        return out_da if out_da.dims == values.dims else out_da.transpose(*values.dims)
 
     # NumPy array path
     pl_arr = None
@@ -739,7 +818,12 @@ def modify_precipitation_field(
     if axis is not None:
         axes = tuple(int(a) + arr.ndim if int(a) < 0 else int(a) for a in axis)
         lead_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-        moved = np.transpose(arr, lead_axes + axes)
+        perm = lead_axes + axes
+        if perm == tuple(range(arr.ndim)):
+            moved = arr
+            axes = None
+        else:
+            moved = np.transpose(arr, perm)
     else:
         moved = arr
         axes = None

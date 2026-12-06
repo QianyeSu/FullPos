@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .errors import FullposBackendError
-from .grids import GaussianGrid, parse_grid
+from .grids import GaussianGrid, _native_pl_i32, parse_grid
 from .native import add_native_runtime_dir, native_runtime_info
 
 
 _NATIVE_FAILURE = None
 _NATIVE_LAST_OK = False
+_NATIVE_BACKEND = None
+_HELMHOLTZ_BACKEND = None
 
 
 def spectral_regrid_values(
@@ -44,15 +48,15 @@ def spectral_regrid_batch(
     """Regrid a ``(nfield, npoints)`` batch using the native ECTRANS backend."""
     ntrunc = _default_ntrunc(source_grid, target_grid, ntrunc)
     _validate_batch(values, source_grid, missing_policy=missing_policy)
-    add_native_runtime_dir()
     _ectrans = _import_native_backend()
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
     arr = np.asarray(values)
     work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+    arr_c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
     try:
         out = _ectrans.regrid(
-            np.ascontiguousarray(arr, dtype=work_dtype),
+            arr_c,
             _native_pl(source_grid),
             _native_pl(target_grid),
             int(ntrunc),
@@ -88,19 +92,61 @@ def spectral_regrid_chunks(
     if arr.shape[0] == 0:
         raise ValueError("cannot regrid an empty field batch")
 
-    chunks = []
-    for start, stop in _chunk_slices(arr.shape[0], chunk_size):
-        native = spectral_regrid_batch(
-            np.ascontiguousarray(arr[start:stop]),
-            source_grid=source_grid,
-            target_grid=target_grid,
-            ntrunc=ntrunc,
-            missing_policy=missing_policy,
+    resolved_ntrunc = _default_ntrunc(source_grid, target_grid, ntrunc)
+    _validate_batch(arr, source_grid, missing_policy=missing_policy)
+    _ectrans = _import_native_backend()
+    src_pl = _native_pl(source_grid)
+    tgt_pl = _native_pl(target_grid)
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    slices = list(_chunk_slices(arr.shape[0], chunk_size))
+    if len(slices) == 1:
+        start, stop = slices[0]
+        chunk = arr[start:stop]
+        chunk_c = (
+            chunk
+            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
+            else np.ascontiguousarray(chunk, dtype=work_dtype)
         )
-        if native.ndim > 2:
-            native = native.reshape((native.shape[0], -1))
-        chunks.append(native)
-    return np.concatenate(chunks, axis=0)
+        try:
+            native = _ectrans.regrid(chunk_c, src_pl, tgt_pl, int(resolved_ntrunc))
+        except Exception as exc:
+            _NATIVE_FAILURE = exc
+            _NATIVE_LAST_OK = False
+            raise FullposBackendError(
+                "native FULLPOS/ECTRANS backend failed during spectral regridding"
+            ) from exc
+        _NATIVE_FAILURE = None
+        _NATIVE_LAST_OK = True
+        out_arr = np.asarray(native, dtype=np.float32)
+        if out_arr.ndim > 2:
+            out_arr = out_arr.reshape((out_arr.shape[0], -1))
+        return out_arr
+
+    out = np.empty((arr.shape[0], target_grid.size), dtype=np.float32)
+    for start, stop in slices:
+        chunk = arr[start:stop]
+        chunk_c = (
+            chunk
+            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
+            else np.ascontiguousarray(chunk, dtype=work_dtype)
+        )
+        try:
+            native = _ectrans.regrid(chunk_c, src_pl, tgt_pl, int(resolved_ntrunc))
+        except Exception as exc:
+            _NATIVE_FAILURE = exc
+            _NATIVE_LAST_OK = False
+            raise FullposBackendError(
+                "native FULLPOS/ECTRANS backend failed during spectral regridding"
+            ) from exc
+        _NATIVE_FAILURE = None
+        _NATIVE_LAST_OK = True
+        out_chunk = np.asarray(native, dtype=np.float32)
+        if out_chunk.ndim > 2:
+            out_chunk = out_chunk.reshape((out_chunk.shape[0], -1))
+        out[start:stop] = out_chunk
+    return out
 
 
 def spectral_fit(
@@ -123,6 +169,9 @@ def spectral_fit(
     arr = np.asarray(values)
     expected_shape = _horizontal_shape(source_grid)
     moved, leading_shape = _move_horizontal_to_end(arr, expected_shape, axis)
+    if not moved.flags.c_contiguous:
+        work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+        moved = np.ascontiguousarray(moved, dtype=work_dtype)
     flat = moved.reshape((-1, source_grid.size))
     coeffs = spectral_fit_chunks(
         flat,
@@ -156,10 +205,13 @@ def spectral_synthesis(
         coeff_axis += arr.ndim
     if coeff_axis < 0 or coeff_axis >= arr.ndim:
         raise ValueError("axis is out of bounds")
-    moved = np.moveaxis(arr, coeff_axis, -1)
+    moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
     leading_shape = moved.shape[:-1]
     coeff_count = moved.shape[-1]
     ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
+    if not moved.flags.c_contiguous:
+        work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+        moved = np.ascontiguousarray(moved, dtype=work_dtype)
     flat = moved.reshape((-1, coeff_count))
     values = spectral_synthesis_chunks(
         flat,
@@ -218,15 +270,15 @@ def spectral_fit_batch(
     source_grid = _ensure_grid(grid)
     ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
     _validate_batch(values, source_grid, missing_policy=missing_policy)
-    add_native_runtime_dir()
     _ectrans = _import_native_backend()
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
     arr = np.asarray(values)
     work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+    arr_c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
     try:
         out = _ectrans.fit(
-            np.ascontiguousarray(arr, dtype=work_dtype),
+            arr_c,
             _native_pl(source_grid),
             int(ntrunc),
         )
@@ -256,14 +308,14 @@ def spectral_synthesis_batch(
     if arr.shape[0] == 0:
         raise ValueError("cannot synthesize an empty field batch")
     ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, arr.shape[1])
-    add_native_runtime_dir()
     _ectrans = _import_native_backend()
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
     work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+    arr_c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
     try:
         out = _ectrans.synthesis(
-            np.ascontiguousarray(arr, dtype=work_dtype),
+            arr_c,
             _native_pl(target_grid),
             int(ntrunc),
         )
@@ -309,17 +361,18 @@ def spectral_wind_synthesis(
         raise ValueError("cannot synthesize an empty vorticity/divergence batch")
 
     ntrunc = _default_coefficient_ntrunc(ntrunc, vor.shape[1])
-    add_native_runtime_dir()
     _ectrans = _import_native_backend()
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
     work_dtype = (
         np.float32 if (vor.dtype == np.float32 and div.dtype == np.float32) else np.float64
     )
+    vor_c = vor if (vor.dtype == work_dtype and vor.flags.c_contiguous) else np.ascontiguousarray(vor, dtype=work_dtype)
+    div_c = div if (div.dtype == work_dtype and div.flags.c_contiguous) else np.ascontiguousarray(div, dtype=work_dtype)
     try:
         out = _ectrans.vordiv_synthesis(
-            np.ascontiguousarray(vor, dtype=work_dtype),
-            np.ascontiguousarray(div, dtype=work_dtype),
+            vor_c,
+            div_c,
             _native_pl(target_grid),
             int(ntrunc),
         )
@@ -358,17 +411,54 @@ def spectral_fit_chunks(
     if arr.shape[0] == 0:
         raise ValueError("cannot fit an empty field batch")
 
-    chunks = []
-    for start, stop in _chunk_slices(arr.shape[0], chunk_size):
-        chunks.append(
-            spectral_fit_batch(
-                np.ascontiguousarray(arr[start:stop]),
-                grid=source_grid,
-                ntrunc=ntrunc,
-                missing_policy=missing_policy,
-            )
+    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+    _validate_batch(arr, source_grid, missing_policy=missing_policy)
+    _ectrans = _import_native_backend()
+    pl = _native_pl(source_grid)
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    slices = list(_chunk_slices(arr.shape[0], chunk_size))
+    if len(slices) == 1:
+        start, stop = slices[0]
+        chunk = arr[start:stop]
+        chunk_c = (
+            chunk
+            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
+            else np.ascontiguousarray(chunk, dtype=work_dtype)
         )
-    return np.concatenate(chunks, axis=0)
+        try:
+            out_chunk = _ectrans.fit(chunk_c, pl, int(resolved_ntrunc))
+        except Exception as exc:
+            _NATIVE_FAILURE = exc
+            _NATIVE_LAST_OK = False
+            raise FullposBackendError(
+                "native FULLPOS/ECTRANS backend failed during spectral fitting"
+            ) from exc
+        _NATIVE_FAILURE = None
+        _NATIVE_LAST_OK = True
+        return np.asarray(out_chunk, dtype=work_dtype)
+
+    out = np.empty((arr.shape[0], _nspec2_from_ntrunc(resolved_ntrunc)), dtype=work_dtype)
+    for start, stop in slices:
+        chunk = arr[start:stop]
+        chunk_c = (
+            chunk
+            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
+            else np.ascontiguousarray(chunk, dtype=work_dtype)
+        )
+        try:
+            out_chunk = _ectrans.fit(chunk_c, pl, int(resolved_ntrunc))
+        except Exception as exc:
+            _NATIVE_FAILURE = exc
+            _NATIVE_LAST_OK = False
+            raise FullposBackendError(
+                "native FULLPOS/ECTRANS backend failed during spectral fitting"
+            ) from exc
+        _NATIVE_FAILURE = None
+        _NATIVE_LAST_OK = True
+        out[start:stop] = np.asarray(out_chunk, dtype=work_dtype)
+    return out
 
 
 def spectral_synthesis_chunks(
@@ -386,17 +476,59 @@ def spectral_synthesis_chunks(
     if arr.shape[0] == 0:
         raise ValueError("cannot synthesize an empty coefficient batch")
 
-    chunks = []
-    for start, stop in _chunk_slices(arr.shape[0], chunk_size):
-        native = spectral_synthesis_batch(
-            np.ascontiguousarray(arr[start:stop]),
-            grid=target_grid,
-            ntrunc=ntrunc,
+    resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, arr.shape[1])
+    _ectrans = _import_native_backend()
+    pl = _native_pl(target_grid)
+    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    slices = list(_chunk_slices(arr.shape[0], chunk_size))
+    if len(slices) == 1:
+        start, stop = slices[0]
+        chunk = arr[start:stop]
+        chunk_c = (
+            chunk
+            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
+            else np.ascontiguousarray(chunk, dtype=work_dtype)
         )
-        if native.ndim > 2:
-            native = native.reshape((native.shape[0], -1))
-        chunks.append(native)
-    return np.concatenate(chunks, axis=0)
+        try:
+            native = _ectrans.synthesis(chunk_c, pl, int(resolved_ntrunc))
+        except Exception as exc:
+            _NATIVE_FAILURE = exc
+            _NATIVE_LAST_OK = False
+            raise FullposBackendError(
+                "native FULLPOS/ECTRANS backend failed during spectral synthesis"
+            ) from exc
+        _NATIVE_FAILURE = None
+        _NATIVE_LAST_OK = True
+        out_arr = np.asarray(native, dtype=work_dtype)
+        if out_arr.ndim > 2:
+            out_arr = out_arr.reshape((out_arr.shape[0], -1))
+        return out_arr
+
+    out = np.empty((arr.shape[0], target_grid.size), dtype=work_dtype)
+    for start, stop in slices:
+        chunk = arr[start:stop]
+        chunk_c = (
+            chunk
+            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
+            else np.ascontiguousarray(chunk, dtype=work_dtype)
+        )
+        try:
+            native = _ectrans.synthesis(chunk_c, pl, int(resolved_ntrunc))
+        except Exception as exc:
+            _NATIVE_FAILURE = exc
+            _NATIVE_LAST_OK = False
+            raise FullposBackendError(
+                "native FULLPOS/ECTRANS backend failed during spectral synthesis"
+            ) from exc
+        _NATIVE_FAILURE = None
+        _NATIVE_LAST_OK = True
+        out_chunk = np.asarray(native, dtype=work_dtype)
+        if out_chunk.ndim > 2:
+            out_chunk = out_chunk.reshape((out_chunk.shape[0], -1))
+        out[start:stop] = out_chunk
+    return out
 
 
 def native_backend_status() -> dict:
@@ -442,7 +574,10 @@ def native_backend_status() -> dict:
 
 
 def _import_native_backend():
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    global _NATIVE_BACKEND, _NATIVE_FAILURE, _NATIVE_LAST_OK
+    if _NATIVE_BACKEND is not None:
+        return _NATIVE_BACKEND
+    add_native_runtime_dir()
     try:
         from . import _ectrans
     except Exception as exc:
@@ -451,7 +586,24 @@ def _import_native_backend():
         raise FullposBackendError(
             "native FULLPOS/ECTRANS backend is required but could not be imported"
         ) from exc
+    _NATIVE_BACKEND = _ectrans
     return _ectrans
+
+
+def _has_nonfinite(arr: np.ndarray) -> bool:
+    if arr.size == 0 or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_:
+        return False
+    if arr.flags.c_contiguous or arr.flags.f_contiguous:
+        flat = arr.ravel(order="K")
+        n = flat.size
+        tile = 65536
+        for start in range(0, n, tile):
+            if not bool(np.isfinite(flat[start : start + tile]).all()):
+                return True
+        return False
+    if np.issubdtype(arr.dtype, np.floating):
+        return not (math.isfinite(float(arr.min())) and math.isfinite(float(arr.max())))
+    return not bool(np.isfinite(arr).all())
 
 
 def _validate_batch(
@@ -467,17 +619,15 @@ def _validate_batch(
     if arr.shape[1] != expected:
         raise ValueError(f"batch fields have {arr.shape[1]} points, expected {expected}")
     policy = _normalize_missing_policy(missing_policy)
-    if policy == "error":
-        finite = np.isfinite(arr)
-        if not bool(finite.all()):
-            missing_count = int(arr.size - finite.sum())
-            raise ValueError(
-                "spectral regridding requires finite input; "
-                f"found {missing_count} non-finite value(s) out of {arr.size}. "
-                "Fields with GRIB bitmap or missing values, for example SST over land, "
-                "need masked surface interpolation instead of global spectral interpolation. "
-                "Pass missing_policy='ignore' only to preserve NaN-propagating behavior."
-            )
+    if policy == "error" and _has_nonfinite(arr):
+        missing_count = int(arr.size - np.isfinite(arr).sum())
+        raise ValueError(
+            "spectral regridding requires finite input; "
+            f"found {missing_count} non-finite value(s) out of {arr.size}. "
+            "Fields with GRIB bitmap or missing values, for example SST over land, "
+            "need masked surface interpolation instead of global spectral interpolation. "
+            "Pass missing_policy='ignore' only to preserve NaN-propagating behavior."
+        )
 
 
 def _normalize_missing_policy(missing_policy: str) -> str:
@@ -499,9 +649,7 @@ def _chunk_slices(nfield: int, chunk_size: int | None):
 
 
 def _native_pl(grid: GaussianGrid) -> np.ndarray:
-    if grid.pl is None:
-        return np.full(grid.nlat, grid.work_nlon, dtype=np.int32)
-    return np.asarray(grid.pl, dtype=np.int32)
+    return _native_pl_i32(grid)
 
 
 def _to_native_global(values: np.ndarray, grid: GaussianGrid) -> np.ndarray:
@@ -559,7 +707,8 @@ def _move_horizontal_to_end(
     if actual_shape != expected_shape:
         raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
     leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-    moved = np.transpose(arr, leading_axes + axes)
+    perm = leading_axes + axes
+    moved = arr if perm == tuple(range(arr.ndim)) else np.transpose(arr, perm)
     leading_shape = moved.shape[: arr.ndim - horizontal_ndim]
     return moved, leading_shape
 
@@ -606,10 +755,11 @@ def _default_coefficient_ntrunc(ntrunc: int | None, coeff_count: int) -> int:
 
 
 def _infer_ntrunc_from_nspec2(coeff_count: int) -> int:
-    if coeff_count <= 0:
+    count = int(coeff_count)
+    if count <= 0:
         raise ValueError("coefficient count must be positive")
-    root = int((np.sqrt(1 + 4 * coeff_count) - 3) / 2)
-    if _nspec2_from_ntrunc(root) != coeff_count:
+    root = (math.isqrt(1 + 4 * count) - 3) // 2
+    if _nspec2_from_ntrunc(root) != count:
         raise ValueError("ntrunc is required when coefficient count is not triangular")
     return root
 
@@ -633,17 +783,22 @@ def _default_ntrunc(
 
 def _import_helmholtz_backend():
     """Return the native Pure-Rust module exposing Phase 4B Helmholtz/`FPUV2KP`/`SPECNORM` kernels."""
+    global _HELMHOLTZ_BACKEND
+    if _HELMHOLTZ_BACKEND is not None:
+        return _HELMHOLTZ_BACKEND
     add_native_runtime_dir()
     try:
         from . import _ectrans
 
         if hasattr(_ectrans, "helmholtz_decomposition"):
+            _HELMHOLTZ_BACKEND = _ectrans
             return _ectrans
     except Exception:
         pass
     try:
         from . import _fullpos_rs
 
+        _HELMHOLTZ_BACKEND = _fullpos_rs
         return _fullpos_rs
     except Exception as exc:
         raise FullposBackendError(
@@ -715,17 +870,21 @@ def _prepare_wind_pair(
     expected_shape = _horizontal_shape(grid)
     u_moved, leading_shape, inv_perm = _move_horizontal_with_inverse(u_arr, expected_shape, axis)
     v_moved, _, _ = _move_horizontal_with_inverse(v_arr, expected_shape, axis)
+    work_dtype = (
+        np.dtype(np.float32)
+        if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    if not u_moved.flags.c_contiguous:
+        u_moved = np.ascontiguousarray(u_moved, dtype=work_dtype)
+    if not v_moved.flags.c_contiguous:
+        v_moved = np.ascontiguousarray(v_moved, dtype=work_dtype)
     u_flat = u_moved.reshape((-1, grid.size))
     v_flat = v_moved.reshape((-1, grid.size))
     if u_flat.shape[0] == 0:
         raise ValueError("cannot process an empty wind batch")
     _validate_batch(u_flat, grid, missing_policy=missing_policy)
     _validate_batch(v_flat, grid, missing_policy=missing_policy)
-    work_dtype = (
-        np.dtype(np.float32)
-        if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
-        else np.dtype(np.float64)
-    )
     return u_flat, v_flat, leading_shape, inv_perm, work_dtype
 
 
@@ -770,11 +929,21 @@ def spectral_vordiv(
     pl = _native_pl(source_grid)
     backend = _import_helmholtz_backend()
 
-    vor_chunks = []
-    div_chunks = []
-    for start, stop in _chunk_slices(u_flat.shape[0], chunk_size):
-        u_c = np.ascontiguousarray(u_flat[start:stop], dtype=work_dtype)
-        v_c = np.ascontiguousarray(v_flat[start:stop], dtype=work_dtype)
+    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
+    if len(slices) == 1:
+        start, stop = slices[0]
+        u_slice = u_flat[start:stop]
+        v_slice = v_flat[start:stop]
+        u_c = (
+            u_slice
+            if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+            else np.ascontiguousarray(u_slice, dtype=work_dtype)
+        )
+        v_c = (
+            v_slice
+            if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+            else np.ascontiguousarray(v_slice, dtype=work_dtype)
+        )
         vor_c, div_c = backend.uv_to_vordiv(
             u_c,
             v_c,
@@ -783,11 +952,36 @@ def spectral_vordiv(
             gm=gm_arg,
             rstret=None if rstret is None else float(rstret),
         )
-        vor_chunks.append(np.asarray(vor_c, dtype=work_dtype))
-        div_chunks.append(np.asarray(div_c, dtype=work_dtype))
+        vor_all = np.asarray(vor_c, dtype=work_dtype)
+        div_all = np.asarray(div_c, dtype=work_dtype)
+    else:
+        nspec2 = _nspec2_from_ntrunc(resolved_ntrunc)
+        vor_all = np.empty((u_flat.shape[0], nspec2), dtype=work_dtype)
+        div_all = np.empty((u_flat.shape[0], nspec2), dtype=work_dtype)
+        for start, stop in slices:
+            u_slice = u_flat[start:stop]
+            v_slice = v_flat[start:stop]
+            u_c = (
+                u_slice
+                if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+                else np.ascontiguousarray(u_slice, dtype=work_dtype)
+            )
+            v_c = (
+                v_slice
+                if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+                else np.ascontiguousarray(v_slice, dtype=work_dtype)
+            )
+            vor_c, div_c = backend.uv_to_vordiv(
+                u_c,
+                v_c,
+                pl,
+                int(resolved_ntrunc),
+                gm=gm_arg,
+                rstret=None if rstret is None else float(rstret),
+            )
+            vor_all[start:stop] = np.asarray(vor_c, dtype=work_dtype)
+            div_all[start:stop] = np.asarray(div_c, dtype=work_dtype)
 
-    vor_all = vor_chunks[0] if len(vor_chunks) == 1 else np.concatenate(vor_chunks, axis=0)
-    div_all = div_chunks[0] if len(div_chunks) == 1 else np.concatenate(div_chunks, axis=0)
     out_shape = leading_shape + (vor_all.shape[-1],)
     return vor_all.reshape(out_shape), div_all.reshape(out_shape)
 
@@ -830,16 +1024,47 @@ def spectral_streamfunction_velocity_potential(
             if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32)
             else np.dtype(np.float64)
         )
-        vor_moved = np.moveaxis(vor_arr, coeff_axis, -1)
-        div_moved = np.moveaxis(div_arr, coeff_axis, -1)
+        if coeff_axis == vor_arr.ndim - 1 and vor_arr.ndim <= 2:
+            vor_c = (
+                vor_arr
+                if (vor_arr.dtype == work_dtype and vor_arr.flags.c_contiguous)
+                else np.ascontiguousarray(vor_arr, dtype=work_dtype)
+            )
+            div_c = (
+                div_arr
+                if (div_arr.dtype == work_dtype and div_arr.flags.c_contiguous)
+                else np.ascontiguousarray(div_arr, dtype=work_dtype)
+            )
+            psi_out, chi_out = backend.fpuv2kp_spectral(vor_c, div_c, int(resolved_ntrunc))
+            if psi_out.dtype != work_dtype:
+                psi_out = np.asarray(psi_out, dtype=work_dtype)
+            if chi_out.dtype != work_dtype:
+                chi_out = np.asarray(chi_out, dtype=work_dtype)
+            return psi_out, chi_out
+
+        vor_moved = vor_arr if coeff_axis == vor_arr.ndim - 1 else np.moveaxis(vor_arr, coeff_axis, -1)
+        div_moved = div_arr if coeff_axis == div_arr.ndim - 1 else np.moveaxis(div_arr, coeff_axis, -1)
         leading_shape = vor_moved.shape[:-1]
-        psi_flat, chi_flat = backend.fpuv2kp_spectral(
-            np.ascontiguousarray(vor_moved.reshape((-1, nspec2)), dtype=work_dtype),
-            np.ascontiguousarray(div_moved.reshape((-1, nspec2)), dtype=work_dtype),
-            int(resolved_ntrunc),
-        )
-        psi_out = np.asarray(psi_flat, dtype=work_dtype).reshape(leading_shape + (nspec2,))
-        chi_out = np.asarray(chi_flat, dtype=work_dtype).reshape(leading_shape + (nspec2,))
+        vor_c = (
+            vor_moved
+            if (vor_moved.dtype == work_dtype and vor_moved.flags.c_contiguous)
+            else np.ascontiguousarray(vor_moved, dtype=work_dtype)
+        ).reshape((-1, nspec2))
+        div_c = (
+            div_moved
+            if (div_moved.dtype == work_dtype and div_moved.flags.c_contiguous)
+            else np.ascontiguousarray(div_moved, dtype=work_dtype)
+        ).reshape((-1, nspec2))
+        psi_flat, chi_flat = backend.fpuv2kp_spectral(vor_c, div_c, int(resolved_ntrunc))
+        out_shape = leading_shape + (nspec2,)
+        psi_out = (
+            psi_flat if psi_flat.dtype == work_dtype else np.asarray(psi_flat, dtype=work_dtype)
+        ).reshape(out_shape)
+        chi_out = (
+            chi_flat if chi_flat.dtype == work_dtype else np.asarray(chi_flat, dtype=work_dtype)
+        ).reshape(out_shape)
+        if coeff_axis == vor_arr.ndim - 1:
+            return psi_out, chi_out
         return np.moveaxis(psi_out, -1, coeff_axis), np.moveaxis(chi_out, -1, coeff_axis)
 
     source_grid = _ensure_grid(grid)
@@ -851,11 +1076,21 @@ def spectral_streamfunction_velocity_potential(
     pl = _native_pl(source_grid)
     expected_shape = _horizontal_shape(source_grid)
 
-    psi_chunks = []
-    chi_chunks = []
-    for start, stop in _chunk_slices(u_flat.shape[0], chunk_size):
-        u_c = np.ascontiguousarray(u_flat[start:stop], dtype=work_dtype)
-        v_c = np.ascontiguousarray(v_flat[start:stop], dtype=work_dtype)
+    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
+    if len(slices) == 1:
+        start, stop = slices[0]
+        u_slice = u_flat[start:stop]
+        v_slice = v_flat[start:stop]
+        u_c = (
+            u_slice
+            if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+            else np.ascontiguousarray(u_slice, dtype=work_dtype)
+        )
+        v_c = (
+            v_slice
+            if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+            else np.ascontiguousarray(v_slice, dtype=work_dtype)
+        )
         psi_c, chi_c = backend.streamfunction_velocity_potential(
             u_c,
             v_c,
@@ -864,11 +1099,35 @@ def spectral_streamfunction_velocity_potential(
             gm=gm_arg,
             rstret=None if rstret is None else float(rstret),
         )
-        psi_chunks.append(np.asarray(psi_c, dtype=work_dtype))
-        chi_chunks.append(np.asarray(chi_c, dtype=work_dtype))
+        psi_all = np.asarray(psi_c, dtype=work_dtype)
+        chi_all = np.asarray(chi_c, dtype=work_dtype)
+    else:
+        psi_all = np.empty((u_flat.shape[0], source_grid.size), dtype=work_dtype)
+        chi_all = np.empty((u_flat.shape[0], source_grid.size), dtype=work_dtype)
+        for start, stop in slices:
+            u_slice = u_flat[start:stop]
+            v_slice = v_flat[start:stop]
+            u_c = (
+                u_slice
+                if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+                else np.ascontiguousarray(u_slice, dtype=work_dtype)
+            )
+            v_c = (
+                v_slice
+                if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+                else np.ascontiguousarray(v_slice, dtype=work_dtype)
+            )
+            psi_c, chi_c = backend.streamfunction_velocity_potential(
+                u_c,
+                v_c,
+                pl,
+                int(resolved_ntrunc),
+                gm=gm_arg,
+                rstret=None if rstret is None else float(rstret),
+            )
+            psi_all[start:stop] = np.asarray(psi_c, dtype=work_dtype)
+            chi_all[start:stop] = np.asarray(chi_c, dtype=work_dtype)
 
-    psi_all = psi_chunks[0] if len(psi_chunks) == 1 else np.concatenate(psi_chunks, axis=0)
-    chi_all = chi_chunks[0] if len(chi_chunks) == 1 else np.concatenate(chi_chunks, axis=0)
     psi_res = psi_all.reshape(leading_shape + expected_shape)
     chi_res = chi_all.reshape(leading_shape + expected_shape)
     if inv_perm is not None:
@@ -910,10 +1169,22 @@ def helmholtz_decomposition(
     expected_shape = _horizontal_shape(source_grid)
     backend = _import_helmholtz_backend()
 
-    accum: dict[str, list[np.ndarray]] = {}
-    for start, stop in _chunk_slices(u_flat.shape[0], chunk_size):
-        u_c = np.ascontiguousarray(u_flat[start:stop], dtype=work_dtype)
-        v_c = np.ascontiguousarray(v_flat[start:stop], dtype=work_dtype)
+    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
+    single_chunk = len(slices) == 1
+    merged_bufs: dict[str, np.ndarray] = {}
+    for start, stop in slices:
+        u_slice = u_flat[start:stop]
+        v_slice = v_flat[start:stop]
+        u_c = (
+            u_slice
+            if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+            else np.ascontiguousarray(u_slice, dtype=work_dtype)
+        )
+        v_c = (
+            v_slice
+            if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+            else np.ascontiguousarray(v_slice, dtype=work_dtype)
+        )
         raw = backend.helmholtz_decomposition(
             u_c,
             v_c,
@@ -925,13 +1196,22 @@ def helmholtz_decomposition(
             gm=gm_arg,
             rstret=None if rstret is None else float(rstret),
         )
-        for key, arr_c in raw.items():
-            accum.setdefault(key, []).append(np.asarray(arr_c, dtype=work_dtype))
+        if single_chunk:
+            for key, arr_c in raw.items():
+                merged_bufs[key] = np.asarray(arr_c, dtype=work_dtype)
+        else:
+            for key, arr_c in raw.items():
+                arr_typed = np.asarray(arr_c, dtype=work_dtype)
+                buf = merged_bufs.get(key)
+                if buf is None:
+                    buf = np.empty((u_flat.shape[0],) + arr_typed.shape[1:], dtype=work_dtype)
+                    merged_bufs[key] = buf
+                buf[start:stop] = arr_typed
 
     out: dict[str, np.ndarray] = {}
-    for key, parts in accum.items():
-        merged = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
-        reshaped = merged.reshape(leading_shape + expected_shape)
+    target_shape = leading_shape + expected_shape
+    for key, merged in merged_bufs.items():
+        reshaped = merged.reshape(target_shape)
         if inv_perm is not None:
             reshaped = np.transpose(reshaped, inv_perm)
         out[key] = reshaped
@@ -981,10 +1261,22 @@ def fpuv2kp(
     expected_shape = _horizontal_shape(source_grid)
     backend = _import_helmholtz_backend()
 
-    accum: dict[str, list[np.ndarray]] = {}
-    for start, stop in _chunk_slices(u_flat.shape[0], chunk_size):
-        u_c = np.ascontiguousarray(u_flat[start:stop], dtype=work_dtype)
-        v_c = np.ascontiguousarray(v_flat[start:stop], dtype=work_dtype)
+    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
+    single_chunk = len(slices) == 1
+    merged_bufs: dict[str, np.ndarray] = {}
+    for start, stop in slices:
+        u_slice = u_flat[start:stop]
+        v_slice = v_flat[start:stop]
+        u_c = (
+            u_slice
+            if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+            else np.ascontiguousarray(u_slice, dtype=work_dtype)
+        )
+        v_c = (
+            v_slice
+            if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+            else np.ascontiguousarray(v_slice, dtype=work_dtype)
+        )
         raw = backend.fpuv2kp_grid(
             u_c,
             v_c,
@@ -995,13 +1287,22 @@ def fpuv2kp(
             gm=gm_arg,
             rstret=None if rstret is None else float(rstret),
         )
-        for key, arr_c in raw.items():
-            accum.setdefault(key, []).append(np.asarray(arr_c, dtype=work_dtype))
+        if single_chunk:
+            for key, arr_c in raw.items():
+                merged_bufs[key] = np.asarray(arr_c, dtype=work_dtype)
+        else:
+            for key, arr_c in raw.items():
+                arr_typed = np.asarray(arr_c, dtype=work_dtype)
+                buf = merged_bufs.get(key)
+                if buf is None:
+                    buf = np.empty((u_flat.shape[0],) + arr_typed.shape[1:], dtype=work_dtype)
+                    merged_bufs[key] = buf
+                buf[start:stop] = arr_typed
 
     out: dict[str, np.ndarray] = {}
-    for key, parts in accum.items():
-        merged = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
-        reshaped = merged.reshape(leading_shape + expected_shape)
+    target_shape = leading_shape + expected_shape
+    for key, merged in merged_bufs.items():
+        reshaped = merged.reshape(target_shape)
         if inv_perm is not None:
             reshaped = np.transpose(reshaped, inv_perm)
         out[key] = reshaped
@@ -1034,13 +1335,18 @@ def spectral_norms(
     metric_arg = None if metric is None else np.ascontiguousarray(metric, dtype=np.float64)
     backend = _import_helmholtz_backend()
 
-    moved = np.moveaxis(arr, coeff_axis, -1)
+    moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
     leading_shape = moved.shape[:-1]
     work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
 
     if arr.ndim == 1:
+        moved_c = (
+            moved
+            if (moved.dtype == work_dtype and moved.flags.c_contiguous)
+            else np.ascontiguousarray(moved, dtype=work_dtype)
+        )
         raw = backend.spectral_norms(
-            np.ascontiguousarray(moved, dtype=work_dtype),
+            moved_c,
             int(resolved_ntrunc),
             metric=metric_arg,
             zero_below_eps=bool(zero_below_eps),
@@ -1053,7 +1359,11 @@ def spectral_norms(
             "energy_by_m": np.asarray(raw["energy_by_m"], dtype=np.float64),
         }
 
-    flat = np.ascontiguousarray(moved.reshape((-1, nspec2)), dtype=work_dtype)
+    flat = (
+        moved
+        if (moved.dtype == work_dtype and moved.flags.c_contiguous)
+        else np.ascontiguousarray(moved, dtype=work_dtype)
+    ).reshape((-1, nspec2))
     raw = backend.spectral_norms(
         flat,
         int(resolved_ntrunc),

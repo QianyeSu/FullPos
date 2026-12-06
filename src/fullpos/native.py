@@ -90,13 +90,21 @@ def external_runtime_library_status() -> dict[str, str | None]:
     return status
 
 
+_ADDED_RUNTIME_DIRS: set[str] = set()
+_DLL_DIR_HANDLES: list[object] = []
+
+
 def add_native_runtime_dir() -> None:
     """Add the native runtime directory to Windows DLL search paths when needed."""
     if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
         return
     directory = native_runtime_dir()
+    key = str(directory)
+    if key in _ADDED_RUNTIME_DIRS:
+        return
     if directory.exists():
-        os.add_dll_directory(str(directory))
+        _DLL_DIR_HANDLES.append(os.add_dll_directory(key))
+        _ADDED_RUNTIME_DIRS.add(key)
 
 
 def native_runtime_info() -> dict:
