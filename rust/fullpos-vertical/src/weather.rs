@@ -1,0 +1,3253 @@
+//! Pure-Rust ECMWF OpenIFS CY49R1 weather diagnostic kernels:
+//! - [`diagnose_freezing_level_hybrid`], [`diagnose_freezing_level_pressure`]:
+//!   `FPZ0` 0°C isotherm / freezing level height (`m`) and pressure (`Pa`) with
+//!   `"highest"`, `"lowest"`, and `"surface_zero"` multi-inversion modes.
+//! - [`diagnose_wind_gust`]: `FPGUST` / `FG10` operational 10 m turbulent + stability +
+//!   Bechtold–Bidlot deep-convective downdraft wind gust (`max_gust >= |u10|`).
+//! - [`diagnose_precipitation_type_hybrid`], [`diagnose_precipitation_type_pressure`]:
+//!   `PTYPE` thermodynamic / wet-bulb column classification into WMO code-table 4.201
+//!   (`0=dry`, `1=rain`, `3=freezing_rain`, `5=snow`, `6=wet_snow`, `7=sleet`, `8=ice_pellets`).
+//! - [`diagnose_cloud_base_hybrid`], [`diagnose_cloud_base_pressure`]:
+//!   3D cloud-fraction base (`>= 0.01`) and BKN ceiling (`> 0.5` / 4 octas) heights
+//!   with optional LCL thermodynamic fallback.
+//!
+//! All column kernels execute in 256-column cache-resident tiles
+//! (`VERTICAL_TILE_COLS = 256`), reuse per-worker thread-local scratch via Rayon
+//! `try_for_each_init` (zero per-tile or full-grid scratch allocations), support
+//! native `f32`/`f64`, and handle arbitrary `(n_outer, nlev, n_inner)` strided layouts.
+
+use fullpos_core::constants::{
+    RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6,
+    RDTDZ7, RDTDZ8, RDTDZ9, RETV, RG, RGAMD, RGAMW, RHYDR0, RKAPPA, RPMEPO, RPMES2, RPMESO, RPSTPO,
+    RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA, RTSUR, RTT,
+    RTTROP, RV, TOPPRES, VP00,
+};
+use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
+
+use crate::diagnostics::{folh, foqs};
+use crate::fast_math::{fast_exp_f64, fast_ln_f64};
+use crate::hydrostatic::{gprcp_point, should_parallelize, validate_hybrid_ab, HybridTopPrefix};
+use crate::ocean::{StridedLayout, SurfaceLayout};
+use crate::targets::VERTICAL_TILE_COLS;
+
+/// L2-resident horizontal sub-tile width inside each 256-column Rayon chunk.
+/// Keeps `SUB_TILE_COLS * 137 * 8 B ~= 70 KiB` cleanly inside 256 KiB L2 cache.
+const SUB_TILE_COLS: usize = 64;
+
+/// Multi-inversion crossing mode for OpenIFS `FPZ0` freezing-level diagnosis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezingCrossingMode {
+    /// Highest (top-most) freezing crossing in the column (OpenIFS default).
+    Highest,
+    /// Lowest (bottom-most) freezing crossing above the surface.
+    Lowest,
+    /// Return surface elevation/pressure immediately whenever lowest level <= `target_temp`,
+    /// otherwise return the lowest crossing upward from the surface.
+    SurfaceZero,
+}
+
+/// Handling of columns that are sub-freezing everywhere (`max(T) < target_temp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubfreezingMode {
+    /// Return `NaN` when the column has no crossing and is sub-freezing everywhere.
+    Nan,
+    /// Clamp to surface elevation and surface pressure (`0 m AGL`).
+    Surface,
+}
+
+/// Output buffers for OpenIFS `FPZ0` freezing-level diagnosis.
+#[derive(Debug, Clone)]
+pub struct FreezingLevelResult<T> {
+    /// Freezing-level height above sea level [m] (`z_sfc + height_above_orography`).
+    pub height: Vec<T>,
+    /// Freezing-level height above surface/orography [m].
+    pub height_above_orography: Vec<T>,
+    /// Freezing-level pressure [Pa].
+    pub pressure: Vec<T>,
+}
+
+/// Output buffers for cloud base and BKN ceiling diagnosis.
+#[derive(Debug, Clone)]
+pub struct CloudBaseResult<T> {
+    /// Cloud base height above sea level [m] (`NaN` where clear sky unless LCL fallback).
+    pub cloud_base: Vec<T>,
+    /// Broken-sky (BKN, > 4 octas) ceiling height above sea level [m] (`NaN` where absent).
+    pub ceiling: Vec<T>,
+    /// Cloud base height above surface/orography [m].
+    pub cloud_base_above_orography: Vec<T>,
+    /// Broken-sky ceiling height above surface/orography [m].
+    pub ceiling_above_orography: Vec<T>,
+    /// Cloud base pressure [Pa] when pressure levels or hybrid coordinates are supplied.
+    pub cloud_base_pressure: Option<Vec<T>>,
+    /// Broken-sky ceiling pressure [Pa] when pressure levels or hybrid coordinates are supplied.
+    pub ceiling_pressure: Option<Vec<T>>,
+}
+
+// ===========================================================================
+// Strided / Surface Layout & Fast Math Helpers
+// ===========================================================================
+
+fn validate_strided<T: FullposFloat>(
+    layout: &StridedLayout<'_, T>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    name: &str,
+) -> Result<()> {
+    let expected = match layout {
+        StridedLayout::Uniform1D(_) => nlev,
+        StridedLayout::Spatial2D(_) => nlev * n_inner,
+        StridedLayout::Full3D(_) => n_outer * nlev * n_inner,
+    };
+    let actual = match layout {
+        StridedLayout::Uniform1D(s) | StridedLayout::Spatial2D(s) | StridedLayout::Full3D(s) => {
+            s.len()
+        }
+    };
+    if actual != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{name} length {expected}"),
+            actual.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_surface<T: FullposFloat>(
+    layout: &SurfaceLayout<'_, T>,
+    n_outer: usize,
+    n_inner: usize,
+    name: &str,
+) -> Result<()> {
+    let expected = match layout {
+        SurfaceLayout::Spatial1D(_) => n_inner,
+        SurfaceLayout::Full2D(_) => n_outer * n_inner,
+    };
+    let actual = match layout {
+        SurfaceLayout::Spatial1D(s) | SurfaceLayout::Full2D(s) => s.len(),
+    };
+    if actual != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{name} length {expected}"),
+            actual.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn get_surface_f64<T: FullposFloat>(
+    layout: &SurfaceLayout<'_, T>,
+    outer: usize,
+    col: usize,
+    n_inner: usize,
+) -> f64 {
+    match layout {
+        SurfaceLayout::Spatial1D(s) => s[col].to_f64(),
+        SurfaceLayout::Full2D(s) => s[outer * n_inner + col].to_f64(),
+    }
+}
+
+/// Gather a tile of `tile_len` columns from `(n_outer, nlev, n_inner)` strided memory
+/// into column-major L2-resident tile buffer `dst[local_j * nlev + k]`.
+#[inline]
+fn gather_strided_tile<T: FullposFloat>(
+    layout: &StridedLayout<'_, T>,
+    outer: usize,
+    col_start: usize,
+    tile_len: usize,
+    nlev: usize,
+    n_inner: usize,
+    dst: &mut [f64],
+) {
+    match *layout {
+        StridedLayout::Uniform1D(s) => {
+            for local_j in 0..tile_len {
+                let row = &mut dst[local_j * nlev..(local_j + 1) * nlev];
+                for k in 0..nlev {
+                    row[k] = s[k].to_f64();
+                }
+            }
+        }
+        StridedLayout::Spatial2D(s) => {
+            if n_inner == 1 {
+                for k in 0..nlev {
+                    dst[k] = s[k].to_f64();
+                }
+            } else {
+                for k in 0..nlev {
+                    let src = &s[k * n_inner + col_start..k * n_inner + col_start + tile_len];
+                    for local_j in 0..tile_len {
+                        dst[local_j * nlev + k] = src[local_j].to_f64();
+                    }
+                }
+            }
+        }
+        StridedLayout::Full3D(s) => {
+            let outer_base = outer * nlev * n_inner;
+            if n_inner == 1 {
+                let src = &s[outer_base..outer_base + nlev];
+                for k in 0..nlev {
+                    dst[k] = src[k].to_f64();
+                }
+            } else {
+                for k in 0..nlev {
+                    let src = &s[outer_base + k * n_inner + col_start
+                        ..outer_base + k * n_inner + col_start + tile_len];
+                    for local_j in 0..tile_len {
+                        dst[local_j * nlev + k] = src[local_j].to_f64();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Read a single scalar from `(n_outer, nlev, n_inner)` at `(outer, k, col)`.
+#[inline]
+fn get_strided_at<T: FullposFloat>(
+    layout: &StridedLayout<'_, T>,
+    outer: usize,
+    k: usize,
+    col: usize,
+    nlev: usize,
+    n_inner: usize,
+) -> f64 {
+    match *layout {
+        StridedLayout::Uniform1D(s) => s[k].to_f64(),
+        StridedLayout::Spatial2D(s) => s[k * n_inner + col].to_f64(),
+        StridedLayout::Full3D(s) => s[(outer * nlev + k) * n_inner + col].to_f64(),
+    }
+}
+
+/// Detect whether a pressure column is bottom-to-top (`p_first > p_last`), ignoring leading/trailing `NaN`s.
+#[inline]
+fn detect_reversed_descending_pressure(p_col: &[f64]) -> bool {
+    let mut first = None;
+    let mut last = None;
+    for &v in p_col {
+        if v.is_finite() && v > 0.0 {
+            if first.is_none() {
+                first = Some(v);
+            }
+            last = Some(v);
+        }
+    }
+    matches!((first, last), (Some(a), Some(b)) if a > b)
+}
+
+/// Detect whether a height column is bottom-to-top (`h_first < h_last`), ignoring leading/trailing `NaN`s.
+#[inline]
+fn detect_reversed_ascending_height(h_col: &[f64]) -> bool {
+    let mut first = None;
+    let mut last = None;
+    for &v in h_col {
+        if v.is_finite() {
+            if first.is_none() {
+                first = Some(v);
+            }
+            last = Some(v);
+        }
+    }
+    matches!((first, last), (Some(a), Some(b)) if a < b)
+}
+
+/// Fused inline `FOEW(t, delta)` and `FODLEW(t, delta)` using fast `ln`/`exp` (`<= 2 ULP`).
+#[inline(always)]
+fn fast_foew_and_fodlew_f64(t: f64, delta: f64) -> (f64, f64) {
+    let t_safe = t.max(1.0);
+    let inv_t = 1.0 / t_safe;
+    let ln_t = fast_ln_f64(t_safe);
+    let b = RBETW + delta * RBETD;
+    let g = RGAMW + delta * RGAMD;
+    let b_inv_t = b * inv_t;
+    let ew = fast_exp_f64((RALPW + delta * RALPD) - b_inv_t - g * ln_t);
+    let dlew = (b_inv_t - g) * inv_t;
+    (ew, dlew)
+}
+
+/// Fast standard-atmosphere temperature `T_std(p)` using `fast_exp_f64` (avoids `libm::pow`).
+#[inline]
+fn fast_ppsta_t(p: f64, lnp: f64) -> f64 {
+    const ZT: [f64; 9] = [
+        RTSUR, RTTROP, RTSTRA, RTSTR2, RTSTPO, RTMESO, RTMES2, RTMEPO, RTABOV,
+    ];
+    const ZP: [f64; 9] = [
+        VP00, RPTROP, RPSTRA, RPSTR2, RPSTPO, RPMESO, RPMES2, RPMEPO, 0.1,
+    ];
+    const LN_ZP: [f64; 9] = [
+        11.512_925_464_970_229,   // ln(100000.0)
+        10.027_122_748_317_705,   // ln(22632.06)
+        8.607_927_539_893_05,     // ln(5474.889)
+        6.766_213_292_186_241,    // ln(868.0187)
+        4.708_685_519_051_14,     // ln(110.9063)
+        4.203_779_752_540_619,    // ln(66.93887)
+        1.375_339_475_241_484_6,  // ln(3.956420)
+        -0.985_104_995_822_056_3, // ln(0.3734)
+        -2.302_585_092_994_045_5, // ln(0.1)
+    ];
+    const ZDTDZ: [f64; 9] = [
+        RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9,
+    ];
+    let ipr = if p >= ZP[1] {
+        0
+    } else if p >= ZP[2] {
+        1
+    } else if p >= ZP[3] {
+        2
+    } else if p >= ZP[4] {
+        3
+    } else if p >= ZP[5] {
+        4
+    } else if p >= ZP[6] {
+        5
+    } else if p >= ZP[7] {
+        6
+    } else if p >= ZP[8] {
+        7
+    } else {
+        8
+    };
+    let dtdz = ZDTDZ[ipr];
+    if dtdz == 0.0 {
+        ZT[ipr]
+    } else {
+        let zrog = RD / RG;
+        ZT[ipr] * fast_exp_f64((-dtdz * zrog) * (lnp - LN_ZP[ipr]))
+    }
+}
+
+/// Reusable per-worker scratch buffers allocated once per Rayon thread via `try_for_each_init`.
+struct WeatherTileScratch {
+    t_tile: Vec<f64>,
+    p_tile: Vec<f64>,
+    q_tile: Vec<f64>,
+    h_tile: Vec<f64>,
+    cc_tile: Vec<f64>,
+    z_buf: Vec<f64>,
+}
+
+impl WeatherTileScratch {
+    fn new_pressure_fz(nlev: usize, has_gh: bool, has_q: bool) -> Self {
+        Self {
+            t_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            p_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            q_tile: if has_q {
+                vec![0.0; SUB_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            h_tile: if has_gh {
+                vec![0.0; SUB_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            cc_tile: Vec::new(),
+            z_buf: vec![0.0; nlev],
+        }
+    }
+
+    fn new_hybrid_ptype(nlev: usize) -> Self {
+        Self {
+            t_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            p_tile: Vec::new(),
+            q_tile: Vec::new(),
+            h_tile: Vec::new(),
+            cc_tile: Vec::new(),
+            z_buf: Vec::new(),
+        }
+    }
+
+    fn new_pressure_ptype(nlev: usize) -> Self {
+        Self {
+            t_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            p_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            q_tile: Vec::new(),
+            h_tile: Vec::new(),
+            cc_tile: Vec::new(),
+            z_buf: Vec::new(),
+        }
+    }
+
+    fn new_hybrid_cloud() -> Self {
+        Self {
+            t_tile: Vec::new(),
+            p_tile: Vec::new(),
+            q_tile: Vec::new(),
+            h_tile: Vec::new(),
+            cc_tile: Vec::new(),
+            z_buf: Vec::new(),
+        }
+    }
+
+    fn new_pressure_cloud(nlev: usize, has_p: bool, has_h: bool, has_t: bool, has_q: bool) -> Self {
+        Self {
+            t_tile: if has_t {
+                vec![0.0; SUB_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            p_tile: if has_p {
+                vec![0.0; SUB_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            q_tile: if has_q {
+                vec![0.0; SUB_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            h_tile: if has_h {
+                vec![0.0; SUB_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            cc_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            z_buf: vec![0.0; nlev],
+        }
+    }
+}
+
+/// Process column-tiled sub-chunks across `(n_outer, n_inner)` with `tile_len <= SUB_TILE_COLS`.
+#[inline]
+fn tile_bounds(global_start: usize, chunk_len: usize, n_inner: usize) -> (usize, usize, usize) {
+    let outer = global_start / n_inner;
+    let col_start = global_start % n_inner;
+    let same_outer_rem = n_inner - col_start;
+    let tile_len = chunk_len.min(same_outer_rem).min(SUB_TILE_COLS);
+    (outer, col_start, tile_len)
+}
+
+#[inline]
+fn write_nan_freezing<T: FullposFloat>(h: &mut [T], h_agl: &mut [T], p: &mut [T], idx: usize) {
+    let nan = T::from_f64(f64::NAN);
+    h[idx] = nan;
+    h_agl[idx] = nan;
+    p[idx] = nan;
+}
+
+/// Compute single hybrid layer `(presf_k, lnpr_k, alph_k)` reusing `HybridTopPrefix` when `k < prefix.n_pure_p`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn hybrid_layer_hydrostatic(
+    k: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: f64,
+    p_bot: f64,
+    has_zero_top: bool,
+    prefix: &HybridTopPrefix,
+) -> Result<(f64, f64, f64, f64)> {
+    if k < prefix.n_pure_p {
+        return Ok((
+            prefix.presh[k],
+            prefix.presf[k],
+            prefix.lnpr[k],
+            prefix.alph[k],
+        ));
+    }
+    let p_top = ak[k] + bk[k] * ps;
+    if p_bot <= 0.0 {
+        return Err(FullposError::NumericalError(format!(
+            "gphpre: non-positive half-level pressure at level {}: {p_bot}",
+            k + 1
+        )));
+    }
+    let dp = p_bot - p_top;
+    if dp == 0.0 {
+        return Err(FullposError::NumericalError(format!(
+            "gphpre: zero pressure thickness at layer {k}"
+        )));
+    }
+    let (lnpr_k, alph_k) = if k == 0 && has_zero_top {
+        (fast_ln_f64(p_bot / TOPPRES), RHYDR0)
+    } else {
+        if p_top <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive half-level pressure at level {k}: {p_top}"
+            )));
+        }
+        let ln_ratio = fast_ln_f64(p_bot / p_top);
+        let alph = 1.0 - (p_top / dp) * ln_ratio;
+        (ln_ratio, alph)
+    };
+    let pf_k = if k + 1 == nlev {
+        0.5 * (p_top + ps)
+    } else {
+        0.5 * (p_top + p_bot)
+    };
+    Ok((p_top, pf_k, lnpr_k, alph_k))
+}
+
+// ===========================================================================
+// 1. OpenIFS `FPZ0` — 0°C Isotherm / Freezing Level Height & Pressure
+// ===========================================================================
+
+/// Single-pass scan finding crossing bracket `[k, k+1]` and valid span `(k_top, k_bot)` from temperature alone.
+#[inline]
+fn find_freezing_bracket_t(
+    t: &[f64],
+    target_temp: f64,
+    crossing_mode: FreezingCrossingMode,
+) -> Option<(usize, usize, Option<usize>)> {
+    let mut first_valid: Option<usize> = None;
+    let mut last_valid: Option<usize> = None;
+    let mut first_up: Option<usize> = None;
+    let mut first_any: Option<usize> = None;
+    let mut last_any: Option<usize> = None;
+    let mut prev_t = f64::NAN;
+    let mut prev_valid = false;
+
+    for (k, &tv) in t.iter().enumerate() {
+        if !tv.is_finite() {
+            continue;
+        }
+        if first_valid.is_none() {
+            first_valid = Some(k);
+        } else if last_valid != Some(k - 1) {
+            return None;
+        }
+        if prev_valid {
+            if first_up.is_none() && prev_t <= target_temp && tv >= target_temp {
+                first_up = Some(k - 1);
+            }
+            if (prev_t - target_temp) * (tv - target_temp) <= 0.0 {
+                if first_any.is_none() {
+                    first_any = Some(k - 1);
+                }
+                last_any = Some(k - 1);
+            }
+        }
+        last_valid = Some(k);
+        prev_t = tv;
+        prev_valid = true;
+    }
+
+    let (k_top, k_bot) = match (first_valid, last_valid) {
+        (Some(a), Some(b)) if b > a => (a, b),
+        _ => return None,
+    };
+
+    if crossing_mode == FreezingCrossingMode::SurfaceZero && t[k_bot] <= target_temp {
+        return Some((k_top, k_bot, None));
+    }
+
+    let bracket = match crossing_mode {
+        FreezingCrossingMode::Highest => first_up.or(first_any),
+        FreezingCrossingMode::Lowest | FreezingCrossingMode::SurfaceZero => last_any,
+    };
+    Some((k_top, k_bot, bracket))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn interpolate_freezing_bracket(
+    t0: f64,
+    t1: f64,
+    p0: f64,
+    p1: f64,
+    z0: f64,
+    z1: f64,
+    z_sfc: f64,
+    target_temp: f64,
+) -> (f64, f64, f64) {
+    let dt = t1 - t0;
+    let w = if dt.abs() <= 1.0e-12 {
+        0.5
+    } else {
+        ((target_temp - t0) / dt).clamp(0.0, 1.0)
+    };
+    let ln_p0 = fast_ln_f64(p0);
+    let ln_p1 = fast_ln_f64(p1);
+    let p_iso = fast_exp_f64(ln_p0 + w * (ln_p1 - ln_p0));
+    let z_iso = z0 + w * (z1 - z0);
+    (z_iso, z_iso - z_sfc, p_iso)
+}
+
+/// Diagnose OpenIFS `FPZ0` 0°C isotherm height (`m`) and pressure (`Pa`) on hybrid model levels.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_freezing_level_hybrid<T: FullposFloat>(
+    temperature: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    target_temp: f64,
+    crossing_mode: FreezingCrossingMode,
+    subfreezing_mode: SubfreezingMode,
+) -> Result<FreezingLevelResult<T>> {
+    if n_outer == 0 || nlev < 2 || n_inner == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "diagnose_freezing_level_hybrid requires n_outer >= 1, nlev >= 2, n_inner >= 1; got ({n_outer}, {nlev}, {n_inner})"
+        )));
+    }
+    if !target_temp.is_finite() || target_temp <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "target_temp must be positive and finite [K], got {target_temp}"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    validate_strided(&temperature, n_outer, nlev, n_inner, "temperature")?;
+    if let Some(ref q) = specific_humidity {
+        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+    }
+    validate_surface(&surface_pressure, n_outer, n_inner, "surface_pressure")?;
+    if let Some(ref zs) = z_sfc {
+        validate_surface(zs, n_outer, n_inner, "z_sfc")?;
+    }
+
+    let mut vdelb = vec![0.0_f64; nlev];
+    let mut vc = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        vdelb[k] = bk[k + 1] - bk[k];
+        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
+    }
+    let has_zero_top = match surface_pressure {
+        SurfaceLayout::Spatial1D(s) | SurfaceLayout::Full2D(s) => {
+            s.iter().any(|&v| ak[0] + bk[0] * v.to_f64() <= TOPPRES)
+        }
+    };
+    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+
+    let total_cols = n_outer * n_inner;
+    let mut out_h = vec![T::ZERO; total_cols];
+    let mut out_h_agl = vec![T::ZERO; total_cols];
+    let mut out_p = vec![T::ZERO; total_cols];
+    let inv_rg = 1.0 / RG;
+
+    let run_chunk = |global_start: usize,
+                     h_chunk: &mut [T],
+                     agl_chunk: &mut [T],
+                     p_chunk: &mut [T]|
+     -> Result<()> {
+        let mut offset = 0;
+        while offset < h_chunk.len() {
+            let (outer, col_start, tile_len) =
+                tile_bounds(global_start + offset, h_chunk.len() - offset, n_inner);
+
+            // Scan temperature directly across 64-col L1/L2 strips without transposing t_tile.
+            let mut first_valid = [-1_i32; SUB_TILE_COLS];
+            let mut last_valid = [-1_i32; SUB_TILE_COLS];
+            let mut gap = [false; SUB_TILE_COLS];
+            let mut first_up = [-1_i32; SUB_TILE_COLS];
+            let mut first_any = [-1_i32; SUB_TILE_COLS];
+            let mut last_any = [-1_i32; SUB_TILE_COLS];
+            let mut prev_t = [f64::NAN; SUB_TILE_COLS];
+
+            for k in 0..nlev {
+                let k_i = k as i32;
+                match temperature {
+                    StridedLayout::Uniform1D(s) => {
+                        let tv = s[k].to_f64();
+                        if tv.is_finite() {
+                            if first_valid[0] < 0 {
+                                first_valid[0] = k_i;
+                            } else if last_valid[0] != k_i - 1 {
+                                gap[0] = true;
+                            }
+                            if last_valid[0] >= 0 {
+                                let p = prev_t[0];
+                                if first_up[0] < 0 && p <= target_temp && tv >= target_temp {
+                                    first_up[0] = k_i - 1;
+                                }
+                                if (p - target_temp) * (tv - target_temp) <= 0.0 {
+                                    if first_any[0] < 0 {
+                                        first_any[0] = k_i - 1;
+                                    }
+                                    last_any[0] = k_i - 1;
+                                }
+                            }
+                            last_valid[0] = k_i;
+                            prev_t[0] = tv;
+                        }
+                    }
+                    StridedLayout::Spatial2D(s) => {
+                        if n_inner == 1 {
+                            let tv = s[k].to_f64();
+                            if tv.is_finite() {
+                                if first_valid[0] < 0 {
+                                    first_valid[0] = k_i;
+                                } else if last_valid[0] != k_i - 1 {
+                                    gap[0] = true;
+                                }
+                                if last_valid[0] >= 0 {
+                                    let p = prev_t[0];
+                                    if first_up[0] < 0 && p <= target_temp && tv >= target_temp {
+                                        first_up[0] = k_i - 1;
+                                    }
+                                    if (p - target_temp) * (tv - target_temp) <= 0.0 {
+                                        if first_any[0] < 0 {
+                                            first_any[0] = k_i - 1;
+                                        }
+                                        last_any[0] = k_i - 1;
+                                    }
+                                }
+                                last_valid[0] = k_i;
+                                prev_t[0] = tv;
+                            }
+                        } else {
+                            let src =
+                                &s[k * n_inner + col_start..k * n_inner + col_start + tile_len];
+                            for (local_j, raw) in src.iter().enumerate() {
+                                let tv = raw.to_f64();
+                                if !tv.is_finite() {
+                                    continue;
+                                }
+                                if first_valid[local_j] < 0 {
+                                    first_valid[local_j] = k_i;
+                                } else if last_valid[local_j] != k_i - 1 {
+                                    gap[local_j] = true;
+                                }
+                                if last_valid[local_j] >= 0 {
+                                    let p = prev_t[local_j];
+                                    if first_up[local_j] < 0
+                                        && p <= target_temp
+                                        && tv >= target_temp
+                                    {
+                                        first_up[local_j] = k_i - 1;
+                                    }
+                                    if (p - target_temp) * (tv - target_temp) <= 0.0 {
+                                        if first_any[local_j] < 0 {
+                                            first_any[local_j] = k_i - 1;
+                                        }
+                                        last_any[local_j] = k_i - 1;
+                                    }
+                                }
+                                last_valid[local_j] = k_i;
+                                prev_t[local_j] = tv;
+                            }
+                        }
+                    }
+                    StridedLayout::Full3D(s) => {
+                        let outer_base = outer * nlev * n_inner;
+                        if n_inner == 1 {
+                            let tv = s[outer_base + k].to_f64();
+                            if tv.is_finite() {
+                                if first_valid[0] < 0 {
+                                    first_valid[0] = k_i;
+                                } else if last_valid[0] != k_i - 1 {
+                                    gap[0] = true;
+                                }
+                                if last_valid[0] >= 0 {
+                                    let p = prev_t[0];
+                                    if first_up[0] < 0 && p <= target_temp && tv >= target_temp {
+                                        first_up[0] = k_i - 1;
+                                    }
+                                    if (p - target_temp) * (tv - target_temp) <= 0.0 {
+                                        if first_any[0] < 0 {
+                                            first_any[0] = k_i - 1;
+                                        }
+                                        last_any[0] = k_i - 1;
+                                    }
+                                }
+                                last_valid[0] = k_i;
+                                prev_t[0] = tv;
+                            }
+                        } else {
+                            let src = &s[outer_base + k * n_inner + col_start
+                                ..outer_base + k * n_inner + col_start + tile_len];
+                            for (local_j, raw) in src.iter().enumerate() {
+                                let tv = raw.to_f64();
+                                if !tv.is_finite() {
+                                    continue;
+                                }
+                                if first_valid[local_j] < 0 {
+                                    first_valid[local_j] = k_i;
+                                } else if last_valid[local_j] != k_i - 1 {
+                                    gap[local_j] = true;
+                                }
+                                if last_valid[local_j] >= 0 {
+                                    let p = prev_t[local_j];
+                                    if first_up[local_j] < 0
+                                        && p <= target_temp
+                                        && tv >= target_temp
+                                    {
+                                        first_up[local_j] = k_i - 1;
+                                    }
+                                    if (p - target_temp) * (tv - target_temp) <= 0.0 {
+                                        if first_any[local_j] < 0 {
+                                            first_any[local_j] = k_i - 1;
+                                        }
+                                        last_any[local_j] = k_i - 1;
+                                    }
+                                }
+                                last_valid[local_j] = k_i;
+                                prev_t[local_j] = tv;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for local_j in 0..tile_len {
+                let col = col_start + local_j;
+                let idx = offset + local_j;
+                let ps_val = get_surface_f64(&surface_pressure, outer, col, n_inner);
+                let zs_val = z_sfc
+                    .as_ref()
+                    .map_or(0.0, |zs| get_surface_f64(zs, outer, col, n_inner));
+
+                if !ps_val.is_finite()
+                    || ps_val <= 0.0
+                    || !zs_val.is_finite()
+                    || gap[local_j]
+                    || first_valid[local_j] < 0
+                    || last_valid[local_j] <= first_valid[local_j]
+                {
+                    write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
+                    continue;
+                }
+
+                let t_bot = prev_t[local_j];
+                if crossing_mode == FreezingCrossingMode::SurfaceZero && t_bot <= target_temp {
+                    h_chunk[idx] = T::from_f64(zs_val);
+                    agl_chunk[idx] = T::ZERO;
+                    p_chunk[idx] = T::from_f64(ps_val);
+                    continue;
+                }
+
+                let bracket = match crossing_mode {
+                    FreezingCrossingMode::Highest => {
+                        if first_up[local_j] >= 0 {
+                            Some(first_up[local_j] as usize)
+                        } else if first_any[local_j] >= 0 {
+                            Some(first_any[local_j] as usize)
+                        } else {
+                            None
+                        }
+                    }
+                    FreezingCrossingMode::Lowest | FreezingCrossingMode::SurfaceZero => {
+                        if last_any[local_j] >= 0 {
+                            Some(last_any[local_j] as usize)
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                let Some(k_iso) = bracket else {
+                    if t_bot < target_temp && subfreezing_mode == SubfreezingMode::Surface {
+                        h_chunk[idx] = T::from_f64(zs_val);
+                        agl_chunk[idx] = T::ZERO;
+                        p_chunk[idx] = T::from_f64(ps_val);
+                    } else {
+                        write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
+                    }
+                    continue;
+                };
+
+                // Integrate GPHPRE + GPGEO bottom-up ONLY from nlev-1 down to k_iso
+                let mut phi_h_bot = zs_val * RG;
+                let mut p_bot = ps_val;
+                let mut z_lo = 0.0_f64;
+                let mut z_hi = 0.0_f64;
+                let mut p_lo = 0.0_f64;
+                let mut p_hi = 0.0_f64;
+                let mut t_lo = 0.0_f64;
+                let mut t_hi = 0.0_f64;
+
+                for k in (k_iso..nlev).rev() {
+                    let (p_top, pf_k, lnpr_k, alph_k) = hybrid_layer_hydrostatic(
+                        k,
+                        nlev,
+                        ak,
+                        bk,
+                        ps_val,
+                        p_bot,
+                        has_zero_top,
+                        &prefix,
+                    )?;
+                    let t_k = get_strided_at(&temperature, outer, k, col, nlev, n_inner);
+                    let r_k = if let Some(ref q_layout) = specific_humidity {
+                        let qv = get_strided_at(q_layout, outer, k, col, nlev, n_inner);
+                        let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
+                        gprcp_point(q_safe).0
+                    } else {
+                        RD
+                    };
+                    let rt = r_k * t_k;
+                    let phi_f = phi_h_bot + alph_k * rt;
+                    phi_h_bot += rt * lnpr_k;
+                    p_bot = p_top;
+
+                    if k == k_iso + 1 {
+                        z_lo = phi_f * inv_rg;
+                        p_lo = pf_k;
+                        t_lo = t_k;
+                    } else if k == k_iso {
+                        z_hi = phi_f * inv_rg;
+                        p_hi = pf_k;
+                        t_hi = t_k;
+                    }
+                }
+
+                let (z_iso, z_agl, p_iso) = interpolate_freezing_bracket(
+                    t_hi,
+                    t_lo,
+                    p_hi,
+                    p_lo,
+                    z_hi,
+                    z_lo,
+                    zs_val,
+                    target_temp,
+                );
+                h_chunk[idx] = T::from_f64(z_iso);
+                agl_chunk[idx] = T::from_f64(z_agl);
+                p_chunk[idx] = T::from_f64(p_iso);
+            }
+            offset += tile_len;
+        }
+        Ok(())
+    };
+
+    if should_parallelize(total_cols * nlev) {
+        out_h
+            .par_chunks_mut(VERTICAL_TILE_COLS)
+            .zip(out_h_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+            .zip(out_p.par_chunks_mut(VERTICAL_TILE_COLS))
+            .enumerate()
+            .try_for_each(|(tile_idx, ((hc, ac), pc))| {
+                run_chunk(tile_idx * VERTICAL_TILE_COLS, hc, ac, pc)
+            })?;
+    } else {
+        run_chunk(0, &mut out_h, &mut out_h_agl, &mut out_p)?;
+    }
+
+    Ok(FreezingLevelResult {
+        height: out_h,
+        height_above_orography: out_h_agl,
+        pressure: out_p,
+    })
+}
+
+/// Diagnose OpenIFS `FPZ0` 0°C isotherm height (`m`) and pressure (`Pa`) on pressure levels.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_freezing_level_pressure<T: FullposFloat>(
+    temperature: StridedLayout<'_, T>,
+    pressure: StridedLayout<'_, T>,
+    geopotential_height: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    target_temp: f64,
+    crossing_mode: FreezingCrossingMode,
+    subfreezing_mode: SubfreezingMode,
+) -> Result<FreezingLevelResult<T>> {
+    if n_outer == 0 || nlev < 2 || n_inner == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "diagnose_freezing_level_pressure requires n_outer >= 1, nlev >= 2, n_inner >= 1; got ({n_outer}, {nlev}, {n_inner})"
+        )));
+    }
+    if !target_temp.is_finite() || target_temp <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "target_temp must be positive and finite [K], got {target_temp}"
+        )));
+    }
+    validate_strided(&temperature, n_outer, nlev, n_inner, "temperature")?;
+    validate_strided(&pressure, n_outer, nlev, n_inner, "pressure")?;
+    if let Some(ref gh) = geopotential_height {
+        validate_strided(gh, n_outer, nlev, n_inner, "geopotential_height")?;
+    }
+    if let Some(ref q) = specific_humidity {
+        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+    }
+    if let Some(ref zs) = z_sfc {
+        validate_surface(zs, n_outer, n_inner, "z_sfc")?;
+    }
+
+    let total_cols = n_outer * n_inner;
+    let mut out_h = vec![T::ZERO; total_cols];
+    let mut out_h_agl = vec![T::ZERO; total_cols];
+    let mut out_p = vec![T::ZERO; total_cols];
+    let has_gh = geopotential_height.is_some();
+    let has_q = specific_humidity.is_some();
+
+    let run_chunk = |global_start: usize,
+                     h_chunk: &mut [T],
+                     agl_chunk: &mut [T],
+                     p_chunk: &mut [T],
+                     sc: &mut WeatherTileScratch|
+     -> Result<()> {
+        let mut offset = 0;
+        while offset < h_chunk.len() {
+            let (outer, col_start, tile_len) =
+                tile_bounds(global_start + offset, h_chunk.len() - offset, n_inner);
+            gather_strided_tile(
+                &temperature,
+                outer,
+                col_start,
+                tile_len,
+                nlev,
+                n_inner,
+                &mut sc.t_tile,
+            );
+            gather_strided_tile(
+                &pressure,
+                outer,
+                col_start,
+                tile_len,
+                nlev,
+                n_inner,
+                &mut sc.p_tile,
+            );
+            if let Some(ref gh_l) = geopotential_height {
+                gather_strided_tile(
+                    gh_l,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.h_tile,
+                );
+            }
+            if let Some(ref q_l) = specific_humidity {
+                gather_strided_tile(
+                    q_l,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.q_tile,
+                );
+            }
+
+            for local_j in 0..tile_len {
+                let col = col_start + local_j;
+                let idx = offset + local_j;
+                let zs_val = z_sfc
+                    .as_ref()
+                    .map_or(0.0, |zs| get_surface_f64(zs, outer, col, n_inner));
+                if !zs_val.is_finite() {
+                    write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
+                    continue;
+                }
+
+                let range = local_j * nlev..(local_j + 1) * nlev;
+                let t_col = &mut sc.t_tile[range.clone()];
+                let p_col = &mut sc.p_tile[range.clone()];
+
+                if detect_reversed_descending_pressure(p_col) {
+                    t_col.reverse();
+                    p_col.reverse();
+                    if has_gh {
+                        sc.h_tile[range.clone()].reverse();
+                    }
+                    if has_q {
+                        sc.q_tile[range.clone()].reverse();
+                    }
+                }
+
+                // Locate contiguous valid levels (handles NaN-masked terrain pressure levels)
+                let mut k_top = None;
+                let mut k_bot = None;
+                for k in 0..nlev {
+                    let valid = t_col[k].is_finite()
+                        && p_col[k].is_finite()
+                        && p_col[k] > 0.0
+                        && (!has_gh || sc.h_tile[local_j * nlev + k].is_finite());
+                    if valid {
+                        if k_top.is_none() {
+                            k_top = Some(k);
+                        }
+                        k_bot = Some(k);
+                    }
+                }
+                let (ka, kb) = match (k_top, k_bot) {
+                    (Some(a), Some(b)) if b > a => (a, b),
+                    _ => {
+                        write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
+                        continue;
+                    }
+                };
+                let mut interior_ok = true;
+                for k in ka..=kb {
+                    let valid = t_col[k].is_finite()
+                        && p_col[k].is_finite()
+                        && p_col[k] > 0.0
+                        && (!has_gh || sc.h_tile[local_j * nlev + k].is_finite());
+                    if !valid {
+                        interior_ok = false;
+                        break;
+                    }
+                }
+                if !interior_ok {
+                    write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
+                    continue;
+                }
+
+                let z_bot = if has_gh && z_sfc.is_none() {
+                    sc.h_tile[local_j * nlev + kb]
+                } else {
+                    zs_val
+                };
+
+                if crossing_mode == FreezingCrossingMode::SurfaceZero && t_col[kb] <= target_temp {
+                    h_chunk[idx] = T::from_f64(z_bot);
+                    agl_chunk[idx] = T::from_f64(z_bot - zs_val);
+                    p_chunk[idx] = T::from_f64(p_col[kb]);
+                    continue;
+                }
+
+                let Some((_, _, bracket)) =
+                    find_freezing_bracket_t(&t_col[ka..=kb], target_temp, crossing_mode)
+                else {
+                    write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
+                    continue;
+                };
+                let Some(rel_iso) = bracket else {
+                    if t_col[kb] < target_temp && subfreezing_mode == SubfreezingMode::Surface {
+                        h_chunk[idx] = T::from_f64(z_bot);
+                        agl_chunk[idx] = T::from_f64(z_bot - zs_val);
+                        p_chunk[idx] = T::from_f64(p_col[kb]);
+                    } else {
+                        write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
+                    }
+                    continue;
+                };
+                let k_iso = ka + rel_iso;
+
+                let (z_hi, z_lo) = if has_gh {
+                    (
+                        sc.h_tile[local_j * nlev + k_iso],
+                        sc.h_tile[local_j * nlev + k_iso + 1],
+                    )
+                } else {
+                    // Hydrostatic reconstruction bottom-up ONLY from kb down to k_iso
+                    let rd_over_g = RD / RG;
+                    let mut z_curr = zs_val;
+                    let mut z_lo_val = z_curr;
+                    for k in (k_iso..kb).rev() {
+                        if k == k_iso {
+                            z_lo_val = z_curr;
+                        }
+                        let tv_lo = if has_q {
+                            let qv = sc.q_tile[local_j * nlev + k + 1];
+                            let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
+                            t_col[k + 1] * (1.0 + RETV * q_safe)
+                        } else {
+                            t_col[k + 1]
+                        };
+                        let tv_hi = if has_q {
+                            let qv = sc.q_tile[local_j * nlev + k];
+                            let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
+                            t_col[k] * (1.0 + RETV * q_safe)
+                        } else {
+                            t_col[k]
+                        };
+                        let tv_mean = 0.5 * (tv_lo + tv_hi);
+                        let dlnp = fast_ln_f64(p_col[k + 1] / p_col[k]);
+                        z_curr += rd_over_g * tv_mean * dlnp;
+                    }
+                    (z_curr, z_lo_val)
+                };
+
+                let (z_iso, z_agl, p_iso) = interpolate_freezing_bracket(
+                    t_col[k_iso],
+                    t_col[k_iso + 1],
+                    p_col[k_iso],
+                    p_col[k_iso + 1],
+                    z_hi,
+                    z_lo,
+                    if z_sfc.is_none() { z_bot } else { zs_val },
+                    target_temp,
+                );
+                h_chunk[idx] = T::from_f64(z_iso);
+                agl_chunk[idx] = T::from_f64(z_agl);
+                p_chunk[idx] = T::from_f64(p_iso);
+            }
+            offset += tile_len;
+        }
+        Ok(())
+    };
+
+    if should_parallelize(total_cols * nlev) {
+        out_h
+            .par_chunks_mut(VERTICAL_TILE_COLS)
+            .zip(out_h_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+            .zip(out_p.par_chunks_mut(VERTICAL_TILE_COLS))
+            .enumerate()
+            .try_for_each_init(
+                || WeatherTileScratch::new_pressure_fz(nlev, has_gh, has_q),
+                |sc, (tile_idx, ((hc, ac), pc))| {
+                    run_chunk(tile_idx * VERTICAL_TILE_COLS, hc, ac, pc, sc)
+                },
+            )?;
+    } else {
+        let mut sc = WeatherTileScratch::new_pressure_fz(nlev, has_gh, has_q);
+        run_chunk(0, &mut out_h, &mut out_h_agl, &mut out_p, &mut sc)?;
+    }
+
+    Ok(FreezingLevelResult {
+        height: out_h,
+        height_above_orography: out_h_agl,
+        pressure: out_p,
+    })
+}
+
+// ===========================================================================
+// 2. OpenIFS `FPGUST` / `FG10` — 10 m Wind Gust Parameterization
+// ===========================================================================
+
+/// Diagnose 10 m wind gust [m s-1] using the ECMWF IFS Cy49r1 / OpenIFS `FPGUST`
+/// formulation (Panofsky et al. 1977 turbulence + stability + Bechtold & Bidlot 2009
+/// deep-convective downdraft shear boost), strictly enforcing `gust >= |u10|`.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_wind_gust<T: FullposFloat>(
+    u10: &[T],
+    v10: Option<&[T]>,
+    u_star: Option<&[T]>,
+    roughness_length: Option<&[T]>,
+    obukhov_length: Option<&[T]>,
+    t2m: Option<&[T]>,
+    t_skin: Option<&[T]>,
+    u850: Option<&[T]>,
+    v850: Option<&[T]>,
+    u950: Option<&[T]>,
+    v950: Option<&[T]>,
+    convective_precip: Option<&[T]>,
+    c_ugn: f64,
+    c_conv: f64,
+    pbl_height: f64,
+    default_roughness: f64,
+    conv_precip_threshold: f64,
+    conv_precip_scale: f64,
+) -> Result<Vec<T>> {
+    let n = u10.len();
+    if n == 0 {
+        return Err(FullposError::InvalidArgument(
+            "diagnose_wind_gust requires non-empty input".to_string(),
+        ));
+    }
+    let check_opt = |opt: Option<&[T]>, name: &str| -> Result<()> {
+        if let Some(s) = opt {
+            if s.len() != n {
+                return Err(FullposError::dim_mismatch(
+                    format!("{name} length {n}"),
+                    s.len().to_string(),
+                ));
+            }
+        }
+        Ok(())
+    };
+    check_opt(v10, "v10")?;
+    check_opt(u_star, "u_star")?;
+    check_opt(roughness_length, "roughness_length")?;
+    check_opt(obukhov_length, "obukhov_length")?;
+    check_opt(t2m, "t2m")?;
+    check_opt(t_skin, "t_skin")?;
+    check_opt(u850, "u850")?;
+    check_opt(v850, "v850")?;
+    check_opt(u950, "u950")?;
+    check_opt(v950, "v950")?;
+    check_opt(convective_precip, "convective_precip")?;
+
+    if (t2m.is_some() && t_skin.is_none()) || (t2m.is_none() && t_skin.is_some()) {
+        return Err(FullposError::InvalidArgument(
+            "t2m and t_skin must be provided together for thermal stability proxy".to_string(),
+        ));
+    }
+    if (u850.is_some() && u950.is_none()) || (u850.is_none() && u950.is_some()) {
+        return Err(FullposError::InvalidArgument(
+            "u850 and u950 must both be provided for convective downdraft gust shear".to_string(),
+        ));
+    }
+    if !c_ugn.is_finite() || c_ugn < 0.0 || !c_conv.is_finite() || c_conv < 0.0 {
+        return Err(FullposError::InvalidArgument(
+            "gust coefficients c_ugn and c_conv must be finite and non-negative".to_string(),
+        ));
+    }
+    if !pbl_height.is_finite() || pbl_height <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "pbl_height must be positive and finite, got {pbl_height}"
+        )));
+    }
+    if !default_roughness.is_finite() || default_roughness <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "default_roughness must be positive and finite, got {default_roughness}"
+        )));
+    }
+
+    const VON_KARMAN: f64 = 0.4;
+    let default_ust_factor = VON_KARMAN / (10.0 / default_roughness.clamp(1.0e-5, 5.0) + 1.0).ln();
+    let mut out = vec![T::ZERO; n];
+
+    let process_chunk = |start: usize, dst: &mut [T]| {
+        for (local_i, slot) in dst.iter_mut().enumerate() {
+            let i = start + local_i;
+            let u = u10[i].to_f64();
+            let spd10 = match v10 {
+                Some(v) => u.hypot(v[i].to_f64()),
+                None => u.abs(),
+            };
+            if !spd10.is_finite() {
+                *slot = T::from_f64(f64::NAN);
+                continue;
+            }
+
+            let zeta = if let Some(l_arr) = obukhov_length {
+                let l = l_arr[i].to_f64();
+                if !l.is_finite() {
+                    *slot = T::from_f64(f64::NAN);
+                    continue;
+                }
+                if l == 0.0 {
+                    0.0
+                } else {
+                    (pbl_height / l).clamp(-1000.0, 1000.0)
+                }
+            } else if let (Some(t2), Some(ts)) = (t2m, t_skin) {
+                let t2_v = t2[i].to_f64();
+                let ts_v = ts[i].to_f64();
+                if !t2_v.is_finite() || !ts_v.is_finite() {
+                    *slot = T::from_f64(f64::NAN);
+                    continue;
+                }
+                let dt = ts_v - t2_v;
+                let t_bar = (0.5 * (ts_v + t2_v)).max(150.0);
+                let u_eff = spd10.max(2.0);
+                (-RG * pbl_height * dt / (t_bar * u_eff * u_eff)).clamp(-500.0, 500.0)
+            } else {
+                0.0
+            };
+
+            let ust = if let Some(us) = u_star {
+                let v = us[i].to_f64();
+                if !v.is_finite() {
+                    *slot = T::from_f64(f64::NAN);
+                    continue;
+                }
+                v.max(0.0)
+            } else {
+                let ust_neutral = match roughness_length {
+                    Some(zr) => {
+                        let v = zr[i].to_f64();
+                        if !v.is_finite() {
+                            *slot = T::from_f64(f64::NAN);
+                            continue;
+                        }
+                        let z0 = v.clamp(1.0e-5, 5.0);
+                        VON_KARMAN * spd10 / (10.0 / z0 + 1.0).ln()
+                    }
+                    None => default_ust_factor * spd10,
+                };
+                let zeta_10 = zeta * (10.0 / pbl_height);
+                if zeta_10 < 0.0 {
+                    ust_neutral * (1.0 - 0.1 * zeta_10).powf(0.25)
+                } else if zeta_10 > 0.0 {
+                    ust_neutral / (1.0 + 2.0 * zeta_10).min(5.0)
+                } else {
+                    ust_neutral
+                }
+            };
+
+            let f_stab = if zeta < 0.0 {
+                (1.0 - (0.5 / 12.0) * zeta).cbrt()
+            } else {
+                1.0
+            };
+            let mut gust = spd10 + c_ugn * ust * f_stab;
+
+            if let (Some(u8), Some(u9)) = (u850, u950) {
+                let u8_v = u8[i].to_f64();
+                let u9_v = u9[i].to_f64();
+                let spd850 = match v850 {
+                    Some(v) => u8_v.hypot(v[i].to_f64()),
+                    None => u8_v.abs(),
+                };
+                let spd950 = match v950 {
+                    Some(v) => u9_v.hypot(v[i].to_f64()),
+                    None => u9_v.abs(),
+                };
+                if spd850.is_finite() && spd950.is_finite() {
+                    let shear = (spd850 - spd950).max(0.0);
+                    let weight = match convective_precip {
+                        Some(cp) => {
+                            let p_v = cp[i].to_f64();
+                            if !p_v.is_finite() || p_v <= conv_precip_threshold {
+                                0.0
+                            } else if conv_precip_scale > 0.0 {
+                                ((p_v - conv_precip_threshold) / conv_precip_scale).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            }
+                        }
+                        None => 1.0,
+                    };
+                    gust += c_conv * shear * weight;
+                }
+            }
+
+            *slot = T::from_f64(gust.max(spd10));
+        }
+    };
+
+    const GUST_CHUNK: usize = VERTICAL_TILE_COLS * 16;
+    if should_parallelize(n) {
+        out.par_chunks_mut(GUST_CHUNK)
+            .enumerate()
+            .for_each(|(idx, chunk)| process_chunk(idx * GUST_CHUNK, chunk));
+    } else {
+        process_chunk(0, &mut out);
+    }
+
+    Ok(out)
+}
+
+// ===========================================================================
+// 3. OpenIFS `PTYPE` (WMO Code-Table 4.201) Precipitation Type
+// ===========================================================================
+
+/// Compute isobaric wet-bulb temperature `T_w` [K] at `(t [K], q [kg kg-1], p [Pa])`
+/// using OpenIFS `YOETHF` saturation vapor pressure and fast `ln`/`exp` (`<= 2 ULP`).
+#[inline]
+pub(crate) fn wet_bulb_temperature(t: f64, q: f64, p: f64) -> f64 {
+    if !t.is_finite() || !p.is_finite() || p <= 0.0 {
+        return f64::NAN;
+    }
+    let q_clamped = if q.is_finite() { q.max(0.0) } else { 0.0 };
+    let inv_p = 1.0 / p;
+    let delta_t = if t >= RTT { 0.0 } else { 1.0 };
+    let (ew_t, dlew_t) = fast_foew_and_fodlew_f64(t, delta_t);
+    let pesp_t = (ew_t * inv_p).min(0.99);
+    let qs_t = foqs(pesp_t);
+    if q_clamped >= qs_t {
+        return t;
+    }
+
+    let cpm = RCPD * (1.0 - q_clamped) + RCPV * q_clamped;
+    // First Newton step from (ew_t, dlew_t) already evaluated above
+    let lh_t = folh(t, delta_t);
+    let dqs_t = if pesp_t < 1.0 {
+        qs_t * (1.0 + RETV * qs_t) * dlew_t
+    } else {
+        qs_t * dlew_t
+    };
+    let f0 = -lh_t * (qs_t - q_clamped);
+    let df0 = -cpm - lh_t * dqs_t;
+    let mut tw = if df0.abs() > 1.0e-12 {
+        (t - (f0 / df0).clamp(-15.0, 15.0)).clamp(150.0, t)
+    } else {
+        t
+    };
+
+    for _ in 0..4 {
+        let delta = if tw >= RTT { 0.0 } else { 1.0 };
+        let (ew, dlew) = fast_foew_and_fodlew_f64(tw, delta);
+        let pesp = (ew * inv_p).min(0.99);
+        let qs = foqs(pesp);
+        let lh = folh(tw, delta);
+        let f = cpm * (t - tw) - lh * (qs - q_clamped);
+        if f.abs() < 5.0e-3 {
+            break;
+        }
+        let dqs = if pesp < 1.0 {
+            qs * (1.0 + RETV * qs) * dlew
+        } else {
+            qs * dlew
+        };
+        let df = -cpm - lh * dqs;
+        if df.abs() < 1.0e-12 {
+            break;
+        }
+        let step = (f / df).clamp(-15.0, 15.0);
+        tw = (tw - step).clamp(150.0, t);
+        if step.abs() < 1.0e-4 {
+            break;
+        }
+    }
+    tw
+}
+
+/// Integrate positive (`T > T_melt`) and negative (`T < T_melt`) area over segment `[a, b]`
+/// with exact zero-crossing split, returning `(pos_area, neg_area)` in [J kg-1].
+#[inline]
+fn split_melting_refreezing_energy(t_a: f64, t_b: f64, dlnp: f64, t_melt: f64) -> (f64, f64) {
+    if dlnp <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let da = t_a - t_melt;
+    let db = t_b - t_melt;
+    if da >= 0.0 && db >= 0.0 {
+        (RD * 0.5 * (da + db) * dlnp, 0.0)
+    } else if da <= 0.0 && db <= 0.0 {
+        (0.0, RD * 0.5 * (-da - db) * dlnp)
+    } else {
+        let frac = da.abs() / (da.abs() + db.abs());
+        if da > 0.0 {
+            let pa = RD * 0.5 * da * frac * dlnp;
+            let na = RD * 0.5 * (-db) * (1.0 - frac) * dlnp;
+            (pa, na)
+        } else {
+            let na = RD * 0.5 * (-da) * frac * dlnp;
+            let pa = RD * 0.5 * db * (1.0 - frac) * dlnp;
+            (pa, na)
+        }
+    }
+}
+
+/// Classify a single top-to-bottom column into WMO Code-Table 4.201 precipitation type,
+/// skipping `q`/`p`/`Tw` completely on `all_subfreezing` columns and evaluating pressures (`p_fn(k)`)
+/// and specific humidities (`q_fn(k)`) lazily from `kb` upward, stopping once the warm layer passes.
+#[inline]
+fn classify_ptype_col_lazy<P, Q>(
+    t_raw: &[f64],
+    q_fn: Q,
+    p_fn: P,
+    ka: usize,
+    kb: usize,
+    t_sfc: Option<f64>,
+    use_wet_bulb: bool,
+) -> i32
+where
+    P: Fn(usize) -> f64,
+    Q: Fn(usize) -> Option<f64>,
+{
+    const T_MELT: f64 = 273.15;
+    let mut all_subfreezing = true;
+    for &tv in &t_raw[ka..=kb] {
+        if !tv.is_finite() {
+            return 0;
+        }
+        if tv >= T_MELT {
+            all_subfreezing = false;
+        }
+    }
+
+    if all_subfreezing && t_sfc.is_none_or(|ts| !ts.is_finite() || ts < T_MELT) {
+        return 5;
+    }
+
+    let eval_pk_teff = |k: usize| -> (f64, f64) {
+        let pk = p_fn(k);
+        let te = if use_wet_bulb {
+            if let Some(qk) = q_fn(k) {
+                wet_bulb_temperature(t_raw[k], qk, pk)
+            } else {
+                t_raw[k]
+            }
+        } else {
+            t_raw[k]
+        };
+        (pk, te)
+    };
+
+    let (mut p_k, mut te_k) = eval_pk_teff(kb);
+    let t_ground = match t_sfc {
+        Some(ts) if ts.is_finite() => ts,
+        _ => te_k,
+    };
+
+    let mut na_sfc_cold = 0.0_f64;
+    let mut pa_warm_aloft = 0.0_f64;
+    let mut t_warm_max = f64::NEG_INFINITY;
+    let mut pa_sfc_warm = 0.0_f64;
+
+    if te_k < T_MELT || t_ground < T_MELT {
+        let mut k = kb;
+        let mut in_cold = te_k < T_MELT;
+        let mut entered_warm_nose = false;
+        while k > ka {
+            let k_up = k - 1;
+            let (p_up, te_up) = eval_pk_teff(k_up);
+            let dlnp = fast_ln_f64(p_k / p_up).max(0.0);
+            let (pa, na) = split_melting_refreezing_energy(te_up, te_k, dlnp, T_MELT);
+            if !entered_warm_nose {
+                if in_cold {
+                    na_sfc_cold += na;
+                    if te_up >= T_MELT {
+                        entered_warm_nose = true;
+                        pa_warm_aloft += pa;
+                        t_warm_max = t_warm_max.max(te_up);
+                    }
+                } else {
+                    pa_warm_aloft += pa;
+                    t_warm_max = t_warm_max.max(te_k).max(te_up);
+                    if te_up < T_MELT {
+                        in_cold = true;
+                        entered_warm_nose = true;
+                    }
+                }
+            } else if te_up >= T_MELT || te_k >= T_MELT {
+                pa_warm_aloft += pa;
+                t_warm_max = t_warm_max.max(te_k).max(te_up);
+                if te_up < T_MELT {
+                    break;
+                }
+            } else {
+                break;
+            }
+            k = k_up;
+            p_k = p_up;
+            te_k = te_up;
+        }
+
+        if pa_warm_aloft > 0.0 {
+            let complete_melt = pa_warm_aloft >= 13.2 || t_warm_max >= T_MELT + 1.0;
+            if complete_melt {
+                let na_crit = 46.0 + 0.66 * pa_warm_aloft;
+                if na_sfc_cold >= na_crit {
+                    return 8;
+                }
+                if t_ground < T_MELT {
+                    return 3;
+                }
+                return 1;
+            }
+            if pa_warm_aloft >= 2.0 {
+                if na_sfc_cold >= 25.0 {
+                    return 8;
+                }
+                if t_ground < T_MELT {
+                    return if pa_warm_aloft >= 5.6 { 3 } else { 5 };
+                }
+                return 7;
+            }
+        }
+        return 5;
+    }
+
+    let t_sfc_c = t_ground - T_MELT;
+    if t_sfc_c > 3.5 {
+        return 1;
+    }
+
+    let mut k = kb;
+    let mut has_subfreezing_aloft = false;
+    while k > ka {
+        let k_up = k - 1;
+        let (p_up, te_up) = eval_pk_teff(k_up);
+        let dlnp = fast_ln_f64(p_k / p_up).max(0.0);
+        let (pa, _na) = split_melting_refreezing_energy(te_up, te_k, dlnp, T_MELT);
+        pa_sfc_warm += pa;
+        if pa_sfc_warm >= 13.2 {
+            return 1;
+        }
+        if te_up < T_MELT {
+            has_subfreezing_aloft = true;
+            break;
+        }
+        k = k_up;
+        p_k = p_up;
+        te_k = te_up;
+    }
+
+    if !has_subfreezing_aloft {
+        return 1;
+    }
+
+    if pa_sfc_warm >= 13.2 || t_sfc_c > 3.5 {
+        1
+    } else if pa_sfc_warm >= 5.6 || t_sfc_c > 1.5 {
+        7
+    } else if t_sfc_c > 0.0 {
+        6
+    } else {
+        5
+    }
+}
+
+/// Diagnose OpenIFS `PTYPE` (WMO code-table 4.201) on hybrid model levels.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_precipitation_type_hybrid<T: FullposFloat>(
+    temperature: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    t_sfc: Option<SurfaceLayout<'_, T>>,
+    precip: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
+) -> Result<Vec<i32>> {
+    if n_outer == 0 || nlev < 2 || n_inner == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "diagnose_precipitation_type_hybrid requires n_outer >= 1, nlev >= 2, n_inner >= 1; got ({n_outer}, {nlev}, {n_inner})"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    validate_strided(&temperature, n_outer, nlev, n_inner, "temperature")?;
+    if let Some(ref q) = specific_humidity {
+        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+    }
+    validate_surface(&surface_pressure, n_outer, n_inner, "surface_pressure")?;
+    if let Some(ref ts) = t_sfc {
+        validate_surface(ts, n_outer, n_inner, "t_sfc")?;
+    }
+    if let Some(ref pr) = precip {
+        validate_surface(pr, n_outer, n_inner, "precip")?;
+    }
+
+    let total_cols = n_outer * n_inner;
+    let mut out = vec![0_i32; total_cols];
+
+    let run_chunk = |global_start: usize,
+                     chunk: &mut [i32],
+                     sc: &mut WeatherTileScratch|
+     -> Result<()> {
+        let mut offset = 0;
+        while offset < chunk.len() {
+            let (outer, col_start, tile_len) =
+                tile_bounds(global_start + offset, chunk.len() - offset, n_inner);
+
+            // Gate dry columns before gathering any 3D t/q data
+            let mut wet_mask = [true; SUB_TILE_COLS];
+            if let Some(ref pr_l) = precip {
+                let mut any_wet = false;
+                for (local_j, wm) in wet_mask[..tile_len].iter_mut().enumerate() {
+                    let col = col_start + local_j;
+                    let pv = get_surface_f64(pr_l, outer, col, n_inner);
+                    if pv.is_finite() && pv > precip_threshold {
+                        *wm = true;
+                        any_wet = true;
+                    } else {
+                        *wm = false;
+                        chunk[offset + local_j] = 0;
+                    }
+                }
+                if !any_wet {
+                    offset += tile_len;
+                    continue;
+                }
+            }
+
+            gather_strided_tile(
+                &temperature,
+                outer,
+                col_start,
+                tile_len,
+                nlev,
+                n_inner,
+                &mut sc.t_tile,
+            );
+
+            for (local_j, &is_wet) in wet_mask[..tile_len].iter().enumerate() {
+                if !is_wet {
+                    continue;
+                }
+                let col = col_start + local_j;
+                let idx = offset + local_j;
+                let ps_val = get_surface_f64(&surface_pressure, outer, col, n_inner);
+                if !ps_val.is_finite() || ps_val <= 0.0 {
+                    chunk[idx] = 0;
+                    continue;
+                }
+                let range = local_j * nlev..(local_j + 1) * nlev;
+                let t_col = &sc.t_tile[range];
+                let ts_opt = t_sfc
+                    .as_ref()
+                    .map(|ts| get_surface_f64(ts, outer, col, n_inner));
+                let p_fn = |k: usize| {
+                    let pb = if k + 1 == nlev {
+                        ps_val
+                    } else {
+                        ak[k + 1] + bk[k + 1] * ps_val
+                    };
+                    0.5 * ((ak[k] + bk[k] * ps_val) + pb)
+                };
+                let q_fn = |k: usize| {
+                    specific_humidity
+                        .as_ref()
+                        .map(|ql| get_strided_at(ql, outer, k, col, nlev, n_inner))
+                };
+                chunk[idx] =
+                    classify_ptype_col_lazy(t_col, q_fn, p_fn, 0, nlev - 1, ts_opt, use_wet_bulb);
+            }
+            offset += tile_len;
+        }
+        Ok(())
+    };
+
+    if should_parallelize(total_cols * nlev) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS)
+            .enumerate()
+            .try_for_each_init(
+                || WeatherTileScratch::new_hybrid_ptype(nlev),
+                |sc, (tile_idx, chunk)| run_chunk(tile_idx * VERTICAL_TILE_COLS, chunk, sc),
+            )?;
+    } else {
+        let mut sc = WeatherTileScratch::new_hybrid_ptype(nlev);
+        run_chunk(0, &mut out, &mut sc)?;
+    }
+
+    Ok(out)
+}
+
+/// Diagnose OpenIFS `PTYPE` (WMO code-table 4.201) on pressure levels.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_precipitation_type_pressure<T: FullposFloat>(
+    temperature: StridedLayout<'_, T>,
+    pressure: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    t_sfc: Option<SurfaceLayout<'_, T>>,
+    precip: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
+) -> Result<Vec<i32>> {
+    if n_outer == 0 || nlev < 2 || n_inner == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "diagnose_precipitation_type_pressure requires n_outer >= 1, nlev >= 2, n_inner >= 1; got ({n_outer}, {nlev}, {n_inner})"
+        )));
+    }
+    validate_strided(&temperature, n_outer, nlev, n_inner, "temperature")?;
+    validate_strided(&pressure, n_outer, nlev, n_inner, "pressure")?;
+    if let Some(ref q) = specific_humidity {
+        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+    }
+    if let Some(ref ts) = t_sfc {
+        validate_surface(ts, n_outer, n_inner, "t_sfc")?;
+    }
+    if let Some(ref pr) = precip {
+        validate_surface(pr, n_outer, n_inner, "precip")?;
+    }
+
+    let total_cols = n_outer * n_inner;
+    let mut out = vec![0_i32; total_cols];
+
+    let run_chunk =
+        |global_start: usize, chunk: &mut [i32], sc: &mut WeatherTileScratch| -> Result<()> {
+            let mut offset = 0;
+            while offset < chunk.len() {
+                let (outer, col_start, tile_len) =
+                    tile_bounds(global_start + offset, chunk.len() - offset, n_inner);
+
+                let mut wet_mask = [true; SUB_TILE_COLS];
+                if let Some(ref pr_l) = precip {
+                    let mut any_wet = false;
+                    for (local_j, wm) in wet_mask[..tile_len].iter_mut().enumerate() {
+                        let col = col_start + local_j;
+                        let pv = get_surface_f64(pr_l, outer, col, n_inner);
+                        if pv.is_finite() && pv > precip_threshold {
+                            *wm = true;
+                            any_wet = true;
+                        } else {
+                            *wm = false;
+                            chunk[offset + local_j] = 0;
+                        }
+                    }
+                    if !any_wet {
+                        offset += tile_len;
+                        continue;
+                    }
+                }
+
+                gather_strided_tile(
+                    &temperature,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.t_tile,
+                );
+                gather_strided_tile(
+                    &pressure,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.p_tile,
+                );
+
+                for (local_j, &is_wet) in wet_mask[..tile_len].iter().enumerate() {
+                    if !is_wet {
+                        continue;
+                    }
+                    let col = col_start + local_j;
+                    let idx = offset + local_j;
+                    let range = local_j * nlev..(local_j + 1) * nlev;
+                    let t_col = &mut sc.t_tile[range.clone()];
+                    let p_col = &mut sc.p_tile[range];
+                    let reversed = detect_reversed_descending_pressure(p_col);
+                    if reversed {
+                        t_col.reverse();
+                        p_col.reverse();
+                    }
+                    let mut k_top = None;
+                    let mut k_bot = None;
+                    for k in 0..nlev {
+                        if t_col[k].is_finite() && p_col[k].is_finite() && p_col[k] > 0.0 {
+                            if k_top.is_none() {
+                                k_top = Some(k);
+                            }
+                            k_bot = Some(k);
+                        }
+                    }
+                    let (ka, kb) = match (k_top, k_bot) {
+                        (Some(a), Some(b)) if b > a => (a, b),
+                        _ => {
+                            chunk[idx] = 0;
+                            continue;
+                        }
+                    };
+                    let mut p_ok = true;
+                    for &pv in &p_col[ka..=kb] {
+                        if !pv.is_finite() || pv <= 0.0 {
+                            p_ok = false;
+                            break;
+                        }
+                    }
+                    if !p_ok {
+                        chunk[idx] = 0;
+                        continue;
+                    }
+                    let ts_opt = t_sfc
+                        .as_ref()
+                        .map(|ts| get_surface_f64(ts, outer, col, n_inner));
+                    let q_fn = |k: usize| {
+                        let k_src = if reversed { nlev - 1 - k } else { k };
+                        specific_humidity
+                            .as_ref()
+                            .map(|ql| get_strided_at(ql, outer, k_src, col, nlev, n_inner))
+                    };
+                    chunk[idx] = classify_ptype_col_lazy(
+                        t_col,
+                        q_fn,
+                        |k| p_col[k],
+                        ka,
+                        kb,
+                        ts_opt,
+                        use_wet_bulb,
+                    );
+                }
+                offset += tile_len;
+            }
+            Ok(())
+        };
+
+    if should_parallelize(total_cols * nlev) {
+        out.par_chunks_mut(VERTICAL_TILE_COLS)
+            .enumerate()
+            .try_for_each_init(
+                || WeatherTileScratch::new_pressure_ptype(nlev),
+                |sc, (tile_idx, chunk)| run_chunk(tile_idx * VERTICAL_TILE_COLS, chunk, sc),
+            )?;
+    } else {
+        let mut sc = WeatherTileScratch::new_pressure_ptype(nlev);
+        run_chunk(0, &mut out, &mut sc)?;
+    }
+
+    Ok(out)
+}
+
+// ===========================================================================
+// 4. Cloud Base & Ceiling Height (`diagnose_cloud_base`)
+// ===========================================================================
+
+/// Compute Lifted Condensation Level `(z_lcl, p_lcl)` from lowest-level `(p0, T0, q0, z0)`.
+#[inline]
+fn lcl_from_state(p0: f64, t0: f64, q0: f64, z0: f64) -> (f64, f64) {
+    if !(p0.is_finite()
+        && p0 > 0.0
+        && t0.is_finite()
+        && t0 > 0.0
+        && q0.is_finite()
+        && q0 > 0.0
+        && z0.is_finite())
+    {
+        return (f64::NAN, f64::NAN);
+    }
+    let eps = RD / RV;
+    let (es0, _) = fast_foew_and_fodlew_f64(t0, 0.0);
+    let e = (p0 * q0 / (eps + (1.0 - eps) * q0)).clamp(1.0e-3, es0);
+    let td = if e >= es0 {
+        t0
+    } else {
+        let ln_e = fast_ln_f64(e);
+        let mut td_est = t0 - 15.0 * (1.0 - (e / es0)).clamp(0.0, 1.0);
+        for _ in 0..5 {
+            let (ew, df) = fast_foew_and_fodlew_f64(td_est, 0.0);
+            let f = fast_ln_f64(ew) - ln_e;
+            if df.abs() < 1.0e-12 {
+                break;
+            }
+            td_est = (td_est - f / df).clamp(130.0, t0);
+        }
+        td_est
+    };
+    let t_lcl = (1.0 / (1.0 / (td - 56.0).max(1.0) + fast_ln_f64(t0 / td) / 800.0) + 56.0).min(t0);
+    let p_lcl = p0 * (t_lcl / t0).powf(1.0 / RKAPPA);
+    let z_lcl = z0 + (RD * 0.5 * (t0 + t_lcl) / RG) * fast_ln_f64(p0 / p_lcl);
+    (z_lcl, p_lcl)
+}
+
+/// Scan `cc` bottom-up across `[ka..=kb]` to locate `(k_base, k_ceil)` indices without heights.
+#[inline]
+fn find_cloud_indices(
+    cc: &[f64],
+    ka: usize,
+    kb: usize,
+    base_threshold: f64,
+    ceiling_threshold: f64,
+) -> (Option<usize>, Option<usize>) {
+    let mut k_base = None;
+    let mut k_ceil = None;
+    for k in (ka..=kb).rev() {
+        let cv = cc[k];
+        if !cv.is_finite() {
+            continue;
+        }
+        if k_base.is_none() && cv >= base_threshold {
+            k_base = Some(k);
+        }
+        if cv > ceiling_threshold {
+            k_ceil = Some(k);
+            break;
+        }
+    }
+    (k_base, k_ceil)
+}
+
+/// Diagnose cloud base and BKN ceiling height on hybrid model levels.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_cloud_base_hybrid<T: FullposFloat>(
+    cloud_cover: StridedLayout<'_, T>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    temperature: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    base_threshold: f64,
+    ceiling_threshold: f64,
+    lcl_fallback: bool,
+    interpolate: bool,
+) -> Result<CloudBaseResult<T>> {
+    if n_outer == 0 || nlev < 2 || n_inner == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "diagnose_cloud_base_hybrid requires n_outer >= 1, nlev >= 2, n_inner >= 1; got ({n_outer}, {nlev}, {n_inner})"
+        )));
+    }
+    if !base_threshold.is_finite() || !(0.0..=1.0).contains(&base_threshold) {
+        return Err(FullposError::InvalidArgument(format!(
+            "base_threshold must be in [0, 1], got {base_threshold}"
+        )));
+    }
+    if !ceiling_threshold.is_finite() || !(0.0..=1.0).contains(&ceiling_threshold) {
+        return Err(FullposError::InvalidArgument(format!(
+            "ceiling_threshold must be in [0, 1], got {ceiling_threshold}"
+        )));
+    }
+    if lcl_fallback && (temperature.is_none() || specific_humidity.is_none()) {
+        return Err(FullposError::InvalidArgument(
+            "lcl_fallback=True requires both temperature and specific_humidity".to_string(),
+        ));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    validate_strided(&cloud_cover, n_outer, nlev, n_inner, "cloud_cover")?;
+    validate_surface(&surface_pressure, n_outer, n_inner, "surface_pressure")?;
+    if let Some(ref t) = temperature {
+        validate_strided(t, n_outer, nlev, n_inner, "temperature")?;
+    }
+    if let Some(ref q) = specific_humidity {
+        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+    }
+    if let Some(ref zs) = z_sfc {
+        validate_surface(zs, n_outer, n_inner, "z_sfc")?;
+    }
+
+    let mut vdelb = vec![0.0_f64; nlev];
+    let mut vc = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        vdelb[k] = bk[k + 1] - bk[k];
+        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
+    }
+    let has_zero_top = match surface_pressure {
+        SurfaceLayout::Spatial1D(s) | SurfaceLayout::Full2D(s) => {
+            s.iter().any(|&v| ak[0] + bk[0] * v.to_f64() <= TOPPRES)
+        }
+    };
+    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+
+    let total_cols = n_outer * n_inner;
+    let mut out_base = vec![T::ZERO; total_cols];
+    let mut out_ceil = vec![T::ZERO; total_cols];
+    let mut out_base_agl = vec![T::ZERO; total_cols];
+    let mut out_ceil_agl = vec![T::ZERO; total_cols];
+    let mut out_p_base = vec![T::ZERO; total_cols];
+    let mut out_p_ceil = vec![T::ZERO; total_cols];
+    let inv_rg = 1.0 / RG;
+
+    let run_chunk = |global_start: usize,
+                     base_c: &mut [T],
+                     ceil_c: &mut [T],
+                     bagl_c: &mut [T],
+                     cagl_c: &mut [T],
+                     pb_c: &mut [T],
+                     pc_c: &mut [T],
+                     _sc: &mut WeatherTileScratch|
+     -> Result<()> {
+        let mut offset = 0;
+        while offset < base_c.len() {
+            let (outer, col_start, tile_len) =
+                tile_bounds(global_start + offset, base_c.len() - offset, n_inner);
+
+            // Scan cloud_cover bottom-up without transposing cc_tile, stopping as soon as all
+            // columns in the sub-tile have located both cloud base and ceiling.
+            let mut kb_arr = [-1_i32; SUB_TILE_COLS];
+            let mut k_base_arr = [-1_i32; SUB_TILE_COLS];
+            let mut k_ceil_arr = [-1_i32; SUB_TILE_COLS];
+            let mut cc_base_val = [f64::NAN; SUB_TILE_COLS];
+            let mut cc_ceil_val = [f64::NAN; SUB_TILE_COLS];
+            let mut remaining = tile_len;
+
+            for k in (0..nlev).rev() {
+                match cloud_cover {
+                    StridedLayout::Uniform1D(s) => {
+                        let cv = s[k].to_f64();
+                        if cv.is_finite() {
+                            if kb_arr[0] < 0 {
+                                kb_arr[0] = k as i32;
+                            }
+                            if k_base_arr[0] < 0 && cv >= base_threshold {
+                                k_base_arr[0] = k as i32;
+                                cc_base_val[0] = cv;
+                            }
+                            if k_ceil_arr[0] < 0 && cv > ceiling_threshold {
+                                k_ceil_arr[0] = k as i32;
+                                cc_ceil_val[0] = cv;
+                            }
+                        }
+                        if k_base_arr[0] >= 0 && k_ceil_arr[0] >= 0 {
+                            remaining = 0;
+                        }
+                    }
+                    StridedLayout::Spatial2D(s) => {
+                        if n_inner == 1 {
+                            let cv = s[k].to_f64();
+                            if cv.is_finite() {
+                                if kb_arr[0] < 0 {
+                                    kb_arr[0] = k as i32;
+                                }
+                                if k_base_arr[0] < 0 && cv >= base_threshold {
+                                    k_base_arr[0] = k as i32;
+                                    cc_base_val[0] = cv;
+                                }
+                                if k_ceil_arr[0] < 0 && cv > ceiling_threshold {
+                                    k_ceil_arr[0] = k as i32;
+                                    cc_ceil_val[0] = cv;
+                                }
+                            }
+                            if k_base_arr[0] >= 0 && k_ceil_arr[0] >= 0 {
+                                remaining = 0;
+                            }
+                        } else {
+                            let src =
+                                &s[k * n_inner + col_start..k * n_inner + col_start + tile_len];
+                            for (local_j, raw) in src.iter().enumerate() {
+                                let cv = raw.to_f64();
+                                if !cv.is_finite() {
+                                    continue;
+                                }
+                                if kb_arr[local_j] < 0 {
+                                    kb_arr[local_j] = k as i32;
+                                }
+                                let prev_done =
+                                    k_base_arr[local_j] >= 0 && k_ceil_arr[local_j] >= 0;
+                                if k_base_arr[local_j] < 0 && cv >= base_threshold {
+                                    k_base_arr[local_j] = k as i32;
+                                    cc_base_val[local_j] = cv;
+                                }
+                                if k_ceil_arr[local_j] < 0 && cv > ceiling_threshold {
+                                    k_ceil_arr[local_j] = k as i32;
+                                    cc_ceil_val[local_j] = cv;
+                                }
+                                if !prev_done
+                                    && k_base_arr[local_j] >= 0
+                                    && k_ceil_arr[local_j] >= 0
+                                {
+                                    remaining -= 1;
+                                }
+                            }
+                        }
+                    }
+                    StridedLayout::Full3D(s) => {
+                        let outer_base = outer * nlev * n_inner;
+                        if n_inner == 1 {
+                            let cv = s[outer_base + k].to_f64();
+                            if cv.is_finite() {
+                                if kb_arr[0] < 0 {
+                                    kb_arr[0] = k as i32;
+                                }
+                                if k_base_arr[0] < 0 && cv >= base_threshold {
+                                    k_base_arr[0] = k as i32;
+                                    cc_base_val[0] = cv;
+                                }
+                                if k_ceil_arr[0] < 0 && cv > ceiling_threshold {
+                                    k_ceil_arr[0] = k as i32;
+                                    cc_ceil_val[0] = cv;
+                                }
+                            }
+                            if k_base_arr[0] >= 0 && k_ceil_arr[0] >= 0 {
+                                remaining = 0;
+                            }
+                        } else {
+                            let src = &s[outer_base + k * n_inner + col_start
+                                ..outer_base + k * n_inner + col_start + tile_len];
+                            for (local_j, raw) in src.iter().enumerate() {
+                                let cv = raw.to_f64();
+                                if !cv.is_finite() {
+                                    continue;
+                                }
+                                if kb_arr[local_j] < 0 {
+                                    kb_arr[local_j] = k as i32;
+                                }
+                                let prev_done =
+                                    k_base_arr[local_j] >= 0 && k_ceil_arr[local_j] >= 0;
+                                if k_base_arr[local_j] < 0 && cv >= base_threshold {
+                                    k_base_arr[local_j] = k as i32;
+                                    cc_base_val[local_j] = cv;
+                                }
+                                if k_ceil_arr[local_j] < 0 && cv > ceiling_threshold {
+                                    k_ceil_arr[local_j] = k as i32;
+                                    cc_ceil_val[local_j] = cv;
+                                }
+                                if !prev_done
+                                    && k_base_arr[local_j] >= 0
+                                    && k_ceil_arr[local_j] >= 0
+                                {
+                                    remaining -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+
+            for local_j in 0..tile_len {
+                let col = col_start + local_j;
+                let idx = offset + local_j;
+                let ps_val = get_surface_f64(&surface_pressure, outer, col, n_inner);
+                let zs_val = z_sfc
+                    .as_ref()
+                    .map_or(0.0, |zs| get_surface_f64(zs, outer, col, n_inner));
+                if !ps_val.is_finite()
+                    || ps_val <= 0.0
+                    || !zs_val.is_finite()
+                    || kb_arr[local_j] < 0
+                {
+                    let nan = T::from_f64(f64::NAN);
+                    base_c[idx] = nan;
+                    ceil_c[idx] = nan;
+                    bagl_c[idx] = nan;
+                    cagl_c[idx] = nan;
+                    pb_c[idx] = nan;
+                    pc_c[idx] = nan;
+                    continue;
+                }
+
+                let kb = kb_arr[local_j] as usize;
+                let k_base = if k_base_arr[local_j] >= 0 {
+                    Some(k_base_arr[local_j] as usize)
+                } else {
+                    None
+                };
+                let k_ceil = if k_ceil_arr[local_j] >= 0 {
+                    Some(k_ceil_arr[local_j] as usize)
+                } else {
+                    None
+                };
+                let k_need = match (k_base, k_ceil) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => {
+                        if lcl_fallback {
+                            Some(nlev - 1)
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                let Some(kn) = k_need else {
+                    // Clear sky with no LCL fallback: 0 hydrostatic work
+                    let nan = T::from_f64(f64::NAN);
+                    base_c[idx] = nan;
+                    ceil_c[idx] = nan;
+                    bagl_c[idx] = nan;
+                    cagl_c[idx] = nan;
+                    pb_c[idx] = nan;
+                    pc_c[idx] = nan;
+                    continue;
+                };
+
+                // Integrate GPHPRE + GPGEO bottom-up ONLY from nlev-1 down to kn
+                let mut phi_h_bot = zs_val * RG;
+                let mut p_bot = ps_val;
+                let mut zb = f64::NAN;
+                let mut pb = f64::NAN;
+                let mut zc = f64::NAN;
+                let mut pc = f64::NAN;
+                let mut z_below_base = f64::NAN;
+                let mut p_below_base = f64::NAN;
+                let mut z_below_ceil = f64::NAN;
+                let mut p_below_ceil = f64::NAN;
+                let mut t_bot = f64::NAN;
+                let mut p_bot_full = f64::NAN;
+                let mut z_bot_full = f64::NAN;
+
+                for k in (kn..nlev).rev() {
+                    let (p_top, pf_k, lnpr_k, alph_k) = hybrid_layer_hydrostatic(
+                        k,
+                        nlev,
+                        ak,
+                        bk,
+                        ps_val,
+                        p_bot,
+                        has_zero_top,
+                        &prefix,
+                    )?;
+                    let t_k = match temperature {
+                        Some(ref tl) => {
+                            let tv = get_strided_at(tl, outer, k, col, nlev, n_inner);
+                            if tv.is_finite() {
+                                tv
+                            } else {
+                                fast_ppsta_t(pf_k, fast_ln_f64(pf_k))
+                            }
+                        }
+                        None => fast_ppsta_t(pf_k, fast_ln_f64(pf_k)),
+                    };
+                    let r_k = if let Some(ref ql) = specific_humidity {
+                        let qv = get_strided_at(ql, outer, k, col, nlev, n_inner);
+                        let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
+                        gprcp_point(q_safe).0
+                    } else {
+                        RD
+                    };
+                    let rt = r_k * t_k;
+                    let phi_f = phi_h_bot + alph_k * rt;
+                    phi_h_bot += rt * lnpr_k;
+                    p_bot = p_top;
+                    let z_k = phi_f * inv_rg;
+
+                    if k == nlev - 1 {
+                        t_bot = t_k;
+                        p_bot_full = pf_k;
+                        z_bot_full = z_k;
+                    }
+                    if let Some(kb_idx) = k_base {
+                        if k == kb_idx + 1 {
+                            z_below_base = z_k;
+                            p_below_base = pf_k;
+                        } else if k == kb_idx {
+                            let cc_below = if interpolate && kb_idx < kb && z_below_base.is_finite()
+                            {
+                                get_strided_at(&cloud_cover, outer, kb_idx + 1, col, nlev, n_inner)
+                            } else {
+                                f64::NAN
+                            };
+                            if cc_below.is_finite() {
+                                let denom = cc_base_val[local_j] - cc_below;
+                                let w = if denom.abs() > 1.0e-12 {
+                                    ((base_threshold - cc_below) / denom).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                zb = z_below_base + w * (z_k - z_below_base);
+                                pb = fast_exp_f64(
+                                    fast_ln_f64(p_below_base)
+                                        + w * (fast_ln_f64(pf_k) - fast_ln_f64(p_below_base)),
+                                );
+                            } else {
+                                zb = z_k;
+                                pb = pf_k;
+                            }
+                        }
+                    }
+                    if let Some(kc_idx) = k_ceil {
+                        if k == kc_idx + 1 {
+                            z_below_ceil = z_k;
+                            p_below_ceil = pf_k;
+                        } else if k == kc_idx {
+                            let cc_below = if interpolate && kc_idx < kb && z_below_ceil.is_finite()
+                            {
+                                get_strided_at(&cloud_cover, outer, kc_idx + 1, col, nlev, n_inner)
+                            } else {
+                                f64::NAN
+                            };
+                            if cc_below.is_finite() {
+                                let denom = cc_ceil_val[local_j] - cc_below;
+                                let w = if denom.abs() > 1.0e-12 {
+                                    ((ceiling_threshold - cc_below) / denom).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                zc = z_below_ceil + w * (z_k - z_below_ceil);
+                                pc = fast_exp_f64(
+                                    fast_ln_f64(p_below_ceil)
+                                        + w * (fast_ln_f64(pf_k) - fast_ln_f64(p_below_ceil)),
+                                );
+                            } else {
+                                zc = z_k;
+                                pc = pf_k;
+                            }
+                        }
+                    }
+                }
+
+                if k_base.is_none() && lcl_fallback {
+                    if let Some(ref ql) = specific_humidity {
+                        let q0 = get_strided_at(ql, outer, nlev - 1, col, nlev, n_inner);
+                        let (zl, pl) = lcl_from_state(p_bot_full, t_bot, q0, z_bot_full);
+                        zb = zl;
+                        pb = pl;
+                    }
+                }
+
+                base_c[idx] = T::from_f64(zb);
+                ceil_c[idx] = T::from_f64(zc);
+                bagl_c[idx] = T::from_f64(if zb.is_finite() {
+                    zb - zs_val
+                } else {
+                    f64::NAN
+                });
+                cagl_c[idx] = T::from_f64(if zc.is_finite() {
+                    zc - zs_val
+                } else {
+                    f64::NAN
+                });
+                pb_c[idx] = T::from_f64(pb);
+                pc_c[idx] = T::from_f64(pc);
+            }
+            offset += tile_len;
+        }
+        Ok(())
+    };
+
+    if should_parallelize(total_cols * nlev) {
+        out_base
+            .par_chunks_mut(VERTICAL_TILE_COLS)
+            .zip(out_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
+            .zip(out_base_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+            .zip(out_ceil_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+            .zip(out_p_base.par_chunks_mut(VERTICAL_TILE_COLS))
+            .zip(out_p_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
+            .enumerate()
+            .try_for_each_init(
+                WeatherTileScratch::new_hybrid_cloud,
+                |sc, (tile_idx, (((((bc, cc), bac), cac), pbc), pcc))| {
+                    run_chunk(
+                        tile_idx * VERTICAL_TILE_COLS,
+                        bc,
+                        cc,
+                        bac,
+                        cac,
+                        pbc,
+                        pcc,
+                        sc,
+                    )
+                },
+            )?;
+    } else {
+        let mut sc = WeatherTileScratch::new_hybrid_cloud();
+        run_chunk(
+            0,
+            &mut out_base,
+            &mut out_ceil,
+            &mut out_base_agl,
+            &mut out_ceil_agl,
+            &mut out_p_base,
+            &mut out_p_ceil,
+            &mut sc,
+        )?;
+    }
+
+    Ok(CloudBaseResult {
+        cloud_base: out_base,
+        ceiling: out_ceil,
+        cloud_base_above_orography: out_base_agl,
+        ceiling_above_orography: out_ceil_agl,
+        cloud_base_pressure: Some(out_p_base),
+        ceiling_pressure: Some(out_p_ceil),
+    })
+}
+
+/// Diagnose cloud base and BKN ceiling height on pressure or height levels.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_cloud_base_pressure<T: FullposFloat>(
+    cloud_cover: StridedLayout<'_, T>,
+    pressure: Option<StridedLayout<'_, T>>,
+    height: Option<StridedLayout<'_, T>>,
+    temperature: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    base_threshold: f64,
+    ceiling_threshold: f64,
+    lcl_fallback: bool,
+    interpolate: bool,
+) -> Result<CloudBaseResult<T>> {
+    if n_outer == 0 || nlev < 2 || n_inner == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "diagnose_cloud_base_pressure requires n_outer >= 1, nlev >= 2, n_inner >= 1; got ({n_outer}, {nlev}, {n_inner})"
+        )));
+    }
+    if pressure.is_none() && height.is_none() {
+        return Err(FullposError::InvalidArgument(
+            "diagnose_cloud_base_pressure requires either pressure or height levels".to_string(),
+        ));
+    }
+    if !base_threshold.is_finite() || !(0.0..=1.0).contains(&base_threshold) {
+        return Err(FullposError::InvalidArgument(format!(
+            "base_threshold must be in [0, 1], got {base_threshold}"
+        )));
+    }
+    if !ceiling_threshold.is_finite() || !(0.0..=1.0).contains(&ceiling_threshold) {
+        return Err(FullposError::InvalidArgument(format!(
+            "ceiling_threshold must be in [0, 1], got {ceiling_threshold}"
+        )));
+    }
+    if lcl_fallback && (pressure.is_none() || temperature.is_none() || specific_humidity.is_none())
+    {
+        return Err(FullposError::InvalidArgument(
+            "lcl_fallback=True requires pressure, temperature, and specific_humidity".to_string(),
+        ));
+    }
+
+    validate_strided(&cloud_cover, n_outer, nlev, n_inner, "cloud_cover")?;
+    if let Some(ref p) = pressure {
+        validate_strided(p, n_outer, nlev, n_inner, "pressure")?;
+    }
+    if let Some(ref h) = height {
+        validate_strided(h, n_outer, nlev, n_inner, "height")?;
+    }
+    if let Some(ref t) = temperature {
+        validate_strided(t, n_outer, nlev, n_inner, "temperature")?;
+    }
+    if let Some(ref q) = specific_humidity {
+        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+    }
+    if let Some(ref zs) = z_sfc {
+        validate_surface(zs, n_outer, n_inner, "z_sfc")?;
+    }
+
+    let has_pressure = pressure.is_some();
+    let has_h = height.is_some();
+    let has_t = temperature.is_some();
+    let has_q = specific_humidity.is_some();
+    let total_cols = n_outer * n_inner;
+    let mut out_base = vec![T::ZERO; total_cols];
+    let mut out_ceil = vec![T::ZERO; total_cols];
+    let mut out_base_agl = vec![T::ZERO; total_cols];
+    let mut out_ceil_agl = vec![T::ZERO; total_cols];
+    let mut out_p_base = if has_pressure {
+        vec![T::ZERO; total_cols]
+    } else {
+        Vec::new()
+    };
+    let mut out_p_ceil = if has_pressure {
+        vec![T::ZERO; total_cols]
+    } else {
+        Vec::new()
+    };
+
+    let run_chunk = |global_start: usize,
+                     base_c: &mut [T],
+                     ceil_c: &mut [T],
+                     bagl_c: &mut [T],
+                     cagl_c: &mut [T],
+                     mut pb_c: Option<&mut [T]>,
+                     mut pc_c: Option<&mut [T]>,
+                     sc: &mut WeatherTileScratch|
+     -> Result<()> {
+        let mut offset = 0;
+        while offset < base_c.len() {
+            let (outer, col_start, tile_len) =
+                tile_bounds(global_start + offset, base_c.len() - offset, n_inner);
+            gather_strided_tile(
+                &cloud_cover,
+                outer,
+                col_start,
+                tile_len,
+                nlev,
+                n_inner,
+                &mut sc.cc_tile,
+            );
+            if let Some(ref pl) = pressure {
+                gather_strided_tile(
+                    pl,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.p_tile,
+                );
+            }
+            if let Some(ref hl) = height {
+                gather_strided_tile(
+                    hl,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.h_tile,
+                );
+            }
+            if let Some(ref tl) = temperature {
+                gather_strided_tile(
+                    tl,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.t_tile,
+                );
+            }
+            if let Some(ref ql) = specific_humidity {
+                gather_strided_tile(
+                    ql,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.q_tile,
+                );
+            }
+
+            for local_j in 0..tile_len {
+                let col = col_start + local_j;
+                let idx = offset + local_j;
+                let zs_val = z_sfc
+                    .as_ref()
+                    .map_or(0.0, |zs| get_surface_f64(zs, outer, col, n_inner));
+                let range = local_j * nlev..(local_j + 1) * nlev;
+
+                let is_reversed = if has_pressure {
+                    detect_reversed_descending_pressure(&sc.p_tile[range.clone()])
+                } else {
+                    detect_reversed_ascending_height(&sc.h_tile[range.clone()])
+                };
+
+                if is_reversed {
+                    sc.cc_tile[range.clone()].reverse();
+                    if has_pressure {
+                        sc.p_tile[range.clone()].reverse();
+                    }
+                    if has_h {
+                        sc.h_tile[range.clone()].reverse();
+                    }
+                    if has_t {
+                        sc.t_tile[range.clone()].reverse();
+                    }
+                    if has_q {
+                        sc.q_tile[range.clone()].reverse();
+                    }
+                }
+
+                let cc_col = &sc.cc_tile[range.clone()];
+                let mut k_top = None;
+                let mut k_bot = None;
+                for k in 0..nlev {
+                    let valid = cc_col[k].is_finite()
+                        && (!has_pressure
+                            || (sc.p_tile[local_j * nlev + k].is_finite()
+                                && sc.p_tile[local_j * nlev + k] > 0.0))
+                        && (!has_h || sc.h_tile[local_j * nlev + k].is_finite());
+                    if valid {
+                        if k_top.is_none() {
+                            k_top = Some(k);
+                        }
+                        k_bot = Some(k);
+                    }
+                }
+                let (ka, kb) = match (k_top, k_bot) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => {
+                        let nan = T::from_f64(f64::NAN);
+                        base_c[idx] = nan;
+                        ceil_c[idx] = nan;
+                        bagl_c[idx] = nan;
+                        cagl_c[idx] = nan;
+                        if let Some(ref mut pbs) = pb_c {
+                            pbs[idx] = nan;
+                        }
+                        if let Some(ref mut pcs) = pc_c {
+                            pcs[idx] = nan;
+                        }
+                        continue;
+                    }
+                };
+
+                let (k_base, k_ceil) =
+                    find_cloud_indices(cc_col, ka, kb, base_threshold, ceiling_threshold);
+                let k_need = match (k_base, k_ceil) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => {
+                        if lcl_fallback {
+                            Some(kb)
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                let Some(kn) = k_need else {
+                    let nan = T::from_f64(f64::NAN);
+                    base_c[idx] = nan;
+                    ceil_c[idx] = nan;
+                    bagl_c[idx] = nan;
+                    cagl_c[idx] = nan;
+                    if let Some(ref mut pbs) = pb_c {
+                        pbs[idx] = nan;
+                    }
+                    if let Some(ref mut pcs) = pc_c {
+                        pcs[idx] = nan;
+                    }
+                    continue;
+                };
+
+                // Reconstruct z_buf only on [kn..=kb] when height is not supplied
+                if has_h {
+                    sc.z_buf[kn..=kb]
+                        .copy_from_slice(&sc.h_tile[local_j * nlev + kn..=local_j * nlev + kb]);
+                } else {
+                    let p_col = &sc.p_tile[range.clone()];
+                    sc.z_buf[kb] = zs_val;
+                    let rd_over_g = RD / RG;
+                    for k in (kn..kb).rev() {
+                        if !(p_col[k].is_finite() && p_col[k] > 0.0) {
+                            sc.z_buf[k] = f64::NAN;
+                            break;
+                        }
+                        let t_lo = if has_t && sc.t_tile[local_j * nlev + k + 1].is_finite() {
+                            sc.t_tile[local_j * nlev + k + 1]
+                        } else {
+                            fast_ppsta_t(p_col[k + 1], fast_ln_f64(p_col[k + 1]))
+                        };
+                        let t_hi = if has_t && sc.t_tile[local_j * nlev + k].is_finite() {
+                            sc.t_tile[local_j * nlev + k]
+                        } else {
+                            fast_ppsta_t(p_col[k], fast_ln_f64(p_col[k]))
+                        };
+                        let tv_mean = if has_q {
+                            let q_lo = sc.q_tile[local_j * nlev + k + 1];
+                            let q_hi = sc.q_tile[local_j * nlev + k];
+                            let ql = if q_lo.is_finite() { q_lo.max(0.0) } else { 0.0 };
+                            let qh = if q_hi.is_finite() { q_hi.max(0.0) } else { 0.0 };
+                            0.5 * (t_lo * (1.0 + RETV * ql) + t_hi * (1.0 + RETV * qh))
+                        } else {
+                            0.5 * (t_lo + t_hi)
+                        };
+                        sc.z_buf[k] = sc.z_buf[k + 1]
+                            + rd_over_g * tv_mean * fast_ln_f64(p_col[k + 1] / p_col[k]);
+                    }
+                }
+
+                let mut zb = f64::NAN;
+                let mut pb = f64::NAN;
+                let mut zc = f64::NAN;
+                let mut pc = f64::NAN;
+
+                if let Some(kb_idx) = k_base {
+                    if interpolate
+                        && kb_idx < kb
+                        && cc_col[kb_idx + 1].is_finite()
+                        && sc.z_buf[kb_idx + 1].is_finite()
+                    {
+                        let denom = cc_col[kb_idx] - cc_col[kb_idx + 1];
+                        let w = if denom.abs() > 1.0e-12 {
+                            ((base_threshold - cc_col[kb_idx + 1]) / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        zb = sc.z_buf[kb_idx + 1] + w * (sc.z_buf[kb_idx] - sc.z_buf[kb_idx + 1]);
+                        if has_pressure {
+                            let p0 = sc.p_tile[local_j * nlev + kb_idx + 1];
+                            let p1 = sc.p_tile[local_j * nlev + kb_idx];
+                            pb = fast_exp_f64(
+                                fast_ln_f64(p0) + w * (fast_ln_f64(p1) - fast_ln_f64(p0)),
+                            );
+                        }
+                    } else {
+                        zb = sc.z_buf[kb_idx];
+                        if has_pressure {
+                            pb = sc.p_tile[local_j * nlev + kb_idx];
+                        }
+                    }
+                } else if lcl_fallback {
+                    let p0 = sc.p_tile[local_j * nlev + kb];
+                    let t0 = sc.t_tile[local_j * nlev + kb];
+                    let q0 = sc.q_tile[local_j * nlev + kb];
+                    let (zl, pl) = lcl_from_state(p0, t0, q0, sc.z_buf[kb]);
+                    zb = zl;
+                    pb = pl;
+                }
+
+                if let Some(kc_idx) = k_ceil {
+                    if interpolate
+                        && kc_idx < kb
+                        && cc_col[kc_idx + 1].is_finite()
+                        && sc.z_buf[kc_idx + 1].is_finite()
+                    {
+                        let denom = cc_col[kc_idx] - cc_col[kc_idx + 1];
+                        let w = if denom.abs() > 1.0e-12 {
+                            ((ceiling_threshold - cc_col[kc_idx + 1]) / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        zc = sc.z_buf[kc_idx + 1] + w * (sc.z_buf[kc_idx] - sc.z_buf[kc_idx + 1]);
+                        if has_pressure {
+                            let p0 = sc.p_tile[local_j * nlev + kc_idx + 1];
+                            let p1 = sc.p_tile[local_j * nlev + kc_idx];
+                            pc = fast_exp_f64(
+                                fast_ln_f64(p0) + w * (fast_ln_f64(p1) - fast_ln_f64(p0)),
+                            );
+                        }
+                    } else {
+                        zc = sc.z_buf[kc_idx];
+                        if has_pressure {
+                            pc = sc.p_tile[local_j * nlev + kc_idx];
+                        }
+                    }
+                }
+
+                base_c[idx] = T::from_f64(zb);
+                ceil_c[idx] = T::from_f64(zc);
+                bagl_c[idx] = T::from_f64(if zb.is_finite() {
+                    zb - zs_val
+                } else {
+                    f64::NAN
+                });
+                cagl_c[idx] = T::from_f64(if zc.is_finite() {
+                    zc - zs_val
+                } else {
+                    f64::NAN
+                });
+                if let Some(ref mut pbs) = pb_c {
+                    pbs[idx] = T::from_f64(pb);
+                }
+                if let Some(ref mut pcs) = pc_c {
+                    pcs[idx] = T::from_f64(pc);
+                }
+            }
+            offset += tile_len;
+        }
+        Ok(())
+    };
+
+    if should_parallelize(total_cols * nlev) {
+        if has_pressure {
+            out_base
+                .par_chunks_mut(VERTICAL_TILE_COLS)
+                .zip(out_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
+                .zip(out_base_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+                .zip(out_ceil_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+                .zip(out_p_base.par_chunks_mut(VERTICAL_TILE_COLS))
+                .zip(out_p_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
+                .enumerate()
+                .try_for_each_init(
+                    || WeatherTileScratch::new_pressure_cloud(nlev, true, has_h, has_t, has_q),
+                    |sc, (tile_idx, (((((bc, cc), bac), cac), pbc), pcc))| {
+                        run_chunk(
+                            tile_idx * VERTICAL_TILE_COLS,
+                            bc,
+                            cc,
+                            bac,
+                            cac,
+                            Some(pbc),
+                            Some(pcc),
+                            sc,
+                        )
+                    },
+                )?;
+        } else {
+            out_base
+                .par_chunks_mut(VERTICAL_TILE_COLS)
+                .zip(out_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
+                .zip(out_base_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+                .zip(out_ceil_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+                .enumerate()
+                .try_for_each_init(
+                    || WeatherTileScratch::new_pressure_cloud(nlev, false, has_h, has_t, has_q),
+                    |sc, (tile_idx, (((bc, cc), bac), cac))| {
+                        run_chunk(
+                            tile_idx * VERTICAL_TILE_COLS,
+                            bc,
+                            cc,
+                            bac,
+                            cac,
+                            None,
+                            None,
+                            sc,
+                        )
+                    },
+                )?;
+        }
+    } else if has_pressure {
+        let mut sc = WeatherTileScratch::new_pressure_cloud(nlev, true, has_h, has_t, has_q);
+        run_chunk(
+            0,
+            &mut out_base,
+            &mut out_ceil,
+            &mut out_base_agl,
+            &mut out_ceil_agl,
+            Some(&mut out_p_base),
+            Some(&mut out_p_ceil),
+            &mut sc,
+        )?;
+    } else {
+        let mut sc = WeatherTileScratch::new_pressure_cloud(nlev, false, has_h, has_t, has_q);
+        run_chunk(
+            0,
+            &mut out_base,
+            &mut out_ceil,
+            &mut out_base_agl,
+            &mut out_ceil_agl,
+            None,
+            None,
+            &mut sc,
+        )?;
+    }
+
+    Ok(CloudBaseResult {
+        cloud_base: out_base,
+        ceiling: out_ceil,
+        cloud_base_above_orography: out_base_agl,
+        ceiling_above_orography: out_ceil_agl,
+        cloud_base_pressure: if has_pressure { Some(out_p_base) } else { None },
+        ceiling_pressure: if has_pressure { Some(out_p_ceil) } else { None },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hydrostatic::{gpgeo, gphpre};
+
+    #[test]
+    fn test_fpz0_inversions_and_subfreezing() {
+        let p = [60000.0_f64, 70000.0, 80000.0, 90000.0, 100000.0];
+        let z = [4000.0_f64, 3000.0, 2000.0, 1000.0, 0.0];
+        let mut t = vec![0.0_f64; 5 * 2];
+        let c0 = [263.15, 269.15, 276.15, 271.15, 278.15];
+        let c1 = [253.15, 258.15, 263.15, 268.15, 271.15];
+        for k in 0..5 {
+            t[k * 2] = c0[k];
+            t[k * 2 + 1] = c1[k];
+        }
+        let hi = diagnose_freezing_level_pressure(
+            StridedLayout::Full3D(&t),
+            StridedLayout::Uniform1D(&p),
+            Some(StridedLayout::Uniform1D(&z)),
+            None,
+            None,
+            1,
+            5,
+            2,
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Nan,
+        )
+        .unwrap();
+        assert!((hi.height[0] - (2000.0 + 3000.0 / 7.0)).abs() < 1.0e-9);
+        assert!(hi.height[1].is_nan());
+
+        let lo = diagnose_freezing_level_pressure(
+            StridedLayout::Full3D(&t),
+            StridedLayout::Uniform1D(&p),
+            Some(StridedLayout::Uniform1D(&z)),
+            None,
+            None,
+            1,
+            5,
+            2,
+            273.15,
+            FreezingCrossingMode::Lowest,
+            SubfreezingMode::Surface,
+        )
+        .unwrap();
+        assert!((lo.height[0] - 5000.0 / 7.0).abs() < 1.0e-9);
+        assert!((lo.height[1] - 0.0).abs() < 1.0e-12);
+        assert!((lo.pressure[1] - 100000.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn test_fpz0_hybrid_matches_full_gpgeo_to_1e12() {
+        let ak = [100.0_f64, 5000.0, 20000.0, 30000.0, 15000.0, 0.0];
+        let bk = [0.0_f64, 0.0, 0.1, 0.4, 0.75, 1.0];
+        let sp = [101325.0_f64];
+        let t = [220.0_f64, 245.0, 265.0, 278.0, 290.0];
+        let q = [1e-5_f64, 5e-4, 2e-3, 6e-3, 1.2e-2];
+        let zs = [250.0_f64];
+        let hp = gphpre(&ak, &bk, &sp).unwrap();
+        let rgas: Vec<f64> = q.iter().map(|&qv| gprcp_point(qv).0).collect();
+        let gp = gpgeo(&t, &rgas, &hp, &[zs[0] * RG]).unwrap();
+        let z_full: Vec<f64> = gp.phi_full.iter().map(|&phi| phi / RG).collect();
+        let w = (273.15 - t[2]) / (t[3] - t[2]);
+        let z_ref = z_full[2] + w * (z_full[3] - z_full[2]);
+        let p_ref = (hp.presf[2].ln() + w * (hp.presf[3].ln() - hp.presf[2].ln())).exp();
+
+        let res = diagnose_freezing_level_hybrid(
+            StridedLayout::Full3D(&t),
+            Some(StridedLayout::Full3D(&q)),
+            &ak,
+            &bk,
+            SurfaceLayout::Full2D(&sp),
+            Some(SurfaceLayout::Full2D(&zs)),
+            1,
+            5,
+            1,
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Nan,
+        )
+        .unwrap();
+        assert!((res.height[0] - z_ref).abs() < 1.0e-10);
+        assert!((res.pressure[0] - p_ref).abs() < 1.0e-7);
+    }
+
+    #[test]
+    fn test_fpgust_bounds_and_convective_boost() {
+        let u10 = [0.0_f64, 10.0, 20.0];
+        let v10 = [0.0_f64, 0.0, 0.0];
+        let ustar = [0.0_f64, 0.5, 0.8];
+        let u850 = [10.0_f64, 25.0, 30.0];
+        let u950 = [10.0_f64, 10.0, 15.0];
+        let cp = [0.0_f64, 1.0e-3, 0.0];
+        let g = diagnose_wind_gust(
+            &u10,
+            Some(&v10),
+            Some(&ustar),
+            None,
+            None,
+            None,
+            None,
+            Some(&u850),
+            None,
+            Some(&u950),
+            None,
+            Some(&cp),
+            7.71,
+            0.6,
+            1000.0,
+            0.03,
+            0.0,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(g[0], 0.0);
+        assert!((g[1] - (10.0 + 7.71 * 0.5 + 0.6 * 15.0)).abs() < 1.0e-12);
+        assert!((g[2] - (20.0 + 7.71 * 0.8)).abs() < 1.0e-12);
+        for i in 0..3 {
+            assert!(g[i] >= u10[i]);
+        }
+    }
+
+    #[test]
+    fn test_ptype_wmo_codes_and_wet_bulb() {
+        let p = [50000.0_f64, 70000.0, 75000.0, 85000.0, 92500.0, 100000.0];
+        let t_rain = [258.15, 274.15, 277.15, 281.15, 284.15, 287.15];
+        let t_fzra = [258.15, 272.15, 275.65, 277.15, 270.65, 271.15];
+        let t_snow = [248.15, 261.15, 264.15, 267.15, 269.15, 271.15];
+        let t_ipel = [257.15, 271.15, 275.65, 267.15, 264.15, 264.65];
+        let mut t = Vec::with_capacity(24);
+        t.extend_from_slice(&t_rain);
+        t.extend_from_slice(&t_fzra);
+        t.extend_from_slice(&t_snow);
+        t.extend_from_slice(&t_ipel);
+        let out = diagnose_precipitation_type_pressure(
+            StridedLayout::Full3D(&t),
+            StridedLayout::Uniform1D(&p),
+            None,
+            None,
+            None,
+            4,
+            6,
+            1,
+            true,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(out, vec![1, 3, 5, 8]);
+    }
+
+    #[test]
+    fn test_cloud_base_and_lcl_fallback() {
+        let z = [4000.0_f64, 2500.0, 1200.0, 500.0];
+        let p = [61600.0_f64, 74700.0, 87700.0, 95500.0];
+        let cc = [0.0, 0.75, 0.20, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let t = [260.0, 270.0, 280.0, 288.0, 260.0, 270.0, 280.0, 288.0];
+        let q = [1e-3, 3e-3, 6e-3, 8e-3, 1e-3, 3e-3, 6e-3, 8e-3];
+        let res = diagnose_cloud_base_pressure(
+            StridedLayout::Full3D(&cc),
+            Some(StridedLayout::Uniform1D(&p)),
+            Some(StridedLayout::Uniform1D(&z)),
+            Some(StridedLayout::Full3D(&t)),
+            Some(StridedLayout::Full3D(&q)),
+            None,
+            2,
+            4,
+            1,
+            0.01,
+            0.5,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!((res.cloud_base[0] - 1200.0).abs() < 1.0e-12);
+        assert!((res.ceiling[0] - 2500.0).abs() < 1.0e-12);
+        assert!(res.cloud_base[1].is_finite() && res.cloud_base[1] > 500.0);
+        assert!(res.ceiling[1].is_nan());
+    }
+
+    #[test]
+    fn test_bottom_to_top_terrain_masked_nan_endpoints() {
+        // Reversed bottom-to-top pressure grid with terrain-masked NaN at lowest level (index 0)
+        let p = [f64::NAN, 92500.0, 85000.0, 70000.0, 50000.0];
+        let z = [f64::NAN, 750.0, 1500.0, 3000.0, 5500.0];
+        let t_rain = [f64::NAN, 285.15, 279.15, 269.15, 255.15];
+        let cc = [f64::NAN, 0.0, 0.2, 0.8, 0.0];
+
+        let pt = diagnose_precipitation_type_pressure(
+            StridedLayout::Full3D(&t_rain),
+            StridedLayout::Full3D(&p),
+            None,
+            None,
+            None,
+            1,
+            5,
+            1,
+            true,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(pt[0], 1);
+
+        let cb = diagnose_cloud_base_pressure(
+            StridedLayout::Full3D(&cc),
+            Some(StridedLayout::Full3D(&p)),
+            Some(StridedLayout::Full3D(&z)),
+            None,
+            None,
+            None,
+            1,
+            5,
+            1,
+            0.01,
+            0.5,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!((cb.cloud_base[0] - 1500.0).abs() < 1.0e-12);
+        assert!((cb.ceiling[0] - 3000.0).abs() < 1.0e-12);
+
+        // Multi-inversion reversed profile with masked index 0:
+        // Valid heights [750, 1500, 3000, 5500] with T = [+5C, -2C, +3C, -7C]
+        let t_inv = [f64::NAN, 278.15, 271.15, 276.15, 266.15];
+        let fz_hi = diagnose_freezing_level_pressure(
+            StridedLayout::Full3D(&t_inv),
+            StridedLayout::Full3D(&p),
+            Some(StridedLayout::Full3D(&z)),
+            None,
+            None,
+            1,
+            5,
+            1,
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Nan,
+        )
+        .unwrap();
+        let fz_lo = diagnose_freezing_level_pressure(
+            StridedLayout::Full3D(&t_inv),
+            StridedLayout::Full3D(&p),
+            Some(StridedLayout::Full3D(&z)),
+            None,
+            None,
+            1,
+            5,
+            1,
+            273.15,
+            FreezingCrossingMode::Lowest,
+            SubfreezingMode::Nan,
+        )
+        .unwrap();
+        // Highest in [3000 (+3), 5500 (-7)] -> 3000 + 0.3 * 2500 = 3750 m
+        assert!((fz_hi.height[0] - 3750.0).abs() < 1.0e-9);
+        // Lowest in [750 (+5), 1500 (-2)] -> 750 + (5/7) * 750 = 1285.714... m
+        assert!((fz_lo.height[0] - (750.0 + 3750.0 / 7.0)).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn test_multi_tile_sequential_strided_600_cols() {
+        let ncol = 600;
+        let nlev = 6;
+        let p = [50000.0_f64, 65000.0, 75000.0, 85000.0, 92500.0, 100000.0];
+        let mut t = vec![0.0_f64; nlev * ncol];
+        let profile = [258.15, 268.15, 273.15, 279.15, 284.15, 289.15];
+        for k in 0..nlev {
+            for j in 0..ncol {
+                t[k * ncol + j] = profile[k];
+            }
+        }
+        let fz = diagnose_freezing_level_pressure(
+            StridedLayout::Full3D(&t),
+            StridedLayout::Uniform1D(&p),
+            None,
+            None,
+            None,
+            1,
+            nlev,
+            ncol,
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Nan,
+        )
+        .unwrap();
+        assert_eq!(fz.pressure.len(), ncol);
+        for &pv in &fz.pressure {
+            assert!((pv - 75000.0).abs() < 1.0e-9);
+        }
+    }
+}

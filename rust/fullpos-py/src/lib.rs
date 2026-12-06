@@ -15,6 +15,7 @@ mod spectral;
 mod vector;
 mod vertical;
 mod vertical_remap;
+mod weather;
 
 use fullpos_core::FullposError;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
@@ -81,5 +82,6 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vector::register(m)?;
     vertical::register(m)?;
     vertical_remap::register(m)?;
+    weather::register(m)?;
     Ok(())
 }

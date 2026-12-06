@@ -286,6 +286,30 @@ buffers:
        positive_definite=True,
    )
 
+Weather Diagnostics (``FPZ0``, ``FPGUST``, ``PTYPE``, ``cloud_base``)
+--------------------------------------------------------------------
+
+``fullpos-vertical`` also includes 256-column cache-tiled native OpenIFS
+weather diagnostics supporting both NumPy arrays (arbitrary strided axis) and
+``xarray.DataArray`` / ``xarray.Dataset`` inputs in native ``f32`` / ``f64``:
+
+* **``diagnose_freezing_level``** (OpenIFS ``FPZ0``): 0 °C (or custom
+  ``target_temp``) isotherm height above sea level/orography (``m``) and
+  pressure (``Pa``) on hybrid or pressure levels, supporting ``"highest"``,
+  ``"lowest"``, and ``"surface_zero"`` multi-inversion modes and
+  ``subfreezing_mode="nan" | "surface"``.
+* **``diagnose_wind_gust``** (OpenIFS ``FPGUST`` / ``FG10``): operational 10 m
+  wind gust combining sustained wind, surface friction velocity (or roughness
+  log-law), Monin–Obukhov / thermal boundary-layer stability, and Bechtold &
+  Bidlot deep-convective downdraft shear boost (enforcing ``gust >= |u10|``).
+* **``diagnose_precipitation_type``** (OpenIFS ``PTYPE``): thermodynamic and
+  wet-bulb column classification into WMO Code-Table 4.201 categories
+  (``0=dry``, ``1=rain``, ``3=freezing_rain``, ``5=snow``, ``6=wet_snow``,
+  ``7=sleet``, ``8=ice_pellets``).
+* **``diagnose_cloud_base``**: cloud base (``cc >= 0.01``) and BKN ceiling
+  (``cc > 0.5``) height/pressure diagnostics with optional surface LCL
+  fallback when ``temperature`` and ``specific_humidity`` are supplied.
+
 Validation Helpers
 ------------------
 

@@ -11,9 +11,12 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "cap_saturation_humidity": (".thermodynamics", "cap_saturation_humidity"),
     "ctvtot": (".thermodynamics", "ctvtot"),
     "diagnose_cape_cin": (".thermodynamics", "diagnose_cape_cin"),
+    "diagnose_cloud_base": (".weather", "diagnose_cloud_base"),
+    "diagnose_freezing_level": (".weather", "diagnose_freezing_level"),
     "diagnose_geopotential": (".diagnostics", "diagnose_geopotential"),
     "diagnose_msl": (".diagnostics", "diagnose_msl"),
     "diagnose_potential_vorticity": (".diagnostics", "diagnose_potential_vorticity"),
+    "diagnose_precipitation_type": (".weather", "diagnose_precipitation_type"),
     "diagnose_relative_humidity": (".diagnostics", "diagnose_relative_humidity"),
     "diagnose_seapre": (".thermodynamics", "diagnose_seapre"),
     "diagnose_srh": (".thermodynamics", "diagnose_srh"),
@@ -23,6 +26,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         ".thermodynamics",
         "diagnose_wet_bulb_potential_temperature",
     ),
+    "diagnose_wind_gust": (".weather", "diagnose_wind_gust"),
     "dispatch_vertical_interpolate": (".pos", "dispatch_vertical_interpolate"),
     "get_vertical_target_plan": (".pos", "get_vertical_target_plan"),
     "gpept": (".thermodynamics", "gpept"),
@@ -51,6 +55,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "temperature",
         "thermodynamics",
         "validation",
+        "weather",
     }
 )
 
