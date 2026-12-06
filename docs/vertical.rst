@@ -26,6 +26,10 @@ Internal package structure:
     CY49R1 ``PPLTW`` (with single-precision-safe ``ZSECUR = EPSILON * 1000``),
     ``FPPS``, ``FPVIEW``, and ``CDCONF='M'`` model-level identity.
   * **Coupled boundary-layer interpolation**: ``APACHE`` + ``LESCALE``.
+  * **Conservative pressure-thickness remapping**: 1st-order piecewise-constant
+    and 2nd/3rd-order Colella–Woodward / Lin (2004) Piecewise Parabolic Method
+    (PPM) with non-uniform-grid 4th-order edge reconstruction, monotone
+    limiting, and optional strict positivity (``positive_definite=True``).
 
 Verified Performance, Memory & Parity (Real 1979-01 ERA5 137L, 40-Core Linux HPC Node)
 --------------------------------------------------------------------------------------
@@ -232,6 +236,55 @@ native ``f32``/``f64`` support, GIL release, and Rayon parallelism:
   Bunkers/mean-wind or explicit storm motion.
 * **``diagnose_seapre``** (PyO3 ``seapre_level_search``): OpenIFS ``SEAPRE``
   standard-atmosphere level lookup and sea-level pressure reduction.
+
+Conservative Pressure-Thickness Vertical Remapping (1st-Order & PPM)
+--------------------------------------------------------------------
+
+``vertical_conservative_remap(...)`` (also accessible via
+``vertical_interpolate(..., method="conservative" | "conservative_ppm")`` for
+``target="pressure"`` and ``target="model_level"``) conserves column mass
+integrals :math:`\sum_m q^{\mathrm{tgt}}_m \Delta p^{\mathrm{tgt}}_m = \sum_k q^{\mathrm{src}}_k \Delta p^{\mathrm{src}}_k`
+to machine precision (``< 1e-13`` in ``float64``, ``< 1e-6`` in ``float32``)
+in 256-column cache-resident Rayon tiles with zero 3D intermediate pressure
+buffers:
+
+* **1st-order piecewise-constant** (``order=1`` / ``method="conservative"``):
+  exact overlap integral over half-level pressure intervals
+  :math:`[p_{k-1/2}, p_{k+1/2}]`.
+* **2nd/3rd-order Piecewise Parabolic Method (PPM)** (``order=2`` /
+  ``method="conservative_ppm"``, default): non-uniform-grid 4th-order cubic
+  interface reconstruction (Colella & Woodward 1984; Lin 2004) + monotone
+  parabolic limiter (zero new extrema) + optional strict positivity
+  (``positive_definite=True``).
+* **Flexible coordinates & boundaries**: supports explicit 1D/N-D half-level
+  pressures (top-to-bottom or bottom-to-top), direct hybrid-to-hybrid
+  (``ak, bk, sp``), and hybrid-to-pressure-layer remapping, with configurable
+  ``out_of_bounds="renormalize" | "nan" | "clamp"`` and segment-isolated
+  ``NaN`` handling for both NumPy arrays and ``xarray.DataArray``/``Dataset``.
+
+.. code-block:: python
+
+   from fullpos import vertical_conservative_remap
+
+   # Direct 137L -> 60L hybrid-to-hybrid conservative PPM remapping (zero 3D pressure copy)
+   q_60 = vertical_conservative_remap(
+       ds["q"],
+       hybrid_coefficients=(ak137, bk137),
+       surface_pressure=surface_ds["sp"],
+       target_hybrid_coefficients=(ak60, bk60),
+       method="conservative_ppm",
+       positive_definite=True,
+   )
+
+   # Hybrid -> 37 pressure-layer interfaces with renormalization near topography
+   q_37p = vertical_conservative_remap(
+       ds["q"],
+       hybrid_coefficients=(ak137, bk137),
+       surface_pressure=surface_ds["sp"],
+       target_half_pressures=p_half_37,
+       out_of_bounds="renormalize",
+       positive_definite=True,
+   )
 
 Validation Helpers
 ------------------

@@ -55,6 +55,10 @@ from ._fullpos_rs import (
     seapre_level_search,
     temperature_pressures,
     theta_pressures,
+    vertical_conservative_remap_hybrid,
+    vertical_conservative_remap_hybrid_to_pressures,
+    vertical_conservative_remap_pressures,
+    vertical_conservative_remap_pressures_to_hybrid,
 )
 
 __all__ = [
@@ -103,4 +107,8 @@ __all__ = [
     "seapre_level_search",
     "temperature_pressures",
     "theta_pressures",
+    "vertical_conservative_remap_hybrid",
+    "vertical_conservative_remap_hybrid_to_pressures",
+    "vertical_conservative_remap_pressures",
+    "vertical_conservative_remap_pressures_to_hybrid",
 ]

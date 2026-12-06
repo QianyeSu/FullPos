@@ -159,6 +159,7 @@ _OBJECT_EXPORTS = {
     "stretched_map_factor": ("fullpos.spectral", "stretched_map_factor"),
     "unstructured_grid": ("fullpos.grids", "unstructured_grid"),
     "vertical_capabilities": ("fullpos.vertical", "vertical_capabilities"),
+    "vertical_conservative_remap": ("fullpos.vertical", "vertical_conservative_remap"),
     "vertical_interpolate": ("fullpos.vertical", "vertical_interpolate"),
     "voronoi_interpolate": ("fullpos.interpolation", "voronoi_interpolate"),
 }
