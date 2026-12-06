@@ -701,7 +701,7 @@ pub fn grid_cell_areas(grid: &ConservativeGrid) -> Result<Vec<f64>> {
 
 /// Specialized storage representation for a 1D cyclic longitude overlap table.
 #[derive(Debug, Clone)]
-enum LonTableKind {
+pub(crate) enum LonTableKind {
     /// Exact 1-to-1 identity mapping (`ns == nt`, `full_coverage`, `src_col[ct] == ct`, `w == 1.0`).
     Identity,
     /// Branchless 2-tap overlap (`full_coverage && max_nnz <= 2`).
@@ -723,22 +723,22 @@ enum LonTableKind {
 
 /// Deduplicated 1D cyclic longitude overlap table between one source ring class and one target ring class.
 #[derive(Debug, Clone)]
-struct LonOverlapTable {
-    n_tgt_cols: usize,
+pub(crate) struct LonOverlapTable {
+    pub(crate) n_tgt_cols: usize,
     /// True if every target column has full overlap (`tgt_cov_frac[ct] == 1.0`).
-    full_coverage: bool,
-    kind: LonTableKind,
+    pub(crate) full_coverage: bool,
+    pub(crate) kind: LonTableKind,
 }
 
 #[derive(Debug, Clone)]
-struct SepLatTargetRow {
-    tgt_user_off: usize,
-    n_tgt_cols: usize,
-    tgt_lon_reversed: bool,
+pub(crate) struct SepLatTargetRow {
+    pub(crate) tgt_user_off: usize,
+    pub(crate) n_tgt_cols: usize,
+    pub(crate) tgt_lon_reversed: bool,
     /// Overlapping source rows: `(src_row_idx, src_user_off, src_n, dz_ov, lon_table_idx)`.
-    overlaps: Vec<(usize, usize, usize, f64, u32)>,
-    dz_cov: f64,
-    all_tables_full_cov: bool,
+    pub(crate) overlaps: Vec<(usize, usize, usize, f64, u32)>,
+    pub(crate) dz_cov: f64,
+    pub(crate) all_tables_full_cov: bool,
 }
 
 /// Build an exact `O(n_src + n_tgt)` 1D cyclic longitude overlap table between one source ring
@@ -3705,7 +3705,7 @@ pub(crate) enum QuadtreeMode {
 }
 
 #[derive(Debug, Clone)]
-enum ConservativeKernel {
+pub(crate) enum ConservativeKernel {
     /// Fast Path A: Separable `O(N)` `LatLonRings <-> LatLonRings` with rolling zonal cache.
     SeparableRings {
         rows: Vec<SepLatTargetRow>,
@@ -3731,7 +3731,7 @@ pub struct ConservativePlan {
     pub n_src: usize,
     /// Number of target grid cells.
     pub n_tgt: usize,
-    kernel: ConservativeKernel,
+    pub(crate) kernel: ConservativeKernel,
 }
 
 impl ConservativePlan {

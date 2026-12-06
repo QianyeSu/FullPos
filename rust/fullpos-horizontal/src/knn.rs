@@ -586,7 +586,7 @@ impl LsmWeightConfig {
 }
 
 #[derive(Debug, Clone)]
-enum KnnKernel {
+pub(crate) enum KnnKernel {
     /// Zero-weight direct gather map (`4 B/tgt`, `u32::MAX` sentinel = unhit -> `NaN`).
     NearestMap(Vec<u32>),
     /// Zero-weight uniform-average CSR (`4 B/tgt + 4 B/nnz`, 3x smaller than weighted CSR)
@@ -610,7 +610,7 @@ pub struct KnnPlan {
     pub n_src: usize,
     /// Number of target grid points.
     pub n_tgt: usize,
-    kernel: KnnKernel,
+    pub(crate) kernel: KnnKernel,
 }
 
 /// Reusable per-thread scratch workspace for parallel `KnnPlan` assembly (zero per-point allocs).
@@ -1987,7 +1987,7 @@ pub struct RestructurePlan {
     /// Number of target points.
     pub n_tgt: usize,
     /// Compact cache-ordered `(tgt_idx, src_idx)` scatter pairs (`8 B/hit`, sorted by `tgt_idx`).
-    pairs: Vec<(u32, u32)>,
+    pub(crate) pairs: Vec<(u32, u32)>,
     /// Number of source points dropped because their nearest target was already claimed by an
     /// earlier source point.
     collision_count: usize,

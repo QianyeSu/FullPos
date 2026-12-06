@@ -64,23 +64,23 @@ impl HealpixInterpMethod {
 
 /// Deduplicated longitude table for one unique `(nlon, half_shifted)` HEALPix ring class.
 #[derive(Debug, Clone)]
-struct SepHpLonTable {
-    col0: Vec<u32>,
-    col1: Vec<u32>,
-    frac: Vec<f64>,
+pub(crate) struct SepHpLonTable {
+    pub(crate) col0: Vec<u32>,
+    pub(crate) col1: Vec<u32>,
+    pub(crate) frac: Vec<f64>,
 }
 
 /// Per-target-latitude descriptor for separable HEALPix ring bilinear interpolation.
 #[derive(Debug, Clone, Copy)]
-struct SepHpLatRow {
-    off_n: usize,
-    n_n: usize,
-    tab_n: u32,
-    off_s: usize,
-    n_s: usize,
-    tab_s: u32,
-    w_n: f64,
-    w_s: f64,
+pub(crate) struct SepHpLatRow {
+    pub(crate) off_n: usize,
+    pub(crate) n_n: usize,
+    pub(crate) tab_n: u32,
+    pub(crate) off_s: usize,
+    pub(crate) n_s: usize,
+    pub(crate) tab_s: u32,
+    pub(crate) w_n: f64,
+    pub(crate) w_s: f64,
 }
 
 /// 2-slot L1-resident ring gather cache for `Nested`-ordered separable HEALPix bilinear interpolation.
@@ -230,7 +230,7 @@ fn apply_sep_nested_seq_with_scratch<T: FullposFloat>(
 }
 
 #[derive(Debug, Clone)]
-enum HealpixPlanKernel {
+pub(crate) enum HealpixPlanKernel {
     /// Ultra-compact separable mesh backend for `Ring` and `Nested` HEALPix sources -> 2D `(n_tlat, n_tlon)` target.
     SeparableRingBilinear {
         n_tlon: usize,
@@ -260,7 +260,7 @@ pub struct HealpixPlan {
     pub n_targets: usize,
     /// Interpolation method (`Bilinear` or `Nearest`).
     pub method: HealpixInterpMethod,
-    kernel: HealpixPlanKernel,
+    pub(crate) kernel: HealpixPlanKernel,
 }
 
 impl HealpixPlan {

@@ -48,7 +48,7 @@ pub const DEFAULT_FE_EPSILON: f64 = 1.0e-15;
 pub const MAX_FE_EPSILON_ATTEMPTS: usize = 10;
 
 /// Sentinel stored in unused stencil vertex slots (`idx == EMPTY_VERTEX`).
-const EMPTY_VERTEX: u32 = u32::MAX;
+pub(crate) const EMPTY_VERTEX: u32 = u32::MAX;
 
 /// Fast Stage-1 K-nearest cell-centroid probe count (handles >99.8% of targets in O(log N)).
 const FAST_K_NEAREST_CELLS: usize = 8;
@@ -1377,17 +1377,17 @@ enum FeStencilKind {
 /// construction; only fixed-width `[u32; 4]` vertex indices and `[f64; 4]` weights are retained.
 #[derive(Debug)]
 pub struct FePlan {
-    n_src: usize,
-    n_tgt: usize,
+    pub(crate) n_src: usize,
+    pub(crate) n_tgt: usize,
     n_projected: usize,
     n_missing: usize,
     longest_diagonal_m: f64,
     options: FeOptions,
     stencil_kind: FeStencilKind,
     /// Fixed-width source node indices per target (`EMPTY_VERTEX = u32::MAX` for unused slots).
-    stencil_idx: Vec<[u32; 4]>,
+    pub(crate) stencil_idx: Vec<[u32; 4]>,
     /// Corresponding normalized interpolation weights per target (`0.0` for unused slots).
-    stencil_w: Vec<[f64; 4]>,
+    pub(crate) stencil_w: Vec<[f64; 4]>,
 }
 
 impl FePlan {

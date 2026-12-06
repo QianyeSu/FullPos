@@ -16,6 +16,7 @@ from .grids import (
     _native_pl_i32,
     _packed_latitudes_ro,
     _packed_longitudes_ro,
+    parse_grid,
 )
 
 if TYPE_CHECKING:
@@ -38,10 +39,15 @@ def _native_pl(grid: GaussianGrid) -> np.ndarray:
     return _native_pl_i32(grid)
 
 
-def _horizontal_shape(grid: GaussianGrid) -> tuple[int, ...]:
-    if grid.is_reduced:
-        return (grid.size,)
-    return (grid.nlat, grid.work_nlon)
+def _horizontal_shape(grid) -> tuple[int, ...]:
+    if isinstance(grid, str):
+        grid = parse_grid(grid)
+    shape = getattr(grid, "shape", None)
+    if shape is not None:
+        return tuple(int(dim) for dim in shape)
+    if getattr(grid, "is_reduced", False):
+        return (int(grid.size),)
+    return (int(grid.nlat), int(grid.work_nlon))
 
 
 def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
@@ -159,7 +165,12 @@ def _packed_longitudes(grid: GaussianGrid) -> np.ndarray:
 
 
 def _grid_name(grid) -> str:
-    return getattr(grid, "name", str(grid))
+    return (
+        getattr(grid, "display_name", None)
+        or getattr(grid, "canonical_name", None)
+        or getattr(grid, "name", None)
+        or str(grid)
+    )
 
 
 def _resolve_horizontal_axes(
@@ -176,8 +187,8 @@ def _resolve_horizontal_axes(
         axes = tuple(range(arr.ndim - horizontal_ndim, arr.ndim))
     else:
         raise ValueError(
-            "regular Gaussian input uses two horizontal dimensions; "
-            "pass axis=(lat_axis, lon_axis)"
+            "2D horizontal input uses two horizontal dimensions; "
+            "pass axis=(row_axis, col_axis)"
         )
 
     axes = tuple(a + arr.ndim if a < 0 else a for a in axes)

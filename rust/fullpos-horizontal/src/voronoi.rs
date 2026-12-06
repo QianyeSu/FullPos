@@ -232,14 +232,14 @@ impl VoronoiConfig {
 /// Voronoi cells.
 #[derive(Debug, Clone)]
 pub struct VoronoiPlan {
-    n_src: usize,
-    n_tgt: usize,
+    pub(crate) n_src: usize,
+    pub(crate) n_tgt: usize,
     /// CSR row offsets of length `n_tgt + 1`.
-    row_ptr: Vec<u32>,
+    pub(crate) row_ptr: Vec<u32>,
     /// Compact `u32` source point indices grouped by target cell (sorted ascending per cell).
-    src_idx: Vec<u32>,
+    pub(crate) src_idx: Vec<u32>,
     /// Row-normalized per-entry weights (empty when unweighted).
-    weights: Vec<f64>,
+    pub(crate) weights: Vec<f64>,
     /// True only when `weights` is non-empty and at least one populated cell has zero total weight
     /// (allows hoisting the `sum_w > 0.0` guard completely out of the 99.99% fast `WeightedMean` loop).
     has_zero_weight_row: bool,

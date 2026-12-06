@@ -109,6 +109,7 @@ _OBJECT_EXPORTS = {
     "level_specific_spectral_filter": ("fullpos.filters", "level_specific_spectral_filter"),
     "load_filter_matrix": ("fullpos.filters", "load_filter_matrix"),
     "load_spectral_filter": ("fullpos.filters", "load_spectral_filter"),
+    "load_weights": ("fullpos.regridder", "load_weights"),
     "low_pass_filter_profile": ("fullpos.filters", "low_pass_filter_profile"),
     "masked_surface_interpolate": ("fullpos.masks", "masked_surface_interpolate"),
     "mass_weighted_conservative_interpolate": (
@@ -139,6 +140,7 @@ _OBJECT_EXPORTS = {
     "rotated_latlon_grid": ("fullpos.grids", "rotated_latlon_grid"),
     "save_filter_matrix": ("fullpos.filters", "save_filter_matrix"),
     "save_spectral_filter": ("fullpos.filters", "save_spectral_filter"),
+    "save_weights": ("fullpos.regridder", "save_weights"),
     "spectral_filter": ("fullpos.filters", "spectral_filter"),
     "spectral_filter_fused": ("fullpos.filters", "spectral_filter_fused"),
     "spectral_fit": ("fullpos.spectral", "spectral_fit"),

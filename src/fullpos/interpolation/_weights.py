@@ -1,0 +1,701 @@
+"""Binary ``.fpw`` CSR weight matrix persistence and read-only ``mmap`` loader.
+
+Format ``FPWGHT01`` (version 1) stores a 192-byte little-endian header, UTF-8
+JSON grid/method metadata, and 64-byte-aligned ``row_ptr`` (``uint64``),
+``col_idx`` (``uint32``), and ``weights`` (``float64``) sections so read-only
+``mmap`` views pass zero-copy into Rust without alignment faults or extra heap
+allocations.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import mmap
+import os
+import struct
+import sys
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ..grids import (
+    CurvilinearGrid,
+    GaussianGrid,
+    HealpixGrid,
+    ProjectedGrid,
+    RegularLatLonGrid,
+    UnstructuredGrid,
+    classic_reduced_grid_from_pl,
+    parse_grid,
+)
+
+FPW_MAGIC = b"FPWGHT01"
+FPW_VERSION = 1
+FPW_HEADER_SIZE = 192
+_ALIGN = 64
+
+# <8s (magic) + 2*I (version, flags) + 9*Q (n_src, n_tgt, nnz, meta_off, meta_len,
+# row_ptr_off, col_idx_off, weights_off, total_size) + 32s (header_meta_sha256)
+# + 32s (arrays_sha256) + 40s (reserved) = 192 bytes.
+_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQQQQ32s32s40s")
+_HEADER_PREFIX_END = 88  # bytes 0..88 covered by header_meta_sha256
+
+
+def _align64(offset: int) -> int:
+    rem = offset % _ALIGN
+    return offset if rem == 0 else offset + (_ALIGN - rem)
+
+
+def _encode_ndarray(arr: np.ndarray) -> dict[str, Any]:
+    c_arr = np.ascontiguousarray(arr)
+    compressed = zlib.compress(c_arr.tobytes(order="C"), level=1)
+    return {
+        "__ndarray_zlib__": base64.b64encode(compressed).decode("ascii"),
+        "dtype": str(c_arr.dtype),
+        "shape": list(c_arr.shape),
+    }
+
+
+def _decode_ndarray(spec: dict[str, Any]) -> np.ndarray:
+    raw = zlib.decompress(base64.b64decode(spec["__ndarray_zlib__"]))
+    dtype = np.dtype(spec["dtype"])
+    shape = tuple(int(dim) for dim in spec["shape"])
+    return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+
+
+def _json_safe_value(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return _encode_ndarray(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe_value(v) for k, v in value.items()}
+    return value
+
+
+def _restore_json_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        if "__ndarray_zlib__" in value:
+            return _decode_ndarray(value)
+        return {k: _restore_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_restore_json_value(v) for v in value]
+    return value
+
+
+def _grid_geometry_hash(grid: Any) -> str:
+    """Compute a deterministic SHA-256 geometry digest for any FullPos grid."""
+    h = hashlib.sha256()
+    if isinstance(grid, GaussianGrid):
+        payload = {
+            "type": "GaussianGrid",
+            "name": grid.name,
+            "n": int(grid.n),
+            "kind": grid.kind,
+            "nlat": int(grid.nlat),
+            "work_nlon": int(grid.work_nlon),
+            "pl": [int(x) for x in grid.pl] if grid.pl is not None else None,
+        }
+        h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    elif isinstance(grid, RegularLatLonGrid):
+        payload = {
+            "type": "RegularLatLonGrid",
+            "name": grid.name,
+            "nlat": int(grid.nlat),
+            "nlon": int(grid.nlon),
+            "lat_step": grid.lat_step,
+            "lon_step": grid.lon_step,
+            "latitudes": list(grid.latitudes) if grid.latitudes is not None else None,
+            "longitudes": list(grid.longitudes) if grid.longitudes is not None else None,
+            "kind": grid.kind,
+        }
+        h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    elif isinstance(grid, HealpixGrid):
+        payload = {"type": "HealpixGrid", "nside": int(grid.nside), "order": grid.order}
+        h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    elif isinstance(grid, ProjectedGrid):
+        payload = {
+            "type": "ProjectedGrid",
+            "projection": grid.projection,
+            "nx": int(grid.nx),
+            "ny": int(grid.ny),
+            "dx": float(grid.dx),
+            "dy": float(grid.dy),
+            "x0": float(grid.x0),
+            "y0": float(grid.y0),
+            "lat1": grid.lat1,
+            "lat2": grid.lat2,
+            "lat0": float(grid.lat0),
+            "lon0": float(grid.lon0),
+            "lat_ts": float(grid.lat_ts),
+            "north_pole": bool(grid.north_pole),
+            "south_pole_lat": float(grid.south_pole_lat),
+            "south_pole_lon": float(grid.south_pole_lon),
+            "angle_of_rotation": float(grid.angle_of_rotation),
+            "rlat_start": float(grid.rlat_start),
+            "rlon_start": float(grid.rlon_start),
+            "dlat": float(grid.dlat),
+            "dlon": float(grid.dlon),
+            "earth_radius": float(grid.earth_radius),
+        }
+        h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    elif isinstance(grid, UnstructuredGrid):
+        h.update(b"UnstructuredGrid:")
+        h.update(np.ascontiguousarray(grid.lats, dtype=np.float64).tobytes())
+        h.update(np.ascontiguousarray(grid.lons, dtype=np.float64).tobytes())
+        for arr in (
+            grid.cell_areas,
+            grid.triangles,
+            grid.quads,
+            grid.cell_offsets,
+            grid.cell_vertices,
+        ):
+            h.update(b"|")
+            if arr is not None:
+                h.update(np.ascontiguousarray(arr).tobytes())
+    elif isinstance(grid, CurvilinearGrid):
+        h.update(
+            f"CurvilinearGrid:{grid.ny}x{grid.nx}:{grid.periodic_x}:{grid.tripolar_north}:".encode()
+        )
+        h.update(np.ascontiguousarray(grid.lats_2d, dtype=np.float64).tobytes())
+        h.update(np.ascontiguousarray(grid.lons_2d, dtype=np.float64).tobytes())
+        if grid.cell_areas is not None:
+            h.update(b"|")
+            h.update(np.ascontiguousarray(grid.cell_areas, dtype=np.float64).tobytes())
+    else:  # pragma: no cover - defensive fallback
+        h.update(repr(grid).encode("utf-8"))
+    return h.hexdigest()
+
+
+def serialize_grid_spec(grid: Any) -> dict[str, Any]:
+    """Serialize any supported FullPos grid object into a JSON-compatible dictionary."""
+    if isinstance(grid, GaussianGrid):
+        return {
+            "type": "GaussianGrid",
+            "name": grid.name,
+            "n": int(grid.n),
+            "kind": grid.kind,
+            "nlat": int(grid.nlat),
+            "work_nlon": int(grid.work_nlon),
+            "pl": [int(x) for x in grid.pl]
+            if grid.kind == "classic_reduced" and grid.pl is not None
+            else None,
+        }
+    if isinstance(grid, RegularLatLonGrid):
+        return {
+            "type": "RegularLatLonGrid",
+            "name": grid.name,
+            "nlat": int(grid.nlat),
+            "nlon": int(grid.nlon),
+            "lat_step": grid.lat_step,
+            "lon_step": grid.lon_step,
+            "latitudes": list(grid.latitudes) if grid.latitudes is not None else None,
+            "longitudes": list(grid.longitudes) if grid.longitudes is not None else None,
+            "kind": grid.kind,
+        }
+    if isinstance(grid, HealpixGrid):
+        return {
+            "type": "HealpixGrid",
+            "nside": int(grid.nside),
+            "order": grid.order,
+        }
+    if isinstance(grid, ProjectedGrid):
+        return {
+            "type": "ProjectedGrid",
+            "projection": grid.projection,
+            "nx": int(grid.nx),
+            "ny": int(grid.ny),
+            "dx": float(grid.dx),
+            "dy": float(grid.dy),
+            "x0": float(grid.x0),
+            "y0": float(grid.y0),
+            "lat1": grid.lat1,
+            "lat2": grid.lat2,
+            "lat0": float(grid.lat0),
+            "lon0": float(grid.lon0),
+            "lat_ts": float(grid.lat_ts),
+            "north_pole": bool(grid.north_pole),
+            "south_pole_lat": float(grid.south_pole_lat),
+            "south_pole_lon": float(grid.south_pole_lon),
+            "angle_of_rotation": float(grid.angle_of_rotation),
+            "rlat_start": float(grid.rlat_start),
+            "rlon_start": float(grid.rlon_start),
+            "dlat": float(grid.dlat),
+            "dlon": float(grid.dlon),
+            "earth_radius": float(grid.earth_radius),
+            "name": grid.name,
+        }
+    if isinstance(grid, UnstructuredGrid):
+        return {
+            "type": "UnstructuredGrid",
+            "name": grid.name,
+            "lats": _encode_ndarray(grid.lats),
+            "lons": _encode_ndarray(grid.lons),
+            "cell_areas": _encode_ndarray(grid.cell_areas) if grid.cell_areas is not None else None,
+            "triangles": _encode_ndarray(grid.triangles) if grid.triangles is not None else None,
+            "quads": _encode_ndarray(grid.quads) if grid.quads is not None else None,
+            "cell_offsets": (
+                _encode_ndarray(grid.cell_offsets) if grid.cell_offsets is not None else None
+            ),
+            "cell_vertices": (
+                _encode_ndarray(grid.cell_vertices) if grid.cell_vertices is not None else None
+            ),
+        }
+    if isinstance(grid, CurvilinearGrid):
+        return {
+            "type": "CurvilinearGrid",
+            "name": grid.name,
+            "lats_2d": _encode_ndarray(grid.lats_2d),
+            "lons_2d": _encode_ndarray(grid.lons_2d),
+            "periodic_x": bool(grid.periodic_x),
+            "tripolar_north": bool(grid.tripolar_north),
+            "cell_areas": _encode_ndarray(grid.cell_areas) if grid.cell_areas is not None else None,
+        }
+    raise TypeError(f"unsupported grid type for .fpw serialization: {type(grid).__name__}")
+
+
+def deserialize_grid_spec(spec: dict[str, Any]) -> Any:
+    """Reconstruct a FullPos grid object from serialized ``.fpw`` metadata."""
+    gtype = spec.get("type")
+    if gtype == "GaussianGrid":
+        if spec.get("kind") == "classic_reduced" and spec.get("pl") is not None:
+            return classic_reduced_grid_from_pl(int(spec["n"]), spec["pl"])
+        return parse_grid(str(spec["name"]))
+    if gtype == "RegularLatLonGrid":
+        return RegularLatLonGrid(
+            name=str(spec["name"]),
+            nlat=int(spec["nlat"]),
+            nlon=int(spec["nlon"]),
+            lat_step=spec.get("lat_step"),
+            lon_step=spec.get("lon_step"),
+            latitudes=tuple(spec["latitudes"]) if spec.get("latitudes") is not None else None,
+            longitudes=tuple(spec["longitudes"]) if spec.get("longitudes") is not None else None,
+            kind=str(spec.get("kind", "regular_ll")),
+        )
+    if gtype == "HealpixGrid":
+        return HealpixGrid(nside=int(spec["nside"]), order=str(spec["order"]))
+    if gtype == "ProjectedGrid":
+        return ProjectedGrid(
+            projection=str(spec["projection"]),
+            nx=int(spec["nx"]),
+            ny=int(spec["ny"]),
+            dx=float(spec["dx"]),
+            dy=float(spec["dy"]),
+            x0=float(spec["x0"]),
+            y0=float(spec["y0"]),
+            lat1=spec.get("lat1"),
+            lat2=spec.get("lat2"),
+            lat0=float(spec["lat0"]),
+            lon0=float(spec["lon0"]),
+            lat_ts=float(spec["lat_ts"]),
+            north_pole=bool(spec["north_pole"]),
+            south_pole_lat=float(spec["south_pole_lat"]),
+            south_pole_lon=float(spec["south_pole_lon"]),
+            angle_of_rotation=float(spec["angle_of_rotation"]),
+            rlat_start=float(spec["rlat_start"]),
+            rlon_start=float(spec["rlon_start"]),
+            dlat=float(spec["dlat"]),
+            dlon=float(spec["dlon"]),
+            earth_radius=float(spec["earth_radius"]),
+            name=spec.get("name"),
+        )
+    if gtype == "UnstructuredGrid":
+        return UnstructuredGrid(
+            lats=_decode_ndarray(spec["lats"]),
+            lons=_decode_ndarray(spec["lons"]),
+            cell_areas=(
+                _decode_ndarray(spec["cell_areas"]) if spec.get("cell_areas") is not None else None
+            ),
+            triangles=(
+                _decode_ndarray(spec["triangles"]) if spec.get("triangles") is not None else None
+            ),
+            quads=_decode_ndarray(spec["quads"]) if spec.get("quads") is not None else None,
+            cell_offsets=(
+                _decode_ndarray(spec["cell_offsets"])
+                if spec.get("cell_offsets") is not None
+                else None
+            ),
+            cell_vertices=(
+                _decode_ndarray(spec["cell_vertices"])
+                if spec.get("cell_vertices") is not None
+                else None
+            ),
+            name=str(spec.get("name", "unstructured")),
+        )
+    if gtype == "CurvilinearGrid":
+        return CurvilinearGrid(
+            lats_2d=_decode_ndarray(spec["lats_2d"]),
+            lons_2d=_decode_ndarray(spec["lons_2d"]),
+            periodic_x=bool(spec.get("periodic_x", False)),
+            tripolar_north=bool(spec.get("tripolar_north", False)),
+            cell_areas=(
+                _decode_ndarray(spec["cell_areas"]) if spec.get("cell_areas") is not None else None
+            ),
+            name=str(spec.get("name", "curvilinear")),
+        )
+    raise ValueError(f"unsupported or corrupt .fpw grid type: {gtype!r}")
+
+
+@dataclass
+class LoadedFpwWeights:
+    """Decoded ``.fpw`` CSR weight matrix plus optional read-only ``mmap`` backing."""
+
+    path: Path
+    source_grid: Any
+    target_grid: Any
+    method: str
+    method_kwargs: dict[str, Any]
+    polar_mode: str
+    missing_policy: str
+    nonlinear: str | None
+    n_src: int
+    n_tgt: int
+    nnz: int
+    row_ptr: np.ndarray
+    col_idx: np.ndarray
+    weights: np.ndarray
+    mmap_enabled: bool
+    _mmap_file: Any = None
+    _mmap_buf: Any = None
+
+    def close(self) -> None:
+        """Release the underlying ``mmap`` buffer and file handle if open."""
+        self.row_ptr = np.empty(0, dtype=np.uint64)
+        self.col_idx = np.empty(0, dtype=np.uint32)
+        self.weights = np.empty(0, dtype=np.float64)
+        if self._mmap_buf is not None:
+            try:
+                self._mmap_buf.close()
+            except Exception:
+                pass
+            self._mmap_buf = None
+        if self._mmap_file is not None:
+            try:
+                self._mmap_file.close()
+            except Exception:
+                pass
+            self._mmap_file = None
+
+
+def write_fpw(
+    path: str | os.PathLike[str],
+    *,
+    source_grid: Any,
+    target_grid: Any,
+    method: str,
+    method_kwargs: dict[str, Any],
+    polar_mode: str,
+    missing_policy: str,
+    nonlinear: str | None,
+    row_ptr: np.ndarray,
+    col_idx: np.ndarray,
+    weights: np.ndarray,
+    n_src: int,
+    n_tgt: int,
+    fullpos_version: str,
+) -> Path:
+    """Atomically write CSR weights and metadata to a 64-byte-aligned ``.fpw`` file."""
+    if sys.byteorder != "little":
+        raise NotImplementedError(".fpw weight persistence requires a little-endian host")
+
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    rp = np.ascontiguousarray(row_ptr, dtype=np.uint64)
+    ci = np.ascontiguousarray(col_idx, dtype=np.uint32)
+    ws = np.ascontiguousarray(weights, dtype=np.float64)
+    nnz = int(ci.size)
+    if rp.shape != (n_tgt + 1,):
+        raise ValueError(f"row_ptr shape {rp.shape} does not match ({n_tgt + 1},)")
+    if ws.shape != (nnz,):
+        raise ValueError(f"weights shape {ws.shape} does not match ({nnz},)")
+
+    meta_offset = FPW_HEADER_SIZE
+    meta_skeleton = {
+        "schema": "fullpos.weights.v1",
+        "fullpos_version": str(fullpos_version),
+        "source_grid": serialize_grid_spec(source_grid),
+        "source_geometry_hash": _grid_geometry_hash(source_grid),
+        "target_grid": serialize_grid_spec(target_grid),
+        "target_geometry_hash": _grid_geometry_hash(target_grid),
+        "method": str(method),
+        "method_kwargs": _json_safe_value(method_kwargs),
+        "polar_mode": str(polar_mode),
+        "missing_policy": str(missing_policy),
+        "nonlinear": nonlinear,
+        "n_src": int(n_src),
+        "n_tgt": int(n_tgt),
+        "nnz": nnz,
+    }
+    meta_bytes_pre = json.dumps(meta_skeleton, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    # Compute 64-byte-aligned offsets from pre-sized metadata, then finalize offsets in metadata.
+    # Offsets are fixed-width numbers inside JSON? No, embedding offsets in JSON changes meta_len!
+    # Therefore keep offsets strictly in the binary header (canonical), or pad meta_bytes to 64 B.
+    meta_len = len(meta_bytes_pre)
+    row_ptr_offset = _align64(meta_offset + meta_len)
+    row_ptr_bytes = int(rp.nbytes)
+    col_idx_offset = _align64(row_ptr_offset + row_ptr_bytes)
+    pad2_bytes = col_idx_offset - (row_ptr_offset + row_ptr_bytes)
+    col_idx_bytes = int(ci.nbytes)
+    weights_offset = _align64(col_idx_offset + col_idx_bytes)
+    pad3_bytes = weights_offset - (col_idx_offset + col_idx_bytes)
+    weights_bytes = int(ws.nbytes)
+    total_file_size = _align64(weights_offset + weights_bytes)
+    pad4_bytes = total_file_size - (weights_offset + weights_bytes)
+
+    header_prefix = struct.pack(
+        "<8sIIQQQQQQQQQ",
+        FPW_MAGIC,
+        FPW_VERSION,
+        0,
+        int(n_src),
+        int(n_tgt),
+        nnz,
+        meta_offset,
+        meta_len,
+        row_ptr_offset,
+        col_idx_offset,
+        weights_offset,
+        total_file_size,
+    )
+    assert len(header_prefix) == _HEADER_PREFIX_END
+    header_meta_sha = hashlib.sha256(header_prefix + meta_bytes_pre).digest()
+
+    arr_hasher = hashlib.sha256()
+    rp_mv = memoryview(rp).cast("B")
+    ci_mv = memoryview(ci).cast("B")
+    ws_mv = memoryview(ws).cast("B")
+    arr_hasher.update(rp_mv)
+    if pad2_bytes > 0:
+        arr_hasher.update(b"\x00" * pad2_bytes)
+    arr_hasher.update(ci_mv)
+    if pad3_bytes > 0:
+        arr_hasher.update(b"\x00" * pad3_bytes)
+    arr_hasher.update(ws_mv)
+    if pad4_bytes > 0:
+        arr_hasher.update(b"\x00" * pad4_bytes)
+    arrays_sha = arr_hasher.digest()
+
+    header = _HEADER_STRUCT.pack(
+        FPW_MAGIC,
+        FPW_VERSION,
+        0,
+        int(n_src),
+        int(n_tgt),
+        nnz,
+        meta_offset,
+        meta_len,
+        row_ptr_offset,
+        col_idx_offset,
+        weights_offset,
+        total_file_size,
+        header_meta_sha,
+        arrays_sha,
+        b"\x00" * 40,
+    )
+    assert len(header) == FPW_HEADER_SIZE
+
+    tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(header)
+            f.write(meta_bytes_pre)
+            pad1 = row_ptr_offset - (meta_offset + meta_len)
+            if pad1 > 0:
+                f.write(b"\x00" * pad1)
+            f.write(rp_mv)
+            if pad2_bytes > 0:
+                f.write(b"\x00" * pad2_bytes)
+            f.write(ci_mv)
+            if pad3_bytes > 0:
+                f.write(b"\x00" * pad3_bytes)
+            f.write(ws_mv)
+            if pad4_bytes > 0:
+                f.write(b"\x00" * pad4_bytes)
+            f.flush()
+        os.replace(tmp_path, dest)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return dest
+
+
+def read_fpw(
+    path: str | os.PathLike[str],
+    *,
+    mmap_mode: bool = True,
+    verify_checksum: bool = True,
+) -> LoadedFpwWeights:
+    """Load and validate a ``.fpw`` CSR weight file using optional read-only ``mmap``."""
+    if sys.byteorder != "little":
+        raise NotImplementedError(".fpw weight loading requires a little-endian host")
+
+    src_path = Path(path)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"weight file not found: {src_path}")
+
+    f = open(src_path, "rb")
+    mm = None
+    try:
+        file_size = os.fstat(f.fileno()).st_size
+        if file_size < FPW_HEADER_SIZE:
+            raise ValueError(
+                f"corrupt or truncated .fpw file {src_path}: size {file_size} < {FPW_HEADER_SIZE}"
+            )
+        header_bytes = f.read(FPW_HEADER_SIZE)
+        if len(header_bytes) != FPW_HEADER_SIZE:
+            raise ValueError(f"failed to read full .fpw header from {src_path}")
+
+        (
+            magic,
+            version,
+            flags,
+            n_src,
+            n_tgt,
+            nnz,
+            meta_offset,
+            meta_len,
+            row_ptr_offset,
+            col_idx_offset,
+            weights_offset,
+            total_file_size,
+            header_meta_sha,
+            arrays_sha,
+            _reserved,
+        ) = _HEADER_STRUCT.unpack(header_bytes)
+
+        if magic != FPW_MAGIC:
+            raise ValueError(f"invalid .fpw magic {magic!r} in {src_path} (expected {FPW_MAGIC!r})")
+        if version != FPW_VERSION:
+            raise ValueError(
+                f"unsupported .fpw format version {version} in {src_path} (expected {FPW_VERSION})"
+            )
+        if flags != 0:
+            raise ValueError(f"unsupported .fpw flags {flags} in {src_path}")
+        if total_file_size != file_size:
+            raise ValueError(
+                f"corrupt or truncated .fpw file {src_path}: expected {total_file_size} bytes, got {file_size}"
+            )
+        if meta_offset != FPW_HEADER_SIZE:
+            raise ValueError(f"invalid .fpw meta_offset {meta_offset} in {src_path}")
+        if (
+            row_ptr_offset % _ALIGN != 0
+            or col_idx_offset % _ALIGN != 0
+            or weights_offset % _ALIGN != 0
+        ):
+            raise ValueError(f"unaligned CSR section offsets in .fpw file {src_path}")
+
+        row_ptr_bytes = (n_tgt + 1) * 8
+        col_idx_bytes = nnz * 4
+        weights_bytes = nnz * 8
+        if (
+            meta_offset + meta_len > row_ptr_offset
+            or row_ptr_offset + row_ptr_bytes > col_idx_offset
+            or col_idx_offset + col_idx_bytes > weights_offset
+            or weights_offset + weights_bytes > total_file_size
+        ):
+            raise ValueError(f"invalid or overlapping section bounds in .fpw file {src_path}")
+
+        f.seek(meta_offset)
+        meta_bytes = f.read(meta_len)
+        if len(meta_bytes) != meta_len:
+            raise ValueError(f"truncated .fpw metadata in {src_path}")
+
+        actual_hm_sha = hashlib.sha256(
+            header_bytes[:_HEADER_PREFIX_END] + meta_bytes
+        ).digest()
+        if actual_hm_sha != header_meta_sha:
+            raise ValueError(f"corrupt .fpw header/metadata checksum in {src_path}")
+
+        try:
+            meta = json.loads(meta_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"corrupt .fpw JSON metadata in {src_path}: {exc}") from exc
+
+        if meta.get("schema") != "fullpos.weights.v1":
+            raise ValueError(f"unsupported .fpw metadata schema: {meta.get('schema')!r}")
+        if int(meta.get("n_src", -1)) != n_src or int(meta.get("n_tgt", -1)) != n_tgt or int(meta.get("nnz", -1)) != nnz:
+            raise ValueError(f".fpw metadata shape mismatch vs header in {src_path}")
+
+        source_grid = deserialize_grid_spec(meta["source_grid"])
+        target_grid = deserialize_grid_spec(meta["target_grid"])
+        if _grid_geometry_hash(source_grid) != meta.get("source_geometry_hash"):
+            raise ValueError(f"source grid geometry hash mismatch in {src_path}")
+        if _grid_geometry_hash(target_grid) != meta.get("target_geometry_hash"):
+            raise ValueError(f"target grid geometry hash mismatch in {src_path}")
+
+        if mmap_mode:
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            if verify_checksum:
+                with memoryview(mm) as mv:
+                    with mv[row_ptr_offset:total_file_size] as payload_mv:
+                        if hashlib.sha256(payload_mv).digest() != arrays_sha:
+                            raise ValueError(f"corrupt .fpw array payload checksum in {src_path}")
+            row_ptr = np.frombuffer(mm, dtype=np.uint64, count=n_tgt + 1, offset=row_ptr_offset)
+            col_idx = np.frombuffer(mm, dtype=np.uint32, count=nnz, offset=col_idx_offset)
+            weights = np.frombuffer(mm, dtype=np.float64, count=nnz, offset=weights_offset)
+        else:
+            payload_len = total_file_size - row_ptr_offset
+            f.seek(row_ptr_offset)
+            payload_raw = f.read(payload_len)
+            if len(payload_raw) != payload_len:
+                raise ValueError(f"truncated .fpw array payload in {src_path}")
+            if verify_checksum:
+                if hashlib.sha256(payload_raw).digest() != arrays_sha:
+                    raise ValueError(f"corrupt .fpw array payload checksum in {src_path}")
+            rp_rel = 0
+            ci_rel = col_idx_offset - row_ptr_offset
+            ws_rel = weights_offset - row_ptr_offset
+            row_ptr = np.frombuffer(payload_raw, dtype=np.uint64, count=n_tgt + 1, offset=rp_rel).copy()
+            col_idx = np.frombuffer(payload_raw, dtype=np.uint32, count=nnz, offset=ci_rel).copy()
+            weights = np.frombuffer(payload_raw, dtype=np.float64, count=nnz, offset=ws_rel).copy()
+            f.close()
+            f = None
+
+        if int(row_ptr[0]) != 0 or int(row_ptr[-1]) != nnz:
+            raise ValueError(
+                f"corrupt CSR row_ptr endpoints in {src_path}: start={row_ptr[0]}, end={row_ptr[-1]}, nnz={nnz}"
+            )
+
+        return LoadedFpwWeights(
+            path=src_path,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=str(meta["method"]),
+            method_kwargs=_restore_json_value(meta.get("method_kwargs", {})),
+            polar_mode=str(meta.get("polar_mode", "legacy")),
+            missing_policy=str(meta.get("missing_policy", "error")),
+            nonlinear=meta.get("nonlinear"),
+            n_src=n_src,
+            n_tgt=n_tgt,
+            nnz=nnz,
+            row_ptr=row_ptr,
+            col_idx=col_idx,
+            weights=weights,
+            mmap_enabled=bool(mmap_mode),
+            _mmap_file=f,
+            _mmap_buf=mm,
+        )
+    except BaseException:
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+        raise
