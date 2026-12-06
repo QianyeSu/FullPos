@@ -125,6 +125,33 @@ def _dask_regrid_block(
     return regridder.regrid_values(block, axis=-1, chunk_size=chunk_size)
 
 
+def _dask_regrid_vector_block(
+    block: np.ndarray,
+    *,
+    regridder: Regridder,
+    rotate_from_grid: bool,
+    rotate_to_grid: bool,
+    src_mask: np.ndarray | None,
+    chunk_size: int | None,
+) -> np.ndarray:
+    """Execute one stacked ``(2, ..., *source_shape)`` vector chunk inside ``map_blocks``."""
+    if block.size == 0:
+        horiz_ndim = len(regridder.source_shape)
+        leading_shape = block.shape[1 : block.ndim - horiz_ndim]
+        work_dtype = np.float32 if block.dtype == np.float32 else np.float64
+        return np.empty((2, *leading_shape, *regridder.target_shape), dtype=work_dtype)
+    u_out, v_out = regridder._apply_vector_numpy(
+        block[0],
+        block[1],
+        rotate_from_grid=rotate_from_grid,
+        rotate_to_grid=rotate_to_grid,
+        src_mask=src_mask,
+        axis=-1,
+        chunk_size=chunk_size,
+    )
+    return np.stack([u_out, v_out], axis=0)
+
+
 def _load_rs_fn(name: str):
     from .. import _ectrans
 
@@ -180,6 +207,11 @@ class Regridder:
                 self.method = "conservative_2nd"
         self.method_kwargs = kwargs
         self._fpw: LoadedFpwWeights | None = None
+        self._vec_coord_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._vec_rot_cache: dict[
+            tuple[bool, bool],
+            tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None],
+        ] = {}
 
         is_spectral = (
             self.method == "linear"
@@ -309,6 +341,8 @@ class Regridder:
         obj.missing_value = None
         obj.method_kwargs = dict(loaded.method_kwargs)
         obj._fpw = loaded
+        obj._vec_coord_cache = None
+        obj._vec_rot_cache = {}
 
         if nonlinear is not None or missing_policy is not None:
             resolved_nl = resolve_optional_nonlinear_policy(
@@ -329,6 +363,10 @@ class Regridder:
 
     def close(self) -> None:
         """Close any open ``mmap`` handle backing this regridder."""
+        self._vec_coord_cache = None
+        rot_cache = getattr(self, "_vec_rot_cache", None)
+        if rot_cache is not None:
+            rot_cache.clear()
         if self._fpw is not None:
             self._fpw.close()
 
@@ -352,6 +390,8 @@ class Regridder:
                 "missing_value": self.missing_value,
             }
         state = self.__dict__.copy()
+        state.pop("_vec_coord_cache", None)
+        state.pop("_vec_rot_cache", None)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -370,6 +410,8 @@ class Regridder:
             self.missing_value = state.get("missing_value")
             return
         self.__dict__.update(state)
+        self._vec_coord_cache = None
+        self._vec_rot_cache = {}
 
     @property
     def source_shape(self) -> tuple[int, ...]:
@@ -922,6 +964,513 @@ class Regridder:
         """Alias for :meth:`regrid_values`."""
         return self.regrid_values(values, axis=axis, chunk_size=chunk_size)
 
+    def _is_csr_vector_supported(self) -> bool:
+        if self._fpw is not None:
+            return True
+        if (
+            self.method == "linear"
+            and isinstance(self.source_grid, GaussianGrid)
+            and isinstance(self.target_grid, GaussianGrid)
+        ):
+            return False
+        if self.method in {"masked", "cubic_qm", "weno", "conservative_2nd"}:
+            return False
+        if self.method == "quadratic12" and bool(self.method_kwargs.get("shape_preserving", False)):
+            return False
+        if self.method == "conservative" and int(self.method_kwargs.get("order", 1)) == 2:
+            return False
+        if self.method == "voronoi":
+            stat = self.method_kwargs.get("stat")
+            norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
+            if norm_stat not in _LINEAR_VORONOI_STATS:
+                return False
+        if any(k in self.method_kwargs for k in ("src_mask", "source_mask", "target_mask")):
+            return False
+        return True
+
+    def _prepare_vector_mask_arg(
+        self,
+        raw_mask,
+        *,
+        expected_shape: tuple[int, ...],
+        leading_shape: tuple[int, ...],
+        n_src: int,
+    ) -> np.ndarray | None:
+        if raw_mask is None:
+            return None
+        mask_arr = np.ascontiguousarray(np.asarray(raw_mask, dtype=bool))
+        if mask_arr.shape == expected_shape or mask_arr.shape == (n_src,):
+            return mask_arr.reshape((n_src,))
+        nfields = 1 if not leading_shape else int(np.prod(leading_shape))
+        if leading_shape and (
+            mask_arr.shape == leading_shape + expected_shape or mask_arr.shape == (nfields, n_src)
+        ):
+            return mask_arr.reshape((nfields, n_src))
+        raise ValueError(
+            f"src_mask shape {mask_arr.shape} does not match source shape {expected_shape}"
+        )
+
+    def _get_vector_latlon_rad(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cached = getattr(self, "_vec_coord_cache", None)
+        if cached is None:
+            src_lats_rad, src_lons_rad = _target_latlon_rad_1d(self.source_grid)
+            tgt_lats_rad, tgt_lons_rad = _target_latlon_rad_1d(self.target_grid)
+            cached = (src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad)
+            self._vec_coord_cache = cached
+        return cached
+
+    def _get_vector_rot_cos_sin(
+        self,
+        rotate_from_grid: bool,
+        rotate_to_grid: bool,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        key = (bool(rotate_from_grid), bool(rotate_to_grid))
+        if not key[0] and not key[1]:
+            return None, None, None, None
+        rot_cache = getattr(self, "_vec_rot_cache", None)
+        if rot_cache is None:
+            rot_cache = {}
+            self._vec_rot_cache = rot_cache
+        cached = rot_cache.get(key)
+        if cached is None:
+            from .vector import _grid_rotation_cos_sin_1d
+
+            src_ca, src_sa = (
+                _grid_rotation_cos_sin_1d(self.source_grid) if key[0] else (None, None)
+            )
+            tgt_ca, tgt_sa = (
+                _grid_rotation_cos_sin_1d(self.target_grid) if key[1] else (None, None)
+            )
+            cached = (src_ca, src_sa, tgt_ca, tgt_sa)
+            rot_cache[key] = cached
+        return cached
+
+    def _apply_vector_numpy(
+        self,
+        u,
+        v,
+        *,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask=None,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        from .vector import _load_vector_fn, _rotate_flat_pair
+
+        u_arr = np.asarray(u)
+        v_arr = np.asarray(v)
+        expected_shape = self.source_shape
+        horizontal_ndim = len(expected_shape)
+        u_m, leading_shape, moved_back = _move_horizontal_to_end(u_arr, expected_shape, axis)
+        v_m, leading_shape_v, moved_back_v = _move_horizontal_to_end(v_arr, expected_shape, axis)
+        if leading_shape != leading_shape_v or moved_back != moved_back_v:
+            raise ValueError(
+                f"u shape {u_arr.shape} does not match v shape {v_arr.shape} along axis={axis!r}"
+            )
+
+        work_dtype = (
+            np.float32 if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32) else np.float64
+        )
+        if not u_m.flags.c_contiguous or u_m.dtype != work_dtype:
+            u_m = np.ascontiguousarray(u_m, dtype=work_dtype)
+        if not v_m.flags.c_contiguous or v_m.dtype != work_dtype:
+            v_m = np.ascontiguousarray(v_m, dtype=work_dtype)
+
+        n_src = int(np.prod(expected_shape))
+        target_shape = self.target_shape
+        n_tgt = int(np.prod(target_shape))
+        u_flat = u_m.reshape((n_src,)) if not leading_shape else u_m.reshape((-1, n_src))
+        v_flat = v_m.reshape((n_src,)) if not leading_shape else v_m.reshape((-1, n_src))
+
+        raw_mask = src_mask if src_mask is not None else self.method_kwargs.get(
+            "src_mask", self.method_kwargs.get("source_mask")
+        )
+        mask_arg = self._prepare_vector_mask_arg(
+            raw_mask,
+            expected_shape=expected_shape,
+            leading_shape=leading_shape,
+            n_src=n_src,
+        )
+
+        src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad = self._get_vector_latlon_rad()
+        src_ca, src_sa, tgt_ca, tgt_sa = self._get_vector_rot_cos_sin(
+            rotate_from_grid, rotate_to_grid
+        )
+
+        if self._is_csr_vector_supported():
+            row_ptr, col_idx, weights, _ = self.to_csr_buffers()
+            fn = _load_vector_fn("apply_weights_csr_vector")
+            u_out_flat, v_out_flat = fn(
+                u_flat,
+                v_flat,
+                row_ptr,
+                col_idx,
+                weights,
+                n_src,
+                src_lats_rad,
+                src_lons_rad,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                src_mask=mask_arg,
+                missing_mode=self._effective_csr_missing_mode(),
+                src_cos_alpha=src_ca,
+                src_sin_alpha=src_sa,
+                tgt_cos_alpha=tgt_ca,
+                tgt_sin_alpha=tgt_sa,
+            )
+            u_out_arr = np.asarray(u_out_flat)
+            v_out_arr = np.asarray(v_out_flat)
+        else:
+            if src_ca is not None and src_sa is not None:
+                u_flat, v_flat = _rotate_flat_pair(u_flat, v_flat, src_ca, src_sa, inverse=True)
+            uv_to_cart = _load_vector_fn("uv_to_cartesian_3d")
+            cart_to_uv = _load_vector_fn("cartesian_3d_to_uv")
+            vx_flat, vy_flat, vz_flat = uv_to_cart(u_flat, v_flat, src_lats_rad, src_lons_rad)
+            vx_arr = np.asarray(vx_flat)
+            vy_arr = np.asarray(vy_flat)
+            vz_arr = np.asarray(vz_flat)
+            if mask_arg is not None:
+                nan_val = work_dtype(np.nan)
+                inv_mask = ~mask_arg
+                vx_arr = np.where(inv_mask, nan_val, vx_arr)
+                vy_arr = np.where(inv_mask, nan_val, vy_arr)
+                vz_arr = np.where(inv_mask, nan_val, vz_arr)
+            nfields = 1 if not leading_shape else int(np.prod(leading_shape))
+            stacked_src = np.stack(
+                [
+                    vx_arr.reshape((nfields, *expected_shape)),
+                    vy_arr.reshape((nfields, *expected_shape)),
+                    vz_arr.reshape((nfields, *expected_shape)),
+                ],
+                axis=0,
+            ).reshape((3 * nfields, *expected_shape))
+            out_stacked = np.asarray(
+                self.regrid_values(stacked_src, axis=-1, chunk_size=chunk_size)
+            ).reshape((3, nfields, n_tgt))
+            if not leading_shape:
+                vx_out, vy_out, vz_out = out_stacked[0, 0], out_stacked[1, 0], out_stacked[2, 0]
+            else:
+                vx_out, vy_out, vz_out = out_stacked[0], out_stacked[1], out_stacked[2]
+            u_out_flat, v_out_flat = cart_to_uv(vx_out, vy_out, vz_out, tgt_lats_rad, tgt_lons_rad)
+            u_out_arr = np.asarray(u_out_flat)
+            v_out_arr = np.asarray(v_out_flat)
+            if tgt_ca is not None and tgt_sa is not None:
+                u_out_arr, v_out_arr = _rotate_flat_pair(
+                    u_out_arr, v_out_arr, tgt_ca, tgt_sa, inverse=False
+                )
+
+        u_res = u_out_arr.reshape(leading_shape + target_shape)
+        v_res = v_out_arr.reshape(leading_shape + target_shape)
+        if moved_back is None:
+            return u_res, v_res
+        return (
+            _move_horizontal_from_end(u_res, target_shape, moved_back, horizontal_ndim),
+            _move_horizontal_from_end(v_res, target_shape, moved_back, horizontal_ndim),
+        )
+
+    def _regrid_dask_vector(
+        self,
+        u,
+        v,
+        *,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask=None,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = None,
+    ):
+        import dask.array as da
+
+        expected_shape = self.source_shape
+        horizontal_ndim = len(expected_shape)
+        axes_u = _resolve_horizontal_axes(u, expected_shape, axis)
+        axes_v = _resolve_horizontal_axes(v, expected_shape, axis)
+        if axes_u != axes_v or u.shape != v.shape:
+            raise ValueError(
+                f"u shape {u.shape} (axes={axes_u}) must match v shape {v.shape} (axes={axes_v})"
+            )
+
+        leading_axes = tuple(i for i in range(u.ndim) if i not in axes_u)
+        perm = leading_axes + axes_u
+        if perm != tuple(range(u.ndim)):
+            u_moved = u.transpose(perm)
+            v_moved = v.transpose(perm)
+            moved_back: tuple[int, ...] | None = axes_u
+        else:
+            u_moved = u
+            v_moved = v
+            moved_back = None
+
+        horiz_start = u_moved.ndim - horizontal_ndim
+        rechunk_u = {ax: -1 for ax in range(horiz_start, u_moved.ndim) if len(u_moved.chunks[ax]) > 1}
+        if rechunk_u:
+            u_moved = u_moved.rechunk(rechunk_u)
+        rechunk_v = {ax: -1 for ax in range(horiz_start, v_moved.ndim) if len(v_moved.chunks[ax]) > 1}
+        if rechunk_v:
+            v_moved = v_moved.rechunk(rechunk_v)
+        if u_moved.chunks[:horiz_start] != v_moved.chunks[:horiz_start]:
+            v_moved = v_moved.rechunk(u_moved.chunks[:horiz_start] + (-1,) * horizontal_ndim)
+
+        work_dtype = (
+            np.float32
+            if (np.dtype(u_moved.dtype) == np.float32 and np.dtype(v_moved.dtype) == np.float32)
+            else np.float64
+        )
+        target_shape = self.target_shape
+        target_ndim = len(target_shape)
+        leading_chunks = u_moved.chunks[:horiz_start]
+        out_chunks = ((2,),) + leading_chunks + tuple((int(dim),) for dim in target_shape)
+
+        uv = da.stack([u_moved, v_moved], axis=0).rechunk({0: -1})
+        horiz_start_uv = uv.ndim - horizontal_ndim
+        drop_axis = list(range(horiz_start_uv, uv.ndim))
+        new_axis = list(range(horiz_start_uv, horiz_start_uv + target_ndim))
+
+        mask_arr = None if src_mask is None else np.ascontiguousarray(np.asarray(src_mask, dtype=bool))
+        out = da.map_blocks(
+            _dask_regrid_vector_block,
+            uv,
+            regridder=self,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=mask_arr,
+            chunk_size=chunk_size,
+            dtype=work_dtype,
+            chunks=out_chunks,
+            drop_axis=drop_axis,
+            new_axis=new_axis,
+            meta=np.empty((), dtype=work_dtype),
+        )
+        u_out = out[0]
+        v_out = out[1]
+        if moved_back is None:
+            return u_out, v_out
+
+        leading_count = len(leading_axes)
+        input_ndim = leading_count + horizontal_ndim
+        source_axes = tuple(a if a >= 0 else a + input_ndim for a in moved_back)
+        leading_source_axes = [a for a in range(input_ndim) if a not in source_axes]
+        result_axis_by_label = dict(zip(leading_source_axes, range(leading_count)))
+        target_result_axes = list(range(leading_count, u_out.ndim))
+        insert_at = min(source_axes)
+        desired_labels = []
+        inserted_target = False
+        for ax_idx in range(input_ndim):
+            if ax_idx == insert_at:
+                desired_labels.extend(("target", idx) for idx in range(target_ndim))
+                inserted_target = True
+            if ax_idx not in source_axes:
+                desired_labels.append(("leading", ax_idx))
+        if not inserted_target:
+            desired_labels.extend(("target", idx) for idx in range(target_ndim))
+        output_order = [
+            target_result_axes[val] if kind == "target" else result_axis_by_label[val]
+            for kind, val in desired_labels
+        ]
+        return u_out.transpose(output_order), v_out.transpose(output_order)
+
+    def _apply_vector_array(
+        self,
+        u,
+        v,
+        *,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask=None,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = None,
+    ):
+        if _is_dask_array(u) or _is_dask_array(v):
+            import dask.array as da
+
+            u_da = u if _is_dask_array(u) else da.from_array(np.asarray(u), chunks="auto")
+            v_da = v if _is_dask_array(v) else da.from_array(np.asarray(v), chunks="auto")
+            return self._regrid_dask_vector(
+                u_da,
+                v_da,
+                rotate_from_grid=rotate_from_grid,
+                rotate_to_grid=rotate_to_grid,
+                src_mask=src_mask,
+                axis=axis,
+                chunk_size=chunk_size,
+            )
+        return self._apply_vector_numpy(
+            u,
+            v,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            axis=axis,
+            chunk_size=chunk_size,
+        )
+
+    def apply_vector(
+        self,
+        u,
+        v=None,
+        *,
+        u_name: str | None = None,
+        v_name: str | None = None,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask=None,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        skip_non_horizontal: bool = True,
+        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    ):
+        """Regrid horizontal vector wind fields ``(u, v)`` in 3D spherical Cartesian space.
+
+        Reuses precomputed or ``mmap``ped ``.fpw`` CSR weights via the fused Rust
+        ``apply_weights_csr_vector`` kernel when available, supports lazy ``dask.array``
+        inputs via ``map_blocks``, and preserves CF metadata & ``grid_mapping`` hygiene
+        for ``xarray.DataArray`` and ``xarray.Dataset`` inputs.
+        """
+        resolved_chunk_size = self._resolve_chunk_size(chunk_size)
+
+        if is_dataset(u):
+            if v is not None:
+                raise ValueError("pass v=None when u is an xarray.Dataset")
+            from .vector import _resolve_dataset_vector_pair
+
+            xr = import_xarray()
+            un, vn = _resolve_dataset_vector_pair(u, u_name, v_name)
+            u_out_da, v_out_da = self.apply_vector(
+                u[un],
+                u[vn],
+                rotate_from_grid=rotate_from_grid,
+                rotate_to_grid=rotate_to_grid,
+                src_mask=src_mask,
+                keep_attrs=keep_attrs,
+                chunk_size=resolved_chunk_size,
+            )
+            ds_attrs = clear_grid_grib_attrs(u.attrs) if keep_attrs else {}
+            ds_attrs = update_target_grid_attrs(ds_attrs, self.target_grid)
+            ds_attrs = append_history(
+                ds_attrs,
+                format_regrid_history(
+                    source_grid=self.source_grid,
+                    target_grid=self.target_grid,
+                    method=f"{self.method}:vector_3d",
+                    ntrunc=self.ntrunc,
+                    chunk_size=resolved_chunk_size,
+                    variables=[un, vn],
+                ),
+            )
+            out = xr.Dataset(attrs=ds_attrs)
+            src_hnames = set(self.source_dims) | {
+                "values",
+                "latitude",
+                "longitude",
+                "lat",
+                "lon",
+                "y",
+                "x",
+            }
+            referenced = _referenced_grid_mapping_names(u)
+            for name, coord in u.coords.items():
+                if not set(coord.dims).isdisjoint(src_hnames):
+                    continue
+                if coord.ndim == 0 and is_grid_mapping_coord(
+                    name, coord, referenced_names=referenced
+                ):
+                    continue
+                out.coords[name] = getattr(coord, "variable", coord)
+            out[un] = u_out_da
+            out[vn] = v_out_da
+            if skip_non_horizontal:
+                for name, da in u.data_vars.items():
+                    if name not in (un, vn) and not _has_horizontal_dims_for_grid(da, self.source_grid):
+                        if is_grid_mapping_coord(name, da, referenced_names=referenced):
+                            continue
+                        out[name] = _strip_grid_mapping_coords(da, referenced_names=referenced)
+            return out
+
+        if is_dataarray(u) or is_dataarray(v):
+            if not (is_dataarray(u) and is_dataarray(v)):
+                raise TypeError("u and v must both be xarray.DataArray")
+            hdims, leading_dims = _extract_da_horiz_dims(u, self.source_grid)
+            target_order = (*leading_dims, *hdims)
+            if set(v.dims) != set(target_order):
+                raise ValueError(f"v dims {v.dims} do not match u dims {u.dims}")
+            u_t = u if u.dims == target_order else u.transpose(*target_order)
+            v_t = v if v.dims == target_order else v.transpose(*target_order)
+            if u_t.shape != v_t.shape:
+                raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
+
+            is_dask = _is_dask_xarray(u_t) or _is_dask_xarray(v_t)
+            u_data = u_t.data if is_dask else np.asarray(u_t.values)
+            v_data = v_t.data if is_dask else np.asarray(v_t.values)
+            mask_in = src_mask
+            if is_dataarray(src_mask):
+                if set(src_mask.dims) == set(target_order):
+                    mask_in = np.asarray(
+                        (src_mask if src_mask.dims == target_order else src_mask.transpose(*target_order)).values
+                    )
+                elif set(src_mask.dims) == set(hdims):
+                    mask_in = np.asarray(
+                        (src_mask if src_mask.dims == hdims else src_mask.transpose(*hdims)).values
+                    )
+                else:
+                    mask_in = np.asarray(src_mask.values)
+
+            u_out_arr, v_out_arr = self._apply_vector_array(
+                u_data,
+                v_data,
+                rotate_from_grid=rotate_from_grid,
+                rotate_to_grid=rotate_to_grid,
+                src_mask=mask_in,
+                axis=-1,
+                chunk_size=resolved_chunk_size,
+            )
+
+            xr = import_xarray()
+            out_dims = tuple(leading_dims) + self.target_dims
+            coords = _leading_coords(u_t, leading_dims)
+            coords.update(self.target_coords)
+            hist_entry = format_regrid_history(
+                source_grid=self.source_grid,
+                target_grid=self.target_grid,
+                method=f"{self.method}:vector_3d",
+                ntrunc=self.ntrunc,
+                chunk_size=resolved_chunk_size,
+            )
+
+            def _build_da(src_da: xr.DataArray, out_arr) -> xr.DataArray:
+                attrs = dict(src_da.attrs) if keep_attrs else {}
+                if isinstance(self.source_grid, GaussianGrid) and keep_attrs:
+                    attrs = preserve_source_grid_attrs(attrs, self.source_grid)
+                attrs = update_target_grid_attrs(attrs, self.target_grid)
+                if isinstance(self.target_grid, (ProjectedGrid, CurvilinearGrid)):
+                    attrs["GRIB_uvRelativeToGrid"] = 1 if rotate_to_grid else 0
+                attrs["fullpos_regrid_method"] = self.method
+                attrs["fullpos_vector_space"] = "cartesian_3d"
+                attrs = append_history(attrs, hist_entry)
+                return xr.DataArray(
+                    out_arr,
+                    dims=out_dims,
+                    coords=coords,
+                    name=src_da.name,
+                    attrs=attrs,
+                )
+
+            return _build_da(u_t, u_out_arr), _build_da(v_t, v_out_arr)
+
+        if v is None:
+            raise ValueError("v is required when u is an array")
+        return self._apply_vector_array(
+            u,
+            v,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            axis=axis,
+            chunk_size=resolved_chunk_size,
+        )
+
     def _resolve_chunk_size(self, chunk_size: int | None | object) -> int | None:
         if chunk_size is _USE_INSTANCE_CHUNK_SIZE:
             return self.chunk_size
@@ -1003,6 +1552,7 @@ def _normalize_method(
         "masked_average": "average",
         "gridbox": "conservative",
         "area_weighted": "conservative",
+        "conservative2": "conservative_2nd",
         "conservative2nd": "conservative_2nd",
         "gridbox_2nd": "conservative_2nd",
         "area_weighted_2nd": "conservative_2nd",
@@ -1082,15 +1632,15 @@ def _target_latlon_rad_1d(
             _regular_longitudes_ro(grid.work_nlon), lon0=lon0, nextafter_lon=nextafter_lon
         )
         lons = np.deg2rad(lons_deg)
-        lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
-        return np.ascontiguousarray(lat2d.ravel()), np.ascontiguousarray(lon2d.ravel())
+        return np.repeat(lats, lons.size), np.tile(lons, lats.size)
     if isinstance(grid, RegularLatLonGrid):
         lats_deg, lons_deg = _regular_latlon_axes_ro(grid)
         lons_deg = _apply_lon_shift_and_nextafter_deg(
             lons_deg, lon0=lon0, nextafter_lon=nextafter_lon
         )
-        lat2d, lon2d = np.meshgrid(np.deg2rad(lats_deg), np.deg2rad(lons_deg), indexing="ij")
-        return np.ascontiguousarray(lat2d.ravel()), np.ascontiguousarray(lon2d.ravel())
+        return np.repeat(np.deg2rad(lats_deg), lons_deg.size), np.tile(
+            np.deg2rad(lons_deg), lats_deg.size
+        )
     if isinstance(grid, HealpixGrid):
         lats_rad, lons_rad = grid.latlon_rad()
         if lon0 != 0.0 or nextafter_lon:

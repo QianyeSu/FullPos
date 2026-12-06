@@ -12,6 +12,7 @@ mod lam_ezone;
 mod nabla;
 mod ocean;
 mod spectral;
+mod vector;
 mod vertical;
 mod vertical_remap;
 
@@ -77,6 +78,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     nabla::register(m)?;
     ocean::register(m)?;
     spectral::register(m)?;
+    vector::register(m)?;
     vertical::register(m)?;
     vertical_remap::register(m)?;
     Ok(())

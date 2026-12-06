@@ -1,0 +1,1770 @@
+//! Pure-Rust 3D spherical Cartesian vector wind conversions, curvilinear tangent
+//! rotation angles, and fused target-row-tiled CSR vector regridding (`MIR vector`).
+//!
+//! Avoids polar azimuth coordinate singularities near `±90°` latitude by transforming
+//! local horizontal vectors `(u, v)` into 3D unit-sphere Cartesian components
+//! `(vx, vy, vz)` before applying spatial interpolation weights and projecting back
+//! onto target tangent basis vectors `(u_out, v_out)`.
+//!
+//! All kernels are native `f32`/`f64`, Rayon-parallel, and 100% safe Rust (`zero unsafe`).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rayon::prelude::*;
+
+use fullpos_core::{FullposError, FullposFloat, Result};
+
+use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
+use crate::plan::should_parallelize;
+
+/// L2-resident target tile size for fused CSR vector SpMM and basis trig reuse.
+const VECTOR_TILE_SIZE: usize = 2_048;
+
+type TileSlices3<'a, T> = (
+    usize,
+    usize,
+    Vec<&'a mut [T]>,
+    Vec<&'a mut [T]>,
+    Vec<&'a mut [T]>,
+);
+type TileSlices2<'a, T> = (usize, usize, Vec<&'a mut [T]>, Vec<&'a mut [T]>);
+
+/// Concrete zero-initialized allocation helper so `vec![0.0_f32; n]` and
+/// `vec![0.0_f64; n]` lower directly to OS `alloc_zeroed` / `calloc` rather than
+/// a single-threaded generic `T::ZERO` fill loop.
+#[doc(hidden)]
+pub trait ZeroAllocFloat: FullposFloat {
+    fn vec_zeroed(len: usize) -> Vec<Self>;
+}
+
+impl ZeroAllocFloat for f32 {
+    #[inline]
+    fn vec_zeroed(len: usize) -> Vec<Self> {
+        vec![0.0_f32; len]
+    }
+}
+
+impl ZeroAllocFloat for f64 {
+    #[inline]
+    fn vec_zeroed(len: usize) -> Vec<Self> {
+        vec![0.0_f64; len]
+    }
+}
+
+/// Compute local orthonormal tangent basis `[e_ux, e_uy, e_uz, e_vx, e_vy, e_vz]`
+/// at spherical `(lat_rad, lon_rad)` with optional clockwise/counterclockwise grid rotation
+/// `(cos_alpha, sin_alpha)` matching `projection::rotate_vector_field`.
+///
+/// When `rot` is `None`, `(e_u, e_v)` equals geographic `(e_lon, e_lat)`.
+/// When `rot` is `Some((ca, sa))`, `(e_u, e_v)` equals local grid `(e_x, e_y)`:
+/// `e_x =  ca * e_lon + sa * e_lat`
+/// `e_y = -sa * e_lon + ca * e_lat`
+#[inline]
+fn point_tangent_basis(lat_rad: f64, lon_rad: f64, rot: Option<(f64, f64)>) -> [f64; 6] {
+    let (slat, clat) = lat_rad.sin_cos();
+    let (slon, clon) = lon_rad.sin_cos();
+    let e_lon = [-slon, clon, 0.0];
+    let e_lat = [-slat * clon, -slat * slon, clat];
+    match rot {
+        None => [e_lon[0], e_lon[1], 0.0, e_lat[0], e_lat[1], e_lat[2]],
+        Some((ca, sa)) => [
+            ca * e_lon[0] + sa * e_lat[0],
+            ca * e_lon[1] + sa * e_lat[1],
+            sa * e_lat[2],
+            -sa * e_lon[0] + ca * e_lat[0],
+            -sa * e_lon[1] + ca * e_lat[1],
+            ca * e_lat[2],
+        ],
+    }
+}
+
+/// Fill a tile buffer of 3D tangent bases `[e_ux, e_uy, e_uz, e_vx, e_vy, e_vz]`.
+#[inline]
+fn fill_basis_slice(
+    lats_rad: &[f64],
+    lons_rad: &[f64],
+    rot: Option<(&[f64], &[f64])>,
+    out: &mut [[f64; 6]],
+) {
+    match rot {
+        None => {
+            for ((&lat, &lon), dst) in lats_rad.iter().zip(lons_rad.iter()).zip(out.iter_mut()) {
+                *dst = point_tangent_basis(lat, lon, None);
+            }
+        }
+        Some((ca, sa)) => {
+            for ((((&lat, &lon), &c), &s), dst) in lats_rad
+                .iter()
+                .zip(lons_rad.iter())
+                .zip(ca.iter())
+                .zip(sa.iter())
+                .zip(out.iter_mut())
+            {
+                *dst = point_tangent_basis(lat, lon, Some((c, s)));
+            }
+        }
+    }
+}
+
+/// Build full source basis array `[e_ux, e_uy, e_uz, e_vx, e_vy, e_vz]` once for all `n_src` points.
+fn build_source_bases(
+    lats_rad: &[f64],
+    lons_rad: &[f64],
+    rot: Option<(&[f64], &[f64])>,
+) -> Vec<[f64; 6]> {
+    let n = lats_rad.len();
+    let mut bases = vec![[0.0_f64; 6]; n];
+    if n == 0 {
+        return bases;
+    }
+    if should_parallelize(n) {
+        bases
+            .par_chunks_mut(VECTOR_TILE_SIZE)
+            .enumerate()
+            .for_each(|(c_idx, chunk)| {
+                let start = c_idx * VECTOR_TILE_SIZE;
+                let end = start + chunk.len();
+                let rot_slice = rot.map(|(ca, sa)| (&ca[start..end], &sa[start..end]));
+                fill_basis_slice(
+                    &lats_rad[start..end],
+                    &lons_rad[start..end],
+                    rot_slice,
+                    chunk,
+                );
+            });
+    } else {
+        fill_basis_slice(lats_rad, lons_rad, rot, &mut bases);
+    }
+    bases
+}
+
+/// Convert local horizontal vector components `(u, v)` on `(lats_rad, lons_rad)` into
+/// 3D unit-sphere Cartesian components `(vx, vy, vz)`.
+///
+/// Supports multi-frame `(nfields, npts)` C-contiguous field-major batching, computing
+/// `(sin_lat, cos_lat, sin_lon, cos_lon)` once per grid point inside L2-resident tiles.
+/// Enforces coupled `(u, v)` validity: if either `u` or `v` at a point is non-finite,
+/// all three `(vx, vy, vz)` outputs at that point are set to `NaN`.
+pub fn uv_to_cartesian_3d<T: ZeroAllocFloat>(
+    u: &[T],
+    v: &[T],
+    lats_rad: &[f64],
+    lons_rad: &[f64],
+    nfields: usize,
+) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
+    let npts = lats_rad.len();
+    if lons_rad.len() != npts {
+        return Err(FullposError::dim_mismatch(
+            format!("lons_rad length {npts}"),
+            format!("{}", lons_rad.len()),
+        ));
+    }
+    if nfields == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nfields must be positive".to_string(),
+        ));
+    }
+    let total = nfields.checked_mul(npts).ok_or_else(|| {
+        FullposError::InvalidArgument("uv_to_cartesian_3d size overflows usize".to_string())
+    })?;
+    if u.len() != total || v.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} elements ({nfields} fields x {npts} points)"),
+            format!("u={}, v={}", u.len(), v.len()),
+        ));
+    }
+
+    let mut vx = T::vec_zeroed(total);
+    let mut vy = T::vec_zeroed(total);
+    let mut vz = T::vec_zeroed(total);
+    if total == 0 {
+        return Ok((vx, vy, vz));
+    }
+
+    let nan = T::from_f64(f64::NAN);
+    let n_tiles = npts.div_ceil(VECTOR_TILE_SIZE);
+
+    if nfields == 1 {
+        if should_parallelize(npts) {
+            vx.par_chunks_mut(VECTOR_TILE_SIZE)
+                .zip(vy.par_chunks_mut(VECTOR_TILE_SIZE))
+                .zip(vz.par_chunks_mut(VECTOR_TILE_SIZE))
+                .enumerate()
+                .for_each(|(t_idx, ((ox, oy), oz))| {
+                    let p0 = t_idx * VECTOR_TILE_SIZE;
+                    let p1 = p0 + ox.len();
+                    for j in 0..ox.len() {
+                        let p = p0 + j;
+                        let uf = u[p].to_f64();
+                        let vf = v[p].to_f64();
+                        if uf.is_finite() && vf.is_finite() {
+                            let (slat, clat) = lats_rad[p].sin_cos();
+                            let (slon, clon) = lons_rad[p].sin_cos();
+                            let s = -vf * slat;
+                            ox[j] = T::from_f64(-uf * slon + s * clon);
+                            oy[j] = T::from_f64(uf * clon + s * slon);
+                            oz[j] = T::from_f64(vf * clat);
+                        } else {
+                            ox[j] = nan;
+                            oy[j] = nan;
+                            oz[j] = nan;
+                        }
+                    }
+                    let _ = p1;
+                });
+        } else {
+            for p in 0..npts {
+                let uf = u[p].to_f64();
+                let vf = v[p].to_f64();
+                if uf.is_finite() && vf.is_finite() {
+                    let (slat, clat) = lats_rad[p].sin_cos();
+                    let (slon, clon) = lons_rad[p].sin_cos();
+                    let s = -vf * slat;
+                    vx[p] = T::from_f64(-uf * slon + s * clon);
+                    vy[p] = T::from_f64(uf * clon + s * slon);
+                    vz[p] = T::from_f64(vf * clat);
+                } else {
+                    vx[p] = nan;
+                    vy[p] = nan;
+                    vz[p] = nan;
+                }
+            }
+        }
+        return Ok((vx, vy, vz));
+    }
+
+    // Multi-frame path: tile along `npts` so `(sin_lat, cos_lat, sin_lon, cos_lon)` is
+    // evaluated once per grid point in L2 cache and reused across all `nfields`.
+    let mut tiles: Vec<TileSlices3<'_, T>> = Vec::with_capacity(n_tiles);
+    let mut rem_x: Vec<&mut [T]> = vx.chunks_exact_mut(npts).collect();
+    let mut rem_y: Vec<&mut [T]> = vy.chunks_exact_mut(npts).collect();
+    let mut rem_z: Vec<&mut [T]> = vz.chunks_exact_mut(npts).collect();
+    for p0 in (0..npts).step_by(VECTOR_TILE_SIZE) {
+        let tile_len = (npts - p0).min(VECTOR_TILE_SIZE);
+        let mut tx = Vec::with_capacity(nfields);
+        let mut ty = Vec::with_capacity(nfields);
+        let mut tz = Vec::with_capacity(nfields);
+        for row in rem_x.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            tx.push(head);
+        }
+        for row in rem_y.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            ty.push(head);
+        }
+        for row in rem_z.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            tz.push(head);
+        }
+        tiles.push((p0, tile_len, tx, ty, tz));
+    }
+
+    let process_tile = |(p0, tile_len, mut tx, mut ty, mut tz): TileSlices3<'_, T>| {
+        let mut trig = [[0.0_f64; 4]; VECTOR_TILE_SIZE];
+        for (j, dst) in trig.iter_mut().take(tile_len).enumerate() {
+            let p = p0 + j;
+            let (slat, clat) = lats_rad[p].sin_cos();
+            let (slon, clon) = lons_rad[p].sin_cos();
+            *dst = [slat, clat, slon, clon];
+        }
+        for f in 0..nfields {
+            let base = f * npts + p0;
+            let u_s = &u[base..base + tile_len];
+            let v_s = &v[base..base + tile_len];
+            let ox = &mut tx[f];
+            let oy = &mut ty[f];
+            let oz = &mut tz[f];
+            for j in 0..tile_len {
+                let uf = u_s[j].to_f64();
+                let vf = v_s[j].to_f64();
+                if uf.is_finite() && vf.is_finite() {
+                    let [slat, clat, slon, clon] = trig[j];
+                    let s = -vf * slat;
+                    ox[j] = T::from_f64(-uf * slon + s * clon);
+                    oy[j] = T::from_f64(uf * clon + s * slon);
+                    oz[j] = T::from_f64(vf * clat);
+                } else {
+                    ox[j] = nan;
+                    oy[j] = nan;
+                    oz[j] = nan;
+                }
+            }
+        }
+    };
+
+    if should_parallelize(total) {
+        tiles.into_par_iter().for_each(process_tile);
+    } else {
+        for tile in tiles {
+            process_tile(tile);
+        }
+    }
+
+    Ok((vx, vy, vz))
+}
+
+/// Project 3D unit-sphere Cartesian components `(vx, vy, vz)` back onto local horizontal
+/// geographic basis `(u, v)` at `(lats_rad, lons_rad)`.
+///
+/// Enforces coupled `(vx, vy, vz)` validity: if any of `(vx, vy, vz)` is non-finite,
+/// both `(u, v)` outputs at that point are set to `NaN`.
+pub fn cartesian_3d_to_uv<T: ZeroAllocFloat>(
+    vx: &[T],
+    vy: &[T],
+    vz: &[T],
+    lats_rad: &[f64],
+    lons_rad: &[f64],
+    nfields: usize,
+) -> Result<(Vec<T>, Vec<T>)> {
+    let npts = lats_rad.len();
+    if lons_rad.len() != npts {
+        return Err(FullposError::dim_mismatch(
+            format!("lons_rad length {npts}"),
+            format!("{}", lons_rad.len()),
+        ));
+    }
+    if nfields == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nfields must be positive".to_string(),
+        ));
+    }
+    let total = nfields.checked_mul(npts).ok_or_else(|| {
+        FullposError::InvalidArgument("cartesian_3d_to_uv size overflows usize".to_string())
+    })?;
+    if vx.len() != total || vy.len() != total || vz.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} elements ({nfields} fields x {npts} points)"),
+            format!("vx={}, vy={}, vz={}", vx.len(), vy.len(), vz.len()),
+        ));
+    }
+
+    let mut u = T::vec_zeroed(total);
+    let mut v = T::vec_zeroed(total);
+    if total == 0 {
+        return Ok((u, v));
+    }
+
+    let nan = T::from_f64(f64::NAN);
+
+    if nfields == 1 {
+        if should_parallelize(npts) {
+            u.par_chunks_mut(VECTOR_TILE_SIZE)
+                .zip(v.par_chunks_mut(VECTOR_TILE_SIZE))
+                .enumerate()
+                .for_each(|(t_idx, (ou, ov))| {
+                    let p0 = t_idx * VECTOR_TILE_SIZE;
+                    for j in 0..ou.len() {
+                        let p = p0 + j;
+                        let vxf = vx[p].to_f64();
+                        let vyf = vy[p].to_f64();
+                        let vzf = vz[p].to_f64();
+                        if vxf.is_finite() && vyf.is_finite() && vzf.is_finite() {
+                            let (slat, clat) = lats_rad[p].sin_cos();
+                            let (slon, clon) = lons_rad[p].sin_cos();
+                            let t = vxf * clon + vyf * slon;
+                            ou[j] = T::from_f64(-vxf * slon + vyf * clon);
+                            ov[j] = T::from_f64(-t * slat + vzf * clat);
+                        } else {
+                            ou[j] = nan;
+                            ov[j] = nan;
+                        }
+                    }
+                });
+        } else {
+            for p in 0..npts {
+                let vxf = vx[p].to_f64();
+                let vyf = vy[p].to_f64();
+                let vzf = vz[p].to_f64();
+                if vxf.is_finite() && vyf.is_finite() && vzf.is_finite() {
+                    let (slat, clat) = lats_rad[p].sin_cos();
+                    let (slon, clon) = lons_rad[p].sin_cos();
+                    let t = vxf * clon + vyf * slon;
+                    u[p] = T::from_f64(-vxf * slon + vyf * clon);
+                    v[p] = T::from_f64(-t * slat + vzf * clat);
+                } else {
+                    u[p] = nan;
+                    v[p] = nan;
+                }
+            }
+        }
+        return Ok((u, v));
+    }
+
+    let n_tiles = npts.div_ceil(VECTOR_TILE_SIZE);
+    let mut tiles: Vec<TileSlices2<'_, T>> = Vec::with_capacity(n_tiles);
+    let mut rem_u: Vec<&mut [T]> = u.chunks_exact_mut(npts).collect();
+    let mut rem_v: Vec<&mut [T]> = v.chunks_exact_mut(npts).collect();
+    for p0 in (0..npts).step_by(VECTOR_TILE_SIZE) {
+        let tile_len = (npts - p0).min(VECTOR_TILE_SIZE);
+        let mut tu = Vec::with_capacity(nfields);
+        let mut tv = Vec::with_capacity(nfields);
+        for row in rem_u.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            tu.push(head);
+        }
+        for row in rem_v.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            tv.push(head);
+        }
+        tiles.push((p0, tile_len, tu, tv));
+    }
+
+    let process_tile = |(p0, tile_len, mut tu, mut tv): TileSlices2<'_, T>| {
+        let mut trig = [[0.0_f64; 4]; VECTOR_TILE_SIZE];
+        for (j, dst) in trig.iter_mut().take(tile_len).enumerate() {
+            let p = p0 + j;
+            let (slat, clat) = lats_rad[p].sin_cos();
+            let (slon, clon) = lons_rad[p].sin_cos();
+            *dst = [slat, clat, slon, clon];
+        }
+        for f in 0..nfields {
+            let base = f * npts + p0;
+            let vx_s = &vx[base..base + tile_len];
+            let vy_s = &vy[base..base + tile_len];
+            let vz_s = &vz[base..base + tile_len];
+            let ou = &mut tu[f];
+            let ov = &mut tv[f];
+            for j in 0..tile_len {
+                let vxf = vx_s[j].to_f64();
+                let vyf = vy_s[j].to_f64();
+                let vzf = vz_s[j].to_f64();
+                if vxf.is_finite() && vyf.is_finite() && vzf.is_finite() {
+                    let [slat, clat, slon, clon] = trig[j];
+                    let t = vxf * clon + vyf * slon;
+                    ou[j] = T::from_f64(-vxf * slon + vyf * clon);
+                    ov[j] = T::from_f64(-t * slat + vzf * clat);
+                } else {
+                    ou[j] = nan;
+                    ov[j] = nan;
+                }
+            }
+        }
+    };
+
+    if should_parallelize(total) {
+        tiles.into_par_iter().for_each(process_tile);
+    } else {
+        for tile in tiles {
+            process_tile(tile);
+        }
+    }
+
+    Ok((u, v))
+}
+
+/// Compute local grid-azimuth rotation cosines `(cos_alpha, sin_alpha)` for a 2D
+/// `(ny, nx)` curvilinear spherical grid using 3D unit-sphere tangent differences.
+///
+/// Satisfies `e_x = cos_alpha * e_lon + sin_alpha * e_lat` so that
+/// [`crate::projection::rotate_vector_field`] maps geographic `(u, v)` to/from
+/// grid-aligned `(u_grid, v_grid)` without longitude branch-cut discontinuities.
+pub fn curvilinear_rotation_angles(
+    lats_rad: &[f64],
+    lons_rad: &[f64],
+    ny: usize,
+    nx: usize,
+    periodic_x: bool,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    if ny < 2 || nx < 2 {
+        return Err(FullposError::InvalidGrid(format!(
+            "curvilinear grid requires ny >= 2 and nx >= 2, got ({ny}, {nx})"
+        )));
+    }
+    let n = ny.checked_mul(nx).ok_or_else(|| {
+        FullposError::InvalidGrid("curvilinear grid dimensions overflow usize".to_string())
+    })?;
+    if lats_rad.len() != n || lons_rad.len() != n {
+        return Err(FullposError::dim_mismatch(
+            format!("curvilinear coordinates of length {n} ({ny}x{nx})"),
+            format!("lats={}, lons={}", lats_rad.len(), lons_rad.len()),
+        ));
+    }
+
+    let mut pts = vec![[0.0_f64; 3]; n];
+    if should_parallelize(n) {
+        pts.par_chunks_mut(VECTOR_TILE_SIZE)
+            .enumerate()
+            .for_each(|(c_idx, chunk)| {
+                let start = c_idx * VECTOR_TILE_SIZE;
+                for (j, dst) in chunk.iter_mut().enumerate() {
+                    let i = start + j;
+                    let (slat, clat) = lats_rad[i].sin_cos();
+                    let (slon, clon) = lons_rad[i].sin_cos();
+                    *dst = [clat * clon, clat * slon, slat];
+                }
+            });
+    } else {
+        for i in 0..n {
+            let (slat, clat) = lats_rad[i].sin_cos();
+            let (slon, clon) = lons_rad[i].sin_cos();
+            pts[i] = [clat * clon, clat * slon, slat];
+        }
+    }
+
+    let mut cos_alpha = vec![1.0_f64; n];
+    let mut sin_alpha = vec![0.0_f64; n];
+
+    let eval_row = |iy: usize, ca_row: &mut [f64], sa_row: &mut [f64]| {
+        let row_off = iy * nx;
+        let iy_d = iy.saturating_sub(1);
+        let iy_u = (iy + 1).min(ny - 1);
+        for ix in 0..nx {
+            let idx = row_off + ix;
+            let p = pts[idx];
+            let (ix_l, ix_r) = if periodic_x {
+                if nx >= 3 {
+                    ((ix + nx - 1) % nx, (ix + 1) % nx)
+                } else {
+                    (ix, (ix + 1) % nx)
+                }
+            } else {
+                (ix.saturating_sub(1), (ix + 1).min(nx - 1))
+            };
+            let pl = pts[row_off + ix_l];
+            let pr = pts[row_off + ix_r];
+            let dpx = [pr[0] - pl[0], pr[1] - pl[1], pr[2] - pl[2]];
+            let dot_xp = dpx[0] * p[0] + dpx[1] * p[1] + dpx[2] * p[2];
+            let tx = [
+                dpx[0] - dot_xp * p[0],
+                dpx[1] - dot_xp * p[1],
+                dpx[2] - dot_xp * p[2],
+            ];
+            let norm_tx = (tx[0] * tx[0] + tx[1] * tx[1] + tx[2] * tx[2]).sqrt();
+            let e_x = if norm_tx >= 1.0e-15 {
+                [tx[0] / norm_tx, tx[1] / norm_tx, tx[2] / norm_tx]
+            } else {
+                let pd = pts[iy_d * nx + ix];
+                let pu = pts[iy_u * nx + ix];
+                let dpy = [pu[0] - pd[0], pu[1] - pd[1], pu[2] - pd[2]];
+                let dot_yp = dpy[0] * p[0] + dpy[1] * p[1] + dpy[2] * p[2];
+                let ty = [
+                    dpy[0] - dot_yp * p[0],
+                    dpy[1] - dot_yp * p[1],
+                    dpy[2] - dot_yp * p[2],
+                ];
+                let cx = [
+                    ty[1] * p[2] - ty[2] * p[1],
+                    ty[2] * p[0] - ty[0] * p[2],
+                    ty[0] * p[1] - ty[1] * p[0],
+                ];
+                let norm_cx = (cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2]).sqrt();
+                if norm_cx >= 1.0e-15 {
+                    [cx[0] / norm_cx, cx[1] / norm_cx, cx[2] / norm_cx]
+                } else {
+                    ca_row[ix] = 1.0;
+                    sa_row[ix] = 0.0;
+                    continue;
+                }
+            };
+
+            let (slat, clat) = lats_rad[idx].sin_cos();
+            let (slon, clon) = lons_rad[idx].sin_cos();
+            let e_lon = [-slon, clon, 0.0];
+            let e_lat = [-slat * clon, -slat * slon, clat];
+            let c = e_x[0] * e_lon[0] + e_x[1] * e_lon[1] + e_x[2] * e_lon[2];
+            let s = e_x[0] * e_lat[0] + e_x[1] * e_lat[1] + e_x[2] * e_lat[2];
+            let norm = c.hypot(s);
+            if norm >= 1.0e-15 && norm.is_finite() {
+                ca_row[ix] = c / norm;
+                sa_row[ix] = s / norm;
+            } else {
+                ca_row[ix] = 1.0;
+                sa_row[ix] = 0.0;
+            }
+        }
+    };
+
+    if should_parallelize(n) {
+        cos_alpha
+            .par_chunks_exact_mut(nx)
+            .zip(sin_alpha.par_chunks_exact_mut(nx))
+            .enumerate()
+            .for_each(|(iy, (ca_row, sa_row))| eval_row(iy, ca_row, sa_row));
+    } else {
+        for (iy, (ca_row, sa_row)) in cos_alpha
+            .chunks_exact_mut(nx)
+            .zip(sin_alpha.chunks_exact_mut(nx))
+            .enumerate()
+        {
+            eval_row(iy, ca_row, sa_row);
+        }
+    }
+
+    Ok((cos_alpha, sin_alpha))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_vector_csr_row_cold<T: FullposFloat>(
+    u_src: &[T],
+    v_src: &[T],
+    s_basis: &[[f64; 6]],
+    t_basis: [f64; 6],
+    mask: Option<&[bool]>,
+    cols: &[u32],
+    ws: &[f64],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+) -> (T, T) {
+    if cols.is_empty() {
+        return (nan, nan);
+    }
+    let n_src = u_src.len();
+
+    if mode == MissingValueMode::Heaviest {
+        let Some(off) = heaviest_weight_index(ws) else {
+            return (nan, nan);
+        };
+        let c = cols[off] as usize;
+        if c >= n_src {
+            oob.store(true, Ordering::Relaxed);
+            return (nan, nan);
+        }
+        if mask.is_some_and(|m| !m[c]) {
+            return (nan, nan);
+        }
+        let u = u_src[c].to_f64();
+        let v = v_src[c].to_f64();
+        if !(u.is_finite() && v.is_finite()) {
+            return (nan, nan);
+        }
+        let b = s_basis[c];
+        let vx = u * b[0] + v * b[3];
+        let vy = u * b[1] + v * b[4];
+        let vz = u * b[2] + v * b[5];
+        let u_out = vx * t_basis[0] + vy * t_basis[1] + vz * t_basis[2];
+        let v_out = vx * t_basis[3] + vy * t_basis[4] + vz * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+
+    if mode == MissingValueMode::MissingIfAny {
+        let mut acc_vx = 0.0_f64;
+        let mut acc_vy = 0.0_f64;
+        let mut acc_vz = 0.0_f64;
+        for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = c_u32 as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                return (nan, nan);
+            }
+            if w == 0.0 {
+                continue;
+            }
+            if mask.is_some_and(|m| !m[c]) {
+                return (nan, nan);
+            }
+            let u = u_src[c].to_f64();
+            let v = v_src[c].to_f64();
+            if !(u.is_finite() && v.is_finite()) {
+                return (nan, nan);
+            }
+            let b = s_basis[c];
+            acc_vx += w * (u * b[0] + v * b[3]);
+            acc_vy += w * (u * b[1] + v * b[4]);
+            acc_vz += w * (u * b[2] + v * b[5]);
+        }
+        let u_out = acc_vx * t_basis[0] + acc_vy * t_basis[1] + acc_vz * t_basis[2];
+        let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+
+    let check_heaviest = mode == MissingValueMode::MissingIfHeaviest;
+    let mut acc_vx = 0.0_f64;
+    let mut acc_vy = 0.0_f64;
+    let mut acc_vz = 0.0_f64;
+    let mut wsum = 0.0_f64;
+    let mut n_missing = 0_usize;
+    let mut heaviest_w = f64::NEG_INFINITY;
+    let mut heaviest_missing = false;
+
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = c_u32 as usize;
+        if c >= n_src {
+            oob.store(true, Ordering::Relaxed);
+            return (nan, nan);
+        }
+        let u = u_src[c].to_f64();
+        let v = v_src[c].to_f64();
+        let miss = mask.is_some_and(|m| !m[c]) || !(u.is_finite() && v.is_finite());
+        if miss {
+            n_missing += 1;
+        } else {
+            let b = s_basis[c];
+            acc_vx += w * (u * b[0] + v * b[3]);
+            acc_vy += w * (u * b[1] + v * b[4]);
+            acc_vz += w * (u * b[2] + v * b[5]);
+            wsum += w;
+        }
+        if check_heaviest && heaviest_w < w {
+            heaviest_w = w;
+            heaviest_missing = miss;
+        }
+    }
+
+    if n_missing == 0 {
+        let u_out = acc_vx * t_basis[0] + acc_vy * t_basis[1] + acc_vz * t_basis[2];
+        let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || wsum.abs() <= 1.0e-15 {
+        (nan, nan)
+    } else {
+        let inv_w = 1.0 / wsum;
+        let vx = acc_vx * inv_w;
+        let vy = acc_vy * inv_w;
+        let vz = acc_vz * inv_w;
+        let u_out = vx * t_basis[0] + vy * t_basis[1] + vz * t_basis[2];
+        let v_out = vx * t_basis[3] + vy * t_basis[4] + vz * t_basis[5];
+        (T::from_f64(u_out), T::from_f64(v_out))
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_vector_csr_tile_strip_const<T: FullposFloat, const K: usize>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    t0: usize,
+    tile_len: usize,
+    s_basis: &[[f64; 6]],
+    t_basis_tile: &[[f64; 6]],
+    u_srcs: [&[T]; K],
+    v_srcs: [&[T]; K],
+    u_outs: &mut [&mut [T]],
+    v_outs: &mut [&mut [T]],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let n_src = s_basis.len();
+    for local_t in 0..tile_len {
+        let t = t0 + local_t;
+        let start_u64 = row_ptr[t];
+        let end_u64 = row_ptr[t + 1];
+        if start_u64 > end_u64 || end_u64 > nnz_u64 {
+            bad_rp.store(true, Ordering::Relaxed);
+            return;
+        }
+        let start = start_u64 as usize;
+        let end = end_u64 as usize;
+        if start == end {
+            for k in 0..K {
+                u_outs[k][local_t] = nan;
+                v_outs[k][local_t] = nan;
+            }
+            continue;
+        }
+        let cols = &col_idx[start..end];
+        let ws = &weights[start..end];
+        let tb = t_basis_tile[local_t];
+        let mut acc_vx = [0.0_f64; K];
+        let mut acc_vy = [0.0_f64; K];
+        let mut acc_vz = [0.0_f64; K];
+        let mut row_oob = false;
+        for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = col_u32 as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                row_oob = true;
+                break;
+            }
+            let sb = s_basis[c];
+            for k in 0..K {
+                let u = u_srcs[k][c].to_f64();
+                let v = v_srcs[k][c].to_f64();
+                acc_vx[k] += w * (u * sb[0] + v * sb[3]);
+                acc_vy[k] += w * (u * sb[1] + v * sb[4]);
+                acc_vz[k] += w * (u * sb[2] + v * sb[5]);
+            }
+        }
+        if row_oob {
+            for k in 0..K {
+                u_outs[k][local_t] = nan;
+                v_outs[k][local_t] = nan;
+            }
+            continue;
+        }
+
+        for k in 0..K {
+            let vx = acc_vx[k];
+            let vy = acc_vy[k];
+            let vz = acc_vz[k];
+            if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+                u_outs[k][local_t] = T::from_f64(vx * tb[0] + vy * tb[1] + vz * tb[2]);
+                v_outs[k][local_t] = T::from_f64(vx * tb[3] + vy * tb[4] + vz * tb[5]);
+            } else {
+                let (uo, vo) = eval_vector_csr_row_cold(
+                    u_srcs[k], v_srcs[k], s_basis, tb, None, cols, ws, mode, nan, oob,
+                );
+                u_outs[k][local_t] = uo;
+                v_outs[k][local_t] = vo;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_vector_csr_tile_all_fields<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    t0: usize,
+    tile_len: usize,
+    s_basis: &[[f64; 6]],
+    t_basis_tile: &[[f64; 6]],
+    u_values: &[T],
+    v_values: &[T],
+    n_src: usize,
+    u_outs: &mut [&mut [T]],
+    v_outs: &mut [&mut [T]],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let nfields = u_outs.len();
+    let mut f = 0_usize;
+    while f + 4 <= nfields {
+        let b = f * n_src;
+        let u_srcs: [&[T]; 4] = [
+            &u_values[b..b + n_src],
+            &u_values[b + n_src..b + 2 * n_src],
+            &u_values[b + 2 * n_src..b + 3 * n_src],
+            &u_values[b + 3 * n_src..b + 4 * n_src],
+        ];
+        let v_srcs: [&[T]; 4] = [
+            &v_values[b..b + n_src],
+            &v_values[b + n_src..b + 2 * n_src],
+            &v_values[b + 2 * n_src..b + 3 * n_src],
+            &v_values[b + 3 * n_src..b + 4 * n_src],
+        ];
+        eval_vector_csr_tile_strip_const::<T, 4>(
+            row_ptr,
+            col_idx,
+            weights,
+            nnz_u64,
+            t0,
+            tile_len,
+            s_basis,
+            t_basis_tile,
+            u_srcs,
+            v_srcs,
+            &mut u_outs[f..f + 4],
+            &mut v_outs[f..f + 4],
+            mode,
+            nan,
+            oob,
+            bad_rp,
+        );
+        f += 4;
+    }
+    if f + 2 <= nfields {
+        let b = f * n_src;
+        let u_srcs: [&[T]; 2] = [&u_values[b..b + n_src], &u_values[b + n_src..b + 2 * n_src]];
+        let v_srcs: [&[T]; 2] = [&v_values[b..b + n_src], &v_values[b + n_src..b + 2 * n_src]];
+        eval_vector_csr_tile_strip_const::<T, 2>(
+            row_ptr,
+            col_idx,
+            weights,
+            nnz_u64,
+            t0,
+            tile_len,
+            s_basis,
+            t_basis_tile,
+            u_srcs,
+            v_srcs,
+            &mut u_outs[f..f + 2],
+            &mut v_outs[f..f + 2],
+            mode,
+            nan,
+            oob,
+            bad_rp,
+        );
+        f += 2;
+    }
+    if f < nfields {
+        let b = f * n_src;
+        let u_srcs: [&[T]; 1] = [&u_values[b..b + n_src]];
+        let v_srcs: [&[T]; 1] = [&v_values[b..b + n_src]];
+        eval_vector_csr_tile_strip_const::<T, 1>(
+            row_ptr,
+            col_idx,
+            weights,
+            nnz_u64,
+            t0,
+            tile_len,
+            s_basis,
+            t_basis_tile,
+            u_srcs,
+            v_srcs,
+            &mut u_outs[f..f + 1],
+            &mut v_outs[f..f + 1],
+            mode,
+            nan,
+            oob,
+            bad_rp,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_vector_csr_tile_masked_or_heaviest<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    t0: usize,
+    tile_len: usize,
+    s_basis: &[[f64; 6]],
+    t_basis_tile: &[[f64; 6]],
+    u_values: &[T],
+    v_values: &[T],
+    n_src: usize,
+    src_mask: Option<&[bool]>,
+    per_field_mask: bool,
+    u_outs: &mut [&mut [T]],
+    v_outs: &mut [&mut [T]],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let nfields = u_outs.len();
+    for f in 0..nfields {
+        let b = f * n_src;
+        let u_src = &u_values[b..b + n_src];
+        let v_src = &v_values[b..b + n_src];
+        let mask_f = src_mask.map(|m| if per_field_mask { &m[b..b + n_src] } else { m });
+        for local_t in 0..tile_len {
+            let t = t0 + local_t;
+            let start_u64 = row_ptr[t];
+            let end_u64 = row_ptr[t + 1];
+            if start_u64 > end_u64 || end_u64 > nnz_u64 {
+                bad_rp.store(true, Ordering::Relaxed);
+                return;
+            }
+            let start = start_u64 as usize;
+            let end = end_u64 as usize;
+            let (uo, vo) = eval_vector_csr_row_cold(
+                u_src,
+                v_src,
+                s_basis,
+                t_basis_tile[local_t],
+                mask_f,
+                &col_idx[start..end],
+                &weights[start..end],
+                mode,
+                nan,
+                oob,
+            );
+            u_outs[f][local_t] = uo;
+            v_outs[f][local_t] = vo;
+        }
+    }
+}
+
+/// Build packed 3D Cartesian source vectors `[vx, vy, vz]` once for a single field (`nfields == 1`),
+/// folding optional grid rotation, coupled `(u, v)` finiteness, and optional `src_mask` into `NaN`.
+fn build_single_field_vec3<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    lats_rad: &[f64],
+    lons_rad: &[f64],
+    rot: Option<(&[f64], &[f64])>,
+    mask: Option<&[bool]>,
+) -> Vec<[f64; 3]> {
+    let n = lats_rad.len();
+    let mut vec3 = vec![[0.0_f64; 3]; n];
+    if n == 0 {
+        return vec3;
+    }
+    let fill_chunk = |start: usize, dst: &mut [[f64; 3]]| {
+        for (j, out) in dst.iter_mut().enumerate() {
+            let c = start + j;
+            if mask.is_some_and(|m| !m[c]) {
+                *out = [f64::NAN, f64::NAN, f64::NAN];
+                continue;
+            }
+            let uf = u[c].to_f64();
+            let vf = v[c].to_f64();
+            if !(uf.is_finite() && vf.is_finite()) {
+                *out = [f64::NAN, f64::NAN, f64::NAN];
+                continue;
+            }
+            let r = rot.map(|(ca, sa)| (ca[c], sa[c]));
+            let b = point_tangent_basis(lats_rad[c], lons_rad[c], r);
+            *out = [
+                uf * b[0] + vf * b[3],
+                uf * b[1] + vf * b[4],
+                uf * b[2] + vf * b[5],
+            ];
+        }
+    };
+    if should_parallelize(n) {
+        vec3.par_chunks_mut(VECTOR_TILE_SIZE)
+            .enumerate()
+            .for_each(|(c_idx, chunk)| fill_chunk(c_idx * VECTOR_TILE_SIZE, chunk));
+    } else {
+        fill_chunk(0, &mut vec3);
+    }
+    vec3
+}
+
+#[cold]
+#[inline(never)]
+fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
+    src_vec3: &[[f64; 3]],
+    t_basis: [f64; 6],
+    cols: &[u32],
+    ws: &[f64],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+) -> (T, T) {
+    if cols.is_empty() {
+        return (nan, nan);
+    }
+    let n_src = src_vec3.len();
+
+    if mode == MissingValueMode::Heaviest {
+        let Some(off) = heaviest_weight_index(ws) else {
+            return (nan, nan);
+        };
+        let c = cols[off] as usize;
+        if c >= n_src {
+            oob.store(true, Ordering::Relaxed);
+            return (nan, nan);
+        }
+        let v3 = src_vec3[c];
+        if !(v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite()) {
+            return (nan, nan);
+        }
+        let u_out = v3[0] * t_basis[0] + v3[1] * t_basis[1] + v3[2] * t_basis[2];
+        let v_out = v3[0] * t_basis[3] + v3[1] * t_basis[4] + v3[2] * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+
+    if mode == MissingValueMode::MissingIfAny {
+        let mut acc_vx = 0.0_f64;
+        let mut acc_vy = 0.0_f64;
+        let mut acc_vz = 0.0_f64;
+        for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = c_u32 as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                return (nan, nan);
+            }
+            if w == 0.0 {
+                continue;
+            }
+            let v3 = src_vec3[c];
+            if !(v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite()) {
+                return (nan, nan);
+            }
+            acc_vx += w * v3[0];
+            acc_vy += w * v3[1];
+            acc_vz += w * v3[2];
+        }
+        let u_out = acc_vx * t_basis[0] + acc_vy * t_basis[1] + acc_vz * t_basis[2];
+        let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+
+    let check_heaviest = mode == MissingValueMode::MissingIfHeaviest;
+    let mut acc_vx = 0.0_f64;
+    let mut acc_vy = 0.0_f64;
+    let mut acc_vz = 0.0_f64;
+    let mut wsum = 0.0_f64;
+    let mut n_missing = 0_usize;
+    let mut heaviest_w = f64::NEG_INFINITY;
+    let mut heaviest_missing = false;
+
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = c_u32 as usize;
+        if c >= n_src {
+            oob.store(true, Ordering::Relaxed);
+            return (nan, nan);
+        }
+        let v3 = src_vec3[c];
+        let miss = !(v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite());
+        if miss {
+            n_missing += 1;
+        } else {
+            acc_vx += w * v3[0];
+            acc_vy += w * v3[1];
+            acc_vz += w * v3[2];
+            wsum += w;
+        }
+        if check_heaviest && heaviest_w < w {
+            heaviest_w = w;
+            heaviest_missing = miss;
+        }
+    }
+
+    if n_missing == 0 {
+        let u_out = acc_vx * t_basis[0] + acc_vy * t_basis[1] + acc_vz * t_basis[2];
+        let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || wsum.abs() <= 1.0e-15 {
+        (nan, nan)
+    } else {
+        let inv_w = 1.0 / wsum;
+        let vx = acc_vx * inv_w;
+        let vy = acc_vy * inv_w;
+        let vz = acc_vz * inv_w;
+        let u_out = vx * t_basis[0] + vy * t_basis[1] + vz * t_basis[2];
+        let v_out = vx * t_basis[3] + vy * t_basis[4] + vz * t_basis[5];
+        (T::from_f64(u_out), T::from_f64(v_out))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_vector_csr_tile_single_vec3<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    t0: usize,
+    src_vec3: &[[f64; 3]],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    tgt_rot_cos_sin: Option<(&[f64], &[f64])>,
+    u_tile: &mut [T],
+    v_tile: &mut [T],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let n_src = src_vec3.len();
+    let tile_len = u_tile.len();
+    let fast_mode = mode != MissingValueMode::Heaviest;
+
+    for local_t in 0..tile_len {
+        let t = t0 + local_t;
+        let start_u64 = row_ptr[t];
+        let end_u64 = row_ptr[t + 1];
+        if start_u64 > end_u64 || end_u64 > nnz_u64 {
+            bad_rp.store(true, Ordering::Relaxed);
+            return;
+        }
+        let rot = tgt_rot_cos_sin.map(|(ca, sa)| (ca[t], sa[t]));
+        let tb = point_tangent_basis(tgt_lats_rad[t], tgt_lons_rad[t], rot);
+        let start = start_u64 as usize;
+        let end = end_u64 as usize;
+        if start == end {
+            u_tile[local_t] = nan;
+            v_tile[local_t] = nan;
+            continue;
+        }
+        let cols = &col_idx[start..end];
+        let ws = &weights[start..end];
+        if !fast_mode {
+            let (uo, vo) = eval_vector_csr_row_cold_vec3(src_vec3, tb, cols, ws, mode, nan, oob);
+            u_tile[local_t] = uo;
+            v_tile[local_t] = vo;
+            continue;
+        }
+
+        let mut acc_vx = 0.0_f64;
+        let mut acc_vy = 0.0_f64;
+        let mut acc_vz = 0.0_f64;
+        let mut row_oob = false;
+        for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = col_u32 as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                row_oob = true;
+                break;
+            }
+            let v3 = src_vec3[c];
+            acc_vx += w * v3[0];
+            acc_vy += w * v3[1];
+            acc_vz += w * v3[2];
+        }
+        if row_oob {
+            u_tile[local_t] = nan;
+            v_tile[local_t] = nan;
+        } else if acc_vx.is_finite() && acc_vy.is_finite() && acc_vz.is_finite() {
+            u_tile[local_t] = T::from_f64(acc_vx * tb[0] + acc_vy * tb[1] + acc_vz * tb[2]);
+            v_tile[local_t] = T::from_f64(acc_vx * tb[3] + acc_vy * tb[4] + acc_vz * tb[5]);
+        } else {
+            let (uo, vo) = eval_vector_csr_row_cold_vec3(src_vec3, tb, cols, ws, mode, nan, oob);
+            u_tile[local_t] = uo;
+            v_tile[local_t] = vo;
+        }
+    }
+}
+
+/// Fused target-row-tiled CSR 3D spherical vector regridding kernel.
+///
+/// Regrids `(nfields, n_src) -> (nfields, n_tgt)` horizontal vector pairs `(u, v)` in
+/// native `f32`/`f64` without allocating full-grid 3D Cartesian intermediate arrays:
+/// source `(u, v)` values are transformed to 3D Cartesian `(vx, vy, vz)` on the fly
+/// inside register-blocked `4/2/1`-field SpMM strips and projected directly onto target
+/// tangent bases `(u_out, v_out)`.
+///
+/// Enforces coupled `(u, v)` validity (`!u.is_finite() || !v.is_finite()`) across all
+/// ECMWF `MIR` [`MissingValueMode`] policies, and supports optional fused source/target
+/// grid-azimuth rotations (`src_rot_cos_sin`, `tgt_rot_cos_sin`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    u_values: &[T],
+    v_values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+    src_rot_cos_sin: Option<(&[f64], &[f64])>,
+    tgt_rot_cos_sin: Option<(&[f64], &[f64])>,
+) -> Result<(Vec<T>, Vec<T>)> {
+    if row_ptr.is_empty() {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must have length >= 1".to_string(),
+        ));
+    }
+    if row_ptr[0] != 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "row_ptr[0] must be 0, got {}",
+            row_ptr[0]
+        )));
+    }
+    let n_tgt = row_ptr.len() - 1;
+    let nnz_u64 = row_ptr[n_tgt];
+    let nnz = usize::try_from(nnz_u64)
+        .map_err(|_| FullposError::InvalidArgument("CSR nnz exceeds platform usize".to_string()))?;
+    if col_idx.len() != nnz || weights.len() != nnz {
+        return Err(FullposError::dim_mismatch(
+            format!("col_idx and weights length {nnz}"),
+            format!("({}, {})", col_idx.len(), weights.len()),
+        ));
+    }
+    if src_lats_rad.len() != n_src || src_lons_rad.len() != n_src {
+        return Err(FullposError::dim_mismatch(
+            format!("source coordinates length {n_src}"),
+            format!("lats={}, lons={}", src_lats_rad.len(), src_lons_rad.len()),
+        ));
+    }
+    if tgt_lats_rad.len() != n_tgt || tgt_lons_rad.len() != n_tgt {
+        return Err(FullposError::dim_mismatch(
+            format!("target coordinates length {n_tgt}"),
+            format!("lats={}, lons={}", tgt_lats_rad.len(), tgt_lons_rad.len()),
+        ));
+    }
+    if let Some((ca, sa)) = src_rot_cos_sin {
+        if ca.len() != n_src || sa.len() != n_src {
+            return Err(FullposError::dim_mismatch(
+                format!("src rotation cosines length {n_src}"),
+                format!("cos={}, sin={}", ca.len(), sa.len()),
+            ));
+        }
+    }
+    if let Some((ca, sa)) = tgt_rot_cos_sin {
+        if ca.len() != n_tgt || sa.len() != n_tgt {
+            return Err(FullposError::dim_mismatch(
+                format!("tgt rotation cosines length {n_tgt}"),
+                format!("cos={}, sin={}", ca.len(), sa.len()),
+            ));
+        }
+    }
+    if nfields == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nfields must be positive".to_string(),
+        ));
+    }
+    let expected_in = n_src.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("vector CSR input size overflows usize".to_string())
+    })?;
+    if u_values.len() != expected_in || v_values.len() != expected_in {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_in} elements ({nfields} fields x {n_src} source points)"),
+            format!("u={}, v={}", u_values.len(), v_values.len()),
+        ));
+    }
+    let per_field_mask = match src_mask {
+        None => false,
+        Some(m) if m.len() == n_src => false,
+        Some(m) if m.len() == expected_in => true,
+        Some(m) => {
+            return Err(FullposError::dim_mismatch(
+                format!("{n_src} or {expected_in} mask entries"),
+                format!("{} mask entries", m.len()),
+            ));
+        }
+    };
+    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("vector CSR output size overflows usize".to_string())
+    })?;
+
+    let mut u_out = T::vec_zeroed(out_len);
+    let mut v_out = T::vec_zeroed(out_len);
+    if n_tgt == 0 {
+        return Ok((u_out, v_out));
+    }
+
+    let oob = AtomicBool::new(false);
+    let bad_rp = AtomicBool::new(false);
+    let nan = T::from_f64(f64::NAN);
+
+    if nfields == 1 {
+        let src_vec3 = build_single_field_vec3(
+            u_values,
+            v_values,
+            src_lats_rad,
+            src_lons_rad,
+            src_rot_cos_sin,
+            src_mask,
+        );
+        if should_parallelize(n_tgt) {
+            u_out
+                .par_chunks_mut(VECTOR_TILE_SIZE)
+                .zip(v_out.par_chunks_mut(VECTOR_TILE_SIZE))
+                .enumerate()
+                .for_each(|(c_idx, (ut, vt))| {
+                    eval_vector_csr_tile_single_vec3(
+                        row_ptr,
+                        col_idx,
+                        weights,
+                        nnz_u64,
+                        c_idx * VECTOR_TILE_SIZE,
+                        &src_vec3,
+                        tgt_lats_rad,
+                        tgt_lons_rad,
+                        tgt_rot_cos_sin,
+                        ut,
+                        vt,
+                        missing_mode,
+                        nan,
+                        &oob,
+                        &bad_rp,
+                    );
+                });
+        } else {
+            eval_vector_csr_tile_single_vec3(
+                row_ptr,
+                col_idx,
+                weights,
+                nnz_u64,
+                0,
+                &src_vec3,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                tgt_rot_cos_sin,
+                &mut u_out,
+                &mut v_out,
+                missing_mode,
+                nan,
+                &oob,
+                &bad_rp,
+            );
+        }
+        if bad_rp.load(Ordering::Relaxed) {
+            return Err(FullposError::InvalidArgument(
+                "row_ptr must be monotonically non-decreasing and bounded by nnz".to_string(),
+            ));
+        }
+        if oob.load(Ordering::Relaxed) {
+            return Err(FullposError::InvalidArgument(format!(
+                "CSR column index out of bounds for n_src={n_src}"
+            )));
+        }
+        return Ok((u_out, v_out));
+    }
+
+    let s_basis = build_source_bases(src_lats_rad, src_lons_rad, src_rot_cos_sin);
+
+    let n_tiles = n_tgt.div_ceil(VECTOR_TILE_SIZE);
+    let mut tiles: Vec<TileSlices2<'_, T>> = Vec::with_capacity(n_tiles);
+    let mut rem_u: Vec<&mut [T]> = u_out.chunks_exact_mut(n_tgt).collect();
+    let mut rem_v: Vec<&mut [T]> = v_out.chunks_exact_mut(n_tgt).collect();
+    for t0 in (0..n_tgt).step_by(VECTOR_TILE_SIZE) {
+        let tile_len = (n_tgt - t0).min(VECTOR_TILE_SIZE);
+        let mut tu = Vec::with_capacity(nfields);
+        let mut tv = Vec::with_capacity(nfields);
+        for row in rem_u.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            tu.push(head);
+        }
+        for row in rem_v.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            tv.push(head);
+        }
+        tiles.push((t0, tile_len, tu, tv));
+    }
+
+    let use_fast = src_mask.is_none() && missing_mode != MissingValueMode::Heaviest;
+
+    let run_tile = |(t0, tile_len, mut tu, mut tv): TileSlices2<'_, T>| {
+        let t1 = t0 + tile_len;
+        let mut t_basis_tile = [[0.0_f64; 6]; VECTOR_TILE_SIZE];
+        let tgt_rot_slice = tgt_rot_cos_sin.map(|(ca, sa)| (&ca[t0..t1], &sa[t0..t1]));
+        fill_basis_slice(
+            &tgt_lats_rad[t0..t1],
+            &tgt_lons_rad[t0..t1],
+            tgt_rot_slice,
+            &mut t_basis_tile[..tile_len],
+        );
+        if use_fast {
+            eval_vector_csr_tile_all_fields(
+                row_ptr,
+                col_idx,
+                weights,
+                nnz_u64,
+                t0,
+                tile_len,
+                &s_basis,
+                &t_basis_tile[..tile_len],
+                u_values,
+                v_values,
+                n_src,
+                &mut tu,
+                &mut tv,
+                missing_mode,
+                nan,
+                &oob,
+                &bad_rp,
+            );
+        } else {
+            eval_vector_csr_tile_masked_or_heaviest(
+                row_ptr,
+                col_idx,
+                weights,
+                nnz_u64,
+                t0,
+                tile_len,
+                &s_basis,
+                &t_basis_tile[..tile_len],
+                u_values,
+                v_values,
+                n_src,
+                src_mask,
+                per_field_mask,
+                &mut tu,
+                &mut tv,
+                missing_mode,
+                nan,
+                &oob,
+                &bad_rp,
+            );
+        }
+    };
+
+    if should_parallelize(out_len) || should_parallelize(n_tgt * nfields.max(1)) {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        for tile in tiles {
+            run_tile(tile);
+        }
+    }
+
+    if bad_rp.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must be monotonically non-decreasing and bounded by nnz".to_string(),
+        ));
+    }
+    if oob.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(format!(
+            "CSR column index out of bounds for n_src={n_src}"
+        )));
+    }
+    Ok((u_out, v_out))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::{FRAC_PI_2, PI};
+
+    use super::*;
+    use crate::projection::{rotate_vector_field, ProjectionSpec};
+    use crate::suhow::{InterpolationMethod, MonotonicMode, PolarMode, SourceRowGrid};
+    use crate::RegularHorizontalPlan;
+    use fullpos_core::GaussianGridSpec;
+
+    #[test]
+    fn roundtrip_uv_cartesian_3d_exact_including_poles() {
+        let lats_deg: [f64; 7] = [-90.0, -89.999, -45.0, 0.0, 45.0, 89.999, 90.0];
+        let lons_deg: [f64; 7] = [0.0, 45.0, 90.0, 180.0, 270.0, 315.0, 360.0];
+        let npts = lats_deg.len();
+        let lats_rad: Vec<f64> = lats_deg.iter().map(|d| d.to_radians()).collect();
+        let lons_rad: Vec<f64> = lons_deg.iter().map(|d| d.to_radians()).collect();
+
+        // 3 frames: zonal, meridional, mixed
+        let nfields = 3;
+        let mut u = Vec::with_capacity(nfields * npts);
+        let mut v = Vec::with_capacity(nfields * npts);
+        for f in 0..nfields {
+            for i in 0..npts {
+                u.push(((f + 1) as f64) * 7.5 - (i as f64) * 1.25);
+                v.push(-((f + 1) as f64) * 3.2 + (i as f64) * 2.1);
+            }
+        }
+        let (vx, vy, vz) = uv_to_cartesian_3d(&u, &v, &lats_rad, &lons_rad, nfields).unwrap();
+        let (u_rt, v_rt) =
+            cartesian_3d_to_uv(&vx, &vy, &vz, &lats_rad, &lons_rad, nfields).unwrap();
+        for i in 0..u.len() {
+            assert!((u[i] - u_rt[i]).abs() <= 1.0e-14, "u mismatch at {i}");
+            assert!((v[i] - v_rt[i]).abs() <= 1.0e-14, "v mismatch at {i}");
+        }
+
+        // Native f32 + coupled NaN propagation
+        let mut u32: Vec<f32> = u.iter().map(|&x| x as f32).collect();
+        let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+        u32[2] = f32::NAN;
+        let (vx32, vy32, vz32) =
+            uv_to_cartesian_3d(&u32, &v32, &lats_rad, &lons_rad, nfields).unwrap();
+        assert!(vx32[2].is_nan() && vy32[2].is_nan() && vz32[2].is_nan());
+        let (u32_rt, v32_rt) =
+            cartesian_3d_to_uv(&vx32, &vy32, &vz32, &lats_rad, &lons_rad, nfields).unwrap();
+        assert!(u32_rt[2].is_nan() && v32_rt[2].is_nan());
+        for i in 0..u32.len() {
+            if i != 2 {
+                assert!((u32[i] - u32_rt[i]).abs() <= 1.0e-5);
+                assert!((v32[i] - v32_rt[i]).abs() <= 1.0e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_polar_ring_average_preserves_wind_while_scalar_cancels() {
+        let src_spec = GaussianGridSpec::octahedral(8).unwrap();
+        let src_lats_rad: Vec<f64> = (0..src_spec.nlat)
+            .map(|i| (85.0 - 170.0 * (i as f64) / ((src_spec.nlat - 1) as f64)).to_radians())
+            .collect();
+        let mut src_lons_rad = Vec::with_capacity(src_spec.npoints);
+        let mut src_lats_pts = Vec::with_capacity(src_spec.npoints);
+        for (iy, &nlon) in src_spec.nloen.iter().enumerate() {
+            let lat = src_lats_rad[iy];
+            for ix in 0..nlon {
+                src_lats_pts.push(lat);
+                src_lons_rad.push((2.0 * PI * (ix as f64)) / (nlon as f64));
+            }
+        }
+
+        // Solid-body cross-polar flow Omega = (0, 20, 0) => V(r) = (20*sin(lat), 0, -20*cos(lat)*cos(lon))
+        let omega = 20.0_f64;
+        let mut u_src = Vec::with_capacity(src_spec.npoints);
+        let mut v_src = Vec::with_capacity(src_spec.npoints);
+        for (&lat, &lon) in src_lats_pts.iter().zip(src_lons_rad.iter()) {
+            u_src.push(-omega * lat.sin() * lon.sin());
+            v_src.push(-omega * lon.cos());
+        }
+
+        let t_lats = vec![FRAC_PI_2, -FRAC_PI_2];
+        let t_lons = vec![0.0_f64, 0.0_f64];
+        let plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            SourceRowGrid::from(&src_spec),
+            &src_lats_rad,
+            &t_lats,
+            &t_lons,
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        )
+        .unwrap();
+        let csr = plan.to_csr().unwrap();
+        let (u_vec, v_vec) = apply_weights_csr_vector(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            csr.n_src,
+            &src_lats_pts,
+            &src_lons_rad,
+            &t_lats,
+            &t_lons,
+            &u_src,
+            &v_src,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Scalar interpolation around symmetric polar ring cancels to ~0
+        let u_scalar = crate::apply_csr_batch(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            csr.n_src,
+            &u_src,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        let v_scalar = crate::apply_csr_batch(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            csr.n_src,
+            &v_src,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        assert!(u_scalar[0].hypot(v_scalar[0]) < 1.0e-12);
+        // 3D Cartesian vector preserves exact direction and sin(lat_ring) cross-polar flow
+        assert!(u_vec[0].abs() <= 1.0e-13);
+        assert!((v_vec[0] - (-omega * src_lats_rad[0].sin())).abs() <= 1.0e-12);
+        assert!(u_vec[1].abs() <= 1.0e-13);
+        assert!((v_vec[1] - (-omega * (-src_lats_rad[src_spec.nlat - 1].sin()))).abs() <= 1.0e-12);
+    }
+
+    #[test]
+    fn curvilinear_rotation_matches_rotated_latlon_and_fused_vector_csr_policies() {
+        let proj = ProjectionSpec::RotatedLatLon {
+            south_pole_lat_deg: -35.0,
+            south_pole_lon_deg: 15.0,
+            angle_of_rotation_deg: 0.0,
+            rlat_start_deg: -5.0,
+            rlon_start_deg: -5.0,
+            dlat_deg: 0.5,
+            dlon_deg: 0.5,
+            nx: 21,
+            ny: 21,
+        };
+        let geom = proj.grid_latlon_and_rotation().unwrap();
+        let lats_rad: Vec<f64> = geom.lats_deg.iter().map(|d| d.to_radians()).collect();
+        let lons_rad: Vec<f64> = geom.lons_deg.iter().map(|d| d.to_radians()).collect();
+        let (ca, sa) =
+            curvilinear_rotation_angles(&lats_rad, &lons_rad, geom.ny, geom.nx, false).unwrap();
+
+        // Check interior points agree closely with analytical RotatedLatLon azimuth
+        for iy in 2..geom.ny - 2 {
+            for ix in 2..geom.nx - 2 {
+                let idx = iy * geom.nx + ix;
+                assert!(
+                    (ca[idx] - geom.cos_alpha[idx]).abs() < 1.0e-5,
+                    "cos mismatch at ({iy}, {ix})"
+                );
+                assert!(
+                    (sa[idx] - geom.sin_alpha[idx]).abs() < 1.0e-5,
+                    "sin mismatch at ({iy}, {ix})"
+                );
+            }
+        }
+
+        // Coupled missing-value policies + fused rotation roundtrip on identity CSR
+        let n = 4_usize;
+        let row_ptr = vec![0_u64, 2, 4];
+        let col_idx = vec![0_u32, 1, 2, 3];
+        let weights = vec![0.75_f64, 0.25, 0.4, 0.6];
+        let s_lats = vec![0.1, 0.1, 0.2, 0.2];
+        let s_lons = vec![0.0, 0.1, 0.2, 0.3];
+        let t_lats = vec![0.1, 0.2];
+        let t_lons = vec![0.05, 0.25];
+        let nfields = 7_usize; // 4 + 2 + 1 strips
+
+        let mut u = vec![10.0_f64; nfields * n];
+        let mut v = vec![-4.0_f64; nfields * n];
+        // Make field 2 col 1 have finite u but NaN v (must trigger coupled missingness!)
+        v[2 * n + 1] = f64::NAN;
+        // Make field 2 col 3 (heaviest in row 1) have NaN u
+        u[2 * n + 3] = f64::NAN;
+
+        let (u_any, v_any) = apply_weights_csr_vector(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n,
+            &s_lats,
+            &s_lons,
+            &t_lats,
+            &t_lons,
+            &u,
+            &v,
+            nfields,
+            None,
+            MissingValueMode::MissingIfAny,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(u_any[2 * 2].is_nan() && v_any[2 * 2].is_nan());
+        assert!(u_any[2 * 2 + 1].is_nan() && v_any[2 * 2 + 1].is_nan());
+
+        let (u_heav, v_heav) = apply_weights_csr_vector(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n,
+            &s_lats,
+            &s_lons,
+            &t_lats,
+            &t_lons,
+            &u,
+            &v,
+            nfields,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            None,
+            None,
+        )
+        .unwrap();
+        // Row 0 heaviest is col 0 (valid) -> finite; row 1 heaviest is col 3 (NaN u) -> NaN both
+        assert!(u_heav[2 * 2].is_finite() && v_heav[2 * 2].is_finite());
+        assert!(u_heav[2 * 2 + 1].is_nan() && v_heav[2 * 2 + 1].is_nan());
+
+        // Identity CSR with fused src & tgt grid rotation
+        let id_rp: Vec<u64> = (0..=n as u64).collect();
+        let id_ci: Vec<u32> = (0..n as u32).collect();
+        let id_w = vec![1.0_f64; n];
+        let ca4 = vec![0.6_f64, 0.8, 0.0, -1.0];
+        let sa4 = vec![0.8_f64, -0.6, 1.0, 0.0];
+        let u1 = vec![5.0_f64, -3.0, 2.0, 7.0];
+        let v1 = vec![-2.0_f64, 4.0, -6.0, 1.0];
+        let (ug, vg) = rotate_vector_field(&u1, &v1, &ca4, &sa4, false).unwrap();
+        let (u_rt, v_rt) = apply_weights_csr_vector(
+            &id_rp,
+            &id_ci,
+            &id_w,
+            n,
+            &s_lats,
+            &s_lons,
+            &s_lats,
+            &s_lons,
+            &ug,
+            &vg,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+            Some((&ca4, &sa4)),
+            Some((&ca4, &sa4)),
+        )
+        .unwrap();
+        for i in 0..n {
+            assert!((u_rt[i] - ug[i]).abs() <= 1.0e-14);
+            assert!((v_rt[i] - vg[i]).abs() <= 1.0e-14);
+        }
+    }
+}

@@ -177,3 +177,43 @@ Weighted horizontal methods (``conservative``, ``bilinear`` / ``quadratic12`` /
 
 Spectral regridding (``method="linear"`` / ``"spectral"`` on Gaussian pairs)
 preserves ``missing_policy="error" | "ignore"`` for backward compatibility.
+
+3D Spherical Cartesian Vector Regridding (``MIR vector``)
+---------------------------------------------------------
+
+Horizontal vector fields ``(u, v)`` suffer from azimuth coordinate singularities
+near the North and South Poles (``±90°``) when interpolated independently as
+scalars. ``regrid_vector`` / ``vector_interpolate`` and ``Regridder.apply_vector``
+execute horizontal weights in 3D unit-sphere Cartesian space ``(vx, vy, vz)`` via a
+fused target-row-tiled CSR kernel (``apply_weights_csr_vector``) with zero
+full-grid Cartesian intermediate allocations:
+
+* **All grid families & weight engines**: supports ``F``/``O``/``N``, ``LL``,
+  ``H``/``HN``, ``ProjectedGrid``, ``CurvilinearGrid``, and ``UnstructuredGrid``
+  across ``bilinear``, ``quadratic12``, ``conservative``, ``conservative2``,
+  ``voronoi``, ``knn``, ``fe``, ``nearest``, ``average``, and ``restructure``.
+* **Coupled ``(u, v)`` missing-value handling**: any non-finite ``u`` or ``v``
+  (or ``src_mask == False``) marks the entire vector as missing across all
+  ECMWF ``MIR`` ``NonLinear`` policies.
+* **Grid-azimuth wind rotation**: ``rotate_from_grid=True`` and
+  ``rotate_to_grid=True`` compute local tangent bases for all 4 ``ProjectedGrid``
+  projections and 2D ``CurvilinearGrid`` meshes (spherical tangent differences).
+* **Zero-copy ``.fpw`` mmap & lazy Dask**: ``Regridder.apply_vector`` reuses
+  memory-mapped CSR weights and executes lazily over ``dask.array`` inputs via
+  ``map_blocks``.
+
+.. code-block:: python
+
+   from fullpos import Regridder, regrid_vector
+
+   u_ll, v_ll = regrid_vector(
+       u_o320,
+       v_o320,
+       source_grid="O320",
+       target_grid="LL0.25",
+       method="bilinear",
+       nonlinear="missing_if_heaviest_missing",
+   )
+
+   rg = Regridder("O320", proj_grid, method="bilinear")
+   u_grid, v_grid = rg.apply_vector(u_o320, v_o320, rotate_to_grid=True)
