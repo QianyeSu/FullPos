@@ -684,3 +684,77 @@ def test_shift_return_grid_explicit_coords_offset_seam_and_lon_coord_name() -> N
     assert "longitude" not in sh_1d.coords
     assert "lon" in sh_1d.coords
     assert float(sh_1d["lon"].max()) <= 170.0 + 1e-12
+
+
+def test_dataset_fast_variable_path_parity_and_coords() -> None:
+    o16 = parse_grid("O16")
+    assert o16.pl is not None
+    lats = np.repeat(gaussian_latitudes(o16.nlat), np.asarray(o16.pl, dtype=np.int64))
+    lons = np.concatenate([regular_longitudes(int(n)) for n in o16.pl])
+    times = np.array([0, 1], dtype=np.int64)
+    levels = np.array([500, 850], dtype=np.int64)
+
+    base = np.sin(np.deg2rad(lats)) + 0.5 * np.cos(np.deg2rad(lons))
+    t_vals = (280.0 + levels[:, None] * 0.01 + base[None, :]).astype(np.float64)
+    u_vals = (5.0 + base[:, None] + times[None, :] * 10.0).astype(np.float32)
+
+    ds = xr.Dataset(
+        {
+            "t": (("level", "values"), t_vals, {"units": "K"}),
+            "u": (("values", "time"), u_vals, {"units": "m s-1", **o16.to_grib_attrs()}),
+            "global_mean": (("time",), np.array([1.0, 2.0]), {"units": "1"}),
+        },
+        coords={
+            "time": times,
+            "level": levels,
+            "values": np.arange(o16.size, dtype=np.int64),
+            "latitude": ("values", lats),
+            "longitude": ("values", lons),
+        },
+        attrs={"source": "test", **o16.to_grib_attrs()},
+    )
+
+    sub_ds = crop_area(ds, area=(60.0, 300.0, -60.0, 60.0))
+    ref_t = crop_area(ds["t"].assign_attrs({**ds.attrs, **ds["t"].attrs}), area=(60.0, 300.0, -60.0, 60.0))
+    ref_u = crop_area(ds["u"], area=(60.0, 300.0, -60.0, 60.0))
+
+    assert sub_ds["t"].dims == ("level", "values")
+    assert sub_ds["u"].dims == ("values", "time")
+    assert sub_ds["u"].dtype == np.float32
+    np.testing.assert_allclose(sub_ds["t"].values, ref_t.values, atol=0.0)
+    np.testing.assert_allclose(sub_ds["u"].values, ref_u.values, atol=0.0)
+    np.testing.assert_allclose(sub_ds["latitude"].values, ref_t["latitude"].values, atol=0.0)
+    np.testing.assert_allclose(sub_ds["longitude"].values, ref_t["longitude"].values, atol=0.0)
+    np.testing.assert_array_equal(sub_ds["global_mean"].values, ds["global_mean"].values)
+    assert sub_ds.sel(time=1)["u"].shape == (ref_u.sizes["values"],)
+    assert sub_ds.sel(level=850)["t"].shape == (ref_t.sizes["values"],)
+    assert sub_ds["u"].attrs["GRIB_numberOfPoints"] == sub_ds.sizes["values"]
+    assert "crop_area" in sub_ds.attrs["history"]
+
+    sub_subset = crop_area(ds, area=(60.0, 300.0, -60.0, 60.0), variables=["t"])
+    assert list(sub_subset.data_vars) == ["t"]
+    assert "time" in sub_subset.coords
+
+    sh_ds = shift_longitude(ds, convention="[-180, 180)")
+    ref_sh_t = shift_longitude(ds["t"].assign_attrs({**ds.attrs, **ds["t"].attrs}), convention="[-180, 180)")
+    ref_sh_u = shift_longitude(ds["u"], convention="[-180, 180)")
+    np.testing.assert_allclose(sh_ds["t"].values, ref_sh_t.values, atol=0.0)
+    np.testing.assert_allclose(sh_ds["u"].values, ref_sh_u.values, atol=0.0)
+    np.testing.assert_allclose(sh_ds["longitude"].values, ref_sh_t["longitude"].values, atol=0.0)
+    assert sh_ds.sel(time=1)["global_mean"].item() == pytest.approx(2.0)
+
+    # HEALPix Dataset crop strips grid_mapping coord cleanly
+    hp = healpix_grid(4, order="ring")
+    ds_hp = xr.Dataset(
+        {
+            "t": (("values",), np.arange(hp.npoints, dtype=np.float64), {"grid_mapping": "crs"}),
+        },
+        coords={
+            "values": np.arange(hp.npoints, dtype=np.int64),
+            "crs": np.array(0, dtype=np.int32),
+        },
+        attrs=hp.to_grib_attrs(),
+    )
+    sub_hp = crop_area(ds_hp, area=(45.0, -30.0, -45.0, 30.0), grid=hp)
+    assert "crs" not in sub_hp.coords
+    assert "grid_mapping" not in sub_hp["t"].attrs

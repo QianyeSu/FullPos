@@ -24,7 +24,6 @@ from ._grid_utils import (
     _grid_name,
     _move_horizontal_to_end_inv_perm,
     _referenced_grid_mapping_names,
-    _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
 from ._xarray_compat import import_xarray, is_dataarray, is_dataset
@@ -45,6 +44,7 @@ from .grids import (
 )
 from .metadata import (
     append_history,
+    clear_grid_grib_attrs,
     format_area_history,
     format_shift_longitude_history,
     has_grid_metadata,
@@ -271,7 +271,7 @@ def _try_infer_da_grid(da: xr.DataArray):
 
 
 def _extract_subarea_reduced_gg(da: xr.DataArray, dim_1d: str) -> dict[str, Any] | None:
-    """Detect an already-cropped ``reduced_gg`` DataArray from ``GRIB_pl`` + 1D coords."""
+    """Detect a global or sub-area ``reduced_gg`` DataArray from ``GRIB_pl`` + 1D coords."""
     attrs = da.attrs
     gtype = attrs.get("GRIB_gridType", attrs.get("gridType"))
     pl_raw = attrs.get("GRIB_pl", attrs.get("pl"))
@@ -294,48 +294,49 @@ def _extract_subarea_reduced_gg(da: xr.DataArray, dim_1d: str) -> dict[str, Any]
     ring_first_lons = lons_1d[offsets]
     n_val = attrs.get("GRIB_N", attrs.get("N"))
     global_n = int(n_val) if n_val is not None else None
-    ring_dlons = np.empty(pl.size, dtype=np.float64)
-    is_global = False
-    if global_n is not None and pl.size == 2 * global_n:
-        # Verify every ring spans the full 360° circle before treating as global.
-        is_global = True
-        for j, count in enumerate(pl):
-            if count < 4:
-                is_global = False
-                break
-            off = int(offsets[j])
-            dlon = float(lons_1d[off + 1] - lons_1d[off])
-            if dlon <= 0.0 or abs(float(count) * dlon - 360.0) > 1.5 * abs(dlon):
-                is_global = False
-                break
-    if is_global:
-        for j, count in enumerate(pl):
-            ring_dlons[j] = 360.0 / float(count)
-    else:
-        for j, count in enumerate(pl):
-            if count > 1:
-                off = int(offsets[j])
-                ring_dlons[j] = float(lons_1d[off + 1] - lons_1d[off])
-            elif global_n is not None and global_n > 0:
-                ring_dlons[j] = 360.0 / float(4 * global_n)
-            else:
-                ring_dlons[j] = 360.0
-    return {
-        "kind": "reduced_gg",
-        "grid": GaussianGrid(
+
+    second_idx = np.minimum(offsets + 1, max(0, lons_1d.size - 1))
+    fallback_dlon = (360.0 / float(4 * global_n)) if (global_n is not None and global_n > 0) else 360.0
+    ring_dlons = np.where(pl > 1, lons_1d[second_idx] - ring_first_lons, fallback_dlon)
+
+    canonical_dlon = 360.0 / np.maximum(pl, 1)
+    wrapped_first = np.mod(ring_first_lons, 360.0)
+    k0_approx = np.round(wrapped_first / canonical_dlon)
+    is_full_lon_rings = bool(
+        np.all(pl >= 4)
+        and np.all(ring_dlons > 0.0)
+        and np.all(np.abs(pl * ring_dlons - 360.0) <= 1.5 * np.abs(ring_dlons))
+        and np.all(np.abs(ring_dlons - canonical_dlon) <= 1.0e-5 * canonical_dlon)
+        and np.all(np.abs(wrapped_first - k0_approx * canonical_dlon) <= 1.0e-5 * canonical_dlon)
+    )
+    lat_span_full = bool(
+        ring_lats.size >= 2 and abs(float(ring_lats[0]) - float(ring_lats[-1])) > 175.0
+    )
+    is_global = bool(
+        is_full_lon_rings
+        and (pl.size == 2 * global_n if global_n is not None else (pl.size % 2 == 0 and lat_span_full))
+    )
+    grid_obj = (
+        GaussianGrid(
             name=f"N{global_n}" if global_n else "reduced_gg",
-            n=global_n or max(1, int(pl.size) // 2),
+            n=global_n if global_n is not None else int(pl.size // 2),
             kind="classic_reduced",
             nlat=int(pl.size),
             work_nlon=int(pl.max()),
             pl=tuple(int(v) for v in pl),
-        ),
+        )
+        if is_global
+        else None
+    )
+    return {
+        "kind": "reduced_gg",
+        "grid": grid_obj,
         "pl": pl,
         "ring_lats": ring_lats,
         "ring_first_lons": ring_first_lons,
-        "ring_dlons": None if is_global else ring_dlons,
-        "lats_1d": None if is_global else lats_1d,
-        "lons_1d": None if is_global else lons_1d,
+        "ring_dlons": None if is_full_lon_rings else ring_dlons,
+        "lats_1d": None if is_full_lon_rings else lats_1d,
+        "lons_1d": None if is_full_lon_rings else lons_1d,
         "is_global": is_global,
         "dim": dim_1d,
     }
@@ -1009,29 +1010,27 @@ def _slice_x_or_y_coord(coord_1d: np.ndarray, runs: Sequence[tuple[int, int]]) -
     return np.concatenate([coord_1d[s : s + c] for s, c in runs])
 
 
-def _crop_dataarray_with_spec(
-    da: xr.DataArray,
+def _spatial_dims_for_spec(spec: dict[str, Any]) -> tuple[str, ...]:
+    kind = spec["kind"]
+    if kind in {"regular_ll", "regular_gg"}:
+        return (spec["lat_dim"], spec["lon_dim"])
+    if kind in {"projected", "curvilinear"}:
+        return (spec["y_dim"], spec["x_dim"])
+    return (spec["dim"],)
+
+
+def _crop_da_raw(
+    da,
     area_tuple: tuple[float, float, float, float],
     spec: dict[str, Any],
     *,
     mode: str,
     mask_outside: bool,
-    keep_attrs: bool,
     cached_plan: dict[str, Any] | None = None,
-) -> tuple[xr.DataArray, dict[str, Any]]:
+) -> tuple[np.ndarray, tuple[str, ...], dict[str, Any]]:
     xr = import_xarray()
-    kind = spec["kind"]
     orig_dims = tuple(da.dims)
-
-    if kind in {"regular_ll", "regular_gg"}:
-        lat_dim, lon_dim = spec["lat_dim"], spec["lon_dim"]
-        spatial_dims: tuple[str, ...] = (lat_dim, lon_dim)
-    elif kind in {"projected", "curvilinear"}:
-        y_dim, x_dim = spec["y_dim"], spec["x_dim"]
-        spatial_dims = (y_dim, x_dim)
-    else:
-        spatial_dims = (spec["dim"],)
-
+    spatial_dims = _spatial_dims_for_spec(spec)
     lead_dims = tuple(d for d in orig_dims if d not in spatial_dims)
     ordered_dims = lead_dims + spatial_dims
     da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
@@ -1082,20 +1081,6 @@ def _crop_dataarray_with_spec(
             )
 
     out_kind = out_spec["kind"]
-    keep_crs = bool(out_kind in {"regular_ll", "regular_gg", "reduced_gg", "projected", "curvilinear"})
-    referenced_gm = _referenced_grid_mapping_names(da)
-    new_coords: dict[str, Any] = {}
-    for cname, coord in da_ord.coords.items():
-        c_dims = tuple(coord.dims)
-        if not set(c_dims).intersection(spatial_dims):
-            if (
-                not keep_crs
-                and coord.ndim == 0
-                and is_grid_mapping_coord(cname, coord, referenced_names=referenced_gm)
-            ):
-                continue
-            new_coords[cname] = coord
-
     xr_spatial = out_spec.get("_xr_spatial")
     if xr_spatial is None:
         xr_spatial = {}
@@ -1168,7 +1153,49 @@ def _crop_dataarray_with_spec(
             restore_dims = tuple(rebuilt)
             out_dims = lead_dims + (pdim,)
 
-    new_coords.update(xr_spatial)
+    if out_dims != restore_dims:
+        out_arr = np.transpose(out_arr, [out_dims.index(d) for d in restore_dims])
+    return out_arr, restore_dims, out_spec
+
+
+def _crop_dataarray_with_spec(
+    da: xr.DataArray,
+    area_tuple: tuple[float, float, float, float],
+    spec: dict[str, Any],
+    *,
+    mode: str,
+    mask_outside: bool,
+    keep_attrs: bool,
+    cached_plan: dict[str, Any] | None = None,
+) -> tuple[xr.DataArray, dict[str, Any]]:
+    xr = import_xarray()
+    kind = spec["kind"]
+    spatial_dims = _spatial_dims_for_spec(spec)
+    out_arr, restore_dims, out_spec = _crop_da_raw(
+        da,
+        area_tuple,
+        spec,
+        mode=mode,
+        mask_outside=mask_outside,
+        cached_plan=cached_plan,
+    )
+
+    out_kind = out_spec["kind"]
+    keep_crs = bool(out_kind in {"regular_ll", "regular_gg", "reduced_gg", "projected", "curvilinear"})
+    referenced_gm = _referenced_grid_mapping_names(da)
+    new_coords: dict[str, Any] = {}
+    for cname, coord in da.coords.items():
+        c_dims = tuple(coord.dims)
+        if not set(c_dims).intersection(spatial_dims):
+            if (
+                not keep_crs
+                and coord.ndim == 0
+                and is_grid_mapping_coord(cname, coord, referenced_names=referenced_gm)
+            ):
+                continue
+            new_coords[cname] = coord
+
+    new_coords.update(out_spec["_xr_spatial"])
 
     base_attrs = dict(da.attrs) if keep_attrs else {}
     attrs = update_cropped_grid_attrs(
@@ -1192,13 +1219,11 @@ def _crop_dataarray_with_spec(
 
     out_da = xr.DataArray(
         out_arr,
-        dims=out_dims,
+        dims=restore_dims,
         coords=new_coords,
         name=da.name,
         attrs=attrs,
     )
-    if out_dims != restore_dims:
-        out_da = out_da.transpose(*restore_dims)
     return out_da, out_spec
 
 
@@ -1373,8 +1398,12 @@ def crop_area(
         else:
             horiz_set = {template_spec["dim"]}
 
-        out_vars: dict[str, xr.DataArray] = {}
+        out_data_vars: dict[str, Any] = {}
         cached_plan: dict[str, Any] | None = None
+        keep_crs: bool = False
+        out_kind: str = template_spec["kind"]
+        var_grid_patch: dict[str, Any] | None = None
+
         for vname, da in ds.data_vars.items():
             if variables is not None and vname not in selected_names:
                 continue
@@ -1383,49 +1412,63 @@ def crop_area(
                     raise ValueError(
                         f"variable {vname!r} with dims {da.dims} lacks horizontal dims {sorted(horiz_set)}"
                     )
-                out_vars[vname] = da
+                out_data_vars[vname] = xr.Variable(
+                    da.dims, da.data, dict(da.attrs) if keep_attrs else {}
+                )
                 continue
-            da_with_ds = (
-                da.assign_attrs({**ds.attrs, **da.attrs})
-                if (not has_grid_metadata(da.attrs) and has_grid_metadata(ds.attrs))
-                else da
-            )
-            cropped_da, cached_plan = _crop_dataarray_with_spec(
-                da_with_ds,
+            out_arr, restore_dims, cached_plan = _crop_da_raw(
+                da,
                 area_tuple,
                 template_spec,
                 mode=eff_mode,
                 mask_outside=mask_outside,
-                keep_attrs=keep_attrs,
                 cached_plan=cached_plan,
             )
-            if keep_attrs:
-                # Preserve variable-level attrs without leaking Dataset-only keys if not originally on var
-                var_attrs = update_cropped_grid_attrs(
-                    dict(da.attrs),
-                    grid_kind=cached_plan["kind"],
-                    lats=cached_plan["lats"],
-                    lons=cached_plan["lons"],
-                    pl=cached_plan.get("pl"),
-                    grid=cached_plan.get("grid"),
-                    keep_crs=cached_plan["kind"]
-                    in {"regular_ll", "regular_gg", "reduced_gg", "projected", "curvilinear"},
+            if var_grid_patch is None:
+                out_kind = cached_plan["kind"]
+                keep_crs = bool(
+                    out_kind
+                    in {"regular_ll", "regular_gg", "reduced_gg", "projected", "curvilinear"}
                 )
-                cropped_da = cropped_da.assign_attrs(var_attrs)
-            out_vars[vname] = cropped_da
+                var_grid_patch = (
+                    update_cropped_grid_attrs(
+                        {},
+                        grid_kind=out_kind,
+                        lats=cached_plan["lats"],
+                        lons=cached_plan["lons"],
+                        pl=cached_plan.get("pl"),
+                        grid=cached_plan.get("grid"),
+                        keep_crs=keep_crs,
+                    )
+                    if keep_attrs
+                    else {}
+                )
+            if keep_attrs:
+                if has_grid_metadata(da.attrs):
+                    var_attrs = update_cropped_grid_attrs(
+                        dict(da.attrs),
+                        grid_kind=out_kind,
+                        lats=cached_plan["lats"],
+                        lons=cached_plan["lons"],
+                        pl=cached_plan.get("pl"),
+                        grid=cached_plan.get("grid"),
+                        keep_crs=keep_crs,
+                    )
+                else:
+                    var_attrs = clear_grid_grib_attrs(da.attrs)
+                    if keep_crs:
+                        for key in ("grid_mapping", "crs_wkt", "spatial_ref"):
+                            if key in da.attrs:
+                                var_attrs[key] = da.attrs[key]
+                    var_attrs.update(var_grid_patch)
+            else:
+                var_attrs = {}
+            out_data_vars[vname] = xr.Variable(restore_dims, out_arr, var_attrs)
 
         assert cached_plan is not None
-        out_kind = cached_plan["kind"]
-        keep_crs = bool(
-            out_kind in {"regular_ll", "regular_gg", "reduced_gg", "projected", "curvilinear"}
-        )
-        out_ds = xr.Dataset(out_vars)
-        # Preserve non-spatial Dataset coordinates (and CF grid_mapping when keep_crs)
         referenced_gm = _referenced_grid_mapping_names(ds)
-        extra_coords: dict[str, Any] = {}
+        ds_coords: dict[str, Any] = {}
         for cname, coord in ds.coords.items():
-            if cname in out_ds.coords:
-                continue
             if set(coord.dims).intersection(horiz_set):
                 continue
             if (
@@ -1434,11 +1477,8 @@ def crop_area(
                 and is_grid_mapping_coord(cname, coord, referenced_names=referenced_gm)
             ):
                 continue
-            extra_coords[cname] = coord
-        if extra_coords:
-            out_ds = out_ds.assign_coords(extra_coords)
-        if not keep_crs:
-            out_ds = _strip_grid_mapping_coords(out_ds, referenced_names=referenced_gm)
+            ds_coords[cname] = ds.variables[cname]
+        ds_coords.update(cached_plan["_xr_spatial"])
 
         ds_attrs = dict(ds.attrs) if keep_attrs else {}
         ds_attrs = update_cropped_grid_attrs(
@@ -1463,7 +1503,7 @@ def crop_area(
                 else False,
             ),
         )
-        return out_ds.assign_attrs(ds_attrs)
+        return xr.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
     arr = np.asarray(obj)
     spec = _describe_grid_for_numpy(
@@ -1596,6 +1636,77 @@ def _shift_numpy_core(
     return arr.copy(), out_lons, target_west, kind
 
 
+def _shift_da_raw(
+    da,
+    spec: dict[str, Any],
+    *,
+    convention: str | None,
+    west: float | None,
+    shift: float | None,
+    cached_lons: np.ndarray | None = None,
+) -> tuple[np.ndarray, tuple[str, ...], np.ndarray | None, float, str, tuple[str, ...]]:
+    orig_dims = tuple(da.dims)
+    spatial_dims = _spatial_dims_for_spec(spec)
+    lead_dims = tuple(d for d in orig_dims if d not in spatial_dims)
+    ordered_dims = lead_dims + spatial_dims
+    da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
+    raw_vals = np.asarray(da_ord.data)
+
+    need_coords = cached_lons is None
+    out_arr, out_lons_new, target_west, out_kind = _shift_numpy_core(
+        raw_vals,
+        spec,
+        convention=convention,
+        west=west,
+        shift=shift,
+        axis=None,
+        compute_coords=need_coords,
+    )
+    out_lons = out_lons_new if out_lons_new is not None else cached_lons
+    if out_lons is None and out_kind == "reduced_gg" and not spec.get("is_global", True):
+        _, lon_c = _find_coord_by_names(da, ("longitude", "lon"))
+        if lon_c is not None:
+            out_lons = _load_native_fn("wrap_longitudes")(
+                np.asarray(lon_c.values, dtype=np.float64), target_west
+            )
+    if ordered_dims != orig_dims:
+        out_arr = np.transpose(out_arr, [ordered_dims.index(d) for d in orig_dims])
+    return out_arr, orig_dims, out_lons, target_west, out_kind, spatial_dims
+
+
+def _build_shift_xr_spatial(
+    coords_mapping,
+    spec: dict[str, Any],
+    out_kind: str,
+    out_lons: np.ndarray | None,
+    spatial_dims: tuple[str, ...],
+) -> dict[str, Any]:
+    xr = import_xarray()
+    lon_coord_name = next((name for name in ("longitude", "lon") if name in coords_mapping), None)
+    target_lon_name = lon_coord_name or "longitude"
+    xr_spatial: dict[str, Any] = {}
+    if out_kind in {"regular_ll", "regular_gg"}:
+        lon_dim = spec["lon_dim"]
+        if out_lons is not None:
+            xr_spatial[lon_dim] = xr.IndexVariable(lon_dim, out_lons)
+    elif out_kind in {"projected", "curvilinear"}:
+        y_dim, x_dim = spatial_dims
+        if out_lons is not None:
+            xr_spatial[target_lon_name] = xr.Variable((y_dim, x_dim), out_lons)
+    else:
+        pdim = spatial_dims[0]
+        if out_lons is not None:
+            xr_spatial[target_lon_name] = xr.Variable((pdim,), out_lons)
+        if (
+            out_kind == "healpix"
+            and "latitude" not in coords_mapping
+            and "lat" not in coords_mapping
+            and spec.get("grid") is not None
+        ):
+            xr_spatial["latitude"] = xr.Variable((pdim,), spec["grid"].lat_values())
+    return xr_spatial
+
+
 def _shift_dataarray_with_spec(
     da: xr.DataArray,
     spec: dict[str, Any],
@@ -1608,59 +1719,18 @@ def _shift_dataarray_with_spec(
     cached_west: float | None = None,
 ) -> tuple[xr.DataArray, np.ndarray | None, float, str]:
     xr = import_xarray()
-    kind = spec["kind"]
-    orig_dims = tuple(da.dims)
-
-    if kind in {"regular_ll", "regular_gg"}:
-        spatial_dims: tuple[str, ...] = (spec["lat_dim"], spec["lon_dim"])
-    elif kind in {"projected", "curvilinear"}:
-        spatial_dims = (spec["y_dim"], spec["x_dim"])
-    else:
-        spatial_dims = (spec["dim"],)
-
-    lead_dims = tuple(d for d in orig_dims if d not in spatial_dims)
-    ordered_dims = lead_dims + spatial_dims
-    da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
-    raw_vals = np.asarray(da_ord.data)
-
-    need_coords = cached_lons is None
-    if not need_coords and kind == "reduced_gg" and not spec.get("is_global", True):
-        # Partial regional reduced_gg wraps existing 1D longitude coord directly
-        pass
-    out_arr, out_lons_new, target_west, out_kind = _shift_numpy_core(
-        raw_vals,
+    out_arr, orig_dims, out_lons, target_west, out_kind, spatial_dims = _shift_da_raw(
+        da,
         spec,
         convention=convention,
         west=west,
         shift=shift,
-        axis=None,
-        compute_coords=need_coords,
+        cached_lons=cached_lons,
     )
-    out_lons = out_lons_new if out_lons_new is not None else cached_lons
-    if out_lons is None and kind == "reduced_gg" and not spec.get("is_global", True):
-        _, lon_c = _find_coord_by_names(da, ("longitude", "lon"))
-        if lon_c is not None:
-            out_lons = _load_native_fn("wrap_longitudes")(
-                np.asarray(lon_c.values, dtype=np.float64), target_west
-            )
-
-    lon_coord_name, _ = _find_coord_by_names(da_ord, ("longitude", "lon"))
-    target_lon_name = lon_coord_name or "longitude"
-    new_coords = dict(da_ord.coords)
-    if out_kind in {"regular_ll", "regular_gg"}:
-        lon_dim = spec["lon_dim"]
-        if out_lons is not None:
-            new_coords[lon_dim] = xr.IndexVariable(lon_dim, out_lons)
-    elif out_kind in {"projected", "curvilinear"}:
-        y_dim, x_dim = spatial_dims
-        if out_lons is not None:
-            new_coords[target_lon_name] = xr.Variable((y_dim, x_dim), out_lons)
-    else:
-        pdim = spatial_dims[0]
-        if out_lons is not None:
-            new_coords[target_lon_name] = xr.Variable((pdim,), out_lons)
-        if out_kind == "healpix" and "latitude" not in new_coords and "lat" not in new_coords and spec.get("grid") is not None:
-            new_coords["latitude"] = xr.Variable((pdim,), spec["grid"].lat_values())
+    new_coords = dict(da.coords)
+    new_coords.update(
+        _build_shift_xr_spatial(da.coords, spec, out_kind, out_lons, spatial_dims)
+    )
 
     base_attrs = dict(da.attrs) if keep_attrs else {}
     attrs = update_shifted_longitude_attrs(
@@ -1680,13 +1750,11 @@ def _shift_dataarray_with_spec(
 
     out_da = xr.DataArray(
         out_arr,
-        dims=ordered_dims,
+        dims=orig_dims,
         coords=new_coords,
         name=da.name,
         attrs=attrs,
     )
-    if ordered_dims != orig_dims:
-        out_da = out_da.transpose(*orig_dims)
     return out_da, out_lons, target_west, out_kind
 
 
@@ -1858,10 +1926,12 @@ def shift_longitude(
         else:
             horiz_set = {template_spec["dim"]}
 
-        out_vars: dict[str, xr.DataArray] = {}
+        out_data_vars: dict[str, Any] = {}
         cached_lons: np.ndarray | None = None
         resolved_west: float = 0.0
         resolved_kind: str = template_spec["kind"]
+        xr_spatial: dict[str, Any] | None = None
+        var_shift_patch: dict[str, Any] | None = None
 
         for vname, da in ds.data_vars.items():
             if variables is not None and vname not in selected_names:
@@ -1871,41 +1941,58 @@ def shift_longitude(
                     raise ValueError(
                         f"variable {vname!r} with dims {da.dims} lacks horizontal dims {sorted(horiz_set)}"
                     )
-                out_vars[vname] = da
-                continue
-            da_with_ds = (
-                da.assign_attrs({**ds.attrs, **da.attrs})
-                if (not has_grid_metadata(da.attrs) and has_grid_metadata(ds.attrs))
-                else da
-            )
-            shifted_da, cached_lons, resolved_west, resolved_kind = _shift_dataarray_with_spec(
-                da_with_ds,
-                template_spec,
-                convention=convention,
-                west=west,
-                shift=shift,
-                keep_attrs=keep_attrs,
-                cached_lons=cached_lons,
-            )
-            if keep_attrs:
-                var_attrs = update_shifted_longitude_attrs(
-                    dict(da.attrs),
-                    grid_kind=resolved_kind,
-                    lons=cached_lons,
-                    grid=template_spec.get("grid"),
-                    keep_crs=True,
+                out_data_vars[vname] = xr.Variable(
+                    da.dims, da.data, dict(da.attrs) if keep_attrs else {}
                 )
-                shifted_da = shifted_da.assign_attrs(var_attrs)
-            out_vars[vname] = shifted_da
+                continue
+            out_arr, orig_dims, out_lons, resolved_west, resolved_kind, spatial_dims = (
+                _shift_da_raw(
+                    da,
+                    template_spec,
+                    convention=convention,
+                    west=west,
+                    shift=shift,
+                    cached_lons=cached_lons,
+                )
+            )
+            if cached_lons is None:
+                cached_lons = out_lons
+            if xr_spatial is None:
+                xr_spatial = _build_shift_xr_spatial(
+                    ds.coords, template_spec, resolved_kind, cached_lons, spatial_dims
+                )
+                var_shift_patch = (
+                    update_shifted_longitude_attrs(
+                        {},
+                        grid_kind=resolved_kind,
+                        lons=cached_lons,
+                        grid=template_spec.get("grid"),
+                        keep_crs=True,
+                    )
+                    if keep_attrs
+                    else {}
+                )
+            if keep_attrs:
+                assert var_shift_patch is not None
+                if has_grid_metadata(da.attrs):
+                    var_attrs = update_shifted_longitude_attrs(
+                        dict(da.attrs),
+                        grid_kind=resolved_kind,
+                        lons=cached_lons,
+                        grid=template_spec.get("grid"),
+                        keep_crs=True,
+                    )
+                else:
+                    var_attrs = dict(da.attrs)
+                    var_attrs.pop("GRIB_md5GridSection", None)
+                    var_attrs.update(var_shift_patch)
+            else:
+                var_attrs = {}
+            out_data_vars[vname] = xr.Variable(orig_dims, out_arr, var_attrs)
 
-        out_ds = xr.Dataset(out_vars)
-        extra_coords = {
-            cname: coord
-            for cname, coord in ds.coords.items()
-            if cname not in out_ds.coords and not set(coord.dims).intersection(horiz_set)
-        }
-        if extra_coords:
-            out_ds = out_ds.assign_coords(extra_coords)
+        ds_coords: dict[str, Any] = {cname: ds.variables[cname] for cname in ds.coords}
+        if xr_spatial is not None:
+            ds_coords.update(xr_spatial)
 
         ds_attrs = dict(ds.attrs) if keep_attrs else {}
         ds_attrs = update_shifted_longitude_attrs(
@@ -1924,7 +2011,7 @@ def shift_longitude(
                 else resolved_kind,
             ),
         )
-        return out_ds.assign_attrs(ds_attrs)
+        return xr.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
     arr = np.asarray(obj)
     spec = _describe_grid_for_numpy(
