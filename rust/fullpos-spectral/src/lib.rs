@@ -24,6 +24,7 @@ pub mod helmholtz;
 pub mod lam;
 pub mod lam_ezone;
 pub mod legendre;
+pub mod schmidt;
 
 pub use engine::{
     clear_caches, fit, global_spectral_cache, regrid, synthesis, vector_scalar_diagnostics,
@@ -68,3 +69,13 @@ pub use lam_ezone::{
     LamEzonePlan, DEFAULT_BOYD_SCALE, DEFAULT_MIN_EZONE_WIDTH,
 };
 pub use legendre::{ledir, leinv, suleg, suleg_for_geometry, supol, LegendreTable};
+pub use schmidt::{
+    geographic_to_schmidt, geographic_to_schmidt_point, schmidt_grid_coordinates,
+    schmidt_grid_coordinates_with_quad, schmidt_map_factor_at_geo_point,
+    schmidt_map_factor_at_mu_comp, schmidt_map_factor_geo, schmidt_map_factor_per_lat,
+    schmidt_rotate_winds_grid_into, schmidt_rotate_winds_into, schmidt_spectral_fit_into,
+    schmidt_spectral_regrid_into, schmidt_spectral_regrid_vector_into,
+    schmidt_spectral_synthesis_into, schmidt_to_geographic, schmidt_to_geographic_point,
+    schmidt_unstretch_mu_and_cos, SchmidtCoordsOutput, SchmidtGridCoordinates, SchmidtParams,
+    SchmidtPoint, WindFrame,
+};

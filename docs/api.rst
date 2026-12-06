@@ -31,6 +31,13 @@ Common imports:
        lam_extend_ezone,
        lam_crop_ci_domain,
        lam_next_fft_size,
+       schmidt_coordinates,
+       schmidt_map_factor,
+       schmidt_rotate_winds,
+       schmidt_spectral_fit,
+       schmidt_spectral_synthesis,
+       schmidt_spectral_regrid,
+       schmidt_spectral_regrid_vector,
        horizontal_interpolate,
        regrid_vector,
        vector_interpolate,
@@ -89,6 +96,9 @@ Spectral Module
    :members:
 
 .. automodule:: fullpos.lam_ezone
+   :members:
+
+.. automodule:: fullpos.schmidt
    :members:
 
 Filters
