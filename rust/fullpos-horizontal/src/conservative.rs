@@ -3277,15 +3277,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
             let inv_children = 1.0 / (n_children as f64);
             let par = parallelize_inner && should_parallelize(t_hp.npoints);
 
+            if missing_mode == MissingValueMode::Heaviest {
+                eval_healpix_coarsen_heaviest(*s_hp, *t_hp, shift, src, src_mask, out, par);
+                return;
+            }
+
             let mean_slice_unmasked = |chunk: &[T]| -> T {
-                if missing_mode == MissingValueMode::Heaviest {
-                    let v = chunk[0];
-                    return if v.to_f64().is_finite() {
-                        v
-                    } else {
-                        T::from_f64(f64::NAN)
-                    };
-                }
                 let mut sum = 0.0_f64;
                 for &v in chunk {
                     sum += v.to_f64();
@@ -3316,14 +3313,6 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
             };
 
             let mean_slice_masked = |chunk: &[T], m_chunk: &[bool]| -> T {
-                if missing_mode == MissingValueMode::Heaviest {
-                    let v = chunk[0];
-                    return if m_chunk[0] && v.to_f64().is_finite() {
-                        v
-                    } else {
-                        T::from_f64(f64::NAN)
-                    };
-                }
                 if missing_mode == MissingValueMode::MissingIfHeaviest
                     && (!m_chunk[0] || !chunk[0].to_f64().is_finite())
                 {
@@ -3356,20 +3345,6 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
             let mean_ring_block_unmasked = |f: usize, tx: usize, ty: usize| -> T {
                 let sx0 = tx << lr;
                 let sy0 = ty << lr;
-                if missing_mode == MissingValueMode::Heaviest {
-                    let mut min_s = usize::MAX;
-                    for sy in sy0..sy0 + ratio {
-                        for sx in sx0..sx0 + ratio {
-                            min_s = min_s.min(hp_fij_to_ring(*s_hp, f, sx, sy));
-                        }
-                    }
-                    let v = src[min_s];
-                    return if v.to_f64().is_finite() {
-                        v
-                    } else {
-                        T::from_f64(f64::NAN)
-                    };
-                }
                 let mut sum = 0.0_f64;
                 for sy in sy0..sy0 + ratio {
                     for sx in sx0..sx0 + ratio {
@@ -3411,20 +3386,6 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
             let mean_ring_block_masked = |mask: &[bool], f: usize, tx: usize, ty: usize| -> T {
                 let sx0 = tx << lr;
                 let sy0 = ty << lr;
-                if missing_mode == MissingValueMode::Heaviest {
-                    let mut min_s = usize::MAX;
-                    for sy in sy0..sy0 + ratio {
-                        for sx in sx0..sx0 + ratio {
-                            min_s = min_s.min(hp_fij_to_ring(*s_hp, f, sx, sy));
-                        }
-                    }
-                    let v = src[min_s];
-                    return if mask[min_s] && v.to_f64().is_finite() {
-                        v
-                    } else {
-                        T::from_f64(f64::NAN)
-                    };
-                }
                 let mut s_val = 0.0_f64;
                 let mut cnt = 0_usize;
                 let mut min_s = usize::MAX;
@@ -4076,116 +4037,45 @@ impl ConservativePlan {
                 col_idx,
                 weights,
             } => {
-                let nan = T::from_f64(f64::NAN);
                 let all_valid = missing_mode != MissingValueMode::Heaviest
                     && src_mask.is_none()
                     && src.iter().all(|v| v.is_finite());
-                let eval_range = |base: usize, out_slice: &mut [T]| {
-                    if missing_mode == MissingValueMode::Heaviest {
-                        for (k, dst) in out_slice.iter_mut().enumerate() {
-                            let t = base + k;
-                            let start = row_ptr[t];
-                            let end = row_ptr[t + 1];
-                            *dst = heaviest_weight_index(&weights[start..end]).map_or(nan, |off| {
-                                let c = col_idx[start + off] as usize;
-                                if src_mask.is_some_and(|m| !m[c]) {
-                                    nan
-                                } else {
-                                    let v = src[c];
-                                    if v.to_f64().is_finite() {
-                                        v
-                                    } else {
-                                        nan
-                                    }
-                                }
-                            });
+                if !all_valid {
+                    eval_sparse_csr_slow(
+                        row_ptr,
+                        col_idx,
+                        weights,
+                        src,
+                        src_mask,
+                        out,
+                        self.n_tgt,
+                        missing_mode,
+                        parallelize_inner,
+                    );
+                    return;
+                }
+                let eval_fast = |base: usize, out_slice: &mut [T]| {
+                    for (k, dst) in out_slice.iter_mut().enumerate() {
+                        let t = base + k;
+                        let start = row_ptr[t];
+                        let end = row_ptr[t + 1];
+                        if start == end {
+                            *dst = T::from_f64(f64::NAN);
+                            continue;
                         }
-                    } else if all_valid {
-                        for (k, dst) in out_slice.iter_mut().enumerate() {
-                            let t = base + k;
-                            let start = row_ptr[t];
-                            let end = row_ptr[t + 1];
-                            if start == end {
-                                *dst = nan;
-                                continue;
-                            }
-                            let mut acc = 0.0_f64;
-                            for j in start..end {
-                                acc += weights[j] * src[col_idx[j] as usize].to_f64();
-                            }
-                            *dst = T::from_f64(acc);
+                        let mut acc = 0.0_f64;
+                        for j in start..end {
+                            acc += weights[j] * src[col_idx[j] as usize].to_f64();
                         }
-                    } else if missing_mode == MissingValueMode::MissingIfAny {
-                        for (k, dst) in out_slice.iter_mut().enumerate() {
-                            let t = base + k;
-                            let start = row_ptr[t];
-                            let end = row_ptr[t + 1];
-                            let mut acc = 0.0_f64;
-                            let mut wsum = 0.0_f64;
-                            let mut any_missing = false;
-                            for j in start..end {
-                                let w = weights[j];
-                                if w <= 0.0 {
-                                    continue;
-                                }
-                                let c = col_idx[j] as usize;
-                                if src_mask.is_some_and(|m| !m[c]) {
-                                    any_missing = true;
-                                    break;
-                                }
-                                let v = src[c].to_f64();
-                                if !v.is_finite() {
-                                    any_missing = true;
-                                    break;
-                                }
-                                acc += w * v;
-                                wsum += w;
-                            }
-                            *dst = if !any_missing && wsum > 0.0 {
-                                T::from_f64(acc / wsum)
-                            } else {
-                                nan
-                            };
-                        }
-                    } else {
-                        let check_heaviest = missing_mode == MissingValueMode::MissingIfHeaviest;
-                        for (k, dst) in out_slice.iter_mut().enumerate() {
-                            let t = base + k;
-                            let start = row_ptr[t];
-                            let end = row_ptr[t + 1];
-                            let mut acc = 0.0_f64;
-                            let mut wsum = 0.0_f64;
-                            let mut heaviest_w = f64::NEG_INFINITY;
-                            let mut heaviest_missing = false;
-                            for j in start..end {
-                                let c = col_idx[j] as usize;
-                                let w = weights[j];
-                                let masked_out = src_mask.is_some_and(|m| !m[c]);
-                                let v = src[c].to_f64();
-                                let miss = masked_out || !v.is_finite();
-                                if !miss {
-                                    acc += w * v;
-                                    wsum += w;
-                                }
-                                if check_heaviest && heaviest_w < w {
-                                    heaviest_w = w;
-                                    heaviest_missing = miss;
-                                }
-                            }
-                            *dst = if wsum > 0.0 && !(check_heaviest && heaviest_missing) {
-                                T::from_f64(acc / wsum)
-                            } else {
-                                nan
-                            };
-                        }
+                        *dst = T::from_f64(acc);
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_tgt) {
                     out.par_chunks_mut(TARGET_TILE_SIZE)
                         .enumerate()
-                        .for_each(|(c_idx, chunk)| eval_range(c_idx * TARGET_TILE_SIZE, chunk));
+                        .for_each(|(c_idx, chunk)| eval_fast(c_idx * TARGET_TILE_SIZE, chunk));
                 } else {
-                    eval_range(0, out);
+                    eval_fast(0, out);
                 }
             }
         }
@@ -4500,6 +4390,234 @@ pub fn global_conservative_cache() -> &'static ConservativePlanCache {
 pub fn clear_conservative_caches() {
     if let Some(cache) = GLOBAL_CONSERVATIVE_CACHE.get() {
         cache.clear();
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_healpix_coarsen_heaviest<T: FullposFloat>(
+    s_hp: HealpixGridSpec,
+    t_hp: HealpixGridSpec,
+    shift: u32,
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    out: &mut [T],
+    par: bool,
+) {
+    let lr = shift / 2;
+    let ratio = 1_usize << lr;
+    let nan = T::from_f64(f64::NAN);
+    let pick_slice = |c0: usize| -> T {
+        let v = src[c0];
+        if src_mask.is_none_or(|m| m[c0]) && v.to_f64().is_finite() {
+            v
+        } else {
+            nan
+        }
+    };
+    let pick_ring_block = |f: usize, tx: usize, ty: usize| -> T {
+        let sx0 = tx << lr;
+        let sy0 = ty << lr;
+        let mut min_s = usize::MAX;
+        for sy in sy0..sy0 + ratio {
+            for sx in sx0..sx0 + ratio {
+                min_s = min_s.min(hp_fij_to_ring(s_hp, f, sx, sy));
+            }
+        }
+        let v = src[min_s];
+        if src_mask.is_none_or(|m| m[min_s]) && v.to_f64().is_finite() {
+            v
+        } else {
+            nan
+        }
+    };
+    match (s_hp.order, t_hp.order) {
+        (HealpixOrder::Nested, HealpixOrder::Nested) => {
+            if par {
+                out.par_chunks_mut(TARGET_TILE_SIZE)
+                    .enumerate()
+                    .for_each(|(c_idx, chunk)| {
+                        let base = c_idx * TARGET_TILE_SIZE;
+                        for (k, dst) in chunk.iter_mut().enumerate() {
+                            *dst = pick_slice((base + k) << shift);
+                        }
+                    });
+            } else {
+                for (t_nest, dst) in out.iter_mut().enumerate() {
+                    *dst = pick_slice(t_nest << shift);
+                }
+            }
+        }
+        (HealpixOrder::Ring, HealpixOrder::Ring) => {
+            apply_hp_target_rings(t_hp, out, par, |j_ring, row_out| {
+                for_each_ring_pixel_fij(t_hp, j_ring, |k_lon, f, tx, ty| {
+                    row_out[k_lon] = pick_ring_block(f, tx, ty);
+                });
+            });
+        }
+        (HealpixOrder::Nested, HealpixOrder::Ring) => {
+            let t_k = t_hp.nside.trailing_zeros();
+            apply_hp_target_rings(t_hp, out, par, |j_ring, row_out| {
+                for_each_ring_pixel_fij(t_hp, j_ring, |k_lon, f, tx, ty| {
+                    let p_nest = hp_fij_to_nest(f, tx, ty, t_k);
+                    row_out[k_lon] = pick_slice(p_nest << shift);
+                });
+            });
+        }
+        (HealpixOrder::Ring, HealpixOrder::Nested) => {
+            let t_k = t_hp.nside.trailing_zeros();
+            if par {
+                out.par_chunks_mut(TARGET_TILE_SIZE)
+                    .enumerate()
+                    .for_each(|(c_idx, chunk)| {
+                        let base = c_idx * TARGET_TILE_SIZE;
+                        for (k, dst) in chunk.iter_mut().enumerate() {
+                            let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
+                            *dst = pick_ring_block(f, tx, ty);
+                        }
+                    });
+            } else {
+                for (p_nest, dst) in out.iter_mut().enumerate() {
+                    let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
+                    *dst = pick_ring_block(f, tx, ty);
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_sparse_csr_slow<T: FullposFloat>(
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    weights: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    out: &mut [T],
+    n_tgt: usize,
+    missing_mode: MissingValueMode,
+    parallelize_inner: bool,
+) {
+    let eval_range = |base: usize, out_slice: &mut [T]| {
+        eval_sparse_csr_range_slow(
+            row_ptr,
+            col_idx,
+            weights,
+            src,
+            src_mask,
+            base,
+            out_slice,
+            missing_mode,
+        );
+    };
+    if parallelize_inner && should_parallelize(n_tgt) {
+        out.par_chunks_mut(TARGET_TILE_SIZE)
+            .enumerate()
+            .for_each(|(c_idx, chunk)| eval_range(c_idx * TARGET_TILE_SIZE, chunk));
+    } else {
+        eval_range(0, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_sparse_csr_range_slow<T: FullposFloat>(
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    weights: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    base: usize,
+    out_slice: &mut [T],
+    missing_mode: MissingValueMode,
+) {
+    let nan = T::from_f64(f64::NAN);
+    if missing_mode == MissingValueMode::Heaviest {
+        for (k, dst) in out_slice.iter_mut().enumerate() {
+            let t = base + k;
+            let start = row_ptr[t];
+            let end = row_ptr[t + 1];
+            *dst = heaviest_weight_index(&weights[start..end]).map_or(nan, |off| {
+                let c = col_idx[start + off] as usize;
+                if src_mask.is_some_and(|m| !m[c]) {
+                    nan
+                } else {
+                    let v = src[c];
+                    if v.to_f64().is_finite() {
+                        v
+                    } else {
+                        nan
+                    }
+                }
+            });
+        }
+    } else if missing_mode == MissingValueMode::MissingIfAny {
+        for (k, dst) in out_slice.iter_mut().enumerate() {
+            let t = base + k;
+            let start = row_ptr[t];
+            let end = row_ptr[t + 1];
+            let mut acc = 0.0_f64;
+            let mut wsum = 0.0_f64;
+            let mut any_missing = false;
+            for j in start..end {
+                let w = weights[j];
+                if w <= 0.0 {
+                    continue;
+                }
+                let c = col_idx[j] as usize;
+                if src_mask.is_some_and(|m| !m[c]) {
+                    any_missing = true;
+                    break;
+                }
+                let v = src[c].to_f64();
+                if !v.is_finite() {
+                    any_missing = true;
+                    break;
+                }
+                acc += w * v;
+                wsum += w;
+            }
+            *dst = if !any_missing && wsum > 0.0 {
+                T::from_f64(acc / wsum)
+            } else {
+                nan
+            };
+        }
+    } else {
+        let check_heaviest = missing_mode == MissingValueMode::MissingIfHeaviest;
+        for (k, dst) in out_slice.iter_mut().enumerate() {
+            let t = base + k;
+            let start = row_ptr[t];
+            let end = row_ptr[t + 1];
+            let mut acc = 0.0_f64;
+            let mut wsum = 0.0_f64;
+            let mut heaviest_w = f64::NEG_INFINITY;
+            let mut heaviest_missing = false;
+            for j in start..end {
+                let c = col_idx[j] as usize;
+                let w = weights[j];
+                let masked_out = src_mask.is_some_and(|m| !m[c]);
+                let v = src[c].to_f64();
+                let miss = masked_out || !v.is_finite();
+                if !miss {
+                    acc += w * v;
+                    wsum += w;
+                }
+                if check_heaviest && heaviest_w < w {
+                    heaviest_w = w;
+                    heaviest_missing = miss;
+                }
+            }
+            *dst = if wsum > 0.0 && !(check_heaviest && heaviest_missing) {
+                T::from_f64(acc / wsum)
+            } else {
+                nan
+            };
+        }
     }
 }
 

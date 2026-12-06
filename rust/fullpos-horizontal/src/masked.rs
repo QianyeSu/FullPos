@@ -1059,6 +1059,46 @@ impl MaskedHorizontalPlan {
                                   yc: &[[f64; 4]],
                                   xc: &[[f64; 4]],
                                   wc: &[[f64; 12]]| {
+                    if missing_mode == MissingValueMode::Heaviest {
+                        for k in 0..out_c.len() {
+                            let j = base + k;
+                            if let Some(tm) = tgt_mask {
+                                if !tm[j] {
+                                    out_c[k] = fill;
+                                    continue;
+                                }
+                            }
+                            let idx = &idx_c[k];
+                            let idx_usize = [
+                                idx[0] as usize,
+                                idx[1] as usize,
+                                idx[2] as usize,
+                                idx[3] as usize,
+                                idx[4] as usize,
+                                idx[5] as usize,
+                                idx[6] as usize,
+                                idx[7] as usize,
+                                idx[8] as usize,
+                                idx[9] as usize,
+                                idx[10] as usize,
+                                idx[11] as usize,
+                            ];
+                            out_c[k] = eval_masked_quad12_heaviest_point(
+                                &self.source_grid,
+                                &self.source_lats,
+                                src,
+                                src_mask,
+                                missing_val,
+                                fallback_radius,
+                                fill,
+                                idx_usize,
+                                &wc[k],
+                                target_lats[j],
+                                target_lons[j],
+                            );
+                        }
+                        return;
+                    }
                     for k in 0..out_c.len() {
                         let j = base + k;
                         if let Some(tm) = tgt_mask {
@@ -1068,39 +1108,70 @@ impl MaskedHorizontalPlan {
                             }
                         }
                         let idx = &idx_c[k];
-                        let idx_usize = [
-                            idx[0] as usize,
-                            idx[1] as usize,
-                            idx[2] as usize,
-                            idx[3] as usize,
-                            idx[4] as usize,
-                            idx[5] as usize,
-                            idx[6] as usize,
-                            idx[7] as usize,
-                            idx[8] as usize,
-                            idx[9] as usize,
-                            idx[10] as usize,
-                            idx[11] as usize,
-                        ];
-                        let [zdy, zdy10, zdy21, zdy32] = yc[k];
-                        let [d0, d1, d2, d3] = xc[k];
-                        out_c[k] = eval_masked_quad12_point(
-                            &self.source_grid,
-                            &self.source_lats,
-                            src,
-                            src_mask,
-                            missing_val,
-                            fallback_radius,
-                            fill,
-                            monotonic,
-                            missing_mode,
-                            idx_usize,
-                            &wc[k],
-                            [zdy, zdy10, zdy21, zdy32],
-                            [d0, d1, d2, d3],
-                            target_lats[j],
-                            target_lons[j],
-                        );
+                        let mut v = [T::ZERO; 12];
+                        let mut val_f = [0.0_f64; 12];
+                        let mut valid = [false; 12];
+                        let mut all_valid = true;
+                        for m in 0..12 {
+                            let si = idx[m] as usize;
+                            let vm = src[si];
+                            let vf = vm.to_f64();
+                            let ok = is_source_valid(si, vf, src_mask, missing_val);
+                            v[m] = vm;
+                            val_f[m] = vf;
+                            valid[m] = ok;
+                            all_valid &= ok;
+                        }
+                        if all_valid {
+                            let w = &wc[k];
+                            let mut sum = 0.0_f64;
+                            for m in 0..12 {
+                                sum += w[m] * val_f[m];
+                            }
+                            let mut res = T::from_f64(sum);
+                            if monotonic {
+                                res = clamp_fpint12_mono(
+                                    res,
+                                    [v[0], v[1], v[2], v[3]],
+                                    [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]],
+                                    w,
+                                );
+                            }
+                            out_c[k] = res;
+                        } else {
+                            let idx_usize = [
+                                idx[0] as usize,
+                                idx[1] as usize,
+                                idx[2] as usize,
+                                idx[3] as usize,
+                                idx[4] as usize,
+                                idx[5] as usize,
+                                idx[6] as usize,
+                                idx[7] as usize,
+                                idx[8] as usize,
+                                idx[9] as usize,
+                                idx[10] as usize,
+                                idx[11] as usize,
+                            ];
+                            out_c[k] = eval_masked_quad12_point_slow(
+                                &self.source_grid,
+                                &self.source_lats,
+                                src,
+                                src_mask,
+                                missing_val,
+                                fallback_radius,
+                                fill,
+                                monotonic,
+                                missing_mode,
+                                idx_usize,
+                                Some(&wc[k]),
+                                None,
+                                yc[k],
+                                xc[k],
+                                target_lats[j],
+                                target_lons[j],
+                            );
+                        }
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
@@ -1671,9 +1742,10 @@ fn compute_quad12_unmasked_weights(zwy: [f64; 4], d0: f64, d1: f64, d2: f64, d3:
     ]
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn eval_masked_quad12_point<T: FullposFloat>(
+fn eval_masked_quad12_heaviest_point<T: FullposFloat>(
     grid: &SourceRowGrid,
     source_lats: &[f64],
     src: &[T],
@@ -1681,66 +1753,32 @@ fn eval_masked_quad12_point<T: FullposFloat>(
     missing_val: Option<f64>,
     fallback_radius: usize,
     fill: T,
-    monotonic: bool,
-    missing_mode: MissingValueMode,
     idx: [usize; 12],
     unmasked_w: &[f64; 12],
-    y_params: [f64; 4],
-    x_params: [f64; 4],
     plat: f64,
     plon: f64,
 ) -> T {
-    let mut v = [T::ZERO; 12];
-    let mut vf = [0.0_f64; 12];
-    let mut valid = [false; 12];
-    let mut all_valid = true;
-    for m in 0..12 {
-        let si = idx[m];
-        let vm = src[si];
-        let f = vm.to_f64();
-        let ok = is_source_valid(si, f, src_mask, missing_val);
-        v[m] = vm;
-        vf[m] = f;
-        valid[m] = ok;
-        all_valid &= ok;
+    let k = heaviest_weight_index(unmasked_w).unwrap_or(0);
+    let si = idx[k];
+    let v = src[si];
+    if is_source_valid(si, v.to_f64(), src_mask, missing_val) {
+        return v;
     }
-
-    if missing_mode != MissingValueMode::Heaviest && all_valid {
-        let mut sum = 0.0_f64;
-        for m in 0..12 {
-            sum += unmasked_w[m] * vf[m];
-        }
-        let mut res = T::from_f64(sum);
-        if monotonic {
-            res = clamp_fpint12_mono(
-                res,
-                [v[0], v[1], v[2], v[3]],
-                [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]],
-                unmasked_w,
-            );
-        }
-        return res;
+    if fallback_radius > 0 {
+        nearest_valid_in_halo(
+            grid,
+            source_lats,
+            src,
+            src_mask,
+            missing_val,
+            plat,
+            plon,
+            fallback_radius,
+        )
+        .unwrap_or(fill)
+    } else {
+        fill
     }
-
-    eval_masked_quad12_point_slow(
-        grid,
-        source_lats,
-        src,
-        src_mask,
-        missing_val,
-        fallback_radius,
-        fill,
-        monotonic,
-        missing_mode,
-        &v,
-        &vf,
-        &valid,
-        unmasked_w,
-        y_params,
-        x_params,
-        plat,
-        plon,
-    )
 }
 
 #[cold]
@@ -1756,15 +1794,37 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
     fill: T,
     monotonic: bool,
     missing_mode: MissingValueMode,
-    v: &[T; 12],
-    vf: &[f64; 12],
-    valid: &[bool; 12],
-    unmasked_w: &[f64; 12],
+    idx: [usize; 12],
+    unmasked_w_opt: Option<&[f64; 12]>,
+    zwy_opt: Option<[f64; 4]>,
     y_params: [f64; 4],
     x_params: [f64; 4],
     plat: f64,
     plon: f64,
 ) -> T {
+    let mut v = [T::ZERO; 12];
+    let mut vf = [0.0_f64; 12];
+    let mut valid = [false; 12];
+    for m in 0..12 {
+        let si = idx[m];
+        let vm = src[si];
+        let f = vm.to_f64();
+        v[m] = vm;
+        vf[m] = f;
+        valid[m] = is_source_valid(si, f, src_mask, missing_val);
+    }
+
+    let computed_w;
+    let unmasked_w: &[f64; 12] = match unmasked_w_opt {
+        Some(w) => w,
+        None => {
+            let zwy = zwy_opt.unwrap_or([0.0; 4]);
+            let [d0, d1, d2, d3] = x_params;
+            computed_w = compute_quad12_unmasked_weights(zwy, d0, d1, d2, d3);
+            &computed_w
+        }
+    };
+
     match missing_mode {
         MissingValueMode::Heaviest => {
             let k = heaviest_weight_index(unmasked_w).unwrap_or(0);
@@ -1783,7 +1843,7 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
                 }
                 let mut res = T::from_f64(sum);
                 if monotonic {
-                    res = clamp_masked_quad12_mono(res, v, valid, unmasked_w);
+                    res = clamp_masked_quad12_mono(res, &v, &valid, unmasked_w);
                 }
                 return res;
             }
@@ -1794,7 +1854,7 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
                 let [zdy, zdy10, zdy21, zdy32] = y_params;
                 let [d0, d1, d2, d3] = x_params;
                 if let Some(w) =
-                    suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, *valid)
+                    suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, valid)
                 {
                     let mut sum = 0.0_f64;
                     for m in 0..12 {
@@ -1804,7 +1864,7 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
                     }
                     let mut res = T::from_f64(sum);
                     if monotonic {
-                        res = clamp_masked_quad12_mono(res, v, valid, &w);
+                        res = clamp_masked_quad12_mono(res, &v, &valid, &w);
                     }
                     return res;
                 }
@@ -1814,7 +1874,7 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
             let [zdy, zdy10, zdy21, zdy32] = y_params;
             let [d0, d1, d2, d3] = x_params;
             if let Some(w) =
-                suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, *valid)
+                suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, valid)
             {
                 let mut sum = 0.0_f64;
                 for m in 0..12 {
@@ -1824,7 +1884,7 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
                 }
                 let mut res = T::from_f64(sum);
                 if monotonic {
-                    res = clamp_masked_quad12_mono(res, v, valid, &w);
+                    res = clamp_masked_quad12_mono(res, &v, &valid, &w);
                 }
                 return res;
             }
@@ -1848,9 +1908,10 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
     }
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn eval_masked_separable_bilinear_row<T: FullposFloat>(
+fn eval_masked_separable_bilinear_row_heaviest<T: FullposFloat>(
     grid: &SourceRowGrid,
     source_lats: &[f64],
     src: &[T],
@@ -1863,7 +1924,6 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
     missing_val: Option<f64>,
     fallback_radius: usize,
     fill: T,
-    missing_mode: MissingValueMode,
     out_row: &mut [T],
 ) {
     let off1 = row.src_off[1];
@@ -1894,7 +1954,17 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
             off2 + c2,
             off2 + wrap_next(c2, n2),
         ];
-        *out_val = eval_masked_bilinear_point(
+        let f0 = src[idx[0]].to_f64();
+        let f1 = src[idx[1]].to_f64();
+        let f2 = src[idx[2]].to_f64();
+        let f3 = src[idx[3]].to_f64();
+        let valid = [
+            is_source_valid(idx[0], f0, src_mask, missing_val),
+            is_source_valid(idx[1], f1, src_mask, missing_val),
+            is_source_valid(idx[2], f2, src_mask, missing_val),
+            is_source_valid(idx[3], f3, src_mask, missing_val),
+        ];
+        *out_val = eval_masked_bilinear_point_slow(
             grid,
             source_lats,
             src,
@@ -1902,14 +1972,116 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
             missing_val,
             fallback_radius,
             fill,
-            missing_mode,
-            idx,
+            MissingValueMode::Heaviest,
+            [f0, f1, f2, f3],
+            valid,
             zdlat,
             d1,
             d2,
             plat,
             unique_lons[tx],
         );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_masked_separable_bilinear_row<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    row_tmask: Option<&[bool]>,
+    row: &MaskedSeparableLatRow,
+    ring_tables: &[RingLonTable],
+    plat: f64,
+    unique_lons: &[f64],
+    missing_val: Option<f64>,
+    fallback_radius: usize,
+    fill: T,
+    missing_mode: MissingValueMode,
+    out_row: &mut [T],
+) {
+    if missing_mode == MissingValueMode::Heaviest {
+        eval_masked_separable_bilinear_row_heaviest(
+            grid,
+            source_lats,
+            src,
+            src_mask,
+            row_tmask,
+            row,
+            ring_tables,
+            plat,
+            unique_lons,
+            missing_val,
+            fallback_radius,
+            fill,
+            out_row,
+        );
+        return;
+    }
+
+    let off1 = row.src_off[1];
+    let n1 = row.src_n[1];
+    let t1 = &ring_tables[row.ring_idx[1] as usize];
+
+    let off2 = row.src_off[2];
+    let n2 = row.src_n[2];
+    let t2 = &ring_tables[row.ring_idx[2] as usize];
+
+    let zdlat = row.zdlat;
+    let zcy = 1.0 - zdlat;
+
+    for (tx, out_val) in out_row.iter_mut().enumerate() {
+        if let Some(tm) = row_tmask {
+            if !tm[tx] {
+                *out_val = fill;
+                continue;
+            }
+        }
+        let c1 = t1.col_base[tx] as usize;
+        let d1 = t1.zdlo[tx];
+        let c2 = t2.col_base[tx] as usize;
+        let d2 = t2.zdlo[tx];
+
+        let i0 = off1 + c1;
+        let i1 = off1 + wrap_next(c1, n1);
+        let i2 = off2 + c2;
+        let i3 = off2 + wrap_next(c2, n2);
+
+        let f0 = src[i0].to_f64();
+        let f1 = src[i1].to_f64();
+        let f2 = src[i2].to_f64();
+        let f3 = src[i3].to_f64();
+
+        let v0 = is_source_valid(i0, f0, src_mask, missing_val);
+        let v1 = is_source_valid(i1, f1, src_mask, missing_val);
+        let v2 = is_source_valid(i2, f2, src_mask, missing_val);
+        let v3 = is_source_valid(i3, f3, src_mask, missing_val);
+
+        if v0 && v1 && v2 && v3 {
+            let sum =
+                (1.0 - d1) * zcy * f0 + d1 * zcy * f1 + (1.0 - d2) * zdlat * f2 + d2 * zdlat * f3;
+            *out_val = T::from_f64(sum);
+        } else {
+            *out_val = eval_masked_bilinear_point_slow(
+                grid,
+                source_lats,
+                src,
+                src_mask,
+                missing_val,
+                fallback_radius,
+                fill,
+                missing_mode,
+                [f0, f1, f2, f3],
+                [v0, v1, v2, v3],
+                zdlat,
+                d1,
+                d2,
+                plat,
+                unique_lons[tx],
+            );
+        }
     }
 }
 
@@ -1946,8 +2118,61 @@ fn eval_masked_separable_quad12_row<T: FullposFloat>(
     let t2 = &ring_tables[row.ring_idx[2] as usize];
     let t3 = &ring_tables[row.ring_idx[3] as usize];
 
+    let zwy0 = row.zwy[0];
+    let zwy1 = row.zwy[1];
+    let zwy2 = row.zwy[2];
+    let zwy3 = row.zwy[3];
     let zwy = row.zwy;
     let y_params = [row.zdy, row.zdy10, row.zdy21, row.zdy32];
+
+    if missing_mode == MissingValueMode::Heaviest {
+        for (tx, out_val) in out_row.iter_mut().enumerate() {
+            if let Some(tm) = row_tmask {
+                if !tm[tx] {
+                    *out_val = fill;
+                    continue;
+                }
+            }
+            let c0 = t0.col_base[tx] as usize;
+            let d0 = t0.zdlo[tx];
+            let c1 = t1.col_base[tx] as usize;
+            let d1 = t1.zdlo[tx];
+            let c2 = t2.col_base[tx] as usize;
+            let d2 = t2.zdlo[tx];
+            let c3 = t3.col_base[tx] as usize;
+            let d3 = t3.zdlo[tx];
+
+            let idx = [
+                o1 + c1,
+                o1 + wrap_next(c1, n1),
+                o2 + c2,
+                o2 + wrap_next(c2, n2),
+                o0 + c0,
+                o0 + wrap_next(c0, n0),
+                o1 + wrap_prev(c1, n1),
+                o1 + wrap_plus2(c1, n1),
+                o2 + wrap_prev(c2, n2),
+                o2 + wrap_plus2(c2, n2),
+                o3 + c3,
+                o3 + wrap_next(c3, n3),
+            ];
+            let unmasked_w = compute_quad12_unmasked_weights(zwy, d0, d1, d2, d3);
+            *out_val = eval_masked_quad12_heaviest_point(
+                grid,
+                source_lats,
+                src,
+                src_mask,
+                missing_val,
+                fallback_radius,
+                fill,
+                idx,
+                &unmasked_w,
+                plat,
+                unique_lons[tx],
+            );
+        }
+        return;
+    }
 
     for (tx, out_val) in out_row.iter_mut().enumerate() {
         if let Some(tm) = row_tmask {
@@ -1980,24 +2205,79 @@ fn eval_masked_separable_quad12_row<T: FullposFloat>(
             o3 + c3,
             o3 + wrap_next(c3, n3),
         ];
-        let unmasked_w = compute_quad12_unmasked_weights(zwy, d0, d1, d2, d3);
-        *out_val = eval_masked_quad12_point(
-            grid,
-            source_lats,
-            src,
-            src_mask,
-            missing_val,
-            fallback_radius,
-            fill,
-            monotonic,
-            missing_mode,
-            idx,
-            &unmasked_w,
-            y_params,
-            [d0, d1, d2, d3],
-            plat,
-            unique_lons[tx],
-        );
+
+        let mut v = [T::ZERO; 12];
+        let mut vf = [0.0_f64; 12];
+        let mut all_valid = true;
+        for m in 0..12 {
+            let si = idx[m];
+            let vm = src[si];
+            let f = vm.to_f64();
+            let ok = is_source_valid(si, f, src_mask, missing_val);
+            v[m] = vm;
+            vf[m] = f;
+            all_valid &= ok;
+        }
+
+        if all_valid {
+            let zwxn3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
+            let zwxn2 = -((1.0 + d1) * d1 * (d1 - 2.0)) / 2.0;
+            let zwxn1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) / 2.0;
+            let zwxn0 = 1.0 - zwxn1 - zwxn2 - zwxn3;
+
+            let zwxs3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
+            let zwxs2 = -((1.0 + d2) * d2 * (d2 - 2.0)) / 2.0;
+            let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
+            let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
+
+            let w = [
+                zwxn1 * zwy1,
+                zwxn2 * zwy1,
+                zwxs1 * zwy2,
+                zwxs2 * zwy2,
+                (1.0 - d0) * zwy0,
+                d0 * zwy0,
+                zwxn0 * zwy1,
+                zwxn3 * zwy1,
+                zwxs0 * zwy2,
+                zwxs3 * zwy2,
+                (1.0 - d3) * zwy3,
+                d3 * zwy3,
+            ];
+            let mut sum = 0.0_f64;
+            for m in 0..12 {
+                sum += w[m] * vf[m];
+            }
+            let mut res = T::from_f64(sum);
+            if monotonic {
+                res = clamp_fpint12_mono(
+                    res,
+                    [v[0], v[1], v[2], v[3]],
+                    [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]],
+                    &w,
+                );
+            }
+            *out_val = res;
+        } else {
+            *out_val = eval_masked_quad12_point_slow(
+                grid,
+                source_lats,
+                src,
+                src_mask,
+                missing_val,
+                fallback_radius,
+                fill,
+                monotonic,
+                missing_mode,
+                idx,
+                None,
+                Some(zwy),
+                y_params,
+                [d0, d1, d2, d3],
+                plat,
+                unique_lons[tx],
+            );
+        }
     }
 }
 

@@ -1118,6 +1118,17 @@ impl VoronoiPlan {
         let field_work = self.n_tgt.max(self.src_idx.len());
         let total_work = field_work.saturating_mul(nfields);
 
+        let eff_mode_for_field = |src_f: &[T]| -> MissingValueMode {
+            if !missing_mode.is_renormalize()
+                && missing_mode != MissingValueMode::Heaviest
+                && src_f.iter().all(|v| v.is_finite())
+            {
+                MissingValueMode::Renormalize
+            } else {
+                missing_mode
+            }
+        };
+
         if nfields > 1 && should_parallelize(total_work) {
             let par_inner = nfields < n_threads && field_work >= PAR_WORK_THRESHOLD;
             if par_inner {
@@ -1133,14 +1144,8 @@ impl VoronoiPlan {
                     .for_each_init(
                         || StatScratch::for_stat(eff_stat),
                         |scratch, (out_f, src_f)| {
-                            self.eval_range_with_mode(
-                                src_f,
-                                out_f,
-                                0,
-                                eff_stat,
-                                missing_mode,
-                                scratch,
-                            );
+                            let mode = eff_mode_for_field(src_f);
+                            self.eval_range_with_mode(src_f, out_f, 0, eff_stat, mode, scratch);
                         },
                     );
             }
@@ -1150,7 +1155,8 @@ impl VoronoiPlan {
                 .chunks_exact_mut(self.n_tgt)
                 .zip(values.chunks_exact(self.n_src))
             {
-                self.eval_range_with_mode(src_f, out_f, 0, eff_stat, missing_mode, &mut scratch);
+                let mode = eff_mode_for_field(src_f);
+                self.eval_range_with_mode(src_f, out_f, 0, eff_stat, mode, &mut scratch);
             }
         } else {
             self.apply_field_into(
@@ -1173,6 +1179,14 @@ impl VoronoiPlan {
         missing_mode: MissingValueMode,
         par_tiles: bool,
     ) {
+        let eff_mode = if !missing_mode.is_renormalize()
+            && missing_mode != MissingValueMode::Heaviest
+            && src.iter().all(|v| v.is_finite())
+        {
+            MissingValueMode::Renormalize
+        } else {
+            missing_mode
+        };
         if par_tiles && self.n_tgt > 1 {
             // Adaptive tile size so coarse target grids with high source degree (e.g. ORCA025 -> 5 deg)
             // still fan out cleanly across all Rayon threads with zero extra memory.
@@ -1184,21 +1198,14 @@ impl VoronoiPlan {
                 out.par_chunks_mut(tile).enumerate().for_each_init(
                     || StatScratch::for_stat(stat),
                     |scratch, (ti, chunk)| {
-                        self.eval_range_with_mode(
-                            src,
-                            chunk,
-                            ti * tile,
-                            stat,
-                            missing_mode,
-                            scratch,
-                        );
+                        self.eval_range_with_mode(src, chunk, ti * tile, stat, eff_mode, scratch);
                     },
                 );
                 return;
             }
         }
         let mut scratch = StatScratch::for_stat(stat);
-        self.eval_range_with_mode(src, out, 0, stat, missing_mode, &mut scratch);
+        self.eval_range_with_mode(src, out, 0, stat, eff_mode, &mut scratch);
     }
 
     #[inline]
