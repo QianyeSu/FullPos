@@ -8,6 +8,7 @@
 //! - [`physical`]: Orography-difference surface corrections (`FPCORPHY`/`FPPS`/`FPSATURCAP`), physical bounds clipping (`FPCLIPHY`/`FPCORDYN`/`FPHOR12`), precipitation pre-modification (`FPMODPREC`), and screen-level Monin–Obukhov diagnostics (`FPACHMT`).
 //! - [`projection`]: Vector & 2nd-order tensor rotation (`FPTENSOR`/`FPGEO`) and regional map projection grids (Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon).
 //! - [`conservative`]: Authentic ECMWF `MIR` first-order area-weighted conservative regridding (`gridbox` + `HEALPixMethod` power-of-2 quadtree).
+//! - [`conservative_2nd`]: Second-order monotone area-weighted conservative spherical remapping with Barth–Jespersen slope limiting.
 //! - [`healpix`]: High-speed, low-memory HEALPix (`H<N>`/`HN<N>`) bilinear & nearest horizontal interpolation.
 //! - [`spatial`]: Flat leaf-bucketed 3D unit-sphere KD-tree ([`SphereKdTree`]) and `eckit`/`MIR` spherical distance conversions.
 //! - [`knn`]: Authentic ECMWF `MIR 1.30.2` `KNearest`, coastal LSM weighting, and `Restructure`.
@@ -15,6 +16,7 @@
 //! - [`fe`]: Authentic ECMWF `MIR 1.30.2` `FiniteElement` unstructured triangle/quad & curvilinear `ORCA` regridding.
 
 pub mod conservative;
+pub mod conservative_2nd;
 pub mod fe;
 pub mod healpix;
 pub mod kernels;
@@ -36,6 +38,12 @@ pub use conservative::{
     apply_conservative_batch, apply_conservative_batch_with_mode, apply_conservative_single,
     apply_conservative_single_with_mode, clear_conservative_caches, global_conservative_cache,
     grid_cell_areas, ConservativeGrid, ConservativePlan, ConservativePlanCache, MIR_351_TOL_RAD,
+};
+pub use conservative_2nd::{
+    apply_conservative_2nd_batch_with_mode, apply_conservative_2nd_single_with_mode,
+    apply_mass_weighted_conservative_batch, clear_conservative_2nd_caches,
+    global_conservative_2nd_cache, Conservative2ndPlan, Conservative2ndPlanCache,
+    MassWeightDpInput, SlopeLimiter,
 };
 pub use fe::{
     apply_fe_batch, apply_fe_single, calculate_cell_longest_diagonal, clear_fe_caches,

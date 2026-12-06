@@ -76,6 +76,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "lam_vordiv_to_uv": (".spectral", "lam_vordiv_to_uv"),
     "lambert_conformal_grid": (".grids", "lambert_conformal_grid"),
     "level_specific_spectral_filter": (".filters", "level_specific_spectral_filter"),
+    "mass_weighted_conservative_interpolate": (
+        ".interpolation.conservative",
+        "mass_weighted_conservative_interpolate",
+    ),
     "mercator_grid": (".grids", "mercator_grid"),
     "modify_precipitation_field": (".surface", "modify_precipitation_field"),
     "parse_healpix_grid": (".grids", "parse_healpix_grid"),

@@ -4694,3 +4694,345 @@ fn test_masked_horizontal_all_missing_value_modes() {
     .unwrap();
     assert!(out_all_ok[0].is_finite());
 }
+
+#[test]
+fn test_conservative_2nd_all_engines_conservation_accuracy_and_positivity() {
+    use crate::{
+        apply_conservative_2nd_batch_with_mode, apply_conservative_2nd_single_with_mode,
+        global_conservative_2nd_cache, Conservative2ndPlan, SlopeLimiter,
+    };
+
+    let _cache_guard = lock_global_cache_shared();
+
+    let make_gauss_ring = |nlat: usize| -> (ConservativeGrid, Vec<(f64, f64)>) {
+        let lats = nonuniform_desc_lats_rad(nlat);
+        let nloen = vec![2 * nlat; nlat];
+        let mut pts = Vec::with_capacity(nlat * 2 * nlat);
+        for &lat in &lats {
+            for c in 0..2 * nlat {
+                let lon = (c as f64) * (2.0 * PI / ((2 * nlat) as f64));
+                pts.push((lat, lon));
+            }
+        }
+        (
+            ConservativeGrid::GaussianRings {
+                lats_rad: lats,
+                nloen,
+                lon0_rad: 0.0,
+                lat_bounds_rad: None,
+            },
+            pts,
+        )
+    };
+
+    let make_reduced_ring = |n: usize| -> (ConservativeGrid, Vec<(f64, f64)>) {
+        let spec = GaussianGridSpec::octahedral(n).unwrap();
+        let lats = nonuniform_desc_lats_rad(spec.nlat);
+        let mut pts = Vec::with_capacity(spec.npoints);
+        for (r, &nc) in spec.nloen.iter().enumerate() {
+            let lat = lats[r];
+            for c in 0..nc {
+                let lon = (c as f64) * (2.0 * PI / (nc as f64));
+                pts.push((lat, lon));
+            }
+        }
+        (
+            ConservativeGrid::GaussianRings {
+                lats_rad: lats,
+                nloen: spec.nloen,
+                lon0_rad: 0.0,
+                lat_bounds_rad: None,
+            },
+            pts,
+        )
+    };
+
+    let make_ll = |nlat: usize, nlon: usize| -> (ConservativeGrid, Vec<(f64, f64)>) {
+        let dlat = PI / (nlat as f64);
+        let lats: Vec<f64> = (0..nlat)
+            .map(|r| 0.5 * PI - (r as f64 + 0.5) * dlat)
+            .collect();
+        let dlon = 2.0 * PI / (nlon as f64);
+        let lons: Vec<f64> = (0..nlon).map(|c| (c as f64 + 0.5) * dlon).collect();
+        let mut pts = Vec::with_capacity(nlat * nlon);
+        for &lat in &lats {
+            for &lon in &lons {
+                pts.push((lat, lon));
+            }
+        }
+        (
+            ConservativeGrid::RegularLatLon {
+                lats_rad: lats,
+                lons_rad: lons,
+                lat_bounds_rad: None,
+                lon_bounds_rad: None,
+            },
+            pts,
+        )
+    };
+
+    let make_hp = |nside: usize, order: HealpixOrder| -> (ConservativeGrid, Vec<(f64, f64)>) {
+        let hp = HealpixGridSpec::new(nside, order).unwrap();
+        let pts: Vec<(f64, f64)> = (0..hp.npoints)
+            .map(|p| {
+                let rpix = match order {
+                    HealpixOrder::Ring => p,
+                    HealpixOrder::Nested => hp.nest_to_ring(p),
+                };
+                let (_, _, lat, lon) = hp.ring_pix_coords(rpix);
+                (lat, lon)
+            })
+            .collect();
+        (ConservativeGrid::Healpix(hp), pts)
+    };
+
+    let (g_f16, pts_f16) = make_gauss_ring(32);
+    let (g_o16, pts_o16) = make_reduced_ring(16);
+    let (g_ll, pts_ll) = make_ll(24, 48);
+    let (g_ll_asc, _) = {
+        let lats: Vec<f64> = (0..24)
+            .map(|r| -0.5 * PI + (r as f64 + 0.5) * (PI / 24.0))
+            .collect();
+        let lons: Vec<f64> = (0..48)
+            .rev()
+            .map(|c| (c as f64 + 0.5) * (2.0 * PI / 48.0))
+            .collect();
+        (
+            ConservativeGrid::RegularLatLon {
+                lats_rad: lats,
+                lons_rad: lons,
+                lat_bounds_rad: None,
+                lon_bounds_rad: None,
+            },
+            (),
+        )
+    };
+    let (g_h8, pts_h8) = make_hp(8, HealpixOrder::Ring);
+    let (g_hn16, _) = make_hp(16, HealpixOrder::Nested);
+    let (g_h6, _) = make_hp(6, HealpixOrder::Ring);
+
+    let smooth_field = |pts: &[(f64, f64)]| -> Vec<f64> {
+        pts.iter()
+            .map(|&(lat, lon)| {
+                2.5 + lat.cos() * (lon.cos() + 0.5 * (2.0 * lon).sin())
+                    + 0.4 * (2.0 * lat).sin()
+                    + 0.3 * lat.cos() * lat.cos() * (3.0 * lon).cos()
+            })
+            .collect()
+    };
+
+    type PairCase<'a> = (
+        &'a str,
+        &'a ConservativeGrid,
+        &'a [(f64, f64)],
+        &'a ConservativeGrid,
+    );
+    let pairs: Vec<PairCase<'_>> = vec![
+        ("separable_rings", &g_o16, &pts_o16, &g_ll),
+        ("separable_rings", &g_f16, &pts_f16, &g_ll_asc),
+        ("separable_rings", &g_ll, &pts_ll, &g_o16),
+        ("healpix_quadtree", &g_h8, &pts_h8, &g_hn16),
+        ("sparse_csr", &g_h8, &pts_h8, &g_ll),
+        ("sparse_csr", &g_o16, &pts_o16, &g_hn16),
+        ("sparse_csr", &g_h8, &pts_h8, &g_h6),
+    ];
+
+    for (pair_idx, (expected_engine, src_g, src_pts, tgt_g)) in pairs.iter().enumerate() {
+        let src_g = *src_g;
+        let tgt_g = *tgt_g;
+        let plan = Conservative2ndPlan::build(src_g, tgt_g).unwrap();
+        assert_eq!(plan.engine_name(), *expected_engine);
+
+        let a_src = grid_cell_areas(src_g).unwrap();
+        let a_tgt = grid_cell_areas(tgt_g).unwrap();
+
+        // Constant field reproduction
+        let c_val = 4.375_f64;
+        let f_const = vec![c_val; src_g.npoints()];
+        for limiter in [SlopeLimiter::BarthJespersen, SlopeLimiter::None] {
+            let out_c = apply_conservative_2nd_single_with_mode(
+                &f_const,
+                src_g,
+                tgt_g,
+                None,
+                limiter,
+                MissingValueMode::Renormalize,
+            )
+            .unwrap();
+            for &v in &out_c {
+                assert!(
+                    (v - c_val).abs() < 1.0e-13,
+                    "const mismatch on {expected_engine} ({limiter:?}): {v}"
+                );
+            }
+        }
+
+        // Smooth field global integral conservation (< 1e-13) with AND without limiter
+        let f_sm = smooth_field(src_pts);
+        let src_int: f64 = f_sm.iter().zip(&a_src).map(|(v, a)| v * a).sum();
+        for limiter in [SlopeLimiter::BarthJespersen, SlopeLimiter::None] {
+            let out = apply_conservative_2nd_single_with_mode(
+                &f_sm,
+                src_g,
+                tgt_g,
+                None,
+                limiter,
+                MissingValueMode::Renormalize,
+            )
+            .unwrap();
+            let tgt_int: f64 = out.iter().zip(&a_tgt).map(|(v, a)| v * a).sum();
+            let rel_err = (tgt_int - src_int).abs() / src_int.abs();
+            assert!(
+                rel_err < 1.0e-13,
+                "conservation leak on pair #{pair_idx} {expected_engine} ({limiter:?}): rel_err={rel_err}"
+            );
+        }
+
+        // Positivity & no-new-extrema under BarthJespersen on steep non-negative field
+        let f_pos: Vec<f64> = src_pts
+            .iter()
+            .map(|&(lat, lon)| {
+                let d = (lat - 0.3).hypot(lon - 1.0);
+                if d < 0.6 {
+                    ((0.6 - d) / 0.6).powi(2) * 10.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let pos_min = f_pos.iter().copied().fold(f64::INFINITY, f64::min);
+        let pos_max = f_pos.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let out_pos = apply_conservative_2nd_single_with_mode(
+            &f_pos,
+            src_g,
+            tgt_g,
+            None,
+            SlopeLimiter::BarthJespersen,
+            MissingValueMode::Renormalize,
+        )
+        .unwrap();
+        let out_pos_1 = apply_conservative_single(&f_pos, src_g, tgt_g, None).unwrap();
+        let tgt_pos_1: f64 = out_pos_1.iter().zip(&a_tgt).map(|(v, a)| v * a).sum();
+        let tgt_pos_int: f64 = out_pos.iter().zip(&a_tgt).map(|(v, a)| v * a).sum();
+        let src_pos_int: f64 = f_pos.iter().zip(&a_src).map(|(v, a)| v * a).sum();
+        let pos_rel = (tgt_pos_int - src_pos_int).abs() / src_pos_int.abs();
+        let pos_rel_1 = (tgt_pos_1 - src_pos_int).abs() / src_pos_int.abs();
+        assert!(
+            pos_rel < 1.0e-13,
+            "positivity field conservation leak on pair #{pair_idx} {expected_engine}: rel={pos_rel}, rel_1st={pos_rel_1}, src_int={src_pos_int}, tgt_int={tgt_pos_int}"
+        );
+        for &v in &out_pos {
+            assert!(
+                v >= pos_min - 1.0e-14 && v <= pos_max + 1.0e-14,
+                "BarthJespersen overshoot on {expected_engine}: v={v} not in [{pos_min}, {pos_max}]"
+            );
+        }
+    }
+
+    // Batch f32 + MissingValueMode check
+    let batch_f32: Vec<f32> = pts_o16
+        .iter()
+        .chain(pts_o16.iter())
+        .map(|&(lat, lon)| (2.0 + lat.cos() * lon.cos()) as f32)
+        .collect();
+    let mut batch_nan = batch_f32.clone();
+    batch_nan[0] = f32::NAN;
+    let out_b = apply_conservative_2nd_batch_with_mode(
+        &batch_nan,
+        2,
+        &g_o16,
+        &g_ll,
+        None,
+        SlopeLimiter::BarthJespersen,
+        MissingValueMode::MissingIfAny,
+    )
+    .unwrap();
+    assert_eq!(out_b.len(), 2 * g_ll.npoints());
+    assert!(out_b[..g_ll.npoints()].iter().any(|v| v.is_nan()));
+    assert!(out_b[g_ll.npoints()..].iter().all(|v| v.is_finite()));
+    assert!(!global_conservative_2nd_cache().is_empty());
+}
+
+#[test]
+fn test_conservative_2nd_second_order_convergence_on_spherical_harmonic() {
+    use crate::{apply_conservative_2nd_single_with_mode, SlopeLimiter};
+
+    let _cache_guard = lock_global_cache_shared();
+
+    let (tgt_g, tgt_pts) = {
+        let dlat = PI / 72.0;
+        let lats: Vec<f64> = (0..72)
+            .map(|r| 0.5 * PI - (r as f64 + 0.5) * dlat)
+            .collect();
+        let dlon = 2.0 * PI / 144.0;
+        let lons: Vec<f64> = (0..144).map(|c| (c as f64 + 0.5) * dlon).collect();
+        let mut pts = Vec::with_capacity(72 * 144);
+        for &lat in &lats {
+            for &lon in &lons {
+                pts.push((lat, lon));
+            }
+        }
+        (
+            ConservativeGrid::RegularLatLon {
+                lats_rad: lats,
+                lons_rad: lons,
+                lat_bounds_rad: None,
+                lon_bounds_rad: None,
+            },
+            pts,
+        )
+    };
+    let field_fn = |lat: f64, lon: f64| -> f64 {
+        lat.cos().powi(2) * (2.0 * lon).cos() + 0.7 * lat.sin() * lat.cos() * lon.sin() + 1.5
+    };
+    let truth: Vec<f64> = tgt_pts.iter().map(|&(la, lo)| field_fn(la, lo)).collect();
+
+    let mut errs_1st = Vec::new();
+    let mut errs_2nd = Vec::new();
+    for n in [16_usize, 32, 64] {
+        let nlat = n;
+        let nlon = 2 * n;
+        let dlat = PI / (nlat as f64);
+        let lats: Vec<f64> = (0..nlat)
+            .map(|r| 0.5 * PI - (r as f64 + 0.5) * dlat)
+            .collect();
+        let dlon = 2.0 * PI / (nlon as f64);
+        let lons: Vec<f64> = (0..nlon).map(|c| (c as f64 + 0.5) * dlon).collect();
+        let mut src_vals = Vec::with_capacity(nlat * nlon);
+        for &lat in &lats {
+            for &lon in &lons {
+                src_vals.push(field_fn(lat, lon));
+            }
+        }
+        let src_g = ConservativeGrid::RegularLatLon {
+            lats_rad: lats,
+            lons_rad: lons,
+            lat_bounds_rad: None,
+            lon_bounds_rad: None,
+        };
+        let o1 = apply_conservative_single(&src_vals, &src_g, &tgt_g, None).unwrap();
+        let o2 = apply_conservative_2nd_single_with_mode(
+            &src_vals,
+            &src_g,
+            &tgt_g,
+            None,
+            SlopeLimiter::BarthJespersen,
+            MissingValueMode::Renormalize,
+        )
+        .unwrap();
+        let rmse = |v: &[f64]| -> f64 {
+            let s: f64 = v.iter().zip(&truth).map(|(a, b)| (a - b).powi(2)).sum();
+            (s / (v.len() as f64)).sqrt()
+        };
+        errs_1st.push(rmse(&o1));
+        errs_2nd.push(rmse(&o2));
+    }
+
+    let order_1st = (errs_1st[0] / errs_1st[1]).log2();
+    let order_2nd = (errs_2nd[0] / errs_2nd[1]).log2();
+    assert!(
+        order_2nd > 1.75 && order_2nd > order_1st + 0.4,
+        "expected ~O(h^2) >> ~O(h^1): order_1st={order_1st:.2}, order_2nd={order_2nd:.2}, errs_1st={errs_1st:?}, errs_2nd={errs_2nd:?}"
+    );
+    assert!(errs_2nd[2] < errs_1st[2] * 0.25);
+}

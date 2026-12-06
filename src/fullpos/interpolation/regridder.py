@@ -374,6 +374,8 @@ def _normalize_method(method: str) -> str:
     normalized = str(method).strip().lower().replace("-", "_")
     if normalized == "spectral":
         return "linear"
+    if normalized in {"conservative2nd", "gridbox_2nd", "area_weighted_2nd"}:
+        return "conservative_2nd"
     return normalized
 
 

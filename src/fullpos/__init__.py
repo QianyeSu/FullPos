@@ -108,6 +108,10 @@ _OBJECT_EXPORTS = {
     "load_spectral_filter": ("fullpos.filters", "load_spectral_filter"),
     "low_pass_filter_profile": ("fullpos.filters", "low_pass_filter_profile"),
     "masked_surface_interpolate": ("fullpos.masks", "masked_surface_interpolate"),
+    "mass_weighted_conservative_interpolate": (
+        "fullpos.interpolation",
+        "mass_weighted_conservative_interpolate",
+    ),
     "mercator_grid": ("fullpos.grids", "mercator_grid"),
     "modify_precipitation_field": ("fullpos.surface", "modify_precipitation_field"),
     "nabla_curl": ("fullpos.operators", "nabla_curl"),

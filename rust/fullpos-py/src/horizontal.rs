@@ -15,9 +15,12 @@ use fullpos_core::{
     healpix_reorder_batch as rs_healpix_reorder_batch, FullposError, HealpixGridSpec, HealpixOrder,
 };
 use fullpos_horizontal::{
+    apply_conservative_2nd_batch_with_mode as rs_apply_conservative_2nd_batch_with_mode,
+    apply_conservative_2nd_single_with_mode as rs_apply_conservative_2nd_single_with_mode,
     apply_conservative_batch_with_mode as rs_apply_conservative_batch_with_mode,
     apply_conservative_single_with_mode as rs_apply_conservative_single_with_mode,
     apply_knn_batch as rs_apply_knn_batch, apply_knn_single as rs_apply_knn_single,
+    apply_mass_weighted_conservative_batch as rs_apply_mass_weighted_conservative_batch,
     apply_restructure_batch as rs_apply_restructure_batch,
     apply_restructure_single as rs_apply_restructure_single,
     apply_voronoi_batch_with_mode as rs_apply_voronoi_batch_with_mode,
@@ -47,9 +50,10 @@ use fullpos_horizontal::{
     AchmtOptions, ClipFieldOptions, ConservativeGrid, DistanceWeighting, FeMesh, FeOptions, FePlan,
     FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs,
     HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, KnnPick, LsmWeightConfig,
-    MaskedApplyOptions, MissingValueMode, MonotonicMode, OrographyCorrectionOptions,
-    PhysicalFieldKind, PolarMode, ProjectionSpec, SourceRowGrid, VoronoiConfig, VoronoiStat,
-    DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT, DEFAULT_MAX_CACHED_FE_PLANS,
+    MaskedApplyOptions, MassWeightDpInput, MissingValueMode, MonotonicMode,
+    OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SlopeLimiter,
+    SourceRowGrid, VoronoiConfig, VoronoiStat, DEFAULT_CLIMATE_FILTER_DELTA_M,
+    DEFAULT_LSM_WEIGHT_ADJUSTMENT, DEFAULT_MAX_CACHED_FE_PLANS,
 };
 use numpy::ndarray::{Array2, ArrayD, IxDyn, ShapeBuilder};
 use numpy::{
@@ -3011,6 +3015,344 @@ fn apply_conservative_batch<'py>(
     }
 }
 
+fn apply_conservative_2nd_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src: &ConservativeGrid,
+    tgt: &ConservativeGrid,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    limiter: SlopeLimiter,
+    missing_mode: MissingValueMode,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let val_s = val_b.as_slice();
+    let n_src = src.npoints();
+    let n_tgt = tgt.npoints();
+
+    match *shape.as_slice() {
+        [np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match source grid npoints {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    rs_apply_conservative_2nd_single_with_mode(
+                        val_s,
+                        src,
+                        tgt,
+                        mask_s,
+                        limiter,
+                        missing_mode,
+                    )
+                })
+                .map_err(error_to_py)?;
+            Ok(into_pyarray1(py, out))
+        }
+        [nf, np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match source grid npoints {n_src}"
+                )));
+            }
+            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
+            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+            let out = py
+                .detach(|| {
+                    rs_apply_conservative_2nd_batch_with_mode(
+                        val_s,
+                        nf,
+                        src,
+                        tgt,
+                        mask_s,
+                        limiter,
+                        missing_mode,
+                    )
+                })
+                .map_err(error_to_py)?;
+            into_c_pyarray2(py, out, nf, n_tgt)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "apply_conservative_2nd_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
+        ))),
+    }
+}
+
+/// Second-order monotone area-weighted conservative regridding with optional slope limiter.
+#[pyfunction]
+#[pyo3(signature = (values, source_grid, target_grid, *, limiter="barth_jespersen", src_mask=None, missing_mode="renormalize"))]
+fn apply_conservative_2nd_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_grid: &Bound<'py, PyAny>,
+    target_grid: &Bound<'py, PyAny>,
+    limiter: &str,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let lim_enum = SlopeLimiter::parse(limiter).map_err(error_to_py)?;
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
+    let src = parse_conservative_grid(py, source_grid)?;
+    let tgt = parse_conservative_grid(py, target_grid)?;
+
+    if is_f32_nd(values) {
+        apply_conservative_2nd_typed::<f32>(
+            py, values, &src, &tgt, src_mask, lim_enum, miss_enum, "float32",
+        )
+    } else {
+        apply_conservative_2nd_typed::<f64>(
+            py, values, &src, &tgt, src_mask, lim_enum, miss_enum, "float64",
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_mass_weighted_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    src: &ConservativeGrid,
+    tgt: &ConservativeGrid,
+    dp: Option<&Bound<'py, PyAny>>,
+    sp: Option<&Bound<'py, PyAny>>,
+    da: Option<&Bound<'py, PyAny>>,
+    db: Option<&Bound<'py, PyAny>>,
+    nlev: usize,
+    inner_stride: usize,
+    order: u8,
+    limiter: SlopeLimiter,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: MissingValueMode,
+    empty_error: bool,
+    empty_fill: f64,
+    return_dp: bool,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let shape = val_b.shape().to_vec();
+    let n_src = src.npoints();
+    let n_tgt = tgt.npoints();
+    let (is_1d, nfields) = match *shape.as_slice() {
+        [np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match source grid npoints {n_src}"
+                )));
+            }
+            (true, 1_usize)
+        }
+        [nf, np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match source grid npoints {n_src}"
+                )));
+            }
+            (false, nf)
+        }
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "conservative_mass_weighted_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
+            )));
+        }
+    };
+    let mask_b = if is_1d {
+        borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?
+    } else {
+        borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?
+    };
+    let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+    let val_s = val_b.as_slice();
+
+    let (q_out, dp_out) = if let Some(dp_obj) = dp {
+        let dp_b = borrow_nd_c::<T>(py, dp_obj, dtype_name)?;
+        let dp_shape = dp_b.shape().to_vec();
+        let shared = match *dp_shape.as_slice() {
+            [np] if np == n_src => true,
+            [nf, np] if !is_1d && nf == nfields && np == n_src => false,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "dp shape {dp_shape:?} does not match values shape {shape:?}"
+                )));
+            }
+        };
+        let dp_in = MassWeightDpInput::Explicit {
+            dp: dp_b.as_slice(),
+            shared,
+        };
+        py.detach(|| {
+            rs_apply_mass_weighted_conservative_batch(
+                val_s,
+                dp_in,
+                nfields,
+                src,
+                tgt,
+                order,
+                limiter,
+                mask_s,
+                missing_mode,
+                empty_error,
+                empty_fill,
+                return_dp,
+            )
+        })
+        .map_err(error_to_py)?
+    } else if let (Some(sp_obj), Some(da_obj), Some(db_obj)) = (sp, da, db) {
+        let sp_b = borrow_nd_c::<T>(py, sp_obj, dtype_name)?;
+        let sp_shape = sp_b.shape().to_vec();
+        let n_sp_fields = match *sp_shape.as_slice() {
+            [np] if np == n_src => 1_usize,
+            [ns, np] if np == n_src && ns > 0 => ns,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "sp shape {sp_shape:?} is incompatible with source npoints {n_src}"
+                )));
+            }
+        };
+        let da_b = borrow_1d::<f64>(py, da_obj, "float64")?;
+        let db_b = borrow_1d::<f64>(py, db_obj, "float64")?;
+        let dp_in = MassWeightDpInput::HybridSp {
+            sp: sp_b.as_slice(),
+            n_sp_fields,
+            da: da_b.as_slice(),
+            db: db_b.as_slice(),
+            nlev,
+            inner_stride,
+        };
+        py.detach(|| {
+            rs_apply_mass_weighted_conservative_batch(
+                val_s,
+                dp_in,
+                nfields,
+                src,
+                tgt,
+                order,
+                limiter,
+                mask_s,
+                missing_mode,
+                empty_error,
+                empty_fill,
+                return_dp,
+            )
+        })
+        .map_err(error_to_py)?
+    } else {
+        return Err(PyValueError::new_err(
+            "conservative_mass_weighted_batch requires either dp or (sp, da, db)",
+        ));
+    };
+
+    let q_py = if is_1d {
+        into_pyarray1(py, q_out)
+    } else {
+        into_c_pyarray2(py, q_out, nfields, n_tgt)?
+    };
+    if let Some(dp_vec) = dp_out {
+        let dp_py = if is_1d {
+            into_pyarray1(py, dp_vec)
+        } else {
+            into_c_pyarray2(py, dp_vec, nfields, n_tgt)?
+        };
+        Ok(pyo3::types::PyTuple::new(py, [q_py, dp_py])?.into_any())
+    } else {
+        Ok(q_py)
+    }
+}
+
+/// Fused mass-weighted conservative remapping of `values` over layer thickness `dp`.
+#[pyfunction]
+#[pyo3(signature = (
+    values,
+    source_grid,
+    target_grid,
+    *,
+    dp=None,
+    sp=None,
+    da=None,
+    db=None,
+    nlev=1,
+    inner_stride=1,
+    order=1,
+    limiter="barth_jespersen",
+    src_mask=None,
+    missing_mode="renormalize",
+    empty_error=false,
+    empty_fill=f64::NAN,
+    return_dp=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn conservative_mass_weighted_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_grid: &Bound<'py, PyAny>,
+    target_grid: &Bound<'py, PyAny>,
+    dp: Option<&Bound<'py, PyAny>>,
+    sp: Option<&Bound<'py, PyAny>>,
+    da: Option<&Bound<'py, PyAny>>,
+    db: Option<&Bound<'py, PyAny>>,
+    nlev: usize,
+    inner_stride: usize,
+    order: u8,
+    limiter: &str,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: &str,
+    empty_error: bool,
+    empty_fill: f64,
+    return_dp: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let lim_enum = SlopeLimiter::parse(limiter).map_err(error_to_py)?;
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
+    let src = parse_conservative_grid(py, source_grid)?;
+    let tgt = parse_conservative_grid(py, target_grid)?;
+
+    if is_f32_nd(values) {
+        apply_mass_weighted_typed::<f32>(
+            py,
+            values,
+            &src,
+            &tgt,
+            dp,
+            sp,
+            da,
+            db,
+            nlev,
+            inner_stride,
+            order,
+            lim_enum,
+            src_mask,
+            miss_enum,
+            empty_error,
+            empty_fill,
+            return_dp,
+            "float32",
+        )
+    } else {
+        apply_mass_weighted_typed::<f64>(
+            py,
+            values,
+            &src,
+            &tgt,
+            dp,
+            sp,
+            da,
+            db,
+            nlev,
+            inner_stride,
+            order,
+            lim_enum,
+            src_mask,
+            miss_enum,
+            empty_error,
+            empty_fill,
+            return_dp,
+            "float64",
+        )
+    }
+}
+
 /// Return validated HEALPix grid metadata (`nside`, `order`, `nrings`, `npoints`, `pixel_area_sr`,
 /// `ring_nlons`, `ring_latitudes_deg`, `canonical_name`).
 #[pyfunction]
@@ -5486,6 +5828,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(modify_precipitation_field, m)?)?;
     m.add_function(wrap_pyfunction!(grid_cell_areas, m)?)?;
     m.add_function(wrap_pyfunction!(apply_conservative_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_conservative_2nd_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(conservative_mass_weighted_batch, m)?)?;
     m.add_function(wrap_pyfunction!(healpix_grid_info, m)?)?;
     m.add_function(wrap_pyfunction!(healpix_pixel_latlon_rad, m)?)?;
     m.add_function(wrap_pyfunction!(healpix_reorder_batch, m)?)?;
