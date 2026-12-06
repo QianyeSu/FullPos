@@ -202,3 +202,61 @@ extension builders prior to 2D Bi-Fourier spectral transforms
    smooth_ci = lam.filter_ci(field_ci, kind="gaussian", cutoff=0.75)
    df_dx, df_dy = lam.derivatives_ci(field_ci)
    vor_ci, div_ci = lam.vordiv_ci(u_ci, v_ci)
+
+Tilted & Stretched Schmidt Spherical Harmonic Transforms (``RSTRET`` / ARPEGE)
+------------------------------------------------------------------------------
+
+``fullpos.schmidt`` implements full variable-resolution ARPEGE / OpenIFS Schmidt
+conformal geometry with arbitrary stretching factor ``rstret >= 1.0`` and
+tilted stretching pole ``(lon_p, lat_p)`` (matching ``RLOCEN`` / ``RMUCEN``,
+where the standard unstretched/untilted global sphere is ``rstret=1.0, lon_p=0.0,
+lat_p=90.0``):
+
+* **``schmidt_coordinates``**: exact forward/inverse mapping between
+  computational Gaussian coordinates ``(lon', lat')`` and geographic
+  ``(lon, lat)``, together with the conformal Jacobian map factor ``M`` and
+  local wind compass rotation ``(cos_alpha, sin_alpha)``.
+* **``schmidt_map_factor``**: conformal map factor ``M`` on computational
+  Gaussian grids (reducing identically to ``stretched_map_factor`` when
+  ``lat_p=90.0``) or at arbitrary geographic/computational coordinates.
+* **``schmidt_rotate_winds``**: unitary compass rotation between geographic
+  ``(u, v)`` and computational ``(u', v')`` winds (with optional ``M``
+  reduced-wind scaling).
+* **``schmidt_spectral_fit`` & ``schmidt_spectral_synthesis``**: spherical
+  harmonic transforms on tilted/stretched Gaussian grids (zero-overhead fast
+  path when ``rstret=1.0, lat_p=90.0``) with optional ``M^p`` weighting and
+  2D/1D geographic ``latitude``/``longitude`` coordinates on ``xarray`` outputs.
+* **``schmidt_spectral_regrid`` & ``schmidt_spectral_regrid_vector``**: scalar
+  and vector wind spectral regridding across arbitrary ``(grid, rstret, lon_p,
+  lat_p)`` pairs using exact ``SO(3)`` Risbo Wigner-``D`` spectral rotation,
+  1D ring Legendre + ``FTINV``, and blocked 3-term Legendre evaluation with
+  exact ``m = 1`` polar limits.
+
+.. code-block:: python
+
+   from fullpos import (
+       schmidt_coordinates,
+       schmidt_spectral_regrid,
+       schmidt_spectral_regrid_vector,
+   )
+
+   # Regrid from global F160 to a European focus ARPEGE grid (c = 2.4, pole = 2E, 46N)
+   da_eu = schmidt_spectral_regrid(
+       da_global,
+       source_grid="F160",
+       target_grid="F160",
+       tgt_rstret=2.4,
+       tgt_lon_p=2.0,
+       tgt_lat_p=46.0,
+   )
+
+   # Vector wind regridding preserving vorticity and divergence near the focus pole
+   u_eu, v_eu = schmidt_spectral_regrid_vector(
+       u_global,
+       v_global,
+       source_grid="F160",
+       target_grid="F160",
+       tgt_rstret=2.4,
+       tgt_lon_p=2.0,
+       tgt_lat_p=46.0,
+   )

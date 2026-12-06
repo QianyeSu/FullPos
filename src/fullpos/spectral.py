@@ -2443,6 +2443,13 @@ _LAZY_FILTER_EXPORTS = {
     "lam_crop_ci_domain": (".lam_ezone", "lam_crop_ci_domain"),
     "lam_extend_ezone": (".lam_ezone", "lam_extend_ezone"),
     "lam_next_fft_size": (".lam_ezone", "lam_next_fft_size"),
+    "schmidt_coordinates": (".schmidt", "schmidt_coordinates"),
+    "schmidt_map_factor": (".schmidt", "schmidt_map_factor"),
+    "schmidt_rotate_winds": (".schmidt", "schmidt_rotate_winds"),
+    "schmidt_spectral_fit": (".schmidt", "schmidt_spectral_fit"),
+    "schmidt_spectral_regrid": (".schmidt", "schmidt_spectral_regrid"),
+    "schmidt_spectral_regrid_vector": (".schmidt", "schmidt_spectral_regrid_vector"),
+    "schmidt_spectral_synthesis": (".schmidt", "schmidt_spectral_synthesis"),
 }
 
 
