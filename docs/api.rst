@@ -64,6 +64,12 @@ Common imports:
        diagnose_wind_gust,
        ocean_potential_density,
        ocean_vertical_interpolate,
+       ArakawaCGrid,
+       cgrid_divergence,
+       cgrid_vorticity,
+       cgrid_to_agrid,
+       agrid_to_cgrid,
+       regrid_staggered_vector,
        vertical_conservative_remap,
        vertical_interpolate,
    )
@@ -157,6 +163,12 @@ Ocean Vertical Interpolation & Density
 --------------------------------------
 
 .. automodule:: fullpos.ocean
+   :members:
+
+Arakawa-C Staggered Ocean Grid
+------------------------------
+
+.. automodule:: fullpos.ocean_cgrid
    :members:
 
 GRIB Interoperability

@@ -16,6 +16,7 @@ except PackageNotFoundError:  # pragma: no cover - local source tree fallback
     __version__ = "0.2.1"
 
 _OBJECT_EXPORTS = {
+    "ArakawaCGrid": ("fullpos.ocean_cgrid", "ArakawaCGrid"),
     "CurvilinearGrid": ("fullpos.grids", "CurvilinearGrid"),
     "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "LamSpectralTransform": ("fullpos.spectral", "LamSpectralTransform"),
@@ -25,6 +26,7 @@ _OBJECT_EXPORTS = {
     "SpectralFilter": ("fullpos.filters", "SpectralFilter"),
     "StretchedSpectralFilter": ("fullpos.filters", "StretchedSpectralFilter"),
     "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
+    "agrid_to_cgrid": ("fullpos.ocean_cgrid", "agrid_to_cgrid"),
     "apply_stretched_filter": ("fullpos.filters", "apply_stretched_filter"),
     "average_interpolate": ("fullpos.interpolation", "average_interpolate"),
     "backend_info": ("fullpos.diagnostics", "backend_info"),
@@ -36,6 +38,9 @@ _OBJECT_EXPORTS = {
     "capabilities": ("fullpos.diagnostics", "capabilities"),
     "cesaro_filter_profile": ("fullpos.filters", "cesaro_filter_profile"),
     "cesaro_summation_filter": ("fullpos.filters", "cesaro_summation_filter"),
+    "cgrid_divergence": ("fullpos.ocean_cgrid", "cgrid_divergence"),
+    "cgrid_to_agrid": ("fullpos.ocean_cgrid", "cgrid_to_agrid"),
+    "cgrid_vorticity": ("fullpos.ocean_cgrid", "cgrid_vorticity"),
     "clip_physical_fields": ("fullpos.surface", "clip_physical_fields"),
     "conservative_interpolate": ("fullpos.interpolation", "conservative_interpolate"),
     "correct_surface_orography": ("fullpos.surface", "correct_surface_orography"),
@@ -141,6 +146,7 @@ _OBJECT_EXPORTS = {
     "pressure_pp2dint": ("fullpos.vertical", "pressure_pp2dint"),
     "quadratic12_interpolate": ("fullpos.interpolation", "quadratic12_interpolate"),
     "regrid": ("fullpos.api", "regrid"),
+    "regrid_staggered_vector": ("fullpos.ocean_cgrid", "regrid_staggered_vector"),
     "regrid_values": ("fullpos.api", "regrid_values"),
     "regrid_vector": ("fullpos.interpolation", "regrid_vector"),
     "regular_latlon_grid": ("fullpos.grids", "regular_latlon_grid"),
@@ -197,6 +203,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "masks",
         "metadata",
         "ocean",
+        "ocean_cgrid",
         "operators",
         "regridder",
         "schmidt",

@@ -3092,6 +3092,7 @@ pub fn clear_caches() {
     crate::voronoi::clear_voronoi_caches();
     crate::fe::clear_fe_caches();
     crate::nabla::clear_nabla_caches();
+    crate::ocean_cgrid::clear_cgrid_caches();
 }
 
 /// High-level single-field regular horizontal interpolation (`SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`).

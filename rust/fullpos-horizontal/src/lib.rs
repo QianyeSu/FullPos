@@ -29,6 +29,7 @@ pub mod knn;
 pub mod masked;
 pub mod nabla;
 pub mod nonlinear;
+pub mod ocean_cgrid;
 pub mod physical;
 pub mod plan;
 pub mod projection;
@@ -101,6 +102,11 @@ pub use nabla::{
     clear_nabla_caches, global_nabla_cache, nabla_curl, nabla_divergence, nabla_gradient,
     nabla_laplacian, NablaGrid, NablaOptions, NablaPlan, NablaPlanCache,
     DEFAULT_MAX_CACHED_NABLA_PLANS,
+};
+pub use ocean_cgrid::{
+    agrid_to_cgrid, cgrid_divergence, cgrid_to_agrid, cgrid_vorticity, clear_cgrid_caches,
+    infer_cgrid_geometry, regrid_cgrid_vector, CGridGeometry, CGridRegridMethod, CGridTarget,
+    CGridView, CoastlineMode, CoastlineSlip, E3Slice, NorthFold, StaggerWeighting,
 };
 pub use physical::{
     clip_physical_field, correct_surface_orography, diagnose_surface_achmt, foealfa, fphor12_clip,

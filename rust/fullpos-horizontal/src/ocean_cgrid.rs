@@ -1,0 +1,3940 @@
+//! Pure-Rust Arakawa-C staggered ocean grid operators and flux-conservative vector regridding.
+//!
+//! Designed for NEMO / `ORCA`, `MITgcm`, `MOM6`, and coupled ERA6 ocean-atmosphere grids:
+//! - Automatic 3D spherical great-circle metric (`e1t/e2t/e1u/e2u/e1v/e2v/e1f/e2f`) and
+//!   staggered `U`/`V`/`F` coordinate inference when omitted, plus `tmask`/`umask`/`vmask`/`fmask`
+//!   coastline mask derivation.
+//! - Exact periodic east–west wrapping (`periodic_x`) and tripolar Arctic north-fold seam
+//!   handling (`north_fold = "none" | "T" | "F"`, matching NEMO ORCA T-pivot & F-pivot
+//!   sign-flipping continuity).
+//! - Single-pass Rayon-parallel discrete operators with zero 3D intermediate scratch and
+//!   [`ZeroAllocFloat`] outputs in native `f32`/`f64`:
+//!   - [`cgrid_divergence`]: exact finite-volume `T`-cell divergence with optional `e3u/e3v/e3t`.
+//!   - [`cgrid_vorticity`]: exact `F`-point Kelvin–Stokes relative vorticity with `fmask` &
+//!     `free_slip` / `no_slip` / `masked` coastline boundary options.
+//!   - [`cgrid_to_agrid`] & [`agrid_to_cgrid`]: flux/metric-weighted staggered face-to-center
+//!     and center-to-face vector reconstruction with zero cross-coastline bleeding and optional
+//!     3D spherical rotation between grid-relative and geographic `(u, v)`.
+//! - [`regrid_cgrid_vector`]: coastline-masked wet-only flux conversion -> 3D spherical
+//!   Cartesian vector rotation (`vector.rs`) -> conservative spherical quad-overlap or chosen
+//!   horizontal weight engine with coupled `(u, v)` wet-mask normalization -> geographic A-grid
+//!   or target `ArakawaCGrid` `(U, V)` face projection.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rayon::prelude::*;
+
+use fullpos_core::{fij_corner_to_z_lon, FullposError, FullposFloat, HealpixOrder, Result};
+
+use crate::conservative::{clip_halfplane, ConservativeGrid, Poly2D, RingGridDesc, RingLonSpec};
+use crate::fe::{FeMesh, FeMissingMode, FeOptions, FePlan, FeProjectionFail, FeQuadMode};
+use crate::knn::{KnnPick, KnnPlan};
+use crate::nonlinear::MissingValueMode;
+use crate::plan::{should_parallelize, Fingerprint, MAX_CACHED_PLANS};
+use crate::spatial::{chord2_to_arc_rad, dist2_xyz, latlon_to_unit_xyz, KdScratch, SphereKdTree};
+use crate::vector::{apply_weights_csr_vector, curvilinear_rotation_angles, ZeroAllocFloat};
+use crate::voronoi::{VoronoiConfig, VoronoiPlan};
+use crate::weights::CsrWeights;
+
+const PI: f64 = core::f64::consts::PI;
+const TWO_PI: f64 = 2.0 * PI;
+const CGRID_STRIP_FRAMES: usize = 4;
+const CGRID_TILE_PTS: usize = 2_048;
+
+// ---------------------------------------------------------------------------
+// Public configuration enums & grid geometry structs
+// ---------------------------------------------------------------------------
+
+/// Tripolar Arctic north-fold pivot convention (NEMO `ORCA` `jperio` / `c_NFtype`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NorthFold {
+    /// Open or non-tripolar northern boundary.
+    #[default]
+    None,
+    /// T-pivot north fold: fold line passes through `T(ny-1, *)` and `U(ny-1, *)`.
+    TPivot,
+    /// F-pivot north fold: fold line passes through `V(ny-1, *)` and `F(ny-1, *)`.
+    FPivot,
+}
+
+impl NorthFold {
+    /// Parse a north-fold identifier (`"none"`, `"T"`, `"F"`).
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "none" | "off" | "false" | "" => Ok(Self::None),
+            "t" | "t_pivot" | "tpivot" => Ok(Self::TPivot),
+            "f" | "f_pivot" | "fpivot" => Ok(Self::FPivot),
+            other => Err(FullposError::InvalidArgument(format!(
+                "unknown north_fold {other:?}; expected 'none', 'T', or 'F'"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::TPivot => 1,
+            Self::FPivot => 2,
+        }
+    }
+}
+
+/// Lateral coastline boundary treatment for [`cgrid_vorticity`] on `F`-points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CoastlineSlip {
+    /// Tangential shear vanishes on coastal `F`-points (`!fmask` with >= 1 wet face -> `0.0`).
+    #[default]
+    FreeSlip,
+    /// Zero tangential velocity on dry faces (`!fmask` with >= 1 wet face evaluates Kelvin–Stokes).
+    NoSlip,
+    /// Mask every `!fmask` `F`-point directly to `NaN`.
+    Masked,
+}
+
+impl CoastlineSlip {
+    /// Parse a coastline slip option (`"free_slip"`, `"no_slip"`, `"masked"`).
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "free_slip" | "freeslip" | "free" => Ok(Self::FreeSlip),
+            "no_slip" | "noslip" | "none" => Ok(Self::NoSlip),
+            "masked" | "mask" | "nan" => Ok(Self::Masked),
+            other => Err(FullposError::InvalidArgument(format!(
+                "unknown coastline slip option {other:?}; expected 'free_slip', 'no_slip', or 'masked'"
+            ))),
+        }
+    }
+}
+
+/// Face-to-center / center-to-face reconstruction weighting scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StaggerWeighting {
+    /// Flux/cross-section weighted (`e2u` / `e1v`, optionally `* e3u` / `e3v`).
+    #[default]
+    Flux,
+    /// Face area / cell area weighted (`e1u * e2u`, `e1v * e2v`, or `e1t * e2t`).
+    Metric,
+    /// Cell area weighted (`e1t * e2t`) for center-to-face averaging.
+    Area,
+    /// Unweighted arithmetic mean (`0.5`).
+    Arithmetic,
+}
+
+impl StaggerWeighting {
+    /// Parse a stagger weighting scheme (`"flux"`, `"metric"`, `"area"`, `"arithmetic"`).
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "flux" | "transport" => Ok(Self::Flux),
+            "metric" => Ok(Self::Metric),
+            "area" => Ok(Self::Area),
+            "arithmetic" | "mean" | "uniform" => Ok(Self::Arithmetic),
+            other => Err(FullposError::InvalidArgument(format!(
+                "unknown stagger weighting {other:?}; expected 'flux', 'metric', 'area', or 'arithmetic'"
+            ))),
+        }
+    }
+}
+
+/// Coastline normal-velocity boundary policy in [`cgrid_to_agrid`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CoastlineMode {
+    /// Impermeable coastline (`u_dry = 0.0`, keeping the full metric denominator).
+    #[default]
+    ZeroFlux,
+    /// Renormalize over wet adjacent faces only (constant-preserving near coastlines).
+    WetOnly,
+}
+
+impl CoastlineMode {
+    /// Parse a coastline mode (`"zero_flux"` or `"wet_only"`).
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "zero_flux" | "zero_wall" | "impermeable" => Ok(Self::ZeroFlux),
+            "wet_only" | "renormalize" => Ok(Self::WetOnly),
+            other => Err(FullposError::InvalidArgument(format!(
+                "unknown coastline_mode {other:?}; expected 'zero_flux' or 'wet_only'"
+            ))),
+        }
+    }
+}
+
+/// Spatial regridding weight engine for [`regrid_cgrid_vector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CGridRegridMethod {
+    /// Area-weighted spherical quad-overlap conservative regridding.
+    #[default]
+    Conservative,
+    /// Isoparametric 2D curvilinear finite-element (`FE` / bilinear) interpolation.
+    Fe,
+    /// Nearest wet/grid neighbor interpolation.
+    Nearest,
+    /// Inverse-distance weighted `k`-nearest neighbor interpolation (`k=4`).
+    Knn,
+    /// Spherical Voronoi dual-cell area/mean regridding.
+    Voronoi,
+}
+
+impl CGridRegridMethod {
+    /// Parse a staggered regridding method name.
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "conservative" | "area_weighted" | "gridbox" => Ok(Self::Conservative),
+            "fe" | "finite_element" | "bilinear" | "linear" => Ok(Self::Fe),
+            "nearest" | "nearest_neighbour" | "nearest_neighbor" | "nn" => Ok(Self::Nearest),
+            "knn" | "k_nearest" | "knearest" => Ok(Self::Knn),
+            "voronoi" => Ok(Self::Voronoi),
+            other => Err(FullposError::InvalidArgument(format!(
+                "unsupported regrid_staggered_vector method {other:?}; expected 'conservative', 'fe', 'bilinear', 'nearest', 'knn', or 'voronoi'"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn code(self) -> u64 {
+        match self {
+            Self::Conservative => 1,
+            Self::Fe => 2,
+            Self::Nearest => 3,
+            Self::Knn => 4,
+            Self::Voronoi => 5,
+        }
+    }
+}
+
+/// Complete inferred Arakawa-C staggered grid coordinates [radians], metrics [m], and masks.
+#[derive(Debug, Clone)]
+pub struct CGridGeometry {
+    pub ny: usize,
+    pub nx: usize,
+    pub periodic_x: bool,
+    pub north_fold: NorthFold,
+    pub radius: f64,
+    pub t_lat_rad: Vec<f64>,
+    pub t_lon_rad: Vec<f64>,
+    pub u_lat_rad: Vec<f64>,
+    pub u_lon_rad: Vec<f64>,
+    pub v_lat_rad: Vec<f64>,
+    pub v_lon_rad: Vec<f64>,
+    pub f_lat_rad: Vec<f64>,
+    pub f_lon_rad: Vec<f64>,
+    pub e1t: Vec<f64>,
+    pub e2t: Vec<f64>,
+    pub e1u: Vec<f64>,
+    pub e2u: Vec<f64>,
+    pub e1v: Vec<f64>,
+    pub e2v: Vec<f64>,
+    pub e1f: Vec<f64>,
+    pub e2f: Vec<f64>,
+    pub tmask: Vec<bool>,
+    pub umask: Vec<bool>,
+    pub vmask: Vec<bool>,
+    pub fmask: Vec<bool>,
+}
+
+/// Borrowed view of Arakawa-C grid slices (for zero-copy PyO3 calls).
+#[derive(Clone, Copy)]
+pub struct CGridView<'a> {
+    pub ny: usize,
+    pub nx: usize,
+    pub periodic_x: bool,
+    pub north_fold: NorthFold,
+    pub t_lat_rad: &'a [f64],
+    pub t_lon_rad: &'a [f64],
+    pub u_lat_rad: &'a [f64],
+    pub u_lon_rad: &'a [f64],
+    pub v_lat_rad: &'a [f64],
+    pub v_lon_rad: &'a [f64],
+    pub f_lat_rad: &'a [f64],
+    pub f_lon_rad: &'a [f64],
+    pub e1t: &'a [f64],
+    pub e2t: &'a [f64],
+    pub e1u: &'a [f64],
+    pub e2u: &'a [f64],
+    pub e1v: &'a [f64],
+    pub e2v: &'a [f64],
+    pub e1f: &'a [f64],
+    pub e2f: &'a [f64],
+    pub tmask: &'a [bool],
+    pub umask: &'a [bool],
+    pub vmask: &'a [bool],
+    pub fmask: &'a [bool],
+}
+
+impl CGridGeometry {
+    /// Return a borrowed [`CGridView`] over this owned geometry.
+    pub fn as_view(&self) -> CGridView<'_> {
+        CGridView {
+            ny: self.ny,
+            nx: self.nx,
+            periodic_x: self.periodic_x,
+            north_fold: self.north_fold,
+            t_lat_rad: &self.t_lat_rad,
+            t_lon_rad: &self.t_lon_rad,
+            u_lat_rad: &self.u_lat_rad,
+            u_lon_rad: &self.u_lon_rad,
+            v_lat_rad: &self.v_lat_rad,
+            v_lon_rad: &self.v_lon_rad,
+            f_lat_rad: &self.f_lat_rad,
+            f_lon_rad: &self.f_lon_rad,
+            e1t: &self.e1t,
+            e2t: &self.e2t,
+            e1u: &self.e1u,
+            e2u: &self.e2u,
+            e1v: &self.e1v,
+            e2v: &self.e2v,
+            e1f: &self.e1f,
+            e2f: &self.e2f,
+            tmask: &self.tmask,
+            umask: &self.umask,
+            vmask: &self.vmask,
+            fmask: &self.fmask,
+        }
+    }
+}
+
+/// Optional vertical scale factors `e3` (either 2D `ny * nx` or 3D `n_outer * ny * nx`).
+#[derive(Clone, Copy)]
+pub enum E3Slice<'a> {
+    None,
+    Surface(&'a [f64]),
+    Volume(&'a [f64]),
+}
+
+impl<'a> E3Slice<'a> {
+    fn validate(self, n_outer: usize, npts: usize, name: &str) -> Result<Self> {
+        match self {
+            Self::None => Ok(Self::None),
+            Self::Surface(s) => {
+                if s.len() != npts {
+                    return Err(FullposError::dim_mismatch(
+                        format!("{name} length {npts}"),
+                        format!("{}", s.len()),
+                    ));
+                }
+                Ok(Self::Surface(s))
+            }
+            Self::Volume(s) => {
+                let total = n_outer * npts;
+                if s.len() == npts {
+                    Ok(Self::Surface(s))
+                } else if s.len() == total {
+                    Ok(Self::Volume(s))
+                } else {
+                    Err(FullposError::dim_mismatch(
+                        format!("{name} length {npts} or {total}"),
+                        format!("{}", s.len()),
+                    ))
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get(self, frame: usize, npts: usize, g: usize) -> f64 {
+        match self {
+            Self::None => 1.0,
+            Self::Surface(s) => s[g],
+            Self::Volume(s) => s[frame * npts + g],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry & metric validation / great-circle inference
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n2 = dot3(a, a);
+    if n2 > 1.0e-30 && n2.is_finite() {
+        let inv = 1.0 / n2.sqrt();
+        Some([a[0] * inv, a[1] * inv, a[2] * inv])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn unit_midpoint(a: [f64; 3], b: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    normalize3([a[0] + b[0], a[1] + b[1], a[2] + b[2]]).unwrap_or(fallback)
+}
+
+#[inline]
+fn extrap_half_step(prev: [f64; 3], curr: [f64; 3]) -> [f64; 3] {
+    normalize3([
+        1.5 * curr[0] - 0.5 * prev[0],
+        1.5 * curr[1] - 0.5 * prev[1],
+        1.5 * curr[2] - 0.5 * prev[2],
+    ])
+    .unwrap_or(curr)
+}
+
+#[inline]
+fn unit_to_latlon(p: [f64; 3], nonneg_lon: bool) -> (f64, f64) {
+    let lat = p[2].clamp(-1.0, 1.0).asin();
+    let mut lon = p[1].atan2(p[0]);
+    if nonneg_lon {
+        lon = lon.rem_euclid(TWO_PI);
+    }
+    (lat, lon)
+}
+
+#[inline]
+fn arc_dist_m(a: [f64; 3], b: [f64; 3], radius: f64) -> f64 {
+    radius * chord2_to_arc_rad(dist2_xyz(a, b))
+}
+
+#[inline]
+fn points_to_unit_xyz_par(lats_rad: &[f64], lons_rad: &[f64]) -> Vec<[f64; 3]> {
+    let n = lats_rad.len();
+    let mut pts = vec![[0.0_f64; 3]; n];
+    if should_parallelize(n) {
+        pts.par_chunks_mut(CGRID_TILE_PTS)
+            .enumerate()
+            .for_each(|(c_idx, chunk)| {
+                let start = c_idx * CGRID_TILE_PTS;
+                for (j, dst) in chunk.iter_mut().enumerate() {
+                    let idx = start + j;
+                    *dst = latlon_to_unit_xyz(lats_rad[idx], lons_rad[idx]);
+                }
+            });
+    } else {
+        for i in 0..n {
+            pts[i] = latlon_to_unit_xyz(lats_rad[i], lons_rad[i]);
+        }
+    }
+    pts
+}
+
+fn validate_grid_dims(ny: usize, nx: usize, periodic_x: bool, north_fold: NorthFold) -> Result<()> {
+    if ny < 2 || nx < 2 {
+        return Err(FullposError::InvalidGrid(format!(
+            "ArakawaCGrid requires ny >= 2 and nx >= 2, got ({ny}, {nx})"
+        )));
+    }
+    if north_fold != NorthFold::None && !periodic_x {
+        return Err(FullposError::InvalidGrid(
+            "tripolar north_fold ('T' or 'F') requires periodic_x=True".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_len_f64(slice: &[f64], expected: usize, name: &str) -> Result<()> {
+    if slice.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{name} length {expected}"),
+            format!("{}", slice.len()),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_len_bool(slice: &[bool], expected: usize, name: &str) -> Result<()> {
+    if slice.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{name} length {expected}"),
+            format!("{}", slice.len()),
+        ));
+    }
+    Ok(())
+}
+
+/// Infer missing `U`/`V`/`F` coordinates [radians], spherical great-circle metrics [m],
+/// and staggered land-sea masks for a `(ny, nx)` Arakawa-C ocean grid.
+#[allow(clippy::too_many_arguments)]
+pub fn infer_cgrid_geometry(
+    ny: usize,
+    nx: usize,
+    t_lat_rad: &[f64],
+    t_lon_rad: &[f64],
+    u_lat_rad: Option<&[f64]>,
+    u_lon_rad: Option<&[f64]>,
+    v_lat_rad: Option<&[f64]>,
+    v_lon_rad: Option<&[f64]>,
+    f_lat_rad: Option<&[f64]>,
+    f_lon_rad: Option<&[f64]>,
+    e1t: Option<&[f64]>,
+    e2t: Option<&[f64]>,
+    e1u: Option<&[f64]>,
+    e2u: Option<&[f64]>,
+    e1v: Option<&[f64]>,
+    e2v: Option<&[f64]>,
+    e1f: Option<&[f64]>,
+    e2f: Option<&[f64]>,
+    tmask: Option<&[bool]>,
+    umask: Option<&[bool]>,
+    vmask: Option<&[bool]>,
+    fmask: Option<&[bool]>,
+    periodic_x: bool,
+    north_fold: NorthFold,
+    radius: f64,
+) -> Result<CGridGeometry> {
+    validate_grid_dims(ny, nx, periodic_x, north_fold)?;
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "sphere radius must be finite and positive, got {radius}"
+        )));
+    }
+    let npts = ny.checked_mul(nx).ok_or_else(|| {
+        FullposError::InvalidGrid("ArakawaCGrid dimensions overflow usize".into())
+    })?;
+    validate_len_f64(t_lat_rad, npts, "t_lat_rad")?;
+    validate_len_f64(t_lon_rad, npts, "t_lon_rad")?;
+    let has_nonfinite = |s: &[f64]| {
+        if should_parallelize(npts) {
+            s.par_iter().any(|v| !v.is_finite())
+        } else {
+            s.iter().any(|v| !v.is_finite())
+        }
+    };
+    if has_nonfinite(t_lat_rad) || has_nonfinite(t_lon_rad) {
+        return Err(FullposError::InvalidGrid(
+            "t_lat_rad and t_lon_rad must contain only finite values".to_string(),
+        ));
+    }
+
+    let check_opt_pair = |la: Option<&[f64]>, lo: Option<&[f64]>, name: &str| -> Result<bool> {
+        match (la, lo) {
+            (Some(a), Some(b)) => {
+                validate_len_f64(a, npts, &format!("{name}_lat_rad"))?;
+                validate_len_f64(b, npts, &format!("{name}_lon_rad"))?;
+                if has_nonfinite(a) || has_nonfinite(b) {
+                    return Err(FullposError::InvalidGrid(format!(
+                        "{name} coordinates must be finite"
+                    )));
+                }
+                Ok(true)
+            }
+            (None, None) => Ok(false),
+            _ => Err(FullposError::InvalidArgument(format!(
+                "both {name}_lat and {name}_lon must be provided together"
+            ))),
+        }
+    };
+    let has_u = check_opt_pair(u_lat_rad, u_lon_rad, "u")?;
+    let has_v = check_opt_pair(v_lat_rad, v_lon_rad, "v")?;
+    let has_f = check_opt_pair(f_lat_rad, f_lon_rad, "f")?;
+
+    for (opt, name) in [
+        (e1t, "e1t"),
+        (e2t, "e2t"),
+        (e1u, "e1u"),
+        (e2u, "e2u"),
+        (e1v, "e1v"),
+        (e2v, "e2v"),
+        (e1f, "e1f"),
+        (e2f, "e2f"),
+    ] {
+        if let Some(s) = opt {
+            validate_len_f64(s, npts, name)?;
+            let bad = if should_parallelize(npts) {
+                s.par_iter().any(|v| !v.is_finite() || *v < 0.0)
+            } else {
+                s.iter().any(|v| !v.is_finite() || *v < 0.0)
+            };
+            if bad {
+                return Err(FullposError::InvalidGrid(format!(
+                    "{name} metrics must be finite and non-negative"
+                )));
+            }
+        }
+    }
+    for (opt, name) in [
+        (tmask, "tmask"),
+        (umask, "umask"),
+        (vmask, "vmask"),
+        (fmask, "fmask"),
+    ] {
+        if let Some(s) = opt {
+            validate_len_bool(s, npts, name)?;
+        }
+    }
+
+    let nonneg_lon = if should_parallelize(npts) {
+        t_lon_rad
+            .par_iter()
+            .copied()
+            .reduce(|| f64::INFINITY, f64::min)
+            >= -1.0e-9
+    } else {
+        t_lon_rad.iter().copied().fold(f64::INFINITY, f64::min) >= -1.0e-9
+    };
+    let pt = points_to_unit_xyz_par(t_lat_rad, t_lon_rad);
+    let par_rows = should_parallelize(npts);
+
+    // U points
+    let (u_lat_vec, u_lon_vec, pu) = if has_u {
+        let ula = u_lat_rad.unwrap().to_vec();
+        let ulo = u_lon_rad.unwrap().to_vec();
+        let pu = points_to_unit_xyz_par(&ula, &ulo);
+        (ula, ulo, pu)
+    } else {
+        let mut pu = vec![[0.0_f64; 3]; npts];
+        let mut ula = vec![0.0_f64; npts];
+        let mut ulo = vec![0.0_f64; npts];
+        let fill_u_row = |j: usize, pu_r: &mut [[f64; 3]], la_r: &mut [f64], lo_r: &mut [f64]| {
+            let row = j * nx;
+            for i in 0..nx {
+                let g = row + i;
+                let p = if i + 1 < nx {
+                    unit_midpoint(pt[g], pt[g + 1], pt[g])
+                } else if periodic_x {
+                    unit_midpoint(pt[g], pt[row], pt[g])
+                } else {
+                    extrap_half_step(pt[row + nx - 2], pt[g])
+                };
+                pu_r[i] = p;
+                let (la, lo) = unit_to_latlon(p, nonneg_lon);
+                la_r[i] = la;
+                lo_r[i] = lo;
+            }
+        };
+        if par_rows {
+            pu.par_chunks_exact_mut(nx)
+                .zip(ula.par_chunks_exact_mut(nx))
+                .zip(ulo.par_chunks_exact_mut(nx))
+                .enumerate()
+                .for_each(|(j, ((p_r, a_r), o_r))| fill_u_row(j, p_r, a_r, o_r));
+        } else {
+            for j in 0..ny {
+                let s = j * nx;
+                fill_u_row(
+                    j,
+                    &mut pu[s..s + nx],
+                    &mut ula[s..s + nx],
+                    &mut ulo[s..s + nx],
+                );
+            }
+        }
+        (ula, ulo, pu)
+    };
+
+    // V points
+    let (v_lat_vec, v_lon_vec, pv) = if has_v {
+        let vla = v_lat_rad.unwrap().to_vec();
+        let vlo = v_lon_rad.unwrap().to_vec();
+        let pv = points_to_unit_xyz_par(&vla, &vlo);
+        (vla, vlo, pv)
+    } else {
+        let mut pv = vec![[0.0_f64; 3]; npts];
+        let mut vla = vec![0.0_f64; npts];
+        let mut vlo = vec![0.0_f64; npts];
+        let interior = (ny - 1) * nx;
+        let fill_v_row = |j: usize, pv_r: &mut [[f64; 3]], la_r: &mut [f64], lo_r: &mut [f64]| {
+            let row = j * nx;
+            for i in 0..nx {
+                let g = row + i;
+                let p = unit_midpoint(pt[g], pt[(j + 1) * nx + i], pt[g]);
+                pv_r[i] = p;
+                let (la, lo) = unit_to_latlon(p, nonneg_lon);
+                la_r[i] = la;
+                lo_r[i] = lo;
+            }
+        };
+        if par_rows {
+            pv[..interior]
+                .par_chunks_exact_mut(nx)
+                .zip(vla[..interior].par_chunks_exact_mut(nx))
+                .zip(vlo[..interior].par_chunks_exact_mut(nx))
+                .enumerate()
+                .for_each(|(j, ((p_r, a_r), o_r))| fill_v_row(j, p_r, a_r, o_r));
+        } else {
+            for j in 0..(ny - 1) {
+                let s = j * nx;
+                fill_v_row(
+                    j,
+                    &mut pv[s..s + nx],
+                    &mut vla[s..s + nx],
+                    &mut vlo[s..s + nx],
+                );
+            }
+        }
+        let top = (ny - 1) * nx;
+        for i in 0..nx {
+            let g = top + i;
+            let p = match north_fold {
+                NorthFold::FPivot => unit_midpoint(pt[g], pt[top + (nx - 1 - i)], pt[g]),
+                NorthFold::TPivot => pv[(ny - 2) * nx + ((nx - i) % nx)],
+                NorthFold::None => extrap_half_step(pt[(ny - 2) * nx + i], pt[g]),
+            };
+            pv[g] = p;
+            let (la, lo) = unit_to_latlon(p, nonneg_lon);
+            vla[g] = la;
+            vlo[g] = lo;
+        }
+        (vla, vlo, pv)
+    };
+
+    // F points
+    let (f_lat_vec, f_lon_vec, pf) = if has_f {
+        let fla = f_lat_rad.unwrap().to_vec();
+        let flo = f_lon_rad.unwrap().to_vec();
+        let pf = points_to_unit_xyz_par(&fla, &flo);
+        (fla, flo, pf)
+    } else {
+        let mut pf = vec![[0.0_f64; 3]; npts];
+        let mut fla = vec![0.0_f64; npts];
+        let mut flo = vec![0.0_f64; npts];
+        let interior = (ny - 1) * nx;
+        let fill_f_row = |j: usize, pf_r: &mut [[f64; 3]], la_r: &mut [f64], lo_r: &mut [f64]| {
+            let r0 = j * nx;
+            let r1 = (j + 1) * nx;
+            for i in 0..nx {
+                let g = r0 + i;
+                let p = if i + 1 < nx || periodic_x {
+                    let ir = (i + 1) % nx;
+                    let sum = [
+                        pt[r0 + i][0] + pt[r0 + ir][0] + pt[r1 + i][0] + pt[r1 + ir][0],
+                        pt[r0 + i][1] + pt[r0 + ir][1] + pt[r1 + i][1] + pt[r1 + ir][1],
+                        pt[r0 + i][2] + pt[r0 + ir][2] + pt[r1 + i][2] + pt[r1 + ir][2],
+                    ];
+                    normalize3(sum).unwrap_or(pu[g])
+                } else {
+                    extrap_half_step(pv[r0 + nx - 2], pv[r0 + nx - 1])
+                };
+                pf_r[i] = p;
+                let (la, lo) = unit_to_latlon(p, nonneg_lon);
+                la_r[i] = la;
+                lo_r[i] = lo;
+            }
+        };
+        if par_rows {
+            pf[..interior]
+                .par_chunks_exact_mut(nx)
+                .zip(fla[..interior].par_chunks_exact_mut(nx))
+                .zip(flo[..interior].par_chunks_exact_mut(nx))
+                .enumerate()
+                .for_each(|(j, ((p_r, a_r), o_r))| fill_f_row(j, p_r, a_r, o_r));
+        } else {
+            for j in 0..(ny - 1) {
+                let s = j * nx;
+                fill_f_row(
+                    j,
+                    &mut pf[s..s + nx],
+                    &mut fla[s..s + nx],
+                    &mut flo[s..s + nx],
+                );
+            }
+        }
+        let top = (ny - 1) * nx;
+        for i in 0..nx {
+            let g = top + i;
+            let p = match north_fold {
+                NorthFold::FPivot => {
+                    let ir = (i + 1) % nx;
+                    let ml = nx - 1 - i;
+                    let mr = nx - 1 - ir;
+                    let sum = [
+                        pt[top + i][0] + pt[top + ir][0] + pt[top + ml][0] + pt[top + mr][0],
+                        pt[top + i][1] + pt[top + ir][1] + pt[top + ml][1] + pt[top + mr][1],
+                        pt[top + i][2] + pt[top + ir][2] + pt[top + ml][2] + pt[top + mr][2],
+                    ];
+                    normalize3(sum).unwrap_or(pu[g])
+                }
+                NorthFold::TPivot => pf[(ny - 2) * nx + ((nx - 1 - i) % nx)],
+                NorthFold::None => {
+                    if i + 1 < nx || periodic_x {
+                        extrap_half_step(pu[(ny - 2) * nx + i], pu[g])
+                    } else {
+                        extrap_half_step(pf[top + nx - 2], pf[top + nx - 2])
+                    }
+                }
+            };
+            pf[g] = p;
+            let (la, lo) = unit_to_latlon(p, nonneg_lon);
+            fla[g] = la;
+            flo[g] = lo;
+        }
+        if north_fold == NorthFold::None && !periodic_x {
+            let g = top + nx - 1;
+            let p = extrap_half_step(pv[top + nx - 2], pv[g]);
+            pf[g] = p;
+            let (la, lo) = unit_to_latlon(p, nonneg_lon);
+            fla[g] = la;
+            flo[g] = lo;
+        }
+        (fla, flo, pf)
+    };
+
+    // Infer spherical great-circle metrics where omitted (Rayon-parallel over rows)
+    let min_metric = 1.0e-6 * radius.min(1.0);
+    let e1u_vec = match e1u {
+        Some(s) => s.to_vec(),
+        None => {
+            let mut out = vec![0.0_f64; npts];
+            let fill_row = |j: usize, dst: &mut [f64]| {
+                let row = j * nx;
+                for i in 0..nx {
+                    let g = row + i;
+                    dst[i] = if i + 1 < nx || periodic_x {
+                        arc_dist_m(pt[g], pt[row + (i + 1) % nx], radius)
+                    } else {
+                        arc_dist_m(pt[row + nx - 2], pt[g], radius)
+                    };
+                }
+                let fallback = dst.iter().copied().find(|&v| v > min_metric).unwrap_or(1.0);
+                for v in dst.iter_mut() {
+                    if *v <= min_metric {
+                        *v = fallback;
+                    }
+                }
+            };
+            if par_rows {
+                out.par_chunks_exact_mut(nx)
+                    .enumerate()
+                    .for_each(|(j, r)| fill_row(j, r));
+            } else {
+                for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                    fill_row(j, r);
+                }
+            }
+            out
+        }
+    };
+
+    let e2v_vec = match e2v {
+        Some(s) => s.to_vec(),
+        None => {
+            let mut out = vec![0.0_f64; npts];
+            let interior = (ny - 1) * nx;
+            let fill_row = |j: usize, dst: &mut [f64]| {
+                let row = j * nx;
+                for i in 0..nx {
+                    let g = row + i;
+                    dst[i] = arc_dist_m(pt[g], pt[(j + 1) * nx + i], radius).max(min_metric);
+                }
+            };
+            if par_rows {
+                out[..interior]
+                    .par_chunks_exact_mut(nx)
+                    .enumerate()
+                    .for_each(|(j, r)| fill_row(j, r));
+            } else {
+                for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
+                    fill_row(j, r);
+                }
+            }
+            let top = (ny - 1) * nx;
+            for i in 0..nx {
+                let g = top + i;
+                let prev = out[(ny - 2) * nx + i];
+                let d = match north_fold {
+                    NorthFold::FPivot => {
+                        let raw = arc_dist_m(pt[g], pt[top + (nx - 1 - i)], radius);
+                        if raw > min_metric {
+                            raw
+                        } else {
+                            prev
+                        }
+                    }
+                    NorthFold::TPivot => out[(ny - 2) * nx + ((nx - i) % nx)],
+                    NorthFold::None => prev,
+                };
+                out[g] = d.max(min_metric);
+            }
+            out
+        }
+    };
+
+    let e1t_vec = match e1t {
+        Some(s) => s.to_vec(),
+        None => {
+            let mut out = vec![0.0_f64; npts];
+            let fill_row = |j: usize, dst: &mut [f64]| {
+                let row = j * nx;
+                for i in 0..nx {
+                    let g = row + i;
+                    let d = if i > 0 || periodic_x {
+                        arc_dist_m(pu[row + (i + nx - 1) % nx], pu[g], radius)
+                    } else {
+                        e1u_vec[g]
+                    };
+                    dst[i] = if d > min_metric { d } else { e1u_vec[g] };
+                }
+            };
+            if par_rows {
+                out.par_chunks_exact_mut(nx)
+                    .enumerate()
+                    .for_each(|(j, r)| fill_row(j, r));
+            } else {
+                for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                    fill_row(j, r);
+                }
+            }
+            out
+        }
+    };
+
+    let e2t_vec = match e2t {
+        Some(s) => s.to_vec(),
+        None => {
+            let mut out = vec![0.0_f64; npts];
+            let fill_row = |j: usize, dst: &mut [f64]| {
+                let row = j * nx;
+                for i in 0..nx {
+                    let g = row + i;
+                    let d = if j > 0 {
+                        arc_dist_m(pv[(j - 1) * nx + i], pv[g], radius)
+                    } else {
+                        e2v_vec[g]
+                    };
+                    dst[i] = if d > min_metric { d } else { e2v_vec[g] };
+                }
+            };
+            if par_rows {
+                out.par_chunks_exact_mut(nx)
+                    .enumerate()
+                    .for_each(|(j, r)| fill_row(j, r));
+            } else {
+                for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                    fill_row(j, r);
+                }
+            }
+            out
+        }
+    };
+
+    let e2u_vec = match e2u {
+        Some(s) => s.to_vec(),
+        None => {
+            let mut out = vec![0.0_f64; npts];
+            let fill_row = |j: usize, dst: &mut [f64]| {
+                let row = j * nx;
+                for i in 0..nx {
+                    let g = row + i;
+                    let ir = if i + 1 < nx || periodic_x {
+                        (i + 1) % nx
+                    } else {
+                        i
+                    };
+                    let fb = 0.5 * (e2t_vec[g] + e2t_vec[row + ir]);
+                    let d = if j > 0 {
+                        arc_dist_m(pf[(j - 1) * nx + i], pf[g], radius)
+                    } else {
+                        fb
+                    };
+                    dst[i] = if d > min_metric { d } else { fb };
+                }
+            };
+            if par_rows {
+                out.par_chunks_exact_mut(nx)
+                    .enumerate()
+                    .for_each(|(j, r)| fill_row(j, r));
+            } else {
+                for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                    fill_row(j, r);
+                }
+            }
+            out
+        }
+    };
+
+    let e1v_vec = match e1v {
+        Some(s) => s.to_vec(),
+        None => {
+            let mut out = vec![0.0_f64; npts];
+            let interior = (ny - 1) * nx;
+            let fill_row = |j: usize, dst: &mut [f64]| {
+                let row = j * nx;
+                let ju = if j + 1 < ny { j + 1 } else { j };
+                for i in 0..nx {
+                    let g = row + i;
+                    let fb = 0.5 * (e1t_vec[g] + e1t_vec[ju * nx + i]);
+                    let d = if i > 0 || periodic_x {
+                        arc_dist_m(pf[row + (i + nx - 1) % nx], pf[g], radius)
+                    } else {
+                        fb
+                    };
+                    dst[i] = if d > min_metric { d } else { fb };
+                }
+            };
+            if par_rows {
+                out[..interior]
+                    .par_chunks_exact_mut(nx)
+                    .enumerate()
+                    .for_each(|(j, r)| fill_row(j, r));
+            } else {
+                for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
+                    fill_row(j, r);
+                }
+            }
+            let top = (ny - 1) * nx;
+            for i in 0..nx {
+                let g = top + i;
+                if north_fold == NorthFold::TPivot {
+                    out[g] = out[(ny - 2) * nx + ((nx - i) % nx)];
+                } else {
+                    let fb = e1t_vec[g];
+                    let d = if i > 0 || periodic_x {
+                        arc_dist_m(pf[top + (i + nx - 1) % nx], pf[g], radius)
+                    } else {
+                        fb
+                    };
+                    out[g] = if d > min_metric { d } else { fb };
+                }
+            }
+            out
+        }
+    };
+
+    let e1f_vec = match e1f {
+        Some(s) => s.to_vec(),
+        None => {
+            let mut out = vec![0.0_f64; npts];
+            let interior = (ny - 1) * nx;
+            let fill_row = |j: usize, dst: &mut [f64]| {
+                let row = j * nx;
+                for i in 0..nx {
+                    let g = row + i;
+                    let d = if i + 1 < nx || periodic_x {
+                        arc_dist_m(pv[g], pv[row + (i + 1) % nx], radius)
+                    } else {
+                        e1u_vec[g]
+                    };
+                    dst[i] = if d > min_metric { d } else { e1u_vec[g] };
+                }
+            };
+            if par_rows {
+                out[..interior]
+                    .par_chunks_exact_mut(nx)
+                    .enumerate()
+                    .for_each(|(j, r)| fill_row(j, r));
+            } else {
+                for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
+                    fill_row(j, r);
+                }
+            }
+            let top = (ny - 1) * nx;
+            for i in 0..nx {
+                let g = top + i;
+                if north_fold == NorthFold::TPivot {
+                    out[g] = out[(ny - 2) * nx + ((nx - 1 - i) % nx)];
+                } else {
+                    let d = if i + 1 < nx || periodic_x {
+                        arc_dist_m(pv[g], pv[top + (i + 1) % nx], radius)
+                    } else {
+                        e1u_vec[g]
+                    };
+                    out[g] = if d > min_metric { d } else { e1u_vec[g] };
+                }
+            }
+            out
+        }
+    };
+
+    let e2f_vec = match e2f {
+        Some(s) => s.to_vec(),
+        None => {
+            let mut out = vec![0.0_f64; npts];
+            let interior = (ny - 1) * nx;
+            let fill_row = |j: usize, dst: &mut [f64]| {
+                let row = j * nx;
+                for i in 0..nx {
+                    let g = row + i;
+                    let d = arc_dist_m(pu[g], pu[(j + 1) * nx + i], radius);
+                    dst[i] = if d > min_metric { d } else { e2v_vec[g] };
+                }
+            };
+            if par_rows {
+                out[..interior]
+                    .par_chunks_exact_mut(nx)
+                    .enumerate()
+                    .for_each(|(j, r)| fill_row(j, r));
+            } else {
+                for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
+                    fill_row(j, r);
+                }
+            }
+            let top = (ny - 1) * nx;
+            for i in 0..nx {
+                let g = top + i;
+                if north_fold == NorthFold::TPivot {
+                    out[g] = out[(ny - 2) * nx + ((nx - 1 - i) % nx)];
+                } else {
+                    let d = if north_fold == NorthFold::FPivot {
+                        let im = (2 * nx - 2 - i) % nx;
+                        arc_dist_m(pu[g], pu[top + im], radius)
+                    } else {
+                        e2v_vec[g]
+                    };
+                    out[g] = if d > min_metric { d } else { e2v_vec[g] };
+                }
+            }
+            out
+        }
+    };
+
+    // Infer staggered masks (Rayon-parallel)
+    let (tmask_vec, umask_vec, vmask_vec, fmask_vec) =
+        if tmask.is_none() && umask.is_none() && vmask.is_none() && fmask.is_none() {
+            (
+                vec![true; npts],
+                vec![true; npts],
+                vec![true; npts],
+                vec![true; npts],
+            )
+        } else {
+            let tm = match tmask {
+                Some(s) => s.to_vec(),
+                None => {
+                    let mut out = vec![false; npts];
+                    let fill_row = |j: usize, dst: &mut [bool]| {
+                        let row = j * nx;
+                        for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                            let g = row + i;
+                            let u_e = umask.is_some_and(|m| m[g]);
+                            let u_w = umask.is_some_and(|m| {
+                                if i > 0 || periodic_x {
+                                    m[row + (i + nx - 1) % nx]
+                                } else {
+                                    false
+                                }
+                            });
+                            let v_n = vmask.is_some_and(|m| m[g]);
+                            let v_s = vmask.is_some_and(|m| j > 0 && m[(j - 1) * nx + i]);
+                            *slot = u_e || u_w || v_n || v_s;
+                        }
+                    };
+                    if par_rows {
+                        out.par_chunks_exact_mut(nx)
+                            .enumerate()
+                            .for_each(|(j, r)| fill_row(j, r));
+                    } else {
+                        for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                            fill_row(j, r);
+                        }
+                    }
+                    out
+                }
+            };
+            let um = match umask {
+                Some(s) => s.to_vec(),
+                None => {
+                    let mut out = vec![false; npts];
+                    let fill_row = |j: usize, dst: &mut [bool]| {
+                        let row = j * nx;
+                        for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                            let g = row + i;
+                            *slot = if i + 1 < nx || periodic_x {
+                                tm[g] && tm[row + (i + 1) % nx]
+                            } else {
+                                false
+                            };
+                        }
+                    };
+                    if par_rows {
+                        out.par_chunks_exact_mut(nx)
+                            .enumerate()
+                            .for_each(|(j, r)| fill_row(j, r));
+                    } else {
+                        for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                            fill_row(j, r);
+                        }
+                    }
+                    out
+                }
+            };
+            let vm = match vmask {
+                Some(s) => s.to_vec(),
+                None => {
+                    let mut out = vec![false; npts];
+                    let fill_row = |j: usize, dst: &mut [bool]| {
+                        let row = j * nx;
+                        for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                            let g = row + i;
+                            *slot = if j + 1 < ny {
+                                tm[g] && tm[(j + 1) * nx + i]
+                            } else {
+                                match north_fold {
+                                    NorthFold::FPivot => tm[g] && tm[row + (nx - 1 - i)],
+                                    NorthFold::TPivot => {
+                                        tm[g] && tm[(ny - 2) * nx + ((nx - i) % nx)]
+                                    }
+                                    NorthFold::None => false,
+                                }
+                            };
+                        }
+                    };
+                    if par_rows {
+                        out.par_chunks_exact_mut(nx)
+                            .enumerate()
+                            .for_each(|(j, r)| fill_row(j, r));
+                    } else {
+                        for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                            fill_row(j, r);
+                        }
+                    }
+                    out
+                }
+            };
+            let fm = match fmask {
+                Some(s) => s.to_vec(),
+                None => {
+                    let mut out = vec![false; npts];
+                    let interior = (ny - 1) * nx;
+                    let fill_row = |j: usize, dst: &mut [bool]| {
+                        let row = j * nx;
+                        for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                            *slot = if i + 1 < nx || periodic_x {
+                                let ir = (i + 1) % nx;
+                                tm[row + i]
+                                    && tm[row + ir]
+                                    && tm[(j + 1) * nx + i]
+                                    && tm[(j + 1) * nx + ir]
+                            } else {
+                                false
+                            };
+                        }
+                    };
+                    if par_rows {
+                        out[..interior]
+                            .par_chunks_exact_mut(nx)
+                            .enumerate()
+                            .for_each(|(j, r)| fill_row(j, r));
+                    } else {
+                        for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
+                            fill_row(j, r);
+                        }
+                    }
+                    let top = (ny - 1) * nx;
+                    for i in 0..nx {
+                        let g = top + i;
+                        out[g] = match north_fold {
+                            NorthFold::FPivot => {
+                                let ir = (i + 1) % nx;
+                                tm[top + i]
+                                    && tm[top + ir]
+                                    && tm[top + (nx - 1 - i)]
+                                    && tm[top + (nx - 1 - ir)]
+                            }
+                            NorthFold::TPivot => out[(ny - 2) * nx + ((nx - 1 - i) % nx)],
+                            NorthFold::None => false,
+                        };
+                    }
+                    out
+                }
+            };
+            (tm, um, vm, fm)
+        };
+
+    Ok(CGridGeometry {
+        ny,
+        nx,
+        periodic_x,
+        north_fold,
+        radius,
+        t_lat_rad: t_lat_rad.to_vec(),
+        t_lon_rad: t_lon_rad.to_vec(),
+        u_lat_rad: u_lat_vec,
+        u_lon_rad: u_lon_vec,
+        v_lat_rad: v_lat_vec,
+        v_lon_rad: v_lon_vec,
+        f_lat_rad: f_lat_vec,
+        f_lon_rad: f_lon_vec,
+        e1t: e1t_vec,
+        e2t: e2t_vec,
+        e1u: e1u_vec,
+        e2u: e2u_vec,
+        e1v: e1v_vec,
+        e2v: e2v_vec,
+        e1f: e1f_vec,
+        e2f: e2f_vec,
+        tmask: tmask_vec,
+        umask: umask_vec,
+        vmask: vmask_vec,
+        fmask: fmask_vec,
+    })
+}
+
+fn validate_field_pair<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    ny: usize,
+    nx: usize,
+    op_name: &str,
+) -> Result<(usize, usize)> {
+    let npts = ny
+        .checked_mul(nx)
+        .ok_or_else(|| FullposError::InvalidGrid("grid dimensions overflow usize".into()))?;
+    let total = n_outer
+        .checked_mul(npts)
+        .ok_or_else(|| FullposError::InvalidArgument(format!("{op_name} size overflows usize")))?;
+    if u.len() != total || v.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} elements ({n_outer} x {ny} x {nx})"),
+            format!("u={}, v={}", u.len(), v.len()),
+        ));
+    }
+    Ok((npts, total))
+}
+
+// ---------------------------------------------------------------------------
+// Discrete staggered operators (single-pass Rayon, zero 3D intermediate scratch)
+// ---------------------------------------------------------------------------
+
+/// Compute exact finite-volume `T`-cell horizontal divergence on an Arakawa-C grid:
+///
+/// `div = ((u * e2u * e3u)_i - (u * e2u * e3u)_{i-1} + (v * e1v * e3v)_j - (v * e1v * e3v)_{j-1}) / (e1t * e2t * e3t)`
+///
+/// Dry `U`/`V` faces (`!umask` / `!vmask`) contribute exact `0.0` (never reading dry values),
+/// and dry `T`-cells (`!tmask`) output `NaN`.
+#[allow(clippy::too_many_arguments)]
+pub fn cgrid_divergence<T: ZeroAllocFloat>(
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    grid: &CGridView<'_>,
+    e3u: E3Slice<'_>,
+    e3v: E3Slice<'_>,
+    e3t: E3Slice<'_>,
+) -> Result<Vec<T>> {
+    validate_grid_dims(grid.ny, grid.nx, grid.periodic_x, grid.north_fold)?;
+    let (npts, total) = validate_field_pair(u, v, n_outer, grid.ny, grid.nx, "cgrid_divergence")?;
+    let e3u = e3u.validate(n_outer, npts, "e3u")?;
+    let e3v = e3v.validate(n_outer, npts, "e3v")?;
+    let e3t = e3t.validate(n_outer, npts, "e3t")?;
+    if n_outer == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut out = T::vec_zeroed(total);
+    let ny = grid.ny;
+    let nx = grid.nx;
+    let periodic_x = grid.periodic_x;
+    let north_fold = grid.north_fold;
+    let nan = T::from_f64(f64::NAN);
+
+    let eval_row = |global_row: usize, dst: &mut [T]| {
+        let f = global_row / ny;
+        let j = global_row % ny;
+        let f_off = f * npts;
+        let row_off = j * nx;
+
+        for (i, out_cell) in dst.iter_mut().enumerate() {
+            let g = row_off + i;
+            if !grid.tmask[g] {
+                *out_cell = nan;
+                continue;
+            }
+            let vol = grid.e1t[g] * grid.e2t[g] * e3t.get(f, npts, g);
+            if !(vol > 0.0 && vol.is_finite()) {
+                *out_cell = nan;
+                continue;
+            }
+            let flux_e = if grid.umask[g] {
+                u[f_off + g].to_f64() * grid.e2u[g] * e3u.get(f, npts, g)
+            } else {
+                0.0
+            };
+            let flux_w = if i > 0 {
+                let gw = g - 1;
+                if grid.umask[gw] {
+                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u.get(f, npts, gw)
+                } else {
+                    0.0
+                }
+            } else if periodic_x {
+                let gw = row_off + (nx - 1);
+                if grid.umask[gw] {
+                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u.get(f, npts, gw)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let flux_n = if j + 1 == ny && north_fold == NorthFold::TPivot {
+                let gn = (ny - 2) * nx + ((nx - i) % nx);
+                if grid.vmask[gn] {
+                    -v[f_off + gn].to_f64() * grid.e1v[gn] * e3v.get(f, npts, gn)
+                } else {
+                    0.0
+                }
+            } else if grid.vmask[g] {
+                v[f_off + g].to_f64() * grid.e1v[g] * e3v.get(f, npts, g)
+            } else {
+                0.0
+            };
+
+            let flux_s = if j > 0 {
+                let gs = g - nx;
+                if grid.vmask[gs] {
+                    v[f_off + gs].to_f64() * grid.e1v[gs] * e3v.get(f, npts, gs)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            *out_cell = T::from_f64(((flux_e - flux_w) + (flux_n - flux_s)) / vol);
+        }
+    };
+
+    if should_parallelize(total) {
+        out.par_chunks_exact_mut(nx)
+            .enumerate()
+            .for_each(|(r, dst)| eval_row(r, dst));
+    } else {
+        for (r, dst) in out.chunks_exact_mut(nx).enumerate() {
+            eval_row(r, dst);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Compute exact `F`-point Kelvin–Stokes relative vorticity on an Arakawa-C grid:
+///
+/// `zeta = ((v * e2v)_{i+1} - (v * e2v)_i - (u * e1u)_{j+1} + (u * e1u)_j) / (e1f * e2f)`
+///
+/// Dry `U`/`V` faces (`!umask` / `!vmask`) are never read (`0.0` wall velocity), pure-land
+/// `F`-points (no adjacent wet face) output `NaN`, and coastal `!fmask` `F`-points follow
+/// [`CoastlineSlip`].
+pub fn cgrid_vorticity<T: ZeroAllocFloat>(
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    grid: &CGridView<'_>,
+    slip: CoastlineSlip,
+) -> Result<Vec<T>> {
+    validate_grid_dims(grid.ny, grid.nx, grid.periodic_x, grid.north_fold)?;
+    let (npts, total) = validate_field_pair(u, v, n_outer, grid.ny, grid.nx, "cgrid_vorticity")?;
+    if n_outer == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut out = T::vec_zeroed(total);
+    let ny = grid.ny;
+    let nx = grid.nx;
+    let periodic_x = grid.periodic_x;
+    let north_fold = grid.north_fold;
+    let nan = T::from_f64(f64::NAN);
+
+    let eval_row = |global_row: usize, dst: &mut [T]| {
+        let f = global_row / ny;
+        let j = global_row % ny;
+        let f_off = f * npts;
+        let row_off = j * nx;
+
+        for (i, out_cell) in dst.iter_mut().enumerate() {
+            let g = row_off + i;
+
+            // South face U(j, i)
+            let wet_s = grid.umask[g];
+            let circ_s = if wet_s {
+                u[f_off + g].to_f64() * grid.e1u[g]
+            } else {
+                0.0
+            };
+
+            // West face V(j, i)
+            let (wet_w, circ_w) = if j + 1 == ny && north_fold == NorthFold::TPivot {
+                let gw = (ny - 2) * nx + ((nx - i) % nx);
+                if grid.vmask[gw] {
+                    (true, -v[f_off + gw].to_f64() * grid.e2v[gw])
+                } else {
+                    (false, 0.0)
+                }
+            } else if grid.vmask[g] {
+                (true, v[f_off + g].to_f64() * grid.e2v[g])
+            } else {
+                (false, 0.0)
+            };
+
+            // East face V(j, i+1)
+            let (wet_e, circ_e) = if i + 1 < nx || periodic_x {
+                let ir = (i + 1) % nx;
+                if j + 1 == ny && north_fold == NorthFold::TPivot {
+                    let ge = (ny - 2) * nx + ((nx - ir) % nx);
+                    if grid.vmask[ge] {
+                        (true, -v[f_off + ge].to_f64() * grid.e2v[ge])
+                    } else {
+                        (false, 0.0)
+                    }
+                } else {
+                    let ge = row_off + ir;
+                    if grid.vmask[ge] {
+                        (true, v[f_off + ge].to_f64() * grid.e2v[ge])
+                    } else {
+                        (false, 0.0)
+                    }
+                }
+            } else {
+                (false, 0.0)
+            };
+
+            // North face U(j+1, i)
+            let (wet_n, circ_n) = if j + 1 < ny {
+                let gn = (j + 1) * nx + i;
+                if grid.umask[gn] {
+                    (true, u[f_off + gn].to_f64() * grid.e1u[gn])
+                } else {
+                    (false, 0.0)
+                }
+            } else {
+                match north_fold {
+                    NorthFold::FPivot => {
+                        let im = (2 * nx - 2 - i) % nx;
+                        let gn = row_off + im;
+                        if grid.umask[gn] {
+                            (true, -u[f_off + gn].to_f64() * grid.e1u[gn])
+                        } else {
+                            (false, 0.0)
+                        }
+                    }
+                    NorthFold::TPivot => {
+                        let im = (nx - 1 - i) % nx;
+                        let gn = (ny - 2) * nx + im;
+                        if grid.umask[gn] {
+                            (true, -u[f_off + gn].to_f64() * grid.e1u[gn])
+                        } else {
+                            (false, 0.0)
+                        }
+                    }
+                    NorthFold::None => (false, 0.0),
+                }
+            };
+
+            let any_wet = wet_s || wet_n || wet_w || wet_e;
+            let f_wet = grid.fmask[g];
+            if !f_wet {
+                if !any_wet || slip == CoastlineSlip::Masked {
+                    *out_cell = nan;
+                    continue;
+                }
+                if slip == CoastlineSlip::FreeSlip {
+                    *out_cell = T::ZERO;
+                    continue;
+                }
+            }
+
+            let area = grid.e1f[g] * grid.e2f[g];
+            if !(area > 0.0 && area.is_finite()) {
+                *out_cell = nan;
+            } else {
+                *out_cell = T::from_f64(((circ_e - circ_w) - (circ_n - circ_s)) / area);
+            }
+        }
+    };
+
+    if should_parallelize(total) {
+        out.par_chunks_exact_mut(nx)
+            .enumerate()
+            .for_each(|(r, dst)| eval_row(r, dst));
+    } else {
+        for (r, dst) in out.chunks_exact_mut(nx).enumerate() {
+            eval_row(r, dst);
+        }
+    }
+
+    Ok(out)
+}
+
+#[inline]
+fn u_face_weight(
+    grid: &CGridView<'_>,
+    weighting: StaggerWeighting,
+    e3u: E3Slice<'_>,
+    frame: usize,
+    npts: usize,
+    g: usize,
+) -> f64 {
+    match weighting {
+        StaggerWeighting::Flux => grid.e2u[g] * e3u.get(frame, npts, g),
+        StaggerWeighting::Metric | StaggerWeighting::Area => {
+            grid.e1u[g] * grid.e2u[g] * e3u.get(frame, npts, g)
+        }
+        StaggerWeighting::Arithmetic => 1.0,
+    }
+}
+
+#[inline]
+fn v_face_weight(
+    grid: &CGridView<'_>,
+    weighting: StaggerWeighting,
+    e3v: E3Slice<'_>,
+    frame: usize,
+    npts: usize,
+    g: usize,
+) -> f64 {
+    match weighting {
+        StaggerWeighting::Flux => grid.e1v[g] * e3v.get(frame, npts, g),
+        StaggerWeighting::Metric | StaggerWeighting::Area => {
+            grid.e1v[g] * grid.e2v[g] * e3v.get(frame, npts, g)
+        }
+        StaggerWeighting::Arithmetic => 1.0,
+    }
+}
+
+#[inline]
+fn t_cell_weight(grid: &CGridView<'_>, weighting: StaggerWeighting, g: usize, is_u: bool) -> f64 {
+    match weighting {
+        StaggerWeighting::Area => grid.e1t[g] * grid.e2t[g],
+        StaggerWeighting::Flux | StaggerWeighting::Metric => {
+            if is_u {
+                grid.e2t[g]
+            } else {
+                grid.e1t[g]
+            }
+        }
+        StaggerWeighting::Arithmetic => 1.0,
+    }
+}
+
+/// Reconstruct collocated `T`-point vectors `(u_t, v_t)` from staggered Arakawa-C `(u_c, v_c)`.
+///
+/// Supports flux/metric/arithmetic weighting, zero-flux or wet-only coastline handling
+/// (never reading dry `!umask` / `!vmask` faces), tripolar north-fold continuity, and
+/// optional 3D spherical rotation into geographic `(eastward, northward)` components.
+#[allow(clippy::too_many_arguments)]
+pub fn cgrid_to_agrid<T: ZeroAllocFloat>(
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    grid: &CGridView<'_>,
+    weighting: StaggerWeighting,
+    coastline_mode: CoastlineMode,
+    rotate_to_geographic: bool,
+    e3u: E3Slice<'_>,
+    e3v: E3Slice<'_>,
+) -> Result<(Vec<T>, Vec<T>)> {
+    validate_grid_dims(grid.ny, grid.nx, grid.periodic_x, grid.north_fold)?;
+    let (npts, _total) = validate_field_pair(u, v, n_outer, grid.ny, grid.nx, "cgrid_to_agrid")?;
+    let e3u = e3u.validate(n_outer, npts, "e3u")?;
+    let e3v = e3v.validate(n_outer, npts, "e3v")?;
+    if n_outer == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let bases = if rotate_to_geographic {
+        Some(build_cgrid_face_vectors(grid, false)?)
+    } else {
+        None
+    };
+    cgrid_to_agrid_with_bases(
+        u,
+        v,
+        n_outer,
+        grid,
+        weighting,
+        coastline_mode,
+        rotate_to_geographic,
+        e3u,
+        e3v,
+        bases.as_ref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    grid: &CGridView<'_>,
+    weighting: StaggerWeighting,
+    coastline_mode: CoastlineMode,
+    rotate_to_geographic: bool,
+    e3u: E3Slice<'_>,
+    e3v: E3Slice<'_>,
+    bases: Option<&CGridFaceBases>,
+) -> Result<(Vec<T>, Vec<T>)> {
+    let ny = grid.ny;
+    let nx = grid.nx;
+    let npts = ny * nx;
+    let total = n_outer * npts;
+    let periodic_x = grid.periodic_x;
+    let north_fold = grid.north_fold;
+
+    let mut u_out = T::vec_zeroed(total);
+    let mut v_out = T::vec_zeroed(total);
+    let nan = T::from_f64(f64::NAN);
+
+    let eval_row = |global_row: usize, du: &mut [T], dv: &mut [T]| {
+        let f = global_row / ny;
+        let j = global_row % ny;
+        let f_off = f * npts;
+        let row_off = j * nx;
+        let use_3d_solve = rotate_to_geographic && bases.is_some();
+
+        if use_3d_solve {
+            let b = bases.expect("bases checked");
+            for i in 0..nx {
+                let g = row_off + i;
+                if !grid.tmask[g] {
+                    du[i] = nan;
+                    dv[i] = nan;
+                    continue;
+                }
+                let geo = &b.t_geo_e[g];
+                let e_lon = [geo[0], geo[1], geo[2]];
+                let e_lat = [geo[3], geo[4], geo[5]];
+
+                let mut m00 = 0.0_f64;
+                let mut m01 = 0.0_f64;
+                let mut m11 = 0.0_f64;
+                let mut b0 = 0.0_f64;
+                let mut b1 = 0.0_f64;
+                let mut any_wet = false;
+                let mut bad_val = false;
+
+                let mut accum_face = |e: [f64; 3], w: f64, wet: bool, val: f64| {
+                    let tx0 = e[0] * e_lon[0] + e[1] * e_lon[1] + e[2] * e_lon[2];
+                    let ty0 = e[0] * e_lat[0] + e[1] * e_lat[1] + e[2] * e_lat[2];
+                    let norm = tx0.hypot(ty0);
+                    let (tx, ty) = if norm > 1.0e-12 {
+                        (tx0 / norm, ty0 / norm)
+                    } else {
+                        return;
+                    };
+                    if wet {
+                        if !val.is_finite() {
+                            bad_val = true;
+                            return;
+                        }
+                        any_wet = true;
+                        m00 += w * tx * tx;
+                        m01 += w * tx * ty;
+                        m11 += w * ty * ty;
+                        b0 += w * val * tx;
+                        b1 += w * val * ty;
+                    } else if coastline_mode == CoastlineMode::ZeroFlux {
+                        m00 += w * tx * tx;
+                        m01 += w * tx * ty;
+                        m11 += w * ty * ty;
+                    }
+                };
+
+                // East U(j, i)
+                let w_e = u_face_weight(grid, weighting, e3u, f, npts, g);
+                accum_face(b.eu[g], w_e, grid.umask[g], u[f_off + g].to_f64());
+                // West U(j, i-1)
+                if i > 0 || periodic_x {
+                    let gw = row_off + (i + nx - 1) % nx;
+                    let w_w = u_face_weight(grid, weighting, e3u, f, npts, gw);
+                    accum_face(b.eu[gw], w_w, grid.umask[gw], u[f_off + gw].to_f64());
+                } else if coastline_mode == CoastlineMode::ZeroFlux {
+                    accum_face(b.eu[g], w_e, false, 0.0);
+                }
+
+                // North V
+                let gn = if j + 1 == ny && north_fold == NorthFold::TPivot {
+                    (ny - 2) * nx + ((nx - i) % nx)
+                } else {
+                    g
+                };
+                let w_n = v_face_weight(grid, weighting, e3v, f, npts, gn);
+                accum_face(b.ev[gn], w_n, grid.vmask[gn], v[f_off + gn].to_f64());
+                // South V(j-1, i)
+                if j > 0 {
+                    let gs = g - nx;
+                    let w_s = v_face_weight(grid, weighting, e3v, f, npts, gs);
+                    accum_face(b.ev[gs], w_s, grid.vmask[gs], v[f_off + gs].to_f64());
+                } else if coastline_mode == CoastlineMode::ZeroFlux {
+                    accum_face(b.ev[gn], w_n, false, 0.0);
+                }
+
+                if bad_val {
+                    du[i] = nan;
+                    dv[i] = nan;
+                    continue;
+                }
+                let (u_east, v_north) = if !any_wet {
+                    (0.0, 0.0)
+                } else {
+                    let tr = m00 + m11;
+                    let det = m00 * m11 - m01 * m01;
+                    if det > 1.0e-2 * tr * tr {
+                        let inv_det = 1.0 / det;
+                        (
+                            (m11 * b0 - m01 * b1) * inv_det,
+                            (m00 * b1 - m01 * b0) * inv_det,
+                        )
+                    } else if tr > 0.0 {
+                        let diff = m00 - m11;
+                        let disc = diff.hypot(2.0 * m01);
+                        let lam_max = 0.5 * (tr + disc);
+                        let (rx, ry) = if diff >= 0.0 {
+                            (0.5 * (disc + diff), m01)
+                        } else {
+                            (m01, 0.5 * (disc - diff))
+                        };
+                        let rnorm = rx.hypot(ry);
+                        if rnorm > 0.0 && lam_max > 0.0 {
+                            let vx = rx / rnorm;
+                            let vy = ry / rnorm;
+                            let amp = (b0 * vx + b1 * vy) / lam_max;
+                            (amp * vx, amp * vy)
+                        } else {
+                            (b0 / tr, b1 / tr)
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+                if !(u_east.is_finite() && v_north.is_finite()) {
+                    du[i] = nan;
+                    dv[i] = nan;
+                } else {
+                    du[i] = T::from_f64(u_east);
+                    dv[i] = T::from_f64(v_north);
+                }
+            }
+            return;
+        }
+
+        for i in 0..nx {
+            let g = row_off + i;
+            if !grid.tmask[g] {
+                du[i] = nan;
+                dv[i] = nan;
+                continue;
+            }
+
+            // Zonal U-faces (west & east of T(j, i))
+            let w_e = u_face_weight(grid, weighting, e3u, f, npts, g);
+            let mut num_u = 0.0_f64;
+            let mut wet_u = 0.0_f64;
+            let mut tot_u = w_e;
+            if grid.umask[g] {
+                let val = u[f_off + g].to_f64();
+                num_u += w_e * val;
+                wet_u += w_e;
+            }
+            if i > 0 || periodic_x {
+                let gw = row_off + (i + nx - 1) % nx;
+                let w_w = u_face_weight(grid, weighting, e3u, f, npts, gw);
+                tot_u += w_w;
+                if grid.umask[gw] {
+                    let val = u[f_off + gw].to_f64();
+                    num_u += w_w * val;
+                    wet_u += w_w;
+                }
+            } else {
+                tot_u += w_e;
+            }
+
+            let ug = if wet_u > 0.0 {
+                let den = match coastline_mode {
+                    CoastlineMode::ZeroFlux => tot_u,
+                    CoastlineMode::WetOnly => wet_u,
+                };
+                if den > 0.0 {
+                    num_u / den
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            // Meridional V-faces (south & north of T(j, i))
+            let (gn, sgn_n, vn_wet) = if j + 1 == ny && north_fold == NorthFold::TPivot {
+                let gm = (ny - 2) * nx + ((nx - i) % nx);
+                (gm, -1.0_f64, grid.vmask[gm])
+            } else {
+                (g, 1.0_f64, grid.vmask[g])
+            };
+            let w_n = v_face_weight(grid, weighting, e3v, f, npts, gn);
+            let mut num_v = 0.0_f64;
+            let mut wet_v = 0.0_f64;
+            let mut tot_v = w_n;
+            if vn_wet {
+                let val = sgn_n * v[f_off + gn].to_f64();
+                num_v += w_n * val;
+                wet_v += w_n;
+            }
+            if j > 0 {
+                let gs = g - nx;
+                let w_s = v_face_weight(grid, weighting, e3v, f, npts, gs);
+                tot_v += w_s;
+                if grid.vmask[gs] {
+                    let val = v[f_off + gs].to_f64();
+                    num_v += w_s * val;
+                    wet_v += w_s;
+                }
+            } else {
+                tot_v += w_n;
+            }
+
+            let vg = if wet_v > 0.0 {
+                let den = match coastline_mode {
+                    CoastlineMode::ZeroFlux => tot_v,
+                    CoastlineMode::WetOnly => wet_v,
+                };
+                if den > 0.0 {
+                    num_v / den
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            if !(ug.is_finite() && vg.is_finite()) {
+                du[i] = nan;
+                dv[i] = nan;
+            } else {
+                du[i] = T::from_f64(ug);
+                dv[i] = T::from_f64(vg);
+            }
+        }
+    };
+
+    if should_parallelize(total) {
+        u_out
+            .par_chunks_exact_mut(nx)
+            .zip(v_out.par_chunks_exact_mut(nx))
+            .enumerate()
+            .for_each(|(r, (du, dv))| eval_row(r, du, dv));
+    } else {
+        for (r, (du, dv)) in u_out
+            .chunks_exact_mut(nx)
+            .zip(v_out.chunks_exact_mut(nx))
+            .enumerate()
+        {
+            eval_row(r, du, dv);
+        }
+    }
+
+    Ok((u_out, v_out))
+}
+
+struct CGridFaceBases {
+    t_geo_e: Vec<[f64; 6]>,
+    t_basis: Option<Vec<[f64; 6]>>,
+    eu: Vec<[f64; 3]>,
+    ev: Vec<[f64; 3]>,
+}
+
+fn build_cgrid_face_vectors(grid: &CGridView<'_>, need_t_basis: bool) -> Result<CGridFaceBases> {
+    let ny = grid.ny;
+    let nx = grid.nx;
+    let npts = ny * nx;
+    let par = should_parallelize(npts);
+    let pt = points_to_unit_xyz_par(grid.t_lat_rad, grid.t_lon_rad);
+
+    let pu = if grid.u_lat_rad.len() == npts && grid.u_lon_rad.len() == npts {
+        points_to_unit_xyz_par(grid.u_lat_rad, grid.u_lon_rad)
+    } else {
+        let mut out = vec![[0.0_f64; 3]; npts];
+        let fill_row = |j: usize, dst: &mut [[f64; 3]]| {
+            let row = j * nx;
+            for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                let g = row + i;
+                *slot = if i + 1 < nx {
+                    unit_midpoint(pt[g], pt[g + 1], pt[g])
+                } else if grid.periodic_x {
+                    unit_midpoint(pt[g], pt[row], pt[g])
+                } else {
+                    extrap_half_step(pt[row + nx - 2], pt[g])
+                };
+            }
+        };
+        if par {
+            out.par_chunks_exact_mut(nx)
+                .enumerate()
+                .for_each(|(j, r)| fill_row(j, r));
+        } else {
+            for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                fill_row(j, r);
+            }
+        }
+        out
+    };
+
+    let pv = if grid.v_lat_rad.len() == npts && grid.v_lon_rad.len() == npts {
+        points_to_unit_xyz_par(grid.v_lat_rad, grid.v_lon_rad)
+    } else {
+        let mut out = vec![[0.0_f64; 3]; npts];
+        let interior = (ny - 1) * nx;
+        let fill_row = |j: usize, dst: &mut [[f64; 3]]| {
+            let row = j * nx;
+            for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                let g = row + i;
+                *slot = unit_midpoint(pt[g], pt[(j + 1) * nx + i], pt[g]);
+            }
+        };
+        if par {
+            out[..interior]
+                .par_chunks_exact_mut(nx)
+                .enumerate()
+                .for_each(|(j, r)| fill_row(j, r));
+        } else {
+            for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
+                fill_row(j, r);
+            }
+        }
+        let top = (ny - 1) * nx;
+        for i in 0..nx {
+            let g = top + i;
+            out[g] = match grid.north_fold {
+                NorthFold::FPivot => unit_midpoint(pt[g], pt[top + (nx - 1 - i)], pt[g]),
+                NorthFold::TPivot => out[(ny - 2) * nx + ((nx - i) % nx)],
+                NorthFold::None => extrap_half_step(pt[(ny - 2) * nx + i], pt[g]),
+            };
+        }
+        out
+    };
+
+    let mut t_geo_e = vec![[0.0_f64; 6]; npts];
+    let fill_geo = |g: usize, slot: &mut [f64; 6]| {
+        let (slat, clat) = grid.t_lat_rad[g].sin_cos();
+        let (slon, clon) = grid.t_lon_rad[g].sin_cos();
+        *slot = [-slon, clon, 0.0, -slat * clon, -slat * slon, clat];
+    };
+    if par {
+        t_geo_e
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(g, slot)| fill_geo(g, slot));
+    } else {
+        for (g, slot) in t_geo_e.iter_mut().enumerate() {
+            fill_geo(g, slot);
+        }
+    }
+
+    let t_basis = if need_t_basis {
+        let (ca, sa) =
+            curvilinear_rotation_angles(grid.t_lat_rad, grid.t_lon_rad, ny, nx, grid.periodic_x)?;
+        let mut tb = vec![[0.0_f64; 6]; npts];
+        let fill_tb = |g: usize, slot: &mut [f64; 6]| {
+            let geo = &t_geo_e[g];
+            let c = ca[g];
+            let s = sa[g];
+            *slot = [
+                c * geo[0] + s * geo[3],
+                c * geo[1] + s * geo[4],
+                s * geo[5],
+                -s * geo[0] + c * geo[3],
+                -s * geo[1] + c * geo[4],
+                c * geo[5],
+            ];
+        };
+        if par {
+            tb.par_iter_mut()
+                .enumerate()
+                .for_each(|(g, slot)| fill_tb(g, slot));
+        } else {
+            for (g, slot) in tb.iter_mut().enumerate() {
+                fill_tb(g, slot);
+            }
+        }
+        Some(tb)
+    } else {
+        None
+    };
+
+    let project_tangent = |dir: [f64; 3], p: [f64; 3]| -> Option<[f64; 3]> {
+        let d = dot3(dir, p);
+        normalize3([dir[0] - d * p[0], dir[1] - d * p[1], dir[2] - d * p[2]])
+    };
+
+    let mut eu = vec![[0.0_f64; 3]; npts];
+    let fill_eu_row = |j: usize, dst: &mut [[f64; 3]]| {
+        let row = j * nx;
+        for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+            let g = row + i;
+            let raw_dir = if i + 1 < nx || grid.periodic_x {
+                sub3(pt[row + (i + 1) % nx], pt[g])
+            } else {
+                sub3(pt[g], pt[row + nx - 2])
+            };
+            let geo = &t_geo_e[g];
+            *slot = project_tangent(raw_dir, pu[g]).unwrap_or([geo[0], geo[1], geo[2]]);
+        }
+    };
+    if par {
+        eu.par_chunks_exact_mut(nx)
+            .enumerate()
+            .for_each(|(j, r)| fill_eu_row(j, r));
+    } else {
+        for (j, r) in eu.chunks_exact_mut(nx).enumerate() {
+            fill_eu_row(j, r);
+        }
+    }
+
+    let mut ev = vec![[0.0_f64; 3]; npts];
+    let interior = (ny - 1) * nx;
+    let fill_ev_row = |j: usize, dst: &mut [[f64; 3]]| {
+        let row = j * nx;
+        for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+            let g = row + i;
+            let raw_dir = sub3(pt[(j + 1) * nx + i], pt[g]);
+            let geo = &t_geo_e[g];
+            *slot = project_tangent(raw_dir, pv[g]).unwrap_or([geo[3], geo[4], geo[5]]);
+        }
+    };
+    if par {
+        ev[..interior]
+            .par_chunks_exact_mut(nx)
+            .enumerate()
+            .for_each(|(j, r)| fill_ev_row(j, r));
+    } else {
+        for (j, r) in ev[..interior].chunks_exact_mut(nx).enumerate() {
+            fill_ev_row(j, r);
+        }
+    }
+    let top = (ny - 1) * nx;
+    for i in 0..nx {
+        let g = top + i;
+        let geo = &t_geo_e[g];
+        ev[g] = match grid.north_fold {
+            NorthFold::TPivot => {
+                let e_m = ev[(ny - 2) * nx + ((nx - i) % nx)];
+                [-e_m[0], -e_m[1], -e_m[2]]
+            }
+            NorthFold::FPivot => {
+                let im = nx - 1 - i;
+                let raw_dir = sub3(pt[top + im], pt[g]);
+                if let Some(d) = project_tangent(raw_dir, pv[g]) {
+                    d
+                } else {
+                    let fallback = sub3(pt[g], pt[(ny - 2) * nx + i]);
+                    project_tangent(fallback, pv[g]).unwrap_or([geo[3], geo[4], geo[5]])
+                }
+            }
+            NorthFold::None => {
+                let raw_dir = sub3(pt[g], pt[(ny - 2) * nx + i]);
+                project_tangent(raw_dir, pv[g]).unwrap_or([geo[3], geo[4], geo[5]])
+            }
+        };
+    }
+
+    Ok(CGridFaceBases {
+        t_geo_e,
+        t_basis,
+        eu,
+        ev,
+    })
+}
+
+#[inline]
+fn t_vec3<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    idx: usize,
+    t_basis_row: &[f64; 6],
+) -> Option<[f64; 3]> {
+    let uf = u[idx].to_f64();
+    let vf = v[idx].to_f64();
+    if !(uf.is_finite() && vf.is_finite()) {
+        return None;
+    }
+    Some([
+        uf * t_basis_row[0] + vf * t_basis_row[3],
+        uf * t_basis_row[1] + vf * t_basis_row[4],
+        uf * t_basis_row[2] + vf * t_basis_row[5],
+    ])
+}
+
+/// Project collocated `T`-point vectors `(u_t, v_t)` onto staggered Arakawa-C `(U, V)` faces.
+///
+/// Works in 3D spherical Cartesian space so cross-polar flows, grid rotations, and
+/// tripolar north-fold sign inversions (`T`-pivot and `F`-pivot) are exact, while never
+/// reading dry `!tmask` cells and masking dry `!umask` / `!vmask` faces to `dry_value`
+/// (`NaN` by default).
+#[allow(clippy::too_many_arguments)]
+pub fn agrid_to_cgrid<T: ZeroAllocFloat>(
+    u_t: &[T],
+    v_t: &[T],
+    n_outer: usize,
+    grid: &CGridView<'_>,
+    geographic: bool,
+    weighting: StaggerWeighting,
+    dry_value: f64,
+) -> Result<(Vec<T>, Vec<T>)> {
+    validate_grid_dims(grid.ny, grid.nx, grid.periodic_x, grid.north_fold)?;
+    let _ = validate_field_pair(u_t, v_t, n_outer, grid.ny, grid.nx, "agrid_to_cgrid")?;
+    if n_outer == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let bases = build_cgrid_face_vectors(grid, !geographic)?;
+    Ok(agrid_to_cgrid_with_bases(
+        u_t, v_t, n_outer, grid, geographic, weighting, dry_value, &bases,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agrid_to_cgrid_with_bases<T: ZeroAllocFloat>(
+    u_t: &[T],
+    v_t: &[T],
+    n_outer: usize,
+    grid: &CGridView<'_>,
+    geographic: bool,
+    weighting: StaggerWeighting,
+    dry_value: f64,
+    bases: &CGridFaceBases,
+) -> (Vec<T>, Vec<T>) {
+    let ny = grid.ny;
+    let nx = grid.nx;
+    let npts = ny * nx;
+    let total = n_outer * npts;
+    let mut u_out = T::vec_zeroed(total);
+    let mut v_out = T::vec_zeroed(total);
+    let periodic_x = grid.periodic_x;
+    let north_fold = grid.north_fold;
+    let nan = T::from_f64(f64::NAN);
+    let dry_t = T::from_f64(dry_value);
+    let basis_rows: &[[f64; 6]] = if geographic {
+        &bases.t_geo_e
+    } else {
+        bases
+            .t_basis
+            .as_deref()
+            .expect("t_basis populated when geographic == false")
+    };
+
+    let eval_row = |global_row: usize, du: &mut [T], dv: &mut [T]| {
+        let f = global_row / ny;
+        let j = global_row % ny;
+        let f_off = f * npts;
+        let row_off = j * nx;
+
+        for i in 0..nx {
+            let g = row_off + i;
+
+            // Project onto U(j, i)
+            if !grid.umask[g] {
+                du[i] = dry_t;
+            } else {
+                let mut acc = [0.0_f64; 3];
+                let mut wsum = 0.0_f64;
+                if grid.tmask[g] {
+                    if let Some(v3) = t_vec3(u_t, v_t, f_off + g, &basis_rows[g]) {
+                        let w = t_cell_weight(grid, weighting, g, true);
+                        acc[0] += w * v3[0];
+                        acc[1] += w * v3[1];
+                        acc[2] += w * v3[2];
+                        wsum += w;
+                    }
+                }
+                if i + 1 < nx || periodic_x {
+                    let gr = row_off + (i + 1) % nx;
+                    if grid.tmask[gr] {
+                        if let Some(v3) = t_vec3(u_t, v_t, f_off + gr, &basis_rows[gr]) {
+                            let w = t_cell_weight(grid, weighting, gr, true);
+                            acc[0] += w * v3[0];
+                            acc[1] += w * v3[1];
+                            acc[2] += w * v3[2];
+                            wsum += w;
+                        }
+                    }
+                }
+                if wsum > 0.0 {
+                    let inv = 1.0 / wsum;
+                    let e = bases.eu[g];
+                    du[i] = T::from_f64((acc[0] * e[0] + acc[1] * e[1] + acc[2] * e[2]) * inv);
+                } else {
+                    du[i] = nan;
+                }
+            }
+
+            // Project onto V(j, i)
+            if !grid.vmask[g] {
+                dv[i] = dry_t;
+            } else {
+                let mut acc = [0.0_f64; 3];
+                let mut wsum = 0.0_f64;
+                if j + 1 == ny && north_fold == NorthFold::TPivot {
+                    let im = (nx - i) % nx;
+                    let g_s_mirror = (ny - 2) * nx + im;
+                    let g_n_mirror = (ny - 1) * nx + im;
+                    for &gt in &[g_s_mirror, g_n_mirror] {
+                        if grid.tmask[gt] {
+                            if let Some(v3) = t_vec3(u_t, v_t, f_off + gt, &basis_rows[gt]) {
+                                let w = t_cell_weight(grid, weighting, gt, false);
+                                acc[0] += w * v3[0];
+                                acc[1] += w * v3[1];
+                                acc[2] += w * v3[2];
+                                wsum += w;
+                            }
+                        }
+                    }
+                } else {
+                    if grid.tmask[g] {
+                        if let Some(v3) = t_vec3(u_t, v_t, f_off + g, &basis_rows[g]) {
+                            let w = t_cell_weight(grid, weighting, g, false);
+                            acc[0] += w * v3[0];
+                            acc[1] += w * v3[1];
+                            acc[2] += w * v3[2];
+                            wsum += w;
+                        }
+                    }
+                    let g_north = if j + 1 < ny {
+                        Some((j + 1) * nx + i)
+                    } else if north_fold == NorthFold::FPivot {
+                        Some(row_off + (nx - 1 - i))
+                    } else {
+                        None
+                    };
+                    if let Some(gn) = g_north {
+                        if grid.tmask[gn] {
+                            if let Some(v3) = t_vec3(u_t, v_t, f_off + gn, &basis_rows[gn]) {
+                                let w = t_cell_weight(grid, weighting, gn, false);
+                                acc[0] += w * v3[0];
+                                acc[1] += w * v3[1];
+                                acc[2] += w * v3[2];
+                                wsum += w;
+                            }
+                        }
+                    }
+                }
+                if wsum > 0.0 {
+                    let inv = 1.0 / wsum;
+                    let e = bases.ev[g];
+                    dv[i] = T::from_f64((acc[0] * e[0] + acc[1] * e[1] + acc[2] * e[2]) * inv);
+                } else {
+                    dv[i] = nan;
+                }
+            }
+        }
+    };
+
+    if should_parallelize(total) {
+        u_out
+            .par_chunks_exact_mut(nx)
+            .zip(v_out.par_chunks_exact_mut(nx))
+            .enumerate()
+            .for_each(|(r, (du, dv))| eval_row(r, du, dv));
+    } else {
+        for (r, (du, dv)) in u_out
+            .chunks_exact_mut(nx)
+            .zip(v_out.chunks_exact_mut(nx))
+            .enumerate()
+        {
+            eval_row(r, du, dv);
+        }
+    }
+
+    (u_out, v_out)
+}
+
+// ---------------------------------------------------------------------------
+// Conservative Spherical Quad-Overlap CSR Builder & Plan Cache
+// ---------------------------------------------------------------------------
+
+/// Spherical cell polygon geometry for conservative quad-overlap weight assembly.
+#[derive(Debug, Clone)]
+struct CellQuadGeom {
+    centers: Vec<[f64; 3]>,
+    quads: Vec<[[f64; 3]; 4]>,
+    bound_r: Vec<f64>,
+    areas: Vec<f64>,
+}
+
+/// Exact spherical triangle area on unit sphere via van Oosterom & Strackee (1983).
+#[inline]
+fn spherical_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let det = dot3(a, cross3(b, c)).abs();
+    let den = 1.0 + dot3(a, b) + dot3(b, c) + dot3(c, a);
+    if den > 0.0 && det.is_finite() {
+        2.0 * det.atan2(den)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn spherical_quad_area(q: &[[f64; 3]; 4]) -> f64 {
+    spherical_tri_area(q[0], q[1], q[2]) + spherical_tri_area(q[0], q[2], q[3])
+}
+
+#[inline]
+fn tangent_basis_at(c: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ref_axis = if c[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let e1 = normalize3(cross3(ref_axis, c)).unwrap_or([1.0, 0.0, 0.0]);
+    let e2 = cross3(c, e1);
+    (e1, e2)
+}
+
+#[inline]
+fn gnomonic_project(p: [f64; 3], c: [f64; 3], e1: [f64; 3], e2: [f64; 3]) -> Option<(f64, f64)> {
+    let d = dot3(p, c);
+    if d <= 0.05 {
+        return None;
+    }
+    let inv = 1.0 / d;
+    Some((dot3(p, e1) * inv, dot3(p, e2) * inv))
+}
+
+#[inline]
+fn gnomonic_unproject(x: f64, y: f64, c: [f64; 3], e1: [f64; 3], e2: [f64; 3]) -> [f64; 3] {
+    let inv = 1.0 / (1.0 + x * x + y * y).sqrt();
+    [
+        (c[0] + x * e1[0] + y * e2[0]) * inv,
+        (c[1] + x * e1[1] + y * e2[1]) * inv,
+        (c[2] + x * e1[2] + y * e2[2]) * inv,
+    ]
+}
+
+fn poly_push_dedup(pts: &mut [(f64, f64); 4], len: &mut usize, p: (f64, f64)) {
+    if *len > 0 {
+        let prev = pts[*len - 1];
+        if (p.0 - prev.0).hypot(p.1 - prev.1) <= 1.0e-13 {
+            return;
+        }
+    }
+    pts[*len] = p;
+    *len += 1;
+}
+
+type SplitQuadResult = Option<([Poly2D; 2], usize, (f64, f64, f64, f64))>;
+
+fn ensure_ccw_and_split(
+    quad: &[[f64; 3]; 4],
+    c: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+) -> SplitQuadResult {
+    let mut raw = [(0.0_f64, 0.0_f64); 4];
+    let mut n = 0_usize;
+    for &v in quad {
+        let gp = gnomonic_project(v, c, e1, e2)?;
+        poly_push_dedup(&mut raw, &mut n, gp);
+    }
+    if n >= 2 && (raw[0].0 - raw[n - 1].0).hypot(raw[0].1 - raw[n - 1].1) <= 1.0e-13 {
+        n -= 1;
+    }
+    if n < 3 {
+        return None;
+    }
+
+    // Compute signed area and enforce CCW
+    let mut signed = 0.0_f64;
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for i in 0..n {
+        let (x0, y0) = raw[i];
+        let (x1, y1) = raw[(i + 1) % n];
+        signed += x0 * y1 - x1 * y0;
+        x_min = x_min.min(x0);
+        x_max = x_max.max(x0);
+        y_min = y_min.min(y0);
+        y_max = y_max.max(y0);
+    }
+    if signed.abs() <= 1.0e-26 {
+        return None;
+    }
+    if signed < 0.0 {
+        raw[..n].reverse();
+    }
+
+    // Check convexity; if convex keep as 1 Poly2D, else split into 2 triangles
+    let mut convex = true;
+    if n == 4 {
+        for i in 0..4 {
+            let a = raw[i];
+            let b = raw[(i + 1) % 4];
+            let d = raw[(i + 2) % 4];
+            let cross = (b.0 - a.0) * (d.1 - b.1) - (b.1 - a.1) * (d.0 - b.0);
+            if cross <= 0.0 {
+                convex = false;
+                break;
+            }
+        }
+    }
+
+    let mut out = [Poly2D::empty(), Poly2D::empty()];
+    if convex {
+        out[0].pts[..n].copy_from_slice(&raw[..n]);
+        out[0].len = n;
+        Some((out, 1, (x_min, x_max, y_min, y_max)))
+    } else {
+        out[0].pts[..3].copy_from_slice(&[raw[0], raw[1], raw[2]]);
+        out[0].len = 3;
+        out[1].pts[..3].copy_from_slice(&[raw[0], raw[2], raw[3]]);
+        out[1].len = 3;
+        Some((out, 2, (x_min, x_max, y_min, y_max)))
+    }
+}
+
+fn clip_convex_pieces_spherical_area(
+    subj: &Poly2D,
+    clip: &Poly2D,
+    c: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+) -> f64 {
+    if subj.len < 3 || clip.len < 3 {
+        return 0.0;
+    }
+    let mut buf_a = *subj;
+    let mut buf_b = Poly2D::empty();
+    let mut cur = &mut buf_a;
+    let mut nxt = &mut buf_b;
+    for i in 0..clip.len {
+        let (ax, ay) = clip.pts[i];
+        let (bx, by) = clip.pts[(i + 1) % clip.len];
+        let ex = bx - ax;
+        let ey = by - ay;
+        clip_halfplane(cur, nxt, |(px, py)| ex * (py - ay) - ey * (px - ax));
+        if nxt.len < 3 {
+            return 0.0;
+        }
+        core::mem::swap(&mut cur, &mut nxt);
+    }
+    if cur.len < 3 {
+        return 0.0;
+    }
+    let u0 = gnomonic_unproject(cur.pts[0].0, cur.pts[0].1, c, e1, e2);
+    let mut u_prev = gnomonic_unproject(cur.pts[1].0, cur.pts[1].1, c, e1, e2);
+    let mut area = 0.0_f64;
+    for &(px, py) in cur.pts.iter().take(cur.len).skip(2) {
+        let u_curr = gnomonic_unproject(px, py, c, e1, e2);
+        area += spherical_tri_area(u0, u_prev, u_curr);
+        u_prev = u_curr;
+    }
+    area
+}
+
+struct CurvilinearQuadSpec<'a> {
+    t_lat_rad: &'a [f64],
+    t_lon_rad: &'a [f64],
+    f_lat_rad: Option<(&'a [f64], &'a [f64])>,
+    u_lat_rad: Option<(&'a [f64], &'a [f64])>,
+    v_lat_rad: Option<(&'a [f64], &'a [f64])>,
+    ny: usize,
+    nx: usize,
+    periodic_x: bool,
+    north_fold: NorthFold,
+}
+
+fn build_curvilinear_quad_geom(spec: CurvilinearQuadSpec<'_>) -> Result<CellQuadGeom> {
+    let ny = spec.ny;
+    let nx = spec.nx;
+    let periodic_x = spec.periodic_x;
+    let north_fold = spec.north_fold;
+    let npts = ny * nx;
+    let par = should_parallelize(npts);
+    let pt = points_to_unit_xyz_par(spec.t_lat_rad, spec.t_lon_rad);
+    let pu = if let Some((ula, ulo)) = spec.u_lat_rad {
+        points_to_unit_xyz_par(ula, ulo)
+    } else {
+        let mut out = vec![[0.0_f64; 3]; npts];
+        let fill_row = |j: usize, dst: &mut [[f64; 3]]| {
+            let row = j * nx;
+            for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                let g = row + i;
+                *slot = if i + 1 < nx {
+                    unit_midpoint(pt[g], pt[g + 1], pt[g])
+                } else if periodic_x {
+                    unit_midpoint(pt[g], pt[row], pt[g])
+                } else {
+                    extrap_half_step(pt[row + nx - 2], pt[g])
+                };
+            }
+        };
+        if par {
+            out.par_chunks_exact_mut(nx)
+                .enumerate()
+                .for_each(|(j, r)| fill_row(j, r));
+        } else {
+            for (j, r) in out.chunks_exact_mut(nx).enumerate() {
+                fill_row(j, r);
+            }
+        }
+        out
+    };
+    let pv = if let Some((vla, vlo)) = spec.v_lat_rad {
+        points_to_unit_xyz_par(vla, vlo)
+    } else {
+        let mut out = vec![[0.0_f64; 3]; npts];
+        let interior = (ny - 1) * nx;
+        let fill_row = |j: usize, dst: &mut [[f64; 3]]| {
+            let row = j * nx;
+            for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                let g = row + i;
+                *slot = unit_midpoint(pt[g], pt[(j + 1) * nx + i], pt[g]);
+            }
+        };
+        if par {
+            out[..interior]
+                .par_chunks_exact_mut(nx)
+                .enumerate()
+                .for_each(|(j, r)| fill_row(j, r));
+        } else {
+            for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
+                fill_row(j, r);
+            }
+        }
+        let top = (ny - 1) * nx;
+        for i in 0..nx {
+            let g = top + i;
+            out[g] = match north_fold {
+                NorthFold::FPivot => unit_midpoint(pt[g], pt[top + (nx - 1 - i)], pt[g]),
+                NorthFold::TPivot => out[(ny - 2) * nx + ((nx - i) % nx)],
+                NorthFold::None => extrap_half_step(pt[(ny - 2) * nx + i], pt[g]),
+            };
+        }
+        out
+    };
+    let pf = if let Some((fla, flo)) = spec.f_lat_rad {
+        points_to_unit_xyz_par(fla, flo)
+    } else {
+        let mut out = vec![[0.0_f64; 3]; npts];
+        let interior = (ny - 1) * nx;
+        let fill_row = |j: usize, dst: &mut [[f64; 3]]| {
+            let r0 = j * nx;
+            let r1 = (j + 1) * nx;
+            for (i, slot) in dst.iter_mut().enumerate().take(nx) {
+                let g = r0 + i;
+                *slot = if i + 1 < nx || periodic_x {
+                    let ir = (i + 1) % nx;
+                    let sum = [
+                        pt[r0 + i][0] + pt[r0 + ir][0] + pt[r1 + i][0] + pt[r1 + ir][0],
+                        pt[r0 + i][1] + pt[r0 + ir][1] + pt[r1 + i][1] + pt[r1 + ir][1],
+                        pt[r0 + i][2] + pt[r0 + ir][2] + pt[r1 + i][2] + pt[r1 + ir][2],
+                    ];
+                    normalize3(sum).unwrap_or(pu[g])
+                } else {
+                    extrap_half_step(pv[r0 + nx - 2], pv[r0 + nx - 1])
+                };
+            }
+        };
+        if par {
+            out[..interior]
+                .par_chunks_exact_mut(nx)
+                .enumerate()
+                .for_each(|(j, r)| fill_row(j, r));
+        } else {
+            for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
+                fill_row(j, r);
+            }
+        }
+        let top = (ny - 1) * nx;
+        for i in 0..nx {
+            let g = top + i;
+            out[g] = match north_fold {
+                NorthFold::FPivot => {
+                    let ir = (i + 1) % nx;
+                    let ml = nx - 1 - i;
+                    let mr = nx - 1 - ir;
+                    let sum = [
+                        pt[top + i][0] + pt[top + ir][0] + pt[top + ml][0] + pt[top + mr][0],
+                        pt[top + i][1] + pt[top + ir][1] + pt[top + ml][1] + pt[top + mr][1],
+                        pt[top + i][2] + pt[top + ir][2] + pt[top + ml][2] + pt[top + mr][2],
+                    ];
+                    normalize3(sum).unwrap_or(pu[g])
+                }
+                NorthFold::TPivot => out[(ny - 2) * nx + ((nx - 1 - i) % nx)],
+                NorthFold::None => {
+                    if i + 1 < nx || periodic_x {
+                        extrap_half_step(pu[(ny - 2) * nx + i], pu[g])
+                    } else {
+                        extrap_half_step(out[top + nx - 2], out[top + nx - 2])
+                    }
+                }
+            };
+        }
+        if north_fold == NorthFold::None && !periodic_x {
+            let g = top + nx - 1;
+            out[g] = extrap_half_step(pv[top + nx - 2], pv[g]);
+        }
+        out
+    };
+
+    // Build virtual south (j = -1) and west (i = -1 when !periodic_x) F corners
+    let mut f_south = vec![[0.0_f64; 3]; nx];
+    for i in 0..nx {
+        f_south[i] = normalize3([
+            2.0 * pu[i][0] - pf[i][0],
+            2.0 * pu[i][1] - pf[i][1],
+            2.0 * pu[i][2] - pf[i][2],
+        ])
+        .unwrap_or(pt[i]);
+    }
+    let mut f_west = vec![[0.0_f64; 3]; ny];
+    if !periodic_x {
+        for (j, slot) in f_west.iter_mut().enumerate().take(ny) {
+            let g0 = j * nx;
+            *slot = normalize3([
+                2.0 * pv[g0][0] - pf[g0][0],
+                2.0 * pv[g0][1] - pf[g0][1],
+                2.0 * pv[g0][2] - pf[g0][2],
+            ])
+            .unwrap_or(pt[g0]);
+        }
+    }
+    let f_sw_corner = normalize3([
+        2.0 * pt[0][0] - pf[0][0],
+        2.0 * pt[0][1] - pf[0][1],
+        2.0 * pt[0][2] - pf[0][2],
+    ])
+    .unwrap_or(pt[0]);
+
+    let mut quads = vec![[[0.0_f64; 3]; 4]; npts];
+    let mut centers = vec![[0.0_f64; 3]; npts];
+    let mut bound_r = vec![0.0_f64; npts];
+    let mut areas = vec![0.0_f64; npts];
+
+    let build_row = |j: usize,
+                     q_row: &mut [[[f64; 3]; 4]],
+                     c_row: &mut [[f64; 3]],
+                     r_row: &mut [f64],
+                     a_row: &mut [f64]| {
+        let row = j * nx;
+        for i in 0..nx {
+            let g = row + i;
+            let ne = pf[g];
+            let nw = if i > 0 {
+                pf[g - 1]
+            } else if periodic_x {
+                pf[row + nx - 1]
+            } else {
+                f_west[j]
+            };
+            let se = if j > 0 {
+                pf[(j - 1) * nx + i]
+            } else {
+                f_south[i]
+            };
+            let sw = if j > 0 {
+                if i > 0 {
+                    pf[(j - 1) * nx + (i - 1)]
+                } else if periodic_x {
+                    pf[(j - 1) * nx + (nx - 1)]
+                } else {
+                    f_west[j - 1]
+                }
+            } else if i > 0 {
+                f_south[i - 1]
+            } else if periodic_x {
+                f_south[nx - 1]
+            } else {
+                f_sw_corner
+            };
+            let q = [sw, se, ne, nw];
+            q_row[i] = q;
+            let c = normalize3([
+                q[0][0] + q[1][0] + q[2][0] + q[3][0],
+                q[0][1] + q[1][1] + q[2][1] + q[3][1],
+                q[0][2] + q[1][2] + q[2][2] + q[3][2],
+            ])
+            .unwrap_or(pt[g]);
+            c_row[i] = c;
+            let max_d2 = q.iter().map(|&v| dist2_xyz(c, v)).fold(0.0_f64, f64::max);
+            r_row[i] = max_d2.sqrt();
+            a_row[i] = spherical_quad_area(&q);
+        }
+    };
+
+    if should_parallelize(npts) {
+        quads
+            .par_chunks_exact_mut(nx)
+            .zip(centers.par_chunks_exact_mut(nx))
+            .zip(bound_r.par_chunks_exact_mut(nx))
+            .zip(areas.par_chunks_exact_mut(nx))
+            .enumerate()
+            .for_each(|(j, (((q_r, c_r), r_r), a_r))| build_row(j, q_r, c_r, r_r, a_r));
+    } else {
+        for j in 0..ny {
+            let s = j * nx;
+            let e = s + nx;
+            build_row(
+                j,
+                &mut quads[s..e],
+                &mut centers[s..e],
+                &mut bound_r[s..e],
+                &mut areas[s..e],
+            );
+        }
+    }
+
+    Ok(CellQuadGeom {
+        centers,
+        quads,
+        bound_r,
+        areas,
+    })
+}
+
+fn build_conservative_grid_quad_geom(grid: &ConservativeGrid) -> Result<CellQuadGeom> {
+    match grid {
+        ConservativeGrid::Healpix(hp) => {
+            let npts = hp.npoints;
+            let nside = hp.nside;
+            let nested = hp.order == HealpixOrder::Nested;
+            let mut centers = vec![[0.0_f64; 3]; npts];
+            let mut quads = vec![[[0.0_f64; 3]; 4]; npts];
+            let mut bound_r = vec![0.0_f64; npts];
+            let areas = vec![4.0 * PI / (npts as f64); npts];
+
+            let k_shift = nside.trailing_zeros();
+            let fill_pix = |idx: usize| -> ([f64; 3], [[f64; 3]; 4], f64) {
+                let (f, ii, jj) = if nested {
+                    crate::conservative::hp_nest_to_fij(idx, k_shift)
+                } else {
+                    hp.ring_pix_to_fij_general(idx)
+                };
+                let c_s = fij_corner_to_z_lon(nside, f, ii, jj);
+                let c_e = fij_corner_to_z_lon(nside, f, ii + 1, jj);
+                let c_n = fij_corner_to_z_lon(nside, f, ii + 1, jj + 1);
+                let c_w = fij_corner_to_z_lon(nside, f, ii, jj + 1);
+                let to_xyz = |(z, lon): (f64, f64)| -> [f64; 3] {
+                    let r = (1.0 - z * z).max(0.0).sqrt();
+                    let (sl, cl) = lon.sin_cos();
+                    [r * cl, r * sl, z]
+                };
+                let q = [to_xyz(c_s), to_xyz(c_e), to_xyz(c_n), to_xyz(c_w)];
+                let c = normalize3([
+                    q[0][0] + q[1][0] + q[2][0] + q[3][0],
+                    q[0][1] + q[1][1] + q[2][1] + q[3][1],
+                    q[0][2] + q[1][2] + q[2][2] + q[3][2],
+                ])
+                .unwrap_or(q[0]);
+                let max_d2 = q.iter().map(|&v| dist2_xyz(c, v)).fold(0.0_f64, f64::max);
+                (c, q, max_d2.sqrt())
+            };
+
+            if should_parallelize(npts) {
+                centers
+                    .par_iter_mut()
+                    .zip(quads.par_iter_mut())
+                    .zip(bound_r.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(idx, ((c, q), r))| {
+                        let (cc, qq, rr) = fill_pix(idx);
+                        *c = cc;
+                        *q = qq;
+                        *r = rr;
+                    });
+            } else {
+                for idx in 0..npts {
+                    let (cc, qq, rr) = fill_pix(idx);
+                    centers[idx] = cc;
+                    quads[idx] = qq;
+                    bound_r[idx] = rr;
+                }
+            }
+
+            Ok(CellQuadGeom {
+                centers,
+                quads,
+                bound_r,
+                areas,
+            })
+        }
+        ConservativeGrid::GaussianRings { .. } | ConservativeGrid::RegularLatLon { .. } => {
+            let desc = RingGridDesc::from_conservative_grid(grid)?;
+            let npts = desc.npoints;
+            let mut centers = vec![[0.0_f64; 3]; npts];
+            let mut quads = vec![[[0.0_f64; 3]; 4]; npts];
+            let mut bound_r = vec![0.0_f64; npts];
+            let areas = desc.cell_areas_user_order();
+
+            for r in 0..desc.nlat {
+                let z_hi = desc.z_hi[r].clamp(-1.0, 1.0);
+                let z_lo = desc.z_lo[r].clamp(-1.0, 1.0);
+                let r_hi = (1.0 - z_hi * z_hi).max(0.0).sqrt();
+                let r_lo = (1.0 - z_lo * z_lo).max(0.0).sqrt();
+                let z_mid = 0.5 * (z_hi + z_lo);
+                let r_mid = (1.0 - z_mid * z_mid).max(0.0).sqrt();
+                let off = desc.user_row_offsets[r];
+                let n = desc.nloen[r];
+                for c_int in 0..n {
+                    let (lon0, lon1, c_user) = match &desc.lon_spec {
+                        RingLonSpec::UniformPeriodic { lon0_rad } => {
+                            let dlon = TWO_PI / (n as f64);
+                            let l0 = lon0_rad + ((c_int as f64) - 0.5) * dlon;
+                            (l0, l0 + dlon, c_int)
+                        }
+                        RingLonSpec::Explicit {
+                            edges_rad,
+                            lon_reversed,
+                        } => {
+                            let cu = if *lon_reversed { n - 1 - c_int } else { c_int };
+                            (edges_rad[c_int], edges_rad[c_int + 1], cu)
+                        }
+                    };
+                    let idx = off + c_user;
+                    let (sl0, cl0) = lon0.sin_cos();
+                    let (sl1, cl1) = lon1.sin_cos();
+                    let q = [
+                        [r_lo * cl0, r_lo * sl0, z_lo],
+                        [r_lo * cl1, r_lo * sl1, z_lo],
+                        [r_hi * cl1, r_hi * sl1, z_hi],
+                        [r_hi * cl0, r_hi * sl0, z_hi],
+                    ];
+                    let lon_mid = 0.5 * (lon0 + lon1);
+                    let (slm, clm) = lon_mid.sin_cos();
+                    let cen = [r_mid * clm, r_mid * slm, z_mid];
+                    let max_d2 = q.iter().map(|&v| dist2_xyz(cen, v)).fold(0.0_f64, f64::max);
+                    quads[idx] = q;
+                    centers[idx] = cen;
+                    bound_r[idx] = max_d2.sqrt();
+                }
+            }
+
+            Ok(CellQuadGeom {
+                centers,
+                quads,
+                bound_r,
+                areas,
+            })
+        }
+    }
+}
+
+fn build_quad_overlap_csr(src: &CellQuadGeom, tgt: &CellQuadGeom) -> Result<CsrWeights> {
+    let n_src = src.centers.len();
+    let n_tgt = tgt.centers.len();
+    if n_src == 0 || n_tgt == 0 {
+        return Ok(CsrWeights {
+            n_tgt,
+            n_src,
+            row_ptr: vec![0_u64; n_tgt + 1],
+            col_idx: Vec::new(),
+            weights: Vec::new(),
+        });
+    }
+    let tree = SphereKdTree::build_from_xyz(src.centers.clone())?;
+    let max_src_r = src.bound_r.iter().copied().fold(0.0_f64, f64::max);
+
+    let compute_row = |t: usize,
+                       scratch: &mut KdScratch,
+                       cand: &mut Vec<(u32, f64)>,
+                       entries: &mut Vec<(u32, f64)>| {
+        entries.clear();
+        let t_area = tgt.areas[t];
+        if !(t_area > 0.0 && t_area.is_finite()) {
+            return;
+        }
+        let ct = tgt.centers[t];
+        let (e1, e2) = tangent_basis_at(ct);
+        let Some((t_pieces, t_np, t_bbox)) = ensure_ccw_and_split(&tgt.quads[t], ct, e1, e2) else {
+            return;
+        };
+
+        let rad = (tgt.bound_r[t] + max_src_r + 1.0e-12).min(2.0);
+        tree.within_chord2_unsorted(ct, rad * rad, scratch, cand);
+
+        let mut total_w = 0.0_f64;
+        for &(s_u32, d2) in cand.iter() {
+            let s = s_u32 as usize;
+            let limit = tgt.bound_r[t] + src.bound_r[s] + 1.0e-12;
+            if d2 > limit * limit {
+                continue;
+            }
+            let Some((s_pieces, s_np, s_bbox)) = ensure_ccw_and_split(&src.quads[s], ct, e1, e2)
+            else {
+                continue;
+            };
+            if s_bbox.1 <= t_bbox.0
+                || t_bbox.1 <= s_bbox.0
+                || s_bbox.3 <= t_bbox.2
+                || t_bbox.3 <= s_bbox.2
+            {
+                continue;
+            }
+            let mut ov = 0.0_f64;
+            for tp in &t_pieces[..t_np] {
+                for sp in &s_pieces[..s_np] {
+                    ov += clip_convex_pieces_spherical_area(sp, tp, ct, e1, e2);
+                }
+            }
+            if ov > 1.0e-16 * t_area {
+                entries.push((s_u32, ov));
+                total_w += ov;
+            }
+        }
+        if total_w > 0.0 {
+            let inv = 1.0 / total_w;
+            for (_, w) in entries.iter_mut() {
+                *w *= inv;
+            }
+            entries.sort_unstable_by_key(|&(c, _)| c);
+        } else {
+            entries.clear();
+        }
+    };
+
+    let rows: Vec<Vec<(u32, f64)>> = if should_parallelize(n_tgt) {
+        (0..n_tgt)
+            .into_par_iter()
+            .map_init(
+                || (KdScratch::new(), Vec::with_capacity(32)),
+                |(scratch, cand), t| {
+                    let mut entries = Vec::with_capacity(8);
+                    compute_row(t, scratch, cand, &mut entries);
+                    entries
+                },
+            )
+            .collect()
+    } else {
+        let mut scratch = KdScratch::new();
+        let mut cand = Vec::with_capacity(32);
+        let mut all = Vec::with_capacity(n_tgt);
+        for t in 0..n_tgt {
+            let mut entries = Vec::with_capacity(8);
+            compute_row(t, &mut scratch, &mut cand, &mut entries);
+            all.push(entries);
+        }
+        all
+    };
+
+    let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+    row_ptr.push(0_u64);
+    let mut nnz = 0_usize;
+    for r in &rows {
+        nnz += r.len();
+        row_ptr.push(nnz as u64);
+    }
+    let mut col_idx = Vec::with_capacity(nnz);
+    let mut weights = Vec::with_capacity(nnz);
+    for r in rows {
+        for (c, w) in r {
+            col_idx.push(c);
+            weights.push(w);
+        }
+    }
+
+    Ok(CsrWeights {
+        n_tgt,
+        n_src,
+        row_ptr,
+        col_idx,
+        weights,
+    })
+}
+
+/// Target grid representation for [`regrid_cgrid_vector`].
+#[allow(clippy::large_enum_variant)]
+pub enum CGridTarget<'a> {
+    /// Target `ArakawaCGrid` (`C -> C` staggered vector remapping).
+    CGrid {
+        grid: CGridView<'a>,
+        weighting: StaggerWeighting,
+        dry_value: f64,
+    },
+    /// Target 2D curvilinear / projected `A`-grid `(ny, nx)` (`C -> A`).
+    CurvilinearA {
+        lats_rad: &'a [f64],
+        lons_rad: &'a [f64],
+        ny: usize,
+        nx: usize,
+        periodic_x: bool,
+        north_fold: NorthFold,
+        rot_cos_sin: Option<(&'a [f64], &'a [f64])>,
+    },
+    /// Target structured `ConservativeGrid` (`RegularLatLon`, `GaussianRings`, `Healpix`) (`C -> A`).
+    StructuredA {
+        spec: ConservativeGrid,
+        lats_rad: &'a [f64],
+        lons_rad: &'a [f64],
+    },
+    /// Target unstructured / arbitrary `(n_tgt)` point cloud (`C -> A`, non-conservative methods).
+    PointsA {
+        lats_rad: &'a [f64],
+        lons_rad: &'a [f64],
+    },
+}
+
+impl CGridTarget<'_> {
+    fn lats_lons_rad(&self) -> (&[f64], &[f64]) {
+        match self {
+            Self::CGrid { grid, .. } => (grid.t_lat_rad, grid.t_lon_rad),
+            Self::CurvilinearA {
+                lats_rad, lons_rad, ..
+            } => (lats_rad, lons_rad),
+            Self::StructuredA {
+                lats_rad, lons_rad, ..
+            } => (lats_rad, lons_rad),
+            Self::PointsA { lats_rad, lons_rad } => (lats_rad, lons_rad),
+        }
+    }
+
+    fn fingerprint(&self, method: CGridRegridMethod) -> Fingerprint {
+        let mut h1 = 0x243f_6a88_85a3_08d3_u64;
+        let mut h2 = 0x1319_8a2e_0370_7344_u64;
+        let mix = |h1: &mut u64, h2: &mut u64, v: u64| {
+            *h1 = h1.rotate_left(11).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
+            *h2 = h2
+                .rotate_left(7)
+                .wrapping_add(v.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        };
+        let hash_slice = |h1: &mut u64, h2: &mut u64, s: &[f64]| {
+            mix(h1, h2, s.len() as u64);
+            for &v in s {
+                let b = v.to_bits();
+                *h1 = (*h1 ^ b)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .rotate_left(17);
+                *h2 = h2
+                    .wrapping_add(b.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                    .rotate_left(13);
+            }
+        };
+        mix(&mut h1, &mut h2, method.code());
+        match self {
+            Self::CGrid { grid, .. } => {
+                mix(&mut h1, &mut h2, 10);
+                mix(&mut h1, &mut h2, grid.ny as u64);
+                mix(&mut h1, &mut h2, grid.nx as u64);
+                mix(&mut h1, &mut h2, u64::from(grid.periodic_x));
+                mix(&mut h1, &mut h2, grid.north_fold.code());
+                hash_slice(&mut h1, &mut h2, grid.t_lat_rad);
+                hash_slice(&mut h1, &mut h2, grid.t_lon_rad);
+                if method == CGridRegridMethod::Conservative {
+                    hash_slice(&mut h1, &mut h2, grid.f_lat_rad);
+                    hash_slice(&mut h1, &mut h2, grid.f_lon_rad);
+                }
+            }
+            Self::CurvilinearA {
+                lats_rad,
+                lons_rad,
+                ny,
+                nx,
+                periodic_x,
+                north_fold,
+                ..
+            } => {
+                mix(&mut h1, &mut h2, 20);
+                mix(&mut h1, &mut h2, *ny as u64);
+                mix(&mut h1, &mut h2, *nx as u64);
+                mix(&mut h1, &mut h2, u64::from(*periodic_x));
+                mix(&mut h1, &mut h2, north_fold.code());
+                hash_slice(&mut h1, &mut h2, lats_rad);
+                hash_slice(&mut h1, &mut h2, lons_rad);
+            }
+            Self::StructuredA { spec, .. } => {
+                mix(&mut h1, &mut h2, 30);
+                let fp = spec.fingerprint();
+                mix(&mut h1, &mut h2, fp.0);
+                mix(&mut h1, &mut h2, fp.1);
+            }
+            Self::PointsA { lats_rad, lons_rad } => {
+                mix(&mut h1, &mut h2, 40);
+                hash_slice(&mut h1, &mut h2, lats_rad);
+                hash_slice(&mut h1, &mut h2, lons_rad);
+            }
+        }
+        Fingerprint(h1, h2)
+    }
+}
+
+fn source_grid_fingerprint(src: &CGridView<'_>, method: CGridRegridMethod) -> Fingerprint {
+    let mut h1 = 0x6a09_e667_f3bc_c908_u64;
+    let mut h2 = 0xbb67_ae85_84ca_a73b_u64;
+    let mix = |h1: &mut u64, h2: &mut u64, v: u64| {
+        *h1 = (*h1 ^ v)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(13);
+        *h2 = h2
+            .wrapping_add(v.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            .rotate_left(9);
+    };
+    let hash_slice = |h1: &mut u64, h2: &mut u64, s: &[f64]| {
+        mix(h1, h2, s.len() as u64);
+        for &v in s {
+            let b = v.to_bits();
+            *h1 = (*h1 ^ b)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(17);
+            *h2 = h2
+                .wrapping_add(b.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                .rotate_left(13);
+        }
+    };
+    mix(&mut h1, &mut h2, src.ny as u64);
+    mix(&mut h1, &mut h2, src.nx as u64);
+    mix(&mut h1, &mut h2, u64::from(src.periodic_x));
+    mix(&mut h1, &mut h2, src.north_fold.code());
+    mix(&mut h1, &mut h2, method.code());
+    hash_slice(&mut h1, &mut h2, src.t_lat_rad);
+    hash_slice(&mut h1, &mut h2, src.t_lon_rad);
+    if method == CGridRegridMethod::Conservative {
+        hash_slice(&mut h1, &mut h2, src.f_lat_rad);
+        hash_slice(&mut h1, &mut h2, src.f_lon_rad);
+    } else if method == CGridRegridMethod::Voronoi {
+        hash_slice(&mut h1, &mut h2, src.e1t);
+        hash_slice(&mut h1, &mut h2, src.e2t);
+    }
+    Fingerprint(h1, h2)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CGridCacheKey {
+    src: Fingerprint,
+    tgt: Fingerprint,
+}
+
+struct CGridCsrCacheState {
+    entries: HashMap<CGridCacheKey, Arc<CsrWeights>>,
+    lru: Vec<CGridCacheKey>,
+}
+
+static GLOBAL_CGRID_CACHE: OnceLock<Mutex<CGridCsrCacheState>> = OnceLock::new();
+
+fn cgrid_cache() -> &'static Mutex<CGridCsrCacheState> {
+    GLOBAL_CGRID_CACHE.get_or_init(|| {
+        Mutex::new(CGridCsrCacheState {
+            entries: HashMap::new(),
+            lru: Vec::new(),
+        })
+    })
+}
+
+/// Clear the bounded global Arakawa-C CSR plan cache.
+pub fn clear_cgrid_caches() {
+    if let Some(m) = GLOBAL_CGRID_CACHE.get() {
+        if let Ok(mut guard) = m.lock() {
+            guard.entries.clear();
+            guard.lru.clear();
+        }
+    }
+}
+
+fn build_cgrid_target_csr(
+    src: &CGridView<'_>,
+    tgt: &CGridTarget<'_>,
+    method: CGridRegridMethod,
+) -> Result<CsrWeights> {
+    let (t_lats, t_lons) = tgt.lats_lons_rad();
+    match method {
+        CGridRegridMethod::Conservative => {
+            let src_geom = build_curvilinear_quad_geom(CurvilinearQuadSpec {
+                t_lat_rad: src.t_lat_rad,
+                t_lon_rad: src.t_lon_rad,
+                f_lat_rad: Some((src.f_lat_rad, src.f_lon_rad)),
+                u_lat_rad: Some((src.u_lat_rad, src.u_lon_rad)),
+                v_lat_rad: Some((src.v_lat_rad, src.v_lon_rad)),
+                ny: src.ny,
+                nx: src.nx,
+                periodic_x: src.periodic_x,
+                north_fold: src.north_fold,
+            })?;
+            let tgt_geom = match tgt {
+                CGridTarget::CGrid { grid, .. } => {
+                    build_curvilinear_quad_geom(CurvilinearQuadSpec {
+                        t_lat_rad: grid.t_lat_rad,
+                        t_lon_rad: grid.t_lon_rad,
+                        f_lat_rad: Some((grid.f_lat_rad, grid.f_lon_rad)),
+                        u_lat_rad: Some((grid.u_lat_rad, grid.u_lon_rad)),
+                        v_lat_rad: Some((grid.v_lat_rad, grid.v_lon_rad)),
+                        ny: grid.ny,
+                        nx: grid.nx,
+                        periodic_x: grid.periodic_x,
+                        north_fold: grid.north_fold,
+                    })?
+                }
+                CGridTarget::CurvilinearA {
+                    lats_rad,
+                    lons_rad,
+                    ny,
+                    nx,
+                    periodic_x,
+                    north_fold,
+                    ..
+                } => build_curvilinear_quad_geom(CurvilinearQuadSpec {
+                    t_lat_rad: lats_rad,
+                    t_lon_rad: lons_rad,
+                    f_lat_rad: None,
+                    u_lat_rad: None,
+                    v_lat_rad: None,
+                    ny: *ny,
+                    nx: *nx,
+                    periodic_x: *periodic_x,
+                    north_fold: *north_fold,
+                })?,
+                CGridTarget::StructuredA { spec, .. } => build_conservative_grid_quad_geom(spec)?,
+                CGridTarget::PointsA { .. } => {
+                    return Err(FullposError::InvalidArgument(
+                        "method='conservative' requires a structured/curvilinear/HEALPix target grid with cell geometry; use 'fe', 'voronoi', 'knn', or 'nearest' for unstructured point clouds".to_string(),
+                    ));
+                }
+            };
+            build_quad_overlap_csr(&src_geom, &tgt_geom)
+        }
+        CGridRegridMethod::Fe => {
+            let tripolar_north = src.north_fold == NorthFold::FPivot;
+            let mesh = FeMesh::from_curvilinear_2d(
+                src.t_lat_rad,
+                src.t_lon_rad,
+                src.ny,
+                src.nx,
+                src.periodic_x,
+                tripolar_north,
+            )?;
+            let plan = FePlan::build(
+                &mesh,
+                t_lats,
+                t_lons,
+                None,
+                None,
+                FeOptions {
+                    quad_mode: FeQuadMode::Isoparametric,
+                    projection_fail: FeProjectionFail::MissingValue,
+                    missing_mode: FeMissingMode::MissingIfAll,
+                    lsm_weight_adjustment: 0.0,
+                    validate_mesh: false,
+                },
+            )?;
+            plan.to_csr()
+        }
+        CGridRegridMethod::Nearest => {
+            let plan = KnnPlan::build(
+                src.t_lat_rad,
+                src.t_lon_rad,
+                t_lats,
+                t_lons,
+                KnnPick::NearestLowestIndex,
+                crate::knn::DistanceWeighting::NearestNeighbour,
+                None,
+            )?;
+            plan.to_csr()
+        }
+        CGridRegridMethod::Knn => {
+            let plan = KnnPlan::build(
+                src.t_lat_rad,
+                src.t_lon_rad,
+                t_lats,
+                t_lons,
+                KnnPick::NClosest(4),
+                crate::knn::DistanceWeighting::Shepard { power: 2.0 },
+                None,
+            )?;
+            plan.to_csr()
+        }
+        CGridRegridMethod::Voronoi => {
+            let areas: Vec<f64> = src
+                .e1t
+                .iter()
+                .zip(src.e2t.iter())
+                .map(|(a, b)| a * b)
+                .collect();
+            let cfg = VoronoiConfig {
+                fill_unassigned_nearest: true,
+                ..VoronoiConfig::default()
+            };
+            let plan = VoronoiPlan::build(
+                src.t_lat_rad,
+                src.t_lon_rad,
+                t_lats,
+                t_lons,
+                Some(&areas),
+                None,
+                None,
+                &cfg,
+            )?;
+            plan.to_csr()
+        }
+    }
+}
+
+fn get_or_build_cgrid_csr(
+    src: &CGridView<'_>,
+    tgt: &CGridTarget<'_>,
+    method: CGridRegridMethod,
+) -> Result<Arc<CsrWeights>> {
+    let key = CGridCacheKey {
+        src: source_grid_fingerprint(src, method),
+        tgt: tgt.fingerprint(method),
+    };
+    {
+        let mut guard = cgrid_cache()
+            .lock()
+            .map_err(|_| FullposError::NumericalError("cgrid cache lock poisoned".into()))?;
+        if let Some(hit) = guard.entries.get(&key).cloned() {
+            if let Some(pos) = guard.lru.iter().position(|k| k == &key) {
+                guard.lru.remove(pos);
+            }
+            guard.lru.push(key);
+            return Ok(hit);
+        }
+    }
+    let built = Arc::new(build_cgrid_target_csr(src, tgt, method)?);
+    {
+        let mut guard = cgrid_cache()
+            .lock()
+            .map_err(|_| FullposError::NumericalError("cgrid cache lock poisoned".into()))?;
+        if !guard.entries.contains_key(&key) {
+            if guard.entries.len() >= MAX_CACHED_PLANS {
+                if let Some(oldest) = guard.lru.first().cloned() {
+                    guard.lru.remove(0);
+                    guard.entries.remove(&oldest);
+                }
+            }
+            guard.lru.push(key.clone());
+            guard.entries.insert(key, Arc::clone(&built));
+        }
+    }
+    Ok(built)
+}
+
+/// Remap staggered Arakawa-C `(u_c, v_c)` fields to either any FullPos A-grid or a target
+/// `ArakawaCGrid` (`C -> A` or `C -> C`), streaming outer frames in `4`-frame strips to bound
+/// intermediate scratch while leveraging [`apply_weights_csr_vector`] register-blocked SpMM.
+#[allow(clippy::too_many_arguments)]
+pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    src: &CGridView<'_>,
+    tgt: &CGridTarget<'_>,
+    method: CGridRegridMethod,
+    missing_mode: MissingValueMode,
+    weighting: StaggerWeighting,
+    coastline_mode: CoastlineMode,
+    e3u: E3Slice<'_>,
+    e3v: E3Slice<'_>,
+    tgt_mask_a: Option<&[bool]>,
+) -> Result<(Vec<T>, Vec<T>)> {
+    validate_grid_dims(src.ny, src.nx, src.periodic_x, src.north_fold)?;
+    let (n_src, _) = validate_field_pair(u, v, n_outer, src.ny, src.nx, "regrid_staggered_vector")?;
+    let e3u = e3u.validate(n_outer, n_src, "e3u")?;
+    let e3v = e3v.validate(n_outer, n_src, "e3v")?;
+
+    let (t_lats, t_lons) = tgt.lats_lons_rad();
+    let n_tgt = t_lats.len();
+    if t_lons.len() != n_tgt {
+        return Err(FullposError::dim_mismatch(
+            format!("target lat length {n_tgt}"),
+            format!("lon length {}", t_lons.len()),
+        ));
+    }
+    if let Some(tm) = tgt_mask_a {
+        if tm.len() != n_tgt {
+            return Err(FullposError::dim_mismatch(
+                format!("target_mask length {n_tgt}"),
+                format!("{}", tm.len()),
+            ));
+        }
+    }
+    if let CGridTarget::CGrid { grid, .. } = tgt {
+        validate_grid_dims(grid.ny, grid.nx, grid.periodic_x, grid.north_fold)?;
+    }
+
+    let csr = get_or_build_cgrid_csr(src, tgt, method)?;
+    let src_bases = build_cgrid_face_vectors(src, false)?;
+    let tgt_bases = if let CGridTarget::CGrid { grid, .. } = tgt {
+        Some(build_cgrid_face_vectors(grid, false)?)
+    } else {
+        None
+    };
+    let tgt_rot = match tgt {
+        CGridTarget::CurvilinearA { rot_cos_sin, .. } => *rot_cos_sin,
+        _ => None,
+    };
+
+    let out_total = n_outer.checked_mul(n_tgt).ok_or_else(|| {
+        FullposError::InvalidArgument("regrid_staggered_vector output overflows usize".into())
+    })?;
+    if n_outer == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut u_out = T::vec_zeroed(out_total);
+    let mut v_out = T::vec_zeroed(out_total);
+    let nan = T::from_f64(f64::NAN);
+
+    for f0 in (0..n_outer).step_by(CGRID_STRIP_FRAMES) {
+        let nf = (n_outer - f0).min(CGRID_STRIP_FRAMES);
+        let s0 = f0 * n_src;
+        let s1 = s0 + nf * n_src;
+        let sub_e3u = match e3u {
+            E3Slice::None => E3Slice::None,
+            E3Slice::Surface(s) => E3Slice::Surface(s),
+            E3Slice::Volume(s) => E3Slice::Volume(&s[s0..s1]),
+        };
+        let sub_e3v = match e3v {
+            E3Slice::None => E3Slice::None,
+            E3Slice::Surface(s) => E3Slice::Surface(s),
+            E3Slice::Volume(s) => E3Slice::Volume(&s[s0..s1]),
+        };
+
+        // Step 1: Coastline-masked wet-only face-to-center geographic reconstruction
+        let (ut_geo, vt_geo) = cgrid_to_agrid_with_bases(
+            &u[s0..s1],
+            &v[s0..s1],
+            nf,
+            src,
+            weighting,
+            coastline_mode,
+            true,
+            sub_e3u,
+            sub_e3v,
+            Some(&src_bases),
+        )?;
+
+        // Step 2: 3D spherical Cartesian vector integration + coupled wet normalization
+        let (ut_tgt, vt_tgt) = apply_weights_csr_vector(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            n_src,
+            src.t_lat_rad,
+            src.t_lon_rad,
+            t_lats,
+            t_lons,
+            &ut_geo,
+            &vt_geo,
+            nf,
+            Some(src.tmask),
+            missing_mode,
+            None,
+            tgt_rot,
+        )?;
+
+        let d0 = f0 * n_tgt;
+        let d1 = d0 + nf * n_tgt;
+
+        // Step 3: Target A-grid masking OR Target C-grid (U, V) face projection
+        match tgt {
+            CGridTarget::CGrid {
+                grid: tgrid,
+                weighting: t_wt,
+                dry_value,
+            } => {
+                let (uc_tgt, vc_tgt) = agrid_to_cgrid_with_bases(
+                    &ut_tgt,
+                    &vt_tgt,
+                    nf,
+                    tgrid,
+                    true,
+                    *t_wt,
+                    *dry_value,
+                    tgt_bases.as_ref().expect("tgt_bases built"),
+                );
+                u_out[d0..d1].copy_from_slice(&uc_tgt);
+                v_out[d0..d1].copy_from_slice(&vc_tgt);
+            }
+            _ => {
+                u_out[d0..d1].copy_from_slice(&ut_tgt);
+                v_out[d0..d1].copy_from_slice(&vt_tgt);
+                if let Some(tm) = tgt_mask_a {
+                    for lf in 0..nf {
+                        let base = d0 + lf * n_tgt;
+                        for idx in 0..n_tgt {
+                            if !tm[idx] {
+                                u_out[base + idx] = nan;
+                                v_out[base + idx] = nan;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((u_out, v_out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_synthetic_orca(ny: usize, nx: usize, fold: NorthFold) -> CGridGeometry {
+        let mut t_lat = vec![0.0_f64; ny * nx];
+        let mut t_lon = vec![0.0_f64; ny * nx];
+        let mut tmask = vec![true; ny * nx];
+
+        for j in 0..ny {
+            let frac = (j as f64) / ((ny - 1) as f64);
+            let lat_base = (-70.0 + 156.0 * frac).to_radians();
+            for i in 0..nx {
+                let g = j * nx + i;
+                if fold == NorthFold::FPivot && j + 1 == ny {
+                    // Symmetric across the Arctic fold seam (i <-> nx - 1 - i)
+                    let i_sym = i.min(nx - 1 - i);
+                    let ang = PI * ((i_sym as f64) + 0.5) / ((nx / 2) as f64);
+                    let sign = if i < nx / 2 { -1.0 } else { 1.0 };
+                    t_lat[g] = 86.0_f64.to_radians();
+                    t_lon[g] = ang + if sign > 0.0 { 0.02 } else { -0.02 };
+                } else if fold == NorthFold::TPivot && j + 1 == ny {
+                    let i_sym = (nx - i) % nx;
+                    let i_eff = i.min(i_sym);
+                    t_lat[g] = 86.0_f64.to_radians();
+                    t_lon[g] = TWO_PI * (i_eff as f64) / (nx as f64);
+                } else {
+                    let lon = TWO_PI * (i as f64) / (nx as f64);
+                    t_lat[g] = lat_base + 0.02 * frac * (2.0 * lon).sin();
+                    t_lon[g] = (lon + 0.015 * frac * (2.0 * lon).cos()).rem_euclid(TWO_PI);
+                }
+                // Small mid-latitude island
+                if j >= ny / 3 && j <= ny / 3 + 1 && i >= nx / 3 && i <= nx / 3 + 1 {
+                    tmask[g] = false;
+                }
+            }
+        }
+        // Southern continent rim
+        for slot in tmask.iter_mut().take(nx) {
+            *slot = false;
+        }
+
+        infer_cgrid_geometry(
+            ny,
+            nx,
+            &t_lat,
+            &t_lon,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&tmask),
+            None,
+            None,
+            None,
+            true,
+            fold,
+            6_371_229.0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn discrete_div_curl_identities_and_gauss_theorem() {
+        for fold in [NorthFold::None, NorthFold::FPivot, NorthFold::TPivot] {
+            let ny = 14;
+            let nx = 24;
+            let geom = make_synthetic_orca(ny, nx, fold);
+            let view = geom.as_view();
+            let npts = ny * nx;
+
+            // 1) Divergence-free streamfunction psi at F-points (zero on dry/coastal F-points)
+            let mut psi = vec![0.0_f64; npts];
+            for j in 0..ny {
+                for i in 0..nx {
+                    let g = j * nx + i;
+                    if geom.fmask[g] {
+                        psi[g] =
+                            (2.0 * geom.f_lat_rad[g]).sin() * (3.0 * geom.f_lon_rad[g] + 0.4).cos();
+                    }
+                }
+            }
+            if fold == NorthFold::FPivot {
+                for i in 0..nx {
+                    let im = (2 * nx - 2 - i) % nx;
+                    if i < im {
+                        psi[(ny - 1) * nx + im] = psi[(ny - 1) * nx + i];
+                    }
+                }
+            } else if fold == NorthFold::TPivot {
+                for i in 0..nx {
+                    let im = (nx - 1 - i) % nx;
+                    psi[(ny - 1) * nx + i] = psi[(ny - 2) * nx + im];
+                }
+            }
+
+            let mut u_psi = vec![1.0e6_f64; npts];
+            let mut v_psi = vec![1.0e6_f64; npts];
+            for j in 0..ny {
+                for i in 0..nx {
+                    let g = j * nx + i;
+                    if geom.umask[g] {
+                        let psi_s = if j > 0 { psi[(j - 1) * nx + i] } else { 0.0 };
+                        u_psi[g] = -(psi[g] - psi_s) / geom.e2u[g];
+                    }
+                    if geom.vmask[g] {
+                        let psi_w = psi[j * nx + (i + nx - 1) % nx];
+                        v_psi[g] = (psi[g] - psi_w) / geom.e1v[g];
+                    }
+                }
+            }
+
+            let div = cgrid_divergence(
+                &u_psi,
+                &v_psi,
+                1,
+                &view,
+                E3Slice::None,
+                E3Slice::None,
+                E3Slice::None,
+            )
+            .unwrap();
+            for g in 0..npts {
+                if geom.tmask[g] {
+                    assert!(
+                        div[g].abs() < 1.0e-15,
+                        "fold={fold:?} g={g} div(curl(psi))={}",
+                        div[g]
+                    );
+                } else {
+                    assert!(div[g].is_nan());
+                }
+            }
+
+            // 2) Irrotational velocity potential phi at T-points -> curl(grad(phi)) == 0
+            let mut phi = vec![1.0e6_f64; npts];
+            for j in 0..ny {
+                for i in 0..nx {
+                    let g = j * nx + i;
+                    if geom.tmask[g] {
+                        phi[g] = (geom.t_lat_rad[g]).cos() * (2.0 * geom.t_lon_rad[g]).sin();
+                    }
+                }
+            }
+            if fold == NorthFold::TPivot {
+                for i in 0..nx {
+                    let im = (nx - i) % nx;
+                    if i < im && geom.tmask[(ny - 1) * nx + i] {
+                        phi[(ny - 1) * nx + im] = phi[(ny - 1) * nx + i];
+                    }
+                }
+            }
+            let mut u_phi = vec![1.0e6_f64; npts];
+            let mut v_phi = vec![1.0e6_f64; npts];
+            for j in 0..ny {
+                for i in 0..nx {
+                    let g = j * nx + i;
+                    if geom.umask[g] {
+                        let gr = j * nx + (i + 1) % nx;
+                        u_phi[g] = (phi[gr] - phi[g]) / geom.e1u[g];
+                    }
+                    if geom.vmask[g] {
+                        let gn = if j + 1 < ny {
+                            (j + 1) * nx + i
+                        } else if fold == NorthFold::FPivot {
+                            j * nx + (nx - 1 - i)
+                        } else {
+                            (ny - 2) * nx + ((nx - i) % nx)
+                        };
+                        v_phi[g] = (phi[gn] - phi[g]) / geom.e2v[g];
+                    }
+                }
+            }
+            let vort = cgrid_vorticity(&u_phi, &v_phi, 1, &view, CoastlineSlip::FreeSlip).unwrap();
+            for g in 0..npts {
+                if geom.fmask[g] {
+                    assert!(
+                        vort[g].abs() < 1.0e-15,
+                        "fold={fold:?} g={g} curl(grad(phi))={}",
+                        vort[g]
+                    );
+                }
+            }
+
+            // 3) Discrete Gauss divergence theorem on arbitrary wet field (with 1e6 sentinels on dry)
+            let mut u_rand = vec![1.0e6_f64; npts];
+            let mut v_rand = vec![1.0e6_f64; npts];
+            for g in 0..npts {
+                if geom.umask[g] {
+                    u_rand[g] = ((g as f64) * 0.37).sin();
+                }
+                if geom.vmask[g] {
+                    v_rand[g] = ((g as f64) * 0.53).cos();
+                }
+            }
+            if fold == NorthFold::FPivot {
+                for i in 0..(nx / 2) {
+                    let g0 = (ny - 1) * nx + i;
+                    let gm = (ny - 1) * nx + (nx - 1 - i);
+                    if geom.vmask[g0] && geom.vmask[gm] {
+                        v_rand[gm] = -v_rand[g0] * (geom.e1v[g0] / geom.e1v[gm]);
+                    } else if !geom.vmask[g0] || !geom.vmask[gm] {
+                        // Inconsistent asymmetric mask on fold cannot happen on symmetric tmask
+                    }
+                }
+            }
+            let div_r = cgrid_divergence(
+                &u_rand,
+                &v_rand,
+                1,
+                &view,
+                E3Slice::None,
+                E3Slice::None,
+                E3Slice::None,
+            )
+            .unwrap();
+            let mut integral = 0.0_f64;
+            let mut l1_flux = 0.0_f64;
+            for j in 0..ny {
+                let row_w = if fold == NorthFold::TPivot && j + 1 == ny {
+                    0.5
+                } else {
+                    1.0
+                };
+                for i in 0..nx {
+                    let g = j * nx + i;
+                    if geom.tmask[g] {
+                        let cell_flux = row_w * div_r[g] * geom.e1t[g] * geom.e2t[g];
+                        integral += cell_flux;
+                        l1_flux += cell_flux.abs();
+                    }
+                }
+            }
+            assert!(
+                integral.abs() <= 1.0e-13 * l1_flux.max(1.0),
+                "fold={fold:?} Gauss divergence integral={integral} (l1_flux={l1_flux})"
+            );
+        }
+    }
+
+    #[test]
+    fn regrid_solid_body_and_conservative_zero_bleeding_f32_f64() {
+        let ny = 12;
+        let nx = 24;
+        let mut t_lat = vec![0.0_f64; ny * nx];
+        let mut t_lon = vec![0.0_f64; ny * nx];
+        let mut tmask = vec![true; ny * nx];
+        for j in 0..ny {
+            let lat = (-75.0 + 150.0 * (j as f64) / ((ny - 1) as f64)).to_radians();
+            for i in 0..nx {
+                let g = j * nx + i;
+                t_lat[g] = lat;
+                t_lon[g] = TWO_PI * (i as f64) / (nx as f64);
+                if (4..=6).contains(&j) && (8..=10).contains(&i) {
+                    tmask[g] = false;
+                }
+            }
+        }
+        let geom = infer_cgrid_geometry(
+            ny,
+            nx,
+            &t_lat,
+            &t_lon,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&tmask),
+            None,
+            None,
+            None,
+            true,
+            NorthFold::None,
+            6_371_229.0,
+        )
+        .unwrap();
+        let view = geom.as_view();
+
+        // Cross-polar solid-body flow projected onto C-grid faces, with 1e6 dry sentinel
+        let omega = 15.0_f64;
+        let mut ug_t = vec![1.0e6_f64; ny * nx];
+        let mut vg_t = vec![1.0e6_f64; ny * nx];
+        for g in 0..ny * nx {
+            if geom.tmask[g] {
+                ug_t[g] = -omega * geom.t_lat_rad[g].sin() * geom.t_lon_rad[g].sin();
+                vg_t[g] = -omega * geom.t_lon_rad[g].cos();
+            }
+        }
+        let (uc, vc) =
+            agrid_to_cgrid(&ug_t, &vg_t, 1, &view, true, StaggerWeighting::Area, 1.0e6).unwrap();
+
+        // Regrid conservatively to RegularLatLon 6x12
+        let tgt_lats: Vec<f64> = (-2..=2).map(|k| (k as f64 * 25.0).to_radians()).collect();
+        let tgt_lons: Vec<f64> = (0..12).map(|k| (k as f64 * 30.0).to_radians()).collect();
+        let mut t_pts_lat = Vec::with_capacity(tgt_lats.len() * tgt_lons.len());
+        let mut t_pts_lon = Vec::with_capacity(tgt_lats.len() * tgt_lons.len());
+        for &la in &tgt_lats {
+            for &lo in &tgt_lons {
+                t_pts_lat.push(la);
+                t_pts_lon.push(lo);
+            }
+        }
+        let tgt = CGridTarget::StructuredA {
+            spec: ConservativeGrid::RegularLatLon {
+                lats_rad: tgt_lats,
+                lons_rad: tgt_lons,
+                lat_bounds_rad: None,
+                lon_bounds_rad: None,
+            },
+            lats_rad: &t_pts_lat,
+            lons_rad: &t_pts_lon,
+        };
+        let (u_a, v_a) = regrid_cgrid_vector(
+            &uc,
+            &vc,
+            1,
+            &view,
+            &tgt,
+            CGridRegridMethod::Conservative,
+            MissingValueMode::MissingIfAll,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            E3Slice::None,
+            E3Slice::None,
+            None,
+        )
+        .unwrap();
+
+        for idx in 0..t_pts_lat.len() {
+            if u_a[idx].is_finite() {
+                assert!(u_a[idx].abs() < 20.0 && v_a[idx].abs() < 20.0);
+                let lat_d = t_pts_lat[idx].to_degrees();
+                let lon_d = t_pts_lon[idx].to_degrees();
+                let near_island =
+                    (-35.0..=30.0).contains(&lat_d) && (85.0..=185.0).contains(&lon_d);
+                if !near_island {
+                    let exp_u = -omega * t_pts_lat[idx].sin() * t_pts_lon[idx].sin();
+                    let exp_v = -omega * t_pts_lon[idx].cos();
+                    assert!((u_a[idx] - exp_u).abs() < 1.5, "u mismatch at {idx}");
+                    assert!((v_a[idx] - exp_v).abs() < 1.5, "v mismatch at {idx}");
+                }
+            }
+        }
+
+        // f32 native parity
+        let uc32: Vec<f32> = uc.iter().map(|&x| x as f32).collect();
+        let vc32: Vec<f32> = vc.iter().map(|&x| x as f32).collect();
+        let (u32, v32) = regrid_cgrid_vector(
+            &uc32,
+            &vc32,
+            1,
+            &view,
+            &tgt,
+            CGridRegridMethod::Conservative,
+            MissingValueMode::MissingIfAll,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            E3Slice::None,
+            E3Slice::None,
+            None,
+        )
+        .unwrap();
+        for idx in 0..t_pts_lat.len() {
+            assert_eq!(u32[idx].is_finite(), u_a[idx].is_finite());
+            if u32[idx].is_finite() {
+                assert!((u32[idx] as f64 - u_a[idx]).abs() < 1.0e-4);
+                assert!((v32[idx] as f64 - v_a[idx]).abs() < 1.0e-4);
+            }
+        }
+    }
+}
