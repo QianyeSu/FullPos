@@ -28,8 +28,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "gpept": (".thermodynamics", "gpept"),
     "gpiet": (".thermodynamics", "gpiet"),
     "iter_vertical_target_plans": (".pos", "iter_vertical_target_plans"),
+    "pressure_half_levels_from_centers": (".conservative", "pressure_half_levels_from_centers"),
     "pressure_pp2dint": (".thermodynamics", "pressure_pp2dint"),
     "vertical_capabilities": (".api", "vertical_capabilities"),
+    "vertical_conservative_remap": (".conservative", "vertical_conservative_remap"),
     "vertical_interpolate": (".api", "vertical_interpolate"),
 }
 
@@ -37,6 +39,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
     {
         "api",
         "common",
+        "conservative",
         "diagnostics",
         "eta",
         "height",

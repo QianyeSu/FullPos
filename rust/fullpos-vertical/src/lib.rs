@@ -9,6 +9,7 @@
 //! - [`apache`]: `APACHE` coupled `(T, U, V, Q)` interpolation and `LESCALE` PBL scaling.
 
 pub mod apache;
+pub mod conservative_remap;
 pub mod diagnostics;
 pub(crate) mod fast_math;
 pub mod hydrostatic;
@@ -16,6 +17,13 @@ pub mod pp_chain;
 pub mod targets;
 
 pub use apache::{apache, apache_pressure_interpolate, lescale, ApacheResult};
+pub use conservative_remap::{
+    conservative_remap_hybrid_to_hybrid, conservative_remap_hybrid_to_hybrid_strided,
+    conservative_remap_hybrid_to_pressures, conservative_remap_hybrid_to_pressures_strided,
+    conservative_remap_pressures, conservative_remap_pressures_strided,
+    conservative_remap_pressures_to_hybrid, conservative_remap_pressures_to_hybrid_strided,
+    ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy,
+};
 pub use diagnostics::{
     cap_saturation_humidity, cap_saturation_humidity_hybrid, column_pressure_ppvvel,
     convert_vertical_velocity, convert_vertical_velocity_hybrid, ctvtot, ctvtot_point,

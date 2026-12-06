@@ -26,8 +26,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "gpiet": ("._vertical.thermodynamics", "gpiet"),
     "ocean_potential_density": (".ocean", "ocean_potential_density"),
     "ocean_vertical_interpolate": (".ocean", "ocean_vertical_interpolate"),
+    "pressure_half_levels_from_centers": ("._vertical.conservative", "pressure_half_levels_from_centers"),
     "pressure_pp2dint": ("._vertical.thermodynamics", "pressure_pp2dint"),
     "vertical_capabilities": ("._vertical.api", "vertical_capabilities"),
+    "vertical_conservative_remap": ("._vertical.conservative", "vertical_conservative_remap"),
     "vertical_interpolate": ("._vertical.api", "vertical_interpolate"),
 }
 

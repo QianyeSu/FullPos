@@ -42,6 +42,7 @@ Common imports:
        diagnose_potential_vorticity,
        ocean_potential_density,
        ocean_vertical_interpolate,
+       vertical_conservative_remap,
        vertical_interpolate,
    )
 
