@@ -402,6 +402,10 @@ def _resolve_output_target(
     consolidated: bool | None = None,
 ) -> dict[str, Any]:
     """Validate and resolve a Zarr / Icechunk output target."""
+    if _is_icechunk_session(output_store) and getattr(output_store, "read_only", False):
+        raise PermissionError(
+            "cannot write to a read-only Icechunk session; pass a writable session or Repository"
+        )
     zarr_mod = _import_zarr()
     zarr_major = _zarr_major_version(zarr_mod)
     eff_format = _resolve_zarr_format(zarr_mod, zarr_format)
@@ -958,6 +962,17 @@ def _initialize_zarr_store(
             chunks = meta["chunks"]
             attrs = _sanitize_zarr_attrs(meta.get("_fullpos_attrs", {}))
             attrs["_ARRAY_DIMENSIONS"] = list(dims)
+            if "fill_value" in meta:
+                fill_kw: dict[str, Any] = {"fill_value": meta["fill_value"]}
+            elif "_FillValue" in meta:
+                fill_kw = {"fill_value": meta["_FillValue"]}
+            elif np.dtype(dtype).kind == "f":
+                fill_kw = {"fill_value": float("nan")}
+            elif eff_format == 2:
+                fill_kw = {"fill_value": None}
+            else:
+                fill_kw = {}
+
             if zarr_major >= 3:
                 create_kw: dict[str, Any] = {
                     "shape": shape,
@@ -965,10 +980,11 @@ def _initialize_zarr_store(
                     "dtype": dtype,
                     "attributes": attrs,
                     "overwrite": True,
+                    **fill_kw,
                 }
                 if eff_format == 3:
                     create_kw["dimension_names"] = list(dims)
-                for opt_key in ("compressors", "filters", "serializer", "shards", "fill_value", "codecs"):
+                for opt_key in ("compressors", "filters", "serializer", "shards", "codecs"):
                     if opt_key in meta:
                         create_kw[opt_key] = meta[opt_key]
                 grp.create_array(name, **create_kw)
@@ -978,8 +994,9 @@ def _initialize_zarr_store(
                     "chunks": chunks,
                     "dtype": dtype,
                     "overwrite": True,
+                    **fill_kw,
                 }
-                for opt_key in ("compressor", "filters", "fill_value"):
+                for opt_key in ("compressor", "filters"):
                     if opt_key in meta:
                         v2_kw[opt_key] = meta[opt_key]
                 arr_obj = grp.create_dataset(name, **v2_kw)

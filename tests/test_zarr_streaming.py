@@ -386,9 +386,25 @@ def test_duck_typed_icechunk_session_store_and_commit(monkeypatch: pytest.Monkey
         np.testing.assert_array_equal(res["t"].values, ref.values)
         return
 
-    # Minimal environment without zarr: verify duck-typed Session store extraction & commit flow.
+    # Minimal environment without zarr (and possibly without dask):
+    # verify duck-typed Session store extraction & commit flow.
+    fake_written: dict[str, np.ndarray] = {}
+
+    class _FakeGroup(dict):
+        def create_array(self, name, *, shape, dtype, **kwargs):
+            arr = np.empty(shape, dtype=dtype)
+            self[name] = arr
+            fake_written[name] = arr
+            return arr
+
+    fake_group = _FakeGroup()
+
     class _FakeZarr:
         __version__ = "3.0.0"
+
+        def open_group(self, store, mode="r", path=None):
+            assert store == {"sentinel": True}
+            return fake_group
 
     class _DuckSessionNoZarr:
         def __init__(self):
@@ -401,32 +417,26 @@ def test_duck_typed_icechunk_session_store_and_commit(monkeypatch: pytest.Monkey
             return "snap-1"
 
     captured_writes: list[dict] = []
-    fake_written = {}
 
     def _fake_to_zarr(self_ds, store, **kwargs):
         assert store == {"sentinel": True}
         captured_writes.append({"vars": list(self_ds.data_vars), **kwargs})
-        if kwargs.get("region") is None:
-            for k, v in self_ds.data_vars.items():
-                fake_written[k] = np.empty(v.shape, dtype=v.dtype)
-        else:
-            reg = kwargs["region"]
-            for k, v in self_ds.data_vars.items():
-                sl = tuple(reg[d] if d in reg else slice(None) for d in v.dims)
-                fake_written[k][sl] = np.asarray(v.values)
+        for k, v in self_ds.data_vars.items():
+            fake_written[k] = np.asarray(v.values)
 
     def _fake_open_zarr(store, **kwargs):
         assert store == {"sentinel": True}
-        return xr.Dataset({k: (("time", "level", "latitude", "longitude")[: arr.ndim], arr) for k, arr in fake_written.items()})
+        arr = fake_written["t"]
+        return xr.Dataset({"t": (("time", "level", "latitude", "longitude"), arr)})
 
     monkeypatch.setattr(zarr_io, "_import_zarr", lambda: _FakeZarr())
-    monkeypatch.setattr(zarr_io, "_has_dask_array", lambda: True)
+    monkeypatch.setattr(zarr_io, "_has_dask_array", lambda: False)
     monkeypatch.setattr(xr.Dataset, "to_zarr", _fake_to_zarr)
     monkeypatch.setattr(xr, "open_zarr", _fake_open_zarr)
     monkeypatch.setattr(xr, "open_dataset", lambda store, **kw: _fake_open_zarr(store, **kw))
 
     sess = _DuckSessionNoZarr()
-    stream_regrid(
+    out_mock = stream_regrid(
         ds,
         target_grid="LL30.0",
         method="bilinear",
@@ -435,10 +445,10 @@ def test_duck_typed_icechunk_session_store_and_commit(monkeypatch: pytest.Monkey
         commit_message="duck commit",
     )
     assert sess.commits == ["duck commit"]
-    assert captured_writes[0]["compute"] is False
     assert captured_writes[0]["zarr_format"] == 3
-    region_writes = [w for w in captured_writes if "region" in w]
-    assert len(region_writes) >= 2
+    assert out_mock["t"].shape == (4, 2, 6, 12)
+    ref = Regridder("F4", "LL30.0", method="bilinear").regrid_data_array(ds["t"])
+    np.testing.assert_array_equal(out_mock["t"].values, ref.values)
 
 
 def test_apply_chunked_dask_lazy_alignment_and_parity() -> None:
@@ -665,6 +675,35 @@ def test_zarr_regression_nodask_static_vec_vfn_resize_nonhoriz_and_mixed_empty(
     np.testing.assert_allclose(out_vfn_resize["t"].values, ref_vfn.values, rtol=1e-6, atol=1e-6)
 
     # 4. Unconsolidated Zarr v3 source -> consolidated=True Zarr v2 output with no-Dask fallback
+    #    including exact 0.0 float and 0-containing integer variables (must NOT become NaN)
+    ds_zero = xr.Dataset(
+        {
+            "precip": (("time", "latitude", "longitude"), np.zeros((4, 8, 16), dtype=np.float64)),
+            "zero_flag": (("time",), np.array([0, 1, 0, 2], dtype=np.int32)),
+        },
+        coords={
+            "time": np.arange(4, dtype=np.int64),
+            "latitude": ds.coords["latitude"],
+            "longitude": ds.coords["longitude"],
+        },
+    )
+    dst_v2_zero = tmp_path / "dst_v2_zero.zarr"
+    with monkeypatch.context() as mp:
+        mp.setattr(zarr_io, "_has_dask_array", lambda: False)
+        out_v2_zero = stream_regrid(
+            ds_zero,
+            regridder=rg,
+            batch_size=2,
+            output_store=dst_v2_zero,
+            zarr_format=2,
+            consolidated=True,
+        )
+    assert out_v2_zero["precip"].dtype == np.float64
+    assert int(np.isnan(out_v2_zero["precip"].values).sum()) == 0
+    np.testing.assert_array_equal(out_v2_zero["precip"].values, np.zeros((4, 6, 12), dtype=np.float64))
+    assert out_v2_zero["zero_flag"].dtype == np.int32
+    np.testing.assert_array_equal(out_v2_zero["zero_flag"].values, np.array([0, 1, 0, 2], dtype=np.int32))
+
     if zarr_major >= 3:
         dst_v2_cons = tmp_path / "dst_v2_cons.zarr"
         with monkeypatch.context() as mp:
