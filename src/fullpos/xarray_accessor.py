@@ -1,0 +1,2456 @@
+"""Native xarray ``.fp`` accessors for fluent FullPos workflows.
+
+Provides :class:`FullposDataArrayAccessor` and :class:`FullposDatasetAccessor`
+registered under ``.fp`` on ``xarray.DataArray`` and ``xarray.Dataset``,
+delegating zero-copy to FullPos's native Rust-backed horizontal, spectral,
+differential-operator, vertical, ocean, and streaming pipelines.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from importlib import import_module
+import math
+from typing import TYPE_CHECKING, Any
+
+from . import _xarray_compat
+from ._xarray_compat import import_xarray, is_dataarray, register_xarray_accessor
+
+if TYPE_CHECKING:
+    import numpy as np
+    import xarray as xr
+
+    from .interpolation.zarr_io import StreamRegridPlan
+
+_DEFAULT_CHUNK_SIZE = 64
+_EARTH_RADIUS = 6_371_229.0
+
+_FN_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def _get_fn(module_path: str, attr_name: str) -> Any:
+    """Resolve and cache a FullPos function lazily on first accessor call."""
+    key = (module_path, attr_name)
+    fn = _FN_CACHE.get(key)
+    if fn is None:
+        fn = getattr(import_module(module_path, __package__), attr_name)
+        _FN_CACHE[key] = fn
+    return fn
+
+
+def _run_kinetic_energy_spectrum(
+    u_da: xr.DataArray,
+    v_or_div: xr.DataArray | np.ndarray,
+    *,
+    ds_context: xr.Dataset | None = None,
+    grid: Any = None,
+    ntrunc: int | None = None,
+    spectral_input: bool = False,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    gm: Any = None,
+    rstret: float | None = None,
+    keep_attrs: bool = True,
+    as_dataset: bool = True,
+) -> xr.Dataset | dict[str, np.ndarray]:
+    ke_fn = _get_fn(".spectral", "kinetic_energy_spectrum")
+
+    if spectral_input:
+        if isinstance(axis, tuple):
+            raise ValueError("spectral axis must be an integer")
+        coeff_axis = int(axis) + u_da.ndim if int(axis) < 0 else int(axis)
+        if coeff_axis < 0 or coeff_axis >= u_da.ndim:
+            raise ValueError("axis is out of bounds")
+        spec_dim = u_da.dims[coeff_axis]
+        leading_dims = [str(d) for d in u_da.dims if d != spec_dim]
+        v_aligned = (
+            v_or_div.transpose(*u_da.dims)
+            if is_dataarray(v_or_div) and v_or_div.dims != u_da.dims
+            else v_or_div
+        )
+        v_arr = v_aligned.data if is_dataarray(v_aligned) else v_aligned
+        raw = ke_fn(
+            u_da.data,
+            v_arr,
+            grid=grid,
+            ntrunc=ntrunc,
+            spectral_input=True,
+            axis=coeff_axis,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            gm=gm,
+            rstret=rstret,
+        )
+        grid_lbl = str(grid) if grid is not None else "spectral"
+    else:
+        resolve_source_grid = _get_fn(".metadata", "resolve_source_grid")
+        parse_grid = _get_fn(".grids", "parse_grid")
+        extract_dims = _get_fn(".interpolation.regridder", "_extract_da_horiz_dims")
+
+        resolved_grid = resolve_source_grid(u_da, grid) if grid is None else parse_grid(grid)
+        hdims, leading_dims = extract_dims(u_da, resolved_grid)
+        target_dims = (*leading_dims, *hdims)
+        u_view = u_da if u_da.dims == target_dims else u_da.transpose(*target_dims)
+        if is_dataarray(v_or_div):
+            v_view = v_or_div if v_or_div.dims == target_dims else v_or_div.transpose(*target_dims)
+            v_arr = v_view.data
+        else:
+            v_arr = v_or_div
+        raw = ke_fn(
+            u_view.data,
+            v_arr,
+            grid=resolved_grid,
+            ntrunc=ntrunc,
+            spectral_input=False,
+            axis=-1,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            gm=gm,
+            rstret=rstret,
+        )
+        grid_lbl = getattr(resolved_grid, "name", None) or str(resolved_grid)
+
+    if not as_dataset:
+        return raw
+
+    xr_mod = import_xarray()
+    append_history = _get_fn(".metadata", "append_history")
+    clear_grid_grib_attrs = _get_fn(".metadata", "clear_grid_grib_attrs")
+
+    out_dims = (*leading_dims, "wavenumber")
+    leading_dim_set = set(leading_dims)
+    src_coords = ds_context.coords if ds_context is not None else u_da.coords
+    coords: dict[str, Any] = {
+        "wavenumber": xr_mod.Variable(
+            ("wavenumber",),
+            raw["wavenumber"],
+            {"long_name": "Total spherical harmonic wavenumber"},
+        )
+    }
+    for cname, coord in src_coords.items():
+        cname_str = str(cname)
+        if cname_str == "wavenumber" or cname_str in coords:
+            continue
+        if coord.ndim > 0 and {str(d) for d in coord.dims}.issubset(leading_dim_set):
+            coords[cname_str] = coord.variable
+
+    base_attrs = clear_grid_grib_attrs(u_da.attrs) if keep_attrs else {}
+    hist = f"fullpos kinetic_energy_spectrum grid={grid_lbl} spectral_input={bool(spectral_input)}"
+
+    def _var_attrs(long_name: str) -> dict[str, Any]:
+        attrs = dict(base_attrs)
+        attrs["units"] = "m2 s-2"
+        attrs["long_name"] = long_name
+        return attrs
+
+    data_vars = {
+        "total": xr_mod.Variable(out_dims, raw["total"], _var_attrs("Total kinetic energy spectrum")),
+        "rotational": xr_mod.Variable(
+            out_dims, raw["rotational"], _var_attrs("Rotational kinetic energy spectrum")
+        ),
+        "divergent": xr_mod.Variable(
+            out_dims, raw["divergent"], _var_attrs("Divergent kinetic energy spectrum")
+        ),
+    }
+    ds_attrs = (
+        clear_grid_grib_attrs(ds_context.attrs if ds_context is not None else u_da.attrs)
+        if keep_attrs
+        else {}
+    )
+    if keep_attrs:
+        ds_attrs = append_history(ds_attrs, hist)
+    return xr_mod.Dataset(data_vars, coords=coords, attrs=ds_attrs)
+
+
+def _assemble_dataset_from_vars(
+    ds: xr.Dataset,
+    *,
+    out_vars: dict[str, Any],
+    used_dims: set[str],
+    keep_attrs: bool,
+    history_entry: str,
+) -> xr.Dataset:
+    xr_mod = import_xarray()
+    append_history = _get_fn(".metadata", "append_history")
+
+    coords: dict[str, Any] = {}
+    for cname, coord in ds.coords.items():
+        cname_str = str(cname)
+        if {str(d) for d in coord.dims}.issubset(used_dims):
+            coords[cname_str] = coord.variable
+
+    ds_attrs = dict(ds.attrs) if keep_attrs else {}
+    if keep_attrs:
+        ds_attrs = append_history(ds_attrs, history_entry)
+    return xr_mod.Dataset(out_vars, coords=coords, attrs=ds_attrs)
+
+
+def _select_dataset_nabla_targets(
+    ds: xr.Dataset,
+    *,
+    variables: Sequence[str] | None,
+    skip_non_horizontal: bool,
+    grid: Any,
+    source_grid: Any,
+    radius: float,
+) -> tuple[list[tuple[str, Any]], bool]:
+    """Validate Dataset nabla arguments upfront and select horizontal variables.
+
+    Resolves any explicit ``grid`` / ``source_grid`` before inspecting variables
+    and checks horizontal metadata/dims separately from operator execution so
+    invalid ``radius``, ``grid``, ``mask``, or ``axis`` errors are never swallowed.
+    """
+    if not math.isfinite(float(radius)) or float(radius) <= 0.0:
+        raise ValueError(f"radius must be positive and finite, got {radius!r}")
+
+    selected = list(ds.data_vars) if variables is None else [str(v) for v in variables]
+    missing = [name for name in selected if name not in ds.data_vars]
+    if missing:
+        raise KeyError(f"variables not found in Dataset: {missing}")
+
+    resolve_grid_fn = _get_fn(".operators", "_resolve_grid")
+    extract_dims_fn = _get_fn(".operators", "_extract_da_horiz_dims")
+    horiz_shape_fn = _get_fn(".operators", "_grid_horiz_shape")
+    ref_gm_fn = _get_fn("._grid_utils", "_referenced_grid_mapping_names")
+    is_gm_fn = _get_fn("._grid_utils", "is_grid_mapping_coord")
+
+    explicit_grid = None
+    if grid is not None or source_grid is not None:
+        explicit_grid = resolve_grid_fn(ds, grid=grid, source_grid=source_grid)
+
+    ds_refs = ref_gm_fn(ds)
+    targets: list[tuple[str, Any]] = []
+    use_skip = variables is None and skip_non_horizontal
+
+    for name in selected:
+        da = ds[name]
+        if use_skip:
+            if is_gm_fn(name, da, referenced_names=ds_refs):
+                continue
+            if explicit_grid is not None:
+                var_grid = explicit_grid
+            else:
+                try:
+                    var_grid = resolve_grid_fn(da, grid=None, source_grid=None)
+                except ValueError:
+                    continue
+            if isinstance(var_grid, dict):
+                if da.ndim < 1:
+                    continue
+            else:
+                expected_shape = horiz_shape_fn(var_grid)
+                try:
+                    extract_dims_fn(da, grid=var_grid, expected_shape=expected_shape)
+                except ValueError:
+                    continue
+            targets.append((name, var_grid))
+        else:
+            targets.append((name, explicit_grid))
+
+    return targets, use_skip
+
+
+class FullposDataArrayAccessor:
+    """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
+
+    __slots__ = ("_obj",)
+
+    def __init__(self, xarray_obj: xr.DataArray) -> None:
+        self._obj = xarray_obj
+
+    def regrid(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        method: str = "linear",
+        polar_mode: str = "legacy",
+        missing_value: Any = None,
+        ntrunc: int | None = None,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        chunks: dict[str, int] | None = None,
+        missing_policy: str = "error",
+        nonlinear: str | None = None,
+        keep_attrs: bool = True,
+        **method_kwargs: Any,
+    ) -> xr.DataArray:
+        """Regrid this ``DataArray`` to ``target_grid`` via :func:`fullpos.regrid`."""
+        return _get_fn(".interpolation.api", "regrid")(
+            self._obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=method,
+            polar_mode=polar_mode,
+            missing_value=missing_value,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            keep_attrs=keep_attrs,
+            **method_kwargs,
+        )
+
+    def horizontal_interpolate(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        source_pl: Any = None,
+        source_lats: Any = None,
+        source_lons: Any = None,
+        target_lats: Any = None,
+        target_lons: Any = None,
+        method: str = "bilinear",
+        shape_preserving: bool = False,
+        polar_mode: str = "legacy",
+        axis: int | tuple[int, int] | None = None,
+        missing_value: Any = None,
+        source_mask: Any = None,
+        target_mask: Any = None,
+        average_radius: int = 1,
+        fallback_radius: int = 0,
+        missing_policy: str | None = None,
+        nonlinear: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+        **method_kwargs: Any,
+    ) -> xr.DataArray:
+        """Interpolate horizontally via :func:`fullpos.horizontal_interpolate`."""
+        return _get_fn(".interpolation.horizontal", "horizontal_interpolate")(
+            self._obj,
+            source_grid=source_grid,
+            source_pl=source_pl,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            target_lats=target_lats,
+            target_lons=target_lons,
+            target_grid=target_grid,
+            method=method,
+            shape_preserving=shape_preserving,
+            polar_mode=polar_mode,
+            axis=axis,
+            missing_value=missing_value,
+            source_mask=source_mask,
+            target_mask=target_mask,
+            average_radius=average_radius,
+            fallback_radius=fallback_radius,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            **method_kwargs,
+        )
+
+    def spectral_regrid(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        missing_value: Any = None,
+        ntrunc: int | None = None,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        missing_policy: str = "error",
+        nonlinear: str | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Spectrally regrid between Gaussian grids via :func:`fullpos.spectral_regrid`."""
+        return _get_fn(".interpolation.api", "spectral_regrid")(
+            self._obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            missing_value=missing_value,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            keep_attrs=keep_attrs,
+        )
+
+    def regrid_vector(
+        self,
+        v: xr.DataArray,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        source_lats: Any = None,
+        source_lons: Any = None,
+        target_lats: Any = None,
+        target_lons: Any = None,
+        method: str = "bilinear",
+        polar_mode: str = "legacy",
+        missing_policy: str | None = None,
+        nonlinear: str | None = None,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask: Any = None,
+        source_mask: Any = None,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        keep_attrs: bool = True,
+        **method_kwargs: Any,
+    ) -> tuple[xr.DataArray, xr.DataArray]:
+        """Regrid coupled vector pair ``(self, v)`` via :func:`fullpos.regrid_vector`."""
+        return _get_fn(".interpolation.vector", "regrid_vector")(
+            self._obj,
+            v,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            target_lats=target_lats,
+            target_lons=target_lons,
+            method=method,
+            polar_mode=polar_mode,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            source_mask=source_mask,
+            axis=axis,
+            chunk_size=chunk_size,
+            keep_attrs=keep_attrs,
+            **method_kwargs,
+        )
+
+    def gridbox_statistics(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        stat: str | None = "mean",
+        quantile: float | None = None,
+        weighted_quantile: bool = False,
+        disambiguate_max: bool = True,
+        src_mask: Any = None,
+        source_mask: Any = None,
+        missing_policy: str | None = None,
+        nonlinear: str | None = None,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute cell-overlap statistics via :func:`fullpos.gridbox_statistics`."""
+        return _get_fn(".interpolation.gridbox_stats", "gridbox_statistics")(
+            self._obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            stat=stat,
+            quantile=quantile,
+            weighted_quantile=weighted_quantile,
+            disambiguate_max=disambiguate_max,
+            src_mask=src_mask,
+            source_mask=source_mask,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            axis=axis,
+            keep_attrs=keep_attrs,
+        )
+
+    def crop_area(
+        self,
+        area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
+        *,
+        grid: Any = None,
+        source_grid: Any = None,
+        mode: str = "bbox",
+        mask_outside: bool = False,
+        periodic_x: bool | None = None,
+        dims: tuple[str, str] | str | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Crop to an ``(N, W, S, E)`` bounding box via :func:`fullpos.crop_area`."""
+        return _get_fn(".area", "crop_area")(
+            self._obj,
+            area,
+            grid=grid,
+            source_grid=source_grid,
+            mode=mode,
+            mask_outside=mask_outside,
+            periodic_x=periodic_x,
+            dims=dims,
+            keep_attrs=keep_attrs,
+        )
+
+    def shift_longitude(
+        self,
+        convention: str | None = None,
+        *,
+        west: float | None = None,
+        shift: float | None = None,
+        grid: Any = None,
+        source_grid: Any = None,
+        periodic_x: bool | None = None,
+        dims: tuple[str, str] | str | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Shift or wrap longitudes via :func:`fullpos.shift_longitude`."""
+        return _get_fn(".area", "shift_longitude")(
+            self._obj,
+            convention=convention,
+            west=west,
+            shift=shift,
+            grid=grid,
+            source_grid=source_grid,
+            periodic_x=periodic_x,
+            dims=dims,
+            keep_attrs=keep_attrs,
+        )
+
+    def frame_filter(
+        self,
+        frame: int,
+        *,
+        mode: str = "mask",
+        fill_value: float = float("nan"),
+        grid: Any = None,
+        dims: tuple[str, str] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Extract or mask a boundary ring via :func:`fullpos.frame_filter`."""
+        return _get_fn(".filters.frame", "frame_filter")(
+            self._obj,
+            frame,
+            mode=mode,
+            fill_value=fill_value,
+            grid=grid,
+            dims=dims,
+            keep_attrs=keep_attrs,
+        )
+
+    def frame_expand(
+        self,
+        frame: int | None = None,
+        *,
+        grid: Any = None,
+        shape: tuple[int, int] | None = None,
+        pl: Any = None,
+        fill_value: float = float("nan"),
+        dims: tuple[str, str] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Expand compact boundary frames back to full grids via :func:`fullpos.frame_expand`."""
+        return _get_fn(".filters.frame", "frame_expand")(
+            self._obj,
+            frame,
+            grid=grid,
+            shape=shape,
+            pl=pl,
+            fill_value=fill_value,
+            dims=dims,
+            keep_attrs=keep_attrs,
+        )
+
+    def spectral_filter(
+        self,
+        ntrunc: int,
+        *,
+        grid: Any = None,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        missing_policy: str = "error",
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Apply triangular spectral truncation via :func:`fullpos.spectral_filter`."""
+        return _get_fn(".filters.spectral", "spectral_filter")(
+            self._obj,
+            grid=grid,
+            ntrunc=ntrunc,
+            axis=axis,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            keep_attrs=keep_attrs,
+        )
+
+    def caas_filter(
+        self,
+        weights: Any = None,
+        *,
+        grid: Any = None,
+        bounds: str | None = "global",
+        min_val: float | None = None,
+        max_val: float | None = None,
+        lo: Any = None,
+        hi: Any = None,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Apply CAAS mass-conserving bounds filtering via :func:`fullpos.caas_filter`."""
+        return _get_fn(".interpolation.conservative", "caas_filter")(
+            self._obj,
+            weights=weights,
+            grid=grid,
+            bounds=bounds,
+            min_val=min_val,
+            max_val=max_val,
+            lo=lo,
+            hi=hi,
+            axis=axis,
+            keep_attrs=keep_attrs,
+        )
+
+    def kinetic_energy_spectrum(
+        self,
+        v_or_div: xr.DataArray | np.ndarray,
+        *,
+        grid: Any = None,
+        ntrunc: int | None = None,
+        spectral_input: bool = False,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        missing_policy: str = "error",
+        gm: Any = None,
+        rstret: float | None = None,
+        keep_attrs: bool = True,
+        as_dataset: bool = True,
+    ) -> xr.Dataset | dict[str, np.ndarray]:
+        """Compute rotational/divergent kinetic energy spectra for ``(self, v_or_div)``."""
+        return _run_kinetic_energy_spectrum(
+            self._obj,
+            v_or_div,
+            grid=grid,
+            ntrunc=ntrunc,
+            spectral_input=spectral_input,
+            axis=axis,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            gm=gm,
+            rstret=rstret,
+            keep_attrs=keep_attrs,
+            as_dataset=as_dataset,
+        )
+
+    def nabla_gradient(
+        self,
+        *,
+        grid: Any = None,
+        source_grid: Any = None,
+        mask: Any = None,
+        src_mask: Any = None,
+        poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> tuple[xr.DataArray, xr.DataArray]:
+        """Compute finite-volume spherical gradient ``(df/dx, df/dy)``."""
+        return _get_fn(".operators", "nabla_gradient")(
+            self._obj,
+            grid=grid,
+            source_grid=source_grid,
+            mask=mask,
+            src_mask=src_mask,
+            poles_missing_values=poles_missing_values,
+            radius=radius,
+            axis=axis,
+            keep_attrs=keep_attrs,
+        )
+
+    def nabla_divergence(
+        self,
+        v: xr.DataArray | np.ndarray,
+        *,
+        grid: Any = None,
+        source_grid: Any = None,
+        mask: Any = None,
+        src_mask: Any = None,
+        poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute finite-volume horizontal divergence ``div(self, v)``."""
+        return _get_fn(".operators", "nabla_divergence")(
+            self._obj,
+            v,
+            grid=grid,
+            source_grid=source_grid,
+            mask=mask,
+            src_mask=src_mask,
+            poles_missing_values=poles_missing_values,
+            radius=radius,
+            axis=axis,
+            keep_attrs=keep_attrs,
+        )
+
+    def nabla_curl(
+        self,
+        v: xr.DataArray | np.ndarray,
+        *,
+        grid: Any = None,
+        source_grid: Any = None,
+        mask: Any = None,
+        src_mask: Any = None,
+        poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute finite-volume vertical curl / vorticity ``curl(self, v)``."""
+        return _get_fn(".operators", "nabla_curl")(
+            self._obj,
+            v,
+            grid=grid,
+            source_grid=source_grid,
+            mask=mask,
+            src_mask=src_mask,
+            poles_missing_values=poles_missing_values,
+            radius=radius,
+            axis=axis,
+            keep_attrs=keep_attrs,
+        )
+
+    def nabla_laplacian(
+        self,
+        *,
+        grid: Any = None,
+        source_grid: Any = None,
+        mask: Any = None,
+        src_mask: Any = None,
+        poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute finite-volume scalar Laplacian ``nabla^2 self``."""
+        return _get_fn(".operators", "nabla_laplacian")(
+            self._obj,
+            grid=grid,
+            source_grid=source_grid,
+            mask=mask,
+            src_mask=src_mask,
+            poles_missing_values=poles_missing_values,
+            radius=radius,
+            axis=axis,
+            keep_attrs=keep_attrs,
+        )
+
+    def vertical_interpolate(
+        self,
+        target: str,
+        *,
+        method: str | None = None,
+        **kwargs: Any,
+    ) -> xr.DataArray:
+        """Interpolate vertically via :func:`fullpos.vertical_interpolate`."""
+        return _get_fn("._vertical.api", "vertical_interpolate")(
+            self._obj,
+            target=target,
+            method=method,
+            **kwargs,
+        )
+
+    def remap_vertical(
+        self,
+        source_half_pressures: Any = None,
+        target_half_pressures: Any = None,
+        *,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        target_hybrid_coefficients: Any = None,
+        target_surface_pressure: Any = None,
+        target_levels: Any = None,
+        method: str | None = None,
+        order: int | None = None,
+        out_of_bounds: str = "renormalize",
+        positive_definite: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        target_dim: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Conservatively remap vertical columns via :func:`fullpos.vertical_conservative_remap`."""
+        return _get_fn("._vertical.conservative", "vertical_conservative_remap")(
+            self._obj,
+            source_half_pressures=source_half_pressures,
+            target_half_pressures=target_half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            target_hybrid_coefficients=target_hybrid_coefficients,
+            target_surface_pressure=target_surface_pressure,
+            target_levels=target_levels,
+            method=method,
+            order=order,
+            out_of_bounds=out_of_bounds,
+            positive_definite=positive_definite,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            target_dim=target_dim,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def interpolate_3d_points(
+        self,
+        lat: Any,
+        lon: Any,
+        level: Any,
+        *,
+        source_grid: Any = None,
+        levels: Any = None,
+        ak: Any = None,
+        bk: Any = None,
+        sp: Any = None,
+        method: str = "cubic_qm",
+        stencil: str | None = None,
+        vertical_coord: str = "auto",
+        log_p: bool = False,
+        bounds: str = "clamp",
+        batch_fields: bool | None = None,
+        source_lats: Any = None,
+        source_lons: Any = None,
+        source_pl: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Interpolate 3D/4D fields at ``(lat, lon, level)`` via :func:`fullpos.interpolate_3d_points`."""
+        return _get_fn("._vertical.sl3d", "interpolate_3d_points")(
+            self._obj,
+            lat,
+            lon,
+            level,
+            source_grid=source_grid,
+            levels=levels,
+            ak=ak,
+            bk=bk,
+            sp=sp,
+            method=method,
+            stencil=stencil,
+            vertical_coord=vertical_coord,
+            log_p=log_p,
+            bounds=bounds,
+            batch_fields=batch_fields,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            source_pl=source_pl,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            keep_attrs=keep_attrs,
+        )
+
+    def sample_trajectories(
+        self,
+        lats: Any,
+        lons: Any,
+        levels: Any,
+        *,
+        source_grid: Any = None,
+        source_levels: Any = None,
+        ak: Any = None,
+        bk: Any = None,
+        sp: Any = None,
+        method: str = "cubic_qm",
+        stencil: str | None = None,
+        vertical_coord: str = "auto",
+        log_p: bool = False,
+        bounds: str = "clamp",
+        time_axis: int | str | None = "auto",
+        dims: tuple[str, ...] | None = None,
+        source_lats: Any = None,
+        source_lons: Any = None,
+        source_pl: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
+        return _get_fn("._vertical.sl3d", "sample_trajectories")(
+            self._obj,
+            lats,
+            lons,
+            levels,
+            source_grid=source_grid,
+            source_levels=source_levels,
+            ak=ak,
+            bk=bk,
+            sp=sp,
+            method=method,
+            stencil=stencil,
+            vertical_coord=vertical_coord,
+            log_p=log_p,
+            bounds=bounds,
+            time_axis=time_axis,
+            dims=dims,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            source_pl=source_pl,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            keep_attrs=keep_attrs,
+        )
+
+    def column_integral(
+        self,
+        pressure: Any = None,
+        *,
+        half_pressures: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute pressure-weighted column integrals via :func:`fullpos.column_integral`."""
+        return _get_fn("._vertical.column_integral", "column_integral")(
+            self._obj,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            divide_by_g=divide_by_g,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def diagnose_tcwv(
+        self,
+        pressure: Any = None,
+        *,
+        half_pressures: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        skipna: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Diagnose total column water vapor via :func:`fullpos.diagnose_tcwv`."""
+        return _get_fn("._vertical.column_integral", "diagnose_tcwv")(
+            self._obj,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def diagnose_ivt(
+        self,
+        u: Any,
+        v: Any,
+        *,
+        pressure: Any = None,
+        half_pressures: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        skipna: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Diagnose Integrated Vapor Transport from ``(self, u, v)``."""
+        return _get_fn("._vertical.column_integral", "diagnose_ivt")(
+            self._obj,
+            u,
+            v,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def diagnose_column_energy(
+        self,
+        specific_humidity: Any = None,
+        *,
+        u: Any = None,
+        v: Any = None,
+        geopotential: Any = None,
+        orography_geopotential: Any = None,
+        pressure: Any = None,
+        half_pressures: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        include_ke: bool | None = None,
+        skipna: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Diagnose column dry/moist static and kinetic energy via :func:`fullpos.diagnose_column_energy`."""
+        return _get_fn("._vertical.column_integral", "diagnose_column_energy")(
+            self._obj,
+            specific_humidity=specific_humidity,
+            u=u,
+            v=v,
+            geopotential=geopotential,
+            orography_geopotential=orography_geopotential,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            include_ke=include_ke,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def ocean_vertical_interpolate(
+        self,
+        target: str = "depth",
+        *,
+        levels: Any = None,
+        source_depth: Any = None,
+        target_depth: Any = None,
+        source_edges: Any = None,
+        target_edges: Any = None,
+        source_thickness: Any = None,
+        target_thickness: Any = None,
+        density: Any = None,
+        temperature: Any = None,
+        salinity: Any = None,
+        p_ref: float | None = None,
+        eos: str = "teos10",
+        density_anomaly: bool = True,
+        bathymetry: Any = None,
+        ssh: Any = None,
+        cs: Any = None,
+        hc: float = 0.0,
+        vtransform: int = 2,
+        positive: str | bool | None = "auto",
+        method: str = "linear",
+        inversion_mode: str = "first_crossing",
+        extrapolate: str = "nan",
+        dim: str | None = None,
+        axis: int = -1,
+        target_dim: str | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Interpolate ocean vertical coordinates via :func:`fullpos.ocean_vertical_interpolate`."""
+        return _get_fn(".ocean", "ocean_vertical_interpolate")(
+            self._obj,
+            target=target,
+            levels=levels,
+            source_depth=source_depth,
+            target_depth=target_depth,
+            source_edges=source_edges,
+            target_edges=target_edges,
+            source_thickness=source_thickness,
+            target_thickness=target_thickness,
+            density=density,
+            temperature=temperature,
+            salinity=salinity,
+            p_ref=p_ref,
+            eos=eos,
+            density_anomaly=density_anomaly,
+            bathymetry=bathymetry,
+            ssh=ssh,
+            cs=cs,
+            hc=hc,
+            vtransform=vtransform,
+            positive=positive,
+            method=method,
+            inversion_mode=inversion_mode,
+            extrapolate=extrapolate,
+            dim=dim,
+            axis=axis,
+            target_dim=target_dim,
+            keep_attrs=keep_attrs,
+        )
+
+    def plan_stream_regrid(
+        self,
+        target_grid: Any = None,
+        *,
+        regridder: Any = None,
+        source_grid: Any = None,
+        method: str = "linear",
+        ntrunc: int | None = None,
+        chunk_size: int | None = None,
+        missing_policy: str = "error",
+        nonlinear: str | None = None,
+        polar_mode: str = "legacy",
+        missing_value: Any = None,
+        chunks: Any = None,
+        batch_size: int | str | None = "auto",
+        max_mem: int | float | str | None = "auto",
+        vertical_fn: Any = None,
+        output_store: Any = None,
+        zarr_format: int | None = 3,
+        mode: str = "w",
+        overwrite: bool = False,
+        consolidated: bool | None = None,
+        commit_message: str | None = None,
+        keep_attrs: bool = True,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask: Any = None,
+        group: str | None = None,
+        source_group: str | None = None,
+        target_group: str | None = None,
+        encoding: Mapping[str, Any] | None = None,
+        temp_store: Any = None,
+        **method_kwargs: Any,
+    ) -> StreamRegridPlan:
+        """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
+        return _get_fn(".interpolation.zarr_io", "plan_stream_regrid")(
+            self._obj,
+            target_grid=target_grid,
+            regridder=regridder,
+            source_grid=source_grid,
+            method=method,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            polar_mode=polar_mode,
+            missing_value=missing_value,
+            chunks=chunks,
+            batch_size=batch_size,
+            max_mem=max_mem,
+            vertical_fn=vertical_fn,
+            output_store=output_store,
+            zarr_format=zarr_format,
+            mode=mode,
+            overwrite=overwrite,
+            consolidated=consolidated,
+            commit_message=commit_message,
+            keep_attrs=keep_attrs,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            group=group,
+            source_group=source_group,
+            target_group=target_group,
+            encoding=encoding,
+            temp_store=temp_store,
+            **method_kwargs,
+        )
+
+    def stream_regrid(
+        self,
+        target_grid: Any = None,
+        *,
+        regridder: Any = None,
+        source_grid: Any = None,
+        method: str = "linear",
+        ntrunc: int | None = None,
+        chunk_size: int | None = None,
+        missing_policy: str = "error",
+        nonlinear: str | None = None,
+        polar_mode: str = "legacy",
+        missing_value: Any = None,
+        chunks: Any = None,
+        batch_size: int | str | None = "auto",
+        max_mem: int | float | str | None = "auto",
+        vertical_fn: Any = None,
+        output_store: Any = None,
+        zarr_format: int | None = 3,
+        mode: str = "w",
+        overwrite: bool = False,
+        consolidated: bool | None = None,
+        commit_message: str | None = None,
+        keep_attrs: bool = True,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask: Any = None,
+        group: str | None = None,
+        source_group: str | None = None,
+        target_group: str | None = None,
+        encoding: Mapping[str, Any] | None = None,
+        temp_store: Any = None,
+        **method_kwargs: Any,
+    ) -> xr.DataArray | xr.Dataset:
+        """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
+        return _get_fn(".interpolation.zarr_io", "stream_regrid")(
+            self._obj,
+            target_grid=target_grid,
+            regridder=regridder,
+            source_grid=source_grid,
+            method=method,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            polar_mode=polar_mode,
+            missing_value=missing_value,
+            chunks=chunks,
+            batch_size=batch_size,
+            max_mem=max_mem,
+            vertical_fn=vertical_fn,
+            output_store=output_store,
+            zarr_format=zarr_format,
+            mode=mode,
+            overwrite=overwrite,
+            consolidated=consolidated,
+            commit_message=commit_message,
+            keep_attrs=keep_attrs,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            group=group,
+            source_group=source_group,
+            target_group=target_group,
+            encoding=encoding,
+            temp_store=temp_store,
+            **method_kwargs,
+        )
+
+
+class FullposDatasetAccessor:
+    """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects."""
+
+    __slots__ = ("_obj",)
+
+    def __init__(self, xarray_obj: xr.Dataset) -> None:
+        self._obj = xarray_obj
+
+    def regrid(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        method: str = "linear",
+        polar_mode: str = "legacy",
+        variables: Sequence[str] | None = None,
+        missing_value: Any = None,
+        ntrunc: int | None = None,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        chunks: dict[str, int] | None = None,
+        missing_policy: str = "error",
+        nonlinear: str | None = None,
+        keep_attrs: bool = True,
+        skip_non_horizontal: bool = True,
+        **method_kwargs: Any,
+    ) -> xr.Dataset:
+        """Regrid this ``Dataset`` to ``target_grid`` via :func:`fullpos.regrid`."""
+        return _get_fn(".interpolation.api", "regrid")(
+            self._obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=method,
+            polar_mode=polar_mode,
+            variables=variables,
+            missing_value=missing_value,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+            **method_kwargs,
+        )
+
+    def horizontal_interpolate(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        source_pl: Any = None,
+        source_lats: Any = None,
+        source_lons: Any = None,
+        target_lats: Any = None,
+        target_lons: Any = None,
+        method: str = "bilinear",
+        shape_preserving: bool = False,
+        polar_mode: str = "legacy",
+        axis: int | tuple[int, int] | None = None,
+        missing_value: Any = None,
+        source_mask: Any = None,
+        target_mask: Any = None,
+        average_radius: int = 1,
+        fallback_radius: int = 0,
+        missing_policy: str | None = None,
+        nonlinear: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+        **method_kwargs: Any,
+    ) -> xr.Dataset:
+        """Interpolate horizontally via :func:`fullpos.horizontal_interpolate`."""
+        return _get_fn(".interpolation.horizontal", "horizontal_interpolate")(
+            self._obj,
+            source_grid=source_grid,
+            source_pl=source_pl,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            target_lats=target_lats,
+            target_lons=target_lons,
+            target_grid=target_grid,
+            method=method,
+            shape_preserving=shape_preserving,
+            polar_mode=polar_mode,
+            axis=axis,
+            missing_value=missing_value,
+            source_mask=source_mask,
+            target_mask=target_mask,
+            average_radius=average_radius,
+            fallback_radius=fallback_radius,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            **method_kwargs,
+        )
+
+    def spectral_regrid(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        variables: Sequence[str] | None = None,
+        missing_value: Any = None,
+        ntrunc: int | None = None,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        missing_policy: str = "error",
+        nonlinear: str | None = None,
+        keep_attrs: bool = True,
+        skip_non_horizontal: bool = True,
+    ) -> xr.Dataset:
+        """Spectrally regrid between Gaussian grids via :func:`fullpos.spectral_regrid`."""
+        return _get_fn(".interpolation.api", "spectral_regrid")(
+            self._obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            variables=variables,
+            missing_value=missing_value,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+
+    def regrid_vector(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        source_lats: Any = None,
+        source_lons: Any = None,
+        target_lats: Any = None,
+        target_lons: Any = None,
+        method: str = "bilinear",
+        u_name: str | None = None,
+        v_name: str | None = None,
+        polar_mode: str = "legacy",
+        missing_policy: str | None = None,
+        nonlinear: str | None = None,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask: Any = None,
+        source_mask: Any = None,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        keep_attrs: bool = True,
+        skip_non_horizontal: bool = True,
+        **method_kwargs: Any,
+    ) -> xr.Dataset:
+        """Regrid coupled horizontal wind vectors in this ``Dataset`` via :func:`fullpos.regrid_vector`."""
+        return _get_fn(".interpolation.vector", "regrid_vector")(
+            self._obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            target_lats=target_lats,
+            target_lons=target_lons,
+            method=method,
+            u_name=u_name,
+            v_name=v_name,
+            polar_mode=polar_mode,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            source_mask=source_mask,
+            axis=axis,
+            chunk_size=chunk_size,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+            **method_kwargs,
+        )
+
+    def gridbox_statistics(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        stat: str | None = "mean",
+        quantile: float | None = None,
+        weighted_quantile: bool = False,
+        disambiguate_max: bool = True,
+        src_mask: Any = None,
+        source_mask: Any = None,
+        missing_policy: str | None = None,
+        nonlinear: str | None = None,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+    ) -> xr.Dataset:
+        """Compute cell-overlap statistics via :func:`fullpos.gridbox_statistics`."""
+        return _get_fn(".interpolation.gridbox_stats", "gridbox_statistics")(
+            self._obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            stat=stat,
+            quantile=quantile,
+            weighted_quantile=weighted_quantile,
+            disambiguate_max=disambiguate_max,
+            src_mask=src_mask,
+            source_mask=source_mask,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            axis=axis,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+
+    def crop_area(
+        self,
+        area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
+        *,
+        grid: Any = None,
+        source_grid: Any = None,
+        mode: str = "bbox",
+        mask_outside: bool = False,
+        periodic_x: bool | None = None,
+        dims: tuple[str, str] | str | None = None,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Crop to an ``(N, W, S, E)`` bounding box via :func:`fullpos.crop_area`."""
+        return _get_fn(".area", "crop_area")(
+            self._obj,
+            area,
+            grid=grid,
+            source_grid=source_grid,
+            mode=mode,
+            mask_outside=mask_outside,
+            periodic_x=periodic_x,
+            dims=dims,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            keep_attrs=keep_attrs,
+        )
+
+    def shift_longitude(
+        self,
+        convention: str | None = None,
+        *,
+        west: float | None = None,
+        shift: float | None = None,
+        grid: Any = None,
+        source_grid: Any = None,
+        periodic_x: bool | None = None,
+        dims: tuple[str, str] | str | None = None,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Shift or wrap longitudes via :func:`fullpos.shift_longitude`."""
+        return _get_fn(".area", "shift_longitude")(
+            self._obj,
+            convention=convention,
+            west=west,
+            shift=shift,
+            grid=grid,
+            source_grid=source_grid,
+            periodic_x=periodic_x,
+            dims=dims,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            keep_attrs=keep_attrs,
+        )
+
+    def frame_filter(
+        self,
+        frame: int,
+        *,
+        mode: str = "mask",
+        fill_value: float = float("nan"),
+        grid: Any = None,
+        dims: tuple[str, str] | None = None,
+        keep_attrs: bool = True,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+    ) -> xr.Dataset:
+        """Extract or mask a boundary ring via :func:`fullpos.frame_filter`."""
+        return _get_fn(".filters.frame", "frame_filter")(
+            self._obj,
+            frame,
+            mode=mode,
+            fill_value=fill_value,
+            grid=grid,
+            dims=dims,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+
+    def frame_expand(
+        self,
+        frame: int | None = None,
+        *,
+        grid: Any = None,
+        shape: tuple[int, int] | None = None,
+        pl: Any = None,
+        fill_value: float = float("nan"),
+        dims: tuple[str, str] | None = None,
+        keep_attrs: bool = True,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+    ) -> xr.Dataset:
+        """Expand compact boundary frames back to full grids via :func:`fullpos.frame_expand`."""
+        return _get_fn(".filters.frame", "frame_expand")(
+            self._obj,
+            frame,
+            grid=grid,
+            shape=shape,
+            pl=pl,
+            fill_value=fill_value,
+            dims=dims,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+
+    def spectral_filter(
+        self,
+        ntrunc: int,
+        *,
+        grid: Any = None,
+        variables: Sequence[str] | None = None,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        missing_policy: str = "error",
+        keep_attrs: bool = True,
+        skip_non_horizontal: bool = True,
+    ) -> xr.Dataset:
+        """Apply triangular spectral truncation via :func:`fullpos.spectral_filter`."""
+        return _get_fn(".filters.spectral", "spectral_filter")(
+            self._obj,
+            grid=grid,
+            ntrunc=ntrunc,
+            variables=variables,
+            axis=axis,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+
+    def caas_filter(
+        self,
+        weights: Any = None,
+        *,
+        grid: Any = None,
+        bounds: str | None = "global",
+        min_val: float | None = None,
+        max_val: float | None = None,
+        lo: Any = None,
+        hi: Any = None,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+    ) -> xr.Dataset:
+        """Apply CAAS mass-conserving bounds filtering via :func:`fullpos.caas_filter`."""
+        return _get_fn(".interpolation.conservative", "caas_filter")(
+            self._obj,
+            weights=weights,
+            grid=grid,
+            bounds=bounds,
+            min_val=min_val,
+            max_val=max_val,
+            lo=lo,
+            hi=hi,
+            axis=axis,
+            keep_attrs=keep_attrs,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+
+    def kinetic_energy_spectrum(
+        self,
+        *,
+        u_name: str | None = None,
+        v_name: str | None = None,
+        grid: Any = None,
+        ntrunc: int | None = None,
+        spectral_input: bool = False,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: int | None = _DEFAULT_CHUNK_SIZE,
+        missing_policy: str = "error",
+        gm: Any = None,
+        rstret: float | None = None,
+        keep_attrs: bool = True,
+        as_dataset: bool = True,
+    ) -> xr.Dataset | dict[str, np.ndarray]:
+        """Compute rotational/divergent kinetic energy spectra from vector variables in this ``Dataset``."""
+        resolve_pair = _get_fn(".interpolation.vector", "_resolve_dataset_vector_pair")
+        if spectral_input and (u_name is None or v_name is None):
+            for cand_u, cand_v in (("vor", "div"), ("vo", "d")):
+                if cand_u in self._obj.data_vars and cand_v in self._obj.data_vars:
+                    u_name, v_name = cand_u, cand_v
+                    break
+        un, vn = resolve_pair(self._obj, u_name, v_name)
+        return _run_kinetic_energy_spectrum(
+            self._obj[un],
+            self._obj[vn],
+            ds_context=self._obj,
+            grid=grid,
+            ntrunc=ntrunc,
+            spectral_input=spectral_input,
+            axis=axis,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            gm=gm,
+            rstret=rstret,
+            keep_attrs=keep_attrs,
+            as_dataset=as_dataset,
+        )
+
+    def nabla_gradient(
+        self,
+        variable: str | None = None,
+        *,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+        grid: Any = None,
+        source_grid: Any = None,
+        mask: Any = None,
+        src_mask: Any = None,
+        poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> tuple[xr.DataArray, xr.DataArray] | tuple[xr.Dataset, xr.Dataset]:
+        """Compute spherical finite-volume gradients for one variable or all horizontal variables."""
+        nabla_grad_fn = _get_fn(".operators", "nabla_gradient")
+        if variable is not None:
+            if variable not in self._obj.data_vars:
+                raise KeyError(f"variable {variable!r} not found in Dataset")
+            return nabla_grad_fn(
+                self._obj[variable],
+                grid=grid,
+                source_grid=source_grid,
+                mask=mask,
+                src_mask=src_mask,
+                poles_missing_values=poles_missing_values,
+                radius=radius,
+                axis=axis,
+                keep_attrs=keep_attrs,
+            )
+
+        targets, use_skip = _select_dataset_nabla_targets(
+            self._obj,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            grid=grid,
+            source_grid=source_grid,
+            radius=radius,
+        )
+
+        dx_vars: dict[str, Any] = {}
+        dy_vars: dict[str, Any] = {}
+        used_dims: set[str] = set()
+        for name, var_grid in targets:
+            da_x, da_y = nabla_grad_fn(
+                self._obj[name],
+                grid=var_grid,
+                mask=mask,
+                src_mask=src_mask,
+                poles_missing_values=poles_missing_values,
+                radius=radius,
+                axis=axis,
+                keep_attrs=keep_attrs,
+            )
+            dx_vars[name] = da_x.variable
+            dy_vars[name] = da_y.variable
+            used_dims.update(str(d) for d in da_x.dims)
+
+        if use_skip:
+            for name, da in self._obj.data_vars.items():
+                if name not in dx_vars:
+                    dx_vars[name] = da.variable
+                    dy_vars[name] = da.variable
+                    used_dims.update(str(d) for d in da.dims)
+
+        hist = f"fullpos nabla_gradient variables={list(dx_vars)}"
+        return (
+            _assemble_dataset_from_vars(
+                self._obj,
+                out_vars=dx_vars,
+                used_dims=used_dims,
+                keep_attrs=keep_attrs,
+                history_entry=hist,
+            ),
+            _assemble_dataset_from_vars(
+                self._obj,
+                out_vars=dy_vars,
+                used_dims=used_dims,
+                keep_attrs=keep_attrs,
+                history_entry=hist,
+            ),
+        )
+
+    def nabla_divergence(
+        self,
+        *,
+        u_name: str | None = None,
+        v_name: str | None = None,
+        grid: Any = None,
+        source_grid: Any = None,
+        mask: Any = None,
+        src_mask: Any = None,
+        poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute finite-volume horizontal divergence from vector variables in this ``Dataset``."""
+        un, vn = _get_fn(".interpolation.vector", "_resolve_dataset_vector_pair")(
+            self._obj, u_name, v_name
+        )
+        return _get_fn(".operators", "nabla_divergence")(
+            self._obj[un],
+            self._obj[vn],
+            grid=grid,
+            source_grid=source_grid,
+            mask=mask,
+            src_mask=src_mask,
+            poles_missing_values=poles_missing_values,
+            radius=radius,
+            axis=axis,
+            keep_attrs=keep_attrs,
+        )
+
+    def nabla_curl(
+        self,
+        *,
+        u_name: str | None = None,
+        v_name: str | None = None,
+        grid: Any = None,
+        source_grid: Any = None,
+        mask: Any = None,
+        src_mask: Any = None,
+        poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute finite-volume vertical curl / vorticity from vector variables in this ``Dataset``."""
+        un, vn = _get_fn(".interpolation.vector", "_resolve_dataset_vector_pair")(
+            self._obj, u_name, v_name
+        )
+        return _get_fn(".operators", "nabla_curl")(
+            self._obj[un],
+            self._obj[vn],
+            grid=grid,
+            source_grid=source_grid,
+            mask=mask,
+            src_mask=src_mask,
+            poles_missing_values=poles_missing_values,
+            radius=radius,
+            axis=axis,
+            keep_attrs=keep_attrs,
+        )
+
+    def nabla_laplacian(
+        self,
+        *,
+        variables: Sequence[str] | None = None,
+        skip_non_horizontal: bool = True,
+        grid: Any = None,
+        source_grid: Any = None,
+        mask: Any = None,
+        src_mask: Any = None,
+        poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Compute finite-volume scalar Laplacian across horizontal variables in this ``Dataset``."""
+        nabla_lap_fn = _get_fn(".operators", "nabla_laplacian")
+        targets, use_skip = _select_dataset_nabla_targets(
+            self._obj,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            grid=grid,
+            source_grid=source_grid,
+            radius=radius,
+        )
+
+        out_vars: dict[str, Any] = {}
+        used_dims: set[str] = set()
+        for name, var_grid in targets:
+            out_da = nabla_lap_fn(
+                self._obj[name],
+                grid=var_grid,
+                mask=mask,
+                src_mask=src_mask,
+                poles_missing_values=poles_missing_values,
+                radius=radius,
+                axis=axis,
+                keep_attrs=keep_attrs,
+            )
+            out_vars[name] = out_da.variable
+            used_dims.update(str(d) for d in out_da.dims)
+
+        if use_skip:
+            for name, da in self._obj.data_vars.items():
+                if name not in out_vars:
+                    out_vars[name] = da.variable
+                    used_dims.update(str(d) for d in da.dims)
+
+        return _assemble_dataset_from_vars(
+            self._obj,
+            out_vars=out_vars,
+            used_dims=used_dims,
+            keep_attrs=keep_attrs,
+            history_entry=f"fullpos nabla_laplacian variables={list(out_vars)}",
+        )
+
+    def vertical_interpolate(
+        self,
+        target: str,
+        *,
+        method: str | None = None,
+        **kwargs: Any,
+    ) -> xr.Dataset:
+        """Interpolate vertically via :func:`fullpos.vertical_interpolate`."""
+        return _get_fn("._vertical.api", "vertical_interpolate")(
+            self._obj,
+            target=target,
+            method=method,
+            **kwargs,
+        )
+
+    def remap_vertical(
+        self,
+        source_half_pressures: Any = None,
+        target_half_pressures: Any = None,
+        *,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        target_hybrid_coefficients: Any = None,
+        target_surface_pressure: Any = None,
+        target_levels: Any = None,
+        method: str | None = None,
+        order: int | None = None,
+        out_of_bounds: str = "renormalize",
+        positive_definite: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        target_dim: str | None = None,
+        variables: Sequence[str] | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Conservatively remap vertical columns via :func:`fullpos.vertical_conservative_remap`."""
+        return _get_fn("._vertical.conservative", "vertical_conservative_remap")(
+            self._obj,
+            source_half_pressures=source_half_pressures,
+            target_half_pressures=target_half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            target_hybrid_coefficients=target_hybrid_coefficients,
+            target_surface_pressure=target_surface_pressure,
+            target_levels=target_levels,
+            method=method,
+            order=order,
+            out_of_bounds=out_of_bounds,
+            positive_definite=positive_definite,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            target_dim=target_dim,
+            variables=variables,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def remap_model_levels_3d(
+        self,
+        target_grid: Any = None,
+        *,
+        source_grid: Any = None,
+        regridder: Any = None,
+        method: str = "linear",
+        ntrunc: int | None = None,
+        chunk_size: int | None = None,
+        missing_policy: str = "error",
+        hybrid_coefficients: Any = None,
+        target_hybrid_coefficients: Any = None,
+        target_pressure_levels: Any = None,
+        surface_pressure: Any = None,
+        target_surface_pressure: Any = None,
+        source_orography: Any = None,
+        target_orography: Any = None,
+        orography_is_geopotential: bool = True,
+        lescale: bool = True,
+        pdpblc: float = 17500.0,
+        sp_correction_method: str = "fpps",
+        variables: Sequence[str] | None = None,
+        tracers: Sequence[str] | None = None,
+        temperature_var: str | None = None,
+        u_var: str | None = None,
+        v_var: str | None = None,
+        q_var: str | None = None,
+        sp_var: str | None = None,
+        orography_var: str | None = None,
+        keep_attrs: bool = True,
+        vector_3d: bool = True,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        axis: int | tuple[int, ...] | None = None,
+        vertical_axis: int | None = None,
+    ) -> xr.Dataset:
+        """Execute end-to-end 3D horizontal+vertical OpenIFS ``927`` remapping via :func:`fullpos.remap_model_levels_3d`."""
+        return _get_fn("._vertical.remap_927", "remap_model_levels_3d")(
+            self._obj,
+            target_grid=target_grid,
+            source_grid=source_grid,
+            regridder=regridder,
+            method=method,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            hybrid_coefficients=hybrid_coefficients,
+            target_hybrid_coefficients=target_hybrid_coefficients,
+            target_pressure_levels=target_pressure_levels,
+            surface_pressure=surface_pressure,
+            target_surface_pressure=target_surface_pressure,
+            source_orography=source_orography,
+            target_orography=target_orography,
+            orography_is_geopotential=orography_is_geopotential,
+            lescale=lescale,
+            pdpblc=pdpblc,
+            sp_correction_method=sp_correction_method,
+            variables=variables,
+            tracers=tracers,
+            temperature_var=temperature_var,
+            u_var=u_var,
+            v_var=v_var,
+            q_var=q_var,
+            sp_var=sp_var,
+            orography_var=orography_var,
+            keep_attrs=keep_attrs,
+            vector_3d=vector_3d,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            axis=axis,
+            vertical_axis=vertical_axis,
+        )
+
+    def interpolate_3d_points(
+        self,
+        lat: Any,
+        lon: Any,
+        level: Any,
+        *,
+        source_grid: Any = None,
+        levels: Any = None,
+        ak: Any = None,
+        bk: Any = None,
+        sp: Any = None,
+        method: str = "cubic_qm",
+        stencil: str | None = None,
+        vertical_coord: str = "auto",
+        log_p: bool = False,
+        bounds: str = "clamp",
+        batch_fields: bool | None = None,
+        variables: Sequence[str] | None = None,
+        source_lats: Any = None,
+        source_lons: Any = None,
+        source_pl: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Interpolate 3D/4D fields at ``(lat, lon, level)`` via :func:`fullpos.interpolate_3d_points`."""
+        return _get_fn("._vertical.sl3d", "interpolate_3d_points")(
+            self._obj,
+            lat,
+            lon,
+            level,
+            source_grid=source_grid,
+            levels=levels,
+            ak=ak,
+            bk=bk,
+            sp=sp,
+            method=method,
+            stencil=stencil,
+            vertical_coord=vertical_coord,
+            log_p=log_p,
+            bounds=bounds,
+            batch_fields=batch_fields,
+            variables=variables,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            source_pl=source_pl,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            keep_attrs=keep_attrs,
+        )
+
+    def sample_trajectories(
+        self,
+        lats: Any,
+        lons: Any,
+        levels: Any,
+        *,
+        source_grid: Any = None,
+        source_levels: Any = None,
+        ak: Any = None,
+        bk: Any = None,
+        sp: Any = None,
+        method: str = "cubic_qm",
+        stencil: str | None = None,
+        vertical_coord: str = "auto",
+        log_p: bool = False,
+        bounds: str = "clamp",
+        time_axis: int | str | None = "auto",
+        dims: tuple[str, ...] | None = None,
+        variables: Sequence[str] | None = None,
+        source_lats: Any = None,
+        source_lons: Any = None,
+        source_pl: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
+        return _get_fn("._vertical.sl3d", "sample_trajectories")(
+            self._obj,
+            lats,
+            lons,
+            levels,
+            source_grid=source_grid,
+            source_levels=source_levels,
+            ak=ak,
+            bk=bk,
+            sp=sp,
+            method=method,
+            stencil=stencil,
+            vertical_coord=vertical_coord,
+            log_p=log_p,
+            bounds=bounds,
+            time_axis=time_axis,
+            dims=dims,
+            variables=variables,
+            source_lats=source_lats,
+            source_lons=source_lons,
+            source_pl=source_pl,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            keep_attrs=keep_attrs,
+        )
+
+    def column_integral(
+        self,
+        pressure: Any = None,
+        *,
+        half_pressures: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        variables: Sequence[str] | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Compute pressure-weighted column integrals via :func:`fullpos.column_integral`."""
+        return _get_fn("._vertical.column_integral", "column_integral")(
+            self._obj,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            divide_by_g=divide_by_g,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            variables=variables,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def diagnose_tcwv(
+        self,
+        pressure: Any = None,
+        *,
+        half_pressures: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        skipna: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Diagnose total column water vapor via :func:`fullpos.diagnose_tcwv`."""
+        return _get_fn("._vertical.column_integral", "diagnose_tcwv")(
+            self._obj,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def diagnose_ivt(
+        self,
+        u: Any = None,
+        v: Any = None,
+        *,
+        pressure: Any = None,
+        half_pressures: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        skipna: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Diagnose Integrated Vapor Transport from variables in this ``Dataset``."""
+        return _get_fn("._vertical.column_integral", "diagnose_ivt")(
+            self._obj,
+            u=u,
+            v=v,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def diagnose_column_energy(
+        self,
+        specific_humidity: Any = None,
+        *,
+        u: Any = None,
+        v: Any = None,
+        geopotential: Any = None,
+        orography_geopotential: Any = None,
+        pressure: Any = None,
+        half_pressures: Any = None,
+        hybrid_coefficients: Any = None,
+        surface_pressure: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        include_ke: bool | None = None,
+        skipna: bool = False,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        chunks: dict[str, int] | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Diagnose column dry/moist static and kinetic energy via :func:`fullpos.diagnose_column_energy`."""
+        return _get_fn("._vertical.column_integral", "diagnose_column_energy")(
+            self._obj,
+            specific_humidity=specific_humidity,
+            u=u,
+            v=v,
+            geopotential=geopotential,
+            orography_geopotential=orography_geopotential,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            include_ke=include_ke,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
+
+    def ocean_vertical_interpolate(
+        self,
+        target: str = "depth",
+        *,
+        levels: Any = None,
+        source_depth: Any = None,
+        target_depth: Any = None,
+        source_edges: Any = None,
+        target_edges: Any = None,
+        source_thickness: Any = None,
+        target_thickness: Any = None,
+        density: Any = None,
+        temperature: Any = None,
+        salinity: Any = None,
+        p_ref: float | None = None,
+        eos: str = "teos10",
+        density_anomaly: bool = True,
+        bathymetry: Any = None,
+        ssh: Any = None,
+        cs: Any = None,
+        hc: float = 0.0,
+        vtransform: int = 2,
+        positive: str | bool | None = "auto",
+        method: str = "linear",
+        inversion_mode: str = "first_crossing",
+        extrapolate: str = "nan",
+        dim: str | None = None,
+        axis: int = -1,
+        target_dim: str | None = None,
+        variables: Sequence[str] | None = None,
+        include_depth: bool = False,
+        keep_attrs: bool = True,
+    ) -> xr.Dataset:
+        """Interpolate ocean vertical coordinates via :func:`fullpos.ocean_vertical_interpolate`."""
+        return _get_fn(".ocean", "ocean_vertical_interpolate")(
+            self._obj,
+            target=target,
+            levels=levels,
+            source_depth=source_depth,
+            target_depth=target_depth,
+            source_edges=source_edges,
+            target_edges=target_edges,
+            source_thickness=source_thickness,
+            target_thickness=target_thickness,
+            density=density,
+            temperature=temperature,
+            salinity=salinity,
+            p_ref=p_ref,
+            eos=eos,
+            density_anomaly=density_anomaly,
+            bathymetry=bathymetry,
+            ssh=ssh,
+            cs=cs,
+            hc=hc,
+            vtransform=vtransform,
+            positive=positive,
+            method=method,
+            inversion_mode=inversion_mode,
+            extrapolate=extrapolate,
+            dim=dim,
+            axis=axis,
+            target_dim=target_dim,
+            variables=variables,
+            include_depth=include_depth,
+            keep_attrs=keep_attrs,
+        )
+
+    def plan_stream_regrid(
+        self,
+        target_grid: Any = None,
+        *,
+        regridder: Any = None,
+        source_grid: Any = None,
+        method: str = "linear",
+        ntrunc: int | None = None,
+        chunk_size: int | None = None,
+        missing_policy: str = "error",
+        nonlinear: str | None = None,
+        polar_mode: str = "legacy",
+        missing_value: Any = None,
+        chunks: Any = None,
+        batch_size: int | str | None = "auto",
+        max_mem: int | float | str | None = "auto",
+        variables: Sequence[str] | None = None,
+        vector_pairs: Any = None,
+        vertical_fn: Any = None,
+        output_store: Any = None,
+        zarr_format: int | None = 3,
+        mode: str = "w",
+        overwrite: bool = False,
+        consolidated: bool | None = None,
+        commit_message: str | None = None,
+        keep_attrs: bool = True,
+        skip_non_horizontal: bool = True,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask: Any = None,
+        group: str | None = None,
+        source_group: str | None = None,
+        target_group: str | None = None,
+        encoding: Mapping[str, Any] | None = None,
+        temp_store: Any = None,
+        **method_kwargs: Any,
+    ) -> StreamRegridPlan:
+        """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
+        return _get_fn(".interpolation.zarr_io", "plan_stream_regrid")(
+            self._obj,
+            target_grid=target_grid,
+            regridder=regridder,
+            source_grid=source_grid,
+            method=method,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            polar_mode=polar_mode,
+            missing_value=missing_value,
+            chunks=chunks,
+            batch_size=batch_size,
+            max_mem=max_mem,
+            variables=variables,
+            vector_pairs=vector_pairs,
+            vertical_fn=vertical_fn,
+            output_store=output_store,
+            zarr_format=zarr_format,
+            mode=mode,
+            overwrite=overwrite,
+            consolidated=consolidated,
+            commit_message=commit_message,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            group=group,
+            source_group=source_group,
+            target_group=target_group,
+            encoding=encoding,
+            temp_store=temp_store,
+            **method_kwargs,
+        )
+
+    def stream_regrid(
+        self,
+        target_grid: Any = None,
+        *,
+        regridder: Any = None,
+        source_grid: Any = None,
+        method: str = "linear",
+        ntrunc: int | None = None,
+        chunk_size: int | None = None,
+        missing_policy: str = "error",
+        nonlinear: str | None = None,
+        polar_mode: str = "legacy",
+        missing_value: Any = None,
+        chunks: Any = None,
+        batch_size: int | str | None = "auto",
+        max_mem: int | float | str | None = "auto",
+        variables: Sequence[str] | None = None,
+        vector_pairs: Any = None,
+        vertical_fn: Any = None,
+        output_store: Any = None,
+        zarr_format: int | None = 3,
+        mode: str = "w",
+        overwrite: bool = False,
+        consolidated: bool | None = None,
+        commit_message: str | None = None,
+        keep_attrs: bool = True,
+        skip_non_horizontal: bool = True,
+        rotate_from_grid: bool = False,
+        rotate_to_grid: bool = False,
+        src_mask: Any = None,
+        group: str | None = None,
+        source_group: str | None = None,
+        target_group: str | None = None,
+        encoding: Mapping[str, Any] | None = None,
+        temp_store: Any = None,
+        **method_kwargs: Any,
+    ) -> xr.Dataset:
+        """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
+        return _get_fn(".interpolation.zarr_io", "stream_regrid")(
+            self._obj,
+            target_grid=target_grid,
+            regridder=regridder,
+            source_grid=source_grid,
+            method=method,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            polar_mode=polar_mode,
+            missing_value=missing_value,
+            chunks=chunks,
+            batch_size=batch_size,
+            max_mem=max_mem,
+            variables=variables,
+            vector_pairs=vector_pairs,
+            vertical_fn=vertical_fn,
+            output_store=output_store,
+            zarr_format=zarr_format,
+            mode=mode,
+            overwrite=overwrite,
+            consolidated=consolidated,
+            commit_message=commit_message,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            group=group,
+            source_group=source_group,
+            target_group=target_group,
+            encoding=encoding,
+            temp_store=temp_store,
+            **method_kwargs,
+        )
+
+
+if not _xarray_compat._SUPPRESS_AUTO_REGISTER:
+    register_xarray_accessor()
+
+__all__ = [
+    "FullposDataArrayAccessor",
+    "FullposDatasetAccessor",
+    "register_xarray_accessor",
+]

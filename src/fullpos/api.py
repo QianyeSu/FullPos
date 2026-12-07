@@ -8,6 +8,8 @@ from typing import Any
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "CubedSphereGrid": (".grids", "CubedSphereGrid"),
     "CurvilinearGrid": (".grids", "CurvilinearGrid"),
+    "FullposDataArrayAccessor": (".xarray_accessor", "FullposDataArrayAccessor"),
+    "FullposDatasetAccessor": (".xarray_accessor", "FullposDatasetAccessor"),
     "HealpixGrid": (".grids", "HealpixGrid"),
     "LamSpectralTransform": (".spectral", "LamSpectralTransform"),
     "ProjectedGrid": (".grids", "ProjectedGrid"),
@@ -111,6 +113,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "regrid": (".interpolation.api", "regrid"),
     "regrid_values": (".interpolation.api", "regrid_values"),
     "regrid_zarr": (".interpolation.zarr_io", "regrid_zarr"),
+    "register_xarray_accessor": ("._xarray_compat", "register_xarray_accessor"),
     "regular_latlon_grid": (".grids", "regular_latlon_grid"),
     "remap_model_levels_3d": (".vertical", "remap_model_levels_3d"),
     "restructure_interpolate": (".interpolation.unstructured", "restructure_interpolate"),
