@@ -98,6 +98,7 @@ pub use targets::{
 
 pub mod ocean;
 pub mod sl3d;
+pub mod stream_state;
 pub use ocean::{
     ocean_conservative_remap_depth, ocean_conservative_remap_depth_strided,
     ocean_potential_density, ocean_potential_density_point, ocean_potential_density_typed,
@@ -112,6 +113,10 @@ pub use sl3d::{
     sl3d_interpolate_hybrid, sl3d_interpolate_hybrid_many, sl3d_interpolate_pressure,
     sl3d_interpolate_pressure_many, Sl3dBounds, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan,
     Sl3dStencil,
+};
+pub use stream_state::{
+    ChunkSeamState, HydrostaticStreamState, MergeableAccumulator, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 pub use weather::{
     diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,
