@@ -46,6 +46,12 @@ Common imports:
        shift_longitude,
        conservative_interpolate,
        gridbox_statistics,
+       load_esmf_weights,
+       load_scrip_weights,
+       save_esmf_weights,
+       save_scrip_weights,
+       load_weights,
+       save_weights,
        regrid_vector,
        vector_interpolate,
        uv_to_cartesian_3d,
@@ -137,6 +143,9 @@ Horizontal Interpolation
    :members:
 
 .. automodule:: fullpos.interpolation.gridbox_stats
+   :members:
+
+.. automodule:: fullpos.interpolation.weights_io
    :members:
 
 .. automodule:: fullpos.interpolation.vector

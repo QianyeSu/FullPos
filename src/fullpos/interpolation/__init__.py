@@ -34,6 +34,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "horizontal_regular_kernel": (".kernels", "horizontal_regular_kernel"),
     "knn_interpolate": (".unstructured", "knn_interpolate"),
     "land_sea_mask_to_grid": ("fullpos.masks", "land_sea_mask_to_grid"),
+    "load_esmf_weights": (".weights_io", "load_esmf_weights"),
+    "load_scrip_weights": (".weights_io", "load_scrip_weights"),
     "load_weights": (".regridder", "load_weights"),
     "masked_regrid_chunks": ("fullpos.surface", "masked_regrid_chunks"),
     "masked_regrid_data_array": ("fullpos.surface", "masked_regrid_data_array"),
@@ -60,6 +62,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "rotate_vector_field": (".horizontal", "rotate_vector_field"),
     "rotate_vector_field_kernel": (".kernels", "rotate_vector_field_kernel"),
     "rotate_winds_to_grid": (".horizontal", "rotate_winds_to_grid"),
+    "save_esmf_weights": (".weights_io", "save_esmf_weights"),
+    "save_scrip_weights": (".weights_io", "save_scrip_weights"),
     "save_weights": (".regridder", "save_weights"),
     "spectral_regrid": (".api", "spectral_regrid"),
     "spectral_regrid_batch": ("fullpos.spectral", "spectral_regrid_batch"),
@@ -80,6 +84,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "regridder",
         "unstructured",
         "vector",
+        "weights_io",
         "xarray",
     }
 )

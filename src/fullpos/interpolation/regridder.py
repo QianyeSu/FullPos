@@ -214,6 +214,7 @@ class Regridder:
                 self.method = "conservative_2nd"
         self.method_kwargs = kwargs
         self._fpw: LoadedFpwWeights | None = None
+        self._weight_metadata: dict[str, Any] = {}
         self._vec_coord_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self._vec_rot_cache: dict[
             tuple[bool, bool],
@@ -348,6 +349,7 @@ class Regridder:
         obj.missing_value = None
         obj.method_kwargs = dict(loaded.method_kwargs)
         obj._fpw = loaded
+        obj._weight_metadata = dict(loaded.weight_metadata)
         obj._vec_coord_cache = None
         obj._vec_rot_cache = {}
 
@@ -368,6 +370,56 @@ class Regridder:
             obj.missing_policy = loaded.missing_policy
         return obj
 
+    @classmethod
+    def from_esmf_weights(
+        cls,
+        source: str | os.PathLike[str] | xr.Dataset,
+        *,
+        source_grid=None,
+        target_grid=None,
+        nonlinear: str | None = None,
+        missing_policy: str | None = None,
+        chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+        method: str | None = None,
+    ) -> Regridder:
+        """Load a precomputed CSR ``Regridder`` from an ESMF (or SCRIP/CDO) NetCDF file or Dataset."""
+        from .weights_io import load_esmf_weights
+
+        return load_esmf_weights(
+            source,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            chunk_size=chunk_size,
+            method=method,
+        )
+
+    @classmethod
+    def from_scrip_weights(
+        cls,
+        source: str | os.PathLike[str] | xr.Dataset,
+        *,
+        source_grid=None,
+        target_grid=None,
+        nonlinear: str | None = None,
+        missing_policy: str | None = None,
+        chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+        method: str | None = None,
+    ) -> Regridder:
+        """Load a precomputed CSR ``Regridder`` from a SCRIP/CDO (or ESMF) NetCDF file or Dataset."""
+        from .weights_io import load_scrip_weights
+
+        return load_scrip_weights(
+            source,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            nonlinear=nonlinear,
+            missing_policy=missing_policy,
+            chunk_size=chunk_size,
+            method=method,
+        )
+
     def close(self) -> None:
         """Close any open ``mmap`` handle backing this regridder."""
         self._vec_coord_cache = None
@@ -387,7 +439,7 @@ class Regridder:
 
     def __getstate__(self) -> dict[str, Any]:
         fpw = self._fpw
-        if fpw is not None and fpw.path.is_file():
+        if fpw is not None and fpw.mmap_enabled and fpw.path.is_file():
             return {
                 "_fpw_path": str(fpw.path),
                 "_fpw_mmap": fpw.mmap_enabled,
@@ -508,6 +560,41 @@ class Regridder:
             "mmap": bool(self._fpw is not None and self._fpw.mmap_enabled),
         }
 
+    @property
+    def weights_metadata(self) -> dict[str, Any]:
+        """Optional auxiliary arrays/attributes loaded from ESMF or SCRIP weight files."""
+        return dict(getattr(self, "_weight_metadata", {}))
+
+    @property
+    def area_a(self) -> np.ndarray | None:
+        """Optional source cell areas preserved from ESMF/SCRIP weight metadata."""
+        return getattr(self, "_weight_metadata", {}).get("area_a")
+
+    @property
+    def area_b(self) -> np.ndarray | None:
+        """Optional target cell areas preserved from ESMF/SCRIP weight metadata."""
+        return getattr(self, "_weight_metadata", {}).get("area_b")
+
+    @property
+    def frac_a(self) -> np.ndarray | None:
+        """Optional source grid fractions preserved from ESMF/SCRIP weight metadata."""
+        return getattr(self, "_weight_metadata", {}).get("frac_a")
+
+    @property
+    def frac_b(self) -> np.ndarray | None:
+        """Optional target grid fractions preserved from ESMF/SCRIP weight metadata."""
+        return getattr(self, "_weight_metadata", {}).get("frac_b")
+
+    @property
+    def mask_a(self) -> np.ndarray | None:
+        """Optional source integer masks preserved from ESMF/SCRIP weight metadata."""
+        return getattr(self, "_weight_metadata", {}).get("mask_a")
+
+    @property
+    def mask_b(self) -> np.ndarray | None:
+        """Optional target integer masks preserved from ESMF/SCRIP weight metadata."""
+        return getattr(self, "_weight_metadata", {}).get("mask_b")
+
     def to_csr_buffers(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
         """Extract or return CSR buffers ``(row_ptr, col_idx, weights, (n_tgt, n_src))``.
 
@@ -563,6 +650,45 @@ class Regridder:
             n_src=n_src,
             n_tgt=n_tgt,
             fullpos_version=__version__,
+            weight_metadata=getattr(self, "_weight_metadata", None),
+        )
+
+    def to_esmf_weights(
+        self,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        include_coords: bool = True,
+        units: str = "degrees",
+        engine: str | None = None,
+    ) -> xr.Dataset | Path:
+        """Export this regridder's CSR matrix in ESMF NetCDF / ``xarray.Dataset`` format."""
+        from .weights_io import export_esmf_weights
+
+        return export_esmf_weights(
+            self,
+            path,
+            include_coords=include_coords,
+            units=units,
+            engine=engine,
+        )
+
+    def to_scrip_weights(
+        self,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        include_coords: bool = True,
+        units: str = "radians",
+        engine: str | None = None,
+    ) -> xr.Dataset | Path:
+        """Export this regridder's CSR matrix in SCRIP / CDO NetCDF / ``xarray.Dataset`` format."""
+        from .weights_io import export_scrip_weights
+
+        return export_scrip_weights(
+            self,
+            path,
+            include_coords=include_coords,
+            units=units,
+            engine=engine,
         )
 
     def _effective_csr_missing_mode(self) -> str:
@@ -589,8 +715,6 @@ class Regridder:
         if not arr.flags.c_contiguous or arr.dtype != work_dtype:
             arr = np.ascontiguousarray(arr, dtype=work_dtype)
         n_src = self._fpw.n_src
-        flat = arr.reshape((n_src,)) if not leading_shape else arr.reshape((-1, n_src))
-        csr_fn = _load_rs_fn("csr_apply_batch")
         raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
         mask_arg = None
         if raw_mask is not None:
@@ -603,6 +727,14 @@ class Regridder:
                 raise ValueError(
                     f"src_mask shape {mask_arr.shape} does not match source shape {expected_shape}"
                 )
+        target_shape = self.target_shape
+        if leading_shape and 0 in leading_shape:
+            result = np.empty(leading_shape + target_shape, dtype=work_dtype)
+            if moved_back is None:
+                return result
+            return _move_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
+        flat = arr.reshape((n_src,)) if not leading_shape else arr.reshape((-1, n_src))
+        csr_fn = _load_rs_fn("csr_apply_batch")
         out = np.asarray(
             csr_fn(
                 flat,
@@ -614,7 +746,6 @@ class Regridder:
                 missing_mode=self._effective_csr_missing_mode(),
             )
         )
-        target_shape = self.target_shape
         result = out.reshape(leading_shape + target_shape)
         if moved_back is None:
             return result
@@ -1109,6 +1240,16 @@ class Regridder:
             leading_shape=leading_shape,
             n_src=n_src,
         )
+
+        if leading_shape and 0 in leading_shape:
+            u_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
+            v_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
+            if moved_back is None:
+                return u_res, v_res
+            return (
+                _move_horizontal_from_end(u_res, target_shape, moved_back, horizontal_ndim),
+                _move_horizontal_from_end(v_res, target_shape, moved_back, horizontal_ndim),
+            )
 
         src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad = self._get_vector_latlon_rad()
         src_ca, src_sa, tgt_ca, tgt_sa = self._get_vector_rot_cos_sin(

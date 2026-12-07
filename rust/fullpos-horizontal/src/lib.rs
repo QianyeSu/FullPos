@@ -38,6 +38,7 @@ pub mod suhow;
 pub mod vector;
 pub mod voronoi;
 pub mod weights;
+pub mod weights_interop;
 
 #[cfg(test)]
 mod tests;
@@ -153,3 +154,4 @@ pub use voronoi::{
     global_voronoi_cache, VoronoiConfig, VoronoiPlan, VoronoiPlanCache, VoronoiStat,
 };
 pub use weights::{apply_csr_batch, extract_healpix_same_nside_csr, CsrWeights};
+pub use weights_interop::{coo_1based_to_csr, csr_to_coo_1based, OneBasedIndex};
