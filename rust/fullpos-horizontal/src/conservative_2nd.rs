@@ -4085,7 +4085,7 @@ const MAX_COEFFS_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 const LARGE_SRC_COEFFS_THRESHOLD: usize = 131_072;
 
 #[inline]
-fn slice_mask_for_field(
+pub(crate) fn slice_mask_for_field(
     src_mask: Option<&[bool]>,
     per_field_mask: bool,
     f: usize,
@@ -4101,7 +4101,7 @@ fn slice_mask_for_field(
 }
 
 #[inline]
-fn allow_outer_batch_parallel(
+pub(crate) fn allow_outer_batch_parallel(
     nfields: usize,
     n_src: usize,
     out_len: usize,
@@ -4133,13 +4133,13 @@ pub enum MassWeightDpInput<'a, T: FullposFloat> {
     },
 }
 
-enum MassWeightPlan {
+pub(crate) enum MassWeightPlan {
     First(Arc<ConservativePlan>),
     Second(Arc<Conservative2ndPlan>),
 }
 
 impl MassWeightPlan {
-    fn build(order: u8, src: &ConservativeGrid, tgt: &ConservativeGrid) -> Result<Self> {
+    pub(crate) fn build(order: u8, src: &ConservativeGrid, tgt: &ConservativeGrid) -> Result<Self> {
         match order {
             1 => Ok(Self::First(
                 global_conservative_cache().get_or_build(src, tgt)?,
@@ -4163,7 +4163,12 @@ impl MassWeightPlan {
     }
 
     #[inline]
-    fn n_src(&self) -> usize {
+    pub(crate) fn is_first_order(&self) -> bool {
+        matches!(self, Self::First(_))
+    }
+
+    #[inline]
+    pub(crate) fn n_src(&self) -> usize {
         match self {
             Self::First(p) => p.n_src,
             Self::Second(p) => p.n_src,
@@ -4171,14 +4176,14 @@ impl MassWeightPlan {
     }
 
     #[inline]
-    fn n_tgt(&self) -> usize {
+    pub(crate) fn n_tgt(&self) -> usize {
         match self {
             Self::First(p) => p.n_tgt,
             Self::Second(p) => p.n_tgt,
         }
     }
 
-    fn worker_scratch_bytes(&self, elem_bytes: usize, return_dp: bool) -> usize {
+    pub(crate) fn worker_scratch_bytes(&self, elem_bytes: usize, return_dp: bool) -> usize {
         let n_src = self.n_src();
         let n_tgt = self.n_tgt();
         let dp_tgt_bytes = if return_dp {
@@ -4196,8 +4201,8 @@ impl MassWeightPlan {
             .saturating_add(coeffs_bytes)
     }
 
-    fn new_worker<T: FullposFloat>(&self) -> MassWeightWorker<T> {
-        let remap = match self {
+    pub(crate) fn new_remap_scratch(&self) -> MassWeightRemapScratch {
+        match self {
             Self::First(p1) => MassWeightRemapScratch {
                 plan1_scratch: Some(p1.new_scratch()),
                 coeffs_buf: Vec::new(),
@@ -4216,17 +4221,20 @@ impl MassWeightPlan {
                     sep2_scratch,
                 }
             }
-        };
+        }
+    }
+
+    fn new_worker<T: FullposFloat>(&self) -> MassWeightWorker<T> {
         MassWeightWorker {
             m_src_buf: Vec::new(),
             dp_eff_buf: Vec::new(),
             dp_tgt_buf: Vec::new(),
-            remap,
+            remap: self.new_remap_scratch(),
         }
     }
 }
 
-struct MassWeightRemapScratch {
+pub(crate) struct MassWeightRemapScratch {
     plan1_scratch: Option<ConservativePlanScratch>,
     coeffs_buf: Vec<[f64; 4]>,
     sep2_scratch: Option<SepRingsScratch2nd>,
@@ -4241,7 +4249,7 @@ struct MassWeightWorker<T: FullposFloat> {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn remap_field_with_scratch<T: FullposFloat>(
+pub(crate) fn remap_field_with_scratch<T: FullposFloat>(
     plan: &MassWeightPlan,
     scratch_box: &mut MassWeightRemapScratch,
     src: &[T],

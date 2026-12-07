@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -367,6 +367,133 @@ def _resolve_source_for_obj(obj, source_grid):
     raise ValueError("source_grid is required for NumPy array inputs")
 
 
+def _target_horiz_vars(xr, target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
+    if isinstance(target_grid, HealpixGrid):
+        dims: tuple[str, ...] = ("values",)
+        coord_vars: dict[str, Any] = {
+            "values": xr.Variable(("values",), np.arange(target_grid.npoints)),
+            "latitude": xr.Variable(("values",), target_grid.lat_values()),
+            "longitude": xr.Variable(("values",), target_grid.lon_values()),
+        }
+        return dims, coord_vars
+    if isinstance(target_grid, GaussianGrid) and target_grid.is_reduced:
+        dims = ("values",)
+        coord_vars = {
+            "values": xr.Variable(("values",), np.arange(target_grid.size)),
+            "latitude": xr.Variable(("values",), _packed_latitudes_ro(target_grid).copy()),
+            "longitude": xr.Variable(("values",), _packed_longitudes_ro(target_grid).copy()),
+        }
+        return dims, coord_vars
+    if isinstance(target_grid, CubedSphereGrid):
+        dims = ("panel", "y", "x")
+        coord_vars = {
+            "panel": xr.Variable(("panel",), np.arange(6)),
+            "y": xr.Variable(("y",), np.arange(target_grid.n)),
+            "x": xr.Variable(("x",), np.arange(target_grid.n)),
+            "latitude": xr.Variable(("panel", "y", "x"), target_grid.lat_values()),
+            "longitude": xr.Variable(("panel", "y", "x"), target_grid.lon_values()),
+        }
+        return dims, coord_vars
+    if isinstance(target_grid, ProjectedGrid):
+        dims = ("y", "x")
+        coord_vars = {
+            "y": xr.Variable(("y",), target_grid.y_values()),
+            "x": xr.Variable(("x",), target_grid.x_values()),
+            "latitude": xr.Variable(("y", "x"), target_grid.lat_values()),
+            "longitude": xr.Variable(("y", "x"), target_grid.lon_values()),
+        }
+        return dims, coord_vars
+    dims = ("latitude", "longitude")
+    coord_vars = {
+        "latitude": xr.Variable(("latitude",), grid_latitudes(target_grid)),
+        "longitude": xr.Variable(("longitude",), grid_longitudes(target_grid)),
+    }
+    return dims, coord_vars
+
+
+def _build_grid_attr_patch(
+    src_parsed,
+    tgt_parsed,
+    *,
+    tgt_patch: dict[str, Any],
+    method_label: str,
+) -> tuple[dict[str, Any], str]:
+    patch: dict[str, Any] = {}
+    if isinstance(src_parsed, GaussianGrid):
+        patch.update(preserve_source_grid_attrs({}, src_parsed))
+    patch.update(tgt_patch)
+    patch["fullpos_regrid_method"] = method_label
+    history_line = append_history(
+        {},
+        format_regrid_history(
+            source_grid=src_parsed,
+            target_grid=tgt_parsed,
+            method=method_label,
+            chunk_size=None,
+        ),
+    )["history"]
+    return patch, history_line
+
+
+def _apply_var_attrs_patch(
+    source_attrs: Mapping[str, Any],
+    *,
+    grid_patch: dict[str, Any],
+    history_line: str,
+    keep_attrs: bool,
+) -> dict[str, Any]:
+    if not keep_attrs or not source_attrs:
+        out = dict(grid_patch)
+        out["history"] = history_line
+        return out
+    out = clear_grid_grib_attrs(source_attrs)
+    out.update(grid_patch)
+    prev = out.get("history")
+    out["history"] = f"{history_line}\n{prev}" if prev else history_line
+    return out
+
+
+def _finalize_dataset_coords_and_attrs(
+    values: xr.Dataset,
+    *,
+    data_vars: dict[str, Any],
+    used_dims: set[str],
+    replaced_hdims: set[str],
+    ds_coords: dict[str, Any],
+    ds_refs: set[str],
+    source_grid,
+    tgt_parsed,
+    method_label: str,
+    keep_attrs: bool,
+) -> dict[str, Any]:
+    for cname, coord in values.coords.items():
+        cname_str = str(cname)
+        if cname_str in ds_coords:
+            continue
+        c_dims = {str(d) for d in coord.dims}
+        if c_dims & replaced_hdims:
+            continue
+        if not c_dims.issubset(used_dims):
+            continue
+        if coord.ndim == 0 and is_grid_mapping_coord(
+            cname_str, coord, referenced_names=ds_refs
+        ):
+            continue
+        ds_coords[cname_str] = coord.variable
+
+    ds_attrs = clear_grid_grib_attrs(values.attrs) if keep_attrs else {}
+    return append_history(
+        ds_attrs,
+        format_regrid_history(
+            source_grid=source_grid or "inferred",
+            target_grid=tgt_parsed,
+            method=method_label,
+            chunk_size=None,
+            variables=list(data_vars),
+        ),
+    )
+
+
 def _normalize_conservative_order_and_limiter(
     order: int | None,
     limiter: str | None,
@@ -390,6 +517,53 @@ def _normalize_conservative_order_and_limiter(
     )
 
 
+def _normalize_property_preservation(
+    property_preservation: str | None,
+    bounds: str,
+    min_val: float | None,
+    max_val: float | None,
+) -> tuple[str | None, str, float | None, float | None]:
+    if property_preservation is None:
+        norm_pp: str | None = None
+    elif isinstance(property_preservation, str):
+        key = property_preservation.strip().lower().replace("-", "_")
+        if key in {"none", "off"}:
+            norm_pp = None
+        elif key in {"caas", "clip_and_assured_sum"}:
+            norm_pp = "caas"
+        elif key in {"fct", "flux_corrected_transport", "zalesak"}:
+            norm_pp = "fct"
+        else:
+            raise ValueError(
+                f"unknown property_preservation={property_preservation!r}; "
+                "expected None, 'caas', or 'fct'"
+            )
+    else:
+        raise ValueError(
+            f"property_preservation must be None, 'caas', or 'fct', got {property_preservation!r}"
+        )
+
+    if not isinstance(bounds, str):
+        raise ValueError(f"bounds must be 'local' or 'global', got {bounds!r}")
+    b_key = bounds.strip().lower().replace("-", "_")
+    if b_key in {"local", "stencil"}:
+        norm_bounds = "local"
+    elif b_key == "global":
+        norm_bounds = "global"
+    else:
+        raise ValueError(f"unknown bounds={bounds!r}; expected 'local' or 'global'")
+
+    mn = None if min_val is None else float(min_val)
+    mx = None if max_val is None else float(max_val)
+    if mn is not None and not np.isfinite(mn):
+        raise ValueError(f"min_val must be finite, got {min_val!r}")
+    if mx is not None and not np.isfinite(mx):
+        raise ValueError(f"max_val must be finite, got {max_val!r}")
+    if mn is not None and mx is not None and mn > mx:
+        raise ValueError(f"min_val ({mn}) must be <= max_val ({mx})")
+    return norm_pp, norm_bounds, mn, mx
+
+
 def _call_conservative_native(
     flat: np.ndarray,
     src_spec: dict[str, object],
@@ -399,14 +573,39 @@ def _call_conservative_native(
     limiter: str,
     src_mask: np.ndarray | None,
     missing_mode: str,
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
 ) -> np.ndarray:
     if src_spec.get("kind") == "cubed_sphere" or tgt_spec.get("kind") == "cubed_sphere":
         if order != 1:
             raise ValueError(
                 "second-order conservative remapping is not supported for CubedSphereGrid; use order=1"
             )
+        if property_preservation is not None:
+            raise ValueError(
+                f"property_preservation={property_preservation!r} is not supported for CubedSphereGrid; use caas_filter() post-remapping"
+            )
         fn = _load_native_fn("apply_cubed_sphere_conservative_batch")
         return np.asarray(fn(flat, src_spec, tgt_spec, src_mask=src_mask, missing_mode=missing_mode))
+    if property_preservation is not None or (flat.ndim >= 2 and flat.shape[0] == 0):
+        fn = _load_native_fn("apply_conservative_fct_batch")
+        return np.asarray(
+            fn(
+                flat,
+                src_spec,
+                tgt_spec,
+                order=int(order),
+                limiter=limiter,
+                property_preservation=property_preservation,
+                bounds=bounds,
+                min_val=min_val,
+                max_val=max_val,
+                src_mask=src_mask,
+                missing_mode=missing_mode,
+            )
+        )
     if order == 1:
         fn = _load_native_fn("apply_conservative_batch")
         return np.asarray(fn(flat, src_spec, tgt_spec, src_mask=src_mask, missing_mode=missing_mode))
@@ -430,6 +629,10 @@ def conservative_interpolate(
     target_grid,
     order: int = 1,
     limiter: str | None = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
     stat: str | None = None,
     quantile: float | None = None,
     weighted_quantile: bool = False,
@@ -443,11 +646,13 @@ def conservative_interpolate(
     variables=None,
     skip_non_horizontal: bool = True,
 ):
-    """Area-weighted conservative regridding (`order=1` MIR ``gridbox`` or `order=2` monotone).
+    """Area-weighted conservative regridding (`order=1` MIR ``gridbox`` or `order=2` monotone/FCT/CAAS).
 
     Supports Regular/Reduced Gaussian (``F``/``O``/``N``), Regular Lat-Lon (``LL``),
     and HEALPix (``H<N>`` / ``HN<N>``) source and target grids, with optional boolean
     ``src_mask``/``source_mask`` and automatic NaN weight renormalization.
+    Optional ``property_preservation="caas" | "fct"`` enforces strict ``bounds="local" | "global"``
+    intersected with ``min_val``/``max_val`` while conserving global integral mass to ``< 1e-13``.
     When ``stat`` is provided (e.g. ``"max"``, ``"min"``, ``"stddev"``, ``"median"``,
     ``"quantile"``), delegates to :func:`gridbox_statistics` over ``order=1`` cell overlaps.
     Preserves native ``float32`` and ``float64`` dtypes without silent upcasting.
@@ -457,7 +662,14 @@ def conservative_interpolate(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     resolved_order, norm_limiter = _normalize_conservative_order_and_limiter(order, limiter)
+    norm_pp, norm_bounds, mn_val, mx_val = _normalize_property_preservation(
+        property_preservation, bounds, min_val, max_val
+    )
     if stat is not None or quantile is not None:
+        if norm_pp is not None:
+            raise ValueError(
+                "property_preservation is not supported with stat/quantile gridbox_statistics"
+            )
         if resolved_order != 1:
             raise ValueError(
                 "conservative_interpolate with stat/quantile only supports order=1"
@@ -492,13 +704,13 @@ def conservative_interpolate(
     tgt_shape = _grid_horiz_shape(tgt_parsed)
     method_label = "conservative" if resolved_order == 1 else "conservative_2nd"
 
-    def _run_da(
+    def _run_da_arrays(
         da: xr.DataArray,
         src_parsed,
         src_spec: dict[str, object],
         hdims: tuple[str, ...],
         leading_dims: list[str],
-    ) -> xr.DataArray:
+    ) -> np.ndarray:
         src_shape = tuple(int(da.sizes[d]) for d in hdims)
         target_dims = (*leading_dims, *hdims)
         transposed = da if da.dims == target_dims else da.transpose(*target_dims)
@@ -516,27 +728,21 @@ def conservative_interpolate(
             hdims=hdims,
         )
         if leading_shape and 0 in leading_shape:
-            out_arr = np.empty(leading_shape + tgt_shape, dtype=arr.dtype)
-        else:
-            out_raw = _call_conservative_native(
-                flat,
-                src_spec,
-                tgt_spec,
-                order=resolved_order,
-                limiter=norm_limiter,
-                src_mask=mask_arg,
-                missing_mode=policy,
-            )
-            out_arr = out_raw.reshape(leading_shape + tgt_shape)
-        return _wrap_da_target(
-            out_arr,
-            da,
-            leading_dims,
-            src_parsed,
-            tgt_parsed,
-            method=method_label,
-            keep_attrs=keep_attrs,
+            return np.empty(leading_shape + tgt_shape, dtype=arr.dtype)
+        out_raw = _call_conservative_native(
+            flat,
+            src_spec,
+            tgt_spec,
+            order=resolved_order,
+            limiter=norm_limiter,
+            src_mask=mask_arg,
+            missing_mode=policy,
+            property_preservation=norm_pp,
+            bounds=norm_bounds,
+            min_val=mn_val,
+            max_val=mx_val,
         )
+        return out_raw.reshape(leading_shape + tgt_shape)
 
     if is_dataset(values):
         xr = import_xarray()
@@ -544,9 +750,18 @@ def conservative_interpolate(
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
+
+        data_vars: dict[str, Any] = {}
+        used_dims: set[str] = set()
+        replaced_hdims: set[str] = set()
+        ds_coords: dict[str, Any] = {}
         src_spec_cache: dict[object, dict[str, object]] = {}
+        var_patch_cache: dict[object, tuple[dict[str, Any], str]] = {}
         explicit_src = parse_grid(source_grid) if source_grid is not None else None
+        tgt_horiz_dims, tgt_horiz_vars = _target_horiz_vars(xr, tgt_parsed)
+        tgt_patch = update_target_grid_attrs({}, tgt_parsed)
+        any_transformed = False
+
         for name in selected:
             da = values[name]
             try:
@@ -564,21 +779,70 @@ def conservative_interpolate(
             if src_spec is None:
                 src_spec = grid_to_conservative_spec(src_parsed)
                 src_spec_cache[src_parsed] = src_spec
-            out[name] = _run_da(da, src_parsed, src_spec, hdims, leading_dims)
+            meta_entry = var_patch_cache.get(src_parsed)
+            if meta_entry is None:
+                meta_entry = _build_grid_attr_patch(
+                    src_parsed,
+                    tgt_parsed,
+                    tgt_patch=tgt_patch,
+                    method_label=method_label,
+                )
+                var_patch_cache[src_parsed] = meta_entry
+            grid_patch, history_line = meta_entry
+            out_arr = _run_da_arrays(da, src_parsed, src_spec, hdims, leading_dims)
+            out_dims = (*leading_dims, *tgt_horiz_dims)
+            var_attrs = _apply_var_attrs_patch(
+                da.attrs,
+                grid_patch=grid_patch,
+                history_line=history_line,
+                keep_attrs=keep_attrs,
+            )
+            data_vars[name] = xr.Variable(out_dims, out_arr, var_attrs)
+            used_dims.update(out_dims)
+            replaced_hdims.update(hdims)
+            any_transformed = True
+
+        ds_refs = _referenced_grid_mapping_names(values)
         if variables is None and skip_non_horizontal:
-            ds_refs = _referenced_grid_mapping_names(values)
             for name, da in values.data_vars.items():
-                if name not in out.data_vars:
+                if name not in data_vars:
                     if is_grid_mapping_coord(name, da, referenced_names=ds_refs):
                         continue
-                    out[name] = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
-        return out
+                    cleaned = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
+                    data_vars[name] = cleaned.variable
+                    used_dims.update(str(d) for d in cleaned.dims)
+
+        if any_transformed:
+            ds_coords.update(tgt_horiz_vars)
+
+        ds_attrs = _finalize_dataset_coords_and_attrs(
+            values,
+            data_vars=data_vars,
+            used_dims=used_dims,
+            replaced_hdims=replaced_hdims,
+            ds_coords=ds_coords,
+            ds_refs=ds_refs,
+            source_grid=source_grid,
+            tgt_parsed=tgt_parsed,
+            method_label=method_label,
+            keep_attrs=keep_attrs,
+        )
+        return xr.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
 
     if is_dataarray(values):
         src_parsed = _resolve_source_for_obj(values, source_grid)
         src_spec = grid_to_conservative_spec(src_parsed)
         hdims, leading_dims = _extract_da_horiz_dims(values, src_parsed)
-        return _run_da(values, src_parsed, src_spec, hdims, leading_dims)
+        out_arr = _run_da_arrays(values, src_parsed, src_spec, hdims, leading_dims)
+        return _wrap_da_target(
+            out_arr,
+            values,
+            leading_dims,
+            src_parsed,
+            tgt_parsed,
+            method=method_label,
+            keep_attrs=keep_attrs,
+        )
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
     src_spec = grid_to_conservative_spec(src_parsed)
@@ -606,6 +870,10 @@ def conservative_interpolate(
         limiter=norm_limiter,
         src_mask=mask_arg,
         missing_mode=policy,
+        property_preservation=norm_pp,
+        bounds=norm_bounds,
+        min_val=mn_val,
+        max_val=mx_val,
     )
     result = out_raw.reshape(leading_shape + tgt_shape)
     return _restore_horiz_axes(result, tgt_shape, orig_axes, len(src_shape))
@@ -686,13 +954,16 @@ def _mass_weighted_core(
     inner_stride: int = 1,
     order: int,
     limiter: str,
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
     mask_arg: np.ndarray | None,
     policy: str,
     empty_mode: str,
     empty_fill: float,
     return_dp: bool,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    fn = _load_native_fn("conservative_mass_weighted_batch")
     dp_in = None if dp is None else np.asarray(dp, dtype=work_dtype)
     if dp_in is not None and not dp_in.flags.c_contiguous:
         dp_in = np.ascontiguousarray(dp_in, dtype=work_dtype)
@@ -702,24 +973,50 @@ def _mass_weighted_core(
     da_in = None if da is None else np.ascontiguousarray(da, dtype=np.float64)
     db_in = None if db is None else np.ascontiguousarray(db, dtype=np.float64)
 
-    res = fn(
-        flat_q,
-        src_spec,
-        tgt_spec,
-        dp=dp_in,
-        sp=sp_in,
-        da=da_in,
-        db=db_in,
-        nlev=int(nlev),
-        inner_stride=int(inner_stride),
-        order=int(order),
-        limiter=limiter,
-        src_mask=mask_arg,
-        missing_mode=policy,
-        empty_error=(empty_mode == "error"),
-        empty_fill=float(empty_fill),
-        return_dp=bool(return_dp),
-    )
+    if property_preservation is not None or (flat_q.ndim >= 2 and flat_q.shape[0] == 0):
+        fn = _load_native_fn("conservative_mass_weighted_fct_batch")
+        res = fn(
+            flat_q,
+            src_spec,
+            tgt_spec,
+            dp=dp_in,
+            sp=sp_in,
+            da=da_in,
+            db=db_in,
+            nlev=int(nlev),
+            inner_stride=int(inner_stride),
+            order=int(order),
+            limiter=limiter,
+            property_preservation=property_preservation,
+            bounds=bounds,
+            min_val=min_val,
+            max_val=max_val,
+            src_mask=mask_arg,
+            missing_mode=policy,
+            empty_error=(empty_mode == "error"),
+            empty_fill=float(empty_fill),
+            return_dp=bool(return_dp),
+        )
+    else:
+        fn = _load_native_fn("conservative_mass_weighted_batch")
+        res = fn(
+            flat_q,
+            src_spec,
+            tgt_spec,
+            dp=dp_in,
+            sp=sp_in,
+            da=da_in,
+            db=db_in,
+            nlev=int(nlev),
+            inner_stride=int(inner_stride),
+            order=int(order),
+            limiter=limiter,
+            src_mask=mask_arg,
+            missing_mode=policy,
+            empty_error=(empty_mode == "error"),
+            empty_fill=float(empty_fill),
+            return_dp=bool(return_dp),
+        )
     if return_dp:
         q_tgt, dp_tgt = res
         return q_tgt, dp_tgt
@@ -793,6 +1090,10 @@ def mass_weighted_conservative_interpolate(
     b=None,
     order: int = 1,
     limiter: str | None = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
     src_mask=None,
     source_mask=None,
     missing_policy: str | None = None,
@@ -810,6 +1111,8 @@ def mass_weighted_conservative_interpolate(
     Conservatively remaps tracer mass ``q * dp`` and layer pressure thickness ``dp`` using shared
     conservative overlap weights (``order=1`` or ``order=2``), then divides safely
     (``where dp_tgt > 0``) so 3D column tracer mass ``sum(A_i * q_i * dp_i)`` is strictly conserved.
+    Optional ``property_preservation="caas" | "fct"`` enforces strict ``bounds="local" | "global"``
+    intersected with ``min_val``/``max_val`` over mass weights ``A_j * dp_tgt_j``.
 
     Source ``dp`` can be given explicitly via ``dp=`` or computed from ``surface_pressure``/``sp``
     and hybrid half-level coefficients (``hybrid_coefficients=(ak, bk)`` / ``a=..., b=...`` /
@@ -828,6 +1131,9 @@ def mass_weighted_conservative_interpolate(
         raise ValueError("pass either dp or surface_pressure/hybrid_coefficients, not both")
 
     resolved_order, norm_limiter = _normalize_conservative_order_and_limiter(order, limiter)
+    norm_pp, norm_bounds, mn_val, mx_val = _normalize_property_preservation(
+        property_preservation, bounds, min_val, max_val
+    )
     empty_mode, empty_fill = _resolve_empty_dp_mode(empty_dp)
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
@@ -844,14 +1150,14 @@ def mass_weighted_conservative_interpolate(
         else "mass_weighted_conservative_2nd"
     )
 
-    def _run_da(
+    def _run_da_arrays(
         da_in: xr.DataArray,
         src_parsed,
         src_spec: dict[str, object],
         hdims: tuple[str, ...],
         leading_dims: list[str],
         sp_override=None,
-    ) -> tuple[xr.DataArray, xr.DataArray | None]:
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         from .._vertical.pressure import _find_hybrid_dim, _normalize_surface_pressure
 
         src_shape = _grid_horiz_shape(src_parsed)
@@ -966,6 +1272,10 @@ def mass_weighted_conservative_interpolate(
             inner_stride=inner_stride,
             order=resolved_order,
             limiter=norm_limiter,
+            property_preservation=norm_pp,
+            bounds=norm_bounds,
+            min_val=mn_val,
+            max_val=mx_val,
             mask_arg=mask_arg,
             policy=policy,
             empty_mode=empty_mode,
@@ -973,30 +1283,8 @@ def mass_weighted_conservative_interpolate(
             return_dp=return_dp,
         )
         out_q = q_raw.reshape(leading_shape + tgt_shape)
-        da_q = _wrap_da_target(
-            out_q,
-            da_in,
-            leading_dims,
-            src_parsed,
-            tgt_parsed,
-            method=method_label,
-            keep_attrs=keep_attrs,
-        )
-        if not return_dp or dp_raw is None:
-            return da_q, None
-        out_dp = dp_raw.reshape(leading_shape + tgt_shape)
-        da_dp = _wrap_da_target(
-            out_dp,
-            da_in,
-            leading_dims,
-            src_parsed,
-            tgt_parsed,
-            method=method_label,
-            keep_attrs=False,
-        )
-        da_dp.name = "dp"
-        da_dp.attrs["units"] = "Pa"
-        return da_q, da_dp
+        out_dp = None if (not return_dp or dp_raw is None) else dp_raw.reshape(leading_shape + tgt_shape)
+        return out_q, out_dp
 
     if is_dataset(values):
         xr = import_xarray()
@@ -1012,10 +1300,20 @@ def mass_weighted_conservative_interpolate(
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
+
+        data_vars: dict[str, Any] = {}
+        used_dims: set[str] = set()
+        replaced_hdims: set[str] = set()
+        ds_coords: dict[str, Any] = {}
         dp_out_map: dict[str, xr.DataArray] = {}
         src_spec_cache: dict[object, dict[str, object]] = {}
+        var_patch_cache: dict[object, tuple[dict[str, Any], str]] = {}
         explicit_src = parse_grid(source_grid) if source_grid is not None else None
+        tgt_horiz_dims, tgt_horiz_vars = _target_horiz_vars(xr, tgt_parsed)
+        tgt_patch = update_target_grid_attrs({}, tgt_parsed)
+        cons_method_label = "conservative" if resolved_order == 1 else "conservative_2nd"
+        any_transformed = False
+
         for name in selected:
             if variables is None and name == sp_var_used:
                 continue
@@ -1035,40 +1333,168 @@ def mass_weighted_conservative_interpolate(
             if src_spec is None:
                 src_spec = grid_to_conservative_spec(src_parsed)
                 src_spec_cache[src_parsed] = src_spec
-            if not leading_dims and dp is None and (a is None and b is None) and hybrid_coefficients is None and da.attrs.get("GRIB_pv") is None:
-                out[name] = conservative_interpolate(
-                    da,
-                    source_grid=src_parsed,
-                    target_grid=tgt_parsed,
+
+            is_surface_2d = (
+                not leading_dims
+                and dp is None
+                and a is None
+                and b is None
+                and hybrid_coefficients is None
+                and da.attrs.get("GRIB_pv") is None
+            )
+            eff_label = cons_method_label if is_surface_2d else method_label
+            cache_key = (src_parsed, eff_label)
+            meta_entry = var_patch_cache.get(cache_key)
+            if meta_entry is None:
+                meta_entry = _build_grid_attr_patch(
+                    src_parsed,
+                    tgt_parsed,
+                    tgt_patch=tgt_patch,
+                    method_label=eff_label,
+                )
+                var_patch_cache[cache_key] = meta_entry
+            grid_patch, history_line = meta_entry
+
+            if is_surface_2d:
+                src_shape = _grid_horiz_shape(src_parsed)
+                n_src = _grid_size(src_parsed)
+                arr, _ = _ensure_contiguous_typed(np.asarray(da.transpose(*hdims).values))
+                mask_arg = _prepare_conservative_mask(
+                    raw_mask,
+                    src_shape=src_shape,
+                    leading_shape=(),
+                    n_src=n_src,
+                    da_dims=da.dims,
+                    leading_dims=leading_dims,
+                    hdims=hdims,
+                )
+                out_q = _call_conservative_native(
+                    arr.reshape((n_src,)),
+                    src_spec,
+                    tgt_spec,
                     order=resolved_order,
                     limiter=norm_limiter,
-                    src_mask=raw_mask,
-                    missing_policy=policy,
-                    keep_attrs=keep_attrs,
-                )
+                    src_mask=mask_arg,
+                    missing_mode=policy,
+                    property_preservation=norm_pp,
+                    bounds=norm_bounds,
+                    min_val=mn_val,
+                    max_val=mx_val,
+                ).reshape(tgt_shape)
+                out_dp = None
             else:
-                da_q, da_dp = _run_da(da, src_parsed, src_spec, hdims, leading_dims, sp_override=sp_ds)
-                out[name] = da_q
-                if da_dp is not None:
-                    dp_out_map[name] = da_dp
-        if sp_var_used is not None and sp_var_used not in out.data_vars and variables is None:
-            out[sp_var_used] = conservative_interpolate(
-                values[sp_var_used],
-                source_grid=explicit_src,
-                target_grid=tgt_parsed,
-                order=resolved_order,
-                limiter=norm_limiter,
-                src_mask=raw_mask,
-                missing_policy=policy,
+                out_q, out_dp = _run_da_arrays(
+                    da, src_parsed, src_spec, hdims, leading_dims, sp_override=sp_ds
+                )
+
+            out_dims = (*leading_dims, *tgt_horiz_dims)
+            var_attrs = _apply_var_attrs_patch(
+                da.attrs,
+                grid_patch=grid_patch,
+                history_line=history_line,
                 keep_attrs=keep_attrs,
             )
+            data_vars[name] = xr.Variable(out_dims, out_q, var_attrs)
+            used_dims.update(out_dims)
+            replaced_hdims.update(hdims)
+            any_transformed = True
+            if out_dp is not None:
+                da_dp = _wrap_da_target(
+                    out_dp,
+                    da,
+                    leading_dims,
+                    src_parsed,
+                    tgt_parsed,
+                    method=method_label,
+                    keep_attrs=False,
+                )
+                da_dp.name = "dp"
+                da_dp.attrs["units"] = "Pa"
+                dp_out_map[name] = da_dp
+
+        if sp_var_used is not None and sp_var_used not in data_vars and variables is None:
+            sp_da = values[sp_var_used]
+            sp_src = explicit_src if explicit_src is not None else _resolve_source_for_obj(sp_da, None)
+            sp_hdims, sp_leading = _extract_da_horiz_dims(sp_da, sp_src)
+            sp_spec = src_spec_cache.get(sp_src)
+            if sp_spec is None:
+                sp_spec = grid_to_conservative_spec(sp_src)
+                src_spec_cache[sp_src] = sp_spec
+            sp_src_shape = _grid_horiz_shape(sp_src)
+            sp_n_src = _grid_size(sp_src)
+            sp_target_dims = (*sp_leading, *sp_hdims)
+            sp_t = sp_da if sp_da.dims == sp_target_dims else sp_da.transpose(*sp_target_dims)
+            sp_lead_shape = sp_t.shape[: len(sp_leading)]
+            sp_arr, _ = _ensure_contiguous_typed(np.asarray(sp_t.values))
+            sp_flat = sp_arr.reshape((sp_n_src,)) if not sp_lead_shape else sp_arr.reshape((-1, sp_n_src))
+            sp_mask = _prepare_conservative_mask(
+                raw_mask,
+                src_shape=sp_src_shape,
+                leading_shape=sp_lead_shape,
+                n_src=sp_n_src,
+                da_dims=sp_da.dims,
+                leading_dims=sp_leading,
+                hdims=sp_hdims,
+            )
+            sp_out = _call_conservative_native(
+                sp_flat,
+                sp_spec,
+                tgt_spec,
+                order=resolved_order,
+                limiter=norm_limiter,
+                src_mask=sp_mask,
+                missing_mode=policy,
+            ).reshape(sp_lead_shape + tgt_shape)
+            sp_meta = var_patch_cache.get((sp_src, cons_method_label))
+            if sp_meta is None:
+                sp_meta = _build_grid_attr_patch(
+                    sp_src,
+                    tgt_parsed,
+                    tgt_patch=tgt_patch,
+                    method_label=cons_method_label,
+                )
+                var_patch_cache[(sp_src, cons_method_label)] = sp_meta
+            sp_out_dims = (*sp_leading, *tgt_horiz_dims)
+            data_vars[sp_var_used] = xr.Variable(
+                sp_out_dims,
+                sp_out,
+                _apply_var_attrs_patch(
+                    sp_da.attrs,
+                    grid_patch=sp_meta[0],
+                    history_line=sp_meta[1],
+                    keep_attrs=keep_attrs,
+                ),
+            )
+            used_dims.update(sp_out_dims)
+            replaced_hdims.update(sp_hdims)
+            any_transformed = True
+
+        ds_refs = _referenced_grid_mapping_names(values)
         if variables is None and skip_non_horizontal:
-            ds_refs = _referenced_grid_mapping_names(values)
             for name, da in values.data_vars.items():
-                if name not in out.data_vars:
+                if name not in data_vars:
                     if is_grid_mapping_coord(name, da, referenced_names=ds_refs):
                         continue
-                    out[name] = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
+                    cleaned = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
+                    data_vars[name] = cleaned.variable
+                    used_dims.update(str(d) for d in cleaned.dims)
+
+        if any_transformed:
+            ds_coords.update(tgt_horiz_vars)
+
+        ds_attrs = _finalize_dataset_coords_and_attrs(
+            values,
+            data_vars=data_vars,
+            used_dims=used_dims,
+            replaced_hdims=replaced_hdims,
+            ds_coords=ds_coords,
+            ds_refs=ds_refs,
+            source_grid=source_grid,
+            tgt_parsed=tgt_parsed,
+            method_label=method_label,
+            keep_attrs=keep_attrs,
+        )
+        out = xr.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
         if return_dp:
             if len(dp_out_map) == 1:
                 return out, next(iter(dp_out_map.values()))
@@ -1079,8 +1505,30 @@ def mass_weighted_conservative_interpolate(
         src_parsed = _resolve_source_for_obj(values, source_grid)
         src_spec = grid_to_conservative_spec(src_parsed)
         hdims, leading_dims = _extract_da_horiz_dims(values, src_parsed)
-        da_q, da_dp = _run_da(values, src_parsed, src_spec, hdims, leading_dims)
-        return (da_q, da_dp) if return_dp else da_q
+        out_q, out_dp = _run_da_arrays(values, src_parsed, src_spec, hdims, leading_dims)
+        da_q = _wrap_da_target(
+            out_q,
+            values,
+            leading_dims,
+            src_parsed,
+            tgt_parsed,
+            method=method_label,
+            keep_attrs=keep_attrs,
+        )
+        if not return_dp or out_dp is None:
+            return da_q
+        da_dp = _wrap_da_target(
+            out_dp,
+            values,
+            leading_dims,
+            src_parsed,
+            tgt_parsed,
+            method=method_label,
+            keep_attrs=False,
+        )
+        da_dp.name = "dp"
+        da_dp.attrs["units"] = "Pa"
+        return da_q, da_dp
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
     src_spec = grid_to_conservative_spec(src_parsed)
@@ -1177,6 +1625,10 @@ def mass_weighted_conservative_interpolate(
         inner_stride=inner_stride,
         order=resolved_order,
         limiter=norm_limiter,
+        property_preservation=norm_pp,
+        bounds=norm_bounds,
+        min_val=mn_val,
+        max_val=mx_val,
         mask_arg=mask_arg,
         policy=policy,
         empty_mode=empty_mode,
@@ -1188,6 +1640,302 @@ def mass_weighted_conservative_interpolate(
         dp_res = _restore_horiz_axes(dp_raw.reshape(leading_shape + tgt_shape), tgt_shape, orig_axes, len(src_shape))
         return q_res, dp_res
     return q_res
+
+
+def caas_filter(
+    values,
+    weights=None,
+    *,
+    grid=None,
+    bounds: str | None = "global",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    lo=None,
+    hi=None,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+    variables=None,
+    skip_non_horizontal: bool = True,
+):
+    """Clip-And-Assured-Sum (CAAS) mass-conserving bounds filter over weights ``w_j``.
+
+    Enforces ``[min_val, max_val]`` / ``bounds="global"`` / per-cell ``(lo, hi)`` while
+    preserving the weighted integral ``sum(w_j * f_j)`` to machine precision (``< 1e-13`` in
+    ``float64``). Masked/``NaN`` entries remain ``NaN``.
+
+    When ``weights`` is omitted, uses ``grid_cell_areas(grid)`` if ``grid`` is supplied (or
+    inferred from ``xarray`` GRIB metadata), falling back to uniform weights ``1.0``.
+    Supports NumPy arrays, ``xarray.DataArray``, and ``xarray.Dataset``.
+    """
+    if bounds is None:
+        norm_bounds: str | None = None
+    elif isinstance(bounds, str):
+        b_key = bounds.strip().lower().replace("-", "_")
+        if b_key == "global":
+            norm_bounds = "global"
+        elif b_key in {"none", "off", "explicit"}:
+            norm_bounds = None
+        else:
+            raise ValueError(f"caas_filter bounds must be 'global', 'none', or None, got {bounds!r}")
+    else:
+        raise ValueError(f"caas_filter bounds must be 'global', 'none', or None, got {bounds!r}")
+
+    _, _, mn_val, mx_val = _normalize_property_preservation(None, "global", min_val, max_val)
+    fn = _load_native_fn("caas_filter_batch")
+
+    def _resolve_da_horiz_dims(da: xr.DataArray, grid_opt) -> tuple[tuple[str, ...], list[str]]:
+        if grid_opt is not None:
+            return _extract_da_horiz_dims(da, grid_opt)
+        try:
+            inferred = infer_source_grid(da)
+            return _extract_da_horiz_dims(da, parse_grid(inferred))
+        except ValueError:
+            pass
+        if "latitude" in da.dims and "longitude" in da.dims:
+            hdims = ("latitude", "longitude")
+        elif "lat" in da.dims and "lon" in da.dims:
+            hdims = ("lat", "lon")
+        else:
+            hdims = (da.dims[-1],)
+        return hdims, [d for d in da.dims if d not in hdims]
+
+    def _prepare_aux_array(
+        aux,
+        *,
+        horiz_shape: tuple[int, ...],
+        leading_shape: tuple[int, ...],
+        n_pts: int,
+        da_dims: tuple[str, ...] | None = None,
+        leading_dims: list[str] | None = None,
+        hdims: tuple[str, ...] | None = None,
+        name: str,
+    ) -> np.ndarray | None:
+        if aux is None:
+            return None
+        if is_dataarray(aux):
+            if leading_dims is not None and hdims is not None and set(aux.dims) == set(leading_dims) | set(hdims):
+                arr_aux = np.asarray(aux.transpose(*leading_dims, *hdims).values, dtype=np.float64)
+            elif hdims is not None and set(aux.dims) == set(hdims):
+                arr_aux = np.asarray(aux.transpose(*hdims).values, dtype=np.float64)
+            else:
+                arr_aux = np.asarray(aux.values, dtype=np.float64)
+        else:
+            arr_aux = np.asarray(aux, dtype=np.float64)
+        if arr_aux.shape == horiz_shape or arr_aux.shape == (n_pts,):
+            return np.ascontiguousarray(arr_aux, dtype=np.float64).reshape((n_pts,))
+        full_shape = leading_shape + horiz_shape
+        nfields = 1 if not leading_shape else int(np.prod(leading_shape))
+        if leading_shape and (arr_aux.shape == full_shape or arr_aux.shape == (nfields, n_pts)):
+            return np.ascontiguousarray(arr_aux, dtype=np.float64).reshape((nfields, n_pts))
+        if leading_shape and da_dims is None and arr_aux.ndim == len(full_shape):
+            moved_aux, moved_lead, _ = _move_horiz_to_end(arr_aux, horiz_shape, axis)
+            if moved_lead == leading_shape:
+                return np.ascontiguousarray(moved_aux, dtype=np.float64).reshape((nfields, n_pts))
+        raise ValueError(
+            f"{name} shape {arr_aux.shape} does not match horizontal shape {horiz_shape} or full shape {full_shape}"
+        )
+
+    def _resolve_weights_for_da(
+        da: xr.DataArray,
+        hdims: tuple[str, ...],
+        leading_dims: list[str],
+        horiz_shape: tuple[int, ...],
+        leading_shape: tuple[int, ...],
+        n_pts: int,
+        grid_opt,
+        area_cache: dict[object, np.ndarray],
+    ) -> np.ndarray | None:
+        if weights is not None:
+            return _prepare_aux_array(
+                weights,
+                horiz_shape=horiz_shape,
+                leading_shape=leading_shape,
+                n_pts=n_pts,
+                da_dims=da.dims,
+                leading_dims=leading_dims,
+                hdims=hdims,
+                name="weights",
+            )
+        resolved_g = grid_opt
+        if resolved_g is None:
+            try:
+                resolved_g = parse_grid(infer_source_grid(da))
+            except ValueError:
+                resolved_g = None
+        if resolved_g is None:
+            return None
+        cached_a = area_cache.get(resolved_g)
+        if cached_a is None:
+            cached_a = grid_cell_areas(resolved_g)
+            area_cache[resolved_g] = cached_a
+        return cached_a
+
+    def _run_da_arr(
+        da: xr.DataArray,
+        grid_opt,
+        area_cache: dict[object, np.ndarray],
+    ) -> tuple[np.ndarray, tuple[str, ...]]:
+        hdims, leading_dims = _resolve_da_horiz_dims(da, grid_opt)
+        target_dims = (*leading_dims, *hdims)
+        transposed = da if da.dims == target_dims else da.transpose(*target_dims)
+        leading_shape = transposed.shape[: len(leading_dims)]
+        horiz_shape = tuple(transposed.sizes[d] for d in hdims)
+        n_pts = int(np.prod(horiz_shape))
+        arr, _ = _ensure_contiguous_typed(np.asarray(transposed.values))
+        flat = arr.reshape((n_pts,)) if not leading_shape else arr.reshape((-1, n_pts))
+        w_arg = _resolve_weights_for_da(
+            da, hdims, leading_dims, horiz_shape, leading_shape, n_pts, grid_opt, area_cache
+        )
+        lo_arg = _prepare_aux_array(
+            lo,
+            horiz_shape=horiz_shape,
+            leading_shape=leading_shape,
+            n_pts=n_pts,
+            da_dims=da.dims,
+            leading_dims=leading_dims,
+            hdims=hdims,
+            name="lo",
+        )
+        hi_arg = _prepare_aux_array(
+            hi,
+            horiz_shape=horiz_shape,
+            leading_shape=leading_shape,
+            n_pts=n_pts,
+            da_dims=da.dims,
+            leading_dims=leading_dims,
+            hdims=hdims,
+            name="hi",
+        )
+        out_raw = np.asarray(
+            fn(
+                flat,
+                weights=w_arg,
+                bounds=norm_bounds,
+                min_val=mn_val,
+                max_val=mx_val,
+                lo=lo_arg,
+                hi=hi_arg,
+            )
+        )
+        return out_raw.reshape(leading_shape + horiz_shape), target_dims
+
+    parsed_grid = parse_grid(grid) if grid is not None else None
+    area_cache: dict[object, np.ndarray] = {}
+
+    if is_dataset(values):
+        xr = import_xarray()
+        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
+        missing = [name for name in selected if name not in values.data_vars]
+        if missing:
+            raise KeyError(f"variables not found in dataset: {missing}")
+        data_vars: dict[str, Any] = {}
+        used_dims: set[str] = set()
+        for name in selected:
+            da = values[name]
+            if da.ndim == 0 or (parsed_grid is not None and set(_resolve_da_horiz_dims(da, None)[0]).isdisjoint(da.dims)):
+                if variables is None and skip_non_horizontal:
+                    continue
+            try:
+                out_arr, out_dims = _run_da_arr(da, parsed_grid, area_cache)
+            except ValueError:
+                if variables is None and skip_non_horizontal:
+                    continue
+                raise
+            var_attrs = dict(da.attrs) if keep_attrs else {}
+            var_attrs = append_history(var_attrs, "fullpos caas_filter")
+            data_vars[name] = xr.Variable(out_dims, out_arr, var_attrs)
+            used_dims.update(out_dims)
+        if variables is None and skip_non_horizontal:
+            for name, da in values.data_vars.items():
+                if name not in data_vars:
+                    data_vars[name] = da.variable
+                    used_dims.update(str(d) for d in da.dims)
+        ds_coords: dict[str, Any] = {}
+        for cname, coord in values.coords.items():
+            cname_str = str(cname)
+            c_dims = {str(d) for d in coord.dims}
+            if not c_dims.issubset(used_dims):
+                continue
+            ds_coords[cname_str] = coord.variable
+        ds_attrs = dict(values.attrs) if keep_attrs else {}
+        ds_attrs = append_history(ds_attrs, "fullpos caas_filter")
+        return xr.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
+
+    if is_dataarray(values):
+        xr = import_xarray()
+        out_arr, out_dims = _run_da_arr(values, parsed_grid, area_cache)
+        if values.dims != out_dims:
+            order_map = {d: i for i, d in enumerate(out_dims)}
+            perm = [order_map[d] for d in values.dims]
+            out_arr = np.transpose(out_arr, perm)
+        coords = dict(values.coords)
+        attrs = dict(values.attrs) if keep_attrs else {}
+        attrs = append_history(attrs, "fullpos caas_filter")
+        return xr.DataArray(out_arr, dims=values.dims, coords=coords, name=values.name, attrs=attrs)
+
+    arr = np.asarray(values)
+    eff_axis: int | tuple[int, ...] = (
+        int(axis[0]) if (isinstance(axis, tuple) and len(axis) == 1) else axis
+    )
+    if parsed_grid is not None:
+        horiz_shape = _grid_horiz_shape(parsed_grid)
+    elif weights is not None:
+        w_np = np.asarray(weights)
+        if isinstance(eff_axis, tuple):
+            horiz_shape = tuple(arr.shape[int(a)] for a in eff_axis)
+        elif int(eff_axis) == -1 and w_np.ndim >= 2 and arr.ndim >= w_np.ndim and arr.shape[-w_np.ndim :] == w_np.shape:
+            horiz_shape = w_np.shape
+        else:
+            ax = int(eff_axis) + arr.ndim if int(eff_axis) < 0 else int(eff_axis)
+            horiz_shape = (arr.shape[ax],)
+    elif isinstance(eff_axis, tuple):
+        horiz_shape = tuple(arr.shape[int(a)] for a in eff_axis)
+    else:
+        ax = int(eff_axis) + arr.ndim if int(eff_axis) < 0 else int(eff_axis)
+        horiz_shape = (arr.shape[ax],)
+    n_pts = int(np.prod(horiz_shape))
+    moved, leading_shape, orig_axes = _move_horiz_to_end(arr, horiz_shape, eff_axis)
+    moved_c, _ = _ensure_contiguous_typed(moved)
+    flat = moved_c.reshape((n_pts,)) if not leading_shape else moved_c.reshape((-1, n_pts))
+    w_arg = (
+        grid_cell_areas(parsed_grid)
+        if (weights is None and parsed_grid is not None)
+        else _prepare_aux_array(
+            weights,
+            horiz_shape=horiz_shape,
+            leading_shape=leading_shape,
+            n_pts=n_pts,
+            name="weights",
+        )
+    )
+    lo_arg = _prepare_aux_array(
+        lo, horiz_shape=horiz_shape, leading_shape=leading_shape, n_pts=n_pts, name="lo"
+    )
+    hi_arg = _prepare_aux_array(
+        hi, horiz_shape=horiz_shape, leading_shape=leading_shape, n_pts=n_pts, name="hi"
+    )
+    out_raw = np.asarray(
+        fn(
+            flat,
+            weights=w_arg,
+            bounds=norm_bounds,
+            min_val=mn_val,
+            max_val=mx_val,
+            lo=lo_arg,
+            hi=hi_arg,
+        )
+    )
+    result = out_raw.reshape(leading_shape + horiz_shape)
+    if orig_axes is None:
+        return result
+    leading_count = len(leading_shape)
+    input_ndim = leading_count + len(horiz_shape)
+    src_axes = tuple(a if a >= 0 else a + input_ndim for a in orig_axes)
+    leading_src = [i for i in range(input_ndim) if i not in src_axes]
+    map_lead = dict(zip(leading_src, range(leading_count)))
+    map_tgt = dict(zip(src_axes, range(leading_count, result.ndim)))
+    order = [map_tgt[i] if i in map_tgt else map_lead[i] for i in range(input_ndim)]
+    return np.transpose(result, order)
 
 
 def healpix_reorder(
@@ -1256,6 +2004,10 @@ def healpix_interpolate(
     method: str = "bilinear",
     order: int | None = None,
     limiter: str | None = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
     polar_mode: str = "legacy",
     missing_policy: str | None = None,
     nonlinear: str | None = None,
@@ -1280,6 +2032,10 @@ def healpix_interpolate(
             target_grid=target_grid,
             order=1 if order is None else order,
             limiter=limiter,
+            property_preservation=property_preservation,
+            bounds=bounds,
+            min_val=min_val,
+            max_val=max_val,
             missing_policy=missing_policy,
             nonlinear=nonlinear,
             axis=axis,
@@ -1287,7 +2043,7 @@ def healpix_interpolate(
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
         )
-    if norm_method in {"conservative_2nd", "conservative2nd", "gridbox_2nd", "area_weighted_2nd"}:
+    if norm_method in {"conservative_2nd", "conservative2", "conservative2nd", "gridbox_2nd", "area_weighted_2nd"}:
         if target_grid is None:
             raise ValueError("target_grid is required for conservative_2nd interpolation")
         if order is not None and int(order) != 2:
@@ -1298,6 +2054,10 @@ def healpix_interpolate(
             target_grid=target_grid,
             order=2,
             limiter=limiter,
+            property_preservation=property_preservation,
+            bounds=bounds,
+            min_val=min_val,
+            max_val=max_val,
             missing_policy=missing_policy,
             nonlinear=nonlinear,
             axis=axis,
@@ -1307,6 +2067,10 @@ def healpix_interpolate(
         )
     if order is not None:
         raise ValueError("order is only supported for HEALPix with conservative methods")
+    if property_preservation is not None or min_val is not None or max_val is not None:
+        raise ValueError(
+            "property_preservation/min_val/max_val is only supported for HEALPix with conservative methods"
+        )
     if nonlinear is not None or (missing_policy is not None and missing_policy != "error"):
         raise ValueError(
             "nonlinear/missing_policy is only supported for HEALPix with method='conservative'"
@@ -1539,6 +2303,7 @@ def healpix_interpolate(
 
 
 __all__ = [
+    "caas_filter",
     "conservative_interpolate",
     "grid_cell_areas",
     "grid_to_conservative_spec",

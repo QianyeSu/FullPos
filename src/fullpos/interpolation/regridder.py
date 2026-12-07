@@ -1141,6 +1141,8 @@ class Regridder:
             norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
             if norm_stat not in {"weighted_mean", "weighted", "area_mean", "gridbox_average"}:
                 return False
+        if self.method == "conservative" and self.method_kwargs.get("property_preservation") not in (None, "none", "off"):
+            return False
         if self.method == "voronoi":
             stat = self.method_kwargs.get("stat")
             norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
@@ -1965,6 +1967,11 @@ def _extract_csr_for_regridder(
     if method == "conservative":
         from .conservative import grid_to_conservative_spec
 
+        pp = kw.get("property_preservation")
+        if pp is not None and str(pp).strip().lower().replace("-", "_") not in {"none", "off"}:
+            raise ValueError(
+                f"conservative property_preservation={pp!r} is a non-linear data-dependent filter and has no static CSR weight matrix"
+            )
         stat = kw.get("stat")
         if stat is not None or kw.get("quantile") is not None:
             norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
@@ -1976,7 +1983,19 @@ def _extract_csr_for_regridder(
         bad_kw = {
             k
             for k in kw
-            if k not in {"order", "limiter", "stat", "quantile", "weighted_quantile", "disambiguate_max"}
+            if k
+            not in {
+                "order",
+                "limiter",
+                "property_preservation",
+                "bounds",
+                "min_val",
+                "max_val",
+                "stat",
+                "quantile",
+                "weighted_quantile",
+                "disambiguate_max",
+            }
         }
         if bad_kw:
             raise TypeError(f"unexpected kwargs for conservative CSR extraction: {sorted(bad_kw)}")

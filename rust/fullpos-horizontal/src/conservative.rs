@@ -2877,7 +2877,7 @@ fn eval_separable_target_row<T: FullposFloat>(
 }
 
 #[inline]
-fn sep_cell_valid_val<T: FullposFloat>(
+pub(crate) fn sep_cell_valid_val<T: FullposFloat>(
     s_row: &[T],
     m_row: Option<&[bool]>,
     col: usize,
@@ -4475,6 +4475,7 @@ pub fn clear_conservative_caches() {
         cache.clear();
     }
     crate::conservative_2nd::clear_conservative_2nd_caches();
+    crate::conservative_fct::clear_conservative_fct_caches();
 }
 
 #[cold]

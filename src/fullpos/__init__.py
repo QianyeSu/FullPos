@@ -34,6 +34,7 @@ _OBJECT_EXPORTS = {
     "bandpass_spectral_filter": ("fullpos.filters", "bandpass_spectral_filter"),
     "bilinear_interpolate": ("fullpos.interpolation", "bilinear_interpolate"),
     "build_stretched_filter_matrix": ("fullpos.filters", "build_stretched_filter_matrix"),
+    "caas_filter": ("fullpos.interpolation", "caas_filter"),
     "cap_saturation_humidity": ("fullpos.vertical", "cap_saturation_humidity"),
     "cartesian_3d_to_uv": ("fullpos.interpolation", "cartesian_3d_to_uv"),
     "capabilities": ("fullpos.diagnostics", "capabilities"),

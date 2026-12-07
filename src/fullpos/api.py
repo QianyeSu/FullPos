@@ -16,6 +16,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "UnstructuredGrid": (".grids", "UnstructuredGrid"),
     "apply_stretched_filter": (".filters", "apply_stretched_filter"),
     "build_stretched_filter_matrix": (".filters", "build_stretched_filter_matrix"),
+    "caas_filter": (".interpolation.conservative", "caas_filter"),
     "cap_saturation_humidity": (".vertical", "cap_saturation_humidity"),
     "clip_physical_fields": (".surface", "clip_physical_fields"),
     "column_integral": (".vertical", "column_integral"),

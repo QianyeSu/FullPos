@@ -58,7 +58,7 @@ _CONSERVATIVE_1ST_METHODS = frozenset(
     {"conservative", "gridbox", "area_weighted", "gridbox_statistics", "gridbox_stats"}
 )
 _CONSERVATIVE_2ND_METHODS = frozenset(
-    {"conservative_2nd", "conservative2nd", "gridbox_2nd", "area_weighted_2nd"}
+    {"conservative_2nd", "conservative2", "conservative2nd", "gridbox_2nd", "area_weighted_2nd"}
 )
 
 
@@ -110,9 +110,13 @@ def _extract_conservative_kwargs(
     method_kwargs: dict,
     *,
     caller: str,
-) -> tuple[int, str | None, object, object, str | None, float | None, bool, bool]:
+) -> dict[str, object]:
     order = method_kwargs.pop("order", None)
     limiter = method_kwargs.pop("limiter", "barth_jespersen")
+    property_preservation = method_kwargs.pop("property_preservation", None)
+    bounds = method_kwargs.pop("bounds", "local")
+    min_val = method_kwargs.pop("min_val", None)
+    max_val = method_kwargs.pop("max_val", None)
     src_mask = method_kwargs.pop("src_mask", None)
     source_mask = method_kwargs.pop("source_mask", None)
     stat = method_kwargs.pop("stat", None)
@@ -136,16 +140,20 @@ def _extract_conservative_kwargs(
         resolved_order = 1 if order is None else int(order)
         if normalized in {"gridbox_statistics", "gridbox_stats"} and stat is None and quantile is None:
             stat = "mean"
-    return (
-        resolved_order,
-        limiter,
-        src_mask,
-        source_mask,
-        stat,
-        quantile,
-        weighted_quantile,
-        disambiguate_max,
-    )
+    return {
+        "order": resolved_order,
+        "limiter": limiter,
+        "property_preservation": property_preservation,
+        "bounds": bounds,
+        "min_val": min_val,
+        "max_val": max_val,
+        "src_mask": src_mask,
+        "source_mask": source_mask,
+        "stat": stat,
+        "quantile": quantile,
+        "weighted_quantile": weighted_quantile,
+        "disambiguate_max": disambiguate_max,
+    }
 
 
 def regrid(
@@ -296,16 +304,7 @@ def regrid(
             "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
         )
     if normalized_top in _CONSERVATIVE_1ST_METHODS or normalized_top in _CONSERVATIVE_2ND_METHODS:
-        (
-            resolved_order,
-            limiter,
-            src_mask,
-            source_mask,
-            stat,
-            quantile,
-            weighted_quantile,
-            disambiguate_max,
-        ) = _extract_conservative_kwargs(
+        cons_kw = _extract_conservative_kwargs(
             normalized_top, method, method_kwargs, caller="regrid"
         )
         policy = resolve_optional_nonlinear_policy(
@@ -317,18 +316,11 @@ def regrid(
             obj,
             source_grid=source_grid,
             target_grid=target_grid,
-            order=resolved_order,
-            limiter=limiter,
-            stat=stat,
-            quantile=quantile,
-            weighted_quantile=weighted_quantile,
-            disambiguate_max=disambiguate_max,
-            src_mask=src_mask,
-            source_mask=source_mask,
             missing_policy=policy,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+            **cons_kw,
         )
     horiz_pass_kwargs = _extract_horiz_pass_kwargs(normalized_top, method_kwargs)
     if method_kwargs:
@@ -666,16 +658,7 @@ def regrid_values(
             "use 'knn', 'nearest', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
         )
     if normalized in _CONSERVATIVE_1ST_METHODS or normalized in _CONSERVATIVE_2ND_METHODS:
-        (
-            resolved_order,
-            limiter,
-            src_mask,
-            source_mask,
-            stat,
-            quantile,
-            weighted_quantile,
-            disambiguate_max,
-        ) = _extract_conservative_kwargs(
+        cons_kw = _extract_conservative_kwargs(
             normalized, method, method_kwargs, caller="regrid_values"
         )
         policy = resolve_optional_nonlinear_policy(
@@ -687,16 +670,9 @@ def regrid_values(
             values,
             source_grid=source_grid,
             target_grid=target_grid,
-            order=resolved_order,
-            limiter=limiter,
-            stat=stat,
-            quantile=quantile,
-            weighted_quantile=weighted_quantile,
-            disambiguate_max=disambiguate_max,
-            src_mask=src_mask,
-            source_mask=source_mask,
             missing_policy=policy,
             axis=axis,
+            **cons_kw,
         )
     horiz_pass_kwargs = _extract_horiz_pass_kwargs(normalized, method_kwargs)
 
@@ -1353,7 +1329,7 @@ def _regrid_dask_xarray(
                 and not is_unstructured_method(norm_m)
                 and policy is None
                 and str(polar_mode).lower() == "legacy"
-                and norm_m not in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno", "conservative", "conservative_2nd", "gridbox", "area_weighted"}
+                and norm_m not in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno", "conservative", "conservative_2nd", "conservative2", "conservative2nd", "gridbox", "gridbox_2nd", "area_weighted", "area_weighted_2nd"}
             ):
                 resolved_src = resolve_source_grid(obj, source_grid)
                 if isinstance(resolved_src, GaussianGrid):

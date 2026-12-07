@@ -326,6 +326,52 @@ reductions over exact spherical cell-overlap footprints reused from
    )
    std_ll1 = regrid(t2m_o320, target_grid="LL1.0", method="conservative", stat="stddev")
 
+Positive-Definite Property-Preserving Conservative Remapping (``FCT`` / ``CAAS``)
+---------------------------------------------------------------------------------
+
+``conservative_interpolate``, ``mass_weighted_conservative_interpolate``,
+``regrid(..., method="conservative" | "conservative2", ...)``, and standalone
+:func:`~fullpos.interpolation.conservative.caas_filter` provide Pure-Rust
+mass-conserving bounds- and positivity-preservation filters over area weights
+``A_j`` or mass weights ``A_j * dp_j``:
+
+* **``property_preservation="caas"`` (Clip-And-Assured-Sum, Bradley et al. 2019)**:
+  clips target cells to ``[lo_j, hi_j]`` and redistributes mass discrepancy
+  proportionally to available headroom using Neumaier compensated ``f64``
+  summation with residual polishing (``< 1e-14`` global integral error).
+* **``property_preservation="fct"`` (Flux-Corrected Transport, Zalesak 1979)**:
+  blends monotone 1st-order ``f_lo`` with 2nd-order ``f_hi`` via balanced
+  positive/negative antidiffusive flux limiting so ``sum(w_j * delta_j^lim) == 0``
+  identically while preserving strict local/global bounds and ``O(h^2)`` smooth
+  convergence.
+* **Bounds & positivity controls**: ``bounds="local"`` (exact overlap-stencil
+  extrema) or ``bounds="global"``, intersected with optional ``min_val`` (e.g.
+  ``min_val=0.0``) and ``max_val``. Masked/``NaN`` cells remain ``NaN``.
+
+.. code-block:: python
+
+   from fullpos import conservative_interpolate, mass_weighted_conservative_interpolate
+
+   precip_ll = conservative_interpolate(
+       precip_o320,
+       target_grid="LL0.25",
+       order=2,
+       limiter="none",
+       property_preservation="fct",
+       bounds="local",
+       min_val=0.0,
+   )
+   q_ll = mass_weighted_conservative_interpolate(
+       q_o320,
+       target_grid="LL0.25",
+       sp=sp_o320,
+       a=ak,
+       b=bk,
+       order=2,
+       property_preservation="caas",
+       min_val=0.0,
+   )
+
 Arakawa-C Staggered Ocean Grid Operators & Flux-Conservative Vector Regridding
 ------------------------------------------------------------------------------
 

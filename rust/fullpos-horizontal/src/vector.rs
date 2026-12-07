@@ -35,6 +35,10 @@ type TileSlices2<'a, T> = (usize, usize, Vec<&'a mut [T]>, Vec<&'a mut [T]>);
 #[doc(hidden)]
 pub trait ZeroAllocFloat: FullposFloat {
     fn vec_zeroed(len: usize) -> Vec<Self>;
+    fn as_f32_slice(slice: &[Self]) -> Option<&[f32]>;
+    fn as_f64_slice(slice: &[Self]) -> Option<&[f64]>;
+    fn as_f64_slice_mut(slice: &mut [Self]) -> Option<&mut [f64]>;
+    fn select_typed_vec(f32_vec: Vec<f32>, f64_vec: Vec<f64>) -> Vec<Self>;
 }
 
 impl ZeroAllocFloat for f32 {
@@ -42,12 +46,52 @@ impl ZeroAllocFloat for f32 {
     fn vec_zeroed(len: usize) -> Vec<Self> {
         vec![0.0_f32; len]
     }
+
+    #[inline]
+    fn as_f32_slice(slice: &[Self]) -> Option<&[f32]> {
+        Some(slice)
+    }
+
+    #[inline]
+    fn as_f64_slice(_slice: &[Self]) -> Option<&[f64]> {
+        None
+    }
+
+    #[inline]
+    fn as_f64_slice_mut(_slice: &mut [Self]) -> Option<&mut [f64]> {
+        None
+    }
+
+    #[inline]
+    fn select_typed_vec(f32_vec: Vec<f32>, _f64_vec: Vec<f64>) -> Vec<Self> {
+        f32_vec
+    }
 }
 
 impl ZeroAllocFloat for f64 {
     #[inline]
     fn vec_zeroed(len: usize) -> Vec<Self> {
         vec![0.0_f64; len]
+    }
+
+    #[inline]
+    fn as_f32_slice(_slice: &[Self]) -> Option<&[f32]> {
+        None
+    }
+
+    #[inline]
+    fn as_f64_slice(slice: &[Self]) -> Option<&[f64]> {
+        Some(slice)
+    }
+
+    #[inline]
+    fn as_f64_slice_mut(slice: &mut [Self]) -> Option<&mut [f64]> {
+        Some(slice)
+    }
+
+    #[inline]
+    fn select_typed_vec(_f32_vec: Vec<f32>, f64_vec: Vec<f64>) -> Vec<Self> {
+        f64_vec
     }
 }
 
