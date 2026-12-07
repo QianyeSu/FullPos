@@ -70,6 +70,10 @@ def interpolate_to_pressure(
     temperature=None,
     specific_humidity=None,
     lescale: bool = False,
+    source_orography=None,
+    target_orography=None,
+    orography_is_geopotential: bool = True,
+    pdpblc: float = 0.0,
     keep_attrs: bool = True,
 ):
     """Interpolate hybrid model-level fields to pressure levels with FULLPOS.
@@ -127,23 +131,84 @@ def interpolate_to_pressure(
                 obj for obj in values.data_vars.values() if _find_hybrid_dim(obj) is not None
             )
 
-        if lescale and not _can_use_apache_coupled(values, source_selected):
-            raise ValueError("lescale=True requires Dataset input containing t, u, v, and q for native FULLPOS APACHE")
-        target_ps = _resolve_target_surface_pressure(
+        has_orography_diff = source_orography is not None or target_orography is not None
+        if (lescale or has_orography_diff) and not _can_use_apache_coupled(values, source_selected):
+            if has_orography_diff and "t" in values.data_vars:
+                pass
+            else:
+                raise ValueError(
+                    "lescale=True requires Dataset input containing t, u, v, and q for native FULLPOS APACHE"
+                )
+        oro1_da = _resolve_optional_orography(
             reference,
-            request.surface_pressure,
-            target_surface_pressure=target_surface_pressure,
+            source_orography,
+            orography_is_geopotential=orography_is_geopotential,
+            name="source_orography",
         )
+        oro2_da = _resolve_optional_orography(
+            reference,
+            target_orography,
+            orography_is_geopotential=orography_is_geopotential,
+            name="target_orography",
+        )
+        if oro2_da is not None and oro1_da is None:
+            raise ValueError("source_orography is required when target_orography is provided")
+        if oro1_da is not None and oro2_da is None:
+            oro2_da = oro1_da
+
+        if target_surface_pressure is not None:
+            target_ps = _resolve_target_surface_pressure(
+                reference,
+                request.surface_pressure,
+                target_surface_pressure=target_surface_pressure,
+            )
+        elif oro1_da is not None and oro2_da is not None and "t" in values.data_vars:
+            target_ps = _compute_fpps_target_ps_da(
+                t_da=values["t"],
+                q_da=values["q"] if "q" in values.data_vars else None,
+                request_ak=request.ak,
+                request_bk=request.bk,
+                hybrid_dim=request.hybrid_dim,
+                source_ps=request.surface_pressure,
+                oro1=oro1_da,
+                oro2=oro2_da,
+            )
+        else:
+            target_ps = request.surface_pressure
+
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
         if _can_use_apache_coupled(values, source_selected):
             apache_outputs = _interpolate_pressure_coupled(
                 values,
+                selected=source_selected,
                 request=request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
                 target_surface_pressure=target_ps,
                 lescale=lescale,
+                source_orography=oro1_da,
+                target_orography=oro2_da,
+                pdpblc=pdpblc,
+                require_all_core=True,
+            )
+            for name in source_selected:
+                if name in apache_outputs:
+                    outputs[name] = apache_outputs[name]
+                    used.add(name)
+        elif has_orography_diff and "t" in values.data_vars:
+            apache_outputs = _interpolate_pressure_coupled(
+                values,
+                selected=source_selected,
+                request=request,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                target_surface_pressure=target_ps,
+                lescale=lescale,
+                source_orography=oro1_da,
+                target_orography=oro2_da,
+                pdpblc=pdpblc,
+                require_all_core=False,
             )
             for name in source_selected:
                 if name in apache_outputs:
@@ -247,6 +312,10 @@ def interpolate_to_pressure(
                 f"fullpos vertical_interpolate target=pressure levels={','.join(f'{x:g}' for x in request.levels)}",
             )
         return out
+    if source_orography is not None or target_orography is not None:
+        raise ValueError(
+            "source_orography/target_orography requires a Dataset containing temperature ('t') for APACHE remapping"
+        )
     return _interpolate_data_array(
         values,
         request=request,
@@ -278,30 +347,71 @@ def _can_use_apache_coupled(obj: xr.Dataset, selected: tuple[str, ...]) -> bool:
     return required.issubset(obj.data_vars) and any(name in required for name in selected)
 
 
+def _detect_apache_work_dtype(obj: xr.Dataset, names: list[str]) -> np.dtype:
+    """Use native f32 end-to-end when all APACHE prognostic/tracer inputs are float32."""
+    if names and all(np.dtype(obj[name].dtype) == np.float32 for name in names):
+        return np.dtype(np.float32)
+    return np.dtype(np.float64)
+
+
 def _interpolate_pressure_coupled(
     obj: xr.Dataset,
     *,
+    selected: tuple[str, ...],
     request: PressureRequest,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     target_surface_pressure: xr.DataArray,
     lescale: bool,
+    source_orography: xr.DataArray | None = None,
+    target_orography: xr.DataArray | None = None,
+    pdpblc: float = 0.0,
+    require_all_core: bool = True,
 ) -> dict[str, xr.DataArray]:
-    """Run the native APACHE pressure interpolation for t/u/v/q."""
+    """Run native FULLPOS APACHE pressure interpolation for core fields and passive tracers."""
     _vertical_native = _get_vertical_native()
 
     t = obj["t"]
-    u = obj["u"]
-    v = obj["v"]
-    q = obj["q"]
-    for name, candidate in (("u", u), ("v", v), ("q", q)):
-        if t.dims != candidate.dims or t.shape != candidate.shape:
-            raise ValueError(f"t and {name} variables must have matching dimensions and shapes for FULLPOS APACHE")
-        _validate_same_coords(t, candidate)
+    if require_all_core:
+        has_uv = True
+        has_q = True
+        for name in ("u", "v", "q"):
+            candidate = obj[name]
+            if t.dims != candidate.dims or t.shape != candidate.shape:
+                raise ValueError(
+                    f"t and {name} variables must have matching dimensions and shapes for FULLPOS APACHE"
+                )
+            _validate_same_coords(t, candidate)
+    else:
+        has_uv = (
+            "u" in obj.data_vars
+            and "v" in obj.data_vars
+            and ("u" in selected or "v" in selected)
+        )
+        has_q = "q" in obj.data_vars and "q" in selected
+
+    core = {"t"} | ({"u", "v"} if has_uv else set()) | ({"q"} if has_q else set())
+    tracer_names = [
+        name
+        for name in selected
+        if name not in core
+        and name in obj.data_vars
+        and obj[name].shape == t.shape
+        and obj[name].dims == t.dims
+    ]
+    out_names = (
+        ["t"]
+        + (["u", "v"] if has_uv else [])
+        + (["q"] if has_q else [])
+        + tracer_names
+    )
+    work_dtype = _detect_apache_work_dtype(obj, out_names)
 
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in t.dims)
-    out_shape = tuple(request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
+    out_shape = tuple(
+        request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims
+    )
 
     effective_chunks = _auto_chunks_for_pressure(
         t,
@@ -309,54 +419,185 @@ def _interpolate_pressure_coupled(
         chunks=chunks,
         bk0=float(request.bk[0]),
     )
-    selections = list(_leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks))
+    selections = list(
+        _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks)
+    )
     single_chunk = len(selections) == 1
     output_values = (
         {}
         if single_chunk
-        else {name: np.empty(out_shape, dtype=np.float64) for name in ("t", "u", "v", "q")}
+        else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
     )
     same_target_ps = target_surface_pressure is request.surface_pressure
+    use_927_orog = (
+        source_orography is not None
+        or target_orography is not None
+        or float(pdpblc) != 0.0
+    )
     for selection in selections:
         t_block = t.isel(selection) if selection else t
-        u_block = u.isel(selection) if selection else u
-        v_block = v.isel(selection) if selection else v
-        q_block = q.isel(selection) if selection else q
-        ps_block = _surface_block(request.surface_pressure, selection)
-        ps_flat = _flatten_surface_columns(ps_block)
-        if same_target_ps:
-            target_ps_flat = ps_flat
+        ps_flat = _flatten_surface_columns(_surface_block(request.surface_pressure, selection))
+        target_ps_flat = (
+            ps_flat
+            if same_target_ps
+            else _flatten_surface_columns(_surface_block(target_surface_pressure, selection))
+        )
+        if use_927_orog:
+            oro1_flat = (
+                None
+                if source_orography is None
+                else _flatten_surface_columns(_surface_block(source_orography, selection))
+            )
+            oro2_flat = (
+                None
+                if target_orography is None
+                else _flatten_surface_columns(_surface_block(target_orography, selection))
+            )
+            use_ctstar = oro1_flat is not None or oro2_flat is not None
+            eff_pdpblc = float(pdpblc)
         else:
-            target_ps_block = _surface_block(target_surface_pressure, selection)
-            target_ps_flat = _flatten_surface_columns(target_ps_block)
-        target_pressures = _column_target_pressures(ps_flat.size, request.levels)
-        native_t, native_u, native_v, native_q = _vertical_native.apache_pressure_interpolate(
-            _flatten_hybrid_columns(t_block, hybrid_dim),
-            _flatten_hybrid_columns(u_block, hybrid_dim),
-            _flatten_hybrid_columns(v_block, hybrid_dim),
-            _flatten_hybrid_columns(q_block, hybrid_dim),
+            oro1_flat = None
+            oro2_flat = None
+            use_ctstar = False
+            eff_pdpblc = 0.0
+
+        nt, nu, nv, nq, ntrs = _vertical_native.apache_remap_927(
+            _flatten_hybrid_columns(t_block, hybrid_dim, dtype=work_dtype),
             request.ak,
             request.bk,
             ps_flat,
-            target_pressures,
-            target_ps_flat,
-            bool(lescale),
+            u=(
+                _flatten_hybrid_columns(
+                    obj["u"].isel(selection) if selection else obj["u"],
+                    hybrid_dim,
+                    dtype=work_dtype,
+                )
+                if has_uv
+                else None
+            ),
+            v=(
+                _flatten_hybrid_columns(
+                    obj["v"].isel(selection) if selection else obj["v"],
+                    hybrid_dim,
+                    dtype=work_dtype,
+                )
+                if has_uv
+                else None
+            ),
+            q=(
+                _flatten_hybrid_columns(
+                    obj["q"].isel(selection) if selection else obj["q"],
+                    hybrid_dim,
+                    dtype=work_dtype,
+                )
+                if has_q
+                else None
+            ),
+            tracers=(
+                [
+                    _flatten_hybrid_columns(
+                        obj[n].isel(selection) if selection else obj[n],
+                        hybrid_dim,
+                        dtype=work_dtype,
+                    )
+                    for n in tracer_names
+                ]
+                or None
+            ),
+            target_levels=request.levels,
+            target_ps=target_ps_flat,
+            source_orography=oro1_flat,
+            target_orography=oro2_flat,
+            enable_lescale=bool(lescale),
+            pdpblc=eff_pdpblc,
+            use_ctstar=use_ctstar,
         )
+        pairs: list[tuple[str, np.ndarray]] = [("t", nt)]
+        if has_uv and nu is not None and nv is not None:
+            pairs.extend([("u", nu), ("v", nv)])
+        if has_q and nq is not None:
+            pairs.append(("q", nq))
+        pairs.extend(zip(tracer_names, ntrs))
         if single_chunk:
-            for name, native in (("t", native_t), ("u", native_u), ("v", native_v), ("q", native_q)):
-                output_values[name] = _unflatten_output_columns(native, t_block, hybrid_dim, request.levels.size)
+            for name, native_arr in pairs:
+                output_values[name] = _unflatten_output_columns(
+                    native_arr, t_block, hybrid_dim, request.levels.size
+                )
         else:
-            target = _output_selection(selection, t, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-            for name, native in (("t", native_t), ("u", native_u), ("v", native_v), ("q", native_q)):
-                output_values[name][target] = _unflatten_output_columns(native, t_block, hybrid_dim, request.levels.size)
+            target = _output_selection(
+                selection, t, hybrid_dim=hybrid_dim, nlevels=request.levels.size
+            )
+            for name, native_arr in pairs:
+                output_values[name][target] = _unflatten_output_columns(
+                    native_arr, t_block, hybrid_dim, request.levels.size
+                )
 
     outputs: dict[str, xr.DataArray] = {}
     for name, values in output_values.items():
-        out = _wrap_pressure_output(obj[name], values, out_dims, request.levels, keep_attrs=keep_attrs)
-        out.attrs["vertical_native_path"] = "APACHE"
-        out.attrs["vertical_lescale"] = "enabled" if lescale else "disabled"
-        outputs[name] = out
+        if name in selected:
+            out = _wrap_pressure_output(
+                obj[name], values, out_dims, request.levels, keep_attrs=keep_attrs
+            )
+            out.attrs["vertical_native_path"] = "APACHE"
+            out.attrs["vertical_lescale"] = "enabled" if lescale else "disabled"
+            outputs[name] = out
     return outputs
+
+
+def _resolve_optional_orography(
+    reference: xr.DataArray,
+    orography,
+    *,
+    orography_is_geopotential: bool,
+    name: str,
+) -> xr.DataArray | None:
+    if orography is None:
+        return None
+    hybrid_dim = _find_hybrid_dim(reference)
+    target_dims = tuple(dim for dim in reference.dims if dim != hybrid_dim)
+    if isinstance(orography, xr.DataArray):
+        da = orography
+    else:
+        arr = np.asarray(orography, dtype=np.float64)
+        if arr.shape == tuple(reference.sizes[d] for d in target_dims):
+            da = xr.DataArray(arr, dims=target_dims)
+        else:
+            spatial_dims = tuple(d for d in target_dims if d != "time")
+            if arr.shape == tuple(reference.sizes[d] for d in spatial_dims):
+                da = xr.DataArray(arr, dims=spatial_dims)
+            else:
+                raise ValueError(
+                    f"{name} shape {arr.shape} must match {target_dims} or {spatial_dims}"
+                )
+    if "time" in target_dims and "time" not in da.dims:
+        da = da.expand_dims({"time": reference.sizes["time"]})
+    da = _align_surface_pressure(reference, da)
+    if not orography_is_geopotential:
+        da = da * 9.80665
+    return da
+
+
+def _compute_fpps_target_ps_da(
+    *,
+    t_da: xr.DataArray,
+    q_da: xr.DataArray | None,
+    request_ak: np.ndarray,
+    request_bk: np.ndarray,
+    hybrid_dim: str,
+    source_ps: xr.DataArray,
+    oro1: xr.DataArray,
+    oro2: xr.DataArray,
+) -> xr.DataArray:
+    _vertical_native = _get_vertical_native()
+    t_flat = _flatten_hybrid_columns(t_da, hybrid_dim)
+    q_flat = None if q_da is None else _flatten_hybrid_columns(q_da, hybrid_dim)
+    ps_flat = _flatten_surface_columns(source_ps)
+    o1_flat = _flatten_surface_columns(oro1)
+    o2_flat = _flatten_surface_columns(oro2)
+    ps_out = _vertical_native.fpps_terrain_ps(
+        t_flat, request_ak, request_bk, ps_flat, o1_flat, o2_flat, q=q_flat
+    ).reshape(source_ps.shape)
+    return xr.DataArray(ps_out, dims=source_ps.dims, coords=source_ps.coords, name="sp")
 
 
 def _resolve_target_surface_pressure(
@@ -557,15 +798,21 @@ def _surface_block(ps: xr.DataArray, selection: dict[str, slice]) -> xr.DataArra
     return ps.isel(ps_selection) if ps_selection else ps
 
 
-def _flatten_hybrid_columns(obj: xr.DataArray, hybrid_dim: str) -> np.ndarray:
-    """Pack hybrid columns into the 2-D C-contiguous float64 layout expected by native FULLPOS."""
+def _flatten_hybrid_columns(
+    obj: xr.DataArray,
+    hybrid_dim: str,
+    *,
+    dtype: np.dtype | type[np.floating] = np.float64,
+) -> np.ndarray:
+    """Pack hybrid columns into the 2-D C-contiguous layout expected by native FULLPOS."""
+    target_dtype = np.dtype(dtype)
     h_axis = obj.dims.index(hybrid_dim)
     raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
     moved = raw if h_axis == raw.ndim - 1 else np.moveaxis(raw, h_axis, -1)
     nlev = raw.shape[h_axis]
-    if moved.dtype == np.float64 and moved.flags.c_contiguous:
+    if moved.dtype == target_dtype and moved.flags.c_contiguous:
         return moved.reshape((-1, nlev))
-    return np.ascontiguousarray(moved, dtype=np.float64).reshape((-1, nlev))
+    return np.ascontiguousarray(moved, dtype=target_dtype).reshape((-1, nlev))
 
 
 def _flatten_surface_columns(ps: xr.DataArray) -> np.ndarray:
@@ -590,11 +837,7 @@ def _unflatten_output_columns(
     """Restore native output columns to the original xarray dimension order without xarray round-trips."""
     h_axis = source_block.dims.index(hybrid_dim)
     shape_other = tuple(s for i, s in enumerate(source_block.shape) if i != h_axis)
-    arr = (
-        native
-        if (isinstance(native, np.ndarray) and native.dtype == np.float64)
-        else np.asarray(native, dtype=np.float64)
-    )
+    arr = native if isinstance(native, np.ndarray) else np.asarray(native)
     arr = arr.reshape(shape_other + (nlevels,))
     if h_axis == source_block.ndim - 1:
         return arr

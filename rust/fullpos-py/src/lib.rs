@@ -18,6 +18,7 @@ mod lam_ezone;
 mod nabla;
 mod ocean;
 mod ocean_cgrid;
+mod remap_927;
 mod schmidt;
 mod sl3d;
 mod spectral;
@@ -95,6 +96,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     nabla::register(m)?;
     ocean::register(m)?;
     ocean_cgrid::register(m)?;
+    remap_927::register(m)?;
     schmidt::register(m)?;
     sl3d::register(m)?;
     spectral::register(m)?;

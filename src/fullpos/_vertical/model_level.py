@@ -10,6 +10,8 @@ from .common import build_vertical_coords
 from .pressure import (
     _TargetPressureCache,
     _coefficients_from_source,
+    _compute_fpps_target_ps_da,
+    _detect_apache_work_dtype,
     _find_hybrid_dim,
     _flatten_hybrid_columns,
     _flatten_surface_columns,
@@ -18,6 +20,7 @@ from .pressure import (
     _leading_chunk_selections,
     _output_selection,
     _resolve_hybrid_coefficients,
+    _resolve_optional_orography,
     _resolve_surface_pressure,
     _select_hybrid_coefficients_for_levels,
     _surface_block,
@@ -53,6 +56,11 @@ def interpolate_to_model_levels(
     temperature=None,
     specific_humidity=None,
     orography_geopotential=None,
+    lescale: bool = False,
+    source_orography=None,
+    target_orography=None,
+    orography_is_geopotential: bool = True,
+    pdpblc: float = 0.0,
     keep_attrs: bool = True,
 ):
     """Interpolate hybrid fields to native FULLPOS model-level targets.
@@ -101,17 +109,93 @@ def interpolate_to_model_levels(
                 obj for obj in values.data_vars.values() if _find_hybrid_dim(obj) is not None
             )
 
+        has_orography = source_orography is not None or target_orography is not None
+        use_apache_927 = bool(lescale) or has_orography or float(pdpblc) != 0.0
+        has_all_tuvq = {"t", "u", "v", "q"}.issubset(values.data_vars)
+        if lescale and not has_all_tuvq and not has_orography:
+            raise ValueError(
+                "lescale=True requires Dataset input containing t, u, v, and q for native FULLPOS APACHE"
+            )
+        if use_apache_927 and "t" not in values.data_vars:
+            raise ValueError(
+                "source_orography/target_orography and lescale require temperature ('t') in Dataset for APACHE"
+            )
+
+        oro1_da = _resolve_optional_orography(
+            reference,
+            source_orography,
+            orography_is_geopotential=orography_is_geopotential,
+            name="source_orography",
+        )
+        oro2_da = _resolve_optional_orography(
+            reference,
+            target_orography,
+            orography_is_geopotential=orography_is_geopotential,
+            name="target_orography",
+        )
+        if oro2_da is not None and oro1_da is None:
+            raise ValueError("source_orography is required when target_orography is provided")
+        if oro1_da is not None and oro2_da is None:
+            oro2_da = oro1_da
+
+        effective_request = request
+        if request.target_surface_pressure is None and oro1_da is not None and oro2_da is not None:
+            computed_tps = _compute_fpps_target_ps_da(
+                t_da=values["t"],
+                q_da=values["q"] if "q" in values.data_vars else None,
+                request_ak=request.source_ak,
+                request_bk=request.source_bk,
+                hybrid_dim=request.hybrid_dim,
+                source_ps=request.surface_pressure,
+                oro1=oro1_da,
+                oro2=oro2_da,
+            )
+            effective_request = ModelLevelRequest(
+                hybrid_dim=request.hybrid_dim,
+                source_ak=request.source_ak,
+                source_bk=request.source_bk,
+                target_ak=request.target_ak,
+                target_bk=request.target_bk,
+                surface_pressure=request.surface_pressure,
+                variables=request.variables,
+                target_surface_pressure=computed_tps,
+            )
+
         tp_cache = _TargetPressureCache()
-        is_identity = _is_identity_model_level_request(request)
+        orog_same = (
+            oro1_da is None
+            or oro2_da is None
+            or np.array_equal(
+                np.asarray(oro1_da.values, dtype=np.float64),
+                np.asarray(oro2_da.values, dtype=np.float64),
+            )
+        )
+        is_identity = _is_identity_model_level_request(effective_request) and orog_same
         if is_identity:
-            _validate_identity_model_level_pressures(request)
+            _validate_identity_model_level_pressures(effective_request)
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if "u" in source_selected and "v" in source_selected:
+        if use_apache_927 and not is_identity:
+            apache_outputs = _interpolate_model_levels_apache(
+                values,
+                selected=source_selected,
+                request=effective_request,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                lescale=bool(lescale),
+                source_orography=oro1_da,
+                target_orography=oro2_da,
+                pdpblc=float(pdpblc),
+            )
+            for name in source_selected:
+                if name in apache_outputs:
+                    outputs[name] = apache_outputs[name]
+                    used.add(name)
+        if "u" in source_selected and "v" in source_selected and not {"u", "v"}.issubset(used):
             u_out, v_out = _interpolate_wind_pair(
                 values["u"],
                 values["v"],
-                request=request,
+                request=effective_request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
@@ -134,7 +218,7 @@ def interpolate_to_model_levels(
                         values,
                         temp,
                         orography_geopotential=orography_geopotential,
-                        hybrid_dim=request.hybrid_dim,
+                        hybrid_dim=effective_request.hybrid_dim,
                     )
                     hum = _resolve_derived_humidity(
                         values,
@@ -143,28 +227,28 @@ def interpolate_to_model_levels(
                         chunks=chunks,
                         required=False,
                     )
-                    nout = request.target_ak.size - 1
+                    nout = effective_request.target_ak.size - 1
                     ml_levels = np.arange(1, nout + 1, dtype=np.int32)
                     target_ps_da = (
-                        request.target_surface_pressure
-                        if request.target_surface_pressure is not None
-                        else request.surface_pressure
+                        effective_request.target_surface_pressure
+                        if effective_request.target_surface_pressure is not None
+                        else effective_request.surface_pressure
                     )
                     outputs[name] = _compute_derived_geopotential_column_target(
                         temperature=temp,
                         specific_humidity=hum,
-                        surface_pressure=request.surface_pressure,
+                        surface_pressure=effective_request.surface_pressure,
                         orography_geopotential=orog,
-                        ak=request.source_ak,
-                        bk=request.source_bk,
-                        hybrid_dim=request.hybrid_dim,
+                        ak=effective_request.source_ak,
+                        bk=effective_request.source_bk,
+                        hybrid_dim=effective_request.hybrid_dim,
                         target_dim="model_level",
                         target_name="model_level",
                         levels=ml_levels,
                         target_pressures_fn=lambda sel, _t, _ps, _q, _o: tp_cache.get_or_compute(
                             sel,
                             lambda: _target_full_level_pressures(
-                                request, _surface_block(target_ps_da, sel)
+                                effective_request, _surface_block(target_ps_da, sel)
                             ),
                         ),
                         chunks=chunks,
@@ -188,16 +272,16 @@ def interpolate_to_model_levels(
                         rh_ml = _compute_derived_rh_model_levels(
                             temperature=temp,
                             specific_humidity=hum,
-                            surface_pressure=request.surface_pressure,
-                            ak=request.source_ak,
-                            bk=request.source_bk,
-                            hybrid_dim=request.hybrid_dim,
+                            surface_pressure=effective_request.surface_pressure,
+                            ak=effective_request.source_ak,
+                            bk=effective_request.source_bk,
+                            hybrid_dim=effective_request.hybrid_dim,
                             chunks=chunks,
                             keep_attrs=keep_attrs,
                         )
                         rh_interp_cache = _interpolate_data_array(
                             rh_ml,
-                            request=request,
+                            request=effective_request,
                             chunks=chunks,
                             variable_name=name,
                             keep_attrs=keep_attrs,
@@ -214,7 +298,7 @@ def interpolate_to_model_levels(
                 continue
             outputs[name] = _interpolate_data_array(
                 values[name],
-                request=request,
+                request=effective_request,
                 chunks=chunks,
                 variable_name=name,
                 keep_attrs=keep_attrs,
@@ -225,6 +309,10 @@ def interpolate_to_model_levels(
         if keep_attrs:
             out.attrs = append_history(out.attrs, "fullpos vertical_interpolate target=model_level")
         return out
+    if lescale or source_orography is not None or target_orography is not None:
+        raise ValueError(
+            "source_orography/target_orography and lescale require Dataset input containing 't' for APACHE"
+        )
     return _interpolate_data_array(
         values,
         request=request,
@@ -232,6 +320,97 @@ def interpolate_to_model_levels(
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
     )
+
+
+def _interpolate_model_levels_apache(
+    obj: xr.Dataset,
+    *,
+    selected: tuple[str, ...],
+    request: ModelLevelRequest,
+    chunks: dict[str, int] | None,
+    keep_attrs: bool,
+    lescale: bool,
+    source_orography: xr.DataArray | None,
+    target_orography: xr.DataArray | None,
+    pdpblc: float,
+) -> dict[str, xr.DataArray]:
+    """Run coupled APACHE (PORO1 != PORO2, LESCALE) directly onto target hybrid levels."""
+    _vertical_native = _get_vertical_native()
+    t = obj["t"]
+    hybrid_dim = request.hybrid_dim
+    has_uv = "u" in obj.data_vars and "v" in obj.data_vars and ("u" in selected or "v" in selected)
+    has_q = "q" in obj.data_vars and "q" in selected
+    core = {"t"} | ({"u", "v"} if has_uv else set()) | ({"q"} if has_q else set())
+    tracer_names = [
+        name
+        for name in selected
+        if name not in core and name in obj.data_vars and obj[name].shape == t.shape and obj[name].dims == t.dims
+    ]
+    nout = request.target_ak.size - 1
+    out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in t.dims)
+    out_shape = tuple(nout if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
+    selections = list(_leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=chunks))
+    single_chunk = len(selections) == 1
+    out_names = ["t"] + (["u", "v"] if has_uv else []) + (["q"] if has_q else []) + tracer_names
+    work_dtype = _detect_apache_work_dtype(obj, out_names)
+    output_values = {} if single_chunk else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
+    tps_da = (
+        request.target_surface_pressure
+        if request.target_surface_pressure is not None
+        else request.surface_pressure
+    )
+    for selection in selections:
+        t_block = t.isel(selection) if selection else t
+        ps_flat = _flatten_surface_columns(_surface_block(request.surface_pressure, selection))
+        tps_flat = _flatten_surface_columns(_surface_block(tps_da, selection))
+        oro1_flat = None if source_orography is None else _flatten_surface_columns(_surface_block(source_orography, selection))
+        oro2_flat = None if target_orography is None else _flatten_surface_columns(_surface_block(target_orography, selection))
+        nt, nu, nv, nq, ntrs = _vertical_native.apache_remap_927(
+            _flatten_hybrid_columns(t_block, hybrid_dim, dtype=work_dtype),
+            request.source_ak,
+            request.source_bk,
+            ps_flat,
+            u=_flatten_hybrid_columns(obj["u"].isel(selection) if selection else obj["u"], hybrid_dim, dtype=work_dtype) if has_uv else None,
+            v=_flatten_hybrid_columns(obj["v"].isel(selection) if selection else obj["v"], hybrid_dim, dtype=work_dtype) if has_uv else None,
+            q=_flatten_hybrid_columns(obj["q"].isel(selection) if selection else obj["q"], hybrid_dim, dtype=work_dtype) if has_q else None,
+            tracers=[_flatten_hybrid_columns(obj[n].isel(selection) if selection else obj[n], hybrid_dim, dtype=work_dtype) for n in tracer_names] or None,
+            target_ak=request.target_ak,
+            target_bk=request.target_bk,
+            target_ps=tps_flat,
+            source_orography=oro1_flat,
+            target_orography=oro2_flat,
+            enable_lescale=bool(lescale),
+            pdpblc=float(pdpblc),
+            use_ctstar=(oro1_flat is not None or oro2_flat is not None),
+        )
+        pairs: list[tuple[str, np.ndarray]] = [("t", nt)]
+        if has_uv and nu is not None and nv is not None:
+            pairs.extend([("u", nu), ("v", nv)])
+        if has_q and nq is not None:
+            pairs.append(("q", nq))
+        pairs.extend(zip(tracer_names, ntrs))
+        if single_chunk:
+            for name, native_arr in pairs:
+                output_values[name] = _unflatten_output_columns(native_arr, t_block, hybrid_dim, nout)
+        else:
+            target = _output_selection(selection, t, hybrid_dim=hybrid_dim, nlevels=nout)
+            for name, native_arr in pairs:
+                output_values[name][target] = _unflatten_output_columns(native_arr, t_block, hybrid_dim, nout)
+
+    outputs: dict[str, xr.DataArray] = {}
+    for name, arr in output_values.items():
+        if name in selected:
+            out = _wrap_model_level_output(
+                obj[name],
+                arr,
+                out_dims,
+                nout,
+                keep_attrs=keep_attrs,
+                native_path="APACHE",
+            )
+            out.attrs["vertical_lescale"] = "enabled" if lescale else "disabled"
+            outputs[name] = out
+    return outputs
 
 
 def prepare_model_level_request(

@@ -8,6 +8,7 @@ from typing import Any
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "PotentialVorticityDiagnostic": (".diagnostics", "PotentialVorticityDiagnostic"),
     "SUPPORTED_VERTICAL_TARGETS": (".common", "SUPPORTED_VERTICAL_TARGETS"),
+    "apache_pressure_interpolate": (".remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": (".thermodynamics", "cap_saturation_humidity"),
     "column_integral": (".column_integral", "column_integral"),
     "ctvtot": (".thermodynamics", "ctvtot"),
@@ -39,6 +40,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "iter_vertical_target_plans": (".pos", "iter_vertical_target_plans"),
     "pressure_half_levels_from_centers": (".conservative", "pressure_half_levels_from_centers"),
     "pressure_pp2dint": (".thermodynamics", "pressure_pp2dint"),
+    "remap_model_levels_3d": (".remap_927", "remap_model_levels_3d"),
     "sample_trajectories": (".sl3d", "sample_trajectories"),
     "vertical_capabilities": (".api", "vertical_capabilities"),
     "vertical_conservative_remap": (".conservative", "vertical_conservative_remap"),
@@ -59,6 +61,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "potential_temperature",
         "potential_vorticity",
         "pressure",
+        "remap_927",
         "sl3d",
         "temperature",
         "thermodynamics",

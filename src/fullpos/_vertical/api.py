@@ -26,7 +26,9 @@ def vertical_interpolate(*args, target: str, method: str | None = None, **kwargs
     or ``method="conservative_ppm"`` routes ``target="pressure"`` and
     ``target="model_level"`` requests to :func:`vertical_conservative_remap`;
     otherwise the standard pointwise OpenIFS ``APACHE``/``PP*`` path runs
-    unchanged.
+    (accepting ``lescale=True``, ``source_orography=...``, and
+    ``target_orography=...`` for ``target="pressure"`` and
+    ``target="model_level"``/``"model_levels"``).
     """
     if method is not None:
         norm_method = str(method).strip().lower()

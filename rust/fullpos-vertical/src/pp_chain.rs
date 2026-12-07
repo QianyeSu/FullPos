@@ -279,6 +279,42 @@ impl PpColTables {
         }
     }
 
+    /// Populate only the active bottom suffix `k_src_start..nlev` of full-level tables using
+    /// SIMD-friendly `fast_ln_f64` (used by `APACHE` System ESCALE over active PBL levels).
+    pub(crate) fn fill_suffix_with_fast_ln(
+        &mut self,
+        presh: &[f64],
+        presf: &[f64],
+        k_src_start: usize,
+    ) {
+        let nlev = self.nlev;
+        if nlev == 0 {
+            return;
+        }
+        let k0 = k_src_start.min(nlev - 1);
+        self.presh[k0..=nlev].copy_from_slice(&presh[k0..=nlev]);
+        if k0 == 0 {
+            self.presf_ext[0] = 0.1;
+            self.ln_presh[0] = LN_TOP_FLOOR;
+            self.ln_presf[0] = LN_TOP_FLOOR;
+        }
+        for k in k0..nlev {
+            self.presf_ext[k + 1] = presf[k];
+            let ph = presh[k + 1];
+            self.ln_presh[k + 1] = if ph <= TOPPRES {
+                LN_TOP_FLOOR
+            } else {
+                fast_ln_f64(ph)
+            };
+            self.ln_presf[k + 1] = fast_ln_f64(presf[k]);
+        }
+        let inv_start = if k0 == 0 { 0 } else { k0 + 1 };
+        for k in inv_start..nlev {
+            self.inv_dp_f[k] = 1.0 / (self.presf_ext[k + 1] - self.presf_ext[k]);
+            self.inv_dlnp_f[k] = 1.0 / (self.ln_presf[k + 1] - self.ln_presf[k]);
+        }
+    }
+
     /// Populate ONLY linear-in-P full-level channel (`KSLCT = 2`: `presf_ext`, `inv_dp_f`) for
     /// `PPQ` and `PPVVEL` — ZERO `.ln()` calls per column, bit-for-bit identical.
     pub(crate) fn fill_linear_p_with_prefix(
@@ -814,6 +850,21 @@ pub(crate) fn ppitpq_point(
     }
 }
 
+#[inline]
+fn ppq_eval_point(
+    tables: &PpColTables,
+    b: PpBracketPoint,
+    p: f64,
+    zs: f64,
+    zqf_buf: &[f64],
+) -> f64 {
+    if b.ldbelo {
+        zs
+    } else {
+        ppintp_point(tables, b, 2, p, zqf_buf)
+    }
+}
+
 /// Single-column `PPQ` (`ppq.F90`), writing interpolated values into `out` (`nout`).
 pub(crate) fn ppq_col(
     tables: &PpColTables,
@@ -828,12 +879,65 @@ pub(crate) fn ppq_col(
     zqf_buf[1..=nlev].copy_from_slice(&pqf[..nlev]);
     let zs = pqf[nlev - 1];
     for (lev, (&b, &p)) in brackets.iter().zip(target_p.iter()).enumerate() {
-        out[lev] = if b.ldbelo {
-            zs
-        } else {
-            ppintp_point(tables, b, 2, p, zqf_buf)
-        };
+        out[lev] = ppq_eval_point(tables, b, p, zs, zqf_buf);
     }
+}
+
+/// Active-level `PPQ` blending `q_out[lev] = w * q_out[lev] + (1 - w) * escale` where `w < 1.0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppq_col_blend_masked(
+    tables: &PpColTables,
+    brackets: &[PpBracketPoint],
+    target_p: &[f64],
+    zwalfaf: &[f64],
+    k_src_start: usize,
+    pqf: &[f64],
+    q_out: &mut [f64],
+    zqf_buf: &mut [f64],
+) {
+    let nlev = tables.nlev;
+    let k0 = k_src_start.min(nlev - 1);
+    if k0 == 0 {
+        zqf_buf[0] = pqf[0];
+    }
+    zqf_buf[k0 + 1..=nlev].copy_from_slice(&pqf[k0..nlev]);
+    let zs = pqf[nlev - 1];
+    for lev in 0..target_p.len() {
+        let w = zwalfaf[lev];
+        if w < 1.0 {
+            let v = ppq_eval_point(tables, brackets[lev], target_p[lev], zs, zqf_buf);
+            q_out[lev] = w * q_out[lev] + (1.0 - w) * v;
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ppuv_eval_point(
+    tables: &PpColTables,
+    b: PpBracketPoint,
+    lnp: f64,
+    u_bot: f64,
+    v_bot: f64,
+    zuf_buf: &[f64],
+    zvf_buf: &[f64],
+    do_itpq: bool,
+) -> (f64, f64) {
+    let mut u_val = if b.ldbelo {
+        u_bot
+    } else {
+        ppintp_point(tables, b, 4, lnp, zuf_buf)
+    };
+    let mut v_val = if b.ldbelo {
+        v_bot
+    } else {
+        ppintp_point(tables, b, 4, lnp, zvf_buf)
+    };
+    if do_itpq {
+        ppitpq_point(tables, 4, lnp, zuf_buf, &mut u_val);
+        ppitpq_point(tables, 4, lnp, zvf_buf, &mut v_val);
+    }
+    (u_val, v_val)
 }
 
 /// Single-column `PPUV` (`ppuv.F90`, `LRPPUV_CSTEXT = false`, `LRPPUV_CALLITPQ = true`).
@@ -866,20 +970,104 @@ pub(crate) fn ppuv_col(
     let u_bot = puf[nlev - 1];
     let v_bot = pvf[nlev - 1];
     for (lev, (&b, &lnp)) in brackets.iter().zip(target_lnp.iter()).enumerate() {
-        let mut u_val = if b.ldbelo {
-            u_bot
-        } else {
-            ppintp_point(tables, b, 4, lnp, zuf_buf)
-        };
-        let mut v_val = if b.ldbelo {
-            v_bot
-        } else {
-            ppintp_point(tables, b, 4, lnp, zvf_buf)
-        };
-        ppitpq_point(tables, 4, lnp, zuf_buf, &mut u_val);
-        ppitpq_point(tables, 4, lnp, zvf_buf, &mut v_val);
+        let (u_val, v_val) = ppuv_eval_point(tables, b, lnp, u_bot, v_bot, zuf_buf, zvf_buf, true);
         u_out[lev] = u_val;
         v_out[lev] = v_val;
+    }
+}
+
+/// Active-level `PPUV` blending `u_out/v_out` where `zwalfaf[lev] < 1.0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppuv_col_blend_masked(
+    tables: &PpColTables,
+    brackets: &[PpBracketPoint],
+    target_lnp: &[f64],
+    zwalfaf: &[f64],
+    k_src_start: usize,
+    puf: &[f64],
+    pvf: &[f64],
+    u_out: &mut [f64],
+    v_out: &mut [f64],
+    zuf_buf: &mut [f64],
+    zvf_buf: &mut [f64],
+) {
+    let nlev = tables.nlev;
+    let k0 = k_src_start.min(nlev - 1);
+    zuf_buf[k0 + 1..=nlev].copy_from_slice(&puf[k0..nlev]);
+    zvf_buf[k0 + 1..=nlev].copy_from_slice(&pvf[k0..nlev]);
+    let do_itpq = k0 == 0;
+    if do_itpq {
+        if nlev == 1 {
+            zuf_buf[0] = puf[0];
+            zvf_buf[0] = pvf[0];
+        } else {
+            let factor = tables.prxp(2, 4) * tables.prxpd(1, 4);
+            zuf_buf[0] = puf[1] + factor * (puf[0] - puf[1]);
+            zvf_buf[0] = pvf[1] + factor * (pvf[0] - pvf[1]);
+        }
+    }
+    let u_bot = puf[nlev - 1];
+    let v_bot = pvf[nlev - 1];
+    for lev in 0..target_lnp.len() {
+        let w = zwalfaf[lev];
+        if w < 1.0 {
+            let (u_val, v_val) = ppuv_eval_point(
+                tables,
+                brackets[lev],
+                target_lnp[lev],
+                u_bot,
+                v_bot,
+                zuf_buf,
+                zvf_buf,
+                do_itpq,
+            );
+            u_out[lev] = w * u_out[lev] + (1.0 - w) * u_val;
+            v_out[lev] = w * v_out[lev] + (1.0 - w) * v_val;
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ppt_eval_point(
+    tables: &PpColTables,
+    b: PpBracketPoint,
+    p: f64,
+    lnp: f64,
+    ldextr: bool,
+    zalpha: f64,
+    ptstar: f64,
+    ptf_bot: f64,
+    ln_psurf: f64,
+    ln_pbot: f64,
+    ztf_buf: &[f64],
+    zr0_buf: &[f64],
+) -> f64 {
+    if !b.ldbelo {
+        let (st_t_target, _) = ppsta_point(p, lnp);
+        let zrp = ppintp_point(tables, b, 2, p, zr0_buf);
+        let ibl = b.klevb_full;
+        let ln_ibl = tables.ln_presf[ibl];
+        let ln_iab = tables.ln_presf[ibl - 1];
+        let ln_h_iab = tables.ln_presh[ibl - 1];
+        let df = ztf_buf[ibl - 1] - ztf_buf[ibl];
+        let quad_term = if df == 0.0 || lnp == ln_ibl {
+            0.0
+        } else {
+            let denom = ln_ibl - ln_iab;
+            let zxx = (ln_ibl - lnp) / denom;
+            let zgam = (ln_iab + ln_ibl - 2.0 * ln_h_iab) / denom;
+            df * (zxx + 3.0 * zgam * zxx * (zxx - 1.0))
+        };
+        st_t_target * RD / zrp + ztf_buf[ibl] + quad_term
+    } else if !b.ldbels {
+        let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
+        ptstar + zxx * (ptf_bot - ptstar)
+    } else if ldextr {
+        let zalp = zalpha * (lnp - ln_psurf);
+        ptstar * (1.0 + (1.0 + (0.5 + zalp / 6.0) * zalp) * zalp)
+    } else {
+        ptf_bot
     }
 }
 
@@ -924,37 +1112,87 @@ pub(crate) fn ppt_col(
 
     let ln_psurf = tables.ln_presh[nlev];
     let ln_pbot = tables.ln_presf[nlev];
+    let ptf_bot = ptf[nlev - 1];
 
     for (lev, (&b, (&p, &lnp))) in brackets
         .iter()
         .zip(target_p.iter().zip(target_lnp.iter()))
         .enumerate()
     {
-        if !b.ldbelo {
-            let (st_t_target, _) = ppsta_point(p, lnp);
-            let zrp = ppintp_point(tables, b, 2, p, zr0_buf);
-            let ibl = b.klevb_full;
-            let ln_ibl = tables.ln_presf[ibl];
-            let ln_iab = tables.ln_presf[ibl - 1];
-            let ln_h_iab = tables.ln_presh[ibl - 1];
-            let df = ztf_buf[ibl - 1] - ztf_buf[ibl];
-            let quad_term = if df == 0.0 || lnp == ln_ibl {
-                0.0
-            } else {
-                let denom = ln_ibl - ln_iab;
-                let zxx = (ln_ibl - lnp) / denom;
-                let zgam = (ln_iab + ln_ibl - 2.0 * ln_h_iab) / denom;
-                df * (zxx + 3.0 * zgam * zxx * (zxx - 1.0))
-            };
-            out[lev] = st_t_target * RD / zrp + ztf_buf[ibl] + quad_term;
-        } else if !b.ldbels {
-            let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
-            out[lev] = ptstar + zxx * (ptf[nlev - 1] - ptstar);
-        } else if ldextr {
-            let zalp = zalpha * (lnp - ln_psurf);
-            out[lev] = ptstar * (1.0 + (1.0 + (0.5 + zalp / 6.0) * zalp) * zalp);
-        } else {
-            out[lev] = ptf[nlev - 1];
+        out[lev] = ppt_eval_point(
+            tables, b, p, lnp, ldextr, zalpha, ptstar, ptf_bot, ln_psurf, ln_pbot, ztf_buf, zr0_buf,
+        );
+    }
+}
+
+/// Active-level `PPT` evaluating `ppsta_point` only on `k_src_start..nlev` and blending into `t_out` where `w < 1.0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppt_col_blend_masked(
+    tables: &PpColTables,
+    brackets: &[PpBracketPoint],
+    target_p: &[f64],
+    target_lnp: &[f64],
+    zwalfaf: &[f64],
+    k_src_start: usize,
+    any_non_below: bool,
+    ldextr: bool,
+    porog: f64,
+    ptstar: f64,
+    pt0: f64,
+    pr0: &[f64],
+    ptf: &[f64],
+    t_out: &mut [f64],
+    ztf_buf: &mut [f64],
+    zr0_buf: &mut [f64],
+) {
+    let nlev = tables.nlev;
+    let k0 = k_src_start.min(nlev - 1);
+    if any_non_below {
+        for k in (k0 + 1)..=nlev {
+            let (st_t, _) = ppsta_point(tables.presf_ext[k], tables.ln_presf[k]);
+            ztf_buf[k] = ptf[k - 1] - st_t * RD / pr0[k - 1];
+            zr0_buf[k] = pr0[k - 1];
+        }
+        if k0 == 0 {
+            ztf_buf[0] = ztf_buf[1];
+            zr0_buf[0] = zr0_buf[1];
+        }
+    }
+
+    let zalpha = if ldextr {
+        let ztxx = 298.0;
+        let zfi2000 = 2000.0 * RG;
+        let zfi2500 = 2500.0 * RG;
+        let zusdfi = 1.0 / (zfi2500 - zfi2000);
+        let zalpc = -RDTDZ1 * RD / RG;
+        let zxxx = RD * ((porog - zfi2000) * zusdfi).clamp(0.0, 1.0);
+        (zalpc + zxxx * (ztxx - pt0).min(0.0) / porog.max(zfi2000)).max(0.0)
+    } else {
+        0.0
+    };
+
+    let ln_psurf = tables.ln_presh[nlev];
+    let ln_pbot = tables.ln_presf[nlev];
+    let ptf_bot = ptf[nlev - 1];
+
+    for lev in 0..target_p.len() {
+        let w = zwalfaf[lev];
+        if w < 1.0 {
+            let val = ppt_eval_point(
+                tables,
+                brackets[lev],
+                target_p[lev],
+                target_lnp[lev],
+                ldextr,
+                zalpha,
+                ptstar,
+                ptf_bot,
+                ln_psurf,
+                ln_pbot,
+                ztf_buf,
+                zr0_buf,
+            );
+            t_out[lev] = w * t_out[lev] + (1.0 - w) * val;
         }
     }
 }

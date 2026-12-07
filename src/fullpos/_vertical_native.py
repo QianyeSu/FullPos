@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from ._fullpos_rs import (
     Sl3dPlan,
-    apache_pressure_interpolate,
+    apache_pressure_interpolate as _rs_apache_pressure_interpolate,
+    apache_remap_927,
     cap_saturation_humidity,
     cap_saturation_humidity_hybrid,
     column_integral,
@@ -38,6 +39,7 @@ from ._fullpos_rs import (
     diagnose_wet_bulb_potential_temperature,
     diagnose_wind_gust,
     eta_pressures,
+    fpps_terrain_ps,
     gpept,
     gpept_hybrid,
     gpiet,
@@ -74,9 +76,83 @@ from ._fullpos_rs import (
     vertical_conservative_remap_pressures_to_hybrid,
 )
 
+_RG = 9.80665
+
+
+def apache_pressure_interpolate(
+    t,
+    u,
+    v,
+    q,
+    ak,
+    bk,
+    ps,
+    targets,
+    target_ps=None,
+    enable_lescale=None,
+    *,
+    source_orography=None,
+    target_orography=None,
+    pdpblc: float = 0.0,
+    orography_is_geopotential: bool = True,
+):
+    """Interpolate ``(T, U, V, Q)`` to per-column target pressures via OpenIFS CY49R1 ``APACHE``."""
+    if (
+        source_orography is None
+        and target_orography is None
+        and float(pdpblc) == 0.0
+        and orography_is_geopotential
+    ):
+        return _rs_apache_pressure_interpolate(
+            t, u, v, q, ak, bk, ps, targets, target_ps, enable_lescale
+        )
+
+    if isinstance(target_ps, bool) and enable_lescale is None:
+        eff_target_ps = None
+        eff_lescale = target_ps
+    else:
+        eff_target_ps = target_ps
+        eff_lescale = bool(enable_lescale) if enable_lescale is not None else False
+
+    if not orography_is_geopotential:
+        import numpy as np
+
+        oro1 = (
+            None
+            if source_orography is None
+            else np.asarray(source_orography, dtype=np.float64) * _RG
+        )
+        oro2 = (
+            None
+            if target_orography is None
+            else np.asarray(target_orography, dtype=np.float64) * _RG
+        )
+    else:
+        oro1 = source_orography
+        oro2 = target_orography
+
+    t_out, u_out, v_out, q_out, _ = apache_remap_927(
+        t,
+        ak,
+        bk,
+        ps,
+        u=u,
+        v=v,
+        q=q,
+        target_pressures=targets,
+        target_ps=eff_target_ps,
+        source_orography=oro1,
+        target_orography=oro2,
+        enable_lescale=bool(eff_lescale),
+        pdpblc=float(pdpblc),
+    )
+    return t_out, u_out, v_out, q_out
+
+
 __all__ = [
     "Sl3dPlan",
     "apache_pressure_interpolate",
+    "apache_remap_927",
     "cap_saturation_humidity",
     "cap_saturation_humidity_hybrid",
     "column_integral",
@@ -103,6 +179,7 @@ __all__ = [
     "diagnose_wet_bulb_potential_temperature",
     "diagnose_wind_gust",
     "eta_pressures",
+    "fpps_terrain_ps",
     "gpept",
     "gpept_hybrid",
     "gpiet",

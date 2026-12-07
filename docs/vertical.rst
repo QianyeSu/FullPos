@@ -25,7 +25,9 @@ Internal package structure:
   * **Target-surface pressure solvers**: ``PPLETA``, ``PPLTETA``, ``PPLTP``,
     CY49R1 ``PPLTW`` (with single-precision-safe ``ZSECUR = EPSILON * 1000``),
     ``FPPS``, ``FPVIEW``, and ``CDCONF='M'`` model-level identity.
-  * **Coupled boundary-layer interpolation**: ``APACHE`` + ``LESCALE``.
+  * **Coupled boundary-layer & 927 terrain-following interpolation**: ``APACHE`` +
+    ``LESCALE`` (``PORO1 != PORO2``, ``CTSTAR``, ``FPVIEW``, ``FPPS``) and
+    end-to-end 3D horizontal-vertical remapping via :func:`remap_model_levels_3d`.
   * **Conservative pressure-thickness remapping**: 1st-order piecewise-constant
     and 2nd/3rd-order Colella–Woodward / Lin (2004) Piecewise Parabolic Method
     (PPM) with non-uniform-grid 4th-order edge reconstruction, monotone
@@ -102,8 +104,8 @@ scaling with ``lescale=True`` and ``target_surface_pressure=...``:
        lescale=True,
    )
 
-Model-Level Target (``CDCONF='M'`` & Hybrid Re-Projection)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Model-Level & 3D 927 Terrain-Following Remapping (``CDCONF='M'`` & ``PORO1 != PORO2``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: python
 
@@ -114,6 +116,28 @@ Model-Level Target (``CDCONF='M'`` & Hybrid Re-Projection)
        target_hybrid_coefficients=target_coeffs,
        chunks={"time": 1, "values": 10000},
        surface_pressure=surface_ds["sp"],
+   )
+
+For end-to-end OpenIFS ``927`` horizontal-vertical remapping with differing
+source/target surface orographies (``PORO1 != PORO2``, geopotential in
+``m2 s-2`` by default or ``orography_is_geopotential=False`` for ``m``),
+hydrostatic surface-pressure terrain correction (``FPPS`` or ``corphy``), 3D
+Cartesian wind transport (``apply_vector``), and coupled ``APACHE``
+``LESCALE`` remapping onto target hybrid model levels or constant pressure
+levels:
+
+.. code-block:: python
+
+   from fullpos import apache_pressure_interpolate, remap_model_levels_3d
+
+   out_927 = remap_model_levels_3d(
+       ds,
+       target_grid="LL1.0",
+       target_hybrid_coefficients=(ak_tgt, bk_tgt),
+       source_orography=z_src,
+       target_orography=z_tgt,
+       lescale=True,
+       sp_correction_method="fpps",
    )
 
 Potential-Temperature, Isothermal, Height, Flight-Level, Iso-PV & Eta Targets
