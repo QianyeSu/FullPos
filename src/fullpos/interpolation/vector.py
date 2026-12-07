@@ -32,6 +32,7 @@ from .._grid_utils import (
     _horizontal_shape,
     _move_horizontal_from_end,
     _move_horizontal_to_end,
+    _resolve_input_horiz_shape,
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..grids import (
@@ -244,6 +245,7 @@ def uv_to_cartesian_3d(
     lats_rad, lons_rad, expected_shape, parsed = _resolve_grid_latlon_rad_1d(
         grid=grid, lats=lats, lons=lons
     )
+    expected_shape = _resolve_input_horiz_shape(u_arr.shape, expected_shape, parsed, axis)
     horiz_ndim = len(expected_shape)
     u_m, leading_shape, moved_back = _move_horizontal_to_end(u_arr, expected_shape, axis)
     v_m, _, _ = _move_horizontal_to_end(v_arr, expected_shape, axis)
@@ -255,6 +257,11 @@ def uv_to_cartesian_3d(
         v_m = np.ascontiguousarray(v_m, dtype=work_dtype)
 
     npts = int(lats_rad.size)
+    if leading_shape and 0 in leading_shape:
+        out_empty = np.empty(leading_shape + expected_shape, dtype=work_dtype)
+        if moved_back is not None:
+            out_empty = _move_horizontal_from_end(out_empty, expected_shape, moved_back, horiz_ndim)
+        return out_empty, out_empty.copy(), out_empty.copy()
     u_flat = u_m.reshape((npts,)) if not leading_shape else u_m.reshape((-1, npts))
     v_flat = v_m.reshape((npts,)) if not leading_shape else v_m.reshape((-1, npts))
 
@@ -354,6 +361,7 @@ def cartesian_3d_to_uv(
     lats_rad, lons_rad, expected_shape, parsed = _resolve_grid_latlon_rad_1d(
         grid=grid, lats=lats, lons=lons
     )
+    expected_shape = _resolve_input_horiz_shape(vx_arr.shape, expected_shape, parsed, axis)
     horiz_ndim = len(expected_shape)
     vx_m, leading_shape, moved_back = _move_horizontal_to_end(vx_arr, expected_shape, axis)
     vy_m, _, _ = _move_horizontal_to_end(vy_arr, expected_shape, axis)
@@ -372,6 +380,11 @@ def cartesian_3d_to_uv(
         vz_m = np.ascontiguousarray(vz_m, dtype=work_dtype)
 
     npts = int(lats_rad.size)
+    if leading_shape and 0 in leading_shape:
+        out_empty = np.empty(leading_shape + expected_shape, dtype=work_dtype)
+        if moved_back is not None:
+            out_empty = _move_horizontal_from_end(out_empty, expected_shape, moved_back, horiz_ndim)
+        return out_empty, out_empty.copy()
     vx_flat = vx_m.reshape((npts,)) if not leading_shape else vx_m.reshape((-1, npts))
     vy_flat = vy_m.reshape((npts,)) if not leading_shape else vy_m.reshape((-1, npts))
     vz_flat = vz_m.reshape((npts,)) if not leading_shape else vz_m.reshape((-1, npts))

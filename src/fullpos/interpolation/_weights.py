@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 
 from ..grids import (
+    CubedSphereGrid,
     CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
@@ -144,6 +145,18 @@ def _grid_geometry_hash(grid: Any) -> str:
             "dlat": float(grid.dlat),
             "dlon": float(grid.dlon),
             "earth_radius": float(grid.earth_radius),
+            "altitude": float(grid.altitude),
+            "sweep_axis": str(grid.sweep_axis),
+            "semi_major_axis": grid.semi_major_axis,
+            "semi_minor_axis": grid.semi_minor_axis,
+        }
+        h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    elif isinstance(grid, CubedSphereGrid):
+        payload = {
+            "type": "CubedSphereGrid",
+            "n": int(grid.n),
+            "layout": grid.layout,
+            "earth_radius": float(grid.earth_radius),
         }
         h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
     elif isinstance(grid, UnstructuredGrid):
@@ -230,6 +243,18 @@ def serialize_grid_spec(grid: Any) -> dict[str, Any]:
             "dlat": float(grid.dlat),
             "dlon": float(grid.dlon),
             "earth_radius": float(grid.earth_radius),
+            "altitude": float(grid.altitude),
+            "sweep_axis": str(grid.sweep_axis),
+            "semi_major_axis": grid.semi_major_axis,
+            "semi_minor_axis": grid.semi_minor_axis,
+            "name": grid.name,
+        }
+    if isinstance(grid, CubedSphereGrid):
+        return {
+            "type": "CubedSphereGrid",
+            "n": int(grid.n),
+            "layout": grid.layout,
+            "earth_radius": float(grid.earth_radius),
             "name": grid.name,
         }
     if isinstance(grid, UnstructuredGrid):
@@ -304,6 +329,17 @@ def deserialize_grid_spec(spec: dict[str, Any]) -> Any:
             dlat=float(spec["dlat"]),
             dlon=float(spec["dlon"]),
             earth_radius=float(spec["earth_radius"]),
+            altitude=float(spec.get("altitude", 35_785_831.0)),
+            sweep_axis=str(spec.get("sweep_axis", "y")),
+            semi_major_axis=spec.get("semi_major_axis"),
+            semi_minor_axis=spec.get("semi_minor_axis"),
+            name=spec.get("name"),
+        )
+    if gtype == "CubedSphereGrid":
+        return CubedSphereGrid(
+            n=int(spec["n"]),
+            layout=str(spec.get("layout", "equiangular")),
+            earth_radius=float(spec.get("earth_radius", 6_371_229.0)),
             name=spec.get("name"),
         )
     if gtype == "UnstructuredGrid":

@@ -13,6 +13,7 @@ from .._grid_utils import (
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
+    CubedSphereGrid,
     CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
@@ -559,6 +560,9 @@ def _horizontal_interpolate_numpy(
     )
     tgt_shape = resolved_target["shape"]
     tgt_mask_arr = _extract_target_mask_array(target_mask, tgt_shape)
+    disk_mask = resolved_target.get("disk_mask")
+    if disk_mask is not None:
+        tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
     moved, leading_shape, original_axes = _move_source_to_end(
         arr,
         source_shape,
@@ -568,6 +572,11 @@ def _horizontal_interpolate_numpy(
     if not moved.flags.c_contiguous:
         moved = np.ascontiguousarray(moved, dtype=out_dtype)
     flat = moved.reshape((-1, int(np.prod(source_shape))))
+    if flat.shape[0] == 0:
+        empty = np.empty(leading_shape + tgt_shape, dtype=out_dtype)
+        if original_axes is None:
+            return empty
+        return _move_horizontal_from_end(empty, tgt_shape, original_axes, len(source_shape))
     flat_mask = _prepare_numpy_source_mask(
         source_mask,
         values=arr,
@@ -877,6 +886,9 @@ def _horizontal_interpolate_data_array(
     target_grid = resolved_target["grid"]
     tgt_shape = resolved_target["shape"]
     tgt_mask_arr = _extract_target_mask_array(target_mask, tgt_shape)
+    disk_mask = resolved_target.get("disk_mask")
+    if disk_mask is not None:
+        tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
     leading_chunks = _resolve_named_chunks(transposed, leading_dims, chunks)
     prepared_mask = _prepare_xarray_source_mask(source_mask, transposed, source, leading_dims)
     out_shape = transposed.shape[: len(leading_dims)] + tgt_shape
@@ -1377,17 +1389,40 @@ def _resolve_target(
         target_grid
         if isinstance(
             target_grid,
-            (GaussianGrid, RegularLatLonGrid, ProjectedGrid, UnstructuredGrid, CurvilinearGrid),
+            (
+                GaussianGrid,
+                RegularLatLonGrid,
+                ProjectedGrid,
+                UnstructuredGrid,
+                CurvilinearGrid,
+                CubedSphereGrid,
+            ),
         )
         else parse_grid(target_grid)
     )
-    if isinstance(grid, (UnstructuredGrid, CurvilinearGrid)):
+    if isinstance(grid, (UnstructuredGrid, CurvilinearGrid, CubedSphereGrid)):
         lats = grid.lat_values()
         lons = grid.lon_values()
         return {"lats": lats, "lons": lons, "shape": lats.shape, "grid": grid, "rad_cache": {}}
     if isinstance(grid, ProjectedGrid):
         lats_2d, lons_2d, _, _, _ = grid.latlon_and_rotation()
-        return {"lats": lats_2d, "lons": lons_2d, "shape": lats_2d.shape, "grid": grid, "rad_cache": {}}
+        disk_mask = None
+        safe_lats = lats_2d
+        safe_lons = lons_2d
+        if grid.projection == "space_view":
+            valid = np.isfinite(lats_2d) & np.isfinite(lons_2d)
+            if not bool(valid.all()):
+                disk_mask = valid
+                safe_lats = np.where(valid, lats_2d, 0.0)
+                safe_lons = np.where(valid, lons_2d, 0.0)
+        return {
+            "lats": safe_lats,
+            "lons": safe_lons,
+            "shape": lats_2d.shape,
+            "grid": grid,
+            "disk_mask": disk_mask,
+            "rad_cache": {},
+        }
     if isinstance(grid, RegularLatLonGrid):
         lats, lons = _regular_latlon_axes_ro(grid)
         return {
@@ -1852,8 +1887,16 @@ def _target_dims_and_coords(
             dims = tuple(leading_dims) + ("y", "x")
             coords["y"] = target_grid.y_values()
             coords["x"] = target_grid.x_values()
-            coords["latitude"] = (("y", "x"), resolved_target["lats"].copy())
-            coords["longitude"] = (("y", "x"), resolved_target["lons"].copy())
+            coords["latitude"] = (("y", "x"), target_grid.lat_values())
+            coords["longitude"] = (("y", "x"), target_grid.lon_values())
+            return dims, coords
+        if isinstance(target_grid, CubedSphereGrid):
+            dims = tuple(leading_dims) + ("panel", "y", "x")
+            coords["panel"] = np.arange(6)
+            coords["y"] = np.arange(target_grid.n)
+            coords["x"] = np.arange(target_grid.n)
+            coords["latitude"] = (("panel", "y", "x"), target_grid.lat_values())
+            coords["longitude"] = (("panel", "y", "x"), target_grid.lon_values())
             return dims, coords
         if isinstance(target_grid, RegularLatLonGrid):
             dims = tuple(leading_dims) + ("latitude", "longitude")
@@ -1903,7 +1946,7 @@ def _output_attrs(
     out = update_target_grid_attrs(out, target_grid)
     if isinstance(target_grid, (UnstructuredGrid, CurvilinearGrid)):
         target_label = target_grid.canonical_name
-    elif isinstance(target_grid, ProjectedGrid):
+    elif isinstance(target_grid, (ProjectedGrid, CubedSphereGrid)):
         target_label = target_grid.display_name
     else:
         target_label = target_grid

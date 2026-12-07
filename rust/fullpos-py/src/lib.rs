@@ -9,6 +9,7 @@
 
 mod area;
 mod column_integral;
+mod cubed_sphere;
 mod frame;
 mod gridbox_stats;
 mod horizontal;
@@ -82,6 +83,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
     area::register(m)?;
+    cubed_sphere::register(m)?;
     frame::register(m)?;
     gridbox_stats::register(m)?;
     horizontal::register(m)?;

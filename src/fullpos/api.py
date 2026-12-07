@@ -6,6 +6,7 @@ from importlib import import_module
 from typing import Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
+    "CubedSphereGrid": (".grids", "CubedSphereGrid"),
     "CurvilinearGrid": (".grids", "CurvilinearGrid"),
     "HealpixGrid": (".grids", "HealpixGrid"),
     "LamSpectralTransform": (".spectral", "LamSpectralTransform"),
@@ -22,6 +23,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "correct_surface_orography": (".surface", "correct_surface_orography"),
     "crop_area": (".area", "crop_area"),
     "ctvtot": (".vertical", "ctvtot"),
+    "cubed_sphere_grid": (".grids", "cubed_sphere_grid"),
     "curvilinear_grid": (".grids", "curvilinear_grid"),
     "diagnose_cape_cin": (".vertical", "diagnose_cape_cin"),
     "diagnose_column_energy": (".vertical", "diagnose_column_energy"),
@@ -67,12 +69,14 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         ".interpolation.kernels",
         "horizontal_masked_regular_kernel_batch",
     ),
+    "is_cubed_sphere_grid": (".grids", "is_cubed_sphere_grid"),
     "is_curvilinear_grid": (".grids", "is_curvilinear_grid"),
     "is_healpix_grid": (".grids", "is_healpix_grid"),
     "is_projected_grid": (".grids", "is_projected_grid"),
     "is_regular_latlon_grid": (".grids", "is_regular_latlon_grid"),
     "is_unstructured_grid": (".grids", "is_unstructured_grid"),
     "knn_interpolate": (".interpolation.unstructured", "knn_interpolate"),
+    "laea_grid": (".grids", "laea_grid"),
     "lam_crop_ci_domain": (".lam_ezone", "lam_crop_ci_domain"),
     "lam_derivatives": (".spectral", "lam_derivatives"),
     "lam_derivatives_spectral": (".spectral", "lam_derivatives_spectral"),
@@ -114,6 +118,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "schmidt_spectral_regrid_vector": (".schmidt", "schmidt_spectral_regrid_vector"),
     "schmidt_spectral_synthesis": (".schmidt", "schmidt_spectral_synthesis"),
     "shift_longitude": (".area", "shift_longitude"),
+    "space_view_grid": (".grids", "space_view_grid"),
     "spectral_filter_fused": (".filters", "spectral_filter_fused"),
     "spectral_norms": (".spectral", "spectral_norms"),
     "spectral_regrid": (".interpolation.api", "spectral_regrid"),

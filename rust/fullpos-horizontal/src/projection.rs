@@ -1,6 +1,6 @@
 //! Vector & 2nd-order symmetric tensor rotation (`FPTENSOR`/`FPGEO`) and
 //! regional meteorological map projection grids (`LambertConformal`, `Mercator`,
-//! `PolarStereographic`, `RotatedLatLon`).
+//! `PolarStereographic`, `RotatedLatLon`, `Laea`, `SpaceView`).
 //!
 //! Reference upstream routines (CY49R1 synced):
 //! - `extern/fullpos/upstream/arpifs/fullpos/fptensor.F90`
@@ -82,7 +82,7 @@ pub fn rotate_vector_field<T: FullposFloat>(
             "cos_alpha and sin_alpha must not be empty".to_string(),
         ));
     }
-    if n > 0 && n % m != 0 {
+    if n > 0 && !n.is_multiple_of(m) {
         return Err(FullposError::dim_mismatch(
             format!("u/v length divisible by rotation grid size {m}"),
             format!("{n}"),
@@ -176,7 +176,7 @@ pub fn rotate_tensor_field<T: FullposFloat>(
             "cos_alpha and sin_alpha must not be empty".to_string(),
         ));
     }
-    if n > 0 && n % m != 0 {
+    if n > 0 && !n.is_multiple_of(m) {
         return Err(FullposError::dim_mismatch(
             format!("tensor length divisible by rotation grid size {m}"),
             format!("{n}"),
@@ -254,7 +254,7 @@ pub fn scale_tensor_by_map_factor<T: FullposFloat>(
             "map_factor must not be empty".to_string(),
         ));
     }
-    if n > 0 && n % m != 0 {
+    if n > 0 && !n.is_multiple_of(m) {
         return Err(FullposError::dim_mismatch(
             format!("values length divisible by map_factor length {m}"),
             format!("{n}"),
@@ -289,8 +289,17 @@ pub fn scale_tensor_by_map_factor<T: FullposFloat>(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Regional Projection Grid Specifications (Lambert / Mercator / Polar / Rotated LL)
+// 2. Regional Projection Grid Specifications (Lambert / Mercator / Polar / Rotated LL / LAEA / SpaceView)
 // ---------------------------------------------------------------------------
+
+/// Geostationary scanning gimbal sweep axis (`CF-1.8` `sweep_angle_axis`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceViewSweep {
+    /// Outer gimbal along X (E/W), inner along Y (N/S) — GOES-R ABI convention.
+    X,
+    /// Outer gimbal along Y (N/S), inner along X (E/W) — Meteosat SEVIRI / Himawari AHI / CGMS convention.
+    Y,
+}
 
 /// Specification for regional meteorological projection grids supported by FULLPOS.
 #[derive(Debug, Clone, PartialEq)]
@@ -346,6 +355,34 @@ pub enum ProjectionSpec {
         dlon_deg: f64,
         nx: usize,
         ny: usize,
+    },
+    /// Spherical or ellipsoidal Lambert Azimuthal Equal-Area projection (GRIB2 GDT 3.140 / Snyder 1987).
+    Laea {
+        lat0_deg: f64,
+        lon0_deg: f64,
+        nx: usize,
+        ny: usize,
+        dx: f64,
+        dy: f64,
+        x0: f64,
+        y0: f64,
+        semi_major_axis: f64,
+        semi_minor_axis: f64,
+    },
+    /// Geostationary Satellite View projection (WMO GRIB2 GDT 3.90 / CGMS / CF-1.8 `geostationary`).
+    SpaceView {
+        sat_lon_deg: f64,
+        sat_lat_deg: f64,
+        altitude: f64,
+        sweep_axis: SpaceViewSweep,
+        nx: usize,
+        ny: usize,
+        dx: f64,
+        dy: f64,
+        x0: f64,
+        y0: f64,
+        semi_major_axis: f64,
+        semi_minor_axis: f64,
     },
 }
 
@@ -415,6 +452,159 @@ enum PreparedProjection {
         nx: usize,
         ny: usize,
     },
+    Laea {
+        lon0_rad: f64,
+        a: f64,
+        e2: f64,
+        e: f64,
+        qp: f64,
+        rq: f64,
+        sin_b1: f64,
+        cos_b1: f64,
+        d_param: f64,
+        polar_hemi: i8,
+        nx: usize,
+        ny: usize,
+        dx: f64,
+        dy: f64,
+        x0: f64,
+        y0: f64,
+    },
+    SpaceView {
+        a: f64,
+        e2: f64,
+        gamma: f64,
+        altitude: f64,
+        sat_pos: [f64; 3],
+        u_sub: [f64; 3],
+        e_east: [f64; 3],
+        e_north: [f64; 3],
+        sweep_axis: SpaceViewSweep,
+        nx: usize,
+        ny: usize,
+        dx: f64,
+        dy: f64,
+        x0: f64,
+        y0: f64,
+    },
+}
+
+#[inline]
+fn atanh_over_e(e: f64, s: f64) -> f64 {
+    let es = e * s;
+    if es.abs() < 1.0e-4 {
+        let es2 = es * es;
+        s * (1.0 + es2 * (1.0 / 3.0 + es2 * (1.0 / 5.0 + es2 / 7.0)))
+    } else {
+        es.atanh() / e
+    }
+}
+
+#[inline]
+fn authalic_q(phi: f64, e: f64, e2: f64) -> f64 {
+    let s = phi.sin();
+    if e2 < 1.0e-15 {
+        return 2.0 * s;
+    }
+    let one_m_e2 = 1.0 - e2;
+    let denom = 1.0 - e2 * s * s;
+    one_m_e2 * (s / denom + atanh_over_e(e, s))
+}
+
+#[inline]
+fn polar_delta_q(colat: f64, e: f64, e2: f64) -> f64 {
+    let (c, u) = colat.sin_cos();
+    let one_m_u = (c * c) / (1.0 + u);
+    let one_m_e2u = 1.0 - e2 * u;
+    one_m_u * (1.0 + e2 * u) / (1.0 - e2 * u * u)
+        + (1.0 - e2) * atanh_over_e(e, one_m_u / one_m_e2u)
+}
+
+#[inline]
+fn polar_phi_from_delta_q(dq: f64, h: f64, qp: f64, e: f64, e2: f64) -> f64 {
+    if dq <= 0.0 {
+        return h * FRAC_PI_2;
+    }
+    if e2 < 1.0e-15 {
+        let s = (1.0 - dq).clamp(-1.0, 1.0);
+        if dq < 0.5 {
+            let colat = 2.0 * (0.5 * dq).clamp(0.0, 1.0).sqrt().asin();
+            return h * (FRAC_PI_2 - colat);
+        }
+        return h * s.asin();
+    }
+    if dq >= 0.5 * qp {
+        return geodetic_phi_from_q((h * (qp - dq)).clamp(-qp, qp), qp, e, e2);
+    }
+    let mut colat = 2.0 * (0.5 * dq / qp).clamp(0.0, 1.0).sqrt().asin();
+    for _ in 0..7 {
+        let (c, u) = colat.sin_cos();
+        if c < 1.0e-15 {
+            break;
+        }
+        let dq_val = polar_delta_q(colat, e, e2);
+        let one_m_e2u2 = 1.0 - e2 * u * u;
+        let dcolat = (dq - dq_val) * (one_m_e2u2 * one_m_e2u2) / (2.0 * (1.0 - e2) * c);
+        colat = (colat + dcolat).clamp(0.0, FRAC_PI_2);
+        if dcolat.abs() < 1.0e-15 {
+            break;
+        }
+    }
+    h * (FRAC_PI_2 - colat)
+}
+
+#[inline]
+fn geodetic_phi_from_q(q_target: f64, qp: f64, e: f64, e2: f64) -> f64 {
+    if e2 < 1.0e-15 {
+        return (0.5 * q_target).clamp(-1.0, 1.0).asin();
+    }
+    let ratio = q_target / qp;
+    if ratio.abs() >= 1.0 - 1.0e-15 {
+        return ratio.signum() * FRAC_PI_2;
+    }
+    let beta = ratio.asin();
+    let g_target = q_target / (1.0 - e2);
+    let mut phi = beta;
+    for _ in 0..6 {
+        let (s, c) = phi.sin_cos();
+        if c.abs() < 1.0e-14 {
+            break;
+        }
+        let one_m_e2s2 = 1.0 - e2 * s * s;
+        let g_val = s / one_m_e2s2 + atanh_over_e(e, s);
+        let dphi = 0.5 * one_m_e2s2 * one_m_e2s2 / c * (g_target - g_val);
+        phi = (phi + dphi).clamp(-FRAC_PI_2, FRAC_PI_2);
+        if dphi.abs() < 1.0e-15 {
+            break;
+        }
+    }
+    phi
+}
+
+#[inline]
+fn polar_decomp_cos_sin(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    let cc = a + d;
+    let ss = b - c;
+    let norm = cc.hypot(ss);
+    if norm < 1.0e-15 || !norm.is_finite() {
+        (1.0, 0.0)
+    } else {
+        (cc / norm, ss / norm)
+    }
+}
+
+#[inline]
+fn singular_values_2x2(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    let s1 = a * a + b * b + c * c + d * d;
+    let two_det = 2.0 * (a * d - b * c).abs();
+    let sum_sig = (s1 + two_det).max(0.0).sqrt();
+    let diff_sig = (s1 - two_det).max(0.0).sqrt();
+    (0.5 * (sum_sig - diff_sig), 0.5 * (sum_sig + diff_sig))
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn matmul3(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
@@ -652,7 +842,222 @@ impl ProjectionSpec {
                     ny,
                 })
             }
+            Self::Laea {
+                lat0_deg,
+                lon0_deg,
+                nx,
+                ny,
+                dx,
+                dy,
+                x0,
+                y0,
+                semi_major_axis,
+                semi_minor_axis,
+            } => {
+                if nx == 0 || ny == 0 {
+                    return Err(FullposError::InvalidGrid(
+                        "projection grid nx and ny must be positive".to_string(),
+                    ));
+                }
+                if !semi_major_axis.is_finite()
+                    || !semi_minor_axis.is_finite()
+                    || semi_major_axis <= 0.0
+                    || semi_minor_axis <= 0.0
+                    || semi_minor_axis > semi_major_axis * (1.0 + 1.0e-12)
+                {
+                    return Err(FullposError::InvalidArgument(
+                        "LAEA semi_major_axis and semi_minor_axis must be positive with semi_minor_axis <= semi_major_axis"
+                            .to_string(),
+                    ));
+                }
+                if !(-90.0..=90.0).contains(&lat0_deg) || !lon0_deg.is_finite() {
+                    return Err(FullposError::InvalidArgument(
+                        "LAEA lat0_deg must lie in [-90, 90] and lon0_deg must be finite"
+                            .to_string(),
+                    ));
+                }
+                let a = semi_major_axis;
+                let b = semi_minor_axis.min(a);
+                let e2 = (1.0 - (b / a) * (b / a)).max(0.0);
+                let e = e2.sqrt();
+                let phi1 = lat0_deg * DEG2RAD;
+                let lon0_rad = lon0_deg * DEG2RAD;
+                let qp = if e2 < 1.0e-15 {
+                    2.0
+                } else {
+                    authalic_q(FRAC_PI_2, e, e2)
+                };
+                let rq = if e2 < 1.0e-15 {
+                    a
+                } else {
+                    a * (0.5 * qp).sqrt()
+                };
+                let polar_hemi = if (lat0_deg - 90.0).abs() <= 1.0e-11 {
+                    1_i8
+                } else if (lat0_deg + 90.0).abs() <= 1.0e-11 {
+                    -1_i8
+                } else {
+                    0_i8
+                };
+                let (sin_b1, cos_b1, d_param) = if polar_hemi != 0 {
+                    let h = polar_hemi as f64;
+                    (h, 0.0, 1.0)
+                } else if e2 < 1.0e-15 {
+                    let (s1, c1) = phi1.sin_cos();
+                    (s1, c1, 1.0)
+                } else {
+                    let q1 = authalic_q(phi1, e, e2);
+                    let b1 = (q1 / qp).clamp(-1.0, 1.0).asin();
+                    let (sb1, cb1) = b1.sin_cos();
+                    let (sp1, cp1) = phi1.sin_cos();
+                    let m1 = cp1 / (1.0 - e2 * sp1 * sp1).sqrt();
+                    let d_val = if cb1.abs() > 1.0e-14 {
+                        a * m1 / (rq * cb1)
+                    } else {
+                        1.0
+                    };
+                    (sb1, cb1, d_val)
+                };
+                Ok(PreparedProjection::Laea {
+                    lon0_rad,
+                    a,
+                    e2,
+                    e,
+                    qp,
+                    rq,
+                    sin_b1,
+                    cos_b1,
+                    d_param,
+                    polar_hemi,
+                    nx,
+                    ny,
+                    dx,
+                    dy,
+                    x0,
+                    y0,
+                })
+            }
+            Self::SpaceView {
+                sat_lon_deg,
+                sat_lat_deg,
+                altitude,
+                sweep_axis,
+                nx,
+                ny,
+                dx,
+                dy,
+                x0,
+                y0,
+                semi_major_axis,
+                semi_minor_axis,
+            } => {
+                if nx == 0 || ny == 0 {
+                    return Err(FullposError::InvalidGrid(
+                        "projection grid nx and ny must be positive".to_string(),
+                    ));
+                }
+                if !altitude.is_finite() || altitude <= 0.0 {
+                    return Err(FullposError::InvalidArgument(
+                        "SpaceView altitude must be positive and finite".to_string(),
+                    ));
+                }
+                if !(-90.0..=90.0).contains(&sat_lat_deg) || !sat_lon_deg.is_finite() {
+                    return Err(FullposError::InvalidArgument(
+                        "SpaceView sat_lat_deg must lie in [-90, 90] and sat_lon_deg must be finite"
+                            .to_string(),
+                    ));
+                }
+                if !semi_major_axis.is_finite()
+                    || !semi_minor_axis.is_finite()
+                    || semi_major_axis <= 0.0
+                    || semi_minor_axis <= 0.0
+                    || semi_minor_axis > semi_major_axis * (1.0 + 1.0e-12)
+                {
+                    return Err(FullposError::InvalidArgument(
+                        "SpaceView semi_major_axis and semi_minor_axis must be positive with semi_minor_axis <= semi_major_axis"
+                            .to_string(),
+                    ));
+                }
+                let a = semi_major_axis;
+                let b = semi_minor_axis.min(a);
+                let e2 = (1.0 - (b / a) * (b / a)).max(0.0);
+                let gamma = (a / b) * (a / b);
+                let phi0 = sat_lat_deg * DEG2RAD;
+                let lam0 = sat_lon_deg * DEG2RAD;
+                let (sp0, cp0) = phi0.sin_cos();
+                let (sl0, cl0) = lam0.sin_cos();
+                let u_sub = [cp0 * cl0, cp0 * sl0, sp0];
+                let e_east = [-sl0, cl0, 0.0];
+                let e_north = [-sp0 * cl0, -sp0 * sl0, cp0];
+                let nu0 = a / (1.0 - e2 * sp0 * sp0).sqrt();
+                let sat_pos = [
+                    (nu0 + altitude) * cp0 * cl0,
+                    (nu0 + altitude) * cp0 * sl0,
+                    (nu0 * (1.0 - e2) + altitude) * sp0,
+                ];
+                Ok(PreparedProjection::SpaceView {
+                    a,
+                    e2,
+                    gamma,
+                    altitude,
+                    sat_pos,
+                    u_sub,
+                    e_east,
+                    e_north,
+                    sweep_axis,
+                    nx,
+                    ny,
+                    dx,
+                    dy,
+                    x0,
+                    y0,
+                })
+            }
         }
+    }
+
+    /// Evaluate the full 2D `(ny, nx)` principal map scale factors `(h, k)` for this projection grid.
+    ///
+    /// For equal-area `Laea`, `h * k == 1.0` everywhere on the valid domain.
+    /// For conformal projections, `h == k == map_factor`.
+    pub fn grid_scale_factors(&self) -> Result<(Vec<f64>, Vec<f64>)> {
+        let prep = self.prepare()?;
+        let (ny, nx) = prep.dims();
+        let total = ny * nx;
+        let mut h_vec = vec![1.0_f64; total];
+        let mut k_vec = vec![1.0_f64; total];
+
+        if should_parallelize(total) {
+            const CHUNK: usize = 4_096;
+            h_vec
+                .par_chunks_mut(CHUNK)
+                .zip(k_vec.par_chunks_mut(CHUNK))
+                .enumerate()
+                .for_each(|(ch, (h_chunk, k_chunk))| {
+                    let base = ch * CHUNK;
+                    for (off, (h_slot, k_slot)) in
+                        h_chunk.iter_mut().zip(k_chunk.iter_mut()).enumerate()
+                    {
+                        let idx = base + off;
+                        let iy = idx / nx;
+                        let ix = idx % nx;
+                        let (x, y) = prep.grid_xy(ix, iy);
+                        let (h, k) = prep.scale_factors_at_xy(x, y);
+                        *h_slot = h;
+                        *k_slot = k;
+                    }
+                });
+        } else {
+            for idx in 0..total {
+                let iy = idx / nx;
+                let ix = idx % nx;
+                let (x, y) = prep.grid_xy(ix, iy);
+                let (h, k) = prep.scale_factors_at_xy(x, y);
+                h_vec[idx] = h;
+                k_vec[idx] = k;
+            }
+        }
+        Ok((h_vec, k_vec))
     }
 
     /// Evaluate the full 2D `(ny, nx)` geographic coordinates, rotation cosines `(cos_alpha, sin_alpha)`,
@@ -737,22 +1142,18 @@ impl ProjectionSpec {
         let mut ys = vec![0.0_f64; n];
 
         if should_parallelize(n) {
-            let px = xs.as_mut_ptr() as usize;
-            let py = ys.as_mut_ptr() as usize;
             const CHUNK: usize = 4_096;
-            let nchunks = n.div_ceil(CHUNK);
-            (0..nchunks).into_par_iter().for_each(|ch| {
-                let start = ch * CHUNK;
-                let end = (start + CHUNK).min(n);
-                for i in start..end {
-                    let (x, y) = prep.forward_point(lats_deg[i], lons_deg[i]);
-                    // SAFETY: Chunks `[start..end)` are pairwise disjoint.
-                    unsafe {
-                        *(px as *mut f64).add(i) = x;
-                        *(py as *mut f64).add(i) = y;
+            xs.par_chunks_mut(CHUNK)
+                .zip(ys.par_chunks_mut(CHUNK))
+                .zip(lats_deg.par_chunks(CHUNK))
+                .zip(lons_deg.par_chunks(CHUNK))
+                .for_each(|(((x_chunk, y_chunk), lat_chunk), lon_chunk)| {
+                    for i in 0..x_chunk.len() {
+                        let (x, y) = prep.forward_point(lat_chunk[i], lon_chunk[i]);
+                        x_chunk[i] = x;
+                        y_chunk[i] = y;
                     }
-                }
-            });
+                });
         } else {
             for i in 0..n {
                 let (x, y) = prep.forward_point(lats_deg[i], lons_deg[i]);
@@ -775,10 +1176,26 @@ impl ProjectionSpec {
         let prep = self.prepare()?;
         let mut lats = vec![0.0_f64; n];
         let mut lons = vec![0.0_f64; n];
-        for i in 0..n {
-            let (lat, lon, _, _, _) = prep.inverse_with_rotation(xs[i], ys[i]);
-            lats[i] = lat;
-            lons[i] = lon;
+        if should_parallelize(n) {
+            const CHUNK: usize = 4_096;
+            lats.par_chunks_mut(CHUNK)
+                .zip(lons.par_chunks_mut(CHUNK))
+                .zip(xs.par_chunks(CHUNK))
+                .zip(ys.par_chunks(CHUNK))
+                .for_each(|(((lat_chunk, lon_chunk), x_chunk), y_chunk)| {
+                    for i in 0..lat_chunk.len() {
+                        let (lat, lon, _, _, _) =
+                            prep.inverse_with_rotation(x_chunk[i], y_chunk[i]);
+                        lat_chunk[i] = lat;
+                        lon_chunk[i] = lon;
+                    }
+                });
+        } else {
+            for i in 0..n {
+                let (lat, lon, _, _, _) = prep.inverse_with_rotation(xs[i], ys[i]);
+                lats[i] = lat;
+                lons[i] = lon;
+            }
         }
         Ok((lats, lons))
     }
@@ -791,7 +1208,9 @@ impl PreparedProjection {
             Self::Lambert { ny, nx, .. }
             | Self::Mercator { ny, nx, .. }
             | Self::Polar { ny, nx, .. }
-            | Self::Rotated { ny, nx, .. } => (ny, nx),
+            | Self::Rotated { ny, nx, .. }
+            | Self::Laea { ny, nx, .. }
+            | Self::SpaceView { ny, nx, .. } => (ny, nx),
         }
     }
 
@@ -800,7 +1219,11 @@ impl PreparedProjection {
         match *self {
             Self::Lambert { x0, y0, dx, dy, .. }
             | Self::Mercator { x0, y0, dx, dy, .. }
-            | Self::Polar { x0, y0, dx, dy, .. } => (x0 + (ix as f64) * dx, y0 + (iy as f64) * dy),
+            | Self::Polar { x0, y0, dx, dy, .. }
+            | Self::Laea { x0, y0, dx, dy, .. }
+            | Self::SpaceView { x0, y0, dx, dy, .. } => {
+                (x0 + (ix as f64) * dx, y0 + (iy as f64) * dy)
+            }
             Self::Rotated {
                 rlon_start_deg,
                 rlat_start_deg,
@@ -812,6 +1235,154 @@ impl PreparedProjection {
                 rlat_start_deg + (iy as f64) * dlat_deg,
             ),
         }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn laea_jacobian_and_rot(
+        phi: f64,
+        dlam: f64,
+        a: f64,
+        e2: f64,
+        e: f64,
+        qp: f64,
+        rq: f64,
+        sin_b1: f64,
+        cos_b1: f64,
+        d_param: f64,
+    ) -> (f64, f64, f64, f64) {
+        let (beta, zeta) = if e2 < 1.0e-15 {
+            (phi, 1.0)
+        } else {
+            let q = authalic_q(phi, e, e2);
+            let b = (q / qp).clamp(-1.0, 1.0).asin();
+            let (sp, cp) = phi.sin_cos();
+            let z = if cp < 1.0e-7 {
+                1.0
+            } else {
+                let m = cp / (1.0 - e2 * sp * sp).sqrt();
+                (rq * b.cos()) / (a * m)
+            };
+            (b, z)
+        };
+        let (s, c) = beta.sin_cos();
+        let (sl, cl) = dlam.sin_cos();
+        let g = 1.0 + sin_b1 * s + cos_b1 * c * cl;
+        if g <= 1.0e-15 {
+            return (1.0, 0.0, f64::NAN, f64::NAN);
+        }
+        let kp = (2.0 / g).sqrt();
+        let inv_2g = 0.5 / g;
+
+        let a_s = kp * cl + kp * inv_2g * cos_b1 * c * sl * sl;
+        let c_s = kp * sin_b1 * sl + kp * inv_2g * cos_b1 * sl * (cos_b1 * s - sin_b1 * c * cl);
+        let dg_db = sin_b1 * c - cos_b1 * s * cl;
+        let b_s = -kp * s * sl - kp * inv_2g * dg_db * c * sl;
+        let d_s = kp * (cos_b1 * c + sin_b1 * s * cl)
+            - kp * inv_2g * dg_db * (cos_b1 * s - sin_b1 * c * cl);
+
+        let j00 = d_param * zeta * a_s;
+        let j01 = (d_param / zeta) * b_s;
+        let j10 = (zeta / d_param) * c_s;
+        let j11 = d_s / (d_param * zeta);
+
+        let (ca, sa) = polar_decomp_cos_sin(j00, j01, j10, j11);
+        let (h, k) = singular_values_2x2(j00, j01, j10, j11);
+        (ca, sa, h, k)
+    }
+
+    #[inline]
+    fn scale_factors_at_xy(&self, x: f64, y: f64) -> (f64, f64) {
+        match *self {
+            Self::Laea {
+                lon0_rad,
+                a,
+                e2,
+                e,
+                qp,
+                rq,
+                sin_b1,
+                cos_b1,
+                d_param,
+                polar_hemi,
+                ..
+            } => {
+                let (phi, dlam, valid) = Self::laea_inverse_rad(
+                    x, y, a, e2, e, qp, rq, sin_b1, cos_b1, d_param, polar_hemi,
+                );
+                if !valid {
+                    return (f64::NAN, f64::NAN);
+                }
+                let _ = lon0_rad;
+                let (_, _, h, k) = Self::laea_jacobian_and_rot(
+                    phi, dlam, a, e2, e, qp, rq, sin_b1, cos_b1, d_param,
+                );
+                (h, k)
+            }
+            _ => {
+                let (_, _, _, _, mf) = self.inverse_with_rotation(x, y);
+                (mf, mf)
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn laea_inverse_rad(
+        x: f64,
+        y: f64,
+        a: f64,
+        e2: f64,
+        e: f64,
+        qp: f64,
+        rq: f64,
+        sin_b1: f64,
+        cos_b1: f64,
+        d_param: f64,
+        polar_hemi: i8,
+    ) -> (f64, f64, bool) {
+        if !x.is_finite() || !y.is_finite() {
+            return (f64::NAN, f64::NAN, false);
+        }
+        if polar_hemi != 0 {
+            let h = polar_hemi as f64;
+            let rho = x.hypot(y);
+            if rho < 1.0e-12 * a {
+                return (h * FRAC_PI_2, 0.0, true);
+            }
+            let max_rho = a * (2.0 * qp).sqrt();
+            if rho > max_rho * (1.0 + 1.0e-11) {
+                return (f64::NAN, f64::NAN, false);
+            }
+            let ratio_a = (rho / a).min((2.0 * qp).sqrt());
+            let dq = ratio_a * ratio_a;
+            let phi = polar_phi_from_delta_q(dq, h, qp, e, e2);
+            let dlam = x.atan2(-h * y);
+            return (phi, dlam, true);
+        }
+        let xd = x / d_param;
+        let dy = d_param * y;
+        let rho = xd.hypot(dy);
+        if rho < 1.0e-12 * a {
+            let phi = if e2 < 1.0e-15 {
+                sin_b1.clamp(-1.0, 1.0).asin()
+            } else {
+                geodetic_phi_from_q(qp * sin_b1, qp, e, e2)
+            };
+            return (phi, 0.0, true);
+        }
+        let two_rq = 2.0 * rq;
+        if rho > two_rq * (1.0 + 1.0e-11) {
+            return (f64::NAN, f64::NAN, false);
+        }
+        let ce = 2.0 * (rho / two_rq).min(1.0).asin();
+        let (sc, cc) = ce.sin_cos();
+        let sin_b = (cc * sin_b1 + dy * sc * cos_b1 / rho).clamp(-1.0, 1.0);
+        let q = qp * sin_b;
+        let phi = geodetic_phi_from_q(q, qp, e, e2);
+        let dlam =
+            (x * sc).atan2(d_param * rho * cos_b1 * cc - d_param * d_param * y * sin_b1 * sc);
+        (phi, dlam, true)
     }
 
     #[inline]
@@ -868,6 +1439,100 @@ impl PreparedProjection {
                 let rlat_deg = rr[2].clamp(-1.0, 1.0).asin() * RAD2DEG;
                 let rlon_deg = rr[1].atan2(rr[0]) * RAD2DEG;
                 (rlon_deg, rlat_deg)
+            }
+            Self::Laea {
+                lon0_rad,
+                a,
+                e2,
+                e,
+                qp,
+                rq,
+                sin_b1,
+                cos_b1,
+                d_param,
+                polar_hemi,
+                ..
+            } => {
+                if !lat_deg.is_finite() || !lon_deg.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let dlam = wrap_lon_rad_pm_pi(lam - lon0_rad);
+                let (sd, cd) = dlam.sin_cos();
+                if polar_hemi != 0 {
+                    let h = polar_hemi as f64;
+                    let arg = if h * phi >= 0.0 {
+                        let colat = (FRAC_PI_2 - h * phi).max(0.0);
+                        if e2 < 1.0e-15 {
+                            2.0 * (0.5 * colat).sin().powi(2)
+                        } else {
+                            polar_delta_q(colat, e, e2)
+                        }
+                    } else {
+                        let q = authalic_q(phi, e, e2);
+                        (qp - h * q).max(0.0)
+                    };
+                    let rho = a * arg.sqrt();
+                    return (rho * sd, -h * rho * cd);
+                }
+                let q = authalic_q(phi, e, e2);
+                let sin_b = if e2 < 1.0e-15 {
+                    phi.sin()
+                } else {
+                    (q / qp).clamp(-1.0, 1.0)
+                };
+                let cos_b = (1.0 - sin_b * sin_b).max(0.0).sqrt();
+                let denom = 1.0 + sin_b1 * sin_b + cos_b1 * cos_b * cd;
+                if denom <= 1.0e-15 {
+                    return (2.0 * rq * d_param, 0.0);
+                }
+                let b_scale = rq * (2.0 / denom).sqrt();
+                let x = b_scale * d_param * cos_b * sd;
+                let y = (b_scale / d_param) * (cos_b1 * sin_b - sin_b1 * cos_b * cd);
+                (x, y)
+            }
+            Self::SpaceView {
+                a,
+                e2,
+                sat_pos,
+                u_sub,
+                e_east,
+                e_north,
+                sweep_axis,
+                ..
+            } => {
+                if !lat_deg.is_finite() || !lon_deg.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
+                let (sp, cp) = phi.sin_cos();
+                let (sl, cl) = lam.sin_cos();
+                let nu = a / (1.0 - e2 * sp * sp).sqrt();
+                let px = nu * cp * cl;
+                let py = nu * cp * sl;
+                let pz = nu * (1.0 - e2) * sp;
+                let n_vec = [cp * cl, cp * sl, sp];
+                let to_sat = [sat_pos[0] - px, sat_pos[1] - py, sat_pos[2] - pz];
+                if dot3(n_vec, to_sat) < -1.0e-12 * a {
+                    return (f64::NAN, f64::NAN);
+                }
+                let s_vec = [-to_sat[0], -to_sat[1], -to_sat[2]];
+                let s1 = -dot3(s_vec, u_sub);
+                let s2 = dot3(s_vec, e_east);
+                let s3 = dot3(s_vec, e_north);
+                if s1 <= 0.0 {
+                    return (f64::NAN, f64::NAN);
+                }
+                match sweep_axis {
+                    SpaceViewSweep::Y => {
+                        let x = s2.atan2(s1);
+                        let y = s3.atan2(s1.hypot(s2));
+                        (x, y)
+                    }
+                    SpaceViewSweep::X => {
+                        let x = s2.atan2(s1.hypot(s3));
+                        let y = s3.atan2(s1);
+                        (x, y)
+                    }
+                }
             }
         }
     }
@@ -986,6 +1651,146 @@ impl PreparedProjection {
                     sa,
                     1.0,
                 )
+            }
+            Self::Laea {
+                lon0_rad,
+                a,
+                e2,
+                e,
+                qp,
+                rq,
+                sin_b1,
+                cos_b1,
+                d_param,
+                polar_hemi,
+                ..
+            } => {
+                let (phi, dlam, valid) = Self::laea_inverse_rad(
+                    x, y, a, e2, e, qp, rq, sin_b1, cos_b1, d_param, polar_hemi,
+                );
+                if !valid {
+                    return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+                }
+                let lam = lon0_rad + dlam;
+                let (ca, sa, _h, _k) = Self::laea_jacobian_and_rot(
+                    phi, dlam, a, e2, e, qp, rq, sin_b1, cos_b1, d_param,
+                );
+                (
+                    phi * RAD2DEG,
+                    wrap_lon_deg_0_360(lam * RAD2DEG),
+                    ca,
+                    sa,
+                    1.0,
+                )
+            }
+            Self::SpaceView {
+                a,
+                gamma,
+                altitude,
+                sat_pos,
+                u_sub,
+                e_east,
+                e_north,
+                sweep_axis,
+                ..
+            } => {
+                if !x.is_finite() || !y.is_finite() || x.abs() >= FRAC_PI_2 || y.abs() >= FRAC_PI_2
+                {
+                    return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+                }
+                let (sx, cx) = x.sin_cos();
+                let (sy, cy) = y.sin_cos();
+                let (d1, d2, d3, dd1_dx, dd2_dx, dd3_dx, dd1_dy, dd2_dy, dd3_dy) = match sweep_axis
+                {
+                    SpaceViewSweep::Y => (
+                        cy * cx,
+                        cy * sx,
+                        sy,
+                        -cy * sx,
+                        cy * cx,
+                        0.0,
+                        -sy * cx,
+                        -sy * sx,
+                        cy,
+                    ),
+                    SpaceViewSweep::X => (
+                        cx * cy,
+                        sx,
+                        cx * sy,
+                        -sx * cy,
+                        cx,
+                        -sx * sy,
+                        -cx * sy,
+                        0.0,
+                        cx * cy,
+                    ),
+                };
+                let to_ecef = |c1: f64, c2: f64, c3: f64| -> [f64; 3] {
+                    [
+                        -c1 * u_sub[0] + c2 * e_east[0] + c3 * e_north[0],
+                        -c1 * u_sub[1] + c2 * e_east[1] + c3 * e_north[1],
+                        -c1 * u_sub[2] + c2 * e_east[2] + c3 * e_north[2],
+                    ]
+                };
+                let d = to_ecef(d1, d2, d3);
+                let dd_dx = to_ecef(dd1_dx, dd2_dx, dd3_dx);
+                let dd_dy = to_ecef(dd1_dy, dd2_dy, dd3_dy);
+
+                let a_q = d[0] * d[0] + d[1] * d[1] + gamma * d[2] * d[2];
+                let b_h = sat_pos[0] * d[0] + sat_pos[1] * d[1] + gamma * sat_pos[2] * d[2];
+                let c_q = sat_pos[0] * sat_pos[0]
+                    + sat_pos[1] * sat_pos[1]
+                    + gamma * sat_pos[2] * sat_pos[2]
+                    - a * a;
+                let disc = b_h * b_h - a_q * c_q;
+                if disc < 0.0 || b_h >= 0.0 {
+                    return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+                }
+                let sqrt_disc = disc.sqrt();
+                let t = c_q / (-b_h + sqrt_disc);
+                let px = sat_pos[0] + t * d[0];
+                let py = sat_pos[1] + t * d[1];
+                let pz = sat_pos[2] + t * d[2];
+                let rho = px.hypot(py);
+                let phi = (gamma * pz).atan2(rho);
+                let lam = py.atan2(px);
+
+                let g_vec = [px, py, gamma * pz];
+                let g_ddx = dot3(g_vec, dd_dx);
+                let g_ddy = dot3(g_vec, dd_dy);
+                let wx = [
+                    sqrt_disc * dd_dx[0] + g_ddx * d[0],
+                    sqrt_disc * dd_dx[1] + g_ddx * d[1],
+                    sqrt_disc * dd_dx[2] + g_ddx * d[2],
+                ];
+                let wy = [
+                    sqrt_disc * dd_dy[0] + g_ddy * d[0],
+                    sqrt_disc * dd_dy[1] + g_ddy * d[1],
+                    sqrt_disc * dd_dy[2] + g_ddy * d[2],
+                ];
+
+                let (sp, cp) = phi.sin_cos();
+                let (sl, cl) = lam.sin_cos();
+                let (ca, sa, mf) = if cp < 1.0e-12 {
+                    (1.0, 0.0, 1.0)
+                } else {
+                    let e_lon = [-sl, cl, 0.0];
+                    let e_lat = [-sp * cl, -sp * sl, cp];
+                    let m00 = dot3(wx, e_lon);
+                    let m01 = dot3(wy, e_lon);
+                    let m10 = dot3(wx, e_lat);
+                    let m11 = dot3(wy, e_lat);
+                    let (ca_val, sa_val) = polar_decomp_cos_sin(m00, m10, m01, m11);
+                    let det_m = (m00 * m11 - m01 * m10).abs();
+                    let mf_val = if sqrt_disc > 1.0e-12 && det_m > 1.0e-24 {
+                        altitude / ((t / sqrt_disc) * det_m.sqrt())
+                    } else {
+                        0.0
+                    };
+                    (ca_val, sa_val, mf_val)
+                };
+
+                (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG), ca, sa, mf)
             }
         }
     }

@@ -56,7 +56,7 @@ use fullpos_horizontal::{
     Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, KnnPick,
     LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode, MonotonicMode,
     OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SlopeLimiter,
-    SourceRowGrid, VoronoiConfig, VoronoiStat, DEFAULT_CLIMATE_FILTER_DELTA_M,
+    SourceRowGrid, SpaceViewSweep, VoronoiConfig, VoronoiStat, DEFAULT_CLIMATE_FILTER_DELTA_M,
     DEFAULT_LSM_WEIGHT_ADJUSTMENT, DEFAULT_MAX_CACHED_FE_PLANS,
 };
 use numpy::ndarray::{Array2, ArrayD, IxDyn, ShapeBuilder};
@@ -1845,8 +1845,14 @@ fn build_projection_spec(
     dlat: f64,
     dlon: f64,
     earth_radius: f64,
+    altitude: f64,
+    sweep_axis: &str,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
 ) -> PyResult<ProjectionSpec> {
     let lower = projection.trim().to_ascii_lowercase().replace('-', "_");
+    let eff_a = semi_major_axis.unwrap_or(earth_radius);
+    let eff_b = semi_minor_axis.unwrap_or(eff_a);
     match lower.as_str() {
         "lambert" | "lambert_conformal" | "lcc" => {
             let l1 = lat1.unwrap_or(lat0);
@@ -1902,8 +1908,45 @@ fn build_projection_spec(
             nx,
             ny,
         }),
+        "laea" | "lambert_azimuthal_equal_area" => Ok(ProjectionSpec::Laea {
+            lat0_deg: lat0,
+            lon0_deg: lon0,
+            nx,
+            ny,
+            dx,
+            dy,
+            x0,
+            y0,
+            semi_major_axis: eff_a,
+            semi_minor_axis: eff_b,
+        }),
+        "space_view" | "geostationary" | "geos" => {
+            let sweep = match sweep_axis.trim().to_ascii_lowercase().as_str() {
+                "x" => SpaceViewSweep::X,
+                "y" => SpaceViewSweep::Y,
+                _ => {
+                    return Err(PyValueError::new_err(format!(
+                        "unsupported sweep_axis '{sweep_axis}' (expected 'x' or 'y')"
+                    )));
+                }
+            };
+            Ok(ProjectionSpec::SpaceView {
+                sat_lon_deg: lon0,
+                sat_lat_deg: lat0,
+                altitude,
+                sweep_axis: sweep,
+                nx,
+                ny,
+                dx,
+                dy,
+                x0,
+                y0,
+                semi_major_axis: eff_a,
+                semi_minor_axis: eff_b,
+            })
+        }
         _ => Err(PyValueError::new_err(format!(
-            "unsupported projection '{projection}' (expected 'lambert_conformal', 'mercator', 'polar_stereographic', or 'rotated_latlon')"
+            "unsupported projection '{projection}' (expected 'lambert_conformal', 'mercator', 'polar_stereographic', 'rotated_latlon', 'laea', or 'space_view')"
         ))),
     }
 }
@@ -2494,7 +2537,11 @@ fn rotate_tensor_field<'py>(
     rlon_start=0.0,
     dlat=0.0,
     dlon=0.0,
-    earth_radius=RA
+    earth_radius=RA,
+    altitude=35_785_831.0,
+    sweep_axis="y",
+    semi_major_axis=None,
+    semi_minor_axis=None
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn projected_grid_latlon_and_rotation<'py>(
@@ -2520,6 +2567,10 @@ fn projected_grid_latlon_and_rotation<'py>(
     dlat: f64,
     dlon: f64,
     earth_radius: f64,
+    altitude: f64,
+    sweep_axis: &str,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -2549,6 +2600,10 @@ fn projected_grid_latlon_and_rotation<'py>(
         dlat,
         dlon,
         earth_radius,
+        altitude,
+        sweep_axis,
+        semi_major_axis,
+        semi_minor_axis,
     )?;
     let geom = py
         .detach(move || spec.grid_latlon_and_rotation())
@@ -2587,7 +2642,11 @@ fn projected_grid_latlon_and_rotation<'py>(
     rlon_start=0.0,
     dlat=0.0,
     dlon=0.0,
-    earth_radius=RA
+    earth_radius=RA,
+    altitude=35_785_831.0,
+    sweep_axis="y",
+    semi_major_axis=None,
+    semi_minor_axis=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn projected_grid_forward<'py>(
@@ -2615,6 +2674,10 @@ fn projected_grid_forward<'py>(
     dlat: f64,
     dlon: f64,
     earth_radius: f64,
+    altitude: f64,
+    sweep_axis: &str,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let spec = build_projection_spec(
         projection,
@@ -2638,6 +2701,10 @@ fn projected_grid_forward<'py>(
         dlat,
         dlon,
         earth_radius,
+        altitude,
+        sweep_axis,
+        semi_major_axis,
+        semi_minor_axis,
     )?;
     let lat_b = borrow_nd_c::<f64>(py, lats_deg, "float64")?;
     let lon_b = borrow_nd_c::<f64>(py, lons_deg, "float64")?;
@@ -2650,6 +2717,203 @@ fn projected_grid_forward<'py>(
     Ok((
         into_c_pyarray_nd(py, xs, &shape)?,
         into_c_pyarray_nd(py, ys, &shape)?,
+    ))
+}
+
+/// Inverse map regional projection coordinates `(x, y)` to geographic `(lats_deg, lons_deg)`.
+#[pyfunction]
+#[pyo3(signature = (
+    projection,
+    xs,
+    ys,
+    nx=1,
+    ny=1,
+    dx=0.0,
+    dy=0.0,
+    x0=0.0,
+    y0=0.0,
+    lat1=None,
+    lat2=None,
+    lat0=0.0,
+    lon0=0.0,
+    lat_ts=0.0,
+    north_pole=true,
+    south_pole_lat=-90.0,
+    south_pole_lon=0.0,
+    angle_of_rotation=0.0,
+    rlat_start=0.0,
+    rlon_start=0.0,
+    dlat=0.0,
+    dlon=0.0,
+    earth_radius=RA,
+    altitude=35_785_831.0,
+    sweep_axis="y",
+    semi_major_axis=None,
+    semi_minor_axis=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn projected_grid_inverse<'py>(
+    py: Python<'py>,
+    projection: &str,
+    xs: &Bound<'py, PyAny>,
+    ys: &Bound<'py, PyAny>,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    x0: f64,
+    y0: f64,
+    lat1: Option<f64>,
+    lat2: Option<f64>,
+    lat0: f64,
+    lon0: f64,
+    lat_ts: f64,
+    north_pole: bool,
+    south_pole_lat: f64,
+    south_pole_lon: f64,
+    angle_of_rotation: f64,
+    rlat_start: f64,
+    rlon_start: f64,
+    dlat: f64,
+    dlon: f64,
+    earth_radius: f64,
+    altitude: f64,
+    sweep_axis: &str,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let spec = build_projection_spec(
+        projection,
+        nx,
+        ny,
+        dx,
+        dy,
+        x0,
+        y0,
+        lat1,
+        lat2,
+        lat0,
+        lon0,
+        lat_ts,
+        north_pole,
+        south_pole_lat,
+        south_pole_lon,
+        angle_of_rotation,
+        rlat_start,
+        rlon_start,
+        dlat,
+        dlon,
+        earth_radius,
+        altitude,
+        sweep_axis,
+        semi_major_axis,
+        semi_minor_axis,
+    )?;
+    let x_b = borrow_nd_c::<f64>(py, xs, "float64")?;
+    let y_b = borrow_nd_c::<f64>(py, ys, "float64")?;
+    let shape = x_b.shape().to_vec();
+    let x_s = x_b.as_slice();
+    let y_s = y_b.as_slice();
+    let (lats, lons) = py
+        .detach(move || spec.inverse(x_s, y_s))
+        .map_err(error_to_py)?;
+    Ok((
+        into_c_pyarray_nd(py, lats, &shape)?,
+        into_c_pyarray_nd(py, lons, &shape)?,
+    ))
+}
+
+/// Evaluate 2D `(ny, nx)` principal map scale factors `(h, k)` for a regional projection grid.
+#[pyfunction]
+#[pyo3(signature = (
+    projection,
+    nx,
+    ny,
+    dx=0.0,
+    dy=0.0,
+    x0=0.0,
+    y0=0.0,
+    lat1=None,
+    lat2=None,
+    lat0=0.0,
+    lon0=0.0,
+    lat_ts=0.0,
+    north_pole=true,
+    south_pole_lat=-90.0,
+    south_pole_lon=0.0,
+    angle_of_rotation=0.0,
+    rlat_start=0.0,
+    rlon_start=0.0,
+    dlat=0.0,
+    dlon=0.0,
+    earth_radius=RA,
+    altitude=35_785_831.0,
+    sweep_axis="y",
+    semi_major_axis=None,
+    semi_minor_axis=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn projected_grid_scale_factors<'py>(
+    py: Python<'py>,
+    projection: &str,
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    x0: f64,
+    y0: f64,
+    lat1: Option<f64>,
+    lat2: Option<f64>,
+    lat0: f64,
+    lon0: f64,
+    lat_ts: f64,
+    north_pole: bool,
+    south_pole_lat: f64,
+    south_pole_lon: f64,
+    angle_of_rotation: f64,
+    rlat_start: f64,
+    rlon_start: f64,
+    dlat: f64,
+    dlon: f64,
+    earth_radius: f64,
+    altitude: f64,
+    sweep_axis: &str,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let spec = build_projection_spec(
+        projection,
+        nx,
+        ny,
+        dx,
+        dy,
+        x0,
+        y0,
+        lat1,
+        lat2,
+        lat0,
+        lon0,
+        lat_ts,
+        north_pole,
+        south_pole_lat,
+        south_pole_lon,
+        angle_of_rotation,
+        rlat_start,
+        rlon_start,
+        dlat,
+        dlon,
+        earth_radius,
+        altitude,
+        sweep_axis,
+        semi_major_axis,
+        semi_minor_axis,
+    )?;
+    let (h, k) = py
+        .detach(move || spec.grid_scale_factors())
+        .map_err(error_to_py)?;
+    Ok((
+        into_c_pyarray2(py, h, ny, nx)?,
+        into_c_pyarray2(py, k, ny, nx)?,
     ))
 }
 
@@ -3862,7 +4126,7 @@ fn parse_distance_weighting(
     }
 }
 
-fn parse_missing_value_mode(mode: &str) -> PyResult<MissingValueMode> {
+pub(crate) fn parse_missing_value_mode(mode: &str) -> PyResult<MissingValueMode> {
     let key = mode.trim().to_ascii_lowercase().replace('-', "_");
     match key.as_str() {
         "renormalize" => Ok(MissingValueMode::Renormalize),
@@ -6386,6 +6650,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rotate_tensor_field, m)?)?;
     m.add_function(wrap_pyfunction!(projected_grid_latlon_and_rotation, m)?)?;
     m.add_function(wrap_pyfunction!(projected_grid_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(projected_grid_inverse, m)?)?;
+    m.add_function(wrap_pyfunction!(projected_grid_scale_factors, m)?)?;
     m.add_function(wrap_pyfunction!(modify_precipitation_field, m)?)?;
     m.add_function(wrap_pyfunction!(grid_cell_areas, m)?)?;
     m.add_function(wrap_pyfunction!(apply_conservative_batch, m)?)?;

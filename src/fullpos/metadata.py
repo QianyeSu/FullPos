@@ -8,6 +8,7 @@ from ._grid_utils import _grid_name
 from ._grid_utils import is_grid_mapping_coord as is_grid_mapping_coord
 from ._xarray_compat import is_dataarray, is_dataset
 from .grids import (
+    CubedSphereGrid,
     CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
@@ -52,6 +53,7 @@ def resolve_source_grid(obj, source_grid=None):
             ProjectedGrid,
             UnstructuredGrid,
             CurvilinearGrid,
+            CubedSphereGrid,
         ),
     ):
         return source_grid
@@ -77,6 +79,7 @@ def resolve_target_grid(obj, target_grid):
             ProjectedGrid,
             UnstructuredGrid,
             CurvilinearGrid,
+            CubedSphereGrid,
         ),
     ):
         return target_grid
@@ -158,6 +161,15 @@ _STALE_GRIB_GRID_ATTRS: frozenset[str] = frozenset(
         "GRIB_southPoleOnPlane",
         "GRIB_standardParallelInDegrees",
         "GRIB_centralLongitudeInDegrees",
+        "GRIB_LapInDegrees",
+        "GRIB_LopInDegrees",
+        "GRIB_NrInRadiusOfEarth",
+        "GRIB_XpInGridLengths",
+        "GRIB_YpInGridLengths",
+        "GRIB_Xo",
+        "GRIB_Yo",
+        "GRIB_dx",
+        "GRIB_dy",
         "GRIB_stretchingFactor",
         "GRIB_latitudeOfStretchingPoleInDegrees",
         "GRIB_longitudeOfStretchingPoleInDegrees",
@@ -173,6 +185,9 @@ _STALE_GRIB_GRID_ATTRS: frozenset[str] = frozenset(
         "GRIB_numberOfGridInReference",
         # FullPos target-grid markers from an earlier regrid step
         "fullpos_projection",
+        "fullpos_sweep_axis",
+        "fullpos_cubed_sphere_n",
+        "fullpos_cubed_sphere_layout",
         "fullpos_grid_kind",
         # CF-1.8 / GDAL / rioxarray horizontal CRS references
         "grid_mapping",
@@ -199,7 +214,7 @@ def update_target_grid_attrs(attrs, target_grid) -> dict:
     out = clear_grid_grib_attrs(attrs)
     if isinstance(
         target_grid,
-        (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid),
+        (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid, CubedSphereGrid),
     ):
         out.update(target_grid.to_grib_attrs())
     elif isinstance(target_grid, UnstructuredGrid):

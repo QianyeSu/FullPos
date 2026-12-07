@@ -20,6 +20,7 @@
 pub mod area;
 pub mod conservative;
 pub mod conservative_2nd;
+pub mod cubed_sphere;
 pub mod fe;
 pub mod frame;
 pub mod gridbox_stats;
@@ -61,6 +62,11 @@ pub use conservative_2nd::{
     apply_mass_weighted_conservative_batch, clear_conservative_2nd_caches,
     global_conservative_2nd_cache, Conservative2ndPlan, Conservative2ndPlanCache,
     MassWeightDpInput, SlopeLimiter,
+};
+pub use cubed_sphere::{
+    build_cubed_sphere_conservative_csr, clear_cubed_sphere_caches,
+    global_cubed_sphere_conservative_cache, CubedSphereConservativeCache, CubedSphereGeometry,
+    CubedSphereLayout, CubedSphereOrConservative, CubedSphereSpec,
 };
 pub use fe::{
     apply_fe_batch, apply_fe_single, calculate_cell_longest_diagonal, clear_fe_caches,
@@ -131,7 +137,7 @@ pub use plan::{
 };
 pub use projection::{
     rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor, ProjectedGridGeometry,
-    ProjectionSpec,
+    ProjectionSpec, SpaceViewSweep,
 };
 pub use spatial::{
     approx_eq_d2, arc_m_to_unit_chord2, arc_rad_to_chord2, chord2_to_arc_rad,

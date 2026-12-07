@@ -608,7 +608,20 @@ def _describe_da(
                     ):
                         # Projected / Curvilinear (y, x) with 1D x/y and 2D lat/lon
                         gtype = str(da.attrs.get("GRIB_gridType", "")).strip()
-                        kind = "projected" if gtype in {"lambert", "mercator", "polar_stereographic", "rotated_ll"} else "curvilinear"
+                        kind = (
+                            "projected"
+                            if gtype
+                            in {
+                                "lambert",
+                                "mercator",
+                                "polar_stereographic",
+                                "rotated_ll",
+                                "lambert_azimuthal_equal_area",
+                                "laea",
+                                "space_view",
+                            }
+                            else "curvilinear"
+                        )
                         return {
                             "kind": kind,
                             "grid": None,
@@ -642,7 +655,20 @@ def _describe_da(
                 and lon_c_2d.dims == (yd, xd)
             ):
                 gtype = str(da.attrs.get("GRIB_gridType", "")).strip()
-                kind = "projected" if gtype in {"lambert", "mercator", "polar_stereographic", "rotated_ll"} else "curvilinear"
+                kind = (
+                    "projected"
+                    if gtype
+                    in {
+                        "lambert",
+                        "mercator",
+                        "polar_stereographic",
+                        "rotated_ll",
+                        "lambert_azimuthal_equal_area",
+                        "laea",
+                        "space_view",
+                    }
+                    else "curvilinear"
+                )
                 return {
                     "kind": kind,
                     "grid": None,

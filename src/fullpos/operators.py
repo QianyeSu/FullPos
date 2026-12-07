@@ -29,9 +29,11 @@ import weakref
 
 import numpy as np
 
+from ._grid_utils import _extract_cubed_sphere_da_dims
 from ._xarray_compat import import_xarray, is_dataarray
 from .grids import (
     EARTH_RADIUS_ECMWF,
+    CubedSphereGrid,
     CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
@@ -79,6 +81,8 @@ def _load_native_fn(name: str):
 
 
 def _grid_horiz_shape(grid) -> tuple[int, ...]:
+    if isinstance(grid, CubedSphereGrid):
+        return (6, grid.n, grid.n)
     if isinstance(grid, (HealpixGrid, UnstructuredGrid)):
         return (grid.npoints,)
     if isinstance(grid, (CurvilinearGrid, ProjectedGrid)):
@@ -91,7 +95,7 @@ def _grid_horiz_shape(grid) -> tuple[int, ...]:
 
 
 def _grid_label(grid) -> str:
-    if isinstance(grid, ProjectedGrid):
+    if isinstance(grid, (ProjectedGrid, CubedSphereGrid)):
         return grid.display_name
     return str(getattr(grid, "canonical_name", getattr(grid, "name", type(grid).__name__)))
 
@@ -158,8 +162,46 @@ def _build_grid_nabla_spec(grid) -> dict[str, object]:
             "periodic_x": bool(grid.periodic_x),
             "tripolar_north": bool(grid.tripolar_north),
         }
+    if isinstance(grid, CubedSphereGrid):
+        lats_rad, lons_rad = grid.latlon_rad()
+        offsets, vertices = grid.dual_connectivity()
+        return {
+            "kind": "unstructured",
+            "lats_rad": np.ascontiguousarray(lats_rad.reshape(-1), dtype=np.float64),
+            "lons_rad": np.ascontiguousarray(lons_rad.reshape(-1), dtype=np.float64),
+            "cell_offsets": offsets,
+            "cell_vertices": vertices,
+        }
     if isinstance(grid, ProjectedGrid):
         lats_deg, lons_deg, _, _, _ = grid.latlon_and_rotation()
+        if grid.projection == "space_view":
+            valid_2d = np.isfinite(lats_deg) & np.isfinite(lons_deg)
+            if not bool(valid_2d.all()):
+                safe_lats = np.where(valid_2d, lats_deg, 0.0)
+                safe_lons = np.where(valid_2d, lons_deg, 0.0)
+                cell_ok = (
+                    valid_2d[:-1, :-1] & valid_2d[:-1, 1:] & valid_2d[1:, 1:] & valid_2d[1:, :-1]
+                )
+                jj, ii = np.nonzero(cell_ok)
+                nx_i = int(grid.nx)
+                v00 = jj * nx_i + ii
+                quads_arr = (
+                    np.column_stack([v00, v00 + 1, v00 + nx_i + 1, v00 + nx_i]).astype(
+                        np.uint32, copy=False
+                    )
+                    if jj.size > 0
+                    else np.empty((0, 4), dtype=np.uint32)
+                )
+                return {
+                    "kind": "unstructured",
+                    "lats_rad": np.ascontiguousarray(
+                        np.deg2rad(safe_lats).reshape(-1), dtype=np.float64
+                    ),
+                    "lons_rad": np.ascontiguousarray(
+                        np.deg2rad(safe_lons).reshape(-1), dtype=np.float64
+                    ),
+                    "quads": quads_arr,
+                }
         return {
             "kind": "curvilinear",
             "lats_rad": np.ascontiguousarray(np.deg2rad(lats_deg).reshape(-1), dtype=np.float64),
@@ -233,6 +275,7 @@ def _resolve_grid(obj, *, grid, source_grid):
                 CurvilinearGrid,
                 ProjectedGrid,
                 UnstructuredGrid,
+                CubedSphereGrid,
             ),
         ):
             return raw
@@ -256,6 +299,8 @@ def _extract_da_horiz_dims(
     grid,
     expected_shape: tuple[int, ...],
 ) -> tuple[tuple[str, ...], list[str]]:
+    if isinstance(grid, CubedSphereGrid):
+        return _extract_cubed_sphere_da_dims(da, grid)
     if len(expected_shape) == 1:
         size = expected_shape[0]
         candidates = (
@@ -305,9 +350,9 @@ def _resolve_numpy_axes(
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Return ``(axes, effective_horiz_shape)``, allowing flat ``(npoints,)`` when unambiguous."""
     hndim = len(expected_shape)
-    if hndim == 2 and not isinstance(axis, tuple) and int(axis) == -1:
-        if arr.ndim >= 2 and arr.shape[-2:] == expected_shape:
-            return (arr.ndim - 2, arr.ndim - 1), expected_shape
+    if hndim >= 2 and not isinstance(axis, tuple) and int(axis) == -1:
+        if arr.ndim >= hndim and arr.shape[-hndim:] == expected_shape:
+            return tuple(range(arr.ndim - hndim, arr.ndim)), expected_shape
         if arr.ndim >= 1 and arr.shape[-1] == npoints:
             return (arr.ndim - 1,), (npoints,)
         raise ValueError(
@@ -326,7 +371,7 @@ def _resolve_numpy_axes(
         if 0 <= a_norm < arr.ndim and arr.shape[a_norm] == npoints:
             return (a_norm,), (npoints,)
         raise ValueError(
-            f"2D grid {expected_shape} requires axis=(lat_axis, lon_axis) or axis=-1"
+            f"grid {expected_shape} requires {hndim}D axis tuple or axis=-1"
         )
 
     axes = tuple(a + arr.ndim if a < 0 else a for a in axes)
@@ -456,6 +501,36 @@ def _resolve_mask_arg(mask, src_mask):
     return mask if mask is not None else src_mask
 
 
+def _space_view_disk_mask(resolved) -> np.ndarray | None:
+    if isinstance(resolved, ProjectedGrid) and resolved.projection == "space_view":
+        mask = resolved.earth_disk_mask()
+        if not bool(mask.all()):
+            return mask
+    return None
+
+
+def _apply_space_view_mask(
+    arr: np.ndarray,
+    disk_mask: np.ndarray | None,
+    leading_shape: tuple[int, ...],
+) -> np.ndarray:
+    if disk_mask is None:
+        return arr
+    bmask = disk_mask.reshape((1,) * len(leading_shape) + disk_mask.shape)
+    return np.where(bmask, arr, arr.dtype.type(np.nan))
+
+
+def _merge_space_view_mask(mask_arr: np.ndarray | None, disk_mask: np.ndarray | None) -> np.ndarray | None:
+    if disk_mask is None:
+        return mask_arr
+    flat_disk = disk_mask.reshape(-1)
+    if mask_arr is None:
+        return flat_disk
+    if mask_arr.ndim == 1:
+        return mask_arr & flat_disk
+    return mask_arr & flat_disk.reshape((1, -1))
+
+
 def nabla_gradient(
     values,
     *,
@@ -488,6 +563,8 @@ def nabla_gradient(
         expected_shape = _grid_horiz_shape(resolved)
         grid_lbl = _grid_label(resolved)
 
+    disk_mask = _space_view_disk_mask(resolved)
+
     native_fn = _load_native_fn("nabla_gradient_batch")
 
     if is_dataarray(values):
@@ -496,32 +573,41 @@ def nabla_gradient(
         hdims, leading_dims = _extract_da_horiz_dims(
             values, grid=resolved, expected_shape=expected_shape
         )
+        eff_shape = tuple(int(values.sizes[d]) for d in hdims)
         target_dims = (*leading_dims, *hdims)
         transposed = values if values.dims == target_dims else values.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
         raw_vals = np.asarray(transposed.values)
         work_dtype = np.dtype(np.float32) if raw_vals.dtype == np.float32 else np.dtype(np.float64)
         vals_c = _ensure_contiguous_dtype(raw_vals, work_dtype)
-        npoints = int(np.prod(expected_shape))
+        npoints = int(np.prod(eff_shape))
         flat = vals_c.reshape((npoints,)) if not leading_shape else vals_c.reshape((-1, npoints))
         mask_arr = _prepare_mask(
             raw_mask,
-            horiz_shape=expected_shape,
+            horiz_shape=eff_shape,
             leading_shape=leading_shape,
             npoints=npoints,
             leading_dims=leading_dims,
             hdims=hdims,
         )
-        gx_flat, gy_flat = native_fn(
-            flat,
-            grid_spec,
-            src_mask=mask_arr,
-            poles_missing_values=bool(poles_missing_values),
-            radius=float(radius),
-        )
-        out_shape = leading_shape + expected_shape
-        gx_arr = np.asarray(gx_flat, dtype=work_dtype).reshape(out_shape)
-        gy_arr = np.asarray(gy_flat, dtype=work_dtype).reshape(out_shape)
+        out_shape = leading_shape + eff_shape
+        if leading_shape and 0 in leading_shape:
+            gx_arr = np.empty(out_shape, dtype=work_dtype)
+            gy_arr = np.empty(out_shape, dtype=work_dtype)
+        else:
+            gx_flat, gy_flat = native_fn(
+                flat,
+                grid_spec,
+                src_mask=_merge_space_view_mask(mask_arr, disk_mask),
+                poles_missing_values=bool(poles_missing_values),
+                radius=float(radius),
+            )
+            gx_arr = _apply_space_view_mask(
+                np.asarray(gx_flat, dtype=work_dtype).reshape(out_shape), disk_mask, leading_shape
+            )
+            gy_arr = _apply_space_view_mask(
+                np.asarray(gy_flat, dtype=work_dtype).reshape(out_shape), disk_mask, leading_shape
+            )
         base_name = values.name if isinstance(values.name, str) else None
         da_x = _wrap_same_grid_da(
             gx_arr,
@@ -566,16 +652,24 @@ def nabla_gradient(
         npoints=npoints,
         axes=axes,
     )
-    gx_flat, gy_flat = native_fn(
-        flat,
-        grid_spec,
-        src_mask=mask_arr,
-        poles_missing_values=bool(poles_missing_values),
-        radius=float(radius),
-    )
     out_shape = leading_shape + eff_shape
-    gx_arr = np.asarray(gx_flat, dtype=work_dtype).reshape(out_shape)
-    gy_arr = np.asarray(gy_flat, dtype=work_dtype).reshape(out_shape)
+    if leading_shape and 0 in leading_shape:
+        gx_arr = np.empty(out_shape, dtype=work_dtype)
+        gy_arr = np.empty(out_shape, dtype=work_dtype)
+    else:
+        gx_flat, gy_flat = native_fn(
+            flat,
+            grid_spec,
+            src_mask=_merge_space_view_mask(mask_arr, disk_mask),
+            poles_missing_values=bool(poles_missing_values),
+            radius=float(radius),
+        )
+        gx_arr = _apply_space_view_mask(
+            np.asarray(gx_flat, dtype=work_dtype).reshape(out_shape), disk_mask, leading_shape
+        )
+        gy_arr = _apply_space_view_mask(
+            np.asarray(gy_flat, dtype=work_dtype).reshape(out_shape), disk_mask, leading_shape
+        )
     if inv_perm is not None:
         gx_arr = np.transpose(gx_arr, inv_perm)
         gy_arr = np.transpose(gy_arr, inv_perm)
@@ -614,6 +708,7 @@ def _run_vector_operator(
         grid_lbl = _grid_label(resolved)
 
     native_fn = _load_native_fn(native_name)
+    disk_mask = _space_view_disk_mask(resolved)
 
     if template_da is not None:
         if expected_shape is None:
@@ -621,6 +716,7 @@ def _run_vector_operator(
         hdims, leading_dims = _extract_da_horiz_dims(
             template_da, grid=resolved, expected_shape=expected_shape
         )
+        eff_shape = tuple(int(template_da.sizes[d]) for d in hdims)
         target_dims = (*leading_dims, *hdims)
         u_t = u.transpose(*target_dims) if is_dataarray(u) and u.dims != target_dims else u
         v_t = v.transpose(*target_dims) if is_dataarray(v) and v.dims != target_dims else v
@@ -636,26 +732,32 @@ def _run_vector_operator(
         )
         u_c = _ensure_contiguous_dtype(u_raw, work_dtype)
         v_c = _ensure_contiguous_dtype(v_raw, work_dtype)
-        npoints = int(np.prod(expected_shape))
+        npoints = int(np.prod(eff_shape))
         u_flat = u_c.reshape((npoints,)) if not leading_shape else u_c.reshape((-1, npoints))
         v_flat = v_c.reshape((npoints,)) if not leading_shape else v_c.reshape((-1, npoints))
         mask_arr = _prepare_mask(
             raw_mask,
-            horiz_shape=expected_shape,
+            horiz_shape=eff_shape,
             leading_shape=leading_shape,
             npoints=npoints,
             leading_dims=leading_dims,
             hdims=hdims,
         )
-        out_flat = native_fn(
-            u_flat,
-            v_flat,
-            grid_spec,
-            src_mask=mask_arr,
-            poles_missing_values=bool(poles_missing_values),
-            radius=float(radius),
-        )
-        out_arr = np.asarray(out_flat, dtype=work_dtype).reshape(leading_shape + expected_shape)
+        out_shape = leading_shape + eff_shape
+        if leading_shape and 0 in leading_shape:
+            out_arr = np.empty(out_shape, dtype=work_dtype)
+        else:
+            out_flat = native_fn(
+                u_flat,
+                v_flat,
+                grid_spec,
+                src_mask=_merge_space_view_mask(mask_arr, disk_mask),
+                poles_missing_values=bool(poles_missing_values),
+                radius=float(radius),
+            )
+            out_arr = _apply_space_view_mask(
+                np.asarray(out_flat, dtype=work_dtype).reshape(out_shape), disk_mask, leading_shape
+            )
         return _wrap_same_grid_da(
             out_arr,
             template_da,
@@ -697,15 +799,21 @@ def _run_vector_operator(
         npoints=npoints,
         axes=axes,
     )
-    out_flat = native_fn(
-        u_flat,
-        v_flat,
-        grid_spec,
-        src_mask=mask_arr,
-        poles_missing_values=bool(poles_missing_values),
-        radius=float(radius),
-    )
-    out_arr = np.asarray(out_flat, dtype=work_dtype).reshape(leading_shape + eff_shape)
+    out_shape = leading_shape + eff_shape
+    if leading_shape and 0 in leading_shape:
+        out_arr = np.empty(out_shape, dtype=work_dtype)
+    else:
+        out_flat = native_fn(
+            u_flat,
+            v_flat,
+            grid_spec,
+            src_mask=_merge_space_view_mask(mask_arr, disk_mask),
+            poles_missing_values=bool(poles_missing_values),
+            radius=float(radius),
+        )
+        out_arr = _apply_space_view_mask(
+            np.asarray(out_flat, dtype=work_dtype).reshape(out_shape), disk_mask, leading_shape
+        )
     if inv_perm is not None:
         out_arr = np.transpose(out_arr, inv_perm)
     return out_arr
@@ -807,6 +915,7 @@ def nabla_laplacian(
         grid_lbl = _grid_label(resolved)
 
     native_fn = _load_native_fn("nabla_laplacian_batch")
+    disk_mask = _space_view_disk_mask(resolved)
 
     if is_dataarray(values):
         if expected_shape is None:
@@ -814,30 +923,37 @@ def nabla_laplacian(
         hdims, leading_dims = _extract_da_horiz_dims(
             values, grid=resolved, expected_shape=expected_shape
         )
+        eff_shape = tuple(int(values.sizes[d]) for d in hdims)
         target_dims = (*leading_dims, *hdims)
         transposed = values if values.dims == target_dims else values.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
         raw_vals = np.asarray(transposed.values)
         work_dtype = np.dtype(np.float32) if raw_vals.dtype == np.float32 else np.dtype(np.float64)
         vals_c = _ensure_contiguous_dtype(raw_vals, work_dtype)
-        npoints = int(np.prod(expected_shape))
+        npoints = int(np.prod(eff_shape))
         flat = vals_c.reshape((npoints,)) if not leading_shape else vals_c.reshape((-1, npoints))
         mask_arr = _prepare_mask(
             raw_mask,
-            horiz_shape=expected_shape,
+            horiz_shape=eff_shape,
             leading_shape=leading_shape,
             npoints=npoints,
             leading_dims=leading_dims,
             hdims=hdims,
         )
-        out_flat = native_fn(
-            flat,
-            grid_spec,
-            src_mask=mask_arr,
-            poles_missing_values=bool(poles_missing_values),
-            radius=float(radius),
-        )
-        out_arr = np.asarray(out_flat, dtype=work_dtype).reshape(leading_shape + expected_shape)
+        out_shape = leading_shape + eff_shape
+        if leading_shape and 0 in leading_shape:
+            out_arr = np.empty(out_shape, dtype=work_dtype)
+        else:
+            out_flat = native_fn(
+                flat,
+                grid_spec,
+                src_mask=_merge_space_view_mask(mask_arr, disk_mask),
+                poles_missing_values=bool(poles_missing_values),
+                radius=float(radius),
+            )
+            out_arr = _apply_space_view_mask(
+                np.asarray(out_flat, dtype=work_dtype).reshape(out_shape), disk_mask, leading_shape
+            )
         return _wrap_same_grid_da(
             out_arr,
             values,
@@ -869,14 +985,20 @@ def nabla_laplacian(
         npoints=npoints,
         axes=axes,
     )
-    out_flat = native_fn(
-        flat,
-        grid_spec,
-        src_mask=mask_arr,
-        poles_missing_values=bool(poles_missing_values),
-        radius=float(radius),
-    )
-    out_arr = np.asarray(out_flat, dtype=work_dtype).reshape(leading_shape + eff_shape)
+    out_shape = leading_shape + eff_shape
+    if leading_shape and 0 in leading_shape:
+        out_arr = np.empty(out_shape, dtype=work_dtype)
+    else:
+        out_flat = native_fn(
+            flat,
+            grid_spec,
+            src_mask=_merge_space_view_mask(mask_arr, disk_mask),
+            poles_missing_values=bool(poles_missing_values),
+            radius=float(radius),
+        )
+        out_arr = _apply_space_view_mask(
+            np.asarray(out_flat, dtype=work_dtype).reshape(out_shape), disk_mask, leading_shape
+        )
     if inv_perm is not None:
         out_arr = np.transpose(out_arr, inv_perm)
     return out_arr

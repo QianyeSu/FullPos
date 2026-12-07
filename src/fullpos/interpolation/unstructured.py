@@ -25,13 +25,16 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .._grid_utils import (
+    _extract_cubed_sphere_da_dims,
     _leading_coords,
     _referenced_grid_mapping_names,
+    _resolve_input_horiz_shape,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..grids import (
+    CubedSphereGrid,
     CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
@@ -124,6 +127,8 @@ def _canonical_unstructured_method(method: object) -> str:
 
 
 def _grid_horiz_shape(grid) -> tuple[int, ...]:
+    if isinstance(grid, CubedSphereGrid):
+        return (6, grid.n, grid.n)
     if isinstance(grid, (HealpixGrid, UnstructuredGrid)):
         return (grid.npoints,)
     if isinstance(grid, CurvilinearGrid):
@@ -139,6 +144,12 @@ def _grid_horiz_shape(grid) -> tuple[int, ...]:
 
 def _grid_latlon_rad_1d(grid) -> tuple[np.ndarray, np.ndarray]:
     """Return 1D C-contiguous ``(lats_rad, lons_rad)`` in float64 for any supported grid."""
+    if isinstance(grid, CubedSphereGrid):
+        lats, lons = grid.latlon_rad()
+        return (
+            np.ascontiguousarray(lats, dtype=np.float64).reshape(-1),
+            np.ascontiguousarray(lons, dtype=np.float64).reshape(-1),
+        )
     if isinstance(grid, HealpixGrid):
         return _cached_healpix_latlon_rad(grid.nside, grid.order)
     if isinstance(grid, (UnstructuredGrid, CurvilinearGrid)):
@@ -212,6 +223,8 @@ def _extract_da_horiz_dims(
     grid,
     expected_shape: tuple[int, ...],
 ) -> tuple[tuple[str, ...], list[str]]:
+    if isinstance(grid, CubedSphereGrid):
+        return _extract_cubed_sphere_da_dims(da, grid)
     if len(expected_shape) == 1:
         size = expected_shape[0]
         if isinstance(grid, (HealpixGrid, UnstructuredGrid)) or (
@@ -271,12 +284,20 @@ def _resolve_source_geometry(
         parsed = parse_grid(source_grid)
         lats_rad, lons_rad = _grid_latlon_rad_1d(parsed)
         shape = _grid_horiz_shape(parsed)
+        valid_idx = None
+        if isinstance(parsed, ProjectedGrid) and parsed.projection == "space_view":
+            disk_mask = np.isfinite(lats_rad) & np.isfinite(lons_rad)
+            if not bool(disk_mask.all()):
+                valid_idx = np.flatnonzero(disk_mask)
+                lats_rad = np.where(disk_mask, lats_rad, 0.0)
+                lons_rad = np.where(disk_mask, lons_rad, 0.0)
         return {
             "grid": parsed,
             "shape": shape,
             "npoints": int(np.prod(shape)),
             "lats_rad": lats_rad,
             "lons_rad": lons_rad,
+            "valid_idx": valid_idx,
             "da_hdims": None,
         }
 
@@ -295,6 +316,7 @@ def _resolve_source_geometry(
             "npoints": int(lats_arr.size),
             "lats_rad": np.ascontiguousarray(np.deg2rad(lats_arr).reshape(-1), dtype=np.float64),
             "lons_rad": np.ascontiguousarray(np.deg2rad(lons_arr).reshape(-1), dtype=np.float64),
+            "valid_idx": None,
             "da_hdims": None,
         }
 
@@ -306,12 +328,20 @@ def _resolve_source_geometry(
         if inferred is not None:
             lats_rad, lons_rad = _grid_latlon_rad_1d(inferred)
             shape = _grid_horiz_shape(inferred)
+            valid_idx = None
+            if isinstance(inferred, ProjectedGrid) and inferred.projection == "space_view":
+                disk_mask = np.isfinite(lats_rad) & np.isfinite(lons_rad)
+                if not bool(disk_mask.all()):
+                    valid_idx = np.flatnonzero(disk_mask)
+                    lats_rad = np.where(disk_mask, lats_rad, 0.0)
+                    lons_rad = np.where(disk_mask, lons_rad, 0.0)
             return {
                 "grid": inferred,
                 "shape": shape,
                 "npoints": int(np.prod(shape)),
                 "lats_rad": lats_rad,
                 "lons_rad": lons_rad,
+                "valid_idx": valid_idx,
                 "da_hdims": None,
             }
         coord_info = _infer_coords_from_dataarray(obj)
@@ -327,6 +357,7 @@ def _resolve_source_geometry(
                 "lons_rad": np.ascontiguousarray(
                     np.deg2rad(lons_deg).reshape(-1), dtype=np.float64
                 ),
+                "valid_idx": None,
                 "da_hdims": hdims,
             }
 
@@ -349,6 +380,13 @@ def _resolve_target_geometry(
         parsed = parse_grid(target_grid)
         lats_rad, lons_rad = _grid_latlon_rad_1d(parsed)
         shape = _grid_horiz_shape(parsed)
+        disk_mask = None
+        if isinstance(parsed, ProjectedGrid) and parsed.projection == "space_view":
+            valid = np.isfinite(lats_rad) & np.isfinite(lons_rad)
+            if not bool(valid.all()):
+                disk_mask = valid.reshape(shape)
+                lats_rad = np.where(valid, lats_rad, 0.0)
+                lons_rad = np.where(valid, lons_rad, 0.0)
         return {
             "grid": parsed,
             "shape": shape,
@@ -357,6 +395,7 @@ def _resolve_target_geometry(
             "lons_rad": lons_rad,
             "lats_deg": None,
             "lons_deg": None,
+            "disk_mask": disk_mask,
         }
     lats_arr = np.asarray(target_lats, dtype=np.float64)
     lons_arr = np.asarray(target_lons, dtype=np.float64)
@@ -525,6 +564,15 @@ def _wrap_da_output(
         coords["longitude"] = ("values", _packed_longitudes_ro(target_grid).copy())
         attrs = update_target_grid_attrs(attrs, target_grid)
         target_label = target_grid
+    elif isinstance(target_grid, CubedSphereGrid):
+        dims = tuple(leading_dims) + ("panel", "y", "x")
+        coords["panel"] = np.arange(6)
+        coords["y"] = np.arange(target_grid.n)
+        coords["x"] = np.arange(target_grid.n)
+        coords["latitude"] = (("panel", "y", "x"), target_grid.lat_values())
+        coords["longitude"] = (("panel", "y", "x"), target_grid.lon_values())
+        attrs = update_target_grid_attrs(attrs, target_grid)
+        target_label = target_grid.display_name
     elif isinstance(target_grid, ProjectedGrid):
         dims = tuple(leading_dims) + ("y", "x")
         coords["y"] = target_grid.y_values()
@@ -637,6 +685,35 @@ def _run_dataset_loop(
     return out
 
 
+def _mask_target_disk(
+    out_arr: np.ndarray,
+    leading_shape: tuple[int, ...],
+    tgt: dict[str, object],
+) -> np.ndarray:
+    disk_mask = tgt.get("disk_mask")
+    if disk_mask is None:
+        return out_arr
+    assert isinstance(disk_mask, np.ndarray)
+    bmask = disk_mask.reshape((1,) * len(leading_shape) + disk_mask.shape)
+    return np.where(bmask, out_arr, out_arr.dtype.type(np.nan))
+
+
+def _subset_valid_source(
+    src: dict[str, object],
+    flat: np.ndarray,
+    mask_arg: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    valid_idx = src.get("valid_idx")
+    s_lats: np.ndarray = src["lats_rad"]  # type: ignore[assignment]
+    s_lons: np.ndarray = src["lons_rad"]  # type: ignore[assignment]
+    if valid_idx is None:
+        return s_lats, s_lons, flat, mask_arg, None
+    idx = valid_idx  # type: ignore[assignment]
+    flat_sub = np.ascontiguousarray(flat[..., idx])
+    mask_sub = None if mask_arg is None else np.ascontiguousarray(mask_arg[..., idx])
+    return s_lats[idx], s_lons[idx], flat_sub, mask_sub, idx
+
+
 def _execute_array_or_da(
     values,
     *,
@@ -663,6 +740,7 @@ def _execute_array_or_da(
             hdims, leading_dims = _extract_da_horiz_dims(
                 values, grid=src["grid"], expected_shape=src_shape
             )
+        eff_src_shape = tuple(int(values.sizes[d]) for d in hdims)
         target_dims = (*leading_dims, *hdims)
         transposed = values if values.dims == target_dims else values.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
@@ -670,15 +748,22 @@ def _execute_array_or_da(
         flat = arr.reshape((n_src,)) if not leading_shape else arr.reshape((-1, n_src))
         mask_arg = _prepare_src_mask(
             raw_mask,
-            src_shape=src_shape,
+            src_shape=eff_src_shape,
             leading_shape=leading_shape,
             n_src=n_src,
             da_dims=values.dims,
             leading_dims=leading_dims,
             hdims=hdims,
         )
-        out_raw = kernel_call(flat, mask_arg)
-        out_arr = np.asarray(out_raw).reshape(leading_shape + tgt_shape)
+        if leading_shape and 0 in leading_shape:
+            out_arr = np.empty(leading_shape + tgt_shape, dtype=arr.dtype)
+        else:
+            out_raw = kernel_call(flat, mask_arg)
+            out_arr = _mask_target_disk(
+                np.asarray(out_raw).reshape(leading_shape + tgt_shape),
+                leading_shape,
+                tgt,
+            )
         return _wrap_da_output(
             out_arr,
             values,
@@ -690,19 +775,27 @@ def _execute_array_or_da(
         )
 
     arr = np.asarray(values)
-    moved, leading_shape, orig_axes = _move_horiz_to_end(arr, src_shape, axis)
+    eff_src_shape = _resolve_input_horiz_shape(arr.shape, src_shape, src["grid"], axis)
+    moved, leading_shape, orig_axes = _move_horiz_to_end(arr, eff_src_shape, axis)
     moved_c, _ = _ensure_contiguous_typed(moved)
     flat = moved_c.reshape((n_src,)) if not leading_shape else moved_c.reshape((-1, n_src))
     mask_arg = _prepare_src_mask(
         raw_mask,
-        src_shape=src_shape,
+        src_shape=eff_src_shape,
         leading_shape=leading_shape,
         n_src=n_src,
         axis=axis,
     )
+    if leading_shape and 0 in leading_shape:
+        result = np.empty(leading_shape + tgt_shape, dtype=moved_c.dtype)
+        return _restore_horiz_axes(result, tgt_shape, orig_axes, len(eff_src_shape))
     out_raw = kernel_call(flat, mask_arg)
-    result = np.asarray(out_raw).reshape(leading_shape + tgt_shape)
-    return _restore_horiz_axes(result, tgt_shape, orig_axes, len(src_shape))
+    result = _mask_target_disk(
+        np.asarray(out_raw).reshape(leading_shape + tgt_shape),
+        leading_shape,
+        tgt,
+    )
+    return _restore_horiz_axes(result, tgt_shape, orig_axes, len(eff_src_shape))
 
 
 def knn_interpolate(
@@ -781,19 +874,13 @@ def knn_interpolate(
             npoints=src_info["npoints"],  # type: ignore[arg-type]
             name="src_lsm",
         )
-        return _execute_array_or_da(
-            obj,
-            src=src_info,
-            tgt=tgt,
-            raw_mask=raw_mask,
-            axis=axis,
-            method_label=method_label,
-            keep_attrs=keep_attrs,
-            pre_hdims=pre_hdims,
-            kernel_call=lambda flat, mask_arg: fn(
-                flat,
-                src_info["lats_rad"],
-                src_info["lons_rad"],
+        def _knn_kernel(flat, mask_arg):
+            s_lats, s_lons, flat_s, mask_s, idx = _subset_valid_source(src_info, flat, mask_arg)
+            eff_lsm = None if (s_lsm is None or idx is None) else s_lsm[idx]
+            return fn(
+                flat_s,
+                s_lats,
+                s_lons,
                 tgt["lats_rad"],
                 tgt["lons_rad"],
                 pick=pick,
@@ -804,12 +891,23 @@ def knn_interpolate(
                 power=power,
                 sigma_m=sigma_m,
                 delta_m=delta_m,
-                src_lsm=s_lsm,
+                src_lsm=s_lsm if idx is None else eff_lsm,
                 tgt_lsm=t_lsm,
                 lsm_adjustment=float(lsm_adjustment),
-                src_mask=mask_arg,
+                src_mask=mask_s,
                 missing_mode=policy,
-            ),
+            )
+
+        return _execute_array_or_da(
+            obj,
+            src=src_info,
+            tgt=tgt,
+            raw_mask=raw_mask,
+            axis=axis,
+            method_label=method_label,
+            keep_attrs=keep_attrs,
+            pre_hdims=pre_hdims,
+            kernel_call=_knn_kernel,
         )
 
     if is_dataset(values):
@@ -866,6 +964,19 @@ def restructure_interpolate(
     fn = _load_native_fn("restructure_batch")
 
     def _run_one_restructure(obj, src_info, pre_hdims=None):
+        def _restructure_kernel(flat, mask_arg):
+            s_lats, s_lons, flat_s, mask_s, _ = _subset_valid_source(src_info, flat, mask_arg)
+            return fn(
+                flat_s,
+                s_lats,
+                s_lons,
+                tgt["lats_rad"],
+                tgt["lons_rad"],
+                max_distance_m=max_distance_m,
+                src_mask=mask_s,
+                fill_value=float(fill_value),
+            )
+
         return _execute_array_or_da(
             obj,
             src=src_info,
@@ -875,16 +986,7 @@ def restructure_interpolate(
             method_label="restructure",
             keep_attrs=keep_attrs,
             pre_hdims=pre_hdims,
-            kernel_call=lambda flat, mask_arg: fn(
-                flat,
-                src_info["lats_rad"],
-                src_info["lons_rad"],
-                tgt["lats_rad"],
-                tgt["lons_rad"],
-                max_distance_m=max_distance_m,
-                src_mask=mask_arg,
-                fill_value=float(fill_value),
-            ),
+            kernel_call=_restructure_kernel,
         )
 
     if is_dataset(values):
@@ -979,6 +1081,12 @@ def voronoi_interpolate(
             and src_grid_obj.cell_areas is not None
         ):
             eff_areas = src_grid_obj.cell_areas
+        elif (
+            src_weights is None
+            and eff_areas is None
+            and isinstance(src_grid_obj, CubedSphereGrid)
+        ):
+            eff_areas = src_grid_obj.cell_areas()
         weights_1d = _prepare_1d_f64_weights(
             src_weights,
             expected_shape=src_info["shape"],  # type: ignore[arg-type]
@@ -997,36 +1105,38 @@ def voronoi_interpolate(
             npoints=src_info["npoints"],  # type: ignore[arg-type]
             name="src_lsm",
         )
-        if stat is None:
-            return _execute_array_or_da(
-                obj,
-                src=src_info,
-                tgt=tgt,
-                raw_mask=raw_mask,
-                axis=axis,
-                method_label=method_label,
-                keep_attrs=keep_attrs,
-                pre_hdims=pre_hdims,
-                kernel_call=lambda flat, mask_arg: fn(
-                    flat,
-                    src_info["lats_rad"],
-                    src_info["lons_rad"],
-                    tgt["lats_rad"],
-                    tgt["lons_rad"],
-                    src_areas=areas_1d,
-                    src_weights=weights_1d,
-                    src_lsm=s_lsm,
-                    tgt_lsm=t_lsm,
-                    src_mask=mask_arg,
-                    missing_mode=policy,
-                    max_distance_m=max_distance_m,
-                    fill_unassigned_nearest=fill_unassigned_nearest,
-                    mir_tie_tolerance_m=mir_tie_tolerance_m,
-                    lsm_weight_adjustment=lsm_weight_adjustment,
-                    disambiguate_max=disambiguate_max,
-                    mir_default=bool(mir_default),
-                ),
+
+        def _voronoi_kernel(flat, mask_arg):
+            s_lats, s_lons, flat_s, mask_s, idx = _subset_valid_source(src_info, flat, mask_arg)
+            a_sub = areas_1d if (areas_1d is None or idx is None) else areas_1d[idx]
+            w_sub = weights_1d if (weights_1d is None or idx is None) else weights_1d[idx]
+            l_sub = s_lsm if (s_lsm is None or idx is None) else s_lsm[idx]
+            common = dict(
+                src_areas=a_sub,
+                src_weights=w_sub,
+                src_lsm=l_sub,
+                tgt_lsm=t_lsm,
+                src_mask=mask_s,
+                missing_mode=policy,
+                max_distance_m=max_distance_m,
+                fill_unassigned_nearest=fill_unassigned_nearest,
+                mir_tie_tolerance_m=mir_tie_tolerance_m,
+                lsm_weight_adjustment=lsm_weight_adjustment,
+                disambiguate_max=disambiguate_max,
+                mir_default=bool(mir_default),
             )
+            if stat is None:
+                return fn(flat_s, s_lats, s_lons, tgt["lats_rad"], tgt["lons_rad"], **common)
+            return fn(
+                flat_s,
+                s_lats,
+                s_lons,
+                tgt["lats_rad"],
+                tgt["lons_rad"],
+                stat=str(stat),
+                **common,
+            )
+
         return _execute_array_or_da(
             obj,
             src=src_info,
@@ -1036,26 +1146,7 @@ def voronoi_interpolate(
             method_label=method_label,
             keep_attrs=keep_attrs,
             pre_hdims=pre_hdims,
-            kernel_call=lambda flat, mask_arg: fn(
-                flat,
-                src_info["lats_rad"],
-                src_info["lons_rad"],
-                tgt["lats_rad"],
-                tgt["lons_rad"],
-                stat=str(stat),
-                src_areas=areas_1d,
-                src_weights=weights_1d,
-                src_lsm=s_lsm,
-                tgt_lsm=t_lsm,
-                src_mask=mask_arg,
-                missing_mode=policy,
-                max_distance_m=max_distance_m,
-                fill_unassigned_nearest=fill_unassigned_nearest,
-                mir_tie_tolerance_m=mir_tie_tolerance_m,
-                lsm_weight_adjustment=lsm_weight_adjustment,
-                disambiguate_max=disambiguate_max,
-                mir_default=bool(mir_default),
-            ),
+            kernel_call=_voronoi_kernel,
         )
 
     if is_dataset(values):
@@ -1159,7 +1250,40 @@ def _resolve_fe_connectivity_kwargs(
             "periodic_x": True if periodic_x is None else bool(periodic_x),
             "tripolar_north": False if tripolar_north is None else bool(tripolar_north),
         }
+    if isinstance(grid, CubedSphereGrid):
+        offsets, vertices = grid.dual_connectivity()
+        return {
+            "triangles": None,
+            "quads": None,
+            "cell_offsets": offsets,
+            "cell_vertices": vertices,
+            "ny": None,
+            "nx": None,
+            "periodic_x": False,
+            "tripolar_north": False,
+        }
     if isinstance(grid, ProjectedGrid):
+        if grid.projection == "space_view" and src.get("valid_idx") is not None:
+            valid_2d = grid.earth_disk_mask()
+            cell_ok = (
+                valid_2d[:-1, :-1] & valid_2d[:-1, 1:] & valid_2d[1:, 1:] & valid_2d[1:, :-1]
+            )
+            jj, ii = np.nonzero(cell_ok)
+            if jj.size > 0:
+                v00 = jj * int(grid.nx) + ii
+                quads_arr = np.column_stack(
+                    [v00, v00 + 1, v00 + int(grid.nx) + 1, v00 + int(grid.nx)]
+                ).astype(np.uint32, copy=False)
+                return {
+                    "triangles": None,
+                    "quads": quads_arr,
+                    "cell_offsets": None,
+                    "cell_vertices": None,
+                    "ny": None,
+                    "nx": None,
+                    "periodic_x": False,
+                    "tripolar_north": False,
+                }
         return {
             "triangles": None,
             "quads": None,

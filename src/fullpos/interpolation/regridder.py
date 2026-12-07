@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._grid_utils import (
+    _extract_cubed_sphere_da_dims,
     _find_packed_dim,
     _grid_name,
     _horizontal_shape,
@@ -20,11 +21,13 @@ from .._grid_utils import (
     _packed_longitudes,
     _referenced_grid_mapping_names,
     _resolve_horizontal_axes,
+    _resolve_input_horiz_shape,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
+    CubedSphereGrid,
     CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
@@ -153,9 +156,14 @@ def _dask_regrid_vector_block(
 
 
 def _load_rs_fn(name: str):
+    from importlib import import_module
+
     from .. import _ectrans
 
-    return getattr(_ectrans, name)
+    fn = getattr(_ectrans, name, None)
+    if fn is not None:
+        return fn
+    return getattr(import_module("fullpos._fullpos_rs"), name)
 
 
 class Regridder:
@@ -532,6 +540,14 @@ class Regridder:
                 "latitude": (("y", "x"), tgt.lat_values()),
                 "longitude": (("y", "x"), tgt.lon_values()),
             }
+        if isinstance(tgt, CubedSphereGrid):
+            return {
+                "panel": np.arange(6),
+                "y": np.arange(tgt.n),
+                "x": np.arange(tgt.n),
+                "latitude": (("panel", "y", "x"), tgt.lat_values()),
+                "longitude": (("panel", "y", "x"), tgt.lon_values()),
+            }
         if isinstance(tgt, UnstructuredGrid):
             return {
                 "values": np.arange(tgt.npoints),
@@ -708,7 +724,7 @@ class Regridder:
     ) -> np.ndarray:
         assert self._fpw is not None
         arr = np.asarray(values)
-        expected_shape = self.source_shape
+        expected_shape = _resolve_input_horiz_shape(arr.shape, self.source_shape, self.source_grid, axis)
         horizontal_ndim = len(expected_shape)
         arr, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
         work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
@@ -1208,7 +1224,7 @@ class Regridder:
 
         u_arr = np.asarray(u)
         v_arr = np.asarray(v)
-        expected_shape = self.source_shape
+        expected_shape = _resolve_input_horiz_shape(u_arr.shape, self.source_shape, self.source_grid, axis)
         horizontal_ndim = len(expected_shape)
         u_m, leading_shape, moved_back = _move_horizontal_to_end(u_arr, expected_shape, axis)
         v_m, leading_shape_v, moved_back_v = _move_horizontal_to_end(v_arr, expected_shape, axis)
@@ -1240,6 +1256,15 @@ class Regridder:
             leading_shape=leading_shape,
             n_src=n_src,
         )
+        if leading_shape and 0 in leading_shape:
+            u_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
+            v_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
+            if moved_back is None:
+                return u_res, v_res
+            return (
+                _move_horizontal_from_end(u_res, target_shape, moved_back, horizontal_ndim),
+                _move_horizontal_from_end(v_res, target_shape, moved_back, horizontal_ndim),
+            )
 
         if leading_shape and 0 in leading_shape:
             u_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
@@ -1317,6 +1342,14 @@ class Regridder:
                 u_out_arr, v_out_arr = _rotate_flat_pair(
                     u_out_arr, v_out_arr, tgt_ca, tgt_sa, inverse=False
                 )
+
+        if isinstance(self.target_grid, ProjectedGrid) and self.target_grid.projection == "space_view":
+            disk_flat = self.target_grid.earth_disk_mask().reshape(-1)
+            if not bool(disk_flat.all()):
+                nan_v = work_dtype(np.nan)
+                b_disk = disk_flat if not leading_shape else disk_flat.reshape((1, -1))
+                u_out_arr = np.where(b_disk, u_out_arr, nan_v)
+                v_out_arr = np.where(b_disk, v_out_arr, nan_v)
 
         u_res = u_out_arr.reshape(leading_shape + target_shape)
         v_res = v_out_arr.reshape(leading_shape + target_shape)
@@ -1720,6 +1753,8 @@ def _normalize_method(
 
 
 def _horizontal_dims(grid) -> tuple[str, ...]:
+    if isinstance(grid, CubedSphereGrid):
+        return ("panel", "y", "x")
     if isinstance(grid, (ProjectedGrid, CurvilinearGrid)):
         return ("y", "x")
     if getattr(grid, "is_reduced", False) or len(_horizontal_shape(grid)) == 1:
@@ -1728,6 +1763,8 @@ def _horizontal_dims(grid) -> tuple[str, ...]:
 
 
 def _extract_da_horiz_dims(obj: xr.DataArray, grid) -> tuple[tuple[str, ...], list[str]]:
+    if isinstance(grid, CubedSphereGrid):
+        return _extract_cubed_sphere_da_dims(obj, grid)
     shape = _horizontal_shape(grid)
     if len(shape) == 1:
         if isinstance(grid, GaussianGrid):
@@ -1824,6 +1861,14 @@ def _target_latlon_rad_1d(
             )
             lons_rad = np.deg2rad(lons_deg)
         return np.ascontiguousarray(lats_rad.ravel()), np.ascontiguousarray(lons_rad.ravel())
+    if isinstance(grid, CubedSphereGrid):
+        lats_rad, lons_rad = grid.latlon_rad()
+        if lon0 != 0.0 or nextafter_lon:
+            lons_deg = _apply_lon_shift_and_nextafter_deg(
+                np.rad2deg(lons_rad), lon0=lon0, nextafter_lon=nextafter_lon
+            )
+            lons_rad = np.deg2rad(lons_deg)
+        return np.ascontiguousarray(lats_rad.ravel()), np.ascontiguousarray(lons_rad.ravel())
     if isinstance(grid, UnstructuredGrid):
         lats_rad, lons_rad = grid.latlon_rad()
         if lon0 != 0.0 or nextafter_lon:
@@ -1833,6 +1878,48 @@ def _target_latlon_rad_1d(
             lons_rad = np.ascontiguousarray(np.deg2rad(lons_deg))
         return np.ascontiguousarray(lats_rad), np.ascontiguousarray(lons_rad)
     raise TypeError(f"unsupported grid type: {type(grid).__name__}")
+
+
+def _safe_latlon_rad_with_disk_mask(
+    grid,
+    *,
+    lon0: float = 0.0,
+    nextafter_lon: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    lats_rad, lons_rad = _target_latlon_rad_1d(grid, lon0=lon0, nextafter_lon=nextafter_lon)
+    if isinstance(grid, ProjectedGrid) and grid.projection == "space_view":
+        valid = np.isfinite(lats_rad) & np.isfinite(lons_rad)
+        if not bool(valid.all()):
+            return (
+                np.where(valid, lats_rad, 0.0),
+                np.where(valid, lons_rad, 0.0),
+                valid,
+            )
+    return lats_rad, lons_rad, None
+
+
+def _mask_csr_offdisk_rows(
+    row_ptr: np.ndarray,
+    col_idx: np.ndarray,
+    weights: np.ndarray,
+    shape: tuple[int, int],
+    tgt_disk_mask: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
+    if tgt_disk_mask is None:
+        return row_ptr, col_idx, weights, shape
+    counts = np.diff(row_ptr)
+    row_keep = tgt_disk_mask.astype(bool, copy=False)
+    new_counts = np.where(row_keep, counts, 0)
+    nnz_keep = np.repeat(row_keep, counts.astype(np.intp, copy=False))
+    new_row_ptr = np.empty(row_ptr.size, dtype=row_ptr.dtype)
+    new_row_ptr[0] = 0
+    np.cumsum(new_counts, out=new_row_ptr[1:])
+    return (
+        new_row_ptr,
+        np.ascontiguousarray(col_idx[nnz_keep]),
+        np.ascontiguousarray(weights[nnz_keep]),
+        shape,
+    )
 
 
 def _extract_csr_for_regridder(
@@ -1895,12 +1982,14 @@ def _extract_csr_for_regridder(
             raise TypeError(f"unexpected kwargs for conservative CSR extraction: {sorted(bad_kw)}")
         src_spec = grid_to_conservative_spec(src)
         tgt_spec = grid_to_conservative_spec(tgt)
+        if isinstance(src, CubedSphereGrid) or isinstance(tgt, CubedSphereGrid):
+            return _load_rs_fn("csr_extract_cubed_sphere_conservative")(src_spec, tgt_spec)
         return _load_rs_fn("csr_extract_conservative")(src_spec, tgt_spec)
 
-    # 2. Unstructured methods & Unstructured/Curvilinear/Projected sources
+    # 2. Unstructured methods & Unstructured/Curvilinear/Projected/CubedSphere sources
     if (
         method in _UNSTRUCTURED_METHODS
-        or isinstance(src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid))
+        or isinstance(src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid))
     ):
         return _extract_unstructured_csr(src, tgt, method, kw)
 
@@ -1921,9 +2010,9 @@ def _extract_unstructured_csr(
     from .unstructured import _prepare_1d_f64_weights, _prepare_bool_1d_lsm
 
     eff_method = method
-    if isinstance(src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid)) and method not in _UNSTRUCTURED_METHODS:
+    if isinstance(src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid)) and method not in _UNSTRUCTURED_METHODS:
         if method in {"linear", "bilinear"} and (
-            isinstance(src, (CurvilinearGrid, ProjectedGrid)) or src.has_connectivity
+            isinstance(src, (CurvilinearGrid, ProjectedGrid, CubedSphereGrid)) or src.has_connectivity
         ):
             eff_method = "fe"
         elif method == "nearest":
@@ -1933,15 +2022,16 @@ def _extract_unstructured_csr(
             kw.setdefault("weighting", "nearest_neighbour")
         else:
             raise ValueError(
-                f"unstructured/curvilinear/projected source_grid does not support method={method!r}"
+                f"unstructured/curvilinear/projected/cubed-sphere source_grid does not support method={method!r}"
             )
 
-    s_lats_rad, s_lons_rad = _target_latlon_rad_1d(src)
-    t_lats_rad, t_lons_rad = _target_latlon_rad_1d(tgt)
+    s_lats_rad, s_lons_rad, src_disk_mask = _safe_latlon_rad_with_disk_mask(src)
+    t_lats_rad, t_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(tgt)
     src_shape = _horizontal_shape(src)
     tgt_shape = _horizontal_shape(tgt)
     src_n = int(np.prod(src_shape))
     tgt_n = int(np.prod(tgt_shape))
+    src_valid_idx = None if src_disk_mask is None else np.flatnonzero(src_disk_mask)
 
     if eff_method in {"knn", "k_nearest", "knearest", "nearest_lsm", "nearest_lsm_lowest_index"}:
         weighting = kw.get("weighting", "inverse_distance")
@@ -1953,9 +2043,12 @@ def _extract_unstructured_csr(
         t_lsm = _prepare_bool_1d_lsm(
             kw.get("tgt_lsm"), expected_shape=tgt_shape, npoints=tgt_n, name="tgt_lsm"
         )
-        return _load_rs_fn("csr_extract_knn")(
-            s_lats_rad,
-            s_lons_rad,
+        eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
+        eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
+        eff_s_lsm = s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+        rp, ci, ws, sh = _load_rs_fn("csr_extract_knn")(
+            eff_s_lats,
+            eff_s_lons,
             t_lats_rad,
             t_lons_rad,
             pick=kw.get("pick", "n_closest"),
@@ -1966,19 +2059,29 @@ def _extract_unstructured_csr(
             power=kw.get("power"),
             sigma_m=kw.get("sigma_m"),
             delta_m=kw.get("delta_m"),
-            src_lsm=s_lsm,
+            src_lsm=eff_s_lsm,
             tgt_lsm=t_lsm,
             lsm_adjustment=float(kw.get("lsm_adjustment", 0.2)),
         )
+        if src_valid_idx is not None:
+            ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
+            sh = (sh[0], src_n)
+        return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
     if eff_method == "restructure":
-        return _load_rs_fn("csr_extract_restructure")(
-            s_lats_rad,
-            s_lons_rad,
+        eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
+        eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
+        rp, ci, ws, sh = _load_rs_fn("csr_extract_restructure")(
+            eff_s_lats,
+            eff_s_lons,
             t_lats_rad,
             t_lons_rad,
             max_distance_m=kw.get("max_distance_m"),
         )
+        if src_valid_idx is not None:
+            ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
+            sh = (sh[0], src_n)
+        return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
     if eff_method in {"voronoi", "voronoi_statistics", "voronoi_stats"}:
         stat = kw.get("stat")
@@ -2003,20 +2106,31 @@ def _extract_unstructured_csr(
             and src.cell_areas is not None
         ):
             src_areas = src.cell_areas
+        elif (
+            src_areas is None
+            and src_weights is None
+            and isinstance(src, CubedSphereGrid)
+        ):
+            src_areas = src.cell_areas()
         s_areas = _prepare_1d_f64_weights(
             src_areas, expected_shape=src_shape, npoints=src_n, name="src_areas"
         )
         s_weights = _prepare_1d_f64_weights(
             src_weights, expected_shape=src_shape, npoints=src_n, name="src_weights"
         )
-        return _load_rs_fn("csr_extract_voronoi")(
-            s_lats_rad,
-            s_lons_rad,
+        eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
+        eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
+        eff_s_areas = s_areas if (s_areas is None or src_valid_idx is None) else s_areas[src_valid_idx]
+        eff_s_weights = s_weights if (s_weights is None or src_valid_idx is None) else s_weights[src_valid_idx]
+        eff_s_lsm = s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+        rp, ci, ws, sh = _load_rs_fn("csr_extract_voronoi")(
+            eff_s_lats,
+            eff_s_lons,
             t_lats_rad,
             t_lons_rad,
-            src_areas=s_areas,
-            src_weights=s_weights,
-            src_lsm=s_lsm,
+            src_areas=eff_s_areas,
+            src_weights=eff_s_weights,
+            src_lsm=eff_s_lsm,
             tgt_lsm=t_lsm,
             max_distance_m=kw.get("max_distance_m"),
             fill_unassigned_nearest=kw.get("fill_unassigned_nearest"),
@@ -2025,12 +2139,16 @@ def _extract_unstructured_csr(
             disambiguate_max=kw.get("disambiguate_max"),
             mir_default=bool(kw.get("mir_default", False)),
         )
+        if src_valid_idx is not None:
+            ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
+            sh = (sh[0], src_n)
+        return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
     # FiniteElement ("fe" / "finite_element")
     from .unstructured import _resolve_fe_connectivity_kwargs
 
     conn = _resolve_fe_connectivity_kwargs(
-        {"grid": src, "shape": src_shape},
+        {"grid": src, "shape": src_shape, "valid_idx": src_valid_idx},
         triangles=kw.get("triangles"),
         quads=kw.get("quads"),
         cell_offsets=kw.get("cell_offsets"),
@@ -2046,7 +2164,7 @@ def _extract_unstructured_csr(
     t_lsm = _prepare_bool_1d_lsm(
         kw.get("tgt_lsm"), expected_shape=tgt_shape, npoints=tgt_n, name="tgt_lsm"
     )
-    return _load_rs_fn("csr_extract_fe")(
+    rp, ci, ws, sh = _load_rs_fn("csr_extract_fe")(
         s_lats_rad,
         s_lons_rad,
         t_lats_rad,
@@ -2067,6 +2185,7 @@ def _extract_unstructured_csr(
         lsm_weight_adjustment=float(kw.get("lsm_weight_adjustment", 0.0)),
         validate_mesh=bool(kw.get("validate_mesh", False)),
     )
+    return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
 
 def _extract_healpix_csr(
@@ -2091,14 +2210,15 @@ def _extract_healpix_csr(
             method=hp_method,
         )
     if isinstance(src, HealpixGrid):
-        t_lats_rad, t_lons_rad = _target_latlon_rad_1d(tgt)
-        return _load_rs_fn("csr_extract_healpix")(
+        t_lats_rad, t_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(tgt)
+        rp, ci, ws, sh = _load_rs_fn("csr_extract_healpix")(
             src.nside,
             t_lats_rad,
             t_lons_rad,
             order=src.order,
             method=hp_method,
         )
+        return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
     return _extract_regular_or_halo_csr(src, tgt, hp_method, kw, polar_mode=polar_mode)
 
 
@@ -2149,7 +2269,7 @@ def _extract_regular_or_halo_csr(
     else:  # pragma: no cover - defensive
         raise TypeError(f"unsupported source grid type {type(src).__name__}")
 
-    t_lats_rad, t_lons_rad = _target_latlon_rad_1d(
+    t_lats_rad, t_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(
         tgt,
         lon0=lon0,
         nextafter_lon=eff_method in {"nearest", "average"},
@@ -2186,7 +2306,7 @@ def _extract_regular_or_halo_csr(
         col_idx = (r_orig * orig_nlon + c_orig).astype(np.uint32, copy=False)
         shape = (shape[0], orig_nlat * orig_nlon)
 
-    return row_ptr, col_idx, weights, shape
+    return _mask_csr_offdisk_rows(row_ptr, col_idx, weights, shape, tgt_disk_mask)
 
 
 __all__ = [
