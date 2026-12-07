@@ -65,7 +65,7 @@ def _native_vertical_fn(name: str):
     return fn
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PotentialVorticityDiagnostic:
     """Model-level outputs from native FULLPOS ``GPPVO``."""
 
@@ -238,7 +238,7 @@ def diagnose_potential_vorticity(
     return PotentialVorticityDiagnostic(potential_vorticity=pv, potential_temperature=theta)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _PreparedPvFields:
     """Native-ready PV diagnostic fields prepared in Python."""
     relative_vorticity: xr.DataArray
@@ -437,7 +437,7 @@ def _run_ectrans_diagnostics_block(
     """Run one native ECTRANS diagnostic block for PV preparation."""
     _ectrans = _get_ectrans_mod()
 
-    leading_dims = [dim for dim in temperature.dims if dim != hybrid_dim and dim not in horizontal_dims]
+    leading_dims = [str(dim) for dim in temperature.dims if dim != hybrid_dim and dim not in horizontal_dims]
     horizontal_shape = tuple(temperature.sizes[dim] for dim in horizontal_dims)
     leading_shape = tuple(temperature.sizes[dim] for dim in leading_dims)
     nlead = int(np.prod(leading_shape, dtype=np.int64)) if leading_shape else 1
@@ -582,12 +582,21 @@ def _resolve_grid(obj: xr.DataArray, *, source_grid: str | GaussianGrid | None) 
     """Resolve the Gaussian grid used by the native ECTRANS path."""
     if source_grid is not None:
         resolved = resolve_source_grid(obj, source_grid)
-        return resolved if isinstance(resolved, GaussianGrid) else parse_grid(resolved)
-    try:
-        resolved = resolve_source_grid(obj, None)
-        return resolved if isinstance(resolved, GaussianGrid) else parse_grid(resolved)
-    except ValueError:
-        return parse_grid(infer_grid_name_from_shape(obj.sizes, obj.dims))
+        parsed = resolved if isinstance(resolved, GaussianGrid) else parse_grid(resolved)
+    else:
+        try:
+            resolved = resolve_source_grid(obj, None)
+            parsed = resolved if isinstance(resolved, GaussianGrid) else parse_grid(resolved)
+        except ValueError:
+            parsed = parse_grid(
+                infer_grid_name_from_shape(
+                    {str(k): int(v) for k, v in obj.sizes.items()},
+                    tuple(str(d) for d in obj.dims),
+                )
+            )
+    if not isinstance(parsed, GaussianGrid):
+        raise ValueError(f"native ECTRANS PV diagnostics require Gaussian grids, got {parsed!r}")
+    return parsed
 
 
 def _horizontal_dims(obj: xr.DataArray, grid: GaussianGrid) -> tuple[str, ...]:
@@ -660,7 +669,7 @@ def _validate_spectral_chunks(
     if invalid:
         raise ValueError(
             "PV ECTRANS diagnostics require complete vertical columns and complete horizontal grids; "
-            f"chunks may only target leading dimensions {sorted(valid)}, got invalid keys {invalid}"
+            f"chunks may only target leading dimensions {sorted(str(d) for d in valid)}, got invalid keys {invalid}"
         )
 
 
@@ -679,7 +688,7 @@ def _spectral_chunk_selections(
     if not leading_dims:
         yield {}
         return
-    selections = [{}]
+    selections: list[dict[str, slice]] = [{}]
     for dim in leading_dims:
         if dim not in chunks:
             continue
@@ -690,7 +699,7 @@ def _spectral_chunk_selections(
         if step >= size:
             continue
         slices = [slice(start, min(start + step, size)) for start in range(0, size, step)]
-        selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
+        selections = [dict(sel, **{str(dim): slc}) for sel in selections for slc in slices]
     yield from selections
 
 
@@ -704,7 +713,7 @@ def _surface_selection(obj: xr.DataArray, selection: dict[str, slice]) -> xr.Dat
 
 def _array_selection(selection: dict[str, slice], obj: xr.DataArray) -> tuple:
     """Convert a selection mapping into an index tuple for one array."""
-    return tuple(selection.get(dim, slice(None)) for dim in obj.dims)
+    return tuple(selection.get(str(dim), slice(None)) for dim in obj.dims)
 
 
 def _flatten_hybrid_grid(
@@ -997,7 +1006,7 @@ def diagnose_geopotential(
         specific_humidity is None or specific_humidity.dtype == np.float32
     )
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
-    out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in temperature.dims)
+    out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in temperature.dims)
     out_shape = tuple(
         normalized_levels.size if dim == hybrid_dim else temperature.sizes[dim]
         for dim in temperature.dims
@@ -1223,7 +1232,7 @@ def diagnose_msl(
             out_values = reshaped
         else:
             assert out_values is not None
-            idx = tuple(selection.get(dim, slice(None)) for dim in ps.dims)
+            idx = tuple(selection.get(str(dim), slice(None)) for dim in ps.dims)
             out_values[idx] = reshaped
     assert out_values is not None
 
@@ -1302,7 +1311,7 @@ def diagnose_relative_humidity(
     if pressure is not None:
         if isinstance(pressure, xr.DataArray):
             if pressure.dims == temperature.dims and pressure.shape == temperature.shape:
-                vert_dim = hybrid_dim or pressure_dim or temperature.dims[0]
+                vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
                 selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
                 single_chunk = len(selections) == 1
                 if not single_chunk:
@@ -1334,7 +1343,7 @@ def diagnose_relative_humidity(
                         target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=nlev)
                         out_values[target] = unflat
             elif pressure.ndim == 1 and pressure.dims[0] in temperature.dims:
-                vert_dim = pressure.dims[0]
+                vert_dim = str(pressure.dims[0])
                 p_1d = _pressure_coord_in_pa(pressure, vert_dim)
                 selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
                 single_chunk = len(selections) == 1
@@ -1372,7 +1381,7 @@ def diagnose_relative_humidity(
         else:
             p_arr = np.asarray(pressure, dtype=np.float64)
             if p_arr.ndim == 1:
-                vert_dim = pressure_dim or hybrid_dim or temperature.dims[0]
+                vert_dim = pressure_dim or hybrid_dim or str(temperature.dims[0])
                 if p_arr.size != temperature.sizes[vert_dim]:
                     raise ValueError(
                         f"1-D pressure length ({p_arr.size}) does not match vertical dimension {vert_dim!r} ({temperature.sizes[vert_dim]})"
@@ -1587,7 +1596,7 @@ def _split_dataset_variables(
 ) -> tuple[xr.DataArray, tuple[str, ...], set[str]]:
     """Separate hybrid source variables from on-demand derived POS variables (`z`, `gh`, `r`, `rh`)."""
     explicit_variables = variables is not None
-    selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
+    selected = [str(k) for k in obj.data_vars] if variables is None else [str(v) for v in variables]
     if not selected:
         raise ValueError("variables must select at least one variable")
 
@@ -1737,7 +1746,7 @@ def _compute_derived_geopotential_column_target(
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
-    out_dims = tuple(target_dim if dim == hybrid_dim else dim for dim in temperature.dims)
+    out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in temperature.dims)
     out_shape = tuple(levels.size if dim == hybrid_dim else temperature.sizes[dim] for dim in temperature.dims)
     selections = list(_leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1

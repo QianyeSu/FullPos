@@ -1,0 +1,2317 @@
+"""Type stubs for the standalone Pure-Rust extension module ``fullpos._fullpos_rs``."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal, overload
+
+import numpy as np
+from numpy.typing import NDArray
+
+class Sl3dPlan:
+    @property
+    def n_pts(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def npts_horiz(self) -> int: ...
+    @staticmethod
+    def from_pressure(
+        nloen: Any,
+        src_lats_rad: Any,
+        lon0_rad: float,
+        lat_reversed: bool,
+        levels: Any,
+        target_lats_rad: Any,
+        target_lons_rad: Any,
+        target_levels: Any,
+        method: str = "cubic_qm",
+        log_p: bool = False,
+        bounds: str = "clamp",
+        stencil: str | None = None,
+    ) -> Sl3dPlan: ...
+    @staticmethod
+    def from_hybrid(
+        nloen: Any,
+        src_lats_rad: Any,
+        lon0_rad: float,
+        lat_reversed: bool,
+        ak: Any,
+        bk: Any,
+        sp: Any,
+        nlev: int,
+        target_lats_rad: Any,
+        target_lons_rad: Any,
+        target_levels: Any,
+        method: str = "cubic_qm",
+        log_p: bool = False,
+        bounds: str = "clamp",
+        stencil: str | None = None,
+    ) -> Sl3dPlan: ...
+    def apply(self, data: Any, batch_fields: Any = None) -> NDArray[Any]: ...
+
+# --- area.rs ---
+def crop_regular_2d(
+    values: Any,
+    lats: Any,
+    lons: Any,
+    north: float,
+    west: float,
+    south: float,
+    east: float,
+    return_coords: bool = True,
+) -> tuple[NDArray[Any], NDArray[np.float64] | None, NDArray[np.float64] | None]: ...
+def roll_regular_longitude(
+    values: Any,
+    lons: Any,
+    target_west: float,
+    return_coords: bool = True,
+) -> tuple[NDArray[Any], NDArray[np.float64] | None]: ...
+def crop_reduced_gaussian(
+    values: Any,
+    ring_lats: Any,
+    pl: Any,
+    north: float,
+    west: float,
+    south: float,
+    east: float,
+    ring_first_lons: Any | None = None,
+    ring_dlons: Any | None = None,
+    return_coords: bool = True,
+) -> tuple[NDArray[Any], NDArray[np.int64], NDArray[np.float64] | None, NDArray[np.float64] | None]: ...
+def shift_reduced_gaussian_longitude(
+    values: Any,
+    pl: Any,
+    target_west: float,
+    ring_first_lons: Any | None = None,
+    compute_coords: bool = True,
+) -> tuple[NDArray[Any], NDArray[np.float64] | None]: ...
+def crop_healpix(
+    values: Any,
+    nside: int,
+    order: str,
+    north: float,
+    west: float,
+    south: float,
+    east: float,
+    return_coords: bool = True,
+) -> tuple[NDArray[Any], NDArray[np.float64] | None, NDArray[np.float64] | None, NDArray[np.int64]]: ...
+def crop_indexed_1d(
+    values: Any,
+    lats: Any,
+    lons: Any,
+    north: float,
+    west: float,
+    south: float,
+    east: float,
+    return_coords: bool = True,
+) -> tuple[NDArray[Any], NDArray[np.float64] | None, NDArray[np.float64] | None, NDArray[np.int64]]: ...
+def gather_indexed_1d(values: Any, npts_in: int, indices: Any) -> NDArray[Any]: ...
+def crop_2d_bbox(
+    values: Any,
+    lats_2d: Any,
+    lons_2d: Any,
+    north: float,
+    west: float,
+    south: float,
+    east: float,
+    periodic_x: bool = False,
+    mask_outside: bool = False,
+    return_coords: bool = True,
+) -> tuple[NDArray[Any], int, int, list[tuple[int, int]], NDArray[np.float64] | None, NDArray[np.float64] | None, NDArray[np.bool_] | None]: ...
+def gather_2d_bbox(
+    values: Any,
+    ny: int,
+    nx: int,
+    row_start: int,
+    row_end: int,
+    col_runs: Sequence[tuple[int, int]],
+    inside_mask: Any | None = None,
+    mask_outside: bool = False,
+) -> NDArray[Any]: ...
+def wrap_longitudes(lons: Any, target_west: float) -> NDArray[np.float64]: ...
+
+# --- column_integral.rs ---
+def column_integral(
+    values: Any,
+    *,
+    p_half: Any | None = None,
+    p_full: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    p_top: Any | None = None,
+    p_bottom: Any | None = None,
+    divide_by_g: Any | None = None,
+    skipna: Any | None = None,
+) -> NDArray[Any]: ...
+def diagnose_tcwv(
+    q: Any,
+    *,
+    p_half: Any | None = None,
+    p_full: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    p_top: Any | None = None,
+    p_bottom: Any | None = None,
+    skipna: Any | None = None,
+) -> NDArray[Any]: ...
+def diagnose_ivt(
+    q: Any,
+    u: Any,
+    v: Any,
+    *,
+    p_half: Any | None = None,
+    p_full: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    p_top: Any | None = None,
+    p_bottom: Any | None = None,
+    skipna: Any | None = None,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def diagnose_column_energy(
+    t: Any,
+    q: Any | None = None,
+    *,
+    phi: Any | None = None,
+    u: Any | None = None,
+    v: Any | None = None,
+    orog: Any | None = None,
+    p_half: Any | None = None,
+    p_full: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    p_top: Any | None = None,
+    p_bottom: Any | None = None,
+    skipna: Any | None = None,
+) -> tuple[NDArray[Any], NDArray[Any] | None, NDArray[Any] | None]: ...
+
+# --- conservative_fct.rs ---
+def apply_conservative_fct_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    order: int = 2,
+    limiter: str = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+) -> NDArray[Any]: ...
+@overload
+def conservative_mass_weighted_fct_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    dp: Any | None = None,
+    sp: Any | None = None,
+    da: Any | None = None,
+    db: Any | None = None,
+    nlev: int = 1,
+    inner_stride: int = 1,
+    order: int = 2,
+    limiter: str = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+    empty_error: bool = False,
+    empty_fill: float = ...,
+    return_dp: Literal[False] = False,
+) -> NDArray[Any]: ...
+@overload
+def conservative_mass_weighted_fct_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    dp: Any | None = None,
+    sp: Any | None = None,
+    da: Any | None = None,
+    db: Any | None = None,
+    nlev: int = 1,
+    inner_stride: int = 1,
+    order: int = 2,
+    limiter: str = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+    empty_error: bool = False,
+    empty_fill: float = ...,
+    return_dp: Literal[True],
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+@overload
+def conservative_mass_weighted_fct_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    dp: Any | None = None,
+    sp: Any | None = None,
+    da: Any | None = None,
+    db: Any | None = None,
+    nlev: int = 1,
+    inner_stride: int = 1,
+    order: int = 2,
+    limiter: str = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+    empty_error: bool = False,
+    empty_fill: float = ...,
+    return_dp: bool = False,
+) -> NDArray[Any] | tuple[NDArray[Any], NDArray[Any]]: ...
+def caas_filter_batch(
+    values: Any,
+    *,
+    weights: Any | None = None,
+    bounds: str | None = "global",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    lo: Any | None = None,
+    hi: Any | None = None,
+) -> NDArray[Any]: ...
+
+# --- cubed_sphere.rs ---
+def cubed_sphere_geometry(
+    n: int,
+    layout: str = "equiangular",
+    earth_radius: float = 6371229.0,
+) -> dict[str, Any]: ...
+def cubed_sphere_cell_areas_sr(
+    n: int,
+    layout: str = "equiangular",
+    earth_radius: float = 6371229.0,
+) -> NDArray[np.float64]: ...
+def cubed_sphere_dual_connectivity(
+    n: int,
+    layout: str = "equiangular",
+    earth_radius: float = 6371229.0,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def csr_extract_cubed_sphere_conservative(
+    source_spec: Mapping[str, Any],
+    target_spec: Mapping[str, Any],
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def apply_cubed_sphere_conservative_batch(
+    values: Any,
+    source_spec: Mapping[str, Any],
+    target_spec: Mapping[str, Any],
+    src_mask: Any | None = None,
+    missing_mode: str = "missing_if_all_missing",
+) -> NDArray[Any]: ...
+
+# --- frame.rs ---
+def frame_mask_2d(values: Any, frame: int, *, fill_value: float = ...) -> NDArray[Any]: ...
+def frame_extract_2d(values: Any, frame: int) -> NDArray[Any]: ...
+def frame_expand_2d(
+    values: Any,
+    ny: int,
+    nx: int,
+    frame: int,
+    *,
+    fill_value: float = ...,
+) -> NDArray[Any]: ...
+def frame_mask_reduced(
+    values: Any,
+    pl: Any,
+    frame: int,
+    *,
+    fill_value: float = ...,
+) -> NDArray[Any]: ...
+def frame_extract_reduced(values: Any, pl: Any, frame: int) -> NDArray[Any]: ...
+def frame_expand_reduced(
+    values: Any,
+    pl: Any,
+    frame: int,
+    *,
+    fill_value: float = ...,
+) -> NDArray[Any]: ...
+def frame_indices_2d(
+    ny: int,
+    nx: int,
+    frame: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]: ...
+def frame_indices_reduced(
+    pl: Any,
+    frame: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]: ...
+
+# --- gridbox_stats.rs ---
+def gridbox_statistics_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    stat: str = "mean",
+    quantile: float | None = None,
+    weighted_quantile: bool = False,
+    disambiguate_max: bool = True,
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+) -> NDArray[Any]: ...
+
+# --- horizontal.rs ---
+def fpint4_kernel(
+    pbuf: Any,
+    kl0: Any,
+    pwxx: Any,
+    pwxy: Any,
+    kbox: Any,
+    kder: Any,
+    kdmp: Any,
+    ldnrst: Any,
+    ldmask: Any,
+    ldml: Any | None = None,
+    pundef: float = 1.0e20,
+) -> NDArray[Any]: ...
+def fpint12_kernel(
+    pbuf: Any,
+    kl0: Any,
+    pwxx: Any,
+    pwxy: Any,
+    kbox: Any,
+    kder: Any,
+    kdmp: Any,
+    ldnrst: Any,
+    ldmono: Any,
+    ldmask: Any,
+    ldml: Any | None = None,
+    pundef: float = 1.0e20,
+) -> NDArray[Any]: ...
+def fpavg_kernel(
+    pbuf: Any,
+    ks0: Any,
+    pmask: Any,
+    kmask: Any,
+    ldmask: Any,
+    pundef: float = 1.0e20,
+) -> NDArray[Any]: ...
+def fpnear_kernel(
+    pbuf: Any,
+    ks0: Any,
+    pmask: Any,
+    kmask: Any,
+    ldmask: Any,
+    pundef: float = 1.0e20,
+) -> NDArray[Any]: ...
+def horizontal_regular_kernel(
+    values: Any,
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "bilinear",
+    monotonic: Any | None = None,
+    polar_mode: str = "legacy",
+) -> NDArray[Any]: ...
+def horizontal_regular_kernel_batch(
+    values: Any,
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "bilinear",
+    monotonic: Any | None = None,
+    polar_mode: str = "legacy",
+) -> NDArray[Any]: ...
+def horizontal_regular_kernel_batch_field_major(
+    values: Any,
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "bilinear",
+    monotonic: Any | None = None,
+    polar_mode: str = "legacy",
+) -> NDArray[Any]: ...
+def horizontal_halo_kernel(
+    values: Any,
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "nearest",
+    kslwide: int = 1,
+) -> NDArray[Any]: ...
+def horizontal_halo_kernel_batch(
+    values: Any,
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "nearest",
+    kslwide: int = 1,
+) -> NDArray[Any]: ...
+def fpint4x_kernel(
+    pbuf: Any,
+    kl0: Any,
+    pwxx: Any,
+    kpsl: Any,
+    ldmask: Any,
+    pundef: float = 1.0e20,
+) -> NDArray[Any]: ...
+def horizontal_masked_regular_kernel(
+    values: Any,
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "bilinear",
+    monotonic: Any | None = None,
+    kslwide: int = 1,
+    source_mask: Any | None = None,
+    target_mask: Any | None = None,
+    missing_value: float | None = None,
+    fallback_radius: int = 0,
+    fill_value: float = ...,
+    missing_mode: str = "renormalize",
+) -> NDArray[Any]: ...
+def horizontal_masked_regular_kernel_batch(
+    values: Any,
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "bilinear",
+    monotonic: Any | None = None,
+    kslwide: int = 1,
+    source_mask: Any | None = None,
+    target_mask: Any | None = None,
+    missing_value: float | None = None,
+    fallback_radius: int = 0,
+    fill_value: float = ...,
+    missing_mode: str = "renormalize",
+) -> NDArray[Any]: ...
+def correct_surface_orography(
+    source_orography: Any,
+    target_orography: Any,
+    sp: Any | None = None,
+    t2m: Any | None = None,
+    ts: Any | None = None,
+    q2m: Any | None = None,
+    rh2m: Any | None = None,
+    lapse_rate: float = -0.0065,
+    orography_is_geopotential: bool = True,
+    water_only: bool = False,
+    clip_humidity: bool = True,
+    rh_percent: bool = False,
+) -> dict[str, Any]: ...
+def clip_physical_field(
+    values: Any,
+    field_kind: str,
+    lsm: Any | None = None,
+    surface_temperature: Any | None = None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    sea_val: float | None = None,
+    threshold: float | None = None,
+) -> NDArray[Any]: ...
+def fphor12_clip(
+    values: Any,
+    korr: int,
+    lsm: Any | None = None,
+    psea: Any | None = None,
+    pmin: Any | None = None,
+    pmax: Any | None = None,
+    pscal: Any | None = None,
+    ptt: Any | None = None,
+    default_lsm: float = 1.0,
+    default_sea: float = 0.0,
+    default_min: float = 0.0,
+    default_max: float = ...,
+    default_scale: float = 1.0,
+    default_threshold: float = 0.0,
+) -> NDArray[Any]: ...
+def diagnose_surface_achmt(
+    t_low: Any,
+    q_low: Any,
+    u_low: Any,
+    v_low: Any,
+    ts: Any,
+    qs: Any,
+    z0m: Any,
+    z0h: Any,
+    z_low: Any | None = None,
+    p_surf: Any | None = None,
+    screen_height_t: float = 2.0,
+    screen_height_u: float = 10.0,
+    default_z_low: float = 10.0,
+    default_p_surf: float = 101325.0,
+    water_only: bool = False,
+) -> dict[str, Any]: ...
+def rotate_vector_field(
+    u: Any,
+    v: Any,
+    cos_alpha: Any,
+    sin_alpha: Any,
+    inverse: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def rotate_tensor_field(
+    t11: Any,
+    t12: Any,
+    t22: Any,
+    cos_alpha: Any,
+    sin_alpha: Any,
+    inverse: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def projected_grid_latlon_and_rotation(
+    projection: str,
+    nx: int,
+    ny: int,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    x0: float = 0.0,
+    y0: float = 0.0,
+    lat1: float | None = None,
+    lat2: float | None = None,
+    lat0: float = 0.0,
+    lon0: float = 0.0,
+    lat_ts: float = 0.0,
+    north_pole: bool = True,
+    south_pole_lat: float = -90.0,
+    south_pole_lon: float = 0.0,
+    angle_of_rotation: float = 0.0,
+    rlat_start: float = 0.0,
+    rlon_start: float = 0.0,
+    dlat: float = 0.0,
+    dlon: float = 0.0,
+    earth_radius: float = 6371229.0,
+    altitude: float = 35785831.0,
+    sweep_axis: str = "y",
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def projected_grid_forward(
+    projection: str,
+    lats_deg: Any,
+    lons_deg: Any,
+    nx: int = 1,
+    ny: int = 1,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    x0: float = 0.0,
+    y0: float = 0.0,
+    lat1: float | None = None,
+    lat2: float | None = None,
+    lat0: float = 0.0,
+    lon0: float = 0.0,
+    lat_ts: float = 0.0,
+    north_pole: bool = True,
+    south_pole_lat: float = -90.0,
+    south_pole_lon: float = 0.0,
+    angle_of_rotation: float = 0.0,
+    rlat_start: float = 0.0,
+    rlon_start: float = 0.0,
+    dlat: float = 0.0,
+    dlon: float = 0.0,
+    earth_radius: float = 6371229.0,
+    altitude: float = 35785831.0,
+    sweep_axis: str = "y",
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def projected_grid_inverse(
+    projection: str,
+    xs: Any,
+    ys: Any,
+    nx: int = 1,
+    ny: int = 1,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    x0: float = 0.0,
+    y0: float = 0.0,
+    lat1: float | None = None,
+    lat2: float | None = None,
+    lat0: float = 0.0,
+    lon0: float = 0.0,
+    lat_ts: float = 0.0,
+    north_pole: bool = True,
+    south_pole_lat: float = -90.0,
+    south_pole_lon: float = 0.0,
+    angle_of_rotation: float = 0.0,
+    rlat_start: float = 0.0,
+    rlon_start: float = 0.0,
+    dlat: float = 0.0,
+    dlon: float = 0.0,
+    earth_radius: float = 6371229.0,
+    altitude: float = 35785831.0,
+    sweep_axis: str = "y",
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def projected_grid_scale_factors(
+    projection: str,
+    nx: int,
+    ny: int,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    x0: float = 0.0,
+    y0: float = 0.0,
+    lat1: float | None = None,
+    lat2: float | None = None,
+    lat0: float = 0.0,
+    lon0: float = 0.0,
+    lat_ts: float = 0.0,
+    north_pole: bool = True,
+    south_pole_lat: float = -90.0,
+    south_pole_lon: float = 0.0,
+    angle_of_rotation: float = 0.0,
+    rlat_start: float = 0.0,
+    rlon_start: float = 0.0,
+    dlat: float = 0.0,
+    dlon: float = 0.0,
+    earth_radius: float = 6371229.0,
+    altitude: float = 35785831.0,
+    sweep_axis: str = "y",
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def modify_precipitation_field(
+    values: Any,
+    *,
+    source_pl: Any | None = None,
+) -> NDArray[Any]: ...
+def grid_cell_areas(grid_spec: Any) -> NDArray[Any]: ...
+def apply_conservative_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+) -> NDArray[Any]: ...
+def apply_conservative_2nd_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    limiter: str = "barth_jespersen",
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+) -> NDArray[Any]: ...
+@overload
+def conservative_mass_weighted_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    dp: Any | None = None,
+    sp: Any | None = None,
+    da: Any | None = None,
+    db: Any | None = None,
+    nlev: int = 1,
+    inner_stride: int = 1,
+    order: int = 1,
+    limiter: str = "barth_jespersen",
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+    empty_error: bool = False,
+    empty_fill: float = ...,
+    return_dp: Literal[False] = False,
+) -> NDArray[Any]: ...
+@overload
+def conservative_mass_weighted_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    dp: Any | None = None,
+    sp: Any | None = None,
+    da: Any | None = None,
+    db: Any | None = None,
+    nlev: int = 1,
+    inner_stride: int = 1,
+    order: int = 1,
+    limiter: str = "barth_jespersen",
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+    empty_error: bool = False,
+    empty_fill: float = ...,
+    return_dp: Literal[True],
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+@overload
+def conservative_mass_weighted_batch(
+    values: Any,
+    source_grid: Any,
+    target_grid: Any,
+    *,
+    dp: Any | None = None,
+    sp: Any | None = None,
+    da: Any | None = None,
+    db: Any | None = None,
+    nlev: int = 1,
+    inner_stride: int = 1,
+    order: int = 1,
+    limiter: str = "barth_jespersen",
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+    empty_error: bool = False,
+    empty_fill: float = ...,
+    return_dp: bool = False,
+) -> NDArray[Any] | tuple[NDArray[Any], NDArray[Any]]: ...
+def healpix_grid_info(
+    nside: int | None = None,
+    order: str = "ring",
+    *,
+    name: str | None = None,
+) -> dict[str, Any]: ...
+def healpix_pixel_latlon_rad(
+    nside: int,
+    *,
+    order: str = "ring",
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def healpix_reorder_batch(
+    values: Any,
+    nside: int,
+    from_order: str,
+    to_order: str,
+) -> NDArray[Any]: ...
+def healpix_interpolate_batch(
+    values: Any,
+    nside: int,
+    target_lats_rad: Any,
+    target_lons_rad: Any,
+    *,
+    order: str = "ring",
+    method: str = "bilinear",
+) -> NDArray[Any]: ...
+def healpix_to_healpix_batch(
+    values: Any,
+    source_nside: int,
+    target_nside: int,
+    *,
+    source_order: str = "ring",
+    target_order: str = "ring",
+    method: str = "bilinear",
+) -> NDArray[Any]: ...
+def grid_to_healpix_batch(
+    values: Any,
+    source_lats_rad: Any,
+    target_nside: int,
+    *,
+    source_pl: Any | None = None,
+    target_order: str = "ring",
+    method: str = "bilinear",
+    polar_mode: str = "legacy",
+) -> NDArray[Any]: ...
+def knn_interpolate_batch(
+    values: Any,
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    *,
+    pick: str = "n_closest",
+    k: int = 4,
+    radius_m: float | None = None,
+    weighting: str = "inverse_distance",
+    weight_radius_m: float | None = None,
+    power: float | None = None,
+    sigma_m: float | None = None,
+    delta_m: float | None = None,
+    src_lsm: Any | None = None,
+    tgt_lsm: Any | None = None,
+    lsm_adjustment: float = 0.2,
+    src_mask: Any | None = None,
+    missing_mode: str = "missing_if_heaviest",
+) -> NDArray[Any]: ...
+def restructure_batch(
+    values: Any,
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    *,
+    max_distance_m: float | None = None,
+    src_mask: Any | None = None,
+    fill_value: float = ...,
+) -> NDArray[Any]: ...
+def voronoi_interpolate_batch(
+    values: Any,
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    *,
+    src_areas: Any | None = None,
+    src_weights: Any | None = None,
+    src_lsm: Any | None = None,
+    tgt_lsm: Any | None = None,
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+    max_distance_m: float | None = None,
+    fill_unassigned_nearest: bool | None = None,
+    mir_tie_tolerance_m: float | None = None,
+    lsm_weight_adjustment: float | None = None,
+    disambiguate_max: bool | None = None,
+    mir_default: bool = False,
+) -> NDArray[Any]: ...
+def voronoi_stats_batch(
+    values: Any,
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    *,
+    stat: str = "mean",
+    src_areas: Any | None = None,
+    src_weights: Any | None = None,
+    src_lsm: Any | None = None,
+    tgt_lsm: Any | None = None,
+    src_mask: Any | None = None,
+    missing_mode: str = "renormalize",
+    max_distance_m: float | None = None,
+    fill_unassigned_nearest: bool | None = None,
+    mir_tie_tolerance_m: float | None = None,
+    lsm_weight_adjustment: float | None = None,
+    disambiguate_max: bool | None = None,
+    mir_default: bool = False,
+) -> NDArray[Any]: ...
+def fe_interpolate_batch(
+    values: Any,
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    *,
+    triangles: Any | None = None,
+    quads: Any | None = None,
+    cell_offsets: Any | None = None,
+    cell_vertices: Any | None = None,
+    ny: int | None = None,
+    nx: int | None = None,
+    periodic_x: bool = False,
+    tripolar_north: bool = False,
+    src_lsm: Any | None = None,
+    tgt_lsm: Any | None = None,
+    src_mask: Any | None = None,
+    quad_mode: str = "isoparametric",
+    projection_fail: str = "missing_value",
+    missing_mode: str = "missing_if_heaviest",
+    lsm_weight_adjustment: float = 0.0,
+    validate_mesh: bool = False,
+) -> NDArray[Any]: ...
+def fe_longest_diagonal(
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    *,
+    triangles: Any | None = None,
+    quads: Any | None = None,
+    cell_offsets: Any | None = None,
+    cell_vertices: Any | None = None,
+    ny: int | None = None,
+    nx: int | None = None,
+    periodic_x: bool = False,
+    tripolar_north: bool = False,
+) -> float: ...
+def csr_apply_batch(
+    values: Any,
+    row_ptr: Any,
+    col_idx: Any,
+    weights: Any,
+    n_src: int,
+    src_mask: Any | None = None,
+    missing_mode: str = "missing_if_heaviest",
+) -> NDArray[Any]: ...
+def csr_extract_regular(
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "bilinear",
+    monotonic: Any | None = None,
+    polar_mode: str = "legacy",
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def csr_extract_halo(
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    method: str = "nearest",
+    kslwide: int = 1,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def csr_extract_conservative(
+    source_grid: Any,
+    target_grid: Any,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def csr_extract_healpix(
+    nside: int,
+    target_lats_rad: Any,
+    target_lons_rad: Any,
+    order: str = "ring",
+    method: str = "bilinear",
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def csr_extract_healpix_to_healpix(
+    source_nside: int,
+    target_nside: int,
+    source_order: str = "ring",
+    target_order: str = "ring",
+    method: str = "bilinear",
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def csr_extract_knn(
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    pick: str = "n_closest",
+    k: int = 4,
+    radius_m: float | None = None,
+    weighting: str = "inverse_distance",
+    weight_radius_m: float | None = None,
+    power: float | None = None,
+    sigma_m: float | None = None,
+    delta_m: float | None = None,
+    src_lsm: Any | None = None,
+    tgt_lsm: Any | None = None,
+    lsm_adjustment: float = 0.2,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def csr_extract_restructure(
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    max_distance_m: float | None = None,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def csr_extract_voronoi(
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    src_areas: Any | None = None,
+    src_weights: Any | None = None,
+    src_lsm: Any | None = None,
+    tgt_lsm: Any | None = None,
+    max_distance_m: float | None = None,
+    fill_unassigned_nearest: bool | None = None,
+    mir_tie_tolerance_m: float | None = None,
+    lsm_weight_adjustment: float | None = None,
+    disambiguate_max: bool | None = None,
+    mir_default: bool = False,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def csr_extract_fe(
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    triangles: Any | None = None,
+    quads: Any | None = None,
+    cell_offsets: Any | None = None,
+    cell_vertices: Any | None = None,
+    ny: int | None = None,
+    nx: int | None = None,
+    periodic_x: bool = False,
+    tripolar_north: bool = False,
+    src_lsm: Any | None = None,
+    tgt_lsm: Any | None = None,
+    quad_mode: str = "isoparametric",
+    projection_fail: str = "missing_value",
+    missing_mode: str = "missing_if_heaviest",
+    lsm_weight_adjustment: float = 0.0,
+    validate_mesh: bool = False,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+
+# --- lam_ezone.rs ---
+def lam_extend_ezone(
+    values: Any,
+    *,
+    ey: int | None = None,
+    ex: int | None = None,
+    method: str = "boyd",
+    boyd_scale: float | None = None,
+    fft_friendly: bool = False,
+) -> NDArray[Any]: ...
+def lam_crop_ci_domain(
+    values: Any,
+    ny_ci: int,
+    nx_ci: int,
+    *,
+    offset_y: int = 0,
+    offset_x: int = 0,
+) -> NDArray[Any]: ...
+def lam_next_fft_size(n: int) -> int: ...
+
+# --- lib.rs ---
+def backend_info() -> dict[str, Any]: ...
+def clear_caches() -> None: ...
+
+# --- nabla.rs ---
+def nabla_gradient_batch(
+    values: Any,
+    grid_spec: Mapping[str, Any],
+    *,
+    src_mask: Any | None = None,
+    poles_missing_values: bool = False,
+    radius: float = 6371229.0,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def nabla_divergence_batch(
+    u: Any,
+    v: Any,
+    grid_spec: Mapping[str, Any],
+    *,
+    src_mask: Any | None = None,
+    poles_missing_values: bool = False,
+    radius: float = 6371229.0,
+) -> NDArray[Any]: ...
+def nabla_curl_batch(
+    u: Any,
+    v: Any,
+    grid_spec: Mapping[str, Any],
+    *,
+    src_mask: Any | None = None,
+    poles_missing_values: bool = False,
+    radius: float = 6371229.0,
+) -> NDArray[Any]: ...
+def nabla_laplacian_batch(
+    values: Any,
+    grid_spec: Mapping[str, Any],
+    *,
+    src_mask: Any | None = None,
+    poles_missing_values: bool = False,
+    radius: float = 6371229.0,
+) -> NDArray[Any]: ...
+
+# --- ocean.rs ---
+def ocean_potential_density(
+    temperature: Any,
+    salinity: Any,
+    pressure: Any | None = None,
+    p_ref: float = 0.0,
+    eos: str = "teos10",
+    anomaly: bool = True,
+) -> NDArray[Any]: ...
+def ocean_vertical_interp_depth(
+    values: Any,
+    src_z: Any,
+    dst_z: Any,
+    axis: int = -1,
+    method: str = "linear",
+    extrapolate: str = "nan",
+    bottom_depth: Any | None = None,
+    positive_down: bool | None = None,
+) -> NDArray[Any]: ...
+def ocean_conservative_remap_depth(
+    values: Any,
+    src_edges: Any,
+    dst_edges: Any,
+    axis: int = -1,
+    bottom_depth: Any | None = None,
+    positive_down: bool | None = None,
+) -> NDArray[Any]: ...
+def ocean_vertical_interp_sigma(
+    values: Any,
+    src_z: Any,
+    s_levels: Any,
+    bathymetry: Any,
+    axis: int = -1,
+    method: str = "linear",
+    extrapolate: str = "nan",
+    ssh: Any | None = None,
+    cs: Any | None = None,
+    hc: float = 0.0,
+    vtransform: int = 2,
+    positive_down: bool | None = None,
+) -> NDArray[Any]: ...
+def ocean_vertical_interp_isopycnal(
+    values: Any,
+    density: Any,
+    target_sigma: Any,
+    axis: int = -1,
+    method: str = "linear",
+    inversion_mode: str = "first_crossing",
+    extrapolate: str = "nan",
+) -> NDArray[Any]: ...
+def ocean_sigma_to_depth(
+    s_levels: Any,
+    bathymetry: Any,
+    ssh: Any | None = None,
+    cs: Any | None = None,
+    hc: float = 0.0,
+    vtransform: int = 2,
+    positive_down: bool = True,
+    axis: int = 0,
+) -> NDArray[Any]: ...
+
+# --- ocean_cgrid.rs ---
+def cgrid_infer_geometry(
+    t_lat_rad: Any,
+    t_lon_rad: Any,
+    u_lat_rad: Any | None = None,
+    u_lon_rad: Any | None = None,
+    v_lat_rad: Any | None = None,
+    v_lon_rad: Any | None = None,
+    f_lat_rad: Any | None = None,
+    f_lon_rad: Any | None = None,
+    e1t: Any | None = None,
+    e2t: Any | None = None,
+    e1u: Any | None = None,
+    e2u: Any | None = None,
+    e1v: Any | None = None,
+    e2v: Any | None = None,
+    e1f: Any | None = None,
+    e2f: Any | None = None,
+    tmask: Any | None = None,
+    umask: Any | None = None,
+    vmask: Any | None = None,
+    fmask: Any | None = None,
+    periodic_x: bool = False,
+    north_fold: str = "none",
+    radius: float = 6371229.0,
+) -> dict[str, Any]: ...
+def cgrid_divergence(
+    u: Any,
+    v: Any,
+    e1t: Any,
+    e2t: Any,
+    e2u: Any,
+    e1v: Any,
+    tmask: Any,
+    umask: Any,
+    vmask: Any,
+    periodic_x: bool = False,
+    north_fold: str = "none",
+    e3u: Any | None = None,
+    e3v: Any | None = None,
+    e3t: Any | None = None,
+) -> NDArray[Any]: ...
+def cgrid_vorticity(
+    u: Any,
+    v: Any,
+    e1f: Any,
+    e2f: Any,
+    e1u: Any,
+    e2v: Any,
+    umask: Any,
+    vmask: Any,
+    fmask: Any,
+    periodic_x: bool = False,
+    north_fold: str = "none",
+    coastline: str = "free_slip",
+) -> NDArray[Any]: ...
+def cgrid_to_agrid(
+    u: Any,
+    v: Any,
+    t_lat_rad: Any,
+    t_lon_rad: Any,
+    e1u: Any,
+    e2u: Any,
+    e1v: Any,
+    e2v: Any,
+    tmask: Any,
+    umask: Any,
+    vmask: Any,
+    periodic_x: bool = False,
+    north_fold: str = "none",
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    rotate_to_geographic: bool = False,
+    e3u: Any | None = None,
+    e3v: Any | None = None,
+    u_lat_rad: Any | None = None,
+    u_lon_rad: Any | None = None,
+    v_lat_rad: Any | None = None,
+    v_lon_rad: Any | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def agrid_to_cgrid(
+    u: Any,
+    v: Any,
+    t_lat_rad: Any,
+    t_lon_rad: Any,
+    u_lat_rad: Any,
+    u_lon_rad: Any,
+    v_lat_rad: Any,
+    v_lon_rad: Any,
+    e1t: Any,
+    e2t: Any,
+    tmask: Any,
+    umask: Any,
+    vmask: Any,
+    periodic_x: bool = False,
+    north_fold: str = "none",
+    geographic: bool = False,
+    weighting: str = "area",
+    dry_value: float = ...,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def regrid_cgrid_vector(
+    u: Any,
+    v: Any,
+    src_t_lat_rad: Any,
+    src_t_lon_rad: Any,
+    src_u_lat_rad: Any,
+    src_u_lon_rad: Any,
+    src_v_lat_rad: Any,
+    src_v_lon_rad: Any,
+    src_f_lat_rad: Any,
+    src_f_lon_rad: Any,
+    src_e1t: Any,
+    src_e2t: Any,
+    src_e1u: Any,
+    src_e2u: Any,
+    src_e1v: Any,
+    src_e2v: Any,
+    src_tmask: Any,
+    src_umask: Any,
+    src_vmask: Any,
+    src_periodic_x: bool,
+    src_north_fold: str,
+    target_kind: str,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    tgt_shape: Sequence[int],
+    tgt_spec: Any | None = None,
+    tgt_u_lat_rad: Any | None = None,
+    tgt_u_lon_rad: Any | None = None,
+    tgt_v_lat_rad: Any | None = None,
+    tgt_v_lon_rad: Any | None = None,
+    tgt_f_lat_rad: Any | None = None,
+    tgt_f_lon_rad: Any | None = None,
+    tgt_e1t: Any | None = None,
+    tgt_e2t: Any | None = None,
+    tgt_tmask: Any | None = None,
+    tgt_umask: Any | None = None,
+    tgt_vmask: Any | None = None,
+    tgt_periodic_x: bool = False,
+    tgt_north_fold: str = "none",
+    tgt_cos_alpha: Any | None = None,
+    tgt_sin_alpha: Any | None = None,
+    method: str = "conservative",
+    missing_mode: str = "missing_if_all_missing",
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    target_weighting: str = "area",
+    dry_value: float = ...,
+    e3u: Any | None = None,
+    e3v: Any | None = None,
+    tgt_mask: Any | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+
+# --- remap_927.rs ---
+def apache_remap_927(
+    t: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    *,
+    u: Any | None = None,
+    v: Any | None = None,
+    q: Any | None = None,
+    tracers: Any | None = None,
+    target_levels: Any | None = None,
+    target_pressures: Any | None = None,
+    target_ak: Any | None = None,
+    target_bk: Any | None = None,
+    target_ps: Any | None = None,
+    source_orography: Any | None = None,
+    target_orography: Any | None = None,
+    pts1: Any | None = None,
+    pts2: Any | None = None,
+    enable_lescale: bool = True,
+    pdpblc: float = 0.0,
+    use_ctstar: bool | None = None,
+) -> tuple[NDArray[Any], NDArray[Any] | None, NDArray[Any] | None, NDArray[Any] | None, list[NDArray[Any]]]: ...
+def fpps_terrain_ps(
+    t: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    source_orography: Any,
+    target_orography: Any,
+    q: Any | None = None,
+) -> NDArray[Any]: ...
+
+# --- schmidt.rs ---
+def schmidt_coordinates(
+    pl: Any,
+    *,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+) -> dict[str, Any]: ...
+def schmidt_transform_points(
+    lon: Any,
+    lat: Any,
+    *,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+    direction: str = "comp_to_geo",
+) -> dict[str, Any]: ...
+def schmidt_map_factor(
+    pl: Any,
+    *,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+    per_lat: bool = False,
+) -> NDArray[np.float64]: ...
+def schmidt_map_factor_points(
+    lon: Any,
+    lat: Any,
+    *,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+    coord_type: str = "computational",
+) -> NDArray[Any]: ...
+def schmidt_rotate_winds(
+    u: Any,
+    v: Any,
+    *,
+    pl: Any | None = None,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+    cos_alpha: Any | None = None,
+    sin_alpha: Any | None = None,
+    map_factor: Any | None = None,
+    inverse: bool = False,
+    scale_by_map_factor: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def schmidt_spectral_fit(
+    values: Any,
+    pl: Any,
+    trunc: int,
+    *,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+    map_factor_power: int = 0,
+) -> NDArray[Any]: ...
+def schmidt_spectral_synthesis(
+    coefficients: Any,
+    pl: Any,
+    trunc: int,
+    *,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+    map_factor_power: int = 0,
+) -> NDArray[Any]: ...
+def schmidt_spectral_regrid(
+    values: Any,
+    src_pl: Any,
+    tgt_pl: Any,
+    trunc: int,
+    *,
+    src_rstret: float = 1.0,
+    src_lon_p: float = 0.0,
+    src_lat_p: float = 90.0,
+    tgt_rstret: float = 1.0,
+    tgt_lon_p: float = 0.0,
+    tgt_lat_p: float = 90.0,
+) -> NDArray[Any]: ...
+def schmidt_spectral_regrid_vector(
+    u: Any,
+    v: Any,
+    src_pl: Any,
+    tgt_pl: Any,
+    trunc: int,
+    *,
+    src_rstret: float = 1.0,
+    src_lon_p: float = 0.0,
+    src_lat_p: float = 90.0,
+    tgt_rstret: float = 1.0,
+    tgt_lon_p: float = 0.0,
+    tgt_lat_p: float = 90.0,
+    src_frame: str = "geographic",
+    tgt_frame: str = "geographic",
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+
+# --- sl3d.rs ---
+def sl3d_interpolate_pressure(
+    data: Any,
+    nloen: Any,
+    src_lats_rad: Any,
+    lon0_rad: float,
+    lat_reversed: bool,
+    levels: Any,
+    target_lats_rad: Any,
+    target_lons_rad: Any,
+    target_levels: Any,
+    method: str = "cubic_qm",
+    log_p: bool = False,
+    bounds: str = "clamp",
+    batch_fields: Any | None = None,
+    stencil: str | None = None,
+) -> NDArray[Any]: ...
+def sl3d_interpolate_pressure_many(
+    fields: Sequence[Any],
+    nloen: Any,
+    src_lats_rad: Any,
+    lon0_rad: float,
+    lat_reversed: bool,
+    levels: Any,
+    target_lats_rad: Any,
+    target_lons_rad: Any,
+    target_levels: Any,
+    method: str = "cubic_qm",
+    log_p: bool = False,
+    bounds: str = "clamp",
+    batch_fields: Any | None = None,
+    stencil: str | None = None,
+) -> list[NDArray[Any]]: ...
+def sl3d_interpolate_hybrid_many(
+    fields: Sequence[Any],
+    nloen: Any,
+    src_lats_rad: Any,
+    lon0_rad: float,
+    lat_reversed: bool,
+    ak: Any,
+    bk: Any,
+    sp: Any,
+    target_lats_rad: Any,
+    target_lons_rad: Any,
+    target_levels: Any,
+    method: str = "cubic_qm",
+    log_p: bool = False,
+    bounds: str = "clamp",
+    batch_fields: Any | None = None,
+    stencil: str | None = None,
+) -> list[NDArray[Any]]: ...
+def sl3d_interpolate_hybrid(
+    data: Any,
+    nloen: Any,
+    src_lats_rad: Any,
+    lon0_rad: float,
+    lat_reversed: bool,
+    ak: Any,
+    bk: Any,
+    sp: Any,
+    target_lats_rad: Any,
+    target_lons_rad: Any,
+    target_levels: Any,
+    method: str = "cubic_qm",
+    log_p: bool = False,
+    bounds: str = "clamp",
+    batch_fields: Any | None = None,
+    stencil: str | None = None,
+) -> NDArray[Any]: ...
+
+# --- spectral.rs ---
+def fit(values: Any, pl: Any, trunc: int) -> NDArray[Any]: ...
+def synthesis(coefficients: Any, pl: Any, trunc: int) -> NDArray[Any]: ...
+def regrid(values: Any, source_pl: Any, target_pl: Any, trunc: int) -> NDArray[Any]: ...
+def vordiv_synthesis(vorticity: Any, divergence: Any, pl: Any, trunc: int) -> NDArray[Any]: ...
+def vector_scalar_diagnostics(
+    u: Any,
+    v: Any,
+    scalars: Any,
+    pl: Any,
+    trunc: int,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def gaussian_latitudes_ecmwf(nlat: int) -> NDArray[np.float64]: ...
+def spectral_filter_fused(
+    values: Any,
+    pl: Any,
+    trunc: int,
+    weights: Any | None = None,
+) -> NDArray[Any]: ...
+def build_stretched_filter_matrix(
+    nsmax: int,
+    rstret: float,
+    profile: Any | None = None,
+    *,
+    filter_kind: str = "gaussian",
+    cutoff: int | None = None,
+    selectivity: float = 1.0,
+    low_pass_exponent: float = 1.0,
+    gaussian_exponent: float = 1.0,
+    kfpcmax: int | None = None,
+    max_deviation: float | None = None,
+) -> dict[str, Any]: ...
+def apply_stretched_filter_spectral(
+    coefficients: Any,
+    nsmax: int,
+    packed_matrix: Any,
+) -> NDArray[Any]: ...
+def apply_stretched_filter_grid(
+    values: Any,
+    pl: Any,
+    nsmax: int,
+    packed_matrix: Any,
+) -> NDArray[Any]: ...
+def stretched_filter_fused(
+    values: Any,
+    pl: Any,
+    nsmax: int,
+    rstret: float,
+    profile: Any | None = None,
+    *,
+    filter_kind: str = "gaussian",
+    cutoff: int | None = None,
+    selectivity: float = 1.0,
+    low_pass_exponent: float = 1.0,
+    gaussian_exponent: float = 1.0,
+    kfpcmax: int | None = None,
+    max_deviation: float | None = None,
+) -> NDArray[Any]: ...
+def uv_to_vordiv(
+    u: Any,
+    v: Any,
+    pl: Any,
+    trunc: int,
+    *,
+    gm: Any | None = None,
+    rstret: float | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def fpuv2kp_spectral(
+    vorticity: Any,
+    divergence: Any,
+    trunc: int,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def streamfunction_velocity_potential(
+    u: Any,
+    v: Any,
+    pl: Any,
+    trunc: int,
+    *,
+    gm: Any | None = None,
+    rstret: float | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def helmholtz_decomposition(
+    u: Any,
+    v: Any,
+    pl: Any,
+    trunc: int,
+    *,
+    include_potentials: bool = True,
+    include_vordiv: bool = False,
+    include_ke: bool = False,
+    gm: Any | None = None,
+    rstret: float | None = None,
+) -> dict[str, Any]: ...
+def fpuv2kp_grid(
+    u: Any,
+    v: Any,
+    pl: Any,
+    trunc: int,
+    *,
+    include_vordiv: bool = True,
+    include_ke: bool = True,
+    gm: Any | None = None,
+    rstret: float | None = None,
+) -> dict[str, Any]: ...
+def spectral_norms(
+    coefficients: Any,
+    trunc: int,
+    *,
+    metric: Any | None = None,
+    zero_below_eps: bool = False,
+) -> dict[str, Any]: ...
+def stretched_map_factor(pl: Any, rstret: float) -> NDArray[np.float64]: ...
+def cesaro_filter_profile(trunc: int, k: float = 2.0, tmin: int = 1) -> NDArray[np.float64]: ...
+def apply_cesaro_spectral(
+    coefficients: Any,
+    trunc: int,
+    k: float = 2.0,
+    tmin: int = 1,
+) -> NDArray[Any]: ...
+def apply_bandpass_spectral(
+    coefficients: Any,
+    trunc: int,
+    min_m: int = 0,
+    max_m: int | None = None,
+    min_n: int = 0,
+    max_n: int | None = None,
+) -> NDArray[Any]: ...
+def bandpass_filter_fused(
+    values: Any,
+    pl: Any,
+    trunc: int,
+    min_m: int = 0,
+    max_m: int | None = None,
+    min_n: int = 0,
+    max_n: int | None = None,
+) -> NDArray[Any]: ...
+def kinetic_energy_spectrum_spectral(
+    vorticity: Any,
+    divergence: Any,
+    trunc: int,
+) -> dict[str, Any]: ...
+def kinetic_energy_spectrum_grid(
+    u: Any,
+    v: Any,
+    pl: Any,
+    trunc: int,
+    *,
+    gm: Any | None = None,
+    rstret: float | None = None,
+) -> dict[str, Any]: ...
+def lam_geometry_info(
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> dict[str, Any]: ...
+def lam_fit(values: Any, dx: float, dy: float, nmsmax: int, nsmax: int) -> NDArray[Any]: ...
+def lam_synthesis(
+    coefficients: Any,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> NDArray[Any]: ...
+def lam_derivatives(
+    values: Any,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def lam_derivatives_spectral(
+    coefficients: Any,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def lam_uv_to_vordiv(
+    u_spec: Any,
+    v_spec: Any,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def lam_vordiv_to_uv(
+    vor_spec: Any,
+    div_spec: Any,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+    *,
+    mean_u: Any | None = None,
+    mean_v: Any | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def lam_spectral_filter(
+    values: Any,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+    *,
+    kind: str = "elliptic",
+    cutoff: float = 0.7,
+    exponent: float = 1.0,
+    order: float = 4.0,
+    strength: float = 36.0,
+    weights: Any | None = None,
+) -> NDArray[Any]: ...
+def lam_spectral_filter_coeffs(
+    coefficients: Any,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+    *,
+    kind: str = "elliptic",
+    cutoff: float = 0.7,
+    exponent: float = 1.0,
+    order: float = 4.0,
+    strength: float = 36.0,
+    weights: Any | None = None,
+) -> NDArray[Any]: ...
+def lam_spectral_norms(
+    coefficients: Any,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    nmsmax: int,
+    nsmax: int,
+) -> dict[str, Any]: ...
+def healpix_synthesis(
+    coefficients: Any,
+    nside: int,
+    trunc: int,
+    *,
+    order: str = "ring",
+) -> NDArray[Any]: ...
+def healpix_vordiv_synthesis(
+    vorticity: Any,
+    divergence: Any,
+    nside: int,
+    trunc: int,
+    *,
+    order: str = "ring",
+) -> NDArray[Any]: ...
+def healpix_fit(
+    values: Any,
+    nside: int,
+    trunc: int,
+    *,
+    order: str = "ring",
+    niter: int | None = None,
+) -> NDArray[Any]: ...
+
+# --- vector.rs ---
+def uv_to_cartesian_3d(
+    u: Any,
+    v: Any,
+    lats_rad: Any,
+    lons_rad: Any,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def cartesian_3d_to_uv(
+    vx: Any,
+    vy: Any,
+    vz: Any,
+    lats_rad: Any,
+    lons_rad: Any,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def curvilinear_rotation_angles(
+    lats_rad: Any,
+    lons_rad: Any,
+    periodic_x: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def apply_weights_csr_vector(
+    u: Any,
+    v: Any,
+    row_ptr: Any,
+    col_idx: Any,
+    weights: Any,
+    n_src: int,
+    src_lats_rad: Any,
+    src_lons_rad: Any,
+    tgt_lats_rad: Any,
+    tgt_lons_rad: Any,
+    src_mask: Any | None = None,
+    missing_mode: str = "missing_if_heaviest",
+    src_cos_alpha: Any | None = None,
+    src_sin_alpha: Any | None = None,
+    tgt_cos_alpha: Any | None = None,
+    tgt_sin_alpha: Any | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+
+# --- vertical.rs ---
+def pressure_ppq(values: Any, ak: Any, bk: Any, ps: Any, levels: Any) -> NDArray[Any]: ...
+def pressure_ppt(values: Any, ak: Any, bk: Any, ps: Any, levels: Any) -> NDArray[Any]: ...
+def pressure_ppuv(
+    u: Any,
+    v: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    levels: Any,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def apache_pressure_interpolate(
+    t: Any,
+    u: Any,
+    v: Any,
+    q: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    targets: Any,
+    target_ps: Any | None = None,
+    enable_lescale: Any | None = None,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def column_pressure_ppq(
+    values: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    targets: Any,
+) -> NDArray[Any]: ...
+def column_pressure_ppt(
+    values: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    targets: Any,
+) -> NDArray[Any]: ...
+def column_pressure_ppuv(
+    u: Any,
+    v: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    targets: Any,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def hybrid_pressure_ppq(
+    values: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    target_ak: Any,
+    target_bk: Any,
+) -> NDArray[Any]: ...
+def hybrid_pressure_ppt(
+    values: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    target_ak: Any,
+    target_bk: Any,
+) -> NDArray[Any]: ...
+def hybrid_pressure_ppuv(
+    u: Any,
+    v: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    target_ak: Any,
+    target_bk: Any,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def eta_pressures(ak: Any, bk: Any, ps: Any, levels: Any) -> NDArray[Any]: ...
+def theta_pressures(
+    temperature: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    levels: Any,
+    specific_humidity: Any | None = None,
+) -> NDArray[Any]: ...
+def temperature_pressures(
+    temperature: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    levels: Any,
+) -> NDArray[Any]: ...
+def height_above_orography_pressures(
+    temperature: Any,
+    specific_humidity: Any | None,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    orography_geopotential: Any,
+    levels: Any,
+) -> NDArray[Any]: ...
+def height_above_sea_pressures(
+    temperature: Any,
+    specific_humidity: Any | None,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    orography_geopotential: Any,
+    levels: Any,
+) -> NDArray[Any]: ...
+def potential_vorticity_pressures(
+    pv: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    coriolis: Any,
+    levels: Any,
+) -> NDArray[Any]: ...
+def gprcp_kappa(q: Any) -> NDArray[Any]: ...
+def diagnose_potential_vorticity(
+    u: Any,
+    v: Any,
+    temperature: Any,
+    vort: Any,
+    tm: Any,
+    tl: Any,
+    spm: Any,
+    spl: Any,
+    kappa: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    coriolis: Any,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def pressure_ppgeop(
+    temperature: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    orography_geopotential: Any,
+    levels: Any,
+    specific_humidity: Any | None = None,
+    return_height: bool = False,
+) -> NDArray[Any]: ...
+def column_pressure_ppgeop(
+    temperature: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    orography_geopotential: Any,
+    targets: Any,
+    specific_humidity: Any | None = None,
+    return_height: bool = False,
+) -> NDArray[Any]: ...
+def diagnose_msl_pressure(
+    ps: Any,
+    orography_geopotential: Any,
+    t_star: Any,
+    t0: Any | None = None,
+    bottom_level_pressure: Any | None = None,
+    qnh: bool = False,
+) -> NDArray[Any]: ...
+def diagnose_relative_humidity(
+    temperature: Any,
+    specific_humidity: Any,
+    pressure: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    water_only: bool = False,
+    clip: bool = True,
+    rh_min: float = 0.0,
+    rh_max: float = 1.0,
+) -> NDArray[Any]: ...
+def seapre_level_search(
+    para: Any,
+    pstpre: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps_ref: float | None = None,
+) -> NDArray[Any]: ...
+def diagnose_tropopause_pressure(
+    temperature: Any,
+    pressure: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    specific_humidity: Any | None = None,
+    orography_geopotential: Any | None = None,
+    geopotential: Any | None = None,
+    mode: int = 0,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any] | None]: ...
+def pressure_ppvvel(
+    vvel: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    levels: Any,
+    omega_over_p: bool = False,
+) -> NDArray[Any]: ...
+def column_pressure_ppvvel(
+    vvel: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    targets: Any,
+    omega_over_p: bool = False,
+) -> NDArray[Any]: ...
+def convert_vertical_velocity(
+    vvel: Any,
+    temperature: Any,
+    specific_humidity: Any | None = None,
+    pressure: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    to_geometric_w: bool = True,
+) -> NDArray[Any]: ...
+def diagnose_wet_bulb_potential_temperature(
+    temperature: Any,
+    specific_humidity: Any,
+    pressure: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    ql: Any | None = None,
+    qi: Any | None = None,
+    lneige: bool = True,
+    nbiter: int = 5,
+) -> NDArray[Any]: ...
+def diagnose_cape_cin(
+    temperature: Any,
+    specific_humidity: Any,
+    pressure: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    cape_type: int = 2,
+    ldmul: bool = True,
+    pentra: float = 0.0,
+    pmldep: float = 5000.0,
+    ncapeiter: int = 5,
+    ntcvim: int = 1,
+    gcapepsd: float = 0.65,
+    ncapepsd: int | None = None,
+    ladae: bool = False,
+    gcapemin: float = 1.0,
+    gcinmax: float = 0.0,
+    gmiscinv: float = 0.0,
+    lneige: bool = True,
+    t_cls: Any | None = None,
+    p_cls: Any | None = None,
+    rh_cls: Any | None = None,
+    klevst: int | None = None,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def diagnose_srh(
+    u: Any,
+    v: Any,
+    orography_geopotential: Any,
+    temperature: Any | None = None,
+    specific_humidity: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    geopotential: Any | None = None,
+    pressure: Any | None = None,
+    delp_neg: Any | None = None,
+    top_height_m: float = 3000.0,
+    storm_motion: str = "fpstrmm",
+    storm_motion_height_m: float = 6000.0,
+    storm_u: Any | None = None,
+    storm_v: Any | None = None,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def pressure_pp2dint(
+    values: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    levels: Any,
+    log_pressure: bool = False,
+) -> NDArray[Any]: ...
+def column_pressure_pp2dint(
+    values: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    targets: Any,
+    log_pressure: bool = False,
+) -> NDArray[Any]: ...
+def cap_saturation_humidity(
+    temperature: Any,
+    specific_humidity: Any,
+    pressure: Any,
+) -> NDArray[Any]: ...
+def cap_saturation_humidity_hybrid(
+    temperature: Any,
+    specific_humidity: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+) -> NDArray[Any]: ...
+def gpept(
+    temperature: Any,
+    pressure: Any,
+    theta: Any | None = None,
+    lneige: bool = True,
+) -> NDArray[Any]: ...
+def gpept_hybrid(
+    temperature: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    theta: Any | None = None,
+    lneige: bool = True,
+) -> NDArray[Any]: ...
+def gpiet(
+    temperature: Any,
+    specific_humidity: Any,
+    pressure: Any,
+    cp: Any | None = None,
+    lneige: bool = True,
+) -> NDArray[Any]: ...
+def gpiet_hybrid(
+    temperature: Any,
+    specific_humidity: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    cp: Any | None = None,
+    lneige: bool = True,
+) -> NDArray[Any]: ...
+def ctvtot(
+    temperature: Any,
+    specific_humidity: Any,
+    to_virtual: bool = True,
+) -> NDArray[Any]: ...
+
+# --- vertical_remap.rs ---
+def vertical_conservative_remap_pressures(
+    values: Any,
+    p_half_src: Any,
+    p_half_tgt: Any,
+    method: str = "conservative_ppm",
+    out_of_bounds: str = "renormalize",
+    positive_definite: Any | None = None,
+) -> NDArray[Any]: ...
+def vertical_conservative_remap_hybrid(
+    values: Any,
+    ak_src: Any,
+    bk_src: Any,
+    ps_src: Any,
+    ak_tgt: Any,
+    bk_tgt: Any,
+    ps_tgt: Any | None = None,
+    method: str = "conservative_ppm",
+    out_of_bounds: str = "renormalize",
+    positive_definite: Any | None = None,
+) -> NDArray[Any]: ...
+def vertical_conservative_remap_hybrid_to_pressures(
+    values: Any,
+    ak_src: Any,
+    bk_src: Any,
+    ps_src: Any,
+    p_half_tgt: Any,
+    method: str = "conservative_ppm",
+    out_of_bounds: str = "renormalize",
+    positive_definite: Any | None = None,
+) -> NDArray[Any]: ...
+def vertical_conservative_remap_pressures_to_hybrid(
+    values: Any,
+    p_half_src: Any,
+    ak_tgt: Any,
+    bk_tgt: Any,
+    ps_tgt: Any,
+    method: str = "conservative_ppm",
+    out_of_bounds: str = "renormalize",
+    positive_definite: Any | None = None,
+) -> NDArray[Any]: ...
+
+# --- weather.rs ---
+def diagnose_freezing_level(
+    temperature: Any,
+    *,
+    pressure: Any | None = None,
+    geopotential_height: Any | None = None,
+    specific_humidity: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    surface_pressure: Any | None = None,
+    z_sfc: Any | None = None,
+    axis: int = -1,
+    target_temp: float = 273.15,
+    crossing_mode: str = "highest",
+    subfreezing_mode: str = "nan",
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def diagnose_wind_gust(
+    u10: Any,
+    v10: Any | None = None,
+    *,
+    u_star: Any | None = None,
+    roughness_length: Any | None = None,
+    obukhov_length: Any | None = None,
+    t2m: Any | None = None,
+    t_skin: Any | None = None,
+    u850: Any | None = None,
+    v850: Any | None = None,
+    u950: Any | None = None,
+    v950: Any | None = None,
+    convective_precip: Any | None = None,
+    c_ugn: float = 7.71,
+    c_conv: float = 0.6,
+    pbl_height: float = 1000.0,
+    default_roughness: float = 0.03,
+    conv_precip_threshold: float = 0.0,
+    conv_precip_scale: float = 0.0,
+) -> NDArray[Any]: ...
+def diagnose_precipitation_type(
+    temperature: Any,
+    *,
+    pressure: Any | None = None,
+    specific_humidity: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    surface_pressure: Any | None = None,
+    t_sfc: Any | None = None,
+    precip: Any | None = None,
+    axis: int = -1,
+    use_wet_bulb: bool = True,
+    precip_threshold: float = 0.0,
+) -> NDArray[Any]: ...
+def diagnose_cloud_base(
+    cloud_cover: Any,
+    *,
+    pressure: Any | None = None,
+    height: Any | None = None,
+    temperature: Any | None = None,
+    specific_humidity: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    surface_pressure: Any | None = None,
+    z_sfc: Any | None = None,
+    axis: int = -1,
+    base_threshold: float = 0.01,
+    ceiling_threshold: float = 0.5,
+    lcl_fallback: bool = False,
+    interpolate: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any] | None, NDArray[Any] | None]: ...
+
+# --- weights_interop.rs ---
+def coo_1based_to_csr(
+    row_1based: Any,
+    col_1based: Any,
+    weights: Any,
+    n_tgt: int,
+    n_src: int,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[Any], tuple[int, int]]: ...
+def csr_to_coo_1based(
+    row_ptr: Any,
+    col_idx: Any,
+    n_src: int,
+    index_dtype: str = "int32",
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+
+# --- planner.rs ---
+def probe_system_memory() -> dict[str, Any]: ...
+def consolidate_chunks(
+    shape: Sequence[int],
+    base_chunks: Sequence[int],
+    itemsize: int,
+    max_bytes: int,
+    axis_priority: Sequence[int] | None = None,
+    fixed_axes: Sequence[bool] | None = None,
+) -> list[int]: ...
+def multistage_rechunking_plan(
+    shape: Sequence[int],
+    source_chunks: Sequence[int],
+    target_chunks: Sequence[int],
+    itemsize: int,
+    max_mem_bytes: int,
+) -> dict[str, Any]: ...
+def plan_streaming_rechunk(
+    outer_shape: Sequence[int],
+    horiz_src_elements: int,
+    horiz_tgt_shape: Sequence[int],
+    itemsize: int,
+    num_concurrent_vars: int = 1,
+    source_outer_chunks: Sequence[int] | None = None,
+    target_outer_chunks: Sequence[int] | None = None,
+    target_horiz_chunks: Sequence[int] | None = None,
+    explicit_batch_size: int | None = None,
+    explicit_max_mem_bytes: int | None = None,
+    zarr_v3_sharding_available: bool = True,
+    has_vertical_fn: bool = False,
+    dim0_inherited_batch: bool = False,
+    mem_info_override: dict[str, Any] | None = None,
+) -> dict[str, Any]: ...
+def adjust_batch_window(
+    current_batch: Sequence[int],
+    align_chunks: Sequence[int],
+    outer_shape: Sequence[int],
+    baseline_rss_bytes: int,
+    current_rss_bytes: int,
+    available_bytes: int,
+    budget_bytes: int,
+    estimated_working_set_bytes: int,
+    allow_coalesce: bool = True,
+    pareto_cap_bytes: int | None = None,
+) -> dict[str, Any]: ...
+def repack_contiguous_tiles(
+    arr: Any,
+    tile_shape: Sequence[int],
+) -> list[tuple[list[int], list[int], bytes]]: ...

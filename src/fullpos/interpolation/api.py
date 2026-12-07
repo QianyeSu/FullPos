@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -10,6 +10,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._types import GridLike
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     CubedSphereGrid,
@@ -17,6 +18,7 @@ from ..grids import (
     HealpixGrid,
     ProjectedGrid,
     RegularLatLonGrid,
+    UnstructuredGrid,
     gaussian_latitudes,
     is_cubed_sphere_grid,
     is_curvilinear_grid,
@@ -110,7 +112,7 @@ def _extract_conservative_kwargs(
     method_kwargs: dict,
     *,
     caller: str,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     order = method_kwargs.pop("order", None)
     limiter = method_kwargs.pop("limiter", "barth_jespersen")
     property_preservation = method_kwargs.pop("property_preservation", None)
@@ -156,24 +158,87 @@ def _extract_conservative_kwargs(
     }
 
 
+@overload
 def regrid(
-    obj,
+    obj: xr.DataArray,
     *,
-    source_grid=None,
-    target_grid=None,
-    method="linear",
-    polar_mode="legacy",
-    variables=None,
-    missing_value=None,
-    ntrunc=None,
-    chunk_size=DEFAULT_CHUNK_SIZE,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    method: str = "linear",
+    polar_mode: str = "legacy",
+    variables: Any = None,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
     chunks: dict[str, int] | None = None,
-    missing_policy="error",
+    missing_policy: str = "error",
     nonlinear: str | None = None,
-    keep_attrs=True,
-    skip_non_horizontal=True,
-    **method_kwargs,
-):
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> xr.DataArray: ...
+
+
+@overload
+def regrid(
+    obj: xr.Dataset,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    method: str = "linear",
+    polar_mode: str = "legacy",
+    variables: Any = None,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunks: dict[str, int] | None = None,
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> xr.Dataset: ...
+
+
+@overload
+def regrid(
+    obj: np.ndarray,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    method: str = "linear",
+    polar_mode: str = "legacy",
+    variables: Any = None,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunks: dict[str, int] | None = None,
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> np.ndarray: ...
+
+
+def regrid(
+    obj: Any,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    method: str = "linear",
+    polar_mode: str = "legacy",
+    variables: Any = None,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunks: dict[str, int] | None = None,
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> Any:
     """Regrid xarray data between supported ECMWF Gaussian, regular lat/lon, regional projection, HEALPix, unstructured, and curvilinear grids.
 
     Parameters
@@ -274,7 +339,7 @@ def regrid(
             is_curvilinear_grid(source_grid)
             or is_projected_grid(source_grid)
             or is_cubed_sphere_grid(source_grid)
-            or source_grid.has_connectivity
+            or (isinstance(source_grid, UnstructuredGrid) and source_grid.has_connectivity)
         ):
             return dispatch_unstructured_method(
                 obj,
@@ -501,8 +566,8 @@ def regrid(
                 resolved_src = resolve_source_grid(data_array, source_grid)
                 resolved_tgt = resolve_target_grid(data_array, target_grid)
                 cache_key = (resolved_src, resolved_tgt)
-                regridder = regridder_cache.get(cache_key)
-                if regridder is None:
+                cached_regridder = regridder_cache.get(cache_key)
+                if cached_regridder is None:
                     regridder = Regridder(
                         resolved_src,
                         resolved_tgt,
@@ -514,6 +579,8 @@ def regrid(
                         missing_value=missing_value,
                     )
                     regridder_cache[cache_key] = regridder
+                else:
+                    regridder = cached_regridder
                 variable_source_grid = regridder.source_grid
             except ValueError as exc:
                 if variables is None and skip_non_horizontal:
@@ -632,7 +699,7 @@ def regrid_values(
             is_curvilinear_grid(source_grid)
             or is_projected_grid(source_grid)
             or is_cubed_sphere_grid(source_grid)
-            or source_grid.has_connectivity
+            or (isinstance(source_grid, UnstructuredGrid) and source_grid.has_connectivity)
         ):
             return dispatch_unstructured_method(
                 values,
@@ -740,6 +807,12 @@ def regrid_values(
         src_parsed = parse_grid(source_grid)
         tgt_parsed = parse_grid(target_grid)
         if normalized == "masked":
+            if not isinstance(src_parsed, (GaussianGrid, RegularLatLonGrid)) or not isinstance(
+                tgt_parsed, (GaussianGrid, RegularLatLonGrid)
+            ):
+                raise ValueError(
+                    "masked_regrid_values requires Gaussian or RegularLatLon grids"
+                )
             return masked_regrid_values(
                 values,
                 source_grid=src_parsed,
@@ -817,20 +890,54 @@ def regrid_values(
     return regridder.regrid_values(values, axis=axis)
 
 
+@overload
 def spectral_regrid(
-    obj,
+    obj: xr.DataArray,
     *,
-    source_grid=None,
-    target_grid=None,
-    variables=None,
-    missing_value=None,
-    ntrunc=None,
-    chunk_size=DEFAULT_CHUNK_SIZE,
-    missing_policy="error",
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    variables: Any = None,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
     nonlinear: str | None = None,
-    keep_attrs=True,
-    skip_non_horizontal=True,
-):
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def spectral_regrid(
+    obj: xr.Dataset,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    variables: Any = None,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
+
+
+def spectral_regrid(
+    obj: Any,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    variables: Any = None,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+) -> Any:
     """Regrid xarray data between Gaussian grids with native ECTRANS.
 
     This is the explicit spectral-regridding entry point for Gaussian
@@ -1115,7 +1222,7 @@ def _promote_source_if_regular_ll_needs_polar_coverage(
     if source_grid is None or is_regular_latlon_grid(source_grid):
         return obj, source_grid
     grid = source_grid if isinstance(source_grid, GaussianGrid) else parse_grid(source_grid)
-    if isinstance(grid, RegularLatLonGrid):
+    if not isinstance(grid, GaussianGrid):
         return obj, grid
     source_n = grid.n
     target_abs_lat = float(np.max(np.abs(target_latitudes)))
@@ -1400,8 +1507,8 @@ def _regrid_dask_xarray(
                 )
                 else id(resolved_tgt),
             )
-            regridder = regridder_cache.get(cache_key)
-            if regridder is None:
+            cached_regridder = regridder_cache.get(cache_key)
+            if cached_regridder is None:
                 regridder = Regridder(
                     resolved_src,
                     resolved_tgt,
@@ -1415,6 +1522,8 @@ def _regrid_dask_xarray(
                     **method_kwargs,
                 )
                 regridder_cache[cache_key] = regridder
+            else:
+                regridder = cached_regridder
             out[name] = regridder.regrid_data_array(da, keep_attrs=keep_attrs)
         if variables is None and skip_non_horizontal:
             ds_refs = _referenced_grid_mapping_names(obj)

@@ -24,9 +24,11 @@ Supports:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
+
+from .._types import GridLike
 
 from .._grid_utils import (
     _horizontal_shape,
@@ -174,16 +176,42 @@ def _rotate_flat_pair(
     return np.asarray(u_rot).reshape((nfields, npts)), np.asarray(v_rot).reshape((nfields, npts))
 
 
+@overload
 def uv_to_cartesian_3d(
-    u,
-    v,
+    u: xr.DataArray,
+    v: xr.DataArray,
     *,
-    grid=None,
-    lats=None,
-    lons=None,
+    grid: GridLike | None = None,
+    lats: Any = None,
+    lons: Any = None,
     axis: int | tuple[int, ...] = -1,
     rotate_from_grid: bool = False,
-):
+) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def uv_to_cartesian_3d(
+    u: np.ndarray,
+    v: np.ndarray,
+    *,
+    grid: GridLike | None = None,
+    lats: Any = None,
+    lons: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    rotate_from_grid: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+
+
+def uv_to_cartesian_3d(
+    u: Any,
+    v: Any,
+    *,
+    grid: GridLike | None = None,
+    lats: Any = None,
+    lons: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    rotate_from_grid: bool = False,
+) -> tuple[Any, Any, Any]:
     """Convert local horizontal vectors ``(u, v)`` into 3D unit-sphere Cartesian ``(vx, vy, vz)``.
 
     Uses exact orthonormal spherical tangent vectors ``e_lon = (-sin(lon), cos(lon), 0)``
@@ -284,17 +312,45 @@ def uv_to_cartesian_3d(
     return vx, vy, vz
 
 
+@overload
 def cartesian_3d_to_uv(
-    vx,
-    vy,
-    vz,
+    vx: xr.DataArray,
+    vy: xr.DataArray,
+    vz: xr.DataArray,
     *,
-    grid=None,
-    lats=None,
-    lons=None,
+    grid: GridLike | None = None,
+    lats: Any = None,
+    lons: Any = None,
     axis: int | tuple[int, ...] = -1,
     rotate_to_grid: bool = False,
-):
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def cartesian_3d_to_uv(
+    vx: np.ndarray,
+    vy: np.ndarray,
+    vz: np.ndarray,
+    *,
+    grid: GridLike | None = None,
+    lats: Any = None,
+    lons: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    rotate_to_grid: bool = False,
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def cartesian_3d_to_uv(
+    vx: Any,
+    vy: Any,
+    vz: Any,
+    *,
+    grid: GridLike | None = None,
+    lats: Any = None,
+    lons: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    rotate_to_grid: bool = False,
+) -> tuple[Any, Any]:
     """Project 3D unit-sphere Cartesian ``(vx, vy, vz)`` back to local horizontal ``(u, v)``.
 
     Accepts NumPy arrays or matching ``xarray.DataArray`` triples.
@@ -408,16 +464,17 @@ def cartesian_3d_to_uv(
     return u_out, v_out
 
 
+@overload
 def regrid_vector(
-    u,
-    v=None,
+    u: xr.Dataset,
+    v: None = None,
     *,
-    source_grid=None,
-    target_grid=None,
-    source_lats=None,
-    source_lons=None,
-    target_lats=None,
-    target_lons=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: Any = None,
+    source_lons: Any = None,
+    target_lats: Any = None,
+    target_lons: Any = None,
     method: str = "bilinear",
     u_name: str | None = None,
     v_name: str | None = None,
@@ -426,14 +483,100 @@ def regrid_vector(
     nonlinear: str | None = None,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask=None,
-    source_mask=None,
+    src_mask: Any = None,
+    source_mask: Any = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: int | None = 64,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
-    **method_kwargs,
-):
+    **method_kwargs: Any,
+) -> xr.Dataset: ...
+
+
+@overload
+def regrid_vector(
+    u: xr.DataArray,
+    v: xr.DataArray,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: Any = None,
+    source_lons: Any = None,
+    target_lats: Any = None,
+    target_lons: Any = None,
+    method: str = "bilinear",
+    u_name: str | None = None,
+    v_name: str | None = None,
+    polar_mode: str = "legacy",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def regrid_vector(
+    u: np.ndarray,
+    v: np.ndarray,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: Any = None,
+    source_lons: Any = None,
+    target_lats: Any = None,
+    target_lons: Any = None,
+    method: str = "bilinear",
+    u_name: str | None = None,
+    v_name: str | None = None,
+    polar_mode: str = "legacy",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def regrid_vector(
+    u: Any,
+    v: Any = None,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: Any = None,
+    source_lons: Any = None,
+    target_lats: Any = None,
+    target_lons: Any = None,
+    method: str = "bilinear",
+    u_name: str | None = None,
+    v_name: str | None = None,
+    polar_mode: str = "legacy",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> Any:
     """Regrid horizontal vector wind fields ``(u, v)`` via 3D spherical Cartesian space.
 
     Avoids polar azimuth singularities near ``±90°`` by executing spatial interpolation

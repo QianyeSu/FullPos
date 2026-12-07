@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -109,7 +109,7 @@ def _surface_coords_and_dims(
     template: xr.DataArray, vertical_dim: str
 ) -> tuple[tuple[str, ...], tuple[int, ...], dict[str, np.ndarray]]:
     """Build surface output `(dims, shape, coords)` after collapsing `vertical_dim`."""
-    dims = tuple(d for d in template.dims if d != vertical_dim)
+    dims = tuple(str(d) for d in template.dims if d != vertical_dim)
     shape = tuple(template.sizes[d] for d in dims)
     coords = {
         d: template.coords[d].values
@@ -148,17 +148,17 @@ def _resolve_vertical_axis_and_pressure(
     if pressure is not None:
         if isinstance(pressure, xr.DataArray):
             if pressure.dims == reference.dims and pressure.shape == reference.shape:
-                vert_dim = hybrid_dim or pressure_dim or reference.dims[0]
+                vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
                 return ("pressure_nd", vert_dim, pressure, None, None, None)
             if pressure.ndim == 1 and pressure.dims[0] in reference.dims:
-                vert_dim = pressure.dims[0]
+                vert_dim = str(pressure.dims[0])
                 return ("pressure_1d", vert_dim, _pressure_coord_in_pa(pressure, vert_dim), None, None, None)
             raise ValueError(
                 "pressure DataArray must match input dims/shape or be 1-D along an input dimension"
             )
         p_arr = np.asarray(pressure, dtype=np.float64)
         if p_arr.ndim == 1:
-            vert_dim = pressure_dim or hybrid_dim or reference.dims[0]
+            vert_dim = pressure_dim or hybrid_dim or str(reference.dims[0])
             if p_arr.size != reference.sizes[vert_dim]:
                 raise ValueError(
                     f"1-D pressure length ({p_arr.size}) does not match vertical dimension "
@@ -166,7 +166,7 @@ def _resolve_vertical_axis_and_pressure(
                 )
             return ("pressure_1d", vert_dim, np.ascontiguousarray(p_arr, dtype=np.float64), None, None, None)
         if p_arr.shape == reference.shape:
-            vert_dim = hybrid_dim or pressure_dim or reference.dims[0]
+            vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
             p_da = xr.DataArray(p_arr, dims=reference.dims, coords=reference.coords)
             return ("pressure_nd", vert_dim, p_da, None, None, None)
         raise ValueError(f"pressure array shape {p_arr.shape} must be 1-D or match input shape {reference.shape}")
@@ -396,6 +396,7 @@ def diagnose_tropopause(
         if single_chunk:
             lvl_out, p_out, t_out, z_out = lvl_b, p_b, t_b, z_b
         else:
+            assert lvl_out is not None and p_out is not None and t_out is not None
             idx = _surface_chunk_idx(selection, surf_dims)
             lvl_out[idx] = lvl_b
             p_out[idx] = p_b
@@ -544,6 +545,7 @@ def _diagnose_pv_tropopause(
         if single_chunk:
             p_out, t_out, z_out = p_b, t_b, z_b
         else:
+            assert p_out is not None and t_out is not None
             idx = _surface_chunk_idx(selection, surf_dims)
             p_out[idx] = p_b
             t_out[idx] = t_b
@@ -647,7 +649,7 @@ def diagnose_vertical_velocity(
             )
         ps = _resolve_surface_pressure(vertical_velocity, surface_pressure=surface_pressure)
         out_dtype = np.dtype(np.float32 if vertical_velocity.dtype == np.float32 else np.float64)
-        out_dims = tuple("pressure" if d == hybrid_dim else d for d in vertical_velocity.dims)
+        out_dims = tuple("pressure" if d == hybrid_dim else str(d) for d in vertical_velocity.dims)
         out_shape = tuple(
             norm_levels.size if d == hybrid_dim else vertical_velocity.sizes[d]
             for d in vertical_velocity.dims
@@ -674,10 +676,11 @@ def diagnose_vertical_velocity(
             if single_chunk:
                 out_vals = unflat
             else:
+                assert out_vals is not None
                 target = _output_selection(selection, vertical_velocity, hybrid_dim=hybrid_dim, nlevels=norm_levels.size)
                 out_vals[target] = unflat
 
-        coords = {}
+        coords: dict[str, Any] = {}
         for old_d, new_d in zip(vertical_velocity.dims, out_dims):
             if new_d == "pressure":
                 coords[new_d] = norm_levels
@@ -806,11 +809,12 @@ def diagnose_vertical_velocity(
         if single_chunk:
             out_vals = unflat
         else:
+            assert out_vals is not None
             target = _output_selection(selection, vertical_velocity, hybrid_dim=vert_dim, nlevels=vertical_velocity.sizes[vert_dim])
             out_vals[target] = unflat
 
     coords = {
-        d: vertical_velocity.coords[d].values
+        str(d): vertical_velocity.coords[d].values
         for d in vertical_velocity.dims
         if d in vertical_velocity.coords and vertical_velocity.coords[d].ndim == 1
     }
@@ -939,6 +943,7 @@ def diagnose_wet_bulb_potential_temperature(
         if single_chunk:
             out_vals = unflat
         else:
+            assert out_vals is not None
             target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=temperature.sizes[vert_dim])
             out_vals[target] = unflat
 
@@ -1045,6 +1050,9 @@ def diagnose_cape_cin(
     )
 
     has_cls = any(x is not None for x in (t_cls, p_cls, rh_cls))
+    t_cls_al: xr.DataArray | None
+    p_cls_al: xr.DataArray | None
+    rh_cls_al: xr.DataArray | None
     if has_cls:
         if t_cls is None or p_cls is None or rh_cls is None:
             raise ValueError("t_cls, p_cls, and rh_cls must all be provided together")
@@ -1167,6 +1175,16 @@ def diagnose_cape_cin(
             lcl_p, lfc_p, el_p = lcl_p_b, lfc_p_b, el_p_b
             tcvs_out, mlcape_out = tcvs_b, mlcape_b
         else:
+            assert (
+                cape_out is not None
+                and cin_out is not None
+                and lcl_lvl is not None
+                and lfc_lvl is not None
+                and el_lvl is not None
+                and lcl_p is not None
+                and lfc_p is not None
+                and el_p is not None
+            )
             idx = _surface_chunk_idx(selection, surf_dims)
             cape_out[idx] = cape_b
             cin_out[idx] = cin_b
@@ -1261,6 +1279,9 @@ def diagnose_srh(
 
     hybrid_dim = _find_hybrid_dim(u)
     use_geop = geopotential is not None
+    ak: np.ndarray | None
+    bk: np.ndarray | None
+    ps: xr.DataArray | None
     if not use_geop:
         if hybrid_dim is None:
             raise ValueError("diagnose_srh requires either hybrid model levels (with temperature/surface_pressure) or explicit geopotential=...")
@@ -1277,6 +1298,7 @@ def diagnose_srh(
             if specific_humidity.dims != u.dims or specific_humidity.shape != u.shape:
                 raise ValueError("specific_humidity must match u/v dimensions and shape")
             _validate_same_coords(u, specific_humidity)
+        assert hybrid_dim is not None
         vert_dim = hybrid_dim
         ak, bk = _resolve_hybrid_coefficients(u, hybrid_coefficients=hybrid_coefficients)
         expected_half = u.sizes[vert_dim] + 1
@@ -1290,7 +1312,7 @@ def diagnose_srh(
         if geopotential.dims != u.dims or geopotential.shape != u.shape:
             raise ValueError("geopotential must match u/v dimensions and shape")
         _validate_same_coords(u, geopotential)
-        vert_dim = hybrid_dim or next((d for d in _PRESSURE_DIM_NAMES if d in u.dims), None) or u.dims[0]
+        vert_dim = hybrid_dim or next((d for d in _PRESSURE_DIM_NAMES if d in u.dims), None) or str(u.dims[0])
         ak = bk = ps = None
 
     orog = _align_orography_field(u, orography_geopotential, hybrid_dim=vert_dim)
@@ -1401,6 +1423,7 @@ def diagnose_srh(
         if single_chunk:
             srh_out, su_out, sv_out = srh_b, su_b, sv_b
         else:
+            assert srh_out is not None and su_out is not None and sv_out is not None
             idx = _surface_chunk_idx(selection, surf_dims)
             srh_out[idx] = srh_b
             su_out[idx] = su_b
@@ -1505,6 +1528,7 @@ def cap_saturation_humidity(
             if single_chunk:
                 out = unflat
             else:
+                assert out is not None
                 out[
                     _output_selection(
                         selection,
@@ -1609,6 +1633,7 @@ def pressure_pp2dint(
                 if single_chunk:
                     out = arr_b
                 else:
+                    assert out is not None
                     out_sel = tuple(
                         slice(None) if d == vert_dim else selection.get(d, slice(None))
                         for d in values.dims
@@ -1625,9 +1650,9 @@ def pressure_pp2dint(
             np.asarray(target_pressures, dtype=np.float64),
             dims=tuple(d for d in values.dims if d != vert_dim) + ("target_level",),
         )
-        tgt_vert_dim = next((d for d in tgt_da.dims if d not in values.dims), tgt_da.dims[-1])
+        tgt_vert_dim = str(next((d for d in tgt_da.dims if d not in values.dims), tgt_da.dims[-1]))
         nout = tgt_da.sizes[tgt_vert_dim]
-        lead_dims = [d for d in values.dims if d != vert_dim]
+        lead_dims = [str(d) for d in values.dims if d != vert_dim]
         out_dims = tuple(lead_dims) + (tgt_vert_dim,)
         out_shape = tuple(values.sizes[d] for d in lead_dims) + (nout,)
         selections = list(_leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=chunks))
@@ -1651,6 +1676,7 @@ def pressure_pp2dint(
             if single_chunk:
                 out = arr_b
             else:
+                assert out is not None
                 out_sel = tuple(selection.get(d, slice(None)) for d in lead_dims) + (slice(None),)
                 out[out_sel] = arr_b
         coords = {k: v for k, v in values.coords.items() if vert_dim not in v.dims}
@@ -1750,6 +1776,7 @@ def gpept(
             if single_chunk:
                 out = unflat
             else:
+                assert out is not None
                 out[
                     _output_selection(
                         selection,
@@ -1868,6 +1895,7 @@ def gpiet(
             if single_chunk:
                 out = unflat
             else:
+                assert out is not None
                 out[
                     _output_selection(
                         selection,

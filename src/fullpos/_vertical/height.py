@@ -27,7 +27,7 @@ from .pressure import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HeightTargetRequest:
     """Validated height-target request for native FULLPOS ``FPPS``."""
 
@@ -190,7 +190,7 @@ def _interpolate_to_height(
             _resolve_derived_humidity,
         )
 
-        selected = request.variables or tuple(values.data_vars)
+        selected = request.variables or tuple(str(k) for k in values.data_vars)
         derived = _derived_var_names(
             values,
             selected,
@@ -472,7 +472,7 @@ def _validate_height_request(
     """Validate xarray inputs before height-target pressure lookup."""
     if isinstance(values, xr.Dataset):
         if variables is None:
-            selected = [name for name, obj in values.data_vars.items() if _find_hybrid_dim(obj) is not None]
+            selected = [str(name) for name, obj in values.data_vars.items() if _find_hybrid_dim(obj) is not None]
             if not selected:
                 raise ValueError("height-above-orography interpolation requires at least one hybrid-level variable")
             for name in selected:
@@ -581,7 +581,9 @@ def _align_surface_like(
     target_dims = template.dims
     unknown = set(field.dims) - set(target_dims)
     if unknown:
-        raise ValueError(f"{field_name} contains dimensions not present in the surface grid: {sorted(unknown)}")
+        raise ValueError(
+            f"{field_name} contains dimensions not present in the surface grid: {sorted(str(d) for d in unknown)}"
+        )
     aligned = field
     for dim in field.dims:
         if dim in template.coords and dim in aligned.coords and template.coords[dim].ndim == 1 and aligned.coords[dim].ndim == 1:
@@ -660,7 +662,7 @@ def _interpolate_wind_pair(
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple(request.target_name if dim == hybrid_dim else dim for dim in u.dims)
+    out_dims = tuple(request.target_name if dim == hybrid_dim else str(dim) for dim in u.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     selections = list(_leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -716,7 +718,7 @@ def _apply_native_scalar_kernel(
 ) -> xr.DataArray:
     """Apply a native scalar height kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple(request.target_name if dim == hybrid_dim else dim for dim in obj.dims)
+    out_dims = tuple(request.target_name if dim == hybrid_dim else str(dim) for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1

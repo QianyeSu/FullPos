@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -46,6 +46,8 @@ from .conservative import (
 
 if TYPE_CHECKING:
     import xarray as xr
+
+    from .._types import GridBoxStat, GridLike, MissingValuePolicy
 
 
 _SUPPORTED_GRIDBOX_STATS: frozenset[str] = frozenset(
@@ -175,24 +177,87 @@ def _apply_var_attrs_patch(
     return out
 
 
+@overload
 def gridbox_statistics(
-    values,
+    values: xr.DataArray,
     *,
-    source_grid=None,
-    target_grid,
-    stat: str | None = "mean",
+    source_grid: GridLike | None = None,
+    target_grid: GridLike,
+    stat: GridBoxStat | str | None = "mean",
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask=None,
-    source_mask=None,
-    missing_policy: str | None = None,
-    nonlinear: str | None = None,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    missing_policy: MissingValuePolicy | str | None = None,
+    nonlinear: MissingValuePolicy | str | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Any = None,
     skip_non_horizontal: bool = True,
-):
+) -> xr.DataArray: ...
+
+
+@overload
+def gridbox_statistics(
+    values: xr.Dataset,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike,
+    stat: GridBoxStat | str | None = "mean",
+    quantile: float | None = None,
+    weighted_quantile: bool = False,
+    disambiguate_max: bool = True,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    missing_policy: MissingValuePolicy | str | None = None,
+    nonlinear: MissingValuePolicy | str | None = None,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
+
+
+@overload
+def gridbox_statistics(
+    values: np.ndarray[Any, Any],
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike,
+    stat: GridBoxStat | str | None = "mean",
+    quantile: float | None = None,
+    weighted_quantile: bool = False,
+    disambiguate_max: bool = True,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    missing_policy: MissingValuePolicy | str | None = None,
+    nonlinear: MissingValuePolicy | str | None = None,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+) -> np.ndarray[Any, Any]: ...
+
+
+def gridbox_statistics(
+    values: Any,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike,
+    stat: GridBoxStat | str | None = "mean",
+    quantile: float | None = None,
+    weighted_quantile: bool = False,
+    disambiguate_max: bool = True,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    missing_policy: MissingValuePolicy | str | None = None,
+    nonlinear: MissingValuePolicy | str | None = None,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+) -> Any:
     """ECMWF ``MIR 1.30.2`` ``GridBoxStatistics`` area-overlap statistical reductions.
 
     Computes cell-level statistical reductions over the exact spherical cell-overlap
@@ -243,7 +308,7 @@ def gridbox_statistics(
             src_shape=src_shape,
             leading_shape=leading_shape,
             n_src=n_src,
-            da_dims=da.dims,
+            da_dims=tuple(str(d) for d in da.dims),
             leading_dims=leading_dims,
             hdims=hdims,
         )
@@ -315,7 +380,7 @@ def gridbox_statistics(
                 history_line=history_line,
                 keep_attrs=keep_attrs,
             )
-            data_vars[name] = xr.Variable(out_dims, out_arr, var_attrs)
+            data_vars[str(name)] = xr.Variable(out_dims, out_arr, var_attrs)
             used_dims.update(out_dims)
             replaced_hdims.update(hdims)
             any_transformed = True
@@ -323,11 +388,12 @@ def gridbox_statistics(
         ds_refs = _referenced_grid_mapping_names(values)
         if variables is None and skip_non_horizontal:
             for name, da in values.data_vars.items():
-                if name not in data_vars:
+                name_s = str(name)
+                if name_s not in data_vars:
                     if is_grid_mapping_coord(name, da, referenced_names=ds_refs):
                         continue
                     cleaned = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
-                    data_vars[name] = cleaned.variable
+                    data_vars[name_s] = cleaned.variable
                     used_dims.update(str(d) for d in cleaned.dims)
 
         if any_transformed:

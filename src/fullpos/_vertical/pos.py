@@ -17,7 +17,7 @@ from .temperature import interpolate_to_temperature
 from .common import normalize_vertical_target
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VerticalTargetPlan:
     """Resolved native FULLPOS target and Python-side orchestration hint."""
 

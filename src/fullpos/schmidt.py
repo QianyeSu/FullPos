@@ -22,7 +22,7 @@ regridding between arbitrary Gaussian grids and tilted/stretched Schmidt poles:
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -76,7 +76,10 @@ def _load_native_fn(name: str):
 def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
     if isinstance(grid, GaussianGrid):
         return grid
-    return parse_grid(grid)
+    parsed = parse_grid(grid)
+    if not isinstance(parsed, GaussianGrid):
+        raise ValueError(f"Schmidt transforms require a Gaussian grid, got {parsed!r}")
+    return parsed
 
 
 def _validate_schmidt_params(rstret: float, lon_p: float, lat_p: float) -> tuple[float, float, float]:
@@ -247,6 +250,7 @@ def _build_schmidt_target_da(
     lon_geo = np.asarray(coords_native["lon_geo"], dtype=np.float64)
 
     untilted = _is_untilted_zero_lon(lon_p, lat_p)
+    target_dims: tuple[str, ...]
     if target_grid.is_reduced:
         # Preserve packed dim name if it was already a grid point dim, else "values".
         if (
@@ -463,6 +467,44 @@ def schmidt_coordinates(
     return {k: np.asarray(v, dtype=np.float64) for k, v in raw.items()}
 
 
+@overload
+def schmidt_rotate_winds(
+    u: xr.DataArray,
+    v: xr.DataArray,
+    *,
+    grid: str | GaussianGrid | None = None,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+    lon: Any = None,
+    lat: Any = None,
+    coord_type: str = "computational",
+    inverse: bool = False,
+    direction: str | None = None,
+    scale_by_map_factor: bool = False,
+    axis: int | tuple[int, ...] | None = None,
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def schmidt_rotate_winds(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any],
+    *,
+    grid: str | GaussianGrid | None = None,
+    rstret: float = 1.0,
+    lon_p: float = 0.0,
+    lat_p: float = 90.0,
+    lon: Any = None,
+    lat: Any = None,
+    coord_type: str = "computational",
+    inverse: bool = False,
+    direction: str | None = None,
+    scale_by_map_factor: bool = False,
+    axis: int | tuple[int, ...] | None = None,
+) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
+
+
 def schmidt_rotate_winds(
     u: np.ndarray | xr.DataArray,
     v: np.ndarray | xr.DataArray,
@@ -503,8 +545,6 @@ def schmidt_rotate_winds(
         use_inverse = bool(inverse)
 
     fn = _load_native_fn("schmidt_rotate_winds")
-    u_is_da = is_dataarray(u)
-    v_is_da = is_dataarray(v)
 
     if grid is not None:
         if lon is not None or lat is not None:
@@ -539,13 +579,13 @@ def schmidt_rotate_winds(
         uo_restored = _move_horizontal_from_end(uo, u_hshape, u_axes, len(u_hshape))
         vo_restored = _move_horizontal_from_end(vo, u_hshape, u_axes, len(u_hshape))
 
-        if u_is_da and v_is_da:
+        if is_dataarray(u) and is_dataarray(v):
             xr = import_xarray()
             msg = f"schmidt_rotate_winds(grid={g.name}, rstret={c}, lon_p={lp}, lat_p={latp}, inverse={use_inverse})"
-            u_attrs = append_history(dict(u_da.attrs), msg)
+            u_attrs = append_history(dict(u.attrs), msg)
             v_attrs = append_history(dict(v.attrs), msg)
             return (
-                xr.DataArray(uo_restored, dims=u_da.dims, coords=u_da.coords, attrs=u_attrs, name=u_da.name),
+                xr.DataArray(uo_restored, dims=u.dims, coords=u.coords, attrs=u_attrs, name=u.name),
                 xr.DataArray(vo_restored, dims=v.dims, coords=v.coords, attrs=v_attrs, name=v.name),
             )
         return uo_restored, vo_restored
@@ -558,8 +598,8 @@ def schmidt_rotate_winds(
     sa = np.ascontiguousarray(pts["sin_alpha"], dtype=np.float64)
     mf = np.ascontiguousarray(pts["map_factor"], dtype=np.float64)
 
-    u_arr = np.asarray(u.values if u_is_da else u)
-    v_arr = np.asarray(v.values if v_is_da else v)
+    u_arr = np.asarray(u.values if is_dataarray(u) else u)
+    v_arr = np.asarray(v.values if is_dataarray(v) else v)
     if u_arr.shape != v_arr.shape:
         raise ValueError(f"u shape {u_arr.shape} does not match v shape {v_arr.shape}")
     pt_shape = ca.shape
@@ -582,13 +622,43 @@ def schmidt_rotate_winds(
     )
     uo = np.asarray(uo_flat, dtype=work_dtype).reshape(u_arr.shape)
     vo = np.asarray(vo_flat, dtype=work_dtype).reshape(v_arr.shape)
-    if u_is_da and v_is_da:
+    if is_dataarray(u) and is_dataarray(v):
         xr = import_xarray()
         return (
             xr.DataArray(uo, dims=u.dims, coords=u.coords, attrs=dict(u.attrs), name=u.name),
             xr.DataArray(vo, dims=v.dims, coords=v.coords, attrs=dict(v.attrs), name=v.name),
         )
     return uo, vo
+
+
+@overload
+def schmidt_spectral_fit(
+    values: xr.DataArray,
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None = None,
+    rstret: float | None = None,
+    lon_p: float | None = None,
+    lat_p: float | None = None,
+    map_factor_power: int = 0,
+    axis: int | tuple[int, ...] | None = None,
+    missing_policy: str = "error",
+) -> xr.DataArray: ...
+
+
+@overload
+def schmidt_spectral_fit(
+    values: np.ndarray[Any, Any],
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None = None,
+    rstret: float | None = None,
+    lon_p: float | None = None,
+    lat_p: float | None = None,
+    map_factor_power: int = 0,
+    axis: int | tuple[int, ...] | None = None,
+    missing_policy: str = "error",
+) -> np.ndarray[Any, Any]: ...
 
 
 def schmidt_spectral_fit(
@@ -668,6 +738,34 @@ def schmidt_spectral_fit(
     return xr.DataArray(out_arr, dims=out_dims, coords=coords, attrs=attrs, name=da.name)
 
 
+@overload
+def schmidt_spectral_synthesis(
+    coefficients: xr.DataArray,
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None = None,
+    rstret: float | None = None,
+    lon_p: float | None = None,
+    lat_p: float | None = None,
+    map_factor_power: int = 0,
+    axis: int = -1,
+) -> xr.DataArray: ...
+
+
+@overload
+def schmidt_spectral_synthesis(
+    coefficients: np.ndarray[Any, Any],
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None = None,
+    rstret: float | None = None,
+    lon_p: float | None = None,
+    lat_p: float | None = None,
+    map_factor_power: int = 0,
+    axis: int = -1,
+) -> np.ndarray[Any, Any]: ...
+
+
 def schmidt_spectral_synthesis(
     coefficients: np.ndarray | xr.DataArray,
     *,
@@ -745,6 +843,42 @@ def schmidt_spectral_synthesis(
     )
 
 
+@overload
+def schmidt_spectral_regrid(
+    values: xr.DataArray,
+    *,
+    source_grid: str | GaussianGrid,
+    target_grid: str | GaussianGrid,
+    src_rstret: float | None = None,
+    src_lon_p: float | None = None,
+    src_lat_p: float | None = None,
+    tgt_rstret: float = 1.0,
+    tgt_lon_p: float = 0.0,
+    tgt_lat_p: float = 90.0,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] | None = None,
+    missing_policy: str = "error",
+) -> xr.DataArray: ...
+
+
+@overload
+def schmidt_spectral_regrid(
+    values: np.ndarray[Any, Any],
+    *,
+    source_grid: str | GaussianGrid,
+    target_grid: str | GaussianGrid,
+    src_rstret: float | None = None,
+    src_lon_p: float | None = None,
+    src_lat_p: float | None = None,
+    tgt_rstret: float = 1.0,
+    tgt_lon_p: float = 0.0,
+    tgt_lat_p: float = 90.0,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] | None = None,
+    missing_policy: str = "error",
+) -> np.ndarray[Any, Any]: ...
+
+
 def schmidt_spectral_regrid(
     values: np.ndarray | xr.DataArray,
     *,
@@ -816,6 +950,48 @@ def schmidt_spectral_regrid(
             f"{tgt_g.name}[c={c2},lon_p={lp2},lat_p={latp2}], ntrunc={trunc})"
         ),
     )
+
+
+@overload
+def schmidt_spectral_regrid_vector(
+    u: xr.DataArray,
+    v: xr.DataArray,
+    *,
+    source_grid: str | GaussianGrid,
+    target_grid: str | GaussianGrid,
+    src_rstret: float | None = None,
+    src_lon_p: float | None = None,
+    src_lat_p: float | None = None,
+    tgt_rstret: float = 1.0,
+    tgt_lon_p: float = 0.0,
+    tgt_lat_p: float = 90.0,
+    src_frame: str = "geographic",
+    tgt_frame: str = "geographic",
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] | None = None,
+    missing_policy: str = "error",
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def schmidt_spectral_regrid_vector(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any],
+    *,
+    source_grid: str | GaussianGrid,
+    target_grid: str | GaussianGrid,
+    src_rstret: float | None = None,
+    src_lon_p: float | None = None,
+    src_lat_p: float | None = None,
+    tgt_rstret: float = 1.0,
+    tgt_lon_p: float = 0.0,
+    tgt_lat_p: float = 90.0,
+    src_frame: str = "geographic",
+    tgt_frame: str = "geographic",
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] | None = None,
+    missing_policy: str = "error",
+) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
 
 
 def schmidt_spectral_regrid_vector(

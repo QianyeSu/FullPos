@@ -11,9 +11,12 @@ all 4 regional map projections in :class:`~fullpos.grids.ProjectedGrid`, and 2D
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 from .._grid_utils import (
     _leading_coords,
@@ -612,9 +615,9 @@ def _frame_filter_da_core(
 
     raw_out = _load_native_fn("frame_extract_2d")(arr, frame)
     n_frame = int(raw_out.shape[-1])
-    cache_key = ("2d", ny, nx, y_dim, x_dim)
+    cache_key_2d = ("2d", ny, nx, y_dim, x_dim)
     lat_ref, lon_ref = _da_latlon_refs(da_ord)
-    cached = compact_cache.get(cache_key) if compact_cache is not None else None
+    cached = compact_cache.get(cache_key_2d) if compact_cache is not None else None
     if cached is not None and cached[0] is lat_ref and cached[1] is lon_ref and cached[2] == grid_obj:
         compact_coord_vars = cached[3]
     else:
@@ -634,7 +637,7 @@ def _frame_filter_da_core(
             xr, pdim="values", n_frame=n_frame, lats=lats, lons=lons
         )
         if compact_cache is not None:
-            compact_cache[cache_key] = (lat_ref, lon_ref, grid_obj, compact_coord_vars)
+            compact_cache[cache_key_2d] = (lat_ref, lon_ref, grid_obj, compact_coord_vars)
 
     attrs = _compact_da_attrs(
         da.attrs,
@@ -704,7 +707,7 @@ def _frame_filter_dataset(
     variables: Sequence[str] | None,
     skip_non_horizontal: bool,
 ) -> xr.Dataset:
-    xr = import_xarray()
+    xr_mod = import_xarray()
     base_grid = _infer_grid_for_obj(ds, grid)
 
     if variables is not None:
@@ -713,7 +716,7 @@ def _frame_filter_dataset(
         if missing:
             raise ValueError(f"variables not found in Dataset: {missing}")
     else:
-        selected = list(ds.data_vars)
+        selected = [str(v) for v in ds.data_vars]
 
     data_vars: dict[str, Any] = {}
     used_dims: set[str] = set()
@@ -734,7 +737,7 @@ def _frame_filter_dataset(
             keep_attrs=keep_attrs,
             compact_cache=compact_cache,
         )
-        data_vars[name] = xr.Variable(out_dims, raw_out, out_attrs)
+        data_vars[name] = xr_mod.Variable(out_dims, raw_out, out_attrs)
         used_dims.update(out_dims)
         if compact_coord_vars is not None:
             for ck, cv in compact_coord_vars.items():
@@ -743,11 +746,12 @@ def _frame_filter_dataset(
 
     if variables is None:
         for name, da in ds.data_vars.items():
+            name_s = str(name)
             var_grid = _infer_grid_for_obj(da, base_grid)
             if _da_has_horizontal_dims(da, grid_obj=var_grid, dims=dims):
-                _run_var(name, da, var_grid)
+                _run_var(name_s, da, var_grid)
             elif skip_non_horizontal:
-                data_vars[name] = da.variable
+                data_vars[name_s] = da.variable
                 used_dims.update(str(d) for d in da.dims)
             else:
                 raise ValueError(
@@ -777,13 +781,64 @@ def _frame_filter_dataset(
     if mode == "mask":
         ds_attrs = dict(ds.attrs) if keep_attrs else {}
         ds_attrs = append_history(ds_attrs, f"fullpos frame_filter frame={frame} mode=mask")
-        return xr.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
+        return xr_mod.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
 
     ds_attrs = clear_grid_grib_attrs(ds.attrs) if keep_attrs else {}
     ds_attrs["fullpos_frame_width"] = int(frame)
     ds_attrs["fullpos_frame_mode"] = "compact"
     ds_attrs = append_history(ds_attrs, f"fullpos frame_filter frame={frame} mode=compact")
-    return xr.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
+    return xr_mod.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
+
+
+@overload
+def frame_filter(
+    obj: xr.DataArray,
+    frame: int,
+    *,
+    mode: str = "mask",
+    fill_value: float = ...,
+    grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | CurvilinearGrid | Mapping | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | None = None,
+    return_coords: bool = False,
+    keep_attrs: bool = True,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def frame_filter(
+    obj: xr.Dataset,
+    frame: int,
+    *,
+    mode: str = "mask",
+    fill_value: float = ...,
+    grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | CurvilinearGrid | Mapping | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | None = None,
+    return_coords: bool = False,
+    keep_attrs: bool = True,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
+
+
+@overload
+def frame_filter(
+    obj: np.ndarray[Any, Any],
+    frame: int,
+    *,
+    mode: str = "mask",
+    fill_value: float = ...,
+    grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | CurvilinearGrid | Mapping | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | None = None,
+    return_coords: bool = False,
+    keep_attrs: bool = True,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> np.ndarray[Any, Any] | tuple[np.ndarray[Any, Any], np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
 
 
 def frame_filter(
@@ -971,6 +1026,7 @@ def _build_full_coords_from_grid(
         )
         return coords
 
+    assert len(dims) == 2
     y_dim, x_dim = dims[0], dims[1]
     if isinstance(grid_obj, GaussianGrid):
         coords[y_dim] = (
@@ -1131,6 +1187,54 @@ def _frame_expand_dataarray(
     )
 
 
+@overload
+def frame_expand(
+    obj: xr.DataArray,
+    frame: int | None = None,
+    *,
+    grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | CurvilinearGrid | Mapping | None = None,
+    shape: tuple[int, int] | None = None,
+    pl: Any = None,
+    fill_value: float = ...,
+    dims: tuple[str, str] | None = None,
+    keep_attrs: bool = True,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def frame_expand(
+    obj: xr.Dataset,
+    frame: int | None = None,
+    *,
+    grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | CurvilinearGrid | Mapping | None = None,
+    shape: tuple[int, int] | None = None,
+    pl: Any = None,
+    fill_value: float = ...,
+    dims: tuple[str, str] | None = None,
+    keep_attrs: bool = True,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
+
+
+@overload
+def frame_expand(
+    obj: np.ndarray[Any, Any],
+    frame: int | None = None,
+    *,
+    grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | CurvilinearGrid | Mapping | None = None,
+    shape: tuple[int, int] | None = None,
+    pl: Any = None,
+    fill_value: float = ...,
+    dims: tuple[str, str] | None = None,
+    keep_attrs: bool = True,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> np.ndarray[Any, Any]: ...
+
+
 def frame_expand(
     obj: np.ndarray | xr.DataArray | xr.Dataset,
     frame: int | None = None,
@@ -1157,23 +1261,24 @@ def frame_expand(
     fill = _parse_fill_value(fill_value)
 
     if is_dataset(obj):
-        xr = import_xarray()
+        xr_mod = import_xarray()
         if variables is not None:
             selected = list(variables)
             missing = [v for v in selected if v not in obj.data_vars]
             if missing:
                 raise ValueError(f"variables not found in Dataset: {missing}")
         else:
-            selected = list(obj.data_vars)
+            selected = [str(v) for v in obj.data_vars]
 
         out_vars: dict[str, xr.DataArray] = {}
         if variables is None:
             for name, da in obj.data_vars.items():
+                name_s = str(name)
                 is_target = "fullpos_frame_mode" in da.attrs or any(
                     d in _PREFERRED_1D_DIMS for d in da.dims
                 )
                 if is_target:
-                    out_vars[name] = _frame_expand_dataarray(
+                    out_vars[name_s] = _frame_expand_dataarray(
                         da,
                         frame=frame,
                         grid=grid,
@@ -1184,7 +1289,7 @@ def frame_expand(
                         keep_attrs=keep_attrs,
                     )
                 elif skip_non_horizontal:
-                    out_vars[name] = da
+                    out_vars[name_s] = da
                 else:
                     raise ValueError(f"variable {name!r} is not a compact frame variable")
         else:
@@ -1206,7 +1311,7 @@ def frame_expand(
         if keep_attrs and grid is not None:
             ds_attrs = update_target_grid_attrs(ds_attrs, _resolve_grid_obj(grid))
         ds_attrs = append_history(ds_attrs, "fullpos frame_expand")
-        return xr.Dataset(out_vars, attrs=ds_attrs)
+        return xr_mod.Dataset(out_vars, attrs=ds_attrs)
 
     if is_dataarray(obj):
         return _frame_expand_dataarray(

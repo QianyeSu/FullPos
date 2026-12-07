@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "SUPPORTED_VERTICAL_TARGETS": ("._vertical.common", "SUPPORTED_VERTICAL_TARGETS"),
@@ -46,6 +46,62 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = sorted(_OBJECT_EXPORTS)
+
+if TYPE_CHECKING:
+    from ._vertical.api import (
+        vertical_capabilities as vertical_capabilities,
+        vertical_interpolate as vertical_interpolate,
+    )
+    from ._vertical.column_integral import (
+        column_integral as column_integral,
+        diagnose_column_energy as diagnose_column_energy,
+        diagnose_ivt as diagnose_ivt,
+        diagnose_tcwv as diagnose_tcwv,
+    )
+    from ._vertical.common import (
+        SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
+    )
+    from ._vertical.conservative import (
+        pressure_half_levels_from_centers as pressure_half_levels_from_centers,
+        vertical_conservative_remap as vertical_conservative_remap,
+    )
+    from ._vertical.diagnostics import (
+        diagnose_geopotential as diagnose_geopotential,
+        diagnose_msl as diagnose_msl,
+        diagnose_potential_vorticity as diagnose_potential_vorticity,
+        diagnose_relative_humidity as diagnose_relative_humidity,
+    )
+    from ._vertical.remap_927 import (
+        apache_pressure_interpolate as apache_pressure_interpolate,
+        remap_model_levels_3d as remap_model_levels_3d,
+    )
+    from ._vertical.sl3d import (
+        interpolate_3d_points as interpolate_3d_points,
+        sample_trajectories as sample_trajectories,
+    )
+    from ._vertical.thermodynamics import (
+        cap_saturation_humidity as cap_saturation_humidity,
+        ctvtot as ctvtot,
+        diagnose_cape_cin as diagnose_cape_cin,
+        diagnose_seapre as diagnose_seapre,
+        diagnose_srh as diagnose_srh,
+        diagnose_tropopause as diagnose_tropopause,
+        diagnose_vertical_velocity as diagnose_vertical_velocity,
+        diagnose_wet_bulb_potential_temperature as diagnose_wet_bulb_potential_temperature,
+        gpept as gpept,
+        gpiet as gpiet,
+        pressure_pp2dint as pressure_pp2dint,
+    )
+    from ._vertical.weather import (
+        diagnose_cloud_base as diagnose_cloud_base,
+        diagnose_freezing_level as diagnose_freezing_level,
+        diagnose_precipitation_type as diagnose_precipitation_type,
+        diagnose_wind_gust as diagnose_wind_gust,
+    )
+    from .ocean import (
+        ocean_potential_density as ocean_potential_density,
+        ocean_vertical_interpolate as ocean_vertical_interpolate,
+    )
 
 
 def __getattr__(name: str) -> Any:

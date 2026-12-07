@@ -173,7 +173,7 @@ def _parse_hybrid_coeffs(source) -> tuple[np.ndarray, np.ndarray]:
 def _prepare_regular_axis_meta(
     lats_deg: np.ndarray,
     lons_deg: np.ndarray,
-) -> tuple[bool, bool, np.ndarray, float, np.ndarray, int, int]:
+) -> tuple[bool, bool, bool, np.ndarray, float, np.ndarray, int, int]:
     lats = np.asarray(lats_deg, dtype=np.float64).reshape(-1)
     lons = np.asarray(lons_deg, dtype=np.float64).reshape(-1)
     if lats.size < 1 or lons.size < 1:
@@ -219,7 +219,7 @@ def _prepare_grid_meta(
     source_pl,
     reference_da: xr.DataArray | None,
     horiz_dims: tuple[str, ...] | None,
-) -> tuple[bool, bool, bool, np.ndarray, float, np.ndarray, bool]:
+) -> tuple[bool, bool, bool, bool, np.ndarray, float, np.ndarray]:
     """Return `(is_packed, lat_reversed, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32)`."""
     if source_lats is not None or source_lons is not None:
         if source_lats is None or source_lons is None:
@@ -232,7 +232,7 @@ def _prepare_grid_meta(
         )
         return False, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32
 
-    parsed = None
+    parsed: Any = None
     if source_grid is not None:
         if (
             isinstance(source_grid, str)
@@ -333,7 +333,7 @@ def _find_xarray_dims(
     is_packed_hint: bool | None = None,
 ) -> tuple[tuple[str, ...], str, tuple[str, ...]]:
     """Return `(batch_dims, vert_dim, horiz_dims)` for an xarray DataArray."""
-    dims = da.dims
+    dims = tuple(str(d) for d in da.dims)
     lat_dim = _find_first_dim(dims, _LAT_DIM_CANDIDATES)
     lon_dim = _find_first_dim(dims, _LON_DIM_CANDIDATES)
     packed_dim = _find_first_dim(dims, _PACKED_DIM_CANDIDATES)
@@ -394,7 +394,7 @@ def _select_dataset_3d_vars(
             _, v_dim, _ = _find_xarray_dims(da, is_packed_hint=is_packed_hint)
         except ValueError:
             continue
-        parsed_dims.append((name, v_dim))
+        parsed_dims.append((str(name), v_dim))
 
     if not parsed_dims:
         raise ValueError("no 3D variables found to interpolate in Dataset")
@@ -602,11 +602,11 @@ def _build_query_coords_for_xarray(
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
     template = lat if is_dataarray(lat) else (lon if is_dataarray(lon) else (level if is_dataarray(level) else None))
     if template is not None and template.shape == q_shape:
-        q_dims = tuple(template.dims)
+        q_dims = tuple(str(d) for d in template.dims)
         coords: dict[str, Any] = {}
         for cname, cval in template.coords.items():
             if all(d in q_dims for d in cval.dims):
-                coords[cname] = (cval.dims, cval.values, dict(cval.attrs))
+                coords[str(cname)] = (cval.dims, cval.values, dict(cval.attrs))
     else:
         q_dims = default_dims
         coords = {}
@@ -1005,7 +1005,7 @@ def _interpolate_3d_dataarray(
         if cname in coords:
             continue
         if all(d in batch_dims for d in cval.dims):
-            coords[cname] = (cval.dims, cval.values, dict(cval.attrs))
+            coords[str(cname)] = (cval.dims, cval.values, dict(cval.attrs))
 
     attrs = _strip_spatial_grid_attrs(da.attrs) if keep_attrs else {}
     if keep_attrs:
@@ -1042,7 +1042,7 @@ def _interpolate_3d_dataset(
     surface_pressure,
     keep_attrs: bool,
 ) -> xr.Dataset:
-    xr = import_xarray()
+    xr_mod = import_xarray()
     is_packed_hint = _infer_is_packed_hint(source_grid, source_pl)
     selected = _select_dataset_3d_vars(ds, variables, is_packed_hint=is_packed_hint)
 
@@ -1202,7 +1202,7 @@ def _interpolate_3d_dataset(
         if cname in shared_coords:
             continue
         if all(d in batch_dims for d in cval.dims):
-            shared_coords[cname] = (cval.dims, cval.values, dict(cval.attrs))
+            shared_coords[str(cname)] = (cval.dims, cval.values, dict(cval.attrs))
 
     out_vars: dict[str, xr.DataArray] = {}
     for idx, name in enumerate(selected):
@@ -1210,7 +1210,7 @@ def _interpolate_3d_dataset(
         out_arr = raw_results[idx]
         assert out_arr is not None
         v_attrs = _strip_spatial_grid_attrs(da.attrs) if keep_attrs else {}
-        out_vars[name] = xr.DataArray(
+        out_vars[name] = xr_mod.DataArray(
             out_arr, dims=out_dims, coords=shared_coords, name=name, attrs=v_attrs
         )
 
@@ -1218,7 +1218,7 @@ def _interpolate_3d_dataset(
     if keep_attrs:
         ds_attrs["sl3d_method"] = method
         ds_attrs = append_history(ds_attrs, f"fullpos interpolate_3d_points method={method} bounds={bounds}")
-    return xr.Dataset(out_vars, coords=shared_coords, attrs=ds_attrs)
+    return xr_mod.Dataset(out_vars, coords=shared_coords, attrs=ds_attrs)
 
 
 def _resolve_trajectory_time_axis(
@@ -1250,6 +1250,7 @@ def _resolve_trajectory_time_axis(
             selected = _select_dataset_3d_vars(data, variables, is_packed_hint=is_packed_hint)
             ref = data[selected[0]]
         else:
+            assert is_dataarray(data)
             ref = data
         if "time" not in ref.dims:
             return None
@@ -1427,7 +1428,7 @@ def sample_trajectories(
                 levels=source_levels,
                 ak=ak,
                 bk=bk,
-                sp=sp_arr[t] if sp_time_varying else sp_arr,
+                sp=sp_arr[t] if (sp_time_varying and sp_arr is not None) else sp_arr,
                 method=norm_method,
                 stencil=norm_stencil,
                 vertical_coord=vertical_coord,
@@ -1469,6 +1470,7 @@ def sample_trajectories(
             sp_has_time = True
 
     if is_dataset(data):
+        assert selected is not None
         var_lists: dict[str, list[np.ndarray]] = {name: [] for name in selected}
         for t in range(n_time):
             sl = (slice(None),) * t_ax + (t,) + (slice(None),) * (len(q_shape) - t_ax - 1)

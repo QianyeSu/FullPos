@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any, overload
+
 from .common import SUPPORTED_VERTICAL_TARGETS, normalize_vertical_target
 from .pos import dispatch_vertical_interpolate, iter_vertical_target_plans
+
+if TYPE_CHECKING:
+    import numpy as np
+    import xarray as xr
 
 _CONSERVATIVE_METHODS = frozenset(
     {
@@ -18,7 +24,25 @@ _CONSERVATIVE_METHODS = frozenset(
 _POINTWISE_METHODS = frozenset({"pointwise", "apache", "pp_chain"})
 
 
-def vertical_interpolate(*args, target: str, method: str | None = None, **kwargs):
+@overload
+def vertical_interpolate(
+    values: xr.DataArray, /, *args: Any, target: str, method: str | None = None, **kwargs: Any
+) -> xr.DataArray: ...
+
+
+@overload
+def vertical_interpolate(
+    values: xr.Dataset, /, *args: Any, target: str, method: str | None = None, **kwargs: Any
+) -> xr.Dataset: ...
+
+
+@overload
+def vertical_interpolate(
+    values: np.ndarray, /, *args: Any, target: str, method: str | None = None, **kwargs: Any
+) -> np.ndarray: ...
+
+
+def vertical_interpolate(*args: Any, target: str, method: str | None = None, **kwargs: Any) -> Any:
     """Dispatch FULLPOS-style vertical interpolation targets.
 
     The public target names mirror the main FULLPOS post-processing level

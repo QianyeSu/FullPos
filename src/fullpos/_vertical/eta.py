@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -25,7 +26,7 @@ from .pressure import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EtaRequest:
     """Validated hybrid-to-eta request for native FULLPOS ``PPLETA``."""
 
@@ -63,7 +64,7 @@ def interpolate_to_eta(
         hybrid_coefficients=hybrid_coefficients,
     )
     if isinstance(values, xr.Dataset):
-        selected = request.variables or tuple(values.data_vars)
+        selected = request.variables or tuple(str(k) for k in values.data_vars)
         tp_cache = _TargetPressureCache()
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
@@ -158,7 +159,7 @@ def _validate_eta_request(
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before native eta interpolation."""
     if isinstance(values, xr.Dataset):
-        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
+        selected = [str(k) for k in values.data_vars] if variables is None else [str(v) for v in variables]
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
@@ -225,7 +226,7 @@ def _interpolate_wind_pair(
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("eta" if dim == hybrid_dim else dim for dim in u.dims)
+    out_dims = tuple("eta" if dim == hybrid_dim else str(dim) for dim in u.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     selections = list(_leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -282,7 +283,7 @@ def _apply_native_scalar_kernel(
 ) -> xr.DataArray:
     """Apply a native scalar eta kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("eta" if dim == hybrid_dim else dim for dim in obj.dims)
+    out_dims = tuple("eta" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -355,19 +356,21 @@ def _wrap_eta_output(
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native eta interpolation."""
-    coords = {}
-    dim_map = dict(zip(template.dims, dims))
+    coords: dict[str, Any] = {}
+    dim_map = {str(old_dim): new_dim for old_dim, new_dim in zip(template.dims, dims)}
     for old_dim, new_dim in zip(template.dims, dims):
         if new_dim == "eta":
             coords[new_dim] = levels
         elif old_dim in template.coords and template.coords[old_dim].ndim == 1:
             coords[new_dim] = template.coords[old_dim].values
+    template_dims_str = tuple(str(d) for d in template.dims)
     for name, coord in template.coords.items():
-        if name in coords or _coord_uses_hybrid_dim(coord, template.dims, dims):
+        name_str = str(name)
+        if name_str in coords or _coord_uses_hybrid_dim(coord, template_dims_str, dims):
             continue
-        if all(dim in dim_map for dim in coord.dims):
-            coords[name] = (
-                tuple(dim_map[dim] for dim in coord.dims),
+        if all(str(dim) in dim_map for dim in coord.dims):
+            coords[name_str] = (
+                tuple(dim_map[str(dim)] for dim in coord.dims),
                 coord.values,
                 dict(coord.attrs),
             )

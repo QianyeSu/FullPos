@@ -845,7 +845,7 @@ def remap_model_levels_3d(
     # Identify core prognostic 3D variables on hybrid levels.
     sample_hdim = None
     for da in values.data_vars.values():
-        hdim = _find_hybrid_dim_name(da.dims)
+        hdim = _find_hybrid_dim_name(tuple(str(d) for d in da.dims))
         if hdim is not None:
             sample_hdim = hdim
             break
@@ -859,7 +859,7 @@ def remap_model_levels_3d(
         raise ValueError("temperature variable ('t') is required in Dataset for 927 APACHE remapping")
 
     t_da = values[t_name]
-    hybrid_dim = _find_hybrid_dim_name(t_da.dims)
+    hybrid_dim = _find_hybrid_dim_name(tuple(str(d) for d in t_da.dims))
     assert hybrid_dim is not None
 
     u_name = u_var or _detect_xr_var(values, ("u",), require_hybrid_dim=hybrid_dim)
@@ -884,10 +884,13 @@ def remap_model_levels_3d(
         elif "values" in t_da.dims:
             h_dims_in = ("values",)
         elif t_da.ndim >= 2:
-            h_dims_in = tuple(d for d in t_da.dims if d != hybrid_dim and d != "time") or (t_da.dims[-1],)
+            h_dims_in = (
+                tuple(str(d) for d in t_da.dims if d != hybrid_dim and d != "time")
+                or (str(t_da.dims[-1]),)
+            )
         else:
             raise ValueError(f"cannot determine horizontal dimensions from {t_da.dims}")
-        leading_dims = tuple(d for d in t_da.dims if d not in h_dims_in)
+        leading_dims = tuple(str(d) for d in t_da.dims if d not in h_dims_in)
         tgt_h_shape = tuple(t_da.sizes[d] for d in h_dims_in)
 
     target_order = (*leading_dims, *h_dims_in)

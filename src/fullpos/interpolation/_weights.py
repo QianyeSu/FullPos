@@ -19,7 +19,7 @@ import sys
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import numpy as np
 
@@ -585,9 +585,10 @@ def read_fpw(
     if not src_path.is_file():
         raise FileNotFoundError(f"weight file not found: {src_path}")
 
-    f = open(src_path, "rb")
+    f: IO[bytes] | None = open(src_path, "rb")
     mm = None
     try:
+        assert f is not None
         file_size = os.fstat(f.fileno()).st_size
         if file_size < FPW_HEADER_SIZE:
             raise ValueError(

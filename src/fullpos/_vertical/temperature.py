@@ -71,7 +71,7 @@ def interpolate_to_temperature(
             _resolve_derived_orography,
         )
 
-        selected = request.variables or tuple(values.data_vars)
+        selected = request.variables or tuple(str(k) for k in values.data_vars)
         derived = _derived_var_names(
             values,
             selected,
@@ -300,7 +300,7 @@ def _interpolate_wind_pair(
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("temperature" if dim == hybrid_dim else dim for dim in u.dims)
+    out_dims = tuple("temperature" if dim == hybrid_dim else str(dim) for dim in u.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     selections = list(_leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -357,7 +357,7 @@ def _apply_native_scalar_kernel(
 ) -> xr.DataArray:
     """Apply a native scalar pressure kernel block-by-block along leading dims."""
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("temperature" if dim == hybrid_dim else dim for dim in obj.dims)
+    out_dims = tuple("temperature" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1

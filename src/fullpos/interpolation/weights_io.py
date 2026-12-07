@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -51,16 +51,24 @@ def _load_interop_rs(name: str):
     return getattr(_fullpos_rs, name)
 
 
-def _pick_netcdf_engine(engine: str | None = None) -> str:
+def _pick_netcdf_engine(
+    engine: str | None = None,
+) -> Literal["netcdf4", "h5netcdf", "scipy"]:
     if engine is not None:
-        return str(engine)
-    for mod_name, xr_engine in (
-        ("netCDF4", "netcdf4"),
-        ("h5netcdf", "h5netcdf"),
-        ("scipy", "scipy"),
-    ):
-        if importlib.util.find_spec(mod_name) is not None:
-            return xr_engine
+        norm = str(engine)
+        if norm == "netcdf4":
+            return "netcdf4"
+        if norm == "h5netcdf":
+            return "h5netcdf"
+        if norm == "scipy":
+            return "scipy"
+        raise ValueError(f"unsupported NetCDF engine {engine!r}")
+    if importlib.util.find_spec("netCDF4") is not None:
+        return "netcdf4"
+    if importlib.util.find_spec("h5netcdf") is not None:
+        return "h5netcdf"
+    if importlib.util.find_spec("scipy") is not None:
+        return "scipy"
     raise ImportError(
         "writing NetCDF weight files requires one of 'netCDF4', 'h5netcdf', or 'scipy'"
     )

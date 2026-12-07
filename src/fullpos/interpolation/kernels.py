@@ -1130,7 +1130,7 @@ def _resolve_nloen(
         if isinstance(source_grid, (GaussianGrid, RegularLatLonGrid))
         else parse_grid(source_grid)
     )
-    if grid.pl is None:
+    if not isinstance(grid, GaussianGrid) or grid.pl is None:
         return None
     return _native_pl_i32(grid)
 

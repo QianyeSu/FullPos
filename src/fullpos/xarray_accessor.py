@@ -204,7 +204,7 @@ def _select_dataset_nabla_targets(
     if not math.isfinite(float(radius)) or float(radius) <= 0.0:
         raise ValueError(f"radius must be positive and finite, got {radius!r}")
 
-    selected = list(ds.data_vars) if variables is None else [str(v) for v in variables]
+    selected = [str(v) for v in (ds.data_vars if variables is None else variables)]
     missing = [name for name in selected if name not in ds.data_vars]
     if missing:
         raise KeyError(f"variables not found in Dataset: {missing}")
@@ -1708,7 +1708,8 @@ class FullposDatasetAccessor:
             used_dims.update(str(d) for d in da_x.dims)
 
         if use_skip:
-            for name, da in self._obj.data_vars.items():
+            for raw_name, da in self._obj.data_vars.items():
+                name = str(raw_name)
                 if name not in dx_vars:
                     dx_vars[name] = da.variable
                     dy_vars[name] = da.variable
@@ -1836,7 +1837,8 @@ class FullposDatasetAccessor:
             used_dims.update(str(d) for d in out_da.dims)
 
         if use_skip:
-            for name, da in self._obj.data_vars.items():
+            for raw_name, da in self._obj.data_vars.items():
+                name = str(raw_name)
                 if name not in out_vars:
                     out_vars[name] = da.variable
                     used_dims.update(str(d) for d in da.dims)

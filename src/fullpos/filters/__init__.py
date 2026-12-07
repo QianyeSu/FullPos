@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "SpectralFilter": (".core", "SpectralFilter"),
@@ -35,6 +35,49 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
 _LAZY_SUBMODULES: frozenset[str] = frozenset({"core", "frame", "io", "profiles", "spectral"})
 
 __all__ = sorted(_OBJECT_EXPORTS)
+
+if TYPE_CHECKING:
+    from . import (
+        core as core,
+        frame as frame,
+        io as io,
+        profiles as profiles,
+        spectral as spectral,
+    )
+    from .core import (
+        SpectralFilter as SpectralFilter,
+    )
+    from .frame import (
+        frame_expand as frame_expand,
+        frame_filter as frame_filter,
+        frame_indices as frame_indices,
+    )
+    from .io import (
+        load_filter_matrix as load_filter_matrix,
+        load_spectral_filter as load_spectral_filter,
+        save_filter_matrix as save_filter_matrix,
+        save_spectral_filter as save_spectral_filter,
+    )
+    from .profiles import (
+        cesaro_filter_profile as cesaro_filter_profile,
+        expand_profile_to_coefficients as expand_profile_to_coefficients,
+        fpfilter_profile as fpfilter_profile,
+        gaussian_filter_profile as gaussian_filter_profile,
+        infer_ntrunc_from_nspec2 as infer_ntrunc_from_nspec2,
+        low_pass_filter_profile as low_pass_filter_profile,
+    )
+    from .spectral import (
+        StretchedSpectralFilter as StretchedSpectralFilter,
+        apply_stretched_filter as apply_stretched_filter,
+        bandpass_spectral_filter as bandpass_spectral_filter,
+        build_stretched_filter_matrix as build_stretched_filter_matrix,
+        cesaro_summation_filter as cesaro_summation_filter,
+        filter_spectral_coefficients as filter_spectral_coefficients,
+        generic_spectral_filter as generic_spectral_filter,
+        level_specific_spectral_filter as level_specific_spectral_filter,
+        spectral_filter as spectral_filter,
+        spectral_filter_fused as spectral_filter_fused,
+    )
 
 
 def __getattr__(name: str) -> Any:

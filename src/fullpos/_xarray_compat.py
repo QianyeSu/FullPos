@@ -7,7 +7,12 @@ code paths by inspecting ``sys.modules.get("xarray")`` first.
 from __future__ import annotations
 
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from typing import TypeGuard
+
+    import xarray as xr
 
 
 _FAST_NON_XARRAY_MODULES = frozenset({"numpy", "builtins"})
@@ -30,14 +35,17 @@ def _xarray_types() -> tuple[Any, Any, tuple[Any, Any]] | None:
     if xr is not _CACHED_XR_MOD:
         da = xr.DataArray
         ds = xr.Dataset
+        pair = (da, ds)
         _CACHED_XR_MOD = xr
         _CACHED_XR_DA = da
         _CACHED_XR_DS = ds
-        _CACHED_XR_PAIR = (da, ds)
+        _CACHED_XR_PAIR = pair
+        return da, ds, pair
+    assert _CACHED_XR_PAIR is not None
     return _CACHED_XR_DA, _CACHED_XR_DS, _CACHED_XR_PAIR
 
 
-def is_dataarray(obj: Any) -> bool:
+def is_dataarray(obj: Any) -> TypeGuard[xr.DataArray]:
     """Return ``True`` if ``obj`` is an ``xarray.DataArray`` without importing ``xarray``."""
     if type(obj).__module__ in _FAST_NON_XARRAY_MODULES:
         return False
@@ -45,7 +53,7 @@ def is_dataarray(obj: Any) -> bool:
     return types is not None and isinstance(obj, types[0])
 
 
-def is_dataset(obj: Any) -> bool:
+def is_dataset(obj: Any) -> TypeGuard[xr.Dataset]:
     """Return ``True`` if ``obj`` is an ``xarray.Dataset`` without importing ``xarray``."""
     if type(obj).__module__ in _FAST_NON_XARRAY_MODULES:
         return False
@@ -53,7 +61,7 @@ def is_dataset(obj: Any) -> bool:
     return types is not None and isinstance(obj, types[1])
 
 
-def is_xarray(obj: Any) -> bool:
+def is_xarray(obj: Any) -> TypeGuard[xr.DataArray | xr.Dataset]:
     """Return ``True`` if ``obj`` is an ``xarray.DataArray`` or ``Dataset`` without importing ``xarray``."""
     if type(obj).__module__ in _FAST_NON_XARRAY_MODULES:
         return False
@@ -112,17 +120,20 @@ def register_xarray_accessor(name: str = "fp", *, force: bool = False) -> None:
                     "pass force=True to override"
                 )
 
+    warning_cls: type[Warning]
     try:
         from xarray.core.extensions import AccessorRegistrationWarning
+
+        warning_cls = AccessorRegistrationWarning
     except ImportError:  # pragma: no cover - defensive fallback across xarray versions
-        AccessorRegistrationWarning = UserWarning
+        warning_cls = UserWarning
 
     for xr_cls, register_fn, accessor_cls in targets:
         existing = getattr(xr_cls, name, None)
         if existing is accessor_cls:
             continue
         with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=AccessorRegistrationWarning)
+            warnings.filterwarnings("ignore", category=warning_cls)
             register_fn(name)(accessor_cls)
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "DEFAULT_CHUNK_SIZE": (".regridder", "DEFAULT_CHUNK_SIZE"),
@@ -97,6 +97,115 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
 )
 
 __all__ = sorted(_OBJECT_EXPORTS)
+
+if TYPE_CHECKING:
+    from ..masks import (
+        land_sea_mask_to_grid as land_sea_mask_to_grid,
+        masked_surface_interpolate as masked_surface_interpolate,
+    )
+    from ..spectral import (
+        spectral_regrid_batch as spectral_regrid_batch,
+        spectral_regrid_chunks as spectral_regrid_chunks,
+    )
+    from ..surface import (
+        masked_regrid_chunks as masked_regrid_chunks,
+        masked_regrid_data_array as masked_regrid_data_array,
+        masked_regrid_values as masked_regrid_values,
+    )
+    from . import (
+        api as api,
+        conservative as conservative,
+        gridbox_stats as gridbox_stats,
+        horizontal as horizontal,
+        kernels as kernels,
+        regridder as regridder,
+        unstructured as unstructured,
+        vector as vector,
+        weights_io as weights_io,
+        xarray as xarray,
+        zarr_io as zarr_io,
+    )
+    from ._policy import (
+        normalize_nonlinear_policy as normalize_nonlinear_policy,
+    )
+    from .api import (
+        regrid as regrid,
+        regrid_values as regrid_values,
+        spectral_regrid as spectral_regrid,
+        spectral_regrid_values as spectral_regrid_values,
+    )
+    from .conservative import (
+        caas_filter as caas_filter,
+        conservative_interpolate as conservative_interpolate,
+        grid_cell_areas as grid_cell_areas,
+        healpix_interpolate as healpix_interpolate,
+        healpix_reorder as healpix_reorder,
+        mass_weighted_conservative_interpolate as mass_weighted_conservative_interpolate,
+    )
+    from .gridbox_stats import (
+        gridbox_statistics as gridbox_statistics,
+    )
+    from .horizontal import (
+        average_interpolate as average_interpolate,
+        bilinear_interpolate as bilinear_interpolate,
+        horizontal_interpolate as horizontal_interpolate,
+        nearest_interpolate as nearest_interpolate,
+        quadratic12_interpolate as quadratic12_interpolate,
+        rotate_tensor_field as rotate_tensor_field,
+        rotate_vector_field as rotate_vector_field,
+        rotate_winds_to_grid as rotate_winds_to_grid,
+    )
+    from .kernels import (
+        clip_physical_field_kernel as clip_physical_field_kernel,
+        correct_surface_orography_kernel as correct_surface_orography_kernel,
+        diagnose_surface_achmt_kernel as diagnose_surface_achmt_kernel,
+        fpavg_kernel as fpavg_kernel,
+        fphor12_clip_kernel as fphor12_clip_kernel,
+        fpint4_kernel as fpint4_kernel,
+        fpint4x_kernel as fpint4x_kernel,
+        fpint12_kernel as fpint12_kernel,
+        fpnear_kernel as fpnear_kernel,
+        horizontal_halo_kernel as horizontal_halo_kernel,
+        horizontal_masked_regular_kernel as horizontal_masked_regular_kernel,
+        horizontal_masked_regular_kernel_batch as horizontal_masked_regular_kernel_batch,
+        horizontal_regular_kernel as horizontal_regular_kernel,
+        projected_grid_forward_kernel as projected_grid_forward_kernel,
+        projected_grid_latlon_and_rotation_kernel as projected_grid_latlon_and_rotation_kernel,
+        rotate_tensor_field_kernel as rotate_tensor_field_kernel,
+        rotate_vector_field_kernel as rotate_vector_field_kernel,
+    )
+    from .regridder import (
+        DEFAULT_CHUNK_SIZE as DEFAULT_CHUNK_SIZE,
+        Regridder as Regridder,
+        load_weights as load_weights,
+        save_weights as save_weights,
+    )
+    from .unstructured import (
+        fe_interpolate as fe_interpolate,
+        fe_longest_diagonal as fe_longest_diagonal,
+        knn_interpolate as knn_interpolate,
+        restructure_interpolate as restructure_interpolate,
+        voronoi_interpolate as voronoi_interpolate,
+    )
+    from .vector import (
+        cartesian_3d_to_uv as cartesian_3d_to_uv,
+        regrid_vector as regrid_vector,
+        uv_to_cartesian_3d as uv_to_cartesian_3d,
+        vector_interpolate as vector_interpolate,
+    )
+    from .weights_io import (
+        load_esmf_weights as load_esmf_weights,
+        load_scrip_weights as load_scrip_weights,
+        save_esmf_weights as save_esmf_weights,
+        save_scrip_weights as save_scrip_weights,
+    )
+    from .zarr_io import (
+        StreamRegridPlan as StreamRegridPlan,
+        plan_stream_regrid as plan_stream_regrid,
+        probe_system_memory as probe_system_memory,
+        regrid_zarr as regrid_zarr,
+        stream_regrid as stream_regrid,
+    )
 
 
 def __getattr__(name: str) -> Any:
