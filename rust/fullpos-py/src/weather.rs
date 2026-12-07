@@ -14,16 +14,23 @@
 use fullpos_core::FullposFloat;
 use fullpos_vertical::ocean::{StridedLayout, SurfaceLayout};
 use fullpos_vertical::weather::{
-    diagnose_cloud_base_hybrid, diagnose_cloud_base_pressure, diagnose_freezing_level_hybrid,
-    diagnose_freezing_level_pressure, diagnose_precipitation_type_hybrid,
-    diagnose_precipitation_type_pressure, diagnose_wind_gust as rust_diagnose_wind_gust,
+    diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,
+    diagnose_cloud_base_pressure, diagnose_cloud_base_pressure_with_constants,
+    diagnose_freezing_level_hybrid, diagnose_freezing_level_hybrid_with_constants,
+    diagnose_freezing_level_pressure, diagnose_freezing_level_pressure_with_constants,
+    diagnose_precipitation_type_hybrid, diagnose_precipitation_type_hybrid_with_constants,
+    diagnose_precipitation_type_pressure, diagnose_precipitation_type_pressure_with_constants,
+    diagnose_wind_gust as rust_diagnose_wind_gust,
+    diagnose_wind_gust_with_constants as rust_diagnose_wind_gust_with_constants,
     FreezingCrossingMode, SubfreezingMode,
 };
+use fullpos_vertical::ThermodynamicConstants;
 use numpy::ndarray::{ArrayD, IxDyn};
 use numpy::{Element, IntoPyArray, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::constants::extract_constants;
 use crate::error_to_py;
 
 enum Borrowed1D<'py, T: Element> {
@@ -262,7 +269,8 @@ fn parse_subfreezing_mode(mode: &str) -> PyResult<SubfreezingMode> {
     axis=-1,
     target_temp=273.15,
     crossing_mode="highest",
-    subfreezing_mode="nan"
+    subfreezing_mode="nan",
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_freezing_level<'py>(
@@ -279,11 +287,14 @@ fn diagnose_freezing_level<'py>(
     target_temp: f64,
     crossing_mode: &str,
     subfreezing_mode: &str,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let tc_opt = extract_constants(py, constants)?;
     let c_mode = parse_crossing_mode(crossing_mode)?;
     let s_mode = parse_subfreezing_mode(subfreezing_mode)?;
     let use_f32 = is_f32_array(temperature);
 
+    #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
         py: Python<'py>,
         temperature: &Bound<'py, PyAny>,
@@ -298,6 +309,7 @@ fn diagnose_freezing_level<'py>(
         target_temp: f64,
         c_mode: FreezingCrossingMode,
         s_mode: SubfreezingMode,
+        tc_opt: Option<ThermodynamicConstants>,
         dtype_name: &str,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
         let t_buf = borrow_nd_c::<T>(py, temperature, dtype_name)?;
@@ -337,8 +349,8 @@ fn diagnose_freezing_level<'py>(
             let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
             let ak_s = ak_b.as_slice();
             let bk_s = bk_b.as_slice();
-            py.detach(|| {
-                diagnose_freezing_level_hybrid(
+            py.detach(|| match tc_opt.as_ref() {
+                Some(tc) => diagnose_freezing_level_hybrid_with_constants(
                     t_layout,
                     q_layout,
                     ak_s,
@@ -351,7 +363,22 @@ fn diagnose_freezing_level<'py>(
                     target_temp,
                     c_mode,
                     s_mode,
-                )
+                    tc,
+                ),
+                None => diagnose_freezing_level_hybrid(
+                    t_layout,
+                    q_layout,
+                    ak_s,
+                    bk_s,
+                    sp_layout,
+                    zs_layout,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    target_temp,
+                    c_mode,
+                    s_mode,
+                ),
             })
             .map_err(error_to_py)?
         } else if let Some(p_obj) = pressure {
@@ -364,8 +391,8 @@ fn diagnose_freezing_level<'py>(
                 .as_ref()
                 .map(|b| classify_strided(b, leading, nlev, trailing, "geopotential_height"))
                 .transpose()?;
-            py.detach(|| {
-                diagnose_freezing_level_pressure(
+            py.detach(|| match tc_opt.as_ref() {
+                Some(tc) => diagnose_freezing_level_pressure_with_constants(
                     t_layout,
                     p_layout,
                     gh_layout,
@@ -377,7 +404,21 @@ fn diagnose_freezing_level<'py>(
                     target_temp,
                     c_mode,
                     s_mode,
-                )
+                    tc,
+                ),
+                None => diagnose_freezing_level_pressure(
+                    t_layout,
+                    p_layout,
+                    gh_layout,
+                    q_layout,
+                    zs_layout,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    target_temp,
+                    c_mode,
+                    s_mode,
+                ),
             })
             .map_err(error_to_py)?
         } else {
@@ -408,6 +449,7 @@ fn diagnose_freezing_level<'py>(
             target_temp,
             c_mode,
             s_mode,
+            tc_opt,
             "float32",
         )
     } else {
@@ -425,6 +467,7 @@ fn diagnose_freezing_level<'py>(
             target_temp,
             c_mode,
             s_mode,
+            tc_opt,
             "float64",
         )
     }
@@ -451,7 +494,8 @@ fn diagnose_freezing_level<'py>(
     pbl_height=1000.0,
     default_roughness=0.03,
     conv_precip_threshold=0.0,
-    conv_precip_scale=0.0
+    conv_precip_scale=0.0,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_wind_gust<'py>(
@@ -474,9 +518,12 @@ fn diagnose_wind_gust<'py>(
     default_roughness: f64,
     conv_precip_threshold: f64,
     conv_precip_scale: f64,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let use_f32 = is_f32_array(u10);
 
+    #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
         py: Python<'py>,
         u10: &Bound<'py, PyAny>,
@@ -497,6 +544,7 @@ fn diagnose_wind_gust<'py>(
         default_roughness: f64,
         conv_precip_threshold: f64,
         conv_precip_scale: f64,
+        tc_opt: Option<ThermodynamicConstants>,
         dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let u_b = borrow_nd_c::<T>(py, u10, dtype_name)?;
@@ -544,8 +592,8 @@ fn diagnose_wind_gust<'py>(
         let cp_s = cp_b.as_ref().map(|b| b.as_slice());
 
         let out = py
-            .detach(|| {
-                rust_diagnose_wind_gust(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => rust_diagnose_wind_gust_with_constants(
                     u_s,
                     v10_s,
                     ust_s,
@@ -564,7 +612,28 @@ fn diagnose_wind_gust<'py>(
                     default_roughness,
                     conv_precip_threshold,
                     conv_precip_scale,
-                )
+                    tc,
+                ),
+                None => rust_diagnose_wind_gust(
+                    u_s,
+                    v10_s,
+                    ust_s,
+                    z0_s,
+                    ob_s,
+                    t2_s,
+                    ts_s,
+                    u8_s,
+                    v8_s,
+                    u9_s,
+                    v9_s,
+                    cp_s,
+                    c_ugn,
+                    c_conv,
+                    pbl_height,
+                    default_roughness,
+                    conv_precip_threshold,
+                    conv_precip_scale,
+                ),
             })
             .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &shape)
@@ -591,6 +660,7 @@ fn diagnose_wind_gust<'py>(
             default_roughness,
             conv_precip_threshold,
             conv_precip_scale,
+            tc_opt,
             "float32",
         )
     } else {
@@ -614,6 +684,7 @@ fn diagnose_wind_gust<'py>(
             default_roughness,
             conv_precip_threshold,
             conv_precip_scale,
+            tc_opt,
             "float64",
         )
     }
@@ -633,7 +704,8 @@ fn diagnose_wind_gust<'py>(
     precip=None,
     axis=-1,
     use_wet_bulb=true,
-    precip_threshold=0.0
+    precip_threshold=0.0,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_precipitation_type<'py>(
@@ -649,9 +721,12 @@ fn diagnose_precipitation_type<'py>(
     axis: isize,
     use_wet_bulb: bool,
     precip_threshold: f64,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let use_f32 = is_f32_array(temperature);
 
+    #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
         py: Python<'py>,
         temperature: &Bound<'py, PyAny>,
@@ -665,6 +740,7 @@ fn diagnose_precipitation_type<'py>(
         axis: isize,
         use_wet_bulb: bool,
         precip_threshold: f64,
+        tc_opt: Option<ThermodynamicConstants>,
         dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let t_buf = borrow_nd_c::<T>(py, temperature, dtype_name)?;
@@ -711,8 +787,8 @@ fn diagnose_precipitation_type<'py>(
             let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
             let ak_s = ak_b.as_slice();
             let bk_s = bk_b.as_slice();
-            py.detach(|| {
-                diagnose_precipitation_type_hybrid(
+            py.detach(|| match tc_opt.as_ref() {
+                Some(tc) => diagnose_precipitation_type_hybrid_with_constants(
                     t_layout,
                     q_layout,
                     ak_s,
@@ -725,14 +801,29 @@ fn diagnose_precipitation_type<'py>(
                     n_inner,
                     use_wet_bulb,
                     precip_threshold,
-                )
+                    tc,
+                ),
+                None => diagnose_precipitation_type_hybrid(
+                    t_layout,
+                    q_layout,
+                    ak_s,
+                    bk_s,
+                    sp_layout,
+                    ts_layout,
+                    pr_layout,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    use_wet_bulb,
+                    precip_threshold,
+                ),
             })
             .map_err(error_to_py)?
         } else if let Some(p_obj) = pressure {
             let p_b = borrow_nd_c::<T>(py, p_obj, dtype_name)?;
             let p_layout = classify_strided(&p_b, leading, nlev, trailing, "pressure")?;
-            py.detach(|| {
-                diagnose_precipitation_type_pressure(
+            py.detach(|| match tc_opt.as_ref() {
+                Some(tc) => diagnose_precipitation_type_pressure_with_constants(
                     t_layout,
                     p_layout,
                     q_layout,
@@ -743,7 +834,20 @@ fn diagnose_precipitation_type<'py>(
                     n_inner,
                     use_wet_bulb,
                     precip_threshold,
-                )
+                    tc,
+                ),
+                None => diagnose_precipitation_type_pressure(
+                    t_layout,
+                    p_layout,
+                    q_layout,
+                    ts_layout,
+                    pr_layout,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    use_wet_bulb,
+                    precip_threshold,
+                ),
             })
             .map_err(error_to_py)?
         } else {
@@ -769,6 +873,7 @@ fn diagnose_precipitation_type<'py>(
             axis,
             use_wet_bulb,
             precip_threshold,
+            tc_opt,
             "float32",
         )
     } else {
@@ -785,6 +890,7 @@ fn diagnose_precipitation_type<'py>(
             axis,
             use_wet_bulb,
             precip_threshold,
+            tc_opt,
             "float64",
         )
     }
@@ -807,7 +913,8 @@ fn diagnose_precipitation_type<'py>(
     base_threshold=0.01,
     ceiling_threshold=0.5,
     lcl_fallback=false,
-    interpolate=false
+    interpolate=false,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn diagnose_cloud_base<'py>(
@@ -826,6 +933,7 @@ fn diagnose_cloud_base<'py>(
     ceiling_threshold: f64,
     lcl_fallback: bool,
     interpolate: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -834,8 +942,10 @@ fn diagnose_cloud_base<'py>(
     Option<Bound<'py, PyAny>>,
     Option<Bound<'py, PyAny>>,
 )> {
+    let tc_opt = extract_constants(py, constants)?;
     let use_f32 = is_f32_array(cloud_cover);
 
+    #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
         py: Python<'py>,
         cloud_cover: &Bound<'py, PyAny>,
@@ -852,6 +962,7 @@ fn diagnose_cloud_base<'py>(
         ceiling_threshold: f64,
         lcl_fallback: bool,
         interpolate: bool,
+        tc_opt: Option<ThermodynamicConstants>,
         dtype_name: &str,
     ) -> PyResult<(
         Bound<'py, PyAny>,
@@ -905,8 +1016,8 @@ fn diagnose_cloud_base<'py>(
             let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
             let ak_s = ak_b.as_slice();
             let bk_s = bk_b.as_slice();
-            py.detach(|| {
-                diagnose_cloud_base_hybrid(
+            py.detach(|| match tc_opt.as_ref() {
+                Some(tc) => diagnose_cloud_base_hybrid_with_constants(
                     cc_layout,
                     ak_s,
                     bk_s,
@@ -921,7 +1032,24 @@ fn diagnose_cloud_base<'py>(
                     ceiling_threshold,
                     lcl_fallback,
                     interpolate,
-                )
+                    tc,
+                ),
+                None => diagnose_cloud_base_hybrid(
+                    cc_layout,
+                    ak_s,
+                    bk_s,
+                    sp_layout,
+                    t_layout,
+                    q_layout,
+                    zs_layout,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    base_threshold,
+                    ceiling_threshold,
+                    lcl_fallback,
+                    interpolate,
+                ),
             })
             .map_err(error_to_py)?
         } else {
@@ -939,8 +1067,8 @@ fn diagnose_cloud_base<'py>(
                 .as_ref()
                 .map(|b| classify_strided(b, leading, nlev, trailing, "height"))
                 .transpose()?;
-            py.detach(|| {
-                diagnose_cloud_base_pressure(
+            py.detach(|| match tc_opt.as_ref() {
+                Some(tc) => diagnose_cloud_base_pressure_with_constants(
                     cc_layout,
                     p_layout,
                     h_layout,
@@ -954,7 +1082,23 @@ fn diagnose_cloud_base<'py>(
                     ceiling_threshold,
                     lcl_fallback,
                     interpolate,
-                )
+                    tc,
+                ),
+                None => diagnose_cloud_base_pressure(
+                    cc_layout,
+                    p_layout,
+                    h_layout,
+                    t_layout,
+                    q_layout,
+                    zs_layout,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    base_threshold,
+                    ceiling_threshold,
+                    lcl_fallback,
+                    interpolate,
+                ),
             })
             .map_err(error_to_py)?
         };
@@ -994,6 +1138,7 @@ fn diagnose_cloud_base<'py>(
             ceiling_threshold,
             lcl_fallback,
             interpolate,
+            tc_opt,
             "float32",
         )
     } else {
@@ -1013,6 +1158,7 @@ fn diagnose_cloud_base<'py>(
             ceiling_threshold,
             lcl_fallback,
             interpolate,
+            tc_opt,
             "float64",
         )
     }

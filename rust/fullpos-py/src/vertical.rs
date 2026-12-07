@@ -19,6 +19,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBool;
 
+use crate::constants::extract_constants;
 use crate::{error_to_py, extract_truthy};
 
 enum Buf1D<'py, T: Element> {
@@ -239,7 +240,8 @@ fn pressure_ppq<'py>(
 
 /// Interpolate temperature `(ncol, nlev)` to constant pressure levels with OpenIFS `PPT`.
 #[pyfunction]
-#[pyo3(signature = (values, ak, bk, ps, levels))]
+#[pyo3(signature = (values, ak, bk, ps, levels, constants=None))]
+#[allow(clippy::too_many_arguments)]
 fn pressure_ppt<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
@@ -247,7 +249,9 @@ fn pressure_ppt<'py>(
     bk: &Bound<'py, PyAny>,
     ps: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -262,14 +266,24 @@ fn pressure_ppt<'py>(
         let (ncol, nlev, v_b) = extract_2d::<f32>(py, values, "values", "float32")?;
         let v_s = v_b.as_slice();
         let out = py
-            .detach(|| fullpos_vertical::pressure_ppt(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::pressure_ppt_with_constants(
+                    v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, tc,
+                ),
+                None => fullpos_vertical::pressure_ppt(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
     } else {
         let (ncol, nlev, v_b) = extract_2d::<f64>(py, values, "values", "float64")?;
         let v_s = v_b.as_slice();
         let out = py
-            .detach(|| fullpos_vertical::pressure_ppt(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::pressure_ppt_with_constants(
+                    v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, tc,
+                ),
+                None => fullpos_vertical::pressure_ppt(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
     }
@@ -335,7 +349,7 @@ fn pressure_ppuv<'py>(
 /// Mirrors `legacy/src/_vertical_native.c`: the 9th positional argument may be either
 /// `target_ps` (1D array or `None`) or a `bool` shortcut for `enable_lescale`.
 #[pyfunction]
-#[pyo3(signature = (t, u, v, q, ak, bk, ps, targets, target_ps=None, enable_lescale=None))]
+#[pyo3(signature = (t, u, v, q, ak, bk, ps, targets, target_ps=None, enable_lescale=None, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn apache_pressure_interpolate<'py>(
     py: Python<'py>,
@@ -349,12 +363,14 @@ fn apache_pressure_interpolate<'py>(
     targets: &Bound<'py, PyAny>,
     target_ps: Option<&Bound<'py, PyAny>>,
     enable_lescale: Option<&Bound<'py, PyAny>>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
 )> {
+    let tc_opt = extract_constants(py, constants)?;
     let (effective_target_ps_obj, effective_lescale) = match target_ps {
         Some(obj) if obj.is_instance_of::<PyBool>() && enable_lescale.is_none() => {
             (None, obj.is_truthy()?)
@@ -401,8 +417,8 @@ fn apache_pressure_interpolate<'py>(
         let v_s = v_b.as_slice();
         let q_s = q_b.as_slice();
         let res = py
-            .detach(|| {
-                fullpos_vertical::apache_pressure_interpolate(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::apache_pressure_interpolate_with_constants(
                     ncol,
                     nlev,
                     nout,
@@ -416,7 +432,23 @@ fn apache_pressure_interpolate<'py>(
                     tgt_s,
                     tps_s,
                     effective_lescale,
-                )
+                    tc,
+                ),
+                None => fullpos_vertical::apache_pressure_interpolate(
+                    ncol,
+                    nlev,
+                    nout,
+                    t_s,
+                    u_s,
+                    v_s,
+                    q_s,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    tgt_s,
+                    tps_s,
+                    effective_lescale,
+                ),
             })
             .map_err(error_to_py)?;
         Ok((
@@ -443,8 +475,8 @@ fn apache_pressure_interpolate<'py>(
         let v_s = v_b.as_slice();
         let q_s = q_b.as_slice();
         let res = py
-            .detach(|| {
-                fullpos_vertical::apache_pressure_interpolate(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::apache_pressure_interpolate_with_constants(
                     ncol,
                     nlev,
                     nout,
@@ -458,7 +490,23 @@ fn apache_pressure_interpolate<'py>(
                     tgt_s,
                     tps_s,
                     effective_lescale,
-                )
+                    tc,
+                ),
+                None => fullpos_vertical::apache_pressure_interpolate(
+                    ncol,
+                    nlev,
+                    nout,
+                    t_s,
+                    u_s,
+                    v_s,
+                    q_s,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    tgt_s,
+                    tps_s,
+                    effective_lescale,
+                ),
             })
             .map_err(error_to_py)?;
         Ok((
@@ -528,7 +576,8 @@ fn column_pressure_ppq<'py>(
 
 /// Interpolate temperature `(ncol, nlev)` to per-column target pressures with OpenIFS `PPT`.
 #[pyfunction]
-#[pyo3(signature = (values, ak, bk, ps, targets))]
+#[pyo3(signature = (values, ak, bk, ps, targets, constants=None))]
+#[allow(clippy::too_many_arguments)]
 fn column_pressure_ppt<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
@@ -536,7 +585,9 @@ fn column_pressure_ppt<'py>(
     bk: &Bound<'py, PyAny>,
     ps: &Bound<'py, PyAny>,
     targets: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -555,10 +606,13 @@ fn column_pressure_ppt<'py>(
         }
         let v_s = v_b.as_slice();
         let out = py
-            .detach(|| {
-                fullpos_vertical::column_pressure_ppt(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::column_pressure_ppt_with_constants(
+                    v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s, tc,
+                ),
+                None => fullpos_vertical::column_pressure_ppt(
                     v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,
-                )
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -571,10 +625,13 @@ fn column_pressure_ppt<'py>(
         }
         let v_s = v_b.as_slice();
         let out = py
-            .detach(|| {
-                fullpos_vertical::column_pressure_ppt(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::column_pressure_ppt_with_constants(
+                    v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s, tc,
+                ),
+                None => fullpos_vertical::column_pressure_ppt(
                     v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,
-                )
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -705,7 +762,8 @@ fn hybrid_pressure_ppq<'py>(
 
 /// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` with `PPT`.
 #[pyfunction]
-#[pyo3(signature = (values, ak, bk, ps, target_ak, target_bk))]
+#[pyo3(signature = (values, ak, bk, ps, target_ak, target_bk, constants=None))]
+#[allow(clippy::too_many_arguments)]
 fn hybrid_pressure_ppt<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
@@ -714,7 +772,9 @@ fn hybrid_pressure_ppt<'py>(
     ps: &Bound<'py, PyAny>,
     target_ak: &Bound<'py, PyAny>,
     target_bk: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -736,10 +796,13 @@ fn hybrid_pressure_ppt<'py>(
         let (ncol, nlev, v_b) = extract_2d::<f32>(py, values, "values", "float32")?;
         let v_s = v_b.as_slice();
         let out = py
-            .detach(|| {
-                fullpos_vertical::hybrid_pressure_ppt(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::hybrid_pressure_ppt_with_constants(
+                    v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s, tc,
+                ),
+                None => fullpos_vertical::hybrid_pressure_ppt(
                     v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s,
-                )
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -747,10 +810,13 @@ fn hybrid_pressure_ppt<'py>(
         let (ncol, nlev, v_b) = extract_2d::<f64>(py, values, "values", "float64")?;
         let v_s = v_b.as_slice();
         let out = py
-            .detach(|| {
-                fullpos_vertical::hybrid_pressure_ppt(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::hybrid_pressure_ppt_with_constants(
+                    v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s, tc,
+                ),
+                None => fullpos_vertical::hybrid_pressure_ppt(
                     v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s,
-                )
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -856,7 +922,8 @@ fn eta_pressures<'py>(
 /// Accepts an optional 6th argument `specific_humidity` (`None` for dry-air `YOMCST::RKAPPA`,
 /// or a `(ncol, nlev)` humidity array for CY49R1 moist-air `GPRCP` `kappa`).
 #[pyfunction]
-#[pyo3(signature = (temperature, ak, bk, ps, levels, specific_humidity=None))]
+#[pyo3(signature = (temperature, ak, bk, ps, levels, specific_humidity=None, constants=None))]
+#[allow(clippy::too_many_arguments)]
 fn theta_pressures<'py>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
@@ -865,7 +932,9 @@ fn theta_pressures<'py>(
     ps: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
     specific_humidity: Option<&Bound<'py, PyAny>>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
@@ -889,14 +958,20 @@ fn theta_pressures<'py>(
     let q_s = q_b.as_ref().map(Buf2D::as_slice);
 
     let out = py
-        .detach(|| fullpos_vertical::pplteta(t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s))
+        .detach(|| match tc_opt.as_ref() {
+            Some(tc) => fullpos_vertical::pplteta_with_constants(
+                t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, tc,
+            ),
+            None => fullpos_vertical::pplteta(t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s),
+        })
         .map_err(error_to_py)?;
     vec_to_pyarray2(py, out, ncol, nout)
 }
 
 /// Compute isothermal target pressures with OpenIFS CY49R1 `PPLTW`/`FPPS`.
 #[pyfunction]
-#[pyo3(signature = (temperature, ak, bk, ps, levels))]
+#[pyo3(signature = (temperature, ak, bk, ps, levels, constants=None))]
+#[allow(clippy::too_many_arguments)]
 fn temperature_pressures<'py>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
@@ -904,7 +979,9 @@ fn temperature_pressures<'py>(
     bk: &Bound<'py, PyAny>,
     ps: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
@@ -918,14 +995,21 @@ fn temperature_pressures<'py>(
     let nout = lv_s.len();
 
     let out = py
-        .detach(|| fullpos_vertical::temperature_pressures(t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s))
+        .detach(|| match tc_opt.as_ref() {
+            Some(tc) => fullpos_vertical::temperature_pressures_with_constants(
+                t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, tc,
+            ),
+            None => {
+                fullpos_vertical::temperature_pressures(t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+            }
+        })
         .map_err(error_to_py)?;
     vec_to_pyarray2(py, out, ncol, nout)
 }
 
 /// Compute height-above-orography target pressures with OpenIFS `GPHPRE`/`GPGEO`/`FPPS`.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, orography_geopotential, levels))]
+#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, orography_geopotential, levels, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn height_above_orography_pressures<'py>(
     py: Python<'py>,
@@ -936,7 +1020,9 @@ fn height_above_orography_pressures<'py>(
     ps: &Bound<'py, PyAny>,
     orography_geopotential: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
@@ -967,10 +1053,13 @@ fn height_above_orography_pressures<'py>(
     let q_s = q_b.as_ref().map(Buf2D::as_slice);
 
     let out = py
-        .detach(|| {
-            fullpos_vertical::height_above_orography_pressures(
+        .detach(|| match tc_opt.as_ref() {
+            Some(tc) => fullpos_vertical::height_above_orography_pressures_with_constants(
+                t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, tc,
+            ),
+            None => fullpos_vertical::height_above_orography_pressures(
                 t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s,
-            )
+            ),
         })
         .map_err(error_to_py)?;
     vec_to_pyarray2(py, out, ncol, nout)
@@ -978,7 +1067,7 @@ fn height_above_orography_pressures<'py>(
 
 /// Compute height-above-mean-sea-level target pressures with OpenIFS `GPHPRE`/`GPGEO`/`FPPS`.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, orography_geopotential, levels))]
+#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, orography_geopotential, levels, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn height_above_sea_pressures<'py>(
     py: Python<'py>,
@@ -989,7 +1078,9 @@ fn height_above_sea_pressures<'py>(
     ps: &Bound<'py, PyAny>,
     orography_geopotential: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let (ncol, nlev, t_b) = extract_2d::<f64>(py, temperature, "temperature", "float64")?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
@@ -1020,10 +1111,13 @@ fn height_above_sea_pressures<'py>(
     let q_s = q_b.as_ref().map(Buf2D::as_slice);
 
     let out = py
-        .detach(|| {
-            fullpos_vertical::height_above_sea_pressures(
+        .detach(|| match tc_opt.as_ref() {
+            Some(tc) => fullpos_vertical::height_above_sea_pressures_with_constants(
+                t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, tc,
+            ),
+            None => fullpos_vertical::height_above_sea_pressures(
                 t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s,
-            )
+            ),
         })
         .map_err(error_to_py)?;
     vec_to_pyarray2(py, out, ncol, nout)
@@ -1067,20 +1161,31 @@ fn potential_vorticity_pressures<'py>(
 
 /// Compute moist-air `kappa = R / Cp` from specific humidity with OpenIFS CY49R1 `GPRCP`.
 #[pyfunction]
-#[pyo3(signature = (q))]
-fn gprcp_kappa<'py>(py: Python<'py>, q: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (q, constants=None))]
+fn gprcp_kappa<'py>(
+    py: Python<'py>,
+    q: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     if is_f32_2d(q) {
         let (ncol, nlev, q_b) = extract_2d::<f32>(py, q, "q", "float32")?;
         let q_s = q_b.as_slice();
         let out = py
-            .detach(|| fullpos_vertical::gprcp_kappa(q_s, ncol, nlev))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gprcp_kappa_with_constants(q_s, ncol, nlev, tc),
+                None => fullpos_vertical::gprcp_kappa(q_s, ncol, nlev),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
     } else {
         let (ncol, nlev, q_b) = extract_2d::<f64>(py, q, "q", "float64")?;
         let q_s = q_b.as_slice();
         let out = py
-            .detach(|| fullpos_vertical::gprcp_kappa(q_s, ncol, nlev))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gprcp_kappa_with_constants(q_s, ncol, nlev, tc),
+                None => fullpos_vertical::gprcp_kappa(q_s, ncol, nlev),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
     }
@@ -1088,7 +1193,7 @@ fn gprcp_kappa<'py>(py: Python<'py>, q: &Bound<'py, PyAny>) -> PyResult<Bound<'p
 
 /// Diagnose model-level Ertel potential vorticity and potential temperature with OpenIFS CY49R1 `GPPVO`.
 #[pyfunction]
-#[pyo3(signature = (u, v, temperature, vort, tm, tl, spm, spl, kappa, ak, bk, ps, coriolis))]
+#[pyo3(signature = (u, v, temperature, vort, tm, tl, spm, spl, kappa, ak, bk, ps, coriolis, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_potential_vorticity<'py>(
     py: Python<'py>,
@@ -1105,7 +1210,9 @@ fn diagnose_potential_vorticity<'py>(
     bk: &Bound<'py, PyAny>,
     ps: &Bound<'py, PyAny>,
     coriolis: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -1152,11 +1259,15 @@ fn diagnose_potential_vorticity<'py>(
         let kap_s = kap_b.as_slice();
 
         let diag = py
-            .detach(|| {
-                fullpos_vertical::diagnose_potential_vorticity(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::diagnose_potential_vorticity_with_constants(
+                    ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s,
+                    ps_s, cor_s, tc,
+                ),
+                None => fullpos_vertical::diagnose_potential_vorticity(
                     ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s,
                     ps_s, cor_s,
-                )
+                ),
             })
             .map_err(error_to_py)?;
         Ok((
@@ -1190,11 +1301,15 @@ fn diagnose_potential_vorticity<'py>(
         let kap_s = kap_b.as_slice();
 
         let diag = py
-            .detach(|| {
-                fullpos_vertical::diagnose_potential_vorticity(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::diagnose_potential_vorticity_with_constants(
+                    ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s,
+                    ps_s, cor_s, tc,
+                ),
+                None => fullpos_vertical::diagnose_potential_vorticity(
                     ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s,
                     ps_s, cor_s,
-                )
+                ),
             })
             .map_err(error_to_py)?;
         Ok((
@@ -1207,7 +1322,7 @@ fn diagnose_potential_vorticity<'py>(
 /// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh` [m] when `return_height=True`)
 /// on constant pressure levels with OpenIFS CY49R1 `GPHPRE`/`GPRCP`/`GPGEO`/`CTSTAR`/`PPGEOP`.
 #[pyfunction]
-#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, levels, specific_humidity=None, return_height=false))]
+#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, levels, specific_humidity=None, return_height=false, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn pressure_ppgeop<'py>(
     py: Python<'py>,
@@ -1219,7 +1334,9 @@ fn pressure_ppgeop<'py>(
     levels: &Bound<'py, PyAny>,
     specific_humidity: Option<&Bound<'py, PyAny>>,
     return_height: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -1257,8 +1374,8 @@ fn pressure_ppgeop<'py>(
         let t_s = t_b.as_slice();
         let q_s = q_b.as_ref().map(Buf2D::as_slice);
         let out = py
-            .detach(|| {
-                fullpos_vertical::pressure_ppgeop(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::pressure_ppgeop_with_constants(
                     t_s,
                     q_s,
                     ncol,
@@ -1269,7 +1386,20 @@ fn pressure_ppgeop<'py>(
                     orog_s,
                     lv_s,
                     return_height,
-                )
+                    tc,
+                ),
+                None => fullpos_vertical::pressure_ppgeop(
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    lv_s,
+                    return_height,
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -1287,8 +1417,8 @@ fn pressure_ppgeop<'py>(
         let t_s = t_b.as_slice();
         let q_s = q_b.as_ref().map(Buf2D::as_slice);
         let out = py
-            .detach(|| {
-                fullpos_vertical::pressure_ppgeop(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::pressure_ppgeop_with_constants(
                     t_s,
                     q_s,
                     ncol,
@@ -1299,7 +1429,20 @@ fn pressure_ppgeop<'py>(
                     orog_s,
                     lv_s,
                     return_height,
-                )
+                    tc,
+                ),
+                None => fullpos_vertical::pressure_ppgeop(
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    lv_s,
+                    return_height,
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -1309,7 +1452,7 @@ fn pressure_ppgeop<'py>(
 /// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh` [m] when `return_height=True`)
 /// on per-column target pressures `(ncol, nout)` with OpenIFS CY49R1 `PPGEOP`.
 #[pyfunction]
-#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, targets, specific_humidity=None, return_height=false))]
+#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, targets, specific_humidity=None, return_height=false, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn column_pressure_ppgeop<'py>(
     py: Python<'py>,
@@ -1321,7 +1464,9 @@ fn column_pressure_ppgeop<'py>(
     targets: &Bound<'py, PyAny>,
     specific_humidity: Option<&Bound<'py, PyAny>>,
     return_height: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -1363,8 +1508,8 @@ fn column_pressure_ppgeop<'py>(
         let t_s = t_b.as_slice();
         let q_s = q_b.as_ref().map(Buf2D::as_slice);
         let out = py
-            .detach(|| {
-                fullpos_vertical::column_pressure_ppgeop(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::column_pressure_ppgeop_with_constants(
                     t_s,
                     q_s,
                     ncol,
@@ -1376,7 +1521,21 @@ fn column_pressure_ppgeop<'py>(
                     orog_s,
                     tgt_s,
                     return_height,
-                )
+                    tc,
+                ),
+                None => fullpos_vertical::column_pressure_ppgeop(
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    nout,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    tgt_s,
+                    return_height,
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -1399,8 +1558,8 @@ fn column_pressure_ppgeop<'py>(
         let t_s = t_b.as_slice();
         let q_s = q_b.as_ref().map(Buf2D::as_slice);
         let out = py
-            .detach(|| {
-                fullpos_vertical::column_pressure_ppgeop(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::column_pressure_ppgeop_with_constants(
                     t_s,
                     q_s,
                     ncol,
@@ -1412,7 +1571,21 @@ fn column_pressure_ppgeop<'py>(
                     orog_s,
                     tgt_s,
                     return_height,
-                )
+                    tc,
+                ),
+                None => fullpos_vertical::column_pressure_ppgeop(
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    nout,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    tgt_s,
+                    return_height,
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nout)
@@ -1421,7 +1594,8 @@ fn column_pressure_ppgeop<'py>(
 
 /// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] via OpenIFS CY49R1 `CTSTAR` + `PPPMER`.
 #[pyfunction]
-#[pyo3(signature = (ps, orography_geopotential, t_star, t0=None, bottom_level_pressure=None, qnh=false))]
+#[pyo3(signature = (ps, orography_geopotential, t_star, t0=None, bottom_level_pressure=None, qnh=false, constants=None))]
+#[allow(clippy::too_many_arguments)]
 fn diagnose_msl_pressure<'py>(
     py: Python<'py>,
     ps: &Bound<'py, PyAny>,
@@ -1430,7 +1604,9 @@ fn diagnose_msl_pressure<'py>(
     t0: Option<&Bound<'py, PyAny>>,
     bottom_level_pressure: Option<&Bound<'py, PyAny>>,
     qnh: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let pbot_b = match bottom_level_pressure {
         Some(obj) if !obj.is_none() => Some(extract_1d::<f64>(
             py,
@@ -1468,7 +1644,12 @@ fn diagnose_msl_pressure<'py>(
         let ts_s = ts_b.as_slice();
         let t0_s = t0_b.as_ref().map(Buf1D::as_slice);
         let out = py
-            .detach(|| fullpos_vertical::diagnose_msl(ps_s, orog_s, ts_s, t0_s, pbot_s, qnh))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::diagnose_msl_with_constants(
+                    ps_s, orog_s, ts_s, t0_s, pbot_s, qnh, tc,
+                ),
+                None => fullpos_vertical::diagnose_msl(ps_s, orog_s, ts_s, t0_s, pbot_s, qnh),
+            })
             .map_err(error_to_py)?;
         Ok(vec_to_pyarray1(py, out))
     } else {
@@ -1489,7 +1670,12 @@ fn diagnose_msl_pressure<'py>(
         let ts_s = ts_b.as_slice();
         let t0_s = t0_b.as_ref().map(Buf1D::as_slice);
         let out = py
-            .detach(|| fullpos_vertical::diagnose_msl(ps_s, orog_s, ts_s, t0_s, pbot_s, qnh))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::diagnose_msl_with_constants(
+                    ps_s, orog_s, ts_s, t0_s, pbot_s, qnh, tc,
+                ),
+                None => fullpos_vertical::diagnose_msl(ps_s, orog_s, ts_s, t0_s, pbot_s, qnh),
+            })
             .map_err(error_to_py)?;
         Ok(vec_to_pyarray1(py, out))
     }
@@ -1501,7 +1687,7 @@ fn diagnose_msl_pressure<'py>(
 /// per-column pressures) OR hybrid `(ak, bk, ps)` (computing full-level pressures on the fly
 /// inside cache-resident tiles without allocating a 3D pressure array).
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, water_only=false, clip=true, rh_min=0.0, rh_max=1.0))]
+#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, water_only=false, clip=true, rh_min=0.0, rh_max=1.0, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_relative_humidity<'py>(
     py: Python<'py>,
@@ -1515,7 +1701,9 @@ fn diagnose_relative_humidity<'py>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let has_pressure = matches!(pressure, Some(obj) if !obj.is_none());
     let has_hybrid = matches!(ak, Some(a) if !a.is_none())
         || matches!(bk, Some(b) if !b.is_none())
@@ -1553,10 +1741,14 @@ fn diagnose_relative_humidity<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_slice();
             let out = py
-                .detach(|| {
-                    fullpos_vertical::gprh_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::gprh_hybrid_with_constants(
                         t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::gprh_hybrid(
+                        t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max,
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -1568,10 +1760,14 @@ fn diagnose_relative_humidity<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_slice();
             let out = py
-                .detach(|| {
-                    fullpos_vertical::gprh_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::gprh_hybrid_with_constants(
                         t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::gprh_hybrid(
+                        t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max,
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -1622,10 +1818,13 @@ fn diagnose_relative_humidity<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_slice();
             let out = py
-                .detach(|| {
-                    fullpos_vertical::gprh(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::gprh_with_constants(
+                        t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max, tc,
+                    ),
+                    None => fullpos_vertical::gprh(
                         t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -1640,10 +1839,13 @@ fn diagnose_relative_humidity<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_slice();
             let out = py
-                .detach(|| {
-                    fullpos_vertical::gprh(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::gprh_with_constants(
+                        t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max, tc,
+                    ),
+                    None => fullpos_vertical::gprh(
                         t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -1794,7 +1996,7 @@ fn seapre_level_search<'py>(
 ///
 /// Returns `(level_index [int32], pressure, temperature, geopotential_or_None)`.
 #[pyfunction]
-#[pyo3(signature = (temperature, pressure=None, ak=None, bk=None, ps=None, specific_humidity=None, orography_geopotential=None, geopotential=None, mode=0))]
+#[pyo3(signature = (temperature, pressure=None, ak=None, bk=None, ps=None, specific_humidity=None, orography_geopotential=None, geopotential=None, mode=0, constants=None))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn diagnose_tropopause_pressure<'py>(
     py: Python<'py>,
@@ -1807,12 +2009,14 @@ fn diagnose_tropopause_pressure<'py>(
     orography_geopotential: Option<&Bound<'py, PyAny>>,
     geopotential: Option<&Bound<'py, PyAny>>,
     mode: u8,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
     Option<Bound<'py, PyAny>>,
 )> {
+    let tc_opt = extract_constants(py, constants)?;
     let has_pressure = matches!(pressure, Some(o) if !o.is_none());
     let has_hybrid = matches!(ak, Some(a) if !a.is_none())
         || matches!(bk, Some(b) if !b.is_none())
@@ -1871,10 +2075,13 @@ fn diagnose_tropopause_pressure<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let res = py
-                .detach(|| {
-                    fullpos_vertical::diagnose_tropopause_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::diagnose_tropopause_hybrid_with_constants(
+                        t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, mode, tc,
+                    ),
+                    None => fullpos_vertical::diagnose_tropopause_hybrid(
                         t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, mode,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             wrap_trop_result!(res)
@@ -1891,10 +2098,13 @@ fn diagnose_tropopause_pressure<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let res = py
-                .detach(|| {
-                    fullpos_vertical::diagnose_tropopause_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::diagnose_tropopause_hybrid_with_constants(
+                        t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, mode, tc,
+                    ),
+                    None => fullpos_vertical::diagnose_tropopause_hybrid(
                         t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, mode,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             wrap_trop_result!(res)
@@ -1925,10 +2135,13 @@ fn diagnose_tropopause_pressure<'py>(
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let g_s = g_b.as_ref().map(|(_, _, b)| b.as_slice());
             let res = py
-                .detach(|| {
-                    fullpos_vertical::diagnose_tropopause_pressure(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::diagnose_tropopause_pressure_with_constants(
+                        t_s, q_s, p_s, g_s, ncol, nlev, p_is_1d, mode, tc,
+                    ),
+                    None => fullpos_vertical::diagnose_tropopause_pressure(
                         t_s, q_s, p_s, g_s, ncol, nlev, p_is_1d, mode,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             wrap_trop_result!(res)
@@ -1950,10 +2163,13 @@ fn diagnose_tropopause_pressure<'py>(
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let g_s = g_b.as_ref().map(|(_, _, b)| b.as_slice());
             let res = py
-                .detach(|| {
-                    fullpos_vertical::diagnose_tropopause_pressure(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::diagnose_tropopause_pressure_with_constants(
+                        t_s, q_s, p_s, g_s, ncol, nlev, p_is_1d, mode, tc,
+                    ),
+                    None => fullpos_vertical::diagnose_tropopause_pressure(
                         t_s, q_s, p_s, g_s, ncol, nlev, p_is_1d, mode,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             wrap_trop_result!(res)
@@ -2096,7 +2312,7 @@ fn column_pressure_ppvvel<'py>(
 
 /// Convert hydrostatic vertical velocity `omega <-> w` via `w = -omega / (rho * g)`.
 #[pyfunction]
-#[pyo3(signature = (vvel, temperature, specific_humidity=None, pressure=None, ak=None, bk=None, ps=None, to_geometric_w=true))]
+#[pyo3(signature = (vvel, temperature, specific_humidity=None, pressure=None, ak=None, bk=None, ps=None, to_geometric_w=true, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn convert_vertical_velocity<'py>(
     py: Python<'py>,
@@ -2108,7 +2324,9 @@ fn convert_vertical_velocity<'py>(
     bk: Option<&Bound<'py, PyAny>>,
     ps: Option<&Bound<'py, PyAny>>,
     to_geometric_w: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let has_pressure = matches!(pressure, Some(o) if !o.is_none());
     let has_hybrid = matches!(ak, Some(a) if !a.is_none())
         || matches!(bk, Some(b) if !b.is_none())
@@ -2147,8 +2365,8 @@ fn convert_vertical_velocity<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let out = py
-                .detach(|| {
-                    fullpos_vertical::convert_vertical_velocity_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::convert_vertical_velocity_hybrid_with_constants(
                         v_s,
                         t_s,
                         q_s,
@@ -2158,7 +2376,19 @@ fn convert_vertical_velocity<'py>(
                         bk_s,
                         ps_s,
                         to_geometric_w,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::convert_vertical_velocity_hybrid(
+                        v_s,
+                        t_s,
+                        q_s,
+                        ncol,
+                        nlev,
+                        ak_s,
+                        bk_s,
+                        ps_s,
+                        to_geometric_w,
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -2178,8 +2408,8 @@ fn convert_vertical_velocity<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let out = py
-                .detach(|| {
-                    fullpos_vertical::convert_vertical_velocity_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::convert_vertical_velocity_hybrid_with_constants(
                         v_s,
                         t_s,
                         q_s,
@@ -2189,7 +2419,19 @@ fn convert_vertical_velocity<'py>(
                         bk_s,
                         ps_s,
                         to_geometric_w,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::convert_vertical_velocity_hybrid(
+                        v_s,
+                        t_s,
+                        q_s,
+                        ncol,
+                        nlev,
+                        ak_s,
+                        bk_s,
+                        ps_s,
+                        to_geometric_w,
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -2215,8 +2457,8 @@ fn convert_vertical_velocity<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let out = py
-                .detach(|| {
-                    fullpos_vertical::convert_vertical_velocity(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::convert_vertical_velocity_with_constants(
                         v_s,
                         t_s,
                         q_s,
@@ -2225,7 +2467,18 @@ fn convert_vertical_velocity<'py>(
                         nlev,
                         p_is_1d,
                         to_geometric_w,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::convert_vertical_velocity(
+                        v_s,
+                        t_s,
+                        q_s,
+                        p_s,
+                        ncol,
+                        nlev,
+                        p_is_1d,
+                        to_geometric_w,
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -2246,8 +2499,8 @@ fn convert_vertical_velocity<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let out = py
-                .detach(|| {
-                    fullpos_vertical::convert_vertical_velocity(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::convert_vertical_velocity_with_constants(
                         v_s,
                         t_s,
                         q_s,
@@ -2256,7 +2509,18 @@ fn convert_vertical_velocity<'py>(
                         nlev,
                         p_is_1d,
                         to_geometric_w,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::convert_vertical_velocity(
+                        v_s,
+                        t_s,
+                        q_s,
+                        p_s,
+                        ncol,
+                        nlev,
+                        p_is_1d,
+                        to_geometric_w,
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -2266,7 +2530,7 @@ fn convert_vertical_velocity<'py>(
 
 /// Diagnose wet-bulb potential temperature `theta_w` [K] via OpenIFS CY49R1 `PPTHPW`.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, ql=None, qi=None, lneige=true, nbiter=5))]
+#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, ql=None, qi=None, lneige=true, nbiter=5, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_wet_bulb_potential_temperature<'py>(
     py: Python<'py>,
@@ -2280,7 +2544,9 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
     qi: Option<&Bound<'py, PyAny>>,
     lneige: bool,
     nbiter: usize,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let has_pressure = matches!(pressure, Some(o) if !o.is_none());
     let has_hybrid = matches!(ak, Some(a) if !a.is_none())
         || matches!(bk, Some(b) if !b.is_none())
@@ -2334,10 +2600,13 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
             let ql_s = ql_b.as_ref().map(Buf2D::as_slice);
             let qi_s = qi_b.as_ref().map(Buf2D::as_slice);
             let out = py
-                .detach(|| {
-                    fullpos_vertical::ppthpw_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::ppthpw_hybrid_with_constants(
+                        t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter, tc,
+                    ),
+                    None => fullpos_vertical::ppthpw_hybrid(
                         t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -2367,10 +2636,13 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
             let ql_s = ql_b.as_ref().map(Buf2D::as_slice);
             let qi_s = qi_b.as_ref().map(Buf2D::as_slice);
             let out = py
-                .detach(|| {
-                    fullpos_vertical::ppthpw_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::ppthpw_hybrid_with_constants(
+                        t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter, tc,
+                    ),
+                    None => fullpos_vertical::ppthpw_hybrid(
                         t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -2406,10 +2678,13 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
             let ql_s = ql_b.as_ref().map(Buf2D::as_slice);
             let qi_s = qi_b.as_ref().map(Buf2D::as_slice);
             let out = py
-                .detach(|| {
-                    fullpos_vertical::ppthpw(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::ppthpw_with_constants(
+                        t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter, tc,
+                    ),
+                    None => fullpos_vertical::ppthpw(
                         t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -2440,10 +2715,13 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
             let ql_s = ql_b.as_ref().map(Buf2D::as_slice);
             let qi_s = qi_b.as_ref().map(Buf2D::as_slice);
             let out = py
-                .detach(|| {
-                    fullpos_vertical::ppthpw(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::ppthpw_with_constants(
+                        t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter, tc,
+                    ),
+                    None => fullpos_vertical::ppthpw(
                         t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             vec_to_pyarray2(py, out, ncol, nlev)
@@ -2478,7 +2756,8 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
     t_cls=None,
     p_cls=None,
     rh_cls=None,
-    klevst=None
+    klevst=None,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn diagnose_cape_cin<'py>(
@@ -2506,6 +2785,7 @@ fn diagnose_cape_cin<'py>(
     p_cls: Option<&Bound<'py, PyAny>>,
     rh_cls: Option<&Bound<'py, PyAny>>,
     klevst: Option<i32>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -2518,6 +2798,7 @@ fn diagnose_cape_cin<'py>(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
 )> {
+    let tc_opt = extract_constants(py, constants)?;
     let has_pressure = matches!(pressure, Some(o) if !o.is_none());
     let has_hybrid = matches!(ak, Some(a) if !a.is_none())
         || matches!(bk, Some(b) if !b.is_none())
@@ -2607,10 +2888,13 @@ fn diagnose_cape_cin<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_slice();
             let res = py
-                .detach(|| {
-                    fullpos_vertical::fpcica_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::fpcica_hybrid_with_constants(
+                        t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, cls_slices, &cfg, tc,
+                    ),
+                    None => fullpos_vertical::fpcica_hybrid(
                         t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, cls_slices, &cfg,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             wrap_cape_result!(res)
@@ -2622,10 +2906,13 @@ fn diagnose_cape_cin<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_slice();
             let res = py
-                .detach(|| {
-                    fullpos_vertical::fpcica_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::fpcica_hybrid_with_constants(
+                        t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, cls_slices, &cfg, tc,
+                    ),
+                    None => fullpos_vertical::fpcica_hybrid(
                         t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, cls_slices, &cfg,
-                    )
+                    ),
                 })
                 .map_err(error_to_py)?;
             wrap_cape_result!(res)
@@ -2643,11 +2930,17 @@ fn diagnose_cape_cin<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_slice();
             let res = py
-                .detach(|| match klevst {
-                    Some(k) => {
+                .detach(|| match (klevst, tc_opt.as_ref()) {
+                    (Some(k), Some(tc)) => fullpos_vertical::fpcincape_with_constants(
+                        t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg, tc,
+                    ),
+                    (Some(k), None) => {
                         fullpos_vertical::fpcincape(t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg)
                     }
-                    None => fullpos_vertical::fpcica(
+                    (None, Some(tc)) => fullpos_vertical::fpcica_with_constants(
+                        t_s, q_s, p_s, ncol, nlev, p_is_1d, cls_slices, &cfg, tc,
+                    ),
+                    (None, None) => fullpos_vertical::fpcica(
                         t_s, q_s, p_s, ncol, nlev, p_is_1d, cls_slices, &cfg,
                     ),
                 })
@@ -2662,11 +2955,17 @@ fn diagnose_cape_cin<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_slice();
             let res = py
-                .detach(|| match klevst {
-                    Some(k) => {
+                .detach(|| match (klevst, tc_opt.as_ref()) {
+                    (Some(k), Some(tc)) => fullpos_vertical::fpcincape_with_constants(
+                        t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg, tc,
+                    ),
+                    (Some(k), None) => {
                         fullpos_vertical::fpcincape(t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg)
                     }
-                    None => fullpos_vertical::fpcica(
+                    (None, Some(tc)) => fullpos_vertical::fpcica_with_constants(
+                        t_s, q_s, p_s, ncol, nlev, p_is_1d, cls_slices, &cfg, tc,
+                    ),
+                    (None, None) => fullpos_vertical::fpcica(
                         t_s, q_s, p_s, ncol, nlev, p_is_1d, cls_slices, &cfg,
                     ),
                 })
@@ -2696,7 +2995,8 @@ fn diagnose_cape_cin<'py>(
     storm_motion="fpstrmm",
     storm_motion_height_m=6000.0,
     storm_u=None,
-    storm_v=None
+    storm_v=None,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_srh<'py>(
@@ -2717,7 +3017,9 @@ fn diagnose_srh<'py>(
     storm_motion_height_m: f64,
     storm_u: Option<&Bound<'py, PyAny>>,
     storm_v: Option<&Bound<'py, PyAny>>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let tc_opt = extract_constants(py, constants)?;
     let mode = match storm_motion.trim().to_ascii_lowercase().as_str() {
         "fpstrmm" | "mean" | "openifs" => fullpos_vertical::StormMotionMode::Fpstrmm {
             top_height_m: storm_motion_height_m,
@@ -2798,8 +3100,8 @@ fn diagnose_srh<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let res = py
-                .detach(|| {
-                    fullpos_vertical::diagnose_srh_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::diagnose_srh_hybrid_with_constants(
                         u_s,
                         v_s,
                         t_s,
@@ -2814,7 +3116,24 @@ fn diagnose_srh<'py>(
                         mode,
                         su_s,
                         sv_s,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::diagnose_srh_hybrid(
+                        u_s,
+                        v_s,
+                        t_s,
+                        q_s,
+                        ncol,
+                        nlev,
+                        ak_s,
+                        bk_s,
+                        ps_s,
+                        orog_s,
+                        top_height_m,
+                        mode,
+                        su_s,
+                        sv_s,
+                    ),
                 })
                 .map_err(error_to_py)?;
             Ok((
@@ -2841,8 +3160,8 @@ fn diagnose_srh<'py>(
             let t_s = t_b.as_slice();
             let q_s = q_b.as_ref().map(Buf2D::as_slice);
             let res = py
-                .detach(|| {
-                    fullpos_vertical::diagnose_srh_hybrid(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::diagnose_srh_hybrid_with_constants(
                         u_s,
                         v_s,
                         t_s,
@@ -2857,7 +3176,24 @@ fn diagnose_srh<'py>(
                         mode,
                         su_s,
                         sv_s,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::diagnose_srh_hybrid(
+                        u_s,
+                        v_s,
+                        t_s,
+                        q_s,
+                        ncol,
+                        nlev,
+                        ak_s,
+                        bk_s,
+                        ps_s,
+                        orog_s,
+                        top_height_m,
+                        mode,
+                        su_s,
+                        sv_s,
+                    ),
                 })
                 .map_err(error_to_py)?;
             Ok((
@@ -2894,8 +3230,8 @@ fn diagnose_srh<'py>(
             let u_s = u_b.as_slice();
             let v_s = v_b.as_slice();
             let res = py
-                .detach(|| {
-                    fullpos_vertical::diagnose_srh_geopotential(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::diagnose_srh_geopotential_with_constants(
                         u_s,
                         v_s,
                         g_s,
@@ -2908,7 +3244,22 @@ fn diagnose_srh<'py>(
                         mode,
                         su_s,
                         sv_s,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::diagnose_srh_geopotential(
+                        u_s,
+                        v_s,
+                        g_s,
+                        orog_s,
+                        p_s,
+                        dp_s,
+                        ncol,
+                        nlev,
+                        top_height_m,
+                        mode,
+                        su_s,
+                        sv_s,
+                    ),
                 })
                 .map_err(error_to_py)?;
             Ok((
@@ -2924,8 +3275,8 @@ fn diagnose_srh<'py>(
             let u_s = u_b.as_slice();
             let v_s = v_b.as_slice();
             let res = py
-                .detach(|| {
-                    fullpos_vertical::diagnose_srh_geopotential(
+                .detach(|| match tc_opt.as_ref() {
+                    Some(tc) => fullpos_vertical::diagnose_srh_geopotential_with_constants(
                         u_s,
                         v_s,
                         g_s,
@@ -2938,7 +3289,22 @@ fn diagnose_srh<'py>(
                         mode,
                         su_s,
                         sv_s,
-                    )
+                        tc,
+                    ),
+                    None => fullpos_vertical::diagnose_srh_geopotential(
+                        u_s,
+                        v_s,
+                        g_s,
+                        orog_s,
+                        p_s,
+                        dp_s,
+                        ncol,
+                        nlev,
+                        top_height_m,
+                        mode,
+                        su_s,
+                        sv_s,
+                    ),
                 })
                 .map_err(error_to_py)?;
             Ok((
@@ -3174,13 +3540,15 @@ fn column_pressure_pp2dint<'py>(
 
 /// Cap specific humidity at saturation (`FPSATURCAP`) on explicit 1D or 2D pressure levels.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, pressure))]
+#[pyo3(signature = (temperature, specific_humidity, pressure, constants=None))]
 fn cap_saturation_humidity<'py>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
     specific_humidity: &Bound<'py, PyAny>,
     pressure: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     if is_f32_2d(temperature) && is_f32_2d(specific_humidity) {
         let (ncol, nlev, t_b) = extract_2d::<f32>(py, temperature, "temperature", "float32")?;
         let (qn, ql, q_b) =
@@ -3189,7 +3557,12 @@ fn cap_saturation_humidity<'py>(
         let (p_1d, p_b) = extract_validated_pressure_1d_or_2d(py, pressure, ncol, nlev)?;
         let (t_s, q_s, p_s) = (t_b.as_slice(), q_b.as_slice(), p_b.as_slice());
         let out = py
-            .detach(|| fullpos_vertical::cap_saturation_humidity(t_s, q_s, p_s, ncol, nlev, p_1d))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::cap_saturation_humidity_with_constants(
+                    t_s, q_s, p_s, ncol, nlev, p_1d, tc,
+                ),
+                None => fullpos_vertical::cap_saturation_humidity(t_s, q_s, p_s, ncol, nlev, p_1d),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
     } else {
@@ -3200,7 +3573,12 @@ fn cap_saturation_humidity<'py>(
         let (p_1d, p_b) = extract_validated_pressure_1d_or_2d(py, pressure, ncol, nlev)?;
         let (t_s, q_s, p_s) = (t_b.as_slice(), q_b.as_slice(), p_b.as_slice());
         let out = py
-            .detach(|| fullpos_vertical::cap_saturation_humidity(t_s, q_s, p_s, ncol, nlev, p_1d))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::cap_saturation_humidity_with_constants(
+                    t_s, q_s, p_s, ncol, nlev, p_1d, tc,
+                ),
+                None => fullpos_vertical::cap_saturation_humidity(t_s, q_s, p_s, ncol, nlev, p_1d),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
     }
@@ -3208,7 +3586,8 @@ fn cap_saturation_humidity<'py>(
 
 /// Cap specific humidity at saturation (`FPSATURCAP`) directly on hybrid `(ak, bk, ps)` model levels.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps))]
+#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, constants=None))]
+#[allow(clippy::too_many_arguments)]
 fn cap_saturation_humidity_hybrid<'py>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
@@ -3216,7 +3595,9 @@ fn cap_saturation_humidity_hybrid<'py>(
     ak: &Bound<'py, PyAny>,
     bk: &Bound<'py, PyAny>,
     ps: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -3229,10 +3610,13 @@ fn cap_saturation_humidity_hybrid<'py>(
         check_same_2d((ncol, nlev), (qn, ql), "specific_humidity")?;
         let (t_s, q_s) = (t_b.as_slice(), q_b.as_slice());
         let out = py
-            .detach(|| {
-                fullpos_vertical::cap_saturation_humidity_hybrid(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::cap_saturation_humidity_hybrid_with_constants(
+                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, tc,
+                ),
+                None => fullpos_vertical::cap_saturation_humidity_hybrid(
                     t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s,
-                )
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
@@ -3243,10 +3627,13 @@ fn cap_saturation_humidity_hybrid<'py>(
         check_same_2d((ncol, nlev), (qn, ql), "specific_humidity")?;
         let (t_s, q_s) = (t_b.as_slice(), q_b.as_slice());
         let out = py
-            .detach(|| {
-                fullpos_vertical::cap_saturation_humidity_hybrid(
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::cap_saturation_humidity_hybrid_with_constants(
+                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, tc,
+                ),
+                None => fullpos_vertical::cap_saturation_humidity_hybrid(
                     t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s,
-                )
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
@@ -3255,14 +3642,16 @@ fn cap_saturation_humidity_hybrid<'py>(
 
 /// Diagnose equivalent potential temperature (`GPEPT`) on explicit 1D or 2D pressure levels.
 #[pyfunction]
-#[pyo3(signature = (temperature, pressure, theta=None, lneige=true))]
+#[pyo3(signature = (temperature, pressure, theta=None, lneige=true, constants=None))]
 fn gpept<'py>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
     pressure: &Bound<'py, PyAny>,
     theta: Option<&Bound<'py, PyAny>>,
     lneige: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let theta_opt = theta.filter(|o| !o.is_none());
     let use_f32 = is_f32_2d(temperature) && theta_opt.is_none_or(is_f32_2d);
     if use_f32 {
@@ -3282,7 +3671,12 @@ fn gpept<'py>(
             th_b.as_ref().map(Buf2D::as_slice),
         );
         let out = py
-            .detach(|| fullpos_vertical::gpept(t_s, p_s, th_s, ncol, nlev, p_1d, lneige))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gpept_with_constants(
+                    t_s, p_s, th_s, ncol, nlev, p_1d, lneige, tc,
+                ),
+                None => fullpos_vertical::gpept(t_s, p_s, th_s, ncol, nlev, p_1d, lneige),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
     } else {
@@ -3302,7 +3696,12 @@ fn gpept<'py>(
             th_b.as_ref().map(Buf2D::as_slice),
         );
         let out = py
-            .detach(|| fullpos_vertical::gpept(t_s, p_s, th_s, ncol, nlev, p_1d, lneige))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gpept_with_constants(
+                    t_s, p_s, th_s, ncol, nlev, p_1d, lneige, tc,
+                ),
+                None => fullpos_vertical::gpept(t_s, p_s, th_s, ncol, nlev, p_1d, lneige),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
     }
@@ -3310,7 +3709,8 @@ fn gpept<'py>(
 
 /// Diagnose equivalent potential temperature (`GPEPT`) directly on hybrid `(ak, bk, ps)` model levels.
 #[pyfunction]
-#[pyo3(signature = (temperature, ak, bk, ps, theta=None, lneige=true))]
+#[pyo3(signature = (temperature, ak, bk, ps, theta=None, lneige=true, constants=None))]
+#[allow(clippy::too_many_arguments)]
 fn gpept_hybrid<'py>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
@@ -3319,7 +3719,9 @@ fn gpept_hybrid<'py>(
     ps: &Bound<'py, PyAny>,
     theta: Option<&Bound<'py, PyAny>>,
     lneige: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -3339,8 +3741,13 @@ fn gpept_hybrid<'py>(
         };
         let (t_s, th_s) = (t_b.as_slice(), th_b.as_ref().map(Buf2D::as_slice));
         let out = py
-            .detach(|| {
-                fullpos_vertical::gpept_hybrid(t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gpept_hybrid_with_constants(
+                    t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
+                ),
+                None => fullpos_vertical::gpept_hybrid(
+                    t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige,
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
@@ -3356,8 +3763,13 @@ fn gpept_hybrid<'py>(
         };
         let (t_s, th_s) = (t_b.as_slice(), th_b.as_ref().map(Buf2D::as_slice));
         let out = py
-            .detach(|| {
-                fullpos_vertical::gpept_hybrid(t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gpept_hybrid_with_constants(
+                    t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
+                ),
+                None => fullpos_vertical::gpept_hybrid(
+                    t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige,
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
@@ -3366,7 +3778,7 @@ fn gpept_hybrid<'py>(
 
 /// Diagnose isobaric equivalent temperature (`GPIET`) on explicit 1D or 2D pressure levels.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, pressure, cp=None, lneige=true))]
+#[pyo3(signature = (temperature, specific_humidity, pressure, cp=None, lneige=true, constants=None))]
 fn gpiet<'py>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
@@ -3374,7 +3786,9 @@ fn gpiet<'py>(
     pressure: &Bound<'py, PyAny>,
     cp: Option<&Bound<'py, PyAny>>,
     lneige: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let cp_opt = cp.filter(|o| !o.is_none());
     let use_f32 =
         is_f32_2d(temperature) && is_f32_2d(specific_humidity) && cp_opt.is_none_or(is_f32_2d);
@@ -3399,7 +3813,12 @@ fn gpiet<'py>(
             cp_b.as_ref().map(Buf2D::as_slice),
         );
         let out = py
-            .detach(|| fullpos_vertical::gpiet(t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gpiet_with_constants(
+                    t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige, tc,
+                ),
+                None => fullpos_vertical::gpiet(t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
     } else {
@@ -3423,7 +3842,12 @@ fn gpiet<'py>(
             cp_b.as_ref().map(Buf2D::as_slice),
         );
         let out = py
-            .detach(|| fullpos_vertical::gpiet(t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gpiet_with_constants(
+                    t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige, tc,
+                ),
+                None => fullpos_vertical::gpiet(t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige),
+            })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
     }
@@ -3431,7 +3855,7 @@ fn gpiet<'py>(
 
 /// Diagnose isobaric equivalent temperature (`GPIET`) directly on hybrid `(ak, bk, ps)` model levels.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, cp=None, lneige=true))]
+#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, cp=None, lneige=true, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn gpiet_hybrid<'py>(
     py: Python<'py>,
@@ -3442,7 +3866,9 @@ fn gpiet_hybrid<'py>(
     ps: &Bound<'py, PyAny>,
     cp: Option<&Bound<'py, PyAny>>,
     lneige: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let ps_b = extract_1d::<f64>(py, ps, "ps", "float64")?;
@@ -3470,8 +3896,13 @@ fn gpiet_hybrid<'py>(
             cp_b.as_ref().map(Buf2D::as_slice),
         );
         let out = py
-            .detach(|| {
-                fullpos_vertical::gpiet_hybrid(t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gpiet_hybrid_with_constants(
+                    t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
+                ),
+                None => fullpos_vertical::gpiet_hybrid(
+                    t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige,
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
@@ -3494,8 +3925,13 @@ fn gpiet_hybrid<'py>(
             cp_b.as_ref().map(Buf2D::as_slice),
         );
         let out = py
-            .detach(|| {
-                fullpos_vertical::gpiet_hybrid(t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::gpiet_hybrid_with_constants(
+                    t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
+                ),
+                None => fullpos_vertical::gpiet_hybrid(
+                    t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige,
+                ),
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
@@ -3504,13 +3940,15 @@ fn gpiet_hybrid<'py>(
 
 /// Convert temperature <-> virtual temperature (`CTVTOT`) for arbitrary matching N-D arrays.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, to_virtual=true))]
+#[pyo3(signature = (temperature, specific_humidity, to_virtual=true, constants=None))]
 fn ctvtot<'py>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
     specific_humidity: &Bound<'py, PyAny>,
     to_virtual: bool,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     if is_f32_dyn(temperature) && is_f32_dyn(specific_humidity) {
         let (t_shape, t_b) = extract_nd::<f32>(py, temperature, "temperature", "float32")?;
         let (q_shape, q_b) =
@@ -3522,7 +3960,10 @@ fn ctvtot<'py>(
         }
         let (t_s, q_s) = (t_b.as_slice(), q_b.as_slice());
         let out = py
-            .detach(|| fullpos_vertical::ctvtot(t_s, q_s, to_virtual))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::ctvtot_with_constants(t_s, q_s, to_virtual, tc),
+                None => fullpos_vertical::ctvtot(t_s, q_s, to_virtual),
+            })
             .map_err(error_to_py)?;
         let arr = ArrayD::from_shape_vec(IxDyn(&t_shape), out)
             .map_err(|e| PyValueError::new_err(format!("failed to shape output array: {e}")))?;
@@ -3538,7 +3979,10 @@ fn ctvtot<'py>(
         }
         let (t_s, q_s) = (t_b.as_slice(), q_b.as_slice());
         let out = py
-            .detach(|| fullpos_vertical::ctvtot(t_s, q_s, to_virtual))
+            .detach(|| match tc_opt.as_ref() {
+                Some(tc) => fullpos_vertical::ctvtot_with_constants(t_s, q_s, to_virtual, tc),
+                None => fullpos_vertical::ctvtot(t_s, q_s, to_virtual),
+            })
             .map_err(error_to_py)?;
         let arr = ArrayD::from_shape_vec(IxDyn(&t_shape), out)
             .map_err(|e| PyValueError::new_err(format!("failed to shape output array: {e}")))?;

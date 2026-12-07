@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -8,6 +9,11 @@ import xarray as xr
 from ..grids import GaussianGrid, _gaussian_latitudes_ecmwf_ro, parse_grid
 from ..metadata import append_history
 from .common import build_vertical_coords
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+)
 from .pressure import (
     _TargetPressureCache,
     _find_hybrid_dim,
@@ -57,6 +63,7 @@ def interpolate_to_potential_vorticity(
     specific_humidity=None,
     temperature=None,
     orography_geopotential=None,
+    constants: ThermodynamicConstantsLike = None,
     keep_attrs: bool = True,
 ):
     """Interpolate fields to iso-PV surfaces with native FULLPOS.
@@ -69,6 +76,7 @@ def interpolate_to_potential_vorticity(
     Dataset inputs may also request derived POS variables ``"z"``/``"gh"``
     (via ``PPGEOP``) and ``"r"``/``"rh"`` (via ``GPRH`` + ``PPQ``).
     """
+    tc = coerce_constants(constants)
     request = prepare_potential_vorticity_request(
         values,
         levels=levels,
@@ -82,6 +90,7 @@ def interpolate_to_potential_vorticity(
         ntrunc=ntrunc,
         specific_humidity=specific_humidity,
         orography_geopotential=orography_geopotential,
+        constants=tc,
         keep_attrs=keep_attrs,
     )
     if isinstance(values, xr.Dataset):
@@ -114,6 +123,7 @@ def interpolate_to_potential_vorticity(
                 chunks=chunks,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
+                constants=tc,
             )
             outputs["u"] = u_out
             outputs["v"] = v_out
@@ -164,6 +174,7 @@ def interpolate_to_potential_vorticity(
                         chunks=chunks,
                         height=(name == "gh"),
                         var_name=name,
+                        constants=tc,
                         keep_attrs=keep_attrs,
                     )
                 else:
@@ -189,6 +200,7 @@ def interpolate_to_potential_vorticity(
                             bk=request.bk,
                             hybrid_dim=request.hybrid_dim,
                             chunks=chunks,
+                            constants=tc,
                             keep_attrs=keep_attrs,
                         )
                         rh_interp_cache = _apply_native_scalar_kernel(
@@ -198,6 +210,7 @@ def interpolate_to_potential_vorticity(
                             keep_attrs=keep_attrs,
                             kernel=_vertical_native.column_pressure_ppq,
                             tp_cache=tp_cache,
+                            history_constants=tc,
                         )
                     outputs[name] = _finalize_derived_rh_output(
                         rh_interp_cache,
@@ -213,12 +226,16 @@ def interpolate_to_potential_vorticity(
                 variable_name=name,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
+                constants=tc,
             )
         out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
-                f"fullpos vertical_interpolate target=potential_vorticity levels={','.join(f'{x:g}' for x in request.levels)}",
+                format_history_with_constants(
+                    f"fullpos vertical_interpolate target=potential_vorticity levels={','.join(f'{x:g}' for x in request.levels)}",
+                    tc,
+                ),
             )
         return out
     return _interpolate_data_array(
@@ -227,6 +244,7 @@ def interpolate_to_potential_vorticity(
         chunks=chunks,
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
+        constants=tc,
     )
 
 
@@ -244,9 +262,11 @@ def prepare_potential_vorticity_request(
     ntrunc: int | None = None,
     specific_humidity=None,
     orography_geopotential=None,
+    constants: ThermodynamicConstantsLike = None,
     keep_attrs: bool = True,
 ) -> PotentialVorticityRequest:
     """Normalize an iso-PV request before native FULLPOS interpolation."""
+    tc = coerce_constants(constants)
     normalized_levels = _normalize_pv_levels(levels)
     reference, selected = _validate_pv_request(
         values,
@@ -283,6 +303,7 @@ def prepare_potential_vorticity_request(
         source_grid=source_grid,
         ntrunc=ntrunc,
         specific_humidity=specific_humidity,
+        constants=tc,
         keep_attrs=keep_attrs,
     )
     return PotentialVorticityRequest(
@@ -335,6 +356,7 @@ def _resolve_pv_field(
     source_grid: str | GaussianGrid | None,
     ntrunc: int | None,
     specific_humidity,
+    constants: Any = None,
     keep_attrs: bool,
 ) -> xr.DataArray:
     """Resolve the PV field used by native FULLPOS iso-PV interpolation."""
@@ -357,6 +379,7 @@ def _resolve_pv_field(
             source_grid=source_grid,
             ntrunc=ntrunc,
             specific_humidity=specific_humidity,
+            constants=constants,
             keep_attrs=keep_attrs,
         )
     if potential_vorticity is None:
@@ -385,6 +408,7 @@ def _diagnose_pv_from_dataset(
     source_grid: str | GaussianGrid | None,
     ntrunc: int | None,
     specific_humidity,
+    constants: Any = None,
     keep_attrs: bool,
 ) -> xr.DataArray | None:
     """Diagnose PV from Dataset inputs when an explicit PV field is absent."""
@@ -420,6 +444,7 @@ def _diagnose_pv_from_dataset(
         ntrunc=ntrunc,
         chunks=chunks,
         hybrid_coefficients=hybrid_coefficients,
+        constants=constants,
         keep_attrs=keep_attrs,
     )
     return diagnostic.potential_vorticity
@@ -568,11 +593,13 @@ def _interpolate_data_array(
     variable_name: str,
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
+    constants: Any = None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native iso-PV pressure kernel."""
     _vertical_native = _get_vertical_native()
 
-    kernel = _vertical_native.column_pressure_ppt if str(variable_name or "").lower() in {"t", "temperature"} else _vertical_native.column_pressure_ppq
+    is_temp = str(variable_name or "").lower() in {"t", "temperature"}
+    kernel = _vertical_native.column_pressure_ppt if is_temp else _vertical_native.column_pressure_ppq
     return _apply_native_scalar_kernel(
         obj,
         request=request,
@@ -580,6 +607,8 @@ def _interpolate_data_array(
         keep_attrs=keep_attrs,
         kernel=kernel,
         tp_cache=tp_cache,
+        native_constants=constants if is_temp else None,
+        history_constants=constants,
     )
 
 
@@ -591,6 +620,7 @@ def _interpolate_wind_pair(
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
+    constants: Any = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native iso-PV PPUV kernel."""
     _vertical_native = _get_vertical_native()
@@ -641,8 +671,8 @@ def _interpolate_wind_pair(
             v_values[target] = v_unflat
     assert u_values is not None and v_values is not None
     return (
-        _wrap_pv_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs),
-        _wrap_pv_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs),
+        _wrap_pv_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs, constants=constants),
+        _wrap_pv_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs, constants=constants),
     )
 
 
@@ -654,6 +684,8 @@ def _apply_native_scalar_kernel(
     keep_attrs: bool,
     kernel,
     tp_cache: _TargetPressureCache | None = None,
+    native_constants: Any = None,
+    history_constants: Any = None,
 ) -> xr.DataArray:
     """Apply a native scalar iso-PV kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
@@ -677,13 +709,23 @@ def _apply_native_scalar_kernel(
         target_pressures = (
             tp_cache.get_or_compute(selection, _compute_tp) if tp_cache is not None else _compute_tp()
         )
-        native = kernel(
-            _flatten_hybrid_columns(block, hybrid_dim),
-            request.ak,
-            request.bk,
-            ps_flat,
-            target_pressures,
-        )
+        if native_constants is not None:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                ps_flat,
+                target_pressures,
+                constants=native_constants,
+            )
+        else:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                ps_flat,
+                target_pressures,
+            )
         unflat = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
         if single_chunk:
             out_values = unflat
@@ -692,7 +734,14 @@ def _apply_native_scalar_kernel(
             target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
             out_values[target] = unflat
     assert out_values is not None
-    return _wrap_pv_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs)
+    return _wrap_pv_output(
+        obj,
+        out_values,
+        out_dims,
+        request.levels,
+        keep_attrs=keep_attrs,
+        constants=history_constants,
+    )
 
 
 def _pv_target_pressures(
@@ -723,6 +772,7 @@ def _wrap_pv_output(
     levels: np.ndarray,
     *,
     keep_attrs: bool,
+    constants: Any = None,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native PV interpolation."""
     coords = build_vertical_coords(template, dims, "potential_vorticity", levels)
@@ -733,6 +783,9 @@ def _wrap_pv_output(
     if keep_attrs:
         attrs = append_history(
             attrs,
-            f"fullpos vertical_interpolate target=potential_vorticity levels={','.join(f'{x:g}' for x in levels)}",
+            format_history_with_constants(
+                f"fullpos vertical_interpolate target=potential_vorticity levels={','.join(f'{x:g}' for x in levels)}",
+                constants,
+            ),
         )
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

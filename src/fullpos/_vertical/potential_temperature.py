@@ -7,6 +7,11 @@ import xarray as xr
 
 from ..metadata import append_history
 from .common import build_vertical_coords
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+)
 from .pressure import (
     _TargetPressureCache,
     _find_hybrid_dim,
@@ -52,6 +57,7 @@ def interpolate_to_potential_temperature(
     specific_humidity=None,
     orography_geopotential=None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Interpolate fields to potential-temperature surfaces with FULLPOS.
 
@@ -63,6 +69,7 @@ def interpolate_to_potential_temperature(
     PP-chain kernels. Dataset inputs may also request derived POS variables
     ``"z"``/``"gh"`` (via ``PPGEOP``) and ``"r"``/``"rh"`` (via ``GPRH`` + ``PPQ``).
     """
+    tc = coerce_constants(constants)
     request = prepare_potential_temperature_request(
         values,
         levels=levels,
@@ -103,6 +110,7 @@ def interpolate_to_potential_temperature(
                 chunks=chunks,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
+                constants=tc,
             )
             outputs["u"] = u_out
             outputs["v"] = v_out
@@ -134,13 +142,14 @@ def interpolate_to_potential_temperature(
                         target_pressures_fn=lambda sel, t_b, ps_b, q_b, _o: tp_cache.get_or_compute(
                             sel,
                             lambda: _theta_target_pressures(
-                                t_b, request=request, ps_block=ps_b, q_block=q_b
+                                t_b, request=request, ps_block=ps_b, q_block=q_b, constants=tc
                             ),
                         ),
                         chunks=chunks,
                         height=(name == "gh"),
                         var_name=name,
                         keep_attrs=keep_attrs,
+                        constants=tc,
                     )
                 else:
                     if rh_interp_cache is None:
@@ -163,6 +172,7 @@ def interpolate_to_potential_temperature(
                             hybrid_dim=request.hybrid_dim,
                             chunks=chunks,
                             keep_attrs=keep_attrs,
+                            constants=tc,
                         )
                         rh_interp_cache = _apply_native_scalar_kernel(
                             rh_ml,
@@ -171,6 +181,8 @@ def interpolate_to_potential_temperature(
                             keep_attrs=keep_attrs,
                             kernel=_vertical_native.column_pressure_ppq,
                             tp_cache=tp_cache,
+                            constants=None,
+                            history_constants=tc,
                         )
                     outputs[name] = _finalize_derived_rh_output(
                         rh_interp_cache,
@@ -186,12 +198,16 @@ def interpolate_to_potential_temperature(
                 variable_name=name,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
+                constants=tc,
             )
         out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
-                f"fullpos vertical_interpolate target=potential_temperature levels={','.join(f'{x:g}' for x in request.levels)}",
+                format_history_with_constants(
+                    f"fullpos vertical_interpolate target=potential_temperature levels={','.join(f'{x:g}' for x in request.levels)}",
+                    tc,
+                ),
             )
         return out
     return _interpolate_data_array(
@@ -200,6 +216,7 @@ def interpolate_to_potential_temperature(
         chunks=chunks,
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
+        constants=tc,
     )
 
 
@@ -354,11 +371,13 @@ def _interpolate_data_array(
     variable_name: str,
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
+    constants=None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native theta pressure kernel."""
     _vertical_native = _get_vertical_native()
 
-    kernel = _vertical_native.column_pressure_ppt if _is_temperature_name(variable_name, obj) else _vertical_native.column_pressure_ppq
+    is_temp = _is_temperature_name(variable_name, obj)
+    kernel = _vertical_native.column_pressure_ppt if is_temp else _vertical_native.column_pressure_ppq
     return _apply_native_scalar_kernel(
         obj,
         request=request,
@@ -366,6 +385,8 @@ def _interpolate_data_array(
         keep_attrs=keep_attrs,
         kernel=kernel,
         tp_cache=tp_cache,
+        constants=constants if is_temp else None,
+        history_constants=constants,
     )
 
 
@@ -377,6 +398,7 @@ def _interpolate_wind_pair(
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
+    constants=None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native theta PPUV kernel."""
     _vertical_native = _get_vertical_native()
@@ -406,7 +428,7 @@ def _interpolate_wind_pair(
                 else request.specific_humidity
             )
             return _theta_target_pressures(
-                temp_block, request=request, ps_block=psb, q_block=q_block, ps_flat=psf
+                temp_block, request=request, ps_block=psb, q_block=q_block, ps_flat=psf, constants=constants
             )
 
         target_pressures = (
@@ -432,8 +454,8 @@ def _interpolate_wind_pair(
             v_values[target] = v_unflat
     assert u_values is not None and v_values is not None
     return (
-        _wrap_theta_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist),
-        _wrap_theta_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist),
+        _wrap_theta_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist, constants=constants),
+        _wrap_theta_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist, constants=constants),
     )
 
 
@@ -445,6 +467,8 @@ def _apply_native_scalar_kernel(
     keep_attrs: bool,
     kernel,
     tp_cache: _TargetPressureCache | None = None,
+    constants=None,
+    history_constants=None,
 ) -> xr.DataArray:
     """Apply a native scalar theta kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
@@ -454,6 +478,7 @@ def _apply_native_scalar_kernel(
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
     moist = request.specific_humidity is not None
+    tp_const = history_constants if history_constants is not None else constants
     for selection in selections:
         block = obj.isel(selection) if selection else obj
         ps_block = _surface_block(request.surface_pressure, selection)
@@ -467,19 +492,29 @@ def _apply_native_scalar_kernel(
                 else request.specific_humidity
             )
             return _theta_target_pressures(
-                temp_block, request=request, ps_block=psb, q_block=q_block, ps_flat=psf
+                temp_block, request=request, ps_block=psb, q_block=q_block, ps_flat=psf, constants=tp_const
             )
 
         target_pressures = (
             tp_cache.get_or_compute(selection, _compute_tp) if tp_cache is not None else _compute_tp()
         )
-        native = kernel(
-            _flatten_hybrid_columns(block, hybrid_dim),
-            request.ak,
-            request.bk,
-            ps_flat,
-            target_pressures,
-        )
+        if constants is not None:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                ps_flat,
+                target_pressures,
+                constants=constants,
+            )
+        else:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                ps_flat,
+                target_pressures,
+            )
         unflat = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
         if single_chunk:
             out_values = unflat
@@ -488,7 +523,9 @@ def _apply_native_scalar_kernel(
             target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
             out_values[target] = unflat
     assert out_values is not None
-    return _wrap_theta_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist)
+    return _wrap_theta_output(
+        obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist, constants=tp_const
+    )
 
 
 def _theta_target_pressures(
@@ -498,6 +535,7 @@ def _theta_target_pressures(
     ps_block: xr.DataArray,
     q_block: xr.DataArray | None = None,
     ps_flat: np.ndarray | None = None,
+    constants=None,
 ) -> np.ndarray:
     """Compute native target pressures for theta surfaces."""
     _vertical_native = _get_vertical_native()
@@ -513,6 +551,7 @@ def _theta_target_pressures(
             ps_arr,
             request.levels,
             q_flat,
+            constants=constants,
         )
     return _vertical_native.theta_pressures(
         temp_flat,
@@ -520,6 +559,7 @@ def _theta_target_pressures(
         request.bk,
         ps_arr,
         request.levels,
+        constants=constants,
     )
 
 
@@ -528,6 +568,7 @@ def _temperature_target_pressures(
     *,
     request: PotentialTemperatureRequest,
     ps_block: xr.DataArray,
+    constants=None,
 ) -> np.ndarray:
     """Compute native target pressures for temperature surfaces."""
     _vertical_native = _get_vertical_native()
@@ -538,6 +579,7 @@ def _temperature_target_pressures(
         request.bk,
         _flatten_surface_columns(ps_block),
         request.levels,
+        constants=constants,
     )
 
 
@@ -549,6 +591,7 @@ def _wrap_theta_output(
     *,
     keep_attrs: bool,
     moist: bool = False,
+    constants=None,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native theta interpolation."""
     coords = build_vertical_coords(template, dims, "potential_temperature", levels)
@@ -564,6 +607,9 @@ def _wrap_theta_output(
     if keep_attrs:
         attrs = append_history(
             attrs,
-            f"fullpos vertical_interpolate target=potential_temperature levels={','.join(f'{x:g}' for x in levels)}",
+            format_history_with_constants(
+                f"fullpos vertical_interpolate target=potential_temperature levels={','.join(f'{x:g}' for x in levels)}",
+                constants,
+            ),
         )
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

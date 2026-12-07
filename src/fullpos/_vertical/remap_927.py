@@ -33,6 +33,12 @@ from ..metadata import (
     update_target_grid_attrs,
 )
 from ..native import add_native_runtime_dir
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+    gravity_for_constants,
+)
 
 _RG = 9.80665
 _HYBRID_DIM_CANDIDATES = ("hybrid", "level", "model_level", "ml")
@@ -65,12 +71,13 @@ def _scale_orography_to_geopotential(
     values: np.ndarray | None,
     *,
     orography_is_geopotential: bool,
+    g_val: float = _RG,
 ) -> np.ndarray | None:
     if values is None:
         return None
     arr = np.asarray(values, dtype=np.float64)
     if not orography_is_geopotential:
-        arr = arr * _RG
+        arr = arr * g_val
     return np.ascontiguousarray(arr, dtype=np.float64)
 
 
@@ -190,6 +197,7 @@ def apache_pressure_interpolate(
     target_surface_pressure=None,
     hybrid_coefficients=None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Coupled OpenIFS CY49R1 ``APACHE`` vertical interpolation with ``PORO1 != PORO2``.
 
@@ -201,6 +209,8 @@ def apache_pressure_interpolate(
       ``pdpblc``, ``tracers``, and direct hybrid targets ``(target_ak, target_bk)``
       or 1D ``targets`` (zero 3D target-pressure buffer allocation).
     """
+    tc = coerce_constants(constants)
+    g_val = gravity_for_constants(tc)
     if is_dataset(t):
         from .pressure import interpolate_to_pressure
 
@@ -232,6 +242,7 @@ def apache_pressure_interpolate(
             orography_is_geopotential=orography_is_geopotential,
             pdpblc=float(pdpblc),
             keep_attrs=keep_attrs,
+            constants=tc,
         )
 
     if ak is None or bk is None or ps is None:
@@ -273,10 +284,12 @@ def apache_pressure_interpolate(
     oro1_arr = _scale_orography_to_geopotential(
         source_orography,
         orography_is_geopotential=orography_is_geopotential,
+        g_val=g_val,
     )
     oro2_arr = _scale_orography_to_geopotential(
         target_orography,
         orography_is_geopotential=orography_is_geopotential,
+        g_val=g_val,
     )
 
     is_legacy_2d = (
@@ -309,6 +322,7 @@ def apache_pressure_interpolate(
             targets,
             eff_target_ps,
             eff_lescale,
+            constants=tc,
         )
 
     t_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(t_arr, axis, work_dtype)
@@ -374,6 +388,7 @@ def apache_pressure_interpolate(
         enable_lescale=bool(eff_lescale),
         pdpblc=float(pdpblc),
         use_ctstar=use_ctstar,
+        constants=tc,
         **kw_targets,
     )
 
@@ -696,6 +711,7 @@ def _compute_target_sp(
     oro2: np.ndarray | None,
     lead_shape: tuple[int, ...],
     native,
+    constants=None,
 ) -> np.ndarray:
     norm = method.strip().lower().replace("-", "_")
     if norm in {"none", "identity"}:
@@ -713,6 +729,7 @@ def _compute_target_sp(
             oro1.reshape(-1),
             oro2.reshape(-1),
             q=q_3d,
+            constants=constants,
         ).reshape(lead_shape)
     if norm in {"corphy", "surface", "correct_surface_orography", "hydrostatic"}:
         from ..surface import correct_surface_orography
@@ -767,6 +784,7 @@ def remap_model_levels_3d(
     rotate_to_grid: bool = False,
     axis: int | tuple[int, ...] | None = None,
     vertical_axis: int | None = None,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """End-to-end OpenIFS ``927`` 3D terrain-following horizontal-vertical remapping.
 
@@ -788,6 +806,8 @@ def remap_model_levels_3d(
     ``xr.Variable`` + shared ``coords`` with CF ``grid_mapping`` and ``GRIB_*``
     hygiene) or a ``Mapping[str, np.ndarray]`` (zero ``xarray`` import overhead).
     """
+    tc = coerce_constants(constants)
+    g_val = gravity_for_constants(tc)
     if target_hybrid_coefficients is not None and target_pressure_levels is not None:
         raise ValueError(
             "specify at most one of target_hybrid_coefficients or target_pressure_levels"
@@ -824,6 +844,7 @@ def remap_model_levels_3d(
                 axis=axis,
                 vertical_axis=vertical_axis,
                 native=native,
+                constants=tc,
             )
         raise TypeError("remap_model_levels_3d requires an xarray.Dataset or Mapping[str, np.ndarray]")
 
@@ -1026,6 +1047,7 @@ def remap_model_levels_3d(
                 field_name="source_orography",
             )[0],
             orography_is_geopotential=orography_is_geopotential,
+            g_val=g_val,
         )
     )
 
@@ -1046,6 +1068,7 @@ def remap_model_levels_3d(
                 field_name="target_orography",
             )[0],
             orography_is_geopotential=orography_is_geopotential,
+            g_val=g_val,
         )
     elif oro1_h is not None:
         oro2_h = oro1_h
@@ -1159,6 +1182,7 @@ def remap_model_levels_3d(
             oro2=oro2_h,
             lead_shape=(*leading_without_v_shape, *tgt_h_shape),
             native=native,
+            constants=tc,
         )
 
     # Step (c): Coupled APACHE vertical remapping (PORO1 != PORO2, LESCALE, zero 3D target pressure buffer).
@@ -1182,6 +1206,7 @@ def remap_model_levels_3d(
         enable_lescale=bool(lescale),
         pdpblc=float(pdpblc),
         use_ctstar=(oro1_h is not None or oro2_h is not None),
+        constants=tc,
         **tgt_kwargs,
     )
 
@@ -1211,9 +1236,12 @@ def remap_model_levels_3d(
     out_2d_dims = (*leading_without_v_dims, *tgt_h_dims)
     src_grid_meta = active_regridder.source_grid if active_regridder is not None else None
     tgt_grid_meta = active_regridder.target_grid if active_regridder is not None else None
-    hist_msg = (
-        f"fullpos remap_model_levels_3d target={target_kind} "
-        f"lescale={bool(lescale)} sp_method={sp_correction_method}"
+    hist_msg = format_history_with_constants(
+        (
+            f"fullpos remap_model_levels_3d target={target_kind} "
+            f"lescale={bool(lescale)} sp_method={sp_correction_method}"
+        ),
+        tc,
     )
 
     def _var_attrs(orig, *, pv):
@@ -1278,7 +1306,7 @@ def remap_model_levels_3d(
     if resolved_oro_var is not None and oro2_h is not None and (
         selected_set is None or resolved_oro_var in selected_set
     ):
-        oro_out_vals = oro2_h if orography_is_geopotential else (oro2_h / _RG)
+        oro_out_vals = oro2_h if orography_is_geopotential else (oro2_h / g_val)
         oro_orig_dtype = values[resolved_oro_var].dtype
         if oro_orig_dtype == np.float32:
             oro_out_vals = oro_out_vals.astype(np.float32, copy=False)
@@ -1329,8 +1357,10 @@ def _remap_mapping_3d(
     axis: int | tuple[int, ...] | None,
     vertical_axis: int | None,
     native,
+    constants=None,
 ) -> dict[str, np.ndarray]:
     """NumPy-only Mapping path for zero-xarray-import 3D 927 remapping."""
+    g_val = gravity_for_constants(constants)
     if "t" not in values:
         raise KeyError("mapping must contain 't'")
     t_in = np.asarray(values["t"])
@@ -1462,12 +1492,14 @@ def _remap_mapping_3d(
         oro1_h = _scale_orography_to_geopotential(
             np.broadcast_to(o1_arr, lead_2d_shape),
             orography_is_geopotential=orography_is_geopotential,
+            g_val=g_val,
         )
 
     oro2_h = (
         _scale_orography_to_geopotential(
             np.broadcast_to(np.asarray(target_orography), lead_2d_shape),
             orography_is_geopotential=orography_is_geopotential,
+            g_val=g_val,
         )
         if target_orography is not None
         else oro1_h
@@ -1488,6 +1520,7 @@ def _remap_mapping_3d(
             oro2=oro2_h,
             lead_shape=lead_2d_shape,
             native=native,
+            constants=constants,
         )
 
     tgt_kwargs = (
@@ -1510,6 +1543,7 @@ def _remap_mapping_3d(
         enable_lescale=bool(lescale),
         pdpblc=float(pdpblc),
         use_ctstar=(oro1_h is not None or oro2_h is not None),
+        constants=constants,
         **tgt_kwargs,
     )
 

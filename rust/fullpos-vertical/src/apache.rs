@@ -13,22 +13,23 @@
 //! `try_for_each_init` worker-reused scratch buffers, `ZeroAllocFloat` (`calloc`) outputs,
 //! zero full-grid intermediate pressure buffers, and zero `unsafe`.
 
-use fullpos_core::constants::{RATM, RD, RDTDZ1, RG, RKAPPA, TOPPRES};
+use fullpos_core::constants::{RATM, RDTDZ1, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::column_integral::ZeroAllocFloat;
+use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
-    gpgeo_col, gphpre_col_with_prefix, gphpre_pressures_col_with_prefix, gprcp_point,
+    gpgeo_col, gphpre_col_with_prefix, gphpre_pressures_col_with_prefix, gprcp_point_with,
     should_parallelize, validate_hybrid_ab, HybridTopPrefix,
 };
 use crate::pp_chain::{
-    ctstar_point, ppflev_point, ppq_col, ppq_col_blend_masked, ppt_col, ppt_col_blend_masked,
-    ppuv_col, ppuv_col_blend_masked, PpBracketPoint, PpColTables,
+    ctstar_point_with_tc, ppflev_point, ppq_col, ppq_col_blend_masked, ppt_col_blend_masked_with_tc,
+    ppt_col_with_tc, ppuv_col, ppuv_col_blend_masked, PpBracketPoint, PpColTables,
 };
 use crate::targets::{
-    fpps_col, fpview_col, fpview_weights, is_identity_hybrid_grid, VERTICAL_TILE_COLS,
+    fpps_col_with_tc, fpview_col, fpview_weights, is_identity_hybrid_grid, VERTICAL_TILE_COLS,
 };
 
 /// Tile width along `n_inner` for strided `(n_outer, nlev, n_inner)` `APACHE` execution.
@@ -127,6 +128,81 @@ pub fn fpps_terrain_ps_strided<T: FullposFloat>(
     source_orography: &[f64],
     target_orography: &[f64],
 ) -> Result<Vec<f64>> {
+    fpps_terrain_ps_strided_impl(
+        t,
+        q,
+        n_outer,
+        nlev,
+        n_inner,
+        ak,
+        bk,
+        ps,
+        source_orography,
+        target_orography,
+        DefaultThermo,
+    )
+}
+
+/// Exact OpenIFS CY49R1 `FPPS` surface-pressure solver with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn fpps_terrain_ps_strided_with_constants<T: FullposFloat>(
+    t: &[T],
+    q: Option<&[T]>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    source_orography: &[f64],
+    target_orography: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        fpps_terrain_ps_strided_impl(
+            t,
+            q,
+            n_outer,
+            nlev,
+            n_inner,
+            ak,
+            bk,
+            ps,
+            source_orography,
+            target_orography,
+            DefaultThermo,
+        )
+    } else {
+        fpps_terrain_ps_strided_impl(
+            t,
+            q,
+            n_outer,
+            nlev,
+            n_inner,
+            ak,
+            bk,
+            ps,
+            source_orography,
+            target_orography,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
+    t: &[T],
+    q: Option<&[T]>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    source_orography: &[f64],
+    target_orography: &[f64],
+    thermo: C,
+) -> Result<Vec<f64>> {
     if nlev <= 1 {
         return Err(FullposError::InvalidArgument(format!(
             "fpps_terrain_ps requires nlev >= 2, got {nlev}"
@@ -223,7 +299,7 @@ pub fn fpps_terrain_ps_strided<T: FullposFloat>(
         alph: vec![0.0_f64; nlev],
         rtgr: vec![0.0_f64; nlev],
         t_col: vec![0.0_f64; nlev],
-        rgas: vec![RD; nlev],
+        rgas: vec![thermo.rd(); nlev],
         geoph: vec![0.0_f64; nlev + 1],
         geopf: vec![0.0_f64; nlev],
         tile_t: if n_inner > 1 {
@@ -268,7 +344,7 @@ pub fn fpps_terrain_ps_strided<T: FullposFloat>(
             if q.is_some() {
                 let q_slice = &s.tile_q[lj * nlev..(lj + 1) * nlev];
                 for k in 0..nlev {
-                    s.rgas[k] = gprcp_point(q_slice[k]).0;
+                    s.rgas[k] = gprcp_point_with(q_slice[k], thermo).0;
                 }
             }
         } else {
@@ -278,7 +354,7 @@ pub fn fpps_terrain_ps_strided<T: FullposFloat>(
             }
             if let Some(q_s) = q {
                 for k in 0..nlev {
-                    s.rgas[k] = gprcp_point(q_s[base + k].to_f64()).0;
+                    s.rgas[k] = gprcp_point_with(q_s[base + k].to_f64(), thermo).0;
                 }
             }
         }
@@ -291,9 +367,9 @@ pub fn fpps_terrain_ps_strided<T: FullposFloat>(
             &mut s.geoph,
             &mut s.geopf,
         );
-        let (ptstar, _) = ctstar_point(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1);
+        let (ptstar, _) = ctstar_point_with_tc(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1, thermo);
         let mut p_out = [0.0_f64; 1];
-        fpps_col(
+        fpps_col_with_tc(
             &s.geoph,
             &[o2],
             &s.t_col,
@@ -301,6 +377,7 @@ pub fn fpps_terrain_ps_strided<T: FullposFloat>(
             &s.presh,
             ptstar,
             &mut p_out,
+            thermo,
         );
         if !p_out[0].is_finite() || p_out[0] <= 0.0 {
             return Err(FullposError::NumericalError(format!(
@@ -433,7 +510,7 @@ struct ApacheScratch {
 
 impl ApacheScratch {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    fn new<C: ThermoConstSource>(
         nlev: usize,
         nout: usize,
         has_uv: bool,
@@ -442,6 +519,7 @@ impl ApacheScratch {
         enable_lescale: bool,
         is_strided: bool,
         per_col_targets: bool,
+        thermo: C,
     ) -> Self {
         Self {
             pres1h: vec![0.0_f64; nlev + 1],
@@ -463,8 +541,8 @@ impl ApacheScratch {
             } else {
                 Vec::new()
             },
-            pr1_col: vec![RD; nlev],
-            pkap1_col: vec![RKAPPA; nlev],
+            pr1_col: vec![thermo.rd(); nlev],
+            pkap1_col: vec![thermo.rkappa(); nlev],
             pepr2f_buf: vec![0.0_f64; nout],
             lnp2f_buf: vec![0.0_f64; nout],
             brackets1: Vec::with_capacity(nout),
@@ -610,10 +688,11 @@ struct ApacheCtx<'a> {
 /// Returns `(run_escale, is_identity_col, k_src_start_escale)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn prepare_and_run_core_col(
+fn prepare_and_run_core_col<C: ThermoConstSource>(
     ctx: &ApacheCtx<'_>,
     s: &mut ApacheScratch,
     j: usize,
+    thermo: C,
 ) -> Result<(bool, bool, usize)> {
     let nlev = ctx.nlev;
     let nout = ctx.nout;
@@ -635,19 +714,21 @@ fn prepare_and_run_core_col(
 
     if ctx.has_q {
         for k in 0..nlev {
-            let (r_moist, _, kap) = gprcp_point(s.q1_col[k]);
+            let (r_moist, _, kap) = gprcp_point_with(s.q1_col[k], thermo);
             s.pr1_col[k] = r_moist;
             s.pkap1_col[k] = kap;
         }
     }
 
+    let rg = thermo.g();
     let (pts1, pts2, ztstar1, ztsea1) = if ctx.has_ctstar_inputs {
-        let (ct_tstar1, _) = ctstar_point(s.t1_col[nlev - 1], ps1, s.pres1f[nlev - 1], poro1);
+        let (ct_tstar1, _) =
+            ctstar_point_with_tc(s.t1_col[nlev - 1], ps1, s.pres1f[nlev - 1], poro1, thermo);
         let p1 = ctx.pts1_in.map_or(ct_tstar1, |a| a[j]);
         let p2 = ctx
             .pts2_in
-            .map_or(p1 + (RDTDZ1 / RG) * (poro2 - poro1), |a| a[j]);
-        let t0_1 = p1 + (-RDTDZ1 / RG) * poro1;
+            .map_or(p1 + (RDTDZ1 / rg) * (poro2 - poro1), |a| a[j]);
+        let t0_1 = p1 + (-RDTDZ1 / rg) * poro1;
         (p1, p2, p1, t0_1)
     } else {
         let t_bot = s.t1_col[nlev - 1];
@@ -713,7 +794,7 @@ fn prepare_and_run_core_col(
             &mut s.buf_b,
         );
     }
-    ppt_col(
+    ppt_col_with_tc(
         &s.tables1,
         &s.brackets1,
         pepr2f,
@@ -727,6 +808,7 @@ fn prepare_and_run_core_col(
         &mut s.t2_col,
         &mut s.buf_a,
         &mut s.buf_b,
+        thermo,
     );
     if ctx.has_q {
         ppq_col(
@@ -810,7 +892,7 @@ fn prepare_and_run_core_col(
             );
         }
 
-        ppt_col_blend_masked(
+        ppt_col_blend_masked_with_tc(
             &s.tables_e,
             &s.brackets_e,
             pepr2f,
@@ -827,6 +909,7 @@ fn prepare_and_run_core_col(
             &mut s.t2_col,
             &mut s.buf_a,
             &mut s.buf_b,
+            thermo,
         );
 
         if ctx.has_q {
@@ -940,6 +1023,127 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
     pts1: Option<&[f64]>,
     pts2: Option<&[f64]>,
     config: ApacheConfig,
+) -> Result<Apache927Result<T>> {
+    apache_remap_927_strided_impl(
+        n_outer,
+        nlev,
+        n_inner,
+        nout,
+        t,
+        u,
+        v,
+        q,
+        tracers,
+        ak,
+        bk,
+        ps,
+        target,
+        target_ps,
+        source_orography,
+        target_orography,
+        pts1,
+        pts2,
+        config,
+        DefaultThermo,
+    )
+}
+
+/// General OpenIFS CY49R1 `APACHE` `927`/`ENDPOS` remapping with custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments, clippy::type_complexity, private_bounds)]
+pub fn apache_remap_927_strided_with_constants<T: ZeroAllocFloat>(
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    nout: usize,
+    t: &[T],
+    u: Option<&[T]>,
+    v: Option<&[T]>,
+    q: Option<&[T]>,
+    tracers: &[&[T]],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    target: ApacheTarget<'_>,
+    target_ps: Option<&[f64]>,
+    source_orography: Option<&[f64]>,
+    target_orography: Option<&[f64]>,
+    pts1: Option<&[f64]>,
+    pts2: Option<&[f64]>,
+    config: ApacheConfig,
+    constants: &ThermodynamicConstants,
+) -> Result<Apache927Result<T>> {
+    if constants.is_default() {
+        apache_remap_927_strided_impl(
+            n_outer,
+            nlev,
+            n_inner,
+            nout,
+            t,
+            u,
+            v,
+            q,
+            tracers,
+            ak,
+            bk,
+            ps,
+            target,
+            target_ps,
+            source_orography,
+            target_orography,
+            pts1,
+            pts2,
+            config,
+            DefaultThermo,
+        )
+    } else {
+        apache_remap_927_strided_impl(
+            n_outer,
+            nlev,
+            n_inner,
+            nout,
+            t,
+            u,
+            v,
+            q,
+            tracers,
+            ak,
+            bk,
+            ps,
+            target,
+            target_ps,
+            source_orography,
+            target_orography,
+            pts1,
+            pts2,
+            config,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    nout: usize,
+    t: &[T],
+    u: Option<&[T]>,
+    v: Option<&[T]>,
+    q: Option<&[T]>,
+    tracers: &[&[T]],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    target: ApacheTarget<'_>,
+    target_ps: Option<&[f64]>,
+    source_orography: Option<&[f64]>,
+    target_orography: Option<&[f64]>,
+    pts1: Option<&[f64]>,
+    pts2: Option<&[f64]>,
+    config: ApacheConfig,
+    thermo: C,
 ) -> Result<Apache927Result<T>> {
     if nlev <= 1 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -1250,6 +1454,7 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
                 config.enable_lescale,
                 false,
                 false,
+                thermo,
             )
         };
 
@@ -1342,7 +1547,7 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
                     s.pepr2f_buf
                         .copy_from_slice(&targets[j * nout..(j + 1) * nout]);
                 }
-                let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(&ctx, s, j)?;
+                let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(&ctx, s, j, thermo)?;
 
                 let out_r = lj * nout..(lj + 1) * nout;
                 for lev in 0..nout {
@@ -1409,6 +1614,7 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
             config.enable_lescale,
             true,
             per_col_targets,
+            thermo,
         )
     };
 
@@ -1531,7 +1737,7 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
                     s.pepr2f_buf
                         .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
                 }
-                prepare_and_run_core_col(&ctx, s, j)?;
+                prepare_and_run_core_col(&ctx, s, j, thermo)?;
                 s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
                 if has_uv {
                     s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);
@@ -1572,7 +1778,7 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
                     s.pepr2f_buf
                         .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
                 }
-                let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(&ctx, s, j)?;
+                let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(&ctx, s, j, thermo)?;
                 s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
                 if has_uv {
                     s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);
@@ -1686,6 +1892,53 @@ pub fn apache_remap_927<T: ZeroAllocFloat>(
     )
 }
 
+/// 2D convenience wrapper for [`apache_remap_927_strided_with_constants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn apache_remap_927_with_constants<T: ZeroAllocFloat>(
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    t: &[T],
+    u: Option<&[T]>,
+    v: Option<&[T]>,
+    q: Option<&[T]>,
+    tracers: &[&[T]],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    target: ApacheTarget<'_>,
+    target_ps: Option<&[f64]>,
+    source_orography: Option<&[f64]>,
+    target_orography: Option<&[f64]>,
+    pts1: Option<&[f64]>,
+    pts2: Option<&[f64]>,
+    config: ApacheConfig,
+    constants: &ThermodynamicConstants,
+) -> Result<Apache927Result<T>> {
+    apache_remap_927_strided_with_constants(
+        ncol,
+        nlev,
+        1,
+        nout,
+        t,
+        u,
+        v,
+        q,
+        tracers,
+        ak,
+        bk,
+        ps,
+        target,
+        target_ps,
+        source_orography,
+        target_orography,
+        pts1,
+        pts2,
+        config,
+        constants,
+    )
+}
+
 /// Execute coupled OpenIFS CY49R1 `APACHE` vertical interpolation of `(T, U, V, Q)` onto
 /// per-column target pressures with optional `target_ps` and `enable_lescale`.
 ///
@@ -1709,7 +1962,43 @@ pub fn apache<T: ZeroAllocFloat>(
     target_ps: Option<&[f64]>,
     enable_lescale: bool,
 ) -> Result<ApacheResult<T>> {
-    let res = apache_remap_927(
+    apache_with_constants(
+        ncol,
+        nlev,
+        nout,
+        t,
+        u,
+        v,
+        q,
+        ak,
+        bk,
+        ps,
+        targets,
+        target_ps,
+        enable_lescale,
+        &ThermodynamicConstants::default(),
+    )
+}
+
+/// Coupled OpenIFS CY49R1 `APACHE` vertical interpolation with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn apache_with_constants<T: ZeroAllocFloat>(
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    t: &[T],
+    u: &[T],
+    v: &[T],
+    q: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: &[f64],
+    target_ps: Option<&[f64]>,
+    enable_lescale: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<ApacheResult<T>> {
+    let res = apache_remap_927_with_constants(
         ncol,
         nlev,
         nout,
@@ -1732,6 +2021,7 @@ pub fn apache<T: ZeroAllocFloat>(
             pdpblc: 0.0,
             use_ctstar: false,
         },
+        constants,
     )?;
     Ok(ApacheResult {
         temperature: res.temperature,
@@ -1772,5 +2062,42 @@ pub fn apache_pressure_interpolate<T: ZeroAllocFloat>(
         targets,
         target_ps,
         enable_lescale,
+    )
+}
+
+/// Convenience alias matching `_vertical_native.apache_pressure_interpolate` with custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn apache_pressure_interpolate_with_constants<T: ZeroAllocFloat>(
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    t: &[T],
+    u: &[T],
+    v: &[T],
+    q: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: &[f64],
+    target_ps: Option<&[f64]>,
+    enable_lescale: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<ApacheResult<T>> {
+    apache_with_constants(
+        ncol,
+        nlev,
+        nout,
+        t,
+        u,
+        v,
+        q,
+        ak,
+        bk,
+        ps,
+        targets,
+        target_ps,
+        enable_lescale,
+        constants,
     )
 }

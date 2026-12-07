@@ -8,8 +8,10 @@
 //! - `diagnose_column_energy`
 
 use fullpos_vertical::{
-    column_integral_strided, diagnose_column_energy_strided, diagnose_ivt_strided,
-    diagnose_tcwv_strided, BoundSpec, ColumnIntegralConfig, VerticalCoord,
+    column_integral_strided, column_integral_strided_with_constants,
+    diagnose_column_energy_strided, diagnose_column_energy_strided_with_constants,
+    diagnose_ivt_strided, diagnose_ivt_strided_with_constants, diagnose_tcwv_strided,
+    diagnose_tcwv_strided_with_constants, BoundSpec, ColumnIntegralConfig, VerticalCoord,
 };
 use numpy::ndarray::{Array1, Array2};
 use numpy::{
@@ -19,6 +21,7 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::constants::extract_constants;
 use crate::{error_to_py, extract_truthy};
 
 enum Buf1D<'py, T: Element> {
@@ -633,7 +636,8 @@ fn validate_matching_shape(
     p_top=None,
     p_bottom=None,
     divide_by_g=None,
-    skipna=None
+    skipna=None,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn column_integral<'py>(
@@ -648,8 +652,10 @@ fn column_integral<'py>(
     p_bottom: Option<&Bound<'py, PyAny>>,
     divide_by_g: Option<&Bound<'py, PyAny>>,
     skipna: Option<&Bound<'py, PyAny>>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let kind = resolve_coord_kind(p_half, p_full, ak, bk)?;
+    let tc_opt = extract_constants(py, constants)?;
     let cfg = ColumnIntegralConfig {
         divide_by_g: extract_truthy(divide_by_g, true)?,
         skipna: extract_truthy(skipna, false)?,
@@ -674,20 +680,19 @@ fn column_integral<'py>(
                     let ps_b = extract_ps_required(py, ps, ncol)?;
                     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
                     py.detach(|| {
-                        column_integral_strided::<$T, f64>(
-                            val_s,
-                            n_outer,
-                            nlev,
-                            n_inner,
-                            VerticalCoord::Hybrid {
-                                ak: ak_s,
-                                bk: bk_s,
-                                ps: ps_s,
-                            },
-                            pt_s,
-                            pb_s,
-                            cfg,
-                        )
+                        let coord = VerticalCoord::Hybrid {
+                            ak: ak_s,
+                            bk: bk_s,
+                            ps: ps_s,
+                        };
+                        match tc_opt.as_ref() {
+                            Some(tc) => column_integral_strided_with_constants::<$T, f64>(
+                                val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg, tc,
+                            ),
+                            None => column_integral_strided::<$T, f64>(
+                                val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg,
+                            ),
+                        }
                     })
                     .map_err(error_to_py)?
                 }
@@ -723,9 +728,14 @@ fn column_integral<'py>(
                                     ps: ps_opt_s,
                                 }
                             };
-                            column_integral_strided::<$T, f32>(
-                                val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg,
-                            )
+                            match tc_opt.as_ref() {
+                                Some(tc) => column_integral_strided_with_constants::<$T, f32>(
+                                    val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg, tc,
+                                ),
+                                None => column_integral_strided::<$T, f32>(
+                                    val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg,
+                                ),
+                            }
                         })
                         .map_err(error_to_py)?
                     } else {
@@ -749,9 +759,14 @@ fn column_integral<'py>(
                                     ps: ps_opt_s,
                                 }
                             };
-                            column_integral_strided::<$T, f64>(
-                                val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg,
-                            )
+                            match tc_opt.as_ref() {
+                                Some(tc) => column_integral_strided_with_constants::<$T, f64>(
+                                    val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg, tc,
+                                ),
+                                None => column_integral_strided::<$T, f64>(
+                                    val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg,
+                                ),
+                            }
                         })
                         .map_err(error_to_py)?
                     }
@@ -780,7 +795,8 @@ fn column_integral<'py>(
     ps=None,
     p_top=None,
     p_bottom=None,
-    skipna=None
+    skipna=None,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_tcwv<'py>(
@@ -794,8 +810,10 @@ fn diagnose_tcwv<'py>(
     p_top: Option<&Bound<'py, PyAny>>,
     p_bottom: Option<&Bound<'py, PyAny>>,
     skipna: Option<&Bound<'py, PyAny>>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let kind = resolve_coord_kind(p_half, p_full, ak, bk)?;
+    let tc_opt = extract_constants(py, constants)?;
     let skipna_b = extract_truthy(skipna, false)?;
     let val_f32 = is_f32_values(q);
 
@@ -817,20 +835,19 @@ fn diagnose_tcwv<'py>(
                     let ps_b = extract_ps_required(py, ps, ncol)?;
                     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
                     py.detach(|| {
-                        diagnose_tcwv_strided::<$T, f64>(
-                            q_s,
-                            n_outer,
-                            nlev,
-                            n_inner,
-                            VerticalCoord::Hybrid {
-                                ak: ak_s,
-                                bk: bk_s,
-                                ps: ps_s,
-                            },
-                            pt_s,
-                            pb_s,
-                            skipna_b,
-                        )
+                        let coord = VerticalCoord::Hybrid {
+                            ak: ak_s,
+                            bk: bk_s,
+                            ps: ps_s,
+                        };
+                        match tc_opt.as_ref() {
+                            Some(tc) => diagnose_tcwv_strided_with_constants::<$T, f64>(
+                                q_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b, tc,
+                            ),
+                            None => diagnose_tcwv_strided::<$T, f64>(
+                                q_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
+                            ),
+                        }
                     })
                     .map_err(error_to_py)?
                 }
@@ -865,9 +882,14 @@ fn diagnose_tcwv<'py>(
                                     ps: ps_opt_s,
                                 }
                             };
-                            diagnose_tcwv_strided::<$T, f32>(
-                                q_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
-                            )
+                            match tc_opt.as_ref() {
+                                Some(tc) => diagnose_tcwv_strided_with_constants::<$T, f32>(
+                                    q_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b, tc,
+                                ),
+                                None => diagnose_tcwv_strided::<$T, f32>(
+                                    q_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
+                                ),
+                            }
                         })
                         .map_err(error_to_py)?
                     } else {
@@ -891,9 +913,14 @@ fn diagnose_tcwv<'py>(
                                     ps: ps_opt_s,
                                 }
                             };
-                            diagnose_tcwv_strided::<$T, f64>(
-                                q_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
-                            )
+                            match tc_opt.as_ref() {
+                                Some(tc) => diagnose_tcwv_strided_with_constants::<$T, f64>(
+                                    q_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b, tc,
+                                ),
+                                None => diagnose_tcwv_strided::<$T, f64>(
+                                    q_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
+                                ),
+                            }
                         })
                         .map_err(error_to_py)?
                     }
@@ -924,7 +951,8 @@ fn diagnose_tcwv<'py>(
     ps=None,
     p_top=None,
     p_bottom=None,
-    skipna=None
+    skipna=None,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_ivt<'py>(
@@ -940,8 +968,10 @@ fn diagnose_ivt<'py>(
     p_top: Option<&Bound<'py, PyAny>>,
     p_bottom: Option<&Bound<'py, PyAny>>,
     skipna: Option<&Bound<'py, PyAny>>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let kind = resolve_coord_kind(p_half, p_full, ak, bk)?;
+    let tc_opt = extract_constants(py, constants)?;
     let skipna_b = extract_truthy(skipna, false)?;
     let all_f32 = is_f32_values(q) && is_f32_values(u) && is_f32_values(v);
 
@@ -966,22 +996,21 @@ fn diagnose_ivt<'py>(
                     let ps_b = extract_ps_required(py, ps, ncol)?;
                     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
                     py.detach(|| {
-                        diagnose_ivt_strided::<$T, f64>(
-                            q_s,
-                            u_s,
-                            v_s,
-                            n_outer,
-                            nlev,
-                            n_inner,
-                            VerticalCoord::Hybrid {
-                                ak: ak_s,
-                                bk: bk_s,
-                                ps: ps_s,
-                            },
-                            pt_s,
-                            pb_s,
-                            skipna_b,
-                        )
+                        let coord = VerticalCoord::Hybrid {
+                            ak: ak_s,
+                            bk: bk_s,
+                            ps: ps_s,
+                        };
+                        match tc_opt.as_ref() {
+                            Some(tc) => diagnose_ivt_strided_with_constants::<$T, f64>(
+                                q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s,
+                                skipna_b, tc,
+                            ),
+                            None => diagnose_ivt_strided::<$T, f64>(
+                                q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s,
+                                skipna_b,
+                            ),
+                        }
                     })
                     .map_err(error_to_py)?
                 }
@@ -1016,9 +1045,16 @@ fn diagnose_ivt<'py>(
                                     ps: ps_opt_s,
                                 }
                             };
-                            diagnose_ivt_strided::<$T, f32>(
-                                q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
-                            )
+                            match tc_opt.as_ref() {
+                                Some(tc) => diagnose_ivt_strided_with_constants::<$T, f32>(
+                                    q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s,
+                                    skipna_b, tc,
+                                ),
+                                None => diagnose_ivt_strided::<$T, f32>(
+                                    q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s,
+                                    skipna_b,
+                                ),
+                            }
                         })
                         .map_err(error_to_py)?
                     } else {
@@ -1042,9 +1078,16 @@ fn diagnose_ivt<'py>(
                                     ps: ps_opt_s,
                                 }
                             };
-                            diagnose_ivt_strided::<$T, f64>(
-                                q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
-                            )
+                            match tc_opt.as_ref() {
+                                Some(tc) => diagnose_ivt_strided_with_constants::<$T, f64>(
+                                    q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s,
+                                    skipna_b, tc,
+                                ),
+                                None => diagnose_ivt_strided::<$T, f64>(
+                                    q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s,
+                                    skipna_b,
+                                ),
+                            }
                         })
                         .map_err(error_to_py)?
                     }
@@ -1088,7 +1131,8 @@ type EnergyPyOutput<'py> = (
     ps=None,
     p_top=None,
     p_bottom=None,
-    skipna=None
+    skipna=None,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_column_energy<'py>(
@@ -1107,8 +1151,10 @@ fn diagnose_column_energy<'py>(
     p_top: Option<&Bound<'py, PyAny>>,
     p_bottom: Option<&Bound<'py, PyAny>>,
     skipna: Option<&Bound<'py, PyAny>>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<EnergyPyOutput<'py>> {
     let kind = resolve_coord_kind(p_half, p_full, ak, bk)?;
+    let tc_opt = extract_constants(py, constants)?;
     let skipna_b = extract_truthy(skipna, false)?;
     if u.is_some() != v.is_some() {
         return Err(PyValueError::new_err(
@@ -1179,25 +1225,21 @@ fn diagnose_column_energy<'py>(
                     let ps_b = extract_ps_required(py, ps, ncol)?;
                     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
                     py.detach(|| {
-                        diagnose_column_energy_strided::<$T, f64>(
-                            t_s,
-                            q_s,
-                            phi_s,
-                            u_s,
-                            v_s,
-                            orog_s,
-                            n_outer,
-                            nlev,
-                            n_inner,
-                            VerticalCoord::Hybrid {
-                                ak: ak_s,
-                                bk: bk_s,
-                                ps: ps_s,
-                            },
-                            pt_s,
-                            pb_s,
-                            skipna_b,
-                        )
+                        let coord = VerticalCoord::Hybrid {
+                            ak: ak_s,
+                            bk: bk_s,
+                            ps: ps_s,
+                        };
+                        match tc_opt.as_ref() {
+                            Some(tc) => diagnose_column_energy_strided_with_constants::<$T, f64>(
+                                t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner, coord,
+                                pt_s, pb_s, skipna_b, tc,
+                            ),
+                            None => diagnose_column_energy_strided::<$T, f64>(
+                                t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner, coord,
+                                pt_s, pb_s, skipna_b,
+                            ),
+                        }
                     })
                     .map_err(error_to_py)?
                 }
@@ -1232,10 +1274,18 @@ fn diagnose_column_energy<'py>(
                                     ps: ps_opt_s,
                                 }
                             };
-                            diagnose_column_energy_strided::<$T, f32>(
-                                t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner, coord,
-                                pt_s, pb_s, skipna_b,
-                            )
+                            match tc_opt.as_ref() {
+                                Some(tc) => {
+                                    diagnose_column_energy_strided_with_constants::<$T, f32>(
+                                        t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner,
+                                        coord, pt_s, pb_s, skipna_b, tc,
+                                    )
+                                }
+                                None => diagnose_column_energy_strided::<$T, f32>(
+                                    t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner,
+                                    coord, pt_s, pb_s, skipna_b,
+                                ),
+                            }
                         })
                         .map_err(error_to_py)?
                     } else {
@@ -1259,10 +1309,18 @@ fn diagnose_column_energy<'py>(
                                     ps: ps_opt_s,
                                 }
                             };
-                            diagnose_column_energy_strided::<$T, f64>(
-                                t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner, coord,
-                                pt_s, pb_s, skipna_b,
-                            )
+                            match tc_opt.as_ref() {
+                                Some(tc) => {
+                                    diagnose_column_energy_strided_with_constants::<$T, f64>(
+                                        t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner,
+                                        coord, pt_s, pb_s, skipna_b, tc,
+                                    )
+                                }
+                                None => diagnose_column_energy_strided::<$T, f64>(
+                                    t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner,
+                                    coord, pt_s, pb_s, skipna_b,
+                                ),
+                            }
                         })
                         .map_err(error_to_py)?
                     }

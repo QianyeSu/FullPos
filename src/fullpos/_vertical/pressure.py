@@ -9,6 +9,12 @@ import xarray as xr
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
 from .common import build_vertical_coords
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+    gravity_for_constants,
+)
 
 _VERTICAL_NATIVE_MOD = None
 _TP_CACHE_MAX_BYTES = 128 * 1024 * 1024
@@ -75,6 +81,7 @@ def interpolate_to_pressure(
     orography_is_geopotential: bool = True,
     pdpblc: float = 0.0,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Interpolate hybrid model-level fields to pressure levels with FULLPOS.
 
@@ -96,6 +103,8 @@ def interpolate_to_pressure(
     the APACHE LESCALE branch and requires a Dataset with all four variables;
     ``target_surface_pressure`` can provide the ESCALE surface pressure field.
     """
+    tc = coerce_constants(constants)
+    g_val = gravity_for_constants(tc)
     request = prepare_pressure_request(
         values,
         levels=levels,
@@ -144,12 +153,14 @@ def interpolate_to_pressure(
             source_orography,
             orography_is_geopotential=orography_is_geopotential,
             name="source_orography",
+            g_val=g_val,
         )
         oro2_da = _resolve_optional_orography(
             reference,
             target_orography,
             orography_is_geopotential=orography_is_geopotential,
             name="target_orography",
+            g_val=g_val,
         )
         if oro2_da is not None and oro1_da is None:
             raise ValueError("source_orography is required when target_orography is provided")
@@ -172,6 +183,7 @@ def interpolate_to_pressure(
                 source_ps=request.surface_pressure,
                 oro1=oro1_da,
                 oro2=oro2_da,
+                constants=tc,
             )
         else:
             target_ps = request.surface_pressure
@@ -191,6 +203,7 @@ def interpolate_to_pressure(
                 target_orography=oro2_da,
                 pdpblc=pdpblc,
                 require_all_core=True,
+                constants=tc,
             )
             for name in source_selected:
                 if name in apache_outputs:
@@ -209,6 +222,7 @@ def interpolate_to_pressure(
                 target_orography=oro2_da,
                 pdpblc=pdpblc,
                 require_all_core=False,
+                constants=tc,
             )
             for name in source_selected:
                 if name in apache_outputs:
@@ -258,6 +272,7 @@ def interpolate_to_pressure(
                         height=(name == "gh"),
                         chunks=chunks,
                         keep_attrs=keep_attrs,
+                        constants=tc,
                     ).rename(name)
                 else:
                     if rh_interp_cache is None:
@@ -283,6 +298,7 @@ def interpolate_to_pressure(
                             hybrid_dim=request.hybrid_dim,
                             chunks=chunks,
                             keep_attrs=keep_attrs,
+                            constants=tc,
                         )
                         rh_interp_cache = _apply_native_scalar_kernel(
                             rh_ml,
@@ -290,6 +306,8 @@ def interpolate_to_pressure(
                             chunks=chunks,
                             keep_attrs=keep_attrs,
                             kernel=_vertical_native.pressure_ppq,
+                            constants=None,
+                            history_constants=tc,
                         )
                     outputs[name] = _finalize_derived_rh_output(
                         rh_interp_cache,
@@ -304,12 +322,16 @@ def interpolate_to_pressure(
                 chunks=chunks,
                 variable_name=name,
                 keep_attrs=keep_attrs,
+                constants=tc,
             )
         out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
-                f"fullpos vertical_interpolate target=pressure levels={','.join(f'{x:g}' for x in request.levels)}",
+                format_history_with_constants(
+                    f"fullpos vertical_interpolate target=pressure levels={','.join(f'{x:g}' for x in request.levels)}",
+                    tc,
+                ),
             )
         return out
     if source_orography is not None or target_orography is not None:
@@ -322,6 +344,7 @@ def interpolate_to_pressure(
         chunks=chunks,
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
+        constants=tc,
     )
 
 
@@ -367,6 +390,7 @@ def _interpolate_pressure_coupled(
     target_orography: xr.DataArray | None = None,
     pdpblc: float = 0.0,
     require_all_core: bool = True,
+    constants=None,
 ) -> dict[str, xr.DataArray]:
     """Run native FULLPOS APACHE pressure interpolation for core fields and passive tracers."""
     _vertical_native = _get_vertical_native()
@@ -511,6 +535,7 @@ def _interpolate_pressure_coupled(
             enable_lescale=bool(lescale),
             pdpblc=eff_pdpblc,
             use_ctstar=use_ctstar,
+            constants=constants,
         )
         pairs: list[tuple[str, np.ndarray]] = [("t", nt)]
         if has_uv and nu is not None and nv is not None:
@@ -536,7 +561,12 @@ def _interpolate_pressure_coupled(
     for name, values in output_values.items():
         if name in selected:
             out = _wrap_pressure_output(
-                obj[name], values, out_dims, request.levels, keep_attrs=keep_attrs
+                obj[name],
+                values,
+                out_dims,
+                request.levels,
+                keep_attrs=keep_attrs,
+                constants=constants,
             )
             out.attrs["vertical_native_path"] = "APACHE"
             out.attrs["vertical_lescale"] = "enabled" if lescale else "disabled"
@@ -550,6 +580,7 @@ def _resolve_optional_orography(
     *,
     orography_is_geopotential: bool,
     name: str,
+    g_val: float = 9.80665,
 ) -> xr.DataArray | None:
     if orography is None:
         return None
@@ -573,7 +604,7 @@ def _resolve_optional_orography(
         da = da.expand_dims({"time": reference.sizes["time"]})
     da = _align_surface_pressure(reference, da)
     if not orography_is_geopotential:
-        da = da * 9.80665
+        da = da * g_val
     return da
 
 
@@ -587,6 +618,7 @@ def _compute_fpps_target_ps_da(
     source_ps: xr.DataArray,
     oro1: xr.DataArray,
     oro2: xr.DataArray,
+    constants=None,
 ) -> xr.DataArray:
     _vertical_native = _get_vertical_native()
     t_flat = _flatten_hybrid_columns(t_da, hybrid_dim)
@@ -595,7 +627,7 @@ def _compute_fpps_target_ps_da(
     o1_flat = _flatten_surface_columns(oro1)
     o2_flat = _flatten_surface_columns(oro2)
     ps_out = _vertical_native.fpps_terrain_ps(
-        t_flat, request_ak, request_bk, ps_flat, o1_flat, o2_flat, q=q_flat
+        t_flat, request_ak, request_bk, ps_flat, o1_flat, o2_flat, q=q_flat, constants=constants
     ).reshape(source_ps.shape)
     return xr.DataArray(ps_out, dims=source_ps.dims, coords=source_ps.coords, name="sp")
 
@@ -621,17 +653,21 @@ def _interpolate_data_array(
     chunks: dict[str, int] | None,
     variable_name: str,
     keep_attrs: bool,
+    constants=None,
 ) -> xr.DataArray:
     """Dispatch one scalar field to the native pressure PPT/PPQ kernel."""
     _vertical_native = _get_vertical_native()
 
-    kernel = _vertical_native.pressure_ppt if _is_temperature_name(variable_name, obj) else _vertical_native.pressure_ppq
+    is_temp = _is_temperature_name(variable_name, obj)
+    kernel = _vertical_native.pressure_ppt if is_temp else _vertical_native.pressure_ppq
     return _apply_native_scalar_kernel(
         obj,
         request=request,
         chunks=chunks,
         keep_attrs=keep_attrs,
         kernel=kernel,
+        constants=constants if is_temp else None,
+        history_constants=constants,
     )
 
 
@@ -698,6 +734,8 @@ def _apply_native_scalar_kernel(
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     kernel,
+    constants=None,
+    history_constants=None,
 ) -> xr.DataArray:
     """Apply one native scalar pressure kernel over leading-dimension blocks."""
     hybrid_dim = request.hybrid_dim
@@ -715,13 +753,23 @@ def _apply_native_scalar_kernel(
     for selection in selections:
         block = obj.isel(selection) if selection else obj
         ps_block = _surface_block(request.surface_pressure, selection)
-        native = kernel(
-            _flatten_hybrid_columns(block, hybrid_dim),
-            request.ak,
-            request.bk,
-            _flatten_surface_columns(ps_block),
-            request.levels,
-        )
+        if constants is not None:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                _flatten_surface_columns(ps_block),
+                request.levels,
+                constants=constants,
+            )
+        else:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                _flatten_surface_columns(ps_block),
+                request.levels,
+            )
         unflat = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
         if single_chunk:
             out_values = unflat
@@ -730,7 +778,14 @@ def _apply_native_scalar_kernel(
             target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
             out_values[target] = unflat
     assert out_values is not None
-    return _wrap_pressure_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs)
+    return _wrap_pressure_output(
+        obj,
+        out_values,
+        out_dims,
+        request.levels,
+        keep_attrs=keep_attrs,
+        constants=history_constants if history_constants is not None else constants,
+    )
 
 
 _PRESSURE_AUTO_CHUNK_ELEMENTS = 4_000_000
@@ -863,6 +918,7 @@ def _wrap_pressure_output(
     levels: np.ndarray,
     *,
     keep_attrs: bool,
+    constants=None,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native pressure interpolation."""
     coords = build_vertical_coords(template, dims, "pressure", levels)
@@ -873,7 +929,10 @@ def _wrap_pressure_output(
     if keep_attrs:
         attrs = append_history(
             attrs,
-            f"fullpos vertical_interpolate target=pressure levels={','.join(f'{x:g}' for x in levels)}",
+            format_history_with_constants(
+                f"fullpos vertical_interpolate target=pressure levels={','.join(f'{x:g}' for x in levels)}",
+                constants,
+            ),
         )
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)
 

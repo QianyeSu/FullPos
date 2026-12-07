@@ -8,6 +8,12 @@ from .._xarray_compat import import_xarray, is_dataarray
 from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+    gravity_for_constants,
+)
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -259,6 +265,7 @@ def diagnose_tropopause(
     source_grid: str | GaussianGrid | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.Dataset:
     """Diagnose tropopause pressure, temperature, and optional geopotential/height.
 
@@ -269,6 +276,7 @@ def diagnose_tropopause(
     - ``"pv"`` / ``"dynamical"``: Dynamical PV tropopause via native OpenIFS ``PPLTP`` at ``pv_threshold``
       (default ``2.0e-6`` = 2 PVU), returning tropopause pressure, temperature, and optional geopotential/height.
     """
+    tc = coerce_constants(constants)
     _ensure_xr_helpers()
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
@@ -286,6 +294,7 @@ def diagnose_tropopause(
             source_grid=source_grid,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=tc,
         )
 
     mode_map = {"troplev": 0, "simmons": 0, "humidity": 1, "wmo": 2}
@@ -366,6 +375,7 @@ def diagnose_tropopause(
                 None if orog_block is None else _flatten_surface_columns(orog_block),
                 None,
                 mode,
+                constants=tc,
             )
         else:
             p_arg = (
@@ -387,7 +397,7 @@ def diagnose_tropopause(
                 if g_block is None
                 else _flatten_vertical_columns_typed(g_block, vert_dim, np.dtype(np.float64))
             )
-            lvls, pr, tp, gp = fn(t_flat, p_arg, None, None, None, q_flat, None, g_flat, mode)
+            lvls, pr, tp, gp = fn(t_flat, p_arg, None, None, None, q_flat, None, g_flat, mode, constants=tc)
 
         lvl_b = np.asarray(lvls, dtype=np.int32).reshape(block_surf_shape)
         p_b = np.asarray(pr, dtype=out_dtype).reshape(block_surf_shape)
@@ -426,6 +436,7 @@ def diagnose_tropopause(
         ),
     }
     if z_out is not None:
+        g_val = gravity_for_constants(tc)
         data_vars["geopotential"] = xr.DataArray(
             z_out,
             dims=surf_dims,
@@ -433,7 +444,7 @@ def diagnose_tropopause(
             attrs={"units": "m**2 s**-2", "long_name": "tropopause geopotential", "vertical_native_path": native_path},
         )
         data_vars["height"] = xr.DataArray(
-            (z_out / np.asarray(_RG, dtype=out_dtype)).astype(out_dtype),
+            (z_out / np.asarray(g_val, dtype=out_dtype)).astype(out_dtype),
             dims=surf_dims,
             coords=surf_coords,
             attrs={"units": "m", "long_name": "tropopause geopotential height", "vertical_native_path": native_path},
@@ -444,7 +455,10 @@ def diagnose_tropopause(
     attrs["vertical_native_path"] = native_path
     attrs["tropopause_method"] = norm_method
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_tropopause method={norm_method}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(f"fullpos diagnose_tropopause method={norm_method}", tc),
+        )
     return xr.Dataset(data_vars, attrs=attrs)
 
 
@@ -461,6 +475,7 @@ def _diagnose_pv_tropopause(
     source_grid: str | GaussianGrid | None,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
+    constants=None,
 ) -> xr.Dataset:
     """Dynamical PV tropopause via native OpenIFS CY49R1 ``PPLTP`` + ``PPT`` + optional ``PPGEOP``."""
     if potential_vorticity is None:
@@ -525,7 +540,7 @@ def _diagnose_pv_tropopause(
         cor_flat = _flatten_surface_columns(cor_block)
 
         tgt_p = np.ascontiguousarray(pv_p_fn(pv_flat, ak, bk, ps_flat, cor_flat, pv_lvl), dtype=np.float64)
-        t_tr = np.asarray(col_ppt(t_flat, ak, bk, ps_flat, tgt_p), dtype=np.float64)
+        t_tr = np.asarray(col_ppt(t_flat, ak, bk, ps_flat, tgt_p, constants=constants), dtype=np.float64)
         p_b = tgt_p[:, 0].reshape(block_surf_shape)
         t_b = t_tr[:, 0].reshape(block_surf_shape)
         z_b = None
@@ -537,7 +552,7 @@ def _diagnose_pv_tropopause(
                 else _flatten_vertical_columns_typed(q_block, hybrid_dim, np.dtype(np.float64))
             )
             z_tr = np.asarray(
-                col_ppgeop(t_flat, ak, bk, ps_flat, orog_flat, tgt_p, q_flat, False),
+                col_ppgeop(t_flat, ak, bk, ps_flat, orog_flat, tgt_p, q_flat, False, constants=constants),
                 dtype=np.float64,
             )
             z_b = z_tr[:, 0].reshape(block_surf_shape)
@@ -567,6 +582,7 @@ def _diagnose_pv_tropopause(
         ),
     }
     if z_out is not None:
+        g_val = gravity_for_constants(constants)
         data_vars["geopotential"] = xr.DataArray(
             z_out,
             dims=surf_dims,
@@ -574,7 +590,7 @@ def _diagnose_pv_tropopause(
             attrs={"units": "m**2 s**-2", "long_name": "dynamical PV tropopause geopotential", "vertical_native_path": "PPLTP + PPGEOP"},
         )
         data_vars["height"] = xr.DataArray(
-            z_out / _RG,
+            z_out / g_val,
             dims=surf_dims,
             coords=surf_coords,
             attrs={"units": "m", "long_name": "dynamical PV tropopause geopotential height", "vertical_native_path": "PPLTP + PPGEOP"},
@@ -586,7 +602,13 @@ def _diagnose_pv_tropopause(
     attrs["tropopause_method"] = "pv"
     attrs["pv_threshold"] = float(pv_threshold)
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_tropopause method=pv threshold={pv_threshold:g}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(
+                f"fullpos diagnose_tropopause method=pv threshold={pv_threshold:g}",
+                constants,
+            ),
+        )
     return xr.Dataset(data_vars, attrs=attrs)
 
 
@@ -609,6 +631,7 @@ def diagnose_vertical_velocity(
     input_kind: str = "omega",
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
     """Interpolate pressure vertical velocity ``omega`` with OpenIFS CY49R1 ``PPVVEL`` and/or convert ``omega <-> w``.
 
@@ -620,6 +643,7 @@ def diagnose_vertical_velocity(
       ``w`` [m s-1] via hydrostatic ``-omega / (rho * g)`` on hybrid levels, pressure levels,
       or explicit ``pressure``.
     """
+    tc = coerce_constants(constants)
     _ensure_xr_helpers()
     if not isinstance(vertical_velocity, xr.DataArray):
         raise TypeError("vertical_velocity must be an xarray.DataArray")
@@ -712,6 +736,7 @@ def diagnose_vertical_velocity(
                 hybrid_coefficients=(ak, bk),
                 chunks=chunks,
                 keep_attrs=keep_attrs,
+                constants=tc,
             )
             q_pl = (
                 None
@@ -723,6 +748,7 @@ def diagnose_vertical_velocity(
                     hybrid_coefficients=(ak, bk),
                     chunks=chunks,
                     keep_attrs=keep_attrs,
+                    constants=tc,
                 )
             )
         else:
@@ -737,6 +763,7 @@ def diagnose_vertical_velocity(
             input_kind="omega",
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=tc,
         )
 
     # Branch B: direct in-place hydrostatic conversion omega <-> w
@@ -791,7 +818,7 @@ def diagnose_vertical_velocity(
         if coord_mode == "hybrid":
             assert ps is not None
             ps_block = _surface_block(ps, selection)
-            native = conv_fn(v_flat, t_flat, q_flat, None, ak, bk, _flatten_surface_columns(ps_block), to_w)
+            native = conv_fn(v_flat, t_flat, q_flat, None, ak, bk, _flatten_surface_columns(ps_block), to_w, constants=tc)
         else:
             p_arg = (
                 p_resolved
@@ -802,7 +829,7 @@ def diagnose_vertical_velocity(
                     np.dtype(np.float64),
                 )
             )
-            native = conv_fn(v_flat, t_flat, q_flat, p_arg, None, None, None, to_w)
+            native = conv_fn(v_flat, t_flat, q_flat, p_arg, None, None, None, to_w, constants=tc)
         unflat = _unflatten_vertical_columns_typed(
             native, v_block, vert_dim, vert_dim, vertical_velocity.sizes[vert_dim], out_dtype
         )
@@ -824,7 +851,13 @@ def diagnose_vertical_velocity(
     attrs["units"] = "m s**-1" if to_w else "Pa s**-1"
     attrs["long_name"] = "geometric vertical velocity" if to_w else "vertical velocity in pressure coordinates"
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_vertical_velocity convert={in_kind}_to_{out_kind}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(
+                f"fullpos diagnose_vertical_velocity convert={in_kind}_to_{out_kind}",
+                tc,
+            ),
+        )
     return xr.DataArray(out_vals, dims=vertical_velocity.dims, coords=coords, attrs=attrs, name="w" if to_w else "omega")
 
 
@@ -846,6 +879,7 @@ def diagnose_wet_bulb_potential_temperature(
     nbiter: int = 5,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
     """Diagnose wet-bulb potential temperature ``theta_w`` [K] via OpenIFS CY49R1 ``PPTHPW``.
 
@@ -853,6 +887,7 @@ def diagnose_wet_bulb_potential_temperature(
     hybrid model levels (zero 3-D pressure copy), pressure-level DataArrays (Pa or hPa),
     or explicit 1-D/N-D ``pressure``, with optional cloud liquid ``ql`` and cloud ice ``qi``.
     """
+    tc = coerce_constants(constants)
     _ensure_xr_helpers()
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
@@ -914,6 +949,7 @@ def diagnose_wet_bulb_potential_temperature(
                 qi_flat,
                 bool(lneige),
                 int(nbiter),
+                constants=tc,
             )
         else:
             p_arg = (
@@ -936,6 +972,7 @@ def diagnose_wet_bulb_potential_temperature(
                 qi_flat,
                 bool(lneige),
                 int(nbiter),
+                constants=tc,
             )
         unflat = _unflatten_vertical_columns_typed(
             native, t_block, vert_dim, vert_dim, temperature.sizes[vert_dim], out_dtype
@@ -959,7 +996,10 @@ def diagnose_wet_bulb_potential_temperature(
     attrs["long_name"] = "wet-bulb potential temperature"
     attrs["diagnostic"] = "wet_bulb_potential_temperature"
     if keep_attrs:
-        attrs = append_history(attrs, "fullpos diagnose_wet_bulb_potential_temperature")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants("fullpos diagnose_wet_bulb_potential_temperature", tc),
+        )
     return xr.DataArray(out_vals, dims=temperature.dims, coords=coords, attrs=attrs, name="theta_w")
 
 
@@ -1009,6 +1049,7 @@ def diagnose_cape_cin(
     rh_cls: xr.DataArray | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.Dataset:
     """Diagnose CAPE, CIN, LCL, LFC, and EL via OpenIFS CY49R1 ``FPCICA`` / ``FPCINCAPE``.
 
@@ -1019,6 +1060,7 @@ def diagnose_cape_cin(
     - ``"most_unstable_mixed_layer"`` / ``"muml"`` (``KCAPETYPE=6, ldmul=True``): most unstable mixed layer
     - ``"cls"`` (``KCAPETYPE=3``) / ``"most_unstable_cls"`` (``KCAPETYPE=5``): using screen-level ``t_cls, p_cls, rh_cls``
     """
+    tc = coerce_constants(constants)
     _ensure_xr_helpers()
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
@@ -1122,6 +1164,7 @@ def diagnose_cape_cin(
                 pc_flat,
                 rc_flat,
                 None,
+                constants=tc,
             )
         else:
             p_arg = (
@@ -1157,6 +1200,7 @@ def diagnose_cape_cin(
                 pc_flat,
                 rc_flat,
                 None,
+                constants=tc,
             )
 
         cape_b = np.asarray(res[0], dtype=out_dtype).reshape(block_surf_shape)
@@ -1220,7 +1264,10 @@ def diagnose_cape_cin(
     attrs["cape_type"] = resolved_type
     attrs["parcel"] = parcel
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_cape_cin cape_type={resolved_type}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(f"fullpos diagnose_cape_cin cape_type={resolved_type}", tc),
+        )
     return xr.Dataset(data_vars, attrs=attrs)
 
 
@@ -1248,6 +1295,7 @@ def diagnose_srh(
     storm_v: xr.DataArray | float | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.Dataset:
     """Diagnose Storm-Relative Helicity [m2 s-2] via OpenIFS CY49R1 ``FPSRH`` + ``FPSTRMM`` / Bunkers.
 
@@ -1257,6 +1305,7 @@ def diagnose_srh(
       lowest ``storm_motion_height=6000.0`` m AGL), ``"bunkers_right"``, ``"bunkers_left"``,
       or ``"explicit"`` (auto-selected when ``storm_u`` & ``storm_v`` are given).
     """
+    tc = coerce_constants(constants)
     _ensure_xr_helpers()
     if not isinstance(u, xr.DataArray) or not isinstance(v, xr.DataArray):
         raise TypeError("u and v must be xarray.DataArray objects")
@@ -1392,6 +1441,7 @@ def diagnose_srh(
                 float(storm_motion_height),
                 su_flat,
                 sv_flat,
+                constants=tc,
             )
         else:
             assert geopotential is not None
@@ -1415,6 +1465,7 @@ def diagnose_srh(
                 float(storm_motion_height),
                 su_flat,
                 sv_flat,
+                constants=tc,
             )
 
         srh_b = np.asarray(srh_r, dtype=out_dtype).reshape(block_surf_shape)
@@ -1456,7 +1507,13 @@ def diagnose_srh(
     attrs["srh_top_height_m"] = float(top_height)
     attrs["storm_motion"] = resolved_motion
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(
+                f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
+                tc,
+            ),
+        )
     return xr.Dataset(data_vars, attrs=attrs)
 
 
@@ -1480,6 +1537,7 @@ def cap_saturation_humidity(
     hybrid_coefficients=None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Cap specific humidity at saturation (OpenIFS CY49R1 ``FPSATURCAP``).
 
@@ -1487,6 +1545,7 @@ def cap_saturation_humidity(
     and ``xarray.DataArray`` inputs on explicit pressure levels or hybrid ``(ak, bk, ps)`` levels,
     preserving native ``float32`` / ``float64`` precision.
     """
+    tc = coerce_constants(constants)
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
         _ensure_xr_helpers()
         _validate_same_coords(temperature, specific_humidity)
@@ -1516,12 +1575,12 @@ def cap_saturation_humidity(
             q_flat = _flatten_vertical_columns_typed(q_b, vert_dim, out_dtype)
             if mode == "hybrid":
                 ps_b = _surface_block(ps, selection)
-                res = fn(t_flat, q_flat, ak, bk, _flatten_surface_columns(ps_b))
+                res = fn(t_flat, q_flat, ak, bk, _flatten_surface_columns(ps_b), constants=tc)
             elif mode == "pressure_1d":
-                res = fn(t_flat, q_flat, p_spec)
+                res = fn(t_flat, q_flat, p_spec, constants=tc)
             else:
                 p_b = p_spec.isel(selection) if selection else p_spec
-                res = fn(t_flat, q_flat, _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)))
+                res = fn(t_flat, q_flat, _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)), constants=tc)
             unflat = _unflatten_vertical_columns_typed(
                 res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
             )
@@ -1539,6 +1598,8 @@ def cap_saturation_humidity(
                 ] = unflat
         attrs = dict(specific_humidity.attrs) if keep_attrs else {}
         attrs["vertical_native_path"] = "FPSATURCAP"
+        if keep_attrs and tc is not None:
+            attrs = append_history(attrs, format_history_with_constants("fullpos cap_saturation_humidity", tc))
         return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name=specific_humidity.name, attrs=attrs)
 
     t_arr = np.asarray(temperature)
@@ -1554,7 +1615,7 @@ def cap_saturation_humidity(
     if pressure is not None:
         p_arr = np.asarray(pressure, dtype=np.float64)
         p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
-        res = _native_vertical_fn("cap_saturation_humidity")(t_2d, q_2d, p_in)
+        res = _native_vertical_fn("cap_saturation_humidity")(t_2d, q_2d, p_in, constants=tc)
     else:
         if hybrid_coefficients is None or surface_pressure is None:
             raise ValueError("cap_saturation_humidity requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
@@ -1566,6 +1627,7 @@ def cap_saturation_humidity(
             np.ascontiguousarray(ak, dtype=np.float64),
             np.ascontiguousarray(bk, dtype=np.float64),
             ps_1d,
+            constants=tc,
         )
     return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
 
@@ -1721,12 +1783,14 @@ def gpept(
     lneige: bool = True,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Diagnose equivalent potential temperature (OpenIFS CY49R1 ``GPEPT``).
 
     Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
     precomputed ``theta``, ``lneige`` mixed-phase toggle, and native ``f32``/``f64``.
     """
+    tc = coerce_constants(constants)
     if is_dataarray(temperature):
         _ensure_xr_helpers()
         if theta is not None and isinstance(theta, xr.DataArray):
@@ -1759,9 +1823,9 @@ def gpept(
             th_flat = None if th_b is None else _flatten_vertical_columns_typed(th_b, vert_dim, out_dtype)
             if mode == "hybrid":
                 ps_b = _surface_block(ps, selection)
-                res = fn(t_flat, ak, bk, _flatten_surface_columns(ps_b), theta=th_flat, lneige=bool(lneige))
+                res = fn(t_flat, ak, bk, _flatten_surface_columns(ps_b), theta=th_flat, lneige=bool(lneige), constants=tc)
             elif mode == "pressure_1d":
-                res = fn(t_flat, p_spec, theta=th_flat, lneige=bool(lneige))
+                res = fn(t_flat, p_spec, theta=th_flat, lneige=bool(lneige), constants=tc)
             else:
                 p_b = p_spec.isel(selection) if selection else p_spec
                 res = fn(
@@ -1769,6 +1833,7 @@ def gpept(
                     _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)),
                     theta=th_flat,
                     lneige=bool(lneige),
+                    constants=tc,
                 )
             unflat = _unflatten_vertical_columns_typed(
                 res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
@@ -1787,6 +1852,8 @@ def gpept(
                 ] = unflat
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs.update({"units": "K", "long_name": "equivalent potential temperature", "vertical_native_path": "GPEPT"})
+        if keep_attrs and tc is not None:
+            attrs = append_history(attrs, format_history_with_constants("fullpos gpept", tc))
         return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name="theta_e", attrs=attrs)
 
     t_arr = np.asarray(temperature)
@@ -1804,7 +1871,7 @@ def gpept(
     if pressure is not None:
         p_arr = np.asarray(pressure, dtype=np.float64)
         p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
-        res = _native_vertical_fn("gpept")(t_2d, p_in, theta=th_2d, lneige=bool(lneige))
+        res = _native_vertical_fn("gpept")(t_2d, p_in, theta=th_2d, lneige=bool(lneige), constants=tc)
     else:
         if hybrid_coefficients is None or surface_pressure is None:
             raise ValueError("gpept requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
@@ -1817,6 +1884,7 @@ def gpept(
             ps_1d,
             theta=th_2d,
             lneige=bool(lneige),
+            constants=tc,
         )
     return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
 
@@ -1832,12 +1900,14 @@ def gpiet(
     lneige: bool = True,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Diagnose isobaric equivalent temperature (OpenIFS CY49R1 ``GPIET``).
 
     Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
     moist ``cp``, ``lneige`` mixed-phase toggle, and native ``f32``/``f64``.
     """
+    tc = coerce_constants(constants)
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
         _ensure_xr_helpers()
         _validate_same_coords(temperature, specific_humidity)
@@ -1877,9 +1947,9 @@ def gpiet(
             cp_flat = None if cp_b is None else _flatten_vertical_columns_typed(cp_b, vert_dim, out_dtype)
             if mode == "hybrid":
                 ps_b = _surface_block(ps, selection)
-                res = fn(t_flat, q_flat, ak, bk, _flatten_surface_columns(ps_b), cp=cp_flat, lneige=bool(lneige))
+                res = fn(t_flat, q_flat, ak, bk, _flatten_surface_columns(ps_b), cp=cp_flat, lneige=bool(lneige), constants=tc)
             elif mode == "pressure_1d":
-                res = fn(t_flat, q_flat, p_spec, cp=cp_flat, lneige=bool(lneige))
+                res = fn(t_flat, q_flat, p_spec, cp=cp_flat, lneige=bool(lneige), constants=tc)
             else:
                 p_b = p_spec.isel(selection) if selection else p_spec
                 res = fn(
@@ -1888,6 +1958,7 @@ def gpiet(
                     _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)),
                     cp=cp_flat,
                     lneige=bool(lneige),
+                    constants=tc,
                 )
             unflat = _unflatten_vertical_columns_typed(
                 res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
@@ -1906,6 +1977,8 @@ def gpiet(
                 ] = unflat
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs.update({"units": "K", "long_name": "isobaric equivalent temperature", "vertical_native_path": "GPIET"})
+        if keep_attrs and tc is not None:
+            attrs = append_history(attrs, format_history_with_constants("fullpos gpiet", tc))
         return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name="t_ie", attrs=attrs)
 
     t_arr = np.asarray(temperature)
@@ -1927,7 +2000,7 @@ def gpiet(
     if pressure is not None:
         p_arr = np.asarray(pressure, dtype=np.float64)
         p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
-        res = _native_vertical_fn("gpiet")(t_2d, q_2d, p_in, cp=cp_2d, lneige=bool(lneige))
+        res = _native_vertical_fn("gpiet")(t_2d, q_2d, p_in, cp=cp_2d, lneige=bool(lneige), constants=tc)
     else:
         if hybrid_coefficients is None or surface_pressure is None:
             raise ValueError("gpiet requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
@@ -1941,6 +2014,7 @@ def gpiet(
             ps_1d,
             cp=cp_2d,
             lneige=bool(lneige),
+            constants=tc,
         )
     return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
 
@@ -1951,11 +2025,13 @@ def ctvtot(
     *,
     to_virtual: bool = True,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Convert temperature <-> virtual temperature (OpenIFS CY49R1 ``CTVTOT``).
 
     Preserves arbitrary N-D array/DataArray shapes and native ``float32`` / ``float64`` precision.
     """
+    tc = coerce_constants(constants)
     fn = _native_vertical_fn("ctvtot")
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
         _ensure_xr_helpers()
@@ -1967,9 +2043,11 @@ def ctvtot(
         )
         t_c = _ensure_c_typed(np.asarray(temperature.values), out_dtype)
         q_c = _ensure_c_typed(np.asarray(specific_humidity.values), out_dtype)
-        res = np.asarray(fn(t_c, q_c, bool(to_virtual)), dtype=out_dtype)
+        res = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs["vertical_native_path"] = "CTVTOT"
+        if keep_attrs and tc is not None:
+            attrs = append_history(attrs, format_history_with_constants("fullpos ctvtot", tc))
         name = "tv" if to_virtual else "t"
         return xr.DataArray(res, dims=temperature.dims, coords=temperature.coords, name=name, attrs=attrs)
 
@@ -1982,4 +2060,4 @@ def ctvtot(
     )
     t_c = _ensure_c_typed(t_arr, out_dtype)
     q_c = _ensure_c_typed(q_arr, out_dtype)
-    return np.asarray(fn(t_c, q_c, bool(to_virtual)), dtype=out_dtype)
+    return np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)

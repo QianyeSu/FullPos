@@ -1,0 +1,444 @@
+//! Validated runtime thermodynamic and physical constants for `fullpos-vertical`.
+//!
+//! Defaults bit-for-bit to ECMWF OpenIFS CY49R1 `YOMCST` constants while
+//! allowing callers to override any subset of scalar parameters cleanly.
+
+use fullpos_core::constants::{
+    RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RCS, RCW, RD, RESTT, RETV, RG, RGAMD, RGAMW, RKAPPA,
+    RLMLT, RLSTT, RLVTT, RTT, RV,
+};
+use fullpos_core::{FullposError, Result};
+
+/// Validated thermodynamic and gravitational constants for atmospheric vertical kernels.
+///
+/// Defaults bit-for-bit to ECMWF OpenIFS CY49R1 `YOMCST`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThermodynamicConstants {
+    /// Dry-air specific gas constant `R_d` [J kg-1 K-1] (`YOMCST::RD`).
+    pub rd: f64,
+    /// Water-vapor specific gas constant `R_v` [J kg-1 K-1] (`YOMCST::RV`).
+    pub rv: f64,
+    /// Virtual temperature moisture factor `R_v / R_d - 1` [1] (`YOMCST::RETV`).
+    pub retv: f64,
+    /// Gravitational acceleration `g` [m s-2] (`YOMCST::RG`).
+    pub g: f64,
+    /// Specific heat capacity of dry air at constant pressure `c_pd` [J kg-1 K-1] (`YOMCST::RCPD`).
+    pub cp_dry: f64,
+    /// Specific heat capacity of water vapor at constant pressure `c_pv` [J kg-1 K-1] (`YOMCST::RCPV`).
+    pub cp_vapor: f64,
+    /// Specific heat capacity of liquid water `c_w` [J kg-1 K-1] (`YOMCST::RCW`).
+    pub c_liquid: f64,
+    /// Latent heat of vaporization at `t_ref` [J kg-1] (`YOMCST::RLVTT`).
+    pub lv: f64,
+    /// Reference temperature `T_ref` [K] (`YOMCST::RTT = 273.16`).
+    pub t_ref: f64,
+}
+
+impl Default for ThermodynamicConstants {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            rd: RD,
+            rv: RV,
+            retv: RETV,
+            g: RG,
+            cp_dry: RCPD,
+            cp_vapor: RCPV,
+            c_liquid: RCW,
+            lv: RLVTT,
+            t_ref: RTT,
+        }
+    }
+}
+
+impl ThermodynamicConstants {
+    /// Construct a validated `ThermodynamicConstants` from optional field overrides.
+    ///
+    /// When `retv` is `None`, it is derived consistently as `rv / rd - 1.0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_overrides(
+        rd: Option<f64>,
+        rv: Option<f64>,
+        retv: Option<f64>,
+        g: Option<f64>,
+        cp_dry: Option<f64>,
+        cp_vapor: Option<f64>,
+        c_liquid: Option<f64>,
+        lv: Option<f64>,
+        t_ref: Option<f64>,
+    ) -> Result<Self> {
+        let rd_val = rd.unwrap_or(RD);
+        let rv_val = rv.unwrap_or(RV);
+        let retv_val = match retv {
+            Some(v) => v,
+            None => {
+                if !rd_val.is_finite() || rd_val <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ThermodynamicConstants.rd must be finite and positive, got {rd_val}"
+                    )));
+                }
+                if !rv_val.is_finite() || rv_val <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ThermodynamicConstants.rv must be finite and positive, got {rv_val}"
+                    )));
+                }
+                rv_val / rd_val - 1.0
+            }
+        };
+        let out = Self {
+            rd: rd_val,
+            rv: rv_val,
+            retv: retv_val,
+            g: g.unwrap_or(RG),
+            cp_dry: cp_dry.unwrap_or(RCPD),
+            cp_vapor: cp_vapor.unwrap_or(RCPV),
+            c_liquid: c_liquid.unwrap_or(RCW),
+            lv: lv.unwrap_or(RLVTT),
+            t_ref: t_ref.unwrap_or(RTT),
+        };
+        out.validate()?;
+        Ok(out)
+    }
+
+    /// Validate that every constant is finite and strictly positive.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("rd", self.rd),
+            ("rv", self.rv),
+            ("retv", self.retv),
+            ("g", self.g),
+            ("cp_dry", self.cp_dry),
+            ("cp_vapor", self.cp_vapor),
+            ("c_liquid", self.c_liquid),
+            ("lv", self.lv),
+            ("t_ref", self.t_ref),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "ThermodynamicConstants.{name} must be finite and positive, got {val}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return `true` when every field equals the OpenIFS CY49R1 `YOMCST` default bit-for-bit.
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        self.rd == RD
+            && self.rv == RV
+            && self.retv == RETV
+            && self.g == RG
+            && self.cp_dry == RCPD
+            && self.cp_vapor == RCPV
+            && self.c_liquid == RCW
+            && self.lv == RLVTT
+            && self.t_ref == RTT
+    }
+
+    /// Dry-air Poisson exponent `R_d / c_pd` [1].
+    #[inline]
+    pub fn rkappa(&self) -> f64 {
+        self.rd / self.cp_dry
+    }
+
+    /// Prepare internal precomputed custom-constant state after validation.
+    #[inline]
+    pub(crate) fn into_custom(self) -> Result<CustomThermo> {
+        self.validate()?;
+        Ok(CustomThermo::new(self))
+    }
+}
+
+/// Internal zero-overhead abstraction over compile-time `YOMCST` defaults vs runtime overrides.
+///
+/// Monomorphizing vertical kernels over `C: ThermoConstSource` ensures the `constants = None`
+/// / `ThermodynamicConstants::default()` path compiles to identical instructions with
+/// zero extra register pressure or branches.
+pub(crate) trait ThermoConstSource: Copy + Sync {
+    fn rd(self) -> f64;
+    fn rv(self) -> f64;
+    fn retv(self) -> f64;
+    fn g(self) -> f64;
+    fn cp_dry(self) -> f64;
+    fn cp_vapor(self) -> f64;
+    fn c_liquid(self) -> f64;
+    fn lv(self) -> f64;
+    fn t_ref(self) -> f64;
+
+    fn rkappa(self) -> f64;
+    fn r2es(self) -> f64;
+    fn ralpw(self) -> f64;
+    fn rbetw(self) -> f64;
+    fn rgamw(self) -> f64;
+    fn ralpd(self) -> f64;
+    fn rbetd(self) -> f64;
+    fn rgamd(self) -> f64;
+    fn retv_explicit(self) -> bool;
+
+    #[inline(always)]
+    fn r_moist(self, q: f64) -> f64 {
+        if self.retv_explicit() {
+            self.rd() * (1.0 + self.retv() * q)
+        } else {
+            self.rd() + (self.rv() - self.rd()) * q
+        }
+    }
+
+    #[inline(always)]
+    fn cp_moist(self, q: f64) -> f64 {
+        self.cp_dry() + (self.cp_vapor() - self.cp_dry()) * q
+    }
+
+    #[inline(always)]
+    fn gprcp_point(self, q: f64) -> (f64, f64, f64) {
+        let r = self.r_moist(q);
+        let cp = self.cp_moist(q);
+        (r, cp, r / cp)
+    }
+
+    #[inline(always)]
+    fn folh(self, t: f64, delta: f64) -> f64 {
+        let dt = t - self.t_ref();
+        self.lv()
+            + (self.cp_vapor() - self.c_liquid()) * dt
+            + delta * (RLMLT + (self.c_liquid() - RCS) * dt)
+    }
+
+    #[inline(always)]
+    fn ctv_retv_exact(self) -> f64 {
+        if self.retv_explicit() {
+            self.retv()
+        } else {
+            (self.rv() - self.rd()) / self.rd()
+        }
+    }
+
+    #[inline(always)]
+    fn ctv_to_virtual(self, t: f64, q: f64) -> f64 {
+        t * (1.0 + self.ctv_retv_exact() * q)
+    }
+
+    #[inline(always)]
+    fn ctv_to_dry(self, tv: f64, q: f64) -> f64 {
+        if self.retv_explicit() {
+            tv / (1.0 + self.retv() * q)
+        } else {
+            let zr = self.rd() + (self.rv() - self.rd()) * q;
+            self.rd() * tv / zr
+        }
+    }
+}
+
+/// Zero-sized compile-time OpenIFS CY49R1 `YOMCST` constant provider.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DefaultThermo;
+
+impl ThermoConstSource for DefaultThermo {
+    #[inline(always)]
+    fn rd(self) -> f64 {
+        RD
+    }
+    #[inline(always)]
+    fn rv(self) -> f64 {
+        RV
+    }
+    #[inline(always)]
+    fn retv(self) -> f64 {
+        RETV
+    }
+    #[inline(always)]
+    fn g(self) -> f64 {
+        RG
+    }
+    #[inline(always)]
+    fn cp_dry(self) -> f64 {
+        RCPD
+    }
+    #[inline(always)]
+    fn cp_vapor(self) -> f64 {
+        RCPV
+    }
+    #[inline(always)]
+    fn c_liquid(self) -> f64 {
+        RCW
+    }
+    #[inline(always)]
+    fn lv(self) -> f64 {
+        RLVTT
+    }
+    #[inline(always)]
+    fn t_ref(self) -> f64 {
+        RTT
+    }
+    #[inline(always)]
+    fn rkappa(self) -> f64 {
+        RKAPPA
+    }
+    #[inline(always)]
+    fn r2es(self) -> f64 {
+        611.21 * RD / RV
+    }
+    #[inline(always)]
+    fn ralpw(self) -> f64 {
+        RALPW
+    }
+    #[inline(always)]
+    fn rbetw(self) -> f64 {
+        RBETW
+    }
+    #[inline(always)]
+    fn rgamw(self) -> f64 {
+        RGAMW
+    }
+    #[inline(always)]
+    fn ralpd(self) -> f64 {
+        RALPD
+    }
+    #[inline(always)]
+    fn rbetd(self) -> f64 {
+        RBETD
+    }
+    #[inline(always)]
+    fn rgamd(self) -> f64 {
+        RGAMD
+    }
+    #[inline(always)]
+    fn retv_explicit(self) -> bool {
+        false
+    }
+}
+
+/// Precomputed runtime constant provider for non-default [`ThermodynamicConstants`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CustomThermo {
+    pub c: ThermodynamicConstants,
+    pub rkappa: f64,
+    pub r2es: f64,
+    pub ralpw: f64,
+    pub rbetw: f64,
+    pub rgamw: f64,
+    pub ralpd: f64,
+    pub rbetd: f64,
+    pub rgamd: f64,
+    pub retv_explicit: bool,
+}
+
+impl CustomThermo {
+    fn new(c: ThermodynamicConstants) -> Self {
+        let rkappa = c.rd / c.cp_dry;
+        let r2es = 611.21 * c.rd / c.rv;
+        let retv_explicit = c.retv != c.rv / c.rd - 1.0;
+
+        let (ralpw, rbetw, rgamw, ralpd, rbetd, rgamd) = if c.c_liquid == RCW
+            && c.cp_vapor == RCPV
+            && c.rv == RV
+            && c.lv == RLVTT
+            && c.t_ref == RTT
+        {
+            (RALPW, RBETW, RGAMW, RALPD, RBETD, RGAMD)
+        } else {
+            let rgamw = (c.c_liquid - c.cp_vapor) / c.rv;
+            let rbetw = c.lv / c.rv + rgamw * c.t_ref;
+            let ralpw = RESTT.ln() + rbetw / c.t_ref + rgamw * c.t_ref.ln();
+
+            let rgams = (RCS - c.cp_vapor) / c.rv;
+            let rbets = if c.lv == RLVTT {
+                RLSTT / c.rv + rgams * c.t_ref
+            } else {
+                (c.lv + RLMLT) / c.rv + rgams * c.t_ref
+            };
+            let ralps = RESTT.ln() + rbets / c.t_ref + rgams * c.t_ref.ln();
+
+            (ralpw, rbetw, rgamw, ralps - ralpw, rbets - rbetw, rgams - rgamw)
+        };
+
+        Self {
+            c,
+            rkappa,
+            r2es,
+            ralpw,
+            rbetw,
+            rgamw,
+            ralpd,
+            rbetd,
+            rgamd,
+            retv_explicit,
+        }
+    }
+}
+
+impl ThermoConstSource for CustomThermo {
+    #[inline(always)]
+    fn rd(self) -> f64 {
+        self.c.rd
+    }
+    #[inline(always)]
+    fn rv(self) -> f64 {
+        self.c.rv
+    }
+    #[inline(always)]
+    fn retv(self) -> f64 {
+        self.c.retv
+    }
+    #[inline(always)]
+    fn g(self) -> f64 {
+        self.c.g
+    }
+    #[inline(always)]
+    fn cp_dry(self) -> f64 {
+        self.c.cp_dry
+    }
+    #[inline(always)]
+    fn cp_vapor(self) -> f64 {
+        self.c.cp_vapor
+    }
+    #[inline(always)]
+    fn c_liquid(self) -> f64 {
+        self.c.c_liquid
+    }
+    #[inline(always)]
+    fn lv(self) -> f64 {
+        self.c.lv
+    }
+    #[inline(always)]
+    fn t_ref(self) -> f64 {
+        self.c.t_ref
+    }
+    #[inline(always)]
+    fn rkappa(self) -> f64 {
+        self.rkappa
+    }
+    #[inline(always)]
+    fn r2es(self) -> f64 {
+        self.r2es
+    }
+    #[inline(always)]
+    fn ralpw(self) -> f64 {
+        self.ralpw
+    }
+    #[inline(always)]
+    fn rbetw(self) -> f64 {
+        self.rbetw
+    }
+    #[inline(always)]
+    fn rgamw(self) -> f64 {
+        self.rgamw
+    }
+    #[inline(always)]
+    fn ralpd(self) -> f64 {
+        self.ralpd
+    }
+    #[inline(always)]
+    fn rbetd(self) -> f64 {
+        self.rbetd
+    }
+    #[inline(always)]
+    fn rgamd(self) -> f64 {
+        self.rgamd
+    }
+    #[inline(always)]
+    fn retv_explicit(self) -> bool {
+        self.retv_explicit
+    }
+}

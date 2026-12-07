@@ -11,21 +11,31 @@
 pub mod apache;
 pub mod column_integral;
 pub mod conservative_remap;
+pub mod constants;
 pub mod diagnostics;
 pub(crate) mod fast_math;
 pub mod hydrostatic;
 pub mod pp_chain;
 pub mod targets;
 
+pub use constants::ThermodynamicConstants;
+
 pub use apache::{
-    apache, apache_pressure_interpolate, apache_remap_927, apache_remap_927_strided,
-    fpps_terrain_ps_strided, lescale, Apache927Result, ApacheConfig, ApacheResult, ApacheTarget,
+    apache, apache_pressure_interpolate, apache_pressure_interpolate_with_constants,
+    apache_remap_927, apache_remap_927_strided, apache_remap_927_strided_with_constants,
+    apache_remap_927_with_constants, apache_with_constants, fpps_terrain_ps_strided,
+    fpps_terrain_ps_strided_with_constants, lescale, Apache927Result, ApacheConfig, ApacheResult,
+    ApacheTarget,
 };
 pub use column_integral::ZeroAllocFloat;
 pub use column_integral::{
-    column_integral, column_integral_strided, diagnose_column_energy,
-    diagnose_column_energy_strided, diagnose_ivt, diagnose_ivt_strided, diagnose_tcwv,
-    diagnose_tcwv_strided, BoundSpec, ColumnEnergyResult, ColumnIntegralConfig, VerticalCoord,
+    column_integral, column_integral_strided, column_integral_strided_with_constants,
+    column_integral_with_constants, diagnose_column_energy, diagnose_column_energy_strided,
+    diagnose_column_energy_strided_with_constants, diagnose_column_energy_with_constants,
+    diagnose_ivt, diagnose_ivt_strided, diagnose_ivt_strided_with_constants,
+    diagnose_ivt_with_constants, diagnose_tcwv, diagnose_tcwv_strided,
+    diagnose_tcwv_strided_with_constants, diagnose_tcwv_with_constants, BoundSpec,
+    ColumnEnergyResult, ColumnIntegralConfig, VerticalCoord,
 };
 pub use conservative_remap::{
     conservative_remap_hybrid_to_hybrid, conservative_remap_hybrid_to_hybrid_strided,
@@ -35,32 +45,55 @@ pub use conservative_remap::{
     ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy,
 };
 pub use diagnostics::{
-    cap_saturation_humidity, cap_saturation_humidity_hybrid, column_pressure_ppvvel,
-    convert_vertical_velocity, convert_vertical_velocity_hybrid, ctvtot, ctvtot_point,
-    diagnose_srh_geopotential, diagnose_srh_hybrid, diagnose_tropopause_hybrid,
-    diagnose_tropopause_pressure, fodlew, fodqs, foew, folh, foqs, fpcica, fpcica_hybrid,
-    fpcincape, fpsaturcap_point, fpsrh, fpstrmm, gpept, gpept_hybrid, gpept_point, gpiet,
-    gpiet_hybrid, gpiet_point, ln_foew_from_lnt, ppthpw, ppthpw_hybrid, ppthpw_point,
-    pressure_ppvvel, seapre, seapre_batch, seapre_hybrid, troplev, troplev_col, CapeCinResult,
+    cap_saturation_humidity, cap_saturation_humidity_hybrid,
+    cap_saturation_humidity_hybrid_with_constants, cap_saturation_humidity_with_constants,
+    column_pressure_ppvvel, convert_vertical_velocity, convert_vertical_velocity_hybrid,
+    convert_vertical_velocity_hybrid_with_constants, convert_vertical_velocity_with_constants,
+    ctvtot, ctvtot_point, ctvtot_point_with_constants, ctvtot_with_constants,
+    diagnose_srh_geopotential, diagnose_srh_geopotential_with_constants, diagnose_srh_hybrid,
+    diagnose_srh_hybrid_with_constants, diagnose_tropopause_hybrid,
+    diagnose_tropopause_hybrid_with_constants, diagnose_tropopause_pressure,
+    diagnose_tropopause_pressure_with_constants, fodlew, fodlew_with_constants, fodqs,
+    fodqs_with_constants, foew, foew_with_constants, folh, folh_with_constants, foqs,
+    foqs_with_constants, fpcica, fpcica_hybrid, fpcica_hybrid_with_constants,
+    fpcica_with_constants, fpcincape, fpcincape_with_constants, fpsaturcap_point,
+    fpsaturcap_point_with_constants, fpsrh, fpsrh_with_constants, fpstrmm, fpstrmm_with_constants,
+    gpept, gpept_hybrid, gpept_hybrid_with_constants, gpept_point, gpept_point_with_constants,
+    gpept_with_constants, gpiet, gpiet_hybrid, gpiet_hybrid_with_constants, gpiet_point,
+    gpiet_point_with_constants, gpiet_with_constants, ln_foew_from_lnt,
+    ln_foew_from_lnt_with_constants, ppthpw, ppthpw_hybrid, ppthpw_hybrid_with_constants,
+    ppthpw_point, ppthpw_point_with_constants, ppthpw_with_constants, pressure_ppvvel, seapre,
+    seapre_batch, seapre_hybrid, troplev, troplev_col, troplev_with_constants, CapeCinResult,
     CapeConfig, SrhResult, StormMotionMode, TropopauseResult,
 };
 pub use hydrostatic::{
-    diagnose_potential_vorticity, foealfa, gpgeo, gphpre, gphpre_with_laprxpk, gppvo,
-    gppvo_with_gradients, gprcp, gprcp_kappa, gprh, gprh_hybrid, gptet, saturation_vapor_pressure,
-    GeopotentialProfile, HalfFullPressures, MoistThermoProfile, PotentialVorticityDiagnostics,
+    diagnose_potential_vorticity, diagnose_potential_vorticity_with_constants, foealfa,
+    foealfa_with_constants, gpgeo, gphpre, gphpre_with_laprxpk, gppvo, gppvo_with_constants,
+    gppvo_with_gradients, gppvo_with_gradients_and_constants, gprcp, gprcp_kappa,
+    gprcp_kappa_with_constants, gprcp_with_constants, gprh, gprh_hybrid, gprh_hybrid_with_constants,
+    gprh_with_constants, gptet, gptet_with_constants, saturation_vapor_pressure,
+    saturation_vapor_pressure_with_constants, GeopotentialProfile, HalfFullPressures,
+    MoistThermoProfile, PotentialVorticityDiagnostics,
 };
 pub use pp_chain::{
-    column_pressure_pp2dint, column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt,
-    column_pressure_ppuv, ctstar_point, diagnose_msl, hybrid_pressure_ppq, hybrid_pressure_ppt,
-    hybrid_pressure_ppuv, isrchflt, pp2dint, ppflev, ppgeop, ppinit, ppintp, ppitpq, pppmer,
-    pppmer_batch, ppq, ppsta, ppsta_full, ppt, ppt_old, ppuv, pressure_pp2dint, pressure_ppgeop,
-    pressure_ppq, pressure_ppt, pressure_ppuv, PpInitState, PpLevelBrackets,
+    column_pressure_pp2dint, column_pressure_ppgeop, column_pressure_ppgeop_with_constants,
+    column_pressure_ppq, column_pressure_ppt, column_pressure_ppt_with_constants,
+    column_pressure_ppuv, ctstar_point, ctstar_point_with_constants, diagnose_msl,
+    diagnose_msl_with_constants, hybrid_pressure_ppq, hybrid_pressure_ppt,
+    hybrid_pressure_ppt_with_constants, hybrid_pressure_ppuv, isrchflt, pp2dint, ppflev, ppgeop,
+    ppinit, ppintp, ppitpq, pppmer, pppmer_batch, pppmer_batch_with_constants, ppq, ppsta,
+    ppsta_full, ppsta_full_with_constants, ppsta_with_constants, ppt, ppt_old, ppt_with_constants,
+    ppuv, pressure_pp2dint, pressure_ppgeop, pressure_ppgeop_with_constants, pressure_ppq,
+    pressure_ppt, pressure_ppt_with_constants, pressure_ppuv, PpInitState, PpLevelBrackets,
 };
 pub use targets::{
-    eta_pressures, fpps, fpps_raw, fpview, fpview_weights, height_above_orography_pressures,
-    height_above_sea_pressures, is_identity_hybrid_grid, model_level,
-    potential_vorticity_pressures, ppleta, pplteta, ppltp, ppltp_full, ppltw,
-    temperature_pressures, theta_pressures,
+    eta_pressures, fpps, fpps_raw, fpps_raw_with_constants, fpps_with_constants, fpview,
+    fpview_weights, height_above_orography_pressures,
+    height_above_orography_pressures_with_constants, height_above_sea_pressures,
+    height_above_sea_pressures_with_constants, is_identity_hybrid_grid, model_level,
+    potential_vorticity_pressures, ppleta, pplteta, pplteta_with_constants, ppltp, ppltp_full,
+    ppltw, ppltw_with_constants, temperature_pressures, temperature_pressures_with_constants,
+    theta_pressures, theta_pressures_with_constants,
 };
 
 pub mod ocean;
@@ -81,8 +114,12 @@ pub use sl3d::{
     Sl3dStencil,
 };
 pub use weather::{
-    diagnose_cloud_base_hybrid, diagnose_cloud_base_pressure, diagnose_freezing_level_hybrid,
-    diagnose_freezing_level_pressure, diagnose_precipitation_type_hybrid,
-    diagnose_precipitation_type_pressure, diagnose_wind_gust, CloudBaseResult,
-    FreezingCrossingMode, FreezingLevelResult, SubfreezingMode,
+    diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,
+    diagnose_cloud_base_pressure, diagnose_cloud_base_pressure_with_constants,
+    diagnose_freezing_level_hybrid, diagnose_freezing_level_hybrid_with_constants,
+    diagnose_freezing_level_pressure, diagnose_freezing_level_pressure_with_constants,
+    diagnose_precipitation_type_hybrid, diagnose_precipitation_type_hybrid_with_constants,
+    diagnose_precipitation_type_pressure, diagnose_precipitation_type_pressure_with_constants,
+    diagnose_wind_gust, diagnose_wind_gust_with_constants, CloudBaseResult, FreezingCrossingMode,
+    FreezingLevelResult, SubfreezingMode,
 };

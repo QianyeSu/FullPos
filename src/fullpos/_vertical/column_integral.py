@@ -10,6 +10,11 @@ import numpy as np
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+)
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -780,6 +785,7 @@ def _run_column_integral_da_values(
     keep_attrs: bool,
     extra_attrs: dict[str, Any] | None = None,
     history_entry: str,
+    constants=None,
 ) -> tuple[tuple[str, ...], np.ndarray, dict[str, Any]]:
     out_dtype = np.dtype(np.float32) if da.dtype == np.float32 else np.dtype(np.float64)
     out_dims = tuple(str(d) for d in da.dims if d != vertical_dim)
@@ -804,6 +810,7 @@ def _run_column_integral_da_values(
             p_bottom=pb_arg,
             divide_by_g=bool(divide_by_g),
             skipna=bool(skipna),
+            constants=constants,
         )
         unflat = _reshape_collapsed(native, outer_shape, inner_shape)
         if single_chunk:
@@ -844,6 +851,7 @@ def _run_column_integral_da(
     out_name: str | None = None,
     extra_attrs: dict[str, Any] | None = None,
     history_entry: str,
+    constants=None,
 ) -> xr.DataArray:
     _, _, out_coords = _build_collapsed_coords_and_dims(da, vertical_dim)
     out_dims, out_values, attrs = _run_column_integral_da_values(
@@ -864,6 +872,7 @@ def _run_column_integral_da(
         keep_attrs=keep_attrs,
         extra_attrs=extra_attrs,
         history_entry=history_entry,
+        constants=constants,
     )
     return xr_mod.DataArray(
         out_values,
@@ -902,6 +911,7 @@ def column_integral(
     variables=None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Compute pressure-weighted vertical column integral ``(1/g) * integral X dp``.
 
@@ -943,6 +953,7 @@ def column_integral(
     keep_attrs : bool, default True
         Preserve CF attributes, horizontal/CRS ``grid_mapping`` coordinates, and append history.
     """
+    tc = coerce_constants(constants)
     if is_xarray(values):
         xr_mod = import_xarray()
         is_ds = is_dataset(values)
@@ -1001,7 +1012,10 @@ def column_integral(
         )
         pt_da = _normalize_xr_surface_field(p_top, reference, vdim, "p_top", xr_mod)
         pb_da = _normalize_xr_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
-        hist = f"fullpos column_integral divide_by_g={bool(divide_by_g)} skipna={bool(skipna)}"
+        hist = format_history_with_constants(
+            f"fullpos column_integral divide_by_g={bool(divide_by_g)} skipna={bool(skipna)}",
+            tc,
+        )
 
         if not is_ds:
             extra = {}
@@ -1028,6 +1042,7 @@ def column_integral(
                 xr_mod=xr_mod,
                 extra_attrs=extra,
                 history_entry=hist,
+                constants=tc,
             )
 
         all_out_dims = list(dict.fromkeys(str(d) for name in selected for d in values[name].dims if d != vdim))
@@ -1086,6 +1101,7 @@ def column_integral(
                 keep_attrs=keep_attrs,
                 extra_attrs=extra,
                 history_entry=hist,
+                constants=tc,
             )
             data_vars[name] = xr_mod.Variable(out_dims, out_arr, var_attrs)
 
@@ -1118,6 +1134,7 @@ def column_integral(
         p_bottom=pb_arg,
         divide_by_g=bool(divide_by_g),
         skipna=bool(skipna),
+        constants=tc,
     )
     return _reshape_collapsed(out, outer_shape, inner_shape)
 
@@ -1136,8 +1153,10 @@ def diagnose_tcwv(
     vertical_dim: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Diagnose Total Column Water Vapor ``TCWV = (1/g) * integral q dp`` [``kg m-2``]."""
+    tc = coerce_constants(constants)
     if is_xarray(specific_humidity):
         xr_mod = import_xarray()
         ds_ctx = specific_humidity if is_dataset(specific_humidity) else None
@@ -1186,7 +1205,11 @@ def diagnose_tcwv(
                 "standard_name": "atmosphere_mass_content_of_water_vapor",
                 "long_name": "Total column water vapor",
             },
-            history_entry=f"fullpos diagnose_tcwv skipna={bool(skipna)}",
+            history_entry=format_history_with_constants(
+                f"fullpos diagnose_tcwv skipna={bool(skipna)}",
+                tc,
+            ),
+            constants=tc,
         )
 
     arr = np.asarray(specific_humidity)
@@ -1211,6 +1234,7 @@ def diagnose_tcwv(
         p_top=pt_arg,
         p_bottom=pb_arg,
         skipna=bool(skipna),
+        constants=tc,
     )
     return _reshape_collapsed(out, outer_shape, inner_shape)
 
@@ -1231,8 +1255,10 @@ def diagnose_ivt(
     vertical_dim: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Diagnose Integrated Vapor Transport ``(ivt_u, ivt_v, ivt)`` [``kg m-1 s-1``] in one fused pass."""
+    tc = coerce_constants(constants)
     if is_xarray(specific_humidity):
         xr_mod = import_xarray()
         ds_ctx = specific_humidity if is_dataset(specific_humidity) else None
@@ -1308,6 +1334,7 @@ def diagnose_ivt(
                 p_top=pt_arg,
                 p_bottom=pb_arg,
                 skipna=bool(skipna),
+                constants=tc,
             )
             ru_c = _reshape_collapsed(ru, outer_shape, inner_shape)
             rv_c = _reshape_collapsed(rv, outer_shape, inner_shape)
@@ -1323,7 +1350,7 @@ def diagnose_ivt(
 
         base_attrs = _clean_surface_attrs(q_da.attrs, keep_attrs=keep_attrs)
         base_attrs["vertical_backend"] = "FULLPOS"
-        hist = f"fullpos diagnose_ivt skipna={bool(skipna)}"
+        hist = format_history_with_constants(f"fullpos diagnose_ivt skipna={bool(skipna)}", tc)
 
         def _var_attrs(long_name: str, std_name: str | None = None) -> dict[str, Any]:
             a = dict(base_attrs)
@@ -1405,6 +1432,7 @@ def diagnose_ivt(
         p_top=pt_arg,
         p_bottom=pb_arg,
         skipna=bool(skipna),
+        constants=tc,
     )
     return (
         _reshape_collapsed(ru, outer_shape, inner_shape),
@@ -1433,6 +1461,7 @@ def diagnose_column_energy(
     vertical_dim: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Diagnose column-integrated Dry/Moist Static Energy and optional Kinetic Energy [``J m-2``].
 
@@ -1441,6 +1470,7 @@ def diagnose_column_energy(
     fly inside each cache-resident tile (``GPHPRE`` + ``GPGEO``) starting from
     ``orography_geopotential`` (default ``0.0``) with zero 3D ``Phi`` allocation.
     """
+    tc = coerce_constants(constants)
     if is_xarray(temperature):
         xr_mod = import_xarray()
         ds_ctx = temperature if is_dataset(temperature) else None
@@ -1560,6 +1590,7 @@ def diagnose_column_energy(
                 p_top=pt_arg,
                 p_bottom=pb_arg,
                 skipna=bool(skipna),
+                constants=tc,
             )
             rd_c = _reshape_collapsed(rd, outer_shape, inner_shape)
             rm_c = None if rm is None else _reshape_collapsed(rm, outer_shape, inner_shape)
@@ -1577,9 +1608,10 @@ def diagnose_column_energy(
 
         base_attrs = _clean_surface_attrs(t_da.attrs, keep_attrs=keep_attrs)
         base_attrs["vertical_backend"] = "FULLPOS"
-        hist = (
+        hist = format_history_with_constants(
             f"fullpos diagnose_column_energy hydrostatic_phi={phi_da is None} "
-            f"ke={u_da is not None} skipna={bool(skipna)}"
+            f"ke={u_da is not None} skipna={bool(skipna)}",
+            tc,
         )
 
         def _e_attrs(long_name: str) -> dict[str, Any]:
@@ -1686,6 +1718,7 @@ def diagnose_column_energy(
         p_top=pt_arg,
         p_bottom=pb_arg,
         skipna=bool(skipna),
+        constants=tc,
     )
     dse_c = _reshape_collapsed(rd, outer_shape, inner_shape)
     mse_c = None if rm is None else _reshape_collapsed(rm, outer_shape, inner_shape)

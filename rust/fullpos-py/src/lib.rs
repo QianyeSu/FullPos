@@ -10,6 +10,7 @@
 mod area;
 mod column_integral;
 mod conservative_fct;
+mod constants;
 mod cubed_sphere;
 mod frame;
 mod gridbox_stats;
@@ -93,6 +94,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     gridbox_stats::register(m)?;
     horizontal::register(m)?;
     column_integral::register(m)?;
+    constants::register(m)?;
     lam_ezone::register(m)?;
     nabla::register(m)?;
     ocean::register(m)?;

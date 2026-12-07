@@ -16,10 +16,11 @@
 //!   the fly inside each tile (`GPHPRE` + `GPGEO` using [`fast_ln_f64`]) when `geopotential`
 //!   is omitted.
 
-use fullpos_core::constants::{RCPD, RD, RG, RHYDR0, RLVTT, RV, TOPPRES};
+use fullpos_core::constants::{RHYDR0, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::{fast_ln_f64, fast_ln_f64x4};
 use crate::pp_chain::should_parallelize;
 use crate::targets::VERTICAL_TILE_COLS;
@@ -1104,9 +1105,9 @@ fn resolve_col_bounds(
 }
 
 #[inline(always)]
-fn finalize_scalar(acc: f64, divide_by_g: bool) -> f64 {
+fn finalize_scalar(acc: f64, divide_by_g: bool, rg: f64) -> f64 {
     if divide_by_g {
-        acc / RG
+        acc / rg
     } else {
         acc
     }
@@ -1215,6 +1216,7 @@ fn integrate_col_with_weights<T: ZeroAllocFloat>(
     w: &[f64],
     skipna: bool,
     divide_by_g: bool,
+    rg: f64,
 ) -> f64 {
     let nlev = col.len();
     let mut sum = 0.0_f64;
@@ -1242,7 +1244,7 @@ fn integrate_col_with_weights<T: ZeroAllocFloat>(
     if skipna && any_pos && !any_finite {
         return f64::NAN;
     }
-    finalize_scalar(sum, divide_by_g)
+    finalize_scalar(sum, divide_by_g, rg)
 }
 
 /// Core generic strided column integral `(1/g) * integral_{p_top}^{p_bottom} X dp`.
@@ -1257,6 +1259,73 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
     p_bottom: BoundSpec<'_>,
     config: ColumnIntegralConfig,
 ) -> Result<Vec<T>> {
+    column_integral_strided_impl(
+        values,
+        n_outer,
+        nlev,
+        n_inner,
+        coord,
+        p_top,
+        p_bottom,
+        config,
+        DefaultThermo,
+    )
+}
+
+/// Core generic strided column integral `(1/g) * integral_{p_top}^{p_bottom} X dp` with custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn column_integral_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
+    values: &[T],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    config: ColumnIntegralConfig,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    if constants.is_default() {
+        column_integral_strided_impl(
+            values,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            p_top,
+            p_bottom,
+            config,
+            DefaultThermo,
+        )
+    } else {
+        column_integral_strided_impl(
+            values,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            p_top,
+            p_bottom,
+            config,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, private_bounds)]
+fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
+    values: &[T],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    config: ColumnIntegralConfig,
+    thermo: C,
+) -> Result<Vec<T>> {
+    let rg = thermo.g();
     let ncol = validate_strided_dims(n_outer, nlev, n_inner, values.len(), "column_integral")?;
     validate_bound_pair(p_top, p_bottom, ncol)?;
     if ncol == 0 {
@@ -1305,7 +1374,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                 }
                                 sum = if any { s2 } else { f64::NAN };
                             }
-                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g));
+                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g, rg));
                         } else {
                             let col_top = if !hyb.reversed {
                                 ak[0] + bk[0] * ps_j
@@ -1343,7 +1412,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                             let res = if nan_hit || (skipna && !any && et < eb) {
                                 f64::NAN
                             } else {
-                                finalize_scalar(sum, divide_by_g)
+                                finalize_scalar(sum, divide_by_g, rg)
                             };
                             *dst = T::from_f64(res);
                         }
@@ -1414,7 +1483,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                         }
                         for lj in 0..tile_cols {
                             out_seg[lj] =
-                                T::from_f64(finalize_scalar(scratch.acc0[lj], divide_by_g));
+                                T::from_f64(finalize_scalar(scratch.acc0[lj], divide_by_g, rg));
                         }
                     } else {
                         for lj in 0..tile_cols {
@@ -1481,7 +1550,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                             {
                                 f64::NAN
                             } else {
-                                finalize_scalar(scratch.acc0[lj], divide_by_g)
+                                finalize_scalar(scratch.acc0[lj], divide_by_g, rg)
                             };
                             out_seg[lj] = T::from_f64(val);
                         }
@@ -1567,7 +1636,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                 }
                                 sum = if any { s2 } else { f64::NAN };
                             }
-                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g));
+                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g, rg));
                         }
                     };
                     if should_parallelize(ncol * nlev) {
@@ -1630,7 +1699,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                         }
                         for lj in 0..tile_cols {
                             out_seg[lj] =
-                                T::from_f64(finalize_scalar(scratch.acc0[lj], divide_by_g));
+                                T::from_f64(finalize_scalar(scratch.acc0[lj], divide_by_g, rg));
                         }
                     };
                 if should_parallelize(ncol * nlev) {
@@ -1676,6 +1745,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                 &scratch.nd.dp,
                                 skipna,
                                 divide_by_g,
+                                rg,
                             ));
                         }
                     };
@@ -1781,7 +1851,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                         {
                             f64::NAN
                         } else {
-                            finalize_scalar(scratch.acc0[lj], divide_by_g)
+                            finalize_scalar(scratch.acc0[lj], divide_by_g, rg)
                         };
                         out_seg[lj] = T::from_f64(val);
                     }
@@ -1866,7 +1936,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                 }
                                 sum = if any { s2 } else { f64::NAN };
                             }
-                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g));
+                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g, rg));
                         } else {
                             let mut w_buf = [0.0_f64; 0];
                             let _ = &mut w_buf;
@@ -1892,6 +1962,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                 &scratch.nd.dp,
                                 skipna,
                                 divide_by_g,
+                                rg,
                             ));
                         }
                     }
@@ -1992,7 +2063,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
                     let res = if nan_hit || (skipna && any_pos && !any) {
                         f64::NAN
                     } else {
-                        finalize_scalar(sum, divide_by_g)
+                        finalize_scalar(sum, divide_by_g, rg)
                     };
                     out_seg[lj] = T::from_f64(res);
                 }
@@ -2094,6 +2165,68 @@ pub fn diagnose_tcwv<T: ZeroAllocFloat, P: FullposFloat>(
     diagnose_tcwv_strided(q, ncol, nlev, 1, coord, p_top, p_bottom, skipna)
 }
 
+/// Convenience 2D `(ncol, nlev)` wrapper for [`column_integral_strided_with_constants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn column_integral_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    config: ColumnIntegralConfig,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    column_integral_strided_with_constants(
+        values, ncol, nlev, 1, coord, p_top, p_bottom, config, constants,
+    )
+}
+
+/// Fused Total Column Water Vapor `TCWV = (1/g) * integral q dp` [`kg m-2`] with custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn diagnose_tcwv_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
+    q: &[T],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    skipna: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    column_integral_strided_with_constants(
+        q,
+        n_outer,
+        nlev,
+        n_inner,
+        coord,
+        p_top,
+        p_bottom,
+        ColumnIntegralConfig {
+            divide_by_g: true,
+            skipna,
+        },
+        constants,
+    )
+}
+
+/// Convenience 2D `(ncol, nlev)` wrapper for [`diagnose_tcwv_strided_with_constants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn diagnose_tcwv_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
+    q: &[T],
+    ncol: usize,
+    nlev: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    skipna: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    diagnose_tcwv_strided_with_constants(q, ncol, nlev, 1, coord, p_top, p_bottom, skipna, constants)
+}
+
 /// Fused single-pass Integrated Vapor Transport `(ivt_u, ivt_v, ivt)` [`kg m-1 s-1`]
 /// in ONE pass over `(q, u, v)` with zero intermediate 3D `q*u` / `q*v` buffers.
 #[allow(clippy::too_many_arguments, private_bounds)]
@@ -2109,6 +2242,82 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
     p_bottom: BoundSpec<'_>,
     skipna: bool,
 ) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
+    diagnose_ivt_strided_impl(
+        q,
+        u,
+        v,
+        n_outer,
+        nlev,
+        n_inner,
+        coord,
+        p_top,
+        p_bottom,
+        skipna,
+        DefaultThermo,
+    )
+}
+
+/// Fused single-pass Integrated Vapor Transport with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn diagnose_ivt_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
+    q: &[T],
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    skipna: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
+    if constants.is_default() {
+        diagnose_ivt_strided_impl(
+            q,
+            u,
+            v,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            p_top,
+            p_bottom,
+            skipna,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_ivt_strided_impl(
+            q,
+            u,
+            v,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            p_top,
+            p_bottom,
+            skipna,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, private_bounds)]
+fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
+    q: &[T],
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    skipna: bool,
+    thermo: C,
+) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
+    let rg = thermo.g();
     let ncol = validate_strided_dims(n_outer, nlev, n_inner, q.len(), "diagnose_ivt (q)")?;
     if u.len() != q.len() {
         return Err(FullposError::DimensionMismatch {
@@ -2192,8 +2401,8 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                     sv = f64::NAN;
                                 }
                             }
-                            let iu = su / RG;
-                            let iv = sv / RG;
+                            let iu = su / rg;
+                            let iv = sv / rg;
                             cu[lj] = T::from_f64(iu);
                             cv[lj] = T::from_f64(iv);
                             cm[lj] = T::from_f64(iu.hypot(iv));
@@ -2245,8 +2454,8 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                 cv[lj] = nan;
                                 cm[lj] = nan;
                             } else {
-                                let iu = su / RG;
-                                let iv = sv / RG;
+                                let iu = su / rg;
+                                let iv = sv / rg;
                                 cu[lj] = T::from_f64(iu);
                                 cv[lj] = T::from_f64(iv);
                                 cm[lj] = T::from_f64(iu.hypot(iv));
@@ -2359,8 +2568,8 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
                         }
                     }
                     for lj in 0..tile_cols {
-                        let iu = scratch.acc0[lj] / RG;
-                        let iv = scratch.acc1[lj] / RG;
+                        let iu = scratch.acc0[lj] / rg;
+                        let iv = scratch.acc1[lj] / rg;
                         su_seg[lj] = T::from_f64(iu);
                         sv_seg[lj] = T::from_f64(iv);
                         sm_seg[lj] = T::from_f64(iu.hypot(iv));
@@ -2441,8 +2650,8 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
                             sv_seg[lj] = nan;
                             sm_seg[lj] = nan;
                         } else {
-                            let iu = scratch.acc0[lj] / RG;
-                            let iv = scratch.acc1[lj] / RG;
+                            let iu = scratch.acc0[lj] / rg;
+                            let iv = scratch.acc1[lj] / rg;
                             su_seg[lj] = T::from_f64(iu);
                             sv_seg[lj] = T::from_f64(iv);
                             sm_seg[lj] = T::from_f64(iu.hypot(iv));
@@ -2553,8 +2762,8 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                     sv = f64::NAN;
                                 }
                             }
-                            let iu = su / RG;
-                            let iv = sv / RG;
+                            let iu = su / rg;
+                            let iv = sv / rg;
                             cu[lj] = T::from_f64(iu);
                             cv[lj] = T::from_f64(iv);
                             cm[lj] = T::from_f64(iu.hypot(iv));
@@ -2659,8 +2868,8 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
                         }
                     }
                     for lj in 0..tile_cols {
-                        let iu = scratch.acc0[lj] / RG;
-                        let iv = scratch.acc1[lj] / RG;
+                        let iu = scratch.acc0[lj] / rg;
+                        let iv = scratch.acc1[lj] / rg;
                         su_seg[lj] = T::from_f64(iu);
                         sv_seg[lj] = T::from_f64(iv);
                         sm_seg[lj] = T::from_f64(iu.hypot(iv));
@@ -2758,8 +2967,8 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
                         sv_seg[lj] = nan;
                         sm_seg[lj] = nan;
                     } else {
-                        let iu = su / RG;
-                        let iv = sv / RG;
+                        let iu = su / rg;
+                        let iv = sv / rg;
                         su_seg[lj] = T::from_f64(iu);
                         sv_seg[lj] = T::from_f64(iv);
                         sm_seg[lj] = T::from_f64(iu.hypot(iv));
@@ -2913,8 +3122,8 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
                         sv_seg[lj] = nan;
                         sm_seg[lj] = nan;
                     } else {
-                        let iu = su / RG;
-                        let iv = sv / RG;
+                        let iu = su / rg;
+                        let iv = sv / rg;
                         su_seg[lj] = T::from_f64(iu);
                         sv_seg[lj] = T::from_f64(iv);
                         sm_seg[lj] = T::from_f64(iu.hypot(iv));
@@ -2954,6 +3163,25 @@ pub fn diagnose_ivt<T: ZeroAllocFloat, P: FullposFloat>(
     diagnose_ivt_strided(q, u, v, ncol, nlev, 1, coord, p_top, p_bottom, skipna)
 }
 
+/// Convenience 2D `(ncol, nlev)` wrapper for [`diagnose_ivt_strided_with_constants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn diagnose_ivt_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
+    q: &[T],
+    u: &[T],
+    v: &[T],
+    ncol: usize,
+    nlev: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    skipna: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
+    diagnose_ivt_strided_with_constants(
+        q, u, v, ncol, nlev, 1, coord, p_top, p_bottom, skipna, constants,
+    )
+}
+
 /// Fused single-pass Dry Static Energy (`DSE = c_p T + Phi`), Moist Static Energy
 /// (`MSE = c_p T + Phi + L_v q`), and optional Kinetic Energy (`0.5 * (u^2 + v^2)`)
 /// column integrals [`J m-2`] using OpenIFS `YOMCST` constants (`RCPD`, `RLVTT`, `RG`).
@@ -2976,6 +3204,96 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
     p_top: BoundSpec<'_>,
     p_bottom: BoundSpec<'_>,
     skipna: bool,
+) -> Result<ColumnEnergyResult<T>> {
+    diagnose_column_energy_strided_impl(
+        t,
+        q,
+        phi,
+        u,
+        v,
+        orog,
+        n_outer,
+        nlev,
+        n_inner,
+        coord,
+        p_top,
+        p_bottom,
+        skipna,
+        DefaultThermo,
+    )
+}
+
+/// Fused single-pass DSE/MSE/KE column integrals with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn diagnose_column_energy_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
+    t: &[T],
+    q: Option<&[T]>,
+    phi: Option<&[T]>,
+    u: Option<&[T]>,
+    v: Option<&[T]>,
+    orog: BoundSpec<'_>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    skipna: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<ColumnEnergyResult<T>> {
+    if constants.is_default() {
+        diagnose_column_energy_strided_impl(
+            t,
+            q,
+            phi,
+            u,
+            v,
+            orog,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            p_top,
+            p_bottom,
+            skipna,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_column_energy_strided_impl(
+            t,
+            q,
+            phi,
+            u,
+            v,
+            orog,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            p_top,
+            p_bottom,
+            skipna,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, private_bounds)]
+fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
+    t: &[T],
+    q: Option<&[T]>,
+    phi: Option<&[T]>,
+    u: Option<&[T]>,
+    v: Option<&[T]>,
+    orog: BoundSpec<'_>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    skipna: bool,
+    thermo: C,
 ) -> Result<ColumnEnergyResult<T>> {
     let ncol = validate_strided_dims(
         n_outer,
@@ -3097,7 +3415,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                 let mut s_ke = 0.0_f64;
                                 for k in 0..nlev {
                                     let w = da[k] + db[k] * ps_j;
-                                    let dse_k = RCPD * t_col[k].to_f64() + phi_col[k].to_f64();
+                                    let dse_k = thermo.cp_dry() * t_col[k].to_f64() + phi_col[k].to_f64();
                                     s_dse += dse_k * w;
                                     if let Some(qc) = q_col {
                                         s_q += qc[k].to_f64() * w;
@@ -3121,6 +3439,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                         v_col,
                                         |k| da[k] + db[k] * ps_j,
                                         skipna,
+                                        thermo,
                                     );
                                     cdse[lj] = T::from_f64(d);
                                     if let Some(ref mut ms) = cmse {
@@ -3130,12 +3449,12 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                         kes[lj] = T::from_f64(ke_v);
                                     }
                                 } else {
-                                    cdse[lj] = T::from_f64(s_dse / RG);
+                                    cdse[lj] = T::from_f64(s_dse / thermo.g());
                                     if let Some(ref mut ms) = cmse {
-                                        ms[lj] = T::from_f64((s_dse + RLVTT * s_q) / RG);
+                                        ms[lj] = T::from_f64((s_dse + thermo.lv() * s_q) / thermo.g());
                                     }
                                     if let Some(ref mut kes) = cke {
-                                        kes[lj] = T::from_f64(s_ke / RG);
+                                        kes[lj] = T::from_f64(s_ke / thermo.g());
                                     }
                                 }
                             } else {
@@ -3150,6 +3469,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                         layer_overlap(lo, hi, et, eb)
                                     },
                                     skipna,
+                                    thermo,
                                 );
                                 cdse[lj] = T::from_f64(d);
                                 if let Some(ref mut ms) = cmse {
@@ -3195,6 +3515,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                     &mut out_dse,
                     out_mse.as_deref_mut(),
                     out_ke.as_deref_mut(),
+                    thermo,
                 );
                 return Ok(ColumnEnergyResult {
                     dse: out_dse,
@@ -3311,14 +3632,14 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                     for m in 0..4 {
                                         let alph = 1.0 - (pt[m] / dp[m]) * lnpr[m];
                                         let r_moist = if qs.is_some() {
-                                            RD + (RV - RD) * qk[m]
+                                            thermo.r_moist(qk[m])
                                         } else {
-                                            RD
+                                            thermo.rd()
                                         };
                                         let rt = r_moist * tk[m];
                                         let phi_k = phi_bot[m] + alph * rt;
                                         phi_bot[m] += rt * lnpr[m];
-                                        s_dse[m] += (RCPD * tk[m] + phi_k) * dp[m];
+                                        s_dse[m] += (thermo.cp_dry() * tk[m] + phi_k) * dp[m];
                                         if qs.is_some() {
                                             s_q[m] += qk[m] * dp[m];
                                         }
@@ -3370,12 +3691,12 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                             None => 0.0,
                                         };
                                         let r_moist = if qs.is_some() {
-                                            RD + (RV - RD) * qkm
+                                            thermo.r_moist(qkm)
                                         } else {
-                                            RD
+                                            thermo.rd()
                                         };
                                         let phi_k = phi_bot[m] + alph * r_moist * tkm;
-                                        s_dse[m] += (RCPD * tkm + phi_k) * dp;
+                                        s_dse[m] += (thermo.cp_dry() * tkm + phi_k) * dp;
                                         if qs.is_some() {
                                             s_q[m] += qkm * dp;
                                         }
@@ -3417,14 +3738,14 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                         };
                                         for m in 0..4 {
                                             let r_moist = if qs.is_some() {
-                                                RD + (RV - RD) * qk[m]
+                                                thermo.r_moist(qk[m])
                                             } else {
-                                                RD
+                                                thermo.rd()
                                             };
                                             let rt = r_moist * tk[m];
                                             let phi_k = phi_bot[m] + alph * rt;
                                             phi_bot[m] += rt * lnpr;
-                                            s_dse[m] += (RCPD * tk[m] + phi_k) * dp;
+                                            s_dse[m] += (thermo.cp_dry() * tk[m] + phi_k) * dp;
                                             if qs.is_some() {
                                                 s_q[m] += qk[m] * dp;
                                             }
@@ -3455,13 +3776,13 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                         && (cmse.is_none() || s_q[m].is_finite())
                                         && (cke.is_none() || s_ke[m].is_finite());
                                     if finite_ok {
-                                        cdse[lj + m] = T::from_f64(s_dse[m] / RG);
+                                        cdse[lj + m] = T::from_f64(s_dse[m] / thermo.g());
                                         if let Some(ref mut ms) = cmse {
                                             ms[lj + m] =
-                                                T::from_f64((s_dse[m] + RLVTT * s_q[m]) / RG);
+                                                T::from_f64((s_dse[m] + thermo.lv() * s_q[m]) / thermo.g());
                                         }
                                         if let Some(ref mut kes) = cke {
-                                            kes[lj + m] = T::from_f64(s_ke[m] / RG);
+                                            kes[lj + m] = T::from_f64(s_ke[m] / thermo.g());
                                         }
                                     } else {
                                         eval_hybrid_hydrostatic_1d_scalar(
@@ -3482,6 +3803,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                             cdse,
                                             cmse.as_deref_mut(),
                                             cke.as_deref_mut(),
+                                            thermo,
                                         );
                                     }
                                 }
@@ -3508,6 +3830,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                                     cdse,
                                     cmse.as_deref_mut(),
                                     cke.as_deref_mut(),
+                                    thermo,
                                 );
                             }
                             lj += 4;
@@ -3533,6 +3856,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                             cdse,
                             cmse.as_deref_mut(),
                             cke.as_deref_mut(),
+                            thermo,
                         );
                         lj += 1;
                     }
@@ -3571,6 +3895,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                 &mut out_dse,
                 out_mse.as_deref_mut(),
                 out_ke.as_deref_mut(),
+                thermo,
             );
             Ok(ColumnEnergyResult {
                 dse: out_dse,
@@ -3629,6 +3954,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
                 &mut out_dse,
                 out_mse.as_deref_mut(),
                 out_ke.as_deref_mut(),
+                thermo,
             )?;
             Ok(ColumnEnergyResult {
                 dse: out_dse,
@@ -3639,7 +3965,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
     }
 }
 
-fn eval_explicit_col_skipna<T: ZeroAllocFloat>(
+fn eval_explicit_col_skipna<T: ZeroAllocFloat, C: ThermoConstSource>(
     t_col: &[T],
     phi_col: &[T],
     q_col: Option<&[T]>,
@@ -3647,6 +3973,7 @@ fn eval_explicit_col_skipna<T: ZeroAllocFloat>(
     v_col: Option<&[T]>,
     mut weight_fn: impl FnMut(usize) -> f64,
     skipna: bool,
+    thermo: C,
 ) -> (f64, f64, f64) {
     let nlev = t_col.len();
     let mut s_dse = 0.0_f64;
@@ -3674,7 +4001,7 @@ fn eval_explicit_col_skipna<T: ZeroAllocFloat>(
             let pk = phi_col[k].to_f64();
             let dse_ok = tk.is_finite() && pk.is_finite();
             if dse_ok {
-                s_dse += (RCPD * tk + pk) * w;
+                s_dse += (thermo.cp_dry() * tk + pk) * w;
                 any_dse = true;
             } else if !skipna {
                 nan_dse = true;
@@ -3682,7 +4009,7 @@ fn eval_explicit_col_skipna<T: ZeroAllocFloat>(
             if let Some(qc) = q_col {
                 let qk = qc[k].to_f64();
                 if dse_ok && qk.is_finite() {
-                    s_mse += (RCPD * tk + pk + RLVTT * qk) * w;
+                    s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
                     any_mse = true;
                 } else if !skipna {
                     nan_mse = true;
@@ -3704,17 +4031,17 @@ fn eval_explicit_col_skipna<T: ZeroAllocFloat>(
     let dse_v = if nan_dse || (skipna && any_w && !any_dse) {
         f64::NAN
     } else {
-        s_dse / RG
+        s_dse / thermo.g()
     };
     let mse_v = if nan_mse || (skipna && any_w && !any_mse) {
         f64::NAN
     } else {
-        s_mse / RG
+        s_mse / thermo.g()
     };
     let ke_v = if nan_ke || (skipna && any_w && !any_ke) {
         f64::NAN
     } else {
-        s_ke / RG
+        s_ke / thermo.g()
     };
     (dse_v, mse_v, ke_v)
 }
@@ -3722,7 +4049,7 @@ fn eval_explicit_col_skipna<T: ZeroAllocFloat>(
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat>(
+fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat, C: ThermoConstSource>(
     j: usize,
     lj: usize,
     t: &[T],
@@ -3740,6 +4067,7 @@ fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat>(
     cdse: &mut [T],
     mut cmse: Option<&mut [T]>,
     mut cke: Option<&mut [T]>,
+    thermo: C,
 ) {
     let ak = hyb.ak;
     let bk = hyb.bk;
@@ -3826,9 +4154,9 @@ fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat>(
         let tk = t_col[k].to_f64();
         let qk = q_col.map_or(0.0, |qc| qc[k].to_f64());
         let r_moist = if q_col.is_some() && (!skipna || qk.is_finite()) {
-            RD + (RV - RD) * qk
+            thermo.r_moist(qk)
         } else {
-            RD
+            thermo.rd()
         };
         let phi_k = if skipna && !tk.is_finite() {
             f64::NAN
@@ -3847,11 +4175,11 @@ fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat>(
         if w > 0.0 {
             *any_w = true;
             if tk.is_finite() && phi_k.is_finite() {
-                *s_dse += (RCPD * tk + phi_k) * w;
+                *s_dse += (thermo.cp_dry() * tk + phi_k) * w;
                 *any_dse = true;
                 if q_col.is_some() {
                     if qk.is_finite() {
-                        *s_mse += (RCPD * tk + phi_k + RLVTT * qk) * w;
+                        *s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
                         *any_mse = true;
                     } else if !skipna {
                         *nan_mse = true;
@@ -3913,14 +4241,14 @@ fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat>(
     let dse_out = if nan_dse || (skipna && any_w && !any_dse) {
         f64::NAN
     } else {
-        s_dse / RG
+        s_dse / thermo.g()
     };
     cdse[lj] = T::from_f64(dse_out);
     if let Some(ref mut ms) = cmse {
         let mse_out = if nan_mse || (skipna && any_w && !any_mse) {
             f64::NAN
         } else {
-            s_mse / RG
+            s_mse / thermo.g()
         };
         ms[lj] = T::from_f64(mse_out);
     }
@@ -3928,7 +4256,7 @@ fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat>(
         let ke_out = if nan_ke || (skipna && any_w && !any_ke) {
             f64::NAN
         } else {
-            s_ke / RG
+            s_ke / thermo.g()
         };
         kes[lj] = T::from_f64(ke_out);
     }
@@ -4027,7 +4355,7 @@ fn collect_energy_strided_tiles<'a, T>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat>(
+fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat, C: ThermoConstSource>(
     t: &[T],
     q: Option<&[T]>,
     phi: &[T],
@@ -4045,6 +4373,7 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat>(
     out_dse: &mut [T],
     out_mse: Option<&mut [T]>,
     out_ke: Option<&mut [T]>,
+    thermo: C,
 ) {
     let ncol = n_outer * n_inner;
     let tiles = collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner);
@@ -4072,7 +4401,7 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat>(
                     let pr = &phi[off..off + tile_cols];
                     for lj in 0..tile_cols {
                         let w = da_k + db_k * ps_row[lj];
-                        scratch.acc0[lj] += (RCPD * tr[lj].to_f64() + pr[lj].to_f64()) * w;
+                        scratch.acc0[lj] += (thermo.cp_dry() * tr[lj].to_f64() + pr[lj].to_f64()) * w;
                     }
                     if let Some(qs) = q {
                         let qr = &qs[off..off + tile_cols];
@@ -4109,12 +4438,12 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat>(
                             let tk = t[idx].to_f64();
                             let pk = phi[idx].to_f64();
                             if tk.is_finite() && pk.is_finite() {
-                                sdse += (RCPD * tk + pk) * w;
+                                sdse += (thermo.cp_dry() * tk + pk) * w;
                                 ad = true;
                                 if let Some(qs) = q {
                                     let qk = qs[idx].to_f64();
                                     if qk.is_finite() {
-                                        smse += (RCPD * tk + pk + RLVTT * qk) * w;
+                                        smse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
                                         am = true;
                                     }
                                 }
@@ -4128,21 +4457,21 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat>(
                                 }
                             }
                         }
-                        sd[lj] = T::from_f64(if ad { sdse / RG } else { f64::NAN });
+                        sd[lj] = T::from_f64(if ad { sdse / thermo.g() } else { f64::NAN });
                         if let Some(ref mut m_seg) = sm {
-                            m_seg[lj] = T::from_f64(if am { smse / RG } else { f64::NAN });
+                            m_seg[lj] = T::from_f64(if am { smse / thermo.g() } else { f64::NAN });
                         }
                         if let Some(ref mut k_seg) = sk {
-                            k_seg[lj] = T::from_f64(if ak_f { ske / RG } else { f64::NAN });
+                            k_seg[lj] = T::from_f64(if ak_f { ske / thermo.g() } else { f64::NAN });
                         }
                     } else {
-                        sd[lj] = T::from_f64(scratch.acc0[lj] / RG);
+                        sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
                         if let Some(ref mut m_seg) = sm {
                             m_seg[lj] =
-                                T::from_f64((scratch.acc0[lj] + RLVTT * scratch.acc1[lj]) / RG);
+                                T::from_f64((scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g());
                         }
                         if let Some(ref mut k_seg) = sk {
-                            k_seg[lj] = T::from_f64(scratch.acc2[lj] / RG);
+                            k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
                         }
                     }
                 }
@@ -4191,12 +4520,12 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat>(
                         let tk = t[idx].to_f64();
                         let pk = phi[idx].to_f64();
                         if tk.is_finite() && pk.is_finite() {
-                            sdse += (RCPD * tk + pk) * w;
+                            sdse += (thermo.cp_dry() * tk + pk) * w;
                             ad = true;
                             if let Some(qs) = q {
                                 let qk = qs[idx].to_f64();
                                 if qk.is_finite() {
-                                    smse += (RCPD * tk + pk + RLVTT * qk) * w;
+                                    smse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
                                     am = true;
                                 } else if !skipna {
                                     nm = true;
@@ -4221,20 +4550,20 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat>(
                 sd[lj] = T::from_f64(if nd || (skipna && any_w && !ad) {
                     f64::NAN
                 } else {
-                    sdse / RG
+                    sdse / thermo.g()
                 });
                 if let Some(ref mut m_seg) = sm {
                     m_seg[lj] = T::from_f64(if nm || (skipna && any_w && !am) {
                         f64::NAN
                     } else {
-                        smse / RG
+                        smse / thermo.g()
                     });
                 }
                 if let Some(ref mut k_seg) = sk {
                     k_seg[lj] = T::from_f64(if nk || (skipna && any_w && !ak_f) {
                         f64::NAN
                     } else {
-                        ske / RG
+                        ske / thermo.g()
                     });
                 }
             }
@@ -4253,7 +4582,7 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
+fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource>(
     t: &[T],
     q: Option<&[T]>,
     u: Option<&[T]>,
@@ -4271,6 +4600,7 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
     out_dse: &mut [T],
     out_mse: Option<&mut [T]>,
     out_ke: Option<&mut [T]>,
+    thermo: C,
 ) {
     let ncol = n_outer * n_inner;
     let tiles = collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner);
@@ -4345,9 +4675,9 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
                         let tk = tr[lj].to_f64();
                         let qk = qr.map_or(0.0, |r| r[lj].to_f64());
                         let r_moist = if qr.is_some() {
-                            RD + (RV - RD) * qk
+                            thermo.r_moist(qk)
                         } else {
-                            RD
+                            thermo.rd()
                         };
                         let rt = r_moist * tk;
                         let phi_k = scratch.phi_bot[lj] + alph * rt;
@@ -4358,7 +4688,7 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
                             dp
                         };
                         if w > 0.0 {
-                            scratch.acc0[lj] += (RCPD * tk + phi_k) * w;
+                            scratch.acc0[lj] += (thermo.cp_dry() * tk + phi_k) * w;
                             if qr.is_some() {
                                 scratch.acc1[lj] += qk * w;
                             }
@@ -4387,9 +4717,9 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
                         let tk = tr[lj].to_f64();
                         let qk = qr.map_or(0.0, |r| r[lj].to_f64());
                         let r_moist = if qr.is_some() {
-                            RD + (RV - RD) * qk
+                            thermo.r_moist(qk)
                         } else {
-                            RD
+                            thermo.rd()
                         };
                         let rt = r_moist * tk;
                         let phi_k = scratch.phi_bot[lj] + alph * rt;
@@ -4400,7 +4730,7 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
                             dp
                         };
                         if w > 0.0 {
-                            scratch.acc0[lj] += (RCPD * tk + phi_k) * w;
+                            scratch.acc0[lj] += (thermo.cp_dry() * tk + phi_k) * w;
                             if qr.is_some() {
                                 scratch.acc1[lj] += qk * w;
                             }
@@ -4455,9 +4785,9 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
                         let tk = t[idx].to_f64();
                         let qk = q.map_or(0.0, |qs| qs[idx].to_f64());
                         let r_moist = if q.is_some() && qk.is_finite() {
-                            RD + (RV - RD) * qk
+                            thermo.r_moist(qk)
                         } else {
-                            RD
+                            thermo.rd()
                         };
                         let phi_k = if tk.is_finite() {
                             let rt = r_moist * tk;
@@ -4475,12 +4805,12 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
                         if w > 0.0 {
                             any_w = true;
                             if tk.is_finite() && phi_k.is_finite() {
-                                sdse += (RCPD * tk + phi_k) * w;
+                                sdse += (thermo.cp_dry() * tk + phi_k) * w;
                                 ad = true;
                                 if let Some(qs) = q {
                                     let qv = qs[idx].to_f64();
                                     if qv.is_finite() {
-                                        smse += (RCPD * tk + phi_k + RLVTT * qv) * w;
+                                        smse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qv) * w;
                                         am = true;
                                     }
                                 }
@@ -4504,20 +4834,20 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
                             step_skip(k);
                         }
                     }
-                    sd[lj] = T::from_f64(if any_w && !ad { f64::NAN } else { sdse / RG });
+                    sd[lj] = T::from_f64(if any_w && !ad { f64::NAN } else { sdse / thermo.g() });
                     if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64(if any_w && !am { f64::NAN } else { smse / RG });
+                        m_seg[lj] = T::from_f64(if any_w && !am { f64::NAN } else { smse / thermo.g() });
                     }
                     if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = T::from_f64(if any_w && !ak_f { f64::NAN } else { ske / RG });
+                        k_seg[lj] = T::from_f64(if any_w && !ak_f { f64::NAN } else { ske / thermo.g() });
                     }
                 } else {
-                    sd[lj] = T::from_f64(scratch.acc0[lj] / RG);
+                    sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
                     if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64((scratch.acc0[lj] + RLVTT * scratch.acc1[lj]) / RG);
+                        m_seg[lj] = T::from_f64((scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g());
                     }
                     if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = T::from_f64(scratch.acc2[lj] / RG);
+                        k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
                     }
                 }
             }
@@ -4538,7 +4868,7 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat>(
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-fn eval_energy_1d_explicit_exact<T: ZeroAllocFloat>(
+fn eval_energy_1d_explicit_exact<T: ZeroAllocFloat, C: ThermoConstSource>(
     t: &[T],
     q: Option<&[T]>,
     phi: &[T],
@@ -4556,6 +4886,7 @@ fn eval_energy_1d_explicit_exact<T: ZeroAllocFloat>(
     sd: &mut [T],
     mut sm: Option<&mut [T]>,
     mut sk: Option<&mut [T]>,
+    thermo: C,
 ) {
     let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
     let (mut any_d, mut any_m, mut any_k) = (false, false, false);
@@ -4574,12 +4905,12 @@ fn eval_energy_1d_explicit_exact<T: ZeroAllocFloat>(
             let tk = t[idx].to_f64();
             let pk = phi[idx].to_f64();
             if tk.is_finite() && pk.is_finite() {
-                s_dse += (RCPD * tk + pk) * w;
+                s_dse += (thermo.cp_dry() * tk + pk) * w;
                 any_d = true;
                 if let Some(qs) = q {
                     let qk = qs[idx].to_f64();
                     if qk.is_finite() {
-                        s_mse += (RCPD * tk + pk + RLVTT * qk) * w;
+                        s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
                         any_m = true;
                     } else if !skipna {
                         nan_m = true;
@@ -4605,20 +4936,20 @@ fn eval_energy_1d_explicit_exact<T: ZeroAllocFloat>(
     sd[lj] = T::from_f64(if nan_d || (skipna && any_w && !any_d) {
         f64::NAN
     } else {
-        s_dse / RG
+        s_dse / thermo.g()
     });
     if let Some(ref mut ms) = sm {
         ms[lj] = T::from_f64(if nan_m || (skipna && any_w && !any_m) {
             f64::NAN
         } else {
-            s_mse / RG
+            s_mse / thermo.g()
         });
     }
     if let Some(ref mut ks) = sk {
         ks[lj] = T::from_f64(if nan_k || (skipna && any_w && !any_k) {
             f64::NAN
         } else {
-            s_ke / RG
+            s_ke / thermo.g()
         });
     }
 }
@@ -4626,7 +4957,7 @@ fn eval_energy_1d_explicit_exact<T: ZeroAllocFloat>(
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
-fn eval_energy_1d_hydro_exact<T: ZeroAllocFloat>(
+fn eval_energy_1d_hydro_exact<T: ZeroAllocFloat, C: ThermoConstSource>(
     t: &[T],
     q: Option<&[T]>,
     u: Option<&[T]>,
@@ -4645,6 +4976,7 @@ fn eval_energy_1d_hydro_exact<T: ZeroAllocFloat>(
     sd: &mut [T],
     mut sm: Option<&mut [T]>,
     mut sk: Option<&mut [T]>,
+    thermo: C,
 ) {
     let j = o * n_inner + col_start + lj;
     let orog_j = orog.get(j).unwrap_or(0.0);
@@ -4678,9 +5010,9 @@ fn eval_energy_1d_hydro_exact<T: ZeroAllocFloat>(
             f64::NAN
         } else {
             let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
-                RD + (RV - RD) * qk
+                thermo.r_moist(qk)
             } else {
-                RD
+                thermo.rd()
             };
             let rt = r_moist * tk;
             let pk = phi_bot + alph[k] * rt;
@@ -4691,11 +5023,11 @@ fn eval_energy_1d_hydro_exact<T: ZeroAllocFloat>(
         if w > 0.0 {
             any_w = true;
             if tk.is_finite() && phi_k.is_finite() {
-                s_dse += (RCPD * tk + phi_k) * w;
+                s_dse += (thermo.cp_dry() * tk + phi_k) * w;
                 any_d = true;
                 if q.is_some() {
                     if qk.is_finite() {
-                        s_mse += (RCPD * tk + phi_k + RLVTT * qk) * w;
+                        s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
                         any_m = true;
                     } else if !skipna {
                         nan_m = true;
@@ -4731,26 +5063,26 @@ fn eval_energy_1d_hydro_exact<T: ZeroAllocFloat>(
     sd[lj] = T::from_f64(if nan_d || (skipna && any_w && !any_d) {
         f64::NAN
     } else {
-        s_dse / RG
+        s_dse / thermo.g()
     });
     if let Some(ref mut ms) = sm {
         ms[lj] = T::from_f64(if nan_m || (skipna && any_w && !any_m) {
             f64::NAN
         } else {
-            s_mse / RG
+            s_mse / thermo.g()
         });
     }
     if let Some(ref mut ks) = sk {
         ks[lj] = T::from_f64(if nan_k || (skipna && any_w && !any_k) {
             f64::NAN
         } else {
-            s_ke / RG
+            s_ke / thermo.g()
         });
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
+fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
     t: &[T],
     q: Option<&[T]>,
     phi: Option<&[T]>,
@@ -4768,6 +5100,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
     out_dse: &mut [T],
     mut out_mse: Option<&mut [T]>,
     mut out_ke: Option<&mut [T]>,
+    thermo: C,
 ) {
     let ncol = n_outer * n_inner;
     if !weights.is_empty() && k_start == 0 && k_end == 0 && weights[0].is_nan() {
@@ -4802,7 +5135,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         let w = weights[k];
                         let tk = tc[k].to_f64();
                         let pk = pc[k].to_f64();
-                        s_dse += (RCPD * tk + pk) * w;
+                        s_dse += (thermo.cp_dry() * tk + pk) * w;
                         if let Some(qcol) = qc {
                             s_q += qcol[k].to_f64() * w;
                         }
@@ -4816,12 +5149,12 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         && (cmse.is_none() || s_q.is_finite())
                         && (cke.is_none() || s_ke.is_finite());
                     if ok {
-                        cdse[lj] = T::from_f64(s_dse / RG);
+                        cdse[lj] = T::from_f64(s_dse / thermo.g());
                         if let Some(ref mut ms) = cmse {
-                            ms[lj] = T::from_f64((s_dse + RLVTT * s_q) / RG);
+                            ms[lj] = T::from_f64((s_dse + thermo.lv() * s_q) / thermo.g());
                         }
                         if let Some(ref mut kes) = cke {
-                            kes[lj] = T::from_f64(s_ke / RG);
+                            kes[lj] = T::from_f64(s_ke / thermo.g());
                         }
                     } else {
                         eval_energy_1d_explicit_exact(
@@ -4842,6 +5175,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                             cdse,
                             cmse.as_deref_mut(),
                             cke.as_deref_mut(),
+                            thermo,
                         );
                     }
                 }
@@ -4867,7 +5201,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                     let tr = &t[off..off + tile_cols];
                     let pr = &phi_slice[off..off + tile_cols];
                     for lj in 0..tile_cols {
-                        scratch.acc0[lj] += (RCPD * tr[lj].to_f64() + pr[lj].to_f64()) * wk;
+                        scratch.acc0[lj] += (thermo.cp_dry() * tr[lj].to_f64() + pr[lj].to_f64()) * wk;
                     }
                     if let Some(qs) = q {
                         let qr = &qs[off..off + tile_cols];
@@ -4890,13 +5224,13 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         && (sm.is_none() || scratch.acc1[lj].is_finite())
                         && (sk.is_none() || scratch.acc2[lj].is_finite());
                     if ok {
-                        sd[lj] = T::from_f64(scratch.acc0[lj] / RG);
+                        sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
                         if let Some(ref mut m_seg) = sm {
                             m_seg[lj] =
-                                T::from_f64((scratch.acc0[lj] + RLVTT * scratch.acc1[lj]) / RG);
+                                T::from_f64((scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g());
                         }
                         if let Some(ref mut k_seg) = sk {
-                            k_seg[lj] = T::from_f64(scratch.acc2[lj] / RG);
+                            k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
                         }
                     } else {
                         eval_energy_1d_explicit_exact(
@@ -4917,6 +5251,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                             sd,
                             sm.as_deref_mut(),
                             sk.as_deref_mut(),
+                            thermo,
                         );
                     }
                 }
@@ -5019,14 +5354,14 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         if wk > 0.0 {
                             for m in 0..4 {
                                 let r_moist = if qs.is_some() {
-                                    RD + (RV - RD) * qk[m]
+                                    thermo.r_moist(qk[m])
                                 } else {
-                                    RD
+                                    thermo.rd()
                                 };
                                 let rt = r_moist * tk[m];
                                 let phi_k = phi_bot[m] + ak * rt;
                                 phi_bot[m] += rt * lk;
-                                s_dse[m] += (RCPD * tk[m] + phi_k) * wk;
+                                s_dse[m] += (thermo.cp_dry() * tk[m] + phi_k) * wk;
                                 if qs.is_some() {
                                     s_q[m] += qk[m] * wk;
                                 }
@@ -5051,9 +5386,9 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         } else {
                             for m in 0..4 {
                                 let r_moist = if qs.is_some() {
-                                    RD + (RV - RD) * qk[m]
+                                    thermo.r_moist(qk[m])
                                 } else {
-                                    RD
+                                    thermo.rd()
                                 };
                                 phi_bot[m] += r_moist * tk[m] * lk;
                             }
@@ -5074,12 +5409,12 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                             && (cmse.is_none() || s_q[m].is_finite())
                             && (cke.is_none() || s_ke[m].is_finite());
                         if ok {
-                            cdse[lj + m] = T::from_f64(s_dse[m] / RG);
+                            cdse[lj + m] = T::from_f64(s_dse[m] / thermo.g());
                             if let Some(ref mut ms) = cmse {
-                                ms[lj + m] = T::from_f64((s_dse[m] + RLVTT * s_q[m]) / RG);
+                                ms[lj + m] = T::from_f64((s_dse[m] + thermo.lv() * s_q[m]) / thermo.g());
                             }
                             if let Some(ref mut kes) = cke {
-                                kes[lj + m] = T::from_f64(s_ke[m] / RG);
+                                kes[lj + m] = T::from_f64(s_ke[m] / thermo.g());
                             }
                         } else {
                             eval_energy_1d_hydro_exact(
@@ -5101,6 +5436,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                                 cdse,
                                 cmse.as_deref_mut(),
                                 cke.as_deref_mut(),
+                                thermo,
                             );
                         }
                     }
@@ -5127,6 +5463,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         cdse,
                         cmse.as_deref_mut(),
                         cke.as_deref_mut(),
+                        thermo,
                     );
                 }
                 lj += 4;
@@ -5151,6 +5488,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                     cdse,
                     cmse.as_deref_mut(),
                     cke.as_deref_mut(),
+                    thermo,
                 );
                 lj += 1;
             }
@@ -5186,14 +5524,14 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         let tk = tr[lj].to_f64();
                         let qk = qr.map_or(0.0, |r| r[lj].to_f64());
                         let r_moist = if qr.is_some() {
-                            RD + (RV - RD) * qk
+                            thermo.r_moist(qk)
                         } else {
-                            RD
+                            thermo.rd()
                         };
                         let rt = r_moist * tk;
                         let phi_k = scratch.phi_bot[lj] + ak * rt;
                         scratch.phi_bot[lj] += rt * lk;
-                        scratch.acc0[lj] += (RCPD * tk + phi_k) * wk;
+                        scratch.acc0[lj] += (thermo.cp_dry() * tk + phi_k) * wk;
                         if qr.is_some() {
                             scratch.acc1[lj] += qk * wk;
                         }
@@ -5212,9 +5550,9 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         let tk = tr[lj].to_f64();
                         let qk = qr.map_or(0.0, |r| r[lj].to_f64());
                         let r_moist = if qr.is_some() {
-                            RD + (RV - RD) * qk
+                            thermo.r_moist(qk)
                         } else {
-                            RD
+                            thermo.rd()
                         };
                         scratch.phi_bot[lj] += r_moist * tk * lk;
                     }
@@ -5236,12 +5574,12 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                     && (sm.is_none() || scratch.acc1[lj].is_finite())
                     && (sk.is_none() || scratch.acc2[lj].is_finite());
                 if ok {
-                    sd[lj] = T::from_f64(scratch.acc0[lj] / RG);
+                    sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
                     if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64((scratch.acc0[lj] + RLVTT * scratch.acc1[lj]) / RG);
+                        m_seg[lj] = T::from_f64((scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g());
                     }
                     if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = T::from_f64(scratch.acc2[lj] / RG);
+                        k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
                     }
                 } else {
                     eval_energy_1d_hydro_exact(
@@ -5263,6 +5601,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
                         sd,
                         sm.as_deref_mut(),
                         sk.as_deref_mut(),
+                        thermo,
                     );
                 }
             }
@@ -5280,7 +5619,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat>(
+fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
     t: &[T],
     q: Option<&[T]>,
     phi: Option<&[T]>,
@@ -5302,6 +5641,7 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat>(
     out_dse: &mut [T],
     out_mse: Option<&mut [T]>,
     out_ke: Option<&mut [T]>,
+    thermo: C,
 ) -> Result<()> {
     if let Some(p1d) = p1d_opt {
         let fast_weights = if !has_bounds && ps.is_none() {
@@ -5312,7 +5652,7 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat>(
         if let Some((weights, (k_start, k_end))) = fast_weights {
             run_energy_1d_pressure_fast(
                 t, q, phi, u, v, orog, p1d, weights, k_start, k_end, skipna, n_outer, nlev,
-                n_inner, out_dse, out_mse, out_ke,
+                n_inner, out_dse, out_mse, out_ke, thermo,
             );
             return Ok(());
         }
@@ -5453,12 +5793,12 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat>(
                         let tk = t[idx].to_f64();
                         let pk = phi_slice[idx].to_f64();
                         if tk.is_finite() && pk.is_finite() {
-                            s_dse += (RCPD * tk + pk) * w;
+                            s_dse += (thermo.cp_dry() * tk + pk) * w;
                             any_d = true;
                             if let Some(qs) = q {
                                 let qk = qs[idx].to_f64();
                                 if qk.is_finite() {
-                                    s_mse += (RCPD * tk + pk + RLVTT * qk) * w;
+                                    s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
                                     any_m = true;
                                 } else if !skipna {
                                     nan_m = true;
@@ -5553,9 +5893,9 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat>(
                             let (lnpr, alph) =
                                 eval_gphpre_layer(lo, hydro_hi, is_top, has_zero_top);
                             let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
-                                RD + (RV - RD) * qk
+                                thermo.r_moist(qk)
                             } else {
-                                RD
+                                thermo.rd()
                             };
                             let rt = r_moist * tk;
                             let pk = *phi_bot + alph * rt;
@@ -5574,11 +5914,11 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat>(
                     if w > 0.0 {
                         *any_w = true;
                         if tk.is_finite() && phi_k.is_finite() {
-                            *s_dse += (RCPD * tk + phi_k) * w;
+                            *s_dse += (thermo.cp_dry() * tk + phi_k) * w;
                             *any_d = true;
                             if q.is_some() {
                                 if qk.is_finite() {
-                                    *s_mse += (RCPD * tk + phi_k + RLVTT * qk) * w;
+                                    *s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
                                     *any_m = true;
                                 } else if !skipna {
                                     *nan_m = true;
@@ -5641,20 +5981,20 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat>(
             sd[lj] = T::from_f64(if nan_d || (skipna && any_w && !any_d) {
                 f64::NAN
             } else {
-                s_dse / RG
+                s_dse / thermo.g()
             });
             if let Some(ref mut m_seg) = sm {
                 m_seg[lj] = T::from_f64(if nan_m || (skipna && any_w && !any_m) {
                     f64::NAN
                 } else {
-                    s_mse / RG
+                    s_mse / thermo.g()
                 });
             }
             if let Some(ref mut k_seg) = sk {
                 k_seg[lj] = T::from_f64(if nan_k || (skipna && any_w && !any_k) {
                     f64::NAN
                 } else {
-                    s_ke / RG
+                    s_ke / thermo.g()
                 });
             }
         }
@@ -5696,9 +6036,32 @@ pub fn diagnose_column_energy<T: ZeroAllocFloat, P: FullposFloat>(
     )
 }
 
+/// Convenience 2D `(ncol, nlev)` wrapper for [`diagnose_column_energy_strided_with_constants`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn diagnose_column_energy_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
+    t: &[T],
+    q: Option<&[T]>,
+    phi: Option<&[T]>,
+    u: Option<&[T]>,
+    v: Option<&[T]>,
+    orog: BoundSpec<'_>,
+    ncol: usize,
+    nlev: usize,
+    coord: VerticalCoord<'_, P>,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    skipna: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<ColumnEnergyResult<T>> {
+    diagnose_column_energy_strided_with_constants(
+        t, q, phi, u, v, orog, ncol, nlev, 1, coord, p_top, p_bottom, skipna, constants,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fullpos_core::constants::{RG, RLVTT};
     use crate::hydrostatic::{gpgeo, gphpre, gprcp};
 
     #[test]
