@@ -664,6 +664,24 @@ def test_zarr_regression_nodask_static_vec_vfn_resize_nonhoriz_and_mixed_empty(
     ref_vfn = ref_t.interp(level=new_levels)
     np.testing.assert_allclose(out_vfn_resize["t"].values, ref_vfn.values, rtol=1e-6, atol=1e-6)
 
+    # 4. Unconsolidated Zarr v3 source -> consolidated=True Zarr v2 output with no-Dask fallback
+    if zarr_major >= 3:
+        dst_v2_cons = tmp_path / "dst_v2_cons.zarr"
+        with monkeypatch.context() as mp:
+            mp.setattr(zarr_io, "_has_dask_array", lambda: False)
+            out_v2_cons = stream_regrid(
+                src_store,
+                regridder=rg,
+                batch_size=2,
+                vector_pairs=[("u", "v")],
+                output_store=dst_v2_cons,
+                zarr_format=2,
+                consolidated=True,
+            )
+        assert (dst_v2_cons / ".zmetadata").is_file()
+        np.testing.assert_array_equal(out_v2_cons["t"].values, ref_t.values)
+        np.testing.assert_array_equal(out_v2_cons["t2m"].values, ref_t2m.values)
+
 
 def test_icechunk_repository_end_to_end_optional(tmp_path: Path) -> None:
     icechunk = pytest.importorskip("icechunk")

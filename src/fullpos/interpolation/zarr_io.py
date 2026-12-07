@@ -958,15 +958,16 @@ def _initialize_zarr_store(
             chunks = meta["chunks"]
             attrs = _sanitize_zarr_attrs(meta.get("_fullpos_attrs", {}))
             attrs["_ARRAY_DIMENSIONS"] = list(dims)
-            if zarr_major >= 3 and eff_format == 3:
+            if zarr_major >= 3:
                 create_kw: dict[str, Any] = {
                     "shape": shape,
                     "chunks": chunks,
                     "dtype": dtype,
-                    "dimension_names": list(dims),
                     "attributes": attrs,
                     "overwrite": True,
                 }
+                if eff_format == 3:
+                    create_kw["dimension_names"] = list(dims)
                 for opt_key in ("compressors", "filters", "serializer", "shards", "fill_value", "codecs"):
                     if opt_key in meta:
                         create_kw[opt_key] = meta[opt_key]
@@ -1289,7 +1290,7 @@ def stream_regrid(
     src_obj, opened_from_store, _ = _resolve_input_source(
         source,
         source_group=eff_source_group,
-        consolidated=consolidated,
+        consolidated=None,
     )
     was_dataarray = is_dataarray(src_obj)
     da_var_name = (src_obj.name or "data") if was_dataarray else None
