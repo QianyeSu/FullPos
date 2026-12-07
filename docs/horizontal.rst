@@ -401,7 +401,7 @@ matrices:
    ds_scrip = rg_cons.to_scrip_weights()
 
 LAEA, Geostationary ``space_view``, and Cubed-Sphere Grids
-----------------------------------------------------------
+-----------------------------------------------------------
 
 * **Lambert Azimuthal Equal Area (``ProjectedGrid.laea`` / ``laea_grid``, GDT 3.140)**:
   supports both spherical and ellipsoidal (Snyder 1987 authalic latitude) forward/inverse

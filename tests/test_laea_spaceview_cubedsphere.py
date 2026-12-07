@@ -296,6 +296,36 @@ def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
     assert np.all(np.isnan(gx.values[~disk])) and np.all(np.isnan(gy.values[~disk]))
     assert np.isfinite(gx.values[17, 17])
 
+    # Physical East-wind rotation sign check vs finite-difference Jacobian at sat_lat=45 deg
+    u_unit = np.ones((32, 64), dtype=np.float64)
+    v_unit = np.zeros((32, 64), dtype=np.float64)
+    for sw in ("y", "x"):
+        sv45 = space_view_grid(
+            nx=21, ny=21, dx=0.005, dy=0.005, sat_lon=0.0, sat_lat=45.0, sweep_axis=sw
+        )
+        lats45, lons45, ca45, sa45, _ = sv45.latlon_and_rotation()
+        x0 = float(sv45.x_values()[15])
+        y0 = float(sv45.y_values()[10])
+        eps = 1.0e-6
+        la_px, lo_px = sv45.inverse(np.array([x0 + eps, x0 - eps]), np.array([y0, y0]))
+        la_py, lo_py = sv45.inverse(np.array([x0, x0]), np.array([y0 + eps, y0 - eps]))
+        cos_phi = float(np.cos(np.deg2rad(lats45[10, 15])))
+        dlo_dx = ((lo_px[0] - lo_px[1] + 180.0) % 360.0 - 180.0) * cos_phi / (2.0 * eps)
+        dla_dx = (la_px[0] - la_px[1]) / (2.0 * eps)
+        dlo_dy = ((lo_py[0] - lo_py[1] + 180.0) % 360.0 - 180.0) * cos_phi / (2.0 * eps)
+        dla_dy = (la_py[0] - la_py[1]) / (2.0 * eps)
+        cc = dlo_dx + dla_dy
+        ss = dla_dx - dlo_dy
+        norm = float(np.hypot(cc, ss))
+        assert ca45[10, 15] == pytest.approx(cc / norm, abs=1.0e-6)
+        assert sa45[10, 15] == pytest.approx(ss / norm, abs=1.0e-6)
+        assert sa45[10, 15] < -0.1
+        ug45, vg45 = regrid_vector(
+            u_unit, v_unit, source_grid="F16", target_grid=sv45, method="bilinear", rotate_to_grid=True
+        )
+        assert vg45[10, 15] == pytest.approx(-sa45[10, 15], abs=1.0e-4)
+        assert vg45[10, 15] > 0.1
+
 
 # ---------------------------------------------------------------------------
 # 3. Cubed-Sphere Grid (CubedSphereGrid - FV3 / GEOS / CAM-SE)
@@ -365,6 +395,16 @@ def test_cubed_sphere_interpolation_operators_shapes_and_weights(tmp_path: Path)
     assert out_cs8.shape == (6, 8, 8)
     integral_cs8 = float(np.sum(out_cs8 * cs8.cell_areas_sr()))
     assert abs(integral_cs8 - integral_src) / abs(integral_src) < 1.0e-13
+
+    # C12 <-> HEALPix H8 conservative conservation < 1e-13
+    out_h8 = conservative_interpolate(f_cs12, source_grid=cs12, target_grid="H8")
+    assert out_h8.shape == (768,)
+    integral_h8 = float(np.sum(out_h8 * grid_cell_areas("H8")))
+    assert abs(integral_h8 - integral_src) / abs(integral_src) < 1.0e-13
+    back_cs12 = conservative_interpolate(out_h8, source_grid="H8", target_grid=cs12)
+    assert back_cs12.shape == (6, 12, 12)
+    integral_back = float(np.sum(back_cs12 * areas_cs12))
+    assert abs(integral_back - integral_h8) / abs(integral_h8) < 1.0e-13
 
     # Constant field preserved exact across all paths
     ones = np.ones((6, 12, 12), dtype=np.float64)

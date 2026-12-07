@@ -773,7 +773,11 @@ fn poly_z_bounds(verts: &[[f64; 3]]) -> (f64, f64) {
         // The point on the great circle with extreme z lies in span(a, b) with tangent z == 0,
         // i.e. p_ext = +/- norm(z_hat - (z_hat . n_hat) n_hat) = +/- norm((-nx*nz, -ny*nz, 1 - nz^2)).
         let nz = n[2] / n_len;
-        let cand = norm3([-(n[0] / n_len) * nz, -(n[1] / n_len) * nz, 1.0 - nz * nz]);
+        let one_m_nz2 = 1.0 - nz * nz;
+        if one_m_nz2 <= 1.0e-15 {
+            continue;
+        }
+        let cand = norm3([-(n[0] / n_len) * nz, -(n[1] / n_len) * nz, one_m_nz2]);
         for sgn in [1.0_f64, -1.0_f64] {
             let p = [sgn * cand[0], sgn * cand[1], sgn * cand[2]];
             // Check if p lies on the shorter arc a -> b: (a x p) . n >= 0 and (p x b) . n >= 0
@@ -1261,8 +1265,8 @@ fn cubed_quad_to_lon_z_polys(
     x1: f64,
     y0: f64,
     y1: f64,
-) -> Vec<Vec<[f64; 2]>> {
-    const SUB: usize = 6;
+) -> (Vec<Vec<[f64; 2]>>, bool) {
+    const SUB: usize = 12;
     let touches_pole = (panel == 4 || panel == 5)
         && x0 <= 1.0e-9
         && x1 >= -1.0e-9
@@ -1275,6 +1279,10 @@ fn cubed_quad_to_lon_z_polys(
         for k in 0..4 {
             let a = q[k];
             let b = q[(k + 1) & 3];
+            // Skip meridian edges starting/ending directly at a pole (zero longitude span).
+            if (a[0] * a[0] + a[1] * a[1]) < 1.0e-24 || (b[0] * b[0] + b[1] * b[1]) < 1.0e-24 {
+                continue;
+            }
             let mut pts = Vec::with_capacity(SUB + 3);
             let mut lam_ref = 0.0_f64;
             let mut has_ref = false;
@@ -1285,6 +1293,9 @@ fn cubed_quad_to_lon_z_polys(
                     a[1] + f * (b[1] - a[1]),
                     a[2] + f * (b[2] - a[2]),
                 ]);
+                if p[0] * p[0] + p[1] * p[1] < 1.0e-24 {
+                    continue;
+                }
                 let mut lam = p[1].atan2(p[0]);
                 if !has_ref {
                     lam_ref = lam;
@@ -1294,15 +1305,17 @@ fn cubed_quad_to_lon_z_polys(
                 }
                 pts.push([lam, p[2]]);
             }
-            let lam_last = pts.last().unwrap()[0];
-            let lam_first = pts[0][0];
-            if (lam_last - lam_first).abs() > 1.0e-12 {
-                pts.push([lam_last, z_pole]);
-                pts.push([lam_first, z_pole]);
-                out.push(pts);
+            if pts.len() >= 2 {
+                let lam_last = pts.last().unwrap()[0];
+                let lam_first = pts[0][0];
+                if (lam_last - lam_first).abs() > 1.0e-12 {
+                    pts.push([lam_last, z_pole]);
+                    pts.push([lam_first, z_pole]);
+                    out.push(pts);
+                }
             }
         }
-        return out;
+        return (out, true);
     }
 
     let ctr = norm3([
@@ -1326,7 +1339,7 @@ fn cubed_quad_to_lon_z_polys(
             pts.push([lam, p[2]]);
         }
     }
-    vec![pts]
+    (vec![pts], false)
 }
 
 fn build_cubed_vs_healpix_triplets(
@@ -1398,7 +1411,7 @@ fn build_cubed_vs_healpix_triplets(
         let i = rem % n;
         let q = cubed_cell_quad(&edge_1d, p, j, i);
         let (z_min, z_max) = quad_z_bounds(q);
-        let polys =
+        let (polys, touches_pole) =
             cubed_quad_to_lon_z_polys(q, p, edge_1d[i], edge_1d[i + 1], edge_1d[j], edge_1d[j + 1]);
 
         let mut sx_min = f64::INFINITY;
@@ -1409,7 +1422,7 @@ fn build_cubed_vs_healpix_triplets(
                 sx_max = sx_max.max(pt[0]);
             }
         }
-        let full_lon = (sx_max - sx_min) > PI;
+        let full_lon = touches_pole || (sx_max - sx_min) > PI;
 
         let rt_start = ring_z_min.partition_point(|&zm| zm >= z_max);
         let mut local = Vec::with_capacity(8);
@@ -1500,8 +1513,10 @@ fn build_cubed_vs_cubed_triplets(
                 min_cos = min_cos.min(dot3(ctr, v));
             }
             let max_sin = (1.0 - min_cos * min_cos).max(0.0).sqrt();
-            // Face lies in |u|<=1, |v|<=1, so angular radius of face from w_src is <= atan(sqrt(2)) ~ 54.7 deg
-            if dot3(ctr, b.w) < -max_sin {
+            // Face lies in |u|<=1, |v|<=1, so angular radius of face from w_src is atan(sqrt(2)) ~ 54.74 deg
+            const COS_FACE_RAD: f64 = 0.577_350_269_189_625_8; // 1 / sqrt(3)
+            const SIN_FACE_RAD: f64 = 0.816_496_580_927_726; // sqrt(2 / 3)
+            if dot3(ctr, b.w) < COS_FACE_RAD * min_cos - SIN_FACE_RAD * max_sin - 1.0e-9 {
                 return None;
             }
             let mut x_min = f64::INFINITY;

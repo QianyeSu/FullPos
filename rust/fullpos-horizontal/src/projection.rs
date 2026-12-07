@@ -1028,25 +1028,25 @@ impl ProjectionSpec {
         let mut k_vec = vec![1.0_f64; total];
 
         if should_parallelize(total) {
-            let ph = h_vec.as_mut_ptr() as usize;
-            let pk = k_vec.as_mut_ptr() as usize;
             const CHUNK: usize = 4_096;
-            let nchunks = total.div_ceil(CHUNK);
-            (0..nchunks).into_par_iter().for_each(|ch| {
-                let start = ch * CHUNK;
-                let end = (start + CHUNK).min(total);
-                for idx in start..end {
-                    let iy = idx / nx;
-                    let ix = idx % nx;
-                    let (x, y) = prep.grid_xy(ix, iy);
-                    let (h, k) = prep.scale_factors_at_xy(x, y);
-                    // SAFETY: Chunks `[start..end)` are pairwise disjoint.
-                    unsafe {
-                        *(ph as *mut f64).add(idx) = h;
-                        *(pk as *mut f64).add(idx) = k;
+            h_vec
+                .par_chunks_mut(CHUNK)
+                .zip(k_vec.par_chunks_mut(CHUNK))
+                .enumerate()
+                .for_each(|(ch, (h_chunk, k_chunk))| {
+                    let base = ch * CHUNK;
+                    for (off, (h_slot, k_slot)) in
+                        h_chunk.iter_mut().zip(k_chunk.iter_mut()).enumerate()
+                    {
+                        let idx = base + off;
+                        let iy = idx / nx;
+                        let ix = idx % nx;
+                        let (x, y) = prep.grid_xy(ix, iy);
+                        let (h, k) = prep.scale_factors_at_xy(x, y);
+                        *h_slot = h;
+                        *k_slot = k;
                     }
-                }
-            });
+                });
         } else {
             for idx in 0..total {
                 let iy = idx / nx;
@@ -1142,22 +1142,18 @@ impl ProjectionSpec {
         let mut ys = vec![0.0_f64; n];
 
         if should_parallelize(n) {
-            let px = xs.as_mut_ptr() as usize;
-            let py = ys.as_mut_ptr() as usize;
             const CHUNK: usize = 4_096;
-            let nchunks = n.div_ceil(CHUNK);
-            (0..nchunks).into_par_iter().for_each(|ch| {
-                let start = ch * CHUNK;
-                let end = (start + CHUNK).min(n);
-                for i in start..end {
-                    let (x, y) = prep.forward_point(lats_deg[i], lons_deg[i]);
-                    // SAFETY: Chunks `[start..end)` are pairwise disjoint.
-                    unsafe {
-                        *(px as *mut f64).add(i) = x;
-                        *(py as *mut f64).add(i) = y;
+            xs.par_chunks_mut(CHUNK)
+                .zip(ys.par_chunks_mut(CHUNK))
+                .zip(lats_deg.par_chunks(CHUNK))
+                .zip(lons_deg.par_chunks(CHUNK))
+                .for_each(|(((x_chunk, y_chunk), lat_chunk), lon_chunk)| {
+                    for i in 0..x_chunk.len() {
+                        let (x, y) = prep.forward_point(lat_chunk[i], lon_chunk[i]);
+                        x_chunk[i] = x;
+                        y_chunk[i] = y;
                     }
-                }
-            });
+                });
         } else {
             for i in 0..n {
                 let (x, y) = prep.forward_point(lats_deg[i], lons_deg[i]);
@@ -1181,22 +1177,19 @@ impl ProjectionSpec {
         let mut lats = vec![0.0_f64; n];
         let mut lons = vec![0.0_f64; n];
         if should_parallelize(n) {
-            let plat = lats.as_mut_ptr() as usize;
-            let plon = lons.as_mut_ptr() as usize;
             const CHUNK: usize = 4_096;
-            let nchunks = n.div_ceil(CHUNK);
-            (0..nchunks).into_par_iter().for_each(|ch| {
-                let start = ch * CHUNK;
-                let end = (start + CHUNK).min(n);
-                for i in start..end {
-                    let (lat, lon, _, _, _) = prep.inverse_with_rotation(xs[i], ys[i]);
-                    // SAFETY: Chunks `[start..end)` are pairwise disjoint.
-                    unsafe {
-                        *(plat as *mut f64).add(i) = lat;
-                        *(plon as *mut f64).add(i) = lon;
+            lats.par_chunks_mut(CHUNK)
+                .zip(lons.par_chunks_mut(CHUNK))
+                .zip(xs.par_chunks(CHUNK))
+                .zip(ys.par_chunks(CHUNK))
+                .for_each(|(((lat_chunk, lon_chunk), x_chunk), y_chunk)| {
+                    for i in 0..lat_chunk.len() {
+                        let (lat, lon, _, _, _) =
+                            prep.inverse_with_rotation(x_chunk[i], y_chunk[i]);
+                        lat_chunk[i] = lat;
+                        lon_chunk[i] = lon;
                     }
-                }
-            });
+                });
         } else {
             for i in 0..n {
                 let (lat, lon, _, _, _) = prep.inverse_with_rotation(xs[i], ys[i]);
@@ -1787,7 +1780,7 @@ impl PreparedProjection {
                     let m01 = dot3(wy, e_lon);
                     let m10 = dot3(wx, e_lat);
                     let m11 = dot3(wy, e_lat);
-                    let (ca_val, sa_val) = polar_decomp_cos_sin(m00, m01, m10, m11);
+                    let (ca_val, sa_val) = polar_decomp_cos_sin(m00, m10, m01, m11);
                     let det_m = (m00 * m11 - m01 * m10).abs();
                     let mf_val = if sqrt_disc > 1.0e-12 && det_m > 1.0e-24 {
                         altitude / ((t / sqrt_disc) * det_m.sqrt())
