@@ -10,6 +10,7 @@ standalone Pure-Rust extension module ``fullpos._fullpos_rs``.
 from __future__ import annotations
 
 from ._fullpos_rs import (
+    Sl3dPlan,
     apache_pressure_interpolate,
     cap_saturation_humidity,
     cap_saturation_humidity_hybrid,
@@ -61,6 +62,10 @@ from ._fullpos_rs import (
     pressure_ppuv,
     pressure_ppvvel,
     seapre_level_search,
+    sl3d_interpolate_hybrid,
+    sl3d_interpolate_hybrid_many,
+    sl3d_interpolate_pressure,
+    sl3d_interpolate_pressure_many,
     temperature_pressures,
     theta_pressures,
     vertical_conservative_remap_hybrid,
@@ -70,6 +75,7 @@ from ._fullpos_rs import (
 )
 
 __all__ = [
+    "Sl3dPlan",
     "apache_pressure_interpolate",
     "cap_saturation_humidity",
     "cap_saturation_humidity_hybrid",
@@ -121,6 +127,10 @@ __all__ = [
     "pressure_ppuv",
     "pressure_ppvvel",
     "seapre_level_search",
+    "sl3d_interpolate_hybrid",
+    "sl3d_interpolate_hybrid_many",
+    "sl3d_interpolate_pressure",
+    "sl3d_interpolate_pressure_many",
     "temperature_pressures",
     "theta_pressures",
     "vertical_conservative_remap_hybrid",

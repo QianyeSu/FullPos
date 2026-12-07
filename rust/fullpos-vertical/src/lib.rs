@@ -60,6 +60,7 @@ pub use targets::{
 };
 
 pub mod ocean;
+pub mod sl3d;
 pub use ocean::{
     ocean_conservative_remap_depth, ocean_conservative_remap_depth_strided,
     ocean_potential_density, ocean_potential_density_point, ocean_potential_density_typed,
@@ -70,6 +71,11 @@ pub use ocean::{
 };
 
 pub mod weather;
+pub use sl3d::{
+    sl3d_interpolate_hybrid, sl3d_interpolate_hybrid_many, sl3d_interpolate_pressure,
+    sl3d_interpolate_pressure_many, Sl3dBounds, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan,
+    Sl3dStencil,
+};
 pub use weather::{
     diagnose_cloud_base_hybrid, diagnose_cloud_base_pressure, diagnose_freezing_level_hybrid,
     diagnose_freezing_level_pressure, diagnose_precipitation_type_hybrid,

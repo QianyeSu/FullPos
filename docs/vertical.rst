@@ -341,6 +341,56 @@ pressure allocations on hybrid ``(ak, bk, sp)`` grids and native strided
    )
    col_o3 = column_integral(ds["o3"], pressure=plev, p_top=10000.0, p_bottom=50000.0, skipna=True)
 
+3D Semi-Lagrangian Point & Trajectory Interpolation (``LAITLI`` / ``LAITRI`` / ``LAITRIQM3D`` / ``LAITVSPCQM`` / ``LAITRI_WENO``)
+---------------------------------------------------------------------------------------------------------------------------------------
+
+``interpolate_3d_points(...)`` and ``sample_trajectories(...)`` evaluate 3D
+and 4D atmospheric fields at arbitrary ``(lat, lon, level)`` departure points,
+aircraft flight tracks, radiosonde profiles, cyclone tracks, or Lagrangian
+parcel trajectories in native ``f32`` / ``f64`` with Rayon parallelism, zero
+per-point heap allocations, periodic longitude wrapping, and across-pole
+``SLEXTPOL`` virtual rows:
+
+* **``method="linear"``** (OpenIFS ``LAITLI``): 8-point trilinear.
+* **``method="cubic"``** (OpenIFS ``LAITRI``): 32-point compact SL tricubic.
+* **``method="cubic_qm"``** (OpenIFS ``LAITRIQM3D``, default): 32-point
+  tricubic with 8-point Bermejo–Staniforth 3D quasi-monotone limiter.
+* **``method="vspcqm"``** (OpenIFS ``LAITVSPCQM``): vertical cubic B-spline
+  (``SUVSPLIP`` / ``VSPLTRANS``) with monotone vertical clamping, horizontal
+  12-point cubic Lagrange, and 8-point 3D limiter.
+* **``method="weno"``** (OpenIFS ``LAITRI_WENO``): 56-point 3D WENO
+  (``NEDER=1``, ``alpha=2.0``) with ``KQM=2`` monotonicity safeguard.
+* **Coordinates & Dataset Sharing**: supports regular lat-lon (``LL*``) and
+  regular/reduced Gaussian (``F*`` / ``N*`` / ``O*``) grids, ascending or
+  descending pressure levels (linear-``p`` or ``log_p=True`` via
+  ``LASCAW_VINTW``), hybrid sigma-pressure levels ``(ak, bk, sp)``,
+  ``bounds="clamp" | "extrapolate" | "nan"``, and multi-variable
+  ``xarray.Dataset`` weight sharing via ``Sl3dPlan``.
+
+.. code-block:: python
+
+   from fullpos import interpolate_3d_points, sample_trajectories
+
+   pts = interpolate_3d_points(
+       ds,
+       lat=traj_lats,
+       lon=traj_lons,
+       level=traj_pressures,
+       hybrid_coefficients=(ak137, bk137),
+       surface_pressure=surface_ds["sp"],
+       method="cubic_qm",
+       log_p=True,
+   )
+
+   sampled = sample_trajectories(
+       ds_4d,
+       lats=parcels["lat"],
+       lons=parcels["lon"],
+       levels=parcels["pressure"],
+       method="vspcqm",
+       log_p=True,
+   )
+
 Validation Helpers
 ------------------
 

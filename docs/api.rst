@@ -88,6 +88,8 @@ Common imports:
        regrid_staggered_vector,
        vertical_conservative_remap,
        vertical_interpolate,
+       interpolate_3d_points,
+       sample_trajectories,
    )
 
 Use ``capabilities()`` to inspect the current native feature boundary from

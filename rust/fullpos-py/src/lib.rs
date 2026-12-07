@@ -18,6 +18,7 @@ mod nabla;
 mod ocean;
 mod ocean_cgrid;
 mod schmidt;
+mod sl3d;
 mod spectral;
 mod vector;
 mod vertical;
@@ -93,6 +94,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ocean::register(m)?;
     ocean_cgrid::register(m)?;
     schmidt::register(m)?;
+    sl3d::register(m)?;
     spectral::register(m)?;
     vector::register(m)?;
     vertical::register(m)?;
