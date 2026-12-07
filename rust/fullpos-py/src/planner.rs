@@ -6,8 +6,8 @@ use fullpos_core::planner::{
     adjust_batch_window_multiprocess as rs_adjust_batch_window_multiprocess,
     consolidate_chunks as rs_consolidate_chunks,
     multistage_rechunking_plan as rs_multistage_rechunking_plan,
-    plan_streaming_rechunk_with_env as rs_plan_streaming_rechunk_with_env,
-    plan_worker_pool_with_env as rs_plan_worker_pool_with_env,
+    plan_streaming_rechunk_with_vertical_env as rs_plan_streaming_rechunk_with_vertical_env,
+    plan_worker_pool_with_full_env as rs_plan_worker_pool_with_full_env,
     probe_allocation_parallelism as rs_probe_allocation_parallelism,
     probe_system_memory as rs_probe_system_memory,
     repack_contiguous_tiles as rs_repack_contiguous_tiles, RechunkStage, SystemMemoryInfo,
@@ -165,6 +165,8 @@ fn mem_info_from_dict(d: &Bound<'_, PyDict>) -> PyResult<(SystemMemoryInfo, Opti
     mem_info_override=None,
     num_workers=None,
     extra_private_bytes=0,
+    total_levels=None,
+    per_level_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_streaming_rechunk<'py>(
@@ -185,6 +187,8 @@ fn plan_streaming_rechunk<'py>(
     mem_info_override: Option<&Bound<'py, PyDict>>,
     num_workers: Option<usize>,
     extra_private_bytes: u64,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let parsed_override = mem_info_override.map(mem_info_from_dict).transpose()?;
     let (mem_override, alloc_cpus_override) = match parsed_override {
@@ -195,7 +199,7 @@ fn plan_streaming_rechunk<'py>(
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
     let plan = py
         .detach(|| {
-            rs_plan_streaming_rechunk_with_env(
+            rs_plan_streaming_rechunk_with_vertical_env(
                 &outer_shape,
                 horiz_src_elements,
                 &horiz_tgt_shape,
@@ -212,6 +216,8 @@ fn plan_streaming_rechunk<'py>(
                 mem_override.as_ref(),
                 num_workers,
                 extra_private_bytes,
+                total_levels,
+                per_level_bytes,
                 fullpos_workers_env.as_deref(),
                 rayon_threads_env.as_deref(),
                 alloc_cpus_override,
@@ -242,6 +248,7 @@ fn plan_streaming_rechunk<'py>(
     d.set_item("num_workers", plan.num_workers)?;
     d.set_item("rayon_threads_per_worker", plan.rayon_threads_per_worker)?;
     d.set_item("extra_private_bytes", plan.extra_private_bytes)?;
+    d.set_item("vertical_chunk_levels", plan.vertical_chunk_levels)?;
     d.set_item("oversubscribed", plan.oversubscribed)?;
     d.set_item("warnings", plan.warnings)?;
     Ok(d)
@@ -337,10 +344,11 @@ fn plan_worker_pool<'py>(
         Some((info, alloc_opt)) => (Some(info), alloc_opt),
         None => (None, Some(rs_probe_allocation_parallelism())),
     };
+    let fullpos_workers_env = std::env::var("FULLPOS_NUM_WORKERS").ok();
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
     let plan = py
         .detach(|| {
-            rs_plan_worker_pool_with_env(
+            rs_plan_worker_pool_with_full_env(
                 task_count,
                 per_worker_base_bytes,
                 extra_private_bytes,
@@ -352,6 +360,7 @@ fn plan_worker_pool<'py>(
                 per_level_bytes,
                 explicit_max_mem_bytes,
                 mem_override.as_ref(),
+                fullpos_workers_env.as_deref(),
                 rayon_threads_env.as_deref(),
                 alloc_cpus_override,
             )

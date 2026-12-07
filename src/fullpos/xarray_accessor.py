@@ -252,6 +252,37 @@ def _select_dataset_nabla_targets(
     return targets, use_skip
 
 
+def _resolve_stream_level_dim(
+    dims: list[Any],
+    sizes: Any,
+    *,
+    level_dim: str | None = None,
+    axis: int | None = None,
+    ak: Any = None,
+    pressure: Any = None,
+) -> str:
+    """Resolve the vertical dimension name for chunked streaming accessors."""
+    if level_dim is None:
+        if axis is not None:
+            level_dim = str(dims[axis])
+        else:
+            target_nlev = (len(ak) - 1) if ak is not None else (len(pressure) if pressure is not None else None)
+            for cand in ("hybrid", "level", "lev", "plev", "pressure", "z"):
+                if cand in sizes and (target_nlev is None or int(sizes[cand]) == target_nlev):
+                    level_dim = cand
+                    break
+            if level_dim is None and target_nlev is not None:
+                for d_name in dims:
+                    if int(sizes[d_name]) == target_nlev:
+                        level_dim = str(d_name)
+                        break
+            if level_dim is None:
+                level_dim = str(dims[-1])
+    if level_dim not in sizes:
+        raise ValueError(f"level_dim {level_dim!r} not found in dims {tuple(dims)}")
+    return level_dim
+
+
 class FullposDataArrayAccessor:
     """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
 
@@ -1210,6 +1241,69 @@ class FullposDataArrayAccessor:
             per_level_bytes=eff_level_bytes,
             max_mem=max_mem,
         )
+
+    def streaming_column_integral(
+        self,
+        *,
+        ak: Any = None,
+        bk: Any = None,
+        hybrid_coefficients: tuple[Any, Any] | None = None,
+        surface_pressure: Any = None,
+        pressure: Any = None,
+        level_dim: str | None = None,
+        axis: int | None = None,
+        chunk_levels: int = 16,
+        thermodynamic_constants: Any = None,
+    ) -> "xr.DataArray":
+        """Compute vertical column mass integral using bounded-memory level-chunk streaming."""
+        import numpy as np
+        import xarray as xr
+
+        if hybrid_coefficients is not None:
+            ak, bk = hybrid_coefficients
+        da = self._obj
+        dims = list(da.dims)
+        lev_dim = _resolve_stream_level_dim(
+            dims, da.sizes, level_dim=level_dim, axis=axis, ak=ak, pressure=pressure
+        )
+        non_lev_dims = [d for d in dims if d != lev_dim]
+        da_t = da.transpose(*non_lev_dims, lev_dim)
+        non_lev_shape = tuple(int(da_t.sizes[d]) for d in non_lev_dims)
+        nlev = int(da_t.sizes[lev_dim])
+        ncol = int(np.prod(non_lev_shape)) if non_lev_shape else 1
+
+        AccCls = _get_fn("._vertical.streaming", "StreamingColumnIntegralAccumulator")
+        if ak is not None and bk is not None:
+            if surface_pressure is None:
+                raise ValueError("surface_pressure is required for hybrid-coordinate streaming_column_integral")
+            ps_arr = np.ascontiguousarray(np.asarray(surface_pressure)).reshape(-1)
+            acc = AccCls.hybrid(
+                "generic",
+                ak,
+                bk,
+                ps_arr,
+                constants=thermodynamic_constants,
+                input_itemsize=int(da.dtype.itemsize),
+            )
+        elif pressure is not None:
+            acc = AccCls.full_pressure_1d(
+                "generic",
+                ncol,
+                pressure,
+                constants=thermodynamic_constants,
+                input_itemsize=int(da.dtype.itemsize),
+            )
+        else:
+            raise ValueError("Provide either (ak, bk, surface_pressure) or pressure")
+
+        step = max(1, int(chunk_levels))
+        for ks in range(0, nlev, step):
+            ke = min(nlev, ks + step)
+            chunk = np.ascontiguousarray(da_t.isel({lev_dim: slice(ks, ke)}).values).reshape(ncol, ke - ks)
+            acc.update(ks, ke, chunk)
+        out = np.asarray(acc.finalize()).reshape(non_lev_shape)
+        coords = {d: da.coords[d] for d in non_lev_dims if d in da.coords}
+        return xr.DataArray(out, dims=tuple(non_lev_dims), coords=coords, name=da.name, attrs=dict(da.attrs))
 
     def stream_regrid(
         self,
@@ -2493,6 +2587,105 @@ class FullposDatasetAccessor:
             per_level_bytes=eff_level_bytes,
             max_mem=max_mem,
         )
+
+    def streaming_budget(
+        self,
+        *,
+        ak: Any = None,
+        bk: Any = None,
+        hybrid_coefficients: tuple[Any, Any] | None = None,
+        surface_pressure: Any = None,
+        pressure: Any = None,
+        u_var: str = "u",
+        v_var: str = "v",
+        q_var: str = "q",
+        t_var: str = "t",
+        phi_var: str | None = None,
+        level_dim: str | None = None,
+        axis: int | None = None,
+        chunk_levels: int = 16,
+        du: Any = None,
+        dv: Any = None,
+        thermodynamic_constants: Any = None,
+    ) -> "xr.Dataset":
+        """Compute single-pass cache-tiled vertical budget moments (and closed-form flux corrections) via level-chunk streaming."""
+        import numpy as np
+        import xarray as xr
+
+        if hybrid_coefficients is not None:
+            ak, bk = hybrid_coefficients
+        ds = self._obj
+        u_da = ds[u_var]
+        dims = list(u_da.dims)
+        lev_dim = _resolve_stream_level_dim(
+            dims, u_da.sizes, level_dim=level_dim, axis=axis, ak=ak, pressure=pressure
+        )
+        non_lev_dims = [d for d in dims if d != lev_dim]
+        non_lev_shape = tuple(int(u_da.sizes[d]) for d in non_lev_dims)
+        nlev = int(u_da.sizes[lev_dim])
+        ncol = int(np.prod(non_lev_shape)) if non_lev_shape else 1
+
+        BudCls = _get_fn("._vertical.streaming", "StreamingBudgetAccumulator")
+        p_half_1d = None
+        if ak is not None and bk is not None:
+            if surface_pressure is None:
+                raise ValueError("surface_pressure is required for hybrid-coordinate streaming_budget")
+            ps_arr = np.ascontiguousarray(np.asarray(surface_pressure)).reshape(-1)
+            acc = BudCls.hybrid(ak, bk, ps_arr, constants=thermodynamic_constants)
+        elif pressure is not None:
+            p_arr = np.asarray(pressure, dtype=np.float64)
+            if p_arr.ndim == 1 and p_arr.size == nlev + 1:
+                p_half_1d = np.broadcast_to(p_arr[None, :], (ncol, nlev + 1))
+            elif p_arr.ndim == 1 and p_arr.size == nlev and nlev >= 2:
+                edges = np.empty(nlev + 1, dtype=np.float64)
+                edges[1:-1] = 0.5 * (p_arr[:-1] + p_arr[1:])
+                edges[0] = max(0.0, p_arr[0] - 0.5 * (p_arr[1] - p_arr[0]))
+                edges[-1] = p_arr[-1] + 0.5 * (p_arr[-1] - p_arr[-2])
+                p_half_1d = np.broadcast_to(edges[None, :], (ncol, nlev + 1))
+            else:
+                raise ValueError("pressure for streaming_budget must be 1D half-level (nlev+1) or full-level (nlev)")
+            acc = BudCls.pressure(ncol, nlev, constants=thermodynamic_constants)
+        else:
+            raise ValueError("Provide either (ak, bk, surface_pressure) or pressure")
+
+        u_t = ds[u_var].transpose(*non_lev_dims, lev_dim)
+        v_t = ds[v_var].transpose(*non_lev_dims, lev_dim)
+        q_t = ds[q_var].transpose(*non_lev_dims, lev_dim)
+        t_t = ds[t_var].transpose(*non_lev_dims, lev_dim)
+        phi_t = ds[phi_var].transpose(*non_lev_dims, lev_dim) if phi_var is not None and phi_var in ds else None
+
+        step = max(1, int(chunk_levels))
+        ke = nlev
+        while ke > 0:
+            ks = max(0, ke - step)
+            sl = {lev_dim: slice(ks, ke)}
+            u_c = np.ascontiguousarray(u_t.isel(sl).values).reshape(ncol, ke - ks)
+            v_c = np.ascontiguousarray(v_t.isel(sl).values).reshape(ncol, ke - ks)
+            q_c = np.ascontiguousarray(q_t.isel(sl).values).reshape(ncol, ke - ks)
+            t_c = np.ascontiguousarray(t_t.isel(sl).values).reshape(ncol, ke - ks)
+            phi_c = (
+                np.ascontiguousarray(phi_t.isel(sl).values).reshape(ncol, ke - ks)
+                if phi_t is not None
+                else None
+            )
+            ph_c = np.ascontiguousarray(p_half_1d[:, ks : ke + 1]) if p_half_1d is not None else None
+            acc.update(ks, ke, u_c, v_c, q_c, t_c, phi=phi_c, p_half=ph_c)
+            ke = ks
+
+        moments = acc.finalize()
+        if du is not None and dv is not None:
+            du_arr = np.ascontiguousarray(np.asarray(du), dtype=np.float64).reshape(-1)
+            dv_arr = np.ascontiguousarray(np.asarray(dv), dtype=np.float64).reshape(-1)
+            out_dict = _get_fn("._vertical.streaming", "finalize_budget")(moments, du_arr, dv_arr)
+        else:
+            out_dict = moments
+
+        coords = {d: ds.coords[d] for d in non_lev_dims if d in ds.coords}
+        data_vars = {
+            k: (tuple(non_lev_dims), np.asarray(v).reshape(non_lev_shape))
+            for k, v in out_dict.items()
+        }
+        return xr.Dataset(data_vars=data_vars, coords=coords)
 
     def stream_regrid(
         self,

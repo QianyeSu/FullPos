@@ -96,6 +96,7 @@ pub struct StreamingRechunkPlan {
     pub num_workers: usize,
     pub rayon_threads_per_worker: usize,
     pub extra_private_bytes: u64,
+    pub vertical_chunk_levels: Option<usize>,
     pub oversubscribed: bool,
     pub warnings: Vec<String>,
 }
@@ -1666,9 +1667,69 @@ pub fn plan_streaming_rechunk_with_env(
     rayon_threads_env: Option<&str>,
     alloc_cpus_override: Option<usize>,
 ) -> Result<StreamingRechunkPlan> {
+    plan_streaming_rechunk_with_vertical_env(
+        outer_shape,
+        horiz_src_elements,
+        horiz_tgt_shape,
+        itemsize,
+        num_concurrent_vars,
+        source_outer_chunks,
+        target_outer_chunks,
+        target_horiz_chunks,
+        explicit_batch_size,
+        explicit_max_mem_bytes,
+        zarr_v3_sharding_available,
+        has_vertical_fn,
+        dim0_inherited_batch,
+        mem_info_override,
+        num_workers,
+        extra_private_bytes,
+        None,
+        None,
+        fullpos_workers_env,
+        rayon_threads_env,
+        alloc_cpus_override,
+    )
+}
+
+/// Deterministic environment-injected multi-process streaming planner with vertical chunk co-sizing.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_streaming_rechunk_with_vertical_env(
+    outer_shape: &[u64],
+    horiz_src_elements: u64,
+    horiz_tgt_shape: &[u64],
+    itemsize: u64,
+    num_concurrent_vars: u64,
+    source_outer_chunks: Option<&[u64]>,
+    target_outer_chunks: Option<&[u64]>,
+    target_horiz_chunks: Option<&[u64]>,
+    explicit_batch_size: Option<u64>,
+    explicit_max_mem_bytes: Option<u128>,
+    zarr_v3_sharding_available: bool,
+    has_vertical_fn: bool,
+    dim0_inherited_batch: bool,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    fullpos_workers_env: Option<&str>,
+    rayon_threads_env: Option<&str>,
+    alloc_cpus_override: Option<usize>,
+) -> Result<StreamingRechunkPlan> {
     if itemsize == 0 {
         return Err(FullposError::InvalidArgument(
             "itemsize must be positive".to_string(),
+        ));
+    }
+    if total_levels == Some(0) {
+        return Err(FullposError::InvalidArgument(
+            "total_levels must be positive".to_string(),
+        ));
+    }
+    if per_level_bytes == Some(0) {
+        return Err(FullposError::InvalidArgument(
+            "per_level_bytes must be positive".to_string(),
         ));
     }
     let eff_workers = resolve_num_workers_from_env(num_workers, fullpos_workers_env)?;
@@ -1762,6 +1823,19 @@ pub fn plan_streaming_rechunk_with_env(
 
     let pareto_budget = pareto_knee_cap(rayon_threads_per_worker, budget_bytes);
     let max_planes_budget = (budget_bytes / per_plane_bytes).max(1);
+    let eff_total = match explicit_max_mem_bytes {
+        Some(b) => (mem.total_bytes as u128).min(b.max(1)),
+        None => mem.total_bytes as u128,
+    };
+    let is_low_ram = eff_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
+    let vertical_chunk_levels = total_levels.map(|n_lev| {
+        let unit = per_level_bytes
+            .map(|b| b as u128)
+            .unwrap_or(per_plane_bytes)
+            .max(1);
+        let max_cap = if is_low_ram { n_lev.min(4) } else { n_lev }.max(1);
+        ((budget_bytes / unit) as usize).clamp(1, max_cap)
+    });
 
     let clamped_tgt_horiz: Vec<u64> = match target_horiz_chunks {
         Some(th) => th
@@ -1836,6 +1910,7 @@ pub fn plan_streaming_rechunk_with_env(
             num_workers: eff_workers,
             rayon_threads_per_worker,
             extra_private_bytes,
+            vertical_chunk_levels,
             oversubscribed,
             warnings,
         });
@@ -1936,6 +2011,7 @@ pub fn plan_streaming_rechunk_with_env(
             num_workers: eff_workers,
             rayon_threads_per_worker,
             extra_private_bytes,
+            vertical_chunk_levels,
             oversubscribed,
             warnings,
         });
@@ -1980,6 +2056,7 @@ pub fn plan_streaming_rechunk_with_env(
             num_workers: eff_workers,
             rayon_threads_per_worker,
             extra_private_bytes,
+            vertical_chunk_levels,
             oversubscribed,
             warnings,
         });
@@ -2069,6 +2146,7 @@ pub fn plan_streaming_rechunk_with_env(
         num_workers: eff_workers,
         rayon_threads_per_worker,
         extra_private_bytes,
+        vertical_chunk_levels,
         oversubscribed,
         warnings,
     })
@@ -2320,13 +2398,14 @@ pub fn plan_worker_pool(
     explicit_max_mem_bytes: Option<u128>,
     mem_info_override: Option<&SystemMemoryInfo>,
 ) -> Result<WorkerPoolPlan> {
+    let fullpos_workers_env = std::env::var("FULLPOS_NUM_WORKERS").ok();
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
     let alloc_cpus_override = if mem_info_override.is_none() {
         Some(probe_allocation_parallelism())
     } else {
         None
     };
-    plan_worker_pool_with_env(
+    plan_worker_pool_with_full_env(
         task_count,
         per_worker_base_bytes,
         extra_private_bytes,
@@ -2338,6 +2417,7 @@ pub fn plan_worker_pool(
         per_level_bytes,
         explicit_max_mem_bytes,
         mem_info_override,
+        fullpos_workers_env.as_deref(),
         rayon_threads_env.as_deref(),
         alloc_cpus_override,
     )
@@ -2357,6 +2437,42 @@ pub fn plan_worker_pool_with_env(
     per_level_bytes: Option<u64>,
     explicit_max_mem_bytes: Option<u128>,
     mem_info_override: Option<&SystemMemoryInfo>,
+    rayon_threads_env: Option<&str>,
+    alloc_cpus_override: Option<usize>,
+) -> Result<WorkerPoolPlan> {
+    plan_worker_pool_with_full_env(
+        task_count,
+        per_worker_base_bytes,
+        extra_private_bytes,
+        per_task_bytes,
+        min_worker_budget_bytes,
+        max_workers,
+        threads_per_worker,
+        total_levels,
+        per_level_bytes,
+        explicit_max_mem_bytes,
+        mem_info_override,
+        None,
+        rayon_threads_env,
+        alloc_cpus_override,
+    )
+}
+
+/// Deterministic worker-pool sizing helper honoring both `FULLPOS_NUM_WORKERS` and `RAYON_NUM_THREADS`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_worker_pool_with_full_env(
+    task_count: Option<usize>,
+    per_worker_base_bytes: u64,
+    extra_private_bytes: u64,
+    per_task_bytes: u64,
+    min_worker_budget_bytes: Option<u64>,
+    max_workers: Option<usize>,
+    threads_per_worker: Option<usize>,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    explicit_max_mem_bytes: Option<u128>,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    fullpos_workers_env: Option<&str>,
     rayon_threads_env: Option<&str>,
     alloc_cpus_override: Option<usize>,
 ) -> Result<WorkerPoolPlan> {
@@ -2390,6 +2506,10 @@ pub fn plan_worker_pool_with_env(
             "per_level_bytes must be positive".to_string(),
         ));
     }
+    let env_workers: Option<usize> = match fullpos_workers_env {
+        Some(s) if !s.trim().is_empty() => Some(resolve_num_workers_from_env(None, Some(s))?),
+        _ => None,
+    };
 
     let owned_probe;
     let mem = match mem_info_override {
@@ -2468,6 +2588,8 @@ pub fn plan_worker_pool_with_env(
     let mut cap = cpu_cap.min(mem_max_workers);
     if let Some(mw) = max_workers {
         cap = cap.min(mw);
+    } else if let Some(ew) = env_workers {
+        cap = cap.min(ew);
     }
     if let Some(tc) = task_count {
         cap = cap.min(tc.max(1));
@@ -2476,14 +2598,17 @@ pub fn plan_worker_pool_with_env(
 
     let mut num_workers = if is_low_ram {
         low_ram_clamped = true;
-        if max_workers.is_some_and(|mw| mw > 1) || task_count.is_some_and(|tc| tc > 1) {
+        if max_workers.is_some_and(|mw| mw > 1)
+            || env_workers.is_some_and(|ew| ew > 1)
+            || task_count.is_some_and(|tc| tc > 1)
+        {
             warnings.push(format!(
                 "Low-RAM environment ({:.1} GiB <= 32 GiB): clamping num_workers=1 to avoid multi-process RSS duplication and swap; using Rayon intra-process parallelism.",
                 (effective_total as f64) / (GIB as f64)
             ));
         }
         1usize
-    } else if threads_per_worker.is_some() || max_workers.is_some() {
+    } else if threads_per_worker.is_some() || max_workers.is_some() || env_workers.is_some() {
         cap
     } else {
         let target_threads = if alloc_cpus >= 16 {
@@ -2560,10 +2685,11 @@ pub fn plan_worker_pool_with_env(
 
     let vertical_chunk_levels = total_levels.map(|n_lev| {
         let unit_bytes = level_bytes_128.max(per_task_bytes as u128);
+        let max_cap = if is_low_ram { n_lev.min(4) } else { n_lev }.max(1);
         if unit_bytes > 0 {
-            ((per_worker_budget_bytes / unit_bytes) as usize).clamp(1, n_lev)
+            ((per_worker_budget_bytes / unit_bytes) as usize).clamp(1, max_cap)
         } else {
-            n_lev.max(1)
+            max_cap
         }
     });
 
@@ -3127,8 +3253,8 @@ VmRSS:\t  262144 kB
         assert!(laptop_plan.low_ram_clamped);
         assert_eq!(laptop_plan.rayon_threads_per_worker, 12);
         assert_eq!(laptop_plan.waves, Some(24));
-        // 50% of 8 GiB = 4 GiB -> 4 GiB / 512 MiB = 8 levels
-        assert_eq!(laptop_plan.vertical_chunk_levels, Some(8));
+        // 50% of 8 GiB = 4 GiB -> 4 GiB / 512 MiB = 8, clamped to <= 4 on 8-32 GiB laptops
+        assert_eq!(laptop_plan.vertical_chunk_levels, Some(4));
 
         // Extreme level bytes still clamp vertical_chunk_levels >= 1 on 8 GiB laptop
         let laptop_8g = SystemMemoryInfo {

@@ -1,0 +1,1430 @@
+"""Stateful cross-chunk vertical streaming accumulators (Phase 1, Phase 2, Phase 3)
+and memory-budget co-sizing helpers.
+
+All wrappers accept native ``float32`` / ``float64`` NumPy arrays (and optional
+``xarray.DataArray`` inputs) without promoting ``float32`` chunks to ``float64``
+upfront, promote scalars in-register inside cache-resident Rust tiles, and expose
+``estimate_memory_bytes(chunk_levels)``, ``update*(...)``, ``finalize(...)``, and
+``reset()``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+import numpy as np
+
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from ..native import add_native_runtime_dir
+from .constants import ThermodynamicConstantsLike, coerce_constants
+
+_NATIVE_CACHE: dict[str, Any] = {}
+
+
+def _native_sym(name: str) -> Any:
+    cached = _NATIVE_CACHE.get(name)
+    if cached is not None:
+        return cached
+    add_native_runtime_dir()
+    from .. import _fullpos_rs
+
+    sym = getattr(_fullpos_rs, name)
+    _NATIVE_CACHE[name] = sym
+    return sym
+
+
+def _as_np(arr: Any) -> np.ndarray:
+    """Borrow an underlying NumPy view when given a DataArray without casting dtype."""
+    if is_dataarray(arr):
+        return np.asarray(arr.data)
+    return np.asarray(arr)
+
+
+def _flatten_surface(
+    arr: Any,
+) -> tuple[np.ndarray, tuple[str, ...] | None, dict[str, Any] | None, tuple[int, ...] | None]:
+    """Flatten a 1D/2D surface field cleanly while remembering spatial shape/coords."""
+    if arr is None:
+        return np.empty(0, dtype=np.float64), None, None, None
+    dims: tuple[str, ...] | None = None
+    coords: dict[str, Any] | None = None
+    if is_dataarray(arr):
+        dims = tuple(str(d) for d in arr.dims)
+        coords = {str(k): v for k, v in arr.coords.items() if set(v.dims).issubset(dims)}
+    raw = _as_np(arr)
+    shape = raw.shape
+    flat = np.ascontiguousarray(raw, dtype=np.float64).ravel()
+    return flat, dims, coords, shape
+
+
+def _reshape_chunk_Preserve_dtype(
+    chunk: Any,
+    ncol: int,
+    expected_levels: int,
+    *,
+    vertical_axis: int | None = None,
+) -> np.ndarray:
+    """Normalize a chunk to 2D ``(ncol, expected_levels)`` or 3D ``(n_outer, expected_levels, n_inner)``
+    while strictly preserving ``float32`` / ``float64`` native dtype."""
+    raw = _as_np(chunk)
+    work_dtype = np.dtype(np.float32) if raw.dtype == np.float32 else np.dtype(np.float64)
+    if raw.ndim == 2 and raw.shape == (ncol, expected_levels):
+        return raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
+    if raw.ndim == 3 and raw.shape[1] == expected_levels and (raw.shape[0] * raw.shape[2]) == ncol:
+        return raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
+
+    if vertical_axis is None:
+        if raw.ndim == 2 and raw.shape == (expected_levels, ncol):
+            vertical_axis = 0
+        else:
+            # Find matching axis if unique
+            matches = [ax for ax, sz in enumerate(raw.shape) if sz == expected_levels]
+            if len(matches) == 1:
+                vertical_axis = matches[0]
+            elif raw.ndim >= 2:
+                vertical_axis = 0 if raw.shape[0] == expected_levels else 1
+            else:
+                raise ValueError(
+                    f"chunk shape {raw.shape} cannot be aligned to ncol={ncol}, levels={expected_levels}"
+                )
+
+    norm_ax = vertical_axis + raw.ndim if vertical_axis < 0 else vertical_axis
+    if raw.ndim < 2 or raw.shape[norm_ax] != expected_levels:
+        raise ValueError(
+            f"chunk shape {raw.shape} at axis {norm_ax} does not match expected levels {expected_levels}"
+        )
+    outer = 1
+    for sz in raw.shape[:norm_ax]:
+        outer *= int(sz)
+    inner = 1
+    for sz in raw.shape[norm_ax + 1 :]:
+        inner *= int(sz)
+    if outer * inner != ncol:
+        raise ValueError(f"chunk spatial product {outer * inner} != ncol={ncol}")
+    contig = raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
+    if inner == 1:
+        return contig.reshape((outer, expected_levels))
+    return contig.reshape((outer, expected_levels, inner))
+
+
+def _coerce_const_dict(constants: ThermodynamicConstantsLike | None) -> dict[str, float] | None:
+    if constants is None:
+        return None
+    return coerce_constants(constants).to_dict()
+
+
+def _wrap_output(
+    values: np.ndarray,
+    spatial_shape: tuple[int, ...] | None,
+    spatial_dims: tuple[str, ...] | None,
+    spatial_coords: Mapping[str, Any] | None,
+    *,
+    name: str | None = None,
+    extra_dim: tuple[str, int] | None = None,
+    as_xarray: bool = False,
+) -> Any:
+    arr = np.asarray(values)
+    if extra_dim is not None and spatial_shape is not None and len(spatial_shape) > 0:
+        arr = arr.reshape((*spatial_shape, extra_dim[1]))
+    elif extra_dim is None and spatial_shape is not None and len(spatial_shape) > 0:
+        arr = arr.reshape(spatial_shape)
+
+    if as_xarray and spatial_dims is not None:
+        xr = import_xarray()
+        dims = (*spatial_dims, extra_dim[0]) if extra_dim is not None else spatial_dims
+        coords = dict(spatial_coords or {})
+        return xr.DataArray(arr, dims=dims, coords=coords, name=name)
+    return arr
+
+
+def _native_cls_proxy(cls_name: str):
+    class _LazyNativeType:
+        def __getattr__(self, item: str) -> Any:
+            return getattr(_native_sym(cls_name), item)
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return _native_sym(cls_name)(*args, **kwargs)
+
+    return _native_sym(cls_name)
+
+
+class _AccumulatorMixin:
+    _rs: Any
+    _spatial_shape: tuple[int, ...] | None
+    _spatial_dims: tuple[str, ...] | None
+    _spatial_coords: dict[str, Any] | None
+
+    @property
+    def ncol(self) -> int:
+        return int(self._rs.ncol)
+
+    @property
+    def nlev(self) -> int:
+        return int(self._rs.nlev)
+
+    def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        return self._rs.estimate_memory_bytes(int(chunk_levels))
+
+    def reset(self) -> None:
+        self._rs.reset()
+
+
+class StreamingMemoryEstimate:
+    """Memory footprint estimate returned by accumulator ``estimate_memory_bytes(chunk_levels)``."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        return _native_sym("StreamingMemoryEstimate")(*args, **kwargs)
+
+
+class HydrostaticStreamState:
+    """Bottom-up cross-chunk hydrostatic geopotential & pressure state."""
+
+    @classmethod
+    def new_hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        phis: Any = None,
+        *,
+        constants: ThermodynamicConstantsLike | None = None,
+    ) -> Any:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        phis_flat, _, _, _ = _flatten_surface(phis)
+        return _native_sym("HydrostaticStreamState").new_hybrid(
+            np.ascontiguousarray(_as_np(ak), dtype=np.float64),
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            phis_flat if phis is not None else None,
+            _coerce_const_dict(constants),
+        )
+
+    @classmethod
+    def new_pressure(
+        cls,
+        ncol: int,
+        nlev: int,
+        *,
+        reversed: bool = False,
+        phis: Any = None,
+        constants: ThermodynamicConstantsLike | None = None,
+    ) -> Any:
+        phis_flat, _, _, _ = _flatten_surface(phis)
+        return _native_sym("HydrostaticStreamState").new_pressure(
+            int(ncol),
+            int(nlev),
+            bool(reversed),
+            phis_flat if phis is not None else None,
+            _coerce_const_dict(constants),
+        )
+
+
+class ChunkSeamState:
+    """Seam boundary state tracking overlap rows and early-exit completion flags."""
+
+    def __new__(
+        cls,
+        ncol: int,
+        nlev: int,
+        *,
+        overlap_levels: int = 1,
+        n_fields: int = 1,
+        direction: str = "bottom_up",
+        track_done: bool = False,
+        half_seam: bool = False,
+    ) -> Any:
+        return _native_sym("ChunkSeamState")(
+            int(ncol),
+            int(nlev),
+            int(overlap_levels),
+            int(n_fields),
+            str(direction),
+            bool(track_done),
+            bool(half_seam),
+        )
+
+
+class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
+    """Cross-chunk streaming accumulator for ``column_integral``, ``diagnose_tcwv``,
+    ``diagnose_ivt``, and ``diagnose_column_energy``."""
+
+    def __init__(
+        self,
+        rs_obj: Any,
+        *,
+        spatial_shape: tuple[int, ...] | None = None,
+        spatial_dims: tuple[str, ...] | None = None,
+        spatial_coords: dict[str, Any] | None = None,
+        mode: str = "generic",
+        vertical_axis: int | None = None,
+    ) -> None:
+        self._rs = rs_obj
+        self._spatial_shape = spatial_shape
+        self._spatial_dims = spatial_dims
+        self._spatial_coords = spatial_coords
+        self._mode = mode
+        self._vertical_axis = vertical_axis
+
+    @classmethod
+    def hybrid(
+        cls,
+        mode: str,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        phis: Any = None,
+        *,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+        vertical_axis: int | None = None,
+    ) -> StreamingColumnIntegralAccumulator:
+        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        phis_flat, _, _, _ = _flatten_surface(phis)
+        pt_arg = _flatten_surface(p_top)[0] if p_top is not None and not np.isscalar(p_top) else p_top
+        pb_arg = (
+            _flatten_surface(p_bottom)[0]
+            if p_bottom is not None and not np.isscalar(p_bottom)
+            else p_bottom
+        )
+        rs_obj = _native_sym("StreamingColumnIntegralAccumulator").hybrid(
+            mode,
+            np.ascontiguousarray(_as_np(ak), dtype=np.float64),
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            phis_flat if phis is not None else None,
+            pt_arg,
+            pb_arg,
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+            bool(divide_by_g),
+            bool(skipna),
+            bool(has_q),
+            bool(has_ke),
+        )
+        return cls(
+            rs_obj,
+            spatial_shape=shape,
+            spatial_dims=dims,
+            spatial_coords=coords,
+            mode=mode,
+            vertical_axis=vertical_axis,
+        )
+
+    @classmethod
+    def half_pressure_1d(
+        cls,
+        mode: str,
+        ncol: int,
+        p_half_1d: Any,
+        *,
+        ps: Any = None,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator:
+        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        phis_flat, _, _, _ = _flatten_surface(phis)
+        rs_obj = _native_sym("StreamingColumnIntegralAccumulator").half_pressure_1d(
+            mode,
+            int(ncol),
+            np.ascontiguousarray(_as_np(p_half_1d), dtype=np.float64),
+            ps_flat if ps is not None else None,
+            phis_flat if phis is not None else None,
+            p_top,
+            p_bottom,
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+            bool(divide_by_g),
+            bool(skipna),
+            bool(has_q),
+            bool(has_ke),
+        )
+        return cls(rs_obj, spatial_shape=shape, spatial_dims=dims, spatial_coords=coords, mode=mode)
+
+    @classmethod
+    def half_pressure_chunked(
+        cls,
+        mode: str,
+        ncol: int,
+        nlev: int,
+        *,
+        ps: Any = None,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator:
+        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        phis_flat, _, _, _ = _flatten_surface(phis)
+        rs_obj = _native_sym("StreamingColumnIntegralAccumulator").half_pressure_chunked(
+            mode,
+            int(ncol),
+            int(nlev),
+            ps_flat if ps is not None else None,
+            phis_flat if phis is not None else None,
+            p_top,
+            p_bottom,
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+            bool(divide_by_g),
+            bool(skipna),
+            bool(has_q),
+            bool(has_ke),
+        )
+        return cls(rs_obj, spatial_shape=shape, spatial_dims=dims, spatial_coords=coords, mode=mode)
+
+    @classmethod
+    def full_pressure_1d(
+        cls,
+        mode: str,
+        ncol: int,
+        p_full_1d: Any,
+        *,
+        ps: Any = None,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator:
+        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        phis_flat, _, _, _ = _flatten_surface(phis)
+        rs_obj = _native_sym("StreamingColumnIntegralAccumulator").full_pressure_1d(
+            mode,
+            int(ncol),
+            np.ascontiguousarray(_as_np(p_full_1d), dtype=np.float64),
+            ps_flat if ps is not None else None,
+            phis_flat if phis is not None else None,
+            p_top,
+            p_bottom,
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+            bool(divide_by_g),
+            bool(skipna),
+            bool(has_q),
+            bool(has_ke),
+        )
+        return cls(rs_obj, spatial_shape=shape, spatial_dims=dims, spatial_coords=coords, mode=mode)
+
+    @classmethod
+    def full_pressure_chunked(
+        cls,
+        mode: str,
+        ncol: int,
+        nlev: int,
+        *,
+        ps: Any = None,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator:
+        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        phis_flat, _, _, _ = _flatten_surface(phis)
+        rs_obj = _native_sym("StreamingColumnIntegralAccumulator").full_pressure_chunked(
+            mode,
+            int(ncol),
+            int(nlev),
+            ps_flat if ps is not None else None,
+            phis_flat if phis is not None else None,
+            p_top,
+            p_bottom,
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+            bool(divide_by_g),
+            bool(skipna),
+            bool(has_q),
+            bool(has_ke),
+        )
+        return cls(rs_obj, spatial_shape=shape, spatial_dims=dims, spatial_coords=coords, mode=mode)
+
+    @property
+    def levels_accumulated(self) -> int:
+        return int(self._rs.levels_accumulated)
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(self._rs.is_complete)
+
+    def _norm_p(self, p_chunk: Any) -> Any:
+        if p_chunk is None:
+            return None
+        arr = _as_np(p_chunk)
+        if arr.ndim == 1:
+            return arr
+        return _reshape_chunk_Preserve_dtype(arr, self.ncol, arr.shape[self._vertical_axis] if self._vertical_axis is not None else arr.shape[1] if arr.ndim == 3 else arr.shape[1], vertical_axis=self._vertical_axis)
+
+    def update_scalar(
+        self,
+        k_start: int,
+        k_stop: int,
+        values: Any,
+        *,
+        p_chunk: Any = None,
+    ) -> None:
+        cl = int(k_stop) - int(k_start)
+        v_norm = _reshape_chunk_Preserve_dtype(values, self.ncol, cl, vertical_axis=self._vertical_axis)
+        self._rs.update_scalar(int(k_start), int(k_stop), v_norm, self._norm_p(p_chunk))
+
+    def update_ivt(
+        self,
+        k_start: int,
+        k_stop: int,
+        q: Any,
+        u: Any,
+        v: Any,
+        *,
+        p_chunk: Any = None,
+    ) -> None:
+        cl = int(k_stop) - int(k_start)
+        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=self._vertical_axis)
+        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=self._vertical_axis)
+        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=self._vertical_axis)
+        self._rs.update_ivt(int(k_start), int(k_stop), qn, un, vn, self._norm_p(p_chunk))
+
+    def update_energy(
+        self,
+        k_start: int,
+        k_stop: int,
+        t: Any,
+        *,
+        q: Any = None,
+        phi: Any = None,
+        u: Any = None,
+        v: Any = None,
+        p_chunk: Any = None,
+    ) -> None:
+        cl = int(k_stop) - int(k_start)
+        tn = _reshape_chunk_Preserve_dtype(t, self.ncol, cl, vertical_axis=self._vertical_axis)
+        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=self._vertical_axis) if q is not None else None
+        pn = _reshape_chunk_Preserve_dtype(phi, self.ncol, cl, vertical_axis=self._vertical_axis) if phi is not None else None
+        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=self._vertical_axis) if u is not None else None
+        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=self._vertical_axis) if v is not None else None
+        self._rs.update_energy(int(k_start), int(k_stop), tn, qn, pn, un, vn, self._norm_p(p_chunk))
+
+    def update(self, k_start: int, k_stop: int, *args: Any, **kwargs: Any) -> None:
+        if self._mode == "ivt":
+            self.update_ivt(k_start, k_stop, *args, **kwargs)
+        elif self._mode in ("column_energy", "energy"):
+            self.update_energy(k_start, k_stop, *args, **kwargs)
+        else:
+            self.update_scalar(k_start, k_stop, *args, **kwargs)
+
+    def merge(self, other: StreamingColumnIntegralAccumulator) -> None:
+        self._rs.merge(other._rs)
+
+    def finalize(self, *, as_xarray: bool = False) -> Any:
+        out = self._rs.finalize()
+        if isinstance(out, tuple):
+            return tuple(
+                _wrap_output(a, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=as_xarray)
+                for a in out
+            )
+        if isinstance(out, dict):
+            res = {
+                k: (
+                    _wrap_output(v, self._spatial_shape, self._spatial_dims, self._spatial_coords, name=k, as_xarray=as_xarray)
+                    if v is not None
+                    else None
+                )
+                for k, v in out.items()
+            }
+            if as_xarray and self._spatial_dims is not None:
+                xr = import_xarray()
+                return xr.Dataset({k: v for k, v in res.items() if v is not None})
+            return res
+        return _wrap_output(out, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=as_xarray)
+
+
+class StreamingBudgetAccumulator(_AccumulatorMixin):
+    """Single-pass cache-tiled streaming accumulator for the 17 column moisture/energy
+    moments with closed-form ``(du, dv)`` reconstruction via ``finalize_budget``."""
+
+    def __init__(
+        self,
+        rs_obj: Any,
+        *,
+        spatial_shape: tuple[int, ...] | None = None,
+        spatial_dims: tuple[str, ...] | None = None,
+        spatial_coords: dict[str, Any] | None = None,
+        vertical_axis: int | None = None,
+    ) -> None:
+        self._rs = rs_obj
+        self._spatial_shape = spatial_shape
+        self._spatial_dims = spatial_dims
+        self._spatial_coords = spatial_coords
+        self._vertical_axis = vertical_axis
+
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        phis: Any = None,
+        *,
+        constants: ThermodynamicConstantsLike | None = None,
+        skipna: bool = False,
+        enthalpy_reference_temp: float = 0.0,
+        vertical_axis: int | None = None,
+    ) -> StreamingBudgetAccumulator:
+        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        phis_flat, _, _, _ = _flatten_surface(phis)
+        rs_obj = _native_sym("StreamingBudgetAccumulator").hybrid(
+            np.ascontiguousarray(_as_np(ak), dtype=np.float64),
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            phis_flat if phis is not None else None,
+            _coerce_const_dict(constants),
+            bool(skipna),
+            float(enthalpy_reference_temp),
+        )
+        return cls(
+            rs_obj,
+            spatial_shape=shape,
+            spatial_dims=dims,
+            spatial_coords=coords,
+            vertical_axis=vertical_axis,
+        )
+
+    @classmethod
+    def pressure(
+        cls,
+        ncol: int,
+        nlev: int,
+        *,
+        reversed: bool = False,
+        phis: Any = None,
+        constants: ThermodynamicConstantsLike | None = None,
+        skipna: bool = False,
+        enthalpy_reference_temp: float = 0.0,
+        spatial_shape: tuple[int, ...] | None = None,
+        spatial_dims: tuple[str, ...] | None = None,
+        spatial_coords: dict[str, Any] | None = None,
+        vertical_axis: int | None = None,
+    ) -> StreamingBudgetAccumulator:
+        phis_flat, dims, coords, shape = _flatten_surface(phis)
+        rs_obj = _native_sym("StreamingBudgetAccumulator").pressure(
+            int(ncol),
+            int(nlev),
+            bool(reversed),
+            phis_flat if phis is not None else None,
+            _coerce_const_dict(constants),
+            bool(skipna),
+            float(enthalpy_reference_temp),
+        )
+        return cls(
+            rs_obj,
+            spatial_shape=spatial_shape or shape,
+            spatial_dims=spatial_dims or dims,
+            spatial_coords=spatial_coords or coords,
+            vertical_axis=vertical_axis,
+        )
+
+    @property
+    def levels_accumulated(self) -> int:
+        return int(self._rs.levels_accumulated)
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(self._rs.is_complete)
+
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        u: Any,
+        v: Any,
+        q: Any,
+        t: Any,
+        *,
+        phi: Any = None,
+        p_half: Any = None,
+    ) -> None:
+        cl = int(k_stop) - int(k_start)
+        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=self._vertical_axis)
+        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=self._vertical_axis)
+        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=self._vertical_axis)
+        tn = _reshape_chunk_Preserve_dtype(t, self.ncol, cl, vertical_axis=self._vertical_axis)
+        pn = _reshape_chunk_Preserve_dtype(phi, self.ncol, cl, vertical_axis=self._vertical_axis) if phi is not None else None
+        ph_norm = None
+        if p_half is not None:
+            pa = _as_np(p_half)
+            ph_norm = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1, vertical_axis=self._vertical_axis)
+        self._rs.update(int(k_start), int(k_stop), un, vn, qn, tn, pn, ph_norm)
+
+    def merge(self, other: StreamingBudgetAccumulator) -> None:
+        self._rs.merge(other._rs)
+
+    def finalize(self, *, as_xarray: bool = False) -> Any:
+        raw = self._rs.finalize()
+        if as_xarray and self._spatial_dims is not None:
+            xr = import_xarray()
+            return xr.Dataset(
+                {
+                    k: _wrap_output(val, self._spatial_shape, self._spatial_dims, self._spatial_coords, name=k, as_xarray=True)
+                    for k, val in raw.items()
+                }
+            )
+        return {
+            k: _wrap_output(val, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=False)
+            for k, val in raw.items()
+        }
+
+    def finalize_budget(self, du: Any, dv: Any, *, as_xarray: bool = False) -> Any:
+        du_flat, _, _, _ = _flatten_surface(du)
+        dv_flat, _, _, _ = _flatten_surface(dv)
+        raw = self._rs.finalize_budget(du_flat, dv_flat)
+        if as_xarray and self._spatial_dims is not None:
+            xr = import_xarray()
+            return xr.Dataset(
+                {
+                    k: _wrap_output(val, self._spatial_shape, self._spatial_dims, self._spatial_coords, name=k, as_xarray=True)
+                    for k, val in raw.items()
+                }
+            )
+        return {
+            k: _wrap_output(val, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=False)
+            for k, val in raw.items()
+        }
+
+
+def finalize_budget(
+    moments: Mapping[str, Any],
+    du: Any,
+    dv: Any,
+    *,
+    as_xarray: bool = False,
+) -> Any:
+    """Reconstruct exact barotropically adjusted column budgets from accumulated 17 moments and ``(du, dv)``."""
+    spatial_dims: tuple[str, ...] | None = None
+    spatial_coords: dict[str, Any] | None = None
+    spatial_shape: tuple[int, ...] | None = None
+    if is_dataset(moments):
+        m0 = next(iter(moments.data_vars.values()))
+        spatial_dims = tuple(str(d) for d in m0.dims)
+        spatial_coords = {str(k): v for k, v in moments.coords.items() if set(v.dims).issubset(spatial_dims)}
+        spatial_shape = m0.shape
+        raw_moments = {k: np.ascontiguousarray(v.data, dtype=np.float64).ravel() for k, v in moments.data_vars.items()}
+    else:
+        raw_moments = {}
+        for k, v in moments.items():
+            arr = _as_np(v)
+            if spatial_shape is None:
+                spatial_shape = arr.shape
+            if is_dataarray(v) and spatial_dims is None:
+                spatial_dims = tuple(str(d) for d in v.dims)
+                spatial_coords = {str(ck): cv for ck, cv in v.coords.items() if set(cv.dims).issubset(spatial_dims)}
+            raw_moments[k] = np.ascontiguousarray(arr, dtype=np.float64).ravel()
+    du_flat, _, _, _ = _flatten_surface(du)
+    dv_flat, _, _, _ = _flatten_surface(dv)
+    raw = _native_sym("finalize_budget")(raw_moments, du_flat, dv_flat)
+    if as_xarray and spatial_dims is not None:
+        xr = import_xarray()
+        return xr.Dataset(
+            {
+                k: _wrap_output(val, spatial_shape, spatial_dims, spatial_coords, name=k, as_xarray=True)
+                for k, val in raw.items()
+            }
+        )
+    return {
+        k: _wrap_output(val, spatial_shape, spatial_dims, spatial_coords, as_xarray=False)
+        for k, val in raw.items()
+    }
+
+
+class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
+    """Cross-chunk conservative vertical remapping accumulator (`pwc` & `ppm`)."""
+
+    def __init__(self, rs_obj: Any) -> None:
+        self._rs = rs_obj
+        self._spatial_shape = None
+        self._spatial_dims = None
+        self._spatial_coords = None
+
+    @classmethod
+    def hybrid_to_pressures(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        tgt_p_half: Any,
+        *,
+        method: str = "ppm",
+        out_of_bounds: str = "nan",
+        positive_definite: bool = False,
+        input_itemsize: int = 8,
+    ) -> StreamingConservativeRemapAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        return cls(
+            _native_sym("StreamingConservativeRemapAccumulator").hybrid_to_pressures(
+                np.ascontiguousarray(_as_np(ak), dtype=np.float64),
+                np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+                ps_flat,
+                np.ascontiguousarray(_as_np(tgt_p_half), dtype=np.float64),
+                str(method),
+                str(out_of_bounds),
+                bool(positive_definite),
+                int(input_itemsize),
+            )
+        )
+
+    @classmethod
+    def pressures(
+        cls,
+        ncol: int,
+        nlev: int,
+        tgt_p_half: Any,
+        *,
+        src_p_half_1d: Any = None,
+        method: str = "ppm",
+        out_of_bounds: str = "nan",
+        positive_definite: bool = False,
+        input_itemsize: int = 8,
+    ) -> StreamingConservativeRemapAccumulator:
+        return cls(
+            _native_sym("StreamingConservativeRemapAccumulator").pressures(
+                int(ncol),
+                int(nlev),
+                np.ascontiguousarray(_as_np(tgt_p_half), dtype=np.float64),
+                np.ascontiguousarray(_as_np(src_p_half_1d), dtype=np.float64)
+                if src_p_half_1d is not None
+                else None,
+                str(method),
+                str(out_of_bounds),
+                bool(positive_definite),
+                int(input_itemsize),
+            )
+        )
+
+    @property
+    def nout(self) -> int:
+        return int(self._rs.nout)
+
+    def update(self, k_start: int, k_stop: int, values: Any, *, src_p_half: Any = None) -> None:
+        cl = int(k_stop) - int(k_start)
+        vn = _reshape_chunk_Preserve_dtype(values, self.ncol, cl)
+        pn = None
+        if src_p_half is not None:
+            pa = _as_np(src_p_half)
+            pn = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1)
+        self._rs.update(int(k_start), int(k_stop), vn, pn)
+
+    def finalize(self) -> np.ndarray:
+        return self._rs.finalize()
+
+
+class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
+    """Cross-chunk OpenIFS vertical interpolation (`ppq`, `ppt`, `ppuv`, `ppgeop`)."""
+
+    def __init__(self, rs_obj: Any) -> None:
+        self._rs = rs_obj
+        self._spatial_shape = None
+        self._spatial_dims = None
+        self._spatial_coords = None
+
+    @classmethod
+    def hybrid(
+        cls,
+        mode: str,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        target_pressures: Any,
+        *,
+        orog: Any = None,
+        extrapolate: bool = True,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingVerticalInterpAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        orog_flat, _, _, _ = _flatten_surface(orog)
+        return cls(
+            _native_sym("StreamingVerticalInterpAccumulator").hybrid(
+                str(mode),
+                np.ascontiguousarray(_as_np(ak), dtype=np.float64),
+                np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+                ps_flat,
+                np.ascontiguousarray(_as_np(target_pressures), dtype=np.float64),
+                orog_flat if orog is not None else None,
+                bool(extrapolate),
+                _coerce_const_dict(constants),
+                int(input_itemsize),
+            )
+        )
+
+    @property
+    def nout(self) -> int:
+        return int(self._rs.nout)
+
+    def update(self, k_start: int, k_stop: int, f0: Any, f1: Any = None) -> None:
+        cl = int(k_stop) - int(k_start)
+        b0 = _reshape_chunk_Preserve_dtype(f0, self.ncol, cl)
+        b1 = _reshape_chunk_Preserve_dtype(f1, self.ncol, cl) if f1 is not None else None
+        self._rs.update(int(k_start), int(k_stop), b0, b1)
+
+    def finalize(self) -> Any:
+        return self._rs.finalize()
+
+
+class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
+    """Cross-chunk ocean vertical interpolation and conservative depth remapping accumulator."""
+
+    def __init__(self, rs_obj: Any) -> None:
+        self._rs = rs_obj
+        self._spatial_shape = None
+        self._spatial_dims = None
+        self._spatial_coords = None
+
+    @classmethod
+    def create(
+        cls,
+        mode: str,
+        ncol: int,
+        nlev: int,
+        dst_coords: Any,
+        *,
+        bottom_depth: Any = None,
+        positive_down: bool = True,
+        method: str = "linear",
+        extrapolate: str = "nan",
+        eos: str = "teos10",
+        p_ref: float = 0.0,
+        inversion_mode: str = "monotone_envelope",
+        input_itemsize: int = 8,
+    ) -> StreamingOceanVerticalAccumulator:
+        bd_flat, _, _, _ = _flatten_surface(bottom_depth)
+        return cls(
+            _native_sym("StreamingOceanVerticalAccumulator").create(
+                str(mode),
+                int(ncol),
+                int(nlev),
+                np.ascontiguousarray(_as_np(dst_coords), dtype=np.float64),
+                bd_flat if bottom_depth is not None else None,
+                bool(positive_down),
+                str(method),
+                str(extrapolate),
+                str(eos),
+                float(p_ref),
+                str(inversion_mode),
+                int(input_itemsize),
+            )
+        )
+
+    @property
+    def nout(self) -> int:
+        return int(self._rs.nout)
+
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        values: Any,
+        coord: Any,
+        *,
+        temp: Any = None,
+        sal: Any = None,
+    ) -> None:
+        cl = int(k_stop) - int(k_start)
+        vn = _reshape_chunk_Preserve_dtype(values, self.ncol, cl)
+        ca = _as_np(coord)
+        cn = ca if ca.ndim == 1 else _reshape_chunk_Preserve_dtype(ca, self.ncol, ca.shape[1])
+        tn = _reshape_chunk_Preserve_dtype(temp, self.ncol, cl) if temp is not None else None
+        sn = _reshape_chunk_Preserve_dtype(sal, self.ncol, cl) if sal is not None else None
+        self._rs.update(int(k_start), int(k_stop), vn, cn, tn, sn)
+
+    def finalize(self) -> np.ndarray:
+        return self._rs.finalize()
+
+
+class StreamingFreezingLevelAccumulator:
+    """Bottom-up cross-chunk freezing-level accumulator with early exit."""
+
+    def __init__(self, rs_obj: Any, ncol: int, nlev: int) -> None:
+        self._rs = rs_obj
+        self._ncol = ncol
+        self._nlev = nlev
+
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        *,
+        z_sfc: Any = None,
+        target_temp: float = 273.15,
+        crossing_mode: str = "highest",
+        subfreezing_mode: str = "nan",
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingFreezingLevelAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        zs_flat, _, _, _ = _flatten_surface(z_sfc)
+        ak_arr = np.ascontiguousarray(_as_np(ak), dtype=np.float64)
+        rs_obj = _native_sym("StreamingFreezingLevelAccumulator").hybrid(
+            ak_arr,
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            zs_flat if z_sfc is not None else None,
+            float(target_temp),
+            str(crossing_mode),
+            str(subfreezing_mode),
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+        )
+        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
+
+    @property
+    def ncol(self) -> int:
+        return self._ncol
+
+    @property
+    def nlev(self) -> int:
+        return self._nlev
+
+    def update(self, k_start: int, k_stop: int, t: Any, q: Any = None) -> bool:
+        cl = int(k_stop) - int(k_start)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        return bool(self._rs.update(int(k_start), int(k_stop), tn, qn))
+
+    def finalize(self) -> dict[str, np.ndarray]:
+        return self._rs.finalize()
+
+    def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        return self._rs.estimate_memory_bytes(int(chunk_levels))
+
+    def reset(self) -> None:
+        self._rs.reset()
+
+
+class StreamingCloudBaseAccumulator:
+    """Bottom-up cross-chunk cloud-base/ceiling accumulator with early exit."""
+
+    def __init__(self, rs_obj: Any, ncol: int, nlev: int) -> None:
+        self._rs = rs_obj
+        self._ncol = ncol
+        self._nlev = nlev
+
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        *,
+        z_sfc: Any = None,
+        base_threshold: float = 0.01,
+        ceiling_threshold: float = 0.5,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingCloudBaseAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        zs_flat, _, _, _ = _flatten_surface(z_sfc)
+        ak_arr = np.ascontiguousarray(_as_np(ak), dtype=np.float64)
+        rs_obj = _native_sym("StreamingCloudBaseAccumulator").hybrid(
+            ak_arr,
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            zs_flat if z_sfc is not None else None,
+            float(base_threshold),
+            float(ceiling_threshold),
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+        )
+        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
+
+    @property
+    def ncol(self) -> int:
+        return self._ncol
+
+    @property
+    def nlev(self) -> int:
+        return self._nlev
+
+    def update(self, k_start: int, k_stop: int, cc: Any, t: Any, q: Any = None) -> bool:
+        cl = int(k_stop) - int(k_start)
+        ccn = _reshape_chunk_Preserve_dtype(cc, self._ncol, cl)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        return bool(self._rs.update(int(k_start), int(k_stop), ccn, tn, qn))
+
+    def finalize(self) -> dict[str, np.ndarray]:
+        return self._rs.finalize()
+
+    def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        return self._rs.estimate_memory_bytes(int(chunk_levels))
+
+    def reset(self) -> None:
+        self._rs.reset()
+
+
+class StreamingSrhAccumulator:
+    """Bottom-up cross-chunk Storm-Relative Helicity accumulator with early exit."""
+
+    def __init__(self, rs_obj: Any, ncol: int, nlev: int) -> None:
+        self._rs = rs_obj
+        self._ncol = ncol
+        self._nlev = nlev
+
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        storm_u: Any,
+        storm_v: Any,
+        *,
+        orog: Any = None,
+        top_height_m: float = 3000.0,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingSrhAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        su_flat, _, _, _ = _flatten_surface(storm_u)
+        sv_flat, _, _, _ = _flatten_surface(storm_v)
+        orog_flat, _, _, _ = _flatten_surface(orog)
+        ak_arr = np.ascontiguousarray(_as_np(ak), dtype=np.float64)
+        rs_obj = _native_sym("StreamingSrhAccumulator").hybrid(
+            ak_arr,
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            su_flat,
+            sv_flat,
+            orog_flat if orog is not None else None,
+            float(top_height_m),
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+        )
+        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
+
+    @property
+    def ncol(self) -> int:
+        return self._ncol
+
+    @property
+    def nlev(self) -> int:
+        return self._nlev
+
+    def update(self, k_start: int, k_stop: int, u: Any, v: Any, t: Any, q: Any = None) -> bool:
+        cl = int(k_stop) - int(k_start)
+        un = _reshape_chunk_Preserve_dtype(u, self._ncol, cl)
+        vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        return bool(self._rs.update(int(k_start), int(k_stop), un, vn, tn, qn))
+
+    def finalize(self) -> dict[str, np.ndarray]:
+        return self._rs.finalize()
+
+    def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        return self._rs.estimate_memory_bytes(int(chunk_levels))
+
+    def reset(self) -> None:
+        self._rs.reset()
+
+
+class StreamingWindGustAccumulator:
+    """Bottom-up cross-chunk wind-gust accumulator with early exit above 850 hPa."""
+
+    def __init__(self, rs_obj: Any, ncol: int, nlev: int) -> None:
+        self._rs = rs_obj
+        self._ncol = ncol
+        self._nlev = nlev
+
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        u10: Any,
+        v10: Any,
+        *,
+        c_conv: float = 0.6,
+        input_itemsize: int = 8,
+    ) -> StreamingWindGustAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        ak_arr = np.ascontiguousarray(_as_np(ak), dtype=np.float64)
+        rs_obj = _native_sym("StreamingWindGustAccumulator").hybrid(
+            ak_arr,
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            _flatten_surface(u10)[0],
+            _flatten_surface(v10)[0],
+            float(c_conv),
+            int(input_itemsize),
+        )
+        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
+
+    @property
+    def ncol(self) -> int:
+        return self._ncol
+
+    @property
+    def nlev(self) -> int:
+        return self._nlev
+
+    def update(self, k_start: int, k_stop: int, u: Any, v: Any) -> bool:
+        cl = int(k_stop) - int(k_start)
+        un = _reshape_chunk_Preserve_dtype(u, self._ncol, cl)
+        vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl)
+        return bool(self._rs.update(int(k_start), int(k_stop), un, vn))
+
+    def finalize(self) -> np.ndarray:
+        return self._rs.finalize()
+
+    def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        return self._rs.estimate_memory_bytes(int(chunk_levels))
+
+    def reset(self) -> None:
+        self._rs.reset()
+
+
+class StreamingPrecipitationTypeAccumulator:
+    """Bottom-up cross-chunk precipitation type accumulator with early exit."""
+
+    def __init__(self, rs_obj: Any, ncol: int, nlev: int) -> None:
+        self._rs = rs_obj
+        self._ncol = ncol
+        self._nlev = nlev
+
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        *,
+        top_pressure_pa: float = 30000.0,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingPrecipitationTypeAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        ak_arr = np.ascontiguousarray(_as_np(ak), dtype=np.float64)
+        rs_obj = _native_sym("StreamingPrecipitationTypeAccumulator").hybrid(
+            ak_arr,
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            float(top_pressure_pa),
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+        )
+        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
+
+    @property
+    def ncol(self) -> int:
+        return self._ncol
+
+    @property
+    def nlev(self) -> int:
+        return self._nlev
+
+    def update(self, k_start: int, k_stop: int, t: Any, precip: Any = None) -> bool:
+        cl = int(k_stop) - int(k_start)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
+        pr = _flatten_surface(precip)[0] if precip is not None else None
+        return bool(self._rs.update(int(k_start), int(k_stop), tn, pr))
+
+    def finalize(self) -> np.ndarray:
+        return self._rs.finalize()
+
+    def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        return self._rs.estimate_memory_bytes(int(chunk_levels))
+
+    def reset(self) -> None:
+        self._rs.reset()
+
+
+class StreamingCapeCinAccumulator:
+    """Bottom-up cross-chunk CAPE/CIN accumulator with early exit."""
+
+    def __init__(self, rs_obj: Any, ncol: int, nlev: int) -> None:
+        self._rs = rs_obj
+        self._ncol = ncol
+        self._nlev = nlev
+
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        *,
+        orog: Any = None,
+        top_pressure_pa: float = 10000.0,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingCapeCinAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        orog_flat, _, _, _ = _flatten_surface(orog)
+        ak_arr = np.ascontiguousarray(_as_np(ak), dtype=np.float64)
+        rs_obj = _native_sym("StreamingCapeCinAccumulator").hybrid(
+            ak_arr,
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            orog_flat if orog is not None else None,
+            float(top_pressure_pa),
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+        )
+        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
+
+    @property
+    def ncol(self) -> int:
+        return self._ncol
+
+    @property
+    def nlev(self) -> int:
+        return self._nlev
+
+    def update(self, k_start: int, k_stop: int, t: Any, q: Any) -> bool:
+        cl = int(k_stop) - int(k_start)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl)
+        return bool(self._rs.update(int(k_start), int(k_stop), tn, qn))
+
+    def finalize(self) -> dict[str, np.ndarray]:
+        return self._rs.finalize()
+
+    def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        return self._rs.estimate_memory_bytes(int(chunk_levels))
+
+    def reset(self) -> None:
+        self._rs.reset()
+
+
+class StreamingTropopauseAccumulator:
+    """Bottom-up cross-chunk WMO tropopause accumulator with early exit above ``p_min_pa``."""
+
+    def __init__(self, rs_obj: Any, ncol: int, nlev: int) -> None:
+        self._rs = rs_obj
+        self._ncol = ncol
+        self._nlev = nlev
+
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        *,
+        p_min_pa: float = 5000.0,
+        p_max_pa: float = 50000.0,
+        constants: ThermodynamicConstantsLike | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingTropopauseAccumulator:
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        ak_arr = np.ascontiguousarray(_as_np(ak), dtype=np.float64)
+        rs_obj = _native_sym("StreamingTropopauseAccumulator").hybrid(
+            ak_arr,
+            np.ascontiguousarray(_as_np(bk), dtype=np.float64),
+            ps_flat,
+            float(p_min_pa),
+            float(p_max_pa),
+            _coerce_const_dict(constants),
+            int(input_itemsize),
+        )
+        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
+
+    @property
+    def ncol(self) -> int:
+        return self._ncol
+
+    @property
+    def nlev(self) -> int:
+        return self._nlev
+
+    def update(self, k_start: int, k_stop: int, t: Any) -> bool:
+        cl = int(k_stop) - int(k_start)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
+        return bool(self._rs.update(int(k_start), int(k_stop), tn))
+
+    def finalize(self) -> dict[str, np.ndarray]:
+        return self._rs.finalize()
+
+    def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        return self._rs.estimate_memory_bytes(int(chunk_levels))
+
+    def reset(self) -> None:
+        self._rs.reset()
+
+
+def plan_vertical_chunk_levels(
+    accumulator: Any,
+    *,
+    task_count: int | None = None,
+    per_worker_base_bytes: int = 0,
+    extra_private_bytes: int = 0,
+    max_workers: int | None = None,
+    threads_per_worker: int | None = None,
+    max_mem: int | float | str | None = "auto",
+    mem_info_override: Mapping[str, Any] | None = None,
+) -> Any:
+    """Co-size ``num_workers``, ``rayon_threads_per_worker``, and ``vertical_chunk_levels``
+    directly from ``accumulator.estimate_memory_bytes(1)`` via :func:`fullpos.plan_worker_pool`."""
+    from ..interpolation.zarr_io import plan_worker_pool
+
+    est = accumulator.estimate_memory_bytes(1)
+    total_extra = int(extra_private_bytes) + int(est.state_bytes) + int(est.tile_scratch_bytes)
+    return plan_worker_pool(
+        task_count=task_count,
+        per_worker_base_bytes=int(per_worker_base_bytes),
+        extra_private_bytes=total_extra,
+        total_levels=int(est.nlev),
+        per_level_bytes=max(1, int(est.per_level_input_bytes)),
+        max_workers=max_workers,
+        threads_per_worker=threads_per_worker,
+        max_mem=max_mem,
+        mem_info_override=mem_info_override,
+    )
+
+
+__all__ = [
+    "ChunkSeamState",
+    "HydrostaticStreamState",
+    "StreamingBudgetAccumulator",
+    "StreamingCapeCinAccumulator",
+    "StreamingCloudBaseAccumulator",
+    "StreamingColumnIntegralAccumulator",
+    "StreamingConservativeRemapAccumulator",
+    "StreamingFreezingLevelAccumulator",
+    "StreamingMemoryEstimate",
+    "StreamingOceanVerticalAccumulator",
+    "StreamingPrecipitationTypeAccumulator",
+    "StreamingSrhAccumulator",
+    "StreamingTropopauseAccumulator",
+    "StreamingVerticalInterpAccumulator",
+    "StreamingWindGustAccumulator",
+    "finalize_budget",
+    "plan_vertical_chunk_levels",
+]

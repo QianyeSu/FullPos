@@ -353,6 +353,7 @@ class StreamRegridPlan:
     num_workers: int = 1
     rayon_threads_per_worker: int = 1
     extra_private_bytes: int = 0
+    vertical_chunk_levels: int | None = None
     oversubscribed: bool = False
     warnings: list[str] = field(default_factory=list)
     _exec_source: Any = field(default=None, repr=False)
@@ -1941,6 +1942,10 @@ def _compute_stream_plan(
     zarr_v3_sharding_available: bool,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    memory_estimate: Any = None,
+    accumulator: Any = None,
     exec_source: Any = None,
     exec_kwargs: dict[str, Any] | None = None,
 ) -> tuple[StreamRegridPlan, tuple[str, ...], tuple[int, ...], int | None, int | None]:
@@ -1990,6 +1995,18 @@ def _compute_stream_plan(
 
     eff_num_workers = _parse_positive_int_opt(num_workers, "num_workers")
     eff_extra_private = _parse_nonneg_int(extra_private_bytes, "extra_private_bytes")
+    eff_total_levels = _parse_positive_int_opt(total_levels, "total_levels")
+    eff_per_level_bytes = _parse_positive_int_opt(per_level_bytes, "per_level_bytes")
+    if accumulator is not None:
+        memory_estimate = accumulator.estimate_memory_bytes(1)
+    if memory_estimate is not None:
+        eff_extra_private += int(memory_estimate.state_bytes) + int(
+            memory_estimate.tile_scratch_bytes
+        )
+        if eff_total_levels is None:
+            eff_total_levels = max(1, int(memory_estimate.nlev))
+        if eff_per_level_bytes is None:
+            eff_per_level_bytes = max(1, int(memory_estimate.per_level_input_bytes))
 
     raw_plan = rs_planner.plan_streaming_rechunk(
         list(stream_shape),
@@ -2008,6 +2025,8 @@ def _compute_stream_plan(
         live_mem,
         eff_num_workers,
         eff_extra_private,
+        eff_total_levels,
+        eff_per_level_bytes,
     )
 
     full_dims = (*stream_dims, *rg.target_dims)
@@ -2044,6 +2063,11 @@ def _compute_stream_plan(
         num_workers=int(raw_plan["num_workers"]),
         rayon_threads_per_worker=int(raw_plan["rayon_threads_per_worker"]),
         extra_private_bytes=int(raw_plan["extra_private_bytes"]),
+        vertical_chunk_levels=(
+            int(raw_plan["vertical_chunk_levels"])
+            if raw_plan.get("vertical_chunk_levels") is not None
+            else None
+        ),
         oversubscribed=bool(raw_plan["oversubscribed"]),
         warnings=list(raw_plan["warnings"]),
         _exec_source=exec_source,
@@ -2666,6 +2690,10 @@ def plan_stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    memory_estimate: Any = None,
+    accumulator: Any = None,
     **method_kwargs: Any,
 ) -> StreamRegridPlan:
     """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
@@ -2782,6 +2810,10 @@ def plan_stream_regrid(
             zarr_v3_sharding_available=sharding_ok,
             num_workers=num_workers,
             extra_private_bytes=extra_private_bytes,
+            total_levels=total_levels,
+            per_level_bytes=per_level_bytes,
+            memory_estimate=memory_estimate,
+            accumulator=accumulator,
             exec_source=source,
             exec_kwargs=exec_kwargs,
         )
@@ -2832,6 +2864,10 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    memory_estimate: Any = None,
+    accumulator: Any = None,
     **method_kwargs: Any,
 ) -> xr.DataArray: ...
 
@@ -2874,6 +2910,10 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    memory_estimate: Any = None,
+    accumulator: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
@@ -2916,6 +2956,10 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    memory_estimate: Any = None,
+    accumulator: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
@@ -2958,6 +3002,10 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    memory_estimate: Any = None,
+    accumulator: Any = None,
     **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset: ...
 
@@ -2999,6 +3047,10 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    memory_estimate: Any = None,
+    accumulator: Any = None,
     **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset:
     """Stream out-of-core horizontal regridding across xarray, Zarr v3, and Icechunk stores.
@@ -3221,6 +3273,10 @@ def regrid_zarr(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    memory_estimate: Any = None,
+    accumulator: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset:
     """Regrid a Zarr v3 / Icechunk store out-of-core into ``target_store``.
