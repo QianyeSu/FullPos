@@ -8,13 +8,16 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .._grid_utils import (
+    _extract_cubed_sphere_da_dims,
     _leading_coords,
     _referenced_grid_mapping_names,
+    _resolve_input_horiz_shape,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
+    CubedSphereGrid,
     GaussianGrid,
     HealpixGrid,
     ProjectedGrid,
@@ -74,11 +77,11 @@ def _ensure_contiguous_typed(arr: np.ndarray) -> tuple[np.ndarray, np.dtype]:
 
 
 def grid_to_conservative_spec(grid) -> dict[str, object]:
-    """Convert any supported Gaussian, RegularLatLon, or HEALPix grid to a native ``ConservativeGrid`` dict."""
+    """Convert any supported Gaussian, RegularLatLon, HEALPix, or CubedSphere grid to a native spec dict."""
     if isinstance(grid, Mapping) and "kind" in grid:
         return dict(grid)
     parsed = parse_grid(grid)
-    if isinstance(parsed, HealpixGrid):
+    if isinstance(parsed, (HealpixGrid, CubedSphereGrid)):
         return parsed.to_conservative_spec()
     if isinstance(parsed, GaussianGrid):
         lats_rad = np.deg2rad(_gaussian_latitudes_ecmwf_ro(parsed.nlat))
@@ -102,18 +105,35 @@ def grid_to_conservative_spec(grid) -> dict[str, object]:
             "lons_rad": np.deg2rad(lons_deg),
         }
     raise ValueError(
-        f"conservative regridding supports Gaussian (F/O/N), RegularLatLon (LL), and HealpixGrid (H/HN), got {type(parsed).__name__}"
+        "conservative regridding supports Gaussian (F/O/N), RegularLatLon (LL), "
+        f"HealpixGrid (H/HN), and CubedSphereGrid (C*), got {type(parsed).__name__}"
     )
 
 
 def grid_cell_areas(grid) -> np.ndarray:
     """Return exact spherical cell solid angles [steradians] (sum = ``4*pi`` on global grids)."""
+    if not isinstance(grid, Mapping):
+        parsed = parse_grid(grid)
+        if isinstance(parsed, CubedSphereGrid):
+            return parsed.cell_areas_sr()
     spec = grid_to_conservative_spec(grid)
+    if spec.get("kind") == "cubed_sphere":
+        fn = _load_native_fn("cubed_sphere_cell_areas_sr")
+        return np.asarray(
+            fn(
+                int(spec["n"]),
+                layout=str(spec.get("layout", "equiangular")),
+                earth_radius=float(spec.get("earth_radius", 6_371_229.0)),
+            ),
+            dtype=np.float64,
+        )
     fn = _load_native_fn("grid_cell_areas")
     return np.asarray(fn(spec), dtype=np.float64)
 
 
 def _grid_horiz_shape(grid) -> tuple[int, ...]:
+    if isinstance(grid, CubedSphereGrid):
+        return (6, grid.n, grid.n)
     if isinstance(grid, HealpixGrid):
         return (grid.npoints,)
     if isinstance(grid, GaussianGrid):
@@ -131,6 +151,8 @@ def _grid_size(grid) -> int:
 
 def _grid_packed_latlon_rad(grid) -> tuple[np.ndarray, np.ndarray]:
     """Return target ``(lats_rad, lons_rad)`` applying ``deg2rad`` on 1D axes before meshgrid."""
+    if isinstance(grid, CubedSphereGrid):
+        return grid.latlon_rad()
     if isinstance(grid, HealpixGrid):
         return _cached_healpix_latlon_rad(grid.nside, grid.order)
     if isinstance(grid, GaussianGrid):
@@ -259,6 +281,8 @@ def _restore_horiz_axes(
 
 
 def _extract_da_horiz_dims(da: xr.DataArray, grid) -> tuple[tuple[str, ...], list[str]]:
+    if isinstance(grid, CubedSphereGrid):
+        return _extract_cubed_sphere_da_dims(da, grid)
     if isinstance(grid, HealpixGrid) or (isinstance(grid, GaussianGrid) and grid.is_reduced):
         size = _grid_size(grid)
         for dim in ("values", "cell", "cells", "pixel", "pixels", "rgrid", *da.dims):
@@ -301,6 +325,13 @@ def _wrap_da_target(
         coords["values"] = np.arange(target_grid.size)
         coords["latitude"] = ("values", _packed_latitudes_ro(target_grid).copy())
         coords["longitude"] = ("values", _packed_longitudes_ro(target_grid).copy())
+    elif isinstance(target_grid, CubedSphereGrid):
+        dims = tuple(leading_dims) + ("panel", "y", "x")
+        coords["panel"] = np.arange(6)
+        coords["y"] = np.arange(target_grid.n)
+        coords["x"] = np.arange(target_grid.n)
+        coords["latitude"] = (("panel", "y", "x"), target_grid.lat_values())
+        coords["longitude"] = (("panel", "y", "x"), target_grid.lon_values())
     elif isinstance(target_grid, ProjectedGrid):
         dims = tuple(leading_dims) + ("y", "x")
         coords["y"] = target_grid.y_values()
@@ -369,6 +400,13 @@ def _call_conservative_native(
     src_mask: np.ndarray | None,
     missing_mode: str,
 ) -> np.ndarray:
+    if src_spec.get("kind") == "cubed_sphere" or tgt_spec.get("kind") == "cubed_sphere":
+        if order != 1:
+            raise ValueError(
+                "second-order conservative remapping is not supported for CubedSphereGrid; use order=1"
+            )
+        fn = _load_native_fn("apply_cubed_sphere_conservative_batch")
+        return np.asarray(fn(flat, src_spec, tgt_spec, src_mask=src_mask, missing_mode=missing_mode))
     if order == 1:
         fn = _load_native_fn("apply_conservative_batch")
         return np.asarray(fn(flat, src_spec, tgt_spec, src_mask=src_mask, missing_mode=missing_mode))
@@ -461,7 +499,7 @@ def conservative_interpolate(
         hdims: tuple[str, ...],
         leading_dims: list[str],
     ) -> xr.DataArray:
-        src_shape = _grid_horiz_shape(src_parsed)
+        src_shape = tuple(int(da.sizes[d]) for d in hdims)
         target_dims = (*leading_dims, *hdims)
         transposed = da if da.dims == target_dims else da.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
@@ -477,16 +515,19 @@ def conservative_interpolate(
             leading_dims=leading_dims,
             hdims=hdims,
         )
-        out_raw = _call_conservative_native(
-            flat,
-            src_spec,
-            tgt_spec,
-            order=resolved_order,
-            limiter=norm_limiter,
-            src_mask=mask_arg,
-            missing_mode=policy,
-        )
-        out_arr = out_raw.reshape(leading_shape + tgt_shape)
+        if leading_shape and 0 in leading_shape:
+            out_arr = np.empty(leading_shape + tgt_shape, dtype=arr.dtype)
+        else:
+            out_raw = _call_conservative_native(
+                flat,
+                src_spec,
+                tgt_spec,
+                order=resolved_order,
+                limiter=norm_limiter,
+                src_mask=mask_arg,
+                missing_mode=policy,
+            )
+            out_arr = out_raw.reshape(leading_shape + tgt_shape)
         return _wrap_da_target(
             out_arr,
             da,
@@ -541,9 +582,9 @@ def conservative_interpolate(
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
     src_spec = grid_to_conservative_spec(src_parsed)
-    src_shape = _grid_horiz_shape(src_parsed)
-    n_src = _grid_size(src_parsed)
     arr = np.asarray(values)
+    src_shape = _resolve_input_horiz_shape(arr.shape, _grid_horiz_shape(src_parsed), src_parsed, axis)
+    n_src = _grid_size(src_parsed)
     moved, leading_shape, orig_axes = _move_horiz_to_end(arr, src_shape, axis)
     moved_c, _ = _ensure_contiguous_typed(moved)
     flat = moved_c.reshape((n_src,)) if not leading_shape else moved_c.reshape((-1, n_src))
@@ -554,6 +595,9 @@ def conservative_interpolate(
         n_src=n_src,
         axis=axis,
     )
+    if leading_shape and 0 in leading_shape:
+        result = np.empty(leading_shape + tgt_shape, dtype=moved_c.dtype)
+        return _restore_horiz_axes(result, tgt_shape, orig_axes, len(src_shape))
     out_raw = _call_conservative_native(
         flat,
         src_spec,

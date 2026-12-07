@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .grids import (
+    CubedSphereGrid,
     GaussianGrid,
     _native_pl_i32,
     _packed_latitudes_ro,
@@ -37,6 +38,55 @@ def _chunk_slices(nfield: int, chunk_size: int | None) -> Iterator[tuple[int, in
 def _native_pl(grid: GaussianGrid) -> np.ndarray:
     """Return the cached int32 row-length vector expected by native ECTRANS kernels."""
     return _native_pl_i32(grid)
+
+
+def _resolve_input_horiz_shape(
+    arr_shape: tuple[int, ...],
+    default_shape: tuple[int, ...],
+    grid,
+    axis: int | tuple[int, ...],
+) -> tuple[int, ...]:
+    """Resolve input horizontal shape, supporting both ``(6, N, N)`` and ``(6*N*N,)`` for CubedSphereGrid."""
+    if not isinstance(grid, CubedSphereGrid):
+        return default_shape
+    n = int(grid.n)
+    npts = int(grid.size)
+    if isinstance(axis, tuple):
+        if len(axis) == 1:
+            return (npts,)
+        if len(axis) == 3:
+            return (6, n, n)
+        raise ValueError(
+            f"CubedSphereGrid requires a 3-axis tuple (6, {n}, {n}) or 1-axis ({npts},), got {axis!r}"
+        )
+    if int(axis) == -1:
+        if len(arr_shape) >= 3 and arr_shape[-3:] == (6, n, n):
+            return (6, n, n)
+        if len(arr_shape) >= 1 and arr_shape[-1] == npts:
+            return (npts,)
+        return (6, n, n)
+    return (npts,)
+
+
+def _extract_cubed_sphere_da_dims(
+    da: xr.DataArray,
+    grid: CubedSphereGrid,
+) -> tuple[tuple[str, ...], list[str]]:
+    """Identify 3D ``(panel, y, x)`` or 1D flattened ``(6*N*N,)`` cubed-sphere dims on a DataArray."""
+    n = int(grid.n)
+    npts = int(grid.size)
+    for candidates in (("panel", "y", "x"), ("face", "y", "x"), ("nf", "Ydim", "Xdim")):
+        if all(d in da.dims for d in candidates) and tuple(da.sizes[d] for d in candidates) == (6, n, n):
+            return candidates, [d for d in da.dims if d not in candidates]
+    if da.ndim >= 3 and da.shape[-3:] == (6, n, n):
+        hdims = (da.dims[-3], da.dims[-2], da.dims[-1])
+        return hdims, [d for d in da.dims if d not in hdims]
+    for dim in ("values", "cell", "cells", "pixel", "pixels", "rgrid", *da.dims):
+        if dim in da.dims and da.sizes[dim] == npts:
+            return (dim,), [d for d in da.dims if d != dim]
+    raise ValueError(
+        f"could not identify cubed-sphere dims (6, {n}, {n}) or ({npts},) in {da.dims}"
+    )
 
 
 def _horizontal_shape(grid) -> tuple[int, ...]:

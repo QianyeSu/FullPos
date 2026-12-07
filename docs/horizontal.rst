@@ -225,8 +225,9 @@ Limited-area NWP lateral boundary conditions (LBCs) only require an outer
 perimeter ring of ``frame`` grid rows/columns rather than the full interior
 domain. ``frame_filter``, ``frame_indices``, and ``frame_expand`` implement
 ECMWF ``MIR`` ``FrameFilter`` semantics in Pure Rust across 2D structured
-grids (``LL*``, ``F*``, all 4 ``ProjectedGrid`` projections, and
-``CurvilinearGrid``) and packed reduced Gaussian grids (``O*`` and classic
+grids (``LL*``, ``F*``, all 6 ``ProjectedGrid`` projections including ``laea``
+and ``space_view``, and ``CurvilinearGrid``) and packed reduced Gaussian grids
+(``O*`` and classic
 reduced ``N*``):
 
 * **``mode="mask"`` (default)**: preserves the full domain shape and fills
@@ -258,9 +259,9 @@ Geographic Area Cropping & Longitude Shifting (``MIR area`` / ``shift``)
 
 ``crop_area(obj, area=(north, west, south, east), ...)`` and
 ``shift_longitude(obj, ...)`` implement Pure-Rust ECMWF ``MIR`` geographic
-bounding-box subsetting and longitude convention shifting across all 6 grid
+bounding-box subsetting and longitude convention shifting across all grid
 families (``F``/``O``/``N``, ``LL``, ``H``/``HN``, ``ProjectedGrid``,
-``CurvilinearGrid``, and ``UnstructuredGrid``):
+``CurvilinearGrid``, ``UnstructuredGrid``, and ``CubedSphereGrid``):
 
 * **Zero-meshgrid regular 2D & zero-allocation reduced Gaussian kernels**:
   regular ``LL``/``F*`` grids resolve ``O(nlat + nlon)`` row/column slices and
@@ -398,3 +399,23 @@ matrices:
    rg_cons = Regridder("O320", "LL0.25", method="conservative")
    rg_cons.to_esmf_weights("weights_esmf.nc")
    ds_scrip = rg_cons.to_scrip_weights()
+
+LAEA, Geostationary ``space_view``, and Cubed-Sphere Grids
+----------------------------------------------------------
+
+* **Lambert Azimuthal Equal Area (``ProjectedGrid.laea`` / ``laea_grid``, GDT 3.140)**:
+  supports both spherical and ellipsoidal (Snyder 1987 authalic latitude) forward/inverse
+  mappings, analytical local wind rotation ``(cos_alpha, sin_alpha)``, equal-area
+  scale factors ``(h, k)`` with ``h * k == 1``, CF-1.8 ``to_cf_grid_mapping()``,
+  and ``to_grib_attrs()``.
+* **Geostationary Satellite View (``ProjectedGrid.space_view`` / ``space_view_grid``, WMO GDT 3.90)**:
+  supports ``sweep_axis="x" | "y"`` (GOES-R vs Meteosat/Himawari), spherical and
+  ellipsoidal Earth models, strict horizon visibility masking (``earth_disk_mask()``,
+  off-disk points cleanly ``NaN``), and analytical local wind rotation.
+* **Cubed-Sphere Grids (``CubedSphereGrid`` / ``cubed_sphere_grid`` / ``"C<N>"``)**:
+  6-panel gnomonic ``"equiangular"`` (FV3/GEOS) and ``"equidistant"`` grids with
+  ``(6, N, N)`` centers, ``(6, N+1, N+1)`` corners, exact spherical cell areas
+  summing to ``4*pi*R^2``, watertight dual mesh connectivity, and direct support
+  across ``conservative``, ``fe``, ``knn``, ``voronoi``, ``nabla_*``,
+  ``regrid_vector``, and ``Regridder`` (accepting both ``(..., 6, N, N)`` and
+  flattened ``(..., 6*N*N)`` arrays).

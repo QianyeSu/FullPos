@@ -12,11 +12,13 @@ from .._grid_utils import (
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
+    CubedSphereGrid,
     GaussianGrid,
     HealpixGrid,
     ProjectedGrid,
     RegularLatLonGrid,
     gaussian_latitudes,
+    is_cubed_sphere_grid,
     is_curvilinear_grid,
     is_healpix_grid,
     is_projected_grid,
@@ -242,10 +244,16 @@ def regrid(
             skip_non_horizontal=skip_non_horizontal,
             **method_kwargs,
         )
-    if source_grid is not None and (
-        is_unstructured_grid(source_grid)
-        or is_curvilinear_grid(source_grid)
-        or is_projected_grid(source_grid)
+    if (
+        source_grid is not None
+        and normalized_top not in _CONSERVATIVE_1ST_METHODS
+        and normalized_top not in _CONSERVATIVE_2ND_METHODS
+        and (
+            is_unstructured_grid(source_grid)
+            or is_curvilinear_grid(source_grid)
+            or is_projected_grid(source_grid)
+            or is_cubed_sphere_grid(source_grid)
+        )
     ):
         policy = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
@@ -257,6 +265,7 @@ def regrid(
         if normalized_top in {"linear", "bilinear"} and (
             is_curvilinear_grid(source_grid)
             or is_projected_grid(source_grid)
+            or is_cubed_sphere_grid(source_grid)
             or source_grid.has_connectivity
         ):
             return dispatch_unstructured_method(
@@ -353,11 +362,12 @@ def regrid(
         is_projected_grid(target_grid)
         or is_unstructured_grid(target_grid)
         or is_curvilinear_grid(target_grid)
+        or is_cubed_sphere_grid(target_grid)
     ):
         normalized = str(method).lower().replace("-", "_")
         if normalized == "spectral":
             raise ValueError(
-                "regional ProjectedGrid / UnstructuredGrid / CurvilinearGrid targets use native horizontal methods, not method='spectral'"
+                "ProjectedGrid / UnstructuredGrid / CurvilinearGrid / CubedSphereGrid targets use native horizontal methods, not method='spectral'"
             )
         policy = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
@@ -610,9 +620,14 @@ def regrid_values(
             **method_kwargs,
         )
     if (
-        is_unstructured_grid(source_grid)
-        or is_curvilinear_grid(source_grid)
-        or is_projected_grid(source_grid)
+        normalized not in _CONSERVATIVE_1ST_METHODS
+        and normalized not in _CONSERVATIVE_2ND_METHODS
+        and (
+            is_unstructured_grid(source_grid)
+            or is_curvilinear_grid(source_grid)
+            or is_projected_grid(source_grid)
+            or is_cubed_sphere_grid(source_grid)
+        )
     ):
         policy = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
@@ -624,6 +639,7 @@ def regrid_values(
         if normalized in {"linear", "bilinear"} and (
             is_curvilinear_grid(source_grid)
             or is_projected_grid(source_grid)
+            or is_cubed_sphere_grid(source_grid)
             or source_grid.has_connectivity
         ):
             return dispatch_unstructured_method(
@@ -709,10 +725,11 @@ def regrid_values(
         is_projected_grid(target_grid)
         or is_unstructured_grid(target_grid)
         or is_curvilinear_grid(target_grid)
+        or is_cubed_sphere_grid(target_grid)
     ):
         if normalized == "spectral":
             raise ValueError(
-                "regional ProjectedGrid / UnstructuredGrid / CurvilinearGrid targets use native horizontal methods, not method='spectral'"
+                "ProjectedGrid / UnstructuredGrid / CurvilinearGrid / CubedSphereGrid targets use native horizontal methods, not method='spectral'"
             )
         policy = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
@@ -854,12 +871,14 @@ def spectral_regrid(
         or (source_grid is not None and is_unstructured_grid(source_grid))
         or is_curvilinear_grid(target_grid)
         or (source_grid is not None and is_curvilinear_grid(source_grid))
+        or is_cubed_sphere_grid(target_grid)
+        or (source_grid is not None and is_cubed_sphere_grid(source_grid))
         or _parse_regular_latlon_target(target_grid) is not None
         or (source_grid is not None and is_regular_latlon_grid(source_grid))
     ):
         raise ValueError(
             "spectral_regrid only supports Gaussian O*/F*/N* grids; "
-            "use regrid(...) or horizontal_interpolate(...) for LL, ProjectedGrid, UnstructuredGrid, or CurvilinearGrid"
+            "use regrid(...) or horizontal_interpolate(...) for LL, ProjectedGrid, UnstructuredGrid, CurvilinearGrid, or CubedSphereGrid"
         )
     return regrid(
         obj,
@@ -895,6 +914,8 @@ def spectral_regrid_values(
         or (source_grid is not None and is_unstructured_grid(source_grid))
         or is_curvilinear_grid(target_grid)
         or (source_grid is not None and is_curvilinear_grid(source_grid))
+        or is_cubed_sphere_grid(target_grid)
+        or (source_grid is not None and is_cubed_sphere_grid(source_grid))
         or _parse_regular_latlon_target(target_grid) is not None
         or (source_grid is not None and is_regular_latlon_grid(source_grid))
     ):
@@ -960,7 +981,10 @@ def _regrid_from_regular_latlon(
         raise TypeError("obj must be an xarray DataArray or Dataset")
     resolved_target = (
         target_grid
-        if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid, ProjectedGrid))
+        if isinstance(
+            target_grid,
+            (GaussianGrid, RegularLatLonGrid, ProjectedGrid, CubedSphereGrid),
+        )
         else parse_grid(target_grid)
     )
     if normalized == "masked":
@@ -1390,13 +1414,13 @@ def _regrid_dask_xarray(
                 resolved_src
                 if isinstance(
                     resolved_src,
-                    (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid),
+                    (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid, CubedSphereGrid),
                 )
                 else id(resolved_src),
                 resolved_tgt
                 if isinstance(
                     resolved_tgt,
-                    (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid),
+                    (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid, CubedSphereGrid),
                 )
                 else id(resolved_tgt),
             )

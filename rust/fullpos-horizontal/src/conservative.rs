@@ -2044,6 +2044,7 @@ pub(crate) fn finalize_csr_weights(
             }
             if col_buf.iter().all(|&v| v > 0.0) {
                 const MAX_ITERS: usize = 4096;
+                let mut prev_max_rel_err = f64::INFINITY;
                 for iter in 0..MAX_ITERS {
                     // Column scaling -> sum_t W[t, s] = A_src[s]
                     // Reuse initial `col_buf` sums on `iter == 0`; precompute `col_scale[c]`
@@ -2083,9 +2084,14 @@ pub(crate) fn finalize_csr_weights(
                             }
                         }
                     }
-                    if max_rel_err < 1.0e-15 {
+                    if max_rel_err < 1.0e-15
+                        || (iter >= 8
+                            && max_rel_err < 1.0e-12
+                            && (prev_max_rel_err - max_rel_err).abs() <= 1.0e-15)
+                    {
                         break;
                     }
+                    prev_max_rel_err = max_rel_err;
                 }
             }
         }

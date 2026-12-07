@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
+import math
 
 import numpy as np
 
@@ -296,40 +297,86 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
 
 
 def grid_latitudes(
-    grid: str | GaussianGrid | RegularLatLonGrid | HealpixGrid | UnstructuredGrid | CurvilinearGrid | Mapping,
+    grid: str
+    | GaussianGrid
+    | RegularLatLonGrid
+    | HealpixGrid
+    | ProjectedGrid
+    | UnstructuredGrid
+    | CurvilinearGrid
+    | CubedSphereGrid
+    | Mapping,
 ) -> np.ndarray:
-    """Return latitude coordinates in degrees for any supported Gaussian, LL, HEALPix, unstructured, or curvilinear grid."""
+    """Return latitude coordinates in degrees for any supported Gaussian, LL, HEALPix, projected, unstructured, curvilinear, or cubed-sphere grid."""
     parsed = (
         grid
         if isinstance(
             grid,
-            (GaussianGrid, RegularLatLonGrid, HealpixGrid, UnstructuredGrid, CurvilinearGrid),
+            (
+                GaussianGrid,
+                RegularLatLonGrid,
+                HealpixGrid,
+                ProjectedGrid,
+                UnstructuredGrid,
+                CurvilinearGrid,
+                CubedSphereGrid,
+            ),
         )
         else parse_grid(grid)
     )
     if isinstance(
         parsed,
-        (RegularLatLonGrid, HealpixGrid, ProjectedGrid, UnstructuredGrid, CurvilinearGrid),
+        (
+            RegularLatLonGrid,
+            HealpixGrid,
+            ProjectedGrid,
+            UnstructuredGrid,
+            CurvilinearGrid,
+            CubedSphereGrid,
+        ),
     ):
         return parsed.lat_values()
     return gaussian_latitudes(parsed.nlat)
 
 
 def grid_longitudes(
-    grid: str | GaussianGrid | RegularLatLonGrid | HealpixGrid | UnstructuredGrid | CurvilinearGrid | Mapping,
+    grid: str
+    | GaussianGrid
+    | RegularLatLonGrid
+    | HealpixGrid
+    | ProjectedGrid
+    | UnstructuredGrid
+    | CurvilinearGrid
+    | CubedSphereGrid
+    | Mapping,
 ) -> np.ndarray:
-    """Return longitude coordinates in degrees for any regular Gaussian, LL, HEALPix, unstructured, or curvilinear grid."""
+    """Return longitude coordinates in degrees for any regular Gaussian, LL, HEALPix, projected, unstructured, curvilinear, or cubed-sphere grid."""
     parsed = (
         grid
         if isinstance(
             grid,
-            (GaussianGrid, RegularLatLonGrid, HealpixGrid, UnstructuredGrid, CurvilinearGrid),
+            (
+                GaussianGrid,
+                RegularLatLonGrid,
+                HealpixGrid,
+                ProjectedGrid,
+                UnstructuredGrid,
+                CurvilinearGrid,
+                CubedSphereGrid,
+            ),
         )
         else parse_grid(grid)
     )
     if isinstance(
         parsed,
-        (RegularLatLonGrid, HealpixGrid, ProjectedGrid, UnstructuredGrid, CurvilinearGrid),
+        (
+            RegularLatLonGrid,
+            HealpixGrid,
+            ProjectedGrid,
+            UnstructuredGrid,
+            CurvilinearGrid,
+            CubedSphereGrid,
+        ),
     ):
         return parsed.lon_values()
     if parsed.is_reduced:
@@ -476,8 +523,29 @@ def _packed_latlon_rad_2pi_ro(grid: GaussianGrid) -> tuple[np.ndarray, np.ndarra
     return lats, lons
 
 
+def _parse_cubed_sphere_str(name: str) -> CubedSphereGrid:
+    normalized = name.strip().upper()
+    if not normalized.startswith("C") or len(normalized) < 2:
+        raise ValueError(f"invalid cubed-sphere grid name: {name!r}")
+    body = normalized[1:]
+    layout = "equiangular"
+    for sep in ("_", ":"):
+        if sep in body:
+            n_part, layout_part = body.split(sep, 1)
+            body = n_part
+            layout = layout_part.strip().lower()
+            break
+    try:
+        n = int(body)
+    except ValueError as exc:
+        raise ValueError(f"invalid cubed-sphere grid name: {name!r}") from exc
+    return CubedSphereGrid(n=n, layout=layout, name=normalized if layout == "equiangular" else None)
+
+
 @lru_cache(maxsize=128)
-def _parse_grid_str(name: str) -> GaussianGrid | RegularLatLonGrid | HealpixGrid:
+def _parse_grid_str(
+    name: str,
+) -> GaussianGrid | RegularLatLonGrid | HealpixGrid | CubedSphereGrid:
     normalized = name.strip().upper()
     if not normalized:
         raise ValueError("grid name must be a non-empty string")
@@ -485,11 +553,13 @@ def _parse_grid_str(name: str) -> GaussianGrid | RegularLatLonGrid | HealpixGrid
         return _parse_regular_latlon_str(name)
     if normalized.startswith("H"):
         return _parse_healpix_str(name)
+    if normalized.startswith("C"):
+        return _parse_cubed_sphere_str(name)
 
     prefix = normalized[0]
     if prefix not in {"O", "F", "N"}:
         raise ValueError(
-            "Only O* octahedral, F*/N* Gaussian, LL* regular lat/lon, and H*/HN* HEALPix grids are supported"
+            "Only O* octahedral, F*/N* Gaussian, LL* regular lat/lon, H*/HN* HEALPix, and C* cubed-sphere grids are supported"
         )
 
     try:
@@ -530,6 +600,7 @@ def parse_grid(
     | HealpixGrid
     | UnstructuredGrid
     | CurvilinearGrid
+    | CubedSphereGrid
     | Mapping,
 ) -> (
     GaussianGrid
@@ -538,9 +609,11 @@ def parse_grid(
     | HealpixGrid
     | UnstructuredGrid
     | CurvilinearGrid
+    | CubedSphereGrid
 ):
-    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, ``H32``, ``HN64``,
-    or pass through a parsed grid object (including ``UnstructuredGrid`` and ``CurvilinearGrid``)."""
+    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, ``H32``, ``HN64``, ``C96``,
+    or pass through a parsed grid object (including ``ProjectedGrid``, ``UnstructuredGrid``,
+    ``CurvilinearGrid``, and ``CubedSphereGrid``)."""
     if isinstance(
         name,
         (
@@ -550,6 +623,7 @@ def parse_grid(
             HealpixGrid,
             UnstructuredGrid,
             CurvilinearGrid,
+            CubedSphereGrid,
         ),
     ):
         return name
@@ -752,13 +826,15 @@ def _first_attr(attrs: Mapping, *names: str):
 class ProjectedGrid:
     """Regional meteorological map-projection grid specification.
 
-    Supports four spherical regional projections backed by Pure-Rust exact
-    forward/inverse mappings and local meridian rotation angles:
+    Supports regional and space-view map projections backed by Pure-Rust exact
+    forward/inverse mappings and analytical local meridian rotation angles:
 
     - ``"lambert_conformal"`` (Lambert Conformal Conic — tangent or secant)
     - ``"mercator"`` (Spherical Mercator)
     - ``"polar_stereographic"`` (North or South Polar Stereographic)
     - ``"rotated_latlon"`` (WMO GRIB2 / COSMO / HARMONIE Rotated Lat-Lon)
+    - ``"laea"`` (Lambert Azimuthal Equal Area — spherical and ellipsoidal, GDT 3.140)
+    - ``"space_view"`` (Geostationary Satellite View — spherical and ellipsoidal, GDT 3.90)
     """
 
     projection: str
@@ -783,6 +859,10 @@ class ProjectedGrid:
     dlon: float = 0.0
     earth_radius: float = EARTH_RADIUS_ECMWF
     name: str | None = None
+    altitude: float = 35_785_831.0
+    sweep_axis: str = "y"
+    semi_major_axis: float | None = None
+    semi_minor_axis: float | None = None
 
     def __post_init__(self) -> None:
         if int(self.nx) <= 0 or int(self.ny) <= 0:
@@ -792,8 +872,110 @@ class ProjectedGrid:
             "mercator",
             "polar_stereographic",
             "rotated_latlon",
+            "laea",
+            "space_view",
         }:
             raise ValueError(f"unsupported projection: {self.projection!r}")
+        sweep = str(self.sweep_axis).strip().lower()
+        if sweep not in {"x", "y"}:
+            raise ValueError(f"sweep_axis must be 'x' or 'y', got {self.sweep_axis!r}")
+        if sweep != self.sweep_axis:
+            object.__setattr__(self, "sweep_axis", sweep)
+        if self.projection == "space_view" and (
+            not math.isfinite(float(self.altitude)) or float(self.altitude) <= 0.0
+        ):
+            raise ValueError("space_view altitude must be positive and finite")
+        eff_a = (
+            float(self.semi_major_axis)
+            if self.semi_major_axis is not None
+            else float(self.earth_radius)
+        )
+        eff_b = float(self.semi_minor_axis) if self.semi_minor_axis is not None else eff_a
+        if not math.isfinite(eff_a) or eff_a <= 0.0 or not math.isfinite(eff_b) or eff_b <= 0.0:
+            raise ValueError("earth_radius, semi_major_axis, and semi_minor_axis must be positive")
+        if eff_b > eff_a * (1.0 + 1.0e-12):
+            raise ValueError("semi_minor_axis cannot exceed semi_major_axis")
+
+    @classmethod
+    def laea(
+        cls,
+        *,
+        nx: int,
+        ny: int,
+        dx: float,
+        dy: float | None = None,
+        lat0: float = 0.0,
+        lon0: float = 0.0,
+        x0: float | None = None,
+        y0: float | None = None,
+        earth_radius: float = EARTH_RADIUS_ECMWF,
+        semi_major_axis: float | None = None,
+        semi_minor_axis: float | None = None,
+        name: str | None = None,
+    ) -> ProjectedGrid:
+        """Construct a Lambert Azimuthal Equal Area (GDT 3.140) :class:`ProjectedGrid`."""
+        eff_dy = float(dx) if dy is None else float(dy)
+        eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
+        eff_y0 = -0.5 * (int(ny) - 1) * eff_dy if y0 is None else float(y0)
+        return cls(
+            projection="laea",
+            nx=int(nx),
+            ny=int(ny),
+            dx=float(dx),
+            dy=eff_dy,
+            x0=eff_x0,
+            y0=eff_y0,
+            lat0=float(lat0),
+            lon0=float(lon0),
+            earth_radius=float(earth_radius),
+            semi_major_axis=None if semi_major_axis is None else float(semi_major_axis),
+            semi_minor_axis=None if semi_minor_axis is None else float(semi_minor_axis),
+            name=name,
+        )
+
+    @classmethod
+    def space_view(
+        cls,
+        *,
+        nx: int,
+        ny: int,
+        dx: float,
+        dy: float | None = None,
+        sat_lon: float = 0.0,
+        sat_lat: float = 0.0,
+        altitude: float = 35_785_831.0,
+        sweep_axis: str = "y",
+        x0: float | None = None,
+        y0: float | None = None,
+        earth_radius: float = EARTH_RADIUS_ECMWF,
+        semi_major_axis: float | None = None,
+        semi_minor_axis: float | None = None,
+        name: str | None = None,
+    ) -> ProjectedGrid:
+        """Construct a Geostationary Satellite View (WMO GDT 3.90) :class:`ProjectedGrid`.
+
+        ``dx``, ``dy``, ``x0``, ``y0`` specify satellite scanning angles in radians.
+        """
+        eff_dy = float(dx) if dy is None else float(dy)
+        eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
+        eff_y0 = -0.5 * (int(ny) - 1) * eff_dy if y0 is None else float(y0)
+        return cls(
+            projection="space_view",
+            nx=int(nx),
+            ny=int(ny),
+            dx=float(dx),
+            dy=eff_dy,
+            x0=eff_x0,
+            y0=eff_y0,
+            lat0=float(sat_lat),
+            lon0=float(sat_lon),
+            altitude=float(altitude),
+            sweep_axis=str(sweep_axis).strip().lower(),
+            earth_radius=float(earth_radius),
+            semi_major_axis=None if semi_major_axis is None else float(semi_major_axis),
+            semi_minor_axis=None if semi_minor_axis is None else float(semi_minor_axis),
+            name=name,
+        )
 
     @property
     def is_reduced(self) -> bool:
@@ -857,8 +1039,47 @@ class ProjectedGrid:
         return ca.copy(), sa.copy()
 
     def map_factor(self) -> np.ndarray:
-        """Return 2D conformal map scale factor of shape ``(ny, nx)``."""
+        """Return 2D map scale factor (or ``sqrt(h * k)``) of shape ``(ny, nx)``."""
         return self.latlon_and_rotation()[4].copy()
+
+    def scale_factors(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return 2D principal map scale factors ``(h, k)`` of shape ``(ny, nx)``."""
+        fn = _load_projection_fn("projected_grid_scale_factors")
+        h, k = fn(
+            self.projection,
+            int(self.nx),
+            int(self.ny),
+            float(self.dx),
+            float(self.dy),
+            float(self.x0),
+            float(self.y0),
+            self.lat1,
+            self.lat2,
+            float(self.lat0),
+            float(self.lon0),
+            float(self.lat_ts),
+            bool(self.north_pole),
+            float(self.south_pole_lat),
+            float(self.south_pole_lon),
+            float(self.angle_of_rotation),
+            float(self.rlat_start),
+            float(self.rlon_start),
+            float(self.dlat),
+            float(self.dlon),
+            float(self.earth_radius),
+            float(self.altitude),
+            str(self.sweep_axis),
+            self.semi_major_axis,
+            self.semi_minor_axis,
+        )
+        return np.asarray(h, dtype=np.float64), np.asarray(k, dtype=np.float64)
+
+    def earth_disk_mask(self) -> np.ndarray:
+        """Return 2D boolean mask ``(ny, nx)`` of points visible on the Earth disk."""
+        if self.projection != "space_view":
+            return np.ones(self.shape, dtype=bool)
+        lats, lons, _, _, _ = self.latlon_and_rotation()
+        return np.isfinite(lats) & np.isfinite(lons)
 
     def forward(self, lats_deg, lons_deg) -> tuple[np.ndarray, np.ndarray]:
         """Forward map geographic ``(lats_deg, lons_deg)`` to projection ``(x, y)``."""
@@ -887,7 +1108,117 @@ class ProjectedGrid:
             float(self.dlat),
             float(self.dlon),
             float(self.earth_radius),
+            float(self.altitude),
+            str(self.sweep_axis),
+            self.semi_major_axis,
+            self.semi_minor_axis,
         )
+
+    def inverse(self, xs, ys) -> tuple[np.ndarray, np.ndarray]:
+        """Inverse map projection coordinates ``(x, y)`` to geographic ``(lats_deg, lons_deg)``."""
+        fn = _load_projection_fn("projected_grid_inverse")
+        return fn(
+            self.projection,
+            np.asarray(xs, dtype=np.float64),
+            np.asarray(ys, dtype=np.float64),
+            int(self.nx),
+            int(self.ny),
+            float(self.dx),
+            float(self.dy),
+            float(self.x0),
+            float(self.y0),
+            self.lat1,
+            self.lat2,
+            float(self.lat0),
+            float(self.lon0),
+            float(self.lat_ts),
+            bool(self.north_pole),
+            float(self.south_pole_lat),
+            float(self.south_pole_lon),
+            float(self.angle_of_rotation),
+            float(self.rlat_start),
+            float(self.rlon_start),
+            float(self.dlat),
+            float(self.dlon),
+            float(self.earth_radius),
+            float(self.altitude),
+            str(self.sweep_axis),
+            self.semi_major_axis,
+            self.semi_minor_axis,
+        )
+
+    def to_cf_grid_mapping(self) -> dict[str, object]:
+        """Return a CF-1.8 compliant ``grid_mapping`` attribute dictionary."""
+        ellipsoid: dict[str, object]
+        if self.semi_major_axis is not None or self.semi_minor_axis is not None:
+            eff_a = (
+                float(self.semi_major_axis)
+                if self.semi_major_axis is not None
+                else float(self.earth_radius)
+            )
+            eff_b = float(self.semi_minor_axis) if self.semi_minor_axis is not None else eff_a
+            ellipsoid = {"semi_major_axis": eff_a, "semi_minor_axis": eff_b}
+        else:
+            ellipsoid = {"earth_radius": float(self.earth_radius)}
+
+        if self.projection == "laea":
+            return {
+                "grid_mapping_name": "lambert_azimuthal_equal_area",
+                "latitude_of_projection_origin": float(self.lat0),
+                "longitude_of_projection_origin": float(self.lon0),
+                "false_easting": 0.0,
+                "false_northing": 0.0,
+                **ellipsoid,
+            }
+        if self.projection == "space_view":
+            return {
+                "grid_mapping_name": "geostationary",
+                "latitude_of_projection_origin": float(self.lat0),
+                "longitude_of_projection_origin": float(self.lon0),
+                "perspective_point_height": float(self.altitude),
+                "sweep_angle_axis": str(self.sweep_axis),
+                "false_easting": 0.0,
+                "false_northing": 0.0,
+                **ellipsoid,
+            }
+        if self.projection == "lambert_conformal":
+            l1 = float(self.lat1 if self.lat1 is not None else self.lat0)
+            l2 = float(self.lat2 if self.lat2 is not None else l1)
+            return {
+                "grid_mapping_name": "lambert_conformal_conic",
+                "standard_parallel": (l1,) if l1 == l2 else (l1, l2),
+                "latitude_of_projection_origin": float(self.lat0),
+                "longitude_of_central_meridian": float(self.lon0),
+                "false_easting": 0.0,
+                "false_northing": 0.0,
+                **ellipsoid,
+            }
+        if self.projection == "mercator":
+            return {
+                "grid_mapping_name": "mercator",
+                "standard_parallel": float(self.lat_ts),
+                "longitude_of_projection_origin": float(self.lon0),
+                "false_easting": 0.0,
+                "false_northing": 0.0,
+                **ellipsoid,
+            }
+        if self.projection == "polar_stereographic":
+            return {
+                "grid_mapping_name": "polar_stereographic",
+                "latitude_of_projection_origin": 90.0 if self.north_pole else -90.0,
+                "straight_vertical_longitude_from_pole": float(self.lon0),
+                "standard_parallel": float(self.lat_ts),
+                "false_easting": 0.0,
+                "false_northing": 0.0,
+                **ellipsoid,
+            }
+        return {
+            "grid_mapping_name": "rotated_latitude_longitude",
+            "grid_north_pole_latitude": float(-self.south_pole_lat),
+            "grid_north_pole_longitude": float(_normalize_grib_lon(self.south_pole_lon + 180.0)),
+            "north_pole_grid_longitude": float(-self.angle_of_rotation),
+            **ellipsoid,
+        }
 
     def to_grib_attrs(self) -> dict[str, object]:
         """Return GRIB2/CF-style projection metadata attributes for xarray outputs."""
@@ -896,6 +1227,8 @@ class ProjectedGrid:
             "mercator": "mercator",
             "polar_stereographic": "polar_stereographic",
             "rotated_latlon": "rotated_ll",
+            "laea": "lambert_azimuthal_equal_area",
+            "space_view": "space_view",
         }[self.projection]
         attrs: dict[str, object] = {
             "GRIB_gridType": grib_type,
@@ -948,6 +1281,46 @@ class ProjectedGrid:
             )
             attrs["GRIB_iScansNegatively"] = 0 if self.dlon >= 0.0 else 1
             attrs["GRIB_jScansPositively"] = 1 if self.dlat > 0.0 else 0
+        elif self.projection == "laea":
+            attrs["GRIB_standardParallelInDegrees"] = float(self.lat0)
+            attrs["GRIB_centralLongitudeInDegrees"] = float(self.lon0)
+            attrs["GRIB_DxInMetres"] = float(abs(self.dx))
+            attrs["GRIB_DyInMetres"] = float(abs(self.dy))
+            attrs["GRIB_iScansNegatively"] = 0 if self.dx >= 0.0 else 1
+            attrs["GRIB_jScansPositively"] = 1 if self.dy > 0.0 else 0
+        elif self.projection == "space_view":
+            eff_a = (
+                float(self.semi_major_axis)
+                if self.semi_major_axis is not None
+                else float(self.earth_radius)
+            )
+            nr = (eff_a + float(self.altitude)) / eff_a
+            earth_ang_diam = 2.0 * math.asin(min(1.0, 1.0 / nr))
+            grib_dx = (
+                max(1, int(round(earth_ang_diam / abs(self.dx))))
+                if abs(self.dx) > 0.0
+                else int(self.nx)
+            )
+            grib_dy = (
+                max(1, int(round(earth_ang_diam / abs(self.dy))))
+                if abs(self.dy) > 0.0
+                else int(self.ny)
+            )
+            xp = -float(self.x0) / float(self.dx) if abs(self.dx) > 0.0 else 0.5 * (self.nx - 1)
+            yp = -float(self.y0) / float(self.dy) if abs(self.dy) > 0.0 else 0.5 * (self.ny - 1)
+            attrs["GRIB_LapInDegrees"] = float(self.lat0)
+            attrs["GRIB_LopInDegrees"] = float(self.lon0)
+            attrs["GRIB_NrInRadiusOfEarth"] = float(nr)
+            attrs["GRIB_XpInGridLengths"] = float(xp)
+            attrs["GRIB_YpInGridLengths"] = float(yp)
+            attrs["GRIB_Xo"] = 0
+            attrs["GRIB_Yo"] = 0
+            attrs["GRIB_dx"] = int(grib_dx)
+            attrs["GRIB_dy"] = int(grib_dy)
+            attrs["GRIB_orientationOfTheGridInDegrees"] = 0.0
+            attrs["GRIB_iScansNegatively"] = 0 if self.dx >= 0.0 else 1
+            attrs["GRIB_jScansPositively"] = 1 if self.dy > 0.0 else 0
+            attrs["fullpos_sweep_axis"] = str(self.sweep_axis)
         return attrs
 
 
@@ -999,6 +1372,10 @@ def _cached_projected_geometry(
         float(grid.dlat),
         float(grid.dlon),
         float(grid.earth_radius),
+        float(grid.altitude),
+        str(grid.sweep_axis),
+        grid.semi_major_axis,
+        grid.semi_minor_axis,
     )
     arrays = tuple(np.asarray(arr, dtype=np.float64) for arr in result)
     for arr in arrays:
@@ -1146,6 +1523,74 @@ def rotated_latlon_grid(
     )
 
 
+def laea_grid(
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float | None = None,
+    lat0: float = 0.0,
+    lon0: float = 0.0,
+    x0: float | None = None,
+    y0: float | None = None,
+    earth_radius: float = EARTH_RADIUS_ECMWF,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+    name: str | None = None,
+) -> ProjectedGrid:
+    """Construct a Lambert Azimuthal Equal Area (GDT 3.140) :class:`ProjectedGrid`."""
+    return ProjectedGrid.laea(
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        lat0=lat0,
+        lon0=lon0,
+        x0=x0,
+        y0=y0,
+        earth_radius=earth_radius,
+        semi_major_axis=semi_major_axis,
+        semi_minor_axis=semi_minor_axis,
+        name=name,
+    )
+
+
+def space_view_grid(
+    *,
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float | None = None,
+    sat_lon: float = 0.0,
+    sat_lat: float = 0.0,
+    altitude: float = 35_785_831.0,
+    sweep_axis: str = "y",
+    x0: float | None = None,
+    y0: float | None = None,
+    earth_radius: float = EARTH_RADIUS_ECMWF,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+    name: str | None = None,
+) -> ProjectedGrid:
+    """Construct a Geostationary Satellite View (WMO GDT 3.90) :class:`ProjectedGrid`."""
+    return ProjectedGrid.space_view(
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        sat_lon=sat_lon,
+        sat_lat=sat_lat,
+        altitude=altitude,
+        sweep_axis=sweep_axis,
+        x0=x0,
+        y0=y0,
+        earth_radius=earth_radius,
+        semi_major_axis=semi_major_axis,
+        semi_minor_axis=semi_minor_axis,
+        name=name,
+    )
+
+
 def _normalize_healpix_order(order: str) -> str:
     norm = str(order).strip().lower()
     if norm in {"ring", "r"}:
@@ -1283,10 +1728,12 @@ def _cached_healpix_latlon_rad(nside: int, order: str) -> tuple[np.ndarray, np.n
 
 
 def clear_grid_caches() -> None:
-    """Clear bounded Python-side grid parsing, latitude/longitude, HEALPix, and projected caches."""
+    """Clear bounded Python-side grid parsing, latitude/longitude, HEALPix, projected, and cubed-sphere caches."""
     _cached_healpix_latlon_rad.cache_clear()
     _cached_healpix_grid_info.cache_clear()
     _cached_projected_geometry.cache_clear()
+    _cached_cubed_sphere_geometry.cache_clear()
+    _cached_cubed_sphere_connectivity.cache_clear()
     _gaussian_latitudes_ecmwf_ro.cache_clear()
     _regular_longitudes_ro.cache_clear()
     _regular_latlon_axes_ro.cache_clear()
@@ -1725,6 +2172,205 @@ def is_unstructured_grid(grid: object) -> bool:
 def is_curvilinear_grid(grid: object) -> bool:
     """Return ``True`` when ``grid`` is a :class:`CurvilinearGrid`."""
     return isinstance(grid, CurvilinearGrid)
+
+
+def _normalize_cubed_sphere_layout(layout: str) -> str:
+    norm = str(layout).strip().lower()
+    if norm not in {"equiangular", "equidistant"}:
+        raise ValueError(
+            f"cubed_sphere layout must be 'equiangular' or 'equidistant', got {layout!r}"
+        )
+    return norm
+
+
+@lru_cache(maxsize=16)
+def _cached_cubed_sphere_geometry(
+    n: int,
+    layout: str,
+    earth_radius: float,
+) -> dict[str, np.ndarray]:
+    fn = _load_projection_fn("cubed_sphere_geometry")
+    raw = fn(int(n), layout=str(layout), earth_radius=float(earth_radius))
+    out: dict[str, np.ndarray] = {}
+    for key, val in raw.items():
+        arr = np.ascontiguousarray(val, dtype=np.float64)
+        arr.setflags(write=False)
+        out[str(key)] = arr
+    return out
+
+
+@lru_cache(maxsize=16)
+def _cached_cubed_sphere_connectivity(
+    n: int,
+    layout: str,
+    earth_radius: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    fn = _load_projection_fn("cubed_sphere_dual_connectivity")
+    offsets, vertices = fn(int(n), layout=str(layout), earth_radius=float(earth_radius))
+    off_arr = np.ascontiguousarray(offsets, dtype=np.uint32)
+    vert_arr = np.ascontiguousarray(vertices, dtype=np.uint32)
+    off_arr.setflags(write=False)
+    vert_arr.setflags(write=False)
+    return off_arr, vert_arr
+
+
+@dataclass(frozen=True)
+class CubedSphereGrid:
+    """6-panel gnomonic cubed-sphere atmospheric/Earth-system grid (FV3 / GEOS / CAM-SE)."""
+
+    n: int
+    layout: str = "equiangular"
+    earth_radius: float = EARTH_RADIUS_ECMWF
+    name: str | None = None
+
+    def __post_init__(self) -> None:
+        n_int = int(self.n)
+        if n_int <= 0:
+            raise ValueError(f"CubedSphereGrid resolution n must be positive, got {self.n!r}")
+        object.__setattr__(self, "n", n_int)
+        norm_layout = _normalize_cubed_sphere_layout(self.layout)
+        object.__setattr__(self, "layout", norm_layout)
+        r = float(self.earth_radius)
+        if not math.isfinite(r) or r <= 0.0:
+            raise ValueError(f"CubedSphereGrid earth_radius must be positive, got {self.earth_radius!r}")
+        object.__setattr__(self, "earth_radius", r)
+        if (
+            self.name is None
+            and norm_layout == "equiangular"
+            and abs(r - EARTH_RADIUS_ECMWF) <= 1.0e-6
+        ):
+            object.__setattr__(self, "name", f"C{n_int}")
+
+    @property
+    def is_cubed_sphere(self) -> bool:
+        return True
+
+    @property
+    def is_reduced(self) -> bool:
+        return False
+
+    @property
+    def is_regular_ll(self) -> bool:
+        return False
+
+    @property
+    def is_projected(self) -> bool:
+        return False
+
+    @property
+    def kind(self) -> str:
+        return f"cubed_sphere_{self.layout}"
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (6, self.n, self.n)
+
+    @property
+    def size(self) -> int:
+        return 6 * self.n * self.n
+
+    @property
+    def npoints(self) -> int:
+        return self.size
+
+    @property
+    def display_name(self) -> str:
+        if self.name:
+            return self.name
+        return f"C{self.n}"
+
+    def _geom(self) -> dict[str, np.ndarray]:
+        return _cached_cubed_sphere_geometry(self.n, self.layout, self.earth_radius)
+
+    def lat_values(self) -> np.ndarray:
+        """Return cell-center latitudes in degrees of shape ``(6, n, n)``."""
+        return self._geom()["lats_deg"].copy()
+
+    def lon_values(self) -> np.ndarray:
+        """Return cell-center longitudes in degrees ``[0, 360)`` of shape ``(6, n, n)``."""
+        return self._geom()["lons_deg"].copy()
+
+    def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return cell-center ``(lats_rad, lons_rad)`` of shape ``(6, n, n)``."""
+        geom = self._geom()
+        return geom["lats_rad"].copy(), geom["lons_rad"].copy()
+
+    def corner_lat_values(self) -> np.ndarray:
+        """Return cell-corner latitudes in degrees of shape ``(6, n + 1, n + 1)``."""
+        return self._geom()["corner_lats_deg"].copy()
+
+    def corner_lon_values(self) -> np.ndarray:
+        """Return cell-corner longitudes in degrees of shape ``(6, n + 1, n + 1)``."""
+        return self._geom()["corner_lons_deg"].copy()
+
+    def corner_latlon_deg(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(corner_lats_deg, corner_lons_deg)`` of shape ``(6, n + 1, n + 1)``."""
+        geom = self._geom()
+        return geom["corner_lats_deg"].copy(), geom["corner_lons_deg"].copy()
+
+    def corner_latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(corner_lats_rad, corner_lons_rad)`` of shape ``(6, n + 1, n + 1)``."""
+        geom = self._geom()
+        return np.deg2rad(geom["corner_lats_deg"]), np.deg2rad(geom["corner_lons_deg"])
+
+    def cell_areas_sr(self) -> np.ndarray:
+        """Return exact spherical cell areas in steradians of shape ``(6, n, n)``."""
+        return self._geom()["cell_areas_sr"].copy()
+
+    def cell_areas(self) -> np.ndarray:
+        """Return exact spherical cell areas in square meters of shape ``(6, n, n)``."""
+        return self._geom()["cell_areas_m2"].copy()
+
+    def dual_connectivity(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return watertight 6-panel dual mesh ``(offsets, vertices)`` over ``6*n*n`` cell centers."""
+        offsets, vertices = _cached_cubed_sphere_connectivity(self.n, self.layout, self.earth_radius)
+        return offsets.copy(), vertices.copy()
+
+    def to_conservative_spec(self) -> dict[str, object]:
+        """Return conservative remapping descriptor dict for Rust/Python bridges."""
+        return {
+            "kind": "cubed_sphere",
+            "n": int(self.n),
+            "layout": self.layout,
+            "earth_radius": float(self.earth_radius),
+        }
+
+    def to_grib_attrs(self) -> dict[str, object]:
+        """Return metadata attributes for xarray cubed-sphere outputs."""
+        return {
+            "fullpos_grid_kind": "cubed_sphere",
+            "fullpos_cubed_sphere_n": int(self.n),
+            "fullpos_cubed_sphere_layout": self.layout,
+            "GRIB_numberOfPoints": int(self.size),
+        }
+
+
+def cubed_sphere_grid(
+    n: int,
+    *,
+    layout: str = "equiangular",
+    earth_radius: float = EARTH_RADIUS_ECMWF,
+    name: str | None = None,
+) -> CubedSphereGrid:
+    """Construct a validated 6-panel :class:`CubedSphereGrid` (``C<n>``)."""
+    return CubedSphereGrid(
+        n=int(n),
+        layout=layout,
+        earth_radius=float(earth_radius),
+        name=name,
+    )
+
+
+def is_cubed_sphere_grid(grid: object) -> bool:
+    """Return ``True`` when ``grid`` is a :class:`CubedSphereGrid` or canonical ``C<n>`` string."""
+    if isinstance(grid, CubedSphereGrid):
+        return True
+    if isinstance(grid, str):
+        try:
+            return isinstance(parse_grid(grid), CubedSphereGrid)
+        except ValueError:
+            return False
+    return False
 
 
 _LAZY_AREA_EXPORTS: dict[str, tuple[str, str]] = {
