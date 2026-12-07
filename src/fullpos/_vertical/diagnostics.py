@@ -668,13 +668,9 @@ def _auto_coriolis(
 
 def _normalize_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
     """Normalize truncation so native ECTRANS receives a valid integer."""
-    max_ntrunc = grid.n - 1
-    if ntrunc is None:
-        return max_ntrunc
-    value = int(ntrunc)
-    if value < 0 or value > max_ntrunc:
-        raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
-    return value
+    from ..spectral import _default_fit_ntrunc
+
+    return _default_fit_ntrunc(grid, ntrunc)
 
 
 def _validate_spectral_chunks(

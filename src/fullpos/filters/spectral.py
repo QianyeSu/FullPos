@@ -97,13 +97,9 @@ def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
 
 
 def _default_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
-    max_ntrunc = grid.n - 1
-    if ntrunc is None:
-        return max_ntrunc
-    value = int(ntrunc)
-    if value < 0 or value > max_ntrunc:
-        raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
-    return value
+    from ..spectral import _default_fit_ntrunc
+
+    return _default_fit_ntrunc(grid, ntrunc)
 
 
 def _normalize_missing_policy(missing_policy: str) -> str:
