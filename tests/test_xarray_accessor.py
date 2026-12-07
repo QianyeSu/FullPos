@@ -763,3 +763,34 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     assert ds_plan.strategy == ds_plan_ref.strategy
     assert ds_plan.batch_sizes == ds_plan_ref.batch_sizes
     _assert_ds_exact_parity(ds_plan.execute(), ds_plan_ref.execute())
+
+    # Multiprocess planner options & plan_worker_pool on .fp accessor
+    prev_rayon = os.environ.get("RAYON_NUM_THREADS")
+    os.environ["RAYON_NUM_THREADS"] = "1"
+    try:
+        ds_mp_plan = ds.fp.plan_stream_regrid(
+            "O4",
+            variables=["t", "sp"],
+            max_mem="16MiB",
+            num_workers=2,
+            extra_private_bytes=1024 * 1024,
+        )
+    finally:
+        if prev_rayon is None:
+            os.environ.pop("RAYON_NUM_THREADS", None)
+        else:
+            os.environ["RAYON_NUM_THREADS"] = prev_rayon
+    assert ds_mp_plan.num_workers == 2
+    assert ds_mp_plan.extra_private_bytes == 1024 * 1024
+    assert ds_mp_plan.budget_bytes == 7 * 1024 * 1024
+    assert ds_mp_plan.oversubscribed is False
+
+    da_pool = ds["t"].fp.plan_worker_pool(task_count=4, level_dim="hybrid", max_mem="16MiB")
+    assert da_pool.task_count == 4
+    assert da_pool.vertical_chunk_levels is not None
+    assert 1 <= da_pool.vertical_chunk_levels <= ds.sizes["hybrid"]
+
+    ds_pool = ds.fp.plan_worker_pool(task_count=4, level_dim="hybrid", max_mem="16MiB")
+    assert ds_pool.task_count == 4
+    assert ds_pool.vertical_chunk_levels is not None
+    assert 1 <= ds_pool.vertical_chunk_levels <= ds.sizes["hybrid"]

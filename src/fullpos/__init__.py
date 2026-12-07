@@ -31,6 +31,7 @@ _OBJECT_EXPORTS = {
     "StretchedSpectralFilter": ("fullpos.filters", "StretchedSpectralFilter"),
     "ThermodynamicConstants": ("fullpos.vertical", "ThermodynamicConstants"),
     "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
+    "WorkerPoolPlan": ("fullpos.interpolation.zarr_io", "WorkerPoolPlan"),
     "agrid_to_cgrid": ("fullpos.ocean_cgrid", "agrid_to_cgrid"),
     "apache_pressure_interpolate": ("fullpos.vertical", "apache_pressure_interpolate"),
     "apply_stretched_filter": ("fullpos.filters", "apply_stretched_filter"),
@@ -160,6 +161,7 @@ _OBJECT_EXPORTS = {
     "parse_healpix_grid": ("fullpos.grids", "parse_healpix_grid"),
     "parse_regular_latlon_grid": ("fullpos.grids", "parse_regular_latlon_grid"),
     "plan_stream_regrid": ("fullpos.interpolation.zarr_io", "plan_stream_regrid"),
+    "plan_worker_pool": ("fullpos.interpolation.zarr_io", "plan_worker_pool"),
     "polar_stereographic_grid": ("fullpos.grids", "polar_stereographic_grid"),
     "pressure_pp2dint": ("fullpos.vertical", "pressure_pp2dint"),
     "probe_system_memory": ("fullpos.interpolation.zarr_io", "probe_system_memory"),
@@ -376,7 +378,9 @@ if TYPE_CHECKING:
     )
     from .interpolation.zarr_io import (
         StreamRegridPlan as StreamRegridPlan,
+        WorkerPoolPlan as WorkerPoolPlan,
         plan_stream_regrid as plan_stream_regrid,
+        plan_worker_pool as plan_worker_pool,
         probe_system_memory as probe_system_memory,
         regrid_zarr as regrid_zarr,
         stream_regrid as stream_regrid,

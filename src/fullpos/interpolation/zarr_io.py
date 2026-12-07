@@ -12,6 +12,7 @@ triggers eager heavy imports.
 
 from __future__ import annotations
 
+import contextlib
 import html
 import importlib.util
 import math
@@ -158,6 +159,20 @@ def _parse_stream_batch_size(batch_size: int | str | None) -> int | None:
     if isinstance(batch_size, bool) or int(batch_size) <= 0:
         raise ValueError(f"batch_size must be 'auto' or a positive integer, got {batch_size!r}")
     return int(batch_size)
+
+
+def _parse_positive_int_opt(val: int | None, name: str) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {val!r}")
+    return int(val)
+
+
+def _parse_nonneg_int(val: int, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    return int(val)
 
 
 def _extract_source_outer_chunks(
@@ -335,6 +350,11 @@ class StreamRegridPlan:
     pareto_cap_bytes: int = 0
     per_plane_bytes: int = 0
     governor_history: list[dict[str, Any]] = field(default_factory=list)
+    num_workers: int = 1
+    rayon_threads_per_worker: int = 1
+    extra_private_bytes: int = 0
+    oversubscribed: bool = False
+    warnings: list[str] = field(default_factory=list)
     _exec_source: Any = field(default=None, repr=False)
     _exec_kwargs: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -358,6 +378,8 @@ class StreamRegridPlan:
             f"probe_source={self.probe_source!r}, "
             f"available_bytes={self.available_bytes}, "
             f"budget_bytes={self.budget_bytes}, "
+            f"num_workers={self.num_workers}, "
+            f"rayon_threads_per_worker={self.rayon_threads_per_worker}, "
             f"batch_sizes={self.batch_sizes!r}, "
             f"read_chunks={self.read_chunks!r}, "
             f"write_chunks={self.write_chunks!r}, "
@@ -384,6 +406,7 @@ class StreamRegridPlan:
             ("Working-Set Budget", html.escape(_fmt_bytes(self.budget_bytes))),
             ("Est. Working Set", html.escape(_fmt_bytes(self.estimated_working_set_bytes))),
             ("Logical CPUs", str(self.logical_cpus)),
+            ("Workers x Rayon Threads", f"{self.num_workers} x {self.rayon_threads_per_worker}"),
             ("Batch Sizes", f"<code>{html.escape(repr(self.batch_sizes))}</code>"),
             ("Read Chunks", f"<code>{html.escape(repr(self.read_chunks))}</code>"),
             ("Write Chunks", f"<code>{html.escape(repr(self.write_chunks))}</code>"),
@@ -403,6 +426,201 @@ class StreamRegridPlan:
             f"<table style='border-collapse:collapse;margin-top:6px;'>{tr_html}</table>"
             "</div>"
         )
+
+
+def configure_worker_env(env_map: Mapping[str, str]) -> None:
+    """Apply recommended worker/thread environment variables inside a spawned worker."""
+    for key, val in env_map.items():
+        os.environ[str(key)] = str(val)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerPoolPlan:
+    """Inspectable multi-worker process and Rayon thread pool sizing plan."""
+
+    probe_source: str
+    total_bytes: int
+    available_bytes: int
+    logical_cpus: int
+    num_workers: int
+    rayon_threads_per_worker: int
+    per_worker_budget_bytes: int
+    estimated_total_rss_bytes: int
+    vertical_chunk_levels: int | None
+    task_count: int | None
+    waves: int | None
+    oversubscribed: bool
+    low_ram_clamped: bool
+    env_recommendations: dict[str, str]
+    warnings: tuple[str, ...] = ()
+
+    def worker_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Return an environment mapping with recommended worker/thread caps applied."""
+        merged = dict(base_env) if base_env is not None else {}
+        merged.update(self.env_recommendations)
+        return merged
+
+    def apply_env(self) -> dict[str, str | None]:
+        """Apply ``env_recommendations`` to ``os.environ`` and return prior values."""
+        previous: dict[str, str | None] = {}
+        for key, val in self.env_recommendations.items():
+            previous[key] = os.environ.get(key)
+            os.environ[key] = val
+        return previous
+
+    @contextlib.contextmanager
+    def env_guard(self) -> Iterator[WorkerPoolPlan]:
+        """Temporarily apply ``env_recommendations`` around worker pool creation."""
+        previous = self.apply_env()
+        try:
+            yield self
+        finally:
+            for key, old_val in previous.items():
+                if old_val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old_val
+
+    def executor_kwargs(self, *, mp_context: Any = None) -> dict[str, Any]:
+        """Return ``ProcessPoolExecutor`` kwargs enforcing ``spawn`` and thread caps."""
+        if mp_context is None:
+            import multiprocessing as mp
+
+            mp_context = mp.get_context("spawn")
+        return {
+            "max_workers": self.num_workers,
+            "mp_context": mp_context,
+            "initializer": configure_worker_env,
+            "initargs": (dict(self.env_recommendations),),
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"WorkerPoolPlan(num_workers={self.num_workers}, "
+            f"rayon_threads_per_worker={self.rayon_threads_per_worker}, "
+            f"per_worker_budget_bytes={self.per_worker_budget_bytes}, "
+            f"estimated_total_rss_bytes={self.estimated_total_rss_bytes}, "
+            f"vertical_chunk_levels={self.vertical_chunk_levels!r}, "
+            f"task_count={self.task_count!r}, waves={self.waves!r}, "
+            f"low_ram_clamped={self.low_ram_clamped}, "
+            f"oversubscribed={self.oversubscribed})"
+        )
+
+    def _repr_html_(self) -> str:
+        def _fmt_bytes(val: int) -> str:
+            if val >= 1024**3:
+                return f"{val / (1024**3):.2f} GiB ({val:,} B)"
+            if val >= 1024**2:
+                return f"{val / (1024**2):.2f} MiB ({val:,} B)"
+            if val >= 1024:
+                return f"{val / 1024:.1f} KiB ({val:,} B)"
+            return f"{val} B"
+
+        rows = [
+            ("Memory Probe", f"<code>{html.escape(self.probe_source)}</code>"),
+            ("Workers x Rayon Threads", f"{self.num_workers} x {self.rayon_threads_per_worker}"),
+            ("Per-Worker Budget", html.escape(_fmt_bytes(self.per_worker_budget_bytes))),
+            ("Est. Total RSS", html.escape(_fmt_bytes(self.estimated_total_rss_bytes))),
+            ("Vertical Chunk Levels", html.escape(repr(self.vertical_chunk_levels))),
+            ("Task Count / Waves", f"{self.task_count!r} / {self.waves!r}"),
+            ("Low-RAM Clamped", str(self.low_ram_clamped)),
+            ("Oversubscribed", str(self.oversubscribed)),
+            ("Env Recommendations", f"<code>{html.escape(repr(self.env_recommendations))}</code>"),
+        ]
+        tr_html = "".join(
+            f"<tr><th style='text-align:left;padding:4px 8px;'>{html.escape(k)}</th>"
+            f"<td style='padding:4px 8px;'>{v}</td></tr>"
+            for k, v in rows
+        )
+        return (
+            "<div style='font-family:sans-serif;border:1px solid #d0d7de;"
+            "border-radius:6px;padding:8px;display:inline-block;'>"
+            "<strong>FullPos WorkerPoolPlan</strong>"
+            f"<table style='border-collapse:collapse;margin-top:6px;'>{tr_html}</table>"
+            "</div>"
+        )
+
+
+def plan_worker_pool(
+    task_count: int | None = None,
+    per_worker_base_bytes: int = 0,
+    extra_private_bytes: int = 0,
+    per_task_bytes: int = 0,
+    min_worker_budget_bytes: int | None = None,
+    max_workers: int | None = None,
+    threads_per_worker: int | None = None,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    max_mem: int | float | str | None = "auto",
+    mem_info_override: Mapping[str, Any] | None = None,
+) -> WorkerPoolPlan:
+    """Compute a safe multi-process worker pool and Rayon thread-cap plan.
+
+    Probes live OS/cgroup/Slurm/PBS memory and logical CPUs, clamps low-RAM
+    (<= 32 GiB) laptops/allocations to ``num_workers=1``, balances worker count
+    against ``task_count`` to avoid tail imbalance, optionally co-sizes
+    ``vertical_chunk_levels``, and returns explicit thread environment
+    recommendations (``RAYON_NUM_THREADS``, ``OMP_NUM_THREADS``,
+    ``OPENBLAS_NUM_THREADS``, ``FULLPOS_NUM_WORKERS``).
+    """
+    eff_task_count = _parse_positive_int_opt(task_count, "task_count")
+    eff_base = _parse_nonneg_int(per_worker_base_bytes, "per_worker_base_bytes")
+    eff_extra = _parse_nonneg_int(extra_private_bytes, "extra_private_bytes")
+    eff_per_task = _parse_nonneg_int(per_task_bytes, "per_task_bytes")
+    eff_min_budget = _parse_positive_int_opt(min_worker_budget_bytes, "min_worker_budget_bytes")
+    eff_max_workers = _parse_positive_int_opt(max_workers, "max_workers")
+    eff_threads = _parse_positive_int_opt(threads_per_worker, "threads_per_worker")
+    eff_total_levels = _parse_positive_int_opt(total_levels, "total_levels")
+    eff_per_level = _parse_positive_int_opt(per_level_bytes, "per_level_bytes")
+
+    live_mem = dict(mem_info_override) if mem_info_override is not None else _probe_live_memory()
+    explicit_max_mem = _parse_max_mem_bytes(
+        max_mem,
+        available_bytes=int(live_mem["available_bytes"]),
+    )
+
+    rs_planner = _import_rs_planner()
+    raw = rs_planner.plan_worker_pool(
+        eff_task_count,
+        eff_base,
+        eff_extra,
+        eff_per_task,
+        eff_min_budget,
+        eff_max_workers,
+        eff_threads,
+        eff_total_levels,
+        eff_per_level,
+        explicit_max_mem,
+        live_mem,
+    )
+    warn_list = tuple(str(w) for w in raw["warnings"])
+    oversub = bool(raw["oversubscribed"])
+    if oversub:
+        for w in warn_list:
+            if "Oversubscription" in w or "RAYON_NUM_THREADS" in w:
+                warnings.warn(w, UserWarning, stacklevel=2)
+
+    return WorkerPoolPlan(
+        probe_source=str(raw["probe_source"]),
+        total_bytes=int(raw["total_bytes"]),
+        available_bytes=int(raw["available_bytes"]),
+        logical_cpus=int(raw["logical_cpus"]),
+        num_workers=int(raw["num_workers"]),
+        rayon_threads_per_worker=int(raw["rayon_threads_per_worker"]),
+        per_worker_budget_bytes=int(raw["per_worker_budget_bytes"]),
+        estimated_total_rss_bytes=int(raw["estimated_total_rss_bytes"]),
+        vertical_chunk_levels=(
+            int(raw["vertical_chunk_levels"])
+            if raw["vertical_chunk_levels"] is not None
+            else None
+        ),
+        task_count=int(raw["task_count"]) if raw["task_count"] is not None else None,
+        waves=int(raw["waves"]) if raw["waves"] is not None else None,
+        oversubscribed=oversub,
+        low_ram_clamped=bool(raw["low_ram_clamped"]),
+        env_recommendations={str(k): str(v) for k, v in raw["env_recommendations"].items()},
+        warnings=warn_list,
+    )
 
 
 def _import_zarr():
@@ -1693,6 +1911,8 @@ def _stream_in_memory(
                 cur_est_ws,
                 chunks is None,
                 pareto_cap,
+                int(plan.num_workers),
+                int(plan.extra_private_bytes),
             )
             if adj["action"] != "hold":
                 plan.governor_history.append({"step_start": start, **adj})
@@ -1719,6 +1939,8 @@ def _compute_stream_plan(
     vertical_fn: Any,
     zarr_format: int | None,
     zarr_v3_sharding_available: bool,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
     exec_source: Any = None,
     exec_kwargs: dict[str, Any] | None = None,
 ) -> tuple[StreamRegridPlan, tuple[str, ...], tuple[int, ...], int | None, int | None]:
@@ -1766,6 +1988,9 @@ def _compute_stream_plan(
     horiz_src_elements = max(1, int(np.prod(rg.source_shape)))
     horiz_tgt_shape = [max(1, int(s)) for s in rg.target_shape]
 
+    eff_num_workers = _parse_positive_int_opt(num_workers, "num_workers")
+    eff_extra_private = _parse_nonneg_int(extra_private_bytes, "extra_private_bytes")
+
     raw_plan = rs_planner.plan_streaming_rechunk(
         list(stream_shape),
         horiz_src_elements,
@@ -1781,6 +2006,8 @@ def _compute_stream_plan(
         vertical_fn is not None,
         bool(dim0_inherited),
         live_mem,
+        eff_num_workers,
+        eff_extra_private,
     )
 
     full_dims = (*stream_dims, *rg.target_dims)
@@ -1814,9 +2041,17 @@ def _compute_stream_plan(
         total_io_ops=int(raw_plan["total_io_ops"]),
         pareto_cap_bytes=int(raw_plan["pareto_cap_bytes"]),
         per_plane_bytes=int(raw_plan["per_plane_bytes"]),
+        num_workers=int(raw_plan["num_workers"]),
+        rayon_threads_per_worker=int(raw_plan["rayon_threads_per_worker"]),
+        extra_private_bytes=int(raw_plan["extra_private_bytes"]),
+        oversubscribed=bool(raw_plan["oversubscribed"]),
+        warnings=list(raw_plan["warnings"]),
         _exec_source=exec_source,
         _exec_kwargs=exec_kwargs or {},
     )
+    if plan.oversubscribed:
+        for warn_msg in plan.warnings:
+            warnings.warn(warn_msg, UserWarning, stacklevel=3)
     return plan, stream_dims, stream_shape, explicit_batch_size, explicit_max_mem
 
 
@@ -1924,6 +2159,8 @@ def _stream_to_zarr_direct(
                     cur_est_ws,
                     allow_coalesce,
                     pareto_cap,
+                    int(plan.num_workers),
+                    int(plan.extra_private_bytes),
                 )
                 if adj["action"] != "hold":
                     plan.governor_history.append({"step_start": start0, **adj})
@@ -2427,6 +2664,8 @@ def plan_stream_regrid(
     target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
     **method_kwargs: Any,
 ) -> StreamRegridPlan:
     """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
@@ -2523,6 +2762,8 @@ def plan_stream_regrid(
             "target_group": target_group,
             "encoding": encoding,
             "temp_store": temp_store,
+            "num_workers": num_workers,
+            "extra_private_bytes": extra_private_bytes,
             **method_kwargs,
         }
         plan, _, _, _, _ = _compute_stream_plan(
@@ -2539,6 +2780,8 @@ def plan_stream_regrid(
             vertical_fn=vertical_fn,
             zarr_format=zarr_format,
             zarr_v3_sharding_available=sharding_ok,
+            num_workers=num_workers,
+            extra_private_bytes=extra_private_bytes,
             exec_source=source,
             exec_kwargs=exec_kwargs,
         )
@@ -2587,6 +2830,8 @@ def stream_regrid(
     target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
     **method_kwargs: Any,
 ) -> xr.DataArray: ...
 
@@ -2627,6 +2872,8 @@ def stream_regrid(
     target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
     **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
@@ -2667,6 +2914,8 @@ def stream_regrid(
     target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
     **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
@@ -2707,6 +2956,8 @@ def stream_regrid(
     target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
     **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset: ...
 
@@ -2746,6 +2997,8 @@ def stream_regrid(
     target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
     **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset:
     """Stream out-of-core horizontal regridding across xarray, Zarr v3, and Icechunk stores.
@@ -2834,6 +3087,8 @@ def stream_regrid(
             vertical_fn=vertical_fn,
             zarr_format=zarr_format,
             zarr_v3_sharding_available=sharding_ok,
+            num_workers=num_workers,
+            extra_private_bytes=extra_private_bytes,
         )
 
         if target_info is None:
@@ -2964,6 +3219,8 @@ def regrid_zarr(
     target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
     **method_kwargs: Any,
 ) -> xr.Dataset:
     """Regrid a Zarr v3 / Icechunk store out-of-core into ``target_store``.
@@ -3005,13 +3262,18 @@ def regrid_zarr(
         target_group=target_group,
         encoding=encoding,
         temp_store=temp_store,
+        num_workers=num_workers,
+        extra_private_bytes=extra_private_bytes,
         **method_kwargs,
     )
 
 
 __all__ = [
     "StreamRegridPlan",
+    "WorkerPoolPlan",
+    "configure_worker_env",
     "plan_stream_regrid",
+    "plan_worker_pool",
     "probe_system_memory",
     "regrid_zarr",
     "stream_regrid",

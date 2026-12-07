@@ -17,6 +17,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "StreamRegridPlan": (".interpolation.zarr_io", "StreamRegridPlan"),
     "StretchedSpectralFilter": (".filters", "StretchedSpectralFilter"),
     "UnstructuredGrid": (".grids", "UnstructuredGrid"),
+    "WorkerPoolPlan": (".interpolation.zarr_io", "WorkerPoolPlan"),
     "apache_pressure_interpolate": (".vertical", "apache_pressure_interpolate"),
     "apply_stretched_filter": (".filters", "apply_stretched_filter"),
     "build_stretched_filter_matrix": (".filters", "build_stretched_filter_matrix"),
@@ -107,6 +108,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "parse_healpix_grid": (".grids", "parse_healpix_grid"),
     "parse_regular_latlon_grid": (".grids", "parse_regular_latlon_grid"),
     "plan_stream_regrid": (".interpolation.zarr_io", "plan_stream_regrid"),
+    "plan_worker_pool": (".interpolation.zarr_io", "plan_worker_pool"),
     "polar_stereographic_grid": (".grids", "polar_stereographic_grid"),
     "pressure_pp2dint": (".vertical", "pressure_pp2dint"),
     "probe_system_memory": (".interpolation.zarr_io", "probe_system_memory"),
@@ -231,7 +233,9 @@ if TYPE_CHECKING:
     )
     from .interpolation.zarr_io import (
         StreamRegridPlan as StreamRegridPlan,
+        WorkerPoolPlan as WorkerPoolPlan,
         plan_stream_regrid as plan_stream_regrid,
+        plan_worker_pool as plan_worker_pool,
         probe_system_memory as probe_system_memory,
         regrid_zarr as regrid_zarr,
         stream_regrid as stream_regrid,

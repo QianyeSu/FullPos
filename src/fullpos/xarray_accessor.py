@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     import xarray as xr
 
     from ._vertical.constants import ThermodynamicConstantsLike
-    from .interpolation.zarr_io import StreamRegridPlan
+    from .interpolation.zarr_io import StreamRegridPlan, WorkerPoolPlan
 
 _DEFAULT_CHUNK_SIZE = 64
 _EARTH_RADIUS = 6_371_229.0
@@ -1127,6 +1127,8 @@ class FullposDataArrayAccessor:
         target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
+        num_workers: int | None = None,
+        extra_private_bytes: int = 0,
         **method_kwargs: Any,
     ) -> StreamRegridPlan:
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
@@ -1161,7 +1163,52 @@ class FullposDataArrayAccessor:
             target_group=target_group,
             encoding=encoding,
             temp_store=temp_store,
+            num_workers=num_workers,
+            extra_private_bytes=extra_private_bytes,
             **method_kwargs,
+        )
+
+    def plan_worker_pool(
+        self,
+        task_count: int | None = None,
+        *,
+        level_dim: str | None = None,
+        per_worker_base_bytes: int = 0,
+        extra_private_bytes: int = 0,
+        per_task_bytes: int = 0,
+        min_worker_budget_bytes: int | None = None,
+        max_workers: int | None = None,
+        threads_per_worker: int | None = None,
+        total_levels: int | None = None,
+        per_level_bytes: int | None = None,
+        max_mem: int | float | str | None = "auto",
+    ) -> WorkerPoolPlan:
+        """Plan a multi-worker pool for this ``DataArray`` via :func:`fullpos.plan_worker_pool`."""
+        eff_levels = total_levels
+        eff_level_bytes = per_level_bytes
+        if level_dim is not None:
+            if level_dim not in self._obj.sizes:
+                raise ValueError(f"level_dim {level_dim!r} not found in DataArray dims {self._obj.dims}")
+            n_lev = int(self._obj.sizes[level_dim])
+            if eff_levels is None and n_lev > 0:
+                eff_levels = n_lev
+            if eff_level_bytes is None and n_lev > 0:
+                slice_elems = 1
+                for dim_name, sz in self._obj.sizes.items():
+                    if dim_name != level_dim:
+                        slice_elems *= max(1, int(sz))
+                eff_level_bytes = max(1, slice_elems * int(self._obj.dtype.itemsize))
+        return _get_fn(".interpolation.zarr_io", "plan_worker_pool")(
+            task_count=task_count,
+            per_worker_base_bytes=per_worker_base_bytes,
+            extra_private_bytes=extra_private_bytes,
+            per_task_bytes=per_task_bytes,
+            min_worker_budget_bytes=min_worker_budget_bytes,
+            max_workers=max_workers,
+            threads_per_worker=threads_per_worker,
+            total_levels=eff_levels,
+            per_level_bytes=eff_level_bytes,
+            max_mem=max_mem,
         )
 
     def stream_regrid(
@@ -1196,6 +1243,8 @@ class FullposDataArrayAccessor:
         target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
+        num_workers: int | None = None,
+        extra_private_bytes: int = 0,
         **method_kwargs: Any,
     ) -> xr.DataArray | xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
@@ -1230,6 +1279,8 @@ class FullposDataArrayAccessor:
             target_group=target_group,
             encoding=encoding,
             temp_store=temp_store,
+            num_workers=num_workers,
+            extra_private_bytes=extra_private_bytes,
             **method_kwargs,
         )
 
@@ -2351,6 +2402,8 @@ class FullposDatasetAccessor:
         target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
+        num_workers: int | None = None,
+        extra_private_bytes: int = 0,
         **method_kwargs: Any,
     ) -> StreamRegridPlan:
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
@@ -2388,7 +2441,57 @@ class FullposDatasetAccessor:
             target_group=target_group,
             encoding=encoding,
             temp_store=temp_store,
+            num_workers=num_workers,
+            extra_private_bytes=extra_private_bytes,
             **method_kwargs,
+        )
+
+    def plan_worker_pool(
+        self,
+        task_count: int | None = None,
+        *,
+        level_dim: str | None = None,
+        per_worker_base_bytes: int = 0,
+        extra_private_bytes: int = 0,
+        per_task_bytes: int = 0,
+        min_worker_budget_bytes: int | None = None,
+        max_workers: int | None = None,
+        threads_per_worker: int | None = None,
+        total_levels: int | None = None,
+        per_level_bytes: int | None = None,
+        max_mem: int | float | str | None = "auto",
+    ) -> WorkerPoolPlan:
+        """Plan a multi-worker pool for this ``Dataset`` via :func:`fullpos.plan_worker_pool`."""
+        eff_levels = total_levels
+        eff_level_bytes = per_level_bytes
+        if level_dim is not None:
+            if level_dim not in self._obj.sizes:
+                raise ValueError(f"level_dim {level_dim!r} not found in Dataset dims {dict(self._obj.sizes)}")
+            n_lev = int(self._obj.sizes[level_dim])
+            if eff_levels is None and n_lev > 0:
+                eff_levels = n_lev
+            if eff_level_bytes is None and n_lev > 0:
+                total_per_level = 0
+                for da in self._obj.data_vars.values():
+                    if level_dim in da.dims:
+                        elems = 1
+                        for dim_name, sz in da.sizes.items():
+                            if dim_name != level_dim:
+                                elems *= max(1, int(sz))
+                        total_per_level += elems * int(da.dtype.itemsize)
+                if total_per_level > 0:
+                    eff_level_bytes = total_per_level
+        return _get_fn(".interpolation.zarr_io", "plan_worker_pool")(
+            task_count=task_count,
+            per_worker_base_bytes=per_worker_base_bytes,
+            extra_private_bytes=extra_private_bytes,
+            per_task_bytes=per_task_bytes,
+            min_worker_budget_bytes=min_worker_budget_bytes,
+            max_workers=max_workers,
+            threads_per_worker=threads_per_worker,
+            total_levels=eff_levels,
+            per_level_bytes=eff_level_bytes,
+            max_mem=max_mem,
         )
 
     def stream_regrid(
@@ -2426,6 +2529,8 @@ class FullposDatasetAccessor:
         target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
+        num_workers: int | None = None,
+        extra_private_bytes: int = 0,
         **method_kwargs: Any,
     ) -> xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
@@ -2463,6 +2568,8 @@ class FullposDatasetAccessor:
             target_group=target_group,
             encoding=encoding,
             temp_store=temp_store,
+            num_workers=num_workers,
+            extra_private_bytes=extra_private_bytes,
             **method_kwargs,
         )
 
