@@ -11,20 +11,21 @@
 
 use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RDTDZ1, RETV, RG, RHYDR0, RKAPPA, RTT, RV};
 use fullpos_vertical::{
-    apache_pressure_interpolate, column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt,
-    column_pressure_ppuv, column_pressure_ppvvel, convert_vertical_velocity,
-    convert_vertical_velocity_hybrid, ctstar_point, diagnose_msl, diagnose_potential_vorticity,
-    diagnose_srh_geopotential, diagnose_srh_hybrid, diagnose_tropopause_hybrid,
-    diagnose_tropopause_pressure, eta_pressures, foealfa, foew, folh, foqs, fpcica, fpcica_hybrid,
-    fpps_raw, fpsrh, fpstrmm, fpview, fpview_weights, gpgeo, gphpre, gphpre_with_laprxpk,
-    gppvo_with_gradients, gprcp, gprcp_kappa, gprh, gprh_hybrid, gptet,
-    height_above_orography_pressures, height_above_sea_pressures, hybrid_pressure_ppq,
-    hybrid_pressure_ppt, hybrid_pressure_ppuv, is_identity_hybrid_grid, isrchflt, lescale,
-    model_level, potential_vorticity_pressures, pp2dint, ppflev, ppgeop, ppinit, ppleta, pplteta,
-    ppltp_full, ppltw, pppmer, pppmer_batch, ppsta_full, ppt_old, ppthpw, ppthpw_hybrid,
-    ppthpw_point, pressure_ppgeop, pressure_ppq, pressure_ppt, pressure_ppuv, pressure_ppvvel,
-    saturation_vapor_pressure, seapre, seapre_batch, seapre_hybrid, temperature_pressures,
-    theta_pressures, troplev, CapeConfig, StormMotionMode,
+    apache_pressure_interpolate, apache_remap_927, apache_remap_927_strided,
+    column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv,
+    column_pressure_ppvvel, convert_vertical_velocity, convert_vertical_velocity_hybrid,
+    ctstar_point, diagnose_msl, diagnose_potential_vorticity, diagnose_srh_geopotential,
+    diagnose_srh_hybrid, diagnose_tropopause_hybrid, diagnose_tropopause_pressure, eta_pressures,
+    foealfa, foew, folh, foqs, fpcica, fpcica_hybrid, fpps_raw, fpps_terrain_ps_strided, fpsrh,
+    fpstrmm, fpview, fpview_weights, gpgeo, gphpre, gphpre_with_laprxpk, gppvo_with_gradients,
+    gprcp, gprcp_kappa, gprh, gprh_hybrid, gptet, height_above_orography_pressures,
+    height_above_sea_pressures, hybrid_pressure_ppq, hybrid_pressure_ppt, hybrid_pressure_ppuv,
+    is_identity_hybrid_grid, isrchflt, lescale, model_level, potential_vorticity_pressures,
+    pp2dint, ppflev, ppgeop, ppinit, ppleta, pplteta, ppltp_full, ppltw, pppmer, pppmer_batch,
+    ppsta_full, ppt_old, ppthpw, ppthpw_hybrid, ppthpw_point, pressure_ppgeop, pressure_ppq,
+    pressure_ppt, pressure_ppuv, pressure_ppvvel, saturation_vapor_pressure, seapre, seapre_batch,
+    seapre_hybrid, temperature_pressures, theta_pressures, troplev, ApacheConfig, ApacheTarget,
+    CapeConfig, StormMotionMode,
 };
 
 fn assert_close(actual: f64, expected: f64, tol: f64, ctx: &str) {
@@ -2934,5 +2935,327 @@ fn test_phase4a_parallel_tiled_determinism() {
         assert_eq!(srh_par.srh[j], s1.srh[0], "SRH tile col {j}");
         assert_eq!(srh_par.storm_u[j], s1.storm_u[0], "FPSTRMM u tile col {j}");
         assert_eq!(srh_par.storm_v[j], s1.storm_v[0], "FPSTRMM v tile col {j}");
+    }
+}
+
+#[test]
+fn apache_927_poro_diff_hybrid_and_empty_batch() {
+    let nlev = 15;
+    let (ak_src, bk_src) = ifs_like_ab(nlev);
+    let (ak_tgt, bk_tgt) = ifs_like_ab(10);
+    let nout = 10;
+
+    let ncol = 300; // crosses Rayon tile threshold / multiple tiles
+    let mut t = vec![0.0_f64; ncol * nlev];
+    let mut u = vec![0.0_f64; ncol * nlev];
+    let mut v = vec![0.0_f64; ncol * nlev];
+    let mut q = vec![0.0_f64; ncol * nlev];
+    let mut tr = vec![0.0_f64; ncol * nlev];
+    let mut ps1 = vec![0.0_f64; ncol];
+    let mut poro1 = vec![0.0_f64; ncol];
+    let mut poro2 = vec![0.0_f64; ncol];
+
+    for j in 0..ncol {
+        let phase = (j as f64) * 0.13;
+        // Alternate uphill (0 -> 4000 m) and downhill (4000 m -> 0) and flat (1500 -> 1500 m)
+        let (z1, z2) = match j % 3 {
+            0 => (0.0, 4000.0 * RG),
+            1 => (4000.0 * RG, 0.0),
+            _ => (1500.0 * RG, 1500.0 * RG),
+        };
+        poro1[j] = z1;
+        poro2[j] = z2;
+        ps1[j] = 101325.0 * (-z1 / (RD * 265.0)).exp() + 250.0 * phase.sin();
+        for k in 0..nlev {
+            let eta = (k as f64 + 0.5) / (nlev as f64);
+            let idx = j * nlev + k;
+            t[idx] = 215.0 + 75.0 * eta + 2.0 * phase.cos();
+            u[idx] = 4.0 + 20.0 * (1.0 - eta) + phase.sin();
+            v[idx] = -3.0 + 10.0 * eta + phase.cos();
+            q[idx] = 1.0e-5 + 0.012 * eta.powi(3);
+            tr[idx] = 1.0 + 0.5 * eta + 0.1 * phase.sin();
+        }
+    }
+
+    let ps2_unit = fpps_terrain_ps_strided(
+        &t,
+        Some(&q),
+        ncol,
+        nlev,
+        1,
+        &ak_src,
+        &bk_src,
+        &ps1,
+        &poro1,
+        &poro2,
+    )
+    .unwrap();
+    assert_eq!(ps2_unit.len(), ncol);
+    for j in 0..ncol {
+        assert!(ps2_unit[j].is_finite() && ps2_unit[j] > 10000.0);
+        if j % 3 == 0 {
+            assert!(
+                ps2_unit[j] < ps1[j],
+                "uphill ps2 should decrease at col {j}"
+            );
+        } else if j % 3 == 1 {
+            assert!(
+                ps2_unit[j] > ps1[j],
+                "downhill ps2 should increase at col {j}"
+            );
+        } else {
+            assert_eq!(
+                ps2_unit[j], ps1[j],
+                "equal orography must keep ps invariant"
+            );
+        }
+    }
+
+    // Build explicit per-column target pressures for (ak_tgt, bk_tgt, ps2_unit) to verify Hybrid target parity.
+    let mut tp = vec![0.0_f64; ncol * nout];
+    for j in 0..ncol {
+        for lev in 0..nout {
+            let p_top = ak_tgt[lev] + bk_tgt[lev] * ps2_unit[j];
+            let p_bot = ak_tgt[lev + 1] + bk_tgt[lev + 1] * ps2_unit[j];
+            tp[j * nout + lev] = 0.5 * (p_top + p_bot);
+        }
+    }
+
+    let cfg = ApacheConfig {
+        enable_lescale: true,
+        pdpblc: 17500.0,
+        use_ctstar: true,
+    };
+
+    let out_hyb = apache_remap_927(
+        ncol,
+        nlev,
+        nout,
+        &t,
+        Some(&u),
+        Some(&v),
+        Some(&q),
+        &[&tr],
+        &ak_src,
+        &bk_src,
+        &ps1,
+        ApacheTarget::Hybrid {
+            ak: &ak_tgt,
+            bk: &bk_tgt,
+        },
+        Some(&ps2_unit),
+        Some(&poro1),
+        Some(&poro2),
+        None,
+        None,
+        cfg,
+    )
+    .unwrap();
+
+    let out_exp = apache_remap_927(
+        ncol,
+        nlev,
+        nout,
+        &t,
+        Some(&u),
+        Some(&v),
+        Some(&q),
+        &[&tr],
+        &ak_src,
+        &bk_src,
+        &ps1,
+        ApacheTarget::PerColumn(&tp),
+        Some(&ps2_unit),
+        Some(&poro1),
+        Some(&poro2),
+        None,
+        None,
+        cfg,
+    )
+    .unwrap();
+
+    assert_eq!(
+        out_hyb.temperature, out_exp.temperature,
+        "Hybrid target must be bit-identical to PerColumn"
+    );
+    assert_eq!(out_hyb.u, out_exp.u);
+    assert_eq!(out_hyb.v, out_exp.v);
+    assert_eq!(out_hyb.q, out_exp.q);
+    assert_eq!(out_hyb.tracers, out_exp.tracers);
+
+    // Check strided `(1, nlev, ncol)` path produces identical values to unit-stride `(ncol, nlev)`.
+    let mut t_strided = vec![0.0_f64; nlev * ncol];
+    let mut q_strided = vec![0.0_f64; nlev * ncol];
+    let mut tr_strided = vec![0.0_f64; nlev * ncol];
+    for j in 0..ncol {
+        for k in 0..nlev {
+            t_strided[k * ncol + j] = t[j * nlev + k];
+            q_strided[k * ncol + j] = q[j * nlev + k];
+            tr_strided[k * ncol + j] = tr[j * nlev + k];
+        }
+    }
+    let out_strided = apache_remap_927_strided(
+        1,
+        nlev,
+        ncol,
+        nout,
+        &t_strided,
+        None,
+        None,
+        Some(&q_strided),
+        &[&tr_strided],
+        &ak_src,
+        &bk_src,
+        &ps1,
+        ApacheTarget::Hybrid {
+            ak: &ak_tgt,
+            bk: &bk_tgt,
+        },
+        Some(&ps2_unit),
+        Some(&poro1),
+        Some(&poro2),
+        None,
+        None,
+        cfg,
+    )
+    .unwrap();
+    for j in 0..ncol {
+        for lev in 0..nout {
+            assert_eq!(
+                out_strided.temperature[lev * ncol + j],
+                out_hyb.temperature[j * nout + lev]
+            );
+            assert_eq!(
+                out_strided.tracers[0][lev * ncol + j],
+                out_hyb.tracers[0][j * nout + lev]
+            );
+        }
+    }
+
+    // Check equal-orography lescale=true vs lescale=false parity.
+    let col2 = 2;
+    let same_oro = [500.0 * RG, 500.0 * RG];
+    let ps_same = [100000.0, 95000.0];
+    let r_t: Vec<f64> = t[..2 * nlev].to_vec();
+    let r_true = apache_remap_927(
+        col2,
+        nlev,
+        nout,
+        &r_t,
+        None,
+        None,
+        None,
+        &[],
+        &ak_src,
+        &bk_src,
+        &ps_same,
+        ApacheTarget::Hybrid {
+            ak: &ak_tgt,
+            bk: &bk_tgt,
+        },
+        Some(&ps_same),
+        Some(&same_oro),
+        Some(&same_oro),
+        None,
+        None,
+        ApacheConfig {
+            enable_lescale: true,
+            pdpblc: 17500.0,
+            use_ctstar: true,
+        },
+    )
+    .unwrap();
+    let r_false = apache_remap_927(
+        col2,
+        nlev,
+        nout,
+        &r_t,
+        None,
+        None,
+        None,
+        &[],
+        &ak_src,
+        &bk_src,
+        &ps_same,
+        ApacheTarget::Hybrid {
+            ak: &ak_tgt,
+            bk: &bk_tgt,
+        },
+        Some(&ps_same),
+        Some(&same_oro),
+        Some(&same_oro),
+        None,
+        None,
+        ApacheConfig {
+            enable_lescale: false,
+            pdpblc: 17500.0,
+            use_ctstar: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_true.temperature, r_false.temperature);
+
+    // Check empty batch (`ncol == 0`) cleanly returns empty vectors without panics.
+    let empty_t: Vec<f64> = Vec::new();
+    let empty_ps: Vec<f64> = Vec::new();
+    let empty_out = apache_remap_927_strided(
+        0,
+        nlev,
+        1,
+        nout,
+        &empty_t,
+        None,
+        None,
+        None,
+        &[],
+        &ak_src,
+        &bk_src,
+        &empty_ps,
+        ApacheTarget::Hybrid {
+            ak: &ak_tgt,
+            bk: &bk_tgt,
+        },
+        None,
+        None,
+        None,
+        None,
+        None,
+        cfg,
+    )
+    .unwrap();
+    assert!(empty_out.temperature.is_empty());
+
+    // Check f32 native path runs cleanly with PORO1 != PORO2.
+    let t_f32: Vec<f32> = t.iter().map(|&x| x as f32).collect();
+    let u_f32: Vec<f32> = u.iter().map(|&x| x as f32).collect();
+    let v_f32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+    let q_f32: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+    let f32_out = apache_remap_927(
+        ncol,
+        nlev,
+        nout,
+        &t_f32,
+        Some(&u_f32),
+        Some(&v_f32),
+        Some(&q_f32),
+        &[],
+        &ak_src,
+        &bk_src,
+        &ps1,
+        ApacheTarget::Hybrid {
+            ak: &ak_tgt,
+            bk: &bk_tgt,
+        },
+        Some(&ps2_unit),
+        Some(&poro1),
+        Some(&poro2),
+        None,
+        None,
+        cfg,
+    )
+    .unwrap();
+    assert_eq!(f32_out.temperature.len(), ncol * nout);
+    for (a, b) in f32_out.temperature.iter().zip(out_hyb.temperature.iter()) {
+        assert!(((*a as f64) - b).abs() < 5.0e-3);
     }
 }

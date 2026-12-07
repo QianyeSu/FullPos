@@ -17,7 +17,11 @@ pub mod hydrostatic;
 pub mod pp_chain;
 pub mod targets;
 
-pub use apache::{apache, apache_pressure_interpolate, lescale, ApacheResult};
+pub use apache::{
+    apache, apache_pressure_interpolate, apache_remap_927, apache_remap_927_strided,
+    fpps_terrain_ps_strided, lescale, Apache927Result, ApacheConfig, ApacheResult, ApacheTarget,
+};
+pub use column_integral::ZeroAllocFloat;
 pub use column_integral::{
     column_integral, column_integral_strided, diagnose_column_energy,
     diagnose_column_energy_strided, diagnose_ivt, diagnose_ivt_strided, diagnose_tcwv,

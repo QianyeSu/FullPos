@@ -7,6 +7,7 @@ from typing import Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "SUPPORTED_VERTICAL_TARGETS": ("._vertical.common", "SUPPORTED_VERTICAL_TARGETS"),
+    "apache_pressure_interpolate": ("._vertical.remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": ("._vertical.thermodynamics", "cap_saturation_humidity"),
     "column_integral": ("._vertical.column_integral", "column_integral"),
     "ctvtot": ("._vertical.thermodynamics", "ctvtot"),
@@ -37,6 +38,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "ocean_vertical_interpolate": (".ocean", "ocean_vertical_interpolate"),
     "pressure_half_levels_from_centers": ("._vertical.conservative", "pressure_half_levels_from_centers"),
     "pressure_pp2dint": ("._vertical.thermodynamics", "pressure_pp2dint"),
+    "remap_model_levels_3d": ("._vertical.remap_927", "remap_model_levels_3d"),
     "sample_trajectories": ("._vertical.sl3d", "sample_trajectories"),
     "vertical_capabilities": ("._vertical.api", "vertical_capabilities"),
     "vertical_conservative_remap": ("._vertical.conservative", "vertical_conservative_remap"),

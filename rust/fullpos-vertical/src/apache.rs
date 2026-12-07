@@ -1,23 +1,72 @@
-//! OpenIFS CY49R1 `APACHE` coupled vertical interpolation and `LESCALE` planetary boundary-layer
-//! pressure-scaling adjustments.
+//! OpenIFS CY49R1 `APACHE` coupled vertical interpolation, `PORO1 != PORO2` terrain-following
+//! `927`/`ENDPOS` remapping, and `LESCALE` planetary boundary-layer pressure scaling.
 //!
-//! Reference upstream routine (CY49R1 synced):
+//! Reference upstream routines (CY49R1 synced):
 //! - `extern/fullpos/upstream/arpifs/pp_obs/apache.F90`
-//! - `legacy/src/_vertical_native_wrappers.F90` (`fullpos_apache_column_pressure_tuvq_c`)
+//! - `extern/fullpos/upstream/arpifs/pp_obs/ctstar.F90`
+//! - `extern/fullpos/upstream/arpifs/fullpos/endpos.F90`
+//! - `extern/fullpos/upstream/arpifs/fullpos/fpps.F90`
+//! - `extern/fullpos/upstream/arpifs/fullpos/fpview.F90`
 //!
-//! Executes in cache-resident column tiles (`VERTICAL_TILE_COLS = 256` columns per Rayon task)
-//! with zero full-grid intermediate allocations, slashing peak RSS compared to Fortran `APACHE`.
+//! Executes in cache-resident column tiles (`VERTICAL_TILE_COLS = 256` for 2D `(ncol, nlev)`
+//! layouts; `STRIDED_TILE_COLS = 64` for strided `(n_outer, nlev, n_inner)` layouts) using
+//! `try_for_each_init` worker-reused scratch buffers, `ZeroAllocFloat` (`calloc`) outputs,
+//! zero full-grid intermediate pressure buffers, and zero `unsafe`.
 
-use fullpos_core::constants::{RATM, TOPPRES};
+use fullpos_core::constants::{RATM, RD, RDTDZ1, RG, RKAPPA, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::column_integral::ZeroAllocFloat;
+use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
-    gphpre_pressures_col_with_prefix, gprcp_point, should_parallelize, validate_hybrid_ab,
-    HybridTopPrefix,
+    gpgeo_col, gphpre_col_with_prefix, gphpre_pressures_col_with_prefix, gprcp_point,
+    should_parallelize, validate_hybrid_ab, HybridTopPrefix,
 };
-use crate::pp_chain::{ppflev_point, ppq_col, ppt_col, ppuv_col, PpBracketPoint, PpColTables};
-use crate::targets::{fpview_col, fpview_weights, VERTICAL_TILE_COLS};
+use crate::pp_chain::{
+    ctstar_point, ppflev_point, ppq_col, ppq_col_blend_masked, ppt_col, ppt_col_blend_masked,
+    ppuv_col, ppuv_col_blend_masked, PpBracketPoint, PpColTables,
+};
+use crate::targets::{
+    fpps_col, fpview_col, fpview_weights, is_identity_hybrid_grid, VERTICAL_TILE_COLS,
+};
+
+/// Tile width along `n_inner` for strided `(n_outer, nlev, n_inner)` `APACHE` execution.
+const STRIDED_TILE_COLS: usize = 64;
+
+/// Target vertical coordinate specification for OpenIFS CY49R1 `APACHE`.
+#[derive(Debug, Clone, Copy)]
+pub enum ApacheTarget<'a> {
+    /// Constant pressure levels `(nout,)` [Pa] shared across all columns (zero 3D buffer).
+    Constant(&'a [f64]),
+    /// Per-column target pressures `(ncol, nout)` or `(n_outer, nout, n_inner)` [Pa].
+    PerColumn(&'a [f64]),
+    /// On-the-fly target hybrid model levels `(ak_tgt, bk_tgt)` (`len = nout + 1`)
+    /// evaluated from `target_ps` inside the column tile loop (zero 3D pressure buffer).
+    Hybrid { ak: &'a [f64], bk: &'a [f64] },
+}
+
+/// Configuration for OpenIFS CY49R1 `APACHE` coupled vertical interpolation (`927` / `ENDPOS`).
+#[derive(Debug, Clone, Copy)]
+pub struct ApacheConfig {
+    /// Enable `LESCALE` boundary-layer pressure/orography scaling (`YOMPPVI%LESCALE`).
+    pub enable_lescale: bool,
+    /// Critical PBL thickness [Pa] for `FPVIEW` blending (`PDPBLC`, e.g. `17500.0` in `ENDPOS` or `0.0`).
+    pub pdpblc: f64,
+    /// Compute `CTSTAR` surface temperature extrapolation (`ZTSI`, `ZTSO`) when `PORO1`/`PORO2`
+    /// are supplied. Defaults to `false` only when `PORO1 == PORO2 == None` and `PTS1/PTS2 == None`.
+    pub use_ctstar: bool,
+}
+
+impl Default for ApacheConfig {
+    fn default() -> Self {
+        Self {
+            enable_lescale: false,
+            pdpblc: 0.0,
+            use_ctstar: false,
+        }
+    }
+}
 
 /// Coupled `(T, U, V, Q)` output returned by OpenIFS CY49R1 `APACHE`.
 #[derive(Debug, Clone)]
@@ -32,6 +81,21 @@ pub struct ApacheResult<T: FullposFloat> {
     pub q: Vec<T>,
 }
 
+/// General coupled output returned by [`apache_remap_927_strided`] / [`apache_remap_927`].
+#[derive(Debug, Clone)]
+pub struct Apache927Result<T: FullposFloat> {
+    /// Interpolated temperature [K].
+    pub temperature: Vec<T>,
+    /// Optional interpolated zonal wind [m s-1].
+    pub u: Option<Vec<T>>,
+    /// Optional interpolated meridional wind [m s-1].
+    pub v: Option<Vec<T>>,
+    /// Optional interpolated specific humidity [kg kg-1].
+    pub q: Option<Vec<T>>,
+    /// Interpolated passive 3D tracers (e.g. GFL fields other than `q`).
+    pub tracers: Vec<Vec<T>>,
+}
+
 /// Compute `LESCALE` boundary-layer blending weights (`FPVIEW`, `PDPBLC = 0.0`) when target
 /// surface pressure differs from source surface pressure (`YOMPPVI%LESCALE`).
 pub fn lescale(
@@ -44,32 +108,28 @@ pub fn lescale(
     fpview_weights(source_ps, target_ps, target_pressures, 0.0, ncol, nout)
 }
 
-/// Execute coupled OpenIFS CY49R1 `APACHE` vertical interpolation of `(T, U, V, Q)` onto
-/// per-column target pressures with optional `target_ps` and `enable_lescale`.
+/// Compute target surface pressure (`PEPS2`) for `PORO1 != PORO2` via OpenIFS CY49R1 `ENDPOS`
+/// (`GPHPRE` + `GPRCP` + `GPGEO` + `CTSTAR` + `FPPS`) in cache-resident tiles with zero 3D
+/// geopotential or pressure allocations.
 ///
-/// Matches `extern/fullpos/upstream/arpifs/pp_obs/apache.F90` (`LDNEIGE=F, LDPDEP=F,
-/// LDWHALF=F, LDWFULL=F, LDOBS=F, LDSPCH=T, PDPBLC=0, PORO1=PORO2=0`,
-/// `LESCALE_T = LESCALE_Q = LESCALE_U = enable_lescale`) and
-/// `legacy/src/_vertical_native_wrappers.F90::fullpos_apache_column_pressure_tuvq_c`.
-#[allow(clippy::too_many_arguments)]
-pub fn apache<T: FullposFloat>(
-    ncol: usize,
-    nlev: usize,
-    nout: usize,
+/// Works on arbitrary C-contiguous `(n_outer, nlev, n_inner)` layouts (`n_inner == 1` for 2D
+/// `(ncol, nlev)`), preserving exact `ps[j]` bit-for-bit wherever `source_orography[j] == target_orography[j]`.
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn fpps_terrain_ps_strided<T: FullposFloat>(
     t: &[T],
-    u: &[T],
-    v: &[T],
-    q: &[T],
+    q: Option<&[T]>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    targets: &[f64],
-    target_ps: Option<&[f64]>,
-    enable_lescale: bool,
-) -> Result<ApacheResult<T>> {
-    if ncol == 0 || nlev <= 1 || nout == 0 {
+    source_orography: &[f64],
+    target_orography: &[f64],
+) -> Result<Vec<f64>> {
+    if nlev <= 1 {
         return Err(FullposError::InvalidArgument(format!(
-            "apache requires ncol >= 1, nlev >= 2, nout >= 1; got ({ncol}, {nlev}, {nout})"
+            "fpps_terrain_ps requires nlev >= 2, got {nlev}"
         )));
     }
     let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
@@ -79,20 +139,873 @@ pub fn apache<T: FullposFloat>(
             ak.len().to_string(),
         ));
     }
+    let ncol = n_outer * n_inner;
     let total_in = ncol * nlev;
-    for (name, len) in [
-        ("t", t.len()),
-        ("u", u.len()),
-        ("v", v.len()),
-        ("q", q.len()),
-    ] {
-        if len != total_in {
+    if t.len() != total_in {
+        return Err(FullposError::dim_mismatch(
+            format!("t length {total_in} ({ncol}x{nlev})"),
+            t.len().to_string(),
+        ));
+    }
+    if let Some(q_s) = q {
+        if q_s.len() != total_in {
             return Err(FullposError::dim_mismatch(
-                format!("{name} length {total_in} ({ncol}x{nlev})"),
-                len.to_string(),
+                format!("q length {total_in} ({ncol}x{nlev})"),
+                q_s.len().to_string(),
             ));
         }
     }
+    if ps.len() != ncol || source_orography.len() != ncol || target_orography.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("ps, source_orography, target_orography length {ncol}"),
+            format!(
+                "({}, {}, {})",
+                ps.len(),
+                source_orography.len(),
+                target_orography.len()
+            ),
+        ));
+    }
+    for (j, ((&p_s, &o1), &o2)) in ps
+        .iter()
+        .zip(source_orography.iter())
+        .zip(target_orography.iter())
+        .enumerate()
+    {
+        if !p_s.is_finite() || p_s <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "fpps_terrain_ps: surface pressure must be positive and finite at col {j}, got {p_s}"
+            )));
+        }
+        if !o1.is_finite() || !o2.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "fpps_terrain_ps: orography must be finite at col {j}, got ({o1}, {o2})"
+            )));
+        }
+    }
+    if ncol == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut vdelb = vec![0.0_f64; nlev];
+    let mut vc = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        vdelb[k] = bk[k + 1] - bk[k];
+        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
+    }
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
+    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+
+    let mut out = vec![0.0_f64; ncol];
+
+    struct FppsScratch {
+        presh: Vec<f64>,
+        presf: Vec<f64>,
+        delp: Vec<f64>,
+        rdelp: Vec<f64>,
+        lnpr: Vec<f64>,
+        alph: Vec<f64>,
+        rtgr: Vec<f64>,
+        t_col: Vec<f64>,
+        rgas: Vec<f64>,
+        geoph: Vec<f64>,
+        geopf: Vec<f64>,
+        tile_t: Vec<f64>,
+        tile_q: Vec<f64>,
+    }
+
+    let make_scratch = || FppsScratch {
+        presh: vec![0.0_f64; nlev + 1],
+        presf: vec![0.0_f64; nlev],
+        delp: vec![0.0_f64; nlev],
+        rdelp: vec![0.0_f64; nlev],
+        lnpr: vec![0.0_f64; nlev],
+        alph: vec![0.0_f64; nlev],
+        rtgr: vec![0.0_f64; nlev],
+        t_col: vec![0.0_f64; nlev],
+        rgas: vec![RD; nlev],
+        geoph: vec![0.0_f64; nlev + 1],
+        geopf: vec![0.0_f64; nlev],
+        tile_t: if n_inner > 1 {
+            vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+        } else {
+            Vec::new()
+        },
+        tile_q: if n_inner > 1 && q.is_some() {
+            vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+        } else {
+            Vec::new()
+        },
+    };
+
+    let solve_col = |s: &mut FppsScratch, j: usize, has_tile: bool, lj: usize| -> Result<f64> {
+        let o1 = source_orography[j];
+        let o2 = target_orography[j];
+        let ps_j = ps[j];
+        if o1 == o2 {
+            return Ok(ps_j);
+        }
+        gphpre_col_with_prefix(
+            ak,
+            bk,
+            &vdelb,
+            &vc,
+            ps_j,
+            has_zero_top,
+            true,
+            &prefix,
+            &mut s.presh,
+            &mut s.presf,
+            &mut s.delp,
+            &mut s.rdelp,
+            &mut s.lnpr,
+            &mut s.alph,
+            &mut s.rtgr,
+        )?;
+        if has_tile {
+            s.t_col
+                .copy_from_slice(&s.tile_t[lj * nlev..(lj + 1) * nlev]);
+            if q.is_some() {
+                let q_slice = &s.tile_q[lj * nlev..(lj + 1) * nlev];
+                for k in 0..nlev {
+                    s.rgas[k] = gprcp_point(q_slice[k]).0;
+                }
+            }
+        } else {
+            let base = j * nlev;
+            for k in 0..nlev {
+                s.t_col[k] = t[base + k].to_f64();
+            }
+            if let Some(q_s) = q {
+                for k in 0..nlev {
+                    s.rgas[k] = gprcp_point(q_s[base + k].to_f64()).0;
+                }
+            }
+        }
+        gpgeo_col(
+            &s.t_col,
+            &s.rgas,
+            &s.lnpr,
+            &s.alph,
+            o1,
+            &mut s.geoph,
+            &mut s.geopf,
+        );
+        let (ptstar, _) = ctstar_point(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1);
+        let mut p_out = [0.0_f64; 1];
+        fpps_col(
+            &s.geoph,
+            &[o2],
+            &s.t_col,
+            &s.rgas,
+            &s.presh,
+            ptstar,
+            &mut p_out,
+        );
+        if !p_out[0].is_finite() || p_out[0] <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "fpps_terrain_ps: non-positive target surface pressure {} at col {j}",
+                p_out[0]
+            )));
+        }
+        Ok(p_out[0])
+    };
+
+    if n_inner == 1 {
+        let run_tile =
+            |s: &mut FppsScratch, (tile_idx, chunk): (usize, &mut [f64])| -> Result<()> {
+                let col_start = tile_idx * VERTICAL_TILE_COLS;
+                for (lj, dst) in chunk.iter_mut().enumerate() {
+                    *dst = solve_col(s, col_start + lj, false, 0)?;
+                }
+                Ok(())
+            };
+        if should_parallelize(total_in) {
+            out.par_chunks_mut(VERTICAL_TILE_COLS)
+                .enumerate()
+                .try_for_each_init(make_scratch, run_tile)?;
+        } else {
+            let mut s = make_scratch();
+            for (j, dst) in out.iter_mut().enumerate() {
+                *dst = solve_col(&mut s, j, false, 0)?;
+            }
+        }
+        return Ok(out);
+    }
+
+    let tiles_per_outer = n_inner.div_ceil(STRIDED_TILE_COLS);
+    let mut tile_jobs: Vec<(usize, usize, &mut [f64])> =
+        Vec::with_capacity(n_outer * tiles_per_outer);
+    for (o, out_outer) in out.chunks_exact_mut(n_inner).enumerate() {
+        for (t_idx, seg) in out_outer.chunks_mut(STRIDED_TILE_COLS).enumerate() {
+            tile_jobs.push((o, t_idx * STRIDED_TILE_COLS, seg));
+        }
+    }
+
+    let run_strided_tile =
+        |s: &mut FppsScratch, (o, col_start, out_seg): (usize, usize, &mut [f64])| -> Result<()> {
+            let tile_cols = out_seg.len();
+            let base = o * nlev * n_inner + col_start;
+            let any_diff = (0..tile_cols).any(|lj| {
+                let j = o * n_inner + col_start + lj;
+                source_orography[j] != target_orography[j]
+            });
+            if !any_diff {
+                let j0 = o * n_inner + col_start;
+                out_seg.copy_from_slice(&ps[j0..j0 + tile_cols]);
+                return Ok(());
+            }
+            for k in 0..nlev {
+                let row = &t[base + k * n_inner..base + k * n_inner + tile_cols];
+                for lj in 0..tile_cols {
+                    s.tile_t[lj * nlev + k] = row[lj].to_f64();
+                }
+            }
+            if let Some(q_s) = q {
+                for k in 0..nlev {
+                    let row = &q_s[base + k * n_inner..base + k * n_inner + tile_cols];
+                    for lj in 0..tile_cols {
+                        s.tile_q[lj * nlev + k] = row[lj].to_f64();
+                    }
+                }
+            }
+            for (lj, dst) in out_seg.iter_mut().enumerate() {
+                let j = o * n_inner + col_start + lj;
+                *dst = solve_col(s, j, true, lj)?;
+            }
+            Ok(())
+        };
+
+    if should_parallelize(total_in) {
+        tile_jobs
+            .into_par_iter()
+            .try_for_each_init(make_scratch, run_strided_tile)?;
+    } else {
+        let mut s = make_scratch();
+        for job in tile_jobs {
+            run_strided_tile(&mut s, job)?;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Worker-reused column and optional strided-tile scratch for `APACHE` `927`.
+struct ApacheScratch {
+    pres1h: Vec<f64>,
+    pres1f: Vec<f64>,
+    tables1: PpColTables,
+    t1_col: Vec<f64>,
+    u1_col: Vec<f64>,
+    v1_col: Vec<f64>,
+    q1_col: Vec<f64>,
+    pr1_col: Vec<f64>,
+    pkap1_col: Vec<f64>,
+    pepr2f_buf: Vec<f64>,
+    lnp2f_buf: Vec<f64>,
+    brackets1: Vec<PpBracketPoint>,
+    t2_col: Vec<f64>,
+    u2_col: Vec<f64>,
+    v2_col: Vec<f64>,
+    q2_col: Vec<f64>,
+    tr1_col: Vec<f64>,
+    tr2_col: Vec<f64>,
+    buf_a: Vec<f64>,
+    buf_b: Vec<f64>,
+    // Optional System ESCALE scratch buffers
+    zpesch: Vec<f64>,
+    zpescf: Vec<f64>,
+    tables_e: PpColTables,
+    zte_col: Vec<f64>,
+    zwalfaf: Vec<f64>,
+    brackets_e: Vec<PpBracketPoint>,
+    // Optional strided tile gather/scatter buffers (when n_inner > 1)
+    tile_t: Vec<f64>,
+    tile_u: Vec<f64>,
+    tile_v: Vec<f64>,
+    tile_q: Vec<f64>,
+    tile_tgt: Vec<f64>,
+    tile_out_t: Vec<f64>,
+    tile_out_u: Vec<f64>,
+    tile_out_v: Vec<f64>,
+    tile_out_q: Vec<f64>,
+}
+
+impl ApacheScratch {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        nlev: usize,
+        nout: usize,
+        has_uv: bool,
+        has_q: bool,
+        has_tracers: bool,
+        enable_lescale: bool,
+        is_strided: bool,
+        per_col_targets: bool,
+    ) -> Self {
+        Self {
+            pres1h: vec![0.0_f64; nlev + 1],
+            pres1f: vec![0.0_f64; nlev],
+            tables1: PpColTables::new(nlev),
+            t1_col: vec![0.0_f64; nlev],
+            u1_col: if has_uv {
+                vec![0.0_f64; nlev]
+            } else {
+                Vec::new()
+            },
+            v1_col: if has_uv {
+                vec![0.0_f64; nlev]
+            } else {
+                Vec::new()
+            },
+            q1_col: if has_q {
+                vec![0.0_f64; nlev]
+            } else {
+                Vec::new()
+            },
+            pr1_col: vec![RD; nlev],
+            pkap1_col: vec![RKAPPA; nlev],
+            pepr2f_buf: vec![0.0_f64; nout],
+            lnp2f_buf: vec![0.0_f64; nout],
+            brackets1: Vec::with_capacity(nout),
+            t2_col: vec![0.0_f64; nout],
+            u2_col: if has_uv {
+                vec![0.0_f64; nout]
+            } else {
+                Vec::new()
+            },
+            v2_col: if has_uv {
+                vec![0.0_f64; nout]
+            } else {
+                Vec::new()
+            },
+            q2_col: if has_q {
+                vec![0.0_f64; nout]
+            } else {
+                Vec::new()
+            },
+            tr1_col: if has_tracers {
+                vec![0.0_f64; nlev]
+            } else {
+                Vec::new()
+            },
+            tr2_col: if has_tracers {
+                vec![0.0_f64; nout]
+            } else {
+                Vec::new()
+            },
+            buf_a: vec![0.0_f64; nlev + 1],
+            buf_b: vec![0.0_f64; nlev + 1],
+            zpesch: if enable_lescale {
+                vec![0.0_f64; nlev + 1]
+            } else {
+                Vec::new()
+            },
+            zpescf: if enable_lescale {
+                vec![0.0_f64; nlev]
+            } else {
+                Vec::new()
+            },
+            tables_e: PpColTables::new(if enable_lescale { nlev } else { 0 }),
+            zte_col: if enable_lescale {
+                vec![0.0_f64; nlev]
+            } else {
+                Vec::new()
+            },
+            zwalfaf: if enable_lescale {
+                vec![0.0_f64; nout]
+            } else {
+                Vec::new()
+            },
+            brackets_e: if enable_lescale {
+                vec![
+                    PpBracketPoint {
+                        klevb_half: 1,
+                        klevb_full: 1,
+                        ldbelo: false,
+                        ldbels: false,
+                    };
+                    nout
+                ]
+            } else {
+                Vec::new()
+            },
+            tile_t: if is_strided {
+                vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            tile_u: if is_strided && has_uv {
+                vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            tile_v: if is_strided && has_uv {
+                vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            tile_q: if is_strided && has_q {
+                vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+            } else {
+                Vec::new()
+            },
+            tile_tgt: if is_strided && per_col_targets {
+                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+            } else {
+                Vec::new()
+            },
+            tile_out_t: if is_strided {
+                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+            } else {
+                Vec::new()
+            },
+            tile_out_u: if is_strided && has_uv {
+                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+            } else {
+                Vec::new()
+            },
+            tile_out_v: if is_strided && has_uv {
+                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+            } else {
+                Vec::new()
+            },
+            tile_out_q: if is_strided && has_q {
+                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+/// Shared read-only metadata passed into every `APACHE` column execution.
+struct ApacheCtx<'a> {
+    nlev: usize,
+    nout: usize,
+    ak: &'a [f64],
+    bk: &'a [f64],
+    ps: &'a [f64],
+    eff_target_ps: &'a [f64],
+    target: ApacheTarget<'a>,
+    const_lnp: &'a [f64],
+    source_orography: Option<&'a [f64]>,
+    target_orography: Option<&'a [f64]>,
+    pts1_in: Option<&'a [f64]>,
+    pts2_in: Option<&'a [f64]>,
+    config: ApacheConfig,
+    has_ctstar_inputs: bool,
+    is_identity_hybrid: bool,
+    has_zero_top_1: bool,
+    has_zero_top_e: bool,
+    prefix_1: &'a HybridTopPrefix,
+    prefix_e: &'a HybridTopPrefix,
+    has_uv: bool,
+    has_q: bool,
+}
+
+/// Prepare System 1 & optional System ESCALE column geometry/brackets/temperatures for column `j`,
+/// and run core `(T, U, V, Q)` interpolation into `scratch.{t2_col, u2_col, v2_col, q2_col}`.
+///
+/// Returns `(run_escale, is_identity_col, k_src_start_escale)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn prepare_and_run_core_col(
+    ctx: &ApacheCtx<'_>,
+    s: &mut ApacheScratch,
+    j: usize,
+) -> Result<(bool, bool, usize)> {
+    let nlev = ctx.nlev;
+    let nout = ctx.nout;
+    let ps1 = ctx.ps[j];
+    let ps2 = ctx.eff_target_ps[j];
+
+    let poro1 = ctx.source_orography.map_or(0.0, |src| src[j]);
+    let poro2 = ctx.target_orography.map_or(0.0, |tgt| tgt[j]);
+
+    gphpre_pressures_col_with_prefix(
+        ctx.ak,
+        ctx.bk,
+        ps1,
+        ctx.has_zero_top_1,
+        ctx.prefix_1,
+        &mut s.pres1h,
+        &mut s.pres1f,
+    )?;
+
+    if ctx.has_q {
+        for k in 0..nlev {
+            let (r_moist, _, kap) = gprcp_point(s.q1_col[k]);
+            s.pr1_col[k] = r_moist;
+            s.pkap1_col[k] = kap;
+        }
+    }
+
+    let (pts1, pts2, ztstar1, ztsea1) = if ctx.has_ctstar_inputs {
+        let (ct_tstar1, _) = ctstar_point(s.t1_col[nlev - 1], ps1, s.pres1f[nlev - 1], poro1);
+        let p1 = ctx.pts1_in.map_or(ct_tstar1, |a| a[j]);
+        let p2 = ctx
+            .pts2_in
+            .map_or(p1 + (RDTDZ1 / RG) * (poro2 - poro1), |a| a[j]);
+        let t0_1 = p1 + (-RDTDZ1 / RG) * poro1;
+        (p1, p2, p1, t0_1)
+    } else {
+        let t_bot = s.t1_col[nlev - 1];
+        (t_bot, t_bot, t_bot, t_bot)
+    };
+
+    if ctx.is_identity_hybrid && ps1 == ps2 && poro1 == poro2 && pts1 == pts2 {
+        s.t2_col.copy_from_slice(&s.t1_col);
+        if ctx.has_uv {
+            s.u2_col.copy_from_slice(&s.u1_col);
+            s.v2_col.copy_from_slice(&s.v1_col);
+        }
+        if ctx.has_q {
+            s.q2_col.copy_from_slice(&s.q1_col);
+        }
+        return Ok((false, true, 0));
+    }
+
+    s.tables1
+        .fill_full_with_prefix(&s.pres1h, &s.pres1f, ctx.prefix_1, false);
+
+    let (pepr2f, lnp2f): (&[f64], &[f64]) = match ctx.target {
+        ApacheTarget::Constant(levels) => (levels, ctx.const_lnp),
+        ApacheTarget::PerColumn(_) => {
+            for lev in 0..nout {
+                s.lnp2f_buf[lev] = fast_ln_f64(s.pepr2f_buf[lev]);
+            }
+            (&s.pepr2f_buf, &s.lnp2f_buf)
+        }
+        ApacheTarget::Hybrid { ak: tak, bk: tbk } => {
+            for lev in 0..nout {
+                let p_top = tak[lev] + tbk[lev] * ps2;
+                let p_bot = tak[lev + 1] + tbk[lev + 1] * ps2;
+                let p2 = 0.5 * (p_top + p_bot);
+                if !p2.is_finite() || p2 <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "apache: non-positive target hybrid pressure {p2} at col {j}, level {lev}"
+                    )));
+                }
+                s.pepr2f_buf[lev] = p2;
+                s.lnp2f_buf[lev] = fast_ln_f64(p2);
+            }
+            (&s.pepr2f_buf, &s.lnp2f_buf)
+        }
+    };
+
+    s.brackets1.clear();
+    for &p2 in pepr2f {
+        s.brackets1.push(ppflev_point(&s.pres1h, &s.pres1f, p2));
+    }
+
+    // System 1 interpolations (apache.F90 sections 4.2.2-4.2.4)
+    if ctx.has_uv {
+        ppuv_col(
+            &s.tables1,
+            &s.brackets1,
+            lnp2f,
+            &s.u1_col,
+            &s.v1_col,
+            &mut s.u2_col,
+            &mut s.v2_col,
+            &mut s.buf_a,
+            &mut s.buf_b,
+        );
+    }
+    ppt_col(
+        &s.tables1,
+        &s.brackets1,
+        pepr2f,
+        lnp2f,
+        true,
+        poro1,
+        ztstar1,
+        ztsea1,
+        &s.pr1_col,
+        &s.t1_col,
+        &mut s.t2_col,
+        &mut s.buf_a,
+        &mut s.buf_b,
+    );
+    if ctx.has_q {
+        ppq_col(
+            &s.tables1,
+            &s.brackets1,
+            pepr2f,
+            &s.q1_col,
+            &mut s.q2_col,
+            &mut s.buf_a,
+        );
+    }
+
+    let mut run_escale =
+        ctx.config.enable_lescale && !(ps1 == ps2 && poro1 == poro2 && pts1 == pts2);
+    let mut k_src_start = 0usize;
+    if run_escale {
+        fpview_col(ps1, ps2, pepr2f, ctx.config.pdpblc, &mut s.zwalfaf);
+        if !s.zwalfaf.iter().any(|&w| w < 1.0) {
+            run_escale = false;
+        }
+    }
+
+    if run_escale {
+        gphpre_pressures_col_with_prefix(
+            ctx.ak,
+            ctx.bk,
+            ps2,
+            ctx.has_zero_top_e,
+            ctx.prefix_e,
+            &mut s.zpesch,
+            &mut s.zpescf,
+        )?;
+
+        let mut any_non_below = false;
+        let mut min_ibl = nlev;
+        for lev in 0..nout {
+            if s.zwalfaf[lev] < 1.0 {
+                let b = ppflev_point(&s.zpesch, &s.zpescf, pepr2f[lev]);
+                s.brackets_e[lev] = b;
+                if !b.ldbelo {
+                    any_non_below = true;
+                    min_ibl = min_ibl.min(b.klevb_full);
+                }
+            }
+        }
+        k_src_start = if nlev <= 3 || (any_non_below && min_ibl <= 3) {
+            0
+        } else if any_non_below {
+            min_ibl - 2
+        } else {
+            nlev - 1
+        };
+
+        s.tables_e
+            .fill_suffix_with_fast_ln(&s.zpesch, &s.zpescf, k_src_start);
+
+        let ln_ratm = RATM.ln();
+        let kap_bot = s.pkap1_col[nlev - 1];
+        let zthets1 = pts1 * fast_exp_f64(kap_bot * (ln_ratm - s.tables1.ln_presh[nlev]));
+        let zthets2 = pts2 * fast_exp_f64(kap_bot * (ln_ratm - s.tables_e.ln_presh[nlev]));
+        for k in k_src_start..nlev {
+            let kap = s.pkap1_col[k];
+            let zthet1 = s.t1_col[k] * fast_exp_f64(kap * (ln_ratm - s.tables1.ln_presf[k + 1]));
+            s.zte_col[k] = (zthet1 - zthets1 + zthets2)
+                * fast_exp_f64(kap * (s.tables_e.ln_presf[k + 1] - ln_ratm));
+        }
+
+        if ctx.has_uv {
+            ppuv_col_blend_masked(
+                &s.tables_e,
+                &s.brackets_e,
+                lnp2f,
+                &s.zwalfaf,
+                k_src_start,
+                &s.u1_col,
+                &s.v1_col,
+                &mut s.u2_col,
+                &mut s.v2_col,
+                &mut s.buf_a,
+                &mut s.buf_b,
+            );
+        }
+
+        ppt_col_blend_masked(
+            &s.tables_e,
+            &s.brackets_e,
+            pepr2f,
+            lnp2f,
+            &s.zwalfaf,
+            k_src_start,
+            any_non_below,
+            true,
+            poro2,
+            pts2,
+            ztsea1,
+            &s.pr1_col,
+            &s.zte_col,
+            &mut s.t2_col,
+            &mut s.buf_a,
+            &mut s.buf_b,
+        );
+
+        if ctx.has_q {
+            ppq_col_blend_masked(
+                &s.tables_e,
+                &s.brackets_e,
+                pepr2f,
+                &s.zwalfaf,
+                k_src_start,
+                &s.q1_col,
+                &mut s.q2_col,
+                &mut s.buf_a,
+            );
+        }
+    }
+
+    Ok((run_escale, false, k_src_start))
+}
+
+#[inline]
+fn interpolate_tracer_col(
+    ctx: &ApacheCtx<'_>,
+    s: &mut ApacheScratch,
+    run_escale: bool,
+    is_identity: bool,
+    k_src_start: usize,
+) {
+    if is_identity {
+        s.tr2_col.copy_from_slice(&s.tr1_col);
+        return;
+    }
+    let pepr2f: &[f64] = match ctx.target {
+        ApacheTarget::Constant(levels) => levels,
+        _ => &s.pepr2f_buf,
+    };
+    ppq_col(
+        &s.tables1,
+        &s.brackets1,
+        pepr2f,
+        &s.tr1_col,
+        &mut s.tr2_col,
+        &mut s.buf_a,
+    );
+    if run_escale {
+        ppq_col_blend_masked(
+            &s.tables_e,
+            &s.brackets_e,
+            pepr2f,
+            &s.zwalfaf,
+            k_src_start,
+            &s.tr1_col,
+            &mut s.tr2_col,
+            &mut s.buf_a,
+        );
+    }
+}
+
+fn split_strided_output_tiles<T>(
+    out: &mut [T],
+    n_outer: usize,
+    nout: usize,
+    n_inner: usize,
+) -> Vec<(usize, usize, Vec<&mut [T]>)> {
+    let tiles_per_outer = n_inner.div_ceil(STRIDED_TILE_COLS);
+    let mut all_tiles: Vec<(usize, usize, Vec<&mut [T]>)> =
+        Vec::with_capacity(n_outer * tiles_per_outer);
+    for (o, out_outer) in out.chunks_exact_mut(nout * n_inner).enumerate() {
+        let mut tiles_for_o: Vec<Vec<&mut [T]>> = (0..tiles_per_outer)
+            .map(|_| Vec::with_capacity(nout))
+            .collect();
+        for row in out_outer.chunks_exact_mut(n_inner) {
+            for (t_idx, seg) in row.chunks_mut(STRIDED_TILE_COLS).enumerate() {
+                tiles_for_o[t_idx].push(seg);
+            }
+        }
+        for (t_idx, rows) in tiles_for_o.into_iter().enumerate() {
+            all_tiles.push((o, t_idx * STRIDED_TILE_COLS, rows));
+        }
+    }
+    all_tiles
+}
+
+/// General OpenIFS CY49R1 `APACHE` `927` / `ENDPOS` coupled vertical interpolation on
+/// arbitrary C-contiguous `(n_outer, nlev, n_inner)` layouts (`n_inner == 1` for 2D `(ncol, nlev)`).
+///
+/// Supports:
+/// - `PORO1 != PORO2` (`source_orography`, `target_orography` in geopotential `m2 s-2`) with
+///   `CTSTAR` surface temperature extrapolation (`ZTSTAR`/`ZT0`), `LESCALE` PBL scaling (`PDPBLC`),
+///   and sub-surface `PPT`/`PPQ`/`PPUV` handling matching `apache.F90` bit-for-bit;
+/// - On-the-fly [`ApacheTarget::Hybrid`] and [`ApacheTarget::Constant`] with zero 3D target pressure buffer;
+/// - Optional `(U, V)` winds, optional `Q`, and arbitrary passive 3D tracers interpolated in one pass;
+/// - Native `f32`/`f64`, `ZeroAllocFloat` (`calloc`), `try_for_each_init` worker-reused scratch, and `ncol == 0`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity, private_bounds)]
+pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    nout: usize,
+    t: &[T],
+    u: Option<&[T]>,
+    v: Option<&[T]>,
+    q: Option<&[T]>,
+    tracers: &[&[T]],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    target: ApacheTarget<'_>,
+    target_ps: Option<&[f64]>,
+    source_orography: Option<&[f64]>,
+    target_orography: Option<&[f64]>,
+    pts1: Option<&[f64]>,
+    pts2: Option<&[f64]>,
+    config: ApacheConfig,
+) -> Result<Apache927Result<T>> {
+    if nlev <= 1 || nout == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "apache requires nlev >= 2 and nout >= 1; got nlev={nlev}, nout={nout}"
+        )));
+    }
+    let ab_nlev = validate_hybrid_ab(ak, bk, 2)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    if u.is_some() != v.is_some() {
+        return Err(FullposError::InvalidArgument(
+            "apache: u and v must either both be provided or both be None".to_string(),
+        ));
+    }
+    if !config.pdpblc.is_finite() || config.pdpblc < 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "apache: pdpblc must be finite and non-negative, got {}",
+            config.pdpblc
+        )));
+    }
+
+    let ncol = n_outer * n_inner;
+    let total_in = ncol * nlev;
+    if t.len() != total_in {
+        return Err(FullposError::dim_mismatch(
+            format!("t length {total_in} ({ncol}x{nlev})"),
+            t.len().to_string(),
+        ));
+    }
+    if let Some(us) = u {
+        if us.len() != total_in {
+            return Err(FullposError::dim_mismatch(
+                format!("u length {total_in} ({ncol}x{nlev})"),
+                us.len().to_string(),
+            ));
+        }
+    }
+    if let Some(vs) = v {
+        if vs.len() != total_in {
+            return Err(FullposError::dim_mismatch(
+                format!("v length {total_in} ({ncol}x{nlev})"),
+                vs.len().to_string(),
+            ));
+        }
+    }
+    if let Some(qs) = q {
+        if qs.len() != total_in {
+            return Err(FullposError::dim_mismatch(
+                format!("q length {total_in} ({ncol}x{nlev})"),
+                qs.len().to_string(),
+            ));
+        }
+    }
+    for (idx, tr) in tracers.iter().enumerate() {
+        if tr.len() != total_in {
+            return Err(FullposError::dim_mismatch(
+                format!("tracer[{idx}] length {total_in} ({ncol}x{nlev})"),
+                tr.len().to_string(),
+            ));
+        }
+    }
+
     if ps.len() != ncol {
         return Err(FullposError::dim_mismatch(
             format!("ps length {ncol}"),
@@ -111,13 +1024,69 @@ pub fn apache<T: FullposFloat>(
         }
         None => ps,
     };
-    let total_out = ncol * nout;
-    if targets.len() != total_out {
-        return Err(FullposError::dim_mismatch(
-            format!("targets length {total_out} ({ncol}x{nout})"),
-            targets.len().to_string(),
-        ));
+
+    for (name, opt) in [
+        ("source_orography", source_orography),
+        ("target_orography", target_orography),
+        ("pts1", pts1),
+        ("pts2", pts2),
+    ] {
+        if let Some(s) = opt {
+            if s.len() != ncol {
+                return Err(FullposError::dim_mismatch(
+                    format!("{name} length {ncol}"),
+                    s.len().to_string(),
+                ));
+            }
+        }
     }
+
+    let total_out = ncol * nout;
+    let is_identity_hybrid = match target {
+        ApacheTarget::Constant(levels) => {
+            if levels.len() != nout {
+                return Err(FullposError::dim_mismatch(
+                    format!("target levels length {nout}"),
+                    levels.len().to_string(),
+                ));
+            }
+            for &p in levels {
+                if !p.is_finite() || p <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "apache: target pressure must be positive and finite, got {p}"
+                    )));
+                }
+            }
+            false
+        }
+        ApacheTarget::PerColumn(targets) => {
+            if targets.len() != total_out {
+                return Err(FullposError::dim_mismatch(
+                    format!("targets length {total_out} ({ncol}x{nout})"),
+                    targets.len().to_string(),
+                ));
+            }
+            for &p in targets {
+                if !p.is_finite() || p <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "apache: target pressure must be positive and finite, got {p}"
+                    )));
+                }
+            }
+            false
+        }
+        ApacheTarget::Hybrid { ak: tak, bk: tbk } => {
+            let tgt_nlev = validate_hybrid_ab(tak, tbk, 1)?;
+            if tgt_nlev != nout {
+                return Err(FullposError::dim_mismatch(
+                    format!("target ak/bk length {}", nout + 1),
+                    tak.len().to_string(),
+                ));
+            }
+            is_identity_hybrid_grid(ak, bk, tak, tbk)
+        }
+    };
+
     for (j, (&p1, &p2)) in ps.iter().zip(eff_target_ps.iter()).enumerate() {
         if !p1.is_finite() || p1 <= 0.0 {
             return Err(FullposError::InvalidArgument(format!(
@@ -130,13 +1099,57 @@ pub fn apache<T: FullposFloat>(
             )));
         }
     }
-    for &p in targets {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "apache: target pressure must be positive and finite, got {p}"
-            )));
+    if let Some(o1) = source_orography {
+        for (j, &val) in o1.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "apache: source_orography must be finite at col {j}, got {val}"
+                )));
+            }
         }
     }
+    if let Some(o2) = target_orography {
+        for (j, &val) in o2.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "apache: target_orography must be finite at col {j}, got {val}"
+                )));
+            }
+        }
+    }
+    if let Some(ts1) = pts1 {
+        for (j, &val) in ts1.iter().enumerate() {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "apache: pts1 must be positive and finite at col {j}, got {val}"
+                )));
+            }
+        }
+    }
+    if let Some(ts2) = pts2 {
+        for (j, &val) in ts2.iter().enumerate() {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "apache: pts2 must be positive and finite at col {j}, got {val}"
+                )));
+            }
+        }
+    }
+
+    if ncol == 0 {
+        return Ok(Apache927Result {
+            temperature: Vec::new(),
+            u: u.map(|_| Vec::new()),
+            v: v.map(|_| Vec::new()),
+            q: q.map(|_| Vec::new()),
+            tracers: vec![Vec::new(); tracers.len()],
+        });
+    }
+
+    let const_lnp: Vec<f64> = match target {
+        ApacheTarget::Constant(levels) => levels.iter().map(|&p| p.ln()).collect(),
+        _ => Vec::new(),
+    };
 
     let mut vdelb = vec![0.0_f64; nlev];
     let mut vc = vec![0.0_f64; nlev];
@@ -146,14 +1159,14 @@ pub fn apache<T: FullposFloat>(
     }
     let has_zero_top_1 = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
     let prefix_1 = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top_1, true)?;
-    let has_zero_top_e = if enable_lescale {
+    let has_zero_top_e = if config.enable_lescale {
         eff_target_ps
             .iter()
             .any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES)
     } else {
         false
     };
-    let prefix_e = if enable_lescale && has_zero_top_e != has_zero_top_1 {
+    let opt_prefix_e = if config.enable_lescale && has_zero_top_e != has_zero_top_1 {
         Some(HybridTopPrefix::build_gphpre(
             ak,
             bk,
@@ -165,286 +1178,572 @@ pub fn apache<T: FullposFloat>(
     } else {
         None
     };
+    let prefix_e = opt_prefix_e.as_ref().unwrap_or(&prefix_1);
 
-    let mut t_out = vec![T::ZERO; total_out];
-    let mut u_out = vec![T::ZERO; total_out];
-    let mut v_out = vec![T::ZERO; total_out];
-    let mut q_out = vec![T::ZERO; total_out];
+    let has_uv = u.is_some();
+    let has_q = q.is_some();
+    let has_tracers = !tracers.is_empty();
+    let has_ctstar_inputs = config.use_ctstar
+        || source_orography.is_some()
+        || target_orography.is_some()
+        || pts1.is_some()
+        || pts2.is_some();
 
-    let run_tile = |col_start: usize,
-                    tc: &mut [T],
-                    uc: &mut [T],
-                    vc_out: &mut [T],
-                    qc: &mut [T]|
-     -> Result<()> {
-        let tile_cols = tc.len() / nout;
+    let ctx = ApacheCtx {
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        eff_target_ps,
+        target,
+        const_lnp: &const_lnp,
+        source_orography,
+        target_orography,
+        pts1_in: pts1,
+        pts2_in: pts2,
+        config,
+        has_ctstar_inputs,
+        is_identity_hybrid,
+        has_zero_top_1,
+        has_zero_top_e,
+        prefix_1: &prefix_1,
+        prefix_e,
+        has_uv,
+        has_q,
+    };
 
-        // System 1 single-column scratch buffers (reused across every column in tile -> L1/L2 hot).
-        let mut pres1h = vec![0.0_f64; nlev + 1];
-        let mut pres1f = vec![0.0_f64; nlev];
-        let mut tables1 = PpColTables::new(nlev);
+    let mut t_out = T::alloc_zeroed(total_out);
+    let mut u_out = if has_uv {
+        T::alloc_zeroed(total_out)
+    } else {
+        Vec::new()
+    };
+    let mut v_out = if has_uv {
+        T::alloc_zeroed(total_out)
+    } else {
+        Vec::new()
+    };
+    let mut q_out = if has_q {
+        T::alloc_zeroed(total_out)
+    } else {
+        Vec::new()
+    };
+    let mut tracers_out: Vec<Vec<T>> = (0..tracers.len())
+        .map(|_| T::alloc_zeroed(total_out))
+        .collect();
 
-        let mut t1_col = vec![0.0_f64; nlev];
-        let mut u1_col = vec![0.0_f64; nlev];
-        let mut v1_col = vec![0.0_f64; nlev];
-        let mut q1_col = vec![0.0_f64; nlev];
-        let mut pr1_col = vec![0.0_f64; nlev];
-        let mut pkap1_col = vec![0.0_f64; nlev];
+    let per_col_targets = matches!(target, ApacheTarget::PerColumn(_));
+    let work_items = ncol * nlev.max(nout);
 
-        let mut brackets1: Vec<PpBracketPoint> = Vec::with_capacity(nout);
-        let mut lnp2f = vec![0.0_f64; nout];
-        let mut t2_col = vec![0.0_f64; nout];
-        let mut u2_col = vec![0.0_f64; nout];
-        let mut v2_col = vec![0.0_f64; nout];
-        let mut q2_col = vec![0.0_f64; nout];
+    // -----------------------------------------------------------------------
+    // Path A: 2D unit-stride `(ncol, nlev)` (`n_inner == 1`)
+    // -----------------------------------------------------------------------
+    if n_inner == 1 {
+        let make_scratch = || {
+            ApacheScratch::new(
+                nlev,
+                nout,
+                has_uv,
+                has_q,
+                has_tracers,
+                config.enable_lescale,
+                false,
+                false,
+            )
+        };
 
-        let mut buf_a = vec![0.0_f64; nlev + 1];
-        let mut buf_b = vec![0.0_f64; nlev + 1];
+        let chunk_elems = VERTICAL_TILE_COLS * nout;
+        let t_chunks: Vec<&mut [T]> = t_out.chunks_mut(chunk_elems).collect();
+        let ntiles = t_chunks.len();
 
-        // Optional System ESCALE scratch buffers (allocated only when enable_lescale == true).
-        let mut zpesch = if enable_lescale {
-            vec![0.0_f64; nlev + 1]
+        let mut u_chunks: Vec<&mut [T]> = if has_uv {
+            u_out.chunks_mut(chunk_elems).collect()
         } else {
             Vec::new()
         };
-        let mut zpescf = if enable_lescale {
-            vec![0.0_f64; nlev]
+        let mut v_chunks: Vec<&mut [T]> = if has_uv {
+            v_out.chunks_mut(chunk_elems).collect()
         } else {
             Vec::new()
         };
-        let mut tables_e = if enable_lescale {
-            PpColTables::new(nlev)
-        } else {
-            PpColTables::new(0)
-        };
-        let mut zte_col = if enable_lescale {
-            vec![0.0_f64; nlev]
+        let mut q_chunks: Vec<&mut [T]> = if has_q {
+            q_out.chunks_mut(chunk_elems).collect()
         } else {
             Vec::new()
         };
-        let mut zwalfaf = if enable_lescale {
-            vec![0.0_f64; nout]
-        } else {
-            Vec::new()
-        };
-        let mut brackets_e: Vec<PpBracketPoint> = if enable_lescale {
-            Vec::with_capacity(nout)
-        } else {
-            Vec::new()
-        };
-        let mut zwork_a = if enable_lescale {
-            vec![0.0_f64; nout]
-        } else {
-            Vec::new()
-        };
-        let mut zwork_b = if enable_lescale {
-            vec![0.0_f64; nout]
-        } else {
-            Vec::new()
-        };
-        let eff_prefix_e = prefix_e.as_ref().unwrap_or(&prefix_1);
-
-        for local_j in 0..tile_cols {
-            let j = col_start + local_j;
-            let ps1 = ps[j];
-            let ps2 = eff_target_ps[j];
-
-            // 1. System 1 pressures via GPHPRE (presh[nlev] = ps1) & PPINIT full-level tables
-            //    with pure-pressure HybridTopPrefix reuse (skips unused delp/rdelp/lnpr/alph/rtgr
-            //    and unused half-level inv_dp_h/inv_dlnp_h reciprocals; 0.0 bit-exact).
-            gphpre_pressures_col_with_prefix(
-                ak,
-                bk,
-                ps1,
-                has_zero_top_1,
-                &prefix_1,
-                &mut pres1h,
-                &mut pres1f,
-            )?;
-            tables1.fill_full_with_prefix(&pres1h, &pres1f, &prefix_1, false);
-
-            let in_r = j * nlev..(j + 1) * nlev;
-            for k in 0..nlev {
-                t1_col[k] = t[in_r.start + k].to_f64();
-                u1_col[k] = u[in_r.start + k].to_f64();
-                v1_col[k] = v[in_r.start + k].to_f64();
-                let qv = q[in_r.start + k].to_f64();
-                q1_col[k] = qv;
-                let (r_moist, _, kap) = gprcp_point(qv);
-                pr1_col[k] = r_moist;
-                pkap1_col[k] = kap;
+        let mut tr_tile_chunks: Vec<Vec<&mut [T]>> = (0..ntiles)
+            .map(|_| Vec::with_capacity(tracers.len()))
+            .collect();
+        for tr_vec in &mut tracers_out {
+            for (tile_idx, seg) in tr_vec.chunks_mut(chunk_elems).enumerate() {
+                tr_tile_chunks[tile_idx].push(seg);
             }
+        }
 
-            let pts1 = t1_col[nlev - 1];
-            let pts2 = pts1;
-            let ztstar1 = pts1;
-            let ztsea1 = pts1; // PORO1 = 0.0 -> PTS1 + ZDTDZSG * 0.0
+        let mut tile_jobs: Vec<(
+            usize,
+            &mut [T],
+            Option<&mut [T]>,
+            Option<&mut [T]>,
+            Option<&mut [T]>,
+            Vec<&mut [T]>,
+        )> = Vec::with_capacity(ntiles);
+        for (tile_idx, tc) in t_chunks.into_iter().enumerate() {
+            let uc = if has_uv {
+                Some(std::mem::take(&mut u_chunks[tile_idx]))
+            } else {
+                None
+            };
+            let vc = if has_uv {
+                Some(std::mem::take(&mut v_chunks[tile_idx]))
+            } else {
+                None
+            };
+            let qc = if has_q {
+                Some(std::mem::take(&mut q_chunks[tile_idx]))
+            } else {
+                None
+            };
+            let trc = std::mem::take(&mut tr_tile_chunks[tile_idx]);
+            tile_jobs.push((tile_idx * VERTICAL_TILE_COLS, tc, uc, vc, qc, trc));
+        }
 
-            // 2. Target brackets & ln(p2) for System 1.
-            let pepr2f = &targets[j * nout..(j + 1) * nout];
-            brackets1.clear();
-            for (lev, &p2) in pepr2f.iter().enumerate() {
-                lnp2f[lev] = p2.ln();
-                brackets1.push(ppflev_point(&pres1h, &pres1f, p2));
-            }
-
-            // 3. System 1 interpolations: PPUV, PPT, PPQ (apache.F90 section 4.2.2-4.2.4).
-            ppuv_col(
-                &tables1,
-                &brackets1,
-                &lnp2f,
-                &u1_col,
-                &v1_col,
-                &mut u2_col,
-                &mut v2_col,
-                &mut buf_a,
-                &mut buf_b,
-            );
-            ppt_col(
-                &tables1,
-                &brackets1,
-                pepr2f,
-                &lnp2f,
-                true,
-                0.0,
-                ztstar1,
-                ztsea1,
-                &pr1_col,
-                &t1_col,
-                &mut t2_col,
-                &mut buf_a,
-                &mut buf_b,
-            );
-            ppq_col(
-                &tables1,
-                &brackets1,
-                pepr2f,
-                &q1_col,
-                &mut q2_col,
-                &mut buf_a,
-            );
-
-            // 4. Optional System ESCALE (apache.F90 sections 2.1, 3, 4.1, 4.3).
-            if enable_lescale {
-                fpview_col(ps1, ps2, pepr2f, 0.0, &mut zwalfaf);
-
-                gphpre_pressures_col_with_prefix(
-                    ak,
-                    bk,
-                    ps2,
-                    has_zero_top_e,
-                    eff_prefix_e,
-                    &mut zpesch,
-                    &mut zpescf,
-                )?;
-                tables_e.fill_full_with_prefix(&zpesch, &zpescf, eff_prefix_e, false);
-
-                // Potential-temperature shift into ESCALE pressure system (apache.F90 lines 358-379).
-                let kap_bot = pkap1_col[nlev - 1];
-                let zthets1 = pts1 * (RATM / pres1h[nlev]).powf(kap_bot);
-                let zthets2 = pts2 * (RATM / zpesch[nlev]).powf(kap_bot);
+        let run_2d_tile = |s: &mut ApacheScratch,
+                           (col_start, tc, mut uc, mut vc, mut qc, mut trc): (
+            usize,
+            &mut [T],
+            Option<&mut [T]>,
+            Option<&mut [T]>,
+            Option<&mut [T]>,
+            Vec<&mut [T]>,
+        )|
+         -> Result<()> {
+            let tile_cols = tc.len() / nout;
+            for lj in 0..tile_cols {
+                let j = col_start + lj;
+                let in_r = j * nlev..(j + 1) * nlev;
                 for k in 0..nlev {
-                    let kap = pkap1_col[k];
-                    let zthet1 = t1_col[k] * (RATM / pres1f[k]).powf(kap);
-                    zte_col[k] = (zthet1 - zthets1 + zthets2) * (zpescf[k] / RATM).powf(kap);
+                    s.t1_col[k] = t[in_r.start + k].to_f64();
+                }
+                if let (Some(us), Some(vs)) = (u, v) {
+                    for k in 0..nlev {
+                        s.u1_col[k] = us[in_r.start + k].to_f64();
+                        s.v1_col[k] = vs[in_r.start + k].to_f64();
+                    }
+                }
+                if let Some(qs) = q {
+                    for k in 0..nlev {
+                        s.q1_col[k] = qs[in_r.start + k].to_f64();
+                    }
                 }
 
-                brackets_e.clear();
-                for &p2 in pepr2f {
-                    brackets_e.push(ppflev_point(&zpesch, &zpescf, p2));
+                if let ApacheTarget::PerColumn(targets) = ctx.target {
+                    s.pepr2f_buf
+                        .copy_from_slice(&targets[j * nout..(j + 1) * nout]);
                 }
+                let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(&ctx, s, j)?;
 
-                // ESCALE winds (LESCALE_U = true)
-                ppuv_col(
-                    &tables_e,
-                    &brackets_e,
-                    &lnp2f,
-                    &u1_col,
-                    &v1_col,
-                    &mut zwork_a,
-                    &mut zwork_b,
-                    &mut buf_a,
-                    &mut buf_b,
-                );
+                let out_r = lj * nout..(lj + 1) * nout;
                 for lev in 0..nout {
-                    let w = zwalfaf[lev];
-                    u2_col[lev] = w * u2_col[lev] + (1.0 - w) * zwork_a[lev];
-                    v2_col[lev] = w * v2_col[lev] + (1.0 - w) * zwork_b[lev];
+                    tc[out_r.start + lev] = T::from_f64(s.t2_col[lev]);
+                }
+                if let (Some(u_dst), Some(v_dst)) = (uc.as_deref_mut(), vc.as_deref_mut()) {
+                    for lev in 0..nout {
+                        u_dst[out_r.start + lev] = T::from_f64(s.u2_col[lev]);
+                        v_dst[out_r.start + lev] = T::from_f64(s.v2_col[lev]);
+                    }
+                }
+                if let Some(q_dst) = qc.as_deref_mut() {
+                    for lev in 0..nout {
+                        q_dst[out_r.start + lev] = T::from_f64(s.q2_col[lev]);
+                    }
                 }
 
-                // ESCALE temperature (LESCALE_T = true; CY49R1 gprcp.F90:276 defaults
-                // LDTHERMACT=.TRUE., so ZRE == PR1 = RD + (RV - RD)*q when LDSPCH=T and other GFL=0)
-                ppt_col(
-                    &tables_e,
-                    &brackets_e,
-                    pepr2f,
-                    &lnp2f,
-                    true,
-                    0.0,
-                    pts2,
-                    ztsea1,
-                    &pr1_col,
-                    &zte_col,
-                    &mut zwork_a,
-                    &mut buf_a,
-                    &mut buf_b,
-                );
-                for lev in 0..nout {
-                    let w = zwalfaf[lev];
-                    t2_col[lev] = w * t2_col[lev] + (1.0 - w) * zwork_a[lev];
-                }
-
-                // ESCALE specific humidity (LESCALE_Q = true, LDSPCH = true)
-                ppq_col(
-                    &tables_e,
-                    &brackets_e,
-                    pepr2f,
-                    &q1_col,
-                    &mut zwork_a,
-                    &mut buf_a,
-                );
-                for lev in 0..nout {
-                    let w = zwalfaf[lev];
-                    q2_col[lev] = w * q2_col[lev] + (1.0 - w) * zwork_a[lev];
+                if has_tracers {
+                    for (tr_idx, tr_in) in tracers.iter().enumerate() {
+                        for k in 0..nlev {
+                            s.tr1_col[k] = tr_in[in_r.start + k].to_f64();
+                        }
+                        interpolate_tracer_col(&ctx, s, run_escale, is_id, k_src_start);
+                        let dst = &mut trc[tr_idx][out_r.clone()];
+                        for lev in 0..nout {
+                            dst[lev] = T::from_f64(s.tr2_col[lev]);
+                        }
+                    }
                 }
             }
+            Ok(())
+        };
 
-            let out_r = local_j * nout..(local_j + 1) * nout;
+        if should_parallelize(work_items) {
+            tile_jobs
+                .into_par_iter()
+                .try_for_each_init(make_scratch, run_2d_tile)?;
+        } else {
+            let mut s = make_scratch();
+            for job in tile_jobs {
+                run_2d_tile(&mut s, job)?;
+            }
+        }
+
+        return Ok(Apache927Result {
+            temperature: t_out,
+            u: if has_uv { Some(u_out) } else { None },
+            v: if has_uv { Some(v_out) } else { None },
+            q: if has_q { Some(q_out) } else { None },
+            tracers: tracers_out,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Path B: Strided `(n_outer, nlev, n_inner)` (`n_inner > 1`)
+    // -----------------------------------------------------------------------
+    let make_scratch = || {
+        ApacheScratch::new(
+            nlev,
+            nout,
+            has_uv,
+            has_q,
+            has_tracers,
+            config.enable_lescale,
+            true,
+            per_col_targets,
+        )
+    };
+
+    let t_tiles = split_strided_output_tiles(&mut t_out, n_outer, nout, n_inner);
+    let ntiles = t_tiles.len();
+    let mut u_tiles = if has_uv {
+        split_strided_output_tiles(&mut u_out, n_outer, nout, n_inner)
+    } else {
+        Vec::new()
+    };
+    let mut v_tiles = if has_uv {
+        split_strided_output_tiles(&mut v_out, n_outer, nout, n_inner)
+    } else {
+        Vec::new()
+    };
+    let mut q_tiles = if has_q {
+        split_strided_output_tiles(&mut q_out, n_outer, nout, n_inner)
+    } else {
+        Vec::new()
+    };
+    let mut tr_tiles_by_tile: Vec<Vec<Vec<&mut [T]>>> = (0..ntiles)
+        .map(|_| Vec::with_capacity(tracers.len()))
+        .collect();
+    for tr_vec in &mut tracers_out {
+        for (tile_idx, (_, _, rows)) in split_strided_output_tiles(tr_vec, n_outer, nout, n_inner)
+            .into_iter()
+            .enumerate()
+        {
+            tr_tiles_by_tile[tile_idx].push(rows);
+        }
+    }
+
+    type StridedTileJob<'a, U> = (
+        usize,
+        usize,
+        Vec<&'a mut [U]>,
+        Option<Vec<&'a mut [U]>>,
+        Option<Vec<&'a mut [U]>>,
+        Option<Vec<&'a mut [U]>>,
+        Vec<Vec<&'a mut [U]>>,
+    );
+
+    let mut tile_jobs: Vec<StridedTileJob<'_, T>> = Vec::with_capacity(ntiles);
+    for (tile_idx, (o, col_start, t_rows)) in t_tiles.into_iter().enumerate() {
+        let u_rows = if has_uv {
+            Some(std::mem::take(&mut u_tiles[tile_idx].2))
+        } else {
+            None
+        };
+        let v_rows = if has_uv {
+            Some(std::mem::take(&mut v_tiles[tile_idx].2))
+        } else {
+            None
+        };
+        let q_rows = if has_q {
+            Some(std::mem::take(&mut q_tiles[tile_idx].2))
+        } else {
+            None
+        };
+        let tr_rows = std::mem::take(&mut tr_tiles_by_tile[tile_idx]);
+        tile_jobs.push((o, col_start, t_rows, u_rows, v_rows, q_rows, tr_rows));
+    }
+
+    let run_strided_tile = |s: &mut ApacheScratch, job: StridedTileJob<'_, T>| -> Result<()> {
+        let (o, col_start, mut t_rows, mut u_rows, mut v_rows, mut q_rows, mut tr_rows) = job;
+        let tile_cols = t_rows[0].len();
+        let in_base = o * nlev * n_inner + col_start;
+
+        // Stride-1 cache-coalesced gather across tile_cols
+        for k in 0..nlev {
+            let row = &t[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
+            for lj in 0..tile_cols {
+                s.tile_t[lj * nlev + k] = row[lj].to_f64();
+            }
+        }
+        if let (Some(us), Some(vs)) = (u, v) {
+            for k in 0..nlev {
+                let ur = &us[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
+                let vr = &vs[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
+                for lj in 0..tile_cols {
+                    s.tile_u[lj * nlev + k] = ur[lj].to_f64();
+                    s.tile_v[lj * nlev + k] = vr[lj].to_f64();
+                }
+            }
+        }
+        if let Some(qs) = q {
+            for k in 0..nlev {
+                let qr = &qs[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
+                for lj in 0..tile_cols {
+                    s.tile_q[lj * nlev + k] = qr[lj].to_f64();
+                }
+            }
+        }
+        if let ApacheTarget::PerColumn(targets) = ctx.target {
+            let tgt_base = o * nout * n_inner + col_start;
             for lev in 0..nout {
-                tc[out_r.start + lev] = T::from_f64(t2_col[lev]);
-                uc[out_r.start + lev] = T::from_f64(u2_col[lev]);
-                vc_out[out_r.start + lev] = T::from_f64(v2_col[lev]);
-                qc[out_r.start + lev] = T::from_f64(q2_col[lev]);
+                let row = &targets[tgt_base + lev * n_inner..tgt_base + lev * n_inner + tile_cols];
+                for lj in 0..tile_cols {
+                    s.tile_tgt[lj * nout + lev] = row[lj];
+                }
+            }
+        }
+
+        if !has_tracers {
+            for lj in 0..tile_cols {
+                let j = o * n_inner + col_start + lj;
+                s.t1_col
+                    .copy_from_slice(&s.tile_t[lj * nlev..(lj + 1) * nlev]);
+                if has_uv {
+                    s.u1_col
+                        .copy_from_slice(&s.tile_u[lj * nlev..(lj + 1) * nlev]);
+                    s.v1_col
+                        .copy_from_slice(&s.tile_v[lj * nlev..(lj + 1) * nlev]);
+                }
+                if has_q {
+                    s.q1_col
+                        .copy_from_slice(&s.tile_q[lj * nlev..(lj + 1) * nlev]);
+                }
+                if per_col_targets {
+                    s.pepr2f_buf
+                        .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
+                }
+                prepare_and_run_core_col(&ctx, s, j)?;
+                s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
+                if has_uv {
+                    s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);
+                    s.tile_out_v[lj * nout..(lj + 1) * nout].copy_from_slice(&s.v2_col);
+                }
+                if has_q {
+                    s.tile_out_q[lj * nout..(lj + 1) * nout].copy_from_slice(&s.q2_col);
+                }
+            }
+        } else {
+            // Pre-gather tracers one at a time after core per-column setup?
+            // Even better: run core per column and store tracers via direct gather per tracer
+            // or run tracers inside tile when nt > 0 by gathering each tracer into s.tile_tr_in.
+            // Wait: to keep a single GPHPRE/PPINIT/FPVIEW per column, gather all tracers on the fly
+            // via stride-n_inner column load inside the tile (tile_cols <= 64 -> in cache once loaded)
+            // OR run core + gather/scatter per tracer! Actually, for `tile_cols <= 64`, we can keep
+            // `run_escale_flags` and `is_id_flags` for the 64 columns in the tile, OR simply load
+            // tracer `tr_in[in_base + k * n_inner + lj]` directly? No: loading `tr_in[in_base + k * n_inner.. + tile_cols]`
+            // in a k-loop into `s.tile_tr_in` is unit-stride!
+            // If we run core column-by-column only once, we need `tables1`/`brackets1` per column,
+            // so reading `tr_in[in_base + k * n_inner + lj]` while `s.tables1`/`s.brackets1` are hot in L1:
+            // all 64 columns in the tile share the same cache lines `in_base + k * n_inner .. + 64`!
+            for lj in 0..tile_cols {
+                let j = o * n_inner + col_start + lj;
+                s.t1_col
+                    .copy_from_slice(&s.tile_t[lj * nlev..(lj + 1) * nlev]);
+                if has_uv {
+                    s.u1_col
+                        .copy_from_slice(&s.tile_u[lj * nlev..(lj + 1) * nlev]);
+                    s.v1_col
+                        .copy_from_slice(&s.tile_v[lj * nlev..(lj + 1) * nlev]);
+                }
+                if has_q {
+                    s.q1_col
+                        .copy_from_slice(&s.tile_q[lj * nlev..(lj + 1) * nlev]);
+                }
+                if per_col_targets {
+                    s.pepr2f_buf
+                        .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
+                }
+                let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(&ctx, s, j)?;
+                s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
+                if has_uv {
+                    s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);
+                    s.tile_out_v[lj * nout..(lj + 1) * nout].copy_from_slice(&s.v2_col);
+                }
+                if has_q {
+                    s.tile_out_q[lj * nout..(lj + 1) * nout].copy_from_slice(&s.q2_col);
+                }
+
+                for (tr_idx, tr_in) in tracers.iter().enumerate() {
+                    for k in 0..nlev {
+                        s.tr1_col[k] = tr_in[in_base + k * n_inner + lj].to_f64();
+                    }
+                    interpolate_tracer_col(&ctx, s, run_escale, is_id, k_src_start);
+                    let dst_rows = &mut tr_rows[tr_idx];
+                    for lev in 0..nout {
+                        dst_rows[lev][lj] = T::from_f64(s.tr2_col[lev]);
+                    }
+                }
+            }
+        }
+
+        // Stride-1 cache-coalesced scatter directly into C-contiguous (n_outer, nout, n_inner)
+        for (lev, dst_row) in t_rows.iter_mut().enumerate() {
+            for lj in 0..tile_cols {
+                dst_row[lj] = T::from_f64(s.tile_out_t[lj * nout + lev]);
+            }
+        }
+        if let (Some(u_r), Some(v_r)) = (u_rows.as_deref_mut(), v_rows.as_deref_mut()) {
+            for lev in 0..nout {
+                let ur = &mut u_r[lev];
+                let vr = &mut v_r[lev];
+                for lj in 0..tile_cols {
+                    ur[lj] = T::from_f64(s.tile_out_u[lj * nout + lev]);
+                    vr[lj] = T::from_f64(s.tile_out_v[lj * nout + lev]);
+                }
+            }
+        }
+        if let Some(q_r) = q_rows.as_deref_mut() {
+            for (lev, qr) in q_r.iter_mut().enumerate() {
+                for lj in 0..tile_cols {
+                    qr[lj] = T::from_f64(s.tile_out_q[lj * nout + lev]);
+                }
             }
         }
         Ok(())
     };
 
-    if should_parallelize(ncol * nlev.max(nout)) {
-        t_out
-            .par_chunks_mut(VERTICAL_TILE_COLS * nout)
-            .zip(u_out.par_chunks_mut(VERTICAL_TILE_COLS * nout))
-            .zip(v_out.par_chunks_mut(VERTICAL_TILE_COLS * nout))
-            .zip(q_out.par_chunks_mut(VERTICAL_TILE_COLS * nout))
-            .enumerate()
-            .try_for_each(|(tile_idx, (((tc, uc), vc_o), qc))| {
-                run_tile(tile_idx * VERTICAL_TILE_COLS, tc, uc, vc_o, qc)
-            })?;
+    if should_parallelize(work_items) {
+        tile_jobs
+            .into_par_iter()
+            .try_for_each_init(make_scratch, run_strided_tile)?;
     } else {
-        run_tile(0, &mut t_out, &mut u_out, &mut v_out, &mut q_out)?;
+        let mut s = make_scratch();
+        for job in tile_jobs {
+            run_strided_tile(&mut s, job)?;
+        }
     }
 
-    Ok(ApacheResult {
+    Ok(Apache927Result {
         temperature: t_out,
-        u: u_out,
-        v: v_out,
-        q: q_out,
+        u: if has_uv { Some(u_out) } else { None },
+        v: if has_uv { Some(v_out) } else { None },
+        q: if has_q { Some(q_out) } else { None },
+        tracers: tracers_out,
+    })
+}
+
+/// Convenience 2D `(ncol, nlev)` wrapper around [`apache_remap_927_strided`].
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn apache_remap_927<T: ZeroAllocFloat>(
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    t: &[T],
+    u: Option<&[T]>,
+    v: Option<&[T]>,
+    q: Option<&[T]>,
+    tracers: &[&[T]],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    target: ApacheTarget<'_>,
+    target_ps: Option<&[f64]>,
+    source_orography: Option<&[f64]>,
+    target_orography: Option<&[f64]>,
+    pts1: Option<&[f64]>,
+    pts2: Option<&[f64]>,
+    config: ApacheConfig,
+) -> Result<Apache927Result<T>> {
+    apache_remap_927_strided(
+        ncol,
+        nlev,
+        1,
+        nout,
+        t,
+        u,
+        v,
+        q,
+        tracers,
+        ak,
+        bk,
+        ps,
+        target,
+        target_ps,
+        source_orography,
+        target_orography,
+        pts1,
+        pts2,
+        config,
+    )
+}
+
+/// Execute coupled OpenIFS CY49R1 `APACHE` vertical interpolation of `(T, U, V, Q)` onto
+/// per-column target pressures with optional `target_ps` and `enable_lescale`.
+///
+/// Matches `extern/fullpos/upstream/arpifs/pp_obs/apache.F90` (`LDNEIGE=F, LDPDEP=F,
+/// LDWHALF=F, LDWFULL=F, LDOBS=F, LDSPCH=T, PDPBLC=0, PORO1=PORO2=0`,
+/// `LESCALE_T = LESCALE_Q = LESCALE_U = enable_lescale`) and preserves exact bit-for-bit
+/// parity when `PORO1 == PORO2 == None`.
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn apache<T: ZeroAllocFloat>(
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    t: &[T],
+    u: &[T],
+    v: &[T],
+    q: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: &[f64],
+    target_ps: Option<&[f64]>,
+    enable_lescale: bool,
+) -> Result<ApacheResult<T>> {
+    let res = apache_remap_927(
+        ncol,
+        nlev,
+        nout,
+        t,
+        Some(u),
+        Some(v),
+        Some(q),
+        &[],
+        ak,
+        bk,
+        ps,
+        ApacheTarget::PerColumn(targets),
+        target_ps,
+        None,
+        None,
+        None,
+        None,
+        ApacheConfig {
+            enable_lescale,
+            pdpblc: 0.0,
+            use_ctstar: false,
+        },
+    )?;
+    Ok(ApacheResult {
+        temperature: res.temperature,
+        u: res.u.unwrap_or_default(),
+        v: res.v.unwrap_or_default(),
+        q: res.q.unwrap_or_default(),
     })
 }
 
 /// Convenience alias matching `_vertical_native.apache_pressure_interpolate`.
-#[allow(clippy::too_many_arguments)]
-pub fn apache_pressure_interpolate<T: FullposFloat>(
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn apache_pressure_interpolate<T: ZeroAllocFloat>(
     ncol: usize,
     nlev: usize,
     nout: usize,

@@ -90,6 +90,8 @@ Common imports:
        cgrid_to_agrid,
        agrid_to_cgrid,
        regrid_staggered_vector,
+       apache_pressure_interpolate,
+       remap_model_levels_3d,
        vertical_conservative_remap,
        vertical_interpolate,
        interpolate_3d_points,

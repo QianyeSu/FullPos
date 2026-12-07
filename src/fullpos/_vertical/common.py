@@ -14,6 +14,11 @@ SUPPORTED_VERTICAL_TARGETS = (
 )
 
 
+_VERTICAL_TARGET_ALIASES = {
+    "model_levels": "model_level",
+}
+
+
 def normalize_vertical_target(target: str) -> str:
     """Normalize a public vertical target name used by the FULLPOS dispatch.
 
@@ -21,6 +26,7 @@ def normalize_vertical_target(target: str) -> str:
     by the target-specific wrapper.
     """
     normalized = str(target).lower()
+    normalized = _VERTICAL_TARGET_ALIASES.get(normalized, normalized)
     if normalized not in SUPPORTED_VERTICAL_TARGETS:
         raise ValueError(
             "target must be one of: " + ", ".join(SUPPORTED_VERTICAL_TARGETS)
