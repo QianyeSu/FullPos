@@ -1,0 +1,1552 @@
+"""Cloud-native Zarr v3 and Icechunk out-of-core streaming regridding bridge.
+
+Provides chunk-aligned, bounded-memory streaming regridding across all
+``FullPos`` grid families and ``Regridder`` methods (including ``.fpw``
+read-only ``mmap`` weights, 3D Cartesian ``vector_pairs``, and optional
+per-chunk ``vertical_fn`` post-processing).
+
+Optional dependencies (``zarr``, ``icechunk``, ``dask``) are imported strictly
+on demand so importing ``fullpos`` or resolving symbols via PEP 562 never
+triggers eager heavy imports.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import warnings
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from .._grid_utils import (
+    _referenced_grid_mapping_names,
+    _strip_grid_mapping_coords,
+    is_grid_mapping_coord,
+)
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from ..grids import parse_grid
+from ..metadata import (
+    append_history,
+    clear_grid_grib_attrs,
+    format_regrid_history,
+    infer_source_grid,
+    resolve_source_grid,
+    update_target_grid_attrs,
+)
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+    from .regridder import Regridder
+
+
+_DEFAULT_STREAM_BATCH_SIZE = 64
+_STALE_ZARR_ENCODING_KEYS: frozenset[str] = frozenset(
+    {
+        "chunks",
+        "preferred_chunks",
+        "shards",
+        "source",
+        "original_shape",
+    }
+)
+
+
+def _import_zarr():
+    """Import ``zarr`` lazily or raise an actionable ``ImportError``."""
+    try:
+        import zarr
+
+        return zarr
+    except ImportError as exc:  # pragma: no cover - exercised when zarr is absent
+        raise ImportError(
+            "Zarr I/O requires the optional 'zarr' package (e.g. 'pip install \"zarr>=3\"')."
+        ) from exc
+
+
+def _has_dask_array() -> bool:
+    """Return ``True`` if ``dask.array`` is importable without importing it."""
+    return importlib.util.find_spec("dask.array") is not None
+
+
+def _is_icechunk_session(obj: Any) -> bool:
+    """Return ``True`` for real or duck-typed Icechunk ``Session`` objects."""
+    if obj is None or isinstance(obj, (str, os.PathLike)) or is_xarray(obj):
+        return False
+    if not hasattr(obj, "store"):
+        return False
+    return (
+        callable(getattr(obj, "commit", None))
+        or hasattr(obj, "snapshot_id")
+        or hasattr(obj, "read_only")
+    )
+
+
+def _is_icechunk_repository(obj: Any) -> bool:
+    """Return ``True`` for real or duck-typed Icechunk ``Repository`` objects."""
+    if obj is None or isinstance(obj, (str, os.PathLike)) or is_xarray(obj):
+        return False
+    return (
+        hasattr(obj, "readonly_session")
+        and hasattr(obj, "writable_session")
+        and not hasattr(obj, "store")
+    )
+
+
+def _is_zarr_group(obj: Any) -> bool:
+    """Return ``True`` for ``zarr.Group``-like objects carrying ``.store`` and ``.path``."""
+    if obj is None or isinstance(obj, (str, os.PathLike)) or is_xarray(obj):
+        return False
+    if _is_icechunk_session(obj):
+        return False
+    return hasattr(obj, "store") and hasattr(obj, "path")
+
+
+def _open_icechunk_session(repo: Any, *, writable: bool, branch: str = "main"):
+    """Open a read-only or writable session from an Icechunk ``Repository``."""
+    method_name = "writable_session" if writable else "readonly_session"
+    opener = getattr(repo, method_name)
+    try:
+        return opener(branch=branch)
+    except TypeError:
+        return opener(branch)
+
+
+def _zarr_major_version(zarr_mod: Any) -> int:
+    raw = str(getattr(zarr_mod, "__version__", "2")).split(".", 1)[0]
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    return int(digits) if digits else 2
+
+
+def _resolve_zarr_format(zarr_mod: Any, zarr_format: int | None) -> int:
+    major = _zarr_major_version(zarr_mod)
+    if zarr_format is None:
+        return 3 if major >= 3 else 2
+    if isinstance(zarr_format, bool):
+        raise ValueError(f"zarr_format must be 2, 3, or None, got {zarr_format!r}")
+    fmt = int(zarr_format)
+    if fmt not in (2, 3):
+        raise ValueError(f"zarr_format must be 2, 3, or None, got {zarr_format!r}")
+    if fmt == 3 and major < 3:
+        warnings.warn(
+            "zarr<3 is installed; falling back from zarr_format=3 to zarr_format=2",
+            UserWarning,
+            stacklevel=3,
+        )
+        return 2
+    return fmt
+
+
+def _path_has_zarr_store(path: Path) -> bool:
+    if not path.exists():
+        return False
+    if path.is_file():
+        return True
+    return any(
+        (path / marker).exists()
+        for marker in ("zarr.json", ".zgroup", ".zarray", ".zmetadata")
+    )
+
+
+def _sanitize_zarr_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert NumPy scalars/arrays in attribute dicts into JSON-safe Python objects."""
+    clean: dict[str, Any] = {}
+    for key, val in attrs.items():
+        if isinstance(val, np.ndarray):
+            clean[str(key)] = val.tolist()
+        elif isinstance(val, np.generic):
+            clean[str(key)] = val.item()
+        else:
+            clean[str(key)] = val
+    return clean
+
+
+def _strip_stale_zarr_encoding(enc: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not enc:
+        return {}
+    return {k: v for k, v in enc.items() if k not in _STALE_ZARR_ENCODING_KEYS}
+
+
+def _resolve_batch_size(
+    batch_size: int | None,
+    *,
+    chunks: Any = None,
+    fallback: int | None = None,
+) -> int:
+    if batch_size is not None:
+        if isinstance(batch_size, bool) or int(batch_size) <= 0:
+            raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+        return int(batch_size)
+    if isinstance(chunks, int) and not isinstance(chunks, bool):
+        if int(chunks) <= 0:
+            raise ValueError(f"chunks must be positive, got {chunks!r}")
+        return int(chunks)
+    if fallback is not None:
+        if isinstance(fallback, bool) or int(fallback) <= 0:
+            raise ValueError(f"chunk_size must be a positive integer, got {fallback!r}")
+        return int(fallback)
+    return _DEFAULT_STREAM_BATCH_SIZE
+
+
+def _resolve_outer_chunk_sizes(
+    dims: tuple[str, ...],
+    shape: tuple[int, ...],
+    *,
+    chunks: Any = None,
+    batch_size: int | None = None,
+    default_batch: int = _DEFAULT_STREAM_BATCH_SIZE,
+    outermost_only: bool = False,
+) -> tuple[int, ...]:
+    """Choose bounded outer chunk sizes along ``dims`` for streaming/Zarr encoding."""
+    if not dims:
+        return ()
+
+    if isinstance(chunks, Mapping):
+        resolved: list[int] = []
+        for idx, (dim, size) in enumerate(zip(dims, shape)):
+            if dim in chunks:
+                raw = chunks[dim]
+                if raw in (-1, None):
+                    c = max(1, int(size))
+                else:
+                    if isinstance(raw, bool) or int(raw) <= 0:
+                        raise ValueError(f"chunk size for dim {dim!r} must be positive or -1, got {raw!r}")
+                    c = min(int(raw), int(size)) if size > 0 else int(raw)
+            elif batch_size is not None and idx == 0:
+                eff = _resolve_batch_size(batch_size, fallback=default_batch)
+                c = min(eff, int(size)) if size > 0 else eff
+            else:
+                c = max(1, int(size))
+            resolved.append(max(1, c))
+        return tuple(resolved)
+
+    eff_batch = _resolve_batch_size(batch_size, chunks=chunks, fallback=default_batch)
+    if outermost_only:
+        c0 = min(eff_batch, int(shape[0])) if shape[0] > 0 else eff_batch
+        tail = tuple(max(1, int(sz)) for sz in shape[1:])
+        return (max(1, c0), *tail)
+
+    if isinstance(chunks, tuple):
+        if len(chunks) != len(dims):
+            raise ValueError(
+                f"chunks tuple length {len(chunks)} does not match outer dims {dims}"
+            )
+        out_t: list[int] = []
+        for raw, size in zip(chunks, shape):
+            if raw in (-1, None):
+                out_t.append(max(1, int(size)))
+            else:
+                if isinstance(raw, bool) or int(raw) <= 0:
+                    raise ValueError(f"chunk size must be positive or -1, got {raw!r}")
+                out_t.append(max(1, min(int(raw), int(size)) if size > 0 else int(raw)))
+        return tuple(out_t)
+
+    # Walk inner-to-outer so total planes per chunk box stays <= eff_batch.
+    remaining = eff_batch
+    rev_chunks: list[int] = []
+    for size in reversed(shape):
+        sz = int(size)
+        if sz == 0:
+            c = max(1, remaining)
+        elif remaining <= 1:
+            c = 1
+        else:
+            c = min(sz, remaining)
+            remaining = max(1, remaining // c)
+        rev_chunks.append(max(1, c))
+    return tuple(reversed(rev_chunks))
+
+
+def _iter_dim_slices(
+    shape: tuple[int, ...],
+    chunk_sizes: tuple[int, ...],
+) -> Iterator[tuple[slice, ...]]:
+    """Yield rectangular ``slice`` boxes covering ``shape`` in ``chunk_sizes`` steps."""
+    if not shape:
+        yield ()
+        return
+    if any(int(sz) == 0 for sz in shape):
+        return
+
+    def _recurse(axis: int) -> Iterator[tuple[slice, ...]]:
+        dim_len = int(shape[axis])
+        step = max(1, int(chunk_sizes[axis]))
+        if axis == len(shape) - 1:
+            for start in range(0, dim_len, step):
+                yield (slice(start, min(start + step, dim_len)),)
+            return
+        for start in range(0, dim_len, step):
+            head = (slice(start, min(start + step, dim_len)),)
+            for tail in _recurse(axis + 1):
+                yield head + tail
+
+    yield from _recurse(0)
+
+
+def _normalize_vector_pairs(ds: xr.Dataset, vector_pairs: Any) -> list[tuple[str, str]]:
+    """Validate and normalize ``vector_pairs`` against ``ds.data_vars``."""
+    if vector_pairs is None:
+        return []
+    if isinstance(vector_pairs, Mapping):
+        raw_pairs = list(vector_pairs.items())
+    else:
+        raw_pairs = list(vector_pairs)
+
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in raw_pairs:
+        if isinstance(item, (str, bytes)) or not isinstance(item, Sequence) or len(item) != 2:
+            raise ValueError(
+                f"vector_pairs entries must be 2-tuples (u_name, v_name), got {item!r}"
+            )
+        u_name, v_name = str(item[0]), str(item[1])
+        if u_name == v_name:
+            raise ValueError(f"vector pair components must be distinct, got ({u_name!r}, {v_name!r})")
+        for comp in (u_name, v_name):
+            if comp not in ds.data_vars:
+                raise KeyError(f"vector component {comp!r} not found in dataset")
+            if comp in seen:
+                raise ValueError(f"variable {comp!r} appears in more than one vector pair")
+            seen.add(comp)
+        pairs.append((u_name, v_name))
+    return pairs
+
+
+def _resolve_input_source(
+    source: Any,
+    *,
+    source_group: str | None = None,
+    consolidated: bool | None = None,
+) -> tuple[xr.DataArray | xr.Dataset, bool, Any]:
+    """Resolve an xarray object, Zarr path/Store/Group, or Icechunk Session/Repository."""
+    if is_xarray(source):
+        return source, False, None
+
+    _import_zarr()
+    xr = import_xarray()
+    eff_group = source_group
+    eff_consolidated = consolidated
+    opened_session = None
+
+    if _is_icechunk_repository(source):
+        opened_session = _open_icechunk_session(source, writable=False)
+        open_target = opened_session.store
+        if eff_consolidated is None:
+            eff_consolidated = False
+    elif _is_icechunk_session(source):
+        open_target = source.store
+        if eff_consolidated is None:
+            eff_consolidated = False
+    elif _is_zarr_group(source):
+        open_target = source.store
+        if eff_group is None:
+            raw_path = str(getattr(source, "path", "")).strip("/")
+            eff_group = raw_path or None
+    elif isinstance(source, (str, os.PathLike)):
+        raw_str = os.fspath(source)
+        if "://" not in raw_str and not Path(raw_str).exists():
+            raise FileNotFoundError(f"source Zarr store does not exist: {raw_str}")
+        open_target = raw_str
+        if eff_consolidated is None and "://" not in raw_str:
+            p = Path(raw_str)
+            zjson = p / "zarr.json"
+            if zjson.is_file() and not (p / ".zmetadata").is_file():
+                try:
+                    import json
+
+                    meta = json.loads(zjson.read_text(encoding="utf-8"))
+                    if "consolidated_metadata" not in meta:
+                        eff_consolidated = False
+                except Exception:
+                    pass
+    else:
+        open_target = source
+
+    open_kwargs: dict[str, Any] = {"chunks": None}
+    if eff_group is not None:
+        open_kwargs["group"] = eff_group
+    if eff_consolidated is not None:
+        open_kwargs["consolidated"] = eff_consolidated
+
+    try:
+        ds = xr.open_zarr(open_target, **open_kwargs)
+    except Exception:
+        if eff_consolidated is None:
+            open_kwargs["consolidated"] = False
+            ds = xr.open_zarr(open_target, **open_kwargs)
+        else:
+            raise
+    return ds, True, opened_session
+
+
+def _resolve_output_target(
+    output_store: Any,
+    *,
+    target_group: str | None = None,
+    zarr_format: int | None = 3,
+    mode: str = "w",
+    overwrite: bool = False,
+    consolidated: bool | None = None,
+) -> dict[str, Any]:
+    """Validate and resolve a Zarr / Icechunk output target."""
+    zarr_mod = _import_zarr()
+    zarr_major = _zarr_major_version(zarr_mod)
+    eff_format = _resolve_zarr_format(zarr_mod, zarr_format)
+    eff_consolidated = False if (consolidated is None and eff_format == 3) else consolidated
+    eff_group = target_group
+    eff_mode = "w" if overwrite else str(mode)
+    session_to_commit = None
+    auto_commit = False
+    repo_ref = None
+
+    if _is_icechunk_repository(output_store):
+        repo_ref = output_store
+        session_to_commit = _open_icechunk_session(output_store, writable=True)
+        dst_store = session_to_commit.store
+        auto_commit = True
+        if eff_consolidated is None:
+            eff_consolidated = False
+    elif _is_icechunk_session(output_store):
+        if getattr(output_store, "read_only", False):
+            raise PermissionError(
+                "cannot write to a read-only Icechunk session; pass a writable session or Repository"
+            )
+        session_to_commit = output_store
+        dst_store = output_store.store
+        if eff_consolidated is None:
+            eff_consolidated = False
+    elif _is_zarr_group(output_store):
+        dst_store = output_store.store
+        if eff_group is None:
+            raw_path = str(getattr(output_store, "path", "")).strip("/")
+            eff_group = raw_path or None
+    elif isinstance(output_store, (str, os.PathLike)):
+        out_path = Path(os.fspath(output_store))
+        if not overwrite and eff_mode != "a" and _path_has_zarr_store(out_path):
+            raise FileExistsError(
+                f"output store already exists: {out_path}; pass overwrite=True to replace it"
+            )
+        dst_store = os.fspath(out_path)
+    else:
+        dst_store = output_store
+
+    return {
+        "zarr_mod": zarr_mod,
+        "zarr_major": zarr_major,
+        "zarr_format": eff_format,
+        "consolidated": eff_consolidated,
+        "group": eff_group,
+        "mode": eff_mode,
+        "store": dst_store,
+        "session": session_to_commit,
+        "auto_commit": auto_commit,
+        "repo": repo_ref,
+    }
+
+
+def _infer_dataset_source_grid(ds: xr.Dataset, candidates: Sequence[str]):
+    """Infer source grid from the first gridded candidate variable in ``ds``."""
+    last_exc: Exception | None = None
+    for name in candidates:
+        da = ds[name]
+        try:
+            return infer_source_grid(da)
+        except ValueError as exc:
+            last_exc = exc
+    for da in ds.data_vars.values():
+        try:
+            return infer_source_grid(da)
+        except ValueError as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    raise ValueError("source_grid is required when it cannot be inferred from dataset variables")
+
+
+def _resolve_regridder_for_source(
+    source_obj: xr.DataArray | xr.Dataset,
+    *,
+    regridder: Regridder | None,
+    target_grid: Any,
+    source_grid: Any,
+    candidates: Sequence[str],
+    method: str,
+    ntrunc: int | None,
+    chunk_size: int | None,
+    missing_policy: str,
+    nonlinear: str | None,
+    polar_mode: str,
+    missing_value: Any,
+    method_kwargs: dict[str, Any],
+) -> Regridder:
+    from .regridder import DEFAULT_CHUNK_SIZE, Regridder
+
+    if regridder is not None:
+        if not isinstance(regridder, Regridder):
+            raise TypeError(
+                f"regridder must be a fullpos.Regridder instance, got {type(regridder).__name__}"
+            )
+        if target_grid is not None and parse_grid(target_grid) != regridder.target_grid:
+            raise ValueError(
+                "target_grid conflicts with regridder.target_grid; omit target_grid when reusing a Regridder"
+            )
+        return regridder
+
+    if target_grid is None:
+        raise ValueError("target_grid or regridder is required")
+
+    if source_grid is None and is_dataset(source_obj):
+        src_grid = _infer_dataset_source_grid(source_obj, candidates)
+    else:
+        src_grid = resolve_source_grid(source_obj, source_grid)
+
+    eff_chunk_size = DEFAULT_CHUNK_SIZE if chunk_size is None else chunk_size
+    return Regridder(
+        src_grid,
+        target_grid,
+        ntrunc=ntrunc,
+        chunk_size=eff_chunk_size,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
+        method=method,
+        polar_mode=polar_mode,
+        missing_value=missing_value,
+        **method_kwargs,
+    )
+
+
+def _select_dataset_plan(
+    ds: xr.Dataset,
+    regridder: Regridder,
+    *,
+    variables: Sequence[str] | None,
+    vector_pairs: Any,
+    skip_non_horizontal: bool,
+) -> tuple[list[str], list[tuple[str, str]], list[str], dict[str, tuple[tuple[str, ...], list[str]]]]:
+    """Classify dataset variables into scalar horizontal, vector pairs, and non-horizontal."""
+    from .regridder import _extract_da_horiz_dims, _has_horizontal_dims_for_grid
+
+    pairs = _normalize_vector_pairs(ds, vector_pairs)
+    pair_vars = {name for pair in pairs for name in pair}
+
+    if variables is None:
+        selected = list(ds.data_vars)
+    else:
+        selected = []
+        seen_sel: set[str] = set()
+        for v in [*variables, *(name for pair in pairs for name in pair)]:
+            name = str(v)
+            if name not in seen_sel:
+                selected.append(name)
+                seen_sel.add(name)
+
+    missing = [name for name in selected if name not in ds.data_vars]
+    if missing:
+        raise KeyError(f"variables not found in dataset: {missing}")
+
+    horiz_specs: dict[str, tuple[tuple[str, ...], list[str]]] = {}
+    scalar_vars: list[str] = []
+    non_horiz_vars: list[str] = []
+    referenced = _referenced_grid_mapping_names(ds)
+
+    for name in selected:
+        da = ds[name]
+        if not _has_horizontal_dims_for_grid(da, regridder.source_grid):
+            if name in pair_vars:
+                raise ValueError(
+                    f"vector component {name!r} does not have horizontal dimensions matching "
+                    f"source grid {regridder.source_shape}"
+                )
+            if variables is None and skip_non_horizontal:
+                if not is_grid_mapping_coord(name, da, referenced_names=referenced):
+                    non_horiz_vars.append(name)
+                continue
+            raise ValueError(
+                f"variable {name!r} does not have horizontal dimensions matching "
+                f"source grid {regridder.source_shape}"
+            )
+        horiz_specs[name] = _extract_da_horiz_dims(da, regridder.source_grid)
+        if name not in pair_vars:
+            scalar_vars.append(name)
+
+    if variables is None and skip_non_horizontal:
+        for name, da in ds.data_vars.items():
+            if name not in horiz_specs and name not in non_horiz_vars:
+                if not is_grid_mapping_coord(name, da, referenced_names=referenced):
+                    non_horiz_vars.append(name)
+
+    return scalar_vars, pairs, non_horiz_vars, horiz_specs
+
+
+def _ordered_outer_dims(
+    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]],
+) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for _, leading_dims in horiz_specs.values():
+        for dim in leading_dims:
+            if dim not in seen:
+                ordered.append(dim)
+                seen.add(dim)
+    return ordered
+
+
+def _output_work_dtype(src_da: xr.DataArray, pair_da: xr.DataArray | None = None) -> np.dtype:
+    if pair_da is None:
+        return np.dtype(np.float32) if np.dtype(src_da.dtype) == np.float32 else np.dtype(np.float64)
+    if np.dtype(src_da.dtype) == np.float32 and np.dtype(pair_da.dtype) == np.float32:
+        return np.dtype(np.float32)
+    return np.dtype(np.float64)
+
+
+def _regrid_one_dataset_chunk(
+    ds_chunk: xr.Dataset,
+    regridder: Regridder,
+    *,
+    scalar_vars: Sequence[str],
+    vector_pairs: Sequence[tuple[str, str]],
+    non_horiz_vars: Sequence[str],
+    keep_attrs: bool,
+    rotate_from_grid: bool,
+    rotate_to_grid: bool,
+    src_mask: Any,
+    chunk_size: int | None,
+    include_non_horiz: bool = True,
+) -> xr.Dataset:
+    """Regrid scalar variables and vector pairs in one concrete ``xr.Dataset`` chunk."""
+    xr = import_xarray()
+    out = xr.Dataset()
+
+    for name in scalar_vars:
+        if name in ds_chunk.data_vars:
+            out[name] = regridder.regrid_data_array(
+                ds_chunk[name],
+                keep_attrs=keep_attrs,
+                chunk_size=chunk_size,
+            )
+
+    for u_name, v_name in vector_pairs:
+        if u_name in ds_chunk.data_vars and v_name in ds_chunk.data_vars:
+            u_out, v_out = regridder.apply_vector(
+                ds_chunk[u_name],
+                ds_chunk[v_name],
+                rotate_from_grid=rotate_from_grid,
+                rotate_to_grid=rotate_to_grid,
+                src_mask=src_mask,
+                keep_attrs=keep_attrs,
+                chunk_size=chunk_size,
+            )
+            out[u_name] = u_out
+            out[v_name] = v_out
+
+    if include_non_horiz:
+        referenced = _referenced_grid_mapping_names(ds_chunk)
+        for name in non_horiz_vars:
+            if name in ds_chunk.data_vars:
+                out[name] = _strip_grid_mapping_coords(ds_chunk[name], referenced_names=referenced)
+
+    return out
+
+
+def _build_template_dataset(
+    src_ds: xr.Dataset,
+    regridder: Regridder,
+    *,
+    scalar_vars: Sequence[str],
+    vector_pairs: Sequence[tuple[str, str]],
+    non_horiz_vars: Sequence[str],
+    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]],
+    stream_dims: tuple[str, ...],
+    stream_chunk_map: Mapping[str, int],
+    keep_attrs: bool,
+    rotate_to_grid: bool,
+    chunk_size: int | None,
+    user_encoding: Mapping[str, Any] | None,
+) -> tuple[xr.Dataset, dict[str, dict[str, Any]], list[str]]:
+    """Build a zero-allocation template ``xr.Dataset`` for Zarr metadata initialization."""
+    xr = import_xarray()
+    has_dask = _has_dask_array()
+    da_mod = None
+    if has_dask:
+        import dask.array as da_mod
+
+    selected_all = list(scalar_vars) + [n for pair in vector_pairs for n in pair]
+    ds_attrs = clear_grid_grib_attrs(src_ds.attrs) if keep_attrs else {}
+    ds_attrs = update_target_grid_attrs(ds_attrs, regridder.target_grid)
+    ds_attrs = append_history(
+        ds_attrs,
+        format_regrid_history(
+            source_grid=regridder.source_grid,
+            target_grid=regridder.target_grid,
+            method=regridder.method if not vector_pairs else f"{regridder.method}:stream",
+            ntrunc=regridder.ntrunc,
+            chunk_size=chunk_size,
+            variables=selected_all,
+        ),
+    )
+    tpl = xr.Dataset(attrs=ds_attrs)
+
+    src_hnames = set(regridder.source_dims) | {
+        "values",
+        "latitude",
+        "longitude",
+        "lat",
+        "lon",
+        "y",
+        "x",
+    }
+    for hdims, _ in horiz_specs.values():
+        src_hnames.update(hdims)
+
+    referenced = _referenced_grid_mapping_names(src_ds)
+    for cname, coord in src_ds.coords.items():
+        if not set(coord.dims).isdisjoint(src_hnames):
+            continue
+        if coord.ndim == 0 and is_grid_mapping_coord(cname, coord, referenced_names=referenced):
+            continue
+        var = getattr(coord, "variable", coord)
+        tpl.coords[cname] = (var.dims, np.asarray(var.values), dict(var.attrs))
+
+    for tname, tval in regridder.target_coords.items():
+        tpl.coords[tname] = tval
+
+    pair_lookup: dict[str, str] = {}
+    for u_name, v_name in vector_pairs:
+        pair_lookup[u_name] = v_name
+        pair_lookup[v_name] = u_name
+
+    target_shape = regridder.target_shape
+    target_dims = regridder.target_dims
+    stream_set = set(stream_dims)
+    clean_encoding: dict[str, dict[str, Any]] = {}
+    streamed_vars: list[str] = []
+
+    def _var_chunks(out_dims: tuple[str, ...], out_shape: tuple[int, ...]) -> tuple[int, ...]:
+        chunks_out: list[int] = []
+        for dim, sz in zip(out_dims, out_shape):
+            if dim in target_dims:
+                chunks_out.append(max(1, int(sz)))
+            elif dim in stream_chunk_map:
+                chunks_out.append(max(1, int(stream_chunk_map[dim])))
+            else:
+                chunks_out.append(max(1, int(sz)))
+        return tuple(chunks_out)
+
+    for name in selected_all:
+        src_da = src_ds[name]
+        _, leading_dims = horiz_specs[name]
+        out_dims = (*leading_dims, *target_dims)
+        leading_shape = tuple(int(src_da.sizes[d]) for d in leading_dims)
+        out_shape = leading_shape + target_shape
+        pair_mate = src_ds[pair_lookup[name]] if name in pair_lookup else None
+        out_dtype = _output_work_dtype(src_da, pair_mate)
+        is_vector = name in pair_lookup
+
+        if is_vector:
+            hist = format_regrid_history(
+                source_grid=regridder.source_grid,
+                target_grid=regridder.target_grid,
+                method=f"{regridder.method}:vector_3d",
+                ntrunc=regridder.ntrunc,
+                chunk_size=chunk_size,
+            )
+            attrs = regridder._build_vector_da_attrs(
+                src_da.attrs,
+                keep_attrs=keep_attrs,
+                rotate_to_grid=rotate_to_grid,
+                hist_entry=hist,
+            )
+        else:
+            attrs = regridder._build_scalar_da_attrs(
+                src_da.attrs,
+                keep_attrs=keep_attrs,
+                chunk_size=chunk_size,
+            )
+
+        var_chunks = _var_chunks(out_dims, out_shape)
+        if not stream_set.intersection(leading_dims):
+            # Static horizontal variable (e.g. 2D orography) — compute & write once during init.
+            if is_vector:
+                pass  # Handled via pair below if static; rare edge case
+            else:
+                regridded_static = regridder.regrid_data_array(
+                    src_da, keep_attrs=keep_attrs, chunk_size=chunk_size
+                )
+                tpl[name] = (out_dims, np.asarray(regridded_static.values), attrs)
+                var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
+                if var_enc:
+                    clean_encoding[name] = var_enc
+                continue
+
+        streamed_vars.append(name)
+        var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
+        var_enc["chunks"] = var_chunks
+        clean_encoding[name] = var_enc
+
+        if has_dask and da_mod is not None:
+            placeholder = da_mod.empty(out_shape, chunks=var_chunks, dtype=out_dtype)
+            tpl[name] = (out_dims, placeholder, attrs)
+        else:
+            # Store shape/dtype/chunks on attrs-only metadata; created explicitly via zarr if dask absent.
+            clean_encoding[name]["_fullpos_shape"] = out_shape
+            clean_encoding[name]["_fullpos_dtype"] = out_dtype
+            clean_encoding[name]["_fullpos_dims"] = out_dims
+            clean_encoding[name]["_fullpos_attrs"] = attrs
+
+    for name in non_horiz_vars:
+        da_nh = _strip_grid_mapping_coords(src_ds[name], referenced_names=referenced)
+        nh_dims = tuple(da_nh.dims)
+        nh_shape = tuple(int(s) for s in da_nh.shape)
+        nh_dtype = np.dtype(da_nh.dtype)
+        nh_attrs = dict(da_nh.attrs) if keep_attrs else {}
+        if stream_set.intersection(nh_dims):
+            streamed_vars.append(name)
+            nh_chunks = _var_chunks(nh_dims, nh_shape)
+            var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
+            var_enc["chunks"] = nh_chunks
+            clean_encoding[name] = var_enc
+            if has_dask and da_mod is not None:
+                tpl[name] = (nh_dims, da_mod.empty(nh_shape, chunks=nh_chunks, dtype=nh_dtype), nh_attrs)
+            else:
+                clean_encoding[name]["_fullpos_shape"] = nh_shape
+                clean_encoding[name]["_fullpos_dtype"] = nh_dtype
+                clean_encoding[name]["_fullpos_dims"] = nh_dims
+                clean_encoding[name]["_fullpos_attrs"] = nh_attrs
+        else:
+            tpl[name] = (nh_dims, np.asarray(da_nh.values), nh_attrs)
+            var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
+            if var_enc:
+                clean_encoding[name] = var_enc
+
+    return tpl, clean_encoding, streamed_vars
+
+
+def _build_template_from_sample(
+    sample_ds: xr.Dataset,
+    src_ds: xr.Dataset,
+    *,
+    stream_dims: tuple[str, ...],
+    stream_chunk_map: Mapping[str, int],
+    user_encoding: Mapping[str, Any] | None,
+) -> tuple[xr.Dataset, dict[str, dict[str, Any]], list[str]]:
+    """Build a full-shape lazy template from a post-``vertical_fn`` sample chunk."""
+    xr = import_xarray()
+    has_dask = _has_dask_array()
+    da_mod = None
+    if has_dask:
+        import dask.array as da_mod
+
+    tpl = xr.Dataset(attrs=dict(sample_ds.attrs))
+    stream_set = set(stream_dims)
+
+    for cname, coord in sample_ds.coords.items():
+        if not stream_set.intersection(coord.dims):
+            var = getattr(coord, "variable", coord)
+            tpl.coords[cname] = (var.dims, np.asarray(var.values), dict(var.attrs))
+        elif cname in src_ds.coords:
+            svar = getattr(src_ds.coords[cname], "variable", src_ds.coords[cname])
+            tpl.coords[cname] = (svar.dims, np.asarray(svar.values), dict(svar.attrs))
+
+    for d in stream_dims:
+        if d not in tpl.coords and d in src_ds.coords:
+            svar = getattr(src_ds.coords[d], "variable", src_ds.coords[d])
+            tpl.coords[d] = (svar.dims, np.asarray(svar.values), dict(svar.attrs))
+
+    clean_encoding: dict[str, dict[str, Any]] = {}
+    streamed_vars: list[str] = []
+
+    for name, sda in sample_ds.data_vars.items():
+        dims = tuple(sda.dims)
+        full_shape = tuple(
+            int(src_ds.sizes[d]) if d in stream_set else int(sda.sizes[d]) for d in dims
+        )
+        dtype = np.dtype(sda.dtype)
+        attrs = dict(sda.attrs)
+        if not stream_set.intersection(dims):
+            tpl[name] = (dims, np.asarray(sda.values), attrs)
+            continue
+
+        chunks_out = tuple(
+            max(1, int(stream_chunk_map[d])) if d in stream_chunk_map else max(1, int(sz))
+            for d, sz in zip(dims, full_shape)
+        )
+        streamed_vars.append(name)
+        var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
+        var_enc["chunks"] = chunks_out
+        clean_encoding[name] = var_enc
+
+        if has_dask and da_mod is not None:
+            tpl[name] = (dims, da_mod.empty(full_shape, chunks=chunks_out, dtype=dtype), attrs)
+        else:
+            clean_encoding[name]["_fullpos_shape"] = full_shape
+            clean_encoding[name]["_fullpos_dtype"] = dtype
+            clean_encoding[name]["_fullpos_dims"] = dims
+            clean_encoding[name]["_fullpos_attrs"] = attrs
+
+    return tpl, clean_encoding, streamed_vars
+
+
+def _initialize_zarr_store(
+    tpl: xr.Dataset,
+    clean_encoding: dict[str, dict[str, Any]],
+    streamed_vars: Sequence[str],
+    target_info: dict[str, Any],
+) -> None:
+    """Initialize Zarr group, coordinates, attributes, and chunked target arrays ONCE."""
+    zarr_mod = target_info["zarr_mod"]
+    zarr_major = target_info["zarr_major"]
+    eff_format = target_info["zarr_format"]
+    eff_consolidated = target_info["consolidated"]
+    eff_group = target_info["group"]
+    eff_mode = target_info["mode"]
+    dst_store = target_info["store"]
+
+    zarr_kw: dict[str, Any] = {}
+    if zarr_major >= 3:
+        zarr_kw["zarr_format"] = eff_format
+
+    if _has_dask_array():
+        to_zarr_kw: dict[str, Any] = {
+            "mode": eff_mode,
+            "compute": False,
+            **zarr_kw,
+        }
+        if eff_group is not None:
+            to_zarr_kw["group"] = eff_group
+        if eff_consolidated is not None:
+            to_zarr_kw["consolidated"] = eff_consolidated
+        xarray_enc = {
+            k: {ek: ev for ek, ev in v.items() if not ek.startswith("_fullpos_")}
+            for k, v in clean_encoding.items()
+            if k in tpl.data_vars
+        }
+        if xarray_enc:
+            to_zarr_kw["encoding"] = xarray_enc
+        tpl.to_zarr(dst_store, **to_zarr_kw)
+        return
+
+    # Pure-NumPy/xarray fallback when dask is absent: write coords/static vars, then create empty arrays.
+    init_kw: dict[str, Any] = {"mode": eff_mode, **zarr_kw}
+    if eff_group is not None:
+        init_kw["group"] = eff_group
+    if eff_consolidated is not None:
+        init_kw["consolidated"] = eff_consolidated
+    tpl.to_zarr(dst_store, **init_kw)
+
+    grp = zarr_mod.open_group(dst_store, mode="a", path=eff_group)
+    for name in streamed_vars:
+        meta = clean_encoding.get(name, {})
+        shape = meta["_fullpos_shape"]
+        dtype = meta["_fullpos_dtype"]
+        dims = meta["_fullpos_dims"]
+        chunks = meta["chunks"]
+        attrs = _sanitize_zarr_attrs(meta.get("_fullpos_attrs", {}))
+        attrs["_ARRAY_DIMENSIONS"] = list(dims)
+        if zarr_major >= 3 and eff_format == 3:
+            arr_obj = grp.create_array(
+                name,
+                shape=shape,
+                chunks=chunks,
+                dtype=dtype,
+                attributes=attrs,
+                overwrite=True,
+            )
+        else:
+            arr_obj = grp.create_dataset(
+                name,
+                shape=shape,
+                chunks=chunks,
+                dtype=dtype,
+                overwrite=True,
+            )
+            arr_obj.attrs.update(attrs)
+
+
+def _write_zarr_region_chunk(
+    chunk_ds: xr.Dataset,
+    region_dict: dict[str, slice],
+    target_info: dict[str, Any],
+) -> None:
+    """Write concrete chunk variables to their exact ``region`` slice in the Zarr store."""
+    xr = import_xarray()
+    # Group variables by the subset of region dims they actually contain so
+    # variables with fewer outer dims (e.g. 3D surface fields alongside 4D levels)
+    # write cleanly without xarray region-dimension mismatches.
+    by_region_dims: dict[tuple[str, ...], list[str]] = {}
+    for name, da in chunk_ds.data_vars.items():
+        sub_dims = tuple(d for d in region_dict if d in da.dims)
+        if not sub_dims:
+            continue
+        by_region_dims.setdefault(sub_dims, []).append(name)
+
+    eff_group = target_info["group"]
+    eff_consolidated = target_info["consolidated"]
+
+    for sub_dims, var_names in by_region_dims.items():
+        sub_region = {d: region_dict[d] for d in sub_dims}
+        payload = xr.Dataset(
+            {
+                name: (
+                    tuple(chunk_ds[name].dims),
+                    np.asarray(chunk_ds[name].values),
+                )
+                for name in var_names
+            }
+        )
+        write_kw: dict[str, Any] = {"region": sub_region}
+        if eff_group is not None:
+            write_kw["group"] = eff_group
+        if eff_consolidated is not None:
+            write_kw["consolidated"] = eff_consolidated
+        payload.to_zarr(target_info["store"], **write_kw)
+
+
+def _finalize_zarr_target(
+    target_info: dict[str, Any],
+    *,
+    commit_message: str | None,
+) -> xr.Dataset:
+    """Consolidate metadata (if requested on v2), commit Icechunk session, and reopen lazily."""
+    xr = import_xarray()
+    zarr_mod = target_info["zarr_mod"]
+    eff_format = target_info["zarr_format"]
+    eff_consolidated = target_info["consolidated"]
+    eff_group = target_info["group"]
+    session = target_info["session"]
+    auto_commit = target_info["auto_commit"]
+
+    if eff_format == 2 and eff_consolidated is True and hasattr(zarr_mod, "consolidate_metadata"):
+        zarr_mod.consolidate_metadata(target_info["store"])
+
+    if session is not None and (commit_message is not None or auto_commit):
+        msg = commit_message if commit_message is not None else "fullpos stream_regrid"
+        session.commit(msg)
+
+    read_store = target_info["store"]
+    if auto_commit and target_info["repo"] is not None:
+        ro_session = _open_icechunk_session(target_info["repo"], writable=False)
+        read_store = ro_session.store
+
+    open_kw: dict[str, Any] = {"chunks": None}
+    if eff_group is not None:
+        open_kw["group"] = eff_group
+    open_kw["consolidated"] = False if eff_format == 3 else eff_consolidated
+    try:
+        return xr.open_zarr(read_store, **open_kw)
+    except Exception:
+        open_kw["consolidated"] = False
+        return xr.open_zarr(read_store, **open_kw)
+
+
+def _stream_in_memory(
+    src_obj: xr.DataArray | xr.Dataset,
+    regridder: Regridder,
+    *,
+    was_dataarray: bool,
+    scalar_vars: Sequence[str],
+    vector_pairs: Sequence[tuple[str, str]],
+    non_horiz_vars: Sequence[str],
+    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]],
+    chunks: Any,
+    batch_size: int | None,
+    vertical_fn: Any,
+    keep_attrs: bool,
+    rotate_from_grid: bool,
+    rotate_to_grid: bool,
+    src_mask: Any,
+    chunk_size: int | None,
+) -> xr.DataArray | xr.Dataset:
+    """Execute bounded chunk streaming in memory when ``output_store is None``."""
+    xr = import_xarray()
+    if vertical_fn is None:
+        return regridder.apply_chunked(
+            src_obj,
+            chunks=chunks,
+            batch_size=batch_size,
+            keep_attrs=keep_attrs,
+            variables=None if not scalar_vars and not vector_pairs else [*scalar_vars, *(n for p in vector_pairs for n in p)],
+            skip_non_horizontal=bool(non_horiz_vars),
+            vector_pairs=vector_pairs or None,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            chunk_size=regridder.chunk_size if chunk_size is None else chunk_size,
+        )
+
+    src_ds = (
+        src_obj.to_dataset(name=src_obj.name or "data")
+        if was_dataarray
+        else src_obj
+    )
+    outer_dims = _ordered_outer_dims(horiz_specs)
+    eff_cs = regridder.chunk_size if chunk_size is None else chunk_size
+    if not outer_dims or any(int(src_ds.sizes[d]) == 0 for d in outer_dims):
+        regridded = _regrid_one_dataset_chunk(
+            src_ds,
+            regridder,
+            scalar_vars=scalar_vars,
+            vector_pairs=vector_pairs,
+            non_horiz_vars=non_horiz_vars,
+            keep_attrs=keep_attrs,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            chunk_size=eff_cs,
+        )
+        arg = regridded[src_obj.name or "data"] if was_dataarray else regridded
+        return vertical_fn(arg)
+
+    stream_dim = outer_dims[0]
+    dim_len = int(src_ds.sizes[stream_dim])
+    step = _resolve_outer_chunk_sizes(
+        (stream_dim,),
+        (dim_len,),
+        chunks=chunks,
+        batch_size=batch_size,
+        default_batch=eff_cs if isinstance(eff_cs, int) else _DEFAULT_STREAM_BATCH_SIZE,
+        outermost_only=True,
+    )[0]
+
+    results: list[Any] = []
+    for start in range(0, dim_len, step):
+        stop = min(start + step, dim_len)
+        sub_ds = src_ds.isel({stream_dim: slice(start, stop)})
+        regridded = _regrid_one_dataset_chunk(
+            sub_ds,
+            regridder,
+            scalar_vars=scalar_vars,
+            vector_pairs=vector_pairs,
+            non_horiz_vars=non_horiz_vars,
+            keep_attrs=keep_attrs,
+            rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid,
+            src_mask=src_mask,
+            chunk_size=eff_cs,
+        )
+        arg = regridded[src_obj.name or "data"] if was_dataarray else regridded
+        results.append(vertical_fn(arg))
+
+    first = results[0]
+    if len(results) == 1:
+        return first
+    return xr.concat(results, dim=stream_dim)
+
+
+def stream_regrid(
+    source: Any,
+    *,
+    target_grid: Any = None,
+    regridder: Regridder | None = None,
+    source_grid: Any = None,
+    method: str = "linear",
+    ntrunc: int | None = None,
+    chunk_size: int | None = None,
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    polar_mode: str = "legacy",
+    missing_value: Any = None,
+    chunks: Any = None,
+    batch_size: int | None = None,
+    variables: Sequence[str] | None = None,
+    vector_pairs: Any = None,
+    vertical_fn: Any = None,
+    output_store: Any = None,
+    zarr_format: int | None = 3,
+    mode: str = "w",
+    overwrite: bool = False,
+    consolidated: bool | None = None,
+    commit_message: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: Any = None,
+    group: str | None = None,
+    source_group: str | None = None,
+    target_group: str | None = None,
+    encoding: Mapping[str, Any] | None = None,
+    **method_kwargs: Any,
+) -> xr.DataArray | xr.Dataset:
+    """Stream out-of-core horizontal regridding across xarray, Zarr v3, and Icechunk stores.
+
+    Reads chunked inputs lazily, reuses one :class:`~fullpos.Regridder` instance
+    (including read-only ``mmap`` ``.fpw`` weights), supports optional 3D Cartesian
+    ``vector_pairs`` and per-chunk ``vertical_fn`` post-processing, and writes
+    chunk-by-chunk via ``to_zarr(..., region=...)`` so peak RSS stays bounded at
+    ``O(batch_size * n_tgt)``.
+
+    Parameters
+    ----------
+    source : xarray.DataArray, xarray.Dataset, str, os.PathLike, zarr.Group, StoreLike, Icechunk Session or Repository
+        Input data or Zarr/Icechunk store.
+    target_grid : grid spec, optional
+        Target grid (required unless ``regridder`` is provided).
+    regridder : Regridder, optional
+        Pre-built (or ``.fpw`` memory-mapped) :class:`~fullpos.Regridder` to reuse.
+    chunks : dict, int, or tuple, optional
+        Non-horizontal chunk sizes for streaming and Zarr array encoding.
+    batch_size : int, optional
+        Maximum number of outer horizontal planes processed per streaming batch.
+    variables : sequence of str, optional
+        Subset of dataset variables to regrid.
+    vector_pairs : sequence of (str, str) or mapping, optional
+        Coupled vector wind pairs ``(u_name, v_name)`` regridded via ``apply_vector``.
+    vertical_fn : callable, optional
+        Per-chunk post-processing hook called on each regridded chunk before writing.
+    output_store : str, os.PathLike, zarr.Group, StoreLike, Icechunk Session or Repository, optional
+        Destination Zarr or Icechunk store. When omitted, returns an in-memory or
+        lazy Dask-backed xarray object.
+    zarr_format : {3, 2, None}, default 3
+        Target Zarr format version. Falls back to Zarr v2 with a warning if
+        ``zarr<3`` is installed.
+    mode : str, default "w"
+        Write mode passed to ``to_zarr`` when initializing ``output_store``.
+    overwrite : bool, default False
+        Whether to overwrite an existing on-disk Zarr store.
+    consolidated : bool or None, optional
+        Whether to read/write consolidated Zarr metadata. Defaults to ``False`` for
+        Zarr v3 and Icechunk stores.
+    commit_message : str, optional
+        Commit message applied to writable Icechunk ``Session`` / ``Repository`` targets.
+    keep_attrs : bool, default True
+        Preserve variable and dataset metadata attributes while updating CF/GRIB grid attrs.
+    skip_non_horizontal : bool, default True
+        Retain non-horizontal dataset variables when ``variables`` is ``None``.
+    """
+    eff_source_group = source_group if source_group is not None else group
+    eff_target_group = target_group if target_group is not None else group
+
+    src_obj, opened_from_store, _ = _resolve_input_source(
+        source,
+        source_group=eff_source_group,
+        consolidated=consolidated,
+    )
+    was_dataarray = is_dataarray(src_obj)
+    da_var_name = (src_obj.name or "data") if was_dataarray else None
+    src_ds = src_obj.to_dataset(name=da_var_name) if was_dataarray else src_obj
+
+    target_info = (
+        _resolve_output_target(
+            output_store,
+            target_group=eff_target_group,
+            zarr_format=zarr_format,
+            mode=mode,
+            overwrite=overwrite,
+            consolidated=consolidated,
+        )
+        if output_store is not None
+        else None
+    )
+
+    try:
+        candidate_vars = (
+            list(src_ds.data_vars)
+            if variables is None
+            else [str(v) for v in variables if str(v) in src_ds.data_vars]
+        )
+        rg = _resolve_regridder_for_source(
+            src_obj,
+            regridder=regridder,
+            target_grid=target_grid,
+            source_grid=source_grid,
+            candidates=candidate_vars,
+            method=method,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            polar_mode=polar_mode,
+            missing_value=missing_value,
+            method_kwargs=method_kwargs,
+        )
+        scalar_vars, pairs, non_horiz_vars, horiz_specs = _select_dataset_plan(
+            src_ds,
+            rg,
+            variables=variables,
+            vector_pairs=vector_pairs,
+            skip_non_horizontal=skip_non_horizontal,
+        )
+
+        if target_info is None:
+            return _stream_in_memory(
+                src_obj,
+                rg,
+                was_dataarray=was_dataarray,
+                scalar_vars=scalar_vars,
+                vector_pairs=pairs,
+                non_horiz_vars=non_horiz_vars,
+                horiz_specs=horiz_specs,
+                chunks=chunks,
+                batch_size=batch_size,
+                vertical_fn=vertical_fn,
+                keep_attrs=keep_attrs,
+                rotate_from_grid=rotate_from_grid,
+                rotate_to_grid=rotate_to_grid,
+                src_mask=src_mask,
+                chunk_size=chunk_size,
+            )
+
+        eff_cs = rg.chunk_size if chunk_size is None else chunk_size
+        default_batch = eff_cs if isinstance(eff_cs, int) and eff_cs > 0 else _DEFAULT_STREAM_BATCH_SIZE
+        outer_dims = tuple(_ordered_outer_dims(horiz_specs))
+        if vertical_fn is not None and chunks is None and len(outer_dims) > 1:
+            stream_dims: tuple[str, ...] = (outer_dims[0],)
+        else:
+            stream_dims = outer_dims
+
+        stream_shape = tuple(int(src_ds.sizes[d]) for d in stream_dims)
+        stream_chunks = _resolve_outer_chunk_sizes(
+            stream_dims,
+            stream_shape,
+            chunks=chunks,
+            batch_size=batch_size,
+            default_batch=default_batch,
+            outermost_only=(vertical_fn is not None and chunks is None),
+        )
+        stream_chunk_map = dict(zip(stream_dims, stream_chunks))
+        is_empty_outer = bool(stream_dims) and any(sz == 0 for sz in stream_shape)
+
+        if vertical_fn is None:
+            tpl, clean_encoding, streamed_vars = _build_template_dataset(
+                src_ds,
+                rg,
+                scalar_vars=scalar_vars,
+                vector_pairs=pairs,
+                non_horiz_vars=non_horiz_vars,
+                horiz_specs=horiz_specs,
+                stream_dims=stream_dims,
+                stream_chunk_map=stream_chunk_map,
+                keep_attrs=keep_attrs,
+                rotate_to_grid=rotate_to_grid,
+                chunk_size=eff_cs,
+                user_encoding=encoding,
+            )
+            # If any vector pair has zero outer dims, compute it once before initializing.
+            stream_set = set(stream_dims)
+            for u_name, v_name in pairs:
+                _, u_lead = horiz_specs[u_name]
+                if not stream_set.intersection(u_lead):
+                    u_out, v_out = rg.apply_vector(
+                        src_ds[u_name],
+                        src_ds[v_name],
+                        rotate_from_grid=rotate_from_grid,
+                        rotate_to_grid=rotate_to_grid,
+                        src_mask=src_mask,
+                        keep_attrs=keep_attrs,
+                        chunk_size=eff_cs,
+                    )
+                    tpl[u_name] = (u_out.dims, np.asarray(u_out.values), dict(u_out.attrs))
+                    tpl[v_name] = (v_out.dims, np.asarray(v_out.values), dict(v_out.attrs))
+
+            _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
+
+            if not is_empty_outer:
+                for slice_tuple in _iter_dim_slices(stream_shape, stream_chunks):
+                    region_dict = dict(zip(stream_dims, slice_tuple))
+                    # Only include variables whose missing stream dims start at 0 so each
+                    # variable is read, regridded, and written exactly once.
+                    active_vars: list[str] = []
+                    active_scalars: list[str] = []
+                    active_pairs: list[tuple[str, str]] = []
+                    active_non_horiz: list[str] = []
+
+                    def _is_active_for_region(var_dims: Sequence[str]) -> bool:
+                        vset = set(var_dims)
+                        if not vset.intersection(stream_set):
+                            return False
+                        for d, sl in region_dict.items():
+                            if d not in vset and sl.start != 0:
+                                return False
+                        return True
+
+                    for name in scalar_vars:
+                        if _is_active_for_region(src_ds[name].dims):
+                            active_scalars.append(name)
+                            active_vars.append(name)
+                    for u_name, v_name in pairs:
+                        if _is_active_for_region(src_ds[u_name].dims):
+                            active_pairs.append((u_name, v_name))
+                            active_vars.extend((u_name, v_name))
+                    for name in non_horiz_vars:
+                        if _is_active_for_region(src_ds[name].dims):
+                            active_non_horiz.append(name)
+                            active_vars.append(name)
+
+                    if not active_vars:
+                        continue
+
+                    sub_ds = src_ds[active_vars].isel(
+                        {d: sl for d, sl in region_dict.items() if d in src_ds[active_vars].dims}
+                    )
+                    sub_ds = sub_ds.load()
+                    chunk_out = _regrid_one_dataset_chunk(
+                        sub_ds,
+                        rg,
+                        scalar_vars=active_scalars,
+                        vector_pairs=active_pairs,
+                        non_horiz_vars=active_non_horiz,
+                        keep_attrs=keep_attrs,
+                        rotate_from_grid=rotate_from_grid,
+                        rotate_to_grid=rotate_to_grid,
+                        src_mask=src_mask,
+                        chunk_size=eff_cs,
+                    )
+                    _write_zarr_region_chunk(chunk_out, region_dict, target_info)
+                    del sub_ds, chunk_out
+        else:
+            # vertical_fn is provided: infer exact output schema from the first processed chunk
+            # (or empty batch) before initializing the store once.
+            if is_empty_outer:
+                regridded_empty = _regrid_one_dataset_chunk(
+                    src_ds,
+                    rg,
+                    scalar_vars=scalar_vars,
+                    vector_pairs=pairs,
+                    non_horiz_vars=non_horiz_vars,
+                    keep_attrs=keep_attrs,
+                    rotate_from_grid=rotate_from_grid,
+                    rotate_to_grid=rotate_to_grid,
+                    src_mask=src_mask,
+                    chunk_size=eff_cs,
+                )
+                arg0 = regridded_empty[da_var_name] if was_dataarray else regridded_empty
+                proc0 = vertical_fn(arg0)
+                if is_dataarray(proc0):
+                    proc0 = proc0.to_dataset(name=proc0.name or da_var_name or "data")
+                tpl, clean_encoding, streamed_vars = _build_template_from_sample(
+                    proc0,
+                    src_ds,
+                    stream_dims=stream_dims,
+                    stream_chunk_map=stream_chunk_map,
+                    user_encoding=encoding,
+                )
+                _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
+            else:
+                initialized = False
+                for slice_tuple in _iter_dim_slices(stream_shape, stream_chunks):
+                    region_dict = dict(zip(stream_dims, slice_tuple))
+                    sub_ds = src_ds.isel(
+                        {d: sl for d, sl in region_dict.items() if d in src_ds.dims}
+                    ).load()
+                    regridded_chunk = _regrid_one_dataset_chunk(
+                        sub_ds,
+                        rg,
+                        scalar_vars=scalar_vars,
+                        vector_pairs=pairs,
+                        non_horiz_vars=non_horiz_vars,
+                        keep_attrs=keep_attrs,
+                        rotate_from_grid=rotate_from_grid,
+                        rotate_to_grid=rotate_to_grid,
+                        src_mask=src_mask,
+                        chunk_size=eff_cs,
+                    )
+                    arg = regridded_chunk[da_var_name] if was_dataarray else regridded_chunk
+                    proc = vertical_fn(arg)
+                    if is_dataarray(proc):
+                        proc = proc.to_dataset(name=proc.name or da_var_name or "data")
+
+                    if not initialized:
+                        tpl, clean_encoding, streamed_vars = _build_template_from_sample(
+                            proc,
+                            src_ds,
+                            stream_dims=stream_dims,
+                            stream_chunk_map=stream_chunk_map,
+                            user_encoding=encoding,
+                        )
+                        _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
+                        initialized = True
+
+                    _write_zarr_region_chunk(proc, region_dict, target_info)
+                    del sub_ds, regridded_chunk, proc
+
+        return _finalize_zarr_target(target_info, commit_message=commit_message)
+    finally:
+        if opened_from_store and hasattr(src_obj, "close"):
+            try:
+                src_obj.close()
+            except Exception:
+                pass
+
+
+def regrid_zarr(
+    source_store: Any,
+    target_store: Any,
+    *,
+    target_grid: Any = None,
+    regridder: Regridder | None = None,
+    source_grid: Any = None,
+    method: str = "linear",
+    ntrunc: int | None = None,
+    chunk_size: int | None = None,
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    polar_mode: str = "legacy",
+    missing_value: Any = None,
+    chunks: Any = None,
+    batch_size: int | None = None,
+    variables: Sequence[str] | None = None,
+    vector_pairs: Any = None,
+    vertical_fn: Any = None,
+    zarr_format: int | None = 3,
+    mode: str = "w",
+    overwrite: bool = False,
+    consolidated: bool | None = None,
+    commit_message: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: Any = None,
+    source_group: str | None = None,
+    target_group: str | None = None,
+    encoding: Mapping[str, Any] | None = None,
+    **method_kwargs: Any,
+) -> xr.Dataset:
+    """Regrid a Zarr v3 / Icechunk store out-of-core into ``target_store``.
+
+    High-level store-to-store entry point delegating to :func:`stream_regrid`.
+    """
+    if target_store is None:
+        raise ValueError("target_store is required")
+    return stream_regrid(  # type: ignore[return-value]
+        source_store,
+        target_grid=target_grid,
+        regridder=regridder,
+        source_grid=source_grid,
+        method=method,
+        ntrunc=ntrunc,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
+        polar_mode=polar_mode,
+        missing_value=missing_value,
+        chunks=chunks,
+        batch_size=batch_size,
+        variables=variables,
+        vector_pairs=vector_pairs,
+        vertical_fn=vertical_fn,
+        output_store=target_store,
+        zarr_format=zarr_format,
+        mode=mode,
+        overwrite=overwrite,
+        consolidated=consolidated,
+        commit_message=commit_message,
+        keep_attrs=keep_attrs,
+        skip_non_horizontal=skip_non_horizontal,
+        rotate_from_grid=rotate_from_grid,
+        rotate_to_grid=rotate_to_grid,
+        src_mask=src_mask,
+        source_group=source_group,
+        target_group=target_group,
+        encoding=encoding,
+        **method_kwargs,
+    )
+
+
+__all__ = [
+    "regrid_zarr",
+    "stream_regrid",
+]

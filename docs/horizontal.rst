@@ -419,3 +419,46 @@ LAEA, Geostationary ``space_view``, and Cubed-Sphere Grids
   across ``conservative``, ``fe``, ``knn``, ``voronoi``, ``nabla_*``,
   ``regrid_vector``, and ``Regridder`` (accepting both ``(..., 6, N, N)`` and
   flattened ``(..., 6*N*N)`` arrays).
+
+Cloud-Native Zarr v3 & Icechunk Out-of-Core Streaming
+----------------------------------------------------
+
+``stream_regrid``, ``regrid_zarr``, and ``Regridder.apply_chunked`` provide a
+bounded-memory streaming bridge for large Zarr v3, Icechunk, and Dask datasets:
+
+* **Horizontal plane integrity & chunk alignment**: keeps horizontal axes intact
+  (``-1`` chunk) so native Rust spectral, spatial, conservative, and ``.fpw``
+  ``mmap`` CSR kernels run without splitting stencils, while streaming along
+  outer dimensions in ``batch_size`` or ``chunks`` windows.
+* **Out-of-core Zarr v3 & Icechunk writes**: initializes target coordinates,
+  CF-1.8 ``grid_mapping`` hygiene, target grid attributes, and chunk encoding
+  once (``compute=False``) and streams region slices via
+  ``to_zarr(..., region=...)`` so peak RSS remains ``O(batch_size * n_tgt)``.
+* **Vector pairs & vertical hooks**: supports coupled 3D Cartesian
+  ``vector_pairs`` (``apply_vector``) and optional per-chunk ``vertical_fn``
+  post-processing, plus Icechunk ``Session`` / ``Repository`` stores and
+  optional ``commit_message``.
+
+.. code-block:: python
+
+   from fullpos import Regridder, regrid_zarr, stream_regrid
+
+   # Load precomputed weights once via read-only mmap and stream Zarr v3 -> Zarr v3
+   rg = Regridder.from_weights("o320_to_ll025.fpw", mmap=True)
+   ds_out = regrid_zarr(
+       "era5_o320.zarr",
+       "era5_ll025_v3.zarr",
+       regridder=rg,
+       batch_size=4,
+       vector_pairs=[("u", "v")],
+       zarr_format=3,
+   )
+
+   # Stream directly into a writable Icechunk Session and commit
+   ds_ic = stream_regrid(
+       ds_source,
+       regridder=rg,
+       batch_size=4,
+       output_store=writable_session,
+       commit_message="Regrid O320 -> LL0.25",
+   )

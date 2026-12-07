@@ -58,6 +58,8 @@ Common imports:
        save_scrip_weights,
        load_weights,
        save_weights,
+       stream_regrid,
+       regrid_zarr,
        regrid_vector,
        vector_interpolate,
        uv_to_cartesian_3d,
@@ -152,6 +154,9 @@ Horizontal Interpolation
    :members:
 
 .. automodule:: fullpos.interpolation.weights_io
+   :members:
+
+.. automodule:: fullpos.interpolation.zarr_io
    :members:
 
 .. automodule:: fullpos.interpolation.vector

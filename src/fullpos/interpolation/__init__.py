@@ -56,6 +56,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "regrid": (".api", "regrid"),
     "regrid_values": (".api", "regrid_values"),
     "regrid_vector": (".vector", "regrid_vector"),
+    "regrid_zarr": (".zarr_io", "regrid_zarr"),
     "restructure_interpolate": (".unstructured", "restructure_interpolate"),
     "rotate_tensor_field": (".horizontal", "rotate_tensor_field"),
     "rotate_tensor_field_kernel": (".kernels", "rotate_tensor_field_kernel"),
@@ -69,6 +70,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "spectral_regrid_batch": ("fullpos.spectral", "spectral_regrid_batch"),
     "spectral_regrid_chunks": ("fullpos.spectral", "spectral_regrid_chunks"),
     "spectral_regrid_values": (".api", "spectral_regrid_values"),
+    "stream_regrid": (".zarr_io", "stream_regrid"),
     "uv_to_cartesian_3d": (".vector", "uv_to_cartesian_3d"),
     "vector_interpolate": (".vector", "vector_interpolate"),
     "voronoi_interpolate": (".unstructured", "voronoi_interpolate"),
@@ -86,6 +88,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "vector",
         "weights_io",
         "xarray",
+        "zarr_io",
     }
 )
 
