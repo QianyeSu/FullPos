@@ -81,7 +81,7 @@ def _open_weights_dataset(source: str | os.PathLike[str] | Any) -> tuple[xr.Data
             raise FileNotFoundError(f"weight file not found: {src_path}")
         xr = import_xarray()
         try:
-            ds = xr.open_dataset(src_path)
+            ds = xr.open_dataset(src_path, mask_and_scale=False, decode_times=False)
             return ds, True
         except ImportError:
             raise
@@ -106,6 +106,30 @@ def _detect_weights_format(ds: xr.Dataset) -> str:
         "unrecognized sparse weight dataset: expected ESMF variables ('row', 'col', 'S') "
         "or SCRIP/CDO variables ('dst_address', 'src_address', 'remap_matrix')"
     )
+
+
+def _coerce_int_index_array(
+    var: Any,
+    *,
+    name: str,
+    allow_bool: bool = False,
+) -> np.ndarray:
+    arr = np.asarray(var.values)
+    if np.issubdtype(arr.dtype, np.integer):
+        return arr
+    if allow_bool and np.issubdtype(arr.dtype, np.bool_):
+        return arr.astype(np.int32, copy=False)
+    if np.issubdtype(arr.dtype, np.floating):
+        enc_dtype = getattr(var, "encoding", {}).get("dtype")
+        if enc_dtype is not None and np.issubdtype(np.dtype(enc_dtype), np.integer):
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(
+                    f"{name!r} contains masked/non-finite values from _FillValue"
+                )
+            if not np.array_equal(arr, np.trunc(arr)):
+                raise ValueError(f"{name!r} contains non-integer floating values")
+            return arr.astype(np.int64, copy=False)
+    raise ValueError(f"{name!r} must be an integer index array, got dtype={arr.dtype}")
 
 
 def _to_degrees(var: Any, *, name: str) -> np.ndarray:
@@ -231,7 +255,11 @@ def _resolve_side_size(
                 ds_size = int(ds[vname].size)
                 break
     if ds_size is None and dims_var_name in ds.variables:
-        dims_arr = np.asarray(ds[dims_var_name].values, dtype=np.int64).reshape(-1)
+        dims_arr = (
+            _coerce_int_index_array(ds[dims_var_name], name=dims_var_name)
+            .astype(np.int64, copy=False)
+            .reshape(-1)
+        )
         if dims_arr.size > 0:
             ds_size = int(np.prod(dims_arr))
     if ds_size is None:
@@ -265,7 +293,14 @@ def _extract_aux_metadata(ds: xr.Dataset, *, n_src: int, n_tgt: int) -> dict[str
         )
         if vname is None:
             continue
-        arr = np.ascontiguousarray(np.asarray(ds[vname].values, dtype=dtype).reshape(-1))
+        if dtype == np.int32:
+            arr = np.ascontiguousarray(
+                _coerce_int_index_array(ds[vname], name=vname, allow_bool=True)
+                .astype(np.int32, copy=False)
+                .reshape(-1)
+            )
+        else:
+            arr = np.ascontiguousarray(np.asarray(ds[vname].values, dtype=dtype).reshape(-1))
         if arr.size != expected_n:
             raise ValueError(
                 f"auxiliary variable {vname!r} length {arr.size} does not match expected size {expected_n}"
@@ -288,7 +323,11 @@ def _infer_grid_from_weights_ds(
 ) -> Any:
     grid_dims: tuple[int, ...] | None = None
     if dims_var_name in ds.variables:
-        dims_vals = np.asarray(ds[dims_var_name].values, dtype=np.int64).reshape(-1)
+        dims_vals = (
+            _coerce_int_index_array(ds[dims_var_name], name=dims_var_name)
+            .astype(np.int64, copy=False)
+            .reshape(-1)
+        )
         if dims_vals.size > 0:
             if np.any(dims_vals <= 0):
                 raise ValueError(f"{dims_var_name} must contain positive dimensions, got {dims_vals.tolist()}")
@@ -325,13 +364,25 @@ def _infer_grid_from_weights_ds(
             ny, nx = ny_nx
             lats_2d = np.ascontiguousarray(lat_deg.reshape((ny, nx)), dtype=np.float64)
             lons_2d = np.ascontiguousarray(lon_deg.reshape((ny, nx)), dtype=np.float64)
-            is_rect = (
-                not hint_curv
-                and bool(np.all(np.isfinite(lats_2d)))
-                and bool(np.all(np.isfinite(lons_2d)))
-                and bool(np.allclose(lats_2d, lats_2d[:, :1], rtol=0.0, atol=1.0e-10))
-                and bool(np.allclose(lons_2d, lons_2d[:1, :], rtol=0.0, atol=1.0e-10))
-            )
+            if hint_curv:
+                is_rect = False
+            else:
+                lat_min = lats_2d.min(axis=1)
+                lat_max = lats_2d.max(axis=1)
+                lon_min = lons_2d.min(axis=0)
+                lon_max = lons_2d.max(axis=0)
+                lat0 = lats_2d[:, 0]
+                lon0 = lons_2d[0, :]
+                is_rect = (
+                    bool(np.all(np.isfinite(lat_min)))
+                    and bool(np.all(np.isfinite(lat_max)))
+                    and bool(np.all(np.isfinite(lon_min)))
+                    and bool(np.all(np.isfinite(lon_max)))
+                    and bool(np.all(np.abs(lat_min - lat0) <= 1.0e-10))
+                    and bool(np.all(np.abs(lat_max - lat0) <= 1.0e-10))
+                    and bool(np.all(np.abs(lon_min - lon0) <= 1.0e-10))
+                    and bool(np.all(np.abs(lon_max - lon0) <= 1.0e-10))
+                )
             if is_rect:
                 return regular_latlon_grid(
                     latitudes=lats_2d[:, 0],
@@ -399,6 +450,7 @@ def _build_regridder_from_sparse_ds(
 ) -> Any:
     from .regridder import Regridder
 
+    coo_fn = _load_interop_rs("coo_1based_to_csr")
     ds, should_close = _open_weights_dataset(source)
     try:
         fmt = _detect_weights_format(ds)
@@ -409,9 +461,7 @@ def _build_regridder_from_sparse_ds(
                     f"ESMF weights ('row', 'col', 'S') must be 1D, got shapes "
                     f"{row_var.shape}, {col_var.shape}, {w_var.shape}"
                 )
-            row_1 = np.asarray(row_var.values)
-            col_1 = np.asarray(col_var.values)
-            w_1d = np.asarray(w_var.values)
+            row_var_name, col_var_name = "row", "col"
             src_dim_name, tgt_dim_name = "n_a", "n_b"
             src_var_cands = ("yc_a", "xc_a", "area_a", "frac_a", "mask_a")
             tgt_var_cands = ("yc_b", "xc_b", "area_b", "frac_b", "mask_b")
@@ -425,22 +475,7 @@ def _build_regridder_from_sparse_ds(
                 raise ValueError(
                     f"SCRIP ('dst_address', 'src_address') must be 1D, got {row_var.shape}, {col_var.shape}"
                 )
-            row_1 = np.asarray(row_var.values)
-            col_1 = np.asarray(col_var.values)
-            w_raw = np.asarray(w_var.values)
-            if w_raw.ndim == 2:
-                if w_raw.shape[1] != 1:
-                    raise ValueError(
-                        f"SCRIP remap_matrix with num_wgts={w_raw.shape[1]} != 1 is not supported "
-                        "as a scalar CSR weight matrix"
-                    )
-                w_1d = np.ascontiguousarray(w_raw[:, 0])
-            elif w_raw.ndim == 1:
-                w_1d = w_raw
-            else:
-                raise ValueError(
-                    f"SCRIP remap_matrix must be 1D or 2D (num_links, 1), got shape {w_raw.shape}"
-                )
+            row_var_name, col_var_name = "dst_address", "src_address"
             src_dim_name, tgt_dim_name = "src_grid_size", "dst_grid_size"
             src_var_cands = (
                 "src_grid_center_lat",
@@ -480,6 +515,33 @@ def _build_regridder_from_sparse_ds(
             attr_candidates=tgt_attr_cands,
         )
 
+        # Convert 1-based COO -> 0-based CSR first and drop temporary COO buffers
+        # before loading coordinate and auxiliary arrays to keep peak RSS minimal.
+        row_1 = _coerce_int_index_array(row_var, name=row_var_name)
+        col_1 = _coerce_int_index_array(col_var, name=col_var_name)
+        if fmt == "esmf":
+            w_1d = np.asarray(w_var.values)
+        else:
+            w_raw = np.asarray(w_var.values)
+            if w_raw.ndim == 2:
+                if w_raw.shape[1] != 1:
+                    raise ValueError(
+                        f"SCRIP remap_matrix with num_wgts={w_raw.shape[1]} != 1 is not supported "
+                        "as a scalar CSR weight matrix"
+                    )
+                w_1d = np.ascontiguousarray(w_raw[:, 0])
+            elif w_raw.ndim == 1:
+                w_1d = w_raw
+            else:
+                raise ValueError(
+                    f"SCRIP remap_matrix must be 1D or 2D (num_links, 1), got shape {w_raw.shape}"
+                )
+            del w_raw
+        del row_var, col_var, w_var
+
+        row_ptr, col_idx, weights, _ = coo_fn(row_1, col_1, w_1d, n_tgt, n_src)
+        del row_1, col_1, w_1d
+
         aux = _extract_aux_metadata(ds, n_src=n_src, n_tgt=n_tgt)
         if parsed_src is None:
             parsed_src = _infer_grid_from_weights_ds(
@@ -515,9 +577,6 @@ def _build_regridder_from_sparse_ds(
     finally:
         if should_close:
             ds.close()
-
-    coo_fn = _load_interop_rs("coo_1based_to_csr")
-    row_ptr, col_idx, weights, _ = coo_fn(row_1, col_1, w_1d, n_tgt, n_src)
 
     loaded = LoadedFpwWeights(
         path=Path(f"<{fmt}>"),
@@ -556,30 +615,29 @@ def _build_regridder_from_sparse_ds(
     return obj
 
 
-def _grid_dims_and_coords(
+def _grid_dims_array(grid: Any) -> np.ndarray:
+    shape = _horizontal_shape(grid)
+    if len(shape) == 2:
+        return np.asarray([int(shape[1]), int(shape[0])], dtype=np.int32)
+    return np.asarray([int(shape[0])], dtype=np.int32)
+
+
+def _grid_coords_1d(
     grid: Any,
     *,
     units: str,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     from .regridder import _target_latlon_rad_1d
-
-    shape = _horizontal_shape(grid)
-    if len(shape) == 2:
-        dims_arr = np.asarray([int(shape[1]), int(shape[0])], dtype=np.int32)
-    else:
-        dims_arr = np.asarray([int(shape[0])], dtype=np.int32)
 
     lats_rad, lons_rad = _target_latlon_rad_1d(grid)
     u_norm = str(units).strip().lower()
     if u_norm in {"rad", "radian", "radians"}:
         return (
-            dims_arr,
             np.ascontiguousarray(lats_rad, dtype=np.float64),
             np.ascontiguousarray(lons_rad, dtype=np.float64),
         )
     if u_norm in {"deg", "degree", "degrees"}:
         return (
-            dims_arr,
             np.ascontiguousarray(np.rad2deg(lats_rad), dtype=np.float64),
             np.ascontiguousarray(np.rad2deg(lons_rad), dtype=np.float64),
         )
@@ -657,14 +715,14 @@ def export_esmf_weights(
             np.ascontiguousarray(weights, dtype=np.float64),
             {"long_name": "interpolation weights"},
         ),
+        "src_grid_dims": ("src_grid_rank", _grid_dims_array(regridder.source_grid)),
+        "dst_grid_dims": ("dst_grid_rank", _grid_dims_array(regridder.target_grid)),
     }
 
     if include_coords:
         u_norm = "radians" if str(units).strip().lower().startswith("rad") else "degrees"
-        src_dims, src_lat, src_lon = _grid_dims_and_coords(regridder.source_grid, units=units)
-        tgt_dims, tgt_lat, tgt_lon = _grid_dims_and_coords(regridder.target_grid, units=units)
-        data_vars["src_grid_dims"] = ("src_grid_rank", src_dims)
-        data_vars["dst_grid_dims"] = ("dst_grid_rank", tgt_dims)
+        src_lat, src_lon = _grid_coords_1d(regridder.source_grid, units=units)
+        tgt_lat, tgt_lon = _grid_coords_1d(regridder.target_grid, units=units)
         data_vars["yc_a"] = ("n_a", src_lat, {"units": u_norm})
         data_vars["xc_a"] = ("n_a", src_lon, {"units": u_norm})
         data_vars["yc_b"] = ("n_b", tgt_lat, {"units": u_norm})
@@ -712,14 +770,14 @@ def export_scrip_weights(
         "src_address": ("num_links", np.asarray(col_1)),
         "dst_address": ("num_links", np.asarray(row_1)),
         "remap_matrix": (("num_links", "num_wgts"), w_col),
+        "src_grid_dims": ("src_grid_rank", _grid_dims_array(regridder.source_grid)),
+        "dst_grid_dims": ("dst_grid_rank", _grid_dims_array(regridder.target_grid)),
     }
 
     if include_coords:
         u_norm = "radians" if str(units).strip().lower().startswith("rad") else "degrees"
-        src_dims, src_lat, src_lon = _grid_dims_and_coords(regridder.source_grid, units=units)
-        tgt_dims, tgt_lat, tgt_lon = _grid_dims_and_coords(regridder.target_grid, units=units)
-        data_vars["src_grid_dims"] = ("src_grid_rank", src_dims)
-        data_vars["dst_grid_dims"] = ("dst_grid_rank", tgt_dims)
+        src_lat, src_lon = _grid_coords_1d(regridder.source_grid, units=units)
+        tgt_lat, tgt_lon = _grid_coords_1d(regridder.target_grid, units=units)
         data_vars["src_grid_center_lat"] = ("src_grid_size", src_lat, {"units": u_norm})
         data_vars["src_grid_center_lon"] = ("src_grid_size", src_lon, {"units": u_norm})
         data_vars["dst_grid_center_lat"] = ("dst_grid_size", tgt_lat, {"units": u_norm})

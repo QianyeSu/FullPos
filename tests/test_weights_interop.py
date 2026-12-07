@@ -283,9 +283,13 @@ def test_esmf_and_scrip_roundtrips_across_methods(tmp_path: Path, dtype) -> None
         np.testing.assert_allclose(out_esmf, ref, rtol=tol, atol=tol, equal_nan=True)
         np.testing.assert_allclose(out_scrip, ref, rtol=tol, atol=tol, equal_nan=True)
 
-        # include_coords=False round-trip with explicit grids
+        # include_coords=False round-trip (both with explicit grids and auto-inferred 2D dims)
         ds_min = rg.to_esmf_weights(include_coords=False)
         assert "yc_a" not in ds_min
+        rg_min_auto = Regridder.from_esmf_weights(ds_min)
+        assert rg_min_auto.source_shape == rg.source_shape
+        assert rg_min_auto.target_shape == rg.target_shape
+        np.testing.assert_allclose(rg_min_auto(x), ref, rtol=tol, atol=tol, equal_nan=True)
         rg_min = Regridder.from_esmf_weights(ds_min, source_grid=rg.source_grid, target_grid=rg.target_grid)
         np.testing.assert_allclose(rg_min(x), ref, rtol=tol, atol=tol, equal_nan=True)
 
@@ -393,3 +397,114 @@ def test_loaded_weights_full_feature_parity_policies_vector_dask_fpw_empty_batch
     assert dask.is_dask_collection(lazy_out)
     assert lazy_out.dtype == np.float32
     np.testing.assert_allclose(lazy_out.compute(), rg_base(x.astype(np.float32)), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path) -> None:
+    nc4 = pytest.importorskip("netCDF4")
+    fill_i32 = -2147483647
+
+    rg_ref = Regridder("F4", "LL45.0", method="bilinear")
+    x = np.arange(8 * 16, dtype=np.float64).reshape((8, 16))
+    ref = rg_ref(x)
+
+    # 1. ESMF NetCDF4 file with explicit int32 _FillValue on row/col/dims/mask
+    esmf_path = tmp_path / "esmf_fillval.nc"
+    ds_esmf = rg_ref.to_esmf_weights()
+    with nc4.Dataset(esmf_path, "w") as f:
+        f.createDimension("n_s", ds_esmf.sizes["n_s"])
+        f.createDimension("n_a", ds_esmf.sizes["n_a"])
+        f.createDimension("n_b", ds_esmf.sizes["n_b"])
+        f.createDimension("src_grid_rank", 2)
+        f.createDimension("dst_grid_rank", 2)
+        for vname, dim, arr in (
+            ("row", ("n_s",), ds_esmf["row"].values),
+            ("col", ("n_s",), ds_esmf["col"].values),
+            ("src_grid_dims", ("src_grid_rank",), ds_esmf["src_grid_dims"].values),
+            ("dst_grid_dims", ("dst_grid_rank",), ds_esmf["dst_grid_dims"].values),
+            ("mask_a", ("n_a",), np.ones(ds_esmf.sizes["n_a"], dtype=np.int32)),
+            ("mask_b", ("n_b",), np.ones(ds_esmf.sizes["n_b"], dtype=np.int32)),
+        ):
+            var = f.createVariable(vname, "i4", dim, fill_value=fill_i32)
+            var[:] = np.asarray(arr, dtype=np.int32)
+        f.createVariable("S", "f8", ("n_s",))[:] = ds_esmf["S"].values
+        for cname, dim in (("yc_a", ("n_a",)), ("xc_a", ("n_a",)), ("yc_b", ("n_b",)), ("xc_b", ("n_b",))):
+            cv = f.createVariable(cname, "f8", dim)
+            cv.units = "degrees"
+            cv[:] = ds_esmf[cname].values
+
+    # Both path-based load AND user-opened xr.open_dataset(path) (mask_and_scale=True) must work
+    rg_e_path = load_esmf_weights(esmf_path)
+    np.testing.assert_allclose(rg_e_path(x), ref, rtol=1e-15, atol=1e-15, equal_nan=True)
+    with xr.open_dataset(esmf_path) as ds_opened:
+        assert np.issubdtype(ds_opened["row"].dtype, np.floating)
+        rg_e_ds = load_esmf_weights(ds_opened)
+    np.testing.assert_allclose(rg_e_ds(x), ref, rtol=1e-15, atol=1e-15, equal_nan=True)
+
+    # 2. SCRIP NetCDF4 file with explicit int32 _FillValue on dst_address/src_address/dims/imask
+    scrip_path = tmp_path / "scrip_fillval.nc"
+    ds_scrip = rg_ref.to_scrip_weights()
+    with nc4.Dataset(scrip_path, "w") as f:
+        f.createDimension("num_links", ds_scrip.sizes["num_links"])
+        f.createDimension("num_wgts", 1)
+        f.createDimension("src_grid_size", ds_scrip.sizes["src_grid_size"])
+        f.createDimension("dst_grid_size", ds_scrip.sizes["dst_grid_size"])
+        f.createDimension("src_grid_rank", 2)
+        f.createDimension("dst_grid_rank", 2)
+        for vname, dim, arr in (
+            ("dst_address", ("num_links",), ds_scrip["dst_address"].values),
+            ("src_address", ("num_links",), ds_scrip["src_address"].values),
+            ("src_grid_dims", ("src_grid_rank",), ds_scrip["src_grid_dims"].values),
+            ("dst_grid_dims", ("dst_grid_rank",), ds_scrip["dst_grid_dims"].values),
+            ("src_grid_imask", ("src_grid_size",), np.ones(ds_scrip.sizes["src_grid_size"], dtype=np.int32)),
+            ("dst_grid_imask", ("dst_grid_size",), np.ones(ds_scrip.sizes["dst_grid_size"], dtype=np.int32)),
+        ):
+            var = f.createVariable(vname, "i4", dim, fill_value=fill_i32)
+            var[:] = np.asarray(arr, dtype=np.int32)
+        f.createVariable("remap_matrix", "f8", ("num_links", "num_wgts"))[:] = ds_scrip["remap_matrix"].values
+        for cname, dim in (
+            ("src_grid_center_lat", ("src_grid_size",)),
+            ("src_grid_center_lon", ("src_grid_size",)),
+            ("dst_grid_center_lat", ("dst_grid_size",)),
+            ("dst_grid_center_lon", ("dst_grid_size",)),
+        ):
+            cv = f.createVariable(cname, "f8", dim)
+            cv.units = "radians"
+            cv[:] = ds_scrip[cname].values
+
+    rg_s_path = load_scrip_weights(scrip_path)
+    np.testing.assert_allclose(rg_s_path(x), ref, rtol=1e-15, atol=1e-15, equal_nan=True)
+    with xr.open_dataset(scrip_path) as ds_opened_s:
+        assert np.issubdtype(ds_opened_s["dst_address"].dtype, np.floating)
+        rg_s_ds = load_scrip_weights(ds_opened_s)
+    np.testing.assert_allclose(rg_s_ds(x), ref, rtol=1e-15, atol=1e-15, equal_nan=True)
+
+    # 3. Genuine float arrays (no integer encoding) and actual masked _FillValue NaNs must still reject
+    ds_float_idx = xr.Dataset(
+        {
+            "row": ("n_s", np.array([1.0, 2.0], dtype=np.float64)),
+            "col": ("n_s", np.array([1, 2], dtype=np.int32)),
+            "S": ("n_s", np.array([0.5, 0.5], dtype=np.float64)),
+        },
+        attrs={"n_a": 2, "n_b": 2},
+    )
+    with pytest.raises(ValueError, match="integer index array"):
+        load_esmf_weights(ds_float_idx)
+
+    bad_fill_path = tmp_path / "esmf_masked_idx.nc"
+    with nc4.Dataset(bad_fill_path, "w") as f:
+        f.createDimension("n_s", 2)
+        f.createDimension("n_a", 2)
+        f.createDimension("n_b", 2)
+        rv = f.createVariable("row", "i4", ("n_s",), fill_value=fill_i32)
+        rv[:] = np.array([1, fill_i32], dtype=np.int32)
+        cv = f.createVariable("col", "i4", ("n_s",), fill_value=fill_i32)
+        cv[:] = np.array([1, 2], dtype=np.int32)
+        f.createVariable("S", "f8", ("n_s",))[:] = np.array([0.5, 0.5], dtype=np.float64)
+        f.setncattr("n_a", 2)
+        f.setncattr("n_b", 2)
+    with pytest.raises(ValueError, match=">= 1"):
+        load_esmf_weights(bad_fill_path)
+    with xr.open_dataset(bad_fill_path) as ds_bad_opened:
+        with pytest.raises(ValueError, match="masked/non-finite"):
+            load_esmf_weights(ds_bad_opened)
