@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "PotentialVorticityDiagnostic": (".diagnostics", "PotentialVorticityDiagnostic"),
     "SUPPORTED_VERTICAL_TARGETS": (".common", "SUPPORTED_VERTICAL_TARGETS"),
+    "ThermodynamicConstants": (".constants", "ThermodynamicConstants"),
     "apache_pressure_interpolate": (".remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": (".thermodynamics", "cap_saturation_humidity"),
     "column_integral": (".column_integral", "column_integral"),
@@ -53,6 +54,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "column_integral",
         "common",
         "conservative",
+        "constants",
         "diagnostics",
         "eta",
         "height",
@@ -77,6 +79,7 @@ if TYPE_CHECKING:
         api as api,
         common as common,
         conservative as conservative,
+        constants as constants,
         diagnostics as diagnostics,
         eta as eta,
         height as height,
@@ -104,6 +107,9 @@ if TYPE_CHECKING:
     )
     from .common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
+    )
+    from .constants import (
+        ThermodynamicConstants as ThermodynamicConstants,
     )
     from .conservative import (
         pressure_half_levels_from_centers as pressure_half_levels_from_centers,

@@ -8,6 +8,63 @@ from typing import Any, Literal, overload
 import numpy as np
 from numpy.typing import NDArray
 
+class ThermodynamicConstants:
+    def __new__(
+        cls,
+        *,
+        rd: float | None = None,
+        rv: float | None = None,
+        retv: float | None = None,
+        g: float | None = None,
+        cp_dry: float | None = None,
+        cp_vapor: float | None = None,
+        c_liquid: float | None = None,
+        lv: float | None = None,
+        t_ref: float | None = None,
+    ) -> ThermodynamicConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> ThermodynamicConstants: ...
+    @property
+    def rd(self) -> float: ...
+    @property
+    def rv(self) -> float: ...
+    @property
+    def retv(self) -> float: ...
+    @property
+    def g(self) -> float: ...
+    @property
+    def cp_dry(self) -> float: ...
+    @property
+    def cp_vapor(self) -> float: ...
+    @property
+    def c_liquid(self) -> float: ...
+    @property
+    def lv(self) -> float: ...
+    @property
+    def t_ref(self) -> float: ...
+    @property
+    def rkappa(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(
+        self,
+        *,
+        rd: float | None = None,
+        rv: float | None = None,
+        retv: float | None = None,
+        g: float | None = None,
+        cp_dry: float | None = None,
+        cp_vapor: float | None = None,
+        c_liquid: float | None = None,
+        lv: float | None = None,
+        t_ref: float | None = None,
+    ) -> ThermodynamicConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
 class Sl3dPlan:
     @property
     def n_pts(self) -> int: ...
@@ -144,6 +201,7 @@ def column_integral(
     p_bottom: Any | None = None,
     divide_by_g: Any | None = None,
     skipna: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_tcwv(
     q: Any,
@@ -156,6 +214,7 @@ def diagnose_tcwv(
     p_top: Any | None = None,
     p_bottom: Any | None = None,
     skipna: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_ivt(
     q: Any,
@@ -170,6 +229,7 @@ def diagnose_ivt(
     p_top: Any | None = None,
     p_bottom: Any | None = None,
     skipna: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def diagnose_column_energy(
     t: Any,
@@ -187,6 +247,7 @@ def diagnose_column_energy(
     p_top: Any | None = None,
     p_bottom: Any | None = None,
     skipna: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any] | None, NDArray[Any] | None]: ...
 
 # --- conservative_fct.rs ---
@@ -1322,6 +1383,7 @@ def apache_remap_927(
     enable_lescale: bool = True,
     pdpblc: float = 0.0,
     use_ctstar: bool | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any] | None, NDArray[Any] | None, NDArray[Any] | None, list[NDArray[Any]]]: ...
 def fpps_terrain_ps(
     t: Any,
@@ -1331,6 +1393,8 @@ def fpps_terrain_ps(
     source_orography: Any,
     target_orography: Any,
     q: Any | None = None,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 
 # --- schmidt.rs ---
@@ -1811,7 +1875,14 @@ def apply_weights_csr_vector(
 
 # --- vertical.rs ---
 def pressure_ppq(values: Any, ak: Any, bk: Any, ps: Any, levels: Any) -> NDArray[Any]: ...
-def pressure_ppt(values: Any, ak: Any, bk: Any, ps: Any, levels: Any) -> NDArray[Any]: ...
+def pressure_ppt(
+    values: Any,
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    levels: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
 def pressure_ppuv(
     u: Any,
     v: Any,
@@ -1831,6 +1902,7 @@ def apache_pressure_interpolate(
     targets: Any,
     target_ps: Any | None = None,
     enable_lescale: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def column_pressure_ppq(
     values: Any,
@@ -1845,6 +1917,7 @@ def column_pressure_ppt(
     bk: Any,
     ps: Any,
     targets: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def column_pressure_ppuv(
     u: Any,
@@ -1869,6 +1942,7 @@ def hybrid_pressure_ppt(
     ps: Any,
     target_ak: Any,
     target_bk: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def hybrid_pressure_ppuv(
     u: Any,
@@ -1887,6 +1961,7 @@ def theta_pressures(
     ps: Any,
     levels: Any,
     specific_humidity: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def temperature_pressures(
     temperature: Any,
@@ -1894,6 +1969,7 @@ def temperature_pressures(
     bk: Any,
     ps: Any,
     levels: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def height_above_orography_pressures(
     temperature: Any,
@@ -1903,6 +1979,7 @@ def height_above_orography_pressures(
     ps: Any,
     orography_geopotential: Any,
     levels: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def height_above_sea_pressures(
     temperature: Any,
@@ -1912,6 +1989,7 @@ def height_above_sea_pressures(
     ps: Any,
     orography_geopotential: Any,
     levels: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def potential_vorticity_pressures(
     pv: Any,
@@ -1921,7 +1999,10 @@ def potential_vorticity_pressures(
     coriolis: Any,
     levels: Any,
 ) -> NDArray[Any]: ...
-def gprcp_kappa(q: Any) -> NDArray[Any]: ...
+def gprcp_kappa(
+    q: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
 def diagnose_potential_vorticity(
     u: Any,
     v: Any,
@@ -1936,6 +2017,7 @@ def diagnose_potential_vorticity(
     bk: Any,
     ps: Any,
     coriolis: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 def pressure_ppgeop(
     temperature: Any,
@@ -1946,6 +2028,7 @@ def pressure_ppgeop(
     levels: Any,
     specific_humidity: Any | None = None,
     return_height: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def column_pressure_ppgeop(
     temperature: Any,
@@ -1956,6 +2039,7 @@ def column_pressure_ppgeop(
     targets: Any,
     specific_humidity: Any | None = None,
     return_height: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_msl_pressure(
     ps: Any,
@@ -1964,6 +2048,7 @@ def diagnose_msl_pressure(
     t0: Any | None = None,
     bottom_level_pressure: Any | None = None,
     qnh: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_relative_humidity(
     temperature: Any,
@@ -1976,6 +2061,7 @@ def diagnose_relative_humidity(
     clip: bool = True,
     rh_min: float = 0.0,
     rh_max: float = 1.0,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def seapre_level_search(
     para: Any,
@@ -1994,6 +2080,7 @@ def diagnose_tropopause_pressure(
     orography_geopotential: Any | None = None,
     geopotential: Any | None = None,
     mode: int = 0,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any] | None]: ...
 def pressure_ppvvel(
     vvel: Any,
@@ -2020,6 +2107,7 @@ def convert_vertical_velocity(
     bk: Any | None = None,
     ps: Any | None = None,
     to_geometric_w: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_wet_bulb_potential_temperature(
     temperature: Any,
@@ -2032,6 +2120,7 @@ def diagnose_wet_bulb_potential_temperature(
     qi: Any | None = None,
     lneige: bool = True,
     nbiter: int = 5,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_cape_cin(
     temperature: Any,
@@ -2057,6 +2146,7 @@ def diagnose_cape_cin(
     p_cls: Any | None = None,
     rh_cls: Any | None = None,
     klevst: int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def diagnose_srh(
     u: Any,
@@ -2075,6 +2165,7 @@ def diagnose_srh(
     storm_motion_height_m: float = 6000.0,
     storm_u: Any | None = None,
     storm_v: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def pressure_pp2dint(
     values: Any,
@@ -2096,6 +2187,7 @@ def cap_saturation_humidity(
     temperature: Any,
     specific_humidity: Any,
     pressure: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def cap_saturation_humidity_hybrid(
     temperature: Any,
@@ -2103,12 +2195,14 @@ def cap_saturation_humidity_hybrid(
     ak: Any,
     bk: Any,
     ps: Any,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def gpept(
     temperature: Any,
     pressure: Any,
     theta: Any | None = None,
     lneige: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def gpept_hybrid(
     temperature: Any,
@@ -2117,6 +2211,7 @@ def gpept_hybrid(
     ps: Any,
     theta: Any | None = None,
     lneige: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def gpiet(
     temperature: Any,
@@ -2124,6 +2219,7 @@ def gpiet(
     pressure: Any,
     cp: Any | None = None,
     lneige: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def gpiet_hybrid(
     temperature: Any,
@@ -2133,11 +2229,13 @@ def gpiet_hybrid(
     ps: Any,
     cp: Any | None = None,
     lneige: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def ctvtot(
     temperature: Any,
     specific_humidity: Any,
     to_virtual: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 
 # --- vertical_remap.rs ---
@@ -2197,6 +2295,7 @@ def diagnose_freezing_level(
     target_temp: float = 273.15,
     crossing_mode: str = "highest",
     subfreezing_mode: str = "nan",
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def diagnose_wind_gust(
     u10: Any,
@@ -2218,6 +2317,7 @@ def diagnose_wind_gust(
     default_roughness: float = 0.03,
     conv_precip_threshold: float = 0.0,
     conv_precip_scale: float = 0.0,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_precipitation_type(
     temperature: Any,
@@ -2232,6 +2332,7 @@ def diagnose_precipitation_type(
     axis: int = -1,
     use_wet_bulb: bool = True,
     precip_threshold: float = 0.0,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_cloud_base(
     cloud_cover: Any,
@@ -2249,6 +2350,7 @@ def diagnose_cloud_base(
     ceiling_threshold: float = 0.5,
     lcl_fallback: bool = False,
     interpolate: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any] | None, NDArray[Any] | None]: ...
 
 # --- weights_interop.rs ---

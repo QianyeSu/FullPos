@@ -7,6 +7,11 @@ import xarray as xr
 
 from ..metadata import append_history
 from .common import build_vertical_coords
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+)
 from .potential_temperature import _resolve_temperature
 from .pressure import (
     _TargetPressureCache,
@@ -56,6 +61,7 @@ def interpolate_to_height_above_orography(
     orography_geopotential=None,
     specific_humidity=None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Interpolate fields to heights above local orography with FULLPOS.
 
@@ -77,6 +83,7 @@ def interpolate_to_height_above_orography(
         orography_geopotential=orography_geopotential,
         specific_humidity=specific_humidity,
         keep_attrs=keep_attrs,
+        constants=constants,
     )
 
 
@@ -92,6 +99,7 @@ def interpolate_to_height_above_sea(
     orography_geopotential=None,
     specific_humidity=None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Interpolate fields to absolute heights above mean sea level with FULLPOS.
 
@@ -113,6 +121,7 @@ def interpolate_to_height_above_sea(
         orography_geopotential=orography_geopotential,
         specific_humidity=specific_humidity,
         keep_attrs=keep_attrs,
+        constants=constants,
     )
 
 
@@ -128,6 +137,7 @@ def interpolate_to_flight_level(
     orography_geopotential=None,
     specific_humidity=None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Interpolate fields to FULLPOS flight levels.
 
@@ -149,6 +159,7 @@ def interpolate_to_flight_level(
         orography_geopotential=orography_geopotential,
         specific_humidity=specific_humidity,
         keep_attrs=keep_attrs,
+        constants=constants,
     )
 
 
@@ -166,8 +177,10 @@ def _interpolate_to_height(
     orography_geopotential,
     specific_humidity,
     keep_attrs: bool,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Prepare a height request and dispatch to the native FULLPOS kernels."""
+    tc = coerce_constants(constants)
     request = _prepare_height_request(
         values,
         target_name=target_name,
@@ -209,6 +222,7 @@ def _interpolate_to_height(
                 chunks=chunks,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
+                constants=tc,
             )
             outputs["u"] = u_out
             outputs["v"] = v_out
@@ -233,12 +247,15 @@ def _interpolate_to_height(
                         levels=request.levels,
                         target_pressures_fn=lambda sel, _t, _ps, _q, _o: tp_cache.get_or_compute(
                             sel,
-                            lambda: _height_target_pressures(request=request, selection=sel),
+                            lambda: _height_target_pressures(
+                                request=request, selection=sel, constants=tc
+                            ),
                         ),
                         chunks=chunks,
                         height=(name == "gh"),
                         var_name=name,
                         keep_attrs=keep_attrs,
+                        constants=tc,
                     )
                 else:
                     if rh_interp_cache is None:
@@ -261,6 +278,7 @@ def _interpolate_to_height(
                             hybrid_dim=request.hybrid_dim,
                             chunks=chunks,
                             keep_attrs=keep_attrs,
+                            constants=tc,
                         )
                         rh_interp_cache = _apply_native_scalar_kernel(
                             rh_ml,
@@ -269,6 +287,8 @@ def _interpolate_to_height(
                             keep_attrs=keep_attrs,
                             kernel=_vertical_native.column_pressure_ppq,
                             tp_cache=tp_cache,
+                            constants=None,
+                            history_constants=tc,
                         )
                     outputs[name] = _finalize_derived_rh_output(
                         rh_interp_cache,
@@ -284,12 +304,16 @@ def _interpolate_to_height(
                 variable_name=name,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
+                constants=tc,
             )
         out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
-                f"fullpos vertical_interpolate target={request.target_name} levels={','.join(f'{x:g}' for x in request.levels)}",
+                format_history_with_constants(
+                    f"fullpos vertical_interpolate target={request.target_name} levels={','.join(f'{x:g}' for x in request.levels)}",
+                    tc,
+                ),
             )
         return out
     return _interpolate_data_array(
@@ -298,6 +322,7 @@ def _interpolate_to_height(
         chunks=chunks,
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
+        constants=tc,
     )
 
 
@@ -631,11 +656,13 @@ def _interpolate_data_array(
     variable_name: str,
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
+    constants=None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native height interpolation kernels."""
     _vertical_native = _get_vertical_native()
 
-    kernel = _vertical_native.column_pressure_ppt if _is_temperature_name(variable_name, obj) else _vertical_native.column_pressure_ppq
+    is_temp = _is_temperature_name(variable_name, obj)
+    kernel = _vertical_native.column_pressure_ppt if is_temp else _vertical_native.column_pressure_ppq
     return _apply_native_scalar_kernel(
         obj,
         request=request,
@@ -643,6 +670,8 @@ def _interpolate_data_array(
         keep_attrs=keep_attrs,
         kernel=kernel,
         tp_cache=tp_cache,
+        constants=constants if is_temp else None,
+        history_constants=constants,
     )
 
 
@@ -654,6 +683,7 @@ def _interpolate_wind_pair(
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
+    constants=None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native PPUV kernel for height targets."""
     _vertical_native = _get_vertical_native()
@@ -676,11 +706,13 @@ def _interpolate_wind_pair(
             tp_cache.get_or_compute(
                 selection,
                 lambda sel=selection, psf=ps_flat: _height_target_pressures(
-                    request=request, selection=sel, ps_flat=psf
+                    request=request, selection=sel, ps_flat=psf, constants=constants
                 ),
             )
             if tp_cache is not None
-            else _height_target_pressures(request=request, selection=selection, ps_flat=ps_flat)
+            else _height_target_pressures(
+                request=request, selection=selection, ps_flat=ps_flat, constants=constants
+            )
         )
         u_native, v_native = _vertical_native.column_pressure_ppuv(
             _flatten_hybrid_columns(u_block, hybrid_dim),
@@ -702,8 +734,12 @@ def _interpolate_wind_pair(
             v_values[target] = v_unflat
     assert u_values is not None and v_values is not None
     return (
-        _wrap_height_output(u, u_values, out_dims, request.levels, target_name=request.target_name, keep_attrs=keep_attrs),
-        _wrap_height_output(v, v_values, out_dims, request.levels, target_name=request.target_name, keep_attrs=keep_attrs),
+        _wrap_height_output(
+            u, u_values, out_dims, request.levels, target_name=request.target_name, keep_attrs=keep_attrs, constants=constants
+        ),
+        _wrap_height_output(
+            v, v_values, out_dims, request.levels, target_name=request.target_name, keep_attrs=keep_attrs, constants=constants
+        ),
     )
 
 
@@ -715,6 +751,8 @@ def _apply_native_scalar_kernel(
     keep_attrs: bool,
     kernel,
     tp_cache: _TargetPressureCache | None = None,
+    constants=None,
+    history_constants=None,
 ) -> xr.DataArray:
     """Apply a native scalar height kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
@@ -723,6 +761,7 @@ def _apply_native_scalar_kernel(
     selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
+    tp_const = history_constants if history_constants is not None else constants
     for selection in selections:
         block = obj.isel(selection) if selection else obj
         ps_flat = _flatten_surface_columns(_surface_block(request.surface_pressure, selection))
@@ -730,19 +769,31 @@ def _apply_native_scalar_kernel(
             tp_cache.get_or_compute(
                 selection,
                 lambda sel=selection, psf=ps_flat: _height_target_pressures(
-                    request=request, selection=sel, ps_flat=psf
+                    request=request, selection=sel, ps_flat=psf, constants=tp_const
                 ),
             )
             if tp_cache is not None
-            else _height_target_pressures(request=request, selection=selection, ps_flat=ps_flat)
+            else _height_target_pressures(
+                request=request, selection=selection, ps_flat=ps_flat, constants=tp_const
+            )
         )
-        native = kernel(
-            _flatten_hybrid_columns(block, hybrid_dim),
-            request.ak,
-            request.bk,
-            ps_flat,
-            target_pressures,
-        )
+        if constants is not None:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                ps_flat,
+                target_pressures,
+                constants=constants,
+            )
+        else:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                ps_flat,
+                target_pressures,
+            )
         unflat = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
         if single_chunk:
             out_values = unflat
@@ -751,7 +802,15 @@ def _apply_native_scalar_kernel(
             target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
             out_values[target] = unflat
     assert out_values is not None
-    return _wrap_height_output(obj, out_values, out_dims, request.levels, target_name=request.target_name, keep_attrs=keep_attrs)
+    return _wrap_height_output(
+        obj,
+        out_values,
+        out_dims,
+        request.levels,
+        target_name=request.target_name,
+        keep_attrs=keep_attrs,
+        constants=tp_const,
+    )
 
 
 def _height_target_pressures(
@@ -759,6 +818,7 @@ def _height_target_pressures(
     request: HeightTargetRequest,
     selection: dict[str, slice],
     ps_flat: np.ndarray | None = None,
+    constants=None,
 ) -> np.ndarray:
     """Compute native target pressures for a height or flight-level surface."""
     _vertical_native = _get_vertical_native()
@@ -788,6 +848,7 @@ def _height_target_pressures(
         ps_arr,
         _flatten_surface_columns(orog),
         request.target_levels_m,
+        constants=constants,
     )
 
 
@@ -799,6 +860,7 @@ def _wrap_height_output(
     *,
     target_name: str,
     keep_attrs: bool,
+    constants=None,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native height interpolation."""
     coords = build_vertical_coords(template, dims, target_name, levels)
@@ -813,6 +875,9 @@ def _wrap_height_output(
     if keep_attrs:
         attrs = append_history(
             attrs,
-            f"fullpos vertical_interpolate target={target_name} levels={','.join(f'{x:g}' for x in levels)}",
+            format_history_with_constants(
+                f"fullpos vertical_interpolate target={target_name} levels={','.join(f'{x:g}' for x in levels)}",
+                constants,
+            ),
         )
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

@@ -8,10 +8,11 @@
 //! - `extern/fullpos/upstream/arpifs/adiab/gptet.F90`
 //! - `extern/fullpos/upstream/arpifs/adiab/gppvo.F90`
 
-use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RETV, RG, RHYDR0, RKAPPA, RTT, RV, TOPPRES};
+use fullpos_core::constants::{RATM, RHYDR0, RTT, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
+use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::fast_exp_f64;
 
 /// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
@@ -936,13 +937,20 @@ pub fn gpgeo(
 /// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` for one specific-humidity value (`GPRCP`).
 #[inline]
 pub(crate) fn gprcp_point(q: f64) -> (f64, f64, f64) {
-    let r = RD + (RV - RD) * q;
-    let cp = RCPD + (RCPV - RCPD) * q;
-    (r, cp, r / cp)
+    DefaultThermo.gprcp_point(q)
 }
 
-/// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` from specific humidity (`GPRCP`, CY49R1).
-pub fn gprcp(q: &[f64], ncol: usize, nlev: usize) -> Result<MoistThermoProfile> {
+#[inline]
+pub(crate) fn gprcp_point_with<C: ThermoConstSource>(q: f64, tc: C) -> (f64, f64, f64) {
+    tc.gprcp_point(q)
+}
+
+fn gprcp_impl<C: ThermoConstSource>(
+    q: &[f64],
+    ncol: usize,
+    nlev: usize,
+    tc: C,
+) -> Result<MoistThermoProfile> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(
             "gprcp requires non-empty (ncol, nlev) dimensions".to_string(),
@@ -966,14 +974,14 @@ pub fn gprcp(q: &[f64], ncol: usize, nlev: usize) -> Result<MoistThermoProfile> 
             .zip(kappa.par_iter_mut())
             .zip(q.par_iter())
             .for_each(|(((r_out, cp_out), kap_out), &qv)| {
-                let (rv, cpv, kv) = gprcp_point(qv);
+                let (rv, cpv, kv) = tc.gprcp_point(qv);
                 *r_out = rv;
                 *cp_out = cpv;
                 *kap_out = kv;
             });
     } else {
         for i in 0..total {
-            let (rv, cpv, kv) = gprcp_point(q[i]);
+            let (rv, cpv, kv) = tc.gprcp_point(q[i]);
             r[i] = rv;
             cp[i] = cpv;
             kappa[i] = kv;
@@ -983,8 +991,31 @@ pub fn gprcp(q: &[f64], ncol: usize, nlev: usize) -> Result<MoistThermoProfile> 
     Ok(MoistThermoProfile { r, cp, kappa })
 }
 
-/// Compute `kappa = R / Cp` directly from specific humidity `q` `(ncol, nlev)` via CY49R1 `GPRCP`.
-pub fn gprcp_kappa<T: FullposFloat>(q: &[T], ncol: usize, nlev: usize) -> Result<Vec<T>> {
+/// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` from specific humidity (`GPRCP`, CY49R1).
+pub fn gprcp(q: &[f64], ncol: usize, nlev: usize) -> Result<MoistThermoProfile> {
+    gprcp_impl(q, ncol, nlev, DefaultThermo)
+}
+
+/// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` with custom [`ThermodynamicConstants`].
+pub fn gprcp_with_constants(
+    q: &[f64],
+    ncol: usize,
+    nlev: usize,
+    constants: &ThermodynamicConstants,
+) -> Result<MoistThermoProfile> {
+    if constants.is_default() {
+        gprcp_impl(q, ncol, nlev, DefaultThermo)
+    } else {
+        gprcp_impl(q, ncol, nlev, constants.into_custom()?)
+    }
+}
+
+fn gprcp_kappa_impl<T: FullposFloat, C: ThermoConstSource>(
+    q: &[T],
+    ncol: usize,
+    nlev: usize,
+    tc: C,
+) -> Result<Vec<T>> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(
             "gprcp_kappa requires non-empty (ncol, nlev) dimensions".to_string(),
@@ -1001,26 +1032,44 @@ pub fn gprcp_kappa<T: FullposFloat>(q: &[T], ncol: usize, nlev: usize) -> Result
     let mut out = vec![T::ZERO; total];
     if should_parallelize(total) {
         out.par_iter_mut().zip(q.par_iter()).for_each(|(dst, &qv)| {
-            let (_, _, kv) = gprcp_point(qv.to_f64());
+            let (_, _, kv) = tc.gprcp_point(qv.to_f64());
             *dst = T::from_f64(kv);
         });
     } else {
         for i in 0..total {
-            let (_, _, kv) = gprcp_point(q[i].to_f64());
+            let (_, _, kv) = tc.gprcp_point(q[i].to_f64());
             out[i] = T::from_f64(kv);
         }
     }
     Ok(out)
 }
 
-/// Compute potential temperature `theta = T * (presf / RATM)^(-kappa)` (`GPTET`),
-/// supporting both dry-air `RKAPPA = RD / RCPD` and moist-air `kappa` from [`gprcp`].
-pub fn gptet(
+/// Compute `kappa = R / Cp` directly from specific humidity `q` `(ncol, nlev)` via CY49R1 `GPRCP`.
+pub fn gprcp_kappa<T: FullposFloat>(q: &[T], ncol: usize, nlev: usize) -> Result<Vec<T>> {
+    gprcp_kappa_impl(q, ncol, nlev, DefaultThermo)
+}
+
+/// Compute `kappa = R / Cp` with custom [`ThermodynamicConstants`].
+pub fn gprcp_kappa_with_constants<T: FullposFloat>(
+    q: &[T],
+    ncol: usize,
+    nlev: usize,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    if constants.is_default() {
+        gprcp_kappa_impl(q, ncol, nlev, DefaultThermo)
+    } else {
+        gprcp_kappa_impl(q, ncol, nlev, constants.into_custom()?)
+    }
+}
+
+fn gptet_impl<C: ThermoConstSource>(
     temperature: &[f64],
     presf: &[f64],
     kappa: Option<&[f64]>,
     ncol: usize,
     nlev: usize,
+    tc: C,
 ) -> Result<Vec<f64>> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(
@@ -1044,6 +1093,7 @@ pub fn gptet(
     }
 
     let zusratm = 1.0 / RATM;
+    let rkappa = tc.rkappa();
     let mut theta = vec![0.0_f64; total];
 
     if should_parallelize(total) {
@@ -1075,7 +1125,7 @@ pub fn gptet(
                                 "gptet: non-positive full-level pressure {p}"
                             )));
                         }
-                        *th = t * (p * zusratm).powf(-RKAPPA);
+                        *th = t * (p * zusratm).powf(-rkappa);
                         Ok(())
                     })?;
             }
@@ -1088,12 +1138,40 @@ pub fn gptet(
                     "gptet: non-positive full-level pressure {p}"
                 )));
             }
-            let k = kappa.map_or(RKAPPA, |kap| kap[i]);
+            let k = kappa.map_or(rkappa, |kap| kap[i]);
             theta[i] = temperature[i] * (p * zusratm).powf(-k);
         }
     }
 
     Ok(theta)
+}
+
+/// Compute potential temperature `theta = T * (presf / RATM)^(-kappa)` (`GPTET`),
+/// supporting both dry-air `RKAPPA = RD / RCPD` and moist-air `kappa` from [`gprcp`].
+pub fn gptet(
+    temperature: &[f64],
+    presf: &[f64],
+    kappa: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+) -> Result<Vec<f64>> {
+    gptet_impl(temperature, presf, kappa, ncol, nlev, DefaultThermo)
+}
+
+/// Compute potential temperature `theta` with custom [`ThermodynamicConstants`].
+pub fn gptet_with_constants(
+    temperature: &[f64],
+    presf: &[f64],
+    kappa: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        gptet_impl(temperature, presf, kappa, ncol, nlev, DefaultThermo)
+    } else {
+        gptet_impl(temperature, presf, kappa, ncol, nlev, constants.into_custom()?)
+    }
 }
 
 /// Diagnose Ertel potential vorticity and moist-air potential temperature (`GPPVO`, CY49R1).
@@ -1138,6 +1216,48 @@ pub fn gppvo<T: FullposFloat>(
     )
 }
 
+/// Diagnose Ertel potential vorticity and moist-air potential temperature with custom
+/// [`ThermodynamicConstants`] (`GPPVO`, CY49R1).
+#[allow(clippy::too_many_arguments)]
+pub fn gppvo_with_constants<T: FullposFloat>(
+    ncol: usize,
+    nlev: usize,
+    u: &[T],
+    v: &[T],
+    temperature: &[T],
+    vorticity: &[T],
+    tm: &[T],
+    tl: &[T],
+    spm: &[T],
+    spl: &[T],
+    kappa: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<PotentialVorticityDiagnostics<T>> {
+    gppvo_with_gradients_and_constants(
+        ncol,
+        nlev,
+        u,
+        v,
+        temperature,
+        vorticity,
+        tm,
+        tl,
+        spm,
+        spl,
+        kappa,
+        ak,
+        bk,
+        ps,
+        coriolis,
+        false,
+        constants,
+    )
+}
+
 /// Diagnose Ertel potential vorticity, potential temperature, and optionally CY49R1
 /// `PTETAL` / `PTETAM` horizontal potential-temperature gradients (`GPPVO`, CY49R1).
 #[allow(clippy::too_many_arguments)]
@@ -1158,6 +1278,112 @@ pub fn gppvo_with_gradients<T: FullposFloat>(
     ps: &[f64],
     coriolis: &[f64],
     include_theta_gradients: bool,
+) -> Result<PotentialVorticityDiagnostics<T>> {
+    gppvo_with_gradients_impl(
+        ncol,
+        nlev,
+        u,
+        v,
+        temperature,
+        vorticity,
+        tm,
+        tl,
+        spm,
+        spl,
+        kappa,
+        ak,
+        bk,
+        ps,
+        coriolis,
+        include_theta_gradients,
+        DefaultThermo,
+    )
+}
+
+/// Diagnose Ertel potential vorticity and moist-air potential temperature with custom
+/// [`ThermodynamicConstants`] (`GPPVO`, CY49R1).
+#[allow(clippy::too_many_arguments)]
+pub fn gppvo_with_gradients_and_constants<T: FullposFloat>(
+    ncol: usize,
+    nlev: usize,
+    u: &[T],
+    v: &[T],
+    temperature: &[T],
+    vorticity: &[T],
+    tm: &[T],
+    tl: &[T],
+    spm: &[T],
+    spl: &[T],
+    kappa: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
+    include_theta_gradients: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<PotentialVorticityDiagnostics<T>> {
+    if constants.is_default() {
+        gppvo_with_gradients_impl(
+            ncol,
+            nlev,
+            u,
+            v,
+            temperature,
+            vorticity,
+            tm,
+            tl,
+            spm,
+            spl,
+            kappa,
+            ak,
+            bk,
+            ps,
+            coriolis,
+            include_theta_gradients,
+            DefaultThermo,
+        )
+    } else {
+        gppvo_with_gradients_impl(
+            ncol,
+            nlev,
+            u,
+            v,
+            temperature,
+            vorticity,
+            tm,
+            tl,
+            spm,
+            spl,
+            kappa,
+            ak,
+            bk,
+            ps,
+            coriolis,
+            include_theta_gradients,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gppvo_with_gradients_impl<T: FullposFloat, C: ThermoConstSource>(
+    ncol: usize,
+    nlev: usize,
+    u: &[T],
+    v: &[T],
+    temperature: &[T],
+    vorticity: &[T],
+    tm: &[T],
+    tl: &[T],
+    spm: &[T],
+    spl: &[T],
+    kappa: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
+    include_theta_gradients: bool,
+    tc: C,
 ) -> Result<PotentialVorticityDiagnostics<T>> {
     if ncol == 0 || nlev <= 1 {
         return Err(FullposError::InvalidArgument(format!(
@@ -1221,8 +1447,9 @@ pub fn gppvo_with_gradients<T: FullposFloat>(
         Vec::new()
     };
 
+    let rg = tc.g();
     let zusratm = 1.0 / RATM;
-    let zgs2 = RG * 0.5;
+    let zgs2 = rg * 0.5;
     let tile_cols_size: usize = 256;
 
     let run_tile = |col_start: usize,
@@ -1307,14 +1534,14 @@ pub fn gppvo_with_gradients<T: FullposFloat>(
             // Vertical gradients and PV assembly (gppvo.F90 lines 232-268).
             for k in 0..nlev {
                 let (zuz, zvz, ztetaz) = if k == 0 {
-                    let zgsdpt = RG * rdelp[0];
+                    let zgsdpt = rg * rdelp[0];
                     (
                         (u[base + 1].to_f64() - u[base].to_f64()) * zgsdpt,
                         (v[base + 1].to_f64() - v[base].to_f64()) * zgsdpt,
                         (theta_f64[1] - theta_f64[0]) * zgsdpt,
                     )
                 } else if k == nlev - 1 {
-                    let zgsdpb = RG * rdelp[nlev - 1];
+                    let zgsdpb = rg * rdelp[nlev - 1];
                     (
                         (u[base + nlev - 1].to_f64() - u[base + nlev - 2].to_f64()) * zgsdpb,
                         (v[base + nlev - 1].to_f64() - v[base + nlev - 2].to_f64()) * zgsdpb,
@@ -1430,15 +1657,95 @@ pub fn diagnose_potential_vorticity<T: FullposFloat>(
     )
 }
 
+/// Diagnose Ertel potential vorticity with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_potential_vorticity_with_constants<T: FullposFloat>(
+    ncol: usize,
+    nlev: usize,
+    u: &[T],
+    v: &[T],
+    temperature: &[T],
+    vorticity: &[T],
+    tm: &[T],
+    tl: &[T],
+    spm: &[T],
+    spl: &[T],
+    kappa: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<PotentialVorticityDiagnostics<T>> {
+    gppvo_with_gradients_and_constants(
+        ncol,
+        nlev,
+        u,
+        v,
+        temperature,
+        vorticity,
+        tm,
+        tl,
+        spm,
+        spl,
+        kappa,
+        ak,
+        bk,
+        ps,
+        coriolis,
+        false,
+        constants,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // OpenIFS CY49R1 Relative Humidity (`GPRH`, `gprh.F90` + `fcttre.func.h`)
 // ---------------------------------------------------------------------------
 
+#[inline(always)]
+fn foealfa_impl<C: ThermoConstSource>(temperature: f64, tc: C) -> f64 {
+    let rtwat = tc.t_ref();
+    let rtice = rtwat - 23.0;
+    let x = (temperature.clamp(rtice, rtwat) - rtice) * RTWAT_RTICE_R;
+    (x * x).min(1.0)
+}
+
 /// ECMWF liquid-phase fraction `FOEALFA(T)` (`fcttre.func.h`, `RTWAT = RTT`, `RTICE = RTT - 23 K`).
 #[inline]
 pub fn foealfa(temperature: f64) -> f64 {
-    let x = (temperature.clamp(RTICE, RTWAT) - RTICE) * RTWAT_RTICE_R;
+    foealfa_impl(temperature, DefaultThermo)
+}
+
+/// ECMWF liquid-phase fraction `FOEALFA(T)` with custom [`ThermodynamicConstants`].
+#[inline]
+pub fn foealfa_with_constants(temperature: f64, constants: &ThermodynamicConstants) -> f64 {
+    let rtwat = constants.t_ref;
+    let rtice = rtwat - 23.0;
+    let x = (temperature.clamp(rtice, rtwat) - rtice) * RTWAT_RTICE_R;
     (x * x).min(1.0)
+}
+
+#[inline(always)]
+fn saturation_vapor_pressure_impl<C: ThermoConstSource>(
+    temperature: f64,
+    water_only: bool,
+    tc: C,
+) -> f64 {
+    let t_ref = tc.t_ref();
+    let t = temperature.max(R4LES + 1.0);
+    if water_only {
+        return ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
+    }
+    let alpha = foealfa_impl(t, tc);
+    if alpha >= 1.0 {
+        ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES))
+    } else if alpha <= 0.0 {
+        ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - t_ref) / (t - R4IES))
+    } else {
+        let ew = ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
+        let ei = ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - t_ref) / (t - R4IES));
+        alpha * ew + (1.0 - alpha) * ei
+    }
 }
 
 /// ECMWF saturation vapor pressure `e_s(T)` [Pa] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).
@@ -1447,24 +1754,57 @@ pub fn foealfa(temperature: f64) -> f64 {
 /// - `water_only = true`: WMO liquid-water-only (`FOEEWMO`, `LDWMORH = .TRUE.`).
 #[inline]
 pub fn saturation_vapor_pressure(temperature: f64, water_only: bool) -> f64 {
+    saturation_vapor_pressure_impl(temperature, water_only, DefaultThermo)
+}
+
+/// ECMWF saturation vapor pressure `e_s(T)` [Pa] with custom [`ThermodynamicConstants`].
+#[inline]
+pub fn saturation_vapor_pressure_with_constants(
+    temperature: f64,
+    water_only: bool,
+    constants: &ThermodynamicConstants,
+) -> f64 {
+    let rtwat = constants.t_ref;
+    let rtice = rtwat - 23.0;
     let t = temperature.max(R4LES + 1.0);
     if water_only {
-        return ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - RTT) / (t - R4LES));
+        return ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - rtwat) / (t - R4LES));
     }
-    let alpha = foealfa(t);
+    let x = (t.clamp(rtice, rtwat) - rtice) * RTWAT_RTICE_R;
+    let alpha = (x * x).min(1.0);
     if alpha >= 1.0 {
-        ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - RTT) / (t - R4LES))
+        ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - rtwat) / (t - R4LES))
     } else if alpha <= 0.0 {
-        ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - RTT) / (t - R4IES))
+        ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - rtwat) / (t - R4IES))
     } else {
-        let ew = ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - RTT) / (t - R4LES));
-        let ei = ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - RTT) / (t - R4IES));
+        let ew = ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - rtwat) / (t - R4LES));
+        let ei = ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - rtwat) / (t - R4IES));
         alpha * ew + (1.0 - alpha) * ei
     }
 }
 
 /// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure [Pa].
+#[inline(always)]
+pub(crate) fn gprh_point_with<C: ThermoConstSource>(
+    temperature: f64,
+    specific_humidity: f64,
+    pressure: f64,
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+    tc: C,
+) -> (f64, f64) {
+    let es = saturation_vapor_pressure_impl(temperature, water_only, tc);
+    let retv = tc.retv();
+    let zrh =
+        (pressure * specific_humidity * (retv + 1.0)) / ((1.0 + retv * specific_humidity) * es);
+    let rh = if clip { zrh.clamp(rh_min, rh_max) } else { zrh };
+    (rh, es)
+}
+
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn gprh_point(
     temperature: f64,
     specific_humidity: f64,
@@ -1474,11 +1814,16 @@ pub(crate) fn gprh_point(
     rh_min: f64,
     rh_max: f64,
 ) -> (f64, f64) {
-    let es = saturation_vapor_pressure(temperature, water_only);
-    let zrh =
-        (pressure * specific_humidity * (RETV + 1.0)) / ((1.0 + RETV * specific_humidity) * es);
-    let rh = if clip { zrh.clamp(rh_min, rh_max) } else { zrh };
-    (rh, es)
+    gprh_point_with(
+        temperature,
+        specific_humidity,
+        pressure,
+        water_only,
+        clip,
+        rh_min,
+        rh_max,
+        DefaultThermo,
+    )
 }
 
 /// Compute relative humidity `(ncol, nlev)` from `(temperature, specific_humidity, pressure)`
@@ -1500,6 +1845,81 @@ pub fn gprh<T: FullposFloat>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
+) -> Result<Vec<T>> {
+    gprh_impl(
+        temperature,
+        specific_humidity,
+        pressure,
+        ncol,
+        nlev,
+        pressure_is_1d,
+        water_only,
+        clip,
+        rh_min,
+        rh_max,
+        DefaultThermo,
+    )
+}
+
+/// Compute relative humidity `(ncol, nlev)` with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn gprh_with_constants<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    pressure: &[f64],
+    ncol: usize,
+    nlev: usize,
+    pressure_is_1d: bool,
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    if constants.is_default() {
+        gprh_impl(
+            temperature,
+            specific_humidity,
+            pressure,
+            ncol,
+            nlev,
+            pressure_is_1d,
+            water_only,
+            clip,
+            rh_min,
+            rh_max,
+            DefaultThermo,
+        )
+    } else {
+        gprh_impl(
+            temperature,
+            specific_humidity,
+            pressure,
+            ncol,
+            nlev,
+            pressure_is_1d,
+            water_only,
+            clip,
+            rh_min,
+            rh_max,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gprh_impl<T: FullposFloat, C: ThermoConstSource>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    pressure: &[f64],
+    ncol: usize,
+    nlev: usize,
+    pressure_is_1d: bool,
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+    tc: C,
 ) -> Result<Vec<T>> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -1542,7 +1962,7 @@ pub fn gprh<T: FullposFloat>(
             let dst = &mut out_chunk[local_j * nlev..(local_j + 1) * nlev];
             if pressure_is_1d {
                 for k in 0..nlev {
-                    let (rh, _) = gprh_point(
+                    let (rh, _) = gprh_point_with(
                         temperature[base + k].to_f64(),
                         specific_humidity[base + k].to_f64(),
                         pressure[k],
@@ -1550,12 +1970,13 @@ pub fn gprh<T: FullposFloat>(
                         clip,
                         rh_min,
                         rh_max,
+                        tc,
                     );
                     dst[k] = T::from_f64(rh);
                 }
             } else {
                 for k in 0..nlev {
-                    let (rh, _) = gprh_point(
+                    let (rh, _) = gprh_point_with(
                         temperature[base + k].to_f64(),
                         specific_humidity[base + k].to_f64(),
                         pressure[base + k],
@@ -1563,6 +1984,7 @@ pub fn gprh<T: FullposFloat>(
                         clip,
                         rh_min,
                         rh_max,
+                        tc,
                     );
                     dst[k] = T::from_f64(rh);
                 }
@@ -1596,6 +2018,86 @@ pub fn gprh_hybrid<T: FullposFloat>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
+) -> Result<Vec<T>> {
+    gprh_hybrid_impl(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        water_only,
+        clip,
+        rh_min,
+        rh_max,
+        DefaultThermo,
+    )
+}
+
+/// Compute model-level relative humidity `(ncol, nlev)` with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn gprh_hybrid_with_constants<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    if constants.is_default() {
+        gprh_hybrid_impl(
+            temperature,
+            specific_humidity,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            water_only,
+            clip,
+            rh_min,
+            rh_max,
+            DefaultThermo,
+        )
+    } else {
+        gprh_hybrid_impl(
+            temperature,
+            specific_humidity,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            water_only,
+            clip,
+            rh_min,
+            rh_max,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gprh_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+    tc: C,
 ) -> Result<Vec<T>> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -1655,7 +2157,7 @@ pub fn gprh_hybrid<T: FullposFloat>(
                         "gprh_hybrid: non-positive full-level pressure {pf} at col {j}, level {k}"
                     )));
                 }
-                let (rh, _) = gprh_point(
+                let (rh, _) = gprh_point_with(
                     temperature[base + k].to_f64(),
                     specific_humidity[base + k].to_f64(),
                     pf,
@@ -1663,6 +2165,7 @@ pub fn gprh_hybrid<T: FullposFloat>(
                     clip,
                     rh_min,
                     rh_max,
+                    tc,
                 );
                 dst[k] = T::from_f64(rh);
             }

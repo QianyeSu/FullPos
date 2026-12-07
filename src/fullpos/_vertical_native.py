@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from ._fullpos_rs import (
     Sl3dPlan,
+    ThermodynamicConstants,
     apache_pressure_interpolate as _rs_apache_pressure_interpolate,
     apache_remap_927,
     cap_saturation_humidity,
@@ -95,8 +96,12 @@ def apache_pressure_interpolate(
     target_orography=None,
     pdpblc: float = 0.0,
     orography_is_geopotential: bool = True,
+    constants=None,
 ):
     """Interpolate ``(T, U, V, Q)`` to per-column target pressures via OpenIFS CY49R1 ``APACHE``."""
+    from ._vertical.constants import coerce_constants, gravity_for_constants
+
+    tc = coerce_constants(constants)
     if (
         source_orography is None
         and target_orography is None
@@ -104,7 +109,7 @@ def apache_pressure_interpolate(
         and orography_is_geopotential
     ):
         return _rs_apache_pressure_interpolate(
-            t, u, v, q, ak, bk, ps, targets, target_ps, enable_lescale
+            t, u, v, q, ak, bk, ps, targets, target_ps, enable_lescale, constants=tc
         )
 
     if isinstance(target_ps, bool) and enable_lescale is None:
@@ -117,15 +122,16 @@ def apache_pressure_interpolate(
     if not orography_is_geopotential:
         import numpy as np
 
+        g_val = gravity_for_constants(tc)
         oro1 = (
             None
             if source_orography is None
-            else np.asarray(source_orography, dtype=np.float64) * _RG
+            else np.asarray(source_orography, dtype=np.float64) * g_val
         )
         oro2 = (
             None
             if target_orography is None
-            else np.asarray(target_orography, dtype=np.float64) * _RG
+            else np.asarray(target_orography, dtype=np.float64) * g_val
         )
     else:
         oro1 = source_orography
@@ -145,12 +151,14 @@ def apache_pressure_interpolate(
         target_orography=oro2,
         enable_lescale=bool(eff_lescale),
         pdpblc=float(pdpblc),
+        constants=tc,
     )
     return t_out, u_out, v_out, q_out
 
 
 __all__ = [
     "Sl3dPlan",
+    "ThermodynamicConstants",
     "apache_pressure_interpolate",
     "apache_remap_927",
     "cap_saturation_humidity",

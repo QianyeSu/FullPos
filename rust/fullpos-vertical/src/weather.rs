@@ -17,17 +17,16 @@
 //! native `f32`/`f64`, and handle arbitrary `(n_outer, nlev, n_inner)` strided layouts.
 
 use fullpos_core::constants::{
-    RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6,
-    RDTDZ7, RDTDZ8, RDTDZ9, RETV, RG, RGAMD, RGAMW, RHYDR0, RKAPPA, RPMEPO, RPMES2, RPMESO, RPSTPO,
-    RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA, RTSUR, RTT,
-    RTTROP, RV, TOPPRES, VP00,
+    RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RHYDR0, RPMEPO,
+    RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO,
+    RTSTR2, RTSTRA, RTSUR, RTTROP, TOPPRES, VP00,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::diagnostics::{folh, foqs};
+use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
-use crate::hydrostatic::{gprcp_point, should_parallelize, validate_hybrid_ab, HybridTopPrefix};
+use crate::hydrostatic::{gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix};
 use crate::ocean::{StridedLayout, SurfaceLayout};
 use crate::targets::VERTICAL_TILE_COLS;
 
@@ -255,21 +254,30 @@ fn detect_reversed_ascending_height(h_col: &[f64]) -> bool {
 
 /// Fused inline `FOEW(t, delta)` and `FODLEW(t, delta)` using fast `ln`/`exp` (`<= 2 ULP`).
 #[inline(always)]
-fn fast_foew_and_fodlew_f64(t: f64, delta: f64) -> (f64, f64) {
+fn fast_foew_and_fodlew_f64_with_tc<C: ThermoConstSource>(
+    t: f64,
+    delta: f64,
+    thermo: C,
+) -> (f64, f64) {
     let t_safe = t.max(1.0);
     let inv_t = 1.0 / t_safe;
     let ln_t = fast_ln_f64(t_safe);
-    let b = RBETW + delta * RBETD;
-    let g = RGAMW + delta * RGAMD;
+    let b = thermo.rbetw() + delta * thermo.rbetd();
+    let g = thermo.rgamw() + delta * thermo.rgamd();
     let b_inv_t = b * inv_t;
-    let ew = fast_exp_f64((RALPW + delta * RALPD) - b_inv_t - g * ln_t);
+    let ew = fast_exp_f64((thermo.ralpw() + delta * thermo.ralpd()) - b_inv_t - g * ln_t);
     let dlew = (b_inv_t - g) * inv_t;
     (ew, dlew)
 }
 
+#[inline(always)]
+fn foqs_with_tc<C: ThermoConstSource>(pesp: f64, thermo: C) -> f64 {
+    pesp / (1.0 + thermo.retv() * (1.0 - pesp).max(0.0))
+}
+
 /// Fast standard-atmosphere temperature `T_std(p)` using `fast_exp_f64` (avoids `libm::pow`).
 #[inline]
-fn fast_ppsta_t(p: f64, lnp: f64) -> f64 {
+fn fast_ppsta_t_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, thermo: C) -> f64 {
     const ZT: [f64; 9] = [
         RTSUR, RTTROP, RTSTRA, RTSTR2, RTSTPO, RTMESO, RTMES2, RTMEPO, RTABOV,
     ];
@@ -313,7 +321,7 @@ fn fast_ppsta_t(p: f64, lnp: f64) -> f64 {
     if dtdz == 0.0 {
         ZT[ipr]
     } else {
-        let zrog = RD / RG;
+        let zrog = thermo.rd() / thermo.g();
         ZT[ipr] * fast_exp_f64((-dtdz * zrog) * (lnp - LN_ZP[ipr]))
     }
 }
@@ -582,6 +590,92 @@ pub fn diagnose_freezing_level_hybrid<T: FullposFloat>(
     crossing_mode: FreezingCrossingMode,
     subfreezing_mode: SubfreezingMode,
 ) -> Result<FreezingLevelResult<T>> {
+    diagnose_freezing_level_hybrid_impl(
+        temperature,
+        specific_humidity,
+        ak,
+        bk,
+        surface_pressure,
+        z_sfc,
+        n_outer,
+        nlev,
+        n_inner,
+        target_temp,
+        crossing_mode,
+        subfreezing_mode,
+        DefaultThermo,
+    )
+}
+
+/// Diagnose OpenIFS `FPZ0` isotherm height and pressure on hybrid levels with custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_freezing_level_hybrid_with_constants<T: FullposFloat>(
+    temperature: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    target_temp: f64,
+    crossing_mode: FreezingCrossingMode,
+    subfreezing_mode: SubfreezingMode,
+    constants: &ThermodynamicConstants,
+) -> Result<FreezingLevelResult<T>> {
+    if constants.is_default() {
+        diagnose_freezing_level_hybrid_impl(
+            temperature,
+            specific_humidity,
+            ak,
+            bk,
+            surface_pressure,
+            z_sfc,
+            n_outer,
+            nlev,
+            n_inner,
+            target_temp,
+            crossing_mode,
+            subfreezing_mode,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_freezing_level_hybrid_impl(
+            temperature,
+            specific_humidity,
+            ak,
+            bk,
+            surface_pressure,
+            z_sfc,
+            n_outer,
+            nlev,
+            n_inner,
+            target_temp,
+            crossing_mode,
+            subfreezing_mode,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_freezing_level_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
+    temperature: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    target_temp: f64,
+    crossing_mode: FreezingCrossingMode,
+    subfreezing_mode: SubfreezingMode,
+    thermo: C,
+) -> Result<FreezingLevelResult<T>> {
     if n_outer == 0 || nlev < 2 || n_inner == 0 {
         return Err(FullposError::InvalidArgument(format!(
             "diagnose_freezing_level_hybrid requires n_outer >= 1, nlev >= 2, n_inner >= 1; got ({n_outer}, {nlev}, {n_inner})"
@@ -625,7 +719,8 @@ pub fn diagnose_freezing_level_hybrid<T: FullposFloat>(
     let mut out_h = vec![T::ZERO; total_cols];
     let mut out_h_agl = vec![T::ZERO; total_cols];
     let mut out_p = vec![T::ZERO; total_cols];
-    let inv_rg = 1.0 / RG;
+    let rg = thermo.g();
+    let inv_rg = 1.0 / rg;
 
     let run_chunk = |global_start: usize,
                      h_chunk: &mut [T],
@@ -849,7 +944,7 @@ pub fn diagnose_freezing_level_hybrid<T: FullposFloat>(
                 };
 
                 // Integrate GPHPRE + GPGEO bottom-up ONLY from nlev-1 down to k_iso
-                let mut phi_h_bot = zs_val * RG;
+                let mut phi_h_bot = zs_val * rg;
                 let mut p_bot = ps_val;
                 let mut z_lo = 0.0_f64;
                 let mut z_hi = 0.0_f64;
@@ -873,9 +968,9 @@ pub fn diagnose_freezing_level_hybrid<T: FullposFloat>(
                     let r_k = if let Some(ref q_layout) = specific_humidity {
                         let qv = get_strided_at(q_layout, outer, k, col, nlev, n_inner);
                         let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
-                        gprcp_point(q_safe).0
+                        gprcp_point_with(q_safe, thermo).0
                     } else {
-                        RD
+                        thermo.rd()
                     };
                     let rt = r_k * t_k;
                     let phi_f = phi_h_bot + alph_k * rt;
@@ -946,6 +1041,87 @@ pub fn diagnose_freezing_level_pressure<T: FullposFloat>(
     target_temp: f64,
     crossing_mode: FreezingCrossingMode,
     subfreezing_mode: SubfreezingMode,
+) -> Result<FreezingLevelResult<T>> {
+    diagnose_freezing_level_pressure_impl(
+        temperature,
+        pressure,
+        geopotential_height,
+        specific_humidity,
+        z_sfc,
+        n_outer,
+        nlev,
+        n_inner,
+        target_temp,
+        crossing_mode,
+        subfreezing_mode,
+        DefaultThermo,
+    )
+}
+
+/// Diagnose OpenIFS `FPZ0` isotherm height and pressure on pressure levels with custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_freezing_level_pressure_with_constants<T: FullposFloat>(
+    temperature: StridedLayout<'_, T>,
+    pressure: StridedLayout<'_, T>,
+    geopotential_height: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    target_temp: f64,
+    crossing_mode: FreezingCrossingMode,
+    subfreezing_mode: SubfreezingMode,
+    constants: &ThermodynamicConstants,
+) -> Result<FreezingLevelResult<T>> {
+    if constants.is_default() {
+        diagnose_freezing_level_pressure_impl(
+            temperature,
+            pressure,
+            geopotential_height,
+            specific_humidity,
+            z_sfc,
+            n_outer,
+            nlev,
+            n_inner,
+            target_temp,
+            crossing_mode,
+            subfreezing_mode,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_freezing_level_pressure_impl(
+            temperature,
+            pressure,
+            geopotential_height,
+            specific_humidity,
+            z_sfc,
+            n_outer,
+            nlev,
+            n_inner,
+            target_temp,
+            crossing_mode,
+            subfreezing_mode,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
+    temperature: StridedLayout<'_, T>,
+    pressure: StridedLayout<'_, T>,
+    geopotential_height: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    target_temp: f64,
+    crossing_mode: FreezingCrossingMode,
+    subfreezing_mode: SubfreezingMode,
+    thermo: C,
 ) -> Result<FreezingLevelResult<T>> {
     if n_outer == 0 || nlev < 2 || n_inner == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -1129,7 +1305,7 @@ pub fn diagnose_freezing_level_pressure<T: FullposFloat>(
                     )
                 } else {
                     // Hydrostatic reconstruction bottom-up ONLY from kb down to k_iso
-                    let rd_over_g = RD / RG;
+                    let rd_over_g = thermo.rd() / thermo.g();
                     let mut z_curr = zs_val;
                     let mut z_lo_val = z_curr;
                     for k in (k_iso..kb).rev() {
@@ -1139,14 +1315,14 @@ pub fn diagnose_freezing_level_pressure<T: FullposFloat>(
                         let tv_lo = if has_q {
                             let qv = sc.q_tile[local_j * nlev + k + 1];
                             let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
-                            t_col[k + 1] * (1.0 + RETV * q_safe)
+                            t_col[k + 1] * (1.0 + thermo.retv() * q_safe)
                         } else {
                             t_col[k + 1]
                         };
                         let tv_hi = if has_q {
                             let qv = sc.q_tile[local_j * nlev + k];
                             let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
-                            t_col[k] * (1.0 + RETV * q_safe)
+                            t_col[k] * (1.0 + thermo.retv() * q_safe)
                         } else {
                             t_col[k]
                         };
@@ -1227,6 +1403,121 @@ pub fn diagnose_wind_gust<T: FullposFloat>(
     default_roughness: f64,
     conv_precip_threshold: f64,
     conv_precip_scale: f64,
+) -> Result<Vec<T>> {
+    diagnose_wind_gust_impl(
+        u10,
+        v10,
+        u_star,
+        roughness_length,
+        obukhov_length,
+        t2m,
+        t_skin,
+        u850,
+        v850,
+        u950,
+        v950,
+        convective_precip,
+        c_ugn,
+        c_conv,
+        pbl_height,
+        default_roughness,
+        conv_precip_threshold,
+        conv_precip_scale,
+        DefaultThermo,
+    )
+}
+
+/// Diagnose 10 m wind gust [m s-1] with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_wind_gust_with_constants<T: FullposFloat>(
+    u10: &[T],
+    v10: Option<&[T]>,
+    u_star: Option<&[T]>,
+    roughness_length: Option<&[T]>,
+    obukhov_length: Option<&[T]>,
+    t2m: Option<&[T]>,
+    t_skin: Option<&[T]>,
+    u850: Option<&[T]>,
+    v850: Option<&[T]>,
+    u950: Option<&[T]>,
+    v950: Option<&[T]>,
+    convective_precip: Option<&[T]>,
+    c_ugn: f64,
+    c_conv: f64,
+    pbl_height: f64,
+    default_roughness: f64,
+    conv_precip_threshold: f64,
+    conv_precip_scale: f64,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    if constants.is_default() {
+        diagnose_wind_gust_impl(
+            u10,
+            v10,
+            u_star,
+            roughness_length,
+            obukhov_length,
+            t2m,
+            t_skin,
+            u850,
+            v850,
+            u950,
+            v950,
+            convective_precip,
+            c_ugn,
+            c_conv,
+            pbl_height,
+            default_roughness,
+            conv_precip_threshold,
+            conv_precip_scale,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_wind_gust_impl(
+            u10,
+            v10,
+            u_star,
+            roughness_length,
+            obukhov_length,
+            t2m,
+            t_skin,
+            u850,
+            v850,
+            u950,
+            v950,
+            convective_precip,
+            c_ugn,
+            c_conv,
+            pbl_height,
+            default_roughness,
+            conv_precip_threshold,
+            conv_precip_scale,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_wind_gust_impl<T: FullposFloat, C: ThermoConstSource>(
+    u10: &[T],
+    v10: Option<&[T]>,
+    u_star: Option<&[T]>,
+    roughness_length: Option<&[T]>,
+    obukhov_length: Option<&[T]>,
+    t2m: Option<&[T]>,
+    t_skin: Option<&[T]>,
+    u850: Option<&[T]>,
+    v850: Option<&[T]>,
+    u950: Option<&[T]>,
+    v950: Option<&[T]>,
+    convective_precip: Option<&[T]>,
+    c_ugn: f64,
+    c_conv: f64,
+    pbl_height: f64,
+    default_roughness: f64,
+    conv_precip_threshold: f64,
+    conv_precip_scale: f64,
+    thermo: C,
 ) -> Result<Vec<T>> {
     let n = u10.len();
     if n == 0 {
@@ -1321,7 +1612,7 @@ pub fn diagnose_wind_gust<T: FullposFloat>(
                 let dt = ts_v - t2_v;
                 let t_bar = (0.5 * (ts_v + t2_v)).max(150.0);
                 let u_eff = spd10.max(2.0);
-                (-RG * pbl_height * dt / (t_bar * u_eff * u_eff)).clamp(-500.0, 500.0)
+                (-thermo.g() * pbl_height * dt / (t_bar * u_eff * u_eff)).clamp(-500.0, 500.0)
             } else {
                 0.0
             };
@@ -1415,26 +1706,39 @@ pub fn diagnose_wind_gust<T: FullposFloat>(
 
 /// Compute isobaric wet-bulb temperature `T_w` [K] at `(t [K], q [kg kg-1], p [Pa])`
 /// using OpenIFS `YOETHF` saturation vapor pressure and fast `ln`/`exp` (`<= 2 ULP`).
+#[cfg(test)]
 #[inline]
 pub(crate) fn wet_bulb_temperature(t: f64, q: f64, p: f64) -> f64 {
+    wet_bulb_temperature_with_tc(t, q, p, DefaultThermo)
+}
+
+#[inline]
+pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
+    t: f64,
+    q: f64,
+    p: f64,
+    thermo: C,
+) -> f64 {
     if !t.is_finite() || !p.is_finite() || p <= 0.0 {
         return f64::NAN;
     }
+    let t_ref = thermo.t_ref();
+    let retv = thermo.retv();
     let q_clamped = if q.is_finite() { q.max(0.0) } else { 0.0 };
     let inv_p = 1.0 / p;
-    let delta_t = if t >= RTT { 0.0 } else { 1.0 };
-    let (ew_t, dlew_t) = fast_foew_and_fodlew_f64(t, delta_t);
+    let delta_t = if t >= t_ref { 0.0 } else { 1.0 };
+    let (ew_t, dlew_t) = fast_foew_and_fodlew_f64_with_tc(t, delta_t, thermo);
     let pesp_t = (ew_t * inv_p).min(0.99);
-    let qs_t = foqs(pesp_t);
+    let qs_t = foqs_with_tc(pesp_t, thermo);
     if q_clamped >= qs_t {
         return t;
     }
 
-    let cpm = RCPD * (1.0 - q_clamped) + RCPV * q_clamped;
+    let cpm = thermo.cp_dry() * (1.0 - q_clamped) + thermo.cp_vapor() * q_clamped;
     // First Newton step from (ew_t, dlew_t) already evaluated above
-    let lh_t = folh(t, delta_t);
+    let lh_t = thermo.folh(t, delta_t);
     let dqs_t = if pesp_t < 1.0 {
-        qs_t * (1.0 + RETV * qs_t) * dlew_t
+        qs_t * (1.0 + retv * qs_t) * dlew_t
     } else {
         qs_t * dlew_t
     };
@@ -1447,17 +1751,17 @@ pub(crate) fn wet_bulb_temperature(t: f64, q: f64, p: f64) -> f64 {
     };
 
     for _ in 0..4 {
-        let delta = if tw >= RTT { 0.0 } else { 1.0 };
-        let (ew, dlew) = fast_foew_and_fodlew_f64(tw, delta);
+        let delta = if tw >= t_ref { 0.0 } else { 1.0 };
+        let (ew, dlew) = fast_foew_and_fodlew_f64_with_tc(tw, delta, thermo);
         let pesp = (ew * inv_p).min(0.99);
-        let qs = foqs(pesp);
-        let lh = folh(tw, delta);
+        let qs = foqs_with_tc(pesp, thermo);
+        let lh = thermo.folh(tw, delta);
         let f = cpm * (t - tw) - lh * (qs - q_clamped);
         if f.abs() < 5.0e-3 {
             break;
         }
         let dqs = if pesp < 1.0 {
-            qs * (1.0 + RETV * qs) * dlew
+            qs * (1.0 + retv * qs) * dlew
         } else {
             qs * dlew
         };
@@ -1477,25 +1781,25 @@ pub(crate) fn wet_bulb_temperature(t: f64, q: f64, p: f64) -> f64 {
 /// Integrate positive (`T > T_melt`) and negative (`T < T_melt`) area over segment `[a, b]`
 /// with exact zero-crossing split, returning `(pos_area, neg_area)` in [J kg-1].
 #[inline]
-fn split_melting_refreezing_energy(t_a: f64, t_b: f64, dlnp: f64, t_melt: f64) -> (f64, f64) {
+fn split_melting_refreezing_energy(t_a: f64, t_b: f64, dlnp: f64, t_melt: f64, rd: f64) -> (f64, f64) {
     if dlnp <= 0.0 {
         return (0.0, 0.0);
     }
     let da = t_a - t_melt;
     let db = t_b - t_melt;
     if da >= 0.0 && db >= 0.0 {
-        (RD * 0.5 * (da + db) * dlnp, 0.0)
+        (rd * 0.5 * (da + db) * dlnp, 0.0)
     } else if da <= 0.0 && db <= 0.0 {
-        (0.0, RD * 0.5 * (-da - db) * dlnp)
+        (0.0, rd * 0.5 * (-da - db) * dlnp)
     } else {
         let frac = da.abs() / (da.abs() + db.abs());
         if da > 0.0 {
-            let pa = RD * 0.5 * da * frac * dlnp;
-            let na = RD * 0.5 * (-db) * (1.0 - frac) * dlnp;
+            let pa = rd * 0.5 * da * frac * dlnp;
+            let na = rd * 0.5 * (-db) * (1.0 - frac) * dlnp;
             (pa, na)
         } else {
-            let na = RD * 0.5 * (-da) * frac * dlnp;
-            let pa = RD * 0.5 * db * (1.0 - frac) * dlnp;
+            let na = rd * 0.5 * (-da) * frac * dlnp;
+            let pa = rd * 0.5 * db * (1.0 - frac) * dlnp;
             (pa, na)
         }
     }
@@ -1505,7 +1809,7 @@ fn split_melting_refreezing_energy(t_a: f64, t_b: f64, dlnp: f64, t_melt: f64) -
 /// skipping `q`/`p`/`Tw` completely on `all_subfreezing` columns and evaluating pressures (`p_fn(k)`)
 /// and specific humidities (`q_fn(k)`) lazily from `kb` upward, stopping once the warm layer passes.
 #[inline]
-fn classify_ptype_col_lazy<P, Q>(
+fn classify_ptype_col_lazy<P, Q, C: ThermoConstSource>(
     t_raw: &[f64],
     q_fn: Q,
     p_fn: P,
@@ -1513,6 +1817,7 @@ fn classify_ptype_col_lazy<P, Q>(
     kb: usize,
     t_sfc: Option<f64>,
     use_wet_bulb: bool,
+    thermo: C,
 ) -> i32
 where
     P: Fn(usize) -> f64,
@@ -1537,7 +1842,7 @@ where
         let pk = p_fn(k);
         let te = if use_wet_bulb {
             if let Some(qk) = q_fn(k) {
-                wet_bulb_temperature(t_raw[k], qk, pk)
+                wet_bulb_temperature_with_tc(t_raw[k], qk, pk, thermo)
             } else {
                 t_raw[k]
             }
@@ -1566,7 +1871,7 @@ where
             let k_up = k - 1;
             let (p_up, te_up) = eval_pk_teff(k_up);
             let dlnp = fast_ln_f64(p_k / p_up).max(0.0);
-            let (pa, na) = split_melting_refreezing_energy(te_up, te_k, dlnp, T_MELT);
+            let (pa, na) = split_melting_refreezing_energy(te_up, te_k, dlnp, T_MELT, thermo.rd());
             if !entered_warm_nose {
                 if in_cold {
                     na_sfc_cold += na;
@@ -1633,7 +1938,7 @@ where
         let k_up = k - 1;
         let (p_up, te_up) = eval_pk_teff(k_up);
         let dlnp = fast_ln_f64(p_k / p_up).max(0.0);
-        let (pa, _na) = split_melting_refreezing_energy(te_up, te_k, dlnp, T_MELT);
+        let (pa, _na) = split_melting_refreezing_energy(te_up, te_k, dlnp, T_MELT, thermo.rd());
         pa_sfc_warm += pa;
         if pa_sfc_warm >= 13.2 {
             return 1;
@@ -1677,6 +1982,91 @@ pub fn diagnose_precipitation_type_hybrid<T: FullposFloat>(
     n_inner: usize,
     use_wet_bulb: bool,
     precip_threshold: f64,
+) -> Result<Vec<i32>> {
+    diagnose_precipitation_type_hybrid_impl(
+        temperature,
+        specific_humidity,
+        ak,
+        bk,
+        surface_pressure,
+        t_sfc,
+        precip,
+        n_outer,
+        nlev,
+        n_inner,
+        use_wet_bulb,
+        precip_threshold,
+        DefaultThermo,
+    )
+}
+
+/// Diagnose OpenIFS `PTYPE` on hybrid levels with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_precipitation_type_hybrid_with_constants<T: FullposFloat>(
+    temperature: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    t_sfc: Option<SurfaceLayout<'_, T>>,
+    precip: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<i32>> {
+    if constants.is_default() {
+        diagnose_precipitation_type_hybrid_impl(
+            temperature,
+            specific_humidity,
+            ak,
+            bk,
+            surface_pressure,
+            t_sfc,
+            precip,
+            n_outer,
+            nlev,
+            n_inner,
+            use_wet_bulb,
+            precip_threshold,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_precipitation_type_hybrid_impl(
+            temperature,
+            specific_humidity,
+            ak,
+            bk,
+            surface_pressure,
+            t_sfc,
+            precip,
+            n_outer,
+            nlev,
+            n_inner,
+            use_wet_bulb,
+            precip_threshold,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
+    temperature: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    t_sfc: Option<SurfaceLayout<'_, T>>,
+    precip: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
+    thermo: C,
 ) -> Result<Vec<i32>> {
     if n_outer == 0 || nlev < 2 || n_inner == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -1775,7 +2165,7 @@ pub fn diagnose_precipitation_type_hybrid<T: FullposFloat>(
                         .map(|ql| get_strided_at(ql, outer, k, col, nlev, n_inner))
                 };
                 chunk[idx] =
-                    classify_ptype_col_lazy(t_col, q_fn, p_fn, 0, nlev - 1, ts_opt, use_wet_bulb);
+                    classify_ptype_col_lazy(t_col, q_fn, p_fn, 0, nlev - 1, ts_opt, use_wet_bulb, thermo);
             }
             offset += tile_len;
         }
@@ -1810,6 +2200,81 @@ pub fn diagnose_precipitation_type_pressure<T: FullposFloat>(
     n_inner: usize,
     use_wet_bulb: bool,
     precip_threshold: f64,
+) -> Result<Vec<i32>> {
+    diagnose_precipitation_type_pressure_impl(
+        temperature,
+        pressure,
+        specific_humidity,
+        t_sfc,
+        precip,
+        n_outer,
+        nlev,
+        n_inner,
+        use_wet_bulb,
+        precip_threshold,
+        DefaultThermo,
+    )
+}
+
+/// Diagnose OpenIFS `PTYPE` on pressure levels with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_precipitation_type_pressure_with_constants<T: FullposFloat>(
+    temperature: StridedLayout<'_, T>,
+    pressure: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    t_sfc: Option<SurfaceLayout<'_, T>>,
+    precip: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<i32>> {
+    if constants.is_default() {
+        diagnose_precipitation_type_pressure_impl(
+            temperature,
+            pressure,
+            specific_humidity,
+            t_sfc,
+            precip,
+            n_outer,
+            nlev,
+            n_inner,
+            use_wet_bulb,
+            precip_threshold,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_precipitation_type_pressure_impl(
+            temperature,
+            pressure,
+            specific_humidity,
+            t_sfc,
+            precip,
+            n_outer,
+            nlev,
+            n_inner,
+            use_wet_bulb,
+            precip_threshold,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
+    temperature: StridedLayout<'_, T>,
+    pressure: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    t_sfc: Option<SurfaceLayout<'_, T>>,
+    precip: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
+    thermo: C,
 ) -> Result<Vec<i32>> {
     if n_outer == 0 || nlev < 2 || n_inner == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -1936,6 +2401,7 @@ pub fn diagnose_precipitation_type_pressure<T: FullposFloat>(
                         kb,
                         ts_opt,
                         use_wet_bulb,
+                        thermo,
                     );
                 }
                 offset += tile_len;
@@ -1964,7 +2430,13 @@ pub fn diagnose_precipitation_type_pressure<T: FullposFloat>(
 
 /// Compute Lifted Condensation Level `(z_lcl, p_lcl)` from lowest-level `(p0, T0, q0, z0)`.
 #[inline]
-fn lcl_from_state(p0: f64, t0: f64, q0: f64, z0: f64) -> (f64, f64) {
+fn lcl_from_state_with_tc<C: ThermoConstSource>(
+    p0: f64,
+    t0: f64,
+    q0: f64,
+    z0: f64,
+    thermo: C,
+) -> (f64, f64) {
     if !(p0.is_finite()
         && p0 > 0.0
         && t0.is_finite()
@@ -1975,8 +2447,8 @@ fn lcl_from_state(p0: f64, t0: f64, q0: f64, z0: f64) -> (f64, f64) {
     {
         return (f64::NAN, f64::NAN);
     }
-    let eps = RD / RV;
-    let (es0, _) = fast_foew_and_fodlew_f64(t0, 0.0);
+    let eps = thermo.rd() / thermo.rv();
+    let (es0, _) = fast_foew_and_fodlew_f64_with_tc(t0, 0.0, thermo);
     let e = (p0 * q0 / (eps + (1.0 - eps) * q0)).clamp(1.0e-3, es0);
     let td = if e >= es0 {
         t0
@@ -1984,7 +2456,7 @@ fn lcl_from_state(p0: f64, t0: f64, q0: f64, z0: f64) -> (f64, f64) {
         let ln_e = fast_ln_f64(e);
         let mut td_est = t0 - 15.0 * (1.0 - (e / es0)).clamp(0.0, 1.0);
         for _ in 0..5 {
-            let (ew, df) = fast_foew_and_fodlew_f64(td_est, 0.0);
+            let (ew, df) = fast_foew_and_fodlew_f64_with_tc(td_est, 0.0, thermo);
             let f = fast_ln_f64(ew) - ln_e;
             if df.abs() < 1.0e-12 {
                 break;
@@ -1994,8 +2466,8 @@ fn lcl_from_state(p0: f64, t0: f64, q0: f64, z0: f64) -> (f64, f64) {
         td_est
     };
     let t_lcl = (1.0 / (1.0 / (td - 56.0).max(1.0) + fast_ln_f64(t0 / td) / 800.0) + 56.0).min(t0);
-    let p_lcl = p0 * (t_lcl / t0).powf(1.0 / RKAPPA);
-    let z_lcl = z0 + (RD * 0.5 * (t0 + t_lcl) / RG) * fast_ln_f64(p0 / p_lcl);
+    let p_lcl = p0 * (t_lcl / t0).powf(1.0 / thermo.rkappa());
+    let z_lcl = z0 + (thermo.rd() * 0.5 * (t0 + t_lcl) / thermo.g()) * fast_ln_f64(p0 / p_lcl);
     (z_lcl, p_lcl)
 }
 
@@ -2043,6 +2515,101 @@ pub fn diagnose_cloud_base_hybrid<T: FullposFloat>(
     ceiling_threshold: f64,
     lcl_fallback: bool,
     interpolate: bool,
+) -> Result<CloudBaseResult<T>> {
+    diagnose_cloud_base_hybrid_impl(
+        cloud_cover,
+        ak,
+        bk,
+        surface_pressure,
+        temperature,
+        specific_humidity,
+        z_sfc,
+        n_outer,
+        nlev,
+        n_inner,
+        base_threshold,
+        ceiling_threshold,
+        lcl_fallback,
+        interpolate,
+        DefaultThermo,
+    )
+}
+
+/// Diagnose cloud base and ceiling height on hybrid levels with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_cloud_base_hybrid_with_constants<T: FullposFloat>(
+    cloud_cover: StridedLayout<'_, T>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    temperature: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    base_threshold: f64,
+    ceiling_threshold: f64,
+    lcl_fallback: bool,
+    interpolate: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<CloudBaseResult<T>> {
+    if constants.is_default() {
+        diagnose_cloud_base_hybrid_impl(
+            cloud_cover,
+            ak,
+            bk,
+            surface_pressure,
+            temperature,
+            specific_humidity,
+            z_sfc,
+            n_outer,
+            nlev,
+            n_inner,
+            base_threshold,
+            ceiling_threshold,
+            lcl_fallback,
+            interpolate,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_cloud_base_hybrid_impl(
+            cloud_cover,
+            ak,
+            bk,
+            surface_pressure,
+            temperature,
+            specific_humidity,
+            z_sfc,
+            n_outer,
+            nlev,
+            n_inner,
+            base_threshold,
+            ceiling_threshold,
+            lcl_fallback,
+            interpolate,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
+    cloud_cover: StridedLayout<'_, T>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    temperature: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    base_threshold: f64,
+    ceiling_threshold: f64,
+    lcl_fallback: bool,
+    interpolate: bool,
+    thermo: C,
 ) -> Result<CloudBaseResult<T>> {
     if n_outer == 0 || nlev < 2 || n_inner == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -2103,7 +2670,8 @@ pub fn diagnose_cloud_base_hybrid<T: FullposFloat>(
     let mut out_ceil_agl = vec![T::ZERO; total_cols];
     let mut out_p_base = vec![T::ZERO; total_cols];
     let mut out_p_ceil = vec![T::ZERO; total_cols];
-    let inv_rg = 1.0 / RG;
+    let rg = thermo.g();
+    let inv_rg = 1.0 / rg;
 
     let run_chunk = |global_start: usize,
                      base_c: &mut [T],
@@ -2313,7 +2881,7 @@ pub fn diagnose_cloud_base_hybrid<T: FullposFloat>(
                 };
 
                 // Integrate GPHPRE + GPGEO bottom-up ONLY from nlev-1 down to kn
-                let mut phi_h_bot = zs_val * RG;
+                let mut phi_h_bot = zs_val * rg;
                 let mut p_bot = ps_val;
                 let mut zb = f64::NAN;
                 let mut pb = f64::NAN;
@@ -2344,17 +2912,17 @@ pub fn diagnose_cloud_base_hybrid<T: FullposFloat>(
                             if tv.is_finite() {
                                 tv
                             } else {
-                                fast_ppsta_t(pf_k, fast_ln_f64(pf_k))
+                                fast_ppsta_t_with_tc(pf_k, fast_ln_f64(pf_k), thermo)
                             }
                         }
-                        None => fast_ppsta_t(pf_k, fast_ln_f64(pf_k)),
+                        None => fast_ppsta_t_with_tc(pf_k, fast_ln_f64(pf_k), thermo),
                     };
                     let r_k = if let Some(ref ql) = specific_humidity {
                         let qv = get_strided_at(ql, outer, k, col, nlev, n_inner);
                         let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
-                        gprcp_point(q_safe).0
+                        gprcp_point_with(q_safe, thermo).0
                     } else {
-                        RD
+                        thermo.rd()
                     };
                     let rt = r_k * t_k;
                     let phi_f = phi_h_bot + alph_k * rt;
@@ -2430,7 +2998,7 @@ pub fn diagnose_cloud_base_hybrid<T: FullposFloat>(
                 if k_base.is_none() && lcl_fallback {
                     if let Some(ref ql) = specific_humidity {
                         let q0 = get_strided_at(ql, outer, nlev - 1, col, nlev, n_inner);
-                        let (zl, pl) = lcl_from_state(p_bot_full, t_bot, q0, z_bot_full);
+                        let (zl, pl) = lcl_from_state_with_tc(p_bot_full, t_bot, q0, z_bot_full, thermo);
                         zb = zl;
                         pb = pl;
                     }
@@ -2520,6 +3088,97 @@ pub fn diagnose_cloud_base_pressure<T: FullposFloat>(
     ceiling_threshold: f64,
     lcl_fallback: bool,
     interpolate: bool,
+) -> Result<CloudBaseResult<T>> {
+    diagnose_cloud_base_pressure_impl(
+        cloud_cover,
+        pressure,
+        height,
+        temperature,
+        specific_humidity,
+        z_sfc,
+        n_outer,
+        nlev,
+        n_inner,
+        base_threshold,
+        ceiling_threshold,
+        lcl_fallback,
+        interpolate,
+        DefaultThermo,
+    )
+}
+
+/// Diagnose cloud base and ceiling height on pressure or height levels with custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_cloud_base_pressure_with_constants<T: FullposFloat>(
+    cloud_cover: StridedLayout<'_, T>,
+    pressure: Option<StridedLayout<'_, T>>,
+    height: Option<StridedLayout<'_, T>>,
+    temperature: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    base_threshold: f64,
+    ceiling_threshold: f64,
+    lcl_fallback: bool,
+    interpolate: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<CloudBaseResult<T>> {
+    if constants.is_default() {
+        diagnose_cloud_base_pressure_impl(
+            cloud_cover,
+            pressure,
+            height,
+            temperature,
+            specific_humidity,
+            z_sfc,
+            n_outer,
+            nlev,
+            n_inner,
+            base_threshold,
+            ceiling_threshold,
+            lcl_fallback,
+            interpolate,
+            DefaultThermo,
+        )
+    } else {
+        diagnose_cloud_base_pressure_impl(
+            cloud_cover,
+            pressure,
+            height,
+            temperature,
+            specific_humidity,
+            z_sfc,
+            n_outer,
+            nlev,
+            n_inner,
+            base_threshold,
+            ceiling_threshold,
+            lcl_fallback,
+            interpolate,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
+    cloud_cover: StridedLayout<'_, T>,
+    pressure: Option<StridedLayout<'_, T>>,
+    height: Option<StridedLayout<'_, T>>,
+    temperature: Option<StridedLayout<'_, T>>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    z_sfc: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    base_threshold: f64,
+    ceiling_threshold: f64,
+    lcl_fallback: bool,
+    interpolate: bool,
+    thermo: C,
 ) -> Result<CloudBaseResult<T>> {
     if n_outer == 0 || nlev < 2 || n_inner == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -2753,7 +3412,7 @@ pub fn diagnose_cloud_base_pressure<T: FullposFloat>(
                 } else {
                     let p_col = &sc.p_tile[range.clone()];
                     sc.z_buf[kb] = zs_val;
-                    let rd_over_g = RD / RG;
+                    let rd_over_g = thermo.rd() / thermo.g();
                     for k in (kn..kb).rev() {
                         if !(p_col[k].is_finite() && p_col[k] > 0.0) {
                             sc.z_buf[k] = f64::NAN;
@@ -2762,19 +3421,19 @@ pub fn diagnose_cloud_base_pressure<T: FullposFloat>(
                         let t_lo = if has_t && sc.t_tile[local_j * nlev + k + 1].is_finite() {
                             sc.t_tile[local_j * nlev + k + 1]
                         } else {
-                            fast_ppsta_t(p_col[k + 1], fast_ln_f64(p_col[k + 1]))
+                            fast_ppsta_t_with_tc(p_col[k + 1], fast_ln_f64(p_col[k + 1]), thermo)
                         };
                         let t_hi = if has_t && sc.t_tile[local_j * nlev + k].is_finite() {
                             sc.t_tile[local_j * nlev + k]
                         } else {
-                            fast_ppsta_t(p_col[k], fast_ln_f64(p_col[k]))
+                            fast_ppsta_t_with_tc(p_col[k], fast_ln_f64(p_col[k]), thermo)
                         };
                         let tv_mean = if has_q {
                             let q_lo = sc.q_tile[local_j * nlev + k + 1];
                             let q_hi = sc.q_tile[local_j * nlev + k];
                             let ql = if q_lo.is_finite() { q_lo.max(0.0) } else { 0.0 };
                             let qh = if q_hi.is_finite() { q_hi.max(0.0) } else { 0.0 };
-                            0.5 * (t_lo * (1.0 + RETV * ql) + t_hi * (1.0 + RETV * qh))
+                            0.5 * (t_lo * (1.0 + thermo.retv() * ql) + t_hi * (1.0 + thermo.retv() * qh))
                         } else {
                             0.5 * (t_lo + t_hi)
                         };
@@ -2818,7 +3477,7 @@ pub fn diagnose_cloud_base_pressure<T: FullposFloat>(
                     let p0 = sc.p_tile[local_j * nlev + kb];
                     let t0 = sc.t_tile[local_j * nlev + kb];
                     let q0 = sc.q_tile[local_j * nlev + kb];
-                    let (zl, pl) = lcl_from_state(p0, t0, q0, sc.z_buf[kb]);
+                    let (zl, pl) = lcl_from_state_with_tc(p0, t0, q0, sc.z_buf[kb], thermo);
                     zb = zl;
                     pb = pl;
                 }
@@ -2962,6 +3621,8 @@ pub fn diagnose_cloud_base_pressure<T: FullposFloat>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fullpos_core::constants::RG;
+    use crate::hydrostatic::gprcp_point;
     use crate::hydrostatic::{gpgeo, gphpre};
 
     #[test]

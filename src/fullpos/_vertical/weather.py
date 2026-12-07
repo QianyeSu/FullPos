@@ -15,6 +15,12 @@ import numpy as np
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+    gravity_for_constants,
+)
 
 _RG = 9.80665
 _NATIVE_WEATHER_CACHE: dict[str, Any] = {}
@@ -149,6 +155,7 @@ def _resolve_surface_z_sfc(
     orography_geopotential: Any,
     ds: Any = None,
     vert_dim: str | None = None,
+    g_val: float = _RG,
 ) -> np.ndarray | None:
     if z_sfc is not None and orography_geopotential is not None:
         raise ValueError("pass either z_sfc (m) or orography_geopotential (m2 s-2), not both")
@@ -163,13 +170,13 @@ def _resolve_surface_z_sfc(
             else orography_geopotential
         )
         assert arr is not None
-        return arr / _RG
+        return arr / g_val
     if ds is not None:
         for name in ("z_sfc", "orog", "surface_altitude", "hgt_sfc"):
             if name in ds.data_vars and (vert_dim is None or vert_dim not in ds[name].dims):
                 return np.asarray(ds[name].values)
         if "z" in ds.data_vars and (vert_dim is None or vert_dim not in ds["z"].dims):
-            return np.asarray(ds["z"].values) / _RG
+            return np.asarray(ds["z"].values) / g_val
     return None
 
 
@@ -266,6 +273,7 @@ def diagnose_freezing_level(
     axis: int | None = None,
     dim: str | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> Any:
     """Diagnose 0°C isotherm / freezing level height and pressure (OpenIFS ``FPZ0``).
 
@@ -291,6 +299,8 @@ def diagnose_freezing_level(
         Contains ``"height"`` [m MSL], ``"height_above_orography"`` [m AGL],
         and ``"pressure"`` [Pa].
     """
+    tc = coerce_constants(constants)
+    g_val = gravity_for_constants(tc)
     fn = _native_fn("diagnose_freezing_level")
 
     if is_dataset(temperature):
@@ -303,12 +313,13 @@ def diagnose_freezing_level(
         q_da = _pick_var(ds, specific_humidity, ("q", "specific_humidity", "hus"), require_dim=vdim)
         gh_da = _pick_var(ds, geopotential_height, ("gh", "height", "geopotential_height"), require_dim=vdim)
         if gh_da is None and "z" in ds.data_vars and vdim in ds["z"].dims:
-            gh_da = ds["z"] / _RG
+            gh_da = ds["z"] / g_val
         zs_arr = _resolve_surface_z_sfc(
             z_sfc=z_sfc,
             orography_geopotential=orography_geopotential,
             ds=ds,
             vert_dim=vdim,
+            g_val=g_val,
         )
         return _freezing_level_xarray(
             t_da,
@@ -328,6 +339,7 @@ def diagnose_freezing_level(
             ds=ds,
             fn=fn,
             xr=xr,
+            constants=tc,
         )
 
     if is_dataarray(temperature):
@@ -336,6 +348,7 @@ def diagnose_freezing_level(
         zs_arr = _resolve_surface_z_sfc(
             z_sfc=z_sfc,
             orography_geopotential=orography_geopotential,
+            g_val=g_val,
         )
         return _freezing_level_xarray(
             temperature,
@@ -355,6 +368,7 @@ def diagnose_freezing_level(
             ds=None,
             fn=fn,
             xr=xr,
+            constants=tc,
         )
 
     t_arr = np.asarray(temperature)
@@ -371,7 +385,11 @@ def diagnose_freezing_level(
         else (int(p_np.size) if (p_np is not None and p_np.ndim == 1) else None)
     )
     ax = _resolve_numpy_axis(t_arr, axis, nlev_hint)
-    zs_arr = _resolve_surface_z_sfc(z_sfc=z_sfc, orography_geopotential=orography_geopotential)
+    zs_arr = _resolve_surface_z_sfc(
+        z_sfc=z_sfc,
+        orography_geopotential=orography_geopotential,
+        g_val=g_val,
+    )
     h, h_agl, p = fn(
         t_arr,
         pressure=p_np,
@@ -385,6 +403,7 @@ def diagnose_freezing_level(
         target_temp=float(target_temp),
         crossing_mode=str(crossing_mode),
         subfreezing_mode=str(subfreezing_mode),
+        constants=tc,
     )
     return {
         "height": h,
@@ -412,6 +431,7 @@ def _freezing_level_xarray(
     ds: Any,
     fn: Any,
     xr: Any,
+    constants: Any = None,
 ) -> Any:
     t_dims = tuple(t_da.dims)
     ax = t_dims.index(vdim)
@@ -460,6 +480,7 @@ def _freezing_level_xarray(
         target_temp=float(target_temp),
         crossing_mode=str(crossing_mode),
         subfreezing_mode=str(subfreezing_mode),
+        constants=constants,
     )
 
     surf_dims, coords, gm_attr = _collapse_surface_coords(t_da, vdim)
@@ -512,7 +533,10 @@ def _freezing_level_xarray(
     if keep_attrs:
         attrs = append_history(
             attrs,
-            f"fullpos diagnose_freezing_level target_temp={target_temp:g} mode={crossing_mode}",
+            format_history_with_constants(
+                f"fullpos diagnose_freezing_level target_temp={target_temp:g} mode={crossing_mode}",
+                constants,
+            ),
         )
     return xr.Dataset(out_vars, coords=coords, attrs=attrs)
 
@@ -543,6 +567,7 @@ def diagnose_wind_gust(
     conv_precip_threshold: float = 0.0,
     conv_precip_scale: float = 0.0,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> Any:
     """Diagnose 10 m wind gust [m s-1] via ECMWF IFS Cy49r1 / OpenIFS ``FPGUST`` (``FG10``).
 
@@ -552,6 +577,7 @@ def diagnose_wind_gust(
     deep-convective downdraft wind-shear boost ``max(0, |u850| - |u950|)``.
     Strictly enforces ``gust >= |u10|``.
     """
+    tc = coerce_constants(constants)
     fn = _native_fn("diagnose_wind_gust")
 
     template = None
@@ -623,6 +649,7 @@ def diagnose_wind_gust(
         default_roughness=float(default_roughness),
         conv_precip_threshold=float(conv_precip_threshold),
         conv_precip_scale=float(conv_precip_scale),
+        constants=tc,
     )
 
     if template is None:
@@ -637,7 +664,13 @@ def diagnose_wind_gust(
     attrs["units"] = "m s-1"
     attrs["vertical_native_path"] = "FPGUST"
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_wind_gust c_ugn={c_ugn:g} c_conv={c_conv:g}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(
+                f"fullpos diagnose_wind_gust c_ugn={c_ugn:g} c_conv={c_conv:g}",
+                tc,
+            ),
+        )
     coords = {
         k: (tuple(c.dims), c.values, dict(c.attrs)) for k, c in template.coords.items()
     }
@@ -665,6 +698,7 @@ def diagnose_precipitation_type(
     axis: int | None = None,
     dim: str | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> Any:
     """Diagnose precipitation type (OpenIFS ``PTYPE`` / WMO Code-Table 4.201).
 
@@ -677,6 +711,7 @@ def diagnose_precipitation_type(
     - ``7``: mixture of rain and snow (sleet)
     - ``8``: ice pellets
     """
+    tc = coerce_constants(constants)
     fn = _native_fn("diagnose_precipitation_type")
 
     if is_dataset(temperature):
@@ -706,6 +741,7 @@ def diagnose_precipitation_type(
             ds=ds,
             fn=fn,
             xr=xr,
+            constants=tc,
         )
 
     if is_dataarray(temperature):
@@ -728,6 +764,7 @@ def diagnose_precipitation_type(
             ds=None,
             fn=fn,
             xr=xr,
+            constants=tc,
         )
 
     t_arr = np.asarray(temperature)
@@ -756,6 +793,7 @@ def diagnose_precipitation_type(
         axis=ax,
         use_wet_bulb=bool(use_wet_bulb),
         precip_threshold=float(precip_threshold),
+        constants=tc,
     )
 
 
@@ -777,6 +815,7 @@ def _ptype_xarray(
     ds: Any,
     fn: Any,
     xr: Any,
+    constants: Any = None,
 ) -> Any:
     t_dims = tuple(t_da.dims)
     ax = t_dims.index(vdim)
@@ -825,6 +864,7 @@ def _ptype_xarray(
         axis=ax,
         use_wet_bulb=bool(use_wet_bulb),
         precip_threshold=float(precip_threshold),
+        constants=constants,
     )
 
     surf_dims, coords, gm_attr = _collapse_surface_coords(t_da, vdim)
@@ -843,7 +883,13 @@ def _ptype_xarray(
         }
     )
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_precipitation_type use_wet_bulb={bool(use_wet_bulb)}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(
+                f"fullpos diagnose_precipitation_type use_wet_bulb={bool(use_wet_bulb)}",
+                constants,
+            ),
+        )
     return xr.DataArray(out, dims=surf_dims, coords=coords, attrs=attrs, name="ptype")
 
 
@@ -872,6 +918,7 @@ def diagnose_cloud_base(
     axis: int | None = None,
     dim: str | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> Any:
     """Diagnose cloud base and BKN (> 4 octas) ceiling height [m].
 
@@ -881,6 +928,8 @@ def diagnose_cloud_base(
     the surface Lifted Condensation Level when ``temperature`` and
     ``specific_humidity`` are supplied).
     """
+    tc = coerce_constants(constants)
+    g_val = gravity_for_constants(tc)
     fn = _native_fn("diagnose_cloud_base")
 
     if is_dataset(cloud_cover):
@@ -894,12 +943,13 @@ def diagnose_cloud_base(
         q_da = _pick_var(ds, specific_humidity, ("q", "specific_humidity", "hus"), require_dim=vdim)
         h_da = _pick_var(ds, height, ("gh", "height", "geopotential_height"), require_dim=vdim)
         if h_da is None and "z" in ds.data_vars and vdim in ds["z"].dims:
-            h_da = ds["z"] / _RG
+            h_da = ds["z"] / g_val
         zs_arr = _resolve_surface_z_sfc(
             z_sfc=z_sfc,
             orography_geopotential=orography_geopotential,
             ds=ds,
             vert_dim=vdim,
+            g_val=g_val,
         )
         return _cloud_base_xarray(
             cc_da,
@@ -921,12 +971,17 @@ def diagnose_cloud_base(
             ds=ds,
             fn=fn,
             xr=xr,
+            constants=tc,
         )
 
     if is_dataarray(cloud_cover):
         xr = import_xarray()
         vdim = _detect_vertical_dim(cloud_cover, dim)
-        zs_arr = _resolve_surface_z_sfc(z_sfc=z_sfc, orography_geopotential=orography_geopotential)
+        zs_arr = _resolve_surface_z_sfc(
+            z_sfc=z_sfc,
+            orography_geopotential=orography_geopotential,
+            g_val=g_val,
+        )
         return _cloud_base_xarray(
             cloud_cover,
             vdim=vdim,
@@ -947,6 +1002,7 @@ def diagnose_cloud_base(
             ds=None,
             fn=fn,
             xr=xr,
+            constants=tc,
         )
 
     cc_arr = np.asarray(cloud_cover)
@@ -968,7 +1024,11 @@ def diagnose_cloud_base(
         )
     )
     ax = _resolve_numpy_axis(cc_arr, axis, nlev_hint)
-    zs_arr = _resolve_surface_z_sfc(z_sfc=z_sfc, orography_geopotential=orography_geopotential)
+    zs_arr = _resolve_surface_z_sfc(
+        z_sfc=z_sfc,
+        orography_geopotential=orography_geopotential,
+        g_val=g_val,
+    )
     zb, zc, zba, zca, pb, pc = fn(
         cc_arr,
         pressure=p_np,
@@ -984,6 +1044,7 @@ def diagnose_cloud_base(
         ceiling_threshold=float(ceiling_threshold),
         lcl_fallback=bool(lcl_fallback),
         interpolate=bool(interpolate),
+        constants=tc,
     )
     out: dict[str, np.ndarray] = {
         "cloud_base": zb,
@@ -1019,6 +1080,7 @@ def _cloud_base_xarray(
     ds: Any,
     fn: Any,
     xr: Any,
+    constants: Any = None,
 ) -> Any:
     cc_dims = tuple(cc_da.dims)
     ax = cc_dims.index(vdim)
@@ -1075,6 +1137,7 @@ def _cloud_base_xarray(
         ceiling_threshold=float(ceiling_threshold),
         lcl_fallback=bool(lcl_fallback),
         interpolate=bool(interpolate),
+        constants=constants,
     )
 
     surf_dims, coords, gm_attr = _collapse_surface_coords(cc_da, vdim)
@@ -1162,7 +1225,10 @@ def _cloud_base_xarray(
     if keep_attrs:
         attrs = append_history(
             attrs,
-            f"fullpos diagnose_cloud_base base={base_threshold:g} ceiling={ceiling_threshold:g} lcl_fallback={bool(lcl_fallback)}",
+            format_history_with_constants(
+                f"fullpos diagnose_cloud_base base={base_threshold:g} ceiling={ceiling_threshold:g} lcl_fallback={bool(lcl_fallback)}",
+                constants,
+            ),
         )
     return xr.Dataset(out_vars, coords=coords, attrs=attrs)
 

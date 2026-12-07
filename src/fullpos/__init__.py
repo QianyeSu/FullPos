@@ -29,6 +29,7 @@ _OBJECT_EXPORTS = {
     "SpectralFilter": ("fullpos.filters", "SpectralFilter"),
     "StreamRegridPlan": ("fullpos.interpolation.zarr_io", "StreamRegridPlan"),
     "StretchedSpectralFilter": ("fullpos.filters", "StretchedSpectralFilter"),
+    "ThermodynamicConstants": ("fullpos.vertical", "ThermodynamicConstants"),
     "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
     "agrid_to_cgrid": ("fullpos.ocean_cgrid", "agrid_to_cgrid"),
     "apache_pressure_interpolate": ("fullpos.vertical", "apache_pressure_interpolate"),
@@ -456,6 +457,7 @@ if TYPE_CHECKING:
         modify_precipitation_field as modify_precipitation_field,
     )
     from .vertical import (
+        ThermodynamicConstants as ThermodynamicConstants,
         apache_pressure_interpolate as apache_pressure_interpolate,
         cap_saturation_humidity as cap_saturation_humidity,
         column_integral as column_integral,

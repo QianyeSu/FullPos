@@ -9,15 +9,16 @@
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpps.F90`
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpview.F90`
 
-use fullpos_core::constants::{RATM, RD, RDTDZ1, RG, RKAPPA, RZTROP, TOPPRES};
+use fullpos_core::constants::{RATM, RDTDZ1, RZTROP, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::hydrostatic::{
-    compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point,
+    compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point_with,
     should_parallelize, validate_hybrid_ab, HybridTopPrefix, PP_PRESSURE_FLOOR,
 };
-use crate::pp_chain::{fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point};
+use crate::pp_chain::{fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_tc};
 
 /// Default column tile size for cache-resident Rayon parallel execution.
 pub(crate) const VERTICAL_TILE_COLS: usize = 256;
@@ -144,6 +145,72 @@ pub fn pplteta(
     ps: &[f64],
     theta_levels: &[f64],
 ) -> Result<Vec<f64>> {
+    pplteta_impl(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        theta_levels,
+        DefaultThermo,
+    )
+}
+
+/// Compute potential-temperature target pressures (`PPLTETA`, CY49R1) with custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn pplteta_with_constants(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    theta_levels: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        pplteta_impl(
+            temperature,
+            specific_humidity,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            theta_levels,
+            DefaultThermo,
+        )
+    } else {
+        pplteta_impl(
+            temperature,
+            specific_humidity,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            theta_levels,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pplteta_impl<C: ThermoConstSource>(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    theta_levels: &[f64],
+    tc: C,
+) -> Result<Vec<f64>> {
     let nout = theta_levels.len();
     if ncol == 0 || nlev <= 1 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -187,6 +254,7 @@ pub fn pplteta(
 
     const ZSECUR: f64 = 1.0e-10;
     let zusratm = 1.0 / RATM;
+    let rkappa_dry = tc.rkappa();
     let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = vec![0.0_f64; ncol * nout];
 
@@ -209,8 +277,8 @@ pub fn pplteta(
                     )));
                 }
                 let kap = match specific_humidity {
-                    Some(q) => gprcp_point(q[j * nlev + k]).2,
-                    None => RKAPPA,
+                    Some(q) => gprcp_point_with(q[j * nlev + k], tc).2,
+                    None => rkappa_dry,
                 };
                 theta[k] = t_col[k] * (pf * zusratm).powf(-kap);
             }
@@ -450,6 +518,18 @@ pub(crate) fn ppltw_col<T: FullposFloat>(
     nlextrap: usize,
     target_temp: T,
 ) -> T {
+    ppltw_col_with_tc(pgeo_col, pt_col, ilevtop, nlextrap, target_temp, DefaultThermo)
+}
+
+#[inline]
+pub(crate) fn ppltw_col_with_tc<T: FullposFloat, C: ThermoConstSource>(
+    pgeo_col: &[T],
+    pt_col: &[T],
+    ilevtop: usize,
+    nlextrap: usize,
+    target_temp: T,
+    tc: C,
+) -> T {
     let nlev = pgeo_col.len();
     let zsecur = T::from_f64(T::EPSILON.to_f64() * 1000.0);
     let neg_zsecur = T::from_f64(-zsecur.to_f64());
@@ -493,7 +573,7 @@ pub(crate) fn ppltw_col<T: FullposFloat>(
             let idx = nlextrap.min(nlev - 1);
             pxgeo = T::from_f64(
                 pgeo_col[idx].to_f64()
-                    + (target_temp.to_f64() - pt_col[idx].to_f64()) * RG / RDTDZ1,
+                    + (target_temp.to_f64() - pt_col[idx].to_f64()) * tc.g() / RDTDZ1,
             );
         } else if t_min > target_temp {
             pxgeo = pgeo_col[ilevtop];
@@ -537,6 +617,34 @@ pub fn ppltw<T: FullposFloat>(
     nlev: usize,
     target_temp: T,
 ) -> Result<Vec<T>> {
+    ppltw_impl(pgeo, pt, ncol, nlev, target_temp, DefaultThermo)
+}
+
+/// Compute geopotential of a target temperature/wet-bulb temperature (`PPLTW`, CY49R1) with
+/// custom [`ThermodynamicConstants`].
+pub fn ppltw_with_constants<T: FullposFloat>(
+    pgeo: &[T],
+    pt: &[T],
+    ncol: usize,
+    nlev: usize,
+    target_temp: T,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    if constants.is_default() {
+        ppltw_impl(pgeo, pt, ncol, nlev, target_temp, DefaultThermo)
+    } else {
+        ppltw_impl(pgeo, pt, ncol, nlev, target_temp, constants.into_custom()?)
+    }
+}
+
+fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
+    pgeo: &[T],
+    pt: &[T],
+    ncol: usize,
+    nlev: usize,
+    target_temp: T,
+    tc: C,
+) -> Result<Vec<T>> {
     if ncol == 0 || nlev <= 1 {
         return Err(FullposError::InvalidArgument(format!(
             "ppltw requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev})"
@@ -550,8 +658,9 @@ pub fn ppltw<T: FullposFloat>(
         ));
     }
 
+    let rg = tc.g();
     // Standard altitude profile STZ matching fullpos_temperature_pressures_c (0.5 * geopf(1, k) / RG).
-    let stz: Vec<f64> = (0..nlev).map(|k| 0.5 * (pgeo[k].to_f64() / RG)).collect();
+    let stz: Vec<f64> = (0..nlev).map(|k| 0.5 * (pgeo[k].to_f64() / rg)).collect();
     let ilevtop = ppltw_ilevtop(&stz);
     let nlextrap = 0usize; // Fortran NLEXTRAP = 1 in _vertical_support.F90
 
@@ -559,12 +668,12 @@ pub fn ppltw<T: FullposFloat>(
     if should_parallelize(total) {
         out.par_iter_mut().enumerate().for_each(|(j, dst)| {
             let r = j * nlev..(j + 1) * nlev;
-            *dst = ppltw_col(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp);
+            *dst = ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
         });
     } else {
         for (j, dst) in out.iter_mut().enumerate() {
             let r = j * nlev..(j + 1) * nlev;
-            *dst = ppltw_col(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp);
+            *dst = ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
         }
     }
     Ok(out)
@@ -581,8 +690,31 @@ pub(crate) fn fpps_col(
     pst: f64,
     out_pres: &mut [f64],
 ) {
+    fpps_col_with_tc(
+        pin_geoph,
+        pout_geop,
+        pt,
+        pr,
+        presh,
+        pst,
+        out_pres,
+        DefaultThermo,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fpps_col_with_tc<C: ThermoConstSource>(
+    pin_geoph: &[f64],
+    pout_geop: &[f64],
+    pt: &[f64],
+    pr: &[f64],
+    presh: &[f64],
+    pst: f64,
+    out_pres: &mut [f64],
+    tc: C,
+) {
     let nlev = pt.len();
-    let zdtdphi = RDTDZ1 / RG;
+    let zdtdphi = RDTDZ1 / tc.g();
     let zsurf_pres = presh[nlev];
     let zin_orog = pin_geoph[nlev];
 
@@ -592,7 +724,7 @@ pub(crate) fn fpps_col(
 
         let zpblo = if za > 0.0 {
             let ztsc = pst - zdtdphi * zmdphis;
-            pppmer_point(zsurf_pres, zmdphis, pst, ztsc, false)
+            pppmer_point_with_tc(zsurf_pres, zmdphis, pst, ztsc, false, tc)
         } else {
             0.0
         };
@@ -627,6 +759,77 @@ pub fn fpps_raw(
     nlev: usize,
     nout: usize,
 ) -> Result<Vec<f64>> {
+    fpps_raw_impl(
+        pin_geoph,
+        pout_geop,
+        pt,
+        pr,
+        presh,
+        pst,
+        ncol,
+        nlev,
+        nout,
+        DefaultThermo,
+    )
+}
+
+/// Invert arbitrary target geopotentials `(ncol, nout)` to pressures via OpenIFS `FPPS` with
+/// custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn fpps_raw_with_constants(
+    pin_geoph: &[f64],
+    pout_geop: &[f64],
+    pt: &[f64],
+    pr: &[f64],
+    presh: &[f64],
+    pst: &[f64],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        fpps_raw_impl(
+            pin_geoph,
+            pout_geop,
+            pt,
+            pr,
+            presh,
+            pst,
+            ncol,
+            nlev,
+            nout,
+            DefaultThermo,
+        )
+    } else {
+        fpps_raw_impl(
+            pin_geoph,
+            pout_geop,
+            pt,
+            pr,
+            presh,
+            pst,
+            ncol,
+            nlev,
+            nout,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fpps_raw_impl<C: ThermoConstSource>(
+    pin_geoph: &[f64],
+    pout_geop: &[f64],
+    pt: &[f64],
+    pr: &[f64],
+    presh: &[f64],
+    pst: &[f64],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    tc: C,
+) -> Result<Vec<f64>> {
     if ncol == 0 || nlev == 0 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(
             "fpps_raw requires positive dimensions, got ({ncol}, {nlev}, {nout})"
@@ -659,7 +862,7 @@ pub fn fpps_raw(
         let tile_cols = out_chunk.len() / nout;
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
-            fpps_col(
+            fpps_col_with_tc(
                 &pin_geoph[j * nlev_h..(j + 1) * nlev_h],
                 &pout_geop[j * nout..(j + 1) * nout],
                 &pt[j * nlev..(j + 1) * nlev],
@@ -667,6 +870,7 @@ pub fn fpps_raw(
                 &presh[j * nlev_h..(j + 1) * nlev_h],
                 pst[j],
                 &mut out_chunk[local_j * nout..(local_j + 1) * nout],
+                tc,
             );
         }
     };
@@ -697,6 +901,82 @@ pub fn fpps(
     orography_geopotential: &[f64],
     height_levels_m: &[f64],
     above_sea: bool,
+) -> Result<Vec<f64>> {
+    fpps_impl(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        height_levels_m,
+        above_sea,
+        DefaultThermo,
+    )
+}
+
+/// Invert height surfaces (`height_levels_m`) to target pressures via OpenIFS CY49R1 `FPPS`
+/// with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn fpps_with_constants(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    height_levels_m: &[f64],
+    above_sea: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        fpps_impl(
+            temperature,
+            specific_humidity,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            orography_geopotential,
+            height_levels_m,
+            above_sea,
+            DefaultThermo,
+        )
+    } else {
+        fpps_impl(
+            temperature,
+            specific_humidity,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            orography_geopotential,
+            height_levels_m,
+            above_sea,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fpps_impl<C: ThermoConstSource>(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    height_levels_m: &[f64],
+    above_sea: bool,
+    tc: C,
 ) -> Result<Vec<f64>> {
     let nout = height_levels_m.len();
     if ncol == 0 || nlev <= 1 || nout == 0 {
@@ -749,6 +1029,8 @@ pub fn fpps(
     }
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
     let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+    let rd = tc.rd();
+    let rg = tc.g();
 
     let mut out = vec![0.0_f64; ncol * nout];
     let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
@@ -760,7 +1042,7 @@ pub fn fpps(
         let mut lnpr = vec![0.0_f64; nlev];
         let mut alph = vec![0.0_f64; nlev];
         let mut rtgr = vec![0.0_f64; nlev];
-        let mut rgas = vec![RD; nlev];
+        let mut rgas = vec![rd; nlev];
         let mut geoph = vec![0.0_f64; nlev + 1];
         let mut geopf = vec![0.0_f64; nlev];
         let mut target_geop = vec![0.0_f64; nout];
@@ -789,7 +1071,7 @@ pub fn fpps(
             if let Some(q) = specific_humidity {
                 let q_col = &q[j * nlev..(j + 1) * nlev];
                 for k in 0..nlev {
-                    rgas[k] = gprcp_point(q_col[k]).0;
+                    rgas[k] = gprcp_point_with(q_col[k], tc).0;
                 }
             }
 
@@ -797,11 +1079,11 @@ pub fn fpps(
             gpgeo_col(t_col, &rgas, &lnpr, &alph, orog, &mut geoph, &mut geopf);
 
             for (lev, &h) in height_levels_m.iter().enumerate() {
-                target_geop[lev] = if above_sea { RG * h } else { orog + RG * h };
+                target_geop[lev] = if above_sea { rg * h } else { orog + rg * h };
             }
 
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            fpps_col(
+            fpps_col_with_tc(
                 &geoph,
                 &target_geop,
                 t_col,
@@ -809,6 +1091,7 @@ pub fn fpps(
                 &presh,
                 t_col[nlev - 1],
                 dst,
+                tc,
             );
             for (lev, &p) in dst.iter().enumerate() {
                 if !p.is_finite() || p <= 0.0 {
@@ -1003,6 +1286,21 @@ pub fn theta_pressures(
     pplteta(temperature, None, ncol, nlev, ak, bk, ps, levels)
 }
 
+/// Alias for [`pplteta_with_constants`].
+#[allow(clippy::too_many_arguments)]
+pub fn theta_pressures_with_constants(
+    temperature: &[f64],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    pplteta_with_constants(temperature, None, ncol, nlev, ak, bk, ps, levels, constants)
+}
+
 /// Compute isothermal target pressures with OpenIFS CY49R1 `PPLTW` + `FPPS`.
 ///
 /// Mirrors `legacy/src/_vertical_native_wrappers.F90` (`fullpos_temperature_pressures_c`)
@@ -1016,6 +1314,49 @@ pub fn temperature_pressures(
     bk: &[f64],
     ps: &[f64],
     levels: &[f64],
+) -> Result<Vec<f64>> {
+    temperature_pressures_impl(temperature, ncol, nlev, ak, bk, ps, levels, DefaultThermo)
+}
+
+/// Compute isothermal target pressures with OpenIFS CY49R1 `PPLTW` + `FPPS` and custom
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn temperature_pressures_with_constants(
+    temperature: &[f64],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        temperature_pressures_impl(temperature, ncol, nlev, ak, bk, ps, levels, DefaultThermo)
+    } else {
+        temperature_pressures_impl(
+            temperature,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            levels,
+            constants.into_custom()?,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn temperature_pressures_impl<C: ThermoConstSource>(
+    temperature: &[f64],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
+    tc: C,
 ) -> Result<Vec<f64>> {
     let nout = levels.len();
     if ncol == 0 || nlev <= 1 || nout == 0 {
@@ -1050,6 +1391,9 @@ pub fn temperature_pressures(
         }
     }
 
+    let rd = tc.rd();
+    let rg = tc.g();
+
     // Helper: compute clamped half-level pressures and dry hydrostatic geopotential for one column
     // (exact match to fullpos_temperature_pressures_c lines 1129-1142).
     let compute_col_geop = |j: usize, presh: &mut [f64], geoph: &mut [f64], geopf: &mut [f64]| {
@@ -1061,7 +1405,7 @@ pub fn temperature_pressures(
         geoph[nlev] = 0.0;
         let t_col = &temperature[j * nlev..(j + 1) * nlev];
         for k in (0..nlev).rev() {
-            geoph[k] = geoph[k + 1] + RD * t_col[k] * (presh[k + 1] / presh[k]).ln();
+            geoph[k] = geoph[k + 1] + rd * t_col[k] * (presh[k + 1] / presh[k]).ln();
             geopf[k] = 0.5 * (geoph[k] + geoph[k + 1]);
         }
     };
@@ -1071,7 +1415,7 @@ pub fn temperature_pressures(
     let mut geoph0 = vec![0.0_f64; nlev + 1];
     let mut geopf0 = vec![0.0_f64; nlev];
     compute_col_geop(0, &mut presh0, &mut geoph0, &mut geopf0);
-    let stz: Vec<f64> = geopf0.iter().map(|&g| 0.5 * (g / RG)).collect();
+    let stz: Vec<f64> = geopf0.iter().map(|&g| 0.5 * (g / rg)).collect();
     let ilevtop = ppltw_ilevtop(&stz);
     let nlextrap = 0usize;
 
@@ -1082,17 +1426,17 @@ pub fn temperature_pressures(
         let mut geoph = vec![0.0_f64; nlev + 1];
         let mut geopf = vec![0.0_f64; nlev];
         let mut out_geop = vec![0.0_f64; nout];
-        let rgas = vec![RD; nlev];
+        let rgas = vec![rd; nlev];
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
             compute_col_geop(j, &mut presh, &mut geoph, &mut geopf);
             let t_col = &temperature[j * nlev..(j + 1) * nlev];
             for (lev, &target_t) in levels.iter().enumerate() {
-                out_geop[lev] = ppltw_col(&geopf, t_col, ilevtop, nlextrap, target_t);
+                out_geop[lev] = ppltw_col_with_tc(&geopf, t_col, ilevtop, nlextrap, target_t, tc);
             }
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            fpps_col(
+            fpps_col_with_tc(
                 &geoph,
                 &out_geop,
                 t_col,
@@ -1100,6 +1444,7 @@ pub fn temperature_pressures(
                 &presh,
                 t_col[nlev - 1],
                 dst,
+                tc,
             );
             for (lev, &p) in dst.iter().enumerate() {
                 if !p.is_finite() || p <= 0.0 {
@@ -1150,6 +1495,35 @@ pub fn height_above_orography_pressures(
     )
 }
 
+/// Compute height-above-orography target pressures with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn height_above_orography_pressures_with_constants(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    levels: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    fpps_with_constants(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        false,
+        constants,
+    )
+}
+
 /// Compute height-above-mean-sea-level target pressures (`GPHPRE` + `GPGEO` + `FPPS`).
 #[allow(clippy::too_many_arguments)]
 pub fn height_above_sea_pressures(
@@ -1174,6 +1548,35 @@ pub fn height_above_sea_pressures(
         orography_geopotential,
         levels,
         true,
+    )
+}
+
+/// Compute height-above-mean-sea-level target pressures with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn height_above_sea_pressures_with_constants(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    levels: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    fpps_with_constants(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        true,
+        constants,
     )
 }
 

@@ -7,6 +7,11 @@ import numpy as np
 import xarray as xr
 
 from ..metadata import append_history
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+)
 from .pressure import (
     _TargetPressureCache,
     _find_hybrid_dim,
@@ -46,6 +51,7 @@ def interpolate_to_eta(
     chunks: dict[str, int] | None = None,
     surface_pressure=None,
     hybrid_coefficients=None,
+    constants: ThermodynamicConstantsLike = None,
     keep_attrs: bool = True,
 ):
     """Interpolate fields to FULLPOS eta/model-level indexes.
@@ -55,6 +61,7 @@ def interpolate_to_eta(
     pressures are then passed to the native ``PPQ``/``PPUV``/``PPT`` kernels.
     Python only validates inputs and shapes around that native boundary.
     """
+    tc = coerce_constants(constants)
     request = prepare_eta_request(
         values,
         levels=levels,
@@ -62,6 +69,7 @@ def interpolate_to_eta(
         chunks=chunks,
         surface_pressure=surface_pressure,
         hybrid_coefficients=hybrid_coefficients,
+        constants=tc,
     )
     if isinstance(values, xr.Dataset):
         selected = request.variables or tuple(str(k) for k in values.data_vars)
@@ -76,6 +84,7 @@ def interpolate_to_eta(
                 chunks=chunks,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
+                constants=tc,
             )
             outputs["u"] = u_out
             outputs["v"] = v_out
@@ -90,12 +99,16 @@ def interpolate_to_eta(
                 variable_name=name,
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
+                constants=tc,
             )
         out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
-                f"fullpos vertical_interpolate target=eta levels={','.join(str(int(x)) for x in request.levels)}",
+                format_history_with_constants(
+                    f"fullpos vertical_interpolate target=eta levels={','.join(str(int(x)) for x in request.levels)}",
+                    tc,
+                ),
             )
         return out
     return _interpolate_data_array(
@@ -104,6 +117,7 @@ def interpolate_to_eta(
         chunks=chunks,
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
+        constants=tc,
     )
 
 
@@ -115,8 +129,10 @@ def prepare_eta_request(
     chunks: dict[str, int] | None = None,
     surface_pressure=None,
     hybrid_coefficients=None,
+    constants: ThermodynamicConstantsLike = None,
 ) -> EtaRequest:
     """Normalize an eta request before the native FULLPOS pressure lookup."""
+    coerce_constants(constants)
     normalized_levels = _normalize_eta_levels(levels)
     reference, selected = _validate_eta_request(values, variables=variables, chunks=chunks)
     hybrid_dim = _find_hybrid_dim(reference)
@@ -195,11 +211,13 @@ def _interpolate_data_array(
     variable_name: str,
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
+    constants: Any = None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native eta pressure kernel."""
     _vertical_native = _get_vertical_native()
 
-    kernel = _vertical_native.column_pressure_ppt if _is_temperature_name(variable_name, obj) else _vertical_native.column_pressure_ppq
+    is_temp = _is_temperature_name(variable_name, obj)
+    kernel = _vertical_native.column_pressure_ppt if is_temp else _vertical_native.column_pressure_ppq
     return _apply_native_scalar_kernel(
         obj,
         request=request,
@@ -207,6 +225,8 @@ def _interpolate_data_array(
         keep_attrs=keep_attrs,
         kernel=kernel,
         tp_cache=tp_cache,
+        native_constants=constants if is_temp else None,
+        history_constants=constants,
     )
 
 
@@ -218,6 +238,7 @@ def _interpolate_wind_pair(
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
+    constants: Any = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native eta PPUV kernel."""
     _vertical_native = _get_vertical_native()
@@ -267,8 +288,8 @@ def _interpolate_wind_pair(
             v_values[target] = v_unflat
     assert u_values is not None and v_values is not None
     return (
-        _wrap_eta_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs),
-        _wrap_eta_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs),
+        _wrap_eta_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs, constants=constants),
+        _wrap_eta_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs, constants=constants),
     )
 
 
@@ -280,6 +301,8 @@ def _apply_native_scalar_kernel(
     keep_attrs: bool,
     kernel,
     tp_cache: _TargetPressureCache | None = None,
+    native_constants: Any = None,
+    history_constants: Any = None,
 ) -> xr.DataArray:
     """Apply a native scalar eta kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
@@ -302,13 +325,23 @@ def _apply_native_scalar_kernel(
             if tp_cache is not None
             else _eta_target_pressures(request=request, ps_block=ps_block, ps_flat=ps_flat)
         )
-        native = kernel(
-            _flatten_hybrid_columns(block, hybrid_dim),
-            request.ak,
-            request.bk,
-            ps_flat,
-            target_pressures,
-        )
+        if native_constants is not None:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                ps_flat,
+                target_pressures,
+                constants=native_constants,
+            )
+        else:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.ak,
+                request.bk,
+                ps_flat,
+                target_pressures,
+            )
         unflat = _unflatten_eta_output_columns(native, block, hybrid_dim, request.levels.size)
         if single_chunk:
             out_values = unflat
@@ -317,7 +350,14 @@ def _apply_native_scalar_kernel(
             target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
             out_values[target] = unflat
     assert out_values is not None
-    return _wrap_eta_output(obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs)
+    return _wrap_eta_output(
+        obj,
+        out_values,
+        out_dims,
+        request.levels,
+        keep_attrs=keep_attrs,
+        constants=history_constants,
+    )
 
 
 def _eta_target_pressures(
@@ -354,6 +394,7 @@ def _wrap_eta_output(
     levels: np.ndarray,
     *,
     keep_attrs: bool,
+    constants: Any = None,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native eta interpolation."""
     coords: dict[str, Any] = {}
@@ -382,7 +423,10 @@ def _wrap_eta_output(
     if keep_attrs:
         attrs = append_history(
             attrs,
-            f"fullpos vertical_interpolate target=eta levels={','.join(str(int(x)) for x in levels)}",
+            format_history_with_constants(
+                f"fullpos vertical_interpolate target=eta levels={','.join(str(int(x)) for x in levels)}",
+                constants,
+            ),
         )
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)
 

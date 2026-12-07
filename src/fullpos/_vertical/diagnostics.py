@@ -14,6 +14,11 @@ from ..grids import (
 )
 from ..metadata import append_history, resolve_source_grid
 from ..native import add_native_runtime_dir
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+)
 from .pressure import (
     _align_surface_pressure,
     _find_hybrid_dim,
@@ -92,6 +97,7 @@ def diagnose_potential_vorticity(
     chunks: dict[str, int] | None = None,
     hybrid_coefficients=None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> PotentialVorticityDiagnostic:
     """Diagnose model-level PV and theta with native FULLPOS ``GPPVO``.
 
@@ -100,6 +106,7 @@ def diagnose_potential_vorticity(
     ``GPRCP`` computes ``kappa`` from specific humidity when needed, and
     FULLPOS ``GPPVO`` computes PV/theta.
     """
+    tc = coerce_constants(constants)
     _validate_pv_core_inputs(
         u=u,
         v=v,
@@ -202,6 +209,7 @@ def diagnose_potential_vorticity(
         hybrid_dim=hybrid_dim,
         chunks=chunks,
         keep_attrs=keep_attrs,
+        constants=tc,
     )
 
     _vertical_native = _get_vertical_native()
@@ -220,6 +228,7 @@ def diagnose_potential_vorticity(
         bk,
         _flatten_surface_columns(surface_pressure),
         _flatten_surface_columns(coriolis),
+        constants=tc,
     )
     pv = _wrap_diagnostic_output(
         temperature,
@@ -227,6 +236,7 @@ def diagnose_potential_vorticity(
         name="potential_vorticity",
         attrs_name="potential_vorticity",
         keep_attrs=keep_attrs,
+        constants=tc,
     )
     theta = _wrap_diagnostic_output(
         temperature,
@@ -234,6 +244,7 @@ def diagnose_potential_vorticity(
         name="potential_temperature",
         attrs_name="potential_temperature",
         keep_attrs=keep_attrs,
+        constants=tc,
     )
     return PotentialVorticityDiagnostic(potential_vorticity=pv, potential_temperature=theta)
 
@@ -522,6 +533,7 @@ def _resolve_kappa(
     hybrid_dim: str,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
+    constants=None,
 ) -> xr.DataArray:
     """Resolve kappa before handing moisture information to native GPRCP."""
     if kappa is not None:
@@ -540,7 +552,13 @@ def _resolve_kappa(
     if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
         raise ValueError("specific_humidity must have the same dimensions and shape as temperature")
     _validate_same_coords(reference, specific_humidity)
-    return _compute_gprcp_kappa(specific_humidity, hybrid_dim=hybrid_dim, chunks=chunks, keep_attrs=keep_attrs)
+    return _compute_gprcp_kappa(
+        specific_humidity,
+        hybrid_dim=hybrid_dim,
+        chunks=chunks,
+        keep_attrs=keep_attrs,
+        constants=constants,
+    )
 
 
 def _compute_gprcp_kappa(
@@ -549,6 +567,7 @@ def _compute_gprcp_kappa(
     hybrid_dim: str,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
+    constants=None,
 ) -> xr.DataArray:
     """Compute kappa with the native FULLPOS GPRCP kernel."""
     _vertical_native = _get_vertical_native()
@@ -559,7 +578,10 @@ def _compute_gprcp_kappa(
     nlev = specific_humidity.sizes[hybrid_dim]
     for selection in selections:
         block = specific_humidity.isel(selection) if selection else specific_humidity
-        native = _vertical_native.gprcp_kappa(_flatten_hybrid_columns(block, hybrid_dim))
+        native = _vertical_native.gprcp_kappa(
+            _flatten_hybrid_columns(block, hybrid_dim),
+            constants=constants,
+        )
         unflat = _unflatten_output_columns(native, block, hybrid_dim, nlev)
         if single_chunk:
             values = unflat
@@ -575,6 +597,7 @@ def _compute_gprcp_kappa(
         diagnostic="kappa",
         keep_attrs=keep_attrs,
         native_path="GPRCP",
+        constants=constants,
     )
 
 
@@ -803,6 +826,7 @@ def _wrap_prepared_like(
     diagnostic: str,
     keep_attrs: bool,
     native_path: str = "ECTRANS",
+    constants=None,
 ) -> xr.DataArray:
     """Attach Python-side metadata to a prepared native diagnostic field."""
     coords = {dim: template.coords[dim].values for dim in template.dims if dim in template.coords and template.coords[dim].ndim == 1}
@@ -811,7 +835,13 @@ def _wrap_prepared_like(
     attrs["vertical_backend"] = "FULLPOS"
     attrs["vertical_native_path"] = native_path
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_potential_vorticity prepare={diagnostic}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(
+                f"fullpos diagnose_potential_vorticity prepare={diagnostic}",
+                constants,
+            ),
+        )
     return xr.DataArray(values, dims=template.dims, coords=coords, attrs=attrs, name=name)
 
 
@@ -841,6 +871,7 @@ def _wrap_diagnostic_output(
     name: str,
     attrs_name: str,
     keep_attrs: bool,
+    constants=None,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native GPPVO output is reshaped."""
     coords = {dim: template.coords[dim].values for dim in template.dims if dim in template.coords and template.coords[dim].ndim == 1}
@@ -849,7 +880,13 @@ def _wrap_diagnostic_output(
     attrs["vertical_backend"] = "FULLPOS"
     attrs["vertical_native_path"] = "GPPVO"
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_potential_vorticity output={attrs_name}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(
+                f"fullpos diagnose_potential_vorticity output={attrs_name}",
+                constants,
+            ),
+        )
     return xr.DataArray(values, dims=template.dims, coords=coords, attrs=attrs, name=name)
 
 
@@ -964,6 +1001,7 @@ def diagnose_geopotential(
     height: bool = False,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
     """Diagnose geopotential ``z`` [m2 s-2] or geopotential height ``gh`` [m] on pressure levels.
 
@@ -971,6 +1009,7 @@ def diagnose_geopotential(
     ``specific_humidity`` is provided) + ``GPGEO`` + ``CTSTAR`` + ``PPGEOP``
     including ECMWF below-surface lapse-rate extrapolation.
     """
+    tc = coerce_constants(constants)
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
     _validate_pressure_data_array(temperature, chunks=chunks, variable_name="temperature")
@@ -1036,6 +1075,7 @@ def diagnose_geopotential(
             if q_block is None
             else _flatten_vertical_columns_typed(q_block, hybrid_dim, out_dtype),
             bool(height),
+            constants=tc,
         )
         unflat = _unflatten_vertical_columns_typed(
             native,
@@ -1062,6 +1102,7 @@ def diagnose_geopotential(
         target_name="pressure",
         height=height,
         keep_attrs=keep_attrs,
+        constants=tc,
     )
 
 
@@ -1076,6 +1117,7 @@ def _wrap_geopotential_output(
     height: bool,
     keep_attrs: bool,
     name: str | None = None,
+    constants=None,
 ) -> xr.DataArray:
     """Attach standard FULLPOS metadata to diagnosed geopotential (`z` / `gh`)."""
     coords = {}
@@ -1104,7 +1146,10 @@ def _wrap_geopotential_output(
     if keep_attrs:
         attrs = append_history(
             attrs,
-            f"fullpos diagnose_geopotential target={target_name} output={'gh' if height else 'z'}",
+            format_history_with_constants(
+                f"fullpos diagnose_geopotential target={target_name} output={'gh' if height else 'z'}",
+                constants,
+            ),
         )
     out_name = name or ("gh" if height else "z")
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=out_name)
@@ -1119,6 +1164,7 @@ def diagnose_msl(
     qnh: bool = False,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
     """Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] with OpenIFS CY49R1 ``PPPMER``.
 
@@ -1128,6 +1174,7 @@ def diagnose_msl(
     when hybrid coefficients are available, extrapolated to surface temperature
     ``PTSTAR`` via OpenIFS ``CTSTAR`` before ``PPPMER``).
     """
+    tc = coerce_constants(constants)
     if not isinstance(surface_pressure, xr.DataArray):
         raise TypeError("surface_pressure must be an xarray.DataArray")
     if not isinstance(temperature, xr.DataArray):
@@ -1224,7 +1271,7 @@ def diagnose_msl(
             else np.ascontiguousarray(ts_raw, dtype=out_dtype).reshape(-1)
         )
         pbot_flat = None if pbot_block is None else _flatten_surface_columns(pbot_block)
-        native = msl_fn(ps_flat, orog_flat, ts_flat, None, pbot_flat, bool(qnh))
+        native = msl_fn(ps_flat, orog_flat, ts_flat, None, pbot_flat, bool(qnh), constants=tc)
         reshaped = (
             native if (isinstance(native, np.ndarray) and native.dtype == out_dtype) else np.asarray(native, dtype=out_dtype)
         ).reshape(ps_block.shape)
@@ -1248,7 +1295,13 @@ def diagnose_msl(
     attrs["long_name"] = "QNH altimeter pressure" if qnh else "mean sea-level pressure"
     attrs["diagnostic"] = "qnh" if qnh else "msl"
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos diagnose_msl mode={'qnh' if qnh else 'msl'}")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants(
+                f"fullpos diagnose_msl mode={'qnh' if qnh else 'msl'}",
+                tc,
+            ),
+        )
     return xr.DataArray(out_values, dims=ps.dims, coords=coords, attrs=attrs, name="qnh" if qnh else "msl")
 
 
@@ -1275,6 +1328,7 @@ def diagnose_relative_humidity(
     percent: bool = False,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
     """Diagnose relative humidity via OpenIFS CY49R1 ``GPRH`` (``FOEEWM`` / ``FOEEWMO``).
 
@@ -1284,6 +1338,7 @@ def diagnose_relative_humidity(
     - **Pressure levels** (automatically detects ``pressure`` / ``plev`` / ``isobaricInhPa`` coordinate),
     - **Explicit ``pressure``** (1-D vertical pressure levels or full N-D pressure array matching ``temperature``).
     """
+    tc = coerce_constants(constants)
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
     if not isinstance(specific_humidity, xr.DataArray):
@@ -1332,6 +1387,7 @@ def diagnose_relative_humidity(
                         bool(clip),
                         float(rh_min),
                         float(rh_max),
+                        constants=tc,
                     )
                     unflat = _unflatten_vertical_columns_typed(
                         native, t_block, vert_dim, vert_dim, nlev, out_dtype
@@ -1364,6 +1420,7 @@ def diagnose_relative_humidity(
                         bool(clip),
                         float(rh_min),
                         float(rh_max),
+                        constants=tc,
                     )
                     unflat = _unflatten_vertical_columns_typed(
                         native, t_block, vert_dim, vert_dim, nlev, out_dtype
@@ -1406,6 +1463,7 @@ def diagnose_relative_humidity(
                         bool(clip),
                         float(rh_min),
                         float(rh_max),
+                        constants=tc,
                     )
                     unflat = _unflatten_vertical_columns_typed(
                         native, t_block, vert_dim, vert_dim, nlev, out_dtype
@@ -1429,6 +1487,7 @@ def diagnose_relative_humidity(
                     percent=percent,
                     chunks=chunks,
                     keep_attrs=keep_attrs,
+                    constants=tc,
                 )
             else:
                 raise ValueError(
@@ -1471,6 +1530,7 @@ def diagnose_relative_humidity(
                 bool(clip),
                 float(rh_min),
                 float(rh_max),
+                constants=tc,
             )
             unflat = _unflatten_vertical_columns_typed(
                 native, t_block, hybrid_dim, hybrid_dim, nlev, out_dtype
@@ -1505,6 +1565,7 @@ def diagnose_relative_humidity(
                 bool(clip),
                 float(rh_min),
                 float(rh_max),
+                constants=tc,
             )
             unflat = _unflatten_vertical_columns_typed(
                 native, t_block, pressure_dim, pressure_dim, nlev, out_dtype
@@ -1538,7 +1599,10 @@ def diagnose_relative_humidity(
     attrs["diagnostic"] = "relative_humidity"
     attrs["rh_phase"] = "water_only" if water_only else "mixed_water_ice"
     if keep_attrs:
-        attrs = append_history(attrs, "fullpos diagnose_relative_humidity")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants("fullpos diagnose_relative_humidity", tc),
+        )
     return xr.DataArray(out_values, dims=temperature.dims, coords=coords, attrs=attrs, name="r")
 
 
@@ -1744,8 +1808,10 @@ def _compute_derived_geopotential_column_target(
     height: bool,
     var_name: str,
     keep_attrs: bool,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
+    tc = coerce_constants(constants)
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in temperature.dims)
     out_shape = tuple(levels.size if dim == hybrid_dim else temperature.sizes[dim] for dim in temperature.dims)
     selections = list(_leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=chunks))
@@ -1772,6 +1838,7 @@ def _compute_derived_geopotential_column_target(
             target_pressures,
             None if q_block is None else _flatten_hybrid_columns(q_block, hybrid_dim),
             bool(height),
+            constants=tc,
         )
         unflat = _unflatten_output_columns(native, t_block, hybrid_dim, levels.size)
         if single_chunk:
@@ -1792,6 +1859,7 @@ def _compute_derived_geopotential_column_target(
         height=height,
         keep_attrs=keep_attrs,
         name=var_name,
+        constants=tc,
     )
 
 
@@ -1805,6 +1873,7 @@ def _compute_derived_rh_model_levels(
     hybrid_dim: str,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
+    constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
     """Compute model-level RH via native `GPRH` ready for `POS` `PPQ` vertical interpolation."""
     return diagnose_relative_humidity(
@@ -1819,6 +1888,7 @@ def _compute_derived_rh_model_levels(
         percent=False,
         chunks=chunks,
         keep_attrs=keep_attrs,
+        constants=constants,
     )
 
 

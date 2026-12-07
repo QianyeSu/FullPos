@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     import numpy as np
     import xarray as xr
 
+    from ._vertical.constants import ThermodynamicConstantsLike
     from .interpolation.zarr_io import StreamRegridPlan
 
 _DEFAULT_CHUNK_SIZE = 64
@@ -896,6 +897,7 @@ class FullposDataArrayAccessor:
         vertical_dim: str | None = None,
         chunks: dict[str, int] | None = None,
         keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
         """Compute pressure-weighted column integrals via :func:`fullpos.column_integral`."""
         return _get_fn("._vertical.column_integral", "column_integral")(
@@ -912,6 +914,7 @@ class FullposDataArrayAccessor:
             vertical_dim=vertical_dim,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=constants,
         )
 
     def diagnose_tcwv(
@@ -928,6 +931,7 @@ class FullposDataArrayAccessor:
         vertical_dim: str | None = None,
         chunks: dict[str, int] | None = None,
         keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
         """Diagnose total column water vapor via :func:`fullpos.diagnose_tcwv`."""
         return _get_fn("._vertical.column_integral", "diagnose_tcwv")(
@@ -943,6 +947,7 @@ class FullposDataArrayAccessor:
             vertical_dim=vertical_dim,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=constants,
         )
 
     def diagnose_ivt(
@@ -961,6 +966,7 @@ class FullposDataArrayAccessor:
         vertical_dim: str | None = None,
         chunks: dict[str, int] | None = None,
         keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
         """Diagnose Integrated Vapor Transport from ``(self, u, v)``."""
         return _get_fn("._vertical.column_integral", "diagnose_ivt")(
@@ -978,6 +984,7 @@ class FullposDataArrayAccessor:
             vertical_dim=vertical_dim,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=constants,
         )
 
     def diagnose_column_energy(
@@ -1000,6 +1007,7 @@ class FullposDataArrayAccessor:
         vertical_dim: str | None = None,
         chunks: dict[str, int] | None = None,
         keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
         """Diagnose column dry/moist static and kinetic energy via :func:`fullpos.diagnose_column_energy`."""
         return _get_fn("._vertical.column_integral", "diagnose_column_energy")(
@@ -1021,6 +1029,7 @@ class FullposDataArrayAccessor:
             vertical_dim=vertical_dim,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=constants,
         )
 
     def ocean_vertical_interpolate(
@@ -1944,6 +1953,7 @@ class FullposDatasetAccessor:
         rotate_to_grid: bool = False,
         axis: int | tuple[int, ...] | None = None,
         vertical_axis: int | None = None,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
         """Execute end-to-end 3D horizontal+vertical OpenIFS ``927`` remapping via :func:`fullpos.remap_model_levels_3d`."""
         return _get_fn("._vertical.remap_927", "remap_model_levels_3d")(
@@ -1980,6 +1990,7 @@ class FullposDatasetAccessor:
             rotate_to_grid=rotate_to_grid,
             axis=axis,
             vertical_axis=vertical_axis,
+            constants=constants,
         )
 
     def interpolate_3d_points(
@@ -2102,6 +2113,7 @@ class FullposDatasetAccessor:
         variables: Sequence[str] | None = None,
         chunks: dict[str, int] | None = None,
         keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
         """Compute pressure-weighted column integrals via :func:`fullpos.column_integral`."""
         return _get_fn("._vertical.column_integral", "column_integral")(
@@ -2119,6 +2131,7 @@ class FullposDatasetAccessor:
             variables=variables,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=constants,
         )
 
     def diagnose_tcwv(
@@ -2135,6 +2148,7 @@ class FullposDatasetAccessor:
         vertical_dim: str | None = None,
         chunks: dict[str, int] | None = None,
         keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
         """Diagnose total column water vapor via :func:`fullpos.diagnose_tcwv`."""
         return _get_fn("._vertical.column_integral", "diagnose_tcwv")(
@@ -2150,6 +2164,7 @@ class FullposDatasetAccessor:
             vertical_dim=vertical_dim,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=constants,
         )
 
     def diagnose_ivt(
@@ -2168,6 +2183,7 @@ class FullposDatasetAccessor:
         vertical_dim: str | None = None,
         chunks: dict[str, int] | None = None,
         keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
         """Diagnose Integrated Vapor Transport from variables in this ``Dataset``."""
         return _get_fn("._vertical.column_integral", "diagnose_ivt")(
@@ -2185,6 +2201,7 @@ class FullposDatasetAccessor:
             vertical_dim=vertical_dim,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=constants,
         )
 
     def diagnose_column_energy(
@@ -2207,6 +2224,7 @@ class FullposDatasetAccessor:
         vertical_dim: str | None = None,
         chunks: dict[str, int] | None = None,
         keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
         """Diagnose column dry/moist static and kinetic energy via :func:`fullpos.diagnose_column_energy`."""
         return _get_fn("._vertical.column_integral", "diagnose_column_energy")(
@@ -2228,6 +2246,7 @@ class FullposDatasetAccessor:
             vertical_dim=vertical_dim,
             chunks=chunks,
             keep_attrs=keep_attrs,
+            constants=constants,
         )
 
     def ocean_vertical_interpolate(

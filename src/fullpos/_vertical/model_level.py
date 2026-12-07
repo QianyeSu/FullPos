@@ -7,6 +7,12 @@ import xarray as xr
 
 from ..metadata import append_history
 from .common import build_vertical_coords
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+    gravity_for_constants,
+)
 from .pressure import (
     _TargetPressureCache,
     _coefficients_from_source,
@@ -62,6 +68,7 @@ def interpolate_to_model_levels(
     orography_is_geopotential: bool = True,
     pdpblc: float = 0.0,
     keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
 ):
     """Interpolate hybrid fields to native FULLPOS model-level targets.
 
@@ -73,6 +80,8 @@ def interpolate_to_model_levels(
     the PP-chain interpolation. Dataset inputs may also request derived POS
     variables ``"z"``/``"gh"`` (via ``PPGEOP``) and ``"r"``/``"rh"`` (via ``GPRH``).
     """
+    tc = coerce_constants(constants)
+    g_val = gravity_for_constants(tc)
     request = prepare_model_level_request(
         values,
         variables=variables,
@@ -126,12 +135,14 @@ def interpolate_to_model_levels(
             source_orography,
             orography_is_geopotential=orography_is_geopotential,
             name="source_orography",
+            g_val=g_val,
         )
         oro2_da = _resolve_optional_orography(
             reference,
             target_orography,
             orography_is_geopotential=orography_is_geopotential,
             name="target_orography",
+            g_val=g_val,
         )
         if oro2_da is not None and oro1_da is None:
             raise ValueError("source_orography is required when target_orography is provided")
@@ -149,6 +160,7 @@ def interpolate_to_model_levels(
                 source_ps=request.surface_pressure,
                 oro1=oro1_da,
                 oro2=oro2_da,
+                constants=tc,
             )
             effective_request = ModelLevelRequest(
                 hybrid_dim=request.hybrid_dim,
@@ -186,6 +198,7 @@ def interpolate_to_model_levels(
                 source_orography=oro1_da,
                 target_orography=oro2_da,
                 pdpblc=float(pdpblc),
+                constants=tc,
             )
             for name in source_selected:
                 if name in apache_outputs:
@@ -200,6 +213,7 @@ def interpolate_to_model_levels(
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
                 pre_identity=is_identity,
+                constants=tc,
             )
             outputs["u"] = u_out
             outputs["v"] = v_out
@@ -255,6 +269,7 @@ def interpolate_to_model_levels(
                         height=(name == "gh"),
                         var_name=name,
                         keep_attrs=keep_attrs,
+                        constants=tc,
                     )
                 else:
                     if rh_interp_cache is None:
@@ -278,6 +293,7 @@ def interpolate_to_model_levels(
                             hybrid_dim=effective_request.hybrid_dim,
                             chunks=chunks,
                             keep_attrs=keep_attrs,
+                            constants=tc,
                         )
                         rh_interp_cache = _interpolate_data_array(
                             rh_ml,
@@ -287,6 +303,7 @@ def interpolate_to_model_levels(
                             keep_attrs=keep_attrs,
                             tp_cache=tp_cache,
                             pre_identity=is_identity,
+                            constants=tc,
                         )
                     base_path = str(rh_interp_cache.attrs.get("vertical_native_path", "PPINIT/PPFLEV/PPQ"))
                     outputs[name] = _finalize_derived_rh_output(
@@ -304,10 +321,14 @@ def interpolate_to_model_levels(
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
                 pre_identity=is_identity,
+                constants=tc,
             )
         out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
-            out.attrs = append_history(out.attrs, "fullpos vertical_interpolate target=model_level")
+            out.attrs = append_history(
+                out.attrs,
+                format_history_with_constants("fullpos vertical_interpolate target=model_level", tc),
+            )
         return out
     if lescale or source_orography is not None or target_orography is not None:
         raise ValueError(
@@ -319,6 +340,7 @@ def interpolate_to_model_levels(
         chunks=chunks,
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
+        constants=tc,
     )
 
 
@@ -333,6 +355,7 @@ def _interpolate_model_levels_apache(
     source_orography: xr.DataArray | None,
     target_orography: xr.DataArray | None,
     pdpblc: float,
+    constants=None,
 ) -> dict[str, xr.DataArray]:
     """Run coupled APACHE (PORO1 != PORO2, LESCALE) directly onto target hybrid levels."""
     _vertical_native = _get_vertical_native()
@@ -382,6 +405,7 @@ def _interpolate_model_levels_apache(
             enable_lescale=bool(lescale),
             pdpblc=float(pdpblc),
             use_ctstar=(oro1_flat is not None or oro2_flat is not None),
+            constants=constants,
         )
         pairs: list[tuple[str, np.ndarray]] = [("t", nt)]
         if has_uv and nu is not None and nv is not None:
@@ -407,6 +431,7 @@ def _interpolate_model_levels_apache(
                 nout,
                 keep_attrs=keep_attrs,
                 native_path="APACHE",
+                constants=constants,
             )
             out.attrs["vertical_lescale"] = "enabled" if lescale else "disabled"
             outputs[name] = out
@@ -537,6 +562,7 @@ def _interpolate_data_array(
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
     pre_identity: bool | None = None,
+    constants=None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native model-level PP kernel or CDCONF='M' identity copy."""
     hybrid_dim = request.hybrid_dim
@@ -554,6 +580,7 @@ def _interpolate_data_array(
             nout,
             keep_attrs=keep_attrs,
             native_path="CDCONF=M identity",
+            constants=constants,
         )
 
     _vertical_native = _get_vertical_native()
@@ -568,6 +595,8 @@ def _interpolate_data_array(
             keep_attrs=keep_attrs,
             kernel=kernel,
             tp_cache=tp_cache,
+            constants=constants if is_temp else None,
+            history_constants=constants,
         )
 
     kernel = _vertical_native.hybrid_pressure_ppt if is_temp else _vertical_native.hybrid_pressure_ppq
@@ -577,6 +606,8 @@ def _interpolate_data_array(
         chunks=chunks,
         keep_attrs=keep_attrs,
         kernel=kernel,
+        constants=constants if is_temp else None,
+        history_constants=constants,
     )
 
 
@@ -589,6 +620,7 @@ def _interpolate_wind_pair(
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
     pre_identity: bool | None = None,
+    constants=None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native model-level PPUV kernel or CDCONF='M' identity copy."""
     if u.dims != v.dims or u.shape != v.shape:
@@ -609,6 +641,7 @@ def _interpolate_wind_pair(
                 nout,
                 keep_attrs=keep_attrs,
                 native_path="CDCONF=M identity",
+                constants=constants,
             ),
             _wrap_model_level_output(
                 v,
@@ -617,6 +650,7 @@ def _interpolate_wind_pair(
                 nout,
                 keep_attrs=keep_attrs,
                 native_path="CDCONF=M identity",
+                constants=constants,
             ),
         )
 
@@ -675,8 +709,8 @@ def _interpolate_wind_pair(
             v_values[target] = v_unflat
     assert u_values is not None and v_values is not None
     return (
-        _wrap_model_level_output(u, u_values, out_dims, nout, keep_attrs=keep_attrs),
-        _wrap_model_level_output(v, v_values, out_dims, nout, keep_attrs=keep_attrs),
+        _wrap_model_level_output(u, u_values, out_dims, nout, keep_attrs=keep_attrs, constants=constants),
+        _wrap_model_level_output(v, v_values, out_dims, nout, keep_attrs=keep_attrs, constants=constants),
     )
 
 
@@ -688,6 +722,8 @@ def _apply_native_scalar_column_kernel(
     keep_attrs: bool,
     kernel,
     tp_cache: _TargetPressureCache | None = None,
+    constants=None,
+    history_constants=None,
 ) -> xr.DataArray:
     """Apply a native scalar column-pressure kernel when target_surface_pressure differs."""
     assert request.target_surface_pressure is not None
@@ -713,13 +749,23 @@ def _apply_native_scalar_column_kernel(
                 request, _surface_block(request.target_surface_pressure, selection)
             )
         )
-        native = kernel(
-            _flatten_hybrid_columns(block, hybrid_dim),
-            request.source_ak,
-            request.source_bk,
-            _flatten_surface_columns(ps_block),
-            target_pressures,
-        )
+        if constants is not None:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.source_ak,
+                request.source_bk,
+                _flatten_surface_columns(ps_block),
+                target_pressures,
+                constants=constants,
+            )
+        else:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.source_ak,
+                request.source_bk,
+                _flatten_surface_columns(ps_block),
+                target_pressures,
+            )
         unflat = _unflatten_output_columns(native, block, hybrid_dim, nout)
         if single_chunk:
             out_values = unflat
@@ -728,7 +774,14 @@ def _apply_native_scalar_column_kernel(
             target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=nout)
             out_values[target] = unflat
     assert out_values is not None
-    return _wrap_model_level_output(obj, out_values, out_dims, nout, keep_attrs=keep_attrs)
+    return _wrap_model_level_output(
+        obj,
+        out_values,
+        out_dims,
+        nout,
+        keep_attrs=keep_attrs,
+        constants=history_constants if history_constants is not None else constants,
+    )
 
 
 def _apply_native_scalar_kernel(
@@ -738,6 +791,8 @@ def _apply_native_scalar_kernel(
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     kernel,
+    constants=None,
+    history_constants=None,
 ) -> xr.DataArray:
     """Apply a native scalar model-level kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
@@ -750,14 +805,25 @@ def _apply_native_scalar_kernel(
     for selection in selections:
         block = obj.isel(selection) if selection else obj
         ps_block = _surface_block(request.surface_pressure, selection)
-        native = kernel(
-            _flatten_hybrid_columns(block, hybrid_dim),
-            request.source_ak,
-            request.source_bk,
-            _flatten_surface_columns(ps_block),
-            request.target_ak,
-            request.target_bk,
-        )
+        if constants is not None:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.source_ak,
+                request.source_bk,
+                _flatten_surface_columns(ps_block),
+                request.target_ak,
+                request.target_bk,
+                constants=constants,
+            )
+        else:
+            native = kernel(
+                _flatten_hybrid_columns(block, hybrid_dim),
+                request.source_ak,
+                request.source_bk,
+                _flatten_surface_columns(ps_block),
+                request.target_ak,
+                request.target_bk,
+            )
         unflat = _unflatten_output_columns(native, block, hybrid_dim, nout)
         if single_chunk:
             out_values = unflat
@@ -766,7 +832,14 @@ def _apply_native_scalar_kernel(
             target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=nout)
             out_values[target] = unflat
     assert out_values is not None
-    return _wrap_model_level_output(obj, out_values, out_dims, nout, keep_attrs=keep_attrs)
+    return _wrap_model_level_output(
+        obj,
+        out_values,
+        out_dims,
+        nout,
+        keep_attrs=keep_attrs,
+        constants=history_constants if history_constants is not None else constants,
+    )
 
 
 def _target_full_level_pressures(
@@ -790,6 +863,7 @@ def _wrap_model_level_output(
     *,
     keep_attrs: bool,
     native_path: str = "PPINIT/PPFLEV/PPQ-PPUV-PPT",
+    constants=None,
 ) -> xr.DataArray:
     """Attach Python-side metadata after native model-level interpolation."""
     coords = build_vertical_coords(
@@ -803,5 +877,8 @@ def _wrap_model_level_output(
     attrs["vertical_backend"] = "FULLPOS"
     attrs["vertical_native_path"] = native_path
     if keep_attrs:
-        attrs = append_history(attrs, "fullpos vertical_interpolate target=model_level")
+        attrs = append_history(
+            attrs,
+            format_history_with_constants("fullpos vertical_interpolate target=model_level", constants),
+        )
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

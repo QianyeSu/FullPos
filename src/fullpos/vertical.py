@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "SUPPORTED_VERTICAL_TARGETS": ("._vertical.common", "SUPPORTED_VERTICAL_TARGETS"),
+    "ThermodynamicConstants": ("._vertical.constants", "ThermodynamicConstants"),
     "apache_pressure_interpolate": ("._vertical.remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": ("._vertical.thermodynamics", "cap_saturation_humidity"),
     "column_integral": ("._vertical.column_integral", "column_integral"),
@@ -60,6 +61,9 @@ if TYPE_CHECKING:
     )
     from ._vertical.common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
+    )
+    from ._vertical.constants import (
+        ThermodynamicConstants as ThermodynamicConstants,
     )
     from ._vertical.conservative import (
         pressure_half_levels_from_centers as pressure_half_levels_from_centers,

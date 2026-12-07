@@ -10,7 +10,9 @@
 //! - Zero-copy output transfer (`Array2`/`Array3::from_shape_vec(...).into_pyarray(py)`).
 
 use fullpos_vertical::{
-    apache_remap_927_strided, fpps_terrain_ps_strided, ApacheConfig, ApacheTarget, ZeroAllocFloat,
+    apache_remap_927_strided, apache_remap_927_strided_with_constants, fpps_terrain_ps_strided,
+    fpps_terrain_ps_strided_with_constants, ApacheConfig, ApacheTarget, ThermodynamicConstants,
+    ZeroAllocFloat,
 };
 use numpy::ndarray::{Array1, Array2, Array3};
 use numpy::{
@@ -20,6 +22,7 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::constants::extract_constants;
 use crate::error_to_py;
 
 enum Buf1D<'py, T: Element> {
@@ -383,6 +386,7 @@ fn run_apache_927_typed<'py, T: Element + Copy + ZeroAllocFloat>(
     pts1_s: Option<&[f64]>,
     pts2_s: Option<&[f64]>,
     config: ApacheConfig,
+    tc_opt: Option<ThermodynamicConstants>,
 ) -> PyResult<Apache927PyReturn<'py>> {
     let (is_3d, n_outer, nlev, n_inner, t_b) = extract_2d_or_3d::<T>(py, t, "t", dtype_name)?;
     let expected = (is_3d, n_outer, nlev, n_inner);
@@ -427,11 +431,15 @@ fn run_apache_927_typed<'py, T: Element + Copy + ZeroAllocFloat>(
     let tr_slices: Vec<&[T]> = tr_bufs.iter().map(Buf2Or3D::as_slice).collect();
 
     let res = py
-        .detach(|| {
-            apache_remap_927_strided(
+        .detach(|| match tc_opt.as_ref() {
+            Some(tc) => apache_remap_927_strided_with_constants(
+                n_outer, nlev, n_inner, nout, t_s, u_s, v_s, q_s, &tr_slices, ak_s, bk_s, ps_s,
+                target, tps_s, oro1_s, oro2_s, pts1_s, pts2_s, config, tc,
+            ),
+            None => apache_remap_927_strided(
                 n_outer, nlev, n_inner, nout, t_s, u_s, v_s, q_s, &tr_slices, ak_s, bk_s, ps_s,
                 target, tps_s, oro1_s, oro2_s, pts1_s, pts2_s, config,
-            )
+            ),
         })
         .map_err(error_to_py)?;
 
@@ -478,7 +486,8 @@ fn run_apache_927_typed<'py, T: Element + Copy + ZeroAllocFloat>(
     pts2=None,
     enable_lescale=true,
     pdpblc=0.0,
-    use_ctstar=None
+    use_ctstar=None,
+    constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn apache_remap_927<'py>(
@@ -503,12 +512,14 @@ fn apache_remap_927<'py>(
     enable_lescale: bool,
     pdpblc: f64,
     use_ctstar: Option<bool>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Apache927PyReturn<'py>> {
     if u.is_some() != v.is_some() {
         return Err(PyValueError::new_err(
             "u and v must either both be provided or both be None",
         ));
     }
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let (_, _, _, ps_b) = extract_1d_or_2d::<f64>(py, ps, "ps", "float64")?;
@@ -634,6 +645,7 @@ fn apache_remap_927<'py>(
             pts1_s,
             pts2_s,
             config,
+            tc_opt,
         )
     } else {
         run_apache_927_typed::<f64>(
@@ -655,13 +667,14 @@ fn apache_remap_927<'py>(
             pts1_s,
             pts2_s,
             config,
+            tc_opt,
         )
     }
 }
 
 /// Compute target surface pressure (`PEPS2`) via OpenIFS CY49R1 `GPHPRE` + `GPGEO` + `CTSTAR` + `FPPS`.
 #[pyfunction]
-#[pyo3(signature = (t, ak, bk, ps, source_orography, target_orography, q=None))]
+#[pyo3(signature = (t, ak, bk, ps, source_orography, target_orography, q=None, *, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn fpps_terrain_ps<'py>(
     py: Python<'py>,
@@ -672,7 +685,9 @@ fn fpps_terrain_ps<'py>(
     source_orography: &Bound<'py, PyAny>,
     target_orography: &Bound<'py, PyAny>,
     q: Option<&Bound<'py, PyAny>>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let (ps_2d, ps_d0, ps_d1, ps_b) = extract_1d_or_2d::<f64>(py, ps, "ps", "float64")?;
@@ -700,10 +715,13 @@ fn fpps_terrain_ps<'py>(
         };
         let t_s = t_b.as_slice();
         let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
-        py.detach(|| {
-            fpps_terrain_ps_strided(
+        py.detach(|| match tc_opt.as_ref() {
+            Some(tc) => fpps_terrain_ps_strided_with_constants(
+                t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc,
+            ),
+            None => fpps_terrain_ps_strided(
                 t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s,
-            )
+            ),
         })
         .map_err(error_to_py)?
     } else {
@@ -718,10 +736,13 @@ fn fpps_terrain_ps<'py>(
         };
         let t_s = t_b.as_slice();
         let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
-        py.detach(|| {
-            fpps_terrain_ps_strided(
+        py.detach(|| match tc_opt.as_ref() {
+            Some(tc) => fpps_terrain_ps_strided_with_constants(
+                t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc,
+            ),
+            None => fpps_terrain_ps_strided(
                 t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s,
-            )
+            ),
         })
         .map_err(error_to_py)?
     };
