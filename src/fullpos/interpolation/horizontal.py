@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -11,6 +11,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._types import GridLike
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     CubedSphereGrid,
@@ -81,46 +82,123 @@ if TYPE_CHECKING:
     import xarray as xr
 
 
+@overload
 def horizontal_interpolate(
-    values,
+    values: xr.DataArray,
     *,
-    source_grid: str
-    | GaussianGrid
-    | RegularLatLonGrid
-    | HealpixGrid
-    | UnstructuredGrid
-    | CurvilinearGrid
-    | None = None,
-    source_pl=None,
-    source_lats=None,
-    source_lons=None,
-    target_lats=None,
-    target_lons=None,
-    target_grid: str
-    | GaussianGrid
-    | RegularLatLonGrid
-    | ProjectedGrid
-    | HealpixGrid
-    | UnstructuredGrid
-    | CurvilinearGrid
-    | None = None,
+    source_grid: GridLike | None = None,
+    source_pl: Any = None,
+    source_lats: Any = None,
+    source_lons: Any = None,
+    target_lats: Any = None,
+    target_lons: Any = None,
+    target_grid: GridLike | None = None,
     method: str = "bilinear",
     shape_preserving: bool = False,
     polar_mode: str = "legacy",
     axis: int | tuple[int, int] | None = None,
-    missing_value=None,
-    source_mask=None,
-    target_mask=None,
+    missing_value: Any = None,
+    source_mask: Any = None,
+    target_mask: Any = None,
     average_radius: int = 1,
     fallback_radius: int = 0,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Any = None,
     skip_non_horizontal: bool = True,
-    **method_kwargs,
-) -> np.ndarray:
+    **method_kwargs: Any,
+) -> xr.DataArray: ...
+
+
+@overload
+def horizontal_interpolate(
+    values: xr.Dataset,
+    *,
+    source_grid: GridLike | None = None,
+    source_pl: Any = None,
+    source_lats: Any = None,
+    source_lons: Any = None,
+    target_lats: Any = None,
+    target_lons: Any = None,
+    target_grid: GridLike | None = None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    polar_mode: str = "legacy",
+    axis: int | tuple[int, int] | None = None,
+    missing_value: Any = None,
+    source_mask: Any = None,
+    target_mask: Any = None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> xr.Dataset: ...
+
+
+@overload
+def horizontal_interpolate(
+    values: np.ndarray,
+    *,
+    source_grid: GridLike | None = None,
+    source_pl: Any = None,
+    source_lats: Any = None,
+    source_lons: Any = None,
+    target_lats: Any = None,
+    target_lons: Any = None,
+    target_grid: GridLike | None = None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    polar_mode: str = "legacy",
+    axis: int | tuple[int, int] | None = None,
+    missing_value: Any = None,
+    source_mask: Any = None,
+    target_mask: Any = None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> np.ndarray: ...
+
+
+def horizontal_interpolate(
+    values: Any,
+    *,
+    source_grid: GridLike | None = None,
+    source_pl: Any = None,
+    source_lats: Any = None,
+    source_lons: Any = None,
+    target_lats: Any = None,
+    target_lons: Any = None,
+    target_grid: GridLike | None = None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    polar_mode: str = "legacy",
+    axis: int | tuple[int, int] | None = None,
+    missing_value: Any = None,
+    source_mask: Any = None,
+    target_mask: Any = None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: Any,
+) -> xr.DataArray | xr.Dataset | np.ndarray:
     """Interpolate horizontal fields with the native Pure-Rust OpenIFS CY49R1 / MIR path.
 
     Supports all OpenIFS/FULLPOS horizontal routines (``FPINT4``, ``FPINT12``,
@@ -177,7 +255,8 @@ def horizontal_interpolate(
         is_unstructured_grid(source_grid) or is_curvilinear_grid(source_grid)
     ):
         if norm_method_early in {"linear", "bilinear"} and (
-            is_curvilinear_grid(source_grid) or source_grid.has_connectivity
+            is_curvilinear_grid(source_grid)
+            or (isinstance(source_grid, UnstructuredGrid) and source_grid.has_connectivity)
         ):
             if target_mask is not None:
                 raise ValueError(
@@ -350,7 +429,19 @@ def horizontal_interpolate(
     )
 
 
-def nearest_interpolate(values, **kwargs) -> np.ndarray:
+@overload
+def nearest_interpolate(values: xr.DataArray, **kwargs: Any) -> xr.DataArray: ...
+
+
+@overload
+def nearest_interpolate(values: xr.Dataset, **kwargs: Any) -> xr.Dataset: ...
+
+
+@overload
+def nearest_interpolate(values: np.ndarray, **kwargs: Any) -> np.ndarray: ...
+
+
+def nearest_interpolate(values: Any, **kwargs: Any) -> xr.DataArray | xr.Dataset | np.ndarray:
     """Interpolate using nearest-neighbour selection.
 
     See ``horizontal_interpolate`` for packed reduced Gaussian metadata and
@@ -359,7 +450,19 @@ def nearest_interpolate(values, **kwargs) -> np.ndarray:
     return horizontal_interpolate(values, method="nearest", **kwargs)
 
 
-def bilinear_interpolate(values, **kwargs) -> np.ndarray:
+@overload
+def bilinear_interpolate(values: xr.DataArray, **kwargs: Any) -> xr.DataArray: ...
+
+
+@overload
+def bilinear_interpolate(values: xr.Dataset, **kwargs: Any) -> xr.Dataset: ...
+
+
+@overload
+def bilinear_interpolate(values: np.ndarray, **kwargs: Any) -> np.ndarray: ...
+
+
+def bilinear_interpolate(values: Any, **kwargs: Any) -> xr.DataArray | xr.Dataset | np.ndarray:
     """Interpolate using 4-point bilinear weights.
 
     See ``horizontal_interpolate`` for packed reduced Gaussian metadata
@@ -368,7 +471,19 @@ def bilinear_interpolate(values, **kwargs) -> np.ndarray:
     return horizontal_interpolate(values, method="bilinear", **kwargs)
 
 
-def quadratic12_interpolate(values, **kwargs) -> np.ndarray:
+@overload
+def quadratic12_interpolate(values: xr.DataArray, **kwargs: Any) -> xr.DataArray: ...
+
+
+@overload
+def quadratic12_interpolate(values: xr.Dataset, **kwargs: Any) -> xr.Dataset: ...
+
+
+@overload
+def quadratic12_interpolate(values: np.ndarray, **kwargs: Any) -> np.ndarray: ...
+
+
+def quadratic12_interpolate(values: Any, **kwargs: Any) -> xr.DataArray | xr.Dataset | np.ndarray:
     """Interpolate using a 12-point high-order regular-grid stencil.
 
     See ``horizontal_interpolate`` for packed reduced Gaussian metadata
@@ -377,7 +492,19 @@ def quadratic12_interpolate(values, **kwargs) -> np.ndarray:
     return horizontal_interpolate(values, method="quadratic12", **kwargs)
 
 
-def average_interpolate(values, **kwargs) -> np.ndarray:
+@overload
+def average_interpolate(values: xr.DataArray, **kwargs: Any) -> xr.DataArray: ...
+
+
+@overload
+def average_interpolate(values: xr.Dataset, **kwargs: Any) -> xr.Dataset: ...
+
+
+@overload
+def average_interpolate(values: np.ndarray, **kwargs: Any) -> np.ndarray: ...
+
+
+def average_interpolate(values: Any, **kwargs: Any) -> xr.DataArray | xr.Dataset | np.ndarray:
     """Interpolate using an average over a square source-grid halo.
 
     See ``horizontal_interpolate`` for packed reduced Gaussian metadata and
@@ -513,6 +640,7 @@ def _prepare_source_for_prepared_kernels(
         src_lats_rad = np.ascontiguousarray(np.deg2rad(lats_deg), dtype=np.float64)
         return False, False, False, src_lats_rad, 0.0, nloen_i32, int(nloen_i32.sum())
 
+    assert src_lats is not None and src_lons is not None
     flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nlat_n, nlon_n = (
         _prepare_regular_source_meta(src_lats, src_lons)
     )
@@ -571,7 +699,7 @@ def _horizontal_interpolate_numpy(
     out_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     if not moved.flags.c_contiguous:
         moved = np.ascontiguousarray(moved, dtype=out_dtype)
-    flat = moved.reshape((-1, int(np.prod(source_shape))))
+    flat: np.ndarray = moved.reshape((-1, int(np.prod(source_shape))))
     if flat.shape[0] == 0:
         empty = np.empty(leading_shape + tgt_shape, dtype=out_dtype)
         if original_axes is None:
@@ -636,6 +764,8 @@ def _horizontal_interpolate_numpy(
             if tgt_mask_arr is None
             else np.ascontiguousarray(tgt_mask_arr.reshape(-1), dtype=bool)
         )
+        fields_c: np.ndarray
+        mask_c: np.ndarray | None
         if nloen is None and (flip_lat or flip_lon or drop_seam):
             reg = _apply_regular_orient(
                 flat.reshape((flat.shape[0],) + source_shape), flip_lat, flip_lon, drop_seam
@@ -854,7 +984,7 @@ def _horizontal_interpolate_data_array(
     *,
     resolved_target: dict,
     method: str,
-    source_grid: str | GaussianGrid | RegularLatLonGrid | None,
+    source_grid: GridLike | None,
     source_pl,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
@@ -877,7 +1007,7 @@ def _horizontal_interpolate_data_array(
             source_pl=source_pl,
         )
     )
-    leading_dims = [dim for dim in obj.dims if dim not in source["dims"]]
+    leading_dims = [str(dim) for dim in obj.dims if dim not in source["dims"]]
     target_transpose_dims = (*leading_dims, *source["dims"])
     transposed = obj if obj.dims == target_transpose_dims else obj.transpose(*target_transpose_dims)
     src_lats = source["lats"]
@@ -1079,7 +1209,7 @@ def _horizontal_interpolate_data_array(
         chunk_sizes = leading_chunks or tuple(transposed.sizes[dim] for dim in leading_dims)
         slices = list(_iter_leading_slices(leading_shape, chunk_sizes))
         single_chunk = len(slices) == 1
-        out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+        out_buf: np.ndarray | None = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
         packed_size = int(nloen.sum()) if nloen is not None else 0
         n_hdims = len(source["dims"])
         trailing_slices = (slice(None),) * n_hdims
@@ -1283,11 +1413,12 @@ def _horizontal_interpolate_data_array(
                 )
             reshaped = block_out.reshape(block.shape[:-n_hdims] + tgt_shape)
             if single_chunk:
-                out_values = reshaped
+                out_buf = reshaped
             else:
-                assert out_values is not None
-                out_values[leading_slice + tgt_slices] = reshaped
-        assert out_values is not None
+                assert out_buf is not None
+                out_buf[leading_slice + tgt_slices] = reshaped
+        assert out_buf is not None
+        out_values = out_buf
 
     target_dims, coords = _target_dims_and_coords(
         obj,
@@ -1313,7 +1444,7 @@ def _horizontal_interpolate_dataset(
     resolved_target: dict,
     validated_sources: dict[str, dict | None],
     method: str,
-    source_grid: str | GaussianGrid | RegularLatLonGrid | None,
+    source_grid: GridLike | None,
     source_pl,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
@@ -1336,7 +1467,7 @@ def _horizontal_interpolate_dataset(
         if name not in selected_set:
             out[name] = data_array
             continue
-        pre_source = validated_sources.get(name)
+        pre_source = validated_sources.get(str(name))
         if pre_source is None:
             if is_grid_mapping_coord(name, data_array, referenced_names=ds_refs):
                 continue
@@ -1367,7 +1498,7 @@ def _resolve_target(
     *,
     target_lats,
     target_lons,
-    target_grid: str | GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
+    target_grid: GridLike | None,
 ) -> dict:
     if target_grid is None:
         if target_lats is None or target_lons is None:
@@ -1434,6 +1565,8 @@ def _resolve_target(
             "grid": grid,
             "rad_cache": {},
         }
+    if not isinstance(grid, GaussianGrid):
+        raise ValueError(f"unsupported target grid for regular horizontal interpolation: {grid!r}")
     if grid.is_reduced:
         assert grid.pl is not None
         target_lats_1d = _packed_latitudes_ro(grid)
@@ -1580,7 +1713,9 @@ def _prepare_xarray_source_mask(
         allowed_dims = tuple(leading_dims) + tuple(source["dims"])
         extra = set(source_mask.dims) - set(allowed_dims)
         if extra:
-            raise ValueError(f"source_mask contains unsupported dimensions: {sorted(extra)}")
+            raise ValueError(
+                f"source_mask contains unsupported dimensions: {sorted(str(d) for d in extra)}"
+            )
         return source_mask.transpose(*[dim for dim in allowed_dims if dim in source_mask.dims])
     mask = np.asarray(source_mask, dtype=bool)
     source_shape = tuple(transposed.sizes[dim] for dim in source["dims"])
@@ -1705,7 +1840,7 @@ def _validate_horizontal_request(
     method: str,
     shape_preserving: bool,
     polar_mode: str = "legacy",
-    axis: int | tuple[int, int],
+    axis: int | tuple[int, int] | None,
     chunks: dict[str, int] | None,
     variables,
     skip_non_horizontal: bool,
@@ -1761,6 +1896,8 @@ def _validate_horizontal_request(
             if isinstance(source_grid, (GaussianGrid, RegularLatLonGrid))
             else parse_grid(source_grid)
         )
+        if not isinstance(parsed, (GaussianGrid, RegularLatLonGrid)):
+            raise ValueError(f"unsupported source grid for NumPy regular horizontal interpolation: {parsed!r}")
         expected = (parsed.nlat, parsed.work_nlon)
         axes = _normalize_axis(axis, arr.ndim, 2)
         if tuple(arr.shape[a] for a in axes) != expected:
@@ -1778,19 +1915,19 @@ def _validate_horizontal_request(
 def _validate_data_array_request(
     obj: xr.DataArray,
     *,
-    source_grid: str | GaussianGrid | None,
+    source_grid: GridLike | None,
     source_pl,
     chunks: dict[str, int] | None,
 ) -> dict:
     source = _resolve_xarray_source(obj, source_grid=source_grid, source_pl=source_pl)
-    _resolve_named_chunks(obj, [dim for dim in obj.dims if dim not in source["dims"]], chunks)
+    _resolve_named_chunks(obj, [str(dim) for dim in obj.dims if dim not in source["dims"]], chunks)
     return source
 
 
 def _validate_dataset_request(
     obj: xr.Dataset,
     *,
-    source_grid: str | GaussianGrid | None,
+    source_grid: GridLike | None,
     source_pl,
     chunks: dict[str, int] | None,
     variables,
@@ -1802,20 +1939,21 @@ def _validate_dataset_request(
         raise KeyError(f"variables not found in dataset: {missing}")
     resolved: dict[str, dict | None] = {}
     for name in selected:
-        data_array = obj[name]
+        name_key = str(name)
+        data_array = obj[name_key]
         try:
             source = _resolve_xarray_source(
                 data_array, source_grid=source_grid, source_pl=source_pl
             )
         except ValueError:
             if variables is None and skip_non_horizontal:
-                resolved[name] = None
+                resolved[name_key] = None
                 continue
             raise ValueError(f"variable {name!r} does not have supported horizontal dimensions")
         _resolve_named_chunks(
-            data_array, [dim for dim in data_array.dims if dim not in source["dims"]], chunks
+            data_array, [str(dim) for dim in data_array.dims if dim not in source["dims"]], chunks
         )
-        resolved[name] = source
+        resolved[name_key] = source
     return resolved
 
 
@@ -1866,7 +2004,7 @@ def _target_dims_and_coords(
     obj: xr.DataArray,
     leading_dims: list[str],
     resolved_target: dict,
-    target_grid: GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
+    target_grid: GridLike | None,
 ) -> tuple[tuple[str, ...], dict]:
     coords = _leading_coords(obj, leading_dims)
     if target_grid is not None:
@@ -1903,6 +2041,8 @@ def _target_dims_and_coords(
             coords["latitude"] = target_grid.lat_values()
             coords["longitude"] = target_grid.lon_values()
             return dims, coords
+        if not isinstance(target_grid, GaussianGrid):
+            raise ValueError(f"unsupported target grid for horizontal interpolation: {target_grid!r}")
         if target_grid.is_reduced:
             dims = tuple(leading_dims) + ("values",)
             coords["values"] = np.arange(target_grid.size)
@@ -1935,7 +2075,7 @@ def _output_attrs(
     attrs,
     *,
     source_grid,
-    target_grid: GaussianGrid | RegularLatLonGrid | ProjectedGrid | None,
+    target_grid: GridLike | None,
     method: str,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
@@ -1944,6 +2084,7 @@ def _output_attrs(
     if target_grid is None:
         return clear_grid_grib_attrs(out)
     out = update_target_grid_attrs(out, target_grid)
+    target_label: str | GridLike
     if isinstance(target_grid, (UnstructuredGrid, CurvilinearGrid)):
         target_label = target_grid.canonical_name
     elif isinstance(target_grid, (ProjectedGrid, CubedSphereGrid)):
@@ -1975,6 +2116,8 @@ def _resolve_numpy_source_geometry(
             if isinstance(source_grid, (GaussianGrid, RegularLatLonGrid))
             else parse_grid(source_grid)
         )
+        if not isinstance(parsed, (GaussianGrid, RegularLatLonGrid)):
+            raise ValueError(f"unsupported source grid for NumPy regular horizontal interpolation: {parsed!r}")
         return (parsed.nlat, parsed.work_nlon), grid_latitudes(parsed), grid_longitudes(parsed)
     raise ValueError(
         "NumPy inputs require source_pl or explicit source_grid; "
@@ -1985,7 +2128,7 @@ def _resolve_numpy_source_geometry(
 def _resolve_xarray_source(
     obj: xr.DataArray,
     *,
-    source_grid: str | GaussianGrid | RegularLatLonGrid | None,
+    source_grid: GridLike | None,
     source_pl,
 ) -> dict:
     pl = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=obj.attrs)
@@ -2037,7 +2180,7 @@ def _resolve_xarray_source(
 def _find_xarray_source_dims(
     obj: xr.DataArray,
     *,
-    source_grid: str | GaussianGrid | RegularLatLonGrid | None,
+    source_grid: GridLike | None,
     source_pl,
     resolved_pl: np.ndarray | None = None,
 ) -> tuple[str, ...]:
@@ -2050,7 +2193,7 @@ def _find_xarray_source_dims(
         packed_size = int(pl.sum())
         if "values" in obj.dims and obj.sizes["values"] == packed_size:
             return ("values",)
-        matches = [dim for dim in obj.dims if obj.sizes[dim] == packed_size]
+        matches = [str(dim) for dim in obj.dims if obj.sizes[dim] == packed_size]
         if len(matches) == 1:
             return (matches[0],)
         raise ValueError(
@@ -2065,7 +2208,7 @@ def _find_xarray_source_dims(
 def _resolve_source_pl(
     *,
     source_pl,
-    source_grid: str | GaussianGrid | RegularLatLonGrid | None,
+    source_grid: GridLike | None,
     attrs,
 ) -> np.ndarray | None:
     if source_pl is not None:
@@ -2076,7 +2219,7 @@ def _resolve_source_pl(
             if isinstance(source_grid, (GaussianGrid, RegularLatLonGrid))
             else parse_grid(source_grid)
         )
-        if grid.pl is not None:
+        if isinstance(grid, GaussianGrid) and grid.pl is not None:
             return _native_pl_i32(grid)
         if not isinstance(grid, RegularLatLonGrid) and attrs:
             for key in ("GRIB_pl", "pl"):

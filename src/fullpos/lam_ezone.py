@@ -17,7 +17,7 @@ transforms (:class:`fullpos.spectral.LamSpectralTransform`):
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -221,6 +221,32 @@ def _extend_1d_coord_values(coord_vals: np.ndarray, n_ext: int) -> np.ndarray | 
     return np.concatenate([coord_vals.astype(out_dtype, copy=False), tail])
 
 
+@overload
+def lam_extend_ezone(
+    values: xr.DataArray,
+    *,
+    e_width: int | tuple[int, int] | None = None,
+    target_shape: tuple[int, int] | None = None,
+    method: str = "boyd",
+    boyd_scale: float | None = None,
+    fft_friendly: bool | None = None,
+    dims: tuple[str, str] | None = None,
+) -> xr.DataArray: ...
+
+
+@overload
+def lam_extend_ezone(
+    values: np.ndarray[Any, Any],
+    *,
+    e_width: int | tuple[int, int] | None = None,
+    target_shape: tuple[int, int] | None = None,
+    method: str = "boyd",
+    boyd_scale: float | None = None,
+    fft_friendly: bool | None = None,
+    dims: tuple[str, str] | None = None,
+) -> np.ndarray[Any, Any]: ...
+
+
 def lam_extend_ezone(
     values: np.ndarray | xr.DataArray,
     *,
@@ -322,7 +348,7 @@ def lam_extend_ezone(
                 if ext_vals is not None:
                     new_coords[x_dim] = (x_dim, ext_vals, dict(coord.attrs))
             elif y_dim not in c_dims and x_dim not in c_dims:
-                new_coords[cname] = coord
+                new_coords[str(cname)] = coord
 
         attrs = dict(da.attrs)
         attrs["fullpos_ezone_method"] = canon_method
@@ -375,6 +401,28 @@ def lam_extend_ezone(
         boyd_scale=scale_arg,
         fft_friendly=False,
     )
+
+
+@overload
+def lam_crop_ci_domain(
+    values: xr.DataArray,
+    ci_shape: tuple[int, int] | None = None,
+    *,
+    e_width: int | tuple[int, int] | None = None,
+    offset: tuple[int, int] | None = None,
+    dims: tuple[str, str] | None = None,
+) -> xr.DataArray: ...
+
+
+@overload
+def lam_crop_ci_domain(
+    values: np.ndarray[Any, Any],
+    ci_shape: tuple[int, int] | None = None,
+    *,
+    e_width: int | tuple[int, int] | None = None,
+    offset: tuple[int, int] | None = None,
+    dims: tuple[str, str] | None = None,
+) -> np.ndarray[Any, Any]: ...
 
 
 def lam_crop_ci_domain(
@@ -466,9 +514,9 @@ def lam_crop_ci_domain(
             c_dims = tuple(coord.dims)
             if y_dim in c_dims or x_dim in c_dims:
                 idx = {d: sel_slices[d] for d in c_dims if d in sel_slices}
-                new_coords[cname] = coord.isel(idx)
+                new_coords[str(cname)] = coord.isel(idx)
             else:
-                new_coords[cname] = coord
+                new_coords[str(cname)] = coord
 
         attrs = {k: v for k, v in da.attrs.items() if k not in _EZONE_ATTR_KEYS}
         attrs = append_history(

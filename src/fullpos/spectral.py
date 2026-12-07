@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -640,7 +641,10 @@ def _to_native_global(values: np.ndarray, grid: GaussianGrid) -> np.ndarray:
 def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
     if isinstance(grid, GaussianGrid):
         return grid
-    return parse_grid(grid)
+    parsed = parse_grid(grid)
+    if not isinstance(parsed, GaussianGrid):
+        raise ValueError(f"spectral transforms require a Gaussian grid, got {parsed!r}")
+    return parsed
 
 
 def _default_fit_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
@@ -742,8 +746,14 @@ def _move_horizontal_with_inverse(
     axis: int | tuple[int, ...],
 ) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
     horizontal_ndim = len(expected_shape)
+    axes: tuple[int, ...]
     if horizontal_ndim == 1:
-        axes = (int(axis),)
+        if isinstance(axis, tuple):
+            if len(axis) != 1:
+                raise ValueError("1D horizontal input requires a single axis")
+            axes = (int(axis[0]),)
+        else:
+            axes = (int(axis),)
     else:
         if not isinstance(axis, tuple):
             if int(axis) != -1:
@@ -811,7 +821,7 @@ def _prepare_wind_pair(
         v_moved = np.ascontiguousarray(v_moved, dtype=work_dtype)
     u_flat = u_moved.reshape((-1, grid.size))
     v_flat = v_moved.reshape((-1, grid.size))
-    if u_flat.shape[0] == 0:
+    if u_moved.size == 0:
         raise ValueError("cannot process an empty wind batch")
     _validate_batch(u_flat, grid, missing_policy=missing_policy)
     _validate_batch(v_flat, grid, missing_policy=missing_policy)
@@ -1512,7 +1522,7 @@ def lam_geometry_info(
     dy: float,
     nmsmax: int,
     nsmax: int,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """Return LAM elliptic spectral geometry metadata (``exwn``, ``eywn``, ``nspec2``, wavenumbers)."""
     backend = _import_helmholtz_backend()
     return dict(backend.lam_geometry_info(int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)))
@@ -2452,8 +2462,31 @@ _LAZY_FILTER_EXPORTS = {
     "schmidt_spectral_synthesis": (".schmidt", "schmidt_spectral_synthesis"),
 }
 
+if TYPE_CHECKING:
+    from .filters.profiles import (
+        cesaro_filter_profile as cesaro_filter_profile,
+    )
+    from .filters.spectral import (
+        bandpass_spectral_filter as bandpass_spectral_filter,
+        cesaro_summation_filter as cesaro_summation_filter,
+    )
+    from .lam_ezone import (
+        lam_crop_ci_domain as lam_crop_ci_domain,
+        lam_extend_ezone as lam_extend_ezone,
+        lam_next_fft_size as lam_next_fft_size,
+    )
+    from .schmidt import (
+        schmidt_coordinates as schmidt_coordinates,
+        schmidt_map_factor as schmidt_map_factor,
+        schmidt_rotate_winds as schmidt_rotate_winds,
+        schmidt_spectral_fit as schmidt_spectral_fit,
+        schmidt_spectral_regrid as schmidt_spectral_regrid,
+        schmidt_spectral_regrid_vector as schmidt_spectral_regrid_vector,
+        schmidt_spectral_synthesis as schmidt_spectral_synthesis,
+    )
 
-def __getattr__(name: str):
+
+def __getattr__(name: str) -> Any:
     target = _LAZY_FILTER_EXPORTS.get(name)
     if target is not None:
         from importlib import import_module

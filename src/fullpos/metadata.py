@@ -24,7 +24,7 @@ from .grids import (
 )
 
 
-def infer_source_grid(obj) -> str | GaussianGrid:
+def infer_source_grid(obj) -> str | GaussianGrid | HealpixGrid | RegularLatLonGrid:
     """Infer the source grid from xarray metadata or dimensions."""
     if is_dataarray(obj):
         try:
@@ -33,7 +33,10 @@ def infer_source_grid(obj) -> str | GaussianGrid:
             if has_grid_metadata(obj.attrs):
                 raise
             try:
-                return infer_grid_name_from_shape(obj.sizes, obj.dims)
+                return infer_grid_name_from_shape(
+                    {str(k): int(v) for k, v in obj.sizes.items()},
+                    tuple(str(d) for d in obj.dims),
+                )
             except ValueError:
                 raise exc
     if is_dataset(obj):
@@ -299,9 +302,11 @@ def update_cropped_grid_attrs(
         nlat = int(pl_arr.size)
         npts = int(pl_arr.sum())
         out["GRIB_gridType"] = "reduced_gg"
-        n_val = int(grid.n) if isinstance(grid, GaussianGrid) else _int_attr(attrs, "GRIB_N", "N")
-        if n_val is not None and n_val > 0:
-            out["GRIB_N"] = n_val
+        rgg_n: int | None = (
+            int(grid.n) if isinstance(grid, GaussianGrid) else _int_attr(attrs, "GRIB_N", "N")
+        )
+        if rgg_n is not None and rgg_n > 0:
+            out["GRIB_N"] = rgg_n
         out["GRIB_pl"] = pl_arr
         out["GRIB_PLPresent"] = 1
         out["GRIB_Nj"] = nlat
@@ -321,34 +326,34 @@ def update_cropped_grid_attrs(
         if lats is not None and lons is not None and (
             not isinstance(grid, ProjectedGrid) or grid.projection != "rotated_latlon"
         ):
-            lat_arr = np.asarray(lats, dtype=np.float64)
-            lon_arr = np.asarray(lons, dtype=np.float64)
-            ny, nx = lat_arr.shape
+            lat_2d: np.ndarray = np.asarray(lats, dtype=np.float64)
+            lon_2d: np.ndarray = np.asarray(lons, dtype=np.float64)
+            ny, nx = int(lat_2d.shape[0]), int(lat_2d.shape[1])
             out["GRIB_Ni"] = nx
             out["GRIB_Nx"] = nx
             out["GRIB_Nj"] = ny
             out["GRIB_Ny"] = ny
             out["GRIB_numberOfPoints"] = ny * nx
-            out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_arr[0, 0])
-            out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0, 0]))
-            out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_arr[-1, -1])
-            out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1, -1]))
+            out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_2d[0, 0])
+            out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_2d[0, 0]))
+            out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_2d[-1, -1])
+            out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_2d[-1, -1]))
         return out
 
     if grid_kind == "curvilinear":
         assert lats is not None and lons is not None
-        lat_arr = np.asarray(lats, dtype=np.float64)
-        lon_arr = np.asarray(lons, dtype=np.float64)
-        ny, nx = lat_arr.shape
+        lat_curv: np.ndarray = np.asarray(lats, dtype=np.float64)
+        lon_curv: np.ndarray = np.asarray(lons, dtype=np.float64)
+        ny, nx = int(lat_curv.shape[0]), int(lat_curv.shape[1])
         out["GRIB_Ni"] = nx
         out["GRIB_Nx"] = nx
         out["GRIB_Nj"] = ny
         out["GRIB_Ny"] = ny
         out["GRIB_numberOfPoints"] = ny * nx
-        out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_arr[0, 0])
-        out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0, 0]))
-        out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_arr[-1, -1])
-        out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1, -1]))
+        out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_curv[0, 0])
+        out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_curv[0, 0]))
+        out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_curv[-1, -1])
+        out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_curv[-1, -1]))
         out["fullpos_grid_kind"] = "curvilinear"
         return out
 

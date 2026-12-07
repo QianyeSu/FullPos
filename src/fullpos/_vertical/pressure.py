@@ -45,7 +45,7 @@ class _TargetPressureCache:
         return arr
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PressureRequest:
     """Validated hybrid-to-pressure request prepared for a native backend."""
 
@@ -116,7 +116,7 @@ def interpolate_to_pressure(
             diagnose_geopotential,
         )
 
-        selected = request.variables or tuple(values.data_vars)
+        selected = request.variables or tuple(str(k) for k in values.data_vars)
         derived = _derived_var_names(
             values,
             selected,
@@ -408,7 +408,7 @@ def _interpolate_pressure_coupled(
     work_dtype = _detect_apache_work_dtype(obj, out_names)
 
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in t.dims)
+    out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in t.dims)
     out_shape = tuple(
         request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims
     )
@@ -650,7 +650,7 @@ def _interpolate_wind_pair(
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in u.dims)
+    out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in u.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     effective_chunks = _auto_chunks_for_pressure(
         u,
@@ -701,7 +701,7 @@ def _apply_native_scalar_kernel(
 ) -> xr.DataArray:
     """Apply one native scalar pressure kernel over leading-dimension blocks."""
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("pressure" if dim == hybrid_dim else dim for dim in obj.dims)
+    out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     effective_chunks = _auto_chunks_for_pressure(
         obj,
@@ -753,12 +753,13 @@ def _auto_chunks_for_pressure(
     auto: dict[str, int] = {}
     remaining_inner = 1
     for dim in reversed(leading_dims):
+        dim_str = str(dim)
         size = obj.sizes[dim]
         if size * remaining_inner <= _PRESSURE_AUTO_CHUNK_TARGET_COLS:
             remaining_inner *= size
         else:
-            auto[dim] = max(1, _PRESSURE_AUTO_CHUNK_TARGET_COLS // remaining_inner)
-            remaining_inner *= auto[dim]
+            auto[dim_str] = max(1, _PRESSURE_AUTO_CHUNK_TARGET_COLS // remaining_inner)
+            remaining_inner *= auto[dim_str]
     return auto or None
 
 
@@ -784,9 +785,9 @@ def _leading_chunk_selections(
     if not chunked:
         yield {}
         return
-    selections = [{}]
+    selections: list[dict[str, slice]] = [{}]
     for dim, slices in chunked:
-        selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
+        selections = [dict(sel, **{str(dim): slc}) for sel in selections for slc in slices]
     yield from selections
 
 
@@ -852,7 +853,7 @@ def _output_selection(
     nlevels: int,
 ) -> tuple:
     """Build the output indexer for one leading-dimension selection."""
-    return tuple(slice(0, nlevels) if dim == hybrid_dim else selection.get(dim, slice(None)) for dim in obj.dims)
+    return tuple(slice(0, nlevels) if dim == hybrid_dim else selection.get(str(dim), slice(None)) for dim in obj.dims)
 
 
 def _wrap_pressure_output(
@@ -1090,10 +1091,12 @@ def _select_hybrid_coefficients_for_levels(
         return ak, bk
 
     candidates = []
-    if levels.min() >= 1:
-        candidates.append((int(levels.min()) - 1, int(levels.max()) + 1))
-    if levels.min() >= 0:
-        candidates.append((int(levels.min()), int(levels.max()) + 2))
+    lvl_min = int(np.min(levels))
+    lvl_max = int(np.max(levels))
+    if lvl_min >= 1:
+        candidates.append((lvl_min - 1, lvl_max + 1))
+    if lvl_min >= 0:
+        candidates.append((lvl_min, lvl_max + 2))
     for start, stop in candidates:
         if start >= 0 and stop <= ak.size and stop - start == expected_half_levels:
             return ak[start:stop].copy(), bk[start:stop].copy()

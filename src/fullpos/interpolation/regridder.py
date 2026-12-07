@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -824,7 +824,7 @@ class Regridder:
         result_axis_by_label = dict(zip(leading_source_axes, range(leading_count)))
         target_result_axes = list(range(leading_count, out.ndim))
         insert_at = min(source_axes)
-        desired_labels = []
+        desired_labels: list[tuple[str, int]] = []
         inserted_target = False
         for ax_idx in range(input_ndim):
             if ax_idx == insert_at:
@@ -1121,16 +1121,52 @@ class Regridder:
                     out[name] = _strip_grid_mapping_coords(da, referenced_names=referenced)
         return out
 
+    @overload
     def apply(
         self,
-        obj,
+        obj: xr.DataArray,
         *,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
-        variables=None,
+        variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
-    ):
+    ) -> xr.DataArray: ...
+
+    @overload
+    def apply(
+        self,
+        obj: xr.Dataset,
+        *,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        variables: Any = None,
+        skip_non_horizontal: bool = True,
+        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    ) -> xr.Dataset: ...
+
+    @overload
+    def apply(
+        self,
+        obj: np.ndarray,
+        *,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        variables: Any = None,
+        skip_non_horizontal: bool = True,
+        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    ) -> np.ndarray: ...
+
+    def apply(
+        self,
+        obj: Any,
+        *,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        variables: Any = None,
+        skip_non_horizontal: bool = True,
+        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    ) -> Any:
         """Apply this regridder to an ``xarray.DataArray``, ``xarray.Dataset``, NumPy array, or Dask array."""
         if is_xarray(obj):
             if is_dataset(obj):
@@ -1141,19 +1177,56 @@ class Regridder:
                     skip_non_horizontal=skip_non_horizontal,
                     chunk_size=chunk_size,
                 )
-            return self.regrid_data_array(obj, keep_attrs=keep_attrs, chunk_size=chunk_size)
+            if is_dataarray(obj):
+                return self.regrid_data_array(obj, keep_attrs=keep_attrs, chunk_size=chunk_size)
         return self.regrid_values(obj, axis=axis, chunk_size=chunk_size)
 
+    @overload
     def __call__(
         self,
-        obj,
+        obj: xr.DataArray,
         *,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
-        variables=None,
+        variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
-    ):
+    ) -> xr.DataArray: ...
+
+    @overload
+    def __call__(
+        self,
+        obj: xr.Dataset,
+        *,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        variables: Any = None,
+        skip_non_horizontal: bool = True,
+        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    ) -> xr.Dataset: ...
+
+    @overload
+    def __call__(
+        self,
+        obj: np.ndarray,
+        *,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        variables: Any = None,
+        skip_non_horizontal: bool = True,
+        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    ) -> np.ndarray: ...
+
+    def __call__(
+        self,
+        obj: Any,
+        *,
+        axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
+        variables: Any = None,
+        skip_non_horizontal: bool = True,
+        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    ) -> Any:
         """Callable shortcut dispatching to :meth:`regrid_data_array`, :meth:`regrid_dataset`, or :meth:`regrid_values`."""
         return self.apply(
             obj,
@@ -1503,7 +1576,7 @@ class Regridder:
         result_axis_by_label = dict(zip(leading_source_axes, range(leading_count)))
         target_result_axes = list(range(leading_count, u_out.ndim))
         insert_at = min(source_axes)
-        desired_labels = []
+        desired_labels: list[tuple[str, int]] = []
         inserted_target = False
         for ax_idx in range(input_ndim):
             if ax_idx == insert_at:
@@ -1583,7 +1656,7 @@ class Regridder:
                 raise ValueError("pass v=None when u is an xarray.Dataset")
             from .vector import _resolve_dataset_vector_pair
 
-            xr = import_xarray()
+            xr_mod = import_xarray()
             un, vn = _resolve_dataset_vector_pair(u, u_name, v_name)
             u_out_da, v_out_da = self.apply_vector(
                 u[un],
@@ -1607,7 +1680,7 @@ class Regridder:
                     variables=[un, vn],
                 ),
             )
-            out = xr.Dataset(attrs=ds_attrs)
+            out = xr_mod.Dataset(attrs=ds_attrs)
             src_hnames = set(self.source_dims) | {
                 "values",
                 "latitude",
@@ -1674,7 +1747,7 @@ class Regridder:
                 chunk_size=resolved_chunk_size,
             )
 
-            xr = import_xarray()
+            xr_mod = import_xarray()
             out_dims = tuple(leading_dims) + self.target_dims
             coords = _leading_coords(u_t, leading_dims)
             coords.update(self.target_coords)
@@ -1693,7 +1766,7 @@ class Regridder:
                     rotate_to_grid=rotate_to_grid,
                     hist_entry=hist_entry,
                 )
-                return xr.DataArray(
+                return xr_mod.DataArray(
                     out_arr,
                     dims=out_dims,
                     coords=coords,
@@ -2294,23 +2367,24 @@ def _extract_da_horiz_dims(obj: xr.DataArray, grid) -> tuple[tuple[str, ...], li
     if len(shape) == 1:
         if isinstance(grid, GaussianGrid):
             hdim = _find_packed_dim(obj, grid)
-            return (hdim,), [d for d in obj.dims if d != hdim]
+            return (hdim,), [str(d) for d in obj.dims if d != hdim]
         size = shape[0]
         for dim in ("values", "cell", "cells", "pixel", "pixels", "node", "nodes", "rgrid", *obj.dims):
             if dim in obj.dims and obj.sizes[dim] == size:
-                return (dim,), [d for d in obj.dims if d != dim]
+                return (str(dim),), [str(d) for d in obj.dims if d != dim]
         raise ValueError(f"could not find 1D horizontal dimension of size {size} in {obj.dims}")
 
+    candidates: tuple[tuple[str, str], ...]
     if isinstance(grid, (ProjectedGrid, CurvilinearGrid)):
         candidates = (("y", "x"), ("rlat", "rlon"), ("latitude", "longitude"), ("lat", "lon"))
     else:
         candidates = (("latitude", "longitude"), ("lat", "lon"))
     for d0, d1 in candidates:
         if d0 in obj.dims and d1 in obj.dims and (obj.sizes[d0], obj.sizes[d1]) == shape:
-            return (d0, d1), [d for d in obj.dims if d not in (d0, d1)]
+            return (d0, d1), [str(d) for d in obj.dims if d not in (d0, d1)]
     if obj.ndim >= 2 and obj.shape[-2:] == shape:
-        hdims = (obj.dims[-2], obj.dims[-1])
-        return hdims, [d for d in obj.dims if d not in hdims]
+        hdims = (str(obj.dims[-2]), str(obj.dims[-1]))
+        return hdims, [str(d) for d in obj.dims if str(d) not in hdims]
     raise ValueError(
         f"could not find 2D horizontal dimensions matching shape {shape} in {obj.dims}"
     )

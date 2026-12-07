@@ -37,9 +37,12 @@ preserving 2D curvilinear horizontal coordinates (e.g. ORCA ``latitude`` /
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 from ._xarray_compat import import_xarray, is_dataarray, is_dataset
 from .metadata import append_history
@@ -251,12 +254,13 @@ def _edges_from_thickness(
     out_shape[ax] = nlev + 1
     edges = np.empty(out_shape, dtype=dtype)
 
-    sl_top = [slice(None)] * arr.ndim
+    sl_top: list[int | slice] = [slice(None)] * arr.ndim
     sl_top[ax] = 0
-    sl_rest = [slice(None)] * arr.ndim
+    sl_rest: list[int | slice] = [slice(None)] * arr.ndim
     sl_rest[ax] = slice(1, None)
 
     off_arr = np.asarray(surface_offset, dtype=dtype)
+    base: np.ndarray[Any, Any]
     if off_arr.ndim == 0:
         edges[tuple(sl_top)] = off_arr
         base = off_arr
@@ -267,11 +271,12 @@ def _edges_from_thickness(
         edges[tuple(sl_top)] = base
         base = base.reshape(base_shape)
 
-    csum = np.cumsum(dz, axis=ax, dtype=np.float64)
+    csum: np.ndarray[Any, Any] = np.cumsum(dz, axis=ax, dtype=np.float64)
+    base_f64: np.ndarray[Any, Any] = np.asarray(base, dtype=np.float64)
     if positive_down:
-        edges[tuple(sl_rest)] = (base + csum).astype(dtype, copy=False)
+        edges[tuple(sl_rest)] = (base_f64 + csum).astype(dtype, copy=False)
     else:
-        edges[tuple(sl_rest)] = (base - csum).astype(dtype, copy=False)
+        edges[tuple(sl_rest)] = (base_f64 - csum).astype(dtype, copy=False)
     return edges
 
 
@@ -416,6 +421,32 @@ def _target_coord_attrs(
     }
 
 
+@overload
+def ocean_potential_density(
+    temperature: xr.DataArray,
+    salinity: xr.DataArray,
+    *,
+    pressure: Any = None,
+    p_ref: float = 0.0,
+    eos: str = "teos10",
+    anomaly: bool = True,
+    keep_attrs: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def ocean_potential_density(
+    temperature: np.ndarray[Any, Any],
+    salinity: np.ndarray[Any, Any],
+    *,
+    pressure: Any = None,
+    p_ref: float = 0.0,
+    eos: str = "teos10",
+    anomaly: bool = True,
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
+
+
 def ocean_potential_density(
     temperature: Any,
     salinity: Any,
@@ -554,7 +585,7 @@ def ocean_potential_density(
         f"fullpos ocean_potential_density eos={str(eos).lower()} p_ref={p_ref_val:g} anomaly={bool(anomaly)}",
     )
 
-    coords = {
+    coords: dict[Any, Any] = {
         k: (tuple(c.dims), c.values, dict(c.attrs))
         for k, c in template.coords.items()
     }
@@ -609,7 +640,7 @@ def ocean_sigma_to_depth(
     out_ndim = template.ndim + 1
     ax = axis % out_ndim
     out_dims = tuple(template.dims[:ax]) + (vdim,) + tuple(template.dims[ax:])
-    coords = {
+    coords: dict[Any, Any] = {
         k: (tuple(c.dims), c.values, dict(c.attrs))
         for k, c in template.coords.items()
     }
@@ -826,6 +857,114 @@ def _interpolate_numpy_core(
     )
 
 
+@overload
+def ocean_vertical_interpolate(
+    values: xr.DataArray,
+    *,
+    target: str = "depth",
+    levels: Any = None,
+    source_depth: Any = None,
+    target_depth: Any = None,
+    source_edges: Any = None,
+    target_edges: Any = None,
+    source_thickness: Any = None,
+    target_thickness: Any = None,
+    density: Any = None,
+    temperature: Any = None,
+    salinity: Any = None,
+    p_ref: float | None = None,
+    eos: str = "teos10",
+    density_anomaly: bool = True,
+    bathymetry: Any = None,
+    ssh: Any = None,
+    cs: Any = None,
+    hc: float = 0.0,
+    vtransform: int = 2,
+    positive: str | bool | None = "auto",
+    method: str = "linear",
+    inversion_mode: str = "first_crossing",
+    extrapolate: str = "nan",
+    dim: str | None = None,
+    axis: int = -1,
+    target_dim: str | None = None,
+    variables: Sequence[str] | None = None,
+    include_depth: bool = False,
+    keep_attrs: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def ocean_vertical_interpolate(
+    values: xr.Dataset,
+    *,
+    target: str = "depth",
+    levels: Any = None,
+    source_depth: Any = None,
+    target_depth: Any = None,
+    source_edges: Any = None,
+    target_edges: Any = None,
+    source_thickness: Any = None,
+    target_thickness: Any = None,
+    density: Any = None,
+    temperature: Any = None,
+    salinity: Any = None,
+    p_ref: float | None = None,
+    eos: str = "teos10",
+    density_anomaly: bool = True,
+    bathymetry: Any = None,
+    ssh: Any = None,
+    cs: Any = None,
+    hc: float = 0.0,
+    vtransform: int = 2,
+    positive: str | bool | None = "auto",
+    method: str = "linear",
+    inversion_mode: str = "first_crossing",
+    extrapolate: str = "nan",
+    dim: str | None = None,
+    axis: int = -1,
+    target_dim: str | None = None,
+    variables: Sequence[str] | None = None,
+    include_depth: bool = False,
+    keep_attrs: bool = True,
+) -> xr.Dataset: ...
+
+
+@overload
+def ocean_vertical_interpolate(
+    values: np.ndarray[Any, Any],
+    *,
+    target: str = "depth",
+    levels: Any = None,
+    source_depth: Any = None,
+    target_depth: Any = None,
+    source_edges: Any = None,
+    target_edges: Any = None,
+    source_thickness: Any = None,
+    target_thickness: Any = None,
+    density: Any = None,
+    temperature: Any = None,
+    salinity: Any = None,
+    p_ref: float | None = None,
+    eos: str = "teos10",
+    density_anomaly: bool = True,
+    bathymetry: Any = None,
+    ssh: Any = None,
+    cs: Any = None,
+    hc: float = 0.0,
+    vtransform: int = 2,
+    positive: str | bool | None = "auto",
+    method: str = "linear",
+    inversion_mode: str = "first_crossing",
+    extrapolate: str = "nan",
+    dim: str | None = None,
+    axis: int = -1,
+    target_dim: str | None = None,
+    variables: Sequence[str] | None = None,
+    include_depth: bool = False,
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
+
+
 def ocean_vertical_interpolate(
     values: Any,
     *,
@@ -1037,7 +1176,7 @@ def ocean_vertical_interpolate(
 
     if is_dataarray(values):
         vdim = _detect_ocean_vertical_dim(values, dim)
-        v_dims = tuple(values.dims)
+        v_dims = tuple(str(d) for d in values.dims)
         ax = v_dims.index(vdim)
 
         src_z_input = source_depth
@@ -1091,7 +1230,7 @@ def ocean_vertical_interpolate(
         )
         cs_arr = None if cs is None else np.asarray(cs.values if is_dataarray(cs) else cs)
 
-        dens_arr: np.ndarray | None = None
+        dens_arr = None
         dens_da: Any | None = None
         if target_kind == "isopycnal":
             if density is not None:
@@ -1115,7 +1254,7 @@ def ocean_vertical_interpolate(
         out_dims_base = v_dims
         if target_kind == "isopycnal" and dens_da is not None and dens_da.ndim > values.ndim:
             template = dens_da
-            out_dims_base = tuple(dens_da.dims)
+            out_dims_base = tuple(str(d) for d in dens_da.dims)
             ax = out_dims_base.index(vdim)
 
         raw_out = _interpolate_numpy_core(
@@ -1182,13 +1321,13 @@ def ocean_vertical_interpolate(
     else:
         vertical_vars = [name for name, da in ds.data_vars.items() if vdim in da.dims]
         filtered = [name for name in vertical_vars if name not in excluded_aux]
-        selected = tuple(filtered if filtered else vertical_vars)
+        selected = tuple(str(name) for name in (filtered if filtered else vertical_vars))
         if not selected:
             raise ValueError(f"Dataset contains no variables along vertical dimension {vdim!r}")
 
     # Pre-resolve shared auxiliary inputs once across all selected variables.
     ref_da = ds[selected[0]]
-    ref_dims = tuple(ref_da.dims)
+    ref_dims = tuple(str(d) for d in ref_da.dims)
     horiz_dims = tuple(d for d in ref_dims if d != vdim)
 
     src_z_input = source_depth
@@ -1267,7 +1406,7 @@ def ocean_vertical_interpolate(
         if vdim not in da.dims:
             out_vars[name] = da.copy(deep=False)
             continue
-        da_dims = tuple(da.dims)
+        da_dims: tuple[str, ...] = tuple(str(d) for d in da.dims)
         ax = da_dims.index(vdim)
 
         var_src_z = (

@@ -24,7 +24,7 @@ and valid CF-1.8 ``grid_mapping`` / 0-D CRS coordinates on same-grid outputs.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, overload
 import weakref
 
 import numpy as np
@@ -107,8 +107,11 @@ def _grid_to_nabla_spec(grid) -> dict[str, object]:
     if cached is not None and cached[0]() is grid:
         return cached[1]
     spec = _build_grid_nabla_spec(grid)
+    def _evict_cb(_r: object, key: int = gid) -> None:
+        _evict_grid_spec(key)
+
     try:
-        ref = weakref.ref(grid, lambda _r, key=gid: _evict_grid_spec(key))
+        ref = weakref.ref(grid, _evict_cb)
     except TypeError:
         return spec
     if len(_GRID_SPEC_CACHE) >= _GRID_SPEC_CACHE_MAX:
@@ -317,7 +320,8 @@ def _extract_da_horiz_dims(
         )
         for dim in candidates:
             if dim in da.dims and da.sizes[dim] == size:
-                return (dim,), [d for d in da.dims if d != dim]
+                dim_s = str(dim)
+                return (dim_s,), [str(d) for d in da.dims if d != dim]
         raise ValueError(f"could not find 1D horizontal dimension of size {size} in {da.dims}")
 
     if len(expected_shape) == 2:
@@ -332,10 +336,10 @@ def _extract_da_horiz_dims(
                 and pair[1] in da.dims
                 and (da.sizes[pair[0]], da.sizes[pair[1]]) == expected_shape
             ):
-                return pair, [d for d in da.dims if d not in pair]
+                return pair, [str(d) for d in da.dims if d not in pair]
         if da.ndim >= 2 and da.shape[-2:] == expected_shape:
-            hdims = (da.dims[-2], da.dims[-1])
-            return hdims, [d for d in da.dims if d not in hdims]
+            hdims = (str(da.dims[-2]), str(da.dims[-1]))
+            return hdims, [str(d) for d in da.dims if d not in hdims]
         raise ValueError(
             f"could not identify 2D horizontal dims of shape {expected_shape} in {da.dims}"
         )
@@ -360,8 +364,15 @@ def _resolve_numpy_axes(
             f"or flat size ({npoints},)"
         )
 
+    axes: tuple[int, ...]
+    eff_shape: tuple[int, ...]
     if hndim == 1:
-        axes = (int(axis),)
+        if isinstance(axis, tuple):
+            if len(axis) != 1:
+                raise ValueError(f"axis must identify 1 horizontal dimension, got {axis!r}")
+            axes = (int(axis[0]),)
+        else:
+            axes = (int(axis),)
         eff_shape = expected_shape
     elif isinstance(axis, tuple):
         axes = tuple(int(v) for v in axis)
@@ -531,6 +542,36 @@ def _merge_space_view_mask(mask_arr: np.ndarray | None, disk_mask: np.ndarray | 
     return mask_arr & flat_disk.reshape((1, -1))
 
 
+@overload
+def nabla_gradient(
+    values: xr.DataArray,
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    mask: Any = None,
+    src_mask: Any = None,
+    poles_missing_values: bool = False,
+    radius: float = EARTH_RADIUS,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def nabla_gradient(
+    values: np.ndarray[Any, Any],
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    mask: Any = None,
+    src_mask: Any = None,
+    poles_missing_values: bool = False,
+    radius: float = EARTH_RADIUS,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
+
+
 def nabla_gradient(
     values,
     *,
@@ -634,6 +675,7 @@ def nabla_gradient(
         return da_x, da_y
 
     arr = np.asarray(values)
+    axes: tuple[int, ...]
     if expected_shape is None:
         eff_shape = (arr.shape[-1],)
         axes = (arr.ndim - 1,)
@@ -774,6 +816,7 @@ def _run_vector_operator(
     v_arr = np.asarray(v)
     if u_arr.shape != v_arr.shape:
         raise ValueError(f"u shape {u_arr.shape} must match v shape {v_arr.shape}")
+    axes: tuple[int, ...]
     if expected_shape is None:
         eff_shape = (u_arr.shape[-1],)
         axes = (u_arr.ndim - 1,)
@@ -819,6 +862,38 @@ def _run_vector_operator(
     return out_arr
 
 
+@overload
+def nabla_divergence(
+    u: xr.DataArray,
+    v: xr.DataArray,
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    mask: Any = None,
+    src_mask: Any = None,
+    poles_missing_values: bool = False,
+    radius: float = EARTH_RADIUS,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def nabla_divergence(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any],
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    mask: Any = None,
+    src_mask: Any = None,
+    poles_missing_values: bool = False,
+    radius: float = EARTH_RADIUS,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
+
+
 def nabla_divergence(
     u,
     v,
@@ -855,6 +930,38 @@ def nabla_divergence(
     )
 
 
+@overload
+def nabla_curl(
+    u: xr.DataArray,
+    v: xr.DataArray,
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    mask: Any = None,
+    src_mask: Any = None,
+    poles_missing_values: bool = False,
+    radius: float = EARTH_RADIUS,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def nabla_curl(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any],
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    mask: Any = None,
+    src_mask: Any = None,
+    poles_missing_values: bool = False,
+    radius: float = EARTH_RADIUS,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
+
+
 def nabla_curl(
     u,
     v,
@@ -889,6 +996,36 @@ def nabla_curl(
         axis=axis,
         keep_attrs=keep_attrs,
     )
+
+
+@overload
+def nabla_laplacian(
+    values: xr.DataArray,
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    mask: Any = None,
+    src_mask: Any = None,
+    poles_missing_values: bool = False,
+    radius: float = EARTH_RADIUS,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def nabla_laplacian(
+    values: np.ndarray[Any, Any],
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    mask: Any = None,
+    src_mask: Any = None,
+    poles_missing_values: bool = False,
+    radius: float = EARTH_RADIUS,
+    axis: int | tuple[int, ...] = -1,
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
 
 
 def nabla_laplacian(
@@ -963,10 +1100,11 @@ def nabla_laplacian(
             poles_missing_values=poles_missing_values,
             radius=radius,
             keep_attrs=keep_attrs,
-            out_name=values.name,
+            out_name=str(values.name) if values.name is not None else None,
         )
 
     arr = np.asarray(values)
+    axes: tuple[int, ...]
     if expected_shape is None:
         eff_shape = (arr.shape[-1],)
         axes = (arr.ndim - 1,)

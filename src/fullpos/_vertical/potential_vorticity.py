@@ -28,7 +28,7 @@ from .pressure import (
 _EARTH_OMEGA = 7.2921150e-5
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PotentialVorticityRequest:
     """Validated PV-surface interpolation request for native FULLPOS."""
 
@@ -95,7 +95,7 @@ def interpolate_to_potential_vorticity(
             _resolve_derived_temperature,
         )
 
-        selected = request.variables or tuple(values.data_vars)
+        selected = request.variables or tuple(str(k) for k in values.data_vars)
         derived = _derived_var_names(
             values,
             selected,
@@ -448,9 +448,9 @@ def _find_dataset_field(ds: xr.Dataset, names: tuple[str, ...]) -> xr.DataArray 
     for name in names:
         if name in ds:
             return ds[name]
-    for name, obj in ds.data_vars.items():
+    for var_name, obj in ds.data_vars.items():
         candidates = {
-            str(name).lower(),
+            str(var_name).lower(),
             str(obj.name or "").lower(),
             str(obj.attrs.get("GRIB_shortName", "")).lower(),
             str(obj.attrs.get("standard_name", "")).lower(),
@@ -510,6 +510,8 @@ def _infer_coriolis_from_grid(
 ) -> xr.DataArray | None:
     """Infer a Coriolis field from the declared Gaussian grid."""
     grid = source_grid if isinstance(source_grid, GaussianGrid) else parse_grid(str(source_grid))
+    if not isinstance(grid, GaussianGrid):
+        return None
     lats = _gaussian_latitudes_ecmwf_ro(grid.nlat)
     base = reference.isel({hybrid_dim: 0}, drop=True)
     if grid.is_reduced:
@@ -525,7 +527,7 @@ def _infer_coriolis_from_grid(
                     name="coriolis",
                 )
         return None
-    lat_dim = None
+    lat_dim: str | None = None
     for candidate in ("latitude", "lat"):
         if candidate in base.dims and base.sizes[candidate] == grid.nlat:
             lat_dim = candidate
@@ -533,7 +535,7 @@ def _infer_coriolis_from_grid(
     if lat_dim is None:
         for dim in base.dims:
             if base.sizes[dim] == grid.nlat:
-                lat_dim = dim
+                lat_dim = str(dim)
                 break
     if lat_dim is None:
         return None
@@ -597,7 +599,7 @@ def _interpolate_wind_pair(
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("potential_vorticity" if dim == hybrid_dim else dim for dim in u.dims)
+    out_dims = tuple("potential_vorticity" if dim == hybrid_dim else str(dim) for dim in u.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     selections = list(_leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -655,7 +657,7 @@ def _apply_native_scalar_kernel(
 ) -> xr.DataArray:
     """Apply a native scalar iso-PV kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("potential_vorticity" if dim == hybrid_dim else dim for dim in obj.dims)
+    out_dims = tuple("potential_vorticity" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1

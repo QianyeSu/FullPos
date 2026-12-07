@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -90,7 +90,10 @@ def _import_native_filter_backend():
 def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
     if isinstance(grid, GaussianGrid):
         return grid
-    return parse_grid(grid)
+    parsed = parse_grid(grid)
+    if not isinstance(parsed, GaussianGrid):
+        raise ValueError(f"spectral filter requires a Gaussian grid, got {parsed!r}")
+    return parsed
 
 
 def _default_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
@@ -223,7 +226,7 @@ def _fused_diagonal_chunks(
     if len(slices) == 1:
         start, stop = slices[0]
         chunk_in = np.ascontiguousarray(arr[start:stop], dtype=work_dtype)
-        chunk_w = weights_c[start:stop] if per_field_weights else weights_c
+        chunk_w = weights_c[start:stop] if (weights_c is not None and per_field_weights) else weights_c
         try:
             out_chunk = backend.spectral_filter_fused(chunk_in, pl, int(ntrunc), chunk_w)
         except Exception as exc:
@@ -235,7 +238,7 @@ def _fused_diagonal_chunks(
     out = np.empty((arr.shape[0], arr.shape[1]), dtype=work_dtype)
     for start, stop in slices:
         chunk_in = np.ascontiguousarray(arr[start:stop], dtype=work_dtype)
-        chunk_w = weights_c[start:stop] if per_field_weights else weights_c
+        chunk_w = weights_c[start:stop] if (weights_c is not None and per_field_weights) else weights_c
         try:
             out_chunk = backend.spectral_filter_fused(chunk_in, pl, int(ntrunc), chunk_w)
         except Exception as exc:
@@ -258,13 +261,13 @@ def _filter_data_array_fused(
     history_method: str = "linear",
 ) -> xr.DataArray:
     if grid.is_reduced:
-        horizontal_dims = (_find_packed_dim(obj, grid),)
-        leading_dims = [dim for dim in obj.dims if dim != horizontal_dims[0]]
+        horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, grid),)
+        leading_dims = [str(dim) for dim in obj.dims if dim != horizontal_dims[0]]
     else:
         if "latitude" not in obj.dims or "longitude" not in obj.dims:
             raise ValueError("regular Gaussian input must have latitude and longitude dims")
         horizontal_dims = ("latitude", "longitude")
-        leading_dims = [dim for dim in obj.dims if dim not in {"latitude", "longitude"}]
+        leading_dims = [str(dim) for dim in obj.dims if dim not in {"latitude", "longitude"}]
 
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
@@ -319,6 +322,51 @@ def _filter_data_array_fused(
         name=obj.name,
         attrs=attrs,
     )
+
+
+@overload
+def spectral_filter(
+    obj: xr.DataArray,
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int,
+    variables: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def spectral_filter(
+    obj: xr.Dataset,
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int,
+    variables: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
+
+
+@overload
+def spectral_filter(
+    obj: np.ndarray[Any, Any],
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int,
+    variables: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+) -> np.ndarray[Any, Any]: ...
 
 
 def spectral_filter(
@@ -520,6 +568,48 @@ def generic_spectral_filter(
     )
 
 
+@overload
+def level_specific_spectral_filter(
+    values: xr.DataArray,
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    profiles: Any = None,
+    cutoffs: Any = None,
+    filters: Any = None,
+    filter_kind: str = "gaussian",
+    selectivity: float | np.ndarray = 1.0,
+    low_pass_exponent: float = 1.0,
+    gaussian_exponent: float = 1.0,
+    level_axis: int | str = 0,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def level_specific_spectral_filter(
+    values: np.ndarray[Any, Any],
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    profiles: Any = None,
+    cutoffs: Any = None,
+    filters: Any = None,
+    filter_kind: str = "gaussian",
+    selectivity: float | np.ndarray = 1.0,
+    low_pass_exponent: float = 1.0,
+    gaussian_exponent: float = 1.0,
+    level_axis: int | str = 0,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
+
+
 def level_specific_spectral_filter(
     values,
     *,
@@ -555,7 +645,7 @@ def level_specific_spectral_filter(
     if is_dataarray(values):
         resolved_grid = _ensure_grid(resolve_source_grid(values, grid))
         if resolved_grid.is_reduced:
-            horizontal_dims = (_find_packed_dim(values, resolved_grid),)
+            horizontal_dims: tuple[str, ...] = (_find_packed_dim(values, resolved_grid),)
         else:
             if "latitude" not in values.dims or "longitude" not in values.dims:
                 raise ValueError("regular Gaussian input must have latitude and longitude dims")
@@ -570,7 +660,7 @@ def level_specific_spectral_filter(
                 lvl_idx += values.ndim
             if lvl_idx < 0 or lvl_idx >= values.ndim:
                 raise ValueError("level_axis is out of bounds")
-            level_dim = values.dims[lvl_idx]
+            level_dim = str(values.dims[lvl_idx])
         if level_dim in horizontal_dims:
             raise ValueError("level_axis must not overlap horizontal dimensions")
 
@@ -752,7 +842,7 @@ def level_specific_spectral_filter(
     return result
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StretchedSpectralFilter:
     """OpenIFS ``CPFPFILTER`` Schmidt-stretched spectral filter matrix (`RSTRET >= 1.0`).
 
@@ -978,13 +1068,15 @@ def apply_stretched_filter(
     arr = np.asarray(values)
     expected_shape = _horizontal_shape(source_grid)
     moved, leading_shape, inv_perm = _move_horizontal_to_end(arr, expected_shape, axis)
-    flat = moved.reshape((-1, source_grid.size))
-    _validate_grid_batch(flat, source_grid, missing_policy=missing_policy)
-    work_dtype = np.float32 if flat.dtype == np.float32 else np.float64
+    grid_flat: np.ndarray = moved.reshape((-1, source_grid.size))
+    _validate_grid_batch(grid_flat, source_grid, missing_policy=missing_policy)
+    work_dtype = np.float32 if grid_flat.dtype == np.float32 else np.float64
 
-    slices = list(_chunk_slices(flat.shape[0], chunk_size))
+    slices = list(_chunk_slices(grid_flat.shape[0], chunk_size))
     single_chunk = len(slices) == 1
-    out_flat = None if single_chunk else np.empty((flat.shape[0], flat.shape[1]), dtype=work_dtype)
+    grid_out_flat: np.ndarray | None = (
+        None if single_chunk else np.empty((grid_flat.shape[0], grid_flat.shape[1]), dtype=work_dtype)
+    )
 
     if filter_matrix is not None:
         if isinstance(filter_matrix, StretchedSpectralFilter):
@@ -997,16 +1089,16 @@ def apply_stretched_filter(
             raise TypeError("filter_matrix must be a StretchedSpectralFilter or dict")
         resolved_nsmax = _default_ntrunc(source_grid, mat_nsmax)
         for start, stop in slices:
-            chunk_in = np.ascontiguousarray(flat[start:stop], dtype=work_dtype)
+            chunk_in = np.ascontiguousarray(grid_flat[start:stop], dtype=work_dtype)
             out_chunk = np.asarray(
                 backend.apply_stretched_filter_grid(chunk_in, pl, int(resolved_nsmax), packed),
                 dtype=work_dtype,
             )
             if single_chunk:
-                out_flat = out_chunk
+                grid_out_flat = out_chunk
             else:
-                assert out_flat is not None
-                out_flat[start:stop] = out_chunk
+                assert grid_out_flat is not None
+                grid_out_flat[start:stop] = out_chunk
     else:
         if rstret is None:
             raise ValueError("filter_matrix or rstret must be provided")
@@ -1021,7 +1113,7 @@ def apply_stretched_filter(
             None if profile_arg is None else np.ascontiguousarray(profile_arg, dtype=np.float64)
         )
         for start, stop in slices:
-            chunk_in = np.ascontiguousarray(flat[start:stop], dtype=work_dtype)
+            chunk_in = np.ascontiguousarray(grid_flat[start:stop], dtype=work_dtype)
             out_chunk = np.asarray(
                 backend.stretched_filter_fused(
                     chunk_in,
@@ -1040,13 +1132,13 @@ def apply_stretched_filter(
                 dtype=work_dtype,
             )
             if single_chunk:
-                out_flat = out_chunk
+                grid_out_flat = out_chunk
             else:
-                assert out_flat is not None
-                out_flat[start:stop] = out_chunk
+                assert grid_out_flat is not None
+                grid_out_flat[start:stop] = out_chunk
 
-    assert out_flat is not None
-    result = out_flat.reshape(leading_shape + expected_shape)
+    assert grid_out_flat is not None
+    result = grid_out_flat.reshape(leading_shape + expected_shape)
     if inv_perm is not None:
         result = np.transpose(result, inv_perm)
     return result
@@ -1206,13 +1298,13 @@ def _filter_data_array_bandpass(
     keep_attrs: bool,
 ) -> xr.DataArray:
     if grid.is_reduced:
-        horizontal_dims = (_find_packed_dim(obj, grid),)
-        leading_dims = [dim for dim in obj.dims if dim != horizontal_dims[0]]
+        horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, grid),)
+        leading_dims = [str(dim) for dim in obj.dims if dim != horizontal_dims[0]]
     else:
         if "latitude" not in obj.dims or "longitude" not in obj.dims:
             raise ValueError("regular Gaussian input must have latitude and longitude dims")
         horizontal_dims = ("latitude", "longitude")
-        leading_dims = [dim for dim in obj.dims if dim not in {"latitude", "longitude"}]
+        leading_dims = [str(dim) for dim in obj.dims if dim not in {"latitude", "longitude"}]
 
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
@@ -1274,6 +1366,36 @@ def _filter_data_array_bandpass(
         name=obj.name,
         attrs=attrs,
     )
+
+
+@overload
+def cesaro_summation_filter(
+    values_or_coeffs: xr.DataArray,
+    *,
+    k: float = 2.0,
+    tmin: int = 1,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def cesaro_summation_filter(
+    values_or_coeffs: np.ndarray[Any, Any],
+    *,
+    k: float = 2.0,
+    tmin: int = 1,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
 
 
 def cesaro_summation_filter(
@@ -1386,7 +1508,7 @@ def cesaro_summation_filter(
     arr = np.asarray(values_or_coeffs)
     expected_shape = _horizontal_shape(source_grid)
     moved, leading_shape, inv_perm = _move_horizontal_to_end(arr, expected_shape, axis)
-    work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
     if not moved.flags.c_contiguous:
         moved = np.ascontiguousarray(moved, dtype=work_dtype)
     flat = moved.reshape((-1, source_grid.size))
@@ -1403,6 +1525,40 @@ def cesaro_summation_filter(
     if inv_perm is not None:
         result = np.transpose(result, inv_perm)
     return result
+
+
+@overload
+def bandpass_spectral_filter(
+    values_or_coeffs: xr.DataArray,
+    *,
+    min_m: int = 0,
+    max_m: int | None = None,
+    min_n: int = 0,
+    max_n: int | None = None,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+) -> xr.DataArray: ...
+
+
+@overload
+def bandpass_spectral_filter(
+    values_or_coeffs: np.ndarray[Any, Any],
+    *,
+    min_m: int = 0,
+    max_m: int | None = None,
+    min_n: int = 0,
+    max_n: int | None = None,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
 
 
 def bandpass_spectral_filter(
@@ -1540,7 +1696,7 @@ def bandpass_spectral_filter(
     arr = np.asarray(values_or_coeffs)
     expected_shape = _horizontal_shape(source_grid)
     moved, leading_shape, inv_perm = _move_horizontal_to_end(arr, expected_shape, axis)
-    work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
     if not moved.flags.c_contiguous:
         moved = np.ascontiguousarray(moved, dtype=work_dtype)
     flat = moved.reshape((-1, source_grid.size))

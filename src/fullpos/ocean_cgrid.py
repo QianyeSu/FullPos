@@ -22,7 +22,7 @@ kinematics and coastline-aware vector remapping for ``NEMO`` / ``ORCA``, ``MITgc
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -147,6 +147,17 @@ def _ro_bool(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+def _optional_array_equal(
+    a: np.ndarray[Any, Any] | None,
+    b: np.ndarray[Any, Any] | None,
+) -> bool:
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    return bool(np.array_equal(a, b))
+
+
 @dataclass(frozen=True, eq=False, repr=False)
 class ArakawaCGrid:
     """2D Arakawa-C staggered spherical ocean grid (``T`` / ``U`` / ``V`` / ``F`` points).
@@ -186,6 +197,14 @@ class ArakawaCGrid:
     north_fold: str = "none"
     radius: float = EARTH_RADIUS_ECMWF
     name: str = "arakawa_c"
+    _t_lat_rad: np.ndarray = field(init=False, repr=False)
+    _t_lon_rad: np.ndarray = field(init=False, repr=False)
+    _u_lat_rad: np.ndarray = field(init=False, repr=False)
+    _u_lon_rad: np.ndarray = field(init=False, repr=False)
+    _v_lat_rad: np.ndarray = field(init=False, repr=False)
+    _v_lon_rad: np.ndarray = field(init=False, repr=False)
+    _f_lat_rad: np.ndarray = field(init=False, repr=False)
+    _f_lon_rad: np.ndarray = field(init=False, repr=False)
 
     def __init__(
         self,
@@ -446,24 +465,24 @@ class ArakawaCGrid:
             and self.radius == other.radius
             and np.array_equal(self.t_lat, other.t_lat)
             and np.array_equal(self.t_lon, other.t_lon)
-            and np.array_equal(self.u_lat, other.u_lat)
-            and np.array_equal(self.u_lon, other.u_lon)
-            and np.array_equal(self.v_lat, other.v_lat)
-            and np.array_equal(self.v_lon, other.v_lon)
-            and np.array_equal(self.f_lat, other.f_lat)
-            and np.array_equal(self.f_lon, other.f_lon)
-            and np.array_equal(self.e1t, other.e1t)
-            and np.array_equal(self.e2t, other.e2t)
-            and np.array_equal(self.e1u, other.e1u)
-            and np.array_equal(self.e2u, other.e2u)
-            and np.array_equal(self.e1v, other.e1v)
-            and np.array_equal(self.e2v, other.e2v)
-            and np.array_equal(self.e1f, other.e1f)
-            and np.array_equal(self.e2f, other.e2f)
-            and np.array_equal(self.tmask, other.tmask)
-            and np.array_equal(self.umask, other.umask)
-            and np.array_equal(self.vmask, other.vmask)
-            and np.array_equal(self.fmask, other.fmask)
+            and _optional_array_equal(self.u_lat, other.u_lat)
+            and _optional_array_equal(self.u_lon, other.u_lon)
+            and _optional_array_equal(self.v_lat, other.v_lat)
+            and _optional_array_equal(self.v_lon, other.v_lon)
+            and _optional_array_equal(self.f_lat, other.f_lat)
+            and _optional_array_equal(self.f_lon, other.f_lon)
+            and _optional_array_equal(self.e1t, other.e1t)
+            and _optional_array_equal(self.e2t, other.e2t)
+            and _optional_array_equal(self.e1u, other.e1u)
+            and _optional_array_equal(self.e2u, other.e2u)
+            and _optional_array_equal(self.e1v, other.e1v)
+            and _optional_array_equal(self.e2v, other.e2v)
+            and _optional_array_equal(self.e1f, other.e1f)
+            and _optional_array_equal(self.e2f, other.e2f)
+            and _optional_array_equal(self.tmask, other.tmask)
+            and _optional_array_equal(self.umask, other.umask)
+            and _optional_array_equal(self.vmask, other.vmask)
+            and _optional_array_equal(self.fmask, other.fmask)
         )
 
     @property
@@ -497,6 +516,7 @@ class ArakawaCGrid:
     @property
     def cell_areas(self) -> np.ndarray:
         """Return ``T``-cell areas ``e1t * e2t`` in square meters [m^2]."""
+        assert self.e1t is not None and self.e2t is not None
         return self.e1t * self.e2t
 
     @property
@@ -727,7 +747,7 @@ def _preserve_ds_gm_coords(
         if coord.ndim == 0 and is_grid_mapping_coord(
             cname, coord, referenced_names=referenced
         ):
-            dst_coords[cname] = getattr(coord, "variable", coord)
+            dst_coords[str(cname)] = getattr(coord, "variable", coord)
 
 
 def cgrid_divergence(
@@ -993,7 +1013,7 @@ def cgrid_to_agrid(
     if is_dataset(u):
         if v is not None:
             raise ValueError("pass v=None when u is an xarray.Dataset")
-        xr = import_xarray()
+        xr_mod = import_xarray()
         un, vn = _resolve_dataset_pair(u, u_name, v_name)
         e3u_in = u[e3u] if isinstance(e3u, str) else e3u
         e3v_in = u[e3v] if isinstance(e3v, str) else e3v
@@ -1015,7 +1035,7 @@ def cgrid_to_agrid(
             ds_attrs,
             f"fullpos cgrid_to_agrid grid={cg.name} weighting={weighting} rotate={rotate_to_geographic}",
         )
-        out = xr.Dataset({un: uo_da, vn: vo_da}, attrs=ds_attrs)
+        out = xr_mod.Dataset({un: uo_da, vn: vo_da}, attrs=ds_attrs)
         _preserve_ds_gm_coords(u, out.coords, keep_attrs)
         return out
 
@@ -1064,7 +1084,7 @@ def cgrid_to_agrid(
             e3v=e3v_arr,
             axis=(-2, -1),
         )
-        xr = import_xarray()
+        xr_mod = import_xarray()
         hist = f"fullpos cgrid_to_agrid grid={cg.name} weighting={weighting} rotate={rotate_to_geographic}"
 
         def _make_da(src_da: xr.DataArray, arr: np.ndarray, default_name: str) -> xr.DataArray:
@@ -1072,7 +1092,7 @@ def cgrid_to_agrid(
             attrs["GRIB_uvRelativeToGrid"] = 0 if rotate_to_geographic else 1
             attrs["fullpos_grid_kind"] = "arakawa_c_agrid"
             attrs = append_history(attrs, hist)
-            return xr.DataArray(
+            return xr_mod.DataArray(
                 arr, dims=(*lead_u, "y", "x"), coords=coords, name=src_da.name or default_name, attrs=attrs
             )
 
@@ -1404,7 +1424,7 @@ def regrid_staggered_vector(
     if is_dataset(u):
         if v is not None:
             raise ValueError("pass v=None when u is an xarray.Dataset")
-        xr = import_xarray()
+        xr_mod = import_xarray()
         un, vn = _resolve_dataset_pair(u, u_name, v_name)
         e3u_in = u[e3u] if isinstance(e3u, str) else e3u
         e3v_in = u[e3v] if isinstance(e3v, str) else e3v
@@ -1443,7 +1463,7 @@ def regrid_staggered_vector(
                 variables=[un, vn],
             ),
         )
-        out = xr.Dataset(attrs=ds_attrs)
+        out = xr_mod.Dataset(attrs=ds_attrs)
         referenced = _referenced_grid_mapping_names(u)
         _, src_lead = _extract_cgrid_da_dims(u[un], src.shape)
         lead_set = set(src_lead)
@@ -1509,7 +1529,7 @@ def regrid_staggered_vector(
             target_mask=target_mask,
             axis=(-2, -1),
         )
-        xr = import_xarray()
+        xr_mod = import_xarray()
         out_dims = (*lead_u, *tgt_info["dims"])
         hist_entry = format_regrid_history(
             source_grid=src,
@@ -1548,7 +1568,7 @@ def regrid_staggered_vector(
             attrs["fullpos_regrid_method"] = method
             attrs["fullpos_vector_space"] = "cartesian_3d"
             attrs = append_history(attrs, hist_entry)
-            return xr.DataArray(
+            return xr_mod.DataArray(
                 arr,
                 dims=out_dims,
                 coords=coords,

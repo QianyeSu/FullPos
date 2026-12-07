@@ -168,10 +168,12 @@ def _select_hybrid_subset(
     ):
         return ak, bk
     candidates = []
-    if levels.min() >= 1:
-        candidates.append((int(levels.min()) - 1, int(levels.max()) + 1))
-    if levels.min() >= 0:
-        candidates.append((int(levels.min()), int(levels.max()) + 2))
+    lvl_min = int(np.min(levels))
+    lvl_max = int(np.max(levels))
+    if lvl_min >= 1:
+        candidates.append((lvl_min - 1, lvl_max + 1))
+    if lvl_min >= 0:
+        candidates.append((lvl_min, lvl_max + 2))
     for start, stop in candidates:
         if start >= 0 and stop <= ak.size and stop - start == expected_half:
             return ak[start:stop].copy(), bk[start:stop].copy()
@@ -492,7 +494,7 @@ def _align_xr_pressure(
         raise ValueError(
             f"{name} dims {p_obj.dims} must match non-vertical dims {other_dims} plus one vertical dimension"
         )
-    p_vdim = extra_dims[0]
+    p_vdim = str(extra_dims[0])
     for d in other_dims:
         if p_obj.sizes[d] != reference.sizes[d]:
             raise ValueError(
@@ -539,9 +541,9 @@ def _leading_chunk_selections(
     if not chunked:
         yield {}
         return
-    selections = [{}]
+    selections: list[dict[str, slice]] = [{}]
     for dim, slices in chunked:
-        selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
+        selections = [dict(sel, **{str(dim): slc}) for sel in selections for slc in slices]
     yield from selections
 
 
@@ -575,7 +577,7 @@ def _view_da_strided_3d(
 def _build_collapsed_coords_and_dims(
     template: xr.DataArray, vertical_dim: str
 ) -> tuple[tuple[str, ...], tuple[int, ...], dict[str, Any]]:
-    dims = tuple(d for d in template.dims if d != vertical_dim)
+    dims = tuple(str(d) for d in template.dims if d != vertical_dim)
     shape = tuple(template.sizes[d] for d in dims)
     coords: dict[str, Any] = {}
     for d in dims:
@@ -583,10 +585,11 @@ def _build_collapsed_coords_and_dims(
             c = template.coords[d]
             coords[d] = (c.dims, c.values, dict(c.attrs))
     for name, coord in template.coords.items():
-        if name in coords or vertical_dim in coord.dims:
+        name_str = str(name)
+        if name_str in coords or vertical_dim in coord.dims:
             continue
         if all(d in dims for d in coord.dims):
-            coords[name] = (coord.dims, coord.values, dict(coord.attrs))
+            coords[name_str] = (coord.dims, coord.values, dict(coord.attrs))
     return dims, shape, coords
 
 
@@ -779,7 +782,7 @@ def _run_column_integral_da_values(
     history_entry: str,
 ) -> tuple[tuple[str, ...], np.ndarray, dict[str, Any]]:
     out_dtype = np.dtype(np.float32) if da.dtype == np.float32 else np.dtype(np.float64)
-    out_dims = tuple(d for d in da.dims if d != vertical_dim)
+    out_dims = tuple(str(d) for d in da.dims if d != vertical_dim)
     out_shape = tuple(da.sizes[d] for d in out_dims)
     selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -811,7 +814,7 @@ def _run_column_integral_da_values(
             out_values[idx] = unflat
 
     assert out_values is not None
-    attrs = _clean_surface_attrs(da.attrs, keep_attrs=keep_attrs)
+    attrs: dict[str, Any] = dict(_clean_surface_attrs(da.attrs, keep_attrs=keep_attrs))
     attrs["vertical_backend"] = "FULLPOS"
     if extra_attrs:
         attrs.update(extra_attrs)
@@ -970,6 +973,7 @@ def column_integral(
             reference = values[selected[0]]
         else:
             selected = ()
+            assert is_dataarray(values)
             reference = values
 
         vdim = _detect_vertical_dim(reference, vertical_dim)
@@ -1026,7 +1030,7 @@ def column_integral(
                 history_entry=hist,
             )
 
-        all_out_dims = list(dict.fromkeys(d for name in selected for d in values[name].dims if d != vdim))
+        all_out_dims = list(dict.fromkeys(str(d) for name in selected for d in values[name].dims if d != vdim))
         shared_coords = _build_shared_ds_coords(values, vdim, tuple(all_out_dims), xr_mod)
         data_vars: dict[str, Any] = {}
         for name in selected:
@@ -1143,6 +1147,7 @@ def diagnose_tcwv(
                 raise KeyError("Dataset must contain 'q', 'specific_humidity', or 'hus'")
             q_da = ds_ctx[q_name]
         else:
+            assert is_dataarray(specific_humidity)
             q_da = specific_humidity
 
         vdim = _detect_vertical_dim(q_da, vertical_dim)
@@ -1249,6 +1254,7 @@ def diagnose_ivt(
         else:
             if u is None or v is None:
                 raise ValueError("u and v are required for diagnose_ivt")
+            assert is_dataarray(specific_humidity)
             q_da = specific_humidity
 
         vdim = _detect_vertical_dim(q_da, vertical_dim)
@@ -1273,7 +1279,7 @@ def diagnose_ivt(
             if (q_da.dtype == np.float32 and u_da.dtype == np.float32 and v_da.dtype == np.float32)
             else np.dtype(np.float64)
         )
-        out_dims = tuple(d for d in q_da.dims if d != vdim)
+        out_dims = tuple(str(d) for d in q_da.dims if d != vdim)
         out_shape = tuple(q_da.sizes[d] for d in out_dims)
         selections = list(_leading_chunk_selections(q_da, vertical_dim=vdim, chunks=chunks))
         single_chunk = len(selections) == 1
@@ -1465,6 +1471,7 @@ def diagnose_column_energy(
                         u = ds_ctx[u_name]
                         v = ds_ctx[v_name]
         else:
+            assert is_dataarray(temperature)
             t_da = temperature
             vdim = _detect_vertical_dim(t_da, vertical_dim)
 
@@ -1516,7 +1523,7 @@ def diagnose_column_energy(
             )
             else np.dtype(np.float64)
         )
-        out_dims = tuple(d for d in t_da.dims if d != vdim)
+        out_dims = tuple(str(d) for d in t_da.dims if d != vdim)
         out_shape = tuple(t_da.sizes[d] for d in out_dims)
         selections = list(_leading_chunk_selections(t_da, vertical_dim=vdim, chunks=chunks))
         single_chunk = len(selections) == 1

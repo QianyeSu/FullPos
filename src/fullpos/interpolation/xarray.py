@@ -36,9 +36,9 @@ def regrid_data_array(
     """Regrid an ``xarray.DataArray`` between supported Gaussian grids."""
     if source_grid.is_reduced:
         horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, source_grid),)
-        leading_dims = [dim for dim in obj.dims if dim != horizontal_dims[0]]
+        leading_dims = [str(dim) for dim in obj.dims if dim != horizontal_dims[0]]
     else:
-        leading_dims = [dim for dim in obj.dims if dim not in {"latitude", "longitude"}]
+        leading_dims = [str(dim) for dim in obj.dims if dim not in {"latitude", "longitude"}]
         if "latitude" not in obj.dims or "longitude" not in obj.dims:
             raise ValueError("regular Gaussian input must have latitude and longitude dims")
         horizontal_dims = ("latitude", "longitude")

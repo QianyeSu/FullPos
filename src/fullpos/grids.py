@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
 import math
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -71,7 +72,7 @@ class GaussianGrid:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RegularLatLonGrid:
     """Description of a regular latitude/longitude (``LL``) grid."""
 
@@ -176,8 +177,12 @@ def regular_latlon_grid(
             longitudes=tuple(float(v) for v in lon_arr),
         )
 
-    eff_lat_step = float(resolution if lat_step is None else lat_step)
-    eff_lon_step = float(resolution if lon_step is None else lon_step)
+    raw_lat_step = resolution if lat_step is None else lat_step
+    raw_lon_step = resolution if lon_step is None else lon_step
+    if raw_lat_step is None or raw_lon_step is None:
+        raise ValueError("regular_latlon_grid requires resolution or both lat_step and lon_step")
+    eff_lat_step = float(raw_lat_step)
+    eff_lon_step = float(raw_lon_step)
     if eff_lat_step <= 0.0 or eff_lon_step <= 0.0:
         raise ValueError("regular latitude/longitude resolution must be positive")
 
@@ -638,7 +643,9 @@ def parse_grid(
     raise ValueError("grid name must be a non-empty string")
 
 
-def infer_grid_from_attrs(attrs: Mapping | None) -> str | GaussianGrid:
+def infer_grid_from_attrs(
+    attrs: Mapping[str, Any] | None,
+) -> str | GaussianGrid | HealpixGrid | RegularLatLonGrid:
     """Infer a supported grid from GRIB-style xarray attributes."""
     if not attrs:
         raise ValueError("source_grid is required when it cannot be inferred from metadata")
@@ -822,7 +829,7 @@ def _first_attr(attrs: Mapping, *names: str):
     return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ProjectedGrid:
     """Regional meteorological map-projection grid specification.
 
@@ -1600,7 +1607,7 @@ def _normalize_healpix_order(order: str) -> str:
     raise ValueError(f"unsupported HEALPix order {order!r}; expected 'ring' or 'nested'")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HealpixGrid:
     """ECMWF / ERA6 / Anemoi HEALPix global equal-area spherical grid (``H<N>`` / ``HN<N>``).
 
@@ -1847,7 +1854,7 @@ def _opt_array_equal(a: np.ndarray | None, b: np.ndarray | None) -> bool:
     return bool(a.shape == b.shape and np.array_equal(a, b, equal_nan=True))
 
 
-@dataclass(frozen=True, eq=False, repr=False)
+@dataclass(frozen=True, eq=False, repr=False, slots=True)
 class UnstructuredGrid:
     """Unstructured point cloud or finite-element mesh (triangles / quads / mixed CSR).
 
@@ -2001,7 +2008,7 @@ class UnstructuredGrid:
         return np.deg2rad(self.lats), np.deg2rad(self.lons)
 
 
-@dataclass(frozen=True, eq=False, repr=False)
+@dataclass(frozen=True, eq=False, repr=False, slots=True)
 class CurvilinearGrid:
     """2D curvilinear spherical mesh (e.g. NEMO / ``ORCA`` tripolar ocean grids).
 
@@ -2214,7 +2221,7 @@ def _cached_cubed_sphere_connectivity(
     return off_arr, vert_arr
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CubedSphereGrid:
     """6-panel gnomonic cubed-sphere atmospheric/Earth-system grid (FV3 / GEOS / CAM-SE)."""
 
@@ -2378,8 +2385,14 @@ _LAZY_AREA_EXPORTS: dict[str, tuple[str, str]] = {
     "shift_longitude": (".area", "shift_longitude"),
 }
 
+if TYPE_CHECKING:
+    from .area import (
+        crop_area as crop_area,
+        shift_longitude as shift_longitude,
+    )
 
-def __getattr__(name: str):
+
+def __getattr__(name: str) -> Any:
     target = _LAZY_AREA_EXPORTS.get(name)
     if target is not None:
         mod_rel, attr_name = target

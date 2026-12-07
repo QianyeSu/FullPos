@@ -30,7 +30,7 @@ from .pressure import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ModelLevelRequest:
     """Validated hybrid-to-model-level request prepared for native FULLPOS."""
 
@@ -94,7 +94,7 @@ def interpolate_to_model_levels(
             _resolve_derived_temperature,
         )
 
-        selected = request.variables or tuple(values.data_vars)
+        selected = request.variables or tuple(str(k) for k in values.data_vars)
         derived = _derived_var_names(
             values,
             selected,
@@ -347,7 +347,7 @@ def _interpolate_model_levels_apache(
         if name not in core and name in obj.data_vars and obj[name].shape == t.shape and obj[name].dims == t.dims
     ]
     nout = request.target_ak.size - 1
-    out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in t.dims)
+    out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in t.dims)
     out_shape = tuple(nout if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
     selections = list(_leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -541,7 +541,7 @@ def _interpolate_data_array(
     """Dispatch a scalar field to the native model-level PP kernel or CDCONF='M' identity copy."""
     hybrid_dim = request.hybrid_dim
     nout = request.target_ak.size - 1
-    out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in obj.dims)
+    out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     is_identity = _is_identity_model_level_request(request) if pre_identity is None else pre_identity
     if is_identity:
         if pre_identity is None:
@@ -595,7 +595,7 @@ def _interpolate_wind_pair(
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
-    out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in u.dims)
+    out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in u.dims)
     nout = request.target_ak.size - 1
     is_identity = _is_identity_model_level_request(request) if pre_identity is None else pre_identity
     if is_identity:
@@ -693,7 +693,7 @@ def _apply_native_scalar_column_kernel(
     assert request.target_surface_pressure is not None
     hybrid_dim = request.hybrid_dim
     nout = request.target_ak.size - 1
-    out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in obj.dims)
+    out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     out_shape = tuple(nout if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -742,7 +742,7 @@ def _apply_native_scalar_kernel(
     """Apply a native scalar model-level kernel block-by-block."""
     hybrid_dim = request.hybrid_dim
     nout = request.target_ak.size - 1
-    out_dims = tuple("model_level" if dim == hybrid_dim else dim for dim in obj.dims)
+    out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     out_shape = tuple(nout if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
     single_chunk = len(selections) == 1

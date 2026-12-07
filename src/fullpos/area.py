@@ -16,9 +16,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 from ._grid_utils import (
     _grid_name,
@@ -634,7 +637,7 @@ def _describe_da(
                             "x_1d": lons_1d,
                             "cell_areas": None,
                         }
-                    gtype = da.attrs.get("GRIB_gridType")
+                    gtype = str(da.attrs.get("GRIB_gridType") or "")
                     kind = "regular_gg" if gtype == "regular_gg" else "regular_ll"
                     return {
                         "kind": kind,
@@ -965,7 +968,7 @@ def _crop_numpy_core(
     if inv_perm is not None:
         out_arr = np.transpose(out_arr, inv_perm)
 
-    new_grid = None
+    new_grid: ProjectedGrid | CurvilinearGrid | None = None
     src_grid = spec.get("grid")
     if need_coords:
         if isinstance(src_grid, ProjectedGrid):
@@ -1219,7 +1222,7 @@ def _crop_dataarray_with_spec(
                 and is_grid_mapping_coord(cname, coord, referenced_names=referenced_gm)
             ):
                 continue
-            new_coords[cname] = coord
+            new_coords[str(cname)] = coord
 
     new_coords.update(out_spec["_xr_spatial"])
 
@@ -1251,6 +1254,98 @@ def _crop_dataarray_with_spec(
         attrs=attrs,
     )
     return out_da, out_spec
+
+
+@overload
+def crop_area(
+    obj: xr.DataArray,
+    area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    lats: Any = None,
+    lons: Any = None,
+    pl: Any = None,
+    mode: str = "bbox",
+    mask_outside: bool = False,
+    periodic_x: bool | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | str | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+    return_coords: bool = False,
+    return_grid: bool = False,
+) -> xr.DataArray: ...
+
+
+@overload
+def crop_area(
+    obj: xr.Dataset,
+    area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    lats: Any = None,
+    lons: Any = None,
+    pl: Any = None,
+    mode: str = "bbox",
+    mask_outside: bool = False,
+    periodic_x: bool | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | str | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+    return_coords: bool = False,
+    return_grid: bool = False,
+) -> xr.Dataset: ...
+
+
+@overload
+def crop_area(
+    obj: np.ndarray[Any, Any],
+    area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    lats: Any = None,
+    lons: Any = None,
+    pl: Any = None,
+    mode: str = "bbox",
+    mask_outside: bool = False,
+    periodic_x: bool | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | str | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+    return_coords: bool = False,
+    return_grid: bool = False,
+) -> Any: ...
+
+
+@overload
+def crop_area(
+    obj: Any,
+    area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
+    *,
+    grid: Any = None,
+    source_grid: Any = None,
+    lats: Any = None,
+    lons: Any = None,
+    pl: Any = None,
+    mode: str = "bbox",
+    mask_outside: bool = False,
+    periodic_x: bool | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | str | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+    return_coords: bool = False,
+    return_grid: bool = False,
+) -> Any: ...
 
 
 def crop_area(
@@ -1378,7 +1473,7 @@ def crop_area(
         return out_da
 
     if is_dataset(obj):
-        xr = import_xarray()
+        xr_mod = import_xarray()
         ds: xr.Dataset = obj
         selected_names = (
             [str(v) for v in variables] if variables is not None else list(ds.data_vars)
@@ -1438,7 +1533,7 @@ def crop_area(
                     raise ValueError(
                         f"variable {vname!r} with dims {da.dims} lacks horizontal dims {sorted(horiz_set)}"
                     )
-                out_data_vars[vname] = xr.Variable(
+                out_data_vars[str(vname)] = xr_mod.Variable(
                     da.dims, da.data, dict(da.attrs) if keep_attrs else {}
                 )
                 continue
@@ -1489,21 +1584,22 @@ def crop_area(
                     var_attrs.update(var_grid_patch)
             else:
                 var_attrs = {}
-            out_data_vars[vname] = xr.Variable(restore_dims, out_arr, var_attrs)
+            out_data_vars[str(vname)] = xr_mod.Variable(restore_dims, out_arr, var_attrs)
 
         assert cached_plan is not None
         referenced_gm = _referenced_grid_mapping_names(ds)
         ds_coords: dict[str, Any] = {}
         for cname, coord in ds.coords.items():
+            cname_s = str(cname)
             if set(coord.dims).intersection(horiz_set):
                 continue
             if (
                 not keep_crs
                 and coord.ndim == 0
-                and is_grid_mapping_coord(cname, coord, referenced_names=referenced_gm)
+                and is_grid_mapping_coord(cname_s, coord, referenced_names=referenced_gm)
             ):
                 continue
-            ds_coords[cname] = ds.variables[cname]
+            ds_coords[cname_s] = ds.variables[cname]
         ds_coords.update(cached_plan["_xr_spatial"])
 
         ds_attrs = dict(ds.attrs) if keep_attrs else {}
@@ -1529,7 +1625,7 @@ def crop_area(
                 else False,
             ),
         )
-        return xr.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
+        return xr_mod.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
     arr = np.asarray(obj)
     spec = _describe_grid_for_numpy(
@@ -1784,6 +1880,98 @@ def _shift_dataarray_with_spec(
     return out_da, out_lons, target_west, out_kind
 
 
+@overload
+def shift_longitude(
+    obj: xr.DataArray,
+    *,
+    convention: str | None = None,
+    west: float | None = None,
+    shift: float | None = None,
+    grid: Any = None,
+    source_grid: Any = None,
+    lats: Any = None,
+    lons: Any = None,
+    pl: Any = None,
+    periodic_x: bool | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | str | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+    return_coords: bool = False,
+    return_grid: bool = False,
+) -> xr.DataArray: ...
+
+
+@overload
+def shift_longitude(
+    obj: xr.Dataset,
+    *,
+    convention: str | None = None,
+    west: float | None = None,
+    shift: float | None = None,
+    grid: Any = None,
+    source_grid: Any = None,
+    lats: Any = None,
+    lons: Any = None,
+    pl: Any = None,
+    periodic_x: bool | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | str | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+    return_coords: bool = False,
+    return_grid: bool = False,
+) -> xr.Dataset: ...
+
+
+@overload
+def shift_longitude(
+    obj: np.ndarray[Any, Any],
+    *,
+    convention: str | None = None,
+    west: float | None = None,
+    shift: float | None = None,
+    grid: Any = None,
+    source_grid: Any = None,
+    lats: Any = None,
+    lons: Any = None,
+    pl: Any = None,
+    periodic_x: bool | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | str | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+    return_coords: bool = False,
+    return_grid: bool = False,
+) -> Any: ...
+
+
+@overload
+def shift_longitude(
+    obj: Any,
+    *,
+    convention: str | None = None,
+    west: float | None = None,
+    shift: float | None = None,
+    grid: Any = None,
+    source_grid: Any = None,
+    lats: Any = None,
+    lons: Any = None,
+    pl: Any = None,
+    periodic_x: bool | None = None,
+    axis: int | tuple[int, int] | None = None,
+    dims: tuple[str, str] | str | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+    return_coords: bool = False,
+    return_grid: bool = False,
+) -> Any: ...
+
+
 def shift_longitude(
     obj,
     *,
@@ -1908,7 +2096,7 @@ def shift_longitude(
         return out_da
 
     if is_dataset(obj):
-        xr = import_xarray()
+        xr_mod = import_xarray()
         ds: xr.Dataset = obj
         selected_names = (
             [str(v) for v in variables] if variables is not None else list(ds.data_vars)
@@ -1967,7 +2155,7 @@ def shift_longitude(
                     raise ValueError(
                         f"variable {vname!r} with dims {da.dims} lacks horizontal dims {sorted(horiz_set)}"
                     )
-                out_data_vars[vname] = xr.Variable(
+                out_data_vars[str(vname)] = xr_mod.Variable(
                     da.dims, da.data, dict(da.attrs) if keep_attrs else {}
                 )
                 continue
@@ -2014,9 +2202,9 @@ def shift_longitude(
                     var_attrs.update(var_shift_patch)
             else:
                 var_attrs = {}
-            out_data_vars[vname] = xr.Variable(orig_dims, out_arr, var_attrs)
+            out_data_vars[str(vname)] = xr_mod.Variable(orig_dims, out_arr, var_attrs)
 
-        ds_coords: dict[str, Any] = {cname: ds.variables[cname] for cname in ds.coords}
+        ds_coords: dict[str, Any] = {str(cname): ds.variables[cname] for cname in ds.coords}
         if xr_spatial is not None:
             ds_coords.update(xr_spatial)
 
@@ -2037,7 +2225,7 @@ def shift_longitude(
                 else resolved_kind,
             ),
         )
-        return xr.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
+        return xr_mod.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
     arr = np.asarray(obj)
     spec = _describe_grid_for_numpy(

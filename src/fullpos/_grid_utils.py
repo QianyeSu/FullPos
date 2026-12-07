@@ -6,7 +6,7 @@ time to preserve PEP 562 lazy startup and zero-xarray NumPy fast paths.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Hashable, Iterator
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -77,13 +77,14 @@ def _extract_cubed_sphere_da_dims(
     npts = int(grid.size)
     for candidates in (("panel", "y", "x"), ("face", "y", "x"), ("nf", "Ydim", "Xdim")):
         if all(d in da.dims for d in candidates) and tuple(da.sizes[d] for d in candidates) == (6, n, n):
-            return candidates, [d for d in da.dims if d not in candidates]
+            return candidates, [str(d) for d in da.dims if d not in candidates]
     if da.ndim >= 3 and da.shape[-3:] == (6, n, n):
-        hdims = (da.dims[-3], da.dims[-2], da.dims[-1])
-        return hdims, [d for d in da.dims if d not in hdims]
+        hdims = (str(da.dims[-3]), str(da.dims[-2]), str(da.dims[-1]))
+        return hdims, [str(d) for d in da.dims if d not in hdims]
     for dim in ("values", "cell", "cells", "pixel", "pixels", "rgrid", *da.dims):
         if dim in da.dims and da.sizes[dim] == npts:
-            return (dim,), [d for d in da.dims if d != dim]
+            dim_s = str(dim)
+            return (dim_s,), [str(d) for d in da.dims if d != dim]
     raise ValueError(
         f"could not identify cubed-sphere dims (6, {n}, {n}) or ({npts},) in {da.dims}"
     )
@@ -103,7 +104,7 @@ def _horizontal_shape(grid) -> tuple[int, ...]:
 def _find_packed_dim(obj: xr.DataArray, grid: GaussianGrid) -> str:
     for dim in obj.dims:
         if obj.sizes[dim] == grid.size:
-            return dim
+            return str(dim)
     raise ValueError(f"could not find packed reduced dimension with size {grid.size}")
 
 
@@ -153,7 +154,7 @@ def _referenced_grid_mapping_names(obj) -> set[str] | None:
 
 
 def is_grid_mapping_coord(
-    name: str,
+    name: Hashable,
     coord,
     *,
     referenced_names: set[str] | None = None,
@@ -168,7 +169,7 @@ def is_grid_mapping_coord(
         or "spatial_ref" in attrs
     ):
         return True
-    return bool(referenced_names and name in referenced_names)
+    return bool(referenced_names and str(name) in referenced_names)
 
 
 def _strip_grid_mapping_coords(obj, referenced_names: set[str] | None = None):
@@ -229,8 +230,14 @@ def _resolve_horizontal_axes(
     axis: int | tuple[int, ...],
 ) -> tuple[int, ...]:
     horizontal_ndim = len(expected_shape)
+    axes: tuple[int, ...]
     if horizontal_ndim == 1:
-        axes = (int(axis),)
+        if isinstance(axis, tuple):
+            if len(axis) != 1:
+                raise ValueError("1D horizontal input requires a single axis")
+            axes = (int(axis[0]),)
+        else:
+            axes = (int(axis),)
     elif isinstance(axis, tuple):
         axes = tuple(int(v) for v in axis)
     elif int(axis) == -1:
@@ -303,7 +310,7 @@ def _move_horizontal_from_end(
 
     result_axis_by_label = dict(zip(leading_source_axes, leading_result_axes))
     insert_at = min(source_axes)
-    desired_labels = []
+    desired_labels: list[tuple[str, int]] = []
     inserted_target = False
     for axis in range(input_ndim):
         if axis == insert_at:

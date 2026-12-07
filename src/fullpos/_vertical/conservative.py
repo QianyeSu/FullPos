@@ -185,10 +185,12 @@ def _select_hybrid_subset(
     if levels.size == 0 or not np.array_equal(np.diff(levels), np.ones(levels.size - 1, dtype=np.int64)):
         return ak, bk
     candidates = []
-    if levels.min() >= 1:
-        candidates.append((int(levels.min()) - 1, int(levels.max()) + 1))
-    if levels.min() >= 0:
-        candidates.append((int(levels.min()), int(levels.max()) + 2))
+    lvl_min = int(np.min(levels))
+    lvl_max = int(np.max(levels))
+    if lvl_min >= 1:
+        candidates.append((lvl_min - 1, lvl_max + 1))
+    if lvl_min >= 0:
+        candidates.append((lvl_min, lvl_max + 2))
     for start, stop in candidates:
         if start >= 0 and stop <= ak.size and stop - start == expected_half:
             return ak[start:stop].copy(), bk[start:stop].copy()
@@ -577,7 +579,7 @@ def _align_xr_half_pressures(
         raise ValueError(
             f"{name} dims {p_half.dims} must match non-vertical dims {other_dims} plus one half-level dimension"
         )
-    p_vdim = extra_dims[0]
+    p_vdim = str(extra_dims[0])
     for d in other_dims:
         if p_half.sizes[d] != reference.sizes[d]:
             raise ValueError(
@@ -622,9 +624,9 @@ def _leading_chunk_selections(
     if not chunked:
         yield {}
         return
-    selections = [{}]
+    selections: list[dict[str, slice]] = [{}]
     for dim, slices in chunked:
-        selections = [dict(sel, **{dim: slc}) for sel in selections for slc in slices]
+        selections = [dict(sel, **{str(dim): slc}) for sel in selections for slc in slices]
     yield from selections
 
 
@@ -680,7 +682,7 @@ def _remap_dataarray(
     xr_mod,
 ) -> xr.DataArray:
     out_dtype = np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
-    out_dims = tuple(target_dim if d == vertical_dim else d for d in obj.dims)
+    out_dims = tuple(target_dim if d == vertical_dim else str(d) for d in obj.dims)
     out_shape = tuple(nout if d == vertical_dim else obj.sizes[d] for d in obj.dims)
     selections = list(_leading_chunk_selections(obj, vertical_dim=vertical_dim, chunks=chunks))
     single_chunk = len(selections) == 1
@@ -941,6 +943,7 @@ def _remap_xarray(
     p_tgt_obj: Any = None
     p_tgt_vdim: str | None = None
 
+    target_coord_values: np.ndarray
     if target_hybrid_coefficients is not None:
         tgt_mode = "hybrid"
         ak_tgt, bk_tgt = _parse_hybrid_coeffs(target_hybrid_coefficients)

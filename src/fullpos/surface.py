@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -43,26 +43,89 @@ if TYPE_CHECKING:
 def _ensure_surface_grid(grid: str | GaussianGrid | RegularLatLonGrid) -> GaussianGrid | RegularLatLonGrid:
     if isinstance(grid, (GaussianGrid, RegularLatLonGrid)):
         return grid
-    return parse_grid(grid)
+    parsed = parse_grid(grid)
+    if not isinstance(parsed, (GaussianGrid, RegularLatLonGrid)):
+        raise ValueError(f"surface interpolation requires a Gaussian or RegularLatLon grid, got {parsed!r}")
+    return parsed
 
 
+@overload
 def masked_regrid_values(
-    values,
+    values: xr.DataArray,
     *,
     source_grid: str | GaussianGrid | RegularLatLonGrid,
     target_grid: str | GaussianGrid | RegularLatLonGrid,
     axis: int | tuple[int, ...] = -1,
     chunk_size: int | None = 64,
-    missing_value=None,
+    missing_value: Any = None,
     method: str = "bilinear",
     shape_preserving: bool = False,
-    source_mask=None,
-    target_mask=None,
+    source_mask: Any = None,
+    target_mask: Any = None,
     average_radius: int = 1,
     fallback_radius: int = 0,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
-) -> np.ndarray:
+) -> xr.DataArray: ...
+
+
+@overload
+def masked_regrid_values(
+    values: xr.Dataset,
+    *,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    missing_value: Any = None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    source_mask: Any = None,
+    target_mask: Any = None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+) -> xr.Dataset: ...
+
+
+@overload
+def masked_regrid_values(
+    values: np.ndarray,
+    *,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    missing_value: Any = None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    source_mask: Any = None,
+    target_mask: Any = None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+) -> np.ndarray: ...
+
+
+def masked_regrid_values(
+    values: Any,
+    *,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | None = 64,
+    missing_value: Any = None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    source_mask: Any = None,
+    target_mask: Any = None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+) -> Any:
     """Regrid NumPy-like values with native Pure-Rust OpenIFS CY49R1 mask-aware interpolation.
 
     Uses ``SUHOWLSM``/``FPINT4X`` (for ``bilinear``), ``SUHOWLSM`` 12-point (for
@@ -78,7 +141,7 @@ def masked_regrid_values(
     moved, leading_shape, original_axes = _move_horizontal_to_end(arr, expected_shape, axis)
     flat = moved.reshape((-1, src_grid.size))
 
-    flat_src_mask = None
+    flat_src_mask: np.ndarray[Any, Any] | None = None
     if source_mask is not None:
         sm = np.asarray(source_mask, dtype=bool)
         if sm.shape == expected_shape:
@@ -133,12 +196,12 @@ def masked_regrid_data_array(
     """Regrid an xarray DataArray with native Pure-Rust OpenIFS mask-aware interpolation."""
     src_grid = _ensure_surface_grid(source_grid)
     tgt_grid = _ensure_surface_grid(target_grid)
-    if src_grid.is_reduced:
-        horizontal_dims = (_find_packed_dim(obj, src_grid),)
-        leading_dims = [dim for dim in obj.dims if dim not in horizontal_dims]
+    if isinstance(src_grid, GaussianGrid) and src_grid.is_reduced:
+        horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, src_grid),)
+        leading_dims = [str(dim) for dim in obj.dims if dim not in horizontal_dims]
     else:
         horizontal_dims = ("latitude", "longitude")
-        leading_dims = [dim for dim in obj.dims if dim not in horizontal_dims]
+        leading_dims = [str(dim) for dim in obj.dims if dim not in horizontal_dims]
         if "latitude" not in obj.dims or "longitude" not in obj.dims:
             raise ValueError("regular input must have latitude and longitude dims")
 
@@ -151,7 +214,7 @@ def masked_regrid_data_array(
         raw_vals = np.ascontiguousarray(raw_vals, dtype=val_dtype)
     flat = raw_vals.reshape((-1, src_grid.size))
 
-    flat_src_mask = None
+    flat_src_mask: np.ndarray[Any, Any] | None = None
     if source_mask is not None:
         sm = np.asarray(source_mask.values if is_dataarray(source_mask) else source_mask, dtype=bool)
         if sm.size == src_grid.size:
@@ -179,7 +242,7 @@ def masked_regrid_data_array(
     target_shape = _horizontal_shape(tgt_grid)
     stacked = out.reshape(leading_shape + target_shape)
 
-    if tgt_grid.is_reduced:
+    if isinstance(tgt_grid, GaussianGrid) and tgt_grid.is_reduced:
         dims = tuple(leading_dims) + ("values",)
         coords = _leading_coords(obj, leading_dims)
         coords["values"] = np.arange(tgt_grid.size)
@@ -279,7 +342,9 @@ def masked_regrid_chunks(
         nsrc_n = nlat_n * nlon_n
 
     nextafter_lon = normalized_method in {"nearest", "average"}
+    tgt_shape: tuple[int, ...]
     if tgt_grid.is_reduced:
+        assert isinstance(tgt_grid, GaussianGrid)
         tgt_lats_deg = _packed_latitudes_ro(tgt_grid)
         tgt_lons_deg = _packed_longitudes_ro(tgt_grid)
         eff_tgt_lons = np.mod(tgt_lons_deg - lon0, 360.0) if lon0 != 0.0 else tgt_lons_deg
@@ -309,7 +374,7 @@ def masked_regrid_chunks(
 
     src_mask_arr = None if source_mask is None else np.asarray(source_mask, dtype=bool)
     per_field_mask = src_mask_arr is not None and src_mask_arr.ndim == 2
-    flat_static_mask = None
+    flat_static_mask: np.ndarray | None = None
     if src_mask_arr is not None and not per_field_mask:
         if not src_grid.is_reduced and (flip_lat or flip_lon or drop_seam):
             m = src_mask_arr.reshape((src_grid.nlat, src_grid.work_nlon))
@@ -325,8 +390,9 @@ def masked_regrid_chunks(
 
     slices = list(_chunk_slices(arr.shape[0], chunk_size))
     single_chunk = len(slices) == 1
-    out_all = None if single_chunk else np.empty((arr.shape[0],) + tgt_shape, dtype=val_dtype)
+    out_all: np.ndarray | None = None if single_chunk else np.empty((arr.shape[0],) + tgt_shape, dtype=val_dtype)
     for start, stop in slices:
+        block_mask: np.ndarray | None
         chunk_view = arr[start:stop]
         if not src_grid.is_reduced and (flip_lat or flip_lon or drop_seam):
             reg = chunk_view.reshape((stop - start, src_grid.nlat, src_grid.work_nlon))
@@ -506,7 +572,7 @@ def clip_physical_fields(
         xr = import_xarray()
         out_ds = xr.Dataset(attrs=dict(fields.attrs))
         for name, da in fields.data_vars.items():
-            kind = (field_kinds or {}).get(name, field_kind or str(name))
+            kind = (field_kinds or {}).get(str(name), field_kind or str(name))
             clipped = clip_physical_field_kernel(
                 da.values,
                 kind,
@@ -523,7 +589,7 @@ def clip_physical_fields(
     if isinstance(fields, dict):
         out_dict = {}
         for name, val in fields.items():
-            kind = (field_kinds or {}).get(name, field_kind or str(name))
+            kind = (field_kinds or {}).get(str(name), field_kind or str(name))
             clipped = clip_physical_field_kernel(
                 _as_numpy_or_none(val),
                 kind,
@@ -663,6 +729,7 @@ def modify_precipitation_field(
             if isinstance(grid, GaussianGrid) and grid.is_reduced and grid.pl is not None:
                 pl_arr = np.asarray(grid.pl, dtype=np.int32)
 
+        flat: np.ndarray[Any, Any]
         if pl_arr is not None:
             npts = int(pl_arr.sum())
             hdims = tuple(d for d in values.dims if values.sizes[d] == npts)[:1]
@@ -720,7 +787,7 @@ def modify_precipitation_field(
     work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
     if pl_arr is not None:
         npts = int(pl_arr.sum())
-        ax = -1 if axis is None else int(axis)
+        ax = -1 if axis is None else (int(axis[0]) if isinstance(axis, tuple) else int(axis))
         moved = np.moveaxis(arr, ax, -1) if ax not in (-1, arr.ndim - 1) else arr
         if moved.shape[-1] != npts:
             raise ValueError(f"packed axis size {moved.shape[-1]} does not match sum(source_pl)={npts}")
@@ -732,8 +799,11 @@ def modify_precipitation_field(
 
     if arr.ndim < 2:
         raise ValueError("regular modify_precipitation_field requires at least 2D array (nlat, nlon) or source_pl")
+    axes: tuple[int, ...] | None
+    lead_axes: tuple[int, ...] = ()
     if axis is not None:
-        axes = tuple(int(a) + arr.ndim if int(a) < 0 else int(a) for a in axis)
+        axis_seq = (axis,) if isinstance(axis, int) else tuple(axis)
+        axes = tuple(int(a) + arr.ndim if int(a) < 0 else int(a) for a in axis_seq)
         lead_axes = tuple(i for i in range(arr.ndim) if i not in axes)
         perm = lead_axes + axes
         if perm == tuple(range(arr.ndim)):

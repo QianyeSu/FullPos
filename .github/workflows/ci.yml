@@ -185,6 +185,28 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --release --workspace --exclude fullpos-py
 
+  type-check:
+    name: Static typing check (mypy)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run mypy static type check (Python 3.10 & 3.12)
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip mypy numpy xarray
+          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos
+          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos
+
   python-test:
     name: Python ${{ matrix.python-version }} wheel & pytest (${{ matrix.os }})
     needs: changes
@@ -222,6 +244,7 @@ jobs:
           echo "Wheel: $WHL ($SIZE bytes)"
           test "$SIZE" -le 8388608
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          python -B -c 'import sys, zipfile; names = set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "fullpos/py.typed" in names and "fullpos/_fullpos_rs.pyi" in names, sorted(n for n in names if n.endswith(("py.typed", ".pyi")))' "$WHL"
           SO=$(python -B -c 'import fullpos._fullpos_rs as m; info = m.backend_info(); assert info["backend"] == "rust" and info["standalone"] is True, info; print(m.__file__)')
           if [ "${{ runner.os }}" = "Linux" ]; then
             ldd "$SO"

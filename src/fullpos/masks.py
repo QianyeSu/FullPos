@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
 from ._grid_utils import _grid_name
-from ._xarray_compat import import_xarray
+from ._xarray_compat import import_xarray, is_xarray
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -21,8 +21,9 @@ if TYPE_CHECKING:
     import xarray as xr
 
 
+@overload
 def masked_surface_interpolate(
-    field,
+    field: xr.DataArray,
     *,
     land_sea_mask: xr.DataArray,
     source_grid: str | GaussianGrid | RegularLatLonGrid,
@@ -37,7 +38,66 @@ def masked_surface_interpolate(
     nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
-):
+) -> xr.DataArray: ...
+
+
+@overload
+def masked_surface_interpolate(
+    field: xr.Dataset,
+    *,
+    land_sea_mask: xr.DataArray,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
+    kind: str = "sea",
+    method: str = "average",
+    average_radius: int = 1,
+    shape_preserving: bool = False,
+    fallback_radius: int | None = None,
+    sea_threshold: float = 0.5,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+) -> xr.Dataset: ...
+
+
+@overload
+def masked_surface_interpolate(
+    field: np.ndarray[Any, Any],
+    *,
+    land_sea_mask: xr.DataArray,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
+    kind: str = "sea",
+    method: str = "average",
+    average_radius: int = 1,
+    shape_preserving: bool = False,
+    fallback_radius: int | None = None,
+    sea_threshold: float = 0.5,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any]: ...
+
+
+def masked_surface_interpolate(
+    field: np.ndarray[Any, Any] | xr.DataArray | xr.Dataset,
+    *,
+    land_sea_mask: xr.DataArray,
+    source_grid: str | GaussianGrid | RegularLatLonGrid,
+    target_grid: str | GaussianGrid | RegularLatLonGrid,
+    kind: str = "sea",
+    method: str = "average",
+    average_radius: int = 1,
+    shape_preserving: bool = False,
+    fallback_radius: int | None = None,
+    sea_threshold: float = 0.5,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+) -> np.ndarray[Any, Any] | xr.DataArray | xr.Dataset:
     """Interpolate a masked surface field (e.g. SST) on the native Pure-Rust OpenIFS engine.
 
     Samples a regular latitude/longitude land-sea mask to the source and target grids
@@ -81,14 +141,15 @@ def masked_surface_interpolate(
         chunks=chunks,
         keep_attrs=keep_attrs,
     )
-    out.attrs.update(
-        {
-            "fullpos_surface_mask_kind": str(kind).lower(),
-            "fullpos_surface_mask_threshold": float(sea_threshold),
-            "fullpos_surface_mask_source_grid": _grid_name(source_grid),
-            "fullpos_surface_mask_target_grid": _grid_name(target_grid),
-        }
-    )
+    if is_xarray(out):
+        out.attrs.update(
+            {
+                "fullpos_surface_mask_kind": str(kind).lower(),
+                "fullpos_surface_mask_threshold": float(sea_threshold),
+                "fullpos_surface_mask_source_grid": _grid_name(source_grid),
+                "fullpos_surface_mask_target_grid": _grid_name(target_grid),
+            }
+        )
     return out
 
 
@@ -122,6 +183,8 @@ def land_sea_mask_to_grid(
         if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid))
         else parse_grid(target_grid)
     )
+    if not isinstance(grid, (GaussianGrid, RegularLatLonGrid)):
+        raise ValueError(f"land_sea_mask_to_grid requires a Gaussian or RegularLatLon grid, got {grid!r}")
     (target_lats, target_lons), dims, coords = _target_points(grid)
     values = _sample_regular_ll_nearest(
         lsm,
@@ -150,12 +213,12 @@ def _target_points(grid: GaussianGrid | RegularLatLonGrid):
     if grid.is_reduced:
         lat_values = _packed_latitudes_ro(grid).copy()
         lon_values = _packed_longitudes_ro(grid).copy()
-        coords = {
+        packed_coords: dict[str, Any] = {
             "values": np.arange(grid.size),
             "latitude": ("values", lat_values),
             "longitude": ("values", lon_values),
         }
-        return (lat_values, lon_values), ("values",), coords
+        return (lat_values, lon_values), ("values",), packed_coords
 
     lats = gaussian_latitudes(grid.nlat)
     lons = regular_longitudes(grid.work_nlon)

@@ -419,6 +419,10 @@ def _freezing_level_xarray(
     q_arr = _align_xr_field(specific_humidity, t_dims, vdim)
     gh_arr = _align_xr_field(geopotential_height, t_dims, vdim)
 
+    ak_np: np.ndarray | None
+    bk_np: np.ndarray | None
+    sp_arr: np.ndarray | None
+    p_arr: np.ndarray | None
     if ak is not None and bk is not None and surface_pressure is not None:
         ak_np = np.asarray(ak, dtype=np.float64)
         bk_np = np.asarray(bk, dtype=np.float64)
@@ -781,6 +785,10 @@ def _ptype_xarray(
     ts_arr = _align_xr_field(t_sfc, t_dims, vdim)
     pr_arr = _align_xr_field(precip, t_dims, vdim)
 
+    ak_np: np.ndarray | None
+    bk_np: np.ndarray | None
+    sp_arr: np.ndarray | None
+    p_arr: np.ndarray | None
     if ak is not None and bk is not None and surface_pressure is not None:
         ak_np = np.asarray(ak, dtype=np.float64)
         bk_np = np.asarray(bk, dtype=np.float64)
@@ -1019,6 +1027,10 @@ def _cloud_base_xarray(
     t_arr = _align_xr_field(temperature, cc_dims, vdim)
     q_arr = _align_xr_field(specific_humidity, cc_dims, vdim)
 
+    ak_np: np.ndarray | None
+    bk_np: np.ndarray | None
+    sp_arr: np.ndarray | None
+    p_arr: np.ndarray | None
     if ak is not None and bk is not None and surface_pressure is not None:
         ak_np = np.asarray(ak, dtype=np.float64)
         bk_np = np.asarray(bk, dtype=np.float64)
