@@ -446,7 +446,7 @@ def test_xarray_non_trailing_dims_and_reduced_grib_roundtrip(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
-def test_audit_regressions_subset_expand_shifted_coords_and_reduced_axis() -> None:
+def test_frame_filter_subset_expand_shifted_coords_and_reduced_axis() -> None:
     # 1. Dataset subset expand with variables=[...] must not crash on unselected vars
     lcc = lambert_conformal_grid(
         nx=7, ny=6, dx=25_000.0, dy=25_000.0, lat1=35.0, lat2=55.0, lon0=10.0

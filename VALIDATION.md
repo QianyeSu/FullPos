@@ -224,7 +224,7 @@ Measured on an idle 40-core x86_64 Linux HPC node (read-only real 1979-01 ERA5
 - **Offline Pure-Rust Release Workspace Tests** (`RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py --offline`, `RAYON_NUM_THREADS=28`): **`120/120 PASS, 0 warnings`** (`12` core + `37` horizontal + `32` spectral + `39` vertical [`12` unit + `27` integration]).
 - **Standalone Pure-Rust Wheel (`cp312-manylinux2014_x86_64`)**: **`3,108,359 B` (`2.964 MiB`) compressed** / **`10,604,016 B` (`10.113 MiB`) uncompressed** (`_fullpos_rs.so`: `2.786 MiB` compressed / `9.200 MiB` uncompressed; well under the `6 MiB` CI ceiling).
 - **ABI & Exports**: **`LDD_ZERO_FORTRAN_BLAS_DEPS_OK=1`** (links only `libgcc_s`, `libpthread`, `libm`, `libdl`, `libc`), **`101` PyO3 exports** (`62` `_ectrans` + `39` `_vertical_native`), **`108` top-level Python exports** (restored `__dir__()` + fresh submodule imports verified in an isolated release venv).
-- **Full `pytest --noconftest -p no:cacheprovider -q tests/`**: **`303 passed, 0 failed, 12 skipped` (`35.32 s`)** (covering all Phase 2–4 suites + `test_phase6_cy49r1_edge_kernels.py`, `test_phase6_conservative_healpix.py`, and `test_phase6_lam_etrans.py`).
+- **Full `pytest --noconftest -p no:cacheprovider -q tests/`**: **`303 passed, 0 failed, 12 skipped` (`35.32 s`)** (covering all horizontal/spectral/vertical suites + `test_cy49r1_edge_kernels.py`, `test_conservative_healpix.py`, and `test_lam_etrans.py`).
 
 ### 2. Unmodified Upstream ECMWF Compiled Oracles — **558/558 PASS (0 Failures)**
 

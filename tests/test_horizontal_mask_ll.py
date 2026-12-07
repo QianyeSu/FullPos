@@ -48,7 +48,7 @@ def _build_packed_o_grid_coords(n: int) -> tuple[np.ndarray, np.ndarray, np.ndar
 
 
 # =============================================================================
-# Phase 3A: Authentic OpenIFS CY49R1 Land/Sea-Mask Weighted Surface/SST Tests
+# OpenIFS CY49R1 Land/Sea-Mask Weighted Surface/SST Tests
 # =============================================================================
 
 
@@ -309,7 +309,7 @@ def test_fpint4x_low_level_kernel_validity_pattern_dispatch() -> None:
 
 
 # =============================================================================
-# Phase 3B: Regular Lat/Lon (LL) as source_grid + Unified Native reduced_gg
+# Regular Lat/Lon (LL) as source_grid + Unified Native reduced_gg
 # =============================================================================
 
 
@@ -516,7 +516,7 @@ def test_spectral_regrid_rejects_ll_source_grid() -> None:
     ],
 )
 def test_fresh_process_submodule_imports_no_circular_import(import_stmt: str) -> None:
-    """Verify every Phase 3 horizontal/surface/mask/LL entry point imports cleanly in a fresh Python process."""
+    """Verify every horizontal/surface/mask/LL entry point imports cleanly in a fresh Python process."""
     import fullpos
 
     pkg_root = str(Path(os.path.abspath(fullpos.__file__)).parent.parent)

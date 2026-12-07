@@ -1,4 +1,4 @@
-"""Phase 7 tests: ECMWF MIR 1.30.2 KNN, Restructure, Voronoi, FiniteElement & Unstructured/Curvilinear grids."""
+"""Tests for ECMWF MIR 1.30.2 KNN, Restructure, Voronoi, FiniteElement & Unstructured/Curvilinear grids."""
 
 from __future__ import annotations
 
@@ -674,7 +674,7 @@ def test_unified_horizontal_interpolate_regrid_and_clear_caches():
     da = xr.DataArray(vals, dims=("values",), attrs=h8.to_grib_attrs())
     ds = xr.Dataset({"t": da, "meta": ("z", np.array([1.0, 2.0]))})
 
-    # horizontal_interpolate, regrid, regrid_values with all Phase 7 methods
+    # horizontal_interpolate, regrid, regrid_values with unstructured/curvilinear methods
     for method in ("knn", "voronoi", "restructure"):
         kwargs = {"max_distance_m": 5_000_000.0} if method == "restructure" else {}
         out_hi = horizontal_interpolate(da, target_grid="LL30.0", method=method, **kwargs)
@@ -775,7 +775,7 @@ def test_unified_horizontal_interpolate_regrid_and_clear_caches():
     assert out_to_orca.shape == orca.shape
     np.testing.assert_allclose(out_to_orca, 4.25, atol=1.0e-12)
 
-    # clear_caches() resets all 4 Phase 7 caches cleanly and reproduces exact bit-identical results
+    # clear_caches() resets all 4 unstructured/curvilinear caches cleanly and reproduces exact bit-identical results
     a_knn = knn_interpolate(vals, source_grid="H8", target_grid="LL30.0", k=4)
     a_res = restructure_interpolate(vals, source_grid="H8", target_grid="LL30.0")
     a_vor = voronoi_interpolate(vals, source_grid="H8", target_grid="LL30.0", stat="mean")
@@ -795,7 +795,7 @@ def test_unified_horizontal_interpolate_regrid_and_clear_caches():
     np.testing.assert_array_equal(a_fe, b_fe)
 
 
-def test_top_level_exports_and_dir_include_phase7():
+def test_top_level_exports_and_dir_include_mir_unstructured():
     expected = {
         "UnstructuredGrid",
         "CurvilinearGrid",
@@ -879,7 +879,7 @@ from fullpos import (
     voronoi_interpolate,
 )
 
-# 1. Phase 7 MIR unstructured/curvilinear engines
+# 1. MIR unstructured/curvilinear engines
 pts = unstructured_grid(
     np.array([-10.0, 0.0, 10.0, 20.0]),
     np.array([0.0, 10.0, 20.0, 30.0]),
@@ -907,7 +907,7 @@ assert (
     == np.float32
 )
 
-# 2. Phase 6 conservative + HEALPix + LAM spectral
+# 2. Conservative + HEALPix + LAM spectral
 h8 = np.ones(12 * 8 * 8, dtype=np.float32)
 assert conservative_interpolate(h8, source_grid="H8", target_grid="LL30.0").dtype == np.float32
 assert healpix_interpolate(h8, source_grid="H8", target_grid="LL30.0", method="bilinear").dtype == np.float32

@@ -1,4 +1,4 @@
-"""Phase 6 Track 6A tests: Biperiodic 2D LAM spectral engine (ecTrans / ALADIN)."""
+"""Tests for the biperiodic 2D LAM spectral engine (ecTrans / ALADIN)."""
 
 from __future__ import annotations
 

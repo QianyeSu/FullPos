@@ -455,7 +455,7 @@ def test_xarray_cf_metadata_and_validation_errors() -> None:
     assert ur0.shape == (0, *ds_ll["uo"].shape[-2:]) and vr0.shape == ur0.shape
 
 
-def test_audit_regressions_staggered_ds_coords_cache_eq_and_non_trailing_e3() -> None:
+def test_cgrid_staggered_ds_coords_cache_eq_and_non_trailing_e3() -> None:
     """Cover staggered Dataset coords, full CSR cache fingerprints, __eq__, and non-trailing e3."""
     xr = pytest.importorskip("xarray")
     cg = _make_orca_cgrid(12, 24, north_fold="F", with_coastlines=True)

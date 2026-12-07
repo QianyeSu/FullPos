@@ -494,8 +494,8 @@ def test_zero_length_batch_dims_clean() -> None:
         assert dse.shape == sp_shp and mse.shape == sp_shp and ke.shape == sp_shp
 
 
-def test_round2_audit_regressions() -> None:
-    """Cover Round-2 audit regressions: zero-width skipna, hydrostatic skipna parity, mixed Dataset dims, and CF/GRIB attrs."""
+def test_column_integral_edge_case_regressions() -> None:
+    """Cover edge-case regressions: zero-width skipna, hydrostatic skipna parity, mixed Dataset dims, and CF/GRIB attrs."""
     if not _HAS_NATIVE:
         pytest.skip("native extension unavailable")
     xr = pytest.importorskip("xarray")

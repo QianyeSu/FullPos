@@ -609,8 +609,8 @@ def test_srh_analytic_spiral_fpstrmm_bunkers_and_depths():
 # ---------------------------------------------------------------------------
 
 
-def test_direct_pyo3_phase4_bindings_fortran_order_safety():
-    """Every new Phase 4A PyO3 binding must safely handle non-C-contiguous (Fortran-order) arrays."""
+def test_direct_pyo3_vertical_diagnostics_fortran_order_safety():
+    """Every vertical-diagnostics PyO3 binding must safely handle non-C-contiguous (Fortran-order) arrays."""
     ncol, nlev = 5, 16
     ak, bk = _ifs_like_ab(nlev)
     ps = np.linspace(92000.0, 101325.0, ncol, dtype=np.float64)

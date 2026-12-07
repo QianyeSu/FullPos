@@ -1,4 +1,4 @@
-"""Phase 6 Track 6B & 6C tests: MIR gridbox conservative regridding, HEALPix grids, horiz & SH."""
+"""Tests for MIR gridbox conservative regridding, HEALPix grids, horizontal & SH."""
 
 from __future__ import annotations
 
@@ -251,7 +251,7 @@ def test_healpix_spherical_harmonics_roundtrip_ring_nested_and_vordiv(dtype):
     assert float(np.max(np.abs(u_hp))) > 1.0
 
 
-def test_clear_caches_resets_phase6_caches_cleanly():
+def test_clear_caches_resets_conservative_and_healpix_caches_cleanly():
     vals = np.ones(12 * 8 * 8, dtype=np.float64)
     a1 = conservative_interpolate(vals, source_grid="H8", target_grid="LL30.0")
     clear_caches()

@@ -661,7 +661,7 @@ def test_bounds_empty_f32_and_nan_propagation() -> None:
         assert np.isfinite(out_s[1]), f"{m} poisoned distant finite point with NaN"
 
 
-def test_audit_regressions_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
+def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
     xr = pytest.importorskip("xarray")
 
     # 1. Empty time axis (n_time == 0) in sample_trajectories & 4D hybrid Dataset

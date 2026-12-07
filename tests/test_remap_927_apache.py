@@ -824,7 +824,7 @@ def test_remap_model_levels_3d_numpy_mapping_and_pep562_no_xarray() -> None:
     assert proc.returncode == 0
 
 
-def test_remap_927_round2_regressions() -> None:
+def test_remap_927_target_sp_grib_attrs_tracers_and_f32_chunks() -> None:
     """Cover same-shape target_sp pass-through, GRIB_pv stripping, pressure tracer ESCALE, and chunked f32."""
     ak_src, bk_src = _ifs_ab(20)
     ak_tgt, bk_tgt = _ifs_ab(12)

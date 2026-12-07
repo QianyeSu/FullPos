@@ -353,7 +353,7 @@ def test_regional_projected_grids_roundtrip_o16_regrid_and_wind_rotation(proj_gr
         "from fullpos.interpolation.kernels import correct_surface_orography_kernel, clip_physical_field_kernel, fphor12_clip_kernel, diagnose_surface_achmt_kernel",
     ],
 )
-def test_phase4c_fresh_process_imports_zero_circular_import(import_stmt: str) -> None:
+def test_horizontal_advanced_fresh_process_imports_zero_circular_import(import_stmt: str) -> None:
     import fullpos
 
     pkg_root = str(Path(os.path.abspath(fullpos.__file__)).parent.parent)
@@ -371,8 +371,8 @@ def test_phase4c_fresh_process_imports_zero_circular_import(import_stmt: str) ->
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_phase4c_fortran_contiguous_and_strided_views_match_c_order(dtype) -> None:
-    """Verify F-contiguous and strided non-contiguous arrays match C-order across all Phase 4C PyO3 kernels."""
+def test_horizontal_advanced_fortran_contiguous_and_strided_views_match_c_order(dtype) -> None:
+    """Verify F-contiguous and strided non-contiguous arrays match C-order across horizontal PyO3 kernels."""
     from fullpos.interpolation.kernels import (
         clip_physical_field_kernel,
         correct_surface_orography_kernel,

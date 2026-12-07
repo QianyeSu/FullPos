@@ -368,7 +368,7 @@ def test_backward_compat_explicit_batch_size_and_max_mem_validation(tmp_path: Pa
         plan_stream_regrid(ds, regridder=rg, batch_size="invalid")
 
 
-def test_audit_regressions_coalesce_cap_shard_div_chunks_compat_cf_and_multistage(
+def test_planner_coalesce_cap_shard_div_chunks_compat_cf_and_multistage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     zarr = pytest.importorskip("zarr")

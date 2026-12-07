@@ -1,4 +1,4 @@
-"""Phase 6 Track 6A tests: CY49R1 edge kernels (FPSATURCAP, PP2DINT, GPEPT, GPIET, CTVTOT, FPMODPREC, MUCAPE)."""
+"""Tests for OpenIFS CY49R1 diagnostic edge kernels (FPSATURCAP, PP2DINT, GPEPT, GPIET, CTVTOT, FPMODPREC, MUCAPE)."""
 
 from __future__ import annotations
 
