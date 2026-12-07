@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from importlib import import_module
+import math
 from typing import TYPE_CHECKING, Any
 
 from . import _xarray_compat
@@ -183,6 +184,71 @@ def _assemble_dataset_from_vars(
     if keep_attrs:
         ds_attrs = append_history(ds_attrs, history_entry)
     return xr_mod.Dataset(out_vars, coords=coords, attrs=ds_attrs)
+
+
+def _select_dataset_nabla_targets(
+    ds: xr.Dataset,
+    *,
+    variables: Sequence[str] | None,
+    skip_non_horizontal: bool,
+    grid: Any,
+    source_grid: Any,
+    radius: float,
+) -> tuple[list[tuple[str, Any]], bool]:
+    """Validate Dataset nabla arguments upfront and select horizontal variables.
+
+    Resolves any explicit ``grid`` / ``source_grid`` before inspecting variables
+    and checks horizontal metadata/dims separately from operator execution so
+    invalid ``radius``, ``grid``, ``mask``, or ``axis`` errors are never swallowed.
+    """
+    if not math.isfinite(float(radius)) or float(radius) <= 0.0:
+        raise ValueError(f"radius must be positive and finite, got {radius!r}")
+
+    selected = list(ds.data_vars) if variables is None else [str(v) for v in variables]
+    missing = [name for name in selected if name not in ds.data_vars]
+    if missing:
+        raise KeyError(f"variables not found in Dataset: {missing}")
+
+    resolve_grid_fn = _get_fn(".operators", "_resolve_grid")
+    extract_dims_fn = _get_fn(".operators", "_extract_da_horiz_dims")
+    horiz_shape_fn = _get_fn(".operators", "_grid_horiz_shape")
+    ref_gm_fn = _get_fn("._grid_utils", "_referenced_grid_mapping_names")
+    is_gm_fn = _get_fn("._grid_utils", "is_grid_mapping_coord")
+
+    explicit_grid = None
+    if grid is not None or source_grid is not None:
+        explicit_grid = resolve_grid_fn(ds, grid=grid, source_grid=source_grid)
+
+    ds_refs = ref_gm_fn(ds)
+    targets: list[tuple[str, Any]] = []
+    use_skip = variables is None and skip_non_horizontal
+
+    for name in selected:
+        da = ds[name]
+        if use_skip:
+            if is_gm_fn(name, da, referenced_names=ds_refs):
+                continue
+            if explicit_grid is not None:
+                var_grid = explicit_grid
+            else:
+                try:
+                    var_grid = resolve_grid_fn(da, grid=None, source_grid=None)
+                except ValueError:
+                    continue
+            if isinstance(var_grid, dict):
+                if da.ndim < 1:
+                    continue
+            else:
+                expected_shape = horiz_shape_fn(var_grid)
+                try:
+                    extract_dims_fn(da, grid=var_grid, expected_shape=expected_shape)
+                except ValueError:
+                    continue
+            targets.append((name, var_grid))
+        else:
+            targets.append((name, explicit_grid))
+
+    return targets, use_skip
 
 
 class FullposDataArrayAccessor:
@@ -1122,7 +1188,7 @@ class FullposDataArrayAccessor:
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
         **method_kwargs: Any,
-    ) -> xr.DataArray:
+    ) -> xr.DataArray | xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
         return _get_fn(".interpolation.zarr_io", "stream_regrid")(
             self._obj,
@@ -1614,37 +1680,34 @@ class FullposDatasetAccessor:
                 keep_attrs=keep_attrs,
             )
 
-        selected = list(self._obj.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in self._obj.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in Dataset: {missing}")
+        targets, use_skip = _select_dataset_nabla_targets(
+            self._obj,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            grid=grid,
+            source_grid=source_grid,
+            radius=radius,
+        )
 
         dx_vars: dict[str, Any] = {}
         dy_vars: dict[str, Any] = {}
         used_dims: set[str] = set()
-        for name in selected:
-            da = self._obj[name]
-            try:
-                da_x, da_y = nabla_grad_fn(
-                    da,
-                    grid=grid,
-                    source_grid=source_grid,
-                    mask=mask,
-                    src_mask=src_mask,
-                    poles_missing_values=poles_missing_values,
-                    radius=radius,
-                    axis=axis,
-                    keep_attrs=keep_attrs,
-                )
-            except ValueError:
-                if variables is None and skip_non_horizontal:
-                    continue
-                raise
+        for name, var_grid in targets:
+            da_x, da_y = nabla_grad_fn(
+                self._obj[name],
+                grid=var_grid,
+                mask=mask,
+                src_mask=src_mask,
+                poles_missing_values=poles_missing_values,
+                radius=radius,
+                axis=axis,
+                keep_attrs=keep_attrs,
+            )
             dx_vars[name] = da_x.variable
             dy_vars[name] = da_y.variable
             used_dims.update(str(d) for d in da_x.dims)
 
-        if variables is None and skip_non_horizontal:
+        if use_skip:
             for name, da in self._obj.data_vars.items():
                 if name not in dx_vars:
                     dx_vars[name] = da.variable
@@ -1747,35 +1810,32 @@ class FullposDatasetAccessor:
     ) -> xr.Dataset:
         """Compute finite-volume scalar Laplacian across horizontal variables in this ``Dataset``."""
         nabla_lap_fn = _get_fn(".operators", "nabla_laplacian")
-        selected = list(self._obj.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in self._obj.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in Dataset: {missing}")
+        targets, use_skip = _select_dataset_nabla_targets(
+            self._obj,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            grid=grid,
+            source_grid=source_grid,
+            radius=radius,
+        )
 
         out_vars: dict[str, Any] = {}
         used_dims: set[str] = set()
-        for name in selected:
-            da = self._obj[name]
-            try:
-                out_da = nabla_lap_fn(
-                    da,
-                    grid=grid,
-                    source_grid=source_grid,
-                    mask=mask,
-                    src_mask=src_mask,
-                    poles_missing_values=poles_missing_values,
-                    radius=radius,
-                    axis=axis,
-                    keep_attrs=keep_attrs,
-                )
-            except ValueError:
-                if variables is None and skip_non_horizontal:
-                    continue
-                raise
+        for name, var_grid in targets:
+            out_da = nabla_lap_fn(
+                self._obj[name],
+                grid=var_grid,
+                mask=mask,
+                src_mask=src_mask,
+                poles_missing_values=poles_missing_values,
+                radius=radius,
+                axis=axis,
+                keep_attrs=keep_attrs,
+            )
             out_vars[name] = out_da.variable
             used_dims.update(str(d) for d in out_da.dims)
 
-        if variables is None and skip_non_horizontal:
+        if use_skip:
             for name, da in self._obj.data_vars.items():
                 if name not in out_vars:
                     out_vars[name] = da.variable

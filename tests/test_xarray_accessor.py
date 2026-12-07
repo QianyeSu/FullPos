@@ -576,9 +576,45 @@ def test_differential_operators_parity() -> None:
     _assert_da_exact_parity(lap_ds["t"], nabla_laplacian(ds["t"]))
     _assert_da_exact_parity(lap_ds["sp"], nabla_laplacian(ds["sp"]))
 
+    # Dataset nabla skips non-horizontal variables (meta_tag) while preserving them
+    lap_full = ds.fp.nabla_laplacian()
+    _assert_da_exact_parity(lap_full["t"], nabla_laplacian(ds["t"]))
+    np.testing.assert_array_equal(lap_full["meta_tag"].values, ds["meta_tag"].values)
+    grad_dx_full, grad_dy_full = ds.fp.nabla_gradient()
+    _assert_da_exact_parity(grad_dx_full["t"], dx_t_ref)
+    _assert_da_exact_parity(grad_dy_full["t"], dy_t_ref)
+    np.testing.assert_array_equal(grad_dx_full["meta_tag"].values, ds["meta_tag"].values)
+
 
 @pytestmark_native
-def test_vertical_3d_column_ocean_and_streaming_parity() -> None:
+def test_dataset_nabla_propagates_invalid_arguments() -> None:
+    from fullpos import register_xarray_accessor
+
+    register_xarray_accessor()
+    ds = _make_f4_ds(nt=2, nlev=3)
+
+    with pytest.raises(ValueError, match="radius"):
+        ds.fp.nabla_laplacian(radius=-1.0)
+    with pytest.raises(ValueError, match="radius"):
+        ds.fp.nabla_gradient(radius=0.0)
+    with pytest.raises(ValueError):
+        ds.fp.nabla_gradient(grid="NOT_A_GRID")
+    with pytest.raises(ValueError):
+        ds.fp.nabla_laplacian(grid="NOT_A_GRID")
+    with pytest.raises(ValueError, match="either grid or source_grid"):
+        ds.fp.nabla_gradient(grid="F4", source_grid="F4")
+    with pytest.raises(ValueError):
+        ds.fp.nabla_laplacian(mask=np.ones((2, 2), dtype=bool))
+    with pytest.raises(ValueError):
+        ds.fp.nabla_gradient(mask=np.ones((2, 2), dtype=bool))
+    with pytest.raises(ValueError):
+        ds.fp.nabla_laplacian(skip_non_horizontal=False)
+    with pytest.raises(ValueError):
+        ds.fp.nabla_gradient(skip_non_horizontal=False)
+
+
+@pytestmark_native
+def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     from fullpos import register_xarray_accessor
 
     register_xarray_accessor()
@@ -702,6 +738,14 @@ def test_vertical_3d_column_ocean_and_streaming_parity() -> None:
         ds["t"].fp.stream_regrid("O4", chunks={"time": 1}),
         stream_regrid(ds["t"], target_grid="O4", chunks={"time": 1}),
     )
+    zarr_out = tmp_path / "da_stream.zarr"
+    zarr_ref = tmp_path / "da_stream_ref.zarr"
+    da_stored = ds["t"].fp.stream_regrid("O4", chunks={"time": 1}, output_store=zarr_out)
+    da_stored_ref = stream_regrid(
+        ds["t"], target_grid="O4", chunks={"time": 1}, output_store=zarr_ref
+    )
+    assert isinstance(da_stored, xr.Dataset)
+    _assert_ds_exact_parity(da_stored, da_stored_ref)
     _assert_ds_exact_parity(
         ds.fp.stream_regrid("O4", variables=["t", "sp"], chunks={"time": 1}),
         stream_regrid(ds, target_grid="O4", variables=["t", "sp"], chunks={"time": 1}),

@@ -35,23 +35,30 @@ To register under a custom attribute name (or override an existing attribute):
 Fluent Chaining Examples
 ------------------------
 
-Horizontal cropping, regridding, and spectral filtering on a ``DataArray``:
+Horizontal regridding and spectral truncation on a global ``DataArray``:
 
 .. code-block:: python
 
-   out = (
-       da.fp.shift_longitude("180")
-       .fp.crop_area((60.0, -20.0, 20.0, 40.0))
-       .fp.spectral_filter(15)
-   )
+   filtered = da.fp.regrid("F32").fp.spectral_filter(15)
+
+Longitude convention shifting and regional bounding-box cropping:
+
+.. code-block:: python
+
+   regional = da.fp.shift_longitude("-180..180").fp.crop_area((60.0, -20.0, 20.0, 40.0))
 
 Regridding and vertical interpolation on a ``Dataset``:
 
 .. code-block:: python
 
-   p_ds = (
+   p_cons = (
        ds.fp.regrid("O480", method="conservative")
-       .fp.vertical_interpolate("pressure", levels=[50000.0, 85000.0])
+       .fp.remap_vertical(target_levels=[50000.0, 85000.0])
+   )
+
+   regridded = ds.fp.regrid("O480", method="conservative")
+   p_ds = regridded.fp.vertical_interpolate(
+       "pressure", levels=[50000.0, 85000.0], surface_pressure=regridded["sp"]
    )
 
 Coupled vector regridding, differential operators, and column diagnostics:
