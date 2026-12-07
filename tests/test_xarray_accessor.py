@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import os
 import subprocess
@@ -738,14 +739,15 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
         ds["t"].fp.stream_regrid("O4", chunks={"time": 1}),
         stream_regrid(ds["t"], target_grid="O4", chunks={"time": 1}),
     )
-    zarr_out = tmp_path / "da_stream.zarr"
-    zarr_ref = tmp_path / "da_stream_ref.zarr"
-    da_stored = ds["t"].fp.stream_regrid("O4", chunks={"time": 1}, output_store=zarr_out)
-    da_stored_ref = stream_regrid(
-        ds["t"], target_grid="O4", chunks={"time": 1}, output_store=zarr_ref
-    )
-    assert isinstance(da_stored, xr.Dataset)
-    _assert_ds_exact_parity(da_stored, da_stored_ref)
+    if importlib.util.find_spec("zarr") is not None:
+        zarr_out = tmp_path / "da_stream.zarr"
+        zarr_ref = tmp_path / "da_stream_ref.zarr"
+        da_stored = ds["t"].fp.stream_regrid("O4", chunks={"time": 1}, output_store=zarr_out)
+        da_stored_ref = stream_regrid(
+            ds["t"], target_grid="O4", chunks={"time": 1}, output_store=zarr_ref
+        )
+        assert isinstance(da_stored, xr.Dataset)
+        _assert_ds_exact_parity(da_stored, da_stored_ref)
     _assert_ds_exact_parity(
         ds.fp.stream_regrid("O4", variables=["t", "sp"], chunks={"time": 1}),
         stream_regrid(ds, target_grid="O4", variables=["t", "sp"], chunks={"time": 1}),
