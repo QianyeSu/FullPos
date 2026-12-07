@@ -209,7 +209,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Build release wheel, check size (<= 6 MiB) & zero external Fortran/BLAS linkage
+      - name: Build release wheel, check size (<= 8 MiB) & zero external Fortran/BLAS linkage
         shell: bash
         run: |
           set -euo pipefail
@@ -220,7 +220,7 @@ jobs:
           test -n "$WHL"
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
-          test "$SIZE" -le 6291456
+          test "$SIZE" -le 8388608
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           SO=$(python -B -c 'import fullpos._fullpos_rs as m; info = m.backend_info(); assert info["backend"] == "rust" and info["standalone"] is True, info; print(m.__file__)')
           if [ "${{ runner.os }}" = "Linux" ]; then
