@@ -31,6 +31,8 @@ def spectral_regrid_batch(
     missing_policy: str = "error",
 ) -> np.ndarray:
     """Regrid a ``(nfield, npoints)`` batch using the native ECTRANS backend."""
+    source_grid = _ensure_grid(source_grid)
+    target_grid = _ensure_grid(target_grid)
     ntrunc = _default_ntrunc(source_grid, target_grid, ntrunc)
     _validate_batch(values, source_grid, missing_policy=missing_policy)
     _ectrans = _import_native_backend()
@@ -77,6 +79,8 @@ def spectral_regrid_chunks(
     if arr.shape[0] == 0:
         raise ValueError("cannot regrid an empty field batch")
 
+    source_grid = _ensure_grid(source_grid)
+    target_grid = _ensure_grid(target_grid)
     resolved_ntrunc = _default_ntrunc(source_grid, target_grid, ntrunc)
     _validate_batch(arr, source_grid, missing_policy=missing_policy)
     _ectrans = _import_native_backend()
@@ -345,7 +349,7 @@ def spectral_wind_synthesis(
     if vor.shape[0] == 0:
         raise ValueError("cannot synthesize an empty vorticity/divergence batch")
 
-    ntrunc = _default_coefficient_ntrunc(ntrunc, vor.shape[1])
+    ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, vor.shape[1])
     _ectrans = _import_native_backend()
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
@@ -647,13 +651,21 @@ def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
     return parsed
 
 
+def _max_gaussian_ntrunc(grid: str | GaussianGrid) -> int:
+    """Return the maximum triangular truncation supported by ``grid``'s Gaussian transform."""
+    resolved = _ensure_grid(grid)
+    max_nlon = max(resolved.pl) if resolved.pl is not None else resolved.work_nlon
+    return min(resolved.nlat - 1, max_nlon // 2 - 1)
+
+
 def _default_fit_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
-    max_ntrunc = grid.n - 1
     if ntrunc is None:
-        return max_ntrunc
-    if ntrunc < 0 or ntrunc > max_ntrunc:
+        return grid.n - 1
+    value = int(ntrunc)
+    max_ntrunc = _max_gaussian_ntrunc(grid)
+    if value < 0 or value > max_ntrunc:
         raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
-    return int(ntrunc)
+    return value
 
 
 def _default_synthesis_ntrunc(
@@ -707,12 +719,13 @@ def _default_ntrunc(
     target_grid: GaussianGrid,
     ntrunc: int | None,
 ) -> int:
-    max_ntrunc = min(source_grid.n - 1, target_grid.n - 1)
     if ntrunc is None:
-        return max_ntrunc
-    if ntrunc < 0 or ntrunc > max_ntrunc:
+        return min(source_grid.n - 1, target_grid.n - 1)
+    value = int(ntrunc)
+    max_ntrunc = min(_max_gaussian_ntrunc(source_grid), _max_gaussian_ntrunc(target_grid))
+    if value < 0 or value > max_ntrunc:
         raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
-    return int(ntrunc)
+    return value
 
 
 def _import_helmholtz_backend():

@@ -2530,4 +2530,117 @@ mod tests {
         assert_eq!(psi_a, psi_b);
         assert_eq!(chi_a, chi_b);
     }
+
+    #[test]
+    fn helmholtz_and_ke_spectrum_at_explicit_cubic_and_linear_truncations() {
+        for (label, grid, trunc, recon_tol, parity_tol) in [
+            (
+                "F32 T42",
+                GaussianGridSpec::regular(64, 128).unwrap(),
+                42_usize,
+                1.0e-12_f64,
+                1.0e-12_f64,
+            ),
+            (
+                "F32 T63",
+                GaussianGridSpec::regular(64, 128).unwrap(),
+                63_usize,
+                1.0e-12_f64,
+                1.0e-12_f64,
+            ),
+            (
+                "O32 T63",
+                GaussianGridSpec::octahedral(64).unwrap(),
+                63_usize,
+                5.0e-4_f64,
+                1.0e-12_f64,
+            ),
+        ] {
+            let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+            let npoints = grid.npoints;
+            let (vor_s, div_s) = synthetic_bandlimited_vordiv(trunc, 1);
+            let uv = plan.vordiv_synthesis(&vor_s, &div_s, 1).unwrap();
+            let u = &uv[..npoints];
+            let v = &uv[npoints..];
+
+            let mut u_rot = vec![0.0_f64; npoints];
+            let mut v_rot = vec![0.0_f64; npoints];
+            let mut u_div = vec![0.0_f64; npoints];
+            let mut v_div = vec![0.0_f64; npoints];
+            let mut psi = vec![0.0_f64; npoints];
+            let mut chi = vec![0.0_f64; npoints];
+            plan.helmholtz_decompose_into(
+                u,
+                v,
+                1,
+                MapFactor::Uniform,
+                HelmholtzOutputs {
+                    psi: Some(&mut psi),
+                    chi: Some(&mut chi),
+                    u_rot: Some(&mut u_rot),
+                    v_rot: Some(&mut v_rot),
+                    u_div: Some(&mut u_div),
+                    v_div: Some(&mut v_div),
+                    vo: None,
+                    div: None,
+                    ke: None,
+                },
+            )
+            .unwrap();
+
+            let max_u = u.iter().map(|x| x.abs()).fold(1.0e-30, f64::max);
+            let max_v = v.iter().map(|x| x.abs()).fold(1.0e-30, f64::max);
+            let err_u = u
+                .iter()
+                .zip(u_rot.iter().zip(&u_div))
+                .map(|(&ui, (&ur, &ud))| (ui - (ur + ud)).abs())
+                .fold(0.0_f64, f64::max);
+            let err_v = v
+                .iter()
+                .zip(v_rot.iter().zip(&v_div))
+                .map(|(&vi, (&vr, &vd))| (vi - (vr + vd)).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                err_u / max_u < recon_tol && err_v / max_v < recon_tol,
+                "{label}: Helmholtz reconstruction err_u={:e}, err_v={:e}",
+                err_u / max_u,
+                err_v / max_v
+            );
+
+            let mut vor_rt = vec![0.0_f64; plan.geometry.nspec2];
+            let mut div_rt = vec![0.0_f64; plan.geometry.nspec2];
+            plan.uv_to_vordiv_spectral_into(u, v, 1, MapFactor::Uniform, &mut vor_rt, &mut div_rt)
+                .unwrap();
+            let (tot_s, rot_s, div_s_ke) =
+                kinetic_energy_spectrum_spectral(&vor_rt, &div_rt, 1, trunc).unwrap();
+            let (tot_g, rot_g, div_g) = plan
+                .kinetic_energy_spectrum_grid(u, v, 1, MapFactor::Uniform)
+                .unwrap();
+            let ke_peak = tot_s.iter().copied().fold(1.0e-30, f64::max);
+            let ke_diff = tot_s
+                .iter()
+                .zip(&tot_g)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let rot_diff = rot_s
+                .iter()
+                .zip(&rot_g)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let div_diff = div_s_ke
+                .iter()
+                .zip(&div_g)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                ke_diff / ke_peak < parity_tol
+                    && rot_diff / ke_peak < parity_tol
+                    && div_diff / ke_peak < parity_tol,
+                "{label}: KE spectrum parity diff tot={:e} rot={:e} div={:e}",
+                ke_diff / ke_peak,
+                rot_diff / ke_peak,
+                div_diff / ke_peak
+            );
+        }
+    }
 }

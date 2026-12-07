@@ -4695,4 +4695,116 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn explicit_cubic_and_linear_truncation_bounds_roundtrip_on_f32_and_o32() {
+        for (label, grid, trunc, scalar_tol, wind_tol) in [
+            (
+                "F32 T42",
+                GaussianGridSpec::regular(64, 128).unwrap(),
+                42_usize,
+                1.0e-13_f64,
+                1.0e-12_f64,
+            ),
+            (
+                "F32 T63",
+                GaussianGridSpec::regular(64, 128).unwrap(),
+                63_usize,
+                1.0e-13_f64,
+                1.0e-12_f64,
+            ),
+            (
+                "O32 T42",
+                GaussianGridSpec::octahedral(64).unwrap(),
+                42_usize,
+                1.0e-8_f64,
+                1.0e-7_f64,
+            ),
+            (
+                "O32 T63",
+                GaussianGridSpec::octahedral(64).unwrap(),
+                63_usize,
+                5.0e-2_f64,
+                5.0e-2_f64,
+            ),
+        ] {
+            let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+            let nspec2 = plan.geometry.nspec2;
+            let npoints = plan.geometry.grid.npoints;
+            let max_nloen = plan.geometry.grid.max_nloen();
+            for jgl in 0..grid.nlat {
+                assert!(plan.geometry.nmen[jgl] <= (grid.nloen[jgl] - 1) / 2);
+                assert!(plan.geometry.nmen[jgl] < grid.nloen[jgl] / 2 + 1);
+            }
+            assert_eq!(plan.geometry.ndglu.len(), trunc + 1);
+            assert!(plan.geometry.ndglu[trunc] >= 1);
+            assert!(max_nloen >= 2 * trunc + 2);
+
+            // Scalar synthesis -> fit roundtrip in f64 and f32.
+            let spec_in = synthetic_spectrum(trunc, (910 + trunc) as u64);
+            let gp = plan.synthesis(&spec_in, 1).unwrap();
+            let spec_rt = plan.fit(&gp, 1).unwrap();
+            let spec_scale = spec_in.iter().map(|x| x.abs()).fold(1.0_f64, f64::max);
+            let spec_err = max_abs_diff(&spec_in, &spec_rt);
+            assert!(
+                spec_err / spec_scale < scalar_tol,
+                "{label}: scalar roundtrip rel err {:e} >= {scalar_tol:e}",
+                spec_err / spec_scale
+            );
+
+            let gp_f32: Vec<f32> = gp.iter().map(|&v| v as f32).collect();
+            let spec_f32 = plan.fit(&gp_f32, 1).unwrap();
+            let gp_f32_rt = plan.synthesis(&spec_f32, 1).unwrap();
+            let gp_f64_rt = plan.synthesis(&spec_rt, 1).unwrap();
+            let gp_scale = gp_f64_rt.iter().map(|x| x.abs()).fold(1.0_f64, f64::max);
+            let gp_f32_err = gp_f32_rt
+                .iter()
+                .zip(&gp_f64_rt)
+                .map(|(&a, &b)| (f64::from(a) - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                gp_f32_err / gp_scale < 1.0e-5,
+                "{label}: f32 roundtrip rel err {:e}",
+                gp_f32_err / gp_scale
+            );
+
+            // Wind synthesis -> vector_scalar_diagnostics roundtrip up to T63.
+            let mut vor_spec = synthetic_spectrum(trunc, (920 + trunc) as u64);
+            let mut div_spec = synthetic_spectrum(trunc, (930 + trunc) as u64);
+            vor_spec[0] = 0.0;
+            vor_spec[1] = 0.0;
+            div_spec[0] = 0.0;
+            div_spec[1] = 0.0;
+            for v in vor_spec.iter_mut().chain(div_spec.iter_mut()) {
+                *v *= 1.0e-5;
+            }
+            let vor_gp_ref = plan.synthesis(&vor_spec, 1).unwrap();
+            let div_gp_ref = plan.synthesis(&div_spec, 1).unwrap();
+            let uv = plan.vordiv_synthesis(&vor_spec, &div_spec, 1).unwrap();
+            let diag = plan
+                .vector_scalar_diagnostics(
+                    &uv[..npoints],
+                    &uv[npoints..],
+                    &vec![1.0_f64; npoints],
+                    1,
+                    1,
+                )
+                .unwrap();
+            let vor_scale = vor_gp_ref.iter().map(|x| x.abs()).fold(1.0e-30, f64::max);
+            let div_scale = div_gp_ref.iter().map(|x| x.abs()).fold(1.0e-30, f64::max);
+            let vor_err = max_abs_diff(&vor_gp_ref, &diag.vorticity);
+            let div_err = max_abs_diff(&div_gp_ref, &diag.divergence);
+            assert!(
+                vor_err / vor_scale < wind_tol,
+                "{label}: vor roundtrip rel err {:e} >= {wind_tol:e}",
+                vor_err / vor_scale
+            );
+            assert!(
+                div_err / div_scale < wind_tol,
+                "{label}: div roundtrip rel err {:e} >= {wind_tol:e}",
+                div_err / div_scale
+            );
+            assert_eq!(nspec2, (trunc + 1) * (trunc + 2));
+        }
+    }
 }

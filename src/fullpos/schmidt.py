@@ -677,11 +677,10 @@ def schmidt_spectral_fit(
     spherical harmonic coefficients ``(..., nspec2)``.
     """
     g = _ensure_grid(grid)
+    from .spectral import _default_fit_ntrunc
+
     c, lp, latp = _resolve_schmidt_from_attrs(values, rstret, lon_p, lat_p)
-    max_trunc = g.nlat - 1
-    trunc = (g.n - 1) if ntrunc is None else int(ntrunc)
-    if trunc < 0 or trunc > max_trunc:
-        raise ValueError(f"ntrunc must be between 0 and {max_trunc}, got {ntrunc}")
+    trunc = _default_fit_ntrunc(g, ntrunc)
     p_pow = int(map_factor_power)
     if abs(p_pow) > 127:
         raise ValueError(f"map_factor_power out of range: {map_factor_power}")
@@ -800,9 +799,12 @@ def schmidt_spectral_synthesis(
         moved = np.ascontiguousarray(moved, dtype=work_dtype)
     lead_shape = moved.shape[:-1]
     coeff_count = moved.shape[-1]
+    from .spectral import _max_gaussian_ntrunc
+
     trunc = _infer_ntrunc_from_nspec2(coeff_count) if ntrunc is None else int(ntrunc)
-    if trunc < 0 or trunc > g.nlat - 1:
-        raise ValueError(f"ntrunc must be between 0 and {g.nlat - 1}, got {trunc}")
+    max_trunc = _max_gaussian_ntrunc(g)
+    if trunc < 0 or trunc > max_trunc:
+        raise ValueError(f"ntrunc must be between 0 and {max_trunc}, got {trunc}")
     expected_spec = (trunc + 1) * (trunc + 2)
     if coeff_count != expected_spec:
         raise ValueError(f"coefficients have {coeff_count} values, T{trunc} expects {expected_spec}")
@@ -902,12 +904,16 @@ def schmidt_spectral_regrid(
     c1, lp1, latp1 = _resolve_schmidt_from_attrs(values, src_rstret, src_lon_p, src_lat_p)
     c2, lp2, latp2 = _validate_schmidt_params(tgt_rstret, tgt_lon_p, tgt_lat_p)
 
+    from .spectral import _max_gaussian_ntrunc
+
     same_cfg = _is_same_schmidt(c1, lp1, latp1, c2, lp2, latp2)
     if ntrunc is None:
         trunc = min(src_g.n - 1, tgt_g.n - 1) if same_cfg else (src_g.n - 1)
     else:
         trunc = int(ntrunc)
-        max_allowed = min(src_g.nlat - 1, tgt_g.nlat - 1) if same_cfg else (src_g.nlat - 1)
+        src_max = _max_gaussian_ntrunc(src_g)
+        tgt_max = _max_gaussian_ntrunc(tgt_g)
+        max_allowed = min(src_max, tgt_max) if same_cfg else src_max
         if trunc < 0 or trunc > max_allowed:
             raise ValueError(f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}")
 
@@ -1021,12 +1027,16 @@ def schmidt_spectral_regrid_vector(
     c1, lp1, latp1 = _resolve_schmidt_from_attrs(u, src_rstret, src_lon_p, src_lat_p)
     c2, lp2, latp2 = _validate_schmidt_params(tgt_rstret, tgt_lon_p, tgt_lat_p)
 
+    from .spectral import _max_gaussian_ntrunc
+
     same_cfg = _is_same_schmidt(c1, lp1, latp1, c2, lp2, latp2)
     if ntrunc is None:
         trunc = min(src_g.n - 1, tgt_g.n - 1) if same_cfg else (src_g.n - 1)
     else:
         trunc = int(ntrunc)
-        max_allowed = min(src_g.nlat - 1, tgt_g.nlat - 1) if same_cfg else (src_g.nlat - 1)
+        src_max = _max_gaussian_ntrunc(src_g)
+        tgt_max = _max_gaussian_ntrunc(tgt_g)
+        max_allowed = min(src_max, tgt_max) if same_cfg else src_max
         if trunc < 0 or trunc > max_allowed:
             raise ValueError(f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}")
 
