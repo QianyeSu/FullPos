@@ -15,6 +15,9 @@ Common imports:
    from fullpos import (
        Regridder,
        SpectralFilter,
+       FullposDataArrayAccessor,
+       FullposDatasetAccessor,
+       register_xarray_accessor,
        regrid,
        regrid_values,
        spectral_regrid,
@@ -218,4 +221,13 @@ Low-Level Native Kernels
 ------------------------
 
 .. automodule:: fullpos.interpolation.kernels
+   :members:
+
+xarray Accessor
+---------------
+
+See :doc:`xarray` for usage examples and :class:`~fullpos.xarray_accessor.FullposDataArrayAccessor` /
+:class:`~fullpos.xarray_accessor.FullposDatasetAccessor` reference.
+
+.. automodule:: fullpos.xarray_accessor
    :members:

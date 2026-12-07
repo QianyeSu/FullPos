@@ -15,6 +15,7 @@ _CACHED_XR_MOD: Any = None
 _CACHED_XR_DA: Any = None
 _CACHED_XR_DS: Any = None
 _CACHED_XR_PAIR: tuple[Any, Any] | None = None
+_SUPPRESS_AUTO_REGISTER: bool = False
 
 
 def _loaded_xarray() -> Any:
@@ -67,9 +68,68 @@ def import_xarray() -> Any:
     return xr
 
 
+def register_xarray_accessor(name: str = "fp", *, force: bool = False) -> None:
+    """Register FullPos ``.fp`` accessors on ``xarray.DataArray`` and ``xarray.Dataset``.
+
+    This function is idempotent: calling it multiple times when ``name`` already
+    points to FullPos's accessor classes returns cleanly without emitting
+    xarray's ``AccessorRegistrationWarning``.
+
+    Parameters
+    ----------
+    name:
+        Attribute name under which to expose the accessors (default ``"fp"``).
+    force:
+        If ``True``, override an existing non-FullPos attribute or accessor
+        registered under ``name``. When ``False`` (default), colliding with an
+        unrelated attribute raises ``ValueError``.
+    """
+    if not isinstance(name, str) or not name or not name.isidentifier():
+        raise ValueError(f"accessor name must be a valid Python identifier, got {name!r}")
+
+    import warnings
+
+    xr = import_xarray()
+
+    global _SUPPRESS_AUTO_REGISTER
+    prev_suppress = _SUPPRESS_AUTO_REGISTER
+    _SUPPRESS_AUTO_REGISTER = True
+    try:
+        from .xarray_accessor import FullposDataArrayAccessor, FullposDatasetAccessor
+    finally:
+        _SUPPRESS_AUTO_REGISTER = prev_suppress
+
+    targets = (
+        (xr.DataArray, xr.register_dataarray_accessor, FullposDataArrayAccessor),
+        (xr.Dataset, xr.register_dataset_accessor, FullposDatasetAccessor),
+    )
+    if not force:
+        for xr_cls, _, accessor_cls in targets:
+            existing = getattr(xr_cls, name, None)
+            if existing is not None and existing is not accessor_cls:
+                raise ValueError(
+                    f"attribute {name!r} is already registered on xarray.{xr_cls.__name__}; "
+                    "pass force=True to override"
+                )
+
+    try:
+        from xarray.core.extensions import AccessorRegistrationWarning
+    except ImportError:  # pragma: no cover - defensive fallback across xarray versions
+        AccessorRegistrationWarning = UserWarning
+
+    for xr_cls, register_fn, accessor_cls in targets:
+        existing = getattr(xr_cls, name, None)
+        if existing is accessor_cls:
+            continue
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=AccessorRegistrationWarning)
+            register_fn(name)(accessor_cls)
+
+
 __all__ = [
     "import_xarray",
     "is_dataarray",
     "is_dataset",
     "is_xarray",
+    "register_xarray_accessor",
 ]

@@ -15,6 +15,7 @@ the documentation marks it as not implemented.
    :caption: User Guide
 
    installation
+   xarray
    spectral
    filtering
    horizontal

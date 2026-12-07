@@ -19,6 +19,8 @@ _OBJECT_EXPORTS = {
     "ArakawaCGrid": ("fullpos.ocean_cgrid", "ArakawaCGrid"),
     "CubedSphereGrid": ("fullpos.grids", "CubedSphereGrid"),
     "CurvilinearGrid": ("fullpos.grids", "CurvilinearGrid"),
+    "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
+    "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
     "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "LamSpectralTransform": ("fullpos.spectral", "LamSpectralTransform"),
     "ProjectedGrid": ("fullpos.grids", "ProjectedGrid"),
@@ -166,6 +168,7 @@ _OBJECT_EXPORTS = {
     "regrid_values": ("fullpos.api", "regrid_values"),
     "regrid_vector": ("fullpos.interpolation", "regrid_vector"),
     "regrid_zarr": ("fullpos.interpolation.zarr_io", "regrid_zarr"),
+    "register_xarray_accessor": ("fullpos._xarray_compat", "register_xarray_accessor"),
     "regular_latlon_grid": ("fullpos.grids", "regular_latlon_grid"),
     "remap_model_levels_3d": ("fullpos.vertical", "remap_model_levels_3d"),
     "restructure_interpolate": ("fullpos.interpolation", "restructure_interpolate"),
@@ -233,6 +236,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "spectral",
         "surface",
         "vertical",
+        "xarray_accessor",
     }
 )
 
