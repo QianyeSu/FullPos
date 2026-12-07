@@ -17,10 +17,14 @@ pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
 pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};
 pub use planner::{
-    adjust_batch_window, adjust_batch_window_capped, consolidate_chunks, effective_parallelism,
-    multistage_rechunking_plan, plan_streaming_rechunk, plan_streaming_rechunk_with_opts,
-    probe_system_memory, repack_contiguous_tiles, AdjustedBatchWindow, CgroupLevelSample,
-    MultiStageRechunkPlan, RechunkStage, StreamingRechunkPlan, SystemMemoryInfo,
+    adjust_batch_window, adjust_batch_window_capped, adjust_batch_window_multiprocess,
+    adjust_batch_window_with_env, allocation_parallelism, consolidate_chunks,
+    effective_parallelism, multistage_rechunking_plan, plan_streaming_rechunk,
+    plan_streaming_rechunk_multiprocess, plan_streaming_rechunk_with_env,
+    plan_streaming_rechunk_with_opts, plan_worker_pool, plan_worker_pool_with_env,
+    probe_allocation_parallelism, probe_system_memory, repack_contiguous_tiles,
+    resolve_num_workers, resolve_num_workers_from_env, AdjustedBatchWindow, CgroupLevelSample,
+    MultiStageRechunkPlan, RechunkStage, StreamingRechunkPlan, SystemMemoryInfo, WorkerPoolPlan,
 };
 pub use precision::{FullposFloat, PAR_WORK_THRESHOLD};
 

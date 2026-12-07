@@ -2298,6 +2298,8 @@ def plan_streaming_rechunk(
     has_vertical_fn: bool = False,
     dim0_inherited_batch: bool = False,
     mem_info_override: dict[str, Any] | None = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
 ) -> dict[str, Any]: ...
 def adjust_batch_window(
     current_batch: Sequence[int],
@@ -2310,6 +2312,21 @@ def adjust_batch_window(
     estimated_working_set_bytes: int,
     allow_coalesce: bool = True,
     pareto_cap_bytes: int | None = None,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
+) -> dict[str, Any]: ...
+def plan_worker_pool(
+    task_count: int | None = None,
+    per_worker_base_bytes: int = 0,
+    extra_private_bytes: int = 0,
+    per_task_bytes: int = 0,
+    min_worker_budget_bytes: int | None = None,
+    max_workers: int | None = None,
+    threads_per_worker: int | None = None,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    explicit_max_mem_bytes: int | None = None,
+    mem_info_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]: ...
 def repack_contiguous_tiles(
     arr: Any,

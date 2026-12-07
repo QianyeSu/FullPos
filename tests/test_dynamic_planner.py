@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import concurrent.futures
+import multiprocessing as mp
 import os
 import subprocess
 import sys
@@ -12,7 +14,9 @@ import xarray as xr
 from fullpos import (
     Regridder,
     StreamRegridPlan,
+    WorkerPoolPlan,
     plan_stream_regrid,
+    plan_worker_pool,
     probe_system_memory,
     regrid_zarr,
     stream_regrid,
@@ -85,7 +89,7 @@ blocked = sorted(
 )
 assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
 
-for sym in ("plan_stream_regrid", "StreamRegridPlan", "probe_system_memory", "regrid_zarr", "stream_regrid"):
+for sym in ("plan_stream_regrid", "StreamRegridPlan", "plan_worker_pool", "WorkerPoolPlan", "probe_system_memory", "regrid_zarr", "stream_regrid"):
     assert sym in fullpos.__all__
     assert sym in fullpos.api.__all__
     assert sym in fullpos.interpolation.__all__
@@ -523,3 +527,223 @@ def test_planner_coalesce_cap_shard_div_chunks_compat_cf_and_multistage(
 
     with pytest.raises(ValueError, match="object"):
         rs.repack_contiguous_tiles(np.array(["a", "b"], dtype=object), [1])
+
+
+def _spawn_worker_task(task_idx: int) -> tuple[int, dict[str, str], int, int, np.ndarray]:
+    ds = _sample_dataset(nt=2, nl=2, dtype=np.float32)[["t"]]
+    rg = Regridder("F4", "LL30.0", method="bilinear")
+    plan = plan_stream_regrid(ds, regridder=rg, max_mem="8MiB")
+    out = stream_regrid(ds, regridder=rg, max_mem="8MiB")
+    env_snapshot = {
+        k: os.environ.get(k, "")
+        for k in (
+            "FULLPOS_NUM_WORKERS",
+            "RAYON_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+        )
+    }
+    return task_idx, env_snapshot, plan.num_workers, plan.budget_bytes, np.asarray(out["t"].values)
+
+
+def test_multiprocess_budget_env_guard_and_oversubscription(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fullpos._fullpos_rs as rs
+    from fullpos.interpolation import zarr_io
+
+    mib = 1024 * 1024
+    gib = 1024 * mib
+    hpc_mem = {
+        "total_bytes": 256 * gib,
+        "available_bytes": 16 * gib,
+        "process_rss_bytes": 256 * mib,
+        "cgroup_limit_bytes": None,
+        "cgroup_usage_bytes": None,
+        "scheduler_limit_bytes": 16 * gib,
+        "logical_cpus": 16,
+        "probe_source": "linux_slurm",
+    }
+
+    ds = _sample_dataset(nt=8, nl=2, dtype=np.float32)[["t"]]
+    rg = Regridder("F4", "LL30.0", method="bilinear")
+
+    # 1. Explicit num_workers + extra_private_bytes partitions budget & warns when RAYON_NUM_THREADS unset
+    monkeypatch.delenv("FULLPOS_NUM_WORKERS", raising=False)
+    monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(zarr_io, "_probe_live_memory", lambda: dict(hpc_mem))
+        with pytest.warns(UserWarning, match="RAYON_NUM_THREADS"):
+            p_over = plan_stream_regrid(
+                ds,
+                regridder=rg,
+                num_workers=4,
+                extra_private_bytes=512 * mib,
+            )
+        assert p_over.num_workers == 4
+        assert p_over.rayon_threads_per_worker == 4
+        assert p_over.extra_private_bytes == 512 * mib
+        assert p_over.oversubscribed is True
+        assert p_over.budget_bytes == (2 * gib) - (512 * mib)
+
+    # 2. Opt-in FULLPOS_NUM_WORKERS + pinned RAYON_NUM_THREADS=4 clears oversubscription warning
+    monkeypatch.setenv("FULLPOS_NUM_WORKERS", "4")
+    monkeypatch.setenv("RAYON_NUM_THREADS", "4")
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(zarr_io, "_probe_live_memory", lambda: dict(hpc_mem))
+        p_env = plan_stream_regrid(ds, regridder=rg)
+        assert p_env.num_workers == 4
+        assert p_env.rayon_threads_per_worker == 4
+        assert p_env.oversubscribed is False
+        assert p_env.warnings == []
+        assert p_env.budget_bytes == 2 * gib
+
+        # Explicit num_workers=2 overrides FULLPOS_NUM_WORKERS=4
+        p_override = plan_stream_regrid(ds, regridder=rg, num_workers=2)
+        assert p_override.num_workers == 2
+        assert p_override.budget_bytes == 4 * gib
+
+    # 3. adjust_batch_window honors FULLPOS_NUM_WORKERS and extra_private_bytes
+    adj_env = rs.adjust_batch_window(
+        [8, 4],
+        [2, 2],
+        [64, 4],
+        100 * mib,
+        105 * mib,
+        1000 * mib,
+        500 * mib,
+        120 * mib,
+        True,
+        None,
+        None,
+        100 * mib,
+    )
+    assert adj_env["action"] == "shrink"
+    assert adj_env["effective_budget_bytes"] == 75 * mib
+
+    # Validation checks
+    with pytest.raises(ValueError, match="num_workers"):
+        plan_stream_regrid(ds, regridder=rg, num_workers=0)
+    with pytest.raises(ValueError, match="extra_private_bytes"):
+        plan_stream_regrid(ds, regridder=rg, extra_private_bytes=-1)
+    monkeypatch.setenv("FULLPOS_NUM_WORKERS", "invalid")
+    with pytest.raises(ValueError, match="FULLPOS_NUM_WORKERS"):
+        plan_stream_regrid(ds, regridder=rg)
+
+
+def test_plan_worker_pool_clamping_tail_balance_and_spawn_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mib = 1024 * 1024
+    gib = 1024 * mib
+
+    monkeypatch.delenv("FULLPOS_NUM_WORKERS", raising=False)
+    monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+
+    # 1. Low-RAM 8-32 GiB laptops clamped to num_workers=1 and safe vertical_chunk_levels >= 1
+    for ram_gib in (8, 16, 32):
+        laptop = {
+            "total_bytes": ram_gib * gib,
+            "available_bytes": (ram_gib // 2) * gib,
+            "process_rss_bytes": 256 * mib,
+            "cgroup_limit_bytes": None,
+            "cgroup_usage_bytes": None,
+            "scheduler_limit_bytes": None,
+            "logical_cpus": 12,
+            "probe_source": "macos_mach_vm",
+        }
+        lp = plan_worker_pool(
+            task_count=24,
+            max_workers=8,
+            total_levels=137,
+            per_level_bytes=4 * gib,
+            mem_info_override=laptop,
+        )
+        assert isinstance(lp, WorkerPoolPlan)
+        assert lp.num_workers == 1
+        assert lp.low_ram_clamped is True
+        assert lp.rayon_threads_per_worker == 12
+        assert lp.vertical_chunk_levels is not None
+        assert lp.vertical_chunk_levels >= 1
+        if ram_gib <= 16:
+            assert lp.vertical_chunk_levels == 1
+        else:
+            assert lp.vertical_chunk_levels == 2
+        assert lp.waves == 24
+        assert "WorkerPoolPlan" in repr(lp)
+        assert "FullPos WorkerPoolPlan" in lp._repr_html_()
+
+    # 2. High-RAM node: task_count=24 with max_workers=16 tail-balances to 12 workers (2 waves)
+    hpc = {
+        "total_bytes": 256 * gib,
+        "available_bytes": 192 * gib,
+        "process_rss_bytes": 256 * mib,
+        "cgroup_limit_bytes": None,
+        "cgroup_usage_bytes": None,
+        "scheduler_limit_bytes": None,
+        "logical_cpus": 64,
+        "probe_source": "linux_proc_meminfo",
+    }
+    hp = plan_worker_pool(
+        task_count=24,
+        per_worker_base_bytes=512 * mib,
+        extra_private_bytes=256 * mib,
+        max_workers=16,
+        total_levels=137,
+        per_level_bytes=256 * mib,
+        mem_info_override=hpc,
+    )
+    assert hp.num_workers == 12
+    assert hp.waves == 2
+    assert hp.rayon_threads_per_worker == 5
+    assert hp.low_ram_clamped is False
+    assert hp.oversubscribed is False
+    assert hp.env_recommendations == {
+        "FULLPOS_NUM_WORKERS": "12",
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "RAYON_NUM_THREADS": "5",
+    }
+    assert hp.vertical_chunk_levels == 29
+    assert hp.estimated_total_rss_bytes <= 96 * gib
+
+    # 3. Oversubscription warning when requested threads_per_worker exceeds logical CPUs
+    with pytest.warns(UserWarning, match="Oversubscription"):
+        over_p = plan_worker_pool(
+            task_count=8,
+            max_workers=4,
+            threads_per_worker=128,
+            mem_info_override=hpc,
+        )
+    assert over_p.oversubscribed is True
+    assert over_p.rayon_threads_per_worker == 64
+
+    # 4. Real multiprocessing ('spawn') enforcement test with executor_kwargs()
+    spawn_pool = plan_worker_pool(
+        task_count=4,
+        max_workers=2,
+        mem_info_override={**hpc, "logical_cpus": 4},
+    )
+    assert spawn_pool.num_workers == 2
+    assert spawn_pool.env_recommendations["FULLPOS_NUM_WORKERS"] == "2"
+    assert spawn_pool.env_recommendations["RAYON_NUM_THREADS"] == "2"
+
+    ref_ds = _sample_dataset(nt=2, nl=2, dtype=np.float32)[["t"]]
+    ref_out = Regridder("F4", "LL30.0", method="bilinear").regrid_data_array(ref_ds["t"])
+
+    ctx = mp.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(
+        **spawn_pool.executor_kwargs(mp_context=ctx)
+    ) as executor:
+        results = list(executor.map(_spawn_worker_task, range(2)))
+
+    for _, env_snap, seen_workers, seen_budget, arr in results:
+        assert env_snap == {
+            "FULLPOS_NUM_WORKERS": "2",
+            "RAYON_NUM_THREADS": "2",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+        }
+        assert seen_workers == 2
+        assert seen_budget == 4 * mib
+        np.testing.assert_array_equal(arr, ref_out.values)
