@@ -48,6 +48,7 @@ exclude = [
     "docs/**",
     "README.md",
     "VALIDATION.md",
+    "CHANGELOG.md",
     "rust/target/**",
     "target/**",
     ".native-build/**",

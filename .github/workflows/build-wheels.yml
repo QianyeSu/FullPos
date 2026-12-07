@@ -536,6 +536,11 @@ jobs:
       contents: write
       id-token: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v8
         with:
           pattern: "wheels-*"
@@ -571,7 +576,7 @@ jobs:
               assert matched, f"Missing required target wheels matching {pat!r}; found: {names}"
 
           forbidden_dirs = {"extern", "legacy", "tools"}
-          forbidden_basenames = {"Cargo.toml", "VALIDATION.md"}
+          forbidden_basenames = {"Cargo.toml", "VALIDATION.md", "CHANGELOG.md"}
           forbidden_meta_tokens = [
               "gdou_" + "sugon",
               "CargoRAM",
@@ -613,7 +618,65 @@ jobs:
           (cd release-dist && sha256sum -- *.whl > SHA256SUMS.txt)
           cat release-dist/SHA256SUMS.txt
 
-      - name: Upload binary wheels & SHA256SUMS.txt to GitHub Release
+      - name: Extract release notes from CHANGELOG.md
+        id: release_notes
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          REPO: ${{ github.repository }}
+          OUT_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          set -euo pipefail
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          export PREV_TAG
+          HAS_NOTES=$(python3 -B - <<'PY'
+          import os, pathlib, re, tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          version = cargo["workspace"]["package"]["version"]
+          tag = os.environ["TAG"]
+          prev_tag = os.environ.get("PREV_TAG", "").strip()
+          repo = os.environ["REPO"]
+          out_file = pathlib.Path(os.environ["OUT_FILE"])
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pat = re.compile(
+                  rf"^##\s+\[?{re.escape(version)}\]?(?:\s+-\s+[^\n]+)?\s*\n(.*?)(?=^##\s+|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              m = pat.search(text)
+              if m:
+                  notes = m.group(1).strip()
+                  notes = re.sub(
+                      r"(?m)^\[[^\]]+\]:\s+https?://.*(?:\n\[[^\]]+\]:\s+https?://.*)*\s*$",
+                      "",
+                      notes,
+                  ).strip()
+          if notes:
+              if prev_tag and "Full Changelog" not in notes:
+                  notes += f"\n\n**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}"
+              out_file.write_text(notes + "\n", encoding="utf-8")
+              print("true")
+          else:
+              print("false")
+          PY
+          )
+          echo "has_notes=$HAS_NOTES" >> "$GITHUB_OUTPUT"
+
+      - name: Upload binary wheels & SHA256SUMS.txt to GitHub Release (CHANGELOG.md)
+        if: steps.release_notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
+          name: FullPos ${{ github.event.release.tag_name || github.ref_name }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: release-dist/*
+          overwrite_files: true
+
+      - name: Upload binary wheels & SHA256SUMS.txt to GitHub Release (fallback generated notes)
+        if: steps.release_notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.release.tag_name || github.ref_name }}

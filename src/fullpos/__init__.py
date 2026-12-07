@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = version("fullpos")
 except PackageNotFoundError:  # pragma: no cover - local source tree fallback
-    __version__ = "0.2.1"
+    __version__ = "0.3.0"
 
 _OBJECT_EXPORTS = {
     "ArakawaCGrid": ("fullpos.ocean_cgrid", "ArakawaCGrid"),

@@ -2,7 +2,7 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (``v0.2.1``).
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (``v0.3.0``).
 
 Current Architecture
 --------------------

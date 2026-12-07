@@ -12,8 +12,8 @@
 <h1 align="center">FullPos</h1>
 
 <p align="center">
-  <strong>Standalone Pure-Rust ECMWF OpenIFS CY49R1 <code>FULLPOS</code> &amp; <code>ecTrans</code> engine for Python.</strong><br />
-  <sub>Single ~2.35 MiB compiled extension (<code>fullpos._fullpos_rs</code>) — zero Fortran, C, FIAT, <code>ecTrans</code>, OpenBLAS, or MPI runtime dependencies.</sub>
+  <strong>Standalone Pure-Rust ECMWF OpenIFS CY49R1 <code>FULLPOS</code>, <code>ecTrans</code> &amp; <code>MIR</code> engine for Python.</strong><br />
+  <sub>Single ~4.6–6.5 MiB compiled extension (<code>fullpos._fullpos_rs</code>, CI ceiling &le; 8 MiB) — zero Fortran, C, FIAT, <code>ecTrans</code>, OpenBLAS, or MPI runtime dependencies.</sub>
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@
 <a id="why-fullpos"></a>
 ## Why FullPos
 
-- **Standalone ~2.35 MiB Binary Wheel**: Prebuilt for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI dependencies.
+- **Standalone ~4.6–6.5 MiB Binary Wheel**: Prebuilt for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI dependencies.
 - **Authentic OpenIFS CY49R1 Numerics**: Direct Pure-Rust port verified across **375** golden and unmodified `gfortran` oracle checks (`0` outliers, `0.0` bit-exact to `<= 2.7e-13` rel in `float64`), resolving 5 legacy C/Fortran wrapper bugs (`RA = 6,371,229 m`, `RKAPPA = 2/7`, `APACHE` moist `GPRCP`, `SLEXTPOL` North Pole clamping, zero-initialized masked columns).
 - **Up to 95.7× Faster &amp; −94.8% Peak Memory**: Zero-copy NumPy borrowing, GIL release (`py.detach`), adaptive `rayon` multithreading, `faer` DGEMM Legendre transforms, `realfft` per-ring FFTs, rolling L2 zonal caches, and cache-resident column tiling.
 - **Native `float32` &amp; `float64` End-to-End**: Full `f64` internal Legendre quadrature and thermodynamic recurrences with native `f32` I/O buffers (`~1e-8` relative accuracy at ~50% peak RSS).
@@ -64,13 +64,14 @@ flowchart LR
 
 ```text
 rust/
-  fullpos-core/        OpenIFS CY49R1 YOMCST/YOMSTA constants, FullposFloat (f32/f64), GaussianGridSpec
-  fullpos-horizontal/  SUHOW1/SUHOW2/SUHOX1/SUHOWLSM, FPINT4/12/4X/AVG/NEAR, QM/WENO, SLEXTPOL, projections
-  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM LEINV/LEDIR, realfft FTINV/FTDIR, FPFILTER, Helmholtz
-  fullpos-vertical/    GPHPRE/GPGEO/GPRCP/GPTET/GPPVO, APACHE/LESCALE, PP* chain, CAPE/CIN, SRH, PPTHPW
-  fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (70 domain-grouped exports)
+  fullpos-core/        OpenIFS CY49R1 YOMCST/YOMSTA constants, FullposFloat (f32/f64), grids, adaptive Zarr RAM planner
+  fullpos-horizontal/  SUHOW/FPINT/WENO/LSM, 1st/2nd/FCT conservative, GridBoxStats, KNN/Voronoi/FE, Nabla, Arakawa-C, 3D vector, Cubed-Sphere, area/frame, .fpw mmap, ESMF/SCRIP
+  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched
+  fullpos-vertical/    GPHPRE/GPGEO/GPRCP, APACHE/LESCALE (incl. 927 PORO1!=PORO2), PPM conservative, SL3D trajectories, ocean z/sigma/isopycnal, CAPE/SRH/weather/column integrals
+  fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (222 domain-grouped exports)
 src/fullpos/
-  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs
+  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor & Zarr streaming)
+  _fullpos_rs.pyi      PEP 561 static type stubs (py.typed + 222/222 PyO3 parity)
   _ectrans.py          Thin shim forwarding spectral & horizontal kernels to fullpos._fullpos_rs
   _vertical_native.py  Thin shim forwarding vertical kernels to fullpos._fullpos_rs
 tools/archive/         Archived Meson/C/Fortran glue (differential oracle only; excluded from wheels)
@@ -269,8 +270,9 @@ PYTHONDONTWRITEBYTECODE=1 python -B -m pytest --noconftest -p no:cacheprovider -
 
 ### Documentation &amp; Validation Reports
 
+- **Changelog &amp; Architecture Atlas**: [`CHANGELOG.md`](CHANGELOG.md) · [`docs/atlas.html`](docs/atlas.html)
 - **Validation &amp; Parity Audit**: [`VALIDATION.md`](VALIDATION.md)
-- **Domain Guides**: [`docs/horizontal.rst`](docs/horizontal.rst) · [`docs/spectral.rst`](docs/spectral.rst) · [`docs/filtering.rst`](docs/filtering.rst) · [`docs/vertical.rst`](docs/vertical.rst) · [`docs/grib.rst`](docs/grib.rst) · [`docs/implementation_status.rst`](docs/implementation_status.rst)
+- **Domain Guides**: [`docs/horizontal.rst`](docs/horizontal.rst) · [`docs/spectral.rst`](docs/spectral.rst) · [`docs/filtering.rst`](docs/filtering.rst) · [`docs/vertical.rst`](docs/vertical.rst) · [`docs/xarray.rst`](docs/xarray.rst) · [`docs/grib.rst`](docs/grib.rst) · [`docs/implementation_status.rst`](docs/implementation_status.rst)
 
 ---
 
