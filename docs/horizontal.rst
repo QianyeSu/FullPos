@@ -485,26 +485,52 @@ bounded-memory streaming bridge for large Zarr v3, Icechunk, and Dask datasets:
   post-processing, plus Icechunk ``Session`` / ``Repository`` stores and
   optional ``commit_message``.
 
+* **Rust-core dynamic memory-adaptive planner**: ``batch_size="auto"`` and
+  ``max_mem="auto"`` (default) probe live OS, cgroup v1/v2, and Slurm/PBS
+  memory availability plus process RSS via :func:`~fullpos.probe_system_memory`
+  without spawning subprocesses, automatically choosing between:
+
+  1. ``"direct_single_pass"`` aligned streaming (zero temporary disk),
+  2. ``"zarr_v3_sharded"`` zero-temp Zarr v3 native ``ShardingCodec`` emission
+     (large aligned outer shards enclosing small timeseries inner chunks), and
+  3. ``"two_stage_temp_store"`` minimal-I/O two-stage out-of-core rechunking when
+     extreme orthogonal spatial-to-timeseries transposes exceed ``max_mem``.
+
+  During execution, a closed-loop RSS governor monitors real process RSS growth
+  and dynamically shrinks or coalesces aligned batch windows. Use
+  :func:`~fullpos.plan_stream_regrid` to inspect the :class:`~fullpos.StreamRegridPlan`
+  (including Jupyter HTML repr and ``.execute()``) before running.
+
 .. code-block:: python
 
-   from fullpos import Regridder, regrid_zarr, stream_regrid
+   from fullpos import Regridder, plan_stream_regrid, regrid_zarr, stream_regrid
 
-   # Load precomputed weights once via read-only mmap and stream Zarr v3 -> Zarr v3
+   # Inspect the Rust-planned memory budget, sharding, and I/O strategy first
    rg = Regridder.from_weights("o320_to_ll025.fpw", mmap=True)
+   plan = plan_stream_regrid(
+       "era5_o320.zarr",
+       regridder=rg,
+       chunks={"time": 24, "latitude": 32, "longitude": 32},
+       max_mem="auto",
+       output_store="era5_ll025_v3.zarr",
+   )
+   ds_out = plan.execute()
+
+   # Or stream directly with default auto batching & closed-loop RSS control
    ds_out = regrid_zarr(
        "era5_o320.zarr",
        "era5_ll025_v3.zarr",
        regridder=rg,
-       batch_size=4,
        vector_pairs=[("u", "v")],
        zarr_format=3,
+       overwrite=True,
    )
 
    # Stream directly into a writable Icechunk Session and commit
    ds_ic = stream_regrid(
        ds_source,
        regridder=rg,
-       batch_size=4,
+       batch_size="auto",
        output_store=writable_session,
        commit_message="Regrid O320 -> LL0.25",
    )

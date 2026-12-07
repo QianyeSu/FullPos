@@ -8,6 +8,7 @@ from typing import Any
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "DEFAULT_CHUNK_SIZE": (".regridder", "DEFAULT_CHUNK_SIZE"),
     "Regridder": (".regridder", "Regridder"),
+    "StreamRegridPlan": (".zarr_io", "StreamRegridPlan"),
     "average_interpolate": (".horizontal", "average_interpolate"),
     "bilinear_interpolate": (".horizontal", "bilinear_interpolate"),
     "caas_filter": (".conservative", "caas_filter"),
@@ -48,6 +49,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "nearest_interpolate": (".horizontal", "nearest_interpolate"),
     "normalize_nonlinear_policy": ("._policy", "normalize_nonlinear_policy"),
+    "plan_stream_regrid": (".zarr_io", "plan_stream_regrid"),
+    "probe_system_memory": (".zarr_io", "probe_system_memory"),
     "projected_grid_forward_kernel": (".kernels", "projected_grid_forward_kernel"),
     "projected_grid_latlon_and_rotation_kernel": (
         ".kernels",

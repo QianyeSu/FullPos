@@ -10,11 +10,18 @@ pub mod constants;
 pub mod error;
 pub mod grid;
 pub mod healpix;
+pub mod planner;
 pub mod precision;
 
 pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
 pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};
+pub use planner::{
+    adjust_batch_window, adjust_batch_window_capped, consolidate_chunks, effective_parallelism,
+    multistage_rechunking_plan, plan_streaming_rechunk, plan_streaming_rechunk_with_opts,
+    probe_system_memory, repack_contiguous_tiles, AdjustedBatchWindow, CgroupLevelSample,
+    MultiStageRechunkPlan, RechunkStage, StreamingRechunkPlan, SystemMemoryInfo,
+};
 pub use precision::{FullposFloat, PAR_WORK_THRESHOLD};
 
 #[cfg(test)]
