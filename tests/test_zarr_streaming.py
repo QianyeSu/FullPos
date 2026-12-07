@@ -423,6 +423,7 @@ def test_duck_typed_icechunk_session_store_and_commit(monkeypatch: pytest.Monkey
     monkeypatch.setattr(zarr_io, "_has_dask_array", lambda: True)
     monkeypatch.setattr(xr.Dataset, "to_zarr", _fake_to_zarr)
     monkeypatch.setattr(xr, "open_zarr", _fake_open_zarr)
+    monkeypatch.setattr(xr, "open_dataset", lambda store, **kw: _fake_open_zarr(store, **kw))
 
     sess = _DuckSessionNoZarr()
     stream_regrid(
@@ -580,6 +581,88 @@ def test_zarr_end_to_end_streaming_roundtrip_and_cf_hygiene(tmp_path: Path) -> N
         assert out_empty["t"].shape == (0, 2, 6, 12)
     finally:
         rg_mmap.close()
+
+
+def test_zarr_regression_nodask_static_vec_vfn_resize_nonhoriz_and_mixed_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zarr = pytest.importorskip("zarr")
+    from fullpos.interpolation import zarr_io
+
+    zarr_major = zarr_io._zarr_major_version(zarr)
+    zfmt = 3 if zarr_major >= 3 else 2
+    rg = Regridder("F4", "LL30.0", method="bilinear")
+    ds = _sample_f4_dataset(nt=6, nl=3, dtype=np.float32)
+
+    # Add a static 2D vector pair (no outer dims) and mixed 0-length outer variable
+    rng = np.random.default_rng(77)
+    ds["u_static"] = (("latitude", "longitude"), rng.normal(size=(8, 16)).astype(np.float32))
+    ds["v_static"] = (("latitude", "longitude"), rng.normal(size=(8, 16)).astype(np.float32))
+    ds["empty_ens"] = (("ens", "latitude", "longitude"), np.empty((0, 8, 16), dtype=np.float32))
+    ds = ds.assign_coords(ens=np.arange(0, dtype=np.int64))
+
+    src_store = tmp_path / "src_reg.zarr"
+    to_kw: dict = {"mode": "w"}
+    if zarr_major >= 3:
+        to_kw["zarr_format"] = zfmt
+        to_kw["consolidated"] = False
+    ds.to_zarr(src_store, **to_kw)
+
+    # 1. stream_regrid(..., output_store=None) from both in-memory Dataset and Zarr store
+    #    MUST retain non-horizontal variables (global_mean, static_meta)
+    inmem_out = stream_regrid(ds[["t", "u", "v", "t2m", "orog", "global_mean", "static_meta"]], regridder=rg, batch_size=2, vector_pairs=[("u", "v")])
+    assert "global_mean" in inmem_out.data_vars
+    assert "static_meta" in inmem_out.data_vars
+    np.testing.assert_array_equal(inmem_out["global_mean"].values, ds["global_mean"].values)
+
+    from_store_out = stream_regrid(src_store, regridder=rg, batch_size=2, variables=None, vector_pairs=[("u", "v"), ("u_static", "v_static")])
+    assert "global_mean" in from_store_out.data_vars
+    assert "static_meta" in from_store_out.data_vars
+    np.testing.assert_array_equal(from_store_out["global_mean"].values, ds["global_mean"].values)
+    np.testing.assert_array_equal(from_store_out["static_meta"].values, ds["static_meta"].values)
+
+    # 2. No-Dask Zarr v3 fallback + static 2D vector_pairs + mixed empty+non-empty outer dims
+    dst_nodask = tmp_path / "dst_nodask.zarr"
+    with monkeypatch.context() as mp:
+        mp.setattr(zarr_io, "_has_dask_array", lambda: False)
+        out_nodask = regrid_zarr(
+            src_store,
+            dst_nodask,
+            regridder=rg,
+            batch_size=2,
+            vector_pairs=[("u", "v"), ("u_static", "v_static")],
+            zarr_format=zfmt,
+        )
+
+    ref_t = rg.regrid_data_array(ds["t"])
+    ref_t2m = rg.regrid_data_array(ds["t2m"])
+    ref_us, ref_vs = rg.apply_vector(ds["u_static"], ds["v_static"])
+    np.testing.assert_array_equal(out_nodask["t"].values, ref_t.values)
+    np.testing.assert_array_equal(out_nodask["t2m"].values, ref_t2m.values)
+    np.testing.assert_array_equal(out_nodask["u_static"].values, ref_us.values)
+    np.testing.assert_array_equal(out_nodask["v_static"].values, ref_vs.values)
+    assert out_nodask["empty_ens"].shape == (0, 6, 12)
+    assert "global_mean" in out_nodask.data_vars
+    np.testing.assert_array_equal(out_nodask["global_mean"].values, ds["global_mean"].values)
+
+    # 3. vertical_fn resizing vertical dim (3 -> 5 levels) with chunks={"time": 2}
+    new_levels = np.array([1000.0, 925.0, 850.0, 700.0, 500.0], dtype=np.float64)
+    ds_v = ds[["t", "t2m"]]
+    dst_vfn_resize = tmp_path / "dst_vfn_resize.zarr"
+    out_vfn_resize = stream_regrid(
+        ds_v,
+        regridder=rg,
+        chunks={"time": 2},
+        vertical_fn=lambda c: xr.Dataset(
+            {"t": c["t"].interp(level=new_levels)},
+            attrs=c.attrs,
+        ),
+        output_store=dst_vfn_resize,
+        zarr_format=zfmt,
+    )
+    assert out_vfn_resize["t"].shape == (6, 5, 6, 12)
+    ref_vfn = ref_t.interp(level=new_levels)
+    np.testing.assert_allclose(out_vfn_resize["t"].values, ref_vfn.values, rtol=1e-6, atol=1e-6)
 
 
 def test_icechunk_repository_end_to_end_optional(tmp_path: Path) -> None:
