@@ -18,8 +18,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::error_to_py;
 use crate::horizontal::parse_missing_value_mode;
+use crate::{detach_scoped, error_to_py};
 
 struct Borrowed1D<'py, T: Element> {
     arr: Option<PyReadonlyArray1<'py, T>>,
@@ -169,9 +169,7 @@ fn get_gauss_weights(py: Python<'_>, nlat: usize) -> PyResult<Vec<f64>> {
             return Ok(w.clone());
         }
     }
-    let quad = py
-        .detach(|| fullpos_spectral::sugaw(nlat))
-        .map_err(error_to_py)?;
+    let quad = detach_scoped(py, || fullpos_spectral::sugaw(nlat)).map_err(error_to_py)?;
     let w = quad.weights;
     {
         let mut guard = gauss_weights_cache()
@@ -326,7 +324,7 @@ fn cubed_sphere_geometry<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let layout_enum = CubedSphereLayout::parse(layout).map_err(error_to_py)?;
     let spec = CubedSphereSpec::new(n, layout_enum, earth_radius).map_err(error_to_py)?;
-    let geom = py.detach(move || spec.geometry()).map_err(error_to_py)?;
+    let geom = detach_scoped(py, move || spec.geometry()).map_err(error_to_py)?;
     let np = n + 1;
     let dict = PyDict::new(py);
     dict.set_item("lats_deg", into_c_pyarray3(py, geom.lats_deg, 6, n, n)?)?;
@@ -363,7 +361,7 @@ fn cubed_sphere_cell_areas_sr<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let layout_enum = CubedSphereLayout::parse(layout).map_err(error_to_py)?;
     let spec = CubedSphereSpec::new(n, layout_enum, earth_radius).map_err(error_to_py)?;
-    let areas = py.detach(move || spec.cell_areas_sr());
+    let areas = detach_scoped(py, move || spec.cell_areas_sr());
     into_c_pyarray3(py, areas, 6, n, n)
 }
 
@@ -378,9 +376,8 @@ fn cubed_sphere_dual_connectivity<'py>(
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let layout_enum = CubedSphereLayout::parse(layout).map_err(error_to_py)?;
     let spec = CubedSphereSpec::new(n, layout_enum, earth_radius).map_err(error_to_py)?;
-    let (offsets, vertices) = py
-        .detach(move || spec.dual_connectivity())
-        .map_err(error_to_py)?;
+    let (offsets, vertices) =
+        detach_scoped(py, move || spec.dual_connectivity()).map_err(error_to_py)?;
     Ok((
         PyArray1::from_vec(py, offsets).into_any(),
         PyArray1::from_vec(py, vertices).into_any(),
@@ -403,9 +400,10 @@ fn csr_extract_cubed_sphere_conservative<'py>(
 )> {
     let src = parse_cs_or_conservative_grid(py, source_spec)?;
     let tgt = parse_cs_or_conservative_grid(py, target_spec)?;
-    let csr = py
-        .detach(move || global_cubed_sphere_conservative_cache().get_or_build(&src, &tgt))
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, move || {
+        global_cubed_sphere_conservative_cache().get_or_build(&src, &tgt)
+    })
+    .map_err(error_to_py)?;
     let rp = Array1::from_vec(csr.row_ptr.clone())
         .into_pyarray(py)
         .into_any();
@@ -466,21 +464,20 @@ fn apply_cs_cons_typed<'py, T: Element + FullposFloat>(
 
     let val_s = val_b.as_slice();
     let mask_s = mask_b.as_ref().map(BorrowedNdC::as_slice);
-    let out = py
-        .detach(|| {
-            let csr = global_cubed_sphere_conservative_cache().get_or_build(src, tgt)?;
-            apply_csr_batch(
-                &csr.row_ptr,
-                &csr.col_idx,
-                &csr.weights,
-                n_src,
-                val_s,
-                nfields,
-                mask_s,
-                missing_mode,
-            )
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        let csr = global_cubed_sphere_conservative_cache().get_or_build(src, tgt)?;
+        apply_csr_batch(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            n_src,
+            val_s,
+            nfields,
+            mask_s,
+            missing_mode,
+        )
+    })
+    .map_err(error_to_py)?;
     into_c_pyarray_nd(py, out, &out_shape)
 }
 

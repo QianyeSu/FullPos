@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import GaussianGrid, parse_grid
 from ..metadata import append_history, infer_source_grid
@@ -335,6 +336,7 @@ def vertical_velocity(
     auto_stream: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
 ):
     """Diagnose vertical velocity (``omega``, ``w``, or ``sigma_dot``) from continuity.
 
@@ -346,6 +348,58 @@ def vertical_velocity(
     - Hybrid/sigma coordinates: ``omega = (B * p_s * u.grad(ln p_s)) - integral_0^eta div d(p)
       + ...`` following the exact OpenIFS ``GPCTY`` vertical discretization.
     """
+    with scoped_threads(num_threads):
+        return _vertical_velocity_impl(
+            div=div,
+            u=u,
+            v=v,
+            grid=grid,
+            ntrunc=ntrunc,
+            u_grad_lnps=u_grad_lnps,
+            dlnps_dt=dlnps_dt,
+            temperature=temperature,
+            specific_humidity=specific_humidity,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            output=output,
+            level_location=level_location,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            auto_stream=auto_stream,
+            keep_attrs=keep_attrs,
+            constants=constants,
+        )
+
+
+def _vertical_velocity_impl(
+    div=None,
+    *,
+    u=None,
+    v=None,
+    grid=None,
+    ntrunc: int | None = None,
+    u_grad_lnps=None,
+    dlnps_dt=None,
+    temperature=None,
+    specific_humidity=None,
+    pressure=None,
+    half_pressures=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
+    output: str = "omega",
+    level_location: str = "full",
+    skipna: bool = False,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
+    keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
+):
     eff_out = _normalize_vvel_output(output)
     eff_loc = _normalize_level_location(level_location)
     tc = coerce_constants(constants)

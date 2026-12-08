@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from .column_integral import (
@@ -241,6 +242,7 @@ def column_cumsum(
     auto_stream: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
 ):
     """Compute cumulative pressure-weighted vertical integral along the column.
 
@@ -249,6 +251,50 @@ def column_cumsum(
     (``level_location="full"``, length ``nlev``) or half-level boundary integrals
     starting at ``0.0`` (``level_location="half"``, length ``nlev + 1``).
     """
+    with scoped_threads(num_threads):
+        return _column_cumsum_impl(
+            values,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            direction=direction,
+            level_location=level_location,
+            divide_by_g=divide_by_g,
+            skipna=skipna,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            variables=variables,
+            chunks=chunks,
+            auto_stream=auto_stream,
+            keep_attrs=keep_attrs,
+            constants=constants,
+        )
+
+
+def _column_cumsum_impl(
+    values,
+    pressure=None,
+    *,
+    half_pressures=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
+    p_top=None,
+    p_bottom=None,
+    direction: str = "top_down",
+    level_location: str = "full",
+    divide_by_g: bool = True,
+    skipna: bool = False,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    variables=None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
+    keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
+):
     eff_dir = _normalize_direction(direction)
     eff_loc = _normalize_level_location(level_location)
     tc = coerce_constants(constants)

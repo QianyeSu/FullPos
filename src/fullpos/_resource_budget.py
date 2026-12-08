@@ -70,6 +70,23 @@ def get_active_resource_budget() -> ResourceBudget | None:
     return _ACTIVE_RESOURCE_BUDGET.get()
 
 
+def unwrap_memory_estimate(est: Any) -> dict[str, int]:
+    """Normalize a native ``StreamingMemoryEstimate`` or mapping into plain integer byte fields."""
+    if isinstance(est, Mapping):
+        return {
+            "state_bytes": int(est["state_bytes"]),
+            "tile_scratch_bytes": int(est["tile_scratch_bytes"]),
+            "nlev": int(est["nlev"]),
+            "per_level_input_bytes": int(est["per_level_input_bytes"]),
+        }
+    return {
+        "state_bytes": int(est.state_bytes),
+        "tile_scratch_bytes": int(est.tile_scratch_bytes),
+        "nlev": int(est.nlev),
+        "per_level_input_bytes": int(est.per_level_input_bytes),
+    }
+
+
 def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
     if obj is None:
         return {}
@@ -87,52 +104,25 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
             "vertical_chunk_levels": obj.vertical_chunk_levels,
             "cooperative_ledger": obj.cooperative_ledger,
         }
-    if isinstance(obj, Mapping):
-        out: dict[str, Any] = {}
-        if obj.get("max_mem") is not None:
-            out["max_mem"] = obj["max_mem"]
-        elif obj.get("estimated_total_rss_bytes") is not None:
-            out["max_mem"] = int(obj["estimated_total_rss_bytes"])
-        elif obj.get("budget_bytes") is not None:
-            nw = int(obj.get("num_workers") or 1)
-            out["max_mem"] = int(obj["budget_bytes"]) * max(1, nw)
-        if obj.get("num_workers") is not None:
-            out["num_workers"] = int(obj["num_workers"])
-        for tkey in ("num_threads", "threads_per_worker", "max_threads", "rayon_threads_per_worker"):
-            if obj.get(tkey) is not None:
-                out["threads_per_worker"] = int(obj[tkey])
-                break
-        for key in (
-            "shared_mmap_bytes",
-            "extra_private_bytes",
-            "storage_chunk_levels",
-            "prefetch_buffers",
-            "vertical_chunk_levels",
-        ):
-            if obj.get(key) is not None:
-                out[key] = int(obj[key])
-        for bkey in ("clamp_low_ram", "prefer_physical_cores"):
-            if obj.get(bkey) is not None:
-                out[bkey] = bool(obj[bkey])
-        if obj.get("cooperative_ledger") is not None:
-            out["cooperative_ledger"] = obj["cooperative_ledger"]
-        elif obj.get("cooperative_ledger_dir") is not None:
-            out["cooperative_ledger"] = obj["cooperative_ledger_dir"]
-        return out
-
-    # Duck-typed WorkerPoolPlan / StreamRegridPlan / custom plan objects
-    out = {}
-    if getattr(obj, "estimated_total_rss_bytes", None) is not None:
-        out["max_mem"] = int(obj.estimated_total_rss_bytes)
-    elif getattr(obj, "budget_bytes", None) is not None:
-        nw = int(getattr(obj, "num_workers", 1) or 1)
-        out["max_mem"] = int(obj.budget_bytes) * max(1, nw)
-    if getattr(obj, "num_workers", None) is not None:
-        out["num_workers"] = int(obj.num_workers)
-    for tattr in ("num_threads", "rayon_threads_per_worker", "threads_per_worker", "max_threads"):
-        tpw = getattr(obj, tattr, None)
-        if tpw is not None:
-            out["threads_per_worker"] = int(tpw)
+    getter = obj.get if isinstance(obj, Mapping) else lambda k: getattr(obj, k, None)
+    out: dict[str, Any] = {}
+    max_mem_val = getter("max_mem")
+    est_rss_val = getter("estimated_total_rss_bytes")
+    budget_bytes_val = getter("budget_bytes")
+    nw_val = getter("num_workers")
+    if max_mem_val is not None:
+        out["max_mem"] = max_mem_val
+    elif est_rss_val is not None:
+        out["max_mem"] = int(est_rss_val)
+    elif budget_bytes_val is not None:
+        nw = int(nw_val or 1)
+        out["max_mem"] = int(budget_bytes_val) * max(1, nw)
+    if nw_val is not None:
+        out["num_workers"] = int(nw_val)
+    for tkey in ("num_threads", "threads_per_worker", "max_threads", "rayon_threads_per_worker"):
+        tval = getter(tkey)
+        if tval is not None:
+            out["threads_per_worker"] = int(tval)
             break
     for key in (
         "shared_mmap_bytes",
@@ -141,15 +131,17 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
         "prefetch_buffers",
         "vertical_chunk_levels",
     ):
-        val = getattr(obj, key, None)
+        val = getter(key)
         if val is not None:
             out[key] = int(val)
     for bkey in ("clamp_low_ram", "prefer_physical_cores"):
-        bval = getattr(obj, bkey, None)
+        bval = getter(bkey)
         if bval is not None:
             out[bkey] = bool(bval)
-    if getattr(obj, "cooperative_ledger_dir", None) is not None:
-        out["cooperative_ledger"] = obj.cooperative_ledger_dir
+    if getter("cooperative_ledger") is not None:
+        out["cooperative_ledger"] = getter("cooperative_ledger")
+    elif getter("cooperative_ledger_dir") is not None:
+        out["cooperative_ledger"] = getter("cooperative_ledger_dir")
     return out
 
 
@@ -343,4 +335,5 @@ __all__ = [
     "get_active_resource_budget",
     "resource_budget",
     "scoped_threads",
+    "unwrap_memory_estimate",
 ]

@@ -28,6 +28,7 @@ mod spectral;
 mod streaming;
 mod vector;
 mod vertical;
+mod vertical_io;
 mod vertical_remap;
 mod weather;
 mod weights_interop;

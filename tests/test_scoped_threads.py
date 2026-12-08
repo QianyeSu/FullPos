@@ -13,8 +13,11 @@ import xarray as xr
 import fullpos
 from fullpos import (
     Regridder,
+    StreamingBudgetAccumulator,
     active_rayon_threads,
+    column_cumsum,
     column_integral,
+    mass_streamfunction,
     regrid_zarr,
     resource_budget,
     scoped_threads,
@@ -22,10 +25,12 @@ from fullpos import (
     spectral_synthesis,
     spectral_vordiv,
     stream_regrid,
+    vertical_velocity,
 )
 from fullpos._resource_budget import active_num_threads, get_active_resource_budget
 from fullpos.grids import (
     GaussianGrid,
+    cubed_sphere_grid,
     gaussian_latitudes,
     parse_grid,
     regular_latlon_grid,
@@ -226,6 +231,79 @@ def test_compute_entrypoints_with_num_threads_and_resource_budget(
         assert active_rayon_threads() == 2
         da_ci = column_integral(da_q, pressure=plev)
     np.testing.assert_allclose(da_ci.values, ci_ref, rtol=1e-12, atol=1e-12)
+    da_ci_stream = column_integral(da_q, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2)
+    np.testing.assert_allclose(da_ci_stream.values, ci_ref, rtol=1e-12, atol=1e-12)
+
+    # 3b. column_cumsum, mass_streamfunction, vertical_velocity, StreamingBudgetAccumulator
+    cs_ref = column_cumsum(da_q, pressure=plev)
+    cs_2 = column_cumsum(da_q, pressure=plev, num_threads=2)
+    cs_stream = column_cumsum(da_q, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2)
+    np.testing.assert_allclose(cs_2.values, cs_ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(cs_stream.values, cs_ref.values, rtol=1e-12, atol=1e-12)
+
+    msf_grid = regular_latlon_grid(lat_step=30.0, lon_step=30.0)
+    da_v = xr.DataArray(
+        rng.normal(size=(plev.size, msf_grid.nlat, msf_grid.nlon)),
+        dims=("level", "latitude", "longitude"),
+        coords={"level": plev},
+    )
+    msf_ref = mass_streamfunction(da_v, grid=msf_grid, pressure=plev, target_pressures=plev)
+    msf_2 = mass_streamfunction(da_v, grid=msf_grid, pressure=plev, target_pressures=plev, num_threads=2)
+    msf_stream = mass_streamfunction(
+        da_v, grid=msf_grid, pressure=plev, target_pressures=plev, chunks={"level": 2}, auto_stream=True, num_threads=2
+    )
+    np.testing.assert_allclose(msf_2.values, msf_ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(msf_stream.values, msf_ref.values, rtol=1e-12, atol=1e-12)
+
+    div_da = xr.DataArray(
+        rng.normal(size=(2, plev.size, 8)),
+        dims=("time", "level", "ncol"),
+        coords={"level": plev},
+    )
+    vv_ref = vertical_velocity(div_da, pressure=plev)
+    vv_2 = vertical_velocity(div_da, pressure=plev, num_threads=2)
+    vv_stream = vertical_velocity(div_da, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2)
+    np.testing.assert_allclose(vv_2.values, vv_ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vv_stream.values, vv_ref.values, rtol=1e-12, atol=1e-12)
+
+    ak = np.array([0.0, 20000.0, 25000.0, 10000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.25, 0.7, 1.0], dtype=np.float64)
+    ps_b = np.full(8, 100000.0, dtype=np.float64)
+    u_b = rng.normal(size=(8, 4))
+    v_b = rng.normal(size=(8, 4))
+    q_b = rng.uniform(0.0, 0.015, size=(8, 4))
+    t_b = rng.uniform(240.0, 290.0, size=(8, 4))
+    du_b = np.zeros(8, dtype=np.float64)
+    dv_b = np.zeros(8, dtype=np.float64)
+
+    acc_ref = StreamingBudgetAccumulator.hybrid(ak, bk, ps_b)
+    acc_ref.update(2, 4, u_b[:, 2:], v_b[:, 2:], q_b[:, 2:], t_b[:, 2:])
+    acc_ref.update(0, 2, u_b[:, :2], v_b[:, :2], q_b[:, :2], t_b[:, :2])
+    bud_ref = acc_ref.finalize_budget(du_b, dv_b)
+
+    with resource_budget(max_threads=2):
+        assert active_rayon_threads() == 2
+        acc_scoped = StreamingBudgetAccumulator.hybrid(ak, bk, ps_b)
+        acc_scoped.update(2, 4, u_b[:, 2:], v_b[:, 2:], q_b[:, 2:], t_b[:, 2:])
+        acc_scoped.update(0, 2, u_b[:, :2], v_b[:, :2], q_b[:, :2], t_b[:, :2])
+        bud_scoped = acc_scoped.finalize_budget(du_b, dv_b, consume=True)
+    for key in bud_ref:
+        np.testing.assert_allclose(bud_scoped[key], bud_ref[key], rtol=1e-12, atol=1e-12)
+
+    # 3c. Regridder vector and cubed-sphere conservative under scoped threads / num_threads=2
+    u_ll = rng.normal(size=(2, src_ll.nlat, src_ll.nlon))
+    v_ll = rng.normal(size=(2, src_ll.nlat, src_ll.nlon))
+    u_vec_ref, v_vec_ref = rg_bilinear.apply_vector(u_ll, v_ll)
+    with resource_budget(max_threads=2):
+        assert active_rayon_threads() == 2
+        u_vec_2, v_vec_2 = rg_bilinear.apply_vector(u_ll, v_ll)
+    np.testing.assert_allclose(u_vec_2, u_vec_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(v_vec_2, v_vec_ref, rtol=1e-12, atol=1e-12)
+
+    cs_src = cubed_sphere_grid(4)
+    rg_cs = Regridder(cs_src, tgt_ll, method="conservative")
+    cs_vals = rng.normal(size=(2, 6, 4, 4))
+    np.testing.assert_allclose(rg_cs(cs_vals, num_threads=2), rg_cs(cs_vals), rtol=1e-12, atol=1e-12)
 
     # 4. stream_regrid & regrid_zarr
     f4 = parse_grid("F4")

@@ -1012,6 +1012,22 @@ impl StreamingWindGustAccumulator {
     }
 }
 
+impl StreamingWindGustAccumulator {
+    fn compute_gust_in_place(&self, out: &mut [f64]) {
+        for j in 0..self.ncol {
+            let spd10 = self.u10[j].hypot(self.v10[j]);
+            let conv = if self.got_850[j] != 0 && self.got_950[j] != 0 {
+                let du = self.u850[j] - out[j];
+                let dv = self.v850[j] - self.v950[j];
+                self.c_conv * du.hypot(dv)
+            } else {
+                0.0
+            };
+            out[j] = spd10 + conv;
+        }
+    }
+}
+
 impl StreamingAccumulator for StreamingWindGustAccumulator {
     type Output = Vec<f64>;
 
@@ -1047,18 +1063,8 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
-        let mut out = vec![0.0_f64; self.ncol];
-        for j in 0..self.ncol {
-            let spd10 = self.u10[j].hypot(self.v10[j]);
-            let conv = if self.got_850[j] != 0 && self.got_950[j] != 0 {
-                let du = self.u850[j] - self.u950[j];
-                let dv = self.v850[j] - self.v950[j];
-                self.c_conv * du.hypot(dv)
-            } else {
-                0.0
-            };
-            out[j] = spd10 + conv;
-        }
+        let mut out = self.u950.clone();
+        self.compute_gust_in_place(&mut out);
         Ok(out)
     }
 
@@ -1068,17 +1074,7 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
             return self.finalize();
         }
         let mut out = std::mem::take(&mut self.u950);
-        for j in 0..self.ncol {
-            let spd10 = self.u10[j].hypot(self.v10[j]);
-            let conv = if self.got_850[j] != 0 && self.got_950[j] != 0 {
-                let du = self.u850[j] - out[j];
-                let dv = self.v850[j] - self.v950[j];
-                self.c_conv * du.hypot(dv)
-            } else {
-                0.0
-            };
-            out[j] = spd10 + conv;
-        }
+        self.compute_gust_in_place(&mut out);
         drop(std::mem::take(&mut self.v950));
         drop(std::mem::take(&mut self.u850));
         drop(std::mem::take(&mut self.v850));
@@ -1446,6 +1442,23 @@ impl StreamingCapeCinAccumulator {
     }
 }
 
+impl StreamingCapeCinAccumulator {
+    fn build_cape_result(ncol: usize, cape: Vec<f64>, cin: Vec<f64>) -> CapeCinResult<f64> {
+        CapeCinResult {
+            cape,
+            cin,
+            lcl_level: vec![-1; ncol],
+            lfc_level: vec![-1; ncol],
+            el_level: vec![-1; ncol],
+            lcl_pressure: vec![f64::NAN; ncol],
+            lfc_pressure: vec![f64::NAN; ncol],
+            el_pressure: vec![f64::NAN; ncol],
+            tcvs: vec![0.0; ncol],
+            mlcape: vec![0.0; ncol],
+        }
+    }
+}
+
 impl StreamingAccumulator for StreamingCapeCinAccumulator {
     type Output = CapeCinResult<f64>;
 
@@ -1482,35 +1495,21 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
         let _ = self.config;
-        Ok(CapeCinResult {
-            cape: self.cape.clone(),
-            cin: self.cin.clone(),
-            lcl_level: vec![-1; self.ncol],
-            lfc_level: vec![-1; self.ncol],
-            el_level: vec![-1; self.ncol],
-            lcl_pressure: vec![f64::NAN; self.ncol],
-            lfc_pressure: vec![f64::NAN; self.ncol],
-            el_pressure: vec![f64::NAN; self.ncol],
-            tcvs: vec![0.0; self.ncol],
-            mlcape: vec![0.0; self.ncol],
-        })
+        Ok(Self::build_cape_result(
+            self.ncol,
+            self.cape.clone(),
+            self.cin.clone(),
+        ))
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
         let _ = self.config;
-        let out = CapeCinResult {
-            cape: take_or_clone_vec(&mut self.cape, consume),
-            cin: take_or_clone_vec(&mut self.cin, consume),
-            lcl_level: vec![-1; self.ncol],
-            lfc_level: vec![-1; self.ncol],
-            el_level: vec![-1; self.ncol],
-            lcl_pressure: vec![f64::NAN; self.ncol],
-            lfc_pressure: vec![f64::NAN; self.ncol],
-            el_pressure: vec![f64::NAN; self.ncol],
-            tcvs: vec![0.0; self.ncol],
-            mlcape: vec![0.0; self.ncol],
-        };
+        let out = Self::build_cape_result(
+            self.ncol,
+            take_or_clone_vec(&mut self.cape, consume),
+            take_or_clone_vec(&mut self.cin, consume),
+        );
         if consume {
             drop(std::mem::take(&mut self.parcel_theta_e));
             drop(std::mem::take(&mut self.prev_z));
@@ -1669,6 +1668,25 @@ impl StreamingTropopauseAccumulator {
     }
 }
 
+impl StreamingTropopauseAccumulator {
+    fn build_tropopause_result(
+        &self,
+        pressure: Vec<f64>,
+        temperature: Vec<f64>,
+    ) -> TropopauseResult<f64> {
+        let mut level = vec![0_i32; self.ncol];
+        for (j, &lvl) in self.trop_level.iter().enumerate() {
+            level[j] = if lvl == usize::MAX { -1 } else { lvl as i32 };
+        }
+        TropopauseResult {
+            level_index: level,
+            pressure,
+            temperature,
+            geopotential: None,
+        }
+    }
+}
+
 impl StreamingAccumulator for StreamingTropopauseAccumulator {
     type Output = TropopauseResult<f64>;
 
@@ -1700,30 +1718,14 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
-        let mut level = vec![0_i32; self.ncol];
-        for (j, &lvl) in self.trop_level.iter().enumerate() {
-            level[j] = if lvl == usize::MAX { -1 } else { lvl as i32 };
-        }
-        Ok(TropopauseResult {
-            level_index: level,
-            pressure: self.trop_p.clone(),
-            temperature: self.trop_t.clone(),
-            geopotential: None,
-        })
+        Ok(self.build_tropopause_result(self.trop_p.clone(), self.trop_t.clone()))
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
-        let mut level = vec![0_i32; self.ncol];
-        for (j, &lvl) in self.trop_level.iter().enumerate() {
-            level[j] = if lvl == usize::MAX { -1 } else { lvl as i32 };
-        }
-        let out = TropopauseResult {
-            level_index: level,
-            pressure: take_or_clone_vec(&mut self.trop_p, consume),
-            temperature: take_or_clone_vec(&mut self.trop_t, consume),
-            geopotential: None,
-        };
+        let pressure = take_or_clone_vec(&mut self.trop_p, consume);
+        let temperature = take_or_clone_vec(&mut self.trop_t, consume);
+        let out = self.build_tropopause_result(pressure, temperature);
         if consume {
             drop(std::mem::take(&mut self.trop_level));
             self.consumed = true;

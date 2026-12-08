@@ -36,7 +36,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-use crate::error_to_py;
+use crate::{detach_scoped, error_to_py};
 
 fn mem_info_to_dict<'py>(py: Python<'py>, info: &SystemMemoryInfo) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -588,9 +588,10 @@ fn repack_contiguous_tiles<'py>(
         }
         unsafe { core::slice::from_raw_parts(data_ptr, nbytes) }
     };
-    let tiles = py
-        .detach(|| rs_repack_contiguous_tiles(src_bytes, &shape, &tile_shape, itemsize))
-        .map_err(error_to_py)?;
+    let tiles = detach_scoped(py, || {
+        rs_repack_contiguous_tiles(src_bytes, &shape, &tile_shape, itemsize)
+    })
+    .map_err(error_to_py)?;
 
     let out = PyList::empty(py);
     for (starts, buf) in tiles {

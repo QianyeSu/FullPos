@@ -36,7 +36,7 @@ use pyo3::types::PyDict;
 use std::borrow::Cow;
 
 use crate::constants::extract_constants;
-use crate::error_to_py;
+use crate::{detach_scoped, error_to_py};
 
 /// Send/Sync slice borrow extracted before `py.detach(...)` (zero-copy native `f32`/`f64`).
 #[derive(Copy, Clone)]
@@ -1086,7 +1086,7 @@ impl StreamingColumnIntegralAccumulator {
         let vr = vbuf.as_raw();
         let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_raw(), *p1d));
 
-        py.detach(|| match (vr.is_f32(), pr) {
+        detach_scoped(py, || match (vr.is_f32(), pr) {
             (true, None) => self.inner.update_scalar_chunk::<f32, f64>(
                 ks,
                 ke,
@@ -1184,7 +1184,7 @@ impl StreamingColumnIntegralAccumulator {
         let (qr, ur, vr) = (qbuf.as_raw(), ubuf.as_raw(), vbuf.as_raw());
         let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_raw(), *p1d));
         let all_f32 = qr.is_f32() && ur.is_f32() && vr.is_f32();
-        py.detach(|| {
+        detach_scoped(py, || {
             if all_f32 {
                 match pr {
                     None => self.inner.update_ivt_chunk::<f32, f64>(
@@ -1320,7 +1320,7 @@ impl StreamingColumnIntegralAccumulator {
             && ur.is_none_or(|r| r.is_f32())
             && vr.is_none_or(|r| r.is_f32());
 
-        py.detach(|| {
+        detach_scoped(py, || {
             if all_t_f32 {
                 let ts = tr.as_f32();
                 let qs = qr.map(|r| r.as_f32());
@@ -1744,7 +1744,7 @@ impl StreamingBudgetAccumulator {
         let all_f32 = ur.is_f32() && vr.is_f32() && qr.is_f32() && tr.is_f32();
         let is_hyb = self.inner.hydrostatic().is_hybrid();
 
-        py.detach(|| {
+        detach_scoped(py, || {
             if is_hyb {
                 if pr.is_some() {
                     return Err(FullposError::InvalidArgument(
@@ -2014,9 +2014,7 @@ fn finalize_budget<'py>(
     };
     let du_v = extract_flat_f64(du, "du")?;
     let dv_v = extract_flat_f64(dv, "dv")?;
-    let f = py
-        .detach(|| rs_finalize_budget(&rs_m, &du_v, &dv_v))
-        .map_err(error_to_py)?;
+    let f = detach_scoped(py, || rs_finalize_budget(&rs_m, &du_v, &dv_v)).map_err(error_to_py)?;
     finalized_budget_to_py(py, f)
 }
 
@@ -2186,7 +2184,7 @@ impl StreamingConservativeRemapAccumulator {
         let vr = vbuf.as_raw();
         let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_raw(), *p1d));
 
-        py.detach(|| match (vr.is_f32(), pr) {
+        detach_scoped(py, || match (vr.is_f32(), pr) {
             (true, None) => self.inner.update_chunk::<f32, f64>(
                 ks,
                 ke,
@@ -2375,7 +2373,7 @@ impl StreamingVerticalInterpAccumulator {
         let r0 = b0.as_raw();
         let r1 = b1.as_ref().map(|x| x.0.as_raw());
 
-        py.detach(|| {
+        detach_scoped(py, || {
             if r0.is_f32() && r1.is_none_or(|x| x.is_f32()) {
                 self.inner.update_chunk::<f32>(
                     ks,
@@ -2596,7 +2594,7 @@ impl StreamingOceanVerticalAccumulator {
         let sr = sbuf.as_ref().map(|x| x.0.as_raw());
         let all_f32 = vr.is_f32() && tr.is_none_or(|x| x.is_f32()) && sr.is_none_or(|x| x.is_f32());
 
-        py.detach(|| {
+        detach_scoped(py, || {
             if all_f32 {
                 let vs = vr.as_f32();
                 let ts = tr.map(|x| x.as_f32());
@@ -2773,7 +2771,7 @@ impl StreamingFreezingLevelAccumulator {
             .transpose()?;
         let tr = tb.as_raw();
         let qr = qb.as_ref().map(|x| x.0.as_raw());
-        py.detach(|| {
+        detach_scoped(py, || {
             if tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
                 self.inner
                     .update_chunk::<f32>(ks, ke, tr.as_f32(), qr.map(|x| x.as_f32()), no, ni)
@@ -2880,7 +2878,7 @@ impl StreamingCloudBaseAccumulator {
             .transpose()?;
         let (ccr, tr) = (ccb.as_raw(), tb.as_raw());
         let qr = qb.as_ref().map(|x| x.0.as_raw());
-        py.detach(|| {
+        detach_scoped(py, || {
             if ccr.is_f32() && tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
                 self.inner.update_chunk::<f32>(
                     ks,
@@ -3013,7 +3011,7 @@ impl StreamingSrhAccumulator {
             .transpose()?;
         let (ur, vr, tr) = (ub.as_raw(), vb.as_raw(), tb.as_raw());
         let qr = qb.as_ref().map(|x| x.0.as_raw());
-        py.detach(|| {
+        detach_scoped(py, || {
             if ur.is_f32() && vr.is_f32() && tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
                 self.inner.update_chunk::<f32>(
                     ks,
@@ -3116,7 +3114,7 @@ impl StreamingWindGustAccumulator {
         let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
         let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
         let (ur, vr) = (ub.as_raw(), vb.as_raw());
-        py.detach(|| {
+        detach_scoped(py, || {
             if ur.is_f32() && vr.is_f32() {
                 self.inner
                     .update_chunk::<f32>(ks, ke, ur.as_f32(), vr.as_f32(), no, ni)
@@ -3207,7 +3205,7 @@ impl StreamingPrecipitationTypeAccumulator {
         let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
         let pr_v = extract_opt_flat_f64(precip, "precip")?;
         let tr = tb.as_raw();
-        py.detach(|| {
+        detach_scoped(py, || {
             if tr.is_f32() {
                 self.inner
                     .update_chunk::<f32>(ks, ke, tr.as_f32(), pr_v.as_deref(), no, ni)
@@ -3301,7 +3299,7 @@ impl StreamingCapeCinAccumulator {
         let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
         let (qb, _, _) = extract_strided_chunk(q, "q", self.ncol, cl)?;
         let (tr, qr) = (tb.as_raw(), qb.as_raw());
-        py.detach(|| {
+        detach_scoped(py, || {
             if tr.is_f32() && qr.is_f32() {
                 self.inner
                     .update_chunk::<f32>(ks, ke, tr.as_f32(), qr.as_f32(), no, ni)
@@ -3393,7 +3391,7 @@ impl StreamingTropopauseAccumulator {
         let cl = ke - ks;
         let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
         let tr = tb.as_raw();
-        py.detach(|| {
+        detach_scoped(py, || {
             if tr.is_f32() {
                 self.inner.update_chunk::<f32>(ks, ke, tr.as_f32(), no, ni)
             } else {
