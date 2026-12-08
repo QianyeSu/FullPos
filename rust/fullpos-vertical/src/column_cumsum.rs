@@ -17,7 +17,8 @@ use crate::column_integral::{BoundSpec, ColumnIntegralConfig, VerticalCoord, Zer
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    StreamDirection, StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, reset_vec_with, StreamDirection, StreamingAccumulator,
+    StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use crate::targets::VERTICAL_TILE_COLS;
 
@@ -2240,6 +2241,7 @@ pub struct StreamingColumnCumsumState {
     steps_done: usize,
     running_sum: Vec<f64>,
     flags: Vec<u8>,
+    consumed: bool,
 }
 
 impl StreamingColumnCumsumState {
@@ -2310,6 +2312,7 @@ impl StreamingColumnCumsumState {
             steps_done: 0,
             running_sum: vec![0.0_f64; ncol],
             flags,
+            consumed: false,
         })
     }
 
@@ -2390,6 +2393,7 @@ impl StreamingColumnCumsumState {
             steps_done: 0,
             running_sum: vec![0.0_f64; ncol],
             flags,
+            consumed: false,
         })
     }
 
@@ -2463,11 +2467,12 @@ impl StreamingColumnCumsumState {
 
     /// Reset internal 2D accumulator state in place without freeing buffers.
     pub fn reset(&mut self) {
-        self.running_sum.fill(0.0);
+        reset_vec_with(&mut self.running_sum, self.ncol, 0.0);
         self.steps_done = 0;
         for f in &mut self.flags {
             *f &= FLAG_COL_INVALID;
         }
+        self.consumed = false;
     }
 
     /// Validate and resolve `[k_start, k_stop)` for the next contiguous chunk.
@@ -2524,6 +2529,7 @@ impl StreamingColumnCumsumState {
         k_start: Option<usize>,
         k_stop: Option<usize>,
     ) -> Result<Vec<T>> {
+        ensure_not_consumed(self.consumed)?;
         let expected_in = self
             .ncol
             .checked_mul(chunk_levels)
@@ -2796,6 +2802,34 @@ impl StreamingColumnCumsumState {
         out
     }
 
+    /// Return finalized 2D `f64` cumulative column total, optionally consuming `running_sum` in-place.
+    pub fn finalize_f64_with_consume(&mut self, consume: bool) -> Result<Vec<f64>> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return Ok(self.finalize::<f64>());
+        }
+        let rg = self.constants.g;
+        let divide_by_g = self.config.divide_by_g;
+        let skipna = self.config.skipna;
+        let mut out = std::mem::take(&mut self.running_sum);
+        for (dst, &flag) in out.iter_mut().zip(self.flags.iter()) {
+            *dst = read_final_state_val(*dst, flag, skipna, divide_by_g, rg);
+        }
+        self.consumed = true;
+        Ok(out)
+    }
+
+    /// Return finalized 2D `T` cumulative column total, optionally freeing internal buffers.
+    pub fn finalize_with_consume<T: ZeroAllocFloat>(&mut self, consume: bool) -> Result<Vec<T>> {
+        ensure_not_consumed(self.consumed)?;
+        let out = self.finalize::<T>();
+        if consume {
+            drop(std::mem::take(&mut self.running_sum));
+            self.consumed = true;
+        }
+        Ok(out)
+    }
+
     pub fn n_outer(&self) -> usize {
         self.n_outer
     }
@@ -2829,6 +2863,11 @@ impl StreamingAccumulator for StreamingColumnCumsumState {
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         Ok(StreamingColumnCumsumState::finalize::<f64>(self))
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        self.finalize_f64_with_consume(consume)
     }
 }

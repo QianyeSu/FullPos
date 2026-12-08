@@ -848,6 +848,10 @@ def plan_worker_pool(
     prefer_physical_cores: bool | None = None,
     clamp_low_ram: bool | None = None,
     cooperative_ledger: bool | str | os.PathLike[str] | CooperativeHostLease | None = None,
+    accumulator: Any = None,
+    state_bytes: int | None = None,
+    per_level_input_bytes: int | None = None,
+    tile_scratch_bytes: int | None = None,
 ) -> WorkerPoolPlan:
     """Compute a safe multi-process worker pool and Rayon thread-cap plan.
 
@@ -885,6 +889,35 @@ def plan_worker_pool(
     eff_threads = None if raw_threads is None else _parse_positive_int_opt(raw_threads, "threads_per_worker")
     eff_total_levels = None if total_levels is None else _parse_positive_int_opt(total_levels, "total_levels")
     eff_per_level = None if per_level_bytes is None else _parse_positive_int_opt(per_level_bytes, "per_level_bytes")
+    eff_state_bytes = None if state_bytes is None else _parse_nonneg_int(state_bytes, "state_bytes")
+    eff_per_level_input = (
+        None if per_level_input_bytes is None else _parse_nonneg_int(per_level_input_bytes, "per_level_input_bytes")
+    )
+    eff_tile_scratch = (
+        None if tile_scratch_bytes is None else _parse_nonneg_int(tile_scratch_bytes, "tile_scratch_bytes")
+    )
+    if accumulator is not None:
+        est = accumulator.estimate_memory_bytes(1)
+        if isinstance(est, Mapping):
+            est_state = int(est["state_bytes"])
+            est_per_level_in = int(est["per_level_input_bytes"])
+            est_tile = int(est["tile_scratch_bytes"])
+            est_nlev = int(est["nlev"])
+        else:
+            est_state = int(est.state_bytes)
+            est_per_level_in = int(est.per_level_input_bytes)
+            est_tile = int(est.tile_scratch_bytes)
+            est_nlev = int(est.nlev)
+        if eff_state_bytes is None:
+            eff_state_bytes = est_state
+        if eff_per_level_input is None:
+            eff_per_level_input = est_per_level_in
+        if eff_tile_scratch is None:
+            eff_tile_scratch = est_tile
+        if eff_total_levels is None and est_nlev > 0:
+            eff_total_levels = est_nlev
+    if eff_per_level is None and eff_per_level_input is not None and eff_per_level_input > 0:
+        eff_per_level = eff_per_level_input
     raw_sc = (
         storage_chunk_levels
         if storage_chunk_levels is not None
@@ -987,6 +1020,9 @@ def plan_worker_pool(
         eff_prefetch,
         eff_prefer_phys,
         eff_clamp_low_ram,
+        eff_state_bytes,
+        eff_per_level_input,
+        eff_tile_scratch,
     )
     raw_warns = raw["warnings"]
     if extra_ledger_warnings or raw_warns:

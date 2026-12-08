@@ -543,8 +543,8 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
     def merge(self, other: StreamingColumnIntegralAccumulator) -> None:
         self._rs.merge(other._rs)
 
-    def finalize(self, *, as_xarray: bool = False) -> Any:
-        out = self._rs.finalize()
+    def finalize(self, consume: bool = False, *, as_xarray: bool = False) -> Any:
+        out = self._rs.finalize(consume=bool(consume))
         if isinstance(out, tuple):
             return tuple(
                 _wrap_output(a, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=as_xarray)
@@ -686,8 +686,8 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
     def merge(self, other: StreamingBudgetAccumulator) -> None:
         self._rs.merge(other._rs)
 
-    def finalize(self, *, as_xarray: bool = False) -> Any:
-        raw = self._rs.finalize()
+    def finalize(self, consume: bool = False, *, as_xarray: bool = False) -> Any:
+        raw = self._rs.finalize(consume=bool(consume))
         if as_xarray and self._spatial_dims is not None:
             xr = import_xarray()
             return xr.Dataset(
@@ -701,10 +701,17 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             for k, val in raw.items()
         }
 
-    def finalize_budget(self, du: Any, dv: Any, *, as_xarray: bool = False) -> Any:
+    def finalize_budget(
+        self,
+        du: Any,
+        dv: Any,
+        consume: bool = False,
+        *,
+        as_xarray: bool = False,
+    ) -> Any:
         du_flat, _, _, _ = _flatten_surface(du)
         dv_flat, _, _, _ = _flatten_surface(dv)
-        raw = self._rs.finalize_budget(du_flat, dv_flat)
+        raw = self._rs.finalize_budget(du_flat, dv_flat, consume=bool(consume))
         if as_xarray and self._spatial_dims is not None:
             xr = import_xarray()
             return xr.Dataset(
@@ -840,8 +847,8 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
             pn = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1)
         self._rs.update(int(k_start), int(k_stop), vn, pn)
 
-    def finalize(self) -> np.ndarray:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> np.ndarray:
+        return self._rs.finalize(consume=bool(consume))
 
 
 class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
@@ -893,8 +900,8 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
         b1 = _reshape_chunk_Preserve_dtype(f1, self.ncol, cl) if f1 is not None else None
         self._rs.update(int(k_start), int(k_stop), b0, b1)
 
-    def finalize(self) -> Any:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> Any:
+        return self._rs.finalize(consume=bool(consume))
 
 
 class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
@@ -963,8 +970,8 @@ class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
         sn = _reshape_chunk_Preserve_dtype(sal, self.ncol, cl) if sal is not None else None
         self._rs.update(int(k_start), int(k_stop), vn, cn, tn, sn)
 
-    def finalize(self) -> np.ndarray:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> np.ndarray:
+        return self._rs.finalize(consume=bool(consume))
 
 
 class StreamingFreezingLevelAccumulator:
@@ -1019,8 +1026,8 @@ class StreamingFreezingLevelAccumulator:
         qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), tn, qn))
 
-    def finalize(self) -> dict[str, np.ndarray]:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> dict[str, np.ndarray]:
+        return self._rs.finalize(consume=bool(consume))
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
         return self._rs.estimate_memory_bytes(int(chunk_levels))
@@ -1080,8 +1087,8 @@ class StreamingCloudBaseAccumulator:
         qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), ccn, tn, qn))
 
-    def finalize(self) -> dict[str, np.ndarray]:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> dict[str, np.ndarray]:
+        return self._rs.finalize(consume=bool(consume))
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
         return self._rs.estimate_memory_bytes(int(chunk_levels))
@@ -1146,8 +1153,8 @@ class StreamingSrhAccumulator:
         qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), un, vn, tn, qn))
 
-    def finalize(self) -> dict[str, np.ndarray]:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> dict[str, np.ndarray]:
+        return self._rs.finalize(consume=bool(consume))
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
         return self._rs.estimate_memory_bytes(int(chunk_levels))
@@ -1203,8 +1210,8 @@ class StreamingWindGustAccumulator:
         vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl)
         return bool(self._rs.update(int(k_start), int(k_stop), un, vn))
 
-    def finalize(self) -> np.ndarray:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> np.ndarray:
+        return self._rs.finalize(consume=bool(consume))
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
         return self._rs.estimate_memory_bytes(int(chunk_levels))
@@ -1258,8 +1265,8 @@ class StreamingPrecipitationTypeAccumulator:
         pr = _flatten_surface(precip)[0] if precip is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), tn, pr))
 
-    def finalize(self) -> np.ndarray:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> np.ndarray:
+        return self._rs.finalize(consume=bool(consume))
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
         return self._rs.estimate_memory_bytes(int(chunk_levels))
@@ -1316,8 +1323,8 @@ class StreamingCapeCinAccumulator:
         qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl)
         return bool(self._rs.update(int(k_start), int(k_stop), tn, qn))
 
-    def finalize(self) -> dict[str, np.ndarray]:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> dict[str, np.ndarray]:
+        return self._rs.finalize(consume=bool(consume))
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
         return self._rs.estimate_memory_bytes(int(chunk_levels))
@@ -1372,8 +1379,8 @@ class StreamingTropopauseAccumulator:
         tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
         return bool(self._rs.update(int(k_start), int(k_stop), tn))
 
-    def finalize(self) -> dict[str, np.ndarray]:
-        return self._rs.finalize()
+    def finalize(self, consume: bool = False) -> dict[str, np.ndarray]:
+        return self._rs.finalize(consume=bool(consume))
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
         return self._rs.estimate_memory_bytes(int(chunk_levels))
@@ -1643,11 +1650,10 @@ def plan_vertical_chunk_levels(
         else (budget.extra_private_bytes if budget is not None and budget.extra_private_bytes is not None else 0)
     )
     est = _unwrap_mem_est(accumulator.estimate_memory_bytes(1))
-    total_extra = int(raw_extra) + est["state_bytes"] + est["tile_scratch_bytes"]
     return plan_worker_pool(
         task_count=task_count,
         per_worker_base_bytes=int(per_worker_base_bytes),
-        extra_private_bytes=total_extra,
+        extra_private_bytes=int(raw_extra),
         total_levels=est["nlev"],
         per_level_bytes=max(1, est["per_level_input_bytes"]),
         max_workers=max_workers,
@@ -1660,6 +1666,9 @@ def plan_vertical_chunk_levels(
         prefer_physical_cores=prefer_physical_cores,
         clamp_low_ram=clamp_low_ram,
         cooperative_ledger=cooperative_ledger,
+        state_bytes=est["state_bytes"],
+        per_level_input_bytes=est["per_level_input_bytes"],
+        tile_scratch_bytes=est["tile_scratch_bytes"],
     )
 
 

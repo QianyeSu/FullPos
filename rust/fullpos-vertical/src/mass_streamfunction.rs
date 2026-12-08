@@ -29,8 +29,8 @@ use crate::column_integral::{BoundSpec, ZeroAllocFloat};
 use crate::constants::ThermodynamicConstants;
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    ChunkSeamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
-    STREAM_TILE_COLS,
+    ensure_not_consumed, reset_vec_with, ChunkSeamState, StreamDirection, StreamingAccumulator,
+    StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
@@ -927,6 +927,7 @@ pub struct StreamingMassStreamfunctionState {
     psi_accum: Vec<f64>,
     active_count: Vec<u64>,
     poisoned: Vec<u8>,
+    consumed: bool,
 }
 
 impl StreamingMassStreamfunctionState {
@@ -1003,6 +1004,7 @@ impl StreamingMassStreamfunctionState {
             psi_accum: vec![0.0_f64; out_len],
             active_count: vec![0_u64; out_len],
             poisoned: vec![0_u8; total_cols],
+            consumed: false,
         })
     }
 
@@ -1091,6 +1093,7 @@ impl StreamingMassStreamfunctionState {
             psi_accum: vec![0.0_f64; out_len],
             active_count: vec![0_u64; out_len],
             poisoned: vec![0_u8; total_cols],
+            consumed: false,
         })
     }
 
@@ -1142,12 +1145,15 @@ impl StreamingMassStreamfunctionState {
     }
 
     pub fn reset(&mut self) {
+        let out_len = self.n_outer * self.targets.n_plev * self.hmap.n_axis();
+        let total_cols = self.n_outer * self.ncol;
         for s in &mut self.seams {
             s.reset();
         }
-        self.psi_accum.fill(0.0);
-        self.active_count.fill(0);
-        self.poisoned.fill(0);
+        reset_vec_with(&mut self.psi_accum, out_len, 0.0);
+        reset_vec_with(&mut self.active_count, out_len, 0);
+        reset_vec_with(&mut self.poisoned, total_cols, 0);
+        self.consumed = false;
     }
 
     /// Ingest a contiguous vertical chunk `[k_start, k_stop)` of wind (`v` for meridional, `u` for zonal)
@@ -1159,6 +1165,7 @@ impl StreamingMassStreamfunctionState {
         k_start: Option<usize>,
         k_stop: Option<usize>,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         if chunk_levels == 0 {
             return Err(FullposError::InvalidArgument(
                 "chunk_levels must be positive".to_string(),
@@ -1895,11 +1902,36 @@ impl StreamingMassStreamfunctionState {
     /// wind increment (`dv` for `Meridional`, `du` for `Zonal`, shape `(n_outer, ncol)`) in closed
     /// form in a single `O(2D)` pass without re-reading 3D velocity chunks.
     pub fn finalize_with_barotropic(&self, barotropic_wind: Option<&[f64]>) -> Result<Vec<f64>> {
-        let n_plev = self.targets.n_plev;
-        let n_axis = self.hmap.n_axis();
-        let plane_out_len = n_plev * n_axis;
-        let total_cols = self.n_outer * self.ncol;
+        ensure_not_consumed(self.consumed)?;
+        self.validate_barotropic_wind(barotropic_wind)?;
+        let mut out = self.psi_accum.clone();
+        self.finalize_msf_in_place(&mut out, &self.active_count, barotropic_wind);
+        Ok(out)
+    }
 
+    /// Finalize streamfunction with optional barotropic increment and zero-copy consumption
+    /// (`consume = true`) of internal accumulator buffers.
+    pub fn finalize_with_barotropic_consume(
+        &mut self,
+        barotropic_wind: Option<&[f64]>,
+        consume: bool,
+    ) -> Result<Vec<f64>> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize_with_barotropic(barotropic_wind);
+        }
+        self.validate_barotropic_wind(barotropic_wind)?;
+        let mut out = std::mem::take(&mut self.psi_accum);
+        let cnt = std::mem::take(&mut self.active_count);
+        self.finalize_msf_in_place(&mut out, &cnt, barotropic_wind);
+        drop(cnt);
+        drop(std::mem::take(&mut self.poisoned));
+        self.consumed = true;
+        Ok(out)
+    }
+
+    fn validate_barotropic_wind(&self, barotropic_wind: Option<&[f64]>) -> Result<()> {
+        let total_cols = self.n_outer * self.ncol;
         if let Some(bw) = barotropic_wind {
             if bw.len() != total_cols {
                 return Err(FullposError::DimensionMismatch {
@@ -1908,16 +1940,19 @@ impl StreamingMassStreamfunctionState {
                 });
             }
         }
+        Ok(())
+    }
 
-        let mut out = self.psi_accum.clone();
-        let mut cnt = self.active_count.clone();
+    fn finalize_msf_in_place(&self, out: &mut [f64], cnt: &[u64], barotropic_wind: Option<&[f64]>) {
+        let n_plev = self.targets.n_plev;
+        let n_axis = self.hmap.n_axis();
+        let plane_out_len = n_plev * n_axis;
         let inv_g = 1.0 / self.constants.g;
         let need_t0 = self.direction == StreamDirection::BottomUp;
 
         if need_t0 || barotropic_wind.is_some() {
             for o in 0..self.n_outer {
                 let psi_plane = &mut out[o * plane_out_len..(o + 1) * plane_out_len];
-                let cnt_plane = &mut cnt[o * plane_out_len..(o + 1) * plane_out_len];
                 let seam = &self.seams[o];
                 let t0_plane = &seam.field_seams[..self.ncol];
                 let poison_plane = &self.poisoned[o * self.ncol..(o + 1) * self.ncol];
@@ -2005,7 +2040,6 @@ impl StreamingMassStreamfunctionState {
                             }
                         }
                     }
-                    let _ = cnt_plane;
                 }
             }
         }
@@ -2058,7 +2092,6 @@ impl StreamingMassStreamfunctionState {
                 }
             }
         }
-        Ok(out)
     }
 
     #[inline(always)]
@@ -2131,6 +2164,10 @@ impl StreamingAccumulator for StreamingMassStreamfunctionState {
 
     fn finalize(&self) -> Result<Self::Output> {
         self.finalize_with_barotropic(None)
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        self.finalize_with_barotropic_consume(None, consume)
     }
 }
 

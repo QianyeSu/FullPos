@@ -876,9 +876,9 @@ class StreamingVerticalVelocityAccumulator:
         out_nlev = int(out_arr.shape[1])
         return out_arr.reshape(self._outer_shape + (out_nlev,) + self._inner_shape)
 
-    def finalize(self) -> np.ndarray:
+    def finalize(self, consume: bool = False) -> np.ndarray:
         """Return column-integrated surface pressure tendency ``dp_s/dt`` [``Pa s-1``]."""
-        out = np.asarray(self._native.finalize())
+        out = np.asarray(self._native.finalize(consume=bool(consume)))
         if self._was_1d:
             return out.reshape(())
         return out.reshape(self._outer_shape + self._inner_shape)

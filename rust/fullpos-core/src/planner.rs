@@ -21,7 +21,16 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB_128: u128 = 1024 * 1024;
 const LOW_RAM_SINGLE_WORKER_CEILING: u64 = 32 * GIB;
+const ULTRA_LOW_RAM_AVAILABLE_CEILING: u64 = 4 * GIB;
 const DEFAULT_WORKER_MIN_BUDGET: u128 = 64 * MIB_128;
+
+/// Optional streaming accumulator memory sizing passed to worker-pool planning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamingSizing {
+    pub state_bytes: u64,
+    pub per_level_input_bytes: u64,
+    pub tile_scratch_bytes: u64,
+}
 
 /// Conservative fallback memory values used when OS introspection is unavailable.
 const FALLBACK_TOTAL_BYTES: u64 = 2 * GIB;
@@ -2438,21 +2447,50 @@ fn validate_vertical_chunk_args(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_vertical_chunk_levels(
     total_levels: Option<usize>,
     unit_bytes: u128,
     prefetch_buffers: usize,
     budget_bytes: u128,
     is_low_ram: bool,
+    is_ultra_low_ram: bool,
+    clamp_low_ram: bool,
+    state_bytes: u128,
+    tile_scratch_bytes: u128,
     storage_chunk_levels: Option<usize>,
 ) -> Option<usize> {
     total_levels.map(|n_lev| {
+        if clamp_low_ram && is_ultra_low_ram {
+            return 1;
+        }
         let eff_unit = unit_bytes.saturating_mul(prefetch_buffers.max(1) as u128);
         let max_cap = if is_low_ram { n_lev.min(4) } else { n_lev }.max(1);
         let raw_max = budget_bytes
             .checked_div(eff_unit)
             .map_or(max_cap, |q| (q as usize).clamp(1, max_cap));
-        align_vertical_chunk_levels(raw_max, max_cap, storage_chunk_levels)
+        let mut chunk_levels = align_vertical_chunk_levels(raw_max, max_cap, storage_chunk_levels);
+        if clamp_low_ram && (state_bytes > 0 || tile_scratch_bytes > 0) {
+            // Conservative finalization spike headroom (~state_bytes for non-consuming finalize()).
+            let finalization_headroom = state_bytes;
+            while chunk_levels > 1 {
+                let working_set = state_bytes
+                    .saturating_add(tile_scratch_bytes)
+                    .saturating_add((chunk_levels as u128).saturating_mul(eff_unit))
+                    .saturating_add(finalization_headroom);
+                if working_set <= budget_bytes {
+                    break;
+                }
+                let next =
+                    align_vertical_chunk_levels(chunk_levels - 1, max_cap, storage_chunk_levels);
+                chunk_levels = if next < chunk_levels {
+                    next
+                } else {
+                    chunk_levels - 1
+                };
+            }
+        }
+        chunk_levels
     })
 }
 
@@ -2646,6 +2684,7 @@ pub fn plan_streaming_rechunk_with_topology_env(
     let max_planes_budget = (budget_bytes / per_plane_bytes).max(1);
     let eff_total = mem.total_bytes as u128;
     let is_low_ram = eff_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
+    let is_ultra_low_ram = (mem.available_bytes as u128) <= ULTRA_LOW_RAM_AVAILABLE_CEILING as u128;
     let level_unit = per_level_bytes
         .map(|b| b as u128)
         .unwrap_or(per_plane_bytes)
@@ -2656,6 +2695,10 @@ pub fn plan_streaming_rechunk_with_topology_env(
         prefetch_buffers,
         budget_bytes,
         is_low_ram,
+        is_ultra_low_ram,
+        true,
+        0,
+        0,
         storage_chunk_levels,
     );
 
@@ -3572,6 +3615,54 @@ pub fn plan_worker_pool_with_topology_env(
     rayon_threads_env: Option<&str>,
     alloc_cpus_override: Option<usize>,
 ) -> Result<WorkerPoolPlan> {
+    plan_worker_pool_with_streaming_env(
+        task_count,
+        per_worker_base_bytes,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        per_task_bytes,
+        min_worker_budget_bytes,
+        max_workers,
+        threads_per_worker,
+        total_levels,
+        per_level_bytes,
+        storage_chunk_levels,
+        prefetch_buffers,
+        prefer_physical_cores,
+        clamp_low_ram,
+        explicit_max_mem_bytes,
+        mem_info_override,
+        fullpos_workers_env,
+        rayon_threads_env,
+        alloc_cpus_override,
+        None,
+    )
+}
+
+/// Topology- and streaming-accumulator-aware worker-pool sizing helper.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_worker_pool_with_streaming_env(
+    task_count: Option<usize>,
+    per_worker_base_bytes: u64,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    per_task_bytes: u64,
+    min_worker_budget_bytes: Option<u64>,
+    max_workers: Option<usize>,
+    threads_per_worker: Option<usize>,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+    prefer_physical_cores: bool,
+    clamp_low_ram: bool,
+    explicit_max_mem_bytes: Option<u128>,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    fullpos_workers_env: Option<&str>,
+    rayon_threads_env: Option<&str>,
+    alloc_cpus_override: Option<usize>,
+    streaming_sizing: Option<StreamingSizing>,
+) -> Result<WorkerPoolPlan> {
     if task_count == Some(0) {
         return Err(FullposError::InvalidArgument(
             "task_count must be positive".to_string(),
@@ -3659,9 +3750,16 @@ pub fn plan_worker_pool_with_topology_env(
     } else {
         mem.process_rss_bytes as u128
     };
+    let has_streaming_sizing = streaming_sizing.is_some();
+    let s_state_128 = streaming_sizing.map_or(0, |s| s.state_bytes as u128);
+    let s_tile_128 = streaming_sizing.map_or(0, |s| s.tile_scratch_bytes as u128);
+    let s_per_level_128 = streaming_sizing.map_or(0, |s| s.per_level_input_bytes as u128);
     let extra_128 = extra_private_bytes as u128;
+    let total_extra_128 = extra_128
+        .saturating_add(s_state_128)
+        .saturating_add(s_tile_128);
     let prefetch_mult = prefetch_buffers.max(1) as u128;
-    let level_bytes_128 = per_level_bytes.unwrap_or(0) as u128;
+    let level_bytes_128 = (per_level_bytes.unwrap_or(0) as u128).max(s_per_level_128);
     let min_budget_128: u128 = min_worker_budget_bytes
         .map(|v| (v as u128).max(1))
         .unwrap_or_else(|| {
@@ -3676,7 +3774,7 @@ pub fn plan_worker_pool_with_topology_env(
         });
 
     let footprint_per_worker = eff_base
-        .saturating_add(extra_128)
+        .saturating_add(total_extra_128)
         .saturating_add(min_budget_128)
         .max(1);
     let mem_max_workers: usize = if per_worker_base_bytes > 0 || explicit_max_mem_bytes.is_some() {
@@ -3687,6 +3785,8 @@ pub fn plan_worker_pool_with_topology_env(
 
     let effective_total = mem.total_bytes as u128;
     let is_low_ram = clamp_low_ram && effective_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
+    let is_ultra_low_ram =
+        clamp_low_ram && (mem.available_bytes as u128) <= ULTRA_LOW_RAM_AVAILABLE_CEILING as u128;
     let mut low_ram_clamped = false;
 
     let cpu_cap = match threads_per_worker {
@@ -3841,13 +3941,8 @@ pub fn plan_worker_pool_with_topology_env(
         0
     };
     let per_worker_budget_bytes = (eff_safe_pool / w_128)
-        .saturating_sub(base_deduct.saturating_add(extra_128))
+        .saturating_sub(base_deduct.saturating_add(total_extra_128))
         .max(1);
-    let per_worker_total_rss = eff_base
-        .saturating_add(extra_128)
-        .saturating_add(per_worker_budget_bytes);
-    let estimated_total_rss_bytes =
-        shared_128.saturating_add(w_128.saturating_mul(per_worker_total_rss));
 
     let vertical_chunk_levels = compute_vertical_chunk_levels(
         total_levels,
@@ -3855,8 +3950,33 @@ pub fn plan_worker_pool_with_topology_env(
         prefetch_buffers,
         per_worker_budget_bytes,
         is_low_ram,
+        is_ultra_low_ram,
+        clamp_low_ram,
+        s_state_128,
+        s_tile_128,
         storage_chunk_levels,
     );
+
+    let per_worker_total_rss = if has_streaming_sizing {
+        let chunk_lvls = vertical_chunk_levels.unwrap_or(1) as u128;
+        let chunk_unit = if s_per_level_128 > 0 {
+            s_per_level_128
+        } else {
+            level_bytes_128
+        };
+        let chunk_input = chunk_lvls
+            .saturating_mul(chunk_unit)
+            .saturating_mul(prefetch_mult);
+        eff_base
+            .saturating_add(total_extra_128)
+            .saturating_add(chunk_input)
+    } else {
+        eff_base
+            .saturating_add(extra_128)
+            .saturating_add(per_worker_budget_bytes)
+    };
+    let estimated_total_rss_bytes =
+        shared_128.saturating_add(w_128.saturating_mul(per_worker_total_rss));
 
     let mut env_recommendations = BTreeMap::new();
     env_recommendations.insert("FULLPOS_NUM_WORKERS".to_string(), num_workers.to_string());
