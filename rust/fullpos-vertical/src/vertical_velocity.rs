@@ -8,7 +8,7 @@
 //!   integrating `div + (db/dp) * ps * (u . grad ln ps)` top-down, with optional surface
 //!   pressure tendency `dlnps_dt` and `#67` [`ThermodynamicConstants`].
 
-use fullpos_core::constants::{RATM, RHYDR0, TOPPRES};
+use fullpos_core::constants::{RATM, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::column_cumsum::{
@@ -17,11 +17,10 @@ use crate::column_cumsum::{
 };
 use crate::column_integral::{BoundSpec, VerticalCoord, ZeroAllocFloat};
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
-use crate::fast_math::fast_ln_f64;
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    ensure_not_consumed, reset_vec_with, StreamingAccumulator, StreamingMemoryEstimate,
-    STREAM_TILE_COLS,
+    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, StreamingAccumulator,
+    StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 
 /// Physical output quantity for continuity [`vertical_velocity`].
@@ -54,23 +53,6 @@ impl Default for VerticalVelocityConfig {
             level_location: LevelLocation::Full,
             skipna: false,
         }
-    }
-}
-
-#[inline(always)]
-fn eval_gphpre_alpha_lnpr(
-    p_top: f64,
-    p_bot: f64,
-    is_top_layer: bool,
-    has_zero_top: bool,
-) -> (f64, f64) {
-    if is_top_layer && has_zero_top && p_top <= TOPPRES {
-        (fast_ln_f64(p_bot / TOPPRES), RHYDR0)
-    } else {
-        let dp = p_bot - p_top;
-        let lnpr = fast_ln_f64(p_bot / p_top);
-        let alph = 1.0 - (p_top / dp) * lnpr;
-        (lnpr, alph)
     }
 }
 
@@ -331,7 +313,7 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                                 let dp_k = p_bot - p_top;
                                 let rdp = 1.0 / dp_k;
                                 let (lnpr, alph) =
-                                    eval_gphpre_alpha_lnpr(p_top, p_bot, k == 0, has_zero_top);
+                                    eval_gphpre_layer_fast(p_top, p_bot, k == 0, has_zero_top);
                                 let p_full = 0.5 * (p_top + p_bot);
                                 let db_k = hyb.db[k];
                                 let rtgr = rdp * (db_k + vc[k] * lnpr * rdp);
@@ -1021,7 +1003,7 @@ impl StreamingVerticalVelocityState {
                             let rdp = 1.0 / dp_k;
                             let val = match self.config.output {
                                 VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
-                                    let (lnpr, alph) = eval_gphpre_alpha_lnpr(
+                                    let (lnpr, alph) = eval_gphpre_layer_fast(
                                         p_top,
                                         p_bot,
                                         k_glob == 0,

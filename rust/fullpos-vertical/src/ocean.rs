@@ -26,7 +26,7 @@
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::hydrostatic::should_parallelize;
+use crate::pp_chain::should_parallelize;
 use crate::targets::VERTICAL_TILE_COLS;
 
 /// Seawater equation of state for [`ocean_potential_density`] / [`ocean_potential_density_typed`].
@@ -96,7 +96,7 @@ pub enum SurfaceLayout<'a, T> {
 }
 
 impl<'a, T: FullposFloat> SurfaceLayout<'a, T> {
-    fn validate(&self, n_outer: usize, n_inner: usize, name: &str) -> Result<()> {
+    pub(crate) fn validate(&self, n_outer: usize, n_inner: usize, name: &str) -> Result<()> {
         let expected = match self {
             Self::Spatial1D(_) => n_inner,
             Self::Full2D(_) => n_outer * n_inner,
@@ -114,7 +114,7 @@ impl<'a, T: FullposFloat> SurfaceLayout<'a, T> {
     }
 
     #[inline]
-    fn get_f64(&self, outer: usize, col: usize, n_inner: usize) -> f64 {
+    pub(crate) fn get_f64(&self, outer: usize, col: usize, n_inner: usize) -> f64 {
         match self {
             Self::Spatial1D(s) => s[col].to_f64(),
             Self::Full2D(s) => s[outer * n_inner + col].to_f64(),
@@ -123,7 +123,13 @@ impl<'a, T: FullposFloat> SurfaceLayout<'a, T> {
 }
 
 impl<'a, T: FullposFloat> StridedLayout<'a, T> {
-    fn validate(&self, n_outer: usize, nlev: usize, n_inner: usize, name: &str) -> Result<()> {
+    pub(crate) fn validate(
+        &self,
+        n_outer: usize,
+        nlev: usize,
+        n_inner: usize,
+        name: &str,
+    ) -> Result<()> {
         let expected = match self {
             Self::Uniform1D(_) => nlev,
             Self::Spatial2D(_) => nlev * n_inner,
@@ -142,9 +148,9 @@ impl<'a, T: FullposFloat> StridedLayout<'a, T> {
     }
 
     /// Gather a tile of `tile_len` columns starting at `col_start` into column-major
-    /// per-column buffers `dst[local_j * nlev + k]`.
+    /// per-column buffers `dst[local_j * nlev + k]`, leaving `Uniform1D` untouched.
     #[inline]
-    fn gather_tile(
+    pub(crate) fn gather_tile(
         &self,
         outer: usize,
         col_start: usize,
@@ -186,6 +192,46 @@ impl<'a, T: FullposFloat> StridedLayout<'a, T> {
                     }
                 }
             }
+        }
+    }
+
+    /// Gather a tile of `tile_len` columns into `dst[local_j * nlev + k]`, broadcasting `Uniform1D`.
+    #[inline]
+    pub(crate) fn gather_tile_broadcast(
+        &self,
+        outer: usize,
+        col_start: usize,
+        tile_len: usize,
+        nlev: usize,
+        n_inner: usize,
+        dst: &mut [f64],
+    ) {
+        if let Self::Uniform1D(s) = *self {
+            for local_j in 0..tile_len {
+                let row = &mut dst[local_j * nlev..(local_j + 1) * nlev];
+                for k in 0..nlev {
+                    row[k] = s[k].to_f64();
+                }
+            }
+        } else {
+            self.gather_tile(outer, col_start, tile_len, nlev, n_inner, dst);
+        }
+    }
+
+    /// Read a single scalar from `(n_outer, nlev, n_inner)` at `(outer, k, col)`.
+    #[inline]
+    pub(crate) fn get_at(
+        &self,
+        outer: usize,
+        k: usize,
+        col: usize,
+        nlev: usize,
+        n_inner: usize,
+    ) -> f64 {
+        match *self {
+            Self::Uniform1D(s) => s[k].to_f64(),
+            Self::Spatial2D(s) => s[k * n_inner + col].to_f64(),
+            Self::Full3D(s) => s[(outer * nlev + k) * n_inner + col].to_f64(),
         }
     }
 }
@@ -573,8 +619,8 @@ pub fn ocean_potential_density(
 // ============================================================================
 
 /// Non-centered three-point shape-preserving endpoint derivative (Fritsch-Carlson / Moler).
-#[inline]
-fn pchip_edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
+#[inline(always)]
+pub(crate) fn pchip_edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
     if m0 == 0.0 {
         return 0.0;
     }
@@ -585,6 +631,18 @@ fn pchip_edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
         d = 3.0 * m0;
     }
     d
+}
+
+/// Interior weighted harmonic-mean slope for Fritsch–Carlson monotone PCHIP.
+#[inline(always)]
+pub(crate) fn pchip_interior_slope(h_prev: f64, h_curr: f64, m_prev: f64, m_curr: f64) -> f64 {
+    if m_prev == 0.0 || m_curr == 0.0 || (m_prev > 0.0) != (m_curr > 0.0) {
+        0.0
+    } else {
+        let w1 = 2.0 * h_curr + h_prev;
+        let w2 = h_curr + 2.0 * h_prev;
+        (w1 + w2) / (w1 / m_prev + w2 / m_curr)
+    }
 }
 
 /// Compute Fritsch–Carlson (1980) / Fritsch–Butland (1984) monotone PCHIP derivatives
@@ -617,13 +675,7 @@ fn compute_pchip_derivatives(x: &[f64], y: &[f64], d: &mut [f64]) {
     for i in 1..(n - 1) {
         let h_curr = x[i + 1] - x[i];
         let m_curr = (y[i + 1] - y[i]) / h_curr;
-        if m_prev == 0.0 || m_curr == 0.0 || (m_prev > 0.0) != (m_curr > 0.0) {
-            d[i] = 0.0;
-        } else {
-            let w1 = 2.0 * h_curr + h_prev;
-            let w2 = h_curr + 2.0 * h_prev;
-            d[i] = (w1 + w2) / (w1 / m_prev + w2 / m_curr);
-        }
+        d[i] = pchip_interior_slope(h_prev, h_curr, m_prev, m_curr);
         h_prev = h_curr;
         m_prev = m_curr;
     }
@@ -636,8 +688,8 @@ fn compute_pchip_derivatives(x: &[f64], y: &[f64], d: &mut [f64]) {
 }
 
 /// Evaluate cubic Hermite polynomial on `[x0, x1]` at `xq`.
-#[inline]
-fn eval_hermite(x0: f64, x1: f64, y0: f64, y1: f64, d0: f64, d1: f64, xq: f64) -> f64 {
+#[inline(always)]
+pub(crate) fn eval_hermite(x0: f64, x1: f64, y0: f64, y1: f64, d0: f64, d1: f64, xq: f64) -> f64 {
     let h = x1 - x0;
     let t = (xq - x0) / h;
     let u = 1.0 - t;

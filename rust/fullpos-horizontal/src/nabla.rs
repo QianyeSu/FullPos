@@ -40,7 +40,7 @@
 //! - Native `f32` and `f64` execution with Rayon parallelism across fields and spatial tiles.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{
     fij_corner_to_z_lon, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
@@ -49,9 +49,17 @@ use rayon::prelude::*;
 
 use crate::conservative::MIR_351_TOL_RAD;
 use crate::fe::{FeConnectivity, FeMesh};
-use crate::plan::{should_parallelize, Fingerprint};
+use crate::grid_bounds::{
+    infer_gaussian_lat_bounds_desc, infer_regular_lat_bounds_desc, infer_regular_lon_bounds_asc,
+    normalize_explicit_lat_bounds_desc, normalize_explicit_lon_bounds_asc,
+};
+use crate::plan::{
+    mix64, should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache,
+    Fingerprint,
+};
 use crate::spatial::{
-    chord2_to_arc_rad, dist2_xyz, latlon_to_unit_xyz, KdScratch, SphereKdTree, EARTH_RADIUS_M,
+    chord2_to_arc_rad, cross3, dist2_xyz, dot3, latlon_to_unit_xyz, normalize3, sph_tri_area, sub3,
+    KdScratch, SphereKdTree, EARTH_RADIUS_M,
 };
 
 const PI: f64 = core::f64::consts::PI;
@@ -198,12 +206,75 @@ fn run_rings_2<T: FullposFloat>(
 }
 
 #[inline]
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
+fn run_1in_2out_with_masked<T: FullposFloat>(
+    f: &[T],
+    all_valid: bool,
+    npoints: usize,
+    out_x: &mut [T],
+    out_y: &mut [T],
+    finite_fn: impl FnOnce(&[T], &mut [T], &mut [T]),
+    masked_fn: impl FnOnce(&[f64], &mut [f64], &mut [f64]),
+) {
+    if all_valid {
+        finite_fn(f, out_x, out_y);
+    } else {
+        let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+        let mut gx64 = vec![0.0_f64; npoints];
+        let mut gy64 = vec![0.0_f64; npoints];
+        masked_fn(&f64_in, &mut gx64, &mut gy64);
+        for ((ox, oy), (&gx, &gy)) in out_x
+            .iter_mut()
+            .zip(out_y.iter_mut())
+            .zip(gx64.iter().zip(gy64.iter()))
+        {
+            *ox = T::from_f64(gx);
+            *oy = T::from_f64(gy);
+        }
+    }
+}
+
+#[inline]
+fn run_2in_1out_with_masked<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    all_valid: bool,
+    npoints: usize,
+    out: &mut [T],
+    finite_fn: impl FnOnce(&[T], &[T], &mut [T]),
+    masked_fn: impl FnOnce(&[f64], &[f64], &mut [f64]),
+) {
+    if all_valid {
+        finite_fn(u, v, out);
+    } else {
+        let u64: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
+        let v64: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
+        let mut out64 = vec![0.0_f64; npoints];
+        masked_fn(&u64, &v64, &mut out64);
+        for (o, &val) in out.iter_mut().zip(out64.iter()) {
+            *o = T::from_f64(val);
+        }
+    }
+}
+
+#[inline]
+fn run_1in_1out_with_masked<T: FullposFloat>(
+    f: &[T],
+    all_valid: bool,
+    npoints: usize,
+    out: &mut [T],
+    finite_fn: impl FnOnce(&[T], &mut [T]),
+    masked_fn: impl FnOnce(&[f64], &mut [f64]),
+) {
+    if all_valid {
+        finite_fn(f, out);
+    } else {
+        let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
+        let mut out64 = vec![0.0_f64; npoints];
+        masked_fn(&f64_in, &mut out64);
+        for (o, &val) in out.iter_mut().zip(out64.iter()) {
+            *o = T::from_f64(val);
+        }
+    }
 }
 
 #[inline]
@@ -219,11 +290,6 @@ fn mix_u64(h1: &mut u64, h2: &mut u64, v: u64) {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
 fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -231,36 +297,6 @@ fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 #[inline]
 fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
-
-#[inline]
-fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
-    let n = norm3(a);
-    if n > 1.0e-15 && n.is_finite() {
-        let inv = 1.0 / n;
-        Some([a[0] * inv, a[1] * inv, a[2] * inv])
-    } else {
-        None
-    }
 }
 
 /// Orthonormal local geographic basis `(e_lon, e_lat, r_hat)` at `(lat_rad, lon_rad)`.
@@ -272,14 +308,6 @@ fn geo_basis(lat_rad: f64, lon_rad: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let e_lat = [-slat * clon, -slat * slon, clat];
     let r_hat = [clat * clon, clat * slon, slat];
     (e_lon, e_lat, r_hat)
-}
-
-/// Exact Van Oosterom–Strackee spherical triangle solid angle [sr] for unit-sphere vertices.
-#[inline]
-fn sph_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    let num = dot3(a, cross3(b, c)).abs();
-    let den = 1.0 + dot3(a, b) + dot3(b, c) + dot3(c, a);
-    2.0 * num.atan2(den.max(1.0e-30))
 }
 
 /// Exact great-circle arc length [rad] between two unit-sphere points.
@@ -863,112 +891,6 @@ fn check_monotonic_lons(lons: &[f64]) -> Result<bool> {
         }
     }
     Ok(desc)
-}
-
-fn infer_gaussian_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
-    let n = desc_lats.len();
-    let mut edges = Vec::with_capacity(n + 1);
-    edges.push(HALF_PI);
-    for i in 0..(n - 1) {
-        edges.push(0.5 * (desc_lats[i] + desc_lats[i + 1]));
-    }
-    edges.push(-HALF_PI);
-    edges
-}
-
-fn infer_regular_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
-    let n = desc_lats.len();
-    let mut edges = Vec::with_capacity(n + 1);
-    let top_half = 0.5 * (desc_lats[0] - desc_lats[1]);
-    let bot_half = 0.5 * (desc_lats[n - 2] - desc_lats[n - 1]);
-    edges.push((desc_lats[0] + top_half).min(HALF_PI));
-    for i in 0..(n - 1) {
-        edges.push(0.5 * (desc_lats[i] + desc_lats[i + 1]));
-    }
-    edges.push((desc_lats[n - 1] - bot_half).max(-HALF_PI));
-    edges
-}
-
-fn infer_regular_lon_bounds_asc(asc_lons: &[f64]) -> Result<Vec<f64>> {
-    let n = asc_lons.len();
-    let mut edges = Vec::with_capacity(n + 1);
-    let left_half = 0.5 * (asc_lons[1] - asc_lons[0]);
-    let right_half = 0.5 * (asc_lons[n - 1] - asc_lons[n - 2]);
-    edges.push(asc_lons[0] - left_half);
-    for i in 0..(n - 1) {
-        edges.push(0.5 * (asc_lons[i] + asc_lons[i + 1]));
-    }
-    edges.push(asc_lons[n - 1] + right_half);
-    let span = edges[n] - edges[0];
-    if span > TWO_PI + MIR_351_TOL_RAD {
-        return Err(FullposError::InvalidGrid(format!(
-            "longitude span {:.6} deg exceeds 360 deg",
-            span.to_degrees()
-        )));
-    }
-    Ok(edges)
-}
-
-fn normalize_explicit_lat_bounds_desc(
-    bounds: &[f64],
-    nlat: usize,
-    lat_asc: bool,
-) -> Result<Vec<f64>> {
-    if bounds.len() != nlat + 1 {
-        return Err(FullposError::dim_mismatch(
-            format!("{} latitude bounds", nlat + 1),
-            format!("{} latitude bounds", bounds.len()),
-        ));
-    }
-    if bounds.iter().any(|v| !v.is_finite()) {
-        return Err(FullposError::InvalidGrid(
-            "latitude bounds must be finite".to_string(),
-        ));
-    }
-    let desc: Vec<f64> = if lat_asc {
-        bounds.iter().rev().copied().collect()
-    } else {
-        bounds.to_vec()
-    };
-    for w in desc.windows(2) {
-        if w[0] <= w[1] {
-            return Err(FullposError::InvalidGrid(
-                "latitude bounds must be strictly monotonic".to_string(),
-            ));
-        }
-    }
-    Ok(desc)
-}
-
-fn normalize_explicit_lon_bounds_asc(
-    bounds: &[f64],
-    nlon: usize,
-    lon_desc: bool,
-) -> Result<Vec<f64>> {
-    if bounds.len() != nlon + 1 {
-        return Err(FullposError::dim_mismatch(
-            format!("{} longitude bounds", nlon + 1),
-            format!("{} longitude bounds", bounds.len()),
-        ));
-    }
-    if bounds.iter().any(|v| !v.is_finite()) {
-        return Err(FullposError::InvalidGrid(
-            "longitude bounds must be finite".to_string(),
-        ));
-    }
-    let asc: Vec<f64> = if lon_desc {
-        bounds.iter().rev().copied().collect()
-    } else {
-        bounds.to_vec()
-    };
-    for w in asc.windows(2) {
-        if w[1] <= w[0] {
-            return Err(FullposError::InvalidGrid(
-                "longitude bounds must be strictly monotonic".to_string(),
-            ));
-        }
-    }
-    Ok(asc)
 }
 
 // ---------------------------------------------------------------------------
@@ -1595,8 +1517,8 @@ impl RegularPlan {
             }
         };
         let lon_edges_asc = match lon_bounds_rad {
-            Some(b) => normalize_explicit_lon_bounds_asc(b, nlon, lon_desc)?,
-            None => infer_regular_lon_bounds_asc(&lons_asc)?,
+            Some(b) => normalize_explicit_lon_bounds_asc(b, nlon, lon_desc, false)?,
+            None => infer_regular_lon_bounds_asc(&lons_asc, true)?,
         };
 
         let total_dlon = lon_edges_asc[nlon] - lon_edges_asc[0];
@@ -2176,22 +2098,15 @@ impl RegularPlan {
         out_x: &mut [T],
         out_y: &mut [T],
     ) {
-        if all_valid {
-            self.apply_gradient_finite(f, inv_r, out_x, out_y);
-        } else {
-            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-            let mut gx64 = vec![0.0_f64; self.npoints];
-            let mut gy64 = vec![0.0_f64; self.npoints];
-            self.apply_gradient_masked_f64(&f64_in, mask, inv_r, &mut gx64, &mut gy64);
-            for ((ox, oy), (&gx, &gy)) in out_x
-                .iter_mut()
-                .zip(out_y.iter_mut())
-                .zip(gx64.iter().zip(gy64.iter()))
-            {
-                *ox = T::from_f64(gx);
-                *oy = T::from_f64(gy);
-            }
-        }
+        run_1in_2out_with_masked(
+            f,
+            all_valid,
+            self.npoints,
+            out_x,
+            out_y,
+            |fi, ox, oy| self.apply_gradient_finite(fi, inv_r, ox, oy),
+            |f64_in, gx, gy| self.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy),
+        );
     }
 
     fn apply_gradient_finite<T: FullposFloat>(
@@ -2610,17 +2525,17 @@ impl RegularPlan {
         curl_mode: bool,
         out: &mut [T],
     ) {
-        if all_valid {
-            self.apply_div_or_curl_finite(u, v, inv_r, curl_mode, out);
-        } else {
-            let u64: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-            let v64: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
-            let mut out64 = vec![0.0_f64; self.npoints];
-            self.apply_div_or_curl_masked_f64(&u64, &v64, mask, inv_r, curl_mode, &mut out64);
-            for (o, &val) in out.iter_mut().zip(out64.iter()) {
-                *o = T::from_f64(val);
-            }
-        }
+        run_2in_1out_with_masked(
+            u,
+            v,
+            all_valid,
+            self.npoints,
+            out,
+            |ui, vi, o| self.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o),
+            |u64, v64, o64| {
+                self.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+            },
+        );
     }
 
     fn apply_div_or_curl_finite<T: FullposFloat>(
@@ -2982,16 +2897,14 @@ impl RegularPlan {
         inv_r2: f64,
         out: &mut [T],
     ) {
-        if all_valid {
-            self.apply_laplacian_finite(f, inv_r2, out);
-        } else {
-            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-            let mut out64 = vec![0.0_f64; self.npoints];
-            self.apply_laplacian_masked_f64(&f64_in, mask, inv_r2, &mut out64);
-            for (o, &val) in out.iter_mut().zip(out64.iter()) {
-                *o = T::from_f64(val);
-            }
-        }
+        run_1in_1out_with_masked(
+            f,
+            all_valid,
+            self.npoints,
+            out,
+            |fi, o| self.apply_laplacian_finite(fi, inv_r2, o),
+            |f64_in, o64| self.apply_laplacian_masked_f64(f64_in, mask, inv_r2, o64),
+        );
     }
 
     fn apply_laplacian_finite<T: FullposFloat>(&self, f: &[T], inv_r2: f64, out: &mut [T]) {
@@ -3942,22 +3855,15 @@ impl ReducedRingsPlan {
         out_x: &mut [T],
         out_y: &mut [T],
     ) {
-        if all_valid {
-            self.apply_gradient_finite(f, inv_r, out_x, out_y);
-        } else {
-            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-            let mut gx64 = vec![0.0_f64; self.npoints];
-            let mut gy64 = vec![0.0_f64; self.npoints];
-            self.apply_gradient_masked_f64(&f64_in, mask, inv_r, &mut gx64, &mut gy64);
-            for ((ox, oy), (&gx, &gy)) in out_x
-                .iter_mut()
-                .zip(out_y.iter_mut())
-                .zip(gx64.iter().zip(gy64.iter()))
-            {
-                *ox = T::from_f64(gx);
-                *oy = T::from_f64(gy);
-            }
-        }
+        run_1in_2out_with_masked(
+            f,
+            all_valid,
+            self.npoints,
+            out_x,
+            out_y,
+            |fi, ox, oy| self.apply_gradient_finite(fi, inv_r, ox, oy),
+            |f64_in, gx, gy| self.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy),
+        );
     }
 
     fn apply_gradient_finite<T: FullposFloat>(
@@ -4129,17 +4035,17 @@ impl ReducedRingsPlan {
         curl_mode: bool,
         out: &mut [T],
     ) {
-        if all_valid {
-            self.apply_div_or_curl_finite(u, v, inv_r, curl_mode, out);
-        } else {
-            let u64: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-            let v64: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
-            let mut out64 = vec![0.0_f64; self.npoints];
-            self.apply_div_or_curl_masked_f64(&u64, &v64, mask, inv_r, curl_mode, &mut out64);
-            for (o, &val) in out.iter_mut().zip(out64.iter()) {
-                *o = T::from_f64(val);
-            }
-        }
+        run_2in_1out_with_masked(
+            u,
+            v,
+            all_valid,
+            self.npoints,
+            out,
+            |ui, vi, o| self.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o),
+            |u64, v64, o64| {
+                self.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+            },
+        );
     }
 
     fn apply_div_or_curl_finite<T: FullposFloat>(
@@ -4312,16 +4218,14 @@ impl ReducedRingsPlan {
         inv_r2: f64,
         out: &mut [T],
     ) {
-        if all_valid {
-            self.apply_laplacian_finite(f, inv_r2, out);
-        } else {
-            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-            let mut out64 = vec![0.0_f64; self.npoints];
-            self.apply_laplacian_masked_f64(&f64_in, mask, inv_r2, &mut out64);
-            for (o, &val) in out.iter_mut().zip(out64.iter()) {
-                *o = T::from_f64(val);
-            }
-        }
+        run_1in_1out_with_masked(
+            f,
+            all_valid,
+            self.npoints,
+            out,
+            |fi, o| self.apply_laplacian_finite(fi, inv_r2, o),
+            |f64_in, o64| self.apply_laplacian_masked_f64(f64_in, mask, inv_r2, o64),
+        );
     }
 
     fn apply_laplacian_finite<T: FullposFloat>(&self, f: &[T], inv_r2: f64, out: &mut [T]) {
@@ -5403,22 +5307,15 @@ impl MeshCsrPlan {
         out_x: &mut [T],
         out_y: &mut [T],
     ) {
-        if all_valid {
-            self.apply_gradient_finite(f, inv_r, out_x, out_y);
-        } else {
-            let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-            let mut gx64 = vec![0.0_f64; self.npoints];
-            let mut gy64 = vec![0.0_f64; self.npoints];
-            self.apply_gradient_masked_f64(&f64_in, mask, inv_r, &mut gx64, &mut gy64);
-            for ((ox, oy), (&gx, &gy)) in out_x
-                .iter_mut()
-                .zip(out_y.iter_mut())
-                .zip(gx64.iter().zip(gy64.iter()))
-            {
-                *ox = T::from_f64(gx);
-                *oy = T::from_f64(gy);
-            }
-        }
+        run_1in_2out_with_masked(
+            f,
+            all_valid,
+            self.npoints,
+            out_x,
+            out_y,
+            |fi, ox, oy| self.apply_gradient_finite(fi, inv_r, ox, oy),
+            |f64_in, gx, gy| self.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy),
+        );
     }
 
     fn apply_gradient_finite<T: FullposFloat>(
@@ -5540,17 +5437,17 @@ impl MeshCsrPlan {
         curl_mode: bool,
         out: &mut [T],
     ) {
-        if all_valid {
-            self.apply_div_or_curl_finite(u, v, inv_r, curl_mode, out);
-        } else {
-            let u64: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-            let v64: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
-            let mut out64 = vec![0.0_f64; self.npoints];
-            self.apply_div_or_curl_masked_f64(&u64, &v64, mask, inv_r, curl_mode, &mut out64);
-            for (o, &val) in out.iter_mut().zip(out64.iter()) {
-                *o = T::from_f64(val);
-            }
-        }
+        run_2in_1out_with_masked(
+            u,
+            v,
+            all_valid,
+            self.npoints,
+            out,
+            |ui, vi, o| self.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o),
+            |u64, v64, o64| {
+                self.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+            },
+        );
     }
 
     fn apply_div_or_curl_finite<T: FullposFloat>(
@@ -5694,23 +5591,27 @@ impl MeshCsrPlan {
         out: &mut [T],
     ) {
         if let Some(ref lap_csr) = self.lap {
-            if all_valid {
-                self.apply_laplacian_csr_finite(lap_csr, f, inv_r2, out);
-            } else {
-                let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-                let mut out64 = vec![0.0_f64; self.npoints];
-                self.apply_laplacian_csr_masked_f64(lap_csr, &f64_in, mask, inv_r2, &mut out64);
-                for (o, &v) in out.iter_mut().zip(out64.iter()) {
-                    *o = T::from_f64(v);
-                }
-            }
+            run_1in_1out_with_masked(
+                f,
+                all_valid,
+                self.npoints,
+                out,
+                |fi, o| self.apply_laplacian_csr_finite(lap_csr, fi, inv_r2, o),
+                |f64_in, o64| {
+                    self.apply_laplacian_csr_masked_f64(lap_csr, f64_in, mask, inv_r2, o64)
+                },
+            );
         } else {
-            let f64_buf: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-            let mut lap_f64 = vec![0.0_f64; self.npoints];
-            self.apply_laplacian_two_pass_f64(&f64_buf, mask, all_valid, inv_r2, &mut lap_f64);
-            for (o, &v) in out.iter_mut().zip(lap_f64.iter()) {
-                *o = T::from_f64(v);
-            }
+            run_1in_1out_with_masked(
+                f,
+                false,
+                self.npoints,
+                out,
+                |_, _| unreachable!(),
+                |f64_in, o64| {
+                    self.apply_laplacian_two_pass_f64(f64_in, mask, all_valid, inv_r2, o64)
+                },
+            );
         }
     }
 
@@ -5848,42 +5749,6 @@ fn point_valid_vec<T: FullposFloat>(u: &[T], v: &[T], mask: Option<&[bool]>, idx
         }
     }
     u[idx].is_finite() && v[idx].is_finite()
-}
-
-fn validate_mask_slice(
-    src_mask: Option<&[bool]>,
-    nfields: usize,
-    npoints: usize,
-) -> Result<(Option<&[bool]>, bool)> {
-    let Some(m) = src_mask else {
-        return Ok((None, false));
-    };
-    if m.len() == npoints {
-        Ok((Some(m), false))
-    } else if m.len() == nfields.saturating_mul(npoints) {
-        Ok((Some(m), true))
-    } else {
-        Err(FullposError::dim_mismatch(
-            format!("src_mask length {npoints} or {}", nfields * npoints),
-            format!("{} mask entries", m.len()),
-        ))
-    }
-}
-
-#[inline]
-fn field_mask_slice(
-    mask: Option<&[bool]>,
-    per_field: bool,
-    field_idx: usize,
-    npoints: usize,
-) -> Option<&[bool]> {
-    let m = mask?;
-    if per_field {
-        let s = field_idx * npoints;
-        Some(&m[s..s + npoints])
-    } else {
-        Some(m)
-    }
 }
 
 #[inline]
@@ -6045,16 +5910,8 @@ impl NablaPlan {
     ) -> Result<(Vec<T>, Vec<T>)> {
         options.validate()?;
         let np = self.npoints;
-        let total = nfields
-            .checked_mul(np)
-            .ok_or_else(|| FullposError::InvalidArgument("nabla batch size overflow".into()))?;
-        if values.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("{total} elements ({nfields} x {np})"),
-                format!("{} elements", values.len()),
-            ));
-        }
-        let (mask_opt, per_field) = validate_mask_slice(src_mask, nfields, np)?;
+        let (total, per_field) =
+            validate_batch_and_mask("nabla", values.len(), np, np, nfields, src_mask, true)?;
         if nfields == 0 || np == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -6072,7 +5929,7 @@ impl NablaPlan {
         let run_field = |f_idx: usize, ox: &mut [T], oy: &mut [T]| {
             let s = f_idx * np;
             let f_slice = &values[s..s + np];
-            let fm = field_mask_slice(mask_opt, per_field, f_idx, np);
+            let fm = slice_mask_for_field(src_mask, per_field, f_idx, np);
             let all_valid = fm.is_none() && f_slice.iter().all(|v| v.is_finite());
             match &self.kind {
                 NablaPlanKind::Regular(p) => {
@@ -6158,16 +6015,17 @@ impl NablaPlan {
     ) -> Result<Vec<T>> {
         options.validate()?;
         let np = self.npoints;
-        let total = nfields
-            .checked_mul(np)
-            .ok_or_else(|| FullposError::InvalidArgument("nabla batch size overflow".into()))?;
-        if u.len() != total || v.len() != total {
+        if u.len() != v.len() {
+            let total = nfields
+                .checked_mul(np)
+                .ok_or_else(|| FullposError::InvalidArgument("nabla batch size overflow".into()))?;
             return Err(FullposError::dim_mismatch(
                 format!("{total} elements ({nfields} x {np})"),
                 format!("u={}, v={}", u.len(), v.len()),
             ));
         }
-        let (mask_opt, per_field) = validate_mask_slice(src_mask, nfields, np)?;
+        let (total, per_field) =
+            validate_batch_and_mask("nabla", u.len(), np, np, nfields, src_mask, true)?;
         if nfields == 0 || np == 0 {
             return Ok(Vec::new());
         }
@@ -6184,7 +6042,7 @@ impl NablaPlan {
             let s = f_idx * np;
             let us = &u[s..s + np];
             let vs = &v[s..s + np];
-            let fm = field_mask_slice(mask_opt, per_field, f_idx, np);
+            let fm = slice_mask_for_field(src_mask, per_field, f_idx, np);
             let all_valid = fm.is_none()
                 && us.iter().all(|x| x.is_finite())
                 && vs.iter().all(|x| x.is_finite());
@@ -6233,16 +6091,8 @@ impl NablaPlan {
     ) -> Result<Vec<T>> {
         options.validate()?;
         let np = self.npoints;
-        let total = nfields
-            .checked_mul(np)
-            .ok_or_else(|| FullposError::InvalidArgument("nabla batch size overflow".into()))?;
-        if values.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("{total} elements ({nfields} x {np})"),
-                format!("{} elements", values.len()),
-            ));
-        }
-        let (mask_opt, per_field) = validate_mask_slice(src_mask, nfields, np)?;
+        let (total, per_field) =
+            validate_batch_and_mask("nabla", values.len(), np, np, nfields, src_mask, true)?;
         if nfields == 0 || np == 0 {
             return Ok(Vec::new());
         }
@@ -6258,7 +6108,7 @@ impl NablaPlan {
         let run_field = |f_idx: usize, dst: &mut [T]| {
             let s = f_idx * np;
             let fs = &values[s..s + np];
-            let fm = field_mask_slice(mask_opt, per_field, f_idx, np);
+            let fm = slice_mask_for_field(src_mask, per_field, f_idx, np);
             let all_valid = fm.is_none() && fs.iter().all(|v| v.is_finite());
             match &self.kind {
                 NablaPlanKind::Regular(p) => {
@@ -6288,16 +6138,14 @@ impl NablaPlan {
 // Bounded LRU Plan Cache & Module Convenience Entrypoints
 // ---------------------------------------------------------------------------
 
-struct NablaCacheEntry {
+struct NablaCacheKey {
     fp: Fingerprint,
     grid: NablaGrid,
-    plan: Arc<NablaPlan>,
 }
 
 /// Bounded LRU cache of unit-sphere [`NablaPlan`] instances.
 pub struct NablaPlanCache {
-    capacity: usize,
-    entries: Mutex<Vec<NablaCacheEntry>>,
+    cache: BoundedLruCache<NablaCacheKey, NablaPlan>,
 }
 
 impl NablaPlanCache {
@@ -6309,62 +6157,29 @@ impl NablaPlanCache {
     /// Create a [`NablaPlanCache`] retaining at most `capacity` plans.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
-            entries: Mutex::new(Vec::new()),
+            cache: BoundedLruCache::new(capacity),
         }
     }
 
     /// Retrieve a cached [`NablaPlan`] for `grid` or build and insert it cleanly.
     pub fn get_or_build(&self, grid: &NablaGrid) -> Result<Arc<NablaPlan>> {
         let fp = grid.fingerprint();
-        {
-            let mut guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if let Some(pos) = guard
-                .iter()
-                .position(|e| e.fp == fp && e.grid.exact_eq(grid))
-            {
-                let entry = guard.remove(pos);
-                let plan = Arc::clone(&entry.plan);
-                guard.push(entry);
-                return Ok(plan);
-            }
+        if let Some(hit) = self.cache.get_by(|k| k.fp == fp && k.grid.exact_eq(grid)) {
+            return Ok(hit);
         }
         let plan = Arc::new(NablaPlan::build(grid)?);
-        {
-            let mut guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if let Some(pos) = guard
-                .iter()
-                .position(|e| e.fp == fp && e.grid.exact_eq(grid))
-            {
-                let entry = guard.remove(pos);
-                let existing = Arc::clone(&entry.plan);
-                guard.push(entry);
-                return Ok(existing);
-            }
-            if guard.len() >= self.capacity {
-                guard.remove(0);
-            }
-            guard.push(NablaCacheEntry {
-                fp,
-                grid: grid.clone(),
-                plan: Arc::clone(&plan),
-            });
-        }
-        Ok(plan)
+        let key = NablaCacheKey {
+            fp,
+            grid: grid.clone(),
+        };
+        Ok(self
+            .cache
+            .insert_or_get(key, plan, |a, b| a.fp == b.fp && a.grid.exact_eq(&b.grid)))
     }
 
     /// Number of currently cached plans.
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .len()
+        self.cache.len()
     }
 
     /// Return `true` when no plans are cached.
@@ -6374,10 +6189,7 @@ impl NablaPlanCache {
 
     /// Clear all cached plans.
     pub fn clear(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clear();
+        self.cache.clear();
     }
 }
 

@@ -27,7 +27,7 @@ use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
-use crate::fast_math::{fast_exp_f64, fast_ln_f64};
+use crate::fast_math::{fast_exp_f64, fast_ln_f64, saturation_vapor_pressure_scaled};
 use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, validate_hybrid_ab,
     HybridTopPrefix, LN_TOP_FLOOR,
@@ -42,25 +42,7 @@ use crate::targets::{is_identity_hybrid_grid, VERTICAL_TILE_COLS};
 /// `0.0` ULP loss, and uses inlineable `<= 1 ULP` [`fast_exp_f64`].
 #[inline(always)]
 pub(crate) fn foeewm_cy49r1_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
-    let r2es = tc.r2es();
-    let t_ref = tc.t_ref();
-    let rtice = t_ref - 23.0;
-    const R3LES: f64 = 17.502;
-    const R4LES: f64 = 32.19;
-    const R3IES: f64 = 22.587;
-    const R4IES: f64 = -0.7;
-    let t_safe = t.max(R4LES + 1.0);
-    let x = (t_safe.clamp(rtice, t_ref) - rtice) * (1.0 / 23.0);
-    let alpha = (x * x).min(1.0);
-    if alpha >= 1.0 {
-        r2es * fast_exp_f64(R3LES * (t_safe - t_ref) / (t_safe - R4LES))
-    } else if alpha <= 0.0 {
-        r2es * fast_exp_f64(R3IES * (t_safe - t_ref) / (t_safe - R4IES))
-    } else {
-        let ew = fast_exp_f64(R3LES * (t_safe - t_ref) / (t_safe - R4LES));
-        let ei = fast_exp_f64(R3IES * (t_safe - t_ref) / (t_safe - R4IES));
-        r2es * (alpha * ew + (1.0 - alpha) * ei)
-    }
+    saturation_vapor_pressure_scaled(t, tc.t_ref(), tc.r2es(), false)
 }
 
 #[inline]
@@ -727,14 +709,21 @@ const PPSTA_ZDTDZ: [f64; 9] = [
     RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9,
 ];
 
-#[inline]
-fn ppsta_eval_table_with_tc<C: ThermoConstSource>(
-    p: f64,
-    lnp: f64,
-    zp: &[f64; 9],
-    tc: C,
-) -> (f64, f64) {
-    let ipr = if p >= zp[1] {
+const PPSTA_LN_ZP: [f64; 9] = [
+    11.512_925_464_970_229,   // ln(VP00 = 100000.0)
+    10.027_122_748_317_705,   // ln(RPTROP = 22632.06)
+    8.607_927_539_893_05,     // ln(RPSTRA = 5474.889)
+    6.766_213_292_186_241,    // ln(RPSTR2 = 868.0187)
+    4.708_685_519_051_14,     // ln(RPSTPO = 110.9063)
+    4.203_779_752_540_619,    // ln(RPMESO = 66.93887)
+    1.375_339_475_241_484_6,  // ln(RPMES2 = 3.956420)
+    -0.985_104_995_822_056_3, // ln(RPMEPO = 0.3734)
+    -2.302_585_092_994_045_5, // ln(RPABOV = 0.1)
+];
+
+#[inline(always)]
+fn ppsta_layer_index(p: f64, zp: &[f64; 9]) -> usize {
+    if p >= zp[1] {
         0
     } else if p >= zp[2] {
         1
@@ -752,7 +741,17 @@ fn ppsta_eval_table_with_tc<C: ThermoConstSource>(
         7
     } else {
         8
-    };
+    }
+}
+
+#[inline]
+fn ppsta_eval_table_with_tc<C: ThermoConstSource>(
+    p: f64,
+    lnp: f64,
+    zp: &[f64; 9],
+    tc: C,
+) -> (f64, f64) {
+    let ipr = ppsta_layer_index(p, zp);
 
     let rg = tc.g();
     let zrog = tc.rd() / rg;
@@ -767,6 +766,19 @@ fn ppsta_eval_table_with_tc<C: ThermoConstSource>(
         (zstz, PPSTA_ZT[ipr])
     };
     (pstt, zstz * rg)
+}
+
+/// Fast standard-atmosphere temperature `T_std(p)` using [`fast_exp_f64`] (avoids `libm::pow`).
+#[inline(always)]
+pub(crate) fn ppsta_t_fast_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, thermo: C) -> f64 {
+    let ipr = ppsta_layer_index(p, &PPSTA_ZP);
+    let dtdz = PPSTA_ZDTDZ[ipr];
+    if dtdz == 0.0 {
+        PPSTA_ZT[ipr]
+    } else {
+        let zrog = thermo.rd() / thermo.g();
+        PPSTA_ZT[ipr] * fast_exp_f64((-dtdz * zrog) * (lnp - PPSTA_LN_ZP[ipr]))
+    }
 }
 
 #[inline]
@@ -2287,6 +2299,374 @@ pub(crate) fn validate_batch_common(
     Ok(())
 }
 
+trait PpTargetSource: Sync {
+    const MAX_CHUNK_COLS: usize;
+    #[inline(always)]
+    fn precomputed_lnp(&self) -> Option<&[f64]> {
+        None
+    }
+    fn fill_p_col<'a>(
+        &'a self,
+        j: usize,
+        ps_j: f64,
+        nout: usize,
+        p_buf: &'a mut [f64],
+    ) -> Result<&'a [f64]>;
+}
+
+struct UniformTargets<'a> {
+    levels: &'a [f64],
+    lnp: &'a [f64],
+}
+
+impl PpTargetSource for UniformTargets<'_> {
+    const MAX_CHUNK_COLS: usize = 1024;
+    #[inline(always)]
+    fn precomputed_lnp(&self) -> Option<&[f64]> {
+        Some(self.lnp)
+    }
+    #[inline(always)]
+    fn fill_p_col<'a>(
+        &'a self,
+        _j: usize,
+        _ps_j: f64,
+        _nout: usize,
+        _p_buf: &'a mut [f64],
+    ) -> Result<&'a [f64]> {
+        Ok(self.levels)
+    }
+}
+
+struct ColumnTargets<'a>(&'a [f64]);
+
+impl PpTargetSource for ColumnTargets<'_> {
+    const MAX_CHUNK_COLS: usize = 1024;
+    #[inline(always)]
+    fn fill_p_col<'a>(
+        &'a self,
+        j: usize,
+        _ps_j: f64,
+        nout: usize,
+        _p_buf: &'a mut [f64],
+    ) -> Result<&'a [f64]> {
+        Ok(&self.0[j * nout..(j + 1) * nout])
+    }
+}
+
+struct HybridTargets<'a> {
+    ak: &'a [f64],
+    bk: &'a [f64],
+}
+
+impl PpTargetSource for HybridTargets<'_> {
+    const MAX_CHUNK_COLS: usize = 512;
+    #[inline(always)]
+    fn fill_p_col<'a>(
+        &'a self,
+        j: usize,
+        ps_j: f64,
+        _nout: usize,
+        p_buf: &'a mut [f64],
+    ) -> Result<&'a [f64]> {
+        fill_hybrid_target_pressures_col(ps_j, self.ak, self.bk, p_buf, j)?;
+        Ok(p_buf)
+    }
+}
+
+trait PpScalarOp: Sync {
+    const NEED_LNP: bool;
+    fn fill_tables(
+        &self,
+        tables: &mut PpColTables,
+        presh: &[f64],
+        presf: &[f64],
+        prefix: &HybridTopPrefix,
+    );
+    fn init_pr0(&self, nlev: usize) -> Vec<f64>;
+    #[allow(clippy::too_many_arguments)]
+    fn eval_col(
+        &self,
+        tables: &PpColTables,
+        brackets: &[PpBracketPoint],
+        p_slice: &[f64],
+        lnp_slice: &[f64],
+        pr0: &[f64],
+        col_vals: &[f64],
+        col_out: &mut [f64],
+        buf1: &mut [f64],
+        buf2: &mut [f64],
+    );
+}
+
+struct PpqOp;
+
+impl PpScalarOp for PpqOp {
+    const NEED_LNP: bool = false;
+    #[inline(always)]
+    fn fill_tables(
+        &self,
+        tables: &mut PpColTables,
+        presh: &[f64],
+        presf: &[f64],
+        prefix: &HybridTopPrefix,
+    ) {
+        tables.fill_linear_p_with_prefix(presh, presf, prefix);
+    }
+    fn init_pr0(&self, _nlev: usize) -> Vec<f64> {
+        Vec::new()
+    }
+    #[inline(always)]
+    fn eval_col(
+        &self,
+        tables: &PpColTables,
+        brackets: &[PpBracketPoint],
+        p_slice: &[f64],
+        _lnp_slice: &[f64],
+        _pr0: &[f64],
+        col_vals: &[f64],
+        col_out: &mut [f64],
+        buf1: &mut [f64],
+        _buf2: &mut [f64],
+    ) {
+        ppq_col(tables, brackets, p_slice, col_vals, col_out, buf1);
+    }
+}
+
+struct PptOp<C>(C);
+
+impl<C: ThermoConstSource> PpScalarOp for PptOp<C> {
+    const NEED_LNP: bool = true;
+    #[inline(always)]
+    fn fill_tables(
+        &self,
+        tables: &mut PpColTables,
+        presh: &[f64],
+        presf: &[f64],
+        prefix: &HybridTopPrefix,
+    ) {
+        tables.fill_for_ppt_with_prefix(presh, presf, prefix);
+    }
+    fn init_pr0(&self, nlev: usize) -> Vec<f64> {
+        vec![self.0.rd(); nlev]
+    }
+    #[inline(always)]
+    fn eval_col(
+        &self,
+        tables: &PpColTables,
+        brackets: &[PpBracketPoint],
+        p_slice: &[f64],
+        lnp_slice: &[f64],
+        pr0: &[f64],
+        col_vals: &[f64],
+        col_out: &mut [f64],
+        buf1: &mut [f64],
+        buf2: &mut [f64],
+    ) {
+        let tstar = col_vals[col_vals.len() - 1];
+        ppt_col_with_tc(
+            tables, brackets, p_slice, lnp_slice, true, 0.0, tstar, tstar, pr0, col_vals, col_out,
+            buf1, buf2, self.0,
+        );
+    }
+}
+
+fn validate_positive_levels(levels: &[f64], ctx: &str) -> Result<()> {
+    for &p in levels {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!("{ctx}: {p}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_positive_levels_with_ln(levels: &[f64], ctx: &str) -> Result<Vec<f64>> {
+    let mut lnp_levels = Vec::with_capacity(levels.len());
+    for &p in levels {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!("{ctx}: {p}")));
+        }
+        lnp_levels.push(p.ln());
+    }
+    Ok(lnp_levels)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pp_tiled_scalar<T: FullposFloat, Src: PpTargetSource, Op: PpScalarOp>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    src: &Src,
+    op: &Op,
+) -> Result<Vec<T>> {
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
+    let mut out = vec![T::ZERO; ncol * nout];
+    let run_chunk = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
+        let chunk_cols = out_chunk.len() / nout;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        let mut presf = vec![0.0_f64; nlev];
+        let mut tables = PpColTables::new(nlev);
+        let mut p_buf = vec![0.0_f64; nout];
+        let mut lnp_buf = vec![0.0_f64; nout];
+        let mut brackets = Vec::with_capacity(nout);
+        let mut col_vals = vec![0.0_f64; nlev];
+        let mut col_out = vec![0.0_f64; nout];
+        let mut buf1 = vec![0.0_f64; nlev + 1];
+        let mut buf2 = vec![0.0_f64; nlev + 1];
+        let pr0 = op.init_pr0(nlev);
+
+        for local_j in 0..chunk_cols {
+            let j = col_start + local_j;
+            let p_slice = src.fill_p_col(j, ps[j], nout, &mut p_buf)?;
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            op.fill_tables(&mut tables, &presh, &presf, &prefix);
+            brackets.clear();
+            let lnp_slice: &[f64] = if let Some(pre) = src.precomputed_lnp() {
+                for &p in p_slice {
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                pre
+            } else if Op::NEED_LNP {
+                let lnp_out = &mut lnp_buf[..p_slice.len()];
+                for (lnp_dst, &p) in lnp_out.iter_mut().zip(p_slice.iter()) {
+                    *lnp_dst = p.ln();
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                lnp_out
+            } else {
+                for &p in p_slice {
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                &[]
+            };
+            let v_slice = &values[j * nlev..(j + 1) * nlev];
+            for k in 0..nlev {
+                col_vals[k] = v_slice[k].to_f64();
+            }
+            op.eval_col(
+                &tables,
+                &brackets,
+                p_slice,
+                lnp_slice,
+                &pr0,
+                &col_vals,
+                &mut col_out,
+                &mut buf1,
+                &mut buf2,
+            );
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            for k in 0..nout {
+                dst[k] = T::from_f64(col_out[k]);
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, Src::MAX_CHUNK_COLS);
+        out.par_chunks_mut(cols_per_chunk * nout)
+            .enumerate()
+            .try_for_each(|(chunk_idx, chunk)| run_chunk(chunk_idx * cols_per_chunk, chunk))?;
+    } else {
+        run_chunk(0, &mut out)?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pp_tiled_uv<T: FullposFloat, Src: PpTargetSource>(
+    u: &[T],
+    v: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    src: &Src,
+) -> Result<(Vec<T>, Vec<T>)> {
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
+    let mut u_out = vec![T::ZERO; ncol * nout];
+    let mut v_out = vec![T::ZERO; ncol * nout];
+
+    let run_chunk = |col_start: usize, u_chunk: &mut [T], v_chunk: &mut [T]| -> Result<()> {
+        let chunk_cols = u_chunk.len() / nout;
+        let mut presh = vec![0.0_f64; nlev + 1];
+        let mut presf = vec![0.0_f64; nlev];
+        let mut tables = PpColTables::new(nlev);
+        let mut p_buf = vec![0.0_f64; nout];
+        let mut lnp_buf = vec![0.0_f64; nout];
+        let mut brackets = Vec::with_capacity(nout);
+        let mut u_col = vec![0.0_f64; nlev];
+        let mut v_col = vec![0.0_f64; nlev];
+        let mut uo_col = vec![0.0_f64; nout];
+        let mut vo_col = vec![0.0_f64; nout];
+        let mut zuf_buf = vec![0.0_f64; nlev + 1];
+        let mut zvf_buf = vec![0.0_f64; nlev + 1];
+
+        for local_j in 0..chunk_cols {
+            let j = col_start + local_j;
+            let p_slice = src.fill_p_col(j, ps[j], nout, &mut p_buf)?;
+            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
+            brackets.clear();
+            let lnp_slice: &[f64] = if let Some(pre) = src.precomputed_lnp() {
+                for &p in p_slice {
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                pre
+            } else {
+                let lnp_out = &mut lnp_buf[..p_slice.len()];
+                for (lnp_dst, &p) in lnp_out.iter_mut().zip(p_slice.iter()) {
+                    *lnp_dst = p.ln();
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                lnp_out
+            };
+            let u_s = &u[j * nlev..(j + 1) * nlev];
+            let v_s = &v[j * nlev..(j + 1) * nlev];
+            for k in 0..nlev {
+                u_col[k] = u_s[k].to_f64();
+                v_col[k] = v_s[k].to_f64();
+            }
+            ppuv_col(
+                &tables,
+                &brackets,
+                lnp_slice,
+                &u_col,
+                &v_col,
+                &mut uo_col,
+                &mut vo_col,
+                &mut zuf_buf,
+                &mut zvf_buf,
+            );
+            let udst = &mut u_chunk[local_j * nout..(local_j + 1) * nout];
+            let vdst = &mut v_chunk[local_j * nout..(local_j + 1) * nout];
+            for k in 0..nout {
+                udst[k] = T::from_f64(uo_col[k]);
+                vdst[k] = T::from_f64(vo_col[k]);
+            }
+        }
+        Ok(())
+    };
+
+    if should_parallelize(ncol * nlev.max(nout)) {
+        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, Src::MAX_CHUNK_COLS);
+        u_out
+            .par_chunks_mut(cols_per_chunk * nout)
+            .zip(v_out.par_chunks_mut(cols_per_chunk * nout))
+            .enumerate()
+            .try_for_each(|(chunk_idx, (uc, vc))| run_chunk(chunk_idx * cols_per_chunk, uc, vc))?;
+    } else {
+        run_chunk(0, &mut u_out, &mut v_out)?;
+    }
+
+    Ok((u_out, v_out))
+}
+
 /// Interpolate scalar fields `(ncol, nlev)` to 1D constant pressure levels using `PPQ`.
 pub fn pressure_ppq<T: FullposFloat>(
     values: &[T],
@@ -2305,64 +2685,21 @@ pub fn pressure_ppq<T: FullposFloat>(
             values.len().to_string(),
         ));
     }
-    for &p in levels {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "pressure_ppq: level pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
-
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let mut out = vec![T::ZERO; ncol * nout];
-    let run_chunk = |col_start: usize, out_chunk: &mut [T]| {
-        let chunk_cols = out_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut brackets = Vec::with_capacity(nout);
-        let mut col_vals = vec![0.0_f64; nlev];
-        let mut col_out = vec![0.0_f64; nout];
-        let mut zqf_buf = vec![0.0_f64; nlev + 1];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_linear_p_with_prefix(&presh, &presf, &prefix);
-            brackets.clear();
-            for &p in levels {
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                col_vals[k] = v_slice[k].to_f64();
-            }
-            ppq_col(
-                &tables,
-                &brackets,
-                levels,
-                &col_vals,
-                &mut col_out,
-                &mut zqf_buf,
-            );
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                dst[k] = T::from_f64(col_out[k]);
-            }
-        }
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 1024);
-        out.par_chunks_mut(cols_per_chunk * nout)
-            .enumerate()
-            .for_each(|(chunk_idx, chunk)| {
-                run_chunk(chunk_idx * cols_per_chunk, chunk);
-            });
-    } else {
-        run_chunk(0, &mut out);
-    }
-    Ok(out)
+    validate_positive_levels(
+        levels,
+        "pressure_ppq: level pressure must be positive and finite, got",
+    )?;
+    run_pp_tiled_scalar(
+        values,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        &UniformTargets { levels, lnp: &[] },
+        &PpqOp,
+    )
 }
 
 /// Interpolate temperature `(ncol, nlev)` to 1D constant pressure levels using `PPT`.
@@ -2426,77 +2763,24 @@ fn pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
             values.len().to_string(),
         ));
     }
-    let mut lnp_levels = Vec::with_capacity(nout);
-    for &p in levels {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "pressure_ppt: level pressure must be positive and finite, got {p}"
-            )));
-        }
-        lnp_levels.push(p.ln());
-    }
-
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let mut out = vec![T::ZERO; ncol * nout];
-    let run_chunk = |col_start: usize, out_chunk: &mut [T]| {
-        let chunk_cols = out_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut brackets = Vec::with_capacity(nout);
-        let mut col_vals = vec![0.0_f64; nlev];
-        let mut col_out = vec![0.0_f64; nout];
-        let mut ztf_buf = vec![0.0_f64; nlev + 1];
-        let mut zr0_buf = vec![0.0_f64; nlev + 1];
-        let pr0 = vec![tc.rd(); nlev];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_for_ppt_with_prefix(&presh, &presf, &prefix);
-            brackets.clear();
-            for &p in levels {
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                col_vals[k] = v_slice[k].to_f64();
-            }
-            let tstar = col_vals[nlev - 1];
-            ppt_col_with_tc(
-                &tables,
-                &brackets,
-                levels,
-                &lnp_levels,
-                true,
-                0.0,
-                tstar,
-                tstar,
-                &pr0,
-                &col_vals,
-                &mut col_out,
-                &mut ztf_buf,
-                &mut zr0_buf,
-                tc,
-            );
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                dst[k] = T::from_f64(col_out[k]);
-            }
-        }
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 1024);
-        out.par_chunks_mut(cols_per_chunk * nout)
-            .enumerate()
-            .for_each(|(chunk_idx, chunk)| {
-                run_chunk(chunk_idx * cols_per_chunk, chunk);
-            });
-    } else {
-        run_chunk(0, &mut out);
-    }
-    Ok(out)
+    let lnp_levels = validate_positive_levels_with_ln(
+        levels,
+        "pressure_ppt: level pressure must be positive and finite, got",
+    )?;
+    run_pp_tiled_scalar(
+        values,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        &UniformTargets {
+            levels,
+            lnp: &lnp_levels,
+        },
+        &PptOp(tc),
+    )
 }
 
 /// Interpolate `(u, v)` winds `(ncol, nlev)` to 1D constant pressure levels using `PPUV`.
@@ -2519,81 +2803,24 @@ pub fn pressure_ppuv<T: FullposFloat>(
             format!("({}, {})", u.len(), v.len()),
         ));
     }
-    let mut lnp_levels = Vec::with_capacity(nout);
-    for &p in levels {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "pressure_ppuv: level pressure must be positive and finite, got {p}"
-            )));
-        }
-        lnp_levels.push(p.ln());
-    }
-
-    let mut u_out = vec![T::ZERO; ncol * nout];
-    let mut v_out = vec![T::ZERO; ncol * nout];
-
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let run_chunk = |col_start: usize, u_chunk: &mut [T], v_chunk: &mut [T]| {
-        let chunk_cols = u_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut brackets = Vec::with_capacity(nout);
-        let mut u_col = vec![0.0_f64; nlev];
-        let mut v_col = vec![0.0_f64; nlev];
-        let mut uo_col = vec![0.0_f64; nout];
-        let mut vo_col = vec![0.0_f64; nout];
-        let mut zuf_buf = vec![0.0_f64; nlev + 1];
-        let mut zvf_buf = vec![0.0_f64; nlev + 1];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
-            brackets.clear();
-            for &p in levels {
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let u_s = &u[j * nlev..(j + 1) * nlev];
-            let v_s = &v[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                u_col[k] = u_s[k].to_f64();
-                v_col[k] = v_s[k].to_f64();
-            }
-            ppuv_col(
-                &tables,
-                &brackets,
-                &lnp_levels,
-                &u_col,
-                &v_col,
-                &mut uo_col,
-                &mut vo_col,
-                &mut zuf_buf,
-                &mut zvf_buf,
-            );
-            let udst = &mut u_chunk[local_j * nout..(local_j + 1) * nout];
-            let vdst = &mut v_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                udst[k] = T::from_f64(uo_col[k]);
-                vdst[k] = T::from_f64(vo_col[k]);
-            }
-        }
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 1024);
-        u_out
-            .par_chunks_mut(cols_per_chunk * nout)
-            .zip(v_out.par_chunks_mut(cols_per_chunk * nout))
-            .enumerate()
-            .for_each(|(chunk_idx, (uc, vc))| {
-                run_chunk(chunk_idx * cols_per_chunk, uc, vc);
-            });
-    } else {
-        run_chunk(0, &mut u_out, &mut v_out);
-    }
-
-    Ok((u_out, v_out))
+    let lnp_levels = validate_positive_levels_with_ln(
+        levels,
+        "pressure_ppuv: level pressure must be positive and finite, got",
+    )?;
+    run_pp_tiled_uv(
+        u,
+        v,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        &UniformTargets {
+            levels,
+            lnp: &lnp_levels,
+        },
+    )
 }
 
 /// Interpolate scalar fields `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPQ`.
@@ -2621,65 +2848,21 @@ pub fn column_pressure_ppq<T: FullposFloat>(
             targets.len().to_string(),
         ));
     }
-    for &p in targets {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "column_pressure_ppq: target pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
-
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let mut out = vec![T::ZERO; ncol * nout];
-    let run_chunk = |col_start: usize, out_chunk: &mut [T]| {
-        let chunk_cols = out_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut brackets = Vec::with_capacity(nout);
-        let mut col_vals = vec![0.0_f64; nlev];
-        let mut col_out = vec![0.0_f64; nout];
-        let mut zqf_buf = vec![0.0_f64; nlev + 1];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_linear_p_with_prefix(&presh, &presf, &prefix);
-            let t_slice = &targets[j * nout..(j + 1) * nout];
-            brackets.clear();
-            for &p in t_slice {
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                col_vals[k] = v_slice[k].to_f64();
-            }
-            ppq_col(
-                &tables,
-                &brackets,
-                t_slice,
-                &col_vals,
-                &mut col_out,
-                &mut zqf_buf,
-            );
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                dst[k] = T::from_f64(col_out[k]);
-            }
-        }
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 1024);
-        out.par_chunks_mut(cols_per_chunk * nout)
-            .enumerate()
-            .for_each(|(chunk_idx, chunk)| {
-                run_chunk(chunk_idx * cols_per_chunk, chunk);
-            });
-    } else {
-        run_chunk(0, &mut out);
-    }
-    Ok(out)
+    validate_positive_levels(
+        targets,
+        "column_pressure_ppq: target pressure must be positive and finite, got",
+    )?;
+    run_pp_tiled_scalar(
+        values,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        &ColumnTargets(targets),
+        &PpqOp,
+    )
 }
 
 /// Interpolate temperature `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPT`.
@@ -2753,78 +2936,21 @@ fn column_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
             targets.len().to_string(),
         ));
     }
-    for &p in targets {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "column_pressure_ppt: target pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
-
-    let mut out = vec![T::ZERO; ncol * nout];
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let run_chunk = |col_start: usize, out_chunk: &mut [T]| {
-        let chunk_cols = out_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut brackets = Vec::with_capacity(nout);
-        let mut lnp_col = vec![0.0_f64; nout];
-        let mut col_vals = vec![0.0_f64; nlev];
-        let mut col_out = vec![0.0_f64; nout];
-        let mut ztf_buf = vec![0.0_f64; nlev + 1];
-        let mut zr0_buf = vec![0.0_f64; nlev + 1];
-        let pr0 = vec![tc.rd(); nlev];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_for_ppt_with_prefix(&presh, &presf, &prefix);
-            let t_slice = &targets[j * nout..(j + 1) * nout];
-            brackets.clear();
-            for (k, &p) in t_slice.iter().enumerate() {
-                lnp_col[k] = p.ln();
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                col_vals[k] = v_slice[k].to_f64();
-            }
-            let tstar = col_vals[nlev - 1];
-            ppt_col_with_tc(
-                &tables,
-                &brackets,
-                t_slice,
-                &lnp_col,
-                true,
-                0.0,
-                tstar,
-                tstar,
-                &pr0,
-                &col_vals,
-                &mut col_out,
-                &mut ztf_buf,
-                &mut zr0_buf,
-                tc,
-            );
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                dst[k] = T::from_f64(col_out[k]);
-            }
-        }
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 1024);
-        out.par_chunks_mut(cols_per_chunk * nout)
-            .enumerate()
-            .for_each(|(chunk_idx, chunk)| {
-                run_chunk(chunk_idx * cols_per_chunk, chunk);
-            });
-    } else {
-        run_chunk(0, &mut out);
-    }
-    Ok(out)
+    validate_positive_levels(
+        targets,
+        "column_pressure_ppt: target pressure must be positive and finite, got",
+    )?;
+    run_pp_tiled_scalar(
+        values,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        &ColumnTargets(targets),
+        &PptOp(tc),
+    )
 }
 
 /// Interpolate `(u, v)` winds `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPUV`.
@@ -2853,84 +2979,14 @@ pub fn column_pressure_ppuv<T: FullposFloat>(
             targets.len().to_string(),
         ));
     }
-    for &p in targets {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "column_pressure_ppuv: target pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
-
-    let mut u_out = vec![T::ZERO; ncol * nout];
-    let mut v_out = vec![T::ZERO; ncol * nout];
-
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let run_chunk = |col_start: usize, u_chunk: &mut [T], v_chunk: &mut [T]| {
-        let chunk_cols = u_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut brackets = Vec::with_capacity(nout);
-        let mut lnp_col = vec![0.0_f64; nout];
-        let mut u_col = vec![0.0_f64; nlev];
-        let mut v_col = vec![0.0_f64; nlev];
-        let mut uo_col = vec![0.0_f64; nout];
-        let mut vo_col = vec![0.0_f64; nout];
-        let mut zuf_buf = vec![0.0_f64; nlev + 1];
-        let mut zvf_buf = vec![0.0_f64; nlev + 1];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
-            let t_slice = &targets[j * nout..(j + 1) * nout];
-            brackets.clear();
-            for (k, &p) in t_slice.iter().enumerate() {
-                lnp_col[k] = p.ln();
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let u_s = &u[j * nlev..(j + 1) * nlev];
-            let v_s = &v[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                u_col[k] = u_s[k].to_f64();
-                v_col[k] = v_s[k].to_f64();
-            }
-            ppuv_col(
-                &tables,
-                &brackets,
-                &lnp_col,
-                &u_col,
-                &v_col,
-                &mut uo_col,
-                &mut vo_col,
-                &mut zuf_buf,
-                &mut zvf_buf,
-            );
-            let udst = &mut u_chunk[local_j * nout..(local_j + 1) * nout];
-            let vdst = &mut v_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                udst[k] = T::from_f64(uo_col[k]);
-                vdst[k] = T::from_f64(vo_col[k]);
-            }
-        }
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 1024);
-        u_out
-            .par_chunks_mut(cols_per_chunk * nout)
-            .zip(v_out.par_chunks_mut(cols_per_chunk * nout))
-            .enumerate()
-            .for_each(|(chunk_idx, (uc, vc))| {
-                run_chunk(chunk_idx * cols_per_chunk, uc, vc);
-            });
-    } else {
-        run_chunk(0, &mut u_out, &mut v_out);
-    }
-
-    Ok((u_out, v_out))
+    validate_positive_levels(
+        targets,
+        "column_pressure_ppuv: target pressure must be positive and finite, got",
+    )?;
+    run_pp_tiled_uv(u, v, ncol, nlev, nout, ak, bk, ps, &ColumnTargets(targets))
 }
 
+#[inline(always)]
 fn fill_hybrid_target_pressures_col(
     ps_j: f64,
     target_ak: &[f64],
@@ -3004,58 +3060,20 @@ pub fn hybrid_pressure_ppq<T: FullposFloat>(
         validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
         return Ok(values.to_vec());
     }
-
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let mut out = vec![T::ZERO; ncol * nout];
-    let run_chunk = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
-        let chunk_cols = out_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut target_p = vec![0.0_f64; nout];
-        let mut brackets = Vec::with_capacity(nout);
-        let mut col_vals = vec![0.0_f64; nlev];
-        let mut col_out = vec![0.0_f64; nout];
-        let mut zqf_buf = vec![0.0_f64; nlev + 1];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            fill_hybrid_target_pressures_col(ps[j], target_ak, target_bk, &mut target_p, j)?;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_linear_p_with_prefix(&presh, &presf, &prefix);
-            brackets.clear();
-            for &p in &target_p {
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                col_vals[k] = v_slice[k].to_f64();
-            }
-            ppq_col(
-                &tables,
-                &brackets,
-                &target_p,
-                &col_vals,
-                &mut col_out,
-                &mut zqf_buf,
-            );
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                dst[k] = T::from_f64(col_out[k]);
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 512);
-        out.par_chunks_mut(cols_per_chunk * nout)
-            .enumerate()
-            .try_for_each(|(chunk_idx, chunk)| run_chunk(chunk_idx * cols_per_chunk, chunk))?;
-    } else {
-        run_chunk(0, &mut out)?;
-    }
-    Ok(out)
+    run_pp_tiled_scalar(
+        values,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        &HybridTargets {
+            ak: target_ak,
+            bk: target_bk,
+        },
+        &PpqOp,
+    )
 }
 
 /// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` using `PPT`.
@@ -3151,71 +3169,20 @@ fn hybrid_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
         validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
         return Ok(values.to_vec());
     }
-
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let mut out = vec![T::ZERO; ncol * nout];
-    let run_chunk = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
-        let chunk_cols = out_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut target_p = vec![0.0_f64; nout];
-        let mut target_lnp = vec![0.0_f64; nout];
-        let mut brackets = Vec::with_capacity(nout);
-        let mut col_vals = vec![0.0_f64; nlev];
-        let mut col_out = vec![0.0_f64; nout];
-        let mut ztf_buf = vec![0.0_f64; nlev + 1];
-        let mut zr0_buf = vec![0.0_f64; nlev + 1];
-        let pr0 = vec![tc.rd(); nlev];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            fill_hybrid_target_pressures_col(ps[j], target_ak, target_bk, &mut target_p, j)?;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_for_ppt_with_prefix(&presh, &presf, &prefix);
-            brackets.clear();
-            for (k, &p) in target_p.iter().enumerate() {
-                target_lnp[k] = p.ln();
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                col_vals[k] = v_slice[k].to_f64();
-            }
-            let tstar = col_vals[nlev - 1];
-            ppt_col_with_tc(
-                &tables,
-                &brackets,
-                &target_p,
-                &target_lnp,
-                true,
-                0.0,
-                tstar,
-                tstar,
-                &pr0,
-                &col_vals,
-                &mut col_out,
-                &mut ztf_buf,
-                &mut zr0_buf,
-                tc,
-            );
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                dst[k] = T::from_f64(col_out[k]);
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 512);
-        out.par_chunks_mut(cols_per_chunk * nout)
-            .enumerate()
-            .try_for_each(|(chunk_idx, chunk)| run_chunk(chunk_idx * cols_per_chunk, chunk))?;
-    } else {
-        run_chunk(0, &mut out)?;
-    }
-    Ok(out)
+    run_pp_tiled_scalar(
+        values,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        &HybridTargets {
+            ak: target_ak,
+            bk: target_bk,
+        },
+        &PptOp(tc),
+    )
 }
 
 /// Interpolate `(u, v)` winds `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` using `PPUV`.
@@ -3246,75 +3213,20 @@ pub fn hybrid_pressure_ppuv<T: FullposFloat>(
         validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
         return Ok((u.to_vec(), v.to_vec()));
     }
-
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let mut u_out = vec![T::ZERO; ncol * nout];
-    let mut v_out = vec![T::ZERO; ncol * nout];
-
-    let run_chunk = |col_start: usize, u_chunk: &mut [T], v_chunk: &mut [T]| -> Result<()> {
-        let chunk_cols = u_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut target_p = vec![0.0_f64; nout];
-        let mut target_lnp = vec![0.0_f64; nout];
-        let mut brackets = Vec::with_capacity(nout);
-        let mut u_col = vec![0.0_f64; nlev];
-        let mut v_col = vec![0.0_f64; nlev];
-        let mut uo_col = vec![0.0_f64; nout];
-        let mut vo_col = vec![0.0_f64; nout];
-        let mut zuf_buf = vec![0.0_f64; nlev + 1];
-        let mut zvf_buf = vec![0.0_f64; nlev + 1];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            fill_hybrid_target_pressures_col(ps[j], target_ak, target_bk, &mut target_p, j)?;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
-            brackets.clear();
-            for (k, &p) in target_p.iter().enumerate() {
-                target_lnp[k] = p.ln();
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-            let u_s = &u[j * nlev..(j + 1) * nlev];
-            let v_s = &v[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                u_col[k] = u_s[k].to_f64();
-                v_col[k] = v_s[k].to_f64();
-            }
-            ppuv_col(
-                &tables,
-                &brackets,
-                &target_lnp,
-                &u_col,
-                &v_col,
-                &mut uo_col,
-                &mut vo_col,
-                &mut zuf_buf,
-                &mut zvf_buf,
-            );
-            let udst = &mut u_chunk[local_j * nout..(local_j + 1) * nout];
-            let vdst = &mut v_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                udst[k] = T::from_f64(uo_col[k]);
-                vdst[k] = T::from_f64(vo_col[k]);
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, 512);
-        u_out
-            .par_chunks_mut(cols_per_chunk * nout)
-            .zip(v_out.par_chunks_mut(cols_per_chunk * nout))
-            .enumerate()
-            .try_for_each(|(chunk_idx, (uc, vc))| run_chunk(chunk_idx * cols_per_chunk, uc, vc))?;
-    } else {
-        run_chunk(0, &mut u_out, &mut v_out)?;
-    }
-
-    Ok((u_out, v_out))
+    run_pp_tiled_uv(
+        u,
+        v,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        &HybridTargets {
+            ak: target_ak,
+            bk: target_bk,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4246,7 +4158,7 @@ mod tier1_parity_tests {
     }
 
     #[test]
-    fn test_phase6_pp2dint_tiled_linear_and_logp_parity() {
+    fn test_pp2dint_tiled_linear_and_logp_parity() {
         let ak = [0.0, 5_000.0, 20_000.0, 35_000.0, 20_000.0, 0.0];
         let bk = [0.0, 0.0, 0.0, 0.15, 0.6, 1.0];
         let nlev = 5;

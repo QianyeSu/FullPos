@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
-use crate::plan::should_parallelize;
+use crate::plan::{should_parallelize, validate_batch_and_mask};
 
 /// L2-resident target tile size for fused CSR vector SpMM and basis trig reuse.
 const VECTOR_TILE_SIZE: usize = 2_048;
@@ -1335,34 +1335,24 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
             ));
         }
     }
-    if nfields == 0 {
-        return Err(FullposError::InvalidArgument(
-            "nfields must be positive".to_string(),
-        ));
-    }
-    let expected_in = n_src.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument("vector CSR input size overflows usize".to_string())
-    })?;
-    if u_values.len() != expected_in || v_values.len() != expected_in {
+    if u_values.len() != v_values.len() {
+        let expected_in = n_src.checked_mul(nfields).ok_or_else(|| {
+            FullposError::InvalidArgument("vector CSR input size overflows usize".to_string())
+        })?;
         return Err(FullposError::dim_mismatch(
             format!("{expected_in} elements ({nfields} fields x {n_src} source points)"),
             format!("u={}, v={}", u_values.len(), v_values.len()),
         ));
     }
-    let per_field_mask = match src_mask {
-        None => false,
-        Some(m) if m.len() == n_src => false,
-        Some(m) if m.len() == expected_in => true,
-        Some(m) => {
-            return Err(FullposError::dim_mismatch(
-                format!("{n_src} or {expected_in} mask entries"),
-                format!("{} mask entries", m.len()),
-            ));
-        }
-    };
-    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument("vector CSR output size overflows usize".to_string())
-    })?;
+    let (out_len, per_field_mask) = validate_batch_and_mask(
+        "vector CSR",
+        u_values.len(),
+        n_src,
+        n_tgt,
+        nfields,
+        src_mask,
+        false,
+    )?;
 
     let mut u_out = T::vec_zeroed(out_len);
     let mut v_out = T::vec_zeroed(out_len);

@@ -5,6 +5,8 @@
 //! (`FPCINCAPE`, `FPCICA`, `PPTHPW`, `GPEPT`, `FPSATURCAP`) while preserving full IEEE-754 `f64`
 //! accuracy (`<= 1 ULP` across the entire atmospheric and normal floating-point range).
 
+use crate::constants::ThermoConstSource;
+
 const INV_LN2: f64 = core::f64::consts::LOG2_E;
 /// Exact top 33 bits of `ln(2)` (`0x3fe62e42fee00000`) so `k * LN2_HI` is exact for `|k| <= 1023`.
 const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
@@ -143,6 +145,61 @@ pub(crate) fn fast_ln_f64x4(x: [f64; 4]) -> [f64; 4] {
         out[i] = fast_ln_core(x[i]);
     }
     out
+}
+
+/// Fused inline `FOEW(t, delta)` and `FODLEW(t, delta)` using fast `ln`/`exp` (`<= 2 ULP`).
+#[inline(always)]
+pub(crate) fn fast_foew_and_fodlew_f64_with_tc<C: ThermoConstSource>(
+    t: f64,
+    delta: f64,
+    thermo: C,
+) -> (f64, f64) {
+    let t_safe = t.max(1.0);
+    let inv_t = 1.0 / t_safe;
+    let ln_t = fast_ln_f64(t_safe);
+    let b = thermo.rbetw() + delta * thermo.rbetd();
+    let g = thermo.rgamw() + delta * thermo.rgamd();
+    let b_inv_t = b * inv_t;
+    let ew = fast_exp_f64((thermo.ralpw() + delta * thermo.ralpd()) - b_inv_t - g * ln_t);
+    let dlew = (b_inv_t - g) * inv_t;
+    (ew, dlew)
+}
+
+/// Saturation specific humidity from `pesp = es / p` (`fcttrm.func.h::FOQS`).
+#[inline(always)]
+pub(crate) fn foqs_with_tc<C: ThermoConstSource>(pesp: f64, thermo: C) -> f64 {
+    pesp / (1.0 + thermo.retv() * (1.0 - pesp).max(0.0))
+}
+
+/// ECMWF mixed water/ice (`water_only = false`) or liquid-only (`water_only = true`)
+/// saturation vapor pressure kernel (`FOEEWM` / `e_s`) parameterized by `t_ref` and pre-factor `scale`.
+#[inline(always)]
+pub(crate) fn saturation_vapor_pressure_scaled(
+    temperature: f64,
+    t_ref: f64,
+    scale: f64,
+    water_only: bool,
+) -> f64 {
+    const R3LES: f64 = 17.502;
+    const R4LES: f64 = 32.19;
+    const R3IES: f64 = 22.587;
+    const R4IES: f64 = -0.7;
+    let t = temperature.max(R4LES + 1.0);
+    if water_only {
+        return scale * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
+    }
+    let rtice = t_ref - 23.0;
+    let x = (t.clamp(rtice, t_ref) - rtice) * (1.0 / 23.0);
+    let alpha = (x * x).min(1.0);
+    if alpha >= 1.0 {
+        scale * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES))
+    } else if alpha <= 0.0 {
+        scale * fast_exp_f64(R3IES * (t - t_ref) / (t - R4IES))
+    } else {
+        let ew = fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
+        let ei = fast_exp_f64(R3IES * (t - t_ref) / (t - R4IES));
+        scale * (alpha * ew + (1.0 - alpha) * ei)
+    }
 }
 
 #[cfg(test)]

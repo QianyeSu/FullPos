@@ -3,19 +3,19 @@
 //! watertight 6-panel dual mesh connectivity, and exact spherical conservative CSR
 //! remapping (`CubedSphere <-> CubedSphere / Gaussian / RegularLatLon / Healpix`).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::constants::RAD2DEG;
 use fullpos_core::{FullposError, HealpixGridSpec, HealpixOrder, Result};
 use rayon::prelude::*;
 
 use crate::conservative::{
-    finalize_csr_weights, healpix_convex_pieces_ring, triplets_to_csr, AreaSpec, ConservativeGrid,
-    Quad2D, RingGridDesc, RingLonSpec,
+    clip_poly_to_convex_quad_area, finalize_csr_weights, healpix_convex_pieces_ring,
+    triplets_to_csr, AreaSpec, ConservativeGrid, Quad2D, RingGridDesc, RingLonSpec,
 };
 use crate::fe::FeMesh;
-use crate::plan::{should_parallelize, Fingerprint, MAX_CACHED_PLANS};
+use crate::plan::{should_parallelize, BoundedLruCache, Fingerprint, MAX_CACHED_PLANS};
+use crate::spatial::{cross3, dot3, normalize3_or, unit_xyz_to_latlon_rad, wrap_lon_deg_0_360};
 use crate::weights::CsrWeights;
 
 const PI: f64 = core::f64::consts::PI;
@@ -140,50 +140,9 @@ const FACE_BASES: [FaceBasis; 6] = [
     },
 ];
 
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
+#[inline(always)]
 fn norm3(a: [f64; 3]) -> [f64; 3] {
-    let r = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    if r > 0.0 {
-        [a[0] / r, a[1] / r, a[2] / r]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
-}
-
-#[inline]
-fn unit_xyz_to_latlon_rad(p: [f64; 3]) -> (f64, f64) {
-    let lat = p[2].clamp(-1.0, 1.0).asin();
-    let mut lon = p[1].atan2(p[0]);
-    if lon < 0.0 {
-        lon += TWO_PI;
-    }
-    if lon >= TWO_PI {
-        lon = 0.0;
-    }
-    (lat, lon)
-}
-
-#[inline]
-fn wrap_lon_deg_0_360(lon_deg: f64) -> f64 {
-    let mut x = lon_deg.rem_euclid(360.0);
-    if x >= 360.0 || x == -0.0 {
-        x = 0.0;
-    }
-    x
+    normalize3_or(a, [0.0, 0.0, 1.0])
 }
 
 #[inline]
@@ -1206,56 +1165,11 @@ fn build_cubed_vs_ring_triplets(
     }
 }
 
-/// Convert a cubed-sphere spherical quad into `(lon, z)` polygon(s) for HEALPix clipping.
-/// Subdivides each great-circle edge into `SUB` chords in `(lon, z)`.
+/// Sutherland–Hodgman clipping of a `(lon, z)` polygon against a `Quad2D`
+/// (stack-allocated fast path up to 64 vertices with cold heap fallback).
+#[inline]
 fn clip_quad2d_poly(subject: &[[f64; 2]], clipper: &Quad2D, clip_shift_x: f64) -> f64 {
-    if subject.len() < 3 || clipper.len < 3 {
-        return 0.0;
-    }
-    let mut poly: Vec<[f64; 2]> = subject.to_vec();
-    let n_edges = clipper.len as usize;
-    for e in 0..n_edges {
-        let a = [clipper.pts[e].0 + clip_shift_x, clipper.pts[e].1];
-        let nb = (e + 1) % n_edges;
-        let b = [clipper.pts[nb].0 + clip_shift_x, clipper.pts[nb].1];
-        let ex = b[0] - a[0];
-        let ey = b[1] - a[1];
-        if poly.len() < 3 {
-            return 0.0;
-        }
-        let mut next = Vec::with_capacity(poly.len() + 2);
-        let mut prev = poly[poly.len() - 1];
-        let mut prev_c = ex * (prev[1] - a[1]) - ey * (prev[0] - a[0]);
-        for &curr in &poly {
-            let curr_c = ex * (curr[1] - a[1]) - ey * (curr[0] - a[0]);
-            if (curr_c >= 0.0) != (prev_c >= 0.0) {
-                let denom = prev_c - curr_c;
-                if denom.abs() > 1.0e-30 {
-                    let t = prev_c / denom;
-                    next.push([
-                        prev[0] + t * (curr[0] - prev[0]),
-                        prev[1] + t * (curr[1] - prev[1]),
-                    ]);
-                }
-            }
-            if curr_c >= 0.0 {
-                next.push(curr);
-            }
-            prev = curr;
-            prev_c = curr_c;
-        }
-        poly = next;
-    }
-    if poly.len() < 3 {
-        return 0.0;
-    }
-    let mut area2 = 0.0_f64;
-    let mut prev = poly[poly.len() - 1];
-    for &curr in &poly {
-        area2 += prev[0] * curr[1] - curr[0] * prev[1];
-        prev = curr;
-    }
-    (0.5 * area2).abs()
+    clip_poly_to_convex_quad_area::<64, _>(subject, clipper, clip_shift_x)
 }
 
 fn cubed_quad_to_lon_z_polys(
@@ -1771,17 +1685,13 @@ pub fn build_cubed_sphere_conservative_csr(
 
 /// Bounded LRU cache of conservative [`CsrWeights`] plans involving [`CubedSphereSpec`].
 pub struct CubedSphereConservativeCache {
-    capacity: usize,
-    inner: Mutex<HashMap<(Fingerprint, Fingerprint), Arc<CsrWeights>>>,
-    order: Mutex<Vec<(Fingerprint, Fingerprint)>>,
+    cache: BoundedLruCache<(Fingerprint, Fingerprint), CsrWeights>,
 }
 
 impl CubedSphereConservativeCache {
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
-            inner: Mutex::new(HashMap::new()),
-            order: Mutex::new(Vec::new()),
+            cache: BoundedLruCache::new(capacity),
         }
     }
 
@@ -1791,34 +1701,12 @@ impl CubedSphereConservativeCache {
         tgt: &CubedSphereOrConservative,
     ) -> Result<Arc<CsrWeights>> {
         let key = (src.fingerprint(), tgt.fingerprint());
-        {
-            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(hit) = guard.get(&key) {
-                return Ok(Arc::clone(hit));
-            }
-        }
-        let built = Arc::new(build_cubed_sphere_conservative_csr(src, tgt)?);
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = guard.get(&key) {
-            return Ok(Arc::clone(existing));
-        }
-        let mut ord = self.order.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= self.capacity && !ord.is_empty() {
-            let oldest = ord.remove(0);
-            guard.remove(&oldest);
-        }
-        guard.insert(key, Arc::clone(&built));
-        ord.push(key);
-        Ok(built)
+        self.cache
+            .get_or_build_with(key, || build_cubed_sphere_conservative_csr(src, tgt))
     }
 
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clear();
-        }
-        if let Ok(mut ord) = self.order.lock() {
-            ord.clear();
-        }
+        self.cache.clear();
     }
 }
 

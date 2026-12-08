@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result};
 use rayon::prelude::*;
@@ -28,9 +28,12 @@ use crate::conservative::{
     HealpixAnalyticHalf, HealpixAnalyticPixel, Poly2D, Quad2D, QuadtreeMode, RingBandR,
     RingGridDesc, RingLonSpec, MIR_351_TOL_RAD,
 };
+use crate::conservative_fct::{validate_mw_inputs, MwDpMeta};
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
-use crate::plan::{should_parallelize, Fingerprint, MAX_CACHED_PLANS};
-use crate::spatial::{dist2_xyz, latlon_to_unit_xyz};
+use crate::plan::{
+    should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache, Fingerprint,
+};
+use crate::spatial::{cross3, dist2_xyz, dot3, latlon_to_unit_xyz, normalize3_or, sub3};
 
 const PI: f64 = core::f64::consts::PI;
 const TWO_PI: f64 = 2.0 * PI;
@@ -80,33 +83,9 @@ impl SlopeLimiter {
 // Unit-Sphere Vector & Moment Helpers
 // ============================================================================
 
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
+#[inline(always)]
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
-    let n = dot3(v, v).sqrt();
-    if n > 0.0 {
-        [v[0] / n, v[1] / n, v[2] / n]
-    } else {
-        [1.0, 0.0, 0.0]
-    }
+    normalize3_or(v, [1.0, 0.0, 0.0])
 }
 
 #[inline]
@@ -2991,10 +2970,10 @@ fn clip_quad_area_and_moments(
     if sn < 3 || cn < 3 {
         return (0.0, [0.0; 3]);
     }
-    let mut buf_a = Poly2D::empty();
+    let mut buf_a = Poly2D::<12>::empty();
     buf_a.pts[..sn].copy_from_slice(&subject.pts[..sn]);
     buf_a.len = sn;
-    let mut buf_b = Poly2D::empty();
+    let mut buf_b = Poly2D::<12>::empty();
     let mut cur = &mut buf_a;
     let mut nxt = &mut buf_b;
     for i in 0..cn {
@@ -3898,34 +3877,15 @@ impl Conservative2ndPlan {
         limiter: SlopeLimiter,
         missing_mode: MissingValueMode,
     ) -> Result<Vec<T>> {
-        if nfields == 0 {
-            return Err(FullposError::InvalidArgument(
-                "nfields must be positive".to_string(),
-            ));
-        }
-        let expected = self.n_src.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("conservative_2nd batch size overflows usize".to_string())
-        })?;
-        if values.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!(
-                    "{expected} elements ({nfields} fields x {} cells)",
-                    self.n_src
-                ),
-                format!("{} elements", values.len()),
-            ));
-        }
-        let per_field_mask = match src_mask {
-            None => false,
-            Some(m) if m.len() == self.n_src => false,
-            Some(m) if m.len() == expected => true,
-            Some(m) => {
-                return Err(FullposError::dim_mismatch(
-                    format!("{} or {expected} mask entries", self.n_src),
-                    format!("{} mask entries", m.len()),
-                ));
-            }
-        };
+        let (out_len, per_field_mask) = validate_batch_and_mask(
+            "conservative_2nd",
+            values.len(),
+            self.n_src,
+            self.n_tgt,
+            nfields,
+            src_mask,
+            false,
+        )?;
         if let Conservative2ndKernel::HealpixQuadtree {
             first_order: Some(plan1),
             ..
@@ -3934,11 +3894,6 @@ impl Conservative2ndPlan {
             return plan1.apply_batch_with_mode(values, nfields, src_mask, missing_mode);
         }
 
-        let out_len = self.n_tgt.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument(
-                "conservative_2nd output size overflows usize".to_string(),
-            )
-        })?;
         let mut out = vec![T::ZERO; out_len];
         if self.n_tgt == 0 {
             return Ok(out);
@@ -4083,22 +4038,6 @@ impl Conservative2ndPlan {
 
 const MAX_COEFFS_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 const LARGE_SRC_COEFFS_THRESHOLD: usize = 131_072;
-
-#[inline]
-pub(crate) fn slice_mask_for_field(
-    src_mask: Option<&[bool]>,
-    per_field_mask: bool,
-    f: usize,
-    n_src: usize,
-) -> Option<&[bool]> {
-    src_mask.map(|m| {
-        if per_field_mask {
-            &m[f * n_src..(f + 1) * n_src]
-        } else {
-            m
-        }
-    })
-}
 
 #[inline]
 pub(crate) fn allow_outer_batch_parallel(
@@ -4578,35 +4517,14 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
     empty_fill: f64,
     return_dp: bool,
 ) -> Result<(Vec<T>, Option<Vec<T>>)> {
-    if nfields == 0 {
-        return Err(FullposError::InvalidArgument(
-            "nfields must be positive".to_string(),
-        ));
-    }
     let plan = MassWeightPlan::build(order, src, tgt)?;
     let n_src = plan.n_src();
     let n_tgt = plan.n_tgt();
-    let expected = n_src.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument(
-            "mass-weighted conservative batch size overflows usize".to_string(),
-        )
-    })?;
-    if q.len() != expected {
-        return Err(FullposError::dim_mismatch(
-            format!("{expected} elements ({nfields} fields x {n_src} cells)"),
-            format!("{} elements", q.len()),
-        ));
-    }
-    match &dp_input {
-        MassWeightDpInput::Explicit { dp, shared } => {
-            let need = if *shared { n_src } else { expected };
-            if dp.len() != need {
-                return Err(FullposError::dim_mismatch(
-                    format!("{need} dp elements"),
-                    format!("{} dp elements", dp.len()),
-                ));
-            }
-        }
+    let dp_meta = match &dp_input {
+        MassWeightDpInput::Explicit { dp, shared } => MwDpMeta::Explicit {
+            dp_len: dp.len(),
+            shared: *shared,
+        },
         MassWeightDpInput::HybridSp {
             sp,
             n_sp_fields,
@@ -4614,61 +4532,28 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
             db,
             nlev,
             inner_stride,
-        } => {
-            if *nlev == 0 || *inner_stride == 0 || *n_sp_fields == 0 {
-                return Err(FullposError::InvalidArgument(
-                    "hybrid mass-weighted dimensions must be positive".to_string(),
-                ));
-            }
-            if da.len() != *nlev || db.len() != *nlev {
-                return Err(FullposError::dim_mismatch(
-                    format!("{nlev} hybrid deltas"),
-                    format!("({}, {})", da.len(), db.len()),
-                ));
-            }
-            let sp_need = n_src.checked_mul(*n_sp_fields).ok_or_else(|| {
-                FullposError::InvalidArgument("surface pressure size overflows usize".to_string())
-            })?;
-            if sp.len() != sp_need {
-                return Err(FullposError::dim_mismatch(
-                    format!("{sp_need} surface_pressure elements"),
-                    format!("{} elements", sp.len()),
-                ));
-            }
-            let lev_group = nlev.checked_mul(*inner_stride).ok_or_else(|| {
-                FullposError::InvalidArgument("level stride overflows usize".to_string())
-            })?;
-            if nfields % lev_group != 0 {
-                return Err(FullposError::dim_mismatch(
-                    format!("multiple of {lev_group} fields"),
-                    format!("{nfields} fields"),
-                ));
-            }
-        }
-    }
-    let per_field_mask = match src_mask {
-        None => false,
-        Some(m) if m.len() == n_src => false,
-        Some(m) if m.len() == expected => true,
-        Some(m) => {
-            return Err(FullposError::dim_mismatch(
-                format!("{n_src} or {expected} mask entries"),
-                format!("{} mask entries", m.len()),
-            ));
-        }
+        } => MwDpMeta::HybridSp {
+            sp_len: sp.len(),
+            n_sp_fields: *n_sp_fields,
+            da,
+            db,
+            nlev: *nlev,
+            inner_stride: *inner_stride,
+        },
     };
+    let (out_len, per_field_mask) = validate_mw_inputs(
+        "mass-weighted conservative",
+        q.len(),
+        &dp_meta,
+        n_src,
+        n_tgt,
+        nfields,
+        src_mask,
+        false,
+    )?;
 
-    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument(
-            "mass-weighted conservative output size overflows usize".to_string(),
-        )
-    })?;
     let mut q_out = vec![T::ZERO; out_len];
-    let mut dp_out = if return_dp {
-        Some(vec![T::ZERO; out_len])
-    } else {
-        None
-    };
+    let mut dp_out = return_dp.then(|| vec![T::ZERO; out_len]);
     if n_tgt == 0 {
         return Ok((q_out, dp_out));
     }
@@ -4680,9 +4565,56 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
         out_len,
         plan.worker_scratch_bytes(core::mem::size_of::<T>(), return_dp),
     );
+    let par_inner = !use_outer_par && (should_parallelize(out_len) || should_parallelize(n_src));
 
+    run_mass_weighted_typed(
+        &plan,
+        q,
+        dp_input,
+        n_src,
+        n_tgt,
+        src_mask,
+        per_field_mask,
+        &mut q_out,
+        dp_out.as_deref_mut(),
+        limiter,
+        missing_mode,
+        empty_error,
+        empty_fill,
+        use_outer_par,
+        par_inner,
+        &has_empty,
+    );
+
+    if empty_error && has_empty.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(
+            "mass_weighted_conservative_interpolate encountered target cell(s) with non-positive or missing dp_tgt".to_string(),
+        ));
+    }
+    Ok((q_out, dp_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mass_weighted_typed<T: FullposFloat>(
+    plan: &MassWeightPlan,
+    q: &[T],
+    dp_input: MassWeightDpInput<'_, T>,
+    n_src: usize,
+    n_tgt: usize,
+    src_mask: Option<&[bool]>,
+    per_field_mask: bool,
+    q_out: &mut [T],
+    mut dp_out: Option<&mut [T]>,
+    limiter: SlopeLimiter,
+    missing_mode: MissingValueMode,
+    empty_error: bool,
+    empty_fill: f64,
+    use_outer_par: bool,
+    par_inner: bool,
+    has_empty: &AtomicBool,
+) {
     if use_outer_par {
-        if let Some(ref mut dp_vec) = dp_out {
+        if let Some(dp_vec) = dp_out.as_deref_mut() {
             q_out
                 .par_chunks_exact_mut(n_tgt)
                 .zip(dp_vec.par_chunks_exact_mut(n_tgt))
@@ -4693,7 +4625,7 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
                     |worker, (f, ((q_out_f, dp_out_f), q_f))| {
                         let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
                         process_mass_weighted_field(
-                            &plan,
+                            plan,
                             worker,
                             q_f,
                             &dp_input,
@@ -4706,7 +4638,7 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
                             empty_error,
                             empty_fill,
                             false,
-                            &has_empty,
+                            has_empty,
                         );
                     },
                 );
@@ -4720,7 +4652,7 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
                     |worker, (f, (q_out_f, q_f))| {
                         let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
                         process_mass_weighted_field(
-                            &plan,
+                            plan,
                             worker,
                             q_f,
                             &dp_input,
@@ -4733,15 +4665,14 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
                             empty_error,
                             empty_fill,
                             false,
-                            &has_empty,
+                            has_empty,
                         );
                     },
                 );
         }
     } else {
-        let par_inner = should_parallelize(out_len) || should_parallelize(n_src);
         let mut worker = plan.new_worker::<T>();
-        if let Some(ref mut dp_vec) = dp_out {
+        if let Some(dp_vec) = dp_out.as_deref_mut() {
             for (f, ((q_out_f, dp_out_f), q_f)) in q_out
                 .chunks_exact_mut(n_tgt)
                 .zip(dp_vec.chunks_exact_mut(n_tgt))
@@ -4750,7 +4681,7 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
             {
                 let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
                 process_mass_weighted_field(
-                    &plan,
+                    plan,
                     &mut worker,
                     q_f,
                     &dp_input,
@@ -4763,7 +4694,7 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
                     empty_error,
                     empty_fill,
                     par_inner,
-                    &has_empty,
+                    has_empty,
                 );
             }
         } else {
@@ -4774,7 +4705,7 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
             {
                 let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
                 process_mass_weighted_field(
-                    &plan,
+                    plan,
                     &mut worker,
                     q_f,
                     &dp_input,
@@ -4787,40 +4718,25 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
                     empty_error,
                     empty_fill,
                     par_inner,
-                    &has_empty,
+                    has_empty,
                 );
             }
         }
     }
-
-    if empty_error && has_empty.load(Ordering::Relaxed) {
-        return Err(FullposError::InvalidArgument(
-            "mass_weighted_conservative_interpolate encountered target cell(s) with non-positive or missing dp_tgt".to_string(),
-        ));
-    }
-    Ok((q_out, dp_out))
 }
 
 #[derive(Debug)]
-struct CachedConservative2ndEntry {
+struct Conservative2ndCacheKey {
     src_fp: Fingerprint,
     tgt_fp: Fingerprint,
     src_grid: ConservativeGrid,
     tgt_grid: ConservativeGrid,
-    last_used: u64,
-    plan: Arc<Conservative2ndPlan>,
-}
-
-#[derive(Debug, Default)]
-struct Conservative2ndCacheInner {
-    clock: u64,
-    entries: Vec<CachedConservative2ndEntry>,
 }
 
 /// Thread-safe bounded-LRU cache for [`Conservative2ndPlan`] instances (`MAX_CACHED_PLANS = 8`).
 #[derive(Debug, Default)]
 pub struct Conservative2ndPlanCache {
-    inner: Mutex<Conservative2ndCacheInner>,
+    cache: BoundedLruCache<Conservative2ndCacheKey, Conservative2ndPlan>,
 }
 
 impl Conservative2ndPlanCache {
@@ -4831,7 +4747,7 @@ impl Conservative2ndPlanCache {
 
     /// Return current count of cached 2nd-order conservative plans.
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.cache.len()
     }
 
     /// Return `true` when no plans are cached.
@@ -4848,56 +4764,33 @@ impl Conservative2ndPlanCache {
         let src_fp = src.fingerprint();
         let tgt_fp = tgt.fingerprint();
 
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.src_fp == src_fp
-                    && e.tgt_fp == tgt_fp
-                    && e.src_grid.exact_eq(src)
-                    && e.tgt_grid.exact_eq(tgt)
-            }) {
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
+        if let Some(hit) = self.cache.get_by(|k| {
+            k.src_fp == src_fp
+                && k.tgt_fp == tgt_fp
+                && k.src_grid.exact_eq(src)
+                && k.tgt_grid.exact_eq(tgt)
+        }) {
+            return Ok(hit);
         }
 
         let plan = Arc::new(Conservative2ndPlan::build(src, tgt)?);
-        let entry = CachedConservative2ndEntry {
+        let key = Conservative2ndCacheKey {
             src_fp,
             tgt_fp,
             src_grid: src.clone(),
             tgt_grid: tgt.clone(),
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.entries.push(entry);
-        }
-
-        Ok(plan)
+        Ok(self.cache.insert_or_get(key, plan, |a, b| {
+            a.src_fp == b.src_fp
+                && a.tgt_fp == b.tgt_fp
+                && a.src_grid.exact_eq(&b.src_grid)
+                && a.tgt_grid.exact_eq(&b.tgt_grid)
+        }))
     }
 
     /// Evict all cached [`Conservative2ndPlan`] entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 

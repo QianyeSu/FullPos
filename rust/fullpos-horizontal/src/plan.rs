@@ -25,8 +25,8 @@ use crate::suhow::{
     compute_bilinear_point, compute_cubic_qm_point, compute_halo_point_rows,
     compute_quadratic12_point, cubic_lagrange_nonuniform_weights, cubic_lagrange_uniform_weights,
     eval_weno_1d_nonuniform, eval_weno_1d_uniform, fpnear_spiral_coords, normalize_lon_rad,
-    weno_nonuniform_lat_weights, InterpolationMethod, MonotonicMode, PolarExtendedRows, PolarMode,
-    SourceRowGrid,
+    suhox1_ila_kla, weno_nonuniform_lat_weights, InterpolationMethod, MonotonicMode,
+    PolarExtendedRows, PolarMode, SourceRowGrid,
 };
 
 /// Default OpenIFS missing/undefined fill value (`PUNDEF = 1.0e20`).
@@ -97,13 +97,7 @@ fn polar_nearest_mono_col(plon: f64, nloen: usize) -> usize {
 #[inline]
 fn polar_halo_nearest_rows(plat: f64, source_lats: &[f64], p4jp: f64) -> (usize, usize) {
     let nlat_i = source_lats.len() as isize;
-    let izlat_raw = (p4jp * (core::f64::consts::FRAC_PI_2 - plat) + 0.75) as isize;
-    let izlat = izlat_raw.clamp(1, nlat_i);
-    let diff = source_lats[(izlat - 1) as usize] - plat;
-    let sign_term = if diff >= 0.0 { 0.5_f64 } else { -0.5_f64 };
-    let nint_term = (sign_term - 1.5_f64).round() as isize;
-    let ila = izlat + nint_term;
-    let kla = ila + 1;
+    let (ila, kla) = suhox1_ila_kla(plat, source_lats, p4jp);
 
     // For kslwide = 1, FPNEAR's first spiral slot is slot = 1 (jla = 1, jlo = 1, dlon = 0):
     // zls_row = clamp(ila + (1 - 1), 1, nlat), row = clamp(kla + (1 - 1), 1, nlat)
@@ -268,12 +262,69 @@ impl CompactTargetKey {
 pub(crate) struct Fingerprint(pub(crate) u64, pub(crate) u64);
 
 #[inline]
-fn mix64(mut x: u64) -> u64 {
+pub(crate) fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^= x >> 27;
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+#[inline(never)]
+pub(crate) fn validate_batch_and_mask(
+    ctx: &str,
+    values_len: usize,
+    n_src: usize,
+    n_tgt: usize,
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    allow_empty_batch: bool,
+) -> Result<(usize, bool)> {
+    if !allow_empty_batch && nfields == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{ctx} requires nfields >= 1"
+        )));
+    }
+    let expected = n_src.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("{ctx} batch input size overflows usize"))
+    })?;
+    if values_len != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected} elements ({nfields} fields x {n_src} src)"),
+            format!("{values_len} elements"),
+        ));
+    }
+    let per_field_mask = match src_mask {
+        None => false,
+        Some(m) if m.len() == n_src => false,
+        Some(m) if m.len() == expected => true,
+        Some(m) => {
+            return Err(FullposError::dim_mismatch(
+                format!("{n_src} or {expected} mask entries"),
+                format!("{} mask entries", m.len()),
+            ));
+        }
+    };
+    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("{ctx} batch output size overflows usize"))
+    })?;
+    Ok((out_len, per_field_mask))
+}
+
+#[inline]
+pub(crate) fn slice_mask_for_field(
+    src_mask: Option<&[bool]>,
+    per_field_mask: bool,
+    f: usize,
+    n_src: usize,
+) -> Option<&[bool]> {
+    src_mask.map(|m| {
+        if per_field_mask {
+            &m[f * n_src..(f + 1) * n_src]
+        } else {
+            m
+        }
+    })
 }
 
 pub(crate) fn fingerprint_inputs(
@@ -1619,7 +1670,7 @@ impl<K: Copy + PartialEq, const SLOTS: usize> RollingTagTable<K, SLOTS> {
         let now = self.clock;
         let mut out_slots = [usize::MAX; REQ];
 
-        // Phase 1: stamp all existing hits with `now` BEFORE any eviction so a miss
+        // Pass 1: stamp all existing hits with `now` BEFORE any eviction so a miss
         // cannot evict another slot required by this same target row.
         for (m, &key) in req_keys.iter().enumerate() {
             if let Some(s) = self.keys.iter().position(|k| *k == Some(key)) {
@@ -1628,7 +1679,7 @@ impl<K: Copy + PartialEq, const SLOTS: usize> RollingTagTable<K, SLOTS> {
             }
         }
 
-        // Phase 2: populate misses into the least-recently-used slot (`last_used < now`).
+        // Pass 2: populate misses into the least-recently-used slot (`last_used < now`).
         for (m, &key) in req_keys.iter().enumerate() {
             if out_slots[m] != usize::MAX {
                 continue;
@@ -2453,13 +2504,7 @@ impl HaloHorizontalPlan {
             let nlat_i = source_grid.nlat as isize;
             for ty in 0..n_tlat {
                 let plat = target_lats[ty * n_tlon];
-                let izlat_raw = (p4jp * (core::f64::consts::FRAC_PI_2 - plat) + 0.75) as isize;
-                let izlat = izlat_raw.clamp(1, nlat_i);
-                let diff = source_lats[(izlat - 1) as usize] - plat;
-                let sign_term = if diff >= 0.0 { 0.5_f64 } else { -0.5_f64 };
-                let nint_term = (sign_term - 1.5_f64).round() as isize;
-                let ila = izlat + nint_term;
-                let kla = ila + 1;
+                let (ila, kla) = suhox1_ila_kla(plat, source_lats, p4jp);
 
                 let mut src_off = Vec::with_capacity(width);
                 let mut src_n = Vec::with_capacity(width);
@@ -2734,7 +2779,125 @@ impl HaloHorizontalPlan {
 }
 
 #[derive(Debug)]
-struct CachedRegularEntry {
+struct LruEntry<K, V> {
+    key: K,
+    last_used: u64,
+    value: Arc<V>,
+}
+
+#[derive(Debug)]
+struct LruInner<K, V> {
+    clock: u64,
+    entries: Vec<LruEntry<K, V>>,
+}
+
+impl<K, V> Default for LruInner<K, V> {
+    fn default() -> Self {
+        Self {
+            clock: 0,
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Generic thread-safe bounded-LRU plan cache shared across horizontal engines.
+#[derive(Debug)]
+pub(crate) struct BoundedLruCache<K, V> {
+    max_entries: usize,
+    inner: Mutex<LruInner<K, V>>,
+}
+
+impl<K, V> Default for BoundedLruCache<K, V> {
+    fn default() -> Self {
+        Self::new(MAX_CACHED_PLANS)
+    }
+}
+
+impl<K, V> BoundedLruCache<K, V> {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(LruInner::default()),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.entries.clear();
+        }
+    }
+
+    pub(crate) fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<Arc<V>> {
+        let mut guard = self.inner.lock().ok()?;
+        let next_tick = guard.clock.wrapping_add(1);
+        let mut hit = None;
+        for entry in &mut guard.entries {
+            if pred(&entry.key) {
+                entry.last_used = next_tick;
+                hit = Some(Arc::clone(&entry.value));
+                break;
+            }
+        }
+        if hit.is_some() {
+            guard.clock = next_tick;
+        }
+        hit
+    }
+
+    pub(crate) fn insert_or_get(
+        &self,
+        key: K,
+        value: Arc<V>,
+        mut pred: impl FnMut(&K, &K) -> bool,
+    ) -> Arc<V> {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clock = guard.clock.wrapping_add(1);
+            let tick = guard.clock;
+            if let Some(existing) = guard.entries.iter_mut().find(|e| pred(&e.key, &key)) {
+                existing.last_used = tick;
+                return Arc::clone(&existing.value);
+            }
+            if guard.entries.len() >= self.max_entries {
+                if let Some((evict_idx, _)) = guard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+                {
+                    guard.entries.swap_remove(evict_idx);
+                }
+            }
+            guard.entries.push(LruEntry {
+                key,
+                last_used: tick,
+                value: Arc::clone(&value),
+            });
+        }
+        value
+    }
+
+    pub(crate) fn get_or_build_with(
+        &self,
+        key: K,
+        build: impl FnOnce() -> Result<V>,
+    ) -> Result<Arc<V>>
+    where
+        K: PartialEq,
+    {
+        if let Some(hit) = self.get_by(|k| k == &key) {
+            return Ok(hit);
+        }
+        let val = Arc::new(build()?);
+        Ok(self.insert_or_get(key, val, |a, b| a == b))
+    }
+}
+
+#[derive(Debug)]
+struct RegularCacheKey {
     fingerprint: Fingerprint,
     nloen: Vec<usize>,
     source_lats_bits: Vec<u64>,
@@ -2742,34 +2905,24 @@ struct CachedRegularEntry {
     method: InterpolationMethod,
     monotonic: MonotonicMode,
     polar_mode: PolarMode,
-    last_used: u64,
-    plan: Arc<RegularHorizontalPlan>,
 }
 
 #[derive(Debug)]
-struct CachedHaloEntry {
+struct HaloCacheKey {
     fingerprint: Fingerprint,
     nloen: Vec<usize>,
     source_lats_bits: Vec<u64>,
     target_key: CompactTargetKey,
     method: InterpolationMethod,
     kslwide: usize,
-    last_used: u64,
-    plan: Arc<HaloHorizontalPlan>,
-}
-
-#[derive(Debug, Default)]
-struct CacheInner {
-    clock: u64,
-    regular: Vec<CachedRegularEntry>,
-    halo: Vec<CachedHaloEntry>,
 }
 
 /// Thread-safe, zero-allocation-lookup, bounded-LRU plan cache for [`RegularHorizontalPlan`]
 /// and [`HaloHorizontalPlan`].
 #[derive(Debug, Default)]
 pub struct HorizontalPlanCache {
-    inner: Mutex<CacheInner>,
+    regular: BoundedLruCache<RegularCacheKey, RegularHorizontalPlan>,
+    halo: BoundedLruCache<HaloCacheKey, HaloHorizontalPlan>,
 }
 
 impl HorizontalPlanCache {
@@ -2780,10 +2933,7 @@ impl HorizontalPlanCache {
 
     /// Return the current number of cached regular and halo plans `(regular_count, halo_count)`.
     pub fn counts(&self) -> (usize, usize) {
-        match self.inner.lock() {
-            Ok(guard) => (guard.regular.len(), guard.halo.len()),
-            Err(_) => (0, 0),
-        }
+        (self.regular.len(), self.halo.len())
     }
 
     /// Retrieve a cached [`RegularHorizontalPlan`] or build and insert a new one (`GaussianGridSpec`).
@@ -2852,33 +3002,21 @@ impl HorizontalPlanCache {
             monotonic as u64,
         );
 
-        // Zero-allocation cache lookup
-        if let Ok(mut guard) = self.inner.lock() {
-            let next_tick = guard.clock.wrapping_add(1);
-            let mut hit: Option<Arc<RegularHorizontalPlan>> = None;
-            for entry in &mut guard.regular {
-                if entry.fingerprint == fp
-                    && entry.method == method
-                    && entry.monotonic == monotonic
-                    && entry.polar_mode == eff_polar_mode
-                    && entry.nloen == source_grid.nloen
-                    && entry.source_lats_bits.len() == source_lats.len()
-                    && entry
-                        .source_lats_bits
-                        .iter()
-                        .zip(source_lats.iter())
-                        .all(|(&b, v)| b == v.to_bits())
-                    && entry.target_key.matches(target_lats, target_lons)
-                {
-                    entry.last_used = next_tick;
-                    hit = Some(Arc::clone(&entry.plan));
-                    break;
-                }
-            }
-            if let Some(plan) = hit {
-                guard.clock = next_tick;
-                return Ok(plan);
-            }
+        let matches = |k: &RegularCacheKey| {
+            k.fingerprint == fp
+                && k.method == method
+                && k.monotonic == monotonic
+                && k.polar_mode == eff_polar_mode
+                && k.nloen == source_grid.nloen
+                && k.source_lats_bits.len() == source_lats.len()
+                && k.source_lats_bits
+                    .iter()
+                    .zip(source_lats.iter())
+                    .all(|(&b, v)| b == v.to_bits())
+                && k.target_key.matches(target_lats, target_lons)
+        };
+        if let Some(hit) = self.regular.get_by(matches) {
+            return Ok(hit);
         }
 
         // Build outside the lock so concurrent builders don't block cache readers.
@@ -2895,7 +3033,7 @@ impl HorizontalPlanCache {
             separable,
         )?);
 
-        let entry = CachedRegularEntry {
+        let key = RegularCacheKey {
             fingerprint: fp,
             nloen: nloen_key,
             source_lats_bits: source_lats.iter().map(|v| v.to_bits()).collect(),
@@ -2903,41 +3041,16 @@ impl HorizontalPlanCache {
             method,
             monotonic,
             polar_mode: eff_polar_mode,
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if let Some(existing) = guard.regular.iter_mut().find(|e| {
-                e.fingerprint == fp
-                    && e.method == method
-                    && e.monotonic == monotonic
-                    && e.polar_mode == eff_polar_mode
-                    && e.nloen == entry.nloen
-                    && e.source_lats_bits == entry.source_lats_bits
-                    && e.target_key.matches(target_lats, target_lons)
-            }) {
-                existing.last_used = tick;
-                return Ok(Arc::clone(&existing.plan));
-            }
-            if guard.regular.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .regular
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.regular.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.regular.push(entry);
-        }
-
-        Ok(plan)
+        Ok(self.regular.insert_or_get(key, plan, |a, b| {
+            a.fingerprint == b.fingerprint
+                && a.method == b.method
+                && a.monotonic == b.monotonic
+                && a.polar_mode == b.polar_mode
+                && a.nloen == b.nloen
+                && a.source_lats_bits == b.source_lats_bits
+                && a.target_key.matches(target_lats, target_lons)
+        }))
     }
 
     /// Retrieve a cached [`HaloHorizontalPlan`] or build and insert a new one (`GaussianGridSpec`).
@@ -2979,31 +3092,20 @@ impl HorizontalPlanCache {
             kslwide as u64,
         );
 
-        if let Ok(mut guard) = self.inner.lock() {
-            let next_tick = guard.clock.wrapping_add(1);
-            let mut hit: Option<Arc<HaloHorizontalPlan>> = None;
-            for entry in &mut guard.halo {
-                if entry.fingerprint == fp
-                    && entry.method == method
-                    && entry.kslwide == kslwide
-                    && entry.nloen == source_grid.nloen
-                    && entry.source_lats_bits.len() == source_lats.len()
-                    && entry
-                        .source_lats_bits
-                        .iter()
-                        .zip(source_lats.iter())
-                        .all(|(&b, v)| b == v.to_bits())
-                    && entry.target_key.matches(target_lats, target_lons)
-                {
-                    entry.last_used = next_tick;
-                    hit = Some(Arc::clone(&entry.plan));
-                    break;
-                }
-            }
-            if let Some(plan) = hit {
-                guard.clock = next_tick;
-                return Ok(plan);
-            }
+        let matches = |k: &HaloCacheKey| {
+            k.fingerprint == fp
+                && k.method == method
+                && k.kslwide == kslwide
+                && k.nloen == source_grid.nloen
+                && k.source_lats_bits.len() == source_lats.len()
+                && k.source_lats_bits
+                    .iter()
+                    .zip(source_lats.iter())
+                    .all(|(&b, v)| b == v.to_bits())
+                && k.target_key.matches(target_lats, target_lons)
+        };
+        if let Some(hit) = self.halo.get_by(matches) {
+            return Ok(hit);
         }
 
         let separable = detect_separable_mesh(target_lats, target_lons);
@@ -3018,55 +3120,28 @@ impl HorizontalPlanCache {
             separable,
         )?);
 
-        let entry = CachedHaloEntry {
+        let key = HaloCacheKey {
             fingerprint: fp,
             nloen: nloen_key,
             source_lats_bits: source_lats.iter().map(|v| v.to_bits()).collect(),
             target_key: CompactTargetKey::from_slices(target_lats, target_lons, separable),
             method,
             kslwide,
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if let Some(existing) = guard.halo.iter_mut().find(|e| {
-                e.fingerprint == fp
-                    && e.method == method
-                    && e.kslwide == kslwide
-                    && e.nloen == entry.nloen
-                    && e.source_lats_bits == entry.source_lats_bits
-                    && e.target_key.matches(target_lats, target_lons)
-            }) {
-                existing.last_used = tick;
-                return Ok(Arc::clone(&existing.plan));
-            }
-            if guard.halo.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .halo
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.halo.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.halo.push(entry);
-        }
-
-        Ok(plan)
+        Ok(self.halo.insert_or_get(key, plan, |a, b| {
+            a.fingerprint == b.fingerprint
+                && a.method == b.method
+                && a.kslwide == b.kslwide
+                && a.nloen == b.nloen
+                && a.source_lats_bits == b.source_lats_bits
+                && a.target_key.matches(target_lats, target_lons)
+        }))
     }
 
     /// Evict all cached horizontal plans.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.regular.clear();
-            guard.halo.clear();
-        }
+        self.regular.clear();
+        self.halo.clear();
     }
 }
 

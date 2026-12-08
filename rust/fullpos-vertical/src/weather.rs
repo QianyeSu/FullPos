@@ -16,20 +16,16 @@
 //! `try_for_each_init` (zero per-tile or full-grid scratch allocations), support
 //! native `f32`/`f64`, and handle arbitrary `(n_outer, nlev, n_inner)` strided layouts.
 
-use fullpos_core::constants::{
-    RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RHYDR0, RPMEPO, RPMES2,
-    RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA,
-    RTSUR, RTTROP, TOPPRES, VP00,
-};
+use fullpos_core::constants::TOPPRES;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
-use crate::fast_math::{fast_exp_f64, fast_ln_f64};
-use crate::hydrostatic::{
-    gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix,
-};
+use crate::fast_math::{fast_exp_f64, fast_foew_and_fodlew_f64_with_tc, fast_ln_f64, foqs_with_tc};
+use crate::hydrostatic::{gprcp_point_with, validate_hybrid_ab, HybridTopPrefix};
 use crate::ocean::{StridedLayout, SurfaceLayout};
+use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
+use crate::stream_state::eval_gphpre_layer_fast;
 use crate::targets::VERTICAL_TILE_COLS;
 
 /// L2-resident horizontal sub-tile width inside each 256-column Rayon chunk.
@@ -89,139 +85,6 @@ pub struct CloudBaseResult<T> {
 // Strided / Surface Layout & Fast Math Helpers
 // ===========================================================================
 
-fn validate_strided<T: FullposFloat>(
-    layout: &StridedLayout<'_, T>,
-    n_outer: usize,
-    nlev: usize,
-    n_inner: usize,
-    name: &str,
-) -> Result<()> {
-    let expected = match layout {
-        StridedLayout::Uniform1D(_) => nlev,
-        StridedLayout::Spatial2D(_) => nlev * n_inner,
-        StridedLayout::Full3D(_) => n_outer * nlev * n_inner,
-    };
-    let actual = match layout {
-        StridedLayout::Uniform1D(s) | StridedLayout::Spatial2D(s) | StridedLayout::Full3D(s) => {
-            s.len()
-        }
-    };
-    if actual != expected {
-        return Err(FullposError::dim_mismatch(
-            format!("{name} length {expected}"),
-            actual.to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_surface<T: FullposFloat>(
-    layout: &SurfaceLayout<'_, T>,
-    n_outer: usize,
-    n_inner: usize,
-    name: &str,
-) -> Result<()> {
-    let expected = match layout {
-        SurfaceLayout::Spatial1D(_) => n_inner,
-        SurfaceLayout::Full2D(_) => n_outer * n_inner,
-    };
-    let actual = match layout {
-        SurfaceLayout::Spatial1D(s) | SurfaceLayout::Full2D(s) => s.len(),
-    };
-    if actual != expected {
-        return Err(FullposError::dim_mismatch(
-            format!("{name} length {expected}"),
-            actual.to_string(),
-        ));
-    }
-    Ok(())
-}
-
-#[inline]
-fn get_surface_f64<T: FullposFloat>(
-    layout: &SurfaceLayout<'_, T>,
-    outer: usize,
-    col: usize,
-    n_inner: usize,
-) -> f64 {
-    match layout {
-        SurfaceLayout::Spatial1D(s) => s[col].to_f64(),
-        SurfaceLayout::Full2D(s) => s[outer * n_inner + col].to_f64(),
-    }
-}
-
-/// Gather a tile of `tile_len` columns from `(n_outer, nlev, n_inner)` strided memory
-/// into column-major L2-resident tile buffer `dst[local_j * nlev + k]`.
-#[inline]
-fn gather_strided_tile<T: FullposFloat>(
-    layout: &StridedLayout<'_, T>,
-    outer: usize,
-    col_start: usize,
-    tile_len: usize,
-    nlev: usize,
-    n_inner: usize,
-    dst: &mut [f64],
-) {
-    match *layout {
-        StridedLayout::Uniform1D(s) => {
-            for local_j in 0..tile_len {
-                let row = &mut dst[local_j * nlev..(local_j + 1) * nlev];
-                for k in 0..nlev {
-                    row[k] = s[k].to_f64();
-                }
-            }
-        }
-        StridedLayout::Spatial2D(s) => {
-            if n_inner == 1 {
-                for k in 0..nlev {
-                    dst[k] = s[k].to_f64();
-                }
-            } else {
-                for k in 0..nlev {
-                    let src = &s[k * n_inner + col_start..k * n_inner + col_start + tile_len];
-                    for local_j in 0..tile_len {
-                        dst[local_j * nlev + k] = src[local_j].to_f64();
-                    }
-                }
-            }
-        }
-        StridedLayout::Full3D(s) => {
-            let outer_base = outer * nlev * n_inner;
-            if n_inner == 1 {
-                let src = &s[outer_base..outer_base + nlev];
-                for k in 0..nlev {
-                    dst[k] = src[k].to_f64();
-                }
-            } else {
-                for k in 0..nlev {
-                    let src = &s[outer_base + k * n_inner + col_start
-                        ..outer_base + k * n_inner + col_start + tile_len];
-                    for local_j in 0..tile_len {
-                        dst[local_j * nlev + k] = src[local_j].to_f64();
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Read a single scalar from `(n_outer, nlev, n_inner)` at `(outer, k, col)`.
-#[inline]
-fn get_strided_at<T: FullposFloat>(
-    layout: &StridedLayout<'_, T>,
-    outer: usize,
-    k: usize,
-    col: usize,
-    nlev: usize,
-    n_inner: usize,
-) -> f64 {
-    match *layout {
-        StridedLayout::Uniform1D(s) => s[k].to_f64(),
-        StridedLayout::Spatial2D(s) => s[k * n_inner + col].to_f64(),
-        StridedLayout::Full3D(s) => s[(outer * nlev + k) * n_inner + col].to_f64(),
-    }
-}
-
 /// Detect whether a pressure column is bottom-to-top (`p_first > p_last`), ignoring leading/trailing `NaN`s.
 #[inline]
 fn detect_reversed_descending_pressure(p_col: &[f64]) -> bool {
@@ -252,80 +115,6 @@ fn detect_reversed_ascending_height(h_col: &[f64]) -> bool {
         }
     }
     matches!((first, last), (Some(a), Some(b)) if a < b)
-}
-
-/// Fused inline `FOEW(t, delta)` and `FODLEW(t, delta)` using fast `ln`/`exp` (`<= 2 ULP`).
-#[inline(always)]
-fn fast_foew_and_fodlew_f64_with_tc<C: ThermoConstSource>(
-    t: f64,
-    delta: f64,
-    thermo: C,
-) -> (f64, f64) {
-    let t_safe = t.max(1.0);
-    let inv_t = 1.0 / t_safe;
-    let ln_t = fast_ln_f64(t_safe);
-    let b = thermo.rbetw() + delta * thermo.rbetd();
-    let g = thermo.rgamw() + delta * thermo.rgamd();
-    let b_inv_t = b * inv_t;
-    let ew = fast_exp_f64((thermo.ralpw() + delta * thermo.ralpd()) - b_inv_t - g * ln_t);
-    let dlew = (b_inv_t - g) * inv_t;
-    (ew, dlew)
-}
-
-#[inline(always)]
-fn foqs_with_tc<C: ThermoConstSource>(pesp: f64, thermo: C) -> f64 {
-    pesp / (1.0 + thermo.retv() * (1.0 - pesp).max(0.0))
-}
-
-/// Fast standard-atmosphere temperature `T_std(p)` using `fast_exp_f64` (avoids `libm::pow`).
-#[inline]
-fn fast_ppsta_t_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, thermo: C) -> f64 {
-    const ZT: [f64; 9] = [
-        RTSUR, RTTROP, RTSTRA, RTSTR2, RTSTPO, RTMESO, RTMES2, RTMEPO, RTABOV,
-    ];
-    const ZP: [f64; 9] = [
-        VP00, RPTROP, RPSTRA, RPSTR2, RPSTPO, RPMESO, RPMES2, RPMEPO, 0.1,
-    ];
-    const LN_ZP: [f64; 9] = [
-        11.512_925_464_970_229,   // ln(100000.0)
-        10.027_122_748_317_705,   // ln(22632.06)
-        8.607_927_539_893_05,     // ln(5474.889)
-        6.766_213_292_186_241,    // ln(868.0187)
-        4.708_685_519_051_14,     // ln(110.9063)
-        4.203_779_752_540_619,    // ln(66.93887)
-        1.375_339_475_241_484_6,  // ln(3.956420)
-        -0.985_104_995_822_056_3, // ln(0.3734)
-        -2.302_585_092_994_045_5, // ln(0.1)
-    ];
-    const ZDTDZ: [f64; 9] = [
-        RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9,
-    ];
-    let ipr = if p >= ZP[1] {
-        0
-    } else if p >= ZP[2] {
-        1
-    } else if p >= ZP[3] {
-        2
-    } else if p >= ZP[4] {
-        3
-    } else if p >= ZP[5] {
-        4
-    } else if p >= ZP[6] {
-        5
-    } else if p >= ZP[7] {
-        6
-    } else if p >= ZP[8] {
-        7
-    } else {
-        8
-    };
-    let dtdz = ZDTDZ[ipr];
-    if dtdz == 0.0 {
-        ZT[ipr]
-    } else {
-        let zrog = thermo.rd() / thermo.g();
-        ZT[ipr] * fast_exp_f64((-dtdz * zrog) * (lnp - LN_ZP[ipr]))
-    }
 }
 
 /// Reusable per-worker scratch buffers allocated once per Rayon thread via `try_for_each_init`.
@@ -471,18 +260,12 @@ fn hybrid_layer_hydrostatic(
             "gphpre: zero pressure thickness at layer {k}"
         )));
     }
-    let (lnpr_k, alph_k) = if k == 0 && has_zero_top {
-        (fast_ln_f64(p_bot / TOPPRES), RHYDR0)
-    } else {
-        if p_top <= 0.0 {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive half-level pressure at level {k}: {p_top}"
-            )));
-        }
-        let ln_ratio = fast_ln_f64(p_bot / p_top);
-        let alph = 1.0 - (p_top / dp) * ln_ratio;
-        (ln_ratio, alph)
-    };
+    if !(k == 0 && has_zero_top) && p_top <= 0.0 {
+        return Err(FullposError::NumericalError(format!(
+            "gphpre: non-positive half-level pressure at level {k}: {p_top}"
+        )));
+    }
+    let (lnpr_k, alph_k) = eval_gphpre_layer_fast(p_top, p_bot, k == 0, has_zero_top);
     let pf_k = if k + 1 == nlev {
         0.5 * (p_top + ps)
     } else {
@@ -695,13 +478,13 @@ fn diagnose_freezing_level_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
             ak.len().to_string(),
         ));
     }
-    validate_strided(&temperature, n_outer, nlev, n_inner, "temperature")?;
+    temperature.validate(n_outer, nlev, n_inner, "temperature")?;
     if let Some(ref q) = specific_humidity {
-        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+        q.validate(n_outer, nlev, n_inner, "specific_humidity")?;
     }
-    validate_surface(&surface_pressure, n_outer, n_inner, "surface_pressure")?;
+    surface_pressure.validate(n_outer, n_inner, "surface_pressure")?;
     if let Some(ref zs) = z_sfc {
-        validate_surface(zs, n_outer, n_inner, "z_sfc")?;
+        zs.validate(n_outer, n_inner, "z_sfc")?;
     }
 
     let mut vdelb = vec![0.0_f64; nlev];
@@ -891,10 +674,10 @@ fn diagnose_freezing_level_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
             for local_j in 0..tile_len {
                 let col = col_start + local_j;
                 let idx = offset + local_j;
-                let ps_val = get_surface_f64(&surface_pressure, outer, col, n_inner);
+                let ps_val = surface_pressure.get_f64(outer, col, n_inner);
                 let zs_val = z_sfc
                     .as_ref()
-                    .map_or(0.0, |zs| get_surface_f64(zs, outer, col, n_inner));
+                    .map_or(0.0, |zs| zs.get_f64(outer, col, n_inner));
 
                 if !ps_val.is_finite()
                     || ps_val <= 0.0
@@ -966,9 +749,9 @@ fn diagnose_freezing_level_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                         has_zero_top,
                         &prefix,
                     )?;
-                    let t_k = get_strided_at(&temperature, outer, k, col, nlev, n_inner);
+                    let t_k = temperature.get_at(outer, k, col, nlev, n_inner);
                     let r_k = if let Some(ref q_layout) = specific_humidity {
-                        let qv = get_strided_at(q_layout, outer, k, col, nlev, n_inner);
+                        let qv = q_layout.get_at(outer, k, col, nlev, n_inner);
                         let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
                         gprcp_point_with(q_safe, thermo).0
                     } else {
@@ -1135,16 +918,16 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
             "target_temp must be positive and finite [K], got {target_temp}"
         )));
     }
-    validate_strided(&temperature, n_outer, nlev, n_inner, "temperature")?;
-    validate_strided(&pressure, n_outer, nlev, n_inner, "pressure")?;
+    temperature.validate(n_outer, nlev, n_inner, "temperature")?;
+    pressure.validate(n_outer, nlev, n_inner, "pressure")?;
     if let Some(ref gh) = geopotential_height {
-        validate_strided(gh, n_outer, nlev, n_inner, "geopotential_height")?;
+        gh.validate(n_outer, nlev, n_inner, "geopotential_height")?;
     }
     if let Some(ref q) = specific_humidity {
-        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+        q.validate(n_outer, nlev, n_inner, "specific_humidity")?;
     }
     if let Some(ref zs) = z_sfc {
-        validate_surface(zs, n_outer, n_inner, "z_sfc")?;
+        zs.validate(n_outer, n_inner, "z_sfc")?;
     }
 
     let total_cols = n_outer * n_inner;
@@ -1164,8 +947,7 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
         while offset < h_chunk.len() {
             let (outer, col_start, tile_len) =
                 tile_bounds(global_start + offset, h_chunk.len() - offset, n_inner);
-            gather_strided_tile(
-                &temperature,
+            temperature.gather_tile_broadcast(
                 outer,
                 col_start,
                 tile_len,
@@ -1173,8 +955,7 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                 n_inner,
                 &mut sc.t_tile,
             );
-            gather_strided_tile(
-                &pressure,
+            pressure.gather_tile_broadcast(
                 outer,
                 col_start,
                 tile_len,
@@ -1183,8 +964,7 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                 &mut sc.p_tile,
             );
             if let Some(ref gh_l) = geopotential_height {
-                gather_strided_tile(
-                    gh_l,
+                gh_l.gather_tile_broadcast(
                     outer,
                     col_start,
                     tile_len,
@@ -1194,8 +974,7 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                 );
             }
             if let Some(ref q_l) = specific_humidity {
-                gather_strided_tile(
-                    q_l,
+                q_l.gather_tile_broadcast(
                     outer,
                     col_start,
                     tile_len,
@@ -1210,7 +989,7 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                 let idx = offset + local_j;
                 let zs_val = z_sfc
                     .as_ref()
-                    .map_or(0.0, |zs| get_surface_f64(zs, outer, col, n_inner));
+                    .map_or(0.0, |zs| zs.get_f64(outer, col, n_inner));
                 if !zs_val.is_finite() {
                     write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
                     continue;
@@ -2082,16 +1861,16 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
             ak.len().to_string(),
         ));
     }
-    validate_strided(&temperature, n_outer, nlev, n_inner, "temperature")?;
+    temperature.validate(n_outer, nlev, n_inner, "temperature")?;
     if let Some(ref q) = specific_humidity {
-        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+        q.validate(n_outer, nlev, n_inner, "specific_humidity")?;
     }
-    validate_surface(&surface_pressure, n_outer, n_inner, "surface_pressure")?;
+    surface_pressure.validate(n_outer, n_inner, "surface_pressure")?;
     if let Some(ref ts) = t_sfc {
-        validate_surface(ts, n_outer, n_inner, "t_sfc")?;
+        ts.validate(n_outer, n_inner, "t_sfc")?;
     }
     if let Some(ref pr) = precip {
-        validate_surface(pr, n_outer, n_inner, "precip")?;
+        pr.validate(n_outer, n_inner, "precip")?;
     }
 
     let total_cols = n_outer * n_inner;
@@ -2110,7 +1889,7 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
                     let mut any_wet = false;
                     for (local_j, wm) in wet_mask[..tile_len].iter_mut().enumerate() {
                         let col = col_start + local_j;
-                        let pv = get_surface_f64(pr_l, outer, col, n_inner);
+                        let pv = pr_l.get_f64(outer, col, n_inner);
                         if pv.is_finite() && pv > precip_threshold {
                             *wm = true;
                             any_wet = true;
@@ -2125,8 +1904,7 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
                     }
                 }
 
-                gather_strided_tile(
-                    &temperature,
+                temperature.gather_tile_broadcast(
                     outer,
                     col_start,
                     tile_len,
@@ -2141,16 +1919,14 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
                     }
                     let col = col_start + local_j;
                     let idx = offset + local_j;
-                    let ps_val = get_surface_f64(&surface_pressure, outer, col, n_inner);
+                    let ps_val = surface_pressure.get_f64(outer, col, n_inner);
                     if !ps_val.is_finite() || ps_val <= 0.0 {
                         chunk[idx] = 0;
                         continue;
                     }
                     let range = local_j * nlev..(local_j + 1) * nlev;
                     let t_col = &sc.t_tile[range];
-                    let ts_opt = t_sfc
-                        .as_ref()
-                        .map(|ts| get_surface_f64(ts, outer, col, n_inner));
+                    let ts_opt = t_sfc.as_ref().map(|ts| ts.get_f64(outer, col, n_inner));
                     let p_fn = |k: usize| {
                         let pb = if k + 1 == nlev {
                             ps_val
@@ -2162,7 +1938,7 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
                     let q_fn = |k: usize| {
                         specific_humidity
                             .as_ref()
-                            .map(|ql| get_strided_at(ql, outer, k, col, nlev, n_inner))
+                            .map(|ql| ql.get_at(outer, k, col, nlev, n_inner))
                     };
                     chunk[idx] = classify_ptype_col_lazy(
                         t_col,
@@ -2289,16 +2065,16 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
             "diagnose_precipitation_type_pressure requires n_outer >= 1, nlev >= 2, n_inner >= 1; got ({n_outer}, {nlev}, {n_inner})"
         )));
     }
-    validate_strided(&temperature, n_outer, nlev, n_inner, "temperature")?;
-    validate_strided(&pressure, n_outer, nlev, n_inner, "pressure")?;
+    temperature.validate(n_outer, nlev, n_inner, "temperature")?;
+    pressure.validate(n_outer, nlev, n_inner, "pressure")?;
     if let Some(ref q) = specific_humidity {
-        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+        q.validate(n_outer, nlev, n_inner, "specific_humidity")?;
     }
     if let Some(ref ts) = t_sfc {
-        validate_surface(ts, n_outer, n_inner, "t_sfc")?;
+        ts.validate(n_outer, n_inner, "t_sfc")?;
     }
     if let Some(ref pr) = precip {
-        validate_surface(pr, n_outer, n_inner, "precip")?;
+        pr.validate(n_outer, n_inner, "precip")?;
     }
 
     let total_cols = n_outer * n_inner;
@@ -2316,7 +2092,7 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
                     let mut any_wet = false;
                     for (local_j, wm) in wet_mask[..tile_len].iter_mut().enumerate() {
                         let col = col_start + local_j;
-                        let pv = get_surface_f64(pr_l, outer, col, n_inner);
+                        let pv = pr_l.get_f64(outer, col, n_inner);
                         if pv.is_finite() && pv > precip_threshold {
                             *wm = true;
                             any_wet = true;
@@ -2331,8 +2107,7 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
                     }
                 }
 
-                gather_strided_tile(
-                    &temperature,
+                temperature.gather_tile_broadcast(
                     outer,
                     col_start,
                     tile_len,
@@ -2340,8 +2115,7 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
                     n_inner,
                     &mut sc.t_tile,
                 );
-                gather_strided_tile(
-                    &pressure,
+                pressure.gather_tile_broadcast(
                     outer,
                     col_start,
                     tile_len,
@@ -2392,14 +2166,12 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
                         chunk[idx] = 0;
                         continue;
                     }
-                    let ts_opt = t_sfc
-                        .as_ref()
-                        .map(|ts| get_surface_f64(ts, outer, col, n_inner));
+                    let ts_opt = t_sfc.as_ref().map(|ts| ts.get_f64(outer, col, n_inner));
                     let q_fn = |k: usize| {
                         let k_src = if reversed { nlev - 1 - k } else { k };
                         specific_humidity
                             .as_ref()
-                            .map(|ql| get_strided_at(ql, outer, k_src, col, nlev, n_inner))
+                            .map(|ql| ql.get_at(outer, k_src, col, nlev, n_inner))
                     };
                     chunk[idx] = classify_ptype_col_lazy(
                         t_col,
@@ -2646,16 +2418,16 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
             ak.len().to_string(),
         ));
     }
-    validate_strided(&cloud_cover, n_outer, nlev, n_inner, "cloud_cover")?;
-    validate_surface(&surface_pressure, n_outer, n_inner, "surface_pressure")?;
+    cloud_cover.validate(n_outer, nlev, n_inner, "cloud_cover")?;
+    surface_pressure.validate(n_outer, n_inner, "surface_pressure")?;
     if let Some(ref t) = temperature {
-        validate_strided(t, n_outer, nlev, n_inner, "temperature")?;
+        t.validate(n_outer, nlev, n_inner, "temperature")?;
     }
     if let Some(ref q) = specific_humidity {
-        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+        q.validate(n_outer, nlev, n_inner, "specific_humidity")?;
     }
     if let Some(ref zs) = z_sfc {
-        validate_surface(zs, n_outer, n_inner, "z_sfc")?;
+        zs.validate(n_outer, n_inner, "z_sfc")?;
     }
 
     let mut vdelb = vec![0.0_f64; nlev];
@@ -2833,10 +2605,10 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
             for local_j in 0..tile_len {
                 let col = col_start + local_j;
                 let idx = offset + local_j;
-                let ps_val = get_surface_f64(&surface_pressure, outer, col, n_inner);
+                let ps_val = surface_pressure.get_f64(outer, col, n_inner);
                 let zs_val = z_sfc
                     .as_ref()
-                    .map_or(0.0, |zs| get_surface_f64(zs, outer, col, n_inner));
+                    .map_or(0.0, |zs| zs.get_f64(outer, col, n_inner));
                 if !ps_val.is_finite()
                     || ps_val <= 0.0
                     || !zs_val.is_finite()
@@ -2916,17 +2688,17 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                     )?;
                     let t_k = match temperature {
                         Some(ref tl) => {
-                            let tv = get_strided_at(tl, outer, k, col, nlev, n_inner);
+                            let tv = tl.get_at(outer, k, col, nlev, n_inner);
                             if tv.is_finite() {
                                 tv
                             } else {
-                                fast_ppsta_t_with_tc(pf_k, fast_ln_f64(pf_k), thermo)
+                                ppsta_t_fast_with_tc(pf_k, fast_ln_f64(pf_k), thermo)
                             }
                         }
-                        None => fast_ppsta_t_with_tc(pf_k, fast_ln_f64(pf_k), thermo),
+                        None => ppsta_t_fast_with_tc(pf_k, fast_ln_f64(pf_k), thermo),
                     };
                     let r_k = if let Some(ref ql) = specific_humidity {
-                        let qv = get_strided_at(ql, outer, k, col, nlev, n_inner);
+                        let qv = ql.get_at(outer, k, col, nlev, n_inner);
                         let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
                         gprcp_point_with(q_safe, thermo).0
                     } else {
@@ -2950,7 +2722,7 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                         } else if k == kb_idx {
                             let cc_below = if interpolate && kb_idx < kb && z_below_base.is_finite()
                             {
-                                get_strided_at(&cloud_cover, outer, kb_idx + 1, col, nlev, n_inner)
+                                cloud_cover.get_at(outer, kb_idx + 1, col, nlev, n_inner)
                             } else {
                                 f64::NAN
                             };
@@ -2979,7 +2751,7 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                         } else if k == kc_idx {
                             let cc_below = if interpolate && kc_idx < kb && z_below_ceil.is_finite()
                             {
-                                get_strided_at(&cloud_cover, outer, kc_idx + 1, col, nlev, n_inner)
+                                cloud_cover.get_at(outer, kc_idx + 1, col, nlev, n_inner)
                             } else {
                                 f64::NAN
                             };
@@ -3005,7 +2777,7 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
 
                 if k_base.is_none() && lcl_fallback {
                     if let Some(ref ql) = specific_humidity {
-                        let q0 = get_strided_at(ql, outer, nlev - 1, col, nlev, n_inner);
+                        let q0 = ql.get_at(outer, nlev - 1, col, nlev, n_inner);
                         let (zl, pl) =
                             lcl_from_state_with_tc(p_bot_full, t_bot, q0, z_bot_full, thermo);
                         zb = zl;
@@ -3216,21 +2988,21 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
         ));
     }
 
-    validate_strided(&cloud_cover, n_outer, nlev, n_inner, "cloud_cover")?;
+    cloud_cover.validate(n_outer, nlev, n_inner, "cloud_cover")?;
     if let Some(ref p) = pressure {
-        validate_strided(p, n_outer, nlev, n_inner, "pressure")?;
+        p.validate(n_outer, nlev, n_inner, "pressure")?;
     }
     if let Some(ref h) = height {
-        validate_strided(h, n_outer, nlev, n_inner, "height")?;
+        h.validate(n_outer, nlev, n_inner, "height")?;
     }
     if let Some(ref t) = temperature {
-        validate_strided(t, n_outer, nlev, n_inner, "temperature")?;
+        t.validate(n_outer, nlev, n_inner, "temperature")?;
     }
     if let Some(ref q) = specific_humidity {
-        validate_strided(q, n_outer, nlev, n_inner, "specific_humidity")?;
+        q.validate(n_outer, nlev, n_inner, "specific_humidity")?;
     }
     if let Some(ref zs) = z_sfc {
-        validate_surface(zs, n_outer, n_inner, "z_sfc")?;
+        zs.validate(n_outer, n_inner, "z_sfc")?;
     }
 
     let has_pressure = pressure.is_some();
@@ -3266,8 +3038,7 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
         while offset < base_c.len() {
             let (outer, col_start, tile_len) =
                 tile_bounds(global_start + offset, base_c.len() - offset, n_inner);
-            gather_strided_tile(
-                &cloud_cover,
+            cloud_cover.gather_tile_broadcast(
                 outer,
                 col_start,
                 tile_len,
@@ -3276,48 +3047,16 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                 &mut sc.cc_tile,
             );
             if let Some(ref pl) = pressure {
-                gather_strided_tile(
-                    pl,
-                    outer,
-                    col_start,
-                    tile_len,
-                    nlev,
-                    n_inner,
-                    &mut sc.p_tile,
-                );
+                pl.gather_tile_broadcast(outer, col_start, tile_len, nlev, n_inner, &mut sc.p_tile);
             }
             if let Some(ref hl) = height {
-                gather_strided_tile(
-                    hl,
-                    outer,
-                    col_start,
-                    tile_len,
-                    nlev,
-                    n_inner,
-                    &mut sc.h_tile,
-                );
+                hl.gather_tile_broadcast(outer, col_start, tile_len, nlev, n_inner, &mut sc.h_tile);
             }
             if let Some(ref tl) = temperature {
-                gather_strided_tile(
-                    tl,
-                    outer,
-                    col_start,
-                    tile_len,
-                    nlev,
-                    n_inner,
-                    &mut sc.t_tile,
-                );
+                tl.gather_tile_broadcast(outer, col_start, tile_len, nlev, n_inner, &mut sc.t_tile);
             }
             if let Some(ref ql) = specific_humidity {
-                gather_strided_tile(
-                    ql,
-                    outer,
-                    col_start,
-                    tile_len,
-                    nlev,
-                    n_inner,
-                    &mut sc.q_tile,
-                );
+                ql.gather_tile_broadcast(outer, col_start, tile_len, nlev, n_inner, &mut sc.q_tile);
             }
 
             for local_j in 0..tile_len {
@@ -3325,7 +3064,7 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                 let idx = offset + local_j;
                 let zs_val = z_sfc
                     .as_ref()
-                    .map_or(0.0, |zs| get_surface_f64(zs, outer, col, n_inner));
+                    .map_or(0.0, |zs| zs.get_f64(outer, col, n_inner));
                 let range = local_j * nlev..(local_j + 1) * nlev;
 
                 let is_reversed = if has_pressure {
@@ -3430,12 +3169,12 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                         let t_lo = if has_t && sc.t_tile[local_j * nlev + k + 1].is_finite() {
                             sc.t_tile[local_j * nlev + k + 1]
                         } else {
-                            fast_ppsta_t_with_tc(p_col[k + 1], fast_ln_f64(p_col[k + 1]), thermo)
+                            ppsta_t_fast_with_tc(p_col[k + 1], fast_ln_f64(p_col[k + 1]), thermo)
                         };
                         let t_hi = if has_t && sc.t_tile[local_j * nlev + k].is_finite() {
                             sc.t_tile[local_j * nlev + k]
                         } else {
-                            fast_ppsta_t_with_tc(p_col[k], fast_ln_f64(p_col[k]), thermo)
+                            ppsta_t_fast_with_tc(p_col[k], fast_ln_f64(p_col[k]), thermo)
                         };
                         let tv_mean = if has_q {
                             let q_lo = sc.q_tile[local_j * nlev + k + 1];

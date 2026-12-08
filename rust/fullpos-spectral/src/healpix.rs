@@ -33,7 +33,9 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
-use crate::engine::{map_wavenumbers_balanced, should_parallelize, ScratchMat};
+use crate::engine::{
+    assemble_nh_sh_fourier_m, map_wavenumbers_balanced, should_parallelize, ScratchMat,
+};
 use crate::geometry::vdtuv_m_tables;
 use crate::legendre::eval_legendre_split_nh;
 
@@ -611,50 +613,16 @@ impl HealpixSpectralPlan {
             } else {
                 None
             };
-            let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * slot_stride];
-            for f in 0..chunk_nfld {
-                let nh_base = f * slot_stride;
-                let eq_pos = nh_base + n_pairs_m;
-                let sh_base = nh_base + idglu;
-                if m == 0 {
-                    if let Some(ca) = c_asym {
-                        for j in 0..n_pairs_m {
-                            let sv = c_sym[(j, f)];
-                            let av = ca[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                        }
-                    } else {
-                        for j in 0..n_pairs_m {
-                            let sv = c_sym[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv, 0.0_f64);
-                        }
-                    }
-                    fourier_m[eq_pos] = Complex64::new(c_sym[(n_pairs_m, f)], 0.0_f64);
-                } else {
-                    if let Some(ca) = c_asym {
-                        for j in 0..n_pairs_m {
-                            let sr = c_sym[(j, 2 * f)];
-                            let si = c_sym[(j, 2 * f + 1)];
-                            let ar = ca[(j, 2 * f)];
-                            let ai = ca[(j, 2 * f + 1)];
-                            fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                            fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                        }
-                    } else {
-                        for j in 0..n_pairs_m {
-                            let sr = c_sym[(j, 2 * f)];
-                            let si = c_sym[(j, 2 * f + 1)];
-                            fourier_m[nh_base + j] = Complex64::new(sr, si);
-                            fourier_m[sh_base + j] = Complex64::new(sr, si);
-                        }
-                    }
-                    fourier_m[eq_pos] =
-                        Complex64::new(c_sym[(n_pairs_m, 2 * f)], c_sym[(n_pairs_m, 2 * f + 1)]);
-                }
-            }
-            fourier_m
+            assemble_nh_sh_fourier_m(
+                m,
+                chunk_nfld,
+                n_pairs_m,
+                idglu,
+                slot_stride,
+                true,
+                Some(c_sym),
+                c_asym,
+            )
         };
 
         map_wavenumbers_balanced::<HpLeinvScalarScratch, _, _>(trunc, use_par, compute_m)
@@ -1811,39 +1779,16 @@ impl HealpixSpectralPlan {
                 } else {
                     None
                 };
-                let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); nfld_uv * slot_stride];
-                for f in 0..nfld_uv {
-                    let nh_base = f * slot_stride;
-                    let eq_pos = nh_base + n_pairs_m;
-                    let sh_base = nh_base + idglu;
-                    if m == 0 {
-                        if let Some(ca) = c_asym {
-                            for j in 0..n_pairs_m {
-                                let sv = c_sym[(j, f)];
-                                let av = ca[(j, f)];
-                                fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                                fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                            }
-                        }
-                        fourier_m[eq_pos] = Complex64::new(c_sym[(n_pairs_m, f)], 0.0_f64);
-                    } else {
-                        if let Some(ca) = c_asym {
-                            for j in 0..n_pairs_m {
-                                let sr = c_sym[(j, 2 * f)];
-                                let si = c_sym[(j, 2 * f + 1)];
-                                let ar = ca[(j, 2 * f)];
-                                let ai = ca[(j, 2 * f + 1)];
-                                fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                                fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                            }
-                        }
-                        fourier_m[eq_pos] = Complex64::new(
-                            c_sym[(n_pairs_m, 2 * f)],
-                            c_sym[(n_pairs_m, 2 * f + 1)],
-                        );
-                    }
-                }
-                fourier_m
+                assemble_nh_sh_fourier_m(
+                    m,
+                    nfld_uv,
+                    n_pairs_m,
+                    idglu,
+                    slot_stride,
+                    true,
+                    Some(c_sym),
+                    c_asym,
+                )
             };
 
             let fourier_by_m: Vec<Vec<Complex64>> =

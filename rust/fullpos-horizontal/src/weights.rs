@@ -23,8 +23,8 @@ use crate::healpix::{HealpixPlan, HealpixPlanKernel};
 use crate::knn::{KnnKernel, KnnPlan, RestructurePlan};
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
-    should_parallelize, HaloHorizontalPlan, HaloPlanKernel, RegularHorizontalPlan,
-    RegularPlanKernel, RingLonTable, SeparableLatRow, SeparableRowKind,
+    should_parallelize, validate_batch_and_mask, HaloHorizontalPlan, HaloPlanKernel,
+    RegularHorizontalPlan, RegularPlanKernel, RingLonTable, SeparableLatRow, SeparableRowKind,
 };
 use crate::suhow::{InterpolationMethod, MonotonicMode};
 use crate::voronoi::VoronoiPlan;
@@ -1077,14 +1077,15 @@ impl FePlan {
 
 #[cold]
 #[inline(never)]
-fn eval_csr_row_cold<T: FullposFloat>(
+pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     src: &[T],
     mask: Option<&[bool]>,
     cols: &[u32],
     ws: &[f64],
     mode: MissingValueMode,
     nan: T,
-    oob: &AtomicBool,
+    oob: Option<&AtomicBool>,
+    always_normalize: bool,
 ) -> T {
     if cols.is_empty() {
         return nan;
@@ -1095,7 +1096,9 @@ fn eval_csr_row_cold<T: FullposFloat>(
         };
         let c = cols[off] as usize;
         let Some(&v) = src.get(c) else {
-            oob.store(true, Ordering::Relaxed);
+            if let Some(flag) = oob {
+                flag.store(true, Ordering::Relaxed);
+            }
             return nan;
         };
         if mask.is_some_and(|m| !m[c]) {
@@ -1105,13 +1108,16 @@ fn eval_csr_row_cold<T: FullposFloat>(
     }
     if mode == MissingValueMode::MissingIfAny {
         let mut acc = 0.0_f64;
+        let mut wsum = 0.0_f64;
         for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
             let c = c_u32 as usize;
             let Some(&raw_v) = src.get(c) else {
-                oob.store(true, Ordering::Relaxed);
+                if let Some(flag) = oob {
+                    flag.store(true, Ordering::Relaxed);
+                }
                 return nan;
             };
-            if w == 0.0 {
+            if w <= 0.0 {
                 continue;
             }
             if mask.is_some_and(|m| !m[c]) {
@@ -1121,9 +1127,18 @@ fn eval_csr_row_cold<T: FullposFloat>(
             if !v.is_finite() {
                 return nan;
             }
-            acc += w * v;
+            acc = w.mul_add(v, acc);
+            wsum += w;
         }
-        return T::from_f64(acc);
+        return if always_normalize {
+            if wsum > 0.0 {
+                T::from_f64(acc / wsum)
+            } else {
+                nan
+            }
+        } else {
+            T::from_f64(acc)
+        };
     }
 
     let check_heaviest = mode == MissingValueMode::MissingIfHeaviest;
@@ -1136,7 +1151,9 @@ fn eval_csr_row_cold<T: FullposFloat>(
     for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
         let c = c_u32 as usize;
         let Some(&raw_v) = src.get(c) else {
-            oob.store(true, Ordering::Relaxed);
+            if let Some(flag) = oob {
+                flag.store(true, Ordering::Relaxed);
+            }
             return nan;
         };
         let v = raw_v.to_f64();
@@ -1144,7 +1161,7 @@ fn eval_csr_row_cold<T: FullposFloat>(
         if miss {
             n_missing += 1;
         } else {
-            acc += w * v;
+            acc = w.mul_add(v, acc);
             wsum += w;
         }
         if check_heaviest && heaviest_w < w {
@@ -1153,10 +1170,15 @@ fn eval_csr_row_cold<T: FullposFloat>(
         }
     }
 
-    if n_missing == 0 {
+    if n_missing == 0 && !always_normalize {
         return T::from_f64(acc);
     }
-    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || wsum.abs() <= 1.0e-15 {
+    let bad_wsum = if always_normalize {
+        wsum <= 0.0
+    } else {
+        wsum.abs() <= 1.0e-15
+    };
+    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || bad_wsum {
         nan
     } else {
         T::from_f64(acc / wsum)
@@ -1190,14 +1212,15 @@ fn eval_csr_field_range<T: FullposFloat>(
             }
             let start = start_u64 as usize;
             let end = end_u64 as usize;
-            *dst = eval_csr_row_cold(
+            *dst = eval_csr_row_missing(
                 src,
                 mask,
                 &col_idx[start..end],
                 &weights[start..end],
                 mode,
                 nan,
-                oob,
+                Some(oob),
+                false,
             );
         }
         return;
@@ -1236,7 +1259,7 @@ fn eval_csr_field_range<T: FullposFloat>(
         *dst = if acc.is_finite() {
             T::from_f64(acc)
         } else {
-            eval_csr_row_cold(src, None, cols, ws, mode, nan, oob)
+            eval_csr_row_missing(src, None, cols, ws, mode, nan, Some(oob), false)
         };
     }
 }
@@ -1349,7 +1372,7 @@ fn eval_csr_tile_strip_const<T: FullposFloat, const K: usize>(
                 outs[k][local_t] = if a.is_finite() {
                     T::from_f64(a)
                 } else {
-                    eval_csr_row_cold(srcs[k], None, cols, ws, mode, nan, oob)
+                    eval_csr_row_missing(srcs[k], None, cols, ws, mode, nan, Some(oob), false)
                 };
             }
         }
@@ -1501,34 +1524,8 @@ pub fn apply_csr_batch<T: FullposFloat>(
             format!("({}, {})", col_idx.len(), weights.len()),
         ));
     }
-    if nfields == 0 {
-        return Err(FullposError::InvalidArgument(
-            "nfields must be positive".to_string(),
-        ));
-    }
-    let expected_in = n_src.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument("CSR batch input size overflows usize".to_string())
-    })?;
-    if values.len() != expected_in {
-        return Err(FullposError::dim_mismatch(
-            format!("{expected_in} elements ({nfields} fields x {n_src} source points)"),
-            format!("{} elements", values.len()),
-        ));
-    }
-    let per_field_mask = match src_mask {
-        None => false,
-        Some(m) if m.len() == n_src => false,
-        Some(m) if m.len() == expected_in => true,
-        Some(m) => {
-            return Err(FullposError::dim_mismatch(
-                format!("{n_src} or {expected_in} mask entries"),
-                format!("{} mask entries", m.len()),
-            ));
-        }
-    };
-    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument("CSR batch output size overflows usize".to_string())
-    })?;
+    let (out_len, per_field_mask) =
+        validate_batch_and_mask("CSR", values.len(), n_src, n_tgt, nfields, src_mask, false)?;
     let mut out = vec![T::ZERO; out_len];
     if n_tgt == 0 {
         return Ok(out);

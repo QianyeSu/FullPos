@@ -1,7 +1,7 @@
 //! High-speed, low-memory 3D unit-sphere spatial index ([`SphereKdTree`]) and exact
 //! ECMWF `eckit`/`MIR` spherical geometry helpers.
 //!
-//! Shared foundation for Phase 7 horizontal engines:
+//! Shared foundation for horizontal regridding engines:
 //! - [`crate::knn`] (`KNearest` distance weightings, coastal LSM, and `Restructure`)
 //! - [`crate::voronoi`] (`VoronoiMethod` & `VoronoiStatistics`)
 //! - [`crate::fe`] (`FiniteElement` unstructured triangle/quad & curvilinear `ORCA` ocean meshes)
@@ -56,6 +56,91 @@ pub fn latlon_to_unit_xyz(lat_rad: f64, lon_rad: f64) -> [f64; 3] {
     let (sin_lat, cos_lat) = lat_rad.sin_cos();
     let (sin_lon, cos_lon) = lon_rad.sin_cos();
     [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
+}
+
+#[inline(always)]
+pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline(always)]
+pub(crate) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline(always)]
+pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline(always)]
+pub(crate) fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+#[inline(always)]
+pub(crate) fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = norm3(a);
+    if n > 1.0e-15 && n.is_finite() {
+        let inv = 1.0 / n;
+        Some([a[0] * inv, a[1] * inv, a[2] * inv])
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub(crate) fn normalize3_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let r = norm3(a);
+    if r > 0.0 {
+        [a[0] / r, a[1] / r, a[2] / r]
+    } else {
+        fallback
+    }
+}
+
+/// Exact Van Oosterom–Strackee spherical triangle solid angle [sr] for unit-sphere vertices.
+#[inline(always)]
+pub(crate) fn sph_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let num = dot3(a, cross3(b, c)).abs();
+    let den = 1.0 + dot3(a, b) + dot3(b, c) + dot3(c, a);
+    2.0 * num.atan2(den.max(1.0e-30))
+}
+
+#[inline(always)]
+pub(crate) fn unit_xyz_to_latlon_rad(p: [f64; 3]) -> (f64, f64) {
+    let lat = p[2].clamp(-1.0, 1.0).asin();
+    let mut lon = p[1].atan2(p[0]);
+    if lon < 0.0 {
+        lon += core::f64::consts::TAU;
+    }
+    if lon >= core::f64::consts::TAU {
+        lon = 0.0;
+    }
+    (lat, lon)
+}
+
+#[inline(always)]
+pub(crate) fn wrap_lon_rad_pm_pi(lon: f64) -> f64 {
+    let mut x =
+        (lon + core::f64::consts::PI).rem_euclid(core::f64::consts::TAU) - core::f64::consts::PI;
+    if x <= -core::f64::consts::PI {
+        x += core::f64::consts::TAU;
+    }
+    x
+}
+
+#[inline(always)]
+pub(crate) fn wrap_lon_deg_0_360(lon_deg: f64) -> f64 {
+    let mut x = lon_deg.rem_euclid(360.0);
+    if x >= 360.0 || x == -0.0 {
+        x = 0.0;
+    }
+    x
 }
 
 /// Squared 3D Euclidean chord distance between two unit-sphere points.

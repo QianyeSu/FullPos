@@ -21,21 +21,23 @@
 //!   outputs, `nfields == 0` empty-batch support, and `for_each_init` thread-local reusable
 //!   scratch buffers (`0` per-cell heap allocations).
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{FullposError, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
 use crate::conservative::{global_conservative_cache, ConservativeGrid, ConservativePlan};
-use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
-use crate::plan::{should_parallelize, Fingerprint, MAX_CACHED_PLANS};
+use crate::nonlinear::MissingValueMode;
+use crate::plan::{
+    should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache, Fingerprint,
+};
+use crate::stats_kernels::{
+    eval_stats_range_with_mode, resolve_field_validity_for_stat, StatKind, StatScratch,
+};
 use crate::vector::ZeroAllocFloat;
 
 /// Target-cell tile size for single/few-field parallel execution.
 const GRIDBOX_TARGET_TILE: usize = 4_096;
-
-/// Small-cell cutoff below which sorting in L1 cache beats quickselect.
-const ORDER_SORT_CUTOFF: usize = 32;
 
 /// Statistical reduction supported by [`GridBoxStatsPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,6 +124,26 @@ impl GridBoxStat {
             Self::ModeIntegral => "mode_integral",
             Self::ModeBoolean => "mode_boolean",
             Self::Quantile => "quantile",
+        }
+    }
+
+    #[inline(always)]
+    const fn to_stat_kind(self) -> StatKind {
+        match self {
+            Self::Mean => StatKind::Mean,
+            Self::WeightedMean => StatKind::WeightedMean,
+            Self::Sum => StatKind::Sum,
+            Self::Min => StatKind::Min,
+            Self::Max => StatKind::Max,
+            Self::Count => StatKind::Count,
+            Self::Variance => StatKind::Variance,
+            Self::StdDev => StatKind::StdDev,
+            Self::Median => StatKind::Median,
+            Self::MedianIntegral => StatKind::MedianIntegral,
+            Self::Mode => StatKind::Mode,
+            Self::ModeIntegral => StatKind::ModeIntegral,
+            Self::ModeBoolean => StatKind::ModeBoolean,
+            Self::Quantile => StatKind::Quantile,
         }
     }
 }
@@ -304,7 +326,7 @@ impl GridBoxStatsPlan {
             values,
             src_mask,
             &mut out,
-            stat,
+            stat.to_stat_kind(),
             q,
             options,
             missing_mode,
@@ -348,28 +370,15 @@ impl GridBoxStatsPlan {
         let q = options.validate(stat)?;
         let n_src = self.n_src();
         let n_tgt = self.n_tgt();
-        let expected = n_src.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument(
-                "gridbox_stats batch input size overflows usize".to_string(),
-            )
-        })?;
-        if values.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!("{expected} elements ({nfields} fields x {n_src} src)"),
-                format!("{} elements", values.len()),
-            ));
-        }
-        let per_field_mask = match src_mask {
-            None => false,
-            Some(m) if m.len() == n_src => false,
-            Some(m) if m.len() == expected => true,
-            Some(m) => {
-                return Err(FullposError::dim_mismatch(
-                    format!("{n_src} or {expected} mask entries"),
-                    format!("{} mask entries", m.len()),
-                ));
-            }
-        };
+        let (out_len, per_field_mask) = validate_batch_and_mask(
+            "gridbox_stats",
+            values.len(),
+            n_src,
+            n_tgt,
+            nfields,
+            src_mask,
+            true,
+        )?;
         if nfields == 0 {
             return Ok(Vec::new());
         }
@@ -380,16 +389,12 @@ impl GridBoxStatsPlan {
         }
 
         let (row_ptr, col_idx, weights) = self.csr_footprint()?;
-        let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument(
-                "gridbox_stats batch output size overflows usize".to_string(),
-            )
-        })?;
         let mut out = T::vec_zeroed(out_len);
         if n_tgt == 0 {
             return Ok(out);
         }
 
+        let stat_kind = stat.to_stat_kind();
         let n_threads = rayon::current_num_threads();
         let field_work = n_tgt.max(col_idx.len());
         let total_work = field_work.saturating_mul(nfields);
@@ -401,7 +406,7 @@ impl GridBoxStatsPlan {
                     .zip(values.par_chunks_exact(n_src))
                     .enumerate()
                     .for_each(|(f, (out_f, src_f))| {
-                        let mask_f = slice_field_mask(src_mask, per_field_mask, f, n_src);
+                        let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
                         apply_field_into(
                             row_ptr,
                             col_idx,
@@ -410,7 +415,7 @@ impl GridBoxStatsPlan {
                             src_f,
                             mask_f,
                             out_f,
-                            stat,
+                            stat_kind,
                             q,
                             options,
                             missing_mode,
@@ -422,20 +427,25 @@ impl GridBoxStatsPlan {
                     .zip(values.par_chunks_exact(n_src))
                     .enumerate()
                     .for_each_init(
-                        || StatScratch::for_stat(stat, options.weighted_quantile),
+                        || StatScratch::for_stat(stat_kind, options.weighted_quantile),
                         |scratch, (f, (out_f, src_f))| {
-                            let mask_f = slice_field_mask(src_mask, per_field_mask, f, n_src);
-                            let (eff_mode, all_valid) =
-                                resolve_field_validity(src_f, mask_f, missing_mode);
-                            eval_range_with_mode(
+                            let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
+                            let (eff_mode, all_valid) = resolve_field_validity_for_stat(
+                                src_f,
+                                mask_f,
+                                missing_mode,
+                                stat_kind,
+                            );
+                            eval_stats_range_with_mode(
                                 row_ptr,
                                 col_idx,
                                 weights,
+                                false,
                                 src_f,
                                 mask_f,
                                 out_f,
                                 0,
-                                stat,
+                                stat_kind,
                                 q,
                                 options.disambiguate_max,
                                 options.weighted_quantile,
@@ -447,23 +457,25 @@ impl GridBoxStatsPlan {
                     );
             }
         } else if nfields > 1 {
-            let mut scratch = StatScratch::for_stat(stat, options.weighted_quantile);
+            let mut scratch = StatScratch::for_stat(stat_kind, options.weighted_quantile);
             for (f, (out_f, src_f)) in out
                 .chunks_exact_mut(n_tgt)
                 .zip(values.chunks_exact(n_src))
                 .enumerate()
             {
-                let mask_f = slice_field_mask(src_mask, per_field_mask, f, n_src);
-                let (eff_mode, all_valid) = resolve_field_validity(src_f, mask_f, missing_mode);
-                eval_range_with_mode(
+                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
+                let (eff_mode, all_valid) =
+                    resolve_field_validity_for_stat(src_f, mask_f, missing_mode, stat_kind);
+                eval_stats_range_with_mode(
                     row_ptr,
                     col_idx,
                     weights,
+                    false,
                     src_f,
                     mask_f,
                     out_f,
                     0,
-                    stat,
+                    stat_kind,
                     q,
                     options.disambiguate_max,
                     options.weighted_quantile,
@@ -481,7 +493,7 @@ impl GridBoxStatsPlan {
                 values,
                 src_mask,
                 &mut out,
-                stat,
+                stat_kind,
                 q,
                 options,
                 missing_mode,
@@ -493,37 +505,6 @@ impl GridBoxStatsPlan {
     }
 }
 
-#[inline]
-fn slice_field_mask(
-    src_mask: Option<&[bool]>,
-    per_field_mask: bool,
-    f: usize,
-    n_src: usize,
-) -> Option<&[bool]> {
-    src_mask.map(|m| {
-        if per_field_mask {
-            &m[f * n_src..(f + 1) * n_src]
-        } else {
-            m
-        }
-    })
-}
-
-#[inline]
-fn resolve_field_validity<T: ZeroAllocFloat>(
-    src: &[T],
-    src_mask: Option<&[bool]>,
-    missing_mode: MissingValueMode,
-) -> (MissingValueMode, bool) {
-    let all_valid = src_mask.is_none() && src.iter().all(|v| v.is_finite());
-    let eff_mode = if all_valid && missing_mode != MissingValueMode::Heaviest {
-        MissingValueMode::Renormalize
-    } else {
-        missing_mode
-    };
-    (eff_mode, all_valid)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_field_into<T: ZeroAllocFloat>(
     row_ptr: &[usize],
@@ -533,13 +514,13 @@ fn apply_field_into<T: ZeroAllocFloat>(
     src: &[T],
     src_mask: Option<&[bool]>,
     out: &mut [T],
-    stat: GridBoxStat,
+    stat: StatKind,
     q: f64,
     options: &GridBoxStatsOptions,
     missing_mode: MissingValueMode,
     par_tiles: bool,
 ) {
-    let (eff_mode, all_valid) = resolve_field_validity(src, src_mask, missing_mode);
+    let (eff_mode, all_valid) = resolve_field_validity_for_stat(src, src_mask, missing_mode, stat);
     if par_tiles && n_tgt > 1 {
         let avg_deg = (col_idx.len() / n_tgt.max(1)).max(1);
         let min_tile = (256 / avg_deg).max(1);
@@ -549,10 +530,11 @@ fn apply_field_into<T: ZeroAllocFloat>(
             out.par_chunks_mut(tile).enumerate().for_each_init(
                 || StatScratch::for_stat(stat, options.weighted_quantile),
                 |scratch, (ti, chunk)| {
-                    eval_range_with_mode(
+                    eval_stats_range_with_mode(
                         row_ptr,
                         col_idx,
                         weights,
+                        false,
                         src,
                         src_mask,
                         chunk,
@@ -571,10 +553,11 @@ fn apply_field_into<T: ZeroAllocFloat>(
         }
     }
     let mut scratch = StatScratch::for_stat(stat, options.weighted_quantile);
-    eval_range_with_mode(
+    eval_stats_range_with_mode(
         row_ptr,
         col_idx,
         weights,
+        false,
         src,
         src_mask,
         out,
@@ -589,792 +572,22 @@ fn apply_field_into<T: ZeroAllocFloat>(
     );
 }
 
-#[inline]
-fn is_valid_src(src_mask: Option<&[bool]>, idx: usize, v: f64) -> bool {
-    src_mask.is_none_or(|m| m[idx]) && v.is_finite()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_range_with_mode<T: ZeroAllocFloat>(
-    row_ptr: &[usize],
-    col_idx: &[u32],
-    weights: &[f64],
-    src: &[T],
-    src_mask: Option<&[bool]>,
-    dst: &mut [T],
-    row_start: usize,
-    stat: GridBoxStat,
-    q: f64,
-    disambiguate_max: bool,
-    weighted_quantile: bool,
-    missing_mode: MissingValueMode,
-    all_valid: bool,
-    scratch: &mut StatScratch,
-) {
-    if missing_mode == MissingValueMode::Heaviest {
-        let nan = T::from_f64(f64::NAN);
-        for (local_i, out_cell) in dst.iter_mut().enumerate() {
-            let i = row_start + local_i;
-            let s = row_ptr[i];
-            let e = row_ptr[i + 1];
-            if s == e {
-                *out_cell = if stat == GridBoxStat::Count {
-                    T::ZERO
-                } else {
-                    nan
-                };
-                continue;
-            }
-            let best_off = heaviest_weight_index(&weights[s..e]).unwrap_or(0);
-            let idx = col_idx[s + best_off] as usize;
-            let v = src[idx];
-            let vf = v.to_f64();
-            *out_cell = if !is_valid_src(src_mask, idx, vf) {
-                if stat == GridBoxStat::Count {
-                    T::ZERO
-                } else {
-                    nan
-                }
-            } else {
-                match stat {
-                    GridBoxStat::Count => T::from_f64(1.0),
-                    GridBoxStat::Variance | GridBoxStat::StdDev => T::ZERO,
-                    GridBoxStat::MedianIntegral | GridBoxStat::ModeIntegral => {
-                        T::from_f64((vf.round() as i64) as f64)
-                    }
-                    GridBoxStat::Mode => T::from_f64(if vf == 0.0 { 0.0 } else { vf }),
-                    GridBoxStat::ModeBoolean => T::from_f64(if vf >= 0.5 { 1.0 } else { 0.0 }),
-                    _ => v,
-                }
-            };
-        }
-        return;
-    }
-
-    eval_range_with_scratch(
-        row_ptr,
-        col_idx,
-        weights,
-        src,
-        src_mask,
-        dst,
-        row_start,
-        stat,
-        q,
-        disambiguate_max,
-        weighted_quantile,
-        all_valid,
-        scratch,
-    );
-
-    if missing_mode.is_renormalize() {
-        return;
-    }
-
-    let nan = T::from_f64(f64::NAN);
-    match missing_mode {
-        MissingValueMode::MissingIfAny => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                let any_missing = col_idx[s..e].iter().zip(&weights[s..e]).any(|(&j, &w)| {
-                    let idx = j as usize;
-                    w > 0.0 && !is_valid_src(src_mask, idx, src[idx].to_f64())
-                });
-                if any_missing {
-                    *out_cell = nan;
-                }
-            }
-        }
-        MissingValueMode::MissingIfHeaviest => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                if s == e {
-                    continue;
-                }
-                let best_off = heaviest_weight_index(&weights[s..e]).unwrap_or(0);
-                let idx = col_idx[s + best_off] as usize;
-                if !is_valid_src(src_mask, idx, src[idx].to_f64()) {
-                    *out_cell = nan;
-                }
-            }
-        }
-        MissingValueMode::Renormalize
-        | MissingValueMode::MissingIfAll
-        | MissingValueMode::Heaviest => unreachable!(),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_range_with_scratch<T: ZeroAllocFloat>(
-    row_ptr: &[usize],
-    col_idx: &[u32],
-    weights: &[f64],
-    src: &[T],
-    src_mask: Option<&[bool]>,
-    dst: &mut [T],
-    row_start: usize,
-    stat: GridBoxStat,
-    q: f64,
-    disambiguate_max: bool,
-    weighted_quantile: bool,
-    all_valid: bool,
-    scratch: &mut StatScratch,
-) {
-    match stat {
-        GridBoxStat::WeightedMean => {
-            unreachable!("WeightedMean delegates directly to ConservativePlan")
-        }
-        GridBoxStat::Mean => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                let len = e - s;
-                if len == 0 {
-                    *out_cell = T::from_f64(f64::NAN);
-                    continue;
-                }
-                let cols = &col_idx[s..e];
-                if all_valid {
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    *out_cell = T::from_f64(sum / (len as f64));
-                } else {
-                    let mut sum = 0.0_f64;
-                    let mut cnt = 0_usize;
-                    for &j in cols {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) {
-                            sum += v;
-                            cnt += 1;
-                        }
-                    }
-                    *out_cell = T::from_f64(if cnt > 0 {
-                        sum / (cnt as f64)
-                    } else {
-                        f64::NAN
-                    });
-                }
-            }
-        }
-        GridBoxStat::Sum => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                if s == e {
-                    *out_cell = T::from_f64(f64::NAN);
-                    continue;
-                }
-                let cols = &col_idx[s..e];
-                if all_valid {
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    *out_cell = T::from_f64(sum);
-                } else {
-                    let mut sum = 0.0_f64;
-                    let mut cnt = 0_usize;
-                    for &j in cols {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) {
-                            sum += v;
-                            cnt += 1;
-                        }
-                    }
-                    *out_cell = T::from_f64(if cnt > 0 { sum } else { f64::NAN });
-                }
-            }
-        }
-        GridBoxStat::Min => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                let mut best = f64::INFINITY;
-                if all_valid {
-                    for &j in &col_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v < best {
-                            best = v;
-                        }
-                    }
-                } else {
-                    for &j in &col_idx[s..e] {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) && v < best {
-                            best = v;
-                        }
-                    }
-                }
-                *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
-            }
-        }
-        GridBoxStat::Max => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                let mut best = f64::NEG_INFINITY;
-                if all_valid {
-                    for &j in &col_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v > best {
-                            best = v;
-                        }
-                    }
-                } else {
-                    for &j in &col_idx[s..e] {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) && v > best {
-                            best = v;
-                        }
-                    }
-                }
-                *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
-            }
-        }
-        GridBoxStat::Count => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                let cnt = if all_valid {
-                    e - s
-                } else {
-                    let mut c = 0_usize;
-                    for &j in &col_idx[s..e] {
-                        let idx = j as usize;
-                        if is_valid_src(src_mask, idx, src[idx].to_f64()) {
-                            c += 1;
-                        }
-                    }
-                    c
-                };
-                *out_cell = T::from_f64(cnt as f64);
-            }
-        }
-        GridBoxStat::Variance | GridBoxStat::StdDev => {
-            let take_sqrt = stat == GridBoxStat::StdDev;
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                let len = e - s;
-                if len == 0 {
-                    *out_cell = T::from_f64(f64::NAN);
-                    continue;
-                }
-                let cols = &col_idx[s..e];
-                if all_valid {
-                    if len == 1 {
-                        *out_cell = T::ZERO;
-                        continue;
-                    }
-                    if len == 2 {
-                        let d = src[cols[0] as usize].to_f64() - src[cols[1] as usize].to_f64();
-                        let var = 0.5 * d * d;
-                        *out_cell = T::from_f64(if take_sqrt { var.sqrt() } else { var });
-                        continue;
-                    }
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    let inv_n = 1.0 / (len as f64);
-                    let mean = sum * inv_n;
-                    let mut s2 = 0.0_f64;
-                    let mut s1 = 0.0_f64;
-                    for &j in cols {
-                        let d = src[j as usize].to_f64() - mean;
-                        s2 += d * d;
-                        s1 += d;
-                    }
-                    let m2 = (s2 - (s1 * s1) * inv_n).max(0.0);
-                    let var = m2 / ((len - 1) as f64);
-                    *out_cell = T::from_f64(if take_sqrt { var.sqrt() } else { var });
-                } else {
-                    let mut fsum = 0.0_f64;
-                    let mut cnt = 0_usize;
-                    for &j in cols {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) {
-                            fsum += v;
-                            cnt += 1;
-                        }
-                    }
-                    let val = if cnt == 0 {
-                        f64::NAN
-                    } else if cnt == 1 {
-                        0.0
-                    } else {
-                        let inv_n = 1.0 / (cnt as f64);
-                        let mean = fsum * inv_n;
-                        let mut s2 = 0.0_f64;
-                        let mut s1 = 0.0_f64;
-                        for &j in cols {
-                            let idx = j as usize;
-                            let v = src[idx].to_f64();
-                            if is_valid_src(src_mask, idx, v) {
-                                let d = v - mean;
-                                s2 += d * d;
-                                s1 += d;
-                            }
-                        }
-                        let m2 = (s2 - (s1 * s1) * inv_n).max(0.0);
-                        let var = m2 / ((cnt - 1) as f64);
-                        if take_sqrt {
-                            var.sqrt()
-                        } else {
-                            var
-                        }
-                    };
-                    *out_cell = T::from_f64(val);
-                }
-            }
-        }
-        GridBoxStat::Median => {
-            let buf = &mut scratch.f64_buf;
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                collect_valid_f64(
-                    col_idx,
-                    row_ptr[i],
-                    row_ptr[i + 1],
-                    src,
-                    src_mask,
-                    all_valid,
-                    buf,
-                );
-                *out_cell = T::from_f64(eval_quantile_unweighted(buf, 0.5));
-            }
-        }
-        GridBoxStat::Quantile => {
-            if weighted_quantile {
-                let vw_buf = &mut scratch.vw_buf;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i];
-                    let e = row_ptr[i + 1];
-                    vw_buf.clear();
-                    for (&j, &w) in col_idx[s..e].iter().zip(&weights[s..e]) {
-                        if w <= 0.0 {
-                            continue;
-                        }
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if all_valid || is_valid_src(src_mask, idx, v) {
-                            vw_buf.push((if v == 0.0 { 0.0 } else { v }, w));
-                        }
-                    }
-                    *out_cell = T::from_f64(eval_quantile_weighted(vw_buf, q));
-                }
-            } else {
-                let buf = &mut scratch.f64_buf;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    collect_valid_f64(
-                        col_idx,
-                        row_ptr[i],
-                        row_ptr[i + 1],
-                        src,
-                        src_mask,
-                        all_valid,
-                        buf,
-                    );
-                    *out_cell = T::from_f64(eval_quantile_unweighted(buf, q));
-                }
-            }
-        }
-        GridBoxStat::MedianIntegral => {
-            let buf = &mut scratch.i64_buf;
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                collect_valid_i64(
-                    col_idx,
-                    row_ptr[i],
-                    row_ptr[i + 1],
-                    src,
-                    src_mask,
-                    all_valid,
-                    buf,
-                );
-                let n = buf.len();
-                let val = if n == 0 {
-                    f64::NAN
-                } else if n == 1 {
-                    buf[0] as f64
-                } else {
-                    let target_pos = if n % 2 == 1 || disambiguate_max {
-                        n / 2
-                    } else {
-                        n / 2 - 1
-                    };
-                    if n <= ORDER_SORT_CUTOFF {
-                        buf.sort_unstable();
-                        buf[target_pos] as f64
-                    } else {
-                        let (_, &mut med, _) = buf.select_nth_unstable(target_pos);
-                        med as f64
-                    }
-                };
-                *out_cell = T::from_f64(val);
-            }
-        }
-        GridBoxStat::Mode => {
-            let buf = &mut scratch.f64_buf;
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                buf.clear();
-                for &j in &col_idx[s..e] {
-                    let idx = j as usize;
-                    let v = src[idx].to_f64();
-                    if all_valid || is_valid_src(src_mask, idx, v) {
-                        buf.push(if v == 0.0 { 0.0 } else { v });
-                    }
-                }
-                let val = if buf.is_empty() {
-                    f64::NAN
-                } else if buf.len() == 1 {
-                    buf[0]
-                } else {
-                    buf.sort_unstable_by(f64::total_cmp);
-                    let mut best_val = buf[0];
-                    let mut best_cnt = 1_usize;
-                    let mut cur_val = buf[0];
-                    let mut cur_cnt = 1_usize;
-                    for &v in &buf[1..] {
-                        if v == cur_val {
-                            cur_cnt += 1;
-                        } else {
-                            if cur_cnt > best_cnt || (cur_cnt == best_cnt && disambiguate_max) {
-                                best_cnt = cur_cnt;
-                                best_val = cur_val;
-                            }
-                            cur_val = v;
-                            cur_cnt = 1;
-                        }
-                    }
-                    if cur_cnt > best_cnt || (cur_cnt == best_cnt && disambiguate_max) {
-                        best_val = cur_val;
-                    }
-                    best_val
-                };
-                *out_cell = T::from_f64(val);
-            }
-        }
-        GridBoxStat::ModeIntegral => {
-            let buf = &mut scratch.i64_buf;
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                collect_valid_i64(
-                    col_idx,
-                    row_ptr[i],
-                    row_ptr[i + 1],
-                    src,
-                    src_mask,
-                    all_valid,
-                    buf,
-                );
-                let val = if buf.is_empty() {
-                    f64::NAN
-                } else if buf.len() == 1 {
-                    buf[0] as f64
-                } else {
-                    buf.sort_unstable();
-                    let mut best_val = buf[0];
-                    let mut best_cnt = 1_usize;
-                    let mut cur_val = buf[0];
-                    let mut cur_cnt = 1_usize;
-                    for &v in &buf[1..] {
-                        if v == cur_val {
-                            cur_cnt += 1;
-                        } else {
-                            if cur_cnt > best_cnt || (cur_cnt == best_cnt && disambiguate_max) {
-                                best_cnt = cur_cnt;
-                                best_val = cur_val;
-                            }
-                            cur_val = v;
-                            cur_cnt = 1;
-                        }
-                    }
-                    if cur_cnt > best_cnt || (cur_cnt == best_cnt && disambiguate_max) {
-                        best_val = cur_val;
-                    }
-                    best_val as f64
-                };
-                *out_cell = T::from_f64(val);
-            }
-        }
-        GridBoxStat::ModeBoolean => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i];
-                let e = row_ptr[i + 1];
-                let mut majority = 0_i64;
-                let mut any = false;
-                if all_valid {
-                    any = s < e;
-                    for &j in &col_idx[s..e] {
-                        if src[j as usize].to_f64() >= 0.5 {
-                            majority += 1;
-                        } else {
-                            majority -= 1;
-                        }
-                    }
-                } else {
-                    for &j in &col_idx[s..e] {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) {
-                            any = true;
-                            if v >= 0.5 {
-                                majority += 1;
-                            } else {
-                                majority -= 1;
-                            }
-                        }
-                    }
-                }
-                let val = if !any {
-                    f64::NAN
-                } else if majority > 0 || (majority == 0 && disambiguate_max) {
-                    1.0
-                } else {
-                    0.0
-                };
-                *out_cell = T::from_f64(val);
-            }
-        }
-    }
-}
-
-#[inline]
-fn collect_valid_f64<T: ZeroAllocFloat>(
-    col_idx: &[u32],
-    s: usize,
-    e: usize,
-    src: &[T],
-    src_mask: Option<&[bool]>,
-    all_valid: bool,
-    buf: &mut Vec<f64>,
-) {
-    buf.clear();
-    if all_valid {
-        for &j in &col_idx[s..e] {
-            buf.push(src[j as usize].to_f64());
-        }
-    } else {
-        for &j in &col_idx[s..e] {
-            let idx = j as usize;
-            let v = src[idx].to_f64();
-            if is_valid_src(src_mask, idx, v) {
-                buf.push(v);
-            }
-        }
-    }
-}
-
-#[inline]
-fn collect_valid_i64<T: ZeroAllocFloat>(
-    col_idx: &[u32],
-    s: usize,
-    e: usize,
-    src: &[T],
-    src_mask: Option<&[bool]>,
-    all_valid: bool,
-    buf: &mut Vec<i64>,
-) {
-    buf.clear();
-    if all_valid {
-        for &j in &col_idx[s..e] {
-            buf.push(src[j as usize].to_f64().round() as i64);
-        }
-    } else {
-        for &j in &col_idx[s..e] {
-            let idx = j as usize;
-            let v = src[idx].to_f64();
-            if is_valid_src(src_mask, idx, v) {
-                buf.push(v.round() as i64);
-            }
-        }
-    }
-}
-
-#[inline]
-fn eval_quantile_unweighted(buf: &mut [f64], q: f64) -> f64 {
-    let n = buf.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return buf[0];
-    }
-    if q == 0.0 {
-        return buf.iter().copied().fold(f64::INFINITY, f64::min);
-    }
-    if q == 1.0 {
-        return buf.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    }
-    let h = q * ((n - 1) as f64);
-    let lo = (h.floor() as usize).min(n - 1);
-    let hi = (h.ceil() as usize).min(n - 1);
-    let frac = h - (lo as f64);
-
-    if n <= ORDER_SORT_CUTOFF {
-        buf.sort_unstable_by(f64::total_cmp);
-        if lo == hi {
-            buf[lo]
-        } else if frac == 0.5 {
-            0.5 * (buf[lo] + buf[hi])
-        } else {
-            buf[lo] + frac * (buf[hi] - buf[lo])
-        }
-    } else {
-        let (_, &mut v_lo, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
-        if lo == hi {
-            v_lo
-        } else {
-            let v_hi = right.iter().copied().fold(f64::INFINITY, f64::min);
-            if frac == 0.5 {
-                0.5 * (v_lo + v_hi)
-            } else {
-                v_lo + frac * (v_hi - v_lo)
-            }
-        }
-    }
-}
-
-#[inline]
-fn eval_quantile_weighted(vw_buf: &mut [(f64, f64)], q: f64) -> f64 {
-    let n = vw_buf.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return vw_buf[0].0;
-    }
-    vw_buf.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-
-    // Merge identical values in-place so sub-cell refinement preserves exact weighted quantiles.
-    let mut m = 1_usize;
-    let mut total_w = vw_buf[0].1;
-    for k in 1..n {
-        let (v, w) = vw_buf[k];
-        total_w += w;
-        if v == vw_buf[m - 1].0 {
-            vw_buf[m - 1].1 += w;
-        } else {
-            vw_buf[m] = (v, w);
-            m += 1;
-        }
-    }
-    if total_w <= 0.0 || !total_w.is_finite() {
-        return f64::NAN;
-    }
-    if m == 1 {
-        return vw_buf[0].0;
-    }
-
-    let c0 = (0.5 * vw_buf[0].1) / total_w;
-    if q <= c0 {
-        return vw_buf[0].0;
-    }
-    let mut acc_mid = 0.5 * vw_buf[0].1;
-    for k in 1..m {
-        let prev_c = acc_mid / total_w;
-        acc_mid += 0.5 * (vw_buf[k - 1].1 + vw_buf[k].1);
-        let curr_c = acc_mid / total_w;
-        if q <= curr_c {
-            let denom = curr_c - prev_c;
-            let t = if denom > 0.0 {
-                ((q - prev_c) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let v0 = vw_buf[k - 1].0;
-            let v1 = vw_buf[k].0;
-            return v0 + t * (v1 - v0);
-        }
-    }
-    vw_buf[m - 1].0
-}
-
-/// Thread-local reusable buffer for order/mode/quantile statistics (`0` per-cell allocations).
-struct StatScratch {
-    f64_buf: Vec<f64>,
-    i64_buf: Vec<i64>,
-    vw_buf: Vec<(f64, f64)>,
-}
-
-impl StatScratch {
-    #[inline]
-    fn for_stat(stat: GridBoxStat, weighted_quantile: bool) -> Self {
-        let need_f64 = matches!(stat, GridBoxStat::Median | GridBoxStat::Mode)
-            || (stat == GridBoxStat::Quantile && !weighted_quantile);
-        let need_i64 = matches!(
-            stat,
-            GridBoxStat::MedianIntegral | GridBoxStat::ModeIntegral
-        );
-        let need_vw = stat == GridBoxStat::Quantile && weighted_quantile;
-        Self {
-            f64_buf: if need_f64 {
-                Vec::with_capacity(64)
-            } else {
-                Vec::new()
-            },
-            i64_buf: if need_i64 {
-                Vec::with_capacity(64)
-            } else {
-                Vec::new()
-            },
-            vw_buf: if need_vw {
-                Vec::with_capacity(64)
-            } else {
-                Vec::new()
-            },
-        }
-    }
-}
-
 // ============================================================================
 // Bounded LRU Plan Cache (`GridBoxStatsPlanCache`)
 // ============================================================================
 
 #[derive(Debug)]
-struct CachedGridBoxEntry {
+struct GridBoxCacheKey {
     src_fp: Fingerprint,
     tgt_fp: Fingerprint,
     src_grid: ConservativeGrid,
     tgt_grid: ConservativeGrid,
-    last_used: u64,
-    plan: Arc<GridBoxStatsPlan>,
-}
-
-#[derive(Debug, Default)]
-struct GridBoxCacheInner {
-    clock: u64,
-    entries: Vec<CachedGridBoxEntry>,
 }
 
 /// Thread-safe bounded-LRU cache for [`GridBoxStatsPlan`] (`MAX_CACHED_PLANS = 8`).
 #[derive(Debug, Default)]
 pub struct GridBoxStatsPlanCache {
-    inner: Mutex<GridBoxCacheInner>,
+    cache: BoundedLruCache<GridBoxCacheKey, GridBoxStatsPlan>,
 }
 
 impl GridBoxStatsPlanCache {
@@ -1385,7 +598,7 @@ impl GridBoxStatsPlanCache {
 
     /// Return current count of cached plans.
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.cache.len()
     }
 
     /// Return `true` when no plans are cached.
@@ -1402,56 +615,33 @@ impl GridBoxStatsPlanCache {
         let src_fp = src.fingerprint();
         let tgt_fp = tgt.fingerprint();
 
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.src_fp == src_fp
-                    && e.tgt_fp == tgt_fp
-                    && e.src_grid.exact_eq(src)
-                    && e.tgt_grid.exact_eq(tgt)
-            }) {
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
+        if let Some(hit) = self.cache.get_by(|k| {
+            k.src_fp == src_fp
+                && k.tgt_fp == tgt_fp
+                && k.src_grid.exact_eq(src)
+                && k.tgt_grid.exact_eq(tgt)
+        }) {
+            return Ok(hit);
         }
 
         let plan = Arc::new(GridBoxStatsPlan::build(src, tgt)?);
-        let entry = CachedGridBoxEntry {
+        let key = GridBoxCacheKey {
             src_fp,
             tgt_fp,
             src_grid: src.clone(),
             tgt_grid: tgt.clone(),
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.entries.push(entry);
-        }
-
-        Ok(plan)
+        Ok(self.cache.insert_or_get(key, plan, |a, b| {
+            a.src_fp == b.src_fp
+                && a.tgt_fp == b.tgt_fp
+                && a.src_grid.exact_eq(&b.src_grid)
+                && a.tgt_grid.exact_eq(&b.tgt_grid)
+        }))
     }
 
     /// Evict all cached [`GridBoxStatsPlan`] entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 

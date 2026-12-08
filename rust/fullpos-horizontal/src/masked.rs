@@ -9,7 +9,7 @@
 //! - `extern/fullpos/upstream/arpifs/interpol/slextpol.F90` (polar halo extension up to ±90°)
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use core::f64::consts::PI;
 use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
@@ -17,8 +17,9 @@ use rayon::prelude::*;
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
-    clamp_fpint12_mono, detect_separable_mesh, fingerprint_inputs, should_parallelize, wrap_next,
-    wrap_plus2, wrap_prev, CompactTargetKey, Fingerprint, RingLonTable, MAX_CACHED_PLANS,
+    clamp_fpint12_mono, detect_separable_mesh, fingerprint_inputs, should_parallelize,
+    slice_mask_for_field, validate_batch_and_mask, wrap_next, wrap_plus2, wrap_prev,
+    BoundedLruCache, CompactTargetKey, Fingerprint, RingLonTable,
 };
 use crate::suhow::{
     fpnear_spiral_coords, normalize_lon_rad, suhowlsm_bilinear_weights,
@@ -836,24 +837,27 @@ impl MaskedHorizontalPlan {
         opts: MaskedApplyOptions<'_>,
     ) -> Result<Vec<T>> {
         let nsrc = self.source_grid.npoints;
-        let expected = nsrc.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("batch input size overflows usize".to_string())
-        })?;
-        if values.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!("{} values ({} x {})", expected, nfields, nsrc),
-                format!("{} values", values.len()),
-            ));
+        let (out_len, per_field_mask) = validate_batch_and_mask(
+            "masked",
+            values.len(),
+            nsrc,
+            self.n_targets,
+            nfields,
+            opts.source_mask,
+            true,
+        )?;
+        if let Some(tm) = opts.target_mask {
+            if tm.len() != self.n_targets {
+                return Err(FullposError::dim_mismatch(
+                    format!("target_mask len {}", self.n_targets),
+                    format!("{}", tm.len()),
+                ));
+            }
         }
-        self.validate_masks(nfields, opts)?;
-        let mut out = vec![T::ZERO; nfields * self.n_targets];
+        let mut out = vec![T::ZERO; out_len];
         if nfields == 0 || self.n_targets == 0 {
             return Ok(out);
         }
-
-        let per_field_mask = opts
-            .source_mask
-            .is_some_and(|m| m.len() == expected && nfields > 1);
         let par_fields = nfields > 1 && should_parallelize(nfields.saturating_mul(self.n_targets));
 
         if par_fields {
@@ -861,26 +865,14 @@ impl MaskedHorizontalPlan {
                 .enumerate()
                 .for_each(|(f, out_f)| {
                     let src_f = &values[f * nsrc..(f + 1) * nsrc];
-                    let fmask = opts.source_mask.map(|m| {
-                        if per_field_mask {
-                            &m[f * nsrc..(f + 1) * nsrc]
-                        } else {
-                            m
-                        }
-                    });
+                    let fmask = slice_mask_for_field(opts.source_mask, per_field_mask, f, nsrc);
                     self.apply_field_into(src_f, out_f, fmask, opts, false);
                 });
         } else {
             let par_inner = nfields == 1;
             for (f, out_f) in out.chunks_mut(self.n_targets).enumerate() {
                 let src_f = &values[f * nsrc..(f + 1) * nsrc];
-                let fmask = opts.source_mask.map(|m| {
-                    if per_field_mask {
-                        &m[f * nsrc..(f + 1) * nsrc]
-                    } else {
-                        m
-                    }
-                });
+                let fmask = slice_mask_for_field(opts.source_mask, per_field_mask, f, nsrc);
                 self.apply_field_into(src_f, out_f, fmask, opts, par_inner);
             }
         }
@@ -2410,7 +2402,7 @@ fn nearest_valid_in_halo<T: FullposFloat>(
 // ============================================================================
 
 #[derive(Debug)]
-struct CachedMaskedEntry {
+struct MaskedCacheKey {
     fingerprint: Fingerprint,
     nloen: Vec<usize>,
     source_lats_bits: Vec<u64>,
@@ -2418,20 +2410,12 @@ struct CachedMaskedEntry {
     method: InterpolationMethod,
     monotonic: MonotonicMode,
     kslwide: usize,
-    last_used: u64,
-    plan: Arc<MaskedHorizontalPlan>,
-}
-
-#[derive(Debug, Default)]
-struct MaskedCacheInner {
-    clock: u64,
-    entries: Vec<CachedMaskedEntry>,
 }
 
 /// Thread-safe, zero-allocation-lookup, bounded-LRU plan cache for [`MaskedHorizontalPlan`].
 #[derive(Debug, Default)]
 pub struct MaskedPlanCache {
-    inner: Mutex<MaskedCacheInner>,
+    cache: BoundedLruCache<MaskedCacheKey, MaskedHorizontalPlan>,
 }
 
 impl MaskedPlanCache {
@@ -2442,7 +2426,7 @@ impl MaskedPlanCache {
 
     /// Return the number of cached masked plans.
     pub fn len(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.entries.len())
+        self.cache.len()
     }
 
     /// Return `true` if no masked plans are currently cached.
@@ -2479,32 +2463,20 @@ impl MaskedPlanCache {
             eff_kslwide as u64,
         );
 
-        if let Ok(mut guard) = self.inner.lock() {
-            let next_tick = guard.clock.wrapping_add(1);
-            let mut hit: Option<Arc<MaskedHorizontalPlan>> = None;
-            for entry in &mut guard.entries {
-                if entry.fingerprint == fp
-                    && entry.method == method
-                    && entry.monotonic == monotonic
-                    && entry.kslwide == eff_kslwide
-                    && entry.nloen == source_grid.nloen
-                    && entry.source_lats_bits.len() == source_lats.len()
-                    && entry
-                        .source_lats_bits
-                        .iter()
-                        .zip(source_lats.iter())
-                        .all(|(&b, v)| b == v.to_bits())
-                    && entry.target_key.matches(target_lats, target_lons)
-                {
-                    entry.last_used = next_tick;
-                    hit = Some(Arc::clone(&entry.plan));
-                    break;
-                }
-            }
-            if let Some(plan) = hit {
-                guard.clock = next_tick;
-                return Ok(plan);
-            }
+        if let Some(hit) = self.cache.get_by(|k| {
+            k.fingerprint == fp
+                && k.method == method
+                && k.monotonic == monotonic
+                && k.kslwide == eff_kslwide
+                && k.nloen == source_grid.nloen
+                && k.source_lats_bits.len() == source_lats.len()
+                && k.source_lats_bits
+                    .iter()
+                    .zip(source_lats.iter())
+                    .all(|(&b, v)| b == v.to_bits())
+                && k.target_key.matches(target_lats, target_lons)
+        }) {
+            return Ok(hit);
         }
 
         let separable = detect_separable_mesh(target_lats, target_lons);
@@ -2520,7 +2492,7 @@ impl MaskedPlanCache {
             separable,
         )?);
 
-        let entry = CachedMaskedEntry {
+        let key = MaskedCacheKey {
             fingerprint: fp,
             nloen: nloen_key,
             source_lats_bits: source_lats.iter().map(|v| v.to_bits()).collect(),
@@ -2528,48 +2500,21 @@ impl MaskedPlanCache {
             method,
             monotonic,
             kslwide: eff_kslwide,
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if let Some(existing) = guard.entries.iter_mut().find(|e| {
-                e.fingerprint == fp
-                    && e.method == method
-                    && e.monotonic == monotonic
-                    && e.kslwide == eff_kslwide
-                    && e.nloen == entry.nloen
-                    && e.source_lats_bits == entry.source_lats_bits
-                    && e.target_key.matches(target_lats, target_lons)
-            }) {
-                existing.last_used = tick;
-                return Ok(Arc::clone(&existing.plan));
-            }
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.entries.push(entry);
-        }
-
-        Ok(plan)
+        Ok(self.cache.insert_or_get(key, plan, |a, b| {
+            a.fingerprint == b.fingerprint
+                && a.method == b.method
+                && a.monotonic == b.monotonic
+                && a.kslwide == b.kslwide
+                && a.nloen == b.nloen
+                && a.source_lats_bits == b.source_lats_bits
+                && a.target_key.matches(target_lats, target_lons)
+        }))
     }
 
     /// Evict all cached masked plans.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 

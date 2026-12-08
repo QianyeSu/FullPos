@@ -18,23 +18,21 @@
 
 use fullpos_core::constants::{RATM, RCS, RESTT, RLMLT, TOPPRES, VP00};
 use fullpos_core::error::{FullposError, Result};
-use fullpos_core::{FullposFloat, PAR_WORK_THRESHOLD};
+use fullpos_core::FullposFloat;
 use rayon::prelude::*;
 
-#[inline]
-fn should_parallelize(work: usize) -> bool {
-    work >= PAR_WORK_THRESHOLD
-}
-
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
-use crate::fast_math::{fast_exp_f64, fast_exp_f64x4, fast_ln_f64, fast_ln_f64x4};
+use crate::fast_math::{
+    fast_exp_f64, fast_exp_f64x4, fast_foew_and_fodlew_f64_with_tc, fast_ln_f64, fast_ln_f64x4,
+    foqs_with_tc,
+};
 use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point_with,
     validate_hybrid_ab, HybridTopPrefix,
 };
 use crate::pp_chain::{
-    foeewm_cy49r1_with_tc, ppflev_point, ppintp_point, validate_batch_common, PpBracketPoint,
-    PpColTables,
+    foeewm_cy49r1_with_tc, ppflev_point, ppintp_point, should_parallelize, validate_batch_common,
+    PpBracketPoint, PpColTables,
 };
 use crate::targets::VERTICAL_TILE_COLS;
 
@@ -141,25 +139,6 @@ fn fast_foew_f64(t: f64, delta: f64) -> f64 {
     fast_foew_f64_with_tc(t, delta, DefaultThermo)
 }
 
-/// Fused `FOEW(t, delta)` and `FODLEW(t, delta)` sharing `1.0 / t`, `RBETW + d*RBETD`, and
-/// `RGAMW + d*RGAMD` (eliminates a redundant division per Newton iteration).
-#[inline(always)]
-fn fast_foew_and_fodlew_f64_with_tc<C: ThermoConstSource>(
-    t: f64,
-    delta: f64,
-    thermo: C,
-) -> (f64, f64) {
-    let t_safe = t.max(1.0);
-    let inv_t = 1.0 / t_safe;
-    let ln_t = fast_ln_f64(t_safe);
-    let b = thermo.rbetw() + delta * thermo.rbetd();
-    let g = thermo.rgamw() + delta * thermo.rgamd();
-    let b_inv_t = b * inv_t;
-    let ew = fast_exp_f64((thermo.ralpw() + delta * thermo.ralpd()) - b_inv_t - g * ln_t);
-    let dlew = (b_inv_t - g) * inv_t;
-    (ew, dlew)
-}
-
 /// 4-lane lockstep `FOEW([f64; 4], [f64; 4])` for SIMD-vectorizable `FPCINCAPE` parcel ascent.
 #[inline(always)]
 fn fast_foew_f64x4_with_tc<C: ThermoConstSource>(
@@ -250,11 +229,6 @@ pub fn foqs_with_constants(pesp: f64, constants: &ThermodynamicConstants) -> Res
     } else {
         Ok(foqs_with_tc(pesp, constants.into_custom()?))
     }
-}
-
-#[inline(always)]
-fn foqs_with_tc<C: ThermoConstSource>(pesp: f64, thermo: C) -> f64 {
-    pesp / (1.0 + thermo.retv() * (1.0 - pesp).max(0.0))
 }
 
 /// Derivative `d(FOQS) / dT` given `pqs = foqs(pesp)`, `pesp = es / p`, `pdlew = fodlew(t, delta)`
@@ -7551,7 +7525,7 @@ mod tier1_parity_tests {
     }
 
     #[test]
-    fn test_phase6_mucape_4parcel_matches_scalar_bit_exact() {
+    fn test_mucape_4parcel_matches_scalar_bit_exact() {
         let (ak, bk) = make_synthetic_l137_hybrid();
         let nlev = 137;
         let mut presh = vec![0.0; nlev + 1];
@@ -7616,7 +7590,7 @@ mod tier1_parity_tests {
     }
 
     #[test]
-    fn test_phase6_mucape_zero_loss_parity_all_profiles() {
+    fn test_mucape_zero_loss_parity_all_profiles() {
         let assert_cape_parity = |name: &str,
                                   pt: &[f64],
                                   prp: &[f64],
@@ -7873,7 +7847,7 @@ mod tier1_parity_tests {
     }
 
     #[test]
-    fn test_phase6_mucape_cold_stratosphere_l137_supersat4_and_150k_bit_exact() {
+    fn test_mucape_cold_stratosphere_l137_supersat4_and_150k_bit_exact() {
         // ERA5-like L137 profile extending to 0.5 Pa with cold tropopause/stratosphere so:
         //  - moist convective parcels cool below 172 K (q_sat < CAPE_ZMINQ = 1e-7) across ~45
         //    upper levels, exercising 4-lane lockstep `fpcincape_supersat_newton_4`, AND reach
@@ -8004,7 +7978,7 @@ mod tier1_parity_tests {
     }
 
     #[test]
-    fn test_phase6_fpsaturcap_verbatim_1d_2d_hybrid_f32() {
+    fn test_fpsaturcap_verbatim_1d_2d_hybrid_f32() {
         // Verbatim fpsaturcap.F90 reference using standard libm exp
         let r2es = 611.21 * RD / RV;
         let foeewm_ref = |t: f64| -> f64 {
@@ -8093,7 +8067,7 @@ mod tier1_parity_tests {
     }
 
     #[test]
-    fn test_phase6_gpept_and_gpiet_verbatim_1d_2d_hybrid_f32() {
+    fn test_gpept_and_gpiet_verbatim_1d_2d_hybrid_f32() {
         let gpept_ref = |t: f64, p: f64, theta: Option<f64>, lneige: bool| -> f64 {
             let d = if lneige { fortran_step(RTT - t) } else { 0.0 };
             let zqs = foqs(foew(t, d) / p);
@@ -8233,7 +8207,7 @@ mod tier1_parity_tests {
     }
 
     #[test]
-    fn test_phase6_ctvtot_and_roundtrip_f32() {
+    fn test_ctvtot_and_roundtrip_f32() {
         let n = 20_000; // exercises parallel CTVTOT_CHUNK path
         let mut t = vec![0.0_f64; n];
         let mut q = vec![0.0_f64; n];

@@ -1198,11 +1198,11 @@ fn test_apache_lescale_target_ps_greater_than_ps_uses_cy49r1_moist_zre() {
 }
 
 // ===========================================================================
-// 6. Phase 3D: OpenIFS CY49R1 POS Classic Diagnostics (`PPGEOP`, `PPPMER`, `GPRH`)
+// 6. OpenIFS CY49R1 POS Classic Diagnostics (`PPGEOP`, `PPPMER`, `GPRH`)
 // ===========================================================================
 
 #[test]
-fn test_phase3d_ppgeop_hydrostatic_consistency_moist_extrap_and_f32() {
+fn test_ppgeop_hydrostatic_consistency_moist_extrap_and_f32() {
     let nlev = 64;
     let (ak, bk) = ifs_like_ab(nlev);
     let ps = [101325.0_f64, 82000.0_f64];
@@ -1416,7 +1416,7 @@ fn test_phase3d_ppgeop_hydrostatic_consistency_moist_extrap_and_f32() {
 }
 
 #[test]
-fn test_phase3d_pppmer_msl_qnh_ctstar_and_f32() {
+fn test_pppmer_msl_qnh_ctstar_and_f32() {
     // Regimes:
     // 0: sea level (z_s = 0 -> exact ps)
     // 1: tiny orography (|z_s| < 0.001 -> exact ps)
@@ -1486,7 +1486,7 @@ fn test_phase3d_pppmer_msl_qnh_ctstar_and_f32() {
 }
 
 #[test]
-fn test_phase3d_gprh_saturation_water_ice_clip_hybrid_and_f32() {
+fn test_gprh_saturation_water_ice_clip_hybrid_and_f32() {
     // 1. FOEALFA mixed-phase weighting boundaries
     assert_close(
         foealfa(RTT + 5.0),
@@ -1657,7 +1657,7 @@ fn test_phase3d_gprh_saturation_water_ice_clip_hybrid_and_f32() {
 }
 
 #[test]
-fn test_phase3d_parallel_tiled_determinism() {
+fn test_pos_classic_parallel_tiled_determinism() {
     // 600 cols * 16 levels = 9600 >= PAR_WORK_THRESHOLD (4096) for PPGEOP & GPRH;
     // 5000 cols >= PAR_WORK_THRESHOLD for 1D PPPMER!
     let ncol = 600;
@@ -1798,13 +1798,13 @@ fn test_phase3d_parallel_tiled_determinism() {
 }
 
 // ===========================================================================
-// 7. Phase 4A: OpenIFS CY49R1 Vertical Thermodynamic & Dynamic Diagnostics
+// 7. OpenIFS CY49R1 Vertical Thermodynamic & Dynamic Diagnostics
 //    (`SEAPRE`, `TROPLEV`/WMO, `PPVVEL`, `PPTHPW`, `FPCINCAPE`/`FPCICA`,
 //     `FPSTRMM`/`FPSRH`/Bunkers)
 // ===========================================================================
 
 #[test]
-fn test_phase4a_seapre_standard_level_search() {
+fn test_seapre_standard_level_search() {
     // Verbatim OpenIFS CY49R1 pp_obs/seapre.F90:
     //   KPARA = KLEV; DO JLEV = KLEV, 1, -1; IF (PARA <= PSTPRE(JLEV)) KPARA = JLEV
     let pstpre = [1000.0, 10000.0, 25000.0, 50000.0, 75000.0, 100000.0];
@@ -1852,7 +1852,7 @@ fn test_phase4a_seapre_standard_level_search() {
 }
 
 #[test]
-fn test_phase4a_troplev_and_wmo_tropopause() {
+fn test_troplev_and_wmo_tropopause() {
     // Construct an exact ICAO standard atmosphere on an L64 hybrid grid:
     //   Troposphere z <= 11 km: T(z) = 288.15 - 0.0065 * z  (6.5 K/km lapse rate)
     //   Stratosphere z > 11 km: T(z) = 216.65 K (isothermal, 0 K/km lapse rate)
@@ -1977,7 +1977,7 @@ fn test_phase4a_troplev_and_wmo_tropopause() {
 }
 
 #[test]
-fn test_phase4a_ppvvel_and_omega_w_conversion() {
+fn test_ppvvel_and_omega_w_conversion() {
     let nlev = 12;
     let (ak, bk) = ifs_like_ab(nlev);
     let ps = [101325.0_f64, 92000.0_f64];
@@ -2161,7 +2161,7 @@ fn test_phase4a_ppvvel_and_omega_w_conversion() {
 }
 
 #[test]
-fn test_phase4a_ppthpw_wet_bulb_potential_temperature() {
+fn test_ppthpw_wet_bulb_potential_temperature() {
     // 1. Exact fixed-point identity: for saturated air at P = RATM (1000 hPa),
     //    the wet-bulb potential temperature equals T identically!
     for &t in &[250.0_f64, 265.0, 273.16, 285.0, 300.0] {
@@ -2248,7 +2248,7 @@ fn test_phase4a_ppthpw_wet_bulb_potential_temperature() {
 }
 
 #[test]
-fn test_phase4a_fpcincape_and_fpcica_cape_cin() {
+fn test_fpcincape_and_fpcica_cape_cin() {
     let nlev = 50;
     let (ak, bk) = ifs_like_ab(nlev);
     let ps = [101325.0_f64];
@@ -2489,7 +2489,7 @@ fn test_phase4a_fpcincape_and_fpcica_cape_cin() {
 }
 
 #[test]
-fn test_phase4a_fpstrmm_fpsrh_and_bunkers() {
+fn test_fpstrmm_fpsrh_and_bunkers() {
     // 1. Exact analytic quarter-circle clockwise-veering wind hodograph:
     //      u(z) = V * sin(pi/2 * z / H),  v(z) = V * cos(pi/2 * z / H),  z in [0, H]
     //    For storm_motion = (0, 0):
@@ -2757,7 +2757,7 @@ fn test_phase4a_fpstrmm_fpsrh_and_bunkers() {
 }
 
 #[test]
-fn test_phase4a_parallel_tiled_determinism() {
+fn test_vertical_diagnostics_parallel_tiled_determinism() {
     // 600 cols * 16 levels = 9600 >= PAR_WORK_THRESHOLD (4096) -> exercises Rayon 256-col tiles!
     let ncol = 600;
     let nlev = 16;

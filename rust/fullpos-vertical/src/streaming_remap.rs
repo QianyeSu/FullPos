@@ -10,12 +10,14 @@ use fullpos_core::constants::{RDTDZ1, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::conservative_remap::{
-    ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy,
+    cw_interior_edge, cw_monotone_slope, cw_near_bottom_edge, cw_near_top_edge, fclamp_fast,
+    fmax_fast, fmin_fast, ppm_cell_coeffs_flags, ppm_sub_mean, ConservativeRemapConfig,
+    ConservativeRemapMethod, OutOfBoundsPolicy,
 };
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::ocean::{
-    ocean_potential_density_point, IsopycnalInversionMode, OceanDepthMethod, OceanEos,
-    OceanExtrapolateMode,
+    eval_hermite, ocean_potential_density_point, pchip_edge_slope, pchip_interior_slope,
+    IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
 };
 use crate::pp_chain::{ppsta_icao_point_with_tc, ppsta_point_with_tc};
 use crate::stream_state::{
@@ -23,72 +25,6 @@ use crate::stream_state::{
     HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
     STREAM_TILE_COLS,
 };
-
-#[inline(always)]
-fn fmin_fast(a: f64, b: f64) -> f64 {
-    if a < b {
-        a
-    } else {
-        b
-    }
-}
-
-#[inline(always)]
-fn fmax_fast(a: f64, b: f64) -> f64 {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
-
-#[inline(always)]
-fn fclamp_fast(v: f64, lo: f64, hi: f64) -> f64 {
-    fmin_fast(fmax_fast(v, lo), hi)
-}
-
-#[inline(always)]
-fn ppm_sub_mean(ql: f64, dq: f64, q6: f64, xi0: f64, xi1: f64) -> f64 {
-    ql + 0.5 * (xi0 + xi1) * (dq + q6) - (1.0 / 3.0) * q6 * (xi0 * xi0 + xi0 * xi1 + xi1 * xi1)
-}
-
-#[inline(always)]
-fn ppm_cell_coeffs_local(
-    is_seg_start: bool,
-    is_seg_end: bool,
-    q_c: f64,
-    edge_l: f64,
-    edge_r: f64,
-    positive_definite: bool,
-) -> (f64, f64, f64) {
-    if is_seg_start || is_seg_end {
-        return (q_c, 0.0, 0.0);
-    }
-    let mut ql = edge_l;
-    let mut qr = edge_r;
-    if positive_definite && q_c >= 0.0 {
-        ql = fmax_fast(ql, 0.0);
-        qr = fmax_fast(qr, 0.0);
-    }
-    let diff_r = qr - q_c;
-    let diff_l = q_c - ql;
-    if (diff_r > 0.0 && diff_l > 0.0) || (diff_r < 0.0 && diff_l < 0.0) {
-        if diff_l.abs() > 2.0 * diff_r.abs() {
-            ql = q_c - 2.0 * diff_r;
-        } else if diff_r.abs() > 2.0 * diff_l.abs() {
-            qr = q_c + 2.0 * diff_l;
-        }
-        if positive_definite && q_c >= 0.0 {
-            ql = fmax_fast(ql, 0.0);
-            qr = fmax_fast(qr, 0.0);
-        }
-        let dq = qr - ql;
-        let q6 = 3.0 * ((q_c - ql) - (qr - q_c));
-        (ql, dq, q6)
-    } else {
-        (q_c, 0.0, 0.0)
-    }
-}
 
 /// Cross-chunk conservative pressure-thickness vertical remapping accumulator (`1st-order` and `PPM`).
 ///
@@ -783,27 +719,15 @@ fn accumulate_pwc_cell(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn cw_slope_at(dp: &[f64], q: &[f64], k: usize) -> f64 {
     if k == 0 || k + 1 >= dp.len() {
         return 0.0;
     }
-    let hm = dp[k - 1];
-    let hc = dp[k];
-    let hp = dp[k + 1];
-    let dq_p = q[k + 1] - q[k];
-    let dq_m = q[k] - q[k - 1];
-    let same_sign = (dq_p > 0.0 && dq_m > 0.0) || (dq_p < 0.0 && dq_m < 0.0);
-    if !same_sign {
-        return 0.0;
-    }
-    let dq = (hc / (hm + hc + hp))
-        * (((2.0 * hm + hc) / (hc + hp)) * dq_p + ((hc + 2.0 * hp) / (hm + hc)) * dq_m);
-    let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
-    fmin_fast(dq.abs(), limit).copysign(dq)
+    cw_monotone_slope(dp[k - 1], dp[k], dp[k + 1], q[k - 1], q[k], q[k + 1])
 }
 
-#[inline]
+#[inline(always)]
 fn cw_edge_right(
     dp: &[f64],
     q: &[f64],
@@ -816,47 +740,24 @@ fn cw_edge_right(
         return q[k];
     }
     if is_first_total || k == 0 {
-        // Near-top interface edge[1]
-        let h0 = dp[0];
-        let h1 = dp[1];
-        let lin01 = (h1 / (h0 + h1)) * q[0] + (h0 / (h0 + h1)) * q[1];
-        let dm1 = cw_slope_at(dp, q, 1);
-        let e1_raw =
-            (h1 / (2.0 * h0 + h1)) * lin01 + ((2.0 * h0) / (2.0 * h0 + h1)) * (q[1] - 0.5 * dm1);
-        return fclamp_fast(e1_raw, fmin_fast(q[0], q[1]), fmax_fast(q[0], q[1]));
+        return cw_near_top_edge(dp[0], dp[1], q[0], q[1], cw_slope_at(dp, q, 1));
     }
     if k + 2 == n {
-        // Near-bottom interface edge[n - 1]
-        let hm2 = dp[k];
-        let hm1 = dp[k + 1];
-        let lin_last = (hm1 / (hm2 + hm1)) * q[k] + (hm2 / (hm2 + hm1)) * q[k + 1];
-        let dm_k = cw_slope_at(dp, q, k);
-        let e_last = (hm2 / (hm2 + 2.0 * hm1)) * lin_last
-            + ((2.0 * hm1) / (hm2 + 2.0 * hm1)) * (q[k] + 0.5 * dm_k);
-        return fclamp_fast(e_last, fmin_fast(q[k], q[k + 1]), fmax_fast(q[k], q[k + 1]));
+        return cw_near_bottom_edge(dp[k], dp[k + 1], q[k], q[k + 1], cw_slope_at(dp, q, k));
     }
-    // Interior 4-cell cubic interface edge[k + 1]
-    let h_k = dp[k];
-    let h_kp1 = dp[k + 1];
-    let h_left = dp[k - 1] + h_k;
-    let h_mid = h_k + h_kp1;
-    let h_right = h_kp1 + dp[k + 2];
-    let h4 = h_left + h_right;
-    let ratio_k = h_k / h_mid;
-    let a_l = h_left / (2.0 * h_k + h_kp1);
-    let a_r = h_right / (2.0 * h_kp1 + h_k);
-    let u_l = a_l * (h_kp1 / h4);
-    let u_r = a_r * (h_kp1 / h4);
-    let v_l = a_l * (h_k / h4);
-    let dm_k = cw_slope_at(dp, q, k);
-    let dm_kp1 = cw_slope_at(dp, q, k + 1);
-    let qk = q[k];
-    let qkp1 = q[k + 1];
-    let dq = qkp1 - qk;
-    let val = qk + (ratio_k + 2.0 * ratio_k * (u_l - u_r)) * dq - v_l * dm_kp1 + u_r * dm_k;
-    fclamp_fast(val, fmin_fast(qk, qkp1), fmax_fast(qk, qkp1))
+    cw_interior_edge(
+        dp[k - 1],
+        dp[k],
+        dp[k + 1],
+        dp[k + 2],
+        q[k],
+        q[k + 1],
+        cw_slope_at(dp, q, k),
+        cw_slope_at(dp, q, k + 1),
+    )
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn emit_ppm_from_window(
     plo: &[f64],
@@ -884,7 +785,7 @@ fn emit_ppm_from_window(
     } else {
         let edge_l = cw_edge_right(&dp[..n], q, idx - 1, idx == 1, false);
         let edge_r = cw_edge_right(&dp[..n], q, idx, false, false);
-        ppm_cell_coeffs_local(false, false, q[idx], edge_l, edge_r, positive_definite)
+        ppm_cell_coeffs_flags(false, false, q[idx], edge_l, edge_r, positive_definite)
     };
 
     for m in 0..t_lo.len() {
@@ -2019,8 +1920,8 @@ impl StreamingOceanVerticalAccumulator {
                                         let h1 = x[2] - x[1];
                                         let m0 = (y[1] - y[0]) / h0;
                                         let m1 = (y[2] - y[1]) / h1;
-                                        let d0 = pchip_edge_slope_local(h0, h1, m0, m1);
-                                        let d1 = pchip_interior_slope_local(h0, h1, m0, m1);
+                                        let d0 = pchip_edge_slope(h0, h1, m0, m1);
+                                        let d1 = pchip_interior_slope(h0, h1, m0, m1);
                                         emit_hermite_segment(
                                             x[0],
                                             x[1],
@@ -2046,8 +1947,8 @@ impl StreamingOceanVerticalAccumulator {
                                     let m0 = (y[1] - y[0]) / h0;
                                     let m1 = (y[2] - y[1]) / h1;
                                     let m2 = (y[3] - y[2]) / h2;
-                                    let d1 = pchip_interior_slope_local(h0, h1, m0, m1);
-                                    let d2 = pchip_interior_slope_local(h1, h2, m1, m2);
+                                    let d1 = pchip_interior_slope(h0, h1, m0, m1);
+                                    let d2 = pchip_interior_slope(h1, h2, m1, m2);
                                     emit_hermite_segment(
                                         x[1],
                                         x[2],
@@ -2338,8 +2239,8 @@ impl StreamingOceanVerticalAccumulator {
                     let m_last = (y[plen - 1] - y[plen - 2]) / h_last;
                     let h_pen = x[plen - 2] - x[plen - 3];
                     let m_pen = (y[plen - 2] - y[plen - 3]) / h_pen;
-                    let d_pen = pchip_interior_slope_local(h_pen, h_last, m_pen, m_last);
-                    let d_last = pchip_edge_slope_local(h_last, h_pen, m_last, m_pen);
+                    let d_pen = pchip_interior_slope(h_pen, h_last, m_pen, m_last);
+                    let d_last = pchip_edge_slope(h_last, h_pen, m_last, m_pen);
                     emit_hermite_segment(
                         x[plen - 2],
                         x[plen - 1],
@@ -2394,31 +2295,6 @@ impl StreamingOceanVerticalAccumulator {
     }
 }
 
-#[inline]
-fn pchip_edge_slope_local(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
-    if m0 == 0.0 {
-        return 0.0;
-    }
-    let mut d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
-    if d.signum() != m0.signum() {
-        d = 0.0;
-    } else if m0.signum() != m1.signum() && d.abs() > 3.0 * m0.abs() {
-        d = 3.0 * m0;
-    }
-    d
-}
-
-#[inline]
-fn pchip_interior_slope_local(h_prev: f64, h_curr: f64, m_prev: f64, m_curr: f64) -> f64 {
-    if m_prev == 0.0 || m_curr == 0.0 || (m_prev > 0.0) != (m_curr > 0.0) {
-        0.0
-    } else {
-        let w1 = 2.0 * h_curr + h_prev;
-        let w2 = h_curr + 2.0 * h_prev;
-        (w1 + w2) / (w1 / m_prev + w2 / m_curr)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_hermite_segment(
     x0: f64,
@@ -2453,15 +2329,7 @@ fn emit_hermite_segment(
             }
         }
         if zq >= z_lo && zq <= z_hi {
-            let t = (zq - x0) / h;
-            let u = 1.0 - t;
-            let u2 = u * u;
-            let t2 = t * t;
-            let h00 = (1.0 + 2.0 * t) * u2;
-            let h10 = t * u2;
-            let h01 = t2 * (3.0 - 2.0 * t);
-            let h11 = t2 * (t - 1.0);
-            out[m] = h00 * y0 + h10 * (h * d0) + h01 * y1 + h11 * (h * d1);
+            out[m] = eval_hermite(x0, x1, y0, y1, d0, d1, zq);
             assigned[m] = 1;
         }
     }

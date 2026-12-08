@@ -21,7 +21,7 @@
 //!   simultaneously. Compact `u32` CSR indices, bounded LRU cache cleared by [`crate::clear_caches`].
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{
     fij_corner_to_z_lon, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
@@ -29,8 +29,15 @@ use fullpos_core::{
 };
 use rayon::prelude::*;
 
-use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
-use crate::plan::{should_parallelize, Fingerprint, MAX_CACHED_PLANS};
+use crate::grid_bounds::{
+    infer_gaussian_lat_bounds_desc, infer_regular_lat_bounds_desc, infer_regular_lon_bounds_asc,
+    normalize_explicit_lat_bounds_desc, normalize_explicit_lon_bounds_asc,
+};
+use crate::nonlinear::MissingValueMode;
+use crate::plan::{
+    should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache, Fingerprint,
+};
+use crate::weights::eval_csr_row_missing;
 
 const PI: f64 = core::f64::consts::PI;
 const HALF_PI: f64 = 0.5 * PI;
@@ -344,7 +351,7 @@ impl RingGridDesc {
                 };
 
                 let edges_desc = match lat_bounds_rad {
-                    Some(bounds) => normalize_explicit_lat_bounds(bounds, nlat, ascending)?,
+                    Some(bounds) => normalize_explicit_lat_bounds_desc(bounds, nlat, ascending)?,
                     None => infer_gaussian_lat_bounds_desc(&desc_lats),
                 };
 
@@ -394,7 +401,7 @@ impl RingGridDesc {
                     (0..nlat).map(|r| r * nlon).collect()
                 };
                 let edges_lat = match lat_bounds_rad {
-                    Some(bounds) => normalize_explicit_lat_bounds(bounds, nlat, lat_asc)?,
+                    Some(bounds) => normalize_explicit_lat_bounds_desc(bounds, nlat, lat_asc)?,
                     None => infer_regular_lat_bounds_desc(&desc_lats),
                 };
                 let (z_hi, z_lo) = lat_edges_to_z_bands(&edges_lat)?;
@@ -405,8 +412,10 @@ impl RingGridDesc {
                     lons_rad.clone()
                 };
                 let edges_lon = match lon_bounds_rad {
-                    Some(bounds) => normalize_explicit_lon_bounds(bounds, nlon, lon_desc)?,
-                    None => infer_regular_lon_bounds_asc(&asc_lons)?,
+                    Some(bounds) => {
+                        normalize_explicit_lon_bounds_asc(bounds, nlon, lon_desc, true)?
+                    }
+                    None => infer_regular_lon_bounds_asc(&asc_lons, false)?,
                 };
                 let total_dlon = edges_lon[nlon] - edges_lon[0];
                 let periodic_full_circle = (total_dlon - TWO_PI).abs() <= MIR_351_TOL_RAD;
@@ -535,134 +544,6 @@ fn check_monotonic_lons(lons: &[f64]) -> Result<bool> {
         }
     }
     Ok(desc)
-}
-
-fn normalize_explicit_lat_bounds(bounds: &[f64], nlat: usize, ascending: bool) -> Result<Vec<f64>> {
-    if bounds.len() != nlat + 1 {
-        return Err(FullposError::dim_mismatch(
-            format!("{} latitude bounds", nlat + 1),
-            format!("{} latitude bounds", bounds.len()),
-        ));
-    }
-    let desc: Vec<f64> = if ascending {
-        bounds.iter().rev().copied().collect()
-    } else {
-        bounds.to_vec()
-    };
-    for w in desc.windows(2) {
-        if !w[0].is_finite() || !w[1].is_finite() || w[0] <= w[1] {
-            return Err(FullposError::InvalidGrid(
-                "lat_bounds_rad must be finite and strictly monotonic".to_string(),
-            ));
-        }
-    }
-    Ok(desc)
-}
-
-fn normalize_explicit_lon_bounds(bounds: &[f64], nlon: usize, lon_desc: bool) -> Result<Vec<f64>> {
-    if bounds.len() != nlon + 1 {
-        return Err(FullposError::dim_mismatch(
-            format!("{} longitude bounds", nlon + 1),
-            format!("{} longitude bounds", bounds.len()),
-        ));
-    }
-    let asc: Vec<f64> = if lon_desc {
-        bounds.iter().rev().copied().collect()
-    } else {
-        bounds.to_vec()
-    };
-    for w in asc.windows(2) {
-        if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
-            return Err(FullposError::InvalidGrid(
-                "lon_bounds_rad must be finite and strictly monotonic".to_string(),
-            ));
-        }
-    }
-    if asc[nlon] - asc[0] > TWO_PI + MIR_351_TOL_RAD {
-        return Err(FullposError::InvalidGrid(
-            "lon_bounds_rad span exceeds 2*pi".to_string(),
-        ));
-    }
-    Ok(asc)
-}
-
-fn infer_gaussian_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
-    let nlat = desc_lats.len();
-    let mut edges = Vec::with_capacity(nlat + 1);
-    edges.push(HALF_PI);
-    for r in 1..nlat {
-        edges.push(0.5 * (desc_lats[r - 1] + desc_lats[r]));
-    }
-    edges.push(-HALF_PI);
-    edges
-}
-
-fn infer_regular_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
-    let nlat = desc_lats.len();
-    let mut edges = Vec::with_capacity(nlat + 1);
-    if nlat == 1 {
-        edges.push(HALF_PI);
-        edges.push(-HALF_PI);
-        return edges;
-    }
-    let e0_raw = desc_lats[0] + 0.5 * (desc_lats[0] - desc_lats[1]);
-    let e0 = if desc_lats[0] >= HALF_PI - MIR_351_TOL_RAD || e0_raw >= HALF_PI - MIR_351_TOL_RAD {
-        HALF_PI
-    } else {
-        e0_raw.min(HALF_PI)
-    };
-    edges.push(e0);
-    for r in 1..nlat {
-        edges.push(0.5 * (desc_lats[r - 1] + desc_lats[r]));
-    }
-    let en_raw = desc_lats[nlat - 1] - 0.5 * (desc_lats[nlat - 2] - desc_lats[nlat - 1]);
-    let en = if desc_lats[nlat - 1] <= -HALF_PI + MIR_351_TOL_RAD
-        || en_raw <= -HALF_PI + MIR_351_TOL_RAD
-    {
-        -HALF_PI
-    } else {
-        en_raw.max(-HALF_PI)
-    };
-    edges.push(en);
-    edges
-}
-
-fn infer_regular_lon_bounds_asc(asc_lons: &[f64]) -> Result<Vec<f64>> {
-    let nlon = asc_lons.len();
-    let mut edges = Vec::with_capacity(nlon + 1);
-    if nlon == 1 {
-        edges.push(asc_lons[0] - PI);
-        edges.push(asc_lons[0] + PI);
-        return Ok(edges);
-    }
-    let span = asc_lons[nlon - 1] - asc_lons[0];
-    let d_first = asc_lons[1] - asc_lons[0];
-    let d_last = asc_lons[nlon - 1] - asc_lons[nlon - 2];
-
-    if (span - TWO_PI).abs() <= MIR_351_TOL_RAD {
-        // Pole/seam-inclusive duplicate endpoint grid (e.g. [0, 1, ..., 360]): half-width boundary cells
-        edges.push(asc_lons[0]);
-        for c in 1..nlon {
-            edges.push(0.5 * (asc_lons[c - 1] + asc_lons[c]));
-        }
-        edges.push(asc_lons[0] + TWO_PI);
-    } else {
-        let mut e0 = asc_lons[0] - 0.5 * d_first;
-        let mut en = asc_lons[nlon - 1] + 0.5 * d_last;
-        if ((en - e0) - TWO_PI).abs() <= MIR_351_TOL_RAD {
-            // Snap exact full-circle periodic coverage under MIR-351 2-microdegree tolerance
-            en = e0 + TWO_PI;
-        } else if en - e0 > TWO_PI + MIR_351_TOL_RAD {
-            e0 = asc_lons[0];
-            en = asc_lons[nlon - 1].min(e0 + TWO_PI);
-        }
-        edges.push(e0);
-        for c in 1..nlon {
-            edges.push(0.5 * (asc_lons[c - 1] + asc_lons[c]));
-        }
-        edges.push(en);
-    }
-    Ok(edges)
 }
 
 fn lat_edges_to_z_bands(edges_desc: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
@@ -1196,85 +1077,144 @@ impl SepRingsScratch {
 // ============================================================================
 
 /// Stack-allocated 2D polygon in `(λ, z)` coordinates for `Quad2D` vs `Quad2D` clipping
+pub(crate) trait Pt2: Copy {
+    fn xy(self) -> (f64, f64);
+}
+
+impl Pt2 for (f64, f64) {
+    #[inline(always)]
+    fn xy(self) -> (f64, f64) {
+        self
+    }
+}
+
+impl Pt2 for [f64; 2] {
+    #[inline(always)]
+    fn xy(self) -> (f64, f64) {
+        (self[0], self[1])
+    }
+}
+
+#[inline(always)]
+fn shoelace_area(pts: &[(f64, f64)]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut s = 0.0_f64;
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        s += x0 * y1 - x1 * y0;
+    }
+    0.5 * s.abs()
+}
+
 /// (intersection of two convex quads has at most 8 vertices; 12-slot buffer is 200 B).
 #[derive(Clone, Copy)]
-pub(crate) struct Poly2D {
-    pub(crate) pts: [(f64, f64); 12],
+pub(crate) struct Poly2D<const N: usize = 12> {
+    pub(crate) pts: [(f64, f64); N],
     pub(crate) len: usize,
 }
 
-impl Poly2D {
+impl<const N: usize> Poly2D<N> {
     #[inline]
     pub(crate) fn empty() -> Self {
         Self {
-            pts: [(0.0, 0.0); 12],
+            pts: [(0.0, 0.0); N],
             len: 0,
         }
     }
 
     #[inline]
-    fn push(&mut self, p: (f64, f64)) {
-        debug_assert!(self.len < self.pts.len());
+    pub(crate) fn try_push(&mut self, p: (f64, f64)) -> bool {
+        if self.len >= self.pts.len() {
+            return false;
+        }
         self.pts[self.len] = p;
         self.len += 1;
+        true
     }
 
     #[inline]
     fn area(&self) -> f64 {
-        if self.len < 3 {
-            return 0.0;
-        }
-        let mut s = 0.0_f64;
-        for i in 0..self.len {
-            let (x0, y0) = self.pts[i];
-            let (x1, y1) = self.pts[(i + 1) % self.len];
-            s += x0 * y1 - x1 * y0;
-        }
-        0.5 * s.abs()
+        shoelace_area(&self.pts[..self.len])
     }
 }
 
-/// Clip `poly` against a half-plane (`eval(p) >= 0.0` is inside) into `out` (stack-only).
-#[inline]
-pub(crate) fn clip_halfplane<F>(poly: &Poly2D, out: &mut Poly2D, eval: F)
+#[inline(always)]
+fn clip_halfplane_emit<F, E>(pts: &[(f64, f64)], eval: F, mut emit: E) -> bool
 where
     F: Fn((f64, f64)) -> f64,
+    E: FnMut((f64, f64)) -> bool,
 {
-    out.len = 0;
-    if poly.len < 3 {
-        return;
+    if pts.len() < 3 {
+        return true;
     }
-    let mut prev = poly.pts[poly.len - 1];
+    let mut prev = pts[pts.len() - 1];
     let mut d_prev = eval(prev);
-    for &curr in &poly.pts[..poly.len] {
+    for &curr in pts {
         let d_curr = eval(curr);
         let in_prev = d_prev >= 0.0;
         let in_curr = d_curr >= 0.0;
         if in_prev && in_curr {
-            out.push(curr);
+            if !emit(curr) {
+                return false;
+            }
         } else if in_prev && !in_curr {
             let denom = d_prev - d_curr;
             if denom.abs() > 0.0 {
                 let t = (d_prev / denom).clamp(0.0, 1.0);
-                out.push((
+                if !emit((
                     prev.0 + t * (curr.0 - prev.0),
                     prev.1 + t * (curr.1 - prev.1),
-                ));
+                )) {
+                    return false;
+                }
             }
         } else if !in_prev && in_curr {
             let denom = d_prev - d_curr;
             if denom.abs() > 0.0 {
                 let t = (d_prev / denom).clamp(0.0, 1.0);
-                out.push((
+                if !emit((
                     prev.0 + t * (curr.0 - prev.0),
                     prev.1 + t * (curr.1 - prev.1),
-                ));
+                )) {
+                    return false;
+                }
             }
-            out.push(curr);
+            if !emit(curr) {
+                return false;
+            }
         }
         prev = curr;
         d_prev = d_curr;
     }
+    true
+}
+
+/// Clip `poly` against a half-plane (`eval(p) >= 0.0` is inside) into `out` (stack-only),
+/// returning `false` if `out` exceeds its fixed capacity `N`.
+#[inline]
+pub(crate) fn clip_halfplane_checked<const N: usize, F>(
+    poly: &Poly2D<N>,
+    out: &mut Poly2D<N>,
+    eval: F,
+) -> bool
+where
+    F: Fn((f64, f64)) -> f64,
+{
+    out.len = 0;
+    clip_halfplane_emit(&poly.pts[..poly.len], eval, |p| out.try_push(p))
+}
+
+/// Clip `poly` against a half-plane (`eval(p) >= 0.0` is inside) into `out` (stack-only).
+#[inline]
+pub(crate) fn clip_halfplane<const N: usize, F>(poly: &Poly2D<N>, out: &mut Poly2D<N>, eval: F)
+where
+    F: Fn((f64, f64)) -> f64,
+{
+    let ok = clip_halfplane_checked(poly, out, eval);
+    debug_assert!(ok, "Poly2D<{N}> capacity exceeded in clip_halfplane");
 }
 
 /// Compact stack-allocated convex polygon with at most 4 vertices (`72 B`).
@@ -1324,20 +1264,68 @@ impl Quad2D {
     }
 }
 
-/// Sutherland–Hodgman intersection area of `subject` against a convex CCW `clipper` quad
-/// (optionally shifted in `λ` by `clip_shift_x`), swapping `&mut Poly2D` ping-pong refs
-/// with zero struct copies per edge.
+#[cold]
+#[inline(never)]
+fn clip_poly_heap_from_edge(
+    mut cur: Vec<(f64, f64)>,
+    clipper: &Quad2D,
+    clip_shift_x: f64,
+    start_edge: usize,
+) -> f64 {
+    let cn = clipper.len as usize;
+    if cur.len() < 3 || cn < 3 {
+        return 0.0;
+    }
+    let mut nxt = Vec::with_capacity(cur.len() + 4);
+    for i in start_edge..cn {
+        let (ax_raw, ay) = clipper.pts[i];
+        let (bx_raw, by) = clipper.pts[(i + 1) % cn];
+        let ax = ax_raw + clip_shift_x;
+        let bx = bx_raw + clip_shift_x;
+        let ex = bx - ax;
+        let ey = by - ay;
+        nxt.clear();
+        clip_halfplane_emit(
+            &cur,
+            |(px, py)| ex * (py - ay) - ey * (px - ax),
+            |p| {
+                nxt.push(p);
+                true
+            },
+        );
+        if nxt.len() < 3 {
+            return 0.0;
+        }
+        core::mem::swap(&mut cur, &mut nxt);
+    }
+    shoelace_area(&cur)
+}
+
 #[inline]
-fn clip_quad_to_convex_quad_area(subject: &Quad2D, clipper: &Quad2D, clip_shift_x: f64) -> f64 {
-    let sn = subject.len as usize;
+pub(crate) fn clip_poly_to_convex_quad_area<const N: usize, P: Pt2>(
+    subject: &[P],
+    clipper: &Quad2D,
+    clip_shift_x: f64,
+) -> f64 {
+    let sn = subject.len();
     let cn = clipper.len as usize;
     if sn < 3 || cn < 3 {
         return 0.0;
     }
-    let mut buf_a = Poly2D::empty();
-    buf_a.pts[..sn].copy_from_slice(&subject.pts[..sn]);
+    if sn > N {
+        return clip_poly_heap_from_edge(
+            subject.iter().map(|p| p.xy()).collect(),
+            clipper,
+            clip_shift_x,
+            0,
+        );
+    }
+    let mut buf_a = Poly2D::<N>::empty();
+    for (dst, &src) in buf_a.pts[..sn].iter_mut().zip(subject.iter()) {
+        *dst = src.xy();
+    }
     buf_a.len = sn;
-    let mut buf_b = Poly2D::empty();
+    let mut buf_b = Poly2D::<N>::empty();
     let mut cur = &mut buf_a;
     let mut nxt = &mut buf_b;
     for i in 0..cn {
@@ -1347,13 +1335,27 @@ fn clip_quad_to_convex_quad_area(subject: &Quad2D, clipper: &Quad2D, clip_shift_
         let bx = bx_raw + clip_shift_x;
         let ex = bx - ax;
         let ey = by - ay;
-        clip_halfplane(cur, nxt, |(px, py)| ex * (py - ay) - ey * (px - ax));
+        if !clip_halfplane_checked(cur, nxt, |(px, py)| ex * (py - ay) - ey * (px - ax)) {
+            return clip_poly_heap_from_edge(cur.pts[..cur.len].to_vec(), clipper, clip_shift_x, i);
+        }
         if nxt.len < 3 {
             return 0.0;
         }
         core::mem::swap(&mut cur, &mut nxt);
     }
     cur.area()
+}
+
+/// Sutherland–Hodgman intersection area of `subject` against a convex CCW `clipper` quad
+/// (optionally shifted in `λ` by `clip_shift_x`), swapping `&mut Poly2D` ping-pong refs
+/// with zero struct copies per edge.
+#[inline]
+fn clip_quad_to_convex_quad_area(subject: &Quad2D, clipper: &Quad2D, clip_shift_x: f64) -> f64 {
+    clip_poly_to_convex_quad_area::<12, _>(
+        &subject.pts[..subject.len as usize],
+        clipper,
+        clip_shift_x,
+    )
 }
 
 #[inline]
@@ -4220,37 +4222,15 @@ impl ConservativePlan {
         src_mask: Option<&[bool]>,
         missing_mode: MissingValueMode,
     ) -> Result<Vec<T>> {
-        if nfields == 0 {
-            return Err(FullposError::InvalidArgument(
-                "nfields must be positive".to_string(),
-            ));
-        }
-        let expected = self.n_src.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("conservative batch size overflows usize".to_string())
-        })?;
-        if values.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!(
-                    "{expected} elements ({nfields} fields x {} cells)",
-                    self.n_src
-                ),
-                format!("{} elements", values.len()),
-            ));
-        }
-        let per_field_mask = match src_mask {
-            None => false,
-            Some(m) if m.len() == self.n_src => false,
-            Some(m) if m.len() == expected => true,
-            Some(m) => {
-                return Err(FullposError::dim_mismatch(
-                    format!("{} or {expected} mask entries", self.n_src),
-                    format!("{} mask entries", m.len()),
-                ));
-            }
-        };
-        let out_len = self.n_tgt.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("conservative output size overflows usize".to_string())
-        })?;
+        let (out_len, per_field_mask) = validate_batch_and_mask(
+            "conservative",
+            values.len(),
+            self.n_src,
+            self.n_tgt,
+            nfields,
+            src_mask,
+            false,
+        )?;
         let mut out = vec![T::ZERO; out_len];
         if self.n_tgt == 0 {
             return Ok(out);
@@ -4274,13 +4254,8 @@ impl ConservativePlan {
                         .for_each_init(
                             || SepRingsScratch::new(*max_tgt_cols),
                             |scratch, (f, (out_f, src_f))| {
-                                let mask_f = src_mask.map(|m| {
-                                    if per_field_mask {
-                                        &m[f * self.n_src..(f + 1) * self.n_src]
-                                    } else {
-                                        m
-                                    }
-                                });
+                                let mask_f =
+                                    slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
                                 apply_separable_seq_with_scratch(
                                     rows,
                                     lon_tables,
@@ -4299,13 +4274,7 @@ impl ConservativePlan {
                 .zip(values.par_chunks_exact(self.n_src))
                 .enumerate()
                 .for_each(|(f, (out_f, src_f))| {
-                    let mask_f = src_mask.map(|m| {
-                        if per_field_mask {
-                            &m[f * self.n_src..(f + 1) * self.n_src]
-                        } else {
-                            m
-                        }
-                    });
+                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
                     self.apply_field_into(src_f, mask_f, out_f, missing_mode, par_inner);
                 });
         } else if nfields > 1 {
@@ -4322,13 +4291,7 @@ impl ConservativePlan {
                     .zip(values.chunks_exact(self.n_src))
                     .enumerate()
                 {
-                    let mask_f = src_mask.map(|m| {
-                        if per_field_mask {
-                            &m[f * self.n_src..(f + 1) * self.n_src]
-                        } else {
-                            m
-                        }
-                    });
+                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
                     apply_separable_seq_with_scratch(
                         rows,
                         lon_tables,
@@ -4346,13 +4309,7 @@ impl ConservativePlan {
                 .zip(values.chunks_exact(self.n_src))
                 .enumerate()
             {
-                let mask_f = src_mask.map(|m| {
-                    if per_field_mask {
-                        &m[f * self.n_src..(f + 1) * self.n_src]
-                    } else {
-                        m
-                    }
-                });
+                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
                 self.apply_field_into(src_f, mask_f, out_f, missing_mode, false);
             }
         } else {
@@ -4363,25 +4320,17 @@ impl ConservativePlan {
 }
 
 #[derive(Debug)]
-struct CachedConservativeEntry {
+struct ConservativeCacheKey {
     src_fp: Fingerprint,
     tgt_fp: Fingerprint,
     src_grid: ConservativeGrid,
     tgt_grid: ConservativeGrid,
-    last_used: u64,
-    plan: Arc<ConservativePlan>,
-}
-
-#[derive(Debug, Default)]
-struct ConservativeCacheInner {
-    clock: u64,
-    entries: Vec<CachedConservativeEntry>,
 }
 
 /// Thread-safe bounded-LRU cache for [`ConservativePlan`] instances (`MAX_CACHED_PLANS = 8`).
 #[derive(Debug, Default)]
 pub struct ConservativePlanCache {
-    inner: Mutex<ConservativeCacheInner>,
+    cache: BoundedLruCache<ConservativeCacheKey, ConservativePlan>,
 }
 
 impl ConservativePlanCache {
@@ -4392,7 +4341,7 @@ impl ConservativePlanCache {
 
     /// Return current count of cached conservative plans.
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.cache.len()
     }
 
     /// Return `true` when no plans are cached.
@@ -4409,56 +4358,33 @@ impl ConservativePlanCache {
         let src_fp = src.fingerprint();
         let tgt_fp = tgt.fingerprint();
 
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.src_fp == src_fp
-                    && e.tgt_fp == tgt_fp
-                    && e.src_grid.exact_eq(src)
-                    && e.tgt_grid.exact_eq(tgt)
-            }) {
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
+        if let Some(hit) = self.cache.get_by(|k| {
+            k.src_fp == src_fp
+                && k.tgt_fp == tgt_fp
+                && k.src_grid.exact_eq(src)
+                && k.tgt_grid.exact_eq(tgt)
+        }) {
+            return Ok(hit);
         }
 
         let plan = Arc::new(ConservativePlan::build(src, tgt)?);
-        let entry = CachedConservativeEntry {
+        let key = ConservativeCacheKey {
             src_fp,
             tgt_fp,
             src_grid: src.clone(),
             tgt_grid: tgt.clone(),
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.entries.push(entry);
-        }
-
-        Ok(plan)
+        Ok(self.cache.insert_or_get(key, plan, |a, b| {
+            a.src_fp == b.src_fp
+                && a.tgt_fp == b.tgt_fp
+                && a.src_grid.exact_eq(&b.src_grid)
+                && a.tgt_grid.exact_eq(&b.tgt_grid)
+        }))
     }
 
     /// Evict all cached [`ConservativePlan`] entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 
@@ -4621,88 +4547,20 @@ fn eval_sparse_csr_range_slow<T: FullposFloat>(
     missing_mode: MissingValueMode,
 ) {
     let nan = T::from_f64(f64::NAN);
-    if missing_mode == MissingValueMode::Heaviest {
-        for (k, dst) in out_slice.iter_mut().enumerate() {
-            let t = base + k;
-            let start = row_ptr[t];
-            let end = row_ptr[t + 1];
-            *dst = heaviest_weight_index(&weights[start..end]).map_or(nan, |off| {
-                let c = col_idx[start + off] as usize;
-                if src_mask.is_some_and(|m| !m[c]) {
-                    nan
-                } else {
-                    let v = src[c];
-                    if v.to_f64().is_finite() {
-                        v
-                    } else {
-                        nan
-                    }
-                }
-            });
-        }
-    } else if missing_mode == MissingValueMode::MissingIfAny {
-        for (k, dst) in out_slice.iter_mut().enumerate() {
-            let t = base + k;
-            let start = row_ptr[t];
-            let end = row_ptr[t + 1];
-            let mut acc = 0.0_f64;
-            let mut wsum = 0.0_f64;
-            let mut any_missing = false;
-            for j in start..end {
-                let w = weights[j];
-                if w <= 0.0 {
-                    continue;
-                }
-                let c = col_idx[j] as usize;
-                if src_mask.is_some_and(|m| !m[c]) {
-                    any_missing = true;
-                    break;
-                }
-                let v = src[c].to_f64();
-                if !v.is_finite() {
-                    any_missing = true;
-                    break;
-                }
-                acc += w * v;
-                wsum += w;
-            }
-            *dst = if !any_missing && wsum > 0.0 {
-                T::from_f64(acc / wsum)
-            } else {
-                nan
-            };
-        }
-    } else {
-        let check_heaviest = missing_mode == MissingValueMode::MissingIfHeaviest;
-        for (k, dst) in out_slice.iter_mut().enumerate() {
-            let t = base + k;
-            let start = row_ptr[t];
-            let end = row_ptr[t + 1];
-            let mut acc = 0.0_f64;
-            let mut wsum = 0.0_f64;
-            let mut heaviest_w = f64::NEG_INFINITY;
-            let mut heaviest_missing = false;
-            for j in start..end {
-                let c = col_idx[j] as usize;
-                let w = weights[j];
-                let masked_out = src_mask.is_some_and(|m| !m[c]);
-                let v = src[c].to_f64();
-                let miss = masked_out || !v.is_finite();
-                if !miss {
-                    acc += w * v;
-                    wsum += w;
-                }
-                if check_heaviest && heaviest_w < w {
-                    heaviest_w = w;
-                    heaviest_missing = miss;
-                }
-            }
-            *dst = if wsum > 0.0 && !(check_heaviest && heaviest_missing) {
-                T::from_f64(acc / wsum)
-            } else {
-                nan
-            };
-        }
+    for (k, dst) in out_slice.iter_mut().enumerate() {
+        let t = base + k;
+        let start = row_ptr[t];
+        let end = row_ptr[t + 1];
+        *dst = eval_csr_row_missing(
+            src,
+            src_mask,
+            &col_idx[start..end],
+            &weights[start..end],
+            missing_mode,
+            nan,
+            None,
+            true,
+        );
     }
 }
 
