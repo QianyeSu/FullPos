@@ -99,6 +99,26 @@ Spectral Fit, Synthesis & Wind Synthesis
 The coefficient axis length is ``(ntrunc + 1) * (ntrunc + 2)`` matching ECMWF
 ``ecTrans`` real/imaginary packing.
 
+Explicit ``ntrunc`` up to the Gaussian Transform Limit
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* **Backward-compatible default (``ntrunc=None``)**: defaults to
+  ``grid.n - 1`` for single-grid transforms (``spectral_fit``,
+  ``spectral_vordiv``, ``spectral_filter``, ``helmholtz_decomposition``,
+  ``kinetic_energy_spectrum``, ``vertical_velocity``,
+  ``diagnose_potential_vorticity``) and ``min(source_grid.n - 1,
+  target_grid.n - 1)`` for ``spectral_regrid``.
+* **Explicit ``ntrunc``**: any non-negative integer up to the Gaussian
+  transform limit ``min(nlat - 1, max_nlon // 2 - 1)`` (where ``max_nlon =
+  max(pl)`` or ``work_nlon``) is supported. For example, on ``F480``
+  (``nlat=960, work_nlon=1920``), ``ntrunc=None`` uses ``T479`` while explicit
+  ``ntrunc=639`` (``T639`` on ``F480``) runs natively up to ``T959``:
+
+.. code-block:: python
+
+   coeffs = spectral_fit(values, grid="F480", ntrunc=639)
+   helm = helmholtz_decomposition(u_f480, v_f480, grid="F480", ntrunc=639)
+
 Missing Values
 ~~~~~~~~~~~~~~
 

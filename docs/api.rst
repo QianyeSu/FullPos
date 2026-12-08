@@ -45,12 +45,16 @@ Common imports:
        schmidt_spectral_regrid,
        schmidt_spectral_regrid_vector,
        horizontal_interpolate,
+       RegularLatLonGrid,
+       HealpixGrid,
+       CurvilinearGrid,
+       UnstructuredGrid,
+       CubedSphereGrid,
+       ProjectedGrid,
        laea_grid,
        space_view_grid,
        cubed_sphere_grid,
        is_cubed_sphere_grid,
-       CubedSphereGrid,
-       ProjectedGrid,
        crop_area,
        shift_longitude,
        conservative_interpolate,
@@ -67,6 +71,8 @@ Common imports:
        regrid_zarr,
        plan_stream_regrid,
        StreamRegridPlan,
+       plan_worker_pool,
+       WorkerPoolPlan,
        probe_system_memory,
        regrid_vector,
        vector_interpolate,
@@ -78,15 +84,50 @@ Common imports:
        nabla_divergence,
        nabla_curl,
        nabla_laplacian,
+       backend_info,
        capabilities,
+       doctor,
+       ThermodynamicConstants,
        column_integral,
+       column_cumsum,
+       mass_streamfunction,
+       vertical_velocity,
+       finalize_budget,
+       plan_vertical_chunk_levels,
+       StreamingMemoryEstimate,
+       HydrostaticStreamState,
+       ChunkSeamState,
+       StreamingColumnIntegralAccumulator,
+       StreamingBudgetAccumulator,
+       StreamingColumnCumsumAccumulator,
+       StreamingMassStreamfunctionAccumulator,
+       StreamingVerticalVelocityAccumulator,
+       StreamingConservativeRemapAccumulator,
+       StreamingVerticalInterpAccumulator,
+       StreamingOceanVerticalAccumulator,
+       StreamingFreezingLevelAccumulator,
+       StreamingCloudBaseAccumulator,
+       StreamingSrhAccumulator,
+       StreamingWindGustAccumulator,
+       StreamingPrecipitationTypeAccumulator,
+       StreamingCapeCinAccumulator,
+       StreamingTropopauseAccumulator,
+       diagnose_cape_cin,
        diagnose_cloud_base,
        diagnose_column_energy,
        diagnose_freezing_level,
+       diagnose_geopotential,
        diagnose_ivt,
+       diagnose_msl,
        diagnose_potential_vorticity,
        diagnose_precipitation_type,
+       diagnose_relative_humidity,
+       diagnose_seapre,
+       diagnose_srh,
        diagnose_tcwv,
+       diagnose_tropopause,
+       diagnose_vertical_velocity,
+       diagnose_wet_bulb_potential_temperature,
        diagnose_wind_gust,
        ocean_potential_density,
        ocean_vertical_interpolate,
@@ -118,19 +159,26 @@ also support weighted horizontal methods (``"conservative"``, ``"bilinear"``,
 ``"missing_if_any_missing"``, ``"missing_if_heaviest_missing"``,
 ``"heaviest"``).
 
-``regrid(...)`` also accepts regular latitude/longitude targets such as
-``target_grid="LL1.0"`` and ``target_grid="LL0.25"`` for xarray inputs. Those
-targets are dispatched through the native FULLPOS horizontal path and may
-promote a Gaussian source through native spectral regridding first when the
-interpolation stencil needs extra polar coverage. The ``LL`` outputs use
-cell-center latitude coordinates and are not a Python fallback.
-Current stable ``regrid`` support is Gaussian/O/F/N -> Gaussian/O/F/N and
-Gaussian/O/F/N -> ``LL1.0`` / ``LL0.25``. ``LL`` is not supported as
-``source_grid``.
+``regrid(...)`` accepts Gaussian (``O``/``F``/``N``), regular lat/lon (``LL*``),
+HEALPix (``H*``/``HN*``), ``CubedSphereGrid`` (``C*``), ``ProjectedGrid``,
+``CurvilinearGrid``, and ``UnstructuredGrid`` grids across spectral and weighted
+horizontal engines. Regular latitude/longitude grids (``LL1.0``, ``LL0.25``,
+custom ``RegularLatLonGrid``) are supported as both ``source_grid`` and
+``target_grid`` natively in Rust (``LL`` target outputs use cell-center
+latitude coordinates).
 
 For Gaussian-grid naming, ``F<N>`` is the canonical full regular Gaussian
 name, while ``N<N>`` remains accepted as a compatibility alias for the same
-regular Gaussian layout.
+regular Gaussian layout. For spectral transforms and diagnostics, ``ntrunc=None``
+preserves the default ``grid.n - 1`` (or ``min(source_grid.n - 1, target_grid.n - 1)``),
+while explicit ``ntrunc`` is supported up to the Gaussian transform limit ``min(nlat - 1, max_nlon // 2 - 1)`` (e.g., ``T639``
+on ``F480``).
+
+For multi-process worker sizing, low-RAM (``<= 32 GiB``) swap protection, and
+bounded-memory cross-chunk vertical streaming, see :func:`fullpos.plan_worker_pool`,
+:func:`fullpos.plan_vertical_chunk_levels`, :class:`fullpos.WorkerPoolPlan`,
+:class:`fullpos.ThermodynamicConstants`, and the ``Streaming*Accumulator``
+classes in :doc:`vertical` and :doc:`horizontal`.
 
 Spectral Module
 ---------------

@@ -1,14 +1,17 @@
 FullPos Documentation
 =====================
 
-FullPos is a Python package that wraps ECMWF/OpenIFS FULLPOS-style
-interpolation components for local Python workflows. The package is currently
-focused on native ECTRANS/FIAT spectral transforms and selected native FULLPOS
-horizontal interpolation kernels.
+FullPos is a standalone Pure-Rust ECMWF OpenIFS CY49R1 ``FULLPOS``,
+``ecTrans``, and ``MIR`` atmospheric and oceanic post-processing engine for
+Python (``>= 3.10``), backed by a single PyO3 extension module
+(``fullpos._fullpos_rs``) with zero Fortran, C, FIAT, OpenBLAS, or MPI runtime
+dependencies.
 
-The public API intentionally avoids silent Python fallbacks for core FULLPOS
-features. When a feature is not wired to the native OpenIFS/FULLPOS path yet,
-the documentation marks it as not implemented.
+The public API uses PEP 562 lazy exports so bare ``import fullpos`` does not
+eagerly import heavy dependencies or compiled extensions, and intentionally
+avoids silent Python fallbacks for native kernels. For AI coding agents and
+capability routing matrices, see ``AGENTS.md`` and ``llms.txt`` at the
+repository root.
 
 .. toctree::
    :maxdepth: 2

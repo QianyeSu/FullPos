@@ -1,0 +1,226 @@
+# FullPos Agent & Developer Guide (`AGENTS.md`)
+
+**FullPos** (`fullpos`) is a standalone Pure-Rust ECMWF OpenIFS CY49R1 `FULLPOS`, `ecTrans`, and `MIR` atmospheric & oceanic post-processing engine for Python (`>= 3.10`), backed by a single PyO3 extension (`fullpos._fullpos_rs`) with zero Fortran, C, FIAT, OpenBLAS, or MPI runtime dependencies.
+
+> **Startup hygiene**: `import fullpos` uses PEP 562 lazy imports and does **not** import `numpy`, `xarray`, `pandas`, `zarr`, `dask`, or `fullpos._fullpos_rs` until a symbol is accessed. Preserve this lazy boundary in scripts and integrations.
+
+---
+
+## 1. Capability Routing Matrix
+
+Always route tasks to the native FullPos API below instead of writing pure-Python / SciPy / NumPy loops or falling back to external Fortran/C wrappers.
+
+| Task | Native FullPos API | Common Anti-Pattern / Fallback to Avoid |
+| :--- | :--- | :--- |
+| Global Gaussian spectral regridding (`O`/`F`/`N`) | `spectral_regrid`, `regrid(..., method="linear" \| "spectral")`, `Regridder`, `da.fp.spectral_regrid(...)` | Do not manually loop over levels with `scipy` or re-implement spherical harmonics in Python. |
+| Spectral transforms, wind synthesis, vorticity/divergence | `spectral_fit`, `spectral_synthesis`, `spectral_vordiv`, `spectral_wind_synthesis`, `fpuv2kp`, `helmholtz_decomposition`, `spectral_streamfunction_velocity_potential` | Do not compute `u, v` -> `vo, div` or `psi, chi` via finite differences on Gaussian grids when spectral accuracy is needed. |
+| Spectral filtering & KE spectrum | `spectral_filter`, `spectral_filter_fused`, `level_specific_spectral_filter`, `cesaro_summation_filter`, `bandpass_spectral_filter`, `kinetic_energy_spectrum`, `StretchedSpectralFilter` | Do not unpack full 3D spectral arrays just to apply weights; use fused `spectral_filter_fused` / `kinetic_energy_spectrum`. |
+| Limited-area Bi-Fourier transforms & E-zone | `LamSpectralTransform`, `lam_extend_ezone`, `lam_crop_ci_domain`, `lam_next_fft_size`, `lam_fit`, `lam_synthesis`, `lam_uv_to_vordiv`, `lam_vordiv_to_uv` | Do not apply periodic 2D FFTs to non-periodic regional domains without `lam_extend_ezone` (`"boyd"`, `"spline"`, `"cosine"`). |
+| Stretched / tilted ARPEGE Schmidt transforms | `schmidt_coordinates`, `schmidt_map_factor`, `schmidt_rotate_winds`, `schmidt_spectral_fit`, `schmidt_spectral_synthesis`, `schmidt_spectral_regrid`, `schmidt_spectral_regrid_vector` | Do not use standard unstretched spherical harmonics on stretched (`rstret != 1`) or tilted (`lat_p != 90`) grids. |
+| Horizontal scalar regridding (`LL`, `F`/`O`/`N`, `H`, `C`, `Projected`, `Curvilinear`, `Unstructured`) | `regrid`, `horizontal_interpolate`, `Regridder`, `da.fp.regrid(...)` | Do not interpolate `q` or precipitation with unconstrained higher-order splines; use `method="quadratic12_monotonic"` or `conservative_interpolate` with `property_preservation="fct" \| "caas"`. |
+| Masked surface / coastal / SST interpolation | `masked_surface_interpolate`, `horizontal_interpolate(..., source_mask=..., target_mask=...)`, `land_sea_mask_to_grid` | Do not pass masked land/ocean fields to global spectral transforms; avoid naive bilinear interpolation that bleeds land values across coastlines. |
+| Conservative area / mass-weighted remapping & cell stats | `conservative_interpolate`, `mass_weighted_conservative_interpolate`, `caas_filter`, `gridbox_statistics`, `grid_cell_areas` | Do not use unweighted spatial averages when mass or area conservation is required. |
+| Unstructured / curvilinear / swath regridding | `knn_interpolate`, `voronoi_interpolate`, `fe_interpolate`, `restructure_interpolate` | Do not build `scipy.spatial.cKDTree` or `scipy.interpolate.griddata` in Python; use Rust KD-tree / Möller–Trumbore FE / `.fpw` mmap weights. |
+| Coupled 2D vector wind / current regridding | `regrid_vector`, `vector_interpolate`, `Regridder.apply_vector`, `da.fp.regrid_vector(...)` | Do not interpolate `(u, v)` as independent scalars near the poles (`+/-90 deg`); `regrid_vector` interpolates in 3D unit-sphere Cartesian `(vx, vy, vz)`. |
+| Staggered Arakawa-C ocean operators & remapping | `ArakawaCGrid`, `cgrid_divergence`, `cgrid_vorticity`, `cgrid_to_agrid`, `agrid_to_cgrid`, `regrid_staggered_vector` | Do not interpolate C-grid staggered faces `(u, v)` as colocated A-grid points without metric/mask awareness. |
+| Spherical finite-volume horizontal operators | `nabla_gradient`, `nabla_divergence`, `nabla_curl`, `nabla_laplacian`, `da.fp.nabla_*` | Do not write naive `np.gradient` divided by `cos(lat)` across poles, reduced Gaussian rings, or masked coastlines. |
+| Area cropping, longitude wrap & LBC frames | `crop_area`, `shift_longitude`, `frame_filter`, `frame_expand`, `frame_indices` | Do not use `np.roll` or `xarray.sel` on packed `O*`/`N*`, `H*`, or antimeridian-crossing meshes. |
+| Weight persistence & ESMF/SCRIP/CDO interop | `Regridder.save_weights`, `Regridder.from_weights(..., mmap=True)`, `load_esmf_weights`, `load_scrip_weights`, `save_esmf_weights`, `save_scrip_weights` | Do not recompute sparse weights per job or hand-parse SCRIP/ESMF NetCDF COO tables in Python. |
+| Out-of-core Zarr v3 / Icechunk streaming | `plan_stream_regrid`, `stream_regrid`, `regrid_zarr`, `ds.fp.stream_regrid(...)` | Do not call `.compute()` or load full 4D datasets into RAM before regridding. |
+| Multi-process & low-RAM concurrency sizing | `plan_worker_pool`, `probe_system_memory`, `configure_worker_env`, `plan_vertical_chunk_levels`, `ds.fp.plan_worker_pool(...)` | Do not spawn blind `ProcessPoolExecutor(max_workers=os.cpu_count())` on <= 32 GiB laptops or inside Rayon threads (causes RSS duplication, swap, and oversubscription). |
+| Vertical interpolation (`P`, `theta`, `T`, `H`, `FL`, `PV`, `eta`, `model_level`, 927) | `vertical_interpolate`, `vertical_conservative_remap`, `remap_model_levels_3d`, `apache_pressure_interpolate` | Do not allocate full 3D hybrid pressure arrays `(ncol, nlev)` in Python; FullPos evaluates `(ak, bk, sp)` on the fly inside cache-resident tiles. |
+| 3D Semi-Lagrangian point & trajectory sampling | `interpolate_3d_points`, `sample_trajectories` | Do not loop over departure points in Python with `scipy.interpolate.RegularGridInterpolator`. |
+| Vertical column integrals & cumulative integrals | `column_integral`, `column_cumsum`, `diagnose_tcwv`, `diagnose_ivt`, `diagnose_column_energy` | Do not materialize intermediate 3D `dp` or 3D flux arrays `(q*u, q*v, DSE, MSE)` in Python. |
+| Overturning mass streamfunction (Hadley / Walker) | `mass_streamfunction`, `da.fp.mass_streamfunction(...)` | Do not horizontally regrid reduced Gaussian, HEALPix, Cubed-Sphere, or ORCA data to lat-lon just to compute zonal/meridional MSF. |
+| Continuity vertical velocity (`omega`, `w`, `sigma_dot`) | `vertical_velocity`, `ds.fp.vertical_velocity(...)` | Do not confuse continuity integration from `div` / `(u, v)` (`vertical_velocity`) with legacy `PPVVEL` interpolation of an existing `omega` field (`diagnose_vertical_velocity`). |
+| Bounded-memory cross-chunk vertical processing | `Streaming*Accumulator` + `plan_vertical_chunk_levels` + `finalize_budget` | Do not load all 137 model levels at once when memory is tight; stream contiguous `[k_start, k_stop)` level slabs. |
+| Thermodynamic & severe-weather diagnostics | `diagnose_geopotential`, `diagnose_msl`, `diagnose_relative_humidity`, `diagnose_tropopause`, `diagnose_wet_bulb_potential_temperature`, `diagnose_cape_cin`, `diagnose_srh`, `diagnose_seapre`, `diagnose_freezing_level`, `diagnose_wind_gust`, `diagnose_precipitation_type`, `diagnose_cloud_base`, `diagnose_potential_vorticity` | Do not re-implement OpenIFS `GPRH`/`PPGEOP`/`TROPLEV`/`FPCINCAPE` in Python loops. |
+| Ocean vertical interpolation & density | `ocean_vertical_interpolate`, `ocean_potential_density` | Do not ignore bathymetry masking or density inversions; use native EOS-80 / TEOS-10 kernels. |
+
+---
+
+## 2. Multi-Process & Low-RAM Personal-PC Zero-Swap Planner Recipes
+
+FullPos uses adaptive intra-process `rayon` parallelism inside Rust (`RAYON_NUM_THREADS`). Spawning multiple Python worker processes (`ProcessPoolExecutor`) without memory-aware coordination duplicates Python/Rust RSS per worker and risks oversubscription (`num_workers * RAYON_NUM_THREADS > logical_cpus`) or OS swap.
+
+### Core Planner Behavior (`plan_worker_pool` & `WorkerPoolPlan`)
+
+1. **Cross-platform memory probe (`probe_system_memory()`)**: Probes OS memory, cgroup v1/v2 limits, Slurm/PBS scheduler limits, and live process RSS with zero subprocesses.
+2. **Low-RAM personal-PC guard (`<= 32 GiB`)**: When effective total RAM is `<= 32 GiB`, `plan_worker_pool` sets `low_ram_clamped=True`, clamps `num_workers = 1` to prevent multi-process RSS duplication and swap, and uses intra-process Rayon threads (`rayon_threads_per_worker`) instead. When `total_levels` is also supplied, `vertical_chunk_levels` is additionally capped (`<= min(nlev, 4)`) under low RAM.
+3. **Thread & worker caps (`env_recommendations`)**: Always outputs explicit caps:
+   - `FULLPOS_NUM_WORKERS`
+   - `RAYON_NUM_THREADS`
+   - `OMP_NUM_THREADS="1"`
+   - `OPENBLAS_NUM_THREADS="1"`
+   Setting `FULLPOS_NUM_WORKERS` in the environment is also honored automatically as a worker-count cap by `plan_worker_pool` and `plan_stream_regrid`.
+4. **Private worker overhead (`extra_private_bytes`)**: Account for per-worker private state (for example, `Streaming*Accumulator` buffers or `.fpw` metadata) via `extra_private_bytes=...`, or let `plan_vertical_chunk_levels(acc, ...)` extract `acc.estimate_memory_bytes(1)` automatically.
+
+### Recipe A: Safe `ProcessPoolExecutor` with `executor_kwargs()` and `env_guard()`
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+from fullpos import plan_worker_pool
+
+plan = plan_worker_pool(
+    task_count=24,
+    per_worker_base_bytes=256 * 1024**2,
+    extra_private_bytes=128 * 1024**2,
+    max_mem="auto",  # or e.g. "12 GiB" or 0.5
+)
+
+# env_guard() sets FULLPOS_NUM_WORKERS, RAYON_NUM_THREADS, OMP_NUM_THREADS, OPENBLAS_NUM_THREADS
+# during pool startup and restores os.environ cleanly on exit.
+# executor_kwargs() enforces mp.get_context("spawn") and initializer=configure_worker_env.
+with plan.env_guard():
+    with ProcessPoolExecutor(**plan.executor_kwargs()) as pool:
+        results = list(pool.map(worker_fn, tasks))
+```
+
+### Recipe B: Co-Sizing Vertical Streaming Chunks & Workers (`plan_vertical_chunk_levels`)
+
+```python
+from fullpos import StreamingBudgetAccumulator, plan_vertical_chunk_levels
+
+acc = StreamingBudgetAccumulator.hybrid(ak, bk, sp, phis=orog)
+pool_plan = plan_vertical_chunk_levels(
+    acc,
+    task_count=12,
+    extra_private_bytes=64 * 1024**2,
+    max_mem="auto",
+)
+chunk_levels = pool_plan.vertical_chunk_levels  # co-sized to fit per_worker_budget_bytes
+```
+
+### Recipe C: Planning Directly from an `xarray` DataArray or Dataset (`.fp.plan_worker_pool`)
+
+```python
+import fullpos  # noqa: F401
+fullpos.register_xarray_accessor()
+
+# Automatically computes total_levels and per_level_bytes from level_dim
+pool_plan = ds.fp.plan_worker_pool(
+    task_count=16,
+    level_dim="hybrid",
+    extra_private_bytes=128 * 1024**2,
+)
+```
+
+### Recipe D: Out-of-Core Zarr v3 / Icechunk Streaming (`plan_stream_regrid` / `stream_regrid`)
+
+```python
+from fullpos import Regridder, plan_stream_regrid, stream_regrid
+
+rg = Regridder.from_weights("o320_to_ll025.fpw", mmap=True)
+plan = plan_stream_regrid(
+    "era5_o320.zarr",
+    regridder=rg,
+    chunks={"time": 24, "latitude": 32, "longitude": 32},
+    max_mem="auto",
+    output_store="era5_ll025_v3.zarr",
+    # Optional worker/vertical co-sizing:
+    # num_workers=..., extra_private_bytes=..., accumulator=acc,
+)
+# plan.strategy is one of: "direct_single_pass", "zarr_v3_sharded", "two_stage_temp_store"
+ds_out = plan.execute()
+```
+
+---
+
+## 3. `Streaming*Accumulator` Unified Lifecycle & Catalog
+
+Every cross-chunk vertical accumulator runs in cache-resident Rust tiles, preserves `float32`/`float64` input chunks zero-copy (promoting scalars in-register), and exposes a unified lifecycle:
+
+### Unified Lifecycle Protocol
+
+1. **`estimate_memory_bytes(chunk_levels)`**: Pre-flight sizing before allocating chunk buffers. Returns a `StreamingMemoryEstimate` (or `dict[str, int]` on `StreamingColumnCumsumAccumulator`, `StreamingMassStreamfunctionAccumulator`, and `StreamingVerticalVelocityAccumulator`) with `state_bytes`, `per_level_input_bytes`, `per_chunk_input_bytes`, `tile_scratch_bytes`, `peak_bytes`, `ncol`, `nlev`, and `chunk_levels`.
+2. **`update(...)`** *(or `update_scalar` / `update_ivt` / `update_energy` on `StreamingColumnIntegralAccumulator`)*: Ingests a contiguous vertical chunk `[k_start, k_stop)` without loading the remaining levels.
+   - *Early-exit accumulators (Phase 3)* return a `bool` (`all_done`): when `True`, every column has converged and callers can `break` out of the vertical chunk loop immediately without reading upper-level chunks.
+3. **`finalize(...)`**: Produces the final result array(s) or dictionary.
+   - `StreamingBudgetAccumulator` also provides `finalize_budget(du, dv)` (matching standalone `finalize_budget(moments, du, dv)`) for closed-form barotropic flux reconstruction.
+   - `StreamingMassStreamfunctionAccumulator.finalize(barotropic_wind=...)` accepts optional 2D `(du/dv)` barotropic adjustment.
+4. **`reset()`**: Zeros internal accumulator state in place without freeing buffers so the accumulator can be reused across timesteps/batches.
+5. **Optional `merge(other)`**: Supported by `StreamingColumnIntegralAccumulator` and `StreamingBudgetAccumulator` to combine partial accumulators (e.g. split horizontal domains or level subsets).
+
+### Complete Accumulator & State Catalog
+
+| Class | Factory / Constructor | Vertical Order & Output | `merge` | Early Exit |
+| :--- | :--- | :--- | :---: | :---: |
+| `StreamingColumnIntegralAccumulator` | `.hybrid(mode, ...)`, `.half_pressure_1d(...)`, `.half_pressure_chunked(...)`, `.full_pressure_1d(...)`, `.full_pressure_chunked(...)` | Arbitrary contiguous `[k_start, k_stop)` chunks; modes `"generic"`, `"tcwv"`, `"ivt"`, `"column_energy"`/`"energy"` | Yes | No |
+| `StreamingBudgetAccumulator` | `.hybrid(ak, bk, ps, ...)`, `.pressure(ncol, nlev, ...)` | Single-pass 17 moisture/energy moments + `finalize_budget(du, dv)` | Yes | No |
+| `StreamingColumnCumsumAccumulator` | `StreamingColumnCumsumAccumulator(shape, ...)` | `"top_down"` or `"bottom_up"`; emits cumulative slice per `update()`, total on `finalize()` | No | No |
+| `StreamingMassStreamfunctionAccumulator` | `StreamingMassStreamfunctionAccumulator(shape, grid=..., target_pressures=..., ...)` | `"top_down"` or `"bottom_up"` across all 7 grid families; `finalize(barotropic_wind=...)` | No | No |
+| `StreamingVerticalVelocityAccumulator` | `StreamingVerticalVelocityAccumulator(shape, grid=..., ...)` | `"top_down"`; accepts `div_chunk` or `(u_chunk, v_chunk)`; emits `omega` / `w` / `sigma_dot` per chunk, `dp_s/dt` on `finalize()` | No | No |
+| `StreamingConservativeRemapAccumulator` | `.hybrid_to_pressures(...)`, `.pressures(...)` | Phase 2 conservative `"pwc"` / `"ppm"` remapping across chunks | No | No |
+| `StreamingVerticalInterpAccumulator` | `.hybrid(mode, ...)` (`"ppq"`, `"ppt"`, `"ppuv"`, `"ppgeop"`) | Phase 2 OpenIFS pointwise vertical interpolation across chunks | No | No |
+| `StreamingOceanVerticalAccumulator` | `.create(mode, ncol, nlev, dst_coords, ...)` | Phase 2 ocean depth/sigma/isopycnal interpolation & conservative depth remapping | No | No |
+| `StreamingFreezingLevelAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up 0 deg C (or `target_temp`) crossing | No | Yes (`bool`) |
+| `StreamingCloudBaseAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up cloud base & ceiling | No | Yes (`bool`) |
+| `StreamingSrhAccumulator` | `.hybrid(ak, bk, ps, storm_u, storm_v, ...)` | Phase 3 bottom-up storm-relative helicity up to `top_height_m` | No | Yes (`bool`) |
+| `StreamingWindGustAccumulator` | `.hybrid(ak, bk, ps, u10, v10, ...)` | Phase 3 bottom-up wind gust (early exit above 850 hPa) | No | Yes (`bool`) |
+| `StreamingPrecipitationTypeAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up WMO precipitation type up to `top_pressure_pa` | No | Yes (`bool`) |
+| `StreamingCapeCinAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up CAPE/CIN up to `top_pressure_pa` | No | Yes (`bool`) |
+| `StreamingTropopauseAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up WMO tropopause (early exit above `p_min_pa`) | No | Yes (`bool`) |
+
+**Low-level state & estimate primitives** (also exported at top level & `fullpos.vertical`):
+- `HydrostaticStreamState` (`new_hybrid`, `new_pressure`) — bottom-up cross-chunk hydrostatic pressure & geopotential state.
+- `ChunkSeamState` — boundary overlap & per-column completion tracking across vertical chunks.
+- `StreamingMemoryEstimate` — pre-flight byte breakdown (`state_bytes`, `per_level_input_bytes`, `per_chunk_input_bytes`, `tile_scratch_bytes`, `peak_bytes`).
+- `finalize_budget(moments, du, dv)` — standalone closed-form barotropic budget reconstruction from accumulated 17 moments.
+
+---
+
+## 4. Prefix-Free Vertical Calculus & Circulation Guide
+
+All new v0.4 vertical calculus APIs are prefix-free and exported at `fullpos`, `fullpos.api`, `fullpos.vertical`, and on `.fp` accessors:
+
+- **`column_integral(values, ...)`**: Total pressure-weighted column integral `(1/g) * integral X dp` (or unscaled if `divide_by_g=False`), supporting partial-column `[p_top, p_bottom]` clipping and `skipna`.
+- **`column_cumsum(values, ..., direction="top_down" | "bottom_up", level_location="full" | "half")`**: Cumulative pressure-weighted vertical integral along the column (`level_location="full"` returns `nlev` inclusive levels; `level_location="half"` returns `nlev + 1` interface levels starting at `0.0`). Zero 3D pressure allocation on `(ak, bk, sp)`.
+- **`mass_streamfunction(wind, *, grid=..., axis="meridional" | "zonal", ...)`**: Native multi-grid overturning mass streamfunction `psi` (`kg s-1`) for Hadley Cell (`axis="meridional"`, input `v`) and Walker Cell (`axis="zonal"`, input `u`, averaged over `[lat_min, lat_max]`). Supports `below_surface="mask" | "clamp" | "zero"` and optional `barotropic_wind` (`du`/`dv`) adjustment **natively across all 7 grid families without 3D horizontal regridding**:
+  1. `RegularLatLonGrid` (`LL*`)
+  2. `GaussianGrid` — Regular (`F*`/`N*`) and Reduced (`O*`/`N*` with `pl` / `GRIB_pl`)
+  3. `HealpixGrid` (`H*`/`HN*`, Ring & Nested)
+  4. `CubedSphereGrid` (`C*`, 6-panel `(6, N, N)` or flattened `6*N*N`)
+  5. `CurvilinearGrid` (2D `(ny, nx)` e.g. ORCA/NEMO with `periodic_x` / `tripolar_north`)
+  6. `ProjectedGrid` (Lambert Conformal, Mercator, Polar Stereographic, Rotated Lat-Lon, LAEA, Geostationary `space_view`)
+  7. `UnstructuredGrid` (or explicit `lat`/`lon` + optional `cell_area`)
+- **Continuity `vertical_velocity` vs legacy `diagnose_vertical_velocity` boundary**:
+  - **`vertical_velocity(div=None, *, u=None, v=None, grid=None, ...)`** solves the **continuity equation** to diagnose `output="omega" | "w" | "sigma_dot"` (`level_location="full" | "half"`):
+    - Pressure coordinates: `omega(p) = -integral_0^p div dp`.
+    - Hybrid/sigma coordinates: OpenIFS `GPCTY` continuity integrating `div + u . grad(ln ps)` (plus optional `dlnps_dt`).
+    - When raw `(u, v)` + `grid` are passed instead of precomputed `div`, FullPos uses **spectral divergence** (`spectral_vordiv` + `spectral_synthesis`, honoring `ntrunc`) on `GaussianGrid` and **finite-volume `nabla_divergence`** across all 7 grid families (plus `nabla_gradient` for `u . grad(ln ps)` in hybrid mode).
+  - **`diagnose_vertical_velocity(vertical_velocity, *, levels=None, ...)`** is the **legacy OpenIFS `PPVVEL` / unit-conversion** entry point: it interpolates an *already-diagnosed* hybrid `omega` field onto constant pressure `levels` via `PPVVEL` (`omega(0) = 0`, linear in `P`, constant below lowest full model level) and/or converts `omega <-> w = -omega / (rho * g)` in place (`levels=None`).
+
+---
+
+## 5. Open `ThermodynamicConstants` & Explicit Gaussian `ntrunc`
+
+### `ThermodynamicConstants`
+
+Every vertical kernel and streaming accumulator accepts `constants=` (accepting a `ThermodynamicConstants` instance, any `Mapping[str, float]` of overrides, or `None`).
+
+- **Default**: Bit-for-bit OpenIFS CY49R1 `YOMCST` constants (`rd`, `rv`, `retv = rv/rd - 1`, `g = 9.80665`, `cp_dry`, `cp_vapor`, `c_liquid`, `lv`, `t_ref = 273.16`, derived `rkappa = rd / cp_dry`). Passing `None` or a default bundle stays on the zero-overhead fast path.
+- **Custom overrides**:
+  ```python
+  from fullpos import ThermodynamicConstants, column_integral
+
+  tc = ThermodynamicConstants(g=9.81, lv=2.5e6)
+  tc2 = tc.replace(cp_dry=1004.0)
+  tc3 = ThermodynamicConstants.from_mapping({"rd": 287.05, "rv": 461.50})  # derives retv = rv/rd - 1
+  out = column_integral(q, hybrid_coefficients=(ak, bk), surface_pressure=sp, constants=tc)
+  ```
+- No study- or paper-specific preset names exist; always pass explicit field values or `None`.
+- When non-default overrides are active, xarray outputs automatically record `constants(...)` in CF `history` metadata.
+
+### Explicit Gaussian `ntrunc`
+
+- **`ntrunc=None` (backward-compatible default)**: Uses `grid.n - 1` for single-grid transforms (`spectral_fit`, `spectral_vordiv`, `spectral_filter`, `helmholtz_decomposition`, `kinetic_energy_spectrum`, `vertical_velocity`, `diagnose_potential_vorticity`) and `min(source_grid.n - 1, target_grid.n - 1)` for `spectral_regrid`.
+- **Explicit `ntrunc` up to Gaussian transform limit**: Callers may pass any integer `0 <= ntrunc <= min(nlat - 1, max_nlon // 2 - 1)` where `max_nlon = max(pl)` (or `work_nlon`). For example, on `F480` (`nlat = 960`, `work_nlon = 1920`), the default is `T479` (`480 - 1`), while explicit `ntrunc=639` (`T639` on `F480`) is natively supported up to `T959`.
+
+---
+
+## 6. Build & Test Hygiene
+
+- **Pure-Python / Docs checks**: Always invoke Python with `PYTHONDONTWRITEBYTECODE=1 python3 -B ...` to avoid writing `__pycache__` / `.pyc` files.
+- **Test command**: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest --noconftest -p no:cacheprovider -q tests/`
+- **Rust workspace tests**: `RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py`
+- **Public repo hygiene**: Never commit personal paths, local machine hostnames, internal study identifiers, or `.pyc` bytecode artifacts.

@@ -467,7 +467,7 @@ LAEA, Geostationary ``space_view``, and Cubed-Sphere Grids
   flattened ``(..., 6*N*N)`` arrays).
 
 Cloud-Native Zarr v3 & Icechunk Out-of-Core Streaming
-----------------------------------------------------
+-----------------------------------------------------
 
 ``stream_regrid``, ``regrid_zarr``, and ``Regridder.apply_chunked`` provide a
 bounded-memory streaming bridge for large Zarr v3, Icechunk, and Dask datasets:
@@ -534,3 +534,53 @@ bounded-memory streaming bridge for large Zarr v3, Icechunk, and Dask datasets:
        output_store=writable_session,
        commit_message="Regrid O320 -> LL0.25",
    )
+
+Multi-Process Concurrency Protection & ``WorkerPoolPlan``
+---------------------------------------------------------
+
+Spawning multiple Python worker processes around Rayon-parallel FullPos kernels
+can duplicate RSS and oversubscribe logical CPUs unless worker counts and thread
+caps are coordinated against live host/container memory:
+
+* **``probe_system_memory()``**: reads OS memory, nested cgroup v1/v2 limits,
+  Slurm/PBS scheduler ceilings, and live process RSS with zero subprocesses.
+* **``plan_worker_pool(...)``**: returns an inspectable
+  :class:`~fullpos.WorkerPoolPlan` setting ``num_workers``,
+  ``rayon_threads_per_worker``, ``per_worker_budget_bytes``,
+  ``estimated_total_rss_bytes``, optional ``vertical_chunk_levels``, and
+  ``env_recommendations`` (``FULLPOS_NUM_WORKERS``, ``RAYON_NUM_THREADS``,
+  ``OMP_NUM_THREADS="1"``, ``OPENBLAS_NUM_THREADS="1"``).
+* **Low-RAM personal-PC guard (``<= 32 GiB``)**: when effective total memory
+  is ``<= 32 GiB``, ``plan_worker_pool`` sets ``low_ram_clamped=True`` and
+  clamps ``num_workers = 1`` so FullPos uses intra-process Rayon parallelism
+  without multi-process RSS duplication or swap (and caps
+  ``vertical_chunk_levels <= min(nlev, 4)`` when co-sizing vertical levels).
+* **Worker environment & ``ProcessPoolExecutor`` helpers**: use
+  ``with plan.env_guard():`` around pool creation and unpack
+  ``ProcessPoolExecutor(**plan.executor_kwargs())`` (which enforces
+  ``mp_context=mp.get_context("spawn")`` and ``initializer=configure_worker_env``).
+  Setting ``FULLPOS_NUM_WORKERS`` in the environment also acts as an upper cap
+  on worker count; ``extra_private_bytes`` reserves per-worker private state.
+* **Co-sizing with streaming & xarray**: ``plan_stream_regrid`` and
+  ``stream_regrid`` accept ``num_workers``, ``extra_private_bytes``,
+  ``total_levels``, ``per_level_bytes``, ``memory_estimate``, and
+  ``accumulator``. For vertical accumulators,
+  :func:`~fullpos.plan_vertical_chunk_levels` derives ``extra_private_bytes``
+  and level budgets directly from ``accumulator.estimate_memory_bytes(1)``, and
+  ``da.fp.plan_worker_pool(level_dim=...)`` / ``ds.fp.plan_worker_pool(level_dim=...)``
+  derive level sizes directly from ``xarray`` dimensions.
+
+.. code-block:: python
+
+   from concurrent.futures import ProcessPoolExecutor
+   from fullpos import plan_worker_pool
+
+   pool_plan = plan_worker_pool(
+       task_count=16,
+       per_worker_base_bytes=256 * 1024**2,
+       extra_private_bytes=128 * 1024**2,
+       max_mem="auto",
+   )
+   with pool_plan.env_guard():
+       with ProcessPoolExecutor(**pool_plan.executor_kwargs()) as pool:
+           results = list(pool.map(worker_fn, tasks))

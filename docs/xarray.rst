@@ -1,5 +1,5 @@
 Native xarray Accessor (``.fp``)
-===============================
+================================
 
 Overview
 --------
@@ -61,7 +61,7 @@ Regridding and vertical interpolation on a ``Dataset``:
        "pressure", levels=[50000.0, 85000.0], surface_pressure=regridded["sp"]
    )
 
-Coupled vector regridding, differential operators, and column diagnostics:
+Coupled vector regridding, differential operators, and column / circulation diagnostics:
 
 .. code-block:: python
 
@@ -70,8 +70,29 @@ Coupled vector regridding, differential operators, and column diagnostics:
    div = wind_ds.fp.nabla_divergence()
    tcwv = q.fp.diagnose_tcwv(pressure=p)
    ivt = moist_ds.fp.diagnose_ivt()
+   cumsum_q = q.fp.column_cumsum(pressure=p, direction="top_down")
+   psi = v.fp.mass_streamfunction(grid="O320", target_pressures=[100000.0, 50000.0])
+   omega = wind_ds.fp.vertical_velocity(grid="F480", ntrunc=639, pressure=p)
+
+Bounded-memory streaming, worker-pool planning, and out-of-core Zarr regridding:
+
+.. code-block:: python
+
+   pool_plan = ds.fp.plan_worker_pool(task_count=16, level_dim="hybrid")
+   col_stream = q.fp.streaming_column_integral(ak=ak, bk=bk, surface_pressure=sp, chunk_levels=16)
+   bud_stream = ds.fp.streaming_budget(ak=ak, bk=bk, surface_pressure=sp, chunk_levels=16)
    plan = ds.fp.plan_stream_regrid("O480", max_mem="auto")
    streamed = ds.fp.stream_regrid("O480")
+
+Accessor Methods Added for Streaming & Vertical Calculus
+--------------------------------------------------------
+
+* **Prefix-free vertical calculus & circulation**: ``column_cumsum``,
+  ``mass_streamfunction``, and ``vertical_velocity`` (accepting
+  ``constants=``).
+* **Bounded-memory streaming & planning**: ``streaming_column_integral``
+  (``DataArray``), ``streaming_budget`` (``Dataset``), and ``plan_worker_pool``
+  (auto-deriving ``total_levels`` and ``per_level_bytes`` from ``level_dim=``).
 
 Accessor Reference
 ------------------

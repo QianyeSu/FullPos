@@ -1,0 +1,37 @@
+# FullPos
+
+> Standalone Pure-Rust ECMWF OpenIFS CY49R1 `FULLPOS`, `ecTrans`, and `MIR` atmospheric & oceanic post-processing engine for Python (`>= 3.10`), backed by a single PyO3 extension (`fullpos._fullpos_rs`) with zero Fortran, C, FIAT, OpenBLAS, or MPI runtime dependencies.
+
+## Agent & Architecture Guides
+
+- [AGENTS.md](AGENTS.md): Capability routing matrix, low-RAM zero-swap `WorkerPoolPlan` recipes, `Streaming*Accumulator` lifecycle & catalog, prefix-free vertical calculus & circulation guide, `ThermodynamicConstants`, and explicit Gaussian `ntrunc` rules.
+- [README.md](README.md): Project overview, architecture, verified benchmarks, installation, and quick-start examples.
+- [CHANGELOG.md](CHANGELOG.md): Release history and performance/feature summaries.
+- [VALIDATION.md](VALIDATION.md): Differential parity and compute-node verification tables.
+
+## Documentation Index (`docs/`)
+
+- [docs/index.rst](docs/index.rst): Documentation table of contents and Sphinx build instructions.
+- [docs/installation.rst](docs/installation.rst): Binary wheel installation, optional extras (`io`, `dev`, `docs`), `gribx` companion, and source builds.
+- [docs/api.rst](docs/api.rst): Top-level `fullpos` exports and module autodoc reference.
+- [docs/xarray.rst](docs/xarray.rst): Lazy `.fp` `DataArray` and `Dataset` accessors (`register_xarray_accessor`, fluent chaining, `.fp.plan_worker_pool()`, `.fp.stream_regrid()`).
+- [docs/spectral.rst](docs/spectral.rst): Pure-Rust `ecTrans` spherical harmonics (`O`/`F`/`N`), explicit `ntrunc` up to Gaussian limit (e.g. `T639` on `F480`), Helmholtz/`FPUV2KP`, LAM bi-Fourier `etrans` + E-zone, HEALPix SH, and Schmidt tilted/stretched transforms.
+- [docs/filtering.rst](docs/filtering.rst): `FPFILTER`, fused spectral filtering, Cesaro summation, bandpass filtering, and kinetic energy spectra.
+- [docs/horizontal.rst](docs/horizontal.rst): OpenIFS `SUHOW`/`FPINT`/`WENO`/`LSM`, `MIR` conservative (`FCT`/`CAAS`), `GridBoxStatistics`, `NonLinear` missing-value policies, 3D Cartesian `regrid_vector`, `FrameFilter`, `crop_area`/`shift_longitude`, `ProjectedGrid` (`LAEA`, `space_view`), `CubedSphereGrid`, `UnstructuredGrid`/`CurvilinearGrid`, ESMF/SCRIP interop, Zarr v3 / Icechunk `stream_regrid`, and `plan_worker_pool`.
+- [docs/operators.rst](docs/operators.rst): Spherical finite-volume `nabla_gradient`, `nabla_divergence`, `nabla_curl`, and `nabla_laplacian` across all 7 grid families.
+- [docs/vertical.rst](docs/vertical.rst): OpenIFS `APACHE`/`LESCALE`, 927 terrain-following remapping, conservative vertical PPM, 3D Semi-Lagrangian trajectories, severe-weather/thermodynamic diagnostics, prefix-free `column_integral`/`column_cumsum`/`mass_streamfunction`/`vertical_velocity`, `Streaming*Accumulator` cross-chunk streaming, and open `ThermodynamicConstants`.
+- [docs/ocean.rst](docs/ocean.rst): Ocean `z`/`sigma`/`isopycnal` vertical interpolation, EOS-80/TEOS-10 density, and `ArakawaCGrid` staggered operators & vector regridding.
+- [docs/grib.rst](docs/grib.rst): `gribx>=0.5.0` GRIB1/GRIB2 interoperability and CF-1.8 `grid_mapping` hygiene.
+- [docs/metadata_history.rst](docs/metadata_history.rst): CF attribute, coordinate, and `history` provenance rules.
+- [docs/validation.rst](docs/validation.rst): Parity audit methodology against OpenIFS CY49R1 and ECMWF `MIR 1.30.2`.
+- [docs/implementation_status.rst](docs/implementation_status.rst): Crate-by-crate status and `#65–#69` implementation boundary.
+- [docs/atlas.html](docs/atlas.html): Self-contained interactive architecture atlas.
+
+## Key Python Entrypoints
+
+- `src/fullpos/__init__.py`: PEP 562 lazy public exports (`__all__` resolves on demand without eager `numpy`/`xarray` imports).
+- `src/fullpos/xarray_accessor.py`: `FullposDataArrayAccessor` & `FullposDatasetAccessor` (`.fp`).
+- `src/fullpos/interpolation/zarr_io.py`: `probe_system_memory`, `plan_worker_pool`, `WorkerPoolPlan`, `configure_worker_env`, `plan_stream_regrid`, `StreamRegridPlan`, `stream_regrid`, `regrid_zarr`.
+- `src/fullpos/vertical.py`: Vertical interpolation, diagnostics, `ThermodynamicConstants`, `column_integral`, `column_cumsum`, `mass_streamfunction`, `vertical_velocity`, `Streaming*Accumulator`, `plan_vertical_chunk_levels`, and `finalize_budget`.
+- `src/fullpos/spectral.py`: Spherical harmonic, Helmholtz, LAM, and HEALPix spectral transforms with explicit `ntrunc` validation.
+- `src/fullpos/grids.py`: 7 grid families (`GaussianGrid`, `RegularLatLonGrid`, `HealpixGrid`, `CubedSphereGrid`, `CurvilinearGrid`, `ProjectedGrid`, `UnstructuredGrid`).

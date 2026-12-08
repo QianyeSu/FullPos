@@ -311,7 +311,7 @@ buffers:
    )
 
 Weather Diagnostics (``FPZ0``, ``FPGUST``, ``PTYPE``, ``cloud_base``)
---------------------------------------------------------------------
+---------------------------------------------------------------------
 
 ``fullpos-vertical`` also includes 256-column cache-tiled native OpenIFS
 weather diagnostics supporting both NumPy arrays (arbitrary strided axis) and
@@ -364,6 +364,162 @@ pressure allocations on hybrid ``(ak, bk, sp)`` grids and native strided
        hybrid_coefficients=(ak137, bk137), surface_pressure=surface_ds["sp"],
    )
    col_o3 = column_integral(ds["o3"], pressure=plev, p_top=10000.0, p_bottom=50000.0, skipna=True)
+
+Prefix-Free Vertical Calculus & Circulation (``column_cumsum``, ``mass_streamfunction``, ``vertical_velocity``)
+----------------------------------------------------------------------------------------------------------------
+
+FullPos provides prefix-free vertical calculus and circulation diagnostics across
+NumPy arrays, ``xarray.DataArray`` / ``xarray.Dataset``, and ``.fp`` accessors
+with native ``float32`` / ``float64`` precision and zero 3D pressure allocations
+on hybrid ``(ak, bk, sp)`` grids:
+
+* **``column_cumsum``**: cumulative pressure-weighted vertical integral along
+  the column supporting ``direction="top_down" | "bottom_up"``,
+  ``level_location="full" | "half"`` (``nlev`` inclusive levels or ``nlev + 1``
+  half-level interfaces starting at ``0.0``), ``divide_by_g``, partial-column
+  ``p_top`` / ``p_bottom`` bounds, and ``skipna``.
+* **``mass_streamfunction``**: native overturning mass streamfunction ``psi``
+  (``kg s-1``) for Hadley Cell (``axis="meridional"``, ``v``) and Walker Cell
+  (``axis="zonal"``, ``u`` over ``[lat_min, lat_max]``), with
+  ``below_surface="mask" | "clamp" | "zero"`` and optional
+  ``barotropic_wind`` adjustment natively across all 7 grid families without
+  3D horizontal regridding:
+
+  .. list-table:: Native ``mass_streamfunction`` Grid Coverage
+     :header-rows: 1
+     :widths: 24 38 38
+
+     * - Grid Family
+       - Examples / Specs
+       - Meridional / Zonal Binning Path
+     * - ``RegularLatLonGrid``
+       - ``"LL1.0"``, ``"LL0.25"``, custom 1D axes
+       - Separable regular 2D latitude/longitude integration
+     * - ``GaussianGrid`` (Regular)
+       - ``"F160"``, ``"F480"``, ``"N320"`` (regular)
+       - Exact Gauss-Legendre latitude bounds + regular 2D integration
+     * - ``GaussianGrid`` (Reduced)
+       - ``"O320"``, ``"N320"`` with ``pl`` / ``GRIB_pl``
+       - Native packed ``reduced_gaussian`` ring integration (zero 2D unpack)
+     * - ``HealpixGrid``
+       - ``"H64"``, ``"HN64"`` (Ring / Nested)
+       - Exact cell-area ``area_binned`` integration (ring-aligned latitude edges)
+     * - ``CubedSphereGrid``
+       - ``"C96"``, ``(6, N, N)`` or flattened ``6*N*N``
+       - Exact spherical cell areas via ``area_binned`` integration
+     * - ``CurvilinearGrid``
+       - 2D ocean meshes (e.g., ORCA/NEMO)
+       - Native spherical cell areas (``mesh_cell_areas_sr``) + ``area_binned``
+     * - ``ProjectedGrid`` & ``UnstructuredGrid``
+       - ``laea_grid``, ``space_view_grid``, ``lambert_conformal_grid``, ``mercator_grid``, ``polar_stereographic_grid``, ``rotated_latlon_grid``, or explicit ``lat``/``lon``/``cell_area``
+       - Scale-factor / geodesic cell areas + ``area_binned`` integration
+
+* **Continuity ``vertical_velocity`` vs. Legacy ``diagnose_vertical_velocity``**:
+
+  * **``vertical_velocity``** computes vertical motion
+    (``output="omega" | "w" | "sigma_dot"``, ``level_location="full" | "half"``)
+    from the **continuity equation**:
+    ``omega(p) = -integral_0^p div dp`` on pressure coordinates, and OpenIFS
+    ``GPCTY`` continuity integrating ``div + u . grad(ln ps)`` (plus optional
+    ``dlnps_dt``) on hybrid/sigma coordinates. When raw ``(u, v)`` + ``grid``
+    are supplied, divergence is computed spectrally (``spectral_vordiv`` +
+    ``spectral_synthesis``, honoring ``ntrunc``) on ``GaussianGrid`` and via
+    finite-volume ``nabla_divergence`` across all 7 grid families (with
+    ``nabla_gradient`` for ``u . grad(ln ps)``).
+  * **``diagnose_vertical_velocity``** is the **legacy OpenIFS ``PPVVEL`` /
+    conversion** helper: it interpolates an already-diagnosed model-level
+    ``omega`` field onto pressure ``levels`` via ``PPVVEL`` or converts
+    ``omega <-> w = -omega / (rho * g)`` in place when ``levels=None``.
+
+.. code-block:: python
+
+   from fullpos import column_cumsum, mass_streamfunction, vertical_velocity
+
+   cs = column_cumsum(ds["q"], hybrid_coefficients=(ak137, bk137), surface_pressure=surface_ds["sp"])
+   psi_m, lat_deg = mass_streamfunction(
+       ds["v"].values, grid="O320", axis="meridional",
+       hybrid_coefficients=(ak137, bk137), surface_pressure=surface_ds["sp"].values,
+       target_pressures=[100000.0, 85000.0, 50000.0, 20000.0],
+   )
+   omega = vertical_velocity(
+       u=ds["u"], v=ds["v"], grid="F480", ntrunc=639,
+       hybrid_coefficients=(ak137, bk137), surface_pressure=surface_ds["sp"],
+       output="omega",
+   )
+
+Stateful Cross-Chunk Vertical Streaming (``Streaming*Accumulator``)
+--------------------------------------------------------------------
+
+For memory-bounded level-slab workflows without loading full 3D arrays or
+allocating 3D temporary buffers, FullPos provides stateful Rust-backed
+accumulators with a unified lifecycle:
+``estimate_memory_bytes(chunk_levels)`` -> ``update(...)`` -> ``finalize(...)``
+-> ``reset()`` (plus ``merge(other)`` on ``StreamingColumnIntegralAccumulator``
+and ``StreamingBudgetAccumulator``):
+
+* **Phase 1 & Circulation / Budget**:
+  :class:`~fullpos.StreamingColumnIntegralAccumulator` (``"generic"``,
+  ``"tcwv"``, ``"ivt"``, ``"column_energy"``),
+  :class:`~fullpos.StreamingBudgetAccumulator` (17 column moisture/energy moments
+  with closed-form ``(du, dv)`` reconstruction via ``finalize_budget``),
+  :class:`~fullpos.StreamingColumnCumsumAccumulator`,
+  :class:`~fullpos.StreamingMassStreamfunctionAccumulator`, and
+  :class:`~fullpos.StreamingVerticalVelocityAccumulator`.
+* **Phase 2 Vertical Remapping & Interpolation**:
+  :class:`~fullpos.StreamingConservativeRemapAccumulator` (``"pwc"`` / ``"ppm"``),
+  :class:`~fullpos.StreamingVerticalInterpAccumulator` (``"ppq"``, ``"ppt"``,
+  ``"ppuv"``, ``"ppgeop"``), and
+  :class:`~fullpos.StreamingOceanVerticalAccumulator`.
+* **Phase 3 Bottom-Up Early-Exit Weather & PBL**:
+  :class:`~fullpos.StreamingFreezingLevelAccumulator`,
+  :class:`~fullpos.StreamingCloudBaseAccumulator`,
+  :class:`~fullpos.StreamingSrhAccumulator`,
+  :class:`~fullpos.StreamingWindGustAccumulator`,
+  :class:`~fullpos.StreamingPrecipitationTypeAccumulator`,
+  :class:`~fullpos.StreamingCapeCinAccumulator`, and
+  :class:`~fullpos.StreamingTropopauseAccumulator` (each ``update(...)`` returns
+  a ``bool`` indicating whether all columns have completed so upper-level reads
+  can stop early).
+* **Low-level primitives & memory co-sizing**:
+  :class:`~fullpos.HydrostaticStreamState`, :class:`~fullpos.ChunkSeamState`,
+  :class:`~fullpos.StreamingMemoryEstimate`, and
+  :func:`~fullpos.plan_vertical_chunk_levels` (which co-sizes ``num_workers``,
+  ``rayon_threads_per_worker``, and ``vertical_chunk_levels`` directly from
+  ``accumulator.estimate_memory_bytes(1)``).
+
+.. code-block:: python
+
+   from fullpos import StreamingBudgetAccumulator, plan_vertical_chunk_levels
+
+   acc = StreamingBudgetAccumulator.hybrid(ak137, bk137, surface_ds["sp"])
+   pool_plan = plan_vertical_chunk_levels(acc, task_count=8, max_mem="auto")
+   step = pool_plan.vertical_chunk_levels or 16
+   for k_stop in range(nlev, 0, -step):
+       k_start = max(0, k_stop - step)
+       acc.update(k_start, k_stop, u_slab, v_slab, q_slab, t_slab)
+   budget = acc.finalize_budget(du, dv, as_xarray=True)
+
+Runtime ``ThermodynamicConstants``
+----------------------------------
+
+All vertical kernels and streaming accumulators accept an optional
+``constants=`` parameter (:class:`~fullpos.ThermodynamicConstants` or a
+mapping of field overrides). It defaults bit-for-bit to OpenIFS CY49R1
+``YOMCST`` (``rd``, ``rv``, ``retv = rv/rd - 1``, ``g = 9.80665``, ``cp_dry``,
+``cp_vapor``, ``c_liquid``, ``lv``, ``t_ref = 273.16``, derived ``rkappa =
+rd / cp_dry``) with zero overhead on the default fast path, and supports
+``.replace(...)``, ``.to_dict()``, ``.overrides()``, ``.is_default``, and
+automatic CF ``history`` provenance when overrides are active.
+
+.. code-block:: python
+
+   from fullpos import ThermodynamicConstants, diagnose_column_energy
+
+   tc = ThermodynamicConstants(g=9.81, lv=2.5e6)
+   energy = diagnose_column_energy(
+       ds["t"], ds["q"], hybrid_coefficients=(ak137, bk137),
+       surface_pressure=surface_ds["sp"], constants=tc,
+   )
 
 3D Semi-Lagrangian Point & Trajectory Interpolation (``LAITLI`` / ``LAITRI`` / ``LAITRIQM3D`` / ``LAITVSPCQM`` / ``LAITRI_WENO``)
 ---------------------------------------------------------------------------------------------------------------------------------------
