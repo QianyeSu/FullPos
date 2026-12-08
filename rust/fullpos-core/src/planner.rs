@@ -425,36 +425,11 @@ fn parse_positive_usize_opt(raw: Option<&str>) -> Option<usize> {
 /// Determine effective CPU concurrency from `RAYON_NUM_THREADS`,
 /// `SLURM_CPUS_PER_TASK` / `SLURM_CPUS_ON_NODE`, `PBS_NCPUS`, `LSB_*`, `NSLOTS`, and hardware.
 pub fn effective_parallelism() -> usize {
-    let hw = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
     let rayon_env = std::env::var("RAYON_NUM_THREADS").ok();
     if let Some(n) = parse_positive_usize_opt(rayon_env.as_deref()) {
         return n;
     }
-    let slurm_task = std::env::var("SLURM_CPUS_PER_TASK").ok();
-    let slurm_node = std::env::var("SLURM_CPUS_ON_NODE").ok();
-    let slurm_nodeid = std::env::var("SLURM_NODEID").ok();
-    let pbs_env = std::env::var("PBS_NCPUS").ok();
-    let lsf_djob = std::env::var("LSB_DJOB_NUMPROC").ok();
-    let lsf_hosts = std::env::var("LSB_MCPU_HOSTS").ok();
-    let hostname = if lsf_hosts.is_some() {
-        std::env::var("HOSTNAME").ok()
-    } else {
-        None
-    };
-    let nslots = std::env::var("NSLOTS").ok();
-    allocation_parallelism_full(
-        slurm_task.as_deref(),
-        slurm_node.as_deref(),
-        slurm_nodeid.as_deref(),
-        pbs_env.as_deref(),
-        lsf_djob.as_deref(),
-        lsf_hosts.as_deref(),
-        hostname.as_deref(),
-        nslots.as_deref(),
-        hw,
-    )
+    probe_allocation_parallelism()
 }
 
 /// Parse `/proc/meminfo` text into `(total_bytes, available_bytes)`.

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     EARTH_RADIUS_ECMWF,
@@ -445,6 +446,98 @@ def _flatten_surface_for_msf(val, lead_shape: tuple[int, ...], expected_horiz_sh
     )
 
 
+def _run_msf_da_branch(
+    da_ord: xr.DataArray,
+    *,
+    vdim: str,
+    lead_shape: tuple[int, ...],
+    lead_dims: list[str],
+    nlev: int,
+    npoints: int,
+    w_dtype: np.dtype[Any],
+    should_stream: bool,
+    v_chunk_explicit: int | None,
+    storage_chunk_levels: int | None,
+    grid_spec: dict[str, Any],
+    horiz_shape: tuple[int, ...],
+    eff_n_bins: int | None,
+    eff_bin_edges: Any,
+    eff_axis: str,
+    eff_bs: str,
+    skipna: bool,
+    radius: float,
+    lat: Any,
+    lon: Any,
+    cell_area: Any,
+    lat_min: float,
+    lat_max: float,
+    ps_flat: np.ndarray | None,
+    bw_flat: np.ndarray | None,
+    stream_coord_kw: dict[str, Any],
+    stream_targets: np.ndarray,
+    native_coord_kw: dict[str, Any],
+    native_targets: np.ndarray | None,
+    tc: Any,
+) -> tuple[np.ndarray, np.ndarray]:
+    if should_stream:
+        acc = StreamingMassStreamfunctionAccumulator(
+            da_ord.shape,
+            _resolved_grid_spec=(grid_spec, horiz_shape, eff_n_bins, eff_bin_edges),
+            target_pressures=stream_targets,
+            axis=eff_axis,
+            vertical_axis=len(lead_dims),
+            **stream_coord_kw,
+            surface_pressure=ps_flat,
+            lat=lat,
+            lon=lon,
+            cell_area=cell_area,
+            lat_min=lat_min,
+            lat_max=lat_max,
+            n_bins=eff_n_bins,
+            bin_edges=eff_bin_edges,
+            radius=float(radius),
+            direction="top_down",
+            below_surface=eff_bs,
+            skipna=bool(skipna),
+            dtype=w_dtype,
+            constants=tc,
+        )
+        for k_start, k_stop in _iter_adaptive_vertical_ranges(
+            acc,
+            nlev=nlev,
+            direction="top_down",
+            explicit_chunk_levels=v_chunk_explicit,
+            storage_chunk_levels=storage_chunk_levels,
+        ):
+            acc.update(da_ord.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop)
+        return acc.finalize(barotropic_wind=bw_flat)
+
+    raw_vals = np.asarray(da_ord.values)
+    w_contig = (
+        raw_vals
+        if (raw_vals.dtype == w_dtype and raw_vals.flags.c_contiguous)
+        else np.ascontiguousarray(raw_vals, dtype=w_dtype)
+    )
+    w_in = w_contig.reshape((_prod(lead_shape), nlev, npoints)) if lead_shape else w_contig.reshape((nlev, npoints))
+    return _native_col_fn("mass_streamfunction_native")(
+        w_in,
+        grid_spec=grid_spec,
+        **native_coord_kw,
+        ps=ps_flat,
+        target_pressures=native_targets,
+        axis=eff_axis,
+        lat_min=float(lat_min),
+        lat_max=float(lat_max),
+        n_bins=eff_n_bins,
+        bin_edges=eff_bin_edges,
+        radius=float(radius),
+        below_surface=eff_bs,
+        skipna=bool(skipna),
+        barotropic_wind=bw_flat,
+        constants=tc,
+    )
+
+
 def mass_streamfunction(
     wind,
     *,
@@ -472,6 +565,7 @@ def mass_streamfunction(
     auto_stream: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
 ):
     """Compute native multi-grid overturning mass streamfunction ``psi`` [``kg s-1``].
 
@@ -479,6 +573,64 @@ def mass_streamfunction(
     (``axis="zonal"``, ``psi_W(lambda, p)`` over ``[lat_min, lat_max]``) natively
     across all 7 FullPos grid families without 3D horizontal regridding.
     """
+    with scoped_threads(num_threads):
+        return _mass_streamfunction_impl(
+            wind,
+            grid=grid,
+            axis=axis,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            target_pressures=target_pressures,
+            lat=lat,
+            lon=lon,
+            cell_area=cell_area,
+            lat_min=lat_min,
+            lat_max=lat_max,
+            n_bins=n_bins,
+            bin_edges=bin_edges,
+            radius=radius,
+            below_surface=below_surface,
+            skipna=skipna,
+            barotropic_wind=barotropic_wind,
+            vertical_axis=vertical_axis,
+            vertical_dim=vertical_dim,
+            chunks=chunks,
+            auto_stream=auto_stream,
+            keep_attrs=keep_attrs,
+            constants=constants,
+        )
+
+
+def _mass_streamfunction_impl(
+    wind,
+    *,
+    grid=None,
+    axis: str = "meridional",
+    pressure=None,
+    half_pressures=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
+    target_pressures=None,
+    lat=None,
+    lon=None,
+    cell_area=None,
+    lat_min: float = -5.0,
+    lat_max: float = 5.0,
+    n_bins: int | None = None,
+    bin_edges=None,
+    radius: float = EARTH_RADIUS_ECMWF,
+    below_surface: str = "mask",
+    skipna: bool = False,
+    barotropic_wind=None,
+    vertical_axis: int = -1,
+    vertical_dim: str | None = None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
+    keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
+):
     eff_axis = _normalize_msf_axis(axis)
     eff_bs = _normalize_below_surface(below_surface)
     tc = coerce_constants(constants)
@@ -570,60 +722,10 @@ def mass_streamfunction(
             if target_pressures is None:
                 raise ValueError("target_pressures is required for hybrid mass_streamfunction")
             tgt_pa_hyb = np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
-            if should_stream:
-                acc = StreamingMassStreamfunctionAccumulator(
-                    da_ord.shape,
-                    _resolved_grid_spec=(grid_spec, horiz_shape, eff_n_bins, eff_bin_edges),
-                    target_pressures=tgt_pa_hyb,
-                    axis=eff_axis,
-                    vertical_axis=len(lead_dims),
-                    hybrid_coefficients=(ak, bk),
-                    surface_pressure=ps_flat,
-                    lat=lat,
-                    lon=lon,
-                    cell_area=cell_area,
-                    lat_min=lat_min,
-                    lat_max=lat_max,
-                    n_bins=eff_n_bins,
-                    bin_edges=eff_bin_edges,
-                    radius=float(radius),
-                    direction="top_down",
-                    below_surface=eff_bs,
-                    skipna=bool(skipna),
-                    dtype=w_dtype,
-                    constants=tc,
-                )
-                for k_start, k_stop in _iter_adaptive_vertical_ranges(
-                    acc,
-                    nlev=nlev,
-                    direction="top_down",
-                    explicit_chunk_levels=v_chunk_explicit,
-                    storage_chunk_levels=storage_chunk_levels,
-                ):
-                    acc.update(da_ord.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop)
-                psi_raw, ax_coords = acc.finalize(barotropic_wind=bw_flat)
-            else:
-                raw_vals = np.asarray(da_ord.values)
-                w_contig = raw_vals if (raw_vals.dtype == w_dtype and raw_vals.flags.c_contiguous) else np.ascontiguousarray(raw_vals, dtype=w_dtype)
-                w_in = w_contig.reshape((_prod(lead_shape), nlev, npoints)) if lead_shape else w_contig.reshape((nlev, npoints))
-                psi_raw, ax_coords = _native_col_fn("mass_streamfunction_native")(
-                    w_in,
-                    grid_spec=grid_spec,
-                    ak=ak,
-                    bk=bk,
-                    ps=ps_flat,
-                    target_pressures=tgt_pa_hyb,
-                    axis=eff_axis,
-                    lat_min=float(lat_min),
-                    lat_max=float(lat_max),
-                    n_bins=eff_n_bins,
-                    bin_edges=eff_bin_edges,
-                    radius=float(radius),
-                    below_surface=eff_bs,
-                    skipna=bool(skipna),
-                    barotropic_wind=bw_flat,
-                    constants=tc,
-                )
+            stream_coord_kw: dict[str, Any] = {"hybrid_coefficients": (ak, bk)}
+            native_coord_kw: dict[str, Any] = {"ak": ak, "bk": bk}
+            stream_targets = tgt_pa_hyb
+            native_targets: np.ndarray | None = tgt_pa_hyb
             p_out_coord = tgt_pa_hyb
         else:
             ps_flat = _flatten_surface_for_msf(surface_pressure, lead_shape, horiz_shape, "surface_pressure")
@@ -635,71 +737,54 @@ def mass_streamfunction(
             )
             if half_pressures is not None:
                 p_vals = np.ascontiguousarray(np.asarray(half_pressures, dtype=np.float64)).reshape(-1)
-                p_kw = {"p_half": p_vals}
+                native_coord_kw = {"p_half": p_vals}
                 p_in_coord = p_vals[:-1]
+                stream_coord_kw = {"half_pressures": p_vals}
             else:
                 p_vals = (
                     auto_p
                     if auto_p is not None
                     else np.ascontiguousarray(np.asarray(pressure, dtype=np.float64)).reshape(-1)
                 )
-                p_kw = {"p_full": p_vals}
+                native_coord_kw = {"p_full": p_vals}
                 p_in_coord = p_vals
-            if should_stream:
-                acc = StreamingMassStreamfunctionAccumulator(
-                    da_ord.shape,
-                    _resolved_grid_spec=(grid_spec, horiz_shape, eff_n_bins, eff_bin_edges),
-                    target_pressures=(tgt_pa_opt if tgt_pa_opt is not None else p_in_coord),
-                    axis=eff_axis,
-                    vertical_axis=len(lead_dims),
-                    pressure=(p_vals if half_pressures is None else None),
-                    half_pressures=(p_vals if half_pressures is not None else None),
-                    surface_pressure=ps_flat,
-                    lat=lat,
-                    lon=lon,
-                    cell_area=cell_area,
-                    lat_min=lat_min,
-                    lat_max=lat_max,
-                    n_bins=eff_n_bins,
-                    bin_edges=eff_bin_edges,
-                    radius=float(radius),
-                    direction="top_down",
-                    below_surface=eff_bs,
-                    skipna=bool(skipna),
-                    dtype=w_dtype,
-                    constants=tc,
-                )
-                for k_start, k_stop in _iter_adaptive_vertical_ranges(
-                    acc,
-                    nlev=nlev,
-                    direction="top_down",
-                    explicit_chunk_levels=v_chunk_explicit,
-                    storage_chunk_levels=storage_chunk_levels,
-                ):
-                    acc.update(da_ord.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop)
-                psi_raw, ax_coords = acc.finalize(barotropic_wind=bw_flat)
-            else:
-                raw_vals = np.asarray(da_ord.values)
-                w_contig = raw_vals if (raw_vals.dtype == w_dtype and raw_vals.flags.c_contiguous) else np.ascontiguousarray(raw_vals, dtype=w_dtype)
-                w_in = w_contig.reshape((_prod(lead_shape), nlev, npoints)) if lead_shape else w_contig.reshape((nlev, npoints))
-                psi_raw, ax_coords = _native_col_fn("mass_streamfunction_native")(
-                    w_in,
-                    grid_spec=grid_spec,
-                    **p_kw,
-                    ps=ps_flat,
-                    target_pressures=tgt_pa_opt,
-                    axis=eff_axis,
-                    lat_min=float(lat_min),
-                    lat_max=float(lat_max),
-                    n_bins=eff_n_bins,
-                    bin_edges=eff_bin_edges,
-                    radius=float(radius),
-                    below_surface=eff_bs,
-                    skipna=bool(skipna),
-                    barotropic_wind=bw_flat,
-                    constants=tc,
-                )
+                stream_coord_kw = {"pressure": p_vals}
+            stream_targets = tgt_pa_opt if tgt_pa_opt is not None else p_in_coord
+            native_targets = tgt_pa_opt
             p_out_coord = tgt_pa_opt if tgt_pa_opt is not None else p_in_coord
+
+        psi_raw, ax_coords = _run_msf_da_branch(
+            da_ord,
+            vdim=vdim,
+            lead_shape=lead_shape,
+            lead_dims=lead_dims,
+            nlev=nlev,
+            npoints=npoints,
+            w_dtype=w_dtype,
+            should_stream=should_stream,
+            v_chunk_explicit=v_chunk_explicit,
+            storage_chunk_levels=storage_chunk_levels,
+            grid_spec=grid_spec,
+            horiz_shape=horiz_shape,
+            eff_n_bins=eff_n_bins,
+            eff_bin_edges=eff_bin_edges,
+            eff_axis=eff_axis,
+            eff_bs=eff_bs,
+            skipna=skipna,
+            radius=radius,
+            lat=lat,
+            lon=lon,
+            cell_area=cell_area,
+            lat_min=lat_min,
+            lat_max=lat_max,
+            ps_flat=ps_flat,
+            bw_flat=bw_flat,
+            stream_coord_kw=stream_coord_kw,
+            stream_targets=stream_targets,
+            native_coord_kw=native_coord_kw,
+            native_targets=native_targets,
+            tc=tc,
+        )
 
         ax_name = "latitude" if eff_axis == "meridional" else "longitude"
         p_dim_name = "pressure" if target_pressures is not None or not use_hybrid else vdim

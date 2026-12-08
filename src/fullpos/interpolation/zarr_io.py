@@ -35,7 +35,11 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._resource_budget import get_active_resource_budget, scoped_threads
+from .._resource_budget import (
+    get_active_resource_budget,
+    scoped_threads,
+    unwrap_memory_estimate,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import parse_grid
 from ..metadata import (
@@ -897,25 +901,15 @@ def plan_worker_pool(
         None if tile_scratch_bytes is None else _parse_nonneg_int(tile_scratch_bytes, "tile_scratch_bytes")
     )
     if accumulator is not None:
-        est = accumulator.estimate_memory_bytes(1)
-        if isinstance(est, Mapping):
-            est_state = int(est["state_bytes"])
-            est_per_level_in = int(est["per_level_input_bytes"])
-            est_tile = int(est["tile_scratch_bytes"])
-            est_nlev = int(est["nlev"])
-        else:
-            est_state = int(est.state_bytes)
-            est_per_level_in = int(est.per_level_input_bytes)
-            est_tile = int(est.tile_scratch_bytes)
-            est_nlev = int(est.nlev)
+        est = unwrap_memory_estimate(accumulator.estimate_memory_bytes(1))
         if eff_state_bytes is None:
-            eff_state_bytes = est_state
+            eff_state_bytes = est["state_bytes"]
         if eff_per_level_input is None:
-            eff_per_level_input = est_per_level_in
+            eff_per_level_input = est["per_level_input_bytes"]
         if eff_tile_scratch is None:
-            eff_tile_scratch = est_tile
-        if eff_total_levels is None and est_nlev > 0:
-            eff_total_levels = est_nlev
+            eff_tile_scratch = est["tile_scratch_bytes"]
+        if eff_total_levels is None and est["nlev"] > 0:
+            eff_total_levels = est["nlev"]
     if eff_per_level is None and eff_per_level_input is not None and eff_per_level_input > 0:
         eff_per_level = eff_per_level_input
     raw_sc = (
@@ -2475,21 +2469,12 @@ def _compute_stream_plan(
     if accumulator is not None:
         memory_estimate = accumulator.estimate_memory_bytes(1)
     if memory_estimate is not None:
-        if isinstance(memory_estimate, Mapping):
-            est_state = int(memory_estimate["state_bytes"])
-            est_scratch = int(memory_estimate["tile_scratch_bytes"])
-            est_nlev = int(memory_estimate["nlev"])
-            est_per_lvl = int(memory_estimate["per_level_input_bytes"])
-        else:
-            est_state = int(memory_estimate.state_bytes)
-            est_scratch = int(memory_estimate.tile_scratch_bytes)
-            est_nlev = int(memory_estimate.nlev)
-            est_per_lvl = int(memory_estimate.per_level_input_bytes)
-        eff_extra_private += est_state + est_scratch
+        est = unwrap_memory_estimate(memory_estimate)
+        eff_extra_private += est["state_bytes"] + est["tile_scratch_bytes"]
         if eff_total_levels is None:
-            eff_total_levels = max(1, est_nlev)
+            eff_total_levels = max(1, est["nlev"])
         if eff_per_level_bytes is None:
-            eff_per_level_bytes = max(1, est_per_lvl)
+            eff_per_level_bytes = max(1, est["per_level_input_bytes"])
 
     raw_plan = rs_planner.plan_streaming_rechunk(
         list(stream_shape),

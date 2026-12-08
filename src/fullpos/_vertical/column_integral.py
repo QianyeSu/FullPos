@@ -885,71 +885,36 @@ def _run_column_integral_da_values(
             ps_arg = _flatten_surface(ps_sel) if ps_sel is not None else None
             pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
             pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+            common_kw: dict[str, Any] = {
+                "p_top": pt_arg,
+                "p_bottom": pb_arg,
+                "constants": constants,
+                "input_itemsize": out_dtype.itemsize,
+                "divide_by_g": bool(divide_by_g),
+                "skipna": bool(skipna),
+            }
             if coord_mode == "hybrid":
                 acc = StreamingColumnIntegralAccumulator.hybrid(
                     "generic",
                     ak,
                     bk,
                     ps_arg,
-                    p_top=pt_arg,
-                    p_bottom=pb_arg,
-                    constants=constants,
-                    input_itemsize=out_dtype.itemsize,
-                    divide_by_g=bool(divide_by_g),
-                    skipna=bool(skipna),
-                )
-            elif coord_mode == "p_half" and p_1d:
-                acc = StreamingColumnIntegralAccumulator.half_pressure_1d(
-                    "generic",
-                    ncol,
-                    np.asarray(p_obj, dtype=np.float64),
-                    ps=ps_arg,
-                    p_top=pt_arg,
-                    p_bottom=pb_arg,
-                    constants=constants,
-                    input_itemsize=out_dtype.itemsize,
-                    divide_by_g=bool(divide_by_g),
-                    skipna=bool(skipna),
-                )
-            elif coord_mode == "p_full" and p_1d:
-                acc = StreamingColumnIntegralAccumulator.full_pressure_1d(
-                    "generic",
-                    ncol,
-                    np.asarray(p_obj, dtype=np.float64),
-                    ps=ps_arg,
-                    p_top=pt_arg,
-                    p_bottom=pb_arg,
-                    constants=constants,
-                    input_itemsize=out_dtype.itemsize,
-                    divide_by_g=bool(divide_by_g),
-                    skipna=bool(skipna),
-                )
-            elif coord_mode == "p_half":
-                acc = StreamingColumnIntegralAccumulator.half_pressure_chunked(
-                    "generic",
-                    ncol,
-                    nlev,
-                    ps=ps_arg,
-                    p_top=pt_arg,
-                    p_bottom=pb_arg,
-                    constants=constants,
-                    input_itemsize=out_dtype.itemsize,
-                    divide_by_g=bool(divide_by_g),
-                    skipna=bool(skipna),
+                    **common_kw,
                 )
             else:
-                acc = StreamingColumnIntegralAccumulator.full_pressure_chunked(
-                    "generic",
-                    ncol,
-                    nlev,
-                    ps=ps_arg,
-                    p_top=pt_arg,
-                    p_bottom=pb_arg,
-                    constants=constants,
-                    input_itemsize=out_dtype.itemsize,
-                    divide_by_g=bool(divide_by_g),
-                    skipna=bool(skipna),
+                factory = {
+                    ("p_half", True): StreamingColumnIntegralAccumulator.half_pressure_1d,
+                    ("p_full", True): StreamingColumnIntegralAccumulator.full_pressure_1d,
+                    ("p_half", False): StreamingColumnIntegralAccumulator.half_pressure_chunked,
+                    ("p_full", False): StreamingColumnIntegralAccumulator.full_pressure_chunked,
+                }[(coord_mode, bool(p_1d))]
+                coord_arg = np.asarray(p_obj, dtype=np.float64) if p_1d else nlev
+                extra_kw: dict[str, Any] = (
+                    {"direction": "top_down"}
+                    if (coord_mode == "p_full" and not p_1d)
+                    else {}
                 )
+                acc = factory("generic", ncol, coord_arg, ps=ps_arg, **extra_kw, **common_kw)
             p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
             for k_start, k_stop in _iter_adaptive_vertical_ranges(
                 acc,

@@ -4,589 +4,24 @@
 use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid};
 use fullpos_vertical::{
     column_cumsum_strided_with_constants, mass_streamfunction_hybrid,
-    mass_streamfunction_pressure_1d, vertical_velocity_strided, BelowSurfacePolicy, BoundSpec,
+    mass_streamfunction_pressure_1d, vertical_velocity_strided, BelowSurfacePolicy,
     ColumnCumsumConfig, CumsumDirection, LevelLocation, MsfAxis, MsfHorizontalMap,
     StreamingAccumulator, StreamingColumnCumsumState, StreamingMassStreamfunctionState,
     StreamingMemoryEstimate, StreamingVerticalVelocityState, VerticalCoord, VerticalVelocityConfig,
     VerticalVelocityOutput, DEFAULT_EARTH_RADIUS,
 };
-use numpy::ndarray::{Array1, Array2, Array3};
-use numpy::{
-    Element, IntoPyArray, PyArray0, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArray2, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
-use crate::{error_to_py, extract_truthy};
-
-enum Buf1D<'py, T: Element> {
-    Borrowed(PyReadonlyArray1<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element> Buf1D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Borrowed(ro) => ro
-                .as_slice()
-                .expect("Buf1D::Borrowed is guaranteed C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-enum Buf2Or3D<'py, T: Element> {
-    Borrowed2(PyReadonlyArray2<'py, T>),
-    Borrowed3(PyReadonlyArray3<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element> Buf2Or3D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Borrowed2(ro) => ro
-                .as_slice()
-                .expect("Buf2Or3D::Borrowed2 is guaranteed C-contiguous"),
-            Self::Borrowed3(ro) => ro
-                .as_slice()
-                .expect("Buf2Or3D::Borrowed3 is guaranteed C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-enum Buf1Or2Or3D<'py, T: Element> {
-    Borrowed1(PyReadonlyArray1<'py, T>),
-    Borrowed2(PyReadonlyArray2<'py, T>),
-    Borrowed3(PyReadonlyArray3<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element> Buf1Or2Or3D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Borrowed1(ro) => ro
-                .as_slice()
-                .expect("Buf1Or2Or3D::Borrowed1 is guaranteed C-contiguous"),
-            Self::Borrowed2(ro) => ro
-                .as_slice()
-                .expect("Buf1Or2Or3D::Borrowed2 is guaranteed C-contiguous"),
-            Self::Borrowed3(ro) => ro
-                .as_slice()
-                .expect("Buf1Or2Or3D::Borrowed3 is guaranteed C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-enum BoundBuf<'py> {
-    None,
-    Scalar(f64),
-    Borrowed1(PyReadonlyArray1<'py, f64>),
-    Borrowed2(PyReadonlyArray2<'py, f64>),
-    Owned(Vec<f64>),
-}
-
-impl BoundBuf<'_> {
-    #[inline]
-    fn as_spec(&self) -> BoundSpec<'_> {
-        match self {
-            Self::None => BoundSpec::None,
-            Self::Scalar(v) => BoundSpec::Scalar(*v),
-            Self::Borrowed1(ro) => BoundSpec::PerColumn(
-                ro.as_slice()
-                    .expect("BoundBuf::Borrowed1 is guaranteed C-contiguous"),
-            ),
-            Self::Borrowed2(ro) => BoundSpec::PerColumn(
-                ro.as_slice()
-                    .expect("BoundBuf::Borrowed2 is guaranteed C-contiguous"),
-            ),
-            Self::Owned(v) => BoundSpec::PerColumn(v.as_slice()),
-        }
-    }
-}
-
-#[inline]
-fn is_f32_values(obj: &Bound<'_, PyAny>) -> bool {
-    obj.cast::<PyArray2<f32>>().is_ok() || obj.cast::<PyArray3<f32>>().is_ok()
-}
-
-#[inline]
-fn is_f32_pressures(obj: &Bound<'_, PyAny>) -> bool {
-    obj.cast::<PyArray1<f32>>().is_ok()
-        || obj.cast::<PyArray2<f32>>().is_ok()
-        || obj.cast::<PyArray3<f32>>().is_ok()
-}
-
-fn copy_2d_row_major<T: Element + Copy>(
-    ro: &PyReadonlyArray2<'_, T>,
-    rows: usize,
-    cols: usize,
-) -> Vec<T> {
-    let view = ro.as_array();
-    let mut v = Vec::with_capacity(rows * cols);
-    for r in 0..rows {
-        for c in 0..cols {
-            v.push(view[[r, c]]);
-        }
-    }
-    v
-}
-
-fn copy_3d_row_major<T: Element + Copy>(
-    ro: &PyReadonlyArray3<'_, T>,
-    d0: usize,
-    d1: usize,
-    d2: usize,
-) -> Vec<T> {
-    let view = ro.as_array();
-    let mut v = Vec::with_capacity(d0 * d1 * d2);
-    for i0 in 0..d0 {
-        for i1 in 0..d1 {
-            for i2 in 0..d2 {
-                v.push(view[[i0, i1, i2]]);
-            }
-        }
-    }
-    v
-}
-
-fn extract_1d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    dtype_name: &str,
-) -> PyResult<Buf1D<'py, T>> {
-    if let Ok(arr) = obj.cast::<PyArray1<T>>() {
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(Buf1D::Borrowed(ro));
-        }
-        return Ok(Buf1D::Owned(ro.as_array().iter().copied().collect()));
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} could not be converted to a 1D {dtype_name} array"
-        ))
-    })?;
-    if untyped.ndim() != 1 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a 1D array, got {}D",
-            untyped.ndim()
-        )));
-    }
-    let arr = conv.cast::<PyArray1<T>>()?;
-    let ro = arr.readonly();
-    if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-        Ok(Buf1D::Borrowed(ro))
-    } else {
-        Ok(Buf1D::Owned(ro.as_array().iter().copied().collect()))
-    }
-}
-
-fn extract_values_2d_or_3d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    dtype_name: &str,
-) -> PyResult<(bool, usize, usize, usize, Buf2Or3D<'py, T>)> {
-    if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((false, s[0], s[1], 1, Buf2Or3D::Borrowed2(ro)));
-        }
-        return Ok((
-            false,
-            s[0],
-            s[1],
-            1,
-            Buf2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1])),
-        ));
-    }
-    if let Ok(arr) = obj.cast::<PyArray3<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((true, s[0], s[1], s[2], Buf2Or3D::Borrowed3(ro)));
-        }
-        return Ok((
-            true,
-            s[0],
-            s[1],
-            s[2],
-            Buf2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2])),
-        ));
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} could not be converted to a 2D or 3D {dtype_name} array"
-        ))
-    })?;
-    match untyped.ndim() {
-        2 => {
-            let arr = conv.cast::<PyArray2<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((false, s[0], s[1], 1, Buf2Or3D::Borrowed2(ro)))
-            } else {
-                Ok((
-                    false,
-                    s[0],
-                    s[1],
-                    1,
-                    Buf2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1])),
-                ))
-            }
-        }
-        3 => {
-            let arr = conv.cast::<PyArray3<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((true, s[0], s[1], s[2], Buf2Or3D::Borrowed3(ro)))
-            } else {
-                Ok((
-                    true,
-                    s[0],
-                    s[1],
-                    s[2],
-                    Buf2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2])),
-                ))
-            }
-        }
-        ndim => Err(PyValueError::new_err(format!(
-            "{name} must be 2D (ncol, nlev) or 3D (n_outer, nlev, n_inner), got {ndim}D"
-        ))),
-    }
-}
-
-fn extract_pressures_1_2_3d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    dtype_name: &str,
-) -> PyResult<(usize, usize, usize, usize, Buf1Or2Or3D<'py, T>)> {
-    if let Ok(arr) = obj.cast::<PyArray1<T>>() {
-        let n = arr.shape()[0];
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((1, 1, n, 1, Buf1Or2Or3D::Borrowed1(ro)));
-        }
-        return Ok((
-            1,
-            1,
-            n,
-            1,
-            Buf1Or2Or3D::Owned(ro.as_array().iter().copied().collect()),
-        ));
-    }
-    if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((2, s[0], s[1], 1, Buf1Or2Or3D::Borrowed2(ro)));
-        }
-        return Ok((
-            2,
-            s[0],
-            s[1],
-            1,
-            Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1])),
-        ));
-    }
-    if let Ok(arr) = obj.cast::<PyArray3<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((3, s[0], s[1], s[2], Buf1Or2Or3D::Borrowed3(ro)));
-        }
-        return Ok((
-            3,
-            s[0],
-            s[1],
-            s[2],
-            Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2])),
-        ));
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} could not be converted to a 1D/2D/3D {dtype_name} array"
-        ))
-    })?;
-    match untyped.ndim() {
-        1 => {
-            let arr = conv.cast::<PyArray1<T>>()?;
-            let n = arr.shape()[0];
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((1, 1, n, 1, Buf1Or2Or3D::Borrowed1(ro)))
-            } else {
-                Ok((
-                    1,
-                    1,
-                    n,
-                    1,
-                    Buf1Or2Or3D::Owned(ro.as_array().iter().copied().collect()),
-                ))
-            }
-        }
-        2 => {
-            let arr = conv.cast::<PyArray2<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((2, s[0], s[1], 1, Buf1Or2Or3D::Borrowed2(ro)))
-            } else {
-                Ok((
-                    2,
-                    s[0],
-                    s[1],
-                    1,
-                    Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1])),
-                ))
-            }
-        }
-        3 => {
-            let arr = conv.cast::<PyArray3<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((3, s[0], s[1], s[2], Buf1Or2Or3D::Borrowed3(ro)))
-            } else {
-                Ok((
-                    3,
-                    s[0],
-                    s[1],
-                    s[2],
-                    Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2])),
-                ))
-            }
-        }
-        ndim => Err(PyValueError::new_err(format!(
-            "{name} must be 1D, 2D, or 3D, got {ndim}D"
-        ))),
-    }
-}
-
-fn extract_bound_arg<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    is_3d: bool,
-    n_outer: usize,
-    n_inner: usize,
-    name: &str,
-) -> PyResult<BoundBuf<'py>> {
-    let Some(val) = obj else {
-        return Ok(BoundBuf::None);
-    };
-    if val.is_none() {
-        return Ok(BoundBuf::None);
-    }
-    if let Ok(scalar) = val.extract::<f64>() {
-        return Ok(BoundBuf::Scalar(scalar));
-    }
-    if let Ok(arr0) = val.cast::<PyArray0<f64>>() {
-        let v = *arr0.readonly().as_array().first().unwrap();
-        return Ok(BoundBuf::Scalar(v));
-    }
-    if let Ok(arr1) = val.cast::<PyArray1<f64>>() {
-        let expected = n_outer * n_inner;
-        if arr1.shape()[0] != expected {
-            return Err(PyValueError::new_err(format!(
-                "{name} length {} does not match ncol ({expected})",
-                arr1.shape()[0]
-            )));
-        }
-        let ro = arr1.readonly();
-        if arr1.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(BoundBuf::Borrowed1(ro));
-        }
-        return Ok(BoundBuf::Owned(ro.as_array().iter().copied().collect()));
-    }
-    if let Ok(arr2) = val.cast::<PyArray2<f64>>() {
-        let s = arr2.shape();
-        if !is_3d || s[0] != n_outer || s[1] != n_inner {
-            return Err(PyValueError::new_err(format!(
-                "{name} shape ({}, {}) does not match ({n_outer}, {n_inner})",
-                s[0], s[1]
-            )));
-        }
-        let ro = arr2.readonly();
-        if arr2.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(BoundBuf::Borrowed2(ro));
-        }
-        return Ok(BoundBuf::Owned(copy_2d_row_major(&ro, s[0], s[1])));
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (val, "float64"))?;
-    let untyped = conv.cast::<PyUntypedArray>()?;
-    match untyped.ndim() {
-        0 => {
-            let arr0 = conv.cast::<PyArray0<f64>>()?;
-            let v = *arr0.readonly().as_array().first().unwrap();
-            Ok(BoundBuf::Scalar(v))
-        }
-        1 => {
-            let arr1 = conv.cast::<PyArray1<f64>>()?;
-            let expected = n_outer * n_inner;
-            if arr1.shape()[0] != expected {
-                return Err(PyValueError::new_err(format!(
-                    "{name} length {} does not match ncol ({expected})",
-                    arr1.shape()[0]
-                )));
-            }
-            let ro = arr1.readonly();
-            if arr1.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok(BoundBuf::Borrowed1(ro))
-            } else {
-                Ok(BoundBuf::Owned(ro.as_array().iter().copied().collect()))
-            }
-        }
-        2 => {
-            let arr2 = conv.cast::<PyArray2<f64>>()?;
-            let s = arr2.shape();
-            if !is_3d || s[0] != n_outer || s[1] != n_inner {
-                return Err(PyValueError::new_err(format!(
-                    "{name} shape ({}, {}) does not match ({n_outer}, {n_inner})",
-                    s[0], s[1]
-                )));
-            }
-            let ro = arr2.readonly();
-            if arr2.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok(BoundBuf::Borrowed2(ro))
-            } else {
-                Ok(BoundBuf::Owned(copy_2d_row_major(&ro, s[0], s[1])))
-            }
-        }
-        ndim => Err(PyValueError::new_err(format!(
-            "{name} must be a scalar, 1D, or 2D array, got {ndim}D"
-        ))),
-    }
-}
-
-fn extract_ps_required<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    ncol: usize,
-) -> PyResult<Buf1D<'py, f64>> {
-    let ps_obj = obj.filter(|o| !o.is_none()).ok_or_else(|| {
-        PyValueError::new_err("surface_pressure (ps) is required for hybrid coordinates")
-    })?;
-    let buf = extract_1d::<f64>(py, ps_obj, "ps", "float64")?;
-    if buf.as_slice().len() != ncol {
-        return Err(PyValueError::new_err(format!(
-            "ps length {} must equal ncol ({ncol})",
-            buf.as_slice().len()
-        )));
-    }
-    Ok(buf)
-}
-
-fn extract_ps_optional<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    ncol: usize,
-) -> PyResult<Option<Buf1D<'py, f64>>> {
-    match obj.filter(|o| !o.is_none()) {
-        None => Ok(None),
-        Some(ps_obj) => {
-            let buf = extract_1d::<f64>(py, ps_obj, "ps", "float64")?;
-            if buf.as_slice().len() != ncol {
-                return Err(PyValueError::new_err(format!(
-                    "ps length {} must equal ncol ({ncol})",
-                    buf.as_slice().len()
-                )));
-            }
-            Ok(Some(buf))
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_nd_pressure_layout(
-    p_ndim: usize,
-    p_outer: usize,
-    p_nlev: usize,
-    p_inner: usize,
-    val_is_3d: bool,
-    val_outer: usize,
-    val_inner: usize,
-    expected_p_nlev: usize,
-    name: &str,
-) -> PyResult<bool> {
-    if p_nlev != expected_p_nlev {
-        return Err(PyValueError::new_err(format!(
-            "{name} vertical axis size {p_nlev} must equal {expected_p_nlev}"
-        )));
-    }
-    if p_ndim == 1 {
-        return Ok(true);
-    }
-    if val_is_3d {
-        if p_ndim != 3 || p_outer != val_outer || p_inner != val_inner {
-            return Err(PyValueError::new_err(format!(
-                "{name} shape ({p_outer}, {p_nlev}, {p_inner}) must match values non-vertical shape ({val_outer}, ..., {val_inner})"
-            )));
-        }
-    } else if p_ndim != 2 || p_outer != val_outer {
-        return Err(PyValueError::new_err(format!(
-            "{name} shape must match 2D values ({val_outer}, ...)"
-        )));
-    }
-    Ok(false)
-}
-
-enum CoordKind {
-    Hybrid,
-    HalfPressures,
-    FullPressures,
-}
-
-fn resolve_coord_kind(
-    p_half: Option<&Bound<'_, PyAny>>,
-    p_full: Option<&Bound<'_, PyAny>>,
-    ak: Option<&Bound<'_, PyAny>>,
-    bk: Option<&Bound<'_, PyAny>>,
-) -> PyResult<CoordKind> {
-    let p_half = p_half.filter(|v| !v.is_none());
-    let p_full = p_full.filter(|v| !v.is_none());
-    let ak = ak.filter(|v| !v.is_none());
-    let bk = bk.filter(|v| !v.is_none());
-    let has_hybrid = ak.is_some() || bk.is_some();
-    if has_hybrid && (ak.is_none() || bk.is_none()) {
-        return Err(PyValueError::new_err(
-            "both ak and bk must be provided together",
-        ));
-    }
-    let count =
-        usize::from(p_half.is_some()) + usize::from(p_full.is_some()) + usize::from(has_hybrid);
-    if count != 1 {
-        return Err(PyValueError::new_err(
-            "specify exactly one coordinate mode: (ak, bk, ps), p_half, or p_full",
-        ));
-    }
-    if has_hybrid {
-        Ok(CoordKind::Hybrid)
-    } else if p_half.is_some() {
-        Ok(CoordKind::HalfPressures)
-    } else {
-        Ok(CoordKind::FullPressures)
-    }
-}
+use crate::vertical_io::{
+    build_pressure_coord, extract_1d, extract_bound_arg, extract_ps_optional, extract_ps_required,
+    extract_values_2d_or_3d, extract_vertical_coord, is_f32_values, resolve_coord_kind,
+    vec_to_collapsed_pyarray, vec_to_vertical_pyarray, Buf1D, Buf2Or3D, CoordKind, ExtractedCoord,
+};
+use crate::{detach_scoped, error_to_py, extract_truthy};
 
 fn parse_direction(raw: &str) -> PyResult<CumsumDirection> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -637,51 +72,6 @@ fn parse_vvel_output(raw: &str) -> PyResult<VerticalVelocityOutput> {
         other => Err(PyValueError::new_err(format!(
             "unsupported output {other:?}; expected 'omega', 'w', or 'sigma_dot'"
         ))),
-    }
-}
-
-fn vec_to_vertical_pyarray<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    is_3d: bool,
-    n_outer: usize,
-    out_nlev: usize,
-    n_inner: usize,
-) -> PyResult<Bound<'py, PyAny>> {
-    if is_3d {
-        let arr = Array3::from_shape_vec((n_outer, out_nlev, n_inner), data).map_err(|e| {
-            PyValueError::new_err(format!(
-                "failed to shape ({n_outer}, {out_nlev}, {n_inner}) array: {e}"
-            ))
-        })?;
-        Ok(arr.into_pyarray(py).into_any())
-    } else {
-        let arr = Array2::from_shape_vec((n_outer, out_nlev), data).map_err(|e| {
-            PyValueError::new_err(format!(
-                "failed to shape ({n_outer}, {out_nlev}) array: {e}"
-            ))
-        })?;
-        Ok(arr.into_pyarray(py).into_any())
-    }
-}
-
-fn vec_to_collapsed_pyarray<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    is_3d: bool,
-    n_outer: usize,
-    n_inner: usize,
-) -> PyResult<Bound<'py, PyAny>> {
-    if is_3d {
-        let arr = Array2::from_shape_vec((n_outer, n_inner), data).map_err(|e| {
-            PyValueError::new_err(format!("failed to shape ({n_outer}, {n_inner}) array: {e}"))
-        })?;
-        Ok(arr.into_pyarray(py).into_any())
-    } else {
-        let arr = Array1::from_shape_vec((n_outer,), data).map_err(|e| {
-            PyValueError::new_err(format!("failed to shape ({n_outer},) array: {e}"))
-        })?;
-        Ok(arr.into_pyarray(py).into_any())
     }
 }
 
@@ -867,7 +257,6 @@ fn column_cumsum<'py>(
         ($T:ty, $dt_name:expr) => {{
             let (is_3d, n_outer, nlev, n_inner, val_buf) =
                 extract_values_2d_or_3d::<$T>(py, values, "values", $dt_name)?;
-            let ncol = n_outer * n_inner;
             let out_nlev = match loc {
                 LevelLocation::Full => nlev,
                 LevelLocation::Half => nlev + 1,
@@ -877,14 +266,13 @@ fn column_cumsum<'py>(
             let val_s = val_buf.as_slice();
             let pt_s = pt_buf.as_spec();
             let pb_s = pb_buf.as_spec();
-
-            let out: Vec<$T> = match kind {
-                CoordKind::Hybrid => {
-                    let ak_b = extract_1d::<f64>(py, ak.unwrap(), "ak", "float64")?;
-                    let bk_b = extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?;
-                    let ps_b = extract_ps_required(py, ps, ncol)?;
-                    let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
-                    py.detach(|| {
+            let coord_data = extract_vertical_coord(
+                py, &kind, p_half, p_full, ak, bk, ps, is_3d, n_outer, nlev, n_inner, true, true,
+            )?;
+            let out: Vec<$T> = match &coord_data {
+                ExtractedCoord::Hybrid { ak, bk, ps } => {
+                    let (ak_s, bk_s, ps_s) = (ak.as_slice(), bk.as_slice(), ps.as_slice());
+                    detach_scoped(py, || {
                         let coord = VerticalCoord::<f64>::Hybrid {
                             ak: ak_s,
                             bk: bk_s,
@@ -896,86 +284,37 @@ fn column_cumsum<'py>(
                     })
                     .map_err(error_to_py)?
                 }
-                CoordKind::HalfPressures | CoordKind::FullPressures => {
-                    let is_full = matches!(kind, CoordKind::FullPressures);
-                    let p_obj = if is_full {
-                        p_full.unwrap()
-                    } else {
-                        p_half.unwrap()
-                    };
-                    let pname = if is_full { "p_full" } else { "p_half" };
-                    let expected_p_nlev = nlev + usize::from(!is_full);
-                    let ps_opt = extract_ps_optional(py, ps, ncol)?;
-                    let ps_s = ps_opt.as_ref().map(Buf1D::as_slice);
-                    if is_f32_pressures(p_obj) {
-                        let (pn, po, pl, pi, pb) =
-                            extract_pressures_1_2_3d::<f32>(py, p_obj, pname, "float32")?;
-                        let is_1d = validate_nd_pressure_layout(
-                            pn,
-                            po,
-                            pl,
-                            pi,
-                            is_3d,
-                            n_outer,
-                            n_inner,
-                            expected_p_nlev,
-                            pname,
-                        )?;
-                        let p_s = pb.as_slice();
-                        py.detach(|| {
-                            let coord = if is_full {
-                                VerticalCoord::FullPressures {
-                                    p_full: p_s,
-                                    is_1d,
-                                    ps: ps_s,
-                                }
-                            } else {
-                                VerticalCoord::HalfPressures {
-                                    p_half: p_s,
-                                    is_1d,
-                                    ps: ps_s,
-                                }
-                            };
-                            column_cumsum_strided_with_constants::<$T, f32>(
-                                val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg, &tc,
-                            )
-                        })
-                        .map_err(error_to_py)?
-                    } else {
-                        let (pn, po, pl, pi, pb) =
-                            extract_pressures_1_2_3d::<f64>(py, p_obj, pname, "float64")?;
-                        let is_1d = validate_nd_pressure_layout(
-                            pn,
-                            po,
-                            pl,
-                            pi,
-                            is_3d,
-                            n_outer,
-                            n_inner,
-                            expected_p_nlev,
-                            pname,
-                        )?;
-                        let p_s = pb.as_slice();
-                        py.detach(|| {
-                            let coord = if is_full {
-                                VerticalCoord::FullPressures {
-                                    p_full: p_s,
-                                    is_1d,
-                                    ps: ps_s,
-                                }
-                            } else {
-                                VerticalCoord::HalfPressures {
-                                    p_half: p_s,
-                                    is_1d,
-                                    ps: ps_s,
-                                }
-                            };
-                            column_cumsum_strided_with_constants::<$T, f64>(
-                                val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg, &tc,
-                            )
-                        })
-                        .map_err(error_to_py)?
-                    }
+                ExtractedCoord::PressuresF32 {
+                    is_full,
+                    is_1d,
+                    p,
+                    ps,
+                } => {
+                    let p_s = p.as_slice();
+                    let ps_s = ps.as_ref().map(Buf1D::as_slice);
+                    detach_scoped(py, || {
+                        let coord = build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
+                        column_cumsum_strided_with_constants::<$T, f32>(
+                            val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg, &tc,
+                        )
+                    })
+                    .map_err(error_to_py)?
+                }
+                ExtractedCoord::PressuresF64 {
+                    is_full,
+                    is_1d,
+                    p,
+                    ps,
+                } => {
+                    let p_s = p.as_slice();
+                    let ps_s = ps.as_ref().map(Buf1D::as_slice);
+                    detach_scoped(py, || {
+                        let coord = build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
+                        column_cumsum_strided_with_constants::<$T, f64>(
+                            val_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, cfg, &tc,
+                        )
+                    })
+                    .map_err(error_to_py)?
                 }
             };
             vec_to_vertical_pyarray(py, out, is_3d, n_outer, out_nlev, n_inner)
@@ -1118,7 +457,7 @@ fn mass_streamfunction_native<'py>(
                     let ak_s = ak_b.as_slice();
                     let bk_s = bk_b.as_slice();
                     let tgt_s = targets.as_slice();
-                    py.detach(|| {
+                    detach_scoped(py, || {
                         mass_streamfunction_hybrid::<$T>(
                             w_s, n_outer, nlev, &hmap, ak_s, bk_s, ps_req, tgt_s, bs_policy,
                             skipna_b, bw_s, &tc,
@@ -1137,7 +476,7 @@ fn mass_streamfunction_native<'py>(
                     let p_s = p_b.as_slice();
                     let tgt_s = targets_buf.as_ref().map(Buf1D::as_slice);
                     out_nlev = tgt_s.map_or(nlev, |t| t.len());
-                    py.detach(|| {
+                    detach_scoped(py, || {
                         mass_streamfunction_pressure_1d::<$T, f64>(
                             w_s, n_outer, nlev, &hmap, p_s, is_full, ps_s, tgt_s, bs_policy,
                             skipna_b, bw_s, &tc,
@@ -1215,7 +554,6 @@ fn vertical_velocity_continuity<'py>(
         ($T:ty, $dt_name:expr) => {{
             let (is_3d, n_outer, nlev, n_inner, div_buf) =
                 extract_values_2d_or_3d::<$T>(py, div, "div", $dt_name)?;
-            let ncol = n_outer * n_inner;
             let out_nlev = match loc {
                 LevelLocation::Full => nlev,
                 LevelLocation::Half => nlev + 1,
@@ -1247,14 +585,13 @@ fn vertical_velocity_continuity<'py>(
             let dt_s = dt_buf.as_ref().map(Buf1D::as_slice);
             let t_s = t_buf.as_ref().map(Buf2Or3D::as_slice);
             let q_s = q_buf.as_ref().map(Buf2Or3D::as_slice);
-
-            let out: Vec<$T> = match kind {
-                CoordKind::Hybrid => {
-                    let ak_b = extract_1d::<f64>(py, ak.unwrap(), "ak", "float64")?;
-                    let bk_b = extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?;
-                    let ps_b = extract_ps_required(py, ps, ncol)?;
-                    let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
-                    py.detach(|| {
+            let coord_data = extract_vertical_coord(
+                py, &kind, p_half, p_full, ak, bk, ps, is_3d, n_outer, nlev, n_inner, false, true,
+            )?;
+            let out: Vec<$T> = match &coord_data {
+                ExtractedCoord::Hybrid { ak, bk, ps } => {
+                    let (ak_s, bk_s, ps_s) = (ak.as_slice(), bk.as_slice(), ps.as_slice());
+                    detach_scoped(py, || {
                         let coord = VerticalCoord::<f64>::Hybrid {
                             ak: ak_s,
                             bk: bk_s,
@@ -1266,51 +603,23 @@ fn vertical_velocity_continuity<'py>(
                     })
                     .map_err(error_to_py)?
                 }
-                CoordKind::HalfPressures | CoordKind::FullPressures => {
-                    let is_full = matches!(kind, CoordKind::FullPressures);
-                    let p_obj = if is_full {
-                        p_full.unwrap()
-                    } else {
-                        p_half.unwrap()
-                    };
-                    let pname = if is_full { "p_full" } else { "p_half" };
-                    let expected_p_nlev = nlev + usize::from(!is_full);
-                    let ps_opt = extract_ps_optional(py, ps, ncol)?;
-                    let ps_s = ps_opt.as_ref().map(Buf1D::as_slice);
-                    let (pn, po, pl, pi, pb) =
-                        extract_pressures_1_2_3d::<f64>(py, p_obj, pname, "float64")?;
-                    let is_1d = validate_nd_pressure_layout(
-                        pn,
-                        po,
-                        pl,
-                        pi,
-                        is_3d,
-                        n_outer,
-                        n_inner,
-                        expected_p_nlev,
-                        pname,
-                    )?;
-                    let p_s = pb.as_slice();
-                    py.detach(|| {
-                        let coord = if is_full {
-                            VerticalCoord::FullPressures {
-                                p_full: p_s,
-                                is_1d,
-                                ps: ps_s,
-                            }
-                        } else {
-                            VerticalCoord::HalfPressures {
-                                p_half: p_s,
-                                is_1d,
-                                ps: ps_s,
-                            }
-                        };
+                ExtractedCoord::PressuresF64 {
+                    is_full,
+                    is_1d,
+                    p,
+                    ps,
+                } => {
+                    let p_s = p.as_slice();
+                    let ps_s = ps.as_ref().map(Buf1D::as_slice);
+                    detach_scoped(py, || {
+                        let coord = build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
                         vertical_velocity_strided::<$T, f64>(
                             div_s, ug_s, dt_s, t_s, q_s, n_outer, nlev, n_inner, coord, cfg, &tc,
                         )
                     })
                     .map_err(error_to_py)?
                 }
+                ExtractedCoord::PressuresF32 { .. } => unreachable!("allow_f32_pressure=false"),
             };
             vec_to_vertical_pyarray(py, out, is_3d, n_outer, out_nlev, n_inner)
         }};
@@ -1471,50 +780,34 @@ impl PyStreamingColumnCumsumAccumulator {
         k_start: Option<usize>,
         k_stop: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        macro_rules! run_update {
+            ($T:ty, $dt_name:expr) => {{
+                let (in_3d, n_outer, chunk_levels, n_inner, buf) =
+                    extract_values_2d_or_3d::<$T>(py, chunk, "chunk", $dt_name)?;
+                if in_3d != self.is_3d
+                    || n_outer != self.inner.n_outer()
+                    || n_inner != self.inner.n_inner()
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "chunk shape ({n_outer}, {chunk_levels}, {n_inner}) does not match accumulator ({}, ..., {})",
+                        self.inner.n_outer(),
+                        self.inner.n_inner()
+                    )));
+                }
+                let s = buf.as_slice();
+                let out = detach_scoped(py, || {
+                    self.inner
+                        .update_chunk::<$T>(s, chunk_levels, k_start, k_stop)
+                })
+                .map_err(error_to_py)?;
+                let out_nlev = out.len() / self.inner.ncol().max(1);
+                vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
+            }};
+        }
         if self.is_f32 {
-            let (in_3d, n_outer, chunk_levels, n_inner, buf) =
-                extract_values_2d_or_3d::<f32>(py, chunk, "chunk", "float32")?;
-            if in_3d != self.is_3d
-                || n_outer != self.inner.n_outer()
-                || n_inner != self.inner.n_inner()
-            {
-                return Err(PyValueError::new_err(format!(
-                    "chunk shape ({n_outer}, {chunk_levels}, {n_inner}) does not match accumulator ({}, ..., {})",
-                    self.inner.n_outer(),
-                    self.inner.n_inner()
-                )));
-            }
-            let s = buf.as_slice();
-            let out = py
-                .detach(|| {
-                    self.inner
-                        .update_chunk::<f32>(s, chunk_levels, k_start, k_stop)
-                })
-                .map_err(error_to_py)?;
-            let out_nlev = out.len() / self.inner.ncol().max(1);
-            vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
+            run_update!(f32, "float32")
         } else {
-            let (in_3d, n_outer, chunk_levels, n_inner, buf) =
-                extract_values_2d_or_3d::<f64>(py, chunk, "chunk", "float64")?;
-            if in_3d != self.is_3d
-                || n_outer != self.inner.n_outer()
-                || n_inner != self.inner.n_inner()
-            {
-                return Err(PyValueError::new_err(format!(
-                    "chunk shape ({n_outer}, {chunk_levels}, {n_inner}) does not match accumulator ({}, ..., {})",
-                    self.inner.n_outer(),
-                    self.inner.n_inner()
-                )));
-            }
-            let s = buf.as_slice();
-            let out = py
-                .detach(|| {
-                    self.inner
-                        .update_chunk::<f64>(s, chunk_levels, k_start, k_stop)
-                })
-                .map_err(error_to_py)?;
-            let out_nlev = out.len() / self.inner.ncol().max(1);
-            vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
+            run_update!(f64, "float64")
         }
     }
 
@@ -1717,45 +1010,30 @@ impl PyStreamingMassStreamfunctionAccumulator {
         k_start: Option<usize>,
         k_stop: Option<usize>,
     ) -> PyResult<()> {
-        let f32_in = is_f32_values(wind_chunk);
-        if f32_in {
-            let (in_3d, n_outer, chunk_levels, n_inner, buf) =
-                extract_values_2d_or_3d::<f32>(py, wind_chunk, "wind_chunk", "float32")?;
-            let eff_outer = if in_3d { n_outer } else { 1 };
-            let eff_lev = if in_3d { chunk_levels } else { n_outer };
-            let eff_npts = if in_3d { n_inner } else { chunk_levels };
-            let _ = (eff_outer, eff_lev, eff_npts);
-            let (eo, el) = if in_3d {
-                (n_outer, chunk_levels)
-            } else {
-                (1, n_outer)
-            };
-            if eo != self.n_outer {
-                return Err(PyValueError::new_err(format!(
-                    "wind_chunk outer size {eo} does not match {}",
-                    self.n_outer
-                )));
-            }
-            let s = buf.as_slice();
-            py.detach(|| self.inner.update_chunk::<f32>(s, el, k_start, k_stop))
-                .map_err(error_to_py)
+        macro_rules! run_update {
+            ($T:ty, $dt_name:expr) => {{
+                let (in_3d, n_outer, chunk_levels, _n_inner, buf) =
+                    extract_values_2d_or_3d::<$T>(py, wind_chunk, "wind_chunk", $dt_name)?;
+                let (eo, el) = if in_3d {
+                    (n_outer, chunk_levels)
+                } else {
+                    (1, n_outer)
+                };
+                if eo != self.n_outer {
+                    return Err(PyValueError::new_err(format!(
+                        "wind_chunk outer size {eo} does not match {}",
+                        self.n_outer
+                    )));
+                }
+                let s = buf.as_slice();
+                detach_scoped(py, || self.inner.update_chunk::<$T>(s, el, k_start, k_stop))
+                    .map_err(error_to_py)
+            }};
+        }
+        if is_f32_values(wind_chunk) {
+            run_update!(f32, "float32")
         } else {
-            let (in_3d, n_outer, chunk_levels, _n_inner, buf) =
-                extract_values_2d_or_3d::<f64>(py, wind_chunk, "wind_chunk", "float64")?;
-            let (eo, el) = if in_3d {
-                (n_outer, chunk_levels)
-            } else {
-                (1, n_outer)
-            };
-            if eo != self.n_outer {
-                return Err(PyValueError::new_err(format!(
-                    "wind_chunk outer size {eo} does not match {}",
-                    self.n_outer
-                )));
-            }
-            let s = buf.as_slice();
-            py.detach(|| self.inner.update_chunk::<f64>(s, el, k_start, k_stop))
-                .map_err(error_to_py)
+            run_update!(f64, "float64")
         }
     }
 
@@ -1771,9 +1049,10 @@ impl PyStreamingMassStreamfunctionAccumulator {
             None => None,
         };
         let bw_s = bw_opt.as_ref().map(Buf1D::as_slice);
-        let out_vec = py
-            .detach(|| self.inner.finalize_with_barotropic_consume(bw_s, consume))
-            .map_err(error_to_py)?;
+        let out_vec = detach_scoped(py, || {
+            self.inner.finalize_with_barotropic_consume(bw_s, consume)
+        })
+        .map_err(error_to_py)?;
         let psi_arr = if self.is_3d {
             vec_to_vertical_pyarray(
                 py,
@@ -1961,102 +1240,61 @@ impl PyStreamingVerticalVelocityAccumulator {
         k_start: Option<usize>,
         k_stop: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        macro_rules! run_update {
+            ($T:ty, $dt_name:expr) => {{
+                let (in_3d, n_outer, chunk_levels, n_inner, div_buf) =
+                    extract_values_2d_or_3d::<$T>(py, div_chunk, "div_chunk", $dt_name)?;
+                if in_3d != self.is_3d
+                    || n_outer != self.inner.n_outer()
+                    || n_inner != self.inner.n_inner()
+                {
+                    return Err(PyValueError::new_err(
+                        "div_chunk shape does not match StreamingVerticalVelocityAccumulator",
+                    ));
+                }
+                let ug_buf = match u_grad_lnps_chunk.filter(|v| !v.is_none()) {
+                    Some(o) => {
+                        Some(extract_values_2d_or_3d::<$T>(py, o, "u_grad_lnps_chunk", $dt_name)?.4)
+                    }
+                    None => None,
+                };
+                let t_buf = match temperature_chunk.filter(|v| !v.is_none()) {
+                    Some(o) => {
+                        Some(extract_values_2d_or_3d::<$T>(py, o, "temperature_chunk", $dt_name)?.4)
+                    }
+                    None => None,
+                };
+                let q_buf = match specific_humidity_chunk.filter(|v| !v.is_none()) {
+                    Some(o) => Some(
+                        extract_values_2d_or_3d::<$T>(py, o, "specific_humidity_chunk", $dt_name)?
+                            .4,
+                    ),
+                    None => None,
+                };
+                let div_s = div_buf.as_slice();
+                let ug_s = ug_buf.as_ref().map(Buf2Or3D::as_slice);
+                let t_s = t_buf.as_ref().map(Buf2Or3D::as_slice);
+                let q_s = q_buf.as_ref().map(Buf2Or3D::as_slice);
+                let out = detach_scoped(py, || {
+                    self.inner.update_chunk::<$T>(
+                        div_s,
+                        ug_s,
+                        t_s,
+                        q_s,
+                        chunk_levels,
+                        k_start,
+                        k_stop,
+                    )
+                })
+                .map_err(error_to_py)?;
+                let out_nlev = out.len() / (n_outer * n_inner).max(1);
+                vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
+            }};
+        }
         if self.is_f32 {
-            let (in_3d, n_outer, chunk_levels, n_inner, div_buf) =
-                extract_values_2d_or_3d::<f32>(py, div_chunk, "div_chunk", "float32")?;
-            if in_3d != self.is_3d
-                || n_outer != self.inner.n_outer()
-                || n_inner != self.inner.n_inner()
-            {
-                return Err(PyValueError::new_err(
-                    "div_chunk shape does not match StreamingVerticalVelocityAccumulator",
-                ));
-            }
-            let ug_buf = match u_grad_lnps_chunk.filter(|v| !v.is_none()) {
-                Some(o) => {
-                    Some(extract_values_2d_or_3d::<f32>(py, o, "u_grad_lnps_chunk", "float32")?.4)
-                }
-                None => None,
-            };
-            let t_buf = match temperature_chunk.filter(|v| !v.is_none()) {
-                Some(o) => {
-                    Some(extract_values_2d_or_3d::<f32>(py, o, "temperature_chunk", "float32")?.4)
-                }
-                None => None,
-            };
-            let q_buf = match specific_humidity_chunk.filter(|v| !v.is_none()) {
-                Some(o) => Some(
-                    extract_values_2d_or_3d::<f32>(py, o, "specific_humidity_chunk", "float32")?.4,
-                ),
-                None => None,
-            };
-            let div_s = div_buf.as_slice();
-            let ug_s = ug_buf.as_ref().map(Buf2Or3D::as_slice);
-            let t_s = t_buf.as_ref().map(Buf2Or3D::as_slice);
-            let q_s = q_buf.as_ref().map(Buf2Or3D::as_slice);
-            let out = py
-                .detach(|| {
-                    self.inner.update_chunk::<f32>(
-                        div_s,
-                        ug_s,
-                        t_s,
-                        q_s,
-                        chunk_levels,
-                        k_start,
-                        k_stop,
-                    )
-                })
-                .map_err(error_to_py)?;
-            let out_nlev = out.len() / (n_outer * n_inner).max(1);
-            vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
+            run_update!(f32, "float32")
         } else {
-            let (in_3d, n_outer, chunk_levels, n_inner, div_buf) =
-                extract_values_2d_or_3d::<f64>(py, div_chunk, "div_chunk", "float64")?;
-            if in_3d != self.is_3d
-                || n_outer != self.inner.n_outer()
-                || n_inner != self.inner.n_inner()
-            {
-                return Err(PyValueError::new_err(
-                    "div_chunk shape does not match StreamingVerticalVelocityAccumulator",
-                ));
-            }
-            let ug_buf = match u_grad_lnps_chunk.filter(|v| !v.is_none()) {
-                Some(o) => {
-                    Some(extract_values_2d_or_3d::<f64>(py, o, "u_grad_lnps_chunk", "float64")?.4)
-                }
-                None => None,
-            };
-            let t_buf = match temperature_chunk.filter(|v| !v.is_none()) {
-                Some(o) => {
-                    Some(extract_values_2d_or_3d::<f64>(py, o, "temperature_chunk", "float64")?.4)
-                }
-                None => None,
-            };
-            let q_buf = match specific_humidity_chunk.filter(|v| !v.is_none()) {
-                Some(o) => Some(
-                    extract_values_2d_or_3d::<f64>(py, o, "specific_humidity_chunk", "float64")?.4,
-                ),
-                None => None,
-            };
-            let div_s = div_buf.as_slice();
-            let ug_s = ug_buf.as_ref().map(Buf2Or3D::as_slice);
-            let t_s = t_buf.as_ref().map(Buf2Or3D::as_slice);
-            let q_s = q_buf.as_ref().map(Buf2Or3D::as_slice);
-            let out = py
-                .detach(|| {
-                    self.inner.update_chunk::<f64>(
-                        div_s,
-                        ug_s,
-                        t_s,
-                        q_s,
-                        chunk_levels,
-                        k_start,
-                        k_stop,
-                    )
-                })
-                .map_err(error_to_py)?;
-            let out_nlev = out.len() / (n_outer * n_inner).max(1);
-            vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
+            run_update!(f64, "float64")
         }
     }
 
@@ -2199,12 +1437,11 @@ fn mesh_cell_areas_sr<'py>(
         }
     };
 
-    let areas = py
-        .detach(|| {
-            let plan = global_nabla_cache().get_or_build(&ngrid)?;
-            Ok::<Vec<f64>, fullpos_core::FullposError>(plan.cell_areas_unit())
-        })
-        .map_err(error_to_py)?;
+    let areas = detach_scoped(py, || {
+        let plan = global_nabla_cache().get_or_build(&ngrid)?;
+        Ok::<Vec<f64>, fullpos_core::FullposError>(plan.cell_areas_unit())
+    })
+    .map_err(error_to_py)?;
     Ok(PyArray1::from_vec(py, areas))
 }
 

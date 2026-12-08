@@ -17,7 +17,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::error_to_py;
+use crate::{detach_scoped, error_to_py};
 
 enum Borrowed1D<'py, T: Element> {
     ZeroCopy(PyReadonlyArray1<'py, T>),
@@ -367,9 +367,10 @@ fn uv_to_cart_typed<'py, T: Element + ZeroAllocFloat>(
         .unwrap_or_else(|| shape[..shape.len() - 1].iter().product::<usize>().max(1));
     let u_s = u_b.as_slice();
     let v_s = v_b.as_slice();
-    let (vx, vy, vz) = py
-        .detach(|| rs_uv_to_cartesian_3d(u_s, v_s, lats_rad, lons_rad, nfields))
-        .map_err(error_to_py)?;
+    let (vx, vy, vz) = detach_scoped(py, || {
+        rs_uv_to_cartesian_3d(u_s, v_s, lats_rad, lons_rad, nfields)
+    })
+    .map_err(error_to_py)?;
     let vx_py = into_c_pyarray_nd(py, vx, &shape)?;
     let vy_py = into_c_pyarray_nd(py, vy, &shape)?;
     let vz_py = into_c_pyarray_nd(py, vz, &shape)?;
@@ -435,9 +436,10 @@ fn cart_to_uv_typed<'py, T: Element + ZeroAllocFloat>(
     let vx_s = vx_b.as_slice();
     let vy_s = vy_b.as_slice();
     let vz_s = vz_b.as_slice();
-    let (u, v) = py
-        .detach(|| rs_cartesian_3d_to_uv(vx_s, vy_s, vz_s, lats_rad, lons_rad, nfields))
-        .map_err(error_to_py)?;
+    let (u, v) = detach_scoped(py, || {
+        rs_cartesian_3d_to_uv(vx_s, vy_s, vz_s, lats_rad, lons_rad, nfields)
+    })
+    .map_err(error_to_py)?;
     let u_py = into_c_pyarray_nd(py, u, &shape)?;
     let v_py = into_c_pyarray_nd(py, v, &shape)?;
     PyTuple::new(py, [u_py, v_py])
@@ -500,9 +502,10 @@ fn curvilinear_rotation_angles<'py>(
     }
     let lat_s = lat_b.as_row_major_slice();
     let lon_s = lon_b.as_row_major_slice();
-    let (ca, sa) = py
-        .detach(|| rs_curvilinear_rotation_angles(lat_s, lon_s, ny, nx, periodic_x))
-        .map_err(error_to_py)?;
+    let (ca, sa) = detach_scoped(py, || {
+        rs_curvilinear_rotation_angles(lat_s, lon_s, ny, nx, periodic_x)
+    })
+    .map_err(error_to_py)?;
     PyTuple::new(
         py,
         [
@@ -554,27 +557,26 @@ fn csr_vector_apply_typed<'py, T: Element + ZeroAllocFloat>(
         }
         let mask_b = borrow_optional_bool_mask(py, src_mask, 1, n_src)?;
         let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-        let (u_out, v_out) = py
-            .detach(|| {
-                rs_apply_weights_csr_vector(
-                    row_ptr,
-                    col_idx,
-                    weights,
-                    n_src,
-                    src_lats_rad,
-                    src_lons_rad,
-                    tgt_lats_rad,
-                    tgt_lons_rad,
-                    u_s,
-                    v_s,
-                    1,
-                    mask_s,
-                    missing_mode,
-                    src_rot,
-                    tgt_rot,
-                )
-            })
-            .map_err(error_to_py)?;
+        let (u_out, v_out) = detach_scoped(py, || {
+            rs_apply_weights_csr_vector(
+                row_ptr,
+                col_idx,
+                weights,
+                n_src,
+                src_lats_rad,
+                src_lons_rad,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                u_s,
+                v_s,
+                1,
+                mask_s,
+                missing_mode,
+                src_rot,
+                tgt_rot,
+            )
+        })
+        .map_err(error_to_py)?;
         return PyTuple::new(
             py,
             [
@@ -603,27 +605,26 @@ fn csr_vector_apply_typed<'py, T: Element + ZeroAllocFloat>(
         let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
         let u_s = u_b.as_row_major_slice();
         let v_s = v_b.as_row_major_slice();
-        let (u_out, v_out) = py
-            .detach(|| {
-                rs_apply_weights_csr_vector(
-                    row_ptr,
-                    col_idx,
-                    weights,
-                    n_src,
-                    src_lats_rad,
-                    src_lons_rad,
-                    tgt_lats_rad,
-                    tgt_lons_rad,
-                    u_s,
-                    v_s,
-                    nfields,
-                    mask_s,
-                    missing_mode,
-                    src_rot,
-                    tgt_rot,
-                )
-            })
-            .map_err(error_to_py)?;
+        let (u_out, v_out) = detach_scoped(py, || {
+            rs_apply_weights_csr_vector(
+                row_ptr,
+                col_idx,
+                weights,
+                n_src,
+                src_lats_rad,
+                src_lons_rad,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                u_s,
+                v_s,
+                nfields,
+                mask_s,
+                missing_mode,
+                src_rot,
+                tgt_rot,
+            )
+        })
+        .map_err(error_to_py)?;
         return PyTuple::new(
             py,
             [
