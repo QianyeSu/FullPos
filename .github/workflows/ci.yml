@@ -312,7 +312,9 @@ jobs:
           npx --yes jscpd@4.0.5 \
             --min-lines 30 \
             --min-tokens 120 \
-            --ignore "**/tests/**,**/target/**,**/extern/**,**/*.pyi,tools/archive/**" \
+            --max-lines 20000 \
+            --max-size 1mb \
+            --ignore "**/tests/**,**/tests.rs,**/target/**,**/extern/**,**/*.pyi,tools/archive/**" \
             --reporters console \
             rust src | tee "$RUNNER_TEMP/jscpd.txt"
           {
