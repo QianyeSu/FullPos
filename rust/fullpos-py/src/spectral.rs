@@ -1,9 +1,8 @@
 //! PyO3 bindings for the 5 spectral `_ectrans` functions plus `gaussian_latitudes_ecmwf`.
 //!
-//! Owned by the Phase 2 `spectral` worker. Signatures, shapes, validation, and semantics
-//! match `legacy/src/_ectrans.c` and `src/fullpos/spectral.py` 1:1 while supporting both
-//! `float32` and `float64` zero-copy input borrowing, direct output streaming, and GIL
-//! release via `py.detach(...)`.
+//! Signatures, shapes, validation, and semantics match the legacy C extension
+//! and `src/fullpos/spectral.py` 1:1 while supporting both `float32` and `float64`
+//! zero-copy input borrowing, direct output streaming, and GIL release via `py.detach(...)`.
 
 use fullpos_core::{
     nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec, HealpixGridSpec,
@@ -21,15 +20,19 @@ use fullpos_spectral::{
     LamFilterKind, LamSpectralGeometry, MapFactor, SpectralPlan, StretchedFilterMatrix,
     DEFAULT_HEALPIX_FIT_ITERATIONS,
 };
-use numpy::ndarray::Array2;
 use numpy::{
-    dtype, Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
-    PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
+    Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDyn, PyArrayMethods,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::ffi::{
+    borrow_1d, borrow_1d_or_2d, borrow_2d_or_3d, borrow_nonneg_usize_1d, into_pyarray_1d_or_2d,
+    is_f32_ndarray, parse_nonneg_usize as parse_nonneg, parse_opt_nonneg_usize as parse_opt_nonneg,
+    Buf1D, Buf1Or2D, Buf2Or3D,
+};
 use crate::{detach_scoped, error_to_py};
 
 /// Validate and convert a signed Python truncation argument to `usize`.
@@ -46,40 +49,12 @@ fn parse_trunc(trunc: i64) -> PyResult<usize> {
     })
 }
 
-/// Return `true` when `obj` is a NumPy array whose element dtype is `float32`.
-fn is_f32_ndarray<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> bool {
-    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
-        return arr.dtype().is_equiv_to(&dtype::<f32>(py));
-    }
-    false
-}
-
-/// Borrow a C-contiguous slice from a `PyArrayDyn<T>`.
-///
-/// Explicitly checks `arr.is_c_contiguous()` because `rust-numpy`'s `as_slice()`
-/// succeeds for Fortran-contiguous 2D arrays as well, which would otherwise silently
-/// read a transposed memory layout.
-fn borrow_c_slice<'a, T: Element>(
-    arr: &Bound<'_, PyArrayDyn<T>>,
-    ro: &'a PyReadonlyArrayDyn<'_, T>,
-    name: &str,
-) -> PyResult<&'a [T]> {
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be C-contiguous"
-        )));
-    }
-    ro.as_slice()
-        .map_err(|e| PyValueError::new_err(format!("{name} must be C-contiguous: {e}")))
-}
-
 /// Extract a 1D positive integer `pl` / `nloen` array as a validated [`GaussianGridSpec`].
-fn extract_grid_spec<'py>(
-    py: Python<'py>,
-    pl_obj: &Bound<'py, PyAny>,
+fn extract_grid_spec(
+    py: Python<'_>,
+    pl_obj: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<GaussianGridSpec> {
-    // Fast zero-copy paths for contiguous 1D int32 / int64 NumPy arrays.
     if let Ok(arr32) = pl_obj.cast::<PyArray1<i32>>() {
         if arr32.is_c_contiguous() {
             let ro = arr32.readonly();
@@ -89,103 +64,23 @@ fn extract_grid_spec<'py>(
             return GaussianGridSpec::from_nloen_i32(slice).map_err(error_to_py);
         }
     }
-    if let Ok(arr64) = pl_obj.cast::<PyArray1<i64>>() {
-        if arr64.is_c_contiguous() {
-            let ro = arr64.readonly();
-            let slice = ro
-                .as_slice()
-                .map_err(|e| PyValueError::new_err(format!("{name} must be contiguous: {e}")))?;
-            let mut nloen = Vec::with_capacity(slice.len());
-            for (j, &v) in slice.iter().enumerate() {
-                if v <= 0 {
-                    return Err(error_to_py(FullposError::InvalidGrid(format!(
-                        "{name}[{j}] must be positive, got {v}"
-                    ))));
-                }
-                nloen.push(v as usize);
-            }
-            return GaussianGridSpec::from_nloen(nloen).map_err(error_to_py);
-        }
-    }
-
-    // Fallback via numpy.ascontiguousarray(pl_obj, dtype=np.int64) matching PyArray_FROM_OTF.
-    let np = py.import("numpy")?;
-    let int64_dtype = np.getattr("int64")?;
-    let coerced = np.call_method1("ascontiguousarray", (pl_obj, int64_dtype))?;
-    let arr = coerced.cast::<PyArrayDyn<i64>>().map_err(|_| {
-        PyValueError::new_err(format!("{name} must be convertible to a 1D integer array"))
-    })?;
-    if arr.ndim() != 1 {
-        return Err(PyValueError::new_err(format!("{name} must be a 1D array")));
-    }
-    let ro = arr.readonly();
-    let slice = borrow_c_slice(arr, &ro, name)?;
-    let mut nloen = Vec::with_capacity(slice.len());
-    for (j, &v) in slice.iter().enumerate() {
-        if v <= 0 {
-            return Err(error_to_py(FullposError::InvalidGrid(format!(
-                "{name}[{j}] must be positive, got {v}"
-            ))));
-        }
-        nloen.push(v as usize);
-    }
+    let nloen = borrow_nonneg_usize_1d(py, pl_obj, name, false)?;
     GaussianGridSpec::from_nloen(nloen).map_err(error_to_py)
 }
 
 /// Borrow (zero-copy when already C-contiguous with matching dtype) or coerce a 1D/2D array of `T`.
 ///
-/// Returns `(contiguous_array, ndim, nfld, row_len)`.
+/// Returns `(buffer, ndim, nfld, row_len)`.
 fn extract_1d_or_2d<'py, T: Element + FullposFloat>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
     err_msg: &str,
-) -> PyResult<(Bound<'py, PyArrayDyn<T>>, usize, usize, usize)> {
-    // Reject invalid-rank NumPy arrays early before allocating a contiguous copy.
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        let ndim = untyped.ndim();
-        if ndim != 1 && ndim != 2 {
-            return Err(PyValueError::new_err(err_msg.to_string()));
-        }
-    }
-
-    let arr: Bound<'py, PyArrayDyn<T>> = if let Ok(existing) = obj.cast::<PyArrayDyn<T>>() {
-        if existing.is_c_contiguous() {
-            existing.clone()
-        } else {
-            let np = py.import("numpy")?;
-            let dt = np.getattr(dtype_name)?;
-            let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-            coerced
-                .cast::<PyArrayDyn<T>>()
-                .map_err(|_| PyValueError::new_err(err_msg.to_string()))?
-                .clone()
-        }
-    } else {
-        let np = py.import("numpy")?;
-        let dt = np.getattr(dtype_name)?;
-        let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-        coerced
-            .cast::<PyArrayDyn<T>>()
-            .map_err(|_| PyValueError::new_err(err_msg.to_string()))?
-            .clone()
-    };
-
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{err_msg} (array must be C-contiguous)"
-        )));
-    }
-
-    let (ndim, nfld, cols) = {
-        let shape = arr.shape();
-        match shape.len() {
-            1 => (1, 1, shape[0]),
-            2 => (2, shape[0], shape[1]),
-            _ => return Err(PyValueError::new_err(err_msg.to_string())),
-        }
-    };
-    Ok((arr, ndim, nfld, cols))
+) -> PyResult<(Buf1Or2D<'py, T>, usize, usize, usize)> {
+    let (is_2d, d0, d1, buf) = borrow_1d_or_2d::<T>(py, obj, "array", dtype_name)
+        .map_err(|_| PyValueError::new_err(err_msg.to_string()))?;
+    let (ndim, nfld, cols) = if is_2d { (2, d0, d1) } else { (1, 1, d0) };
+    Ok((buf, ndim, nfld, cols))
 }
 
 /// Allocate a 1D or 2D C-contiguous output NumPy array and run `f(&mut [T])` with the GIL released.
@@ -251,8 +146,7 @@ fn fit_typed<'py, T: Element + FullposFloat>(
     let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
 
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
         plan.fit_into(in_slice, nfld, out_slice)
@@ -299,8 +193,7 @@ fn synthesis_typed<'py, T: Element + FullposFloat>(
         )));
     }
     let npoints = plan.geometry.grid.npoints;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
 
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
         plan.synthesis_into(in_slice, nfld, out_slice)
@@ -353,8 +246,7 @@ fn regrid_typed<'py, T: Element + FullposFloat>(
     })
     .map_err(error_to_py)?;
     let dst_npoints = dst_plan.geometry.grid.npoints;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
 
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, dst_npoints, |out_slice| {
         src_plan.regrid_into(&dst_plan, in_slice, nfld, out_slice)
@@ -422,10 +314,8 @@ fn vordiv_synthesis_typed<'py, T: Element + FullposFloat>(
     }
     let npoints = plan.geometry.grid.npoints;
 
-    let vor_ro = vor_arr.readonly();
-    let div_ro = div_arr.readonly();
-    let vor_slice = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
-    let div_slice = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
+    let vor_slice = vor_arr.as_slice();
+    let div_slice = div_arr.as_slice();
 
     // Matches legacy _ectrans.c: ALWAYS returns 2D array of shape (2 * nvordiv, npoints).
     let out = PyArray2::<T>::zeros(py, [2 * nvordiv, npoints], false);
@@ -516,12 +406,9 @@ fn vector_scalar_diagnostics_typed<'py, T: Element + FullposFloat>(
         .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
 
-    let u_ro = u_arr.readonly();
-    let v_ro = v_arr.readonly();
-    let sc_ro = sc_arr.readonly();
-    let u_slice = borrow_c_slice(&u_arr, &u_ro, "u")?;
-    let v_slice = borrow_c_slice(&v_arr, &v_ro, "v")?;
-    let sc_slice = borrow_c_slice(&sc_arr, &sc_ro, "scalars")?;
+    let u_slice = u_arr.as_slice();
+    let v_slice = v_arr.as_slice();
+    let sc_slice = sc_arr.as_slice();
 
     // Matches legacy _ectrans.c: ALWAYS returns 4-tuple of 2D arrays.
     let vort_out = PyArray2::<T>::zeros(py, [nvordiv, npoints], false);
@@ -602,66 +489,13 @@ fn gaussian_latitudes_ecmwf<'py>(
     Ok(lats.into_pyarray(py))
 }
 
-/// Validate a signed integer argument into `usize` (rejecting negatives as `ValueError`).
-fn parse_nonneg(val: i64, name: &str) -> PyResult<usize> {
-    if val < 0 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be non-negative, got {val}"
-        )));
-    }
-    usize::try_from(val).map_err(|_| PyValueError::new_err(format!("{name} {val} overflows usize")))
-}
-
-/// Transfer ownership of a flat row-major `Vec<T>` into a 1D `(cols,)` or 2D `(nfld, cols)`
-/// C-contiguous NumPy array with zero copy and zero redundant pre-zero-fill.
-fn into_pyarray_1d_or_2d<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    ndim: usize,
-    nfld: usize,
-    cols: usize,
-) -> PyResult<Bound<'py, PyAny>> {
-    if ndim == 1 {
-        Ok(data.into_pyarray(py).into_any())
-    } else {
-        let arr = Array2::from_shape_vec((nfld, cols), data).map_err(|e| {
-            PyValueError::new_err(format!(
-                "failed to shape ({nfld}, {cols}) output array: {e}"
-            ))
-        })?;
-        Ok(arr.into_pyarray(py).into_any())
-    }
-}
-
-/// Validate an optional signed integer cutoff/truncation argument into `Option<usize>`.
-fn parse_opt_nonneg(val: Option<i64>, name: &str) -> PyResult<Option<usize>> {
-    match val {
-        None => Ok(None),
-        Some(v) if v < 0 => Err(PyValueError::new_err(format!(
-            "{name} must be non-negative"
-        ))),
-        Some(v) => usize::try_from(v)
-            .map(Some)
-            .map_err(|_| PyValueError::new_err(format!("{name} {v} overflows usize"))),
-    }
-}
-
 /// Extract a 1D C-contiguous `f64` array for `profile` or `packed_matrix`.
 fn extract_1d_f64<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
-) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-    let (arr, ndim, _nfld, _cols) = extract_1d_or_2d::<f64>(
-        py,
-        obj,
-        "float64",
-        &format!("{name} must be a 1D float64 array"),
-    )?;
-    if ndim != 1 {
-        return Err(PyValueError::new_err(format!("{name} must be a 1D array")));
-    }
-    Ok(arr)
+) -> PyResult<Buf1D<'py, f64>> {
+    borrow_1d::<f64>(py, obj, name, "float64")
 }
 
 /// Parse Python filter-specification arguments into a validated [`FilterKind`].
@@ -678,8 +512,7 @@ fn parse_filter_kind<'py>(
 ) -> PyResult<FilterKind> {
     if let Some(p_obj) = profile {
         let p_arr = extract_1d_f64(py, p_obj, "profile")?;
-        let p_ro = p_arr.readonly();
-        let p_slice = borrow_c_slice(&p_arr, &p_ro, "profile")?;
+        let p_slice = p_arr.as_slice();
         return Ok(FilterKind::Custom(p_slice.to_vec()));
     }
     let norm = filter_kind.trim().to_ascii_lowercase().replace('-', "_");
@@ -757,16 +590,14 @@ fn spectral_filter_fused_typed<'py, T: Element + FullposFloat>(
     let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
 
     match weights_opt {
         None => run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
             plan.filter_diagonal_into(in_slice, nfld, None, out_slice)
         }),
         Some((w_arr, n_profiles)) => {
-            let w_ro = w_arr.readonly();
-            let w_slice = borrow_c_slice(&w_arr, &w_ro, "weights")?;
+            let w_slice = w_arr.as_slice();
             run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
                 plan.filter_diagonal_into(in_slice, nfld, Some((w_slice, n_profiles)), out_slice)
             })
@@ -885,11 +716,9 @@ fn apply_stretched_filter_spectral_typed<'py, T: Element + FullposFloat>(
         )));
     }
     let packed_arr = extract_1d_f64(py, packed_matrix, "packed_matrix")?;
-    let packed_ro = packed_arr.readonly();
-    let packed_slice = borrow_c_slice(&packed_arr, &packed_ro, "packed_matrix")?;
+    let packed_slice = packed_arr.as_slice();
 
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
 
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
         let mat = StretchedFilterMatrix::from_packed_blocks(nsmax, packed_slice)?;
@@ -947,14 +776,12 @@ fn apply_stretched_filter_grid_typed<'py, T: Element + FullposFloat>(
         )));
     }
     let packed_arr = extract_1d_f64(py, packed_matrix, "packed_matrix")?;
-    let packed_ro = packed_arr.readonly();
-    let packed_slice = borrow_c_slice(&packed_arr, &packed_ro, "packed_matrix")?;
+    let packed_slice = packed_arr.as_slice();
 
     let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, nsmax))
         .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
 
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
         let mat = StretchedFilterMatrix::from_packed_blocks(nsmax, packed_slice)?;
@@ -1018,8 +845,7 @@ fn stretched_filter_fused_typed<'py, T: Element + FullposFloat>(
     })
     .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
 
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
         plan.filter_stretched_into(in_slice, nfld, &mat, out_slice)
@@ -1136,8 +962,7 @@ fn resolve_map_factor<'py>(
             "float64",
             "gm must be a 1D (nlat or npoints) or 2D (nlat, nlon) float64 array",
         )?;
-        let ro = gm_arr.readonly();
-        let slice = borrow_c_slice(&gm_arr, &ro, "gm")?;
+        let slice = gm_arr.as_slice();
         let nlat = plan.geometry.grid.nlat;
         let npoints = plan.geometry.grid.npoints;
         return match MapFactor::from_slice(slice, nlat, npoints).map_err(error_to_py)? {
@@ -1211,10 +1036,8 @@ fn uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
     let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
     let nspec2 = plan.geometry.nspec2;
 
-    let u_ro = u_arr.readonly();
-    let v_ro = v_arr.readonly();
-    let u_slice = borrow_c_slice(&u_arr, &u_ro, "u")?;
-    let v_slice = borrow_c_slice(&v_arr, &v_ro, "v")?;
+    let u_slice = u_arr.as_slice();
+    let v_slice = v_arr.as_slice();
 
     let vor_out = alloc_c_output_dyn::<T>(py, u_ndim, nfld, nspec2)?;
     let div_out = alloc_c_output_dyn::<T>(py, u_ndim, nfld, nspec2)?;
@@ -1293,10 +1116,8 @@ fn fpuv2kp_spectral_typed<'py, T: Element + FullposFloat>(
             "vorticity/divergence have {vor_cols} values per field, truncation T{trunc} expects {nspec2}"
         )));
     }
-    let vor_ro = vor_arr.readonly();
-    let div_ro = div_arr.readonly();
-    let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
-    let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
+    let vor_s = vor_arr.as_slice();
+    let div_s = div_arr.as_slice();
 
     let (psi_vec, chi_vec) = detach_scoped(py, || rs_fpuv2kp_spectral(vor_s, div_s, nfld, trunc))
         .map_err(error_to_py)?;
@@ -1363,10 +1184,8 @@ fn helmholtz_dict_typed<'py, T: Element + FullposFloat>(
     let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
     let npoints = plan.geometry.grid.npoints;
 
-    let u_ro = u_arr.readonly();
-    let v_ro = v_arr.readonly();
-    let u_slice = borrow_c_slice(&u_arr, &u_ro, "u")?;
-    let v_slice = borrow_c_slice(&v_arr, &v_ro, "v")?;
+    let u_slice = u_arr.as_slice();
+    let v_slice = v_arr.as_slice();
 
     let psi_arr = if want_psi_chi {
         Some(alloc_c_output_dyn::<T>(py, u_ndim, nfld, npoints)?)
@@ -1696,14 +1515,12 @@ fn spectral_norms_typed<'py, T: Element + FullposFloat>(
         None => None,
         Some(m_obj) => {
             let m_arr = extract_1d_f64(py, m_obj, "metric")?;
-            let m_ro = m_arr.readonly();
-            let m_s = borrow_c_slice(&m_arr, &m_ro, "metric")?;
+            let m_s = m_arr.as_slice();
             Some(m_s.to_vec())
         }
     };
 
-    let ro = arr.readonly();
-    let slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let slice = arr.as_slice();
     let res = detach_scoped(py, || {
         rs_spectral_norms(slice, nfld, trunc, metric_vec.as_deref(), zero_below_eps)
     })
@@ -1805,8 +1622,7 @@ fn apply_cesaro_spectral_typed<'py, T: Element + FullposFloat>(
             "coefficients has {cols} values per field, truncation T{trunc} expects {nspec2}"
         )));
     }
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
     let out_vec = detach_scoped(py, || {
         rs_apply_cesaro_spectral(in_slice, nfld, trunc, k, tmin)
     })
@@ -1856,8 +1672,7 @@ fn apply_bandpass_spectral_typed<'py, T: Element + FullposFloat>(
             "coefficients has {cols} values per field, truncation T{trunc} expects {nspec2}"
         )));
     }
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
     let out_vec = detach_scoped(py, || {
         rs_apply_bandpass_spectral(in_slice, nfld, trunc, min_m, max_m, min_n, max_n)
     })
@@ -1935,8 +1750,7 @@ fn bandpass_filter_fused_typed<'py, T: Element + FullposFloat>(
     let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
     let out_vec = detach_scoped(py, || {
         plan.filter_bandpass(in_slice, nfld, min_m, max_m, min_n, max_n)
     })
@@ -2034,10 +1848,8 @@ fn kinetic_energy_spectrum_spectral_typed<'py, T: Element + FullposFloat>(
             "vorticity/divergence have {vor_cols} values per field, truncation T{trunc} expects {nspec2}"
         )));
     }
-    let vor_ro = vor_arr.readonly();
-    let div_ro = div_arr.readonly();
-    let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
-    let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
+    let vor_s = vor_arr.as_slice();
+    let div_s = div_arr.as_slice();
     let (total, rotational, divergent) = detach_scoped(py, || {
         rs_kinetic_energy_spectrum_spectral(vor_s, div_s, nfld, trunc)
     })
@@ -2098,10 +1910,8 @@ fn kinetic_energy_spectrum_grid_typed<'py, T: Element + FullposFloat>(
     let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
-    let u_ro = u_arr.readonly();
-    let v_ro = v_arr.readonly();
-    let u_slice = borrow_c_slice(&u_arr, &u_ro, "u")?;
-    let v_slice = borrow_c_slice(&v_arr, &v_ro, "v")?;
+    let u_slice = u_arr.as_slice();
+    let v_slice = v_arr.as_slice();
     let (total, rotational, divergent) = detach_scoped(py, || {
         plan.kinetic_energy_spectrum_grid(u_slice, v_slice, nfld, map_factor.as_map_factor())
     })
@@ -2135,7 +1945,7 @@ fn kinetic_energy_spectrum_grid<'py>(
 // Phase 6: Biperiodic 2D LAM (etrans) & HEALPix Spherical Harmonic Bindings
 // ---------------------------------------------------------------------------
 
-type LamGridExtract<'py, T> = (Bound<'py, PyArrayDyn<T>>, usize, usize, usize, usize);
+type LamGridExtract<'py, T> = (Buf2Or3D<'py, T>, usize, usize, usize, usize);
 type PyQuad<'py> = (
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -2151,48 +1961,14 @@ fn extract_2d_or_3d_lam<'py, T: Element + FullposFloat>(
     dtype_name: &str,
     err_msg: &str,
 ) -> PyResult<LamGridExtract<'py, T>> {
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        let ndim = untyped.ndim();
-        if ndim != 2 && ndim != 3 {
-            return Err(PyValueError::new_err(err_msg.to_string()));
-        }
-    }
-    let arr: Bound<'py, PyArrayDyn<T>> = if let Ok(existing) = obj.cast::<PyArrayDyn<T>>() {
-        if existing.is_c_contiguous() {
-            existing.clone()
-        } else {
-            let np = py.import("numpy")?;
-            let dt = np.getattr(dtype_name)?;
-            let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-            coerced
-                .cast::<PyArrayDyn<T>>()
-                .map_err(|_| PyValueError::new_err(err_msg.to_string()))?
-                .clone()
-        }
+    let (is_3d, d0, d1, d2, buf) = borrow_2d_or_3d::<T>(py, obj, "array", dtype_name)
+        .map_err(|_| PyValueError::new_err(err_msg.to_string()))?;
+    let (ndim, nfld, ny, nx) = if is_3d {
+        (3, d0, d1, d2)
     } else {
-        let np = py.import("numpy")?;
-        let dt = np.getattr(dtype_name)?;
-        let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-        coerced
-            .cast::<PyArrayDyn<T>>()
-            .map_err(|_| PyValueError::new_err(err_msg.to_string()))?
-            .clone()
+        (2, 1, d0, d1)
     };
-
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{err_msg} (array must be C-contiguous)"
-        )));
-    }
-    let (ndim, nfld, ny, nx) = {
-        let shape = arr.shape();
-        match shape.len() {
-            2 => (2, 1, shape[0], shape[1]),
-            3 => (3, shape[0], shape[1], shape[2]),
-            _ => return Err(PyValueError::new_err(err_msg.to_string())),
-        }
-    };
-    Ok((arr, ndim, nfld, ny, nx))
+    Ok((buf, ndim, nfld, ny, nx))
 }
 
 fn run_into_2d_or_3d_lam<'py, T, F>(
@@ -2230,27 +2006,18 @@ where
     }
 }
 
-fn parse_lam_filter_kind<'py>(
-    py: Python<'py>,
+fn parse_lam_filter_kind(
+    py: Python<'_>,
     kind: &str,
     cutoff: f64,
     exponent: f64,
     order: f64,
     strength: f64,
-    weights: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<LamFilterKind> {
     if let Some(w_obj) = weights.filter(|o| !o.is_none()) {
-        let np = py.import("numpy")?;
-        let f64_dt = np.getattr("float64")?;
-        let coerced = np.call_method1("ascontiguousarray", (w_obj, f64_dt))?;
-        let arr = coerced
-            .cast::<PyArray1<f64>>()
-            .map_err(|_| PyValueError::new_err("weights must be a 1D float64 array"))?;
-        let ro = arr.readonly();
-        let slice = ro
-            .as_slice()
-            .map_err(|e| PyValueError::new_err(format!("weights must be contiguous: {e}")))?;
-        return Ok(LamFilterKind::Custom(slice.to_vec()));
+        let buf = borrow_1d::<f64>(py, w_obj, "weights", "float64")?;
+        return Ok(LamFilterKind::Custom(buf.as_slice().to_vec()));
     }
     match kind.trim().to_ascii_lowercase().as_str() {
         "elliptic" | "truncation" | "elliptic_truncation" => Ok(LamFilterKind::EllipticTruncation),
@@ -2266,9 +2033,9 @@ fn parse_lam_filter_kind<'py>(
     }
 }
 
-fn extract_optional_mean_vec<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
+fn extract_optional_mean_vec(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
     nfields: usize,
     name: &str,
 ) -> PyResult<Option<Vec<f64>>> {
@@ -2278,16 +2045,8 @@ fn extract_optional_mean_vec<'py>(
     if let Ok(scalar) = val.extract::<f64>() {
         return Ok(Some(vec![scalar; nfields]));
     }
-    let np = py.import("numpy")?;
-    let f64_dt = np.getattr("float64")?;
-    let coerced = np.call_method1("ascontiguousarray", (val, f64_dt))?;
-    let arr = coerced.cast::<PyArray1<f64>>().map_err(|_| {
-        PyValueError::new_err(format!("{name} must be a scalar or 1D float64 array"))
-    })?;
-    let ro = arr.readonly();
-    let slice = ro
-        .as_slice()
-        .map_err(|e| PyValueError::new_err(format!("{name} must be contiguous: {e}")))?;
+    let buf = borrow_1d::<f64>(py, val, name, "float64")?;
+    let slice = buf.as_slice();
     if slice.len() != nfields {
         return Err(PyValueError::new_err(format!(
             "{name} length ({}) must match nfields ({nfields})",
@@ -2351,8 +2110,7 @@ fn lam_fit_typed<'py, T: Element + FullposFloat>(
     })
     .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
     let out_ndim = if ndim == 2 { 1 } else { 2 };
     run_into_1d_or_2d::<T, _>(py, out_ndim, nfld, nspec2, |out_slice| {
         plan.fit_into(in_slice, nfld, out_slice)
@@ -2405,8 +2163,7 @@ fn lam_synthesis_typed<'py, T: Element + FullposFloat>(
             plan.geometry.nspec2
         )));
     }
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
     let out_ndim = if ndim == 1 { 2 } else { 3 };
     run_into_2d_or_3d_lam::<T, _>(py, out_ndim, nfld, ny, nx, |out_slice| {
         plan.synthesis_into(in_slice, nfld, out_slice)
@@ -2453,8 +2210,7 @@ fn lam_derivatives_typed<'py, T: Element + FullposFloat>(
         global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
     })
     .map_err(error_to_py)?;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
 
     if ndim == 2 {
         let out_dx = PyArray2::<T>::zeros(py, [ny, nx], false);
@@ -2541,8 +2297,7 @@ fn lam_derivatives_spectral_typed<'py, T: Element + FullposFloat>(
             "coefficients length ({cols}) does not match LAM nspec2 ({nspec2})"
         )));
     }
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
     if ndim == 1 {
         let out_dx = PyArray1::<T>::zeros(py, [nspec2], false);
         let out_dy = PyArray1::<T>::zeros(py, [nspec2], false);
@@ -2663,10 +2418,8 @@ fn lam_uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
             "u_spec/v_spec length ({u_cols}) does not match LAM nspec2 ({nspec2})"
         )));
     }
-    let u_ro = u_arr.readonly();
-    let v_ro = v_arr.readonly();
-    let u_s = borrow_c_slice(&u_arr, &u_ro, "u_spec")?;
-    let v_s = borrow_c_slice(&v_arr, &v_ro, "v_spec")?;
+    let u_s = u_arr.as_slice();
+    let v_s = v_arr.as_slice();
     let mut mean_u = vec![0.0_f64; nfld];
     let mut mean_v = vec![0.0_f64; nfld];
 
@@ -2801,10 +2554,8 @@ fn lam_vordiv_to_uv_typed<'py, T: Element + FullposFloat>(
             "vor_spec/div_spec length ({vor_cols}) does not match LAM nspec2 ({nspec2})"
         )));
     }
-    let vor_ro = vor_arr.readonly();
-    let div_ro = div_arr.readonly();
-    let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vor_spec")?;
-    let div_s = borrow_c_slice(&div_arr, &div_ro, "div_spec")?;
+    let vor_s = vor_arr.as_slice();
+    let div_s = div_arr.as_slice();
     let mu_s = mu_vec.as_deref();
     let mv_s = mv_vec.as_deref();
 
@@ -2896,8 +2647,7 @@ fn lam_spectral_filter_typed<'py, T: Element + FullposFloat>(
         global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
     })
     .map_err(error_to_py)?;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
     run_into_2d_or_3d_lam::<T, _>(py, ndim, nfld, ny, nx, |out_slice| {
         plan.filter_grid_into(in_slice, nfld, filter_kind, out_slice)
     })
@@ -2958,8 +2708,7 @@ fn lam_spectral_filter_coeffs_typed<'py, T: Element + FullposFloat>(
             "coefficients length ({cols}) does not match LAM nspec2 ({nspec2})"
         )));
     }
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
         plan.filter_spectral_into(in_slice, nfld, filter_kind, out_slice)
     })
@@ -3040,8 +2789,7 @@ fn lam_spectral_norms_typed<'py, T: Element + FullposFloat>(
             geom.nspec2
         )));
     }
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
     let res =
         detach_scoped(py, || rs_lam_spectral_norms(in_slice, nfld, &geom)).map_err(error_to_py)?;
     let dict = PyDict::new(py);
@@ -3103,8 +2851,7 @@ fn healpix_synthesis_typed<'py, T: Element + FullposFloat>(
         global_healpix_spectral_cache().get_or_build(spec, trunc)
     })
     .map_err(error_to_py)?;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
+    let in_slice = arr.as_slice();
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, spec.npoints, |out_slice| {
         plan.synthesis_into(in_slice, nfld, out_slice)
     })
@@ -3170,10 +2917,8 @@ fn healpix_vordiv_synthesis_typed<'py, T: Element + FullposFloat>(
         global_healpix_spectral_cache().get_or_build(spec, trunc)
     })
     .map_err(error_to_py)?;
-    let vor_ro = vor_arr.readonly();
-    let div_ro = div_arr.readonly();
-    let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
-    let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
+    let vor_s = vor_arr.as_slice();
+    let div_s = div_arr.as_slice();
 
     let out = PyArray2::<T>::zeros(py, [2 * nvordiv, spec.npoints], false);
     {
@@ -3236,8 +2981,7 @@ fn healpix_fit_typed<'py, T: Element + FullposFloat>(
     })
     .map_err(error_to_py)?;
     let nspec2 = plan.nspec2;
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
         plan.fit_into(in_slice, nfld, niter, out_slice)
     })

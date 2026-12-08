@@ -10,149 +10,37 @@ use fullpos_horizontal::{
     apply_csr_batch, global_cubed_sphere_conservative_cache, ConservativeGrid, CubedSphereLayout,
     CubedSphereOrConservative, CubedSphereSpec, MissingValueMode,
 };
-use numpy::ndarray::{Array1, Array3, ArrayD, IxDyn, ShapeBuilder};
-use numpy::{
-    Element, IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods,
-};
+use numpy::ndarray::Array1;
+use numpy::{Element, IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::ffi::{
+    borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, borrow_nonneg_usize_1d,
+    into_c_pyarray3, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, BufND,
+};
 use crate::horizontal::parse_missing_value_mode;
 use crate::{detach_scoped, error_to_py};
 
-struct Borrowed1D<'py, T: Element> {
-    arr: Option<PyReadonlyArray1<'py, T>>,
-    owned: Vec<T>,
-}
+type BorrowedNdC<'py, T> = BufND<'py, T>;
 
-impl<'py, T: Element + Copy> Borrowed1D<'py, T> {
-    fn as_slice(&self) -> &[T] {
-        if let Some(arr) = &self.arr {
-            arr.as_slice()
-                .expect("ZeroCopy 1D borrow verified C-contiguous")
-        } else {
-            self.owned.as_slice()
-        }
-    }
-}
-
+#[inline]
 fn borrow_1d<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
-) -> PyResult<Borrowed1D<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, T>>() {
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Borrowed1D {
-                arr: Some(arr),
-                owned: Vec::new(),
-            });
-        }
-        return Ok(Borrowed1D {
-            arr: None,
-            owned: arr.as_array().iter().copied().collect(),
-        });
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let ndim: usize = coerced.getattr("ndim")?.extract()?;
-    if ndim != 1 {
-        return Err(PyValueError::new_err(format!(
-            "expected 1D array, got {ndim}D"
-        )));
-    }
-    let arr = coerced.extract::<PyReadonlyArray1<'py, T>>()?;
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(Borrowed1D {
-            arr: Some(arr),
-            owned: Vec::new(),
-        })
-    } else {
-        Ok(Borrowed1D {
-            arr: None,
-            owned: arr.as_array().iter().copied().collect(),
-        })
-    }
+) -> PyResult<crate::ffi::Buf1D<'py, T>> {
+    ffi_borrow_1d(py, obj, "array", dtype_name)
 }
 
-enum BorrowedNdC<'py, T: Element> {
-    ZeroCopy {
-        arr: PyReadonlyArrayDyn<'py, T>,
-        shape: Vec<usize>,
-    },
-    Owned {
-        data: Vec<T>,
-        shape: Vec<usize>,
-    },
-}
-
-impl<'py, T: Element + Copy> BorrowedNdC<'py, T> {
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => shape.as_slice(),
-        }
-    }
-
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy { arr, .. } => arr
-                .as_slice()
-                .expect("ZeroCopy ND borrow verified C-contiguous"),
-            Self::Owned { data, .. } => data.as_slice(),
-        }
-    }
-}
-
+#[inline]
 fn borrow_nd_c<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
-) -> PyResult<BorrowedNdC<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, T>>() {
-        let shape = arr.shape().to_vec();
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-        }
-        return Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        });
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let arr = coerced.extract::<PyReadonlyArrayDyn<'py, T>>()?;
-    let shape = arr.shape().to_vec();
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(BorrowedNdC::ZeroCopy { arr, shape })
-    } else {
-        Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        })
-    }
-}
-
-fn into_c_pyarray3<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    d0: usize,
-    d1: usize,
-    d2: usize,
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = Array3::from_shape_vec((d0, d1, d2).set_f(false), data)
-        .map_err(|e| PyValueError::new_err(format!("shape ({d0}, {d1}, {d2}) error: {e}")))?;
-    Ok(arr.into_pyarray(py).into_any())
-}
-
-fn into_c_pyarray_nd<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
-        .map_err(|e| PyValueError::new_err(format!("output shape error: {e}")))?;
-    Ok(arr.into_pyarray(py).into_any())
+) -> PyResult<BufND<'py, T>> {
+    ffi_borrow_nd_c(py, obj, "values", dtype_name)
 }
 
 fn gauss_weights_cache() -> &'static Mutex<HashMap<usize, Vec<f64>>> {
@@ -234,16 +122,7 @@ fn parse_cs_or_conservative_grid(
             let lats_rad = borrow_1d::<f64>(py, &lats_obj, "float64")?
                 .as_slice()
                 .to_vec();
-            let nloen_i64 = borrow_1d::<i64>(py, &nloen_obj, "int64")?;
-            let mut nloen = Vec::with_capacity(nloen_i64.as_slice().len());
-            for (j, &val) in nloen_i64.as_slice().iter().enumerate() {
-                if val <= 0 {
-                    return Err(PyValueError::new_err(format!(
-                        "nloen[{j}] must be positive, got {val}"
-                    )));
-                }
-                nloen.push(val as usize);
-            }
+            let nloen = borrow_nonneg_usize_1d(py, &nloen_obj, "nloen", false)?;
             let lon0_rad: f64 = match spec.get_item("lon0_rad")?.filter(|v| !v.is_none()) {
                 Some(v) => v.extract()?,
                 None => 0.0,
@@ -495,7 +374,7 @@ fn apply_cubed_sphere_conservative_batch<'py>(
     let src = parse_cs_or_conservative_grid(py, source_spec)?;
     let tgt = parse_cs_or_conservative_grid(py, target_spec)?;
     let mode = parse_missing_value_mode(missing_mode)?;
-    if values.extract::<PyReadonlyArrayDyn<'_, f32>>().is_ok() {
+    if is_f32_ndarray(py, values) {
         apply_cs_cons_typed::<f32>(py, values, &src, &tgt, src_mask, mode, "float32")
     } else {
         apply_cs_cons_typed::<f64>(py, values, &src, &tgt, src_mask, mode, "float64")

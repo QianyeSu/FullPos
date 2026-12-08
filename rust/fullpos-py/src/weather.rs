@@ -25,146 +25,40 @@ use fullpos_vertical::weather::{
     FreezingCrossingMode, SubfreezingMode,
 };
 use fullpos_vertical::ThermodynamicConstants;
-use numpy::ndarray::{ArrayD, IxDyn};
-use numpy::{Element, IntoPyArray, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
+use numpy::Element;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
 use crate::error_to_py;
+use crate::ffi::{
+    borrow_1d, borrow_nd_c as ffi_borrow_nd_c, into_pyarray_dyn, is_f32_ndarray,
+    normalize_axis as ffi_normalize_axis, Buf1D, BufND,
+};
 
-enum Borrowed1D<'py, T: Element> {
-    ZeroCopy(PyReadonlyArray1<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element + Copy> Borrowed1D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy(arr) => arr
-                .as_slice()
-                .expect("ZeroCopy 1D borrow verified C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-enum BorrowedNdC<'py, T: Element> {
-    ZeroCopy {
-        arr: PyReadonlyArrayDyn<'py, T>,
-        shape: Vec<usize>,
-    },
-    Owned {
-        data: Vec<T>,
-        shape: Vec<usize>,
-    },
-}
-
-impl<T: Element + Copy> BorrowedNdC<'_, T> {
-    #[inline]
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => shape.as_slice(),
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy { arr, .. } => arr
-                .as_slice()
-                .expect("ZeroCopy ND borrow verified C-contiguous"),
-            Self::Owned { data, .. } => data.as_slice(),
-        }
-    }
-}
+type BorrowedNdC<'py, T> = BufND<'py, T>;
 
 #[inline]
-fn is_f32_array(obj: &Bound<'_, PyAny>) -> bool {
-    obj.extract::<PyReadonlyArrayDyn<'_, f32>>().is_ok()
-}
-
 fn borrow_1d_f64<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
-) -> PyResult<Borrowed1D<'py, f64>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Borrowed1D::ZeroCopy(arr));
-        }
-        return Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()));
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, "float64"))?;
-    let ndim: usize = coerced.getattr("ndim")?.extract()?;
-    if ndim != 1 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a 1D array, got {ndim}D"
-        )));
-    }
-    let arr = coerced.extract::<PyReadonlyArray1<'py, f64>>()?;
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(Borrowed1D::ZeroCopy(arr))
-    } else {
-        Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()))
-    }
+) -> PyResult<Buf1D<'py, f64>> {
+    borrow_1d::<f64>(py, obj, name, "float64")
 }
 
+#[inline]
 fn borrow_nd_c<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
-) -> PyResult<BorrowedNdC<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, T>>() {
-        let shape = arr.shape().to_vec();
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-        }
-        return Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        });
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let arr = coerced.extract::<PyReadonlyArrayDyn<'py, T>>()?;
-    let shape = arr.shape().to_vec();
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(BorrowedNdC::ZeroCopy { arr, shape })
-    } else {
-        Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        })
-    }
+) -> PyResult<BufND<'py, T>> {
+    ffi_borrow_nd_c(py, obj, "array", dtype_name)
 }
 
-fn into_pyarray_dyn<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
-        .map_err(|err| PyValueError::new_err(format!("output shape {shape:?} error: {err}")))?;
-    Ok(arr.into_pyarray(py).into_any())
-}
-
+#[inline]
 fn normalize_axis(axis: isize, ndim: usize) -> PyResult<usize> {
-    if ndim == 0 {
-        return Err(PyValueError::new_err(
-            "vertical diagnostic requires at least a 1D array",
-        ));
-    }
-    let nd = ndim as isize;
-    let resolved = if axis < 0 { axis + nd } else { axis };
-    if resolved < 0 || resolved >= nd {
-        return Err(PyValueError::new_err(format!(
-            "axis {axis} is out of bounds for array of dimension {ndim}"
-        )));
-    }
-    Ok(resolved as usize)
+    ffi_normalize_axis(axis, ndim, "vertical diagnostic")
 }
 
 #[inline]
@@ -292,7 +186,7 @@ fn diagnose_freezing_level<'py>(
     let tc_opt = extract_constants(py, constants)?;
     let c_mode = parse_crossing_mode(crossing_mode)?;
     let s_mode = parse_subfreezing_mode(subfreezing_mode)?;
-    let use_f32 = is_f32_array(temperature);
+    let use_f32 = is_f32_ndarray(py, temperature);
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
@@ -521,7 +415,7 @@ fn diagnose_wind_gust<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let use_f32 = is_f32_array(u10);
+    let use_f32 = is_f32_ndarray(py, u10);
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
@@ -724,7 +618,7 @@ fn diagnose_precipitation_type<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let use_f32 = is_f32_array(temperature);
+    let use_f32 = is_f32_ndarray(py, temperature);
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
@@ -943,7 +837,7 @@ fn diagnose_cloud_base<'py>(
     Option<Bound<'py, PyAny>>,
 )> {
     let tc_opt = extract_constants(py, constants)?;
-    let use_f32 = is_f32_array(cloud_cover);
+    let use_f32 = is_f32_ndarray(py, cloud_cover);
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(

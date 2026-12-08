@@ -15,129 +15,28 @@ use fullpos_vertical::{
     Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan, Sl3dStencil,
 };
 use numpy::ndarray::{Array1, Array2};
-use numpy::{
-    Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayDyn, PyArrayMethods,
-    PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{Element, IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::ffi::{borrow_1d as extract_1d, borrow_nd_c as ffi_extract_nd, is_f32_ndarray, BufND};
 use crate::{error_to_py, extract_truthy};
 
-enum Buf1D<'py, T: Element> {
-    Borrowed(PyReadonlyArray1<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element> Buf1D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Borrowed(ro) => ro
-                .as_slice()
-                .expect("Buf1D::Borrowed is guaranteed contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-enum BufND<'py, T: Element> {
-    Borrowed(PyReadonlyArrayDyn<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element> BufND<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Borrowed(ro) => ro
-                .as_slice()
-                .expect("BufND::Borrowed is guaranteed C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
+#[inline]
+fn is_f32_nd(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
+    is_f32_ndarray(py, obj)
 }
 
 #[inline]
-fn is_f32_nd(obj: &Bound<'_, PyAny>) -> bool {
-    obj.cast::<PyArray2<f32>>().is_ok()
-        || obj.cast::<PyArray3<f32>>().is_ok()
-        || obj.cast::<PyArray4<f32>>().is_ok()
-        || obj.cast::<PyArray1<f32>>().is_ok()
-        || obj.cast::<PyArrayDyn<f32>>().is_ok()
-}
-
-fn extract_1d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    dtype_name: &str,
-) -> PyResult<Buf1D<'py, T>> {
-    if let Ok(arr) = obj.cast::<PyArray1<T>>() {
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(Buf1D::Borrowed(ro));
-        }
-        return Ok(Buf1D::Owned(ro.as_array().iter().copied().collect()));
-    }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 1 {
-            return Err(PyValueError::new_err(format!(
-                "{name} must be a 1D array, got {}D",
-                untyped.ndim()
-            )));
-        }
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} could not be converted to a 1D {dtype_name} array"
-        ))
-    })?;
-    if untyped.ndim() != 1 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a 1D array, got {}D",
-            untyped.ndim()
-        )));
-    }
-    let arr = conv.cast::<PyArray1<T>>()?;
-    let ro = arr.readonly();
-    if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-        Ok(Buf1D::Borrowed(ro))
-    } else {
-        Ok(Buf1D::Owned(ro.as_array().iter().copied().collect()))
-    }
-}
-
 fn extract_nd<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<(Vec<usize>, BufND<'py, T>)> {
-    if let Ok(arr) = obj.cast::<PyArrayDyn<T>>() {
-        let shape = arr.shape().to_vec();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((shape, BufND::Borrowed(ro)));
-        }
-        return Ok((shape, BufND::Owned(ro.as_array().iter().copied().collect())));
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let arr = conv.cast::<PyArrayDyn<T>>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} could not be converted to a {dtype_name} array"
-        ))
-    })?;
-    let shape = arr.shape().to_vec();
-    let ro = arr.readonly();
-    if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-        Ok((shape, BufND::Borrowed(ro)))
-    } else {
-        Ok((shape, BufND::Owned(ro.as_array().iter().copied().collect())))
-    }
+    let buf = ffi_extract_nd::<T>(py, obj, name, dtype_name)?;
+    let shape = buf.shape().to_vec();
+    Ok((shape, buf))
 }
 
 fn parse_data_shape(
@@ -434,7 +333,7 @@ impl PySl3dPlan {
         let batched = extract_truthy(batch_fields, false)?;
         let npts_horiz = self.inner.npts_horiz();
         let n_pts = self.inner.n_pts();
-        if is_f32_nd(data) {
+        if is_f32_nd(py, data) {
             let (shape, buf) = extract_nd::<f32>(py, data, "data", "float32")?;
             let (nbatch, nlev) = parse_data_shape(&shape, batched, npts_horiz)?;
             if nlev != self.inner.nlev() {
@@ -556,7 +455,7 @@ fn sl3d_interpolate_pressure<'py>(
         }};
     }
 
-    if is_f32_nd(data) {
+    if is_f32_nd(py, data) {
         run_typed!(f32, "float32")
     } else {
         run_typed!(f64, "float64")
@@ -692,7 +591,7 @@ fn sl3d_interpolate_pressure_many<'py>(
         }};
     }
 
-    if is_f32_nd(&fields[0]) {
+    if is_f32_nd(py, &fields[0]) {
         run_typed_many!(f32, "float32")
     } else {
         run_typed_many!(f64, "float64")
@@ -819,7 +718,7 @@ fn sl3d_interpolate_hybrid_many<'py>(
         }};
     }
 
-    if is_f32_nd(&fields[0]) {
+    if is_f32_nd(py, &fields[0]) {
         run_typed_many!(f32, "float32")
     } else {
         run_typed_many!(f64, "float64")
@@ -903,7 +802,7 @@ fn sl3d_interpolate_hybrid<'py>(
         }};
     }
 
-    if is_f32_nd(data) {
+    if is_f32_nd(py, data) {
         run_typed!(f32, "float32")
     } else {
         run_typed!(f64, "float64")

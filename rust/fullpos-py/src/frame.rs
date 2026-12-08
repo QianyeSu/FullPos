@@ -8,156 +8,22 @@ use fullpos_horizontal::frame::{
     frame_mask_reduced_batch,
 };
 use fullpos_horizontal::vector::ZeroAllocFloat;
-use numpy::ndarray::{ArrayD, IxDyn};
-use numpy::{
-    dtype, Element, IntoPyArray, PyArray1, PyArrayDescrMethods, PyReadonlyArray1,
-    PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{Element, IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::error_to_py;
-
-enum BorrowedNdC<'py, T: Element> {
-    ZeroCopy {
-        arr: PyReadonlyArrayDyn<'py, T>,
-        shape: Vec<usize>,
-    },
-    Owned {
-        data: Vec<T>,
-        shape: Vec<usize>,
-    },
-}
-
-impl<'py, T: Element> BorrowedNdC<'py, T> {
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => shape,
-        }
-    }
-
-    fn as_slice(&self) -> PyResult<&[T]> {
-        match self {
-            Self::ZeroCopy { arr, .. } => arr
-                .as_slice()
-                .map_err(|e| PyValueError::new_err(format!("input buffer error: {e}"))),
-            Self::Owned { data, .. } => Ok(data.as_slice()),
-        }
-    }
-}
-
-fn is_f32_ndarray<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> bool {
-    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
-        return arr.dtype().is_equiv_to(&dtype::<f32>(py));
-    }
-    false
-}
-
-fn borrow_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-    min_ndim: usize,
-    fn_name: &str,
-) -> PyResult<BorrowedNdC<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, T>>() {
-        let shape = arr.shape().to_vec();
-        if shape.len() < min_ndim {
-            return Err(PyValueError::new_err(format!(
-                "{fn_name} expects at least a {min_ndim}D array, got {}D",
-                shape.len()
-            )));
-        }
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-        }
-        return Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        });
-    }
-
-    let np = py.import("numpy")?;
-    let dt = np.getattr(dtype_name)?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-    let arr = coerced
-        .extract::<PyReadonlyArrayDyn<'py, T>>()
-        .map_err(|_| {
-            PyValueError::new_err(format!(
-                "{fn_name} values must be convertible to a {dtype_name} array"
-            ))
-        })?;
-    let shape = arr.shape().to_vec();
-    if shape.len() < min_ndim {
-        return Err(PyValueError::new_err(format!(
-            "{fn_name} expects at least a {min_ndim}D array, got {}D",
-            shape.len()
-        )));
-    }
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-    }
-    Ok(BorrowedNdC::Owned {
-        data: arr.as_array().iter().copied().collect(),
-        shape,
-    })
-}
-
-fn into_pyarray_dyn<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
-        .map_err(|err| PyValueError::new_err(format!("output shape {shape:?} error: {err}")))?;
-    Ok(arr.into_pyarray(py).into_any())
-}
-
-fn parse_pos_usize(val: i64, name: &str) -> PyResult<usize> {
-    if val <= 0 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be >= 1, got {val}"
-        )));
-    }
-    usize::try_from(val).map_err(|_| PyValueError::new_err(format!("{name} {val} overflows usize")))
-}
+use crate::ffi::{
+    borrow_nd_c_min_ndim as borrow_nd_c, borrow_nonneg_usize_1d, into_pyarray_dyn, is_f32_ndarray,
+    leading_count, parse_pos_usize,
+};
 
 fn parse_pl(py: Python<'_>, pl_obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-    let arr = if let Ok(existing) = pl_obj.extract::<PyReadonlyArray1<'_, i64>>() {
-        existing
-    } else {
-        let np = py.import("numpy")?;
-        let coerced = np.call_method1("ascontiguousarray", (pl_obj, "int64"))?;
-        coerced
-            .extract::<PyReadonlyArray1<'_, i64>>()
-            .map_err(|_| {
-                PyValueError::new_err("pl must be a 1D integer array of per-ring longitude counts")
-            })?
-    };
-    let slice = arr.as_array();
-    if slice.is_empty() {
+    let out = borrow_nonneg_usize_1d(py, pl_obj, "pl", false)?;
+    if out.is_empty() {
         return Err(PyValueError::new_err("pl must not be empty"));
     }
-    let mut out = Vec::with_capacity(slice.len());
-    for (j, &v) in slice.iter().enumerate() {
-        if v <= 0 {
-            return Err(PyValueError::new_err(format!(
-                "pl[{j}] must be positive, got {v}"
-            )));
-        }
-        out.push(v as usize);
-    }
     Ok(out)
-}
-
-fn leading_count(leading: &[usize], fn_name: &str) -> PyResult<usize> {
-    let mut nfields = 1_usize;
-    for &d in leading {
-        nfields = nfields.checked_mul(d).ok_or_else(|| {
-            PyValueError::new_err(format!("{fn_name} leading dimensions overflow usize"))
-        })?;
-    }
-    Ok(nfields)
 }
 
 fn vec_usize_to_i64(src: Vec<usize>, name: &str) -> PyResult<Vec<i64>> {
@@ -183,7 +49,7 @@ fn frame_mask_2d_typed<'py, T: Element + ZeroAllocFloat>(
     let ny = shape[ndim - 2];
     let nx = shape[ndim - 1];
     let nfields = leading_count(&shape[..ndim - 2], "frame_mask_2d")?;
-    let in_slice = borrowed.as_slice()?;
+    let in_slice = borrowed.as_slice();
     let fill = T::from_f64(fill_value);
 
     let out = py
@@ -205,7 +71,7 @@ fn frame_extract_2d_typed<'py, T: Element + ZeroAllocFloat>(
     let nx = shape[ndim - 1];
     let nfields = leading_count(&shape[..ndim - 2], "frame_extract_2d")?;
     let n_frame = frame_count_2d(ny, nx, frame).map_err(error_to_py)?;
-    let in_slice = borrowed.as_slice()?;
+    let in_slice = borrowed.as_slice();
 
     let mut out_shape = shape[..ndim - 2].to_vec();
     out_shape.push(n_frame);
@@ -236,7 +102,7 @@ fn frame_expand_2d_typed<'py, T: Element + ZeroAllocFloat>(
         )));
     }
     let nfields = leading_count(&shape[..ndim - 1], "frame_expand_2d")?;
-    let in_slice = borrowed.as_slice()?;
+    let in_slice = borrowed.as_slice();
     let fill = T::from_f64(fill_value);
 
     let mut out_shape = shape[..ndim - 1].to_vec();
@@ -261,7 +127,7 @@ fn frame_mask_reduced_typed<'py, T: Element + ZeroAllocFloat>(
     let shape = borrowed.shape().to_vec();
     let ndim = shape.len();
     let nfields = leading_count(&shape[..ndim - 1], "frame_mask_reduced")?;
-    let in_slice = borrowed.as_slice()?;
+    let in_slice = borrowed.as_slice();
     let fill = T::from_f64(fill_value);
 
     let out = py
@@ -282,7 +148,7 @@ fn frame_extract_reduced_typed<'py, T: Element + ZeroAllocFloat>(
     let ndim = shape.len();
     let nfields = leading_count(&shape[..ndim - 1], "frame_extract_reduced")?;
     let n_frame = frame_count_reduced(pl, frame).map_err(error_to_py)?;
-    let in_slice = borrowed.as_slice()?;
+    let in_slice = borrowed.as_slice();
 
     let mut out_shape = shape[..ndim - 1].to_vec();
     out_shape.push(n_frame);
@@ -306,7 +172,7 @@ fn frame_expand_reduced_typed<'py, T: Element + ZeroAllocFloat>(
     let ndim = shape.len();
     let nfields = leading_count(&shape[..ndim - 1], "frame_expand_reduced")?;
     let npoints: usize = pl.iter().sum();
-    let in_slice = borrowed.as_slice()?;
+    let in_slice = borrowed.as_slice();
     let fill = T::from_f64(fill_value);
 
     let mut out_shape = shape[..ndim - 1].to_vec();

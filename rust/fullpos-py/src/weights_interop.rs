@@ -7,64 +7,20 @@ use fullpos_horizontal::{
     CsrWeights, OneBasedIndex,
 };
 use numpy::{
-    dtype, Element, IntoPyArray, PyArrayDescrMethods, PyReadonlyArray1, PyUntypedArray,
-    PyUntypedArrayMethods,
+    dtype, Element, IntoPyArray, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::error_to_py;
-
-enum Borrowed1D<'py, T: Element> {
-    ZeroCopy(PyReadonlyArray1<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<'py, T: Element + Copy> Borrowed1D<'py, T> {
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy(arr) => arr
-                .as_slice()
-                .expect("ZeroCopy 1D borrow verified C-contiguous"),
-            Self::Owned(vec) => vec.as_slice(),
-        }
-    }
-}
+use crate::ffi::{borrow_1d, is_f32_ndim, Buf1D};
 
 enum BorrowedIndex1D<'py> {
-    I32(Borrowed1D<'py, i32>),
-    I64(Borrowed1D<'py, i64>),
-    U32(Borrowed1D<'py, u32>),
-    U64(Borrowed1D<'py, u64>),
-}
-
-fn borrow_1d_exact<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-    label: &str,
-) -> PyResult<Borrowed1D<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, T>>() {
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Borrowed1D::ZeroCopy(arr));
-        }
-        return Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()));
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let ndim: usize = coerced.getattr("ndim")?.extract()?;
-    if ndim != 1 {
-        return Err(PyValueError::new_err(format!(
-            "{label} must be a 1D array, got {ndim}D"
-        )));
-    }
-    let arr = coerced.extract::<PyReadonlyArray1<'py, T>>()?;
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(Borrowed1D::ZeroCopy(arr))
-    } else {
-        Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()))
-    }
+    I32(Buf1D<'py, i32>),
+    I64(Buf1D<'py, i64>),
+    U32(Buf1D<'py, u32>),
+    U64(Buf1D<'py, u64>),
 }
 
 fn borrow_index_1d<'py>(
@@ -81,23 +37,23 @@ fn borrow_index_1d<'py>(
         }
         let dt = arr.dtype();
         if dt.is_equiv_to(&dtype::<i32>(py)) {
-            return Ok(BorrowedIndex1D::I32(borrow_1d_exact::<i32>(
-                py, obj, "int32", label,
+            return Ok(BorrowedIndex1D::I32(borrow_1d::<i32>(
+                py, obj, label, "int32",
             )?));
         }
         if dt.is_equiv_to(&dtype::<i64>(py)) {
-            return Ok(BorrowedIndex1D::I64(borrow_1d_exact::<i64>(
-                py, obj, "int64", label,
+            return Ok(BorrowedIndex1D::I64(borrow_1d::<i64>(
+                py, obj, label, "int64",
             )?));
         }
         if dt.is_equiv_to(&dtype::<u32>(py)) {
-            return Ok(BorrowedIndex1D::U32(borrow_1d_exact::<u32>(
-                py, obj, "uint32", label,
+            return Ok(BorrowedIndex1D::U32(borrow_1d::<u32>(
+                py, obj, label, "uint32",
             )?));
         }
         if dt.is_equiv_to(&dtype::<u64>(py)) {
-            return Ok(BorrowedIndex1D::U64(borrow_1d_exact::<u64>(
-                py, obj, "uint64", label,
+            return Ok(BorrowedIndex1D::U64(borrow_1d::<u64>(
+                py, obj, label, "uint64",
             )?));
         }
         if dt.is_equiv_to(&dtype::<f32>(py))
@@ -109,16 +65,13 @@ fn borrow_index_1d<'py>(
             )));
         }
     }
-    Ok(BorrowedIndex1D::I64(borrow_1d_exact::<i64>(
-        py, obj, "int64", label,
+    Ok(BorrowedIndex1D::I64(borrow_1d::<i64>(
+        py, obj, label, "int64",
     )?))
 }
 
-fn is_f32_1d<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> bool {
-    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
-        return arr.dtype().is_equiv_to(&dtype::<f32>(py));
-    }
-    false
+fn is_f32_1d(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
+    is_f32_ndim(py, obj, 1)
 }
 
 fn csr_to_py_tuple<'py>(py: Python<'py>, csr: CsrWeights) -> PyResult<Bound<'py, PyTuple>> {
@@ -175,7 +128,7 @@ fn coo_to_csr_typed<'py, W: Element + ZeroAllocFloat>(
     n_tgt: usize,
     n_src: usize,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let w_b = borrow_1d_exact::<W>(py, weights_obj, dtype_name, "weights")?;
+    let w_b = borrow_1d::<W>(py, weights_obj, "weights", dtype_name)?;
     let w_s = w_b.as_slice();
     let csr = match row_b {
         BorrowedIndex1D::I32(r) => {
@@ -243,8 +196,8 @@ fn csr_to_coo_1based<'py>(
     n_src: usize,
     index_dtype: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let rp_b = borrow_1d_exact::<u64>(py, row_ptr, "uint64", "row_ptr")?;
-    let ci_b = borrow_1d_exact::<u32>(py, col_idx, "uint32", "col_idx")?;
+    let rp_b = borrow_1d::<u64>(py, row_ptr, "row_ptr", "uint64")?;
+    let ci_b = borrow_1d::<u32>(py, col_idx, "col_idx", "uint32")?;
     let rp = rp_b.as_slice();
     let ci = ci_b.as_slice();
     match index_dtype.trim().to_ascii_lowercase().as_str() {

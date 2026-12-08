@@ -9,22 +9,16 @@ use fullpos_spectral::{
     schmidt_spectral_regrid_vector_into, schmidt_spectral_synthesis_into, schmidt_to_geographic,
     stretched_map_factor_grid, sugaw, SchmidtParams, WindFrame,
 };
-use numpy::{
-    dtype, Element, IntoPyArray, PyArray1, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods,
-    PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{Element, IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::error_to_py;
-
-fn is_f32_ndarray<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> bool {
-    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
-        return arr.dtype().is_equiv_to(&dtype::<f32>(py));
-    }
-    false
-}
+use crate::ffi::{
+    borrow_nd_c, borrow_nd_c_min_ndim, borrow_nonneg_usize_1d, into_pyarray_dyn, is_f32_ndarray,
+    leading_count, BufND,
+};
 
 fn parse_trunc(trunc: i64) -> PyResult<usize> {
     if trunc < 0 {
@@ -39,23 +33,9 @@ fn parse_trunc(trunc: i64) -> PyResult<usize> {
     })
 }
 
-fn borrow_c_slice<'a, T: Element>(
-    arr: &Bound<'_, PyArrayDyn<T>>,
-    ro: &'a PyReadonlyArrayDyn<'_, T>,
-    name: &str,
-) -> PyResult<&'a [T]> {
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be C-contiguous"
-        )));
-    }
-    ro.as_slice()
-        .map_err(|e| PyValueError::new_err(format!("{name} must be C-contiguous: {e}")))
-}
-
-fn extract_grid_spec<'py>(
-    py: Python<'py>,
-    pl_obj: &Bound<'py, PyAny>,
+fn extract_grid_spec(
+    py: Python<'_>,
+    pl_obj: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<GaussianGridSpec> {
     if let Ok(arr32) = pl_obj.cast::<PyArray1<i32>>() {
@@ -67,74 +47,11 @@ fn extract_grid_spec<'py>(
             return GaussianGridSpec::from_nloen_i32(slice).map_err(error_to_py);
         }
     }
-    if let Ok(arr64) = pl_obj.cast::<PyArray1<i64>>() {
-        if arr64.is_c_contiguous() {
-            let ro = arr64.readonly();
-            let slice = ro
-                .as_slice()
-                .map_err(|e| PyValueError::new_err(format!("{name} must be contiguous: {e}")))?;
-            let mut nloen = Vec::with_capacity(slice.len());
-            for (j, &v) in slice.iter().enumerate() {
-                if v <= 0 {
-                    return Err(error_to_py(FullposError::InvalidGrid(format!(
-                        "{name}[{j}] must be positive, got {v}"
-                    ))));
-                }
-                nloen.push(v as usize);
-            }
-            return GaussianGridSpec::from_nloen(nloen).map_err(error_to_py);
-        }
-    }
-    let np = py.import("numpy")?;
-    let int64_dtype = np.getattr("int64")?;
-    let coerced = np.call_method1("ascontiguousarray", (pl_obj, int64_dtype))?;
-    let arr = coerced
-        .cast::<PyArrayDyn<i64>>()
-        .map_err(|_| PyValueError::new_err(format!("{name} must be a 1D integer array")))?;
-    if arr.ndim() != 1 {
-        return Err(PyValueError::new_err(format!("{name} must be a 1D array")));
-    }
-    let ro = arr.readonly();
-    let slice = borrow_c_slice(arr, &ro, name)?;
-    let mut nloen = Vec::with_capacity(slice.len());
-    for (j, &v) in slice.iter().enumerate() {
-        if v <= 0 {
-            return Err(error_to_py(FullposError::InvalidGrid(format!(
-                "{name}[{j}] must be positive, got {v}"
-            ))));
-        }
-        nloen.push(v as usize);
-    }
+    let nloen = borrow_nonneg_usize_1d(py, pl_obj, name, false)?;
     GaussianGridSpec::from_nloen(nloen).map_err(error_to_py)
 }
 
-fn coerce_c_array<'py, T: Element>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-    name: &str,
-) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
-    if let Ok(existing) = obj.cast::<PyArrayDyn<T>>() {
-        if existing.is_c_contiguous() {
-            return Ok(existing.clone());
-        }
-    }
-    let np = py.import("numpy")?;
-    let dt = np.getattr(dtype_name)?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-    let arr = coerced
-        .cast::<PyArrayDyn<T>>()
-        .map_err(|_| PyValueError::new_err(format!("{name} must be convertible to {dtype_name}")))?
-        .clone();
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be C-contiguous"
-        )));
-    }
-    Ok(arr)
-}
-
-type NdExtract<'py, T> = (Bound<'py, PyArrayDyn<T>>, Vec<usize>, usize, usize);
+type NdExtract<'py, T> = (BufND<'py, T>, Vec<usize>, usize, usize);
 
 fn extract_nd_trailing<'py, T: Element + FullposFloat>(
     py: Python<'py>,
@@ -142,37 +59,12 @@ fn extract_nd_trailing<'py, T: Element + FullposFloat>(
     dtype_name: &str,
     name: &str,
 ) -> PyResult<NdExtract<'py, T>> {
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() < 1 {
-            return Err(PyValueError::new_err(format!(
-                "{name} must be at least 1D, got 0D"
-            )));
-        }
-    }
-    let arr = coerce_c_array::<T>(py, obj, dtype_name, name)?;
-    let shape = arr.shape();
-    if shape.is_empty() {
-        return Err(PyValueError::new_err(format!("{name} must be at least 1D")));
-    }
+    let buf = borrow_nd_c_min_ndim::<T>(py, obj, dtype_name, 1, name)?;
+    let shape = buf.shape();
     let last = shape[shape.len() - 1];
     let leading = shape[..shape.len() - 1].to_vec();
-    let mut nfields = 1_usize;
-    for &d in &leading {
-        nfields = nfields.checked_mul(d).ok_or_else(|| {
-            PyValueError::new_err(format!("{name} leading shape overflows usize"))
-        })?;
-    }
-    Ok((arr, leading, nfields, last))
-}
-
-fn into_nd_from_flat<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr1 = data.into_pyarray(py);
-    let reshaped = arr1.reshape(shape)?;
-    Ok(reshaped.into_any())
+    let nfields = leading_count(&leading, name)?;
+    Ok((buf, leading, nfields, last))
 }
 
 // ---------------------------------------------------------------------------
@@ -217,8 +109,8 @@ fn schmidt_transform_points<'py>(
     direction: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
-    let lon_arr = coerce_c_array::<f64>(py, lon, "float64", "lon")?;
-    let lat_arr = coerce_c_array::<f64>(py, lat, "float64", "lat")?;
+    let lon_arr = borrow_nd_c::<f64>(py, lon, "lon", "float64")?;
+    let lat_arr = borrow_nd_c::<f64>(py, lat, "lat", "float64")?;
     let shape = lon_arr.shape().to_vec();
     if lat_arr.shape() != shape.as_slice() {
         return Err(PyValueError::new_err(format!(
@@ -237,10 +129,8 @@ fn schmidt_transform_points<'py>(
         }
     };
 
-    let ro_lon = lon_arr.readonly();
-    let ro_lat = lat_arr.readonly();
-    let lon_s = borrow_c_slice(&lon_arr, &ro_lon, "lon")?;
-    let lat_s = borrow_c_slice(&lat_arr, &ro_lat, "lat")?;
+    let lon_s = lon_arr.as_slice();
+    let lat_s = lat_arr.as_slice();
 
     let res = py
         .detach(|| {
@@ -253,11 +143,11 @@ fn schmidt_transform_points<'py>(
         .map_err(error_to_py)?;
 
     let dict = PyDict::new(py);
-    dict.set_item("lon", into_nd_from_flat(py, res.lon_deg, &shape)?)?;
-    dict.set_item("lat", into_nd_from_flat(py, res.lat_deg, &shape)?)?;
-    dict.set_item("map_factor", into_nd_from_flat(py, res.map_factor, &shape)?)?;
-    dict.set_item("cos_alpha", into_nd_from_flat(py, res.cos_alpha, &shape)?)?;
-    dict.set_item("sin_alpha", into_nd_from_flat(py, res.sin_alpha, &shape)?)?;
+    dict.set_item("lon", into_pyarray_dyn(py, res.lon_deg, &shape)?)?;
+    dict.set_item("lat", into_pyarray_dyn(py, res.lat_deg, &shape)?)?;
+    dict.set_item("map_factor", into_pyarray_dyn(py, res.map_factor, &shape)?)?;
+    dict.set_item("cos_alpha", into_pyarray_dyn(py, res.cos_alpha, &shape)?)?;
+    dict.set_item("sin_alpha", into_pyarray_dyn(py, res.sin_alpha, &shape)?)?;
     Ok(dict)
 }
 
@@ -298,8 +188,8 @@ fn schmidt_map_factor_points<'py>(
     coord_type: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
-    let lon_arr = coerce_c_array::<f64>(py, lon, "float64", "lon")?;
-    let lat_arr = coerce_c_array::<f64>(py, lat, "float64", "lat")?;
+    let lon_arr = borrow_nd_c::<f64>(py, lon, "lon", "float64")?;
+    let lat_arr = borrow_nd_c::<f64>(py, lat, "lat", "float64")?;
     let shape = lon_arr.shape().to_vec();
     if lat_arr.shape() != shape.as_slice() {
         return Err(PyValueError::new_err(format!(
@@ -317,10 +207,8 @@ fn schmidt_map_factor_points<'py>(
             )));
         }
     };
-    let ro_lon = lon_arr.readonly();
-    let ro_lat = lat_arr.readonly();
-    let lon_s = borrow_c_slice(&lon_arr, &ro_lon, "lon")?;
-    let lat_s = borrow_c_slice(&lat_arr, &ro_lat, "lat")?;
+    let lon_s = lon_arr.as_slice();
+    let lat_s = lat_arr.as_slice();
     let out = py
         .detach(|| {
             if is_geo {
@@ -335,7 +223,7 @@ fn schmidt_map_factor_points<'py>(
             }
         })
         .map_err(error_to_py)?;
-    into_nd_from_flat(py, out, &shape)
+    into_pyarray_dyn(py, out, &shape)
 }
 
 // ---------------------------------------------------------------------------
@@ -375,10 +263,8 @@ fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
         return Ok((out_u.into_any(), out_v.into_any()));
     }
 
-    let ro_u = u_arr.readonly();
-    let ro_v = v_arr.readonly();
-    let u_s = borrow_c_slice(&u_arr, &ro_u, "u")?;
-    let v_s = borrow_c_slice(&v_arr, &ro_v, "v")?;
+    let u_s = u_arr.as_slice();
+    let v_s = v_arr.as_slice();
     let mut rw_u = out_u.readwrite();
     let mut rw_v = out_v.readwrite();
     let out_u_s = rw_u
@@ -389,21 +275,15 @@ fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
         .map_err(|e| PyValueError::new_err(format!("out_v buffer error: {e}")))?;
 
     if let (Some(ca_obj), Some(sa_obj)) = (cos_alpha, sin_alpha) {
-        let ca_arr = coerce_c_array::<f64>(py, ca_obj, "float64", "cos_alpha")?;
-        let sa_arr = coerce_c_array::<f64>(py, sa_obj, "float64", "sin_alpha")?;
-        let ro_ca = ca_arr.readonly();
-        let ro_sa = sa_arr.readonly();
-        let ca_s = borrow_c_slice(&ca_arr, &ro_ca, "cos_alpha")?;
-        let sa_s = borrow_c_slice(&sa_arr, &ro_sa, "sin_alpha")?;
+        let ca_arr = borrow_nd_c::<f64>(py, ca_obj, "cos_alpha", "float64")?;
+        let sa_arr = borrow_nd_c::<f64>(py, sa_obj, "sin_alpha", "float64")?;
+        let ca_s = ca_arr.as_slice();
+        let sa_s = sa_arr.as_slice();
         let mf_arr = match map_factor {
-            Some(mf_obj) => Some(coerce_c_array::<f64>(py, mf_obj, "float64", "map_factor")?),
+            Some(mf_obj) => Some(borrow_nd_c::<f64>(py, mf_obj, "map_factor", "float64")?),
             None => None,
         };
-        let ro_mf = mf_arr.as_ref().map(|a| a.readonly());
-        let mf_s = match (&mf_arr, &ro_mf) {
-            (Some(a), Some(r)) => Some(borrow_c_slice(a, r, "map_factor")?),
-            _ => None,
-        };
+        let mf_s = mf_arr.as_ref().map(BufND::as_slice);
         py.detach(|| {
             schmidt_rotate_winds_into(
                 u_s,
@@ -520,8 +400,7 @@ fn schmidt_fit_typed<'py, T: Element + FullposFloat>(
     out_shape.push(nspec2);
     let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
     if nfld > 0 {
-        let ro = arr.readonly();
-        let in_s = borrow_c_slice(&arr, &ro, "values")?;
+        let in_s = arr.as_slice();
         let mut rw = out.readwrite();
         let out_s = rw
             .as_slice_mut()
@@ -578,8 +457,7 @@ fn schmidt_synthesis_typed<'py, T: Element + FullposFloat>(
     out_shape.push(grid.npoints);
     let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
     if nfld > 0 {
-        let ro = arr.readonly();
-        let in_s = borrow_c_slice(&arr, &ro, "coefficients")?;
+        let in_s = arr.as_slice();
         let mut rw = out.readwrite();
         let out_s = rw
             .as_slice_mut()
@@ -661,8 +539,7 @@ fn schmidt_regrid_typed<'py, T: Element + FullposFloat>(
     out_shape.push(tgt_grid.npoints);
     let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
     if nfld > 0 {
-        let ro = arr.readonly();
-        let in_s = borrow_c_slice(&arr, &ro, "values")?;
+        let in_s = arr.as_slice();
         let mut rw = out.readwrite();
         let out_s = rw
             .as_slice_mut()
@@ -751,10 +628,8 @@ fn schmidt_regrid_vector_typed<'py, T: Element + FullposFloat>(
     let out_u = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
     let out_v = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
     if nfld > 0 {
-        let ro_u = u_arr.readonly();
-        let ro_v = v_arr.readonly();
-        let u_s = borrow_c_slice(&u_arr, &ro_u, "u")?;
-        let v_s = borrow_c_slice(&v_arr, &ro_v, "v")?;
+        let u_s = u_arr.as_slice();
+        let v_s = v_arr.as_slice();
         let mut rw_u = out_u.readwrite();
         let mut rw_v = out_v.readwrite();
         let out_u_s = rw_u

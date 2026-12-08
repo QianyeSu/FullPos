@@ -13,6 +13,7 @@ mod column_integral;
 mod conservative_fct;
 mod constants;
 mod cubed_sphere;
+mod ffi;
 mod frame;
 mod gridbox_stats;
 mod horizontal;

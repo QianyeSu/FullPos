@@ -251,7 +251,7 @@ fn column_cumsum<'py>(
         divide_by_g: extract_truthy(divide_by_g, true)?,
         skipna: extract_truthy(skipna, false)?,
     };
-    let val_f32 = is_f32_values(values);
+    let val_f32 = is_f32_values(py, values);
 
     macro_rules! run_typed {
         ($T:ty, $dt_name:expr) => {{
@@ -387,7 +387,7 @@ fn mass_streamfunction_native<'py>(
         None => None,
     };
 
-    let wind_f32 = is_f32_values(wind);
+    let wind_f32 = is_f32_values(py, wind);
     let (is_3d, n_outer, nlev, n_inner) = {
         let untyped = wind.cast::<PyUntypedArray>().ok();
         if let Some(u) = untyped {
@@ -548,7 +548,7 @@ fn vertical_velocity_continuity<'py>(
         level_location: loc,
         skipna: extract_truthy(skipna, false)?,
     };
-    let div_f32 = is_f32_values(div);
+    let div_f32 = is_f32_values(py, div);
 
     macro_rules! run_vvel {
         ($T:ty, $dt_name:expr) => {{
@@ -1030,7 +1030,7 @@ impl PyStreamingMassStreamfunctionAccumulator {
                     .map_err(error_to_py)
             }};
         }
-        if is_f32_values(wind_chunk) {
+        if is_f32_values(py, wind_chunk) {
             run_update!(f32, "float32")
         } else {
             run_update!(f64, "float64")
@@ -1399,8 +1399,7 @@ fn mesh_cell_areas_sr<'py>(
                     .map_err(error_to_py)?;
                 NablaGrid::UnstructuredMesh(mesh)
             } else if let Some(t_obj) = tris_opt {
-                let np = py.import("numpy")?;
-                let c = np.call_method1("ascontiguousarray", (&t_obj, "uint32"))?;
+                let c = crate::ffi::coerce_contiguous(py, &t_obj, "uint32", false)?;
                 let arr = c.extract::<PyReadonlyArray2<'_, u32>>()?;
                 let s = arr.shape();
                 if s[1] != 3 {
@@ -1413,8 +1412,7 @@ fn mesh_cell_areas_sr<'py>(
                 let mesh = FeMesh::from_triangles(lats_rad, lons_rad, tris).map_err(error_to_py)?;
                 NablaGrid::UnstructuredMesh(mesh)
             } else if let Some(q_obj) = quads_opt {
-                let np = py.import("numpy")?;
-                let c = np.call_method1("ascontiguousarray", (&q_obj, "uint32"))?;
+                let c = crate::ffi::coerce_contiguous(py, &q_obj, "uint32", false)?;
                 let arr = c.extract::<PyReadonlyArray2<'_, u32>>()?;
                 let s = arr.shape();
                 if s[1] != 4 {

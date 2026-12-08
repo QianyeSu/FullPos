@@ -8,206 +8,43 @@ use fullpos_horizontal::{
     curvilinear_rotation_angles as rs_curvilinear_rotation_angles,
     uv_to_cartesian_3d as rs_uv_to_cartesian_3d, MissingValueMode,
 };
-use numpy::ndarray::{Array2, ArrayD, IxDyn};
-use numpy::{
-    Element, IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
-    PyUntypedArrayMethods,
-};
+use numpy::{Element, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
+use crate::ffi::{
+    borrow_1d as ffi_borrow_1d, borrow_2d_c as ffi_borrow_2d_c, borrow_nd_c as ffi_borrow_nd_c,
+    borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch, into_c_pyarray2,
+    into_pyarray_dyn as into_c_pyarray_nd, is_f32_array, BufBoolMask,
+};
 use crate::{detach_scoped, error_to_py};
 
-enum Borrowed1D<'py, T: Element> {
-    ZeroCopy(PyReadonlyArray1<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<'py, T: Element + Copy> Borrowed1D<'py, T> {
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy(arr) => arr
-                .as_slice()
-                .expect("ZeroCopy 1D borrow verified C-contiguous"),
-            Self::Owned(vec) => vec.as_slice(),
-        }
-    }
-}
-
+#[inline]
 fn borrow_1d<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
-) -> PyResult<Borrowed1D<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, T>>() {
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Borrowed1D::ZeroCopy(arr));
-        }
-        return Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()));
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let ndim: usize = coerced.getattr("ndim")?.extract()?;
-    if ndim != 1 {
-        return Err(PyValueError::new_err(format!(
-            "expected 1D array, got {ndim}D"
-        )));
-    }
-    let arr = coerced.extract::<PyReadonlyArray1<'py, T>>()?;
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(Borrowed1D::ZeroCopy(arr))
-    } else {
-        Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()))
-    }
+) -> PyResult<crate::ffi::Buf1D<'py, T>> {
+    ffi_borrow_1d(py, obj, "array", dtype_name)
 }
 
-enum Borrowed2DC<'py, T: Element> {
-    ZeroCopy {
-        arr: PyReadonlyArray2<'py, T>,
-        nrows: usize,
-        ncols: usize,
-    },
-    Owned {
-        data: Vec<T>,
-        nrows: usize,
-        ncols: usize,
-    },
-}
-
-impl<'py, T: Element + Copy> Borrowed2DC<'py, T> {
-    fn shape(&self) -> (usize, usize) {
-        match self {
-            Self::ZeroCopy { nrows, ncols, .. } | Self::Owned { nrows, ncols, .. } => {
-                (*nrows, *ncols)
-            }
-        }
-    }
-
-    fn as_row_major_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy { arr, .. } => arr
-                .as_slice()
-                .expect("ZeroCopy 2D C borrow verified C-contiguous"),
-            Self::Owned { data, .. } => data.as_slice(),
-        }
-    }
-}
-
+#[inline]
 fn borrow_2d_c<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
-) -> PyResult<Borrowed2DC<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, T>>() {
-        let shape = arr.shape();
-        let (nrows, ncols) = (shape[0], shape[1]);
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Borrowed2DC::ZeroCopy { arr, nrows, ncols });
-        }
-        return Ok(Borrowed2DC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            nrows,
-            ncols,
-        });
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let ndim: usize = coerced.getattr("ndim")?.extract()?;
-    if ndim != 2 {
-        return Err(PyValueError::new_err(format!(
-            "expected 2D array, got {ndim}D"
-        )));
-    }
-    let arr = coerced.extract::<PyReadonlyArray2<'py, T>>()?;
-    let shape = arr.shape();
-    let (nrows, ncols) = (shape[0], shape[1]);
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(Borrowed2DC::ZeroCopy { arr, nrows, ncols })
-    } else {
-        Ok(Borrowed2DC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            nrows,
-            ncols,
-        })
-    }
+) -> PyResult<crate::ffi::Buf2D<'py, T>> {
+    ffi_borrow_2d_c(py, obj, "array", dtype_name)
 }
 
-enum BorrowedNdC<'py, T: Element> {
-    ZeroCopy {
-        arr: PyReadonlyArrayDyn<'py, T>,
-        shape: Vec<usize>,
-    },
-    Owned {
-        data: Vec<T>,
-        shape: Vec<usize>,
-    },
-}
-
-impl<'py, T: Element + Copy> BorrowedNdC<'py, T> {
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => shape.as_slice(),
-        }
-    }
-
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy { arr, .. } => arr
-                .as_slice()
-                .expect("ZeroCopy ND borrow verified C-contiguous"),
-            Self::Owned { data, .. } => data.as_slice(),
-        }
-    }
-}
-
+#[inline]
 fn borrow_nd_c<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
-) -> PyResult<BorrowedNdC<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, T>>() {
-        let shape = arr.shape().to_vec();
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-        }
-        return Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        });
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let arr = coerced.extract::<PyReadonlyArrayDyn<'py, T>>()?;
-    let shape = arr.shape().to_vec();
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(BorrowedNdC::ZeroCopy { arr, shape })
-    } else {
-        Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        })
-    }
-}
-
-enum BorrowedBoolMask<'py> {
-    ZeroCopy1D(PyReadonlyArray1<'py, bool>),
-    ZeroCopy2D(PyReadonlyArray2<'py, bool>),
-    Owned(Vec<bool>),
-}
-
-impl<'py> BorrowedBoolMask<'py> {
-    fn as_slice(&self) -> &[bool] {
-        match self {
-            Self::ZeroCopy1D(arr) => arr
-                .as_slice()
-                .expect("ZeroCopy1D bool mask verified C-contiguous"),
-            Self::ZeroCopy2D(arr) => arr
-                .as_slice()
-                .expect("ZeroCopy2D bool mask verified C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
+) -> PyResult<crate::ffi::BufND<'py, T>> {
+    ffi_borrow_nd_c(py, obj, "values", dtype_name)
 }
 
 fn borrow_optional_bool_mask<'py>(
@@ -215,83 +52,18 @@ fn borrow_optional_bool_mask<'py>(
     obj: Option<&Bound<'py, PyAny>>,
     nfields: usize,
     n_src: usize,
-) -> PyResult<Option<BorrowedBoolMask<'py>>> {
-    let Some(val) = obj else {
+) -> PyResult<Option<BufBoolMask<'py>>> {
+    if nfields == 1 {
+        if let Some(val) = obj.filter(|v| !v.is_none()) {
+            if let Ok(arr2) = val.cast::<numpy::PyArray2<bool>>() {
+                let _ = arr2;
+                return borrow_optional_bool_mask_batch(py, obj, nfields, n_src, "src_mask");
+            }
+            return borrow_optional_bool_mask_1d(py, obj, n_src, "src_mask");
+        }
         return Ok(None);
-    };
-    if val.is_none() {
-        return Ok(None);
     }
-    if let Ok(arr) = val.extract::<PyReadonlyArray1<'py, bool>>() {
-        let len = arr.shape()[0];
-        if len != n_src {
-            return Err(PyValueError::new_err(format!(
-                "src_mask must have length {n_src}, got {len}"
-            )));
-        }
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Some(BorrowedBoolMask::ZeroCopy1D(arr)));
-        }
-        return Ok(Some(BorrowedBoolMask::Owned(
-            arr.as_array().iter().copied().collect(),
-        )));
-    }
-    if let Ok(arr) = val.extract::<PyReadonlyArray2<'py, bool>>() {
-        if arr.shape() != [nfields, n_src] {
-            return Err(PyValueError::new_err(format!(
-                "src_mask must have shape ({nfields}, {n_src}), got {:?}",
-                arr.shape()
-            )));
-        }
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Some(BorrowedBoolMask::ZeroCopy2D(arr)));
-        }
-        return Ok(Some(BorrowedBoolMask::Owned(
-            arr.as_array().iter().copied().collect(),
-        )));
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (val, "bool"))?;
-    let ndim: usize = coerced.getattr("ndim")?.extract()?;
-    if ndim == 1 {
-        let arr = coerced.extract::<PyReadonlyArray1<'py, bool>>()?;
-        let len = arr.shape()[0];
-        if len != n_src {
-            return Err(PyValueError::new_err(format!(
-                "src_mask must have length {n_src}, got {len}"
-            )));
-        }
-        Ok(Some(BorrowedBoolMask::Owned(
-            arr.as_array().iter().copied().collect(),
-        )))
-    } else if ndim == 2 {
-        let arr = coerced.extract::<PyReadonlyArray2<'py, bool>>()?;
-        if arr.shape() != [nfields, n_src] {
-            return Err(PyValueError::new_err(format!(
-                "src_mask must have shape ({nfields}, {n_src}), got {:?}",
-                arr.shape()
-            )));
-        }
-        Ok(Some(BorrowedBoolMask::Owned(
-            arr.as_array().iter().copied().collect(),
-        )))
-    } else {
-        Err(PyValueError::new_err(format!(
-            "src_mask must be 1D or 2D, got {ndim}D"
-        )))
-    }
-}
-
-fn is_f32_array(obj: &Bound<'_, PyAny>) -> bool {
-    if obj.extract::<PyReadonlyArrayDyn<'_, f32>>().is_ok() {
-        return true;
-    }
-    if let Ok(dt) = obj.getattr("dtype") {
-        if let Ok(name) = dt.getattr("name").and_then(|n| n.extract::<String>()) {
-            return name == "float32";
-        }
-    }
-    false
+    borrow_optional_bool_mask_batch(py, obj, nfields, n_src, "src_mask")
 }
 
 fn parse_missing_value_mode(mode: &str) -> PyResult<MissingValueMode> {
@@ -308,27 +80,6 @@ fn parse_missing_value_mode(mode: &str) -> PyResult<MissingValueMode> {
             "unknown missing_mode {other:?}; expected 'renormalize', 'missing_if_all_missing', 'missing_if_any_missing', 'missing_if_heaviest_missing', or 'heaviest'"
         ))),
     }
-}
-
-fn into_c_pyarray_nd<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
-        .map_err(|e| PyValueError::new_err(format!("failed to reshape output array: {e}")))?;
-    Ok(arr.into_pyarray(py).into_any())
-}
-
-fn into_c_pyarray2<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    nrows: usize,
-    ncols: usize,
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = Array2::from_shape_vec((nrows, ncols), data)
-        .map_err(|e| PyValueError::new_err(format!("failed to construct 2D output array: {e}")))?;
-    Ok(arr.into_pyarray(py).into_any())
 }
 
 fn uv_to_cart_typed<'py, T: Element + ZeroAllocFloat>(
@@ -389,7 +140,7 @@ fn uv_to_cartesian_3d<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let lat_b = borrow_1d::<f64>(py, lats_rad, "float64")?;
     let lon_b = borrow_1d::<f64>(py, lons_rad, "float64")?;
-    if is_f32_array(u) && is_f32_array(v) {
+    if is_f32_array(py, u) && is_f32_array(py, v) {
         uv_to_cart_typed::<f32>(py, u, v, lat_b.as_slice(), lon_b.as_slice(), "float32")
     } else {
         uv_to_cart_typed::<f64>(py, u, v, lat_b.as_slice(), lon_b.as_slice(), "float64")
@@ -458,7 +209,7 @@ fn cartesian_3d_to_uv<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let lat_b = borrow_1d::<f64>(py, lats_rad, "float64")?;
     let lon_b = borrow_1d::<f64>(py, lons_rad, "float64")?;
-    if is_f32_array(vx) && is_f32_array(vy) && is_f32_array(vz) {
+    if is_f32_array(py, vx) && is_f32_array(py, vy) && is_f32_array(py, vz) {
         cart_to_uv_typed::<f32>(
             py,
             vx,
@@ -500,8 +251,8 @@ fn curvilinear_rotation_angles<'py>(
             lon_b.shape()
         )));
     }
-    let lat_s = lat_b.as_row_major_slice();
-    let lon_s = lon_b.as_row_major_slice();
+    let lat_s = lat_b.as_slice();
+    let lon_s = lon_b.as_slice();
     let (ca, sa) = detach_scoped(py, || {
         rs_curvilinear_rotation_angles(lat_s, lon_s, ny, nx, periodic_x)
     })
@@ -556,7 +307,7 @@ fn csr_vector_apply_typed<'py, T: Element + ZeroAllocFloat>(
             )));
         }
         let mask_b = borrow_optional_bool_mask(py, src_mask, 1, n_src)?;
-        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let (u_out, v_out) = detach_scoped(py, || {
             rs_apply_weights_csr_vector(
                 row_ptr,
@@ -602,9 +353,9 @@ fn csr_vector_apply_typed<'py, T: Element + ZeroAllocFloat>(
             )));
         }
         let mask_b = borrow_optional_bool_mask(py, src_mask, nfields, n_src)?;
-        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-        let u_s = u_b.as_row_major_slice();
-        let v_s = v_b.as_row_major_slice();
+        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+        let u_s = u_b.as_slice();
+        let v_s = v_b.as_slice();
         let (u_out, v_out) = detach_scoped(py, || {
             rs_apply_weights_csr_vector(
                 row_ptr,
@@ -708,7 +459,7 @@ fn apply_weights_csr_vector<'py>(
         _ => None,
     };
 
-    if is_f32_array(u) && is_f32_array(v) {
+    if is_f32_array(py, u) && is_f32_array(py, v) {
         csr_vector_apply_typed::<f32>(
             py,
             u,

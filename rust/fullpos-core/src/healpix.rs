@@ -667,25 +667,53 @@ pub fn fij_corner_to_z_lon(nside: usize, face: usize, ix: usize, iy: usize) -> (
     (z.clamp(-1.0, 1.0), phi)
 }
 
-/// Permute a batch `(nfields, npix)` of HEALPix fields between `Ring` and `Nested` ordering.
-pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
-    values: &[T],
+struct HealpixReorderPlan {
+    ring_to_nested: bool,
+    par: bool,
+    lut: Option<Vec<u32>>,
+}
+
+#[inline(never)]
+fn build_healpix_lut(spec: HealpixGridSpec, ring_to_nested: bool) -> Vec<u32> {
+    let np = spec.npoints;
+    if np >= PAR_WORK_THRESHOLD {
+        if ring_to_nested {
+            (0..np)
+                .into_par_iter()
+                .map(|n| spec.nest_to_ring(n) as u32)
+                .collect()
+        } else {
+            (0..np)
+                .into_par_iter()
+                .map(|r| spec.ring_to_nest(r) as u32)
+                .collect()
+        }
+    } else if ring_to_nested {
+        (0..np).map(|n| spec.nest_to_ring(n) as u32).collect()
+    } else {
+        (0..np).map(|r| spec.ring_to_nest(r) as u32).collect()
+    }
+}
+
+#[inline(never)]
+fn prepare_healpix_reorder(
+    val_len: usize,
     nfields: usize,
     spec: HealpixGridSpec,
     to_order: HealpixOrder,
-) -> Result<Vec<T>> {
+) -> Result<Option<HealpixReorderPlan>> {
     let np = spec.npoints;
     let expected = nfields
         .checked_mul(np)
         .ok_or_else(|| FullposError::InvalidArgument("HEALPix buffer size overflow".to_string()))?;
-    if values.len() != expected {
+    if val_len != expected {
         return Err(FullposError::DimensionMismatch {
             expected: expected.to_string(),
-            actual: values.len().to_string(),
+            actual: val_len.to_string(),
         });
     }
     if spec.order == to_order || np == 0 || nfields == 0 {
-        return Ok(values.to_vec());
+        return Ok(None);
     }
     if !spec.nside.is_power_of_two() {
         return Err(FullposError::InvalidGrid(format!(
@@ -693,17 +721,37 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
             spec.nside
         )));
     }
-
     let ring_to_nested = matches!(
         (spec.order, to_order),
         (HealpixOrder::Ring, HealpixOrder::Nested)
     );
     let par = expected >= PAR_WORK_THRESHOLD;
+    let lut = if nfields > 1 && np <= u32::MAX as usize {
+        Some(build_healpix_lut(spec, ring_to_nested))
+    } else {
+        None
+    };
+    Ok(Some(HealpixReorderPlan {
+        ring_to_nested,
+        par,
+        lut,
+    }))
+}
 
-    // Single-field fast path: 0-byte LUT allocation, single direct write pass (100% safe Rust).
+#[inline(never)]
+fn reorder_width<W: Copy + Send + Sync>(
+    values: &[W],
+    nfields: usize,
+    spec: HealpixGridSpec,
+    plan: &HealpixReorderPlan,
+) -> Vec<W> {
+    let np = spec.npoints;
+    let expected = values.len();
+
+    // Single-field fast path: 0-byte LUT allocation, single direct write pass.
     if nfields == 1 {
-        let out: Vec<T> = if par {
-            if ring_to_nested {
+        return if plan.par {
+            if plan.ring_to_nested {
                 (0..np)
                     .into_par_iter()
                     .map(|n| values[spec.nest_to_ring(n)])
@@ -714,37 +762,17 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
                     .map(|r| values[spec.ring_to_nest(r)])
                     .collect()
             }
-        } else if ring_to_nested {
+        } else if plan.ring_to_nested {
             (0..np).map(|n| values[spec.nest_to_ring(n)]).collect()
         } else {
             (0..np).map(|r| values[spec.ring_to_nest(r)]).collect()
         };
-        return Ok(out);
     }
 
-    // Multi-field path: amortize index mapping across fields with a compact `u32` LUT
-    // (half the cache footprint of `usize`) and single-pass parallel/serial collection.
-    if np <= u32::MAX as usize {
-        let lut: Vec<u32> = if np >= PAR_WORK_THRESHOLD {
-            if ring_to_nested {
-                (0..np)
-                    .into_par_iter()
-                    .map(|n| spec.nest_to_ring(n) as u32)
-                    .collect()
-            } else {
-                (0..np)
-                    .into_par_iter()
-                    .map(|r| spec.ring_to_nest(r) as u32)
-                    .collect()
-            }
-        } else if ring_to_nested {
-            (0..np).map(|n| spec.nest_to_ring(n) as u32).collect()
-        } else {
-            (0..np).map(|r| spec.ring_to_nest(r) as u32).collect()
-        };
-
-        if par {
-            let out: Vec<T> = (0..expected)
+    // Multi-field path with precomputed `u32` LUT.
+    if let Some(lut) = plan.lut.as_deref() {
+        if plan.par {
+            return (0..expected)
                 .into_par_iter()
                 .map(|idx| {
                     let f = idx / np;
@@ -752,32 +780,64 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
                     values[f * np + lut[i] as usize]
                 })
                 .collect();
-            return Ok(out);
         }
-
         let mut out = Vec::with_capacity(expected);
         for f in 0..nfields {
             let src = &values[f * np..(f + 1) * np];
             out.extend(lut.iter().map(|&src_idx| src[src_idx as usize]));
         }
-        return Ok(out);
+        return out;
     }
 
     // Ultra-large grid fallback (`np > u32::MAX`): compute index on the fly with zero LUT RAM.
-    let out: Vec<T> = (0..expected)
+    (0..expected)
         .into_par_iter()
         .map(|idx| {
             let f = idx / np;
             let i = idx - f * np;
-            let src_idx = if ring_to_nested {
+            let src_idx = if plan.ring_to_nested {
                 spec.nest_to_ring(i)
             } else {
                 spec.ring_to_nest(i)
             };
             values[f * np + src_idx]
         })
-        .collect();
-    Ok(out)
+        .collect()
+}
+
+/// Permute a batch `(nfields, npix)` of HEALPix fields between `Ring` and `Nested` ordering.
+pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
+    values: &[T],
+    nfields: usize,
+    spec: HealpixGridSpec,
+    to_order: HealpixOrder,
+) -> Result<Vec<T>> {
+    let Some(plan) = prepare_healpix_reorder(values.len(), nfields, spec, to_order)? else {
+        return Ok(values.to_vec());
+    };
+    let size = std::mem::size_of::<T>();
+    let align = std::mem::align_of::<T>();
+    if size == 4 && align == 4 && !std::mem::needs_drop::<T>() {
+        // SAFETY: `T` is `Copy` with identical 4-byte size/alignment to `u32`, and `reorder_width`
+        // performs pure bitwise element permutation without inspecting bits.
+        let src =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) };
+        let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
+        return Ok(unsafe {
+            Vec::from_raw_parts(out.as_mut_ptr().cast::<T>(), out.len(), out.capacity())
+        });
+    }
+    if size == 8 && align == 8 && !std::mem::needs_drop::<T>() {
+        // SAFETY: `T` is `Copy` with identical 8-byte size/alignment to `u64`, and `reorder_width`
+        // performs pure bitwise element permutation without inspecting bits.
+        let src =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u64>(), values.len()) };
+        let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
+        return Ok(unsafe {
+            Vec::from_raw_parts(out.as_mut_ptr().cast::<T>(), out.len(), out.capacity())
+        });
+    }
+    Ok(reorder_width(values, nfields, spec, &plan))
 }
 
 const PLL: [usize; 12] = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];

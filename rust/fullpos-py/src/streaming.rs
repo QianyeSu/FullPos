@@ -1,5 +1,4 @@
-//! PyO3 bindings for vertical chunk-streaming accumulators and memory-budget estimation
-//! (`fullpos-vertical` Phase 1, Phase 2, Phase 3).
+//! PyO3 bindings for vertical chunk-streaming accumulators and memory-budget estimation.
 
 use fullpos_core::FullposError;
 use fullpos_vertical::{
@@ -30,130 +29,150 @@ use numpy::{
     Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::borrow::Cow;
 
 use crate::constants::extract_constants;
+use crate::ffi::{
+    copy_2d_row_major, copy_3d_row_major, into_c_pyarray2, value_err, Buf1Or2Or3D, Buf2Or3D,
+    FloatSlice,
+};
 use crate::{detach_scoped, error_to_py};
 
-/// Send/Sync slice borrow extracted before `py.detach(...)` (zero-copy native `f32`/`f64`).
-#[derive(Copy, Clone)]
-enum RawSlice<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-}
-
-impl<'a> RawSlice<'a> {
-    #[inline]
-    fn is_f32(self) -> bool {
-        matches!(self, Self::F32(_))
-    }
-
-    #[inline]
-    fn as_f32(self) -> &'a [f32] {
-        match self {
-            Self::F32(s) => s,
-            Self::F64(_) => panic!("expected f32 slice"),
-        }
-    }
-
-    #[inline]
-    fn as_f64(self) -> &'a [f64] {
-        match self {
-            Self::F64(s) => s,
-            Self::F32(_) => panic!("expected f64 slice"),
-        }
-    }
-
-    #[inline]
-    fn as_f64_cow(self) -> Cow<'a, [f64]> {
-        match self {
-            Self::F64(s) => Cow::Borrowed(s),
-            Self::F32(s) => Cow::Owned(s.iter().map(|&x| x as f64).collect()),
-        }
-    }
-}
-
 enum StridedChunk<'py> {
-    F32B2(PyReadonlyArray2<'py, f32>),
-    F32B3(PyReadonlyArray3<'py, f32>),
-    F32Owned(Vec<f32>),
-    F64B2(PyReadonlyArray2<'py, f64>),
-    F64B3(PyReadonlyArray3<'py, f64>),
-    F64Owned(Vec<f64>),
+    F32(Buf2Or3D<'py, f32>),
+    F64(Buf2Or3D<'py, f64>),
 }
 
 impl StridedChunk<'_> {
     #[inline]
-    fn as_raw(&self) -> RawSlice<'_> {
+    fn as_slice(&self) -> FloatSlice<'_> {
         match self {
-            Self::F32B2(ro) => RawSlice::F32(ro.as_slice().unwrap()),
-            Self::F32B3(ro) => RawSlice::F32(ro.as_slice().unwrap()),
-            Self::F32Owned(v) => RawSlice::F32(v.as_slice()),
-            Self::F64B2(ro) => RawSlice::F64(ro.as_slice().unwrap()),
-            Self::F64B3(ro) => RawSlice::F64(ro.as_slice().unwrap()),
-            Self::F64Owned(v) => RawSlice::F64(v.as_slice()),
+            Self::F32(b) => FloatSlice::F32(b.as_slice()),
+            Self::F64(b) => FloatSlice::F64(b.as_slice()),
         }
     }
 }
 
 enum Vec1Or2<'py> {
-    F32B1(PyReadonlyArray1<'py, f32>),
-    F32B2(PyReadonlyArray2<'py, f32>),
-    F32B3(PyReadonlyArray3<'py, f32>),
-    F32Owned(Vec<f32>),
-    F64B1(PyReadonlyArray1<'py, f64>),
-    F64B2(PyReadonlyArray2<'py, f64>),
-    F64B3(PyReadonlyArray3<'py, f64>),
-    F64Owned(Vec<f64>),
+    F32(Buf1Or2Or3D<'py, f32>),
+    F64(Buf1Or2Or3D<'py, f64>),
 }
 
 impl Vec1Or2<'_> {
     #[inline]
-    fn as_raw(&self) -> RawSlice<'_> {
+    fn as_slice(&self) -> FloatSlice<'_> {
         match self {
-            Self::F32B1(ro) => RawSlice::F32(ro.as_slice().unwrap()),
-            Self::F32B2(ro) => RawSlice::F32(ro.as_slice().unwrap()),
-            Self::F32B3(ro) => RawSlice::F32(ro.as_slice().unwrap()),
-            Self::F32Owned(v) => RawSlice::F32(v.as_slice()),
-            Self::F64B1(ro) => RawSlice::F64(ro.as_slice().unwrap()),
-            Self::F64B2(ro) => RawSlice::F64(ro.as_slice().unwrap()),
-            Self::F64B3(ro) => RawSlice::F64(ro.as_slice().unwrap()),
-            Self::F64Owned(v) => RawSlice::F64(v.as_slice()),
+            Self::F32(b) => FloatSlice::F32(b.as_slice()),
+            Self::F64(b) => FloatSlice::F64(b.as_slice()),
         }
     }
 }
 
-fn copy_1d<T: Element + Copy>(ro: &PyReadonlyArray1<'_, T>) -> Vec<T> {
-    ro.as_array().iter().copied().collect()
+#[inline(never)]
+fn check_strided_2d_shape(
+    sh: &[usize],
+    name: &str,
+    expected_ncol: usize,
+    expected_cl: usize,
+) -> PyResult<()> {
+    if sh[0] != expected_ncol || sh[1] != expected_cl {
+        return Err(value_err(format!(
+            "{name} shape ({}, {}) does not match expected ({expected_ncol}, {expected_cl})",
+            sh[0], sh[1]
+        )));
+    }
+    Ok(())
 }
 
-fn copy_2d<T: Element + Copy>(ro: &PyReadonlyArray2<'_, T>) -> Vec<T> {
-    let v = ro.as_array();
-    let (r, c) = v.dim();
-    let mut out = Vec::with_capacity(r * c);
-    for i in 0..r {
-        for j in 0..c {
-            out.push(v[[i, j]]);
-        }
+#[inline(never)]
+fn check_strided_3d_shape(
+    sh: &[usize],
+    name: &str,
+    expected_ncol: usize,
+    expected_cl: usize,
+) -> PyResult<(usize, usize)> {
+    if sh[0] * sh[2] != expected_ncol || sh[1] != expected_cl {
+        return Err(value_err(format!(
+            "{name} shape ({}, {}, {}) does not match ncol={expected_ncol}, chunk_levels={expected_cl}",
+            sh[0], sh[1], sh[2]
+        )));
     }
-    out
+    Ok((sh[0], sh[2]))
 }
 
-fn copy_3d<T: Element + Copy>(ro: &PyReadonlyArray3<'_, T>) -> Vec<T> {
-    let v = ro.as_array();
-    let (a, b, c) = v.dim();
-    let mut out = Vec::with_capacity(a * b * c);
-    for i in 0..a {
-        for j in 0..b {
-            for k in 0..c {
-                out.push(v[[i, j, k]]);
-            }
-        }
+#[inline(never)]
+fn check_coord_1d_len(len: usize, name: &str, expected_lev: usize) -> PyResult<()> {
+    if len != expected_lev {
+        return Err(value_err(format!(
+            "{name} 1D len {len} != expected {expected_lev}"
+        )));
     }
-    out
+    Ok(())
+}
+
+#[inline(never)]
+fn check_coord_2d_shape(
+    sh: &[usize],
+    name: &str,
+    expected_ncol: usize,
+    expected_lev: usize,
+) -> PyResult<()> {
+    if sh[0] != expected_ncol || sh[1] != expected_lev {
+        return Err(value_err(format!(
+            "{name} 2D shape ({}, {}) != ({expected_ncol}, {expected_lev})",
+            sh[0], sh[1]
+        )));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_coord_3d_shape(
+    sh: &[usize],
+    name: &str,
+    expected_ncol: usize,
+    expected_lev: usize,
+) -> PyResult<()> {
+    if sh[0] * sh[2] != expected_ncol || sh[1] != expected_lev {
+        return Err(value_err(format!(
+            "{name} 3D shape ({}, {}, {}) != ncol={expected_ncol}, levels={expected_lev}",
+            sh[0], sh[1], sh[2]
+        )));
+    }
+    Ok(())
+}
+
+fn finish_strided_2d<'py, T: Element + Copy>(
+    ro: PyReadonlyArray2<'py, T>,
+    name: &str,
+    expected_ncol: usize,
+    expected_cl: usize,
+) -> PyResult<(Buf2Or3D<'py, T>, usize, usize)> {
+    let sh = ro.shape();
+    check_strided_2d_shape(sh, name, expected_ncol, expected_cl)?;
+    let buf = if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf2Or3D::Borrowed2(ro)
+    } else {
+        Buf2Or3D::Owned(copy_2d_row_major(&ro, sh[0], sh[1]))
+    };
+    Ok((buf, expected_ncol, 1))
+}
+
+fn finish_strided_3d<'py, T: Element + Copy>(
+    ro: PyReadonlyArray3<'py, T>,
+    name: &str,
+    expected_ncol: usize,
+    expected_cl: usize,
+) -> PyResult<(Buf2Or3D<'py, T>, usize, usize)> {
+    let sh = ro.shape();
+    let (no, ni) = check_strided_3d_shape(sh, name, expected_ncol, expected_cl)?;
+    let buf = if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf2Or3D::Borrowed3(ro)
+    } else {
+        Buf2Or3D::Owned(copy_3d_row_major(&ro, sh[0], sh[1], sh[2]))
+    };
+    Ok((buf, no, ni))
 }
 
 fn extract_strided_chunk<'py>(
@@ -164,104 +183,91 @@ fn extract_strided_chunk<'py>(
 ) -> PyResult<(StridedChunk<'py>, usize, usize)> {
     if obj.cast::<PyArray2<f32>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray2<'py, f32>>()?;
-        let sh = ro.shape();
-        if sh[0] != expected_ncol || sh[1] != expected_cl {
-            return Err(PyValueError::new_err(format!(
-                "{name} shape ({}, {}) does not match expected ({expected_ncol}, {expected_cl})",
-                sh[0], sh[1]
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            StridedChunk::F32B2(ro)
-        } else {
-            StridedChunk::F32Owned(copy_2d(&ro))
-        };
-        return Ok((buf, expected_ncol, 1));
+        let (buf, no, ni) = finish_strided_2d(ro, name, expected_ncol, expected_cl)?;
+        return Ok((StridedChunk::F32(buf), no, ni));
     }
     if obj.cast::<PyArray3<f32>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray3<'py, f32>>()?;
-        let sh = ro.shape();
-        if sh[0] * sh[2] != expected_ncol || sh[1] != expected_cl {
-            return Err(PyValueError::new_err(format!(
-                "{name} shape ({}, {}, {}) does not match ncol={expected_ncol}, chunk_levels={expected_cl}",
-                sh[0], sh[1], sh[2]
-            )));
-        }
-        let (no, ni) = (sh[0], sh[2]);
-        let buf = if ro.is_c_contiguous() {
-            StridedChunk::F32B3(ro)
-        } else {
-            StridedChunk::F32Owned(copy_3d(&ro))
-        };
-        return Ok((buf, no, ni));
+        let (buf, no, ni) = finish_strided_3d(ro, name, expected_ncol, expected_cl)?;
+        return Ok((StridedChunk::F32(buf), no, ni));
     }
     if obj.cast::<PyArray2<f64>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray2<'py, f64>>()?;
-        let sh = ro.shape();
-        if sh[0] != expected_ncol || sh[1] != expected_cl {
-            return Err(PyValueError::new_err(format!(
-                "{name} shape ({}, {}) does not match expected ({expected_ncol}, {expected_cl})",
-                sh[0], sh[1]
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            StridedChunk::F64B2(ro)
-        } else {
-            StridedChunk::F64Owned(copy_2d(&ro))
-        };
-        return Ok((buf, expected_ncol, 1));
+        let (buf, no, ni) = finish_strided_2d(ro, name, expected_ncol, expected_cl)?;
+        return Ok((StridedChunk::F64(buf), no, ni));
     }
     if obj.cast::<PyArray3<f64>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray3<'py, f64>>()?;
-        let sh = ro.shape();
-        if sh[0] * sh[2] != expected_ncol || sh[1] != expected_cl {
-            return Err(PyValueError::new_err(format!(
-                "{name} shape ({}, {}, {}) does not match ncol={expected_ncol}, chunk_levels={expected_cl}",
-                sh[0], sh[1], sh[2]
-            )));
-        }
-        let (no, ni) = (sh[0], sh[2]);
-        let buf = if ro.is_c_contiguous() {
-            StridedChunk::F64B3(ro)
-        } else {
-            StridedChunk::F64Owned(copy_3d(&ro))
-        };
-        return Ok((buf, no, ni));
+        let (buf, no, ni) = finish_strided_3d(ro, name, expected_ncol, expected_cl)?;
+        return Ok((StridedChunk::F64(buf), no, ni));
     }
     if let Ok(ro) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
-        let sh = ro.shape();
-        if sh[0] != expected_ncol || sh[1] != expected_cl {
-            return Err(PyValueError::new_err(format!(
-                "{name} shape ({}, {}) does not match expected ({expected_ncol}, {expected_cl})",
-                sh[0], sh[1]
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            StridedChunk::F64B2(ro)
-        } else {
-            StridedChunk::F64Owned(copy_2d(&ro))
-        };
-        return Ok((buf, expected_ncol, 1));
+        let (buf, no, ni) = finish_strided_2d(ro, name, expected_ncol, expected_cl)?;
+        return Ok((StridedChunk::F64(buf), no, ni));
     }
     let ro3 = obj.extract::<PyReadonlyArray3<'py, f64>>().map_err(|_| {
-        PyValueError::new_err(format!(
+        value_err(format!(
             "{name} must be a 2D (ncol, chunk_levels) or 3D (n_outer, chunk_levels, n_inner) float32/float64 array"
         ))
     })?;
-    let sh = ro3.shape();
-    if sh[0] * sh[2] != expected_ncol || sh[1] != expected_cl {
-        return Err(PyValueError::new_err(format!(
-            "{name} shape ({}, {}, {}) does not match ncol={expected_ncol}, chunk_levels={expected_cl}",
-            sh[0], sh[1], sh[2]
-        )));
-    }
-    let (no, ni) = (sh[0], sh[2]);
-    let buf = if ro3.is_c_contiguous() {
-        StridedChunk::F64B3(ro3)
+    let (buf, no, ni) = finish_strided_3d(ro3, name, expected_ncol, expected_cl)?;
+    Ok((StridedChunk::F64(buf), no, ni))
+}
+
+fn extract_opt_strided_chunk<'py>(
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+    expected_ncol: usize,
+    expected_cl: usize,
+) -> PyResult<Option<(StridedChunk<'py>, usize, usize)>> {
+    obj.filter(|x| !x.is_none())
+        .map(|x| extract_strided_chunk(x, name, expected_ncol, expected_cl))
+        .transpose()
+}
+
+fn finish_coord_1d<'py, T: Element + Copy>(
+    ro: PyReadonlyArray1<'py, T>,
+    name: &str,
+    expected_lev: usize,
+) -> PyResult<Buf1Or2Or3D<'py, T>> {
+    check_coord_1d_len(ro.len(), name, expected_lev)?;
+    if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+        Ok(Buf1Or2Or3D::Borrowed1(ro))
     } else {
-        StridedChunk::F64Owned(copy_3d(&ro3))
-    };
-    Ok((buf, no, ni))
+        Ok(Buf1Or2Or3D::Owned(ro.as_array().iter().copied().collect()))
+    }
+}
+
+fn finish_coord_2d<'py, T: Element + Copy>(
+    ro: PyReadonlyArray2<'py, T>,
+    name: &str,
+    expected_ncol: usize,
+    expected_lev: usize,
+) -> PyResult<Buf1Or2Or3D<'py, T>> {
+    let sh = ro.shape();
+    check_coord_2d_shape(sh, name, expected_ncol, expected_lev)?;
+    if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+        Ok(Buf1Or2Or3D::Borrowed2(ro))
+    } else {
+        Ok(Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, sh[0], sh[1])))
+    }
+}
+
+fn finish_coord_3d<'py, T: Element + Copy>(
+    ro: PyReadonlyArray3<'py, T>,
+    name: &str,
+    expected_ncol: usize,
+    expected_lev: usize,
+) -> PyResult<Buf1Or2Or3D<'py, T>> {
+    let sh = ro.shape();
+    check_coord_3d_shape(sh, name, expected_ncol, expected_lev)?;
+    if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+        Ok(Buf1Or2Or3D::Borrowed3(ro))
+    } else {
+        Ok(Buf1Or2Or3D::Owned(copy_3d_row_major(
+            &ro, sh[0], sh[1], sh[2],
+        )))
+    }
 }
 
 fn extract_coord_chunk<'py>(
@@ -272,177 +278,148 @@ fn extract_coord_chunk<'py>(
 ) -> PyResult<(Vec1Or2<'py>, bool)> {
     if obj.cast::<PyArray1<f32>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray1<'py, f32>>()?;
-        if ro.len() != expected_lev {
-            return Err(PyValueError::new_err(format!(
-                "{name} 1D len {} != expected {expected_lev}",
-                ro.len()
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            Vec1Or2::F32B1(ro)
-        } else {
-            Vec1Or2::F32Owned(copy_1d(&ro))
-        };
-        return Ok((buf, true));
+        return Ok((Vec1Or2::F32(finish_coord_1d(ro, name, expected_lev)?), true));
     }
     if obj.cast::<PyArray1<f64>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray1<'py, f64>>()?;
-        if ro.len() != expected_lev {
-            return Err(PyValueError::new_err(format!(
-                "{name} 1D len {} != expected {expected_lev}",
-                ro.len()
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            Vec1Or2::F64B1(ro)
-        } else {
-            Vec1Or2::F64Owned(copy_1d(&ro))
-        };
-        return Ok((buf, true));
+        return Ok((Vec1Or2::F64(finish_coord_1d(ro, name, expected_lev)?), true));
     }
     if obj.cast::<PyArray2<f32>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray2<'py, f32>>()?;
-        let sh = ro.shape();
-        if sh[0] != expected_ncol || sh[1] != expected_lev {
-            return Err(PyValueError::new_err(format!(
-                "{name} 2D shape ({}, {}) != ({expected_ncol}, {expected_lev})",
-                sh[0], sh[1]
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            Vec1Or2::F32B2(ro)
-        } else {
-            Vec1Or2::F32Owned(copy_2d(&ro))
-        };
-        return Ok((buf, false));
+        return Ok((
+            Vec1Or2::F32(finish_coord_2d(ro, name, expected_ncol, expected_lev)?),
+            false,
+        ));
     }
     if obj.cast::<PyArray3<f32>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray3<'py, f32>>()?;
-        let sh = ro.shape();
-        if sh[0] * sh[2] != expected_ncol || sh[1] != expected_lev {
-            return Err(PyValueError::new_err(format!(
-                "{name} 3D shape ({}, {}, {}) != ncol={expected_ncol}, levels={expected_lev}",
-                sh[0], sh[1], sh[2]
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            Vec1Or2::F32B3(ro)
-        } else {
-            Vec1Or2::F32Owned(copy_3d(&ro))
-        };
-        return Ok((buf, false));
+        return Ok((
+            Vec1Or2::F32(finish_coord_3d(ro, name, expected_ncol, expected_lev)?),
+            false,
+        ));
     }
     if obj.cast::<PyArray2<f64>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray2<'py, f64>>()?;
-        let sh = ro.shape();
-        if sh[0] != expected_ncol || sh[1] != expected_lev {
-            return Err(PyValueError::new_err(format!(
-                "{name} 2D shape ({}, {}) != ({expected_ncol}, {expected_lev})",
-                sh[0], sh[1]
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            Vec1Or2::F64B2(ro)
-        } else {
-            Vec1Or2::F64Owned(copy_2d(&ro))
-        };
-        return Ok((buf, false));
+        return Ok((
+            Vec1Or2::F64(finish_coord_2d(ro, name, expected_ncol, expected_lev)?),
+            false,
+        ));
     }
     if obj.cast::<PyArray3<f64>>().is_ok() {
         let ro = obj.extract::<PyReadonlyArray3<'py, f64>>()?;
-        let sh = ro.shape();
-        if sh[0] * sh[2] != expected_ncol || sh[1] != expected_lev {
-            return Err(PyValueError::new_err(format!(
-                "{name} 3D shape ({}, {}, {}) != ncol={expected_ncol}, levels={expected_lev}",
-                sh[0], sh[1], sh[2]
-            )));
-        }
-        let buf = if ro.is_c_contiguous() {
-            Vec1Or2::F64B3(ro)
-        } else {
-            Vec1Or2::F64Owned(copy_3d(&ro))
-        };
-        return Ok((buf, false));
+        return Ok((
+            Vec1Or2::F64(finish_coord_3d(ro, name, expected_ncol, expected_lev)?),
+            false,
+        ));
     }
     if let Ok(ro1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
-        if ro1.len() != expected_lev {
-            return Err(PyValueError::new_err(format!(
-                "{name} 1D len {} != expected {expected_lev}",
-                ro1.len()
-            )));
-        }
-        let buf = if ro1.is_c_contiguous() {
-            Vec1Or2::F64B1(ro1)
-        } else {
-            Vec1Or2::F64Owned(copy_1d(&ro1))
-        };
-        return Ok((buf, true));
+        return Ok((
+            Vec1Or2::F64(finish_coord_1d(ro1, name, expected_lev)?),
+            true,
+        ));
     }
     if let Ok(ro2) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
-        let sh = ro2.shape();
-        if sh[0] != expected_ncol || sh[1] != expected_lev {
-            return Err(PyValueError::new_err(format!(
-                "{name} 2D shape ({}, {}) != ({expected_ncol}, {expected_lev})",
-                sh[0], sh[1]
-            )));
-        }
-        let buf = if ro2.is_c_contiguous() {
-            Vec1Or2::F64B2(ro2)
-        } else {
-            Vec1Or2::F64Owned(copy_2d(&ro2))
-        };
-        return Ok((buf, false));
+        return Ok((
+            Vec1Or2::F64(finish_coord_2d(ro2, name, expected_ncol, expected_lev)?),
+            false,
+        ));
     }
-    let ro3 = obj.extract::<PyReadonlyArray3<'py, f64>>().map_err(|_| {
-        PyValueError::new_err(format!("{name} must be a 1D/2D/3D float32/float64 array"))
-    })?;
-    let sh = ro3.shape();
-    if sh[0] * sh[2] != expected_ncol || sh[1] != expected_lev {
-        return Err(PyValueError::new_err(format!(
-            "{name} 3D shape ({}, {}, {}) != ncol={expected_ncol}, levels={expected_lev}",
-            sh[0], sh[1], sh[2]
-        )));
-    }
-    let buf = if ro3.is_c_contiguous() {
-        Vec1Or2::F64B3(ro3)
-    } else {
-        Vec1Or2::F64Owned(copy_3d(&ro3))
-    };
-    Ok((buf, false))
+    let ro3 = obj
+        .extract::<PyReadonlyArray3<'py, f64>>()
+        .map_err(|_| value_err(format!("{name} must be a 1D/2D/3D float32/float64 array")))?;
+    Ok((
+        Vec1Or2::F64(finish_coord_3d(ro3, name, expected_ncol, expected_lev)?),
+        false,
+    ))
 }
 
+#[inline(never)]
+fn infer_shape_lev(obj: &Bound<'_, PyAny>, default_cl: usize) -> usize {
+    obj.getattr("shape")
+        .and_then(|s| {
+            let dims: Vec<usize> = s.extract()?;
+            Ok(*dims.get(1).or(dims.first()).unwrap_or(&default_cl))
+        })
+        .unwrap_or(default_cl)
+}
+
+fn extract_opt_coord_inferred<'py>(
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+    ncol: usize,
+    default_cl: usize,
+) -> PyResult<Option<(Vec1Or2<'py>, bool)>> {
+    let Some(pc) = obj.filter(|x| !x.is_none()) else {
+        return Ok(None);
+    };
+    let sh_lev = infer_shape_lev(pc, default_cl);
+    Ok(Some(extract_coord_chunk(pc, name, ncol, sh_lev)?))
+}
+
+#[inline(never)]
 fn extract_1d_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
     let ro = obj
         .extract::<PyReadonlyArray1<'_, f64>>()
-        .map_err(|_| PyValueError::new_err(format!("{name} must be a 1D float array")))?;
+        .map_err(|_| value_err(format!("{name} must be a 1D float array")))?;
     Ok(ro.as_array().iter().copied().collect())
 }
 
+#[inline(never)]
 fn extract_opt_1d_f64(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Vec<f64>>> {
-    match obj {
+    match obj.filter(|v| !v.is_none()) {
         None => Ok(None),
-        Some(v) if v.is_none() => Ok(None),
         Some(v) => Ok(Some(extract_1d_f64(v, name)?)),
     }
 }
 
+#[inline(never)]
 fn extract_flat_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
     if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
         return Ok(ro.as_array().iter().copied().collect());
     }
     if let Ok(ro2) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
-        return Ok(copy_2d(&ro2));
+        let sh = ro2.shape();
+        return Ok(copy_2d_row_major(&ro2, sh[0], sh[1]));
     }
-    Err(PyValueError::new_err(format!(
-        "{name} must be a 1D or 2D float array"
-    )))
+    Err(value_err(format!("{name} must be a 1D or 2D float array")))
 }
 
+#[inline(never)]
 fn extract_opt_flat_f64(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Vec<f64>>> {
-    match obj {
+    match obj.filter(|v| !v.is_none()) {
         None => Ok(None),
-        Some(v) if v.is_none() => Ok(None),
         Some(v) => Ok(Some(extract_flat_f64(v, name)?)),
+    }
+}
+
+#[inline(never)]
+fn extract_target_1d_or_2d(
+    obj: &Bound<'_, PyAny>,
+    ncol: usize,
+    err_msg: &str,
+    min_2d_cols: usize,
+    subtract_one: bool,
+) -> PyResult<(Vec<f64>, bool, usize)> {
+    if let Ok(r1) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        let v: Vec<f64> = r1.as_array().iter().copied().collect();
+        let n = if subtract_one {
+            v.len().saturating_sub(1)
+        } else {
+            v.len()
+        };
+        Ok((v, true, n))
+    } else {
+        let r2 = obj.extract::<PyReadonlyArray2<'_, f64>>()?;
+        let sh = r2.shape();
+        if sh[0] != ncol || sh[1] < min_2d_cols {
+            return Err(value_err(err_msg.to_owned()));
+        }
+        let n = if subtract_one {
+            sh[1].saturating_sub(1)
+        } else {
+            sh[1]
+        };
+        Ok((copy_2d_row_major(&r2, sh[0], sh[1]), false, n))
     }
 }
 
@@ -462,17 +439,15 @@ impl ParsedBound {
     }
 }
 
+#[inline(never)]
 fn parse_bound(
     obj: Option<&Bound<'_, PyAny>>,
     name: &str,
     expected_ncol: usize,
 ) -> PyResult<ParsedBound> {
-    let Some(val) = obj else {
+    let Some(val) = obj.filter(|v| !v.is_none()) else {
         return Ok(ParsedBound::None);
     };
-    if val.is_none() {
-        return Ok(ParsedBound::None);
-    }
     if let Ok(s) = val.extract::<f64>() {
         return Ok(ParsedBound::Scalar(s));
     }
@@ -481,7 +456,7 @@ fn parse_bound(
         return Ok(ParsedBound::Scalar(v[0]));
     }
     if v.len() != expected_ncol {
-        return Err(PyValueError::new_err(format!(
+        return Err(value_err(format!(
             "{name} len {} != expected ncol {expected_ncol}",
             v.len()
         )));
@@ -489,10 +464,28 @@ fn parse_bound(
     Ok(ParsedBound::PerCol(v))
 }
 
+#[inline(never)]
+fn extract_hybrid_meta(
+    py: Python<'_>,
+    ak: &Bound<'_, PyAny>,
+    bk: &Bound<'_, PyAny>,
+    ps: &Bound<'_, PyAny>,
+    constants: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>, RsThermodynamicConstants)> {
+    Ok((
+        extract_1d_f64(ak, "ak")?,
+        extract_1d_f64(bk, "bk")?,
+        extract_flat_f64(ps, "ps")?,
+        parse_constants(py, constants)?,
+    ))
+}
+
+#[inline]
 fn vec_to_py1d<'py>(py: Python<'py>, v: Vec<f64>) -> Bound<'py, PyArray1<f64>> {
     Array1::from_vec(v).into_pyarray(py)
 }
 
+#[inline(never)]
 fn vec_to_py2d<'py>(
     py: Python<'py>,
     v: Vec<f64>,
@@ -501,23 +494,65 @@ fn vec_to_py2d<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     numpy::ndarray::Array2::from_shape_vec((rows, cols), v)
         .map(|arr| arr.into_pyarray(py))
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+        .map_err(|e| value_err(e.to_string()))
 }
 
+#[inline(never)]
+fn dict_from_f64_vecs<'py>(
+    py: Python<'py>,
+    items: Vec<(&'static str, Vec<f64>)>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for (k, v) in items {
+        d.set_item(k, vec_to_py1d(py, v))?;
+    }
+    Ok(d)
+}
+
+#[inline(never)]
+fn dict_set_opt_f64<'py>(
+    py: Python<'py>,
+    d: &Bound<'py, PyDict>,
+    key: &'static str,
+    val: Option<Vec<f64>>,
+) -> PyResult<()> {
+    match val {
+        Some(v) => d.set_item(key, vec_to_py1d(py, v)),
+        None => d.set_item(key, py.None()),
+    }
+}
+
+#[inline(never)]
 fn validate_k_range(k_start: isize, k_stop: isize, nlev: usize) -> PyResult<(usize, usize)> {
     if k_start < 0 || k_stop <= k_start || (k_stop as usize) > nlev {
-        return Err(PyValueError::new_err(format!(
+        return Err(value_err(format!(
             "invalid chunk range [{k_start}, {k_stop}) for nlev={nlev}"
         )));
     }
     Ok((k_start as usize, k_stop as usize))
 }
 
+#[inline(never)]
 fn parse_constants(
     py: Python<'_>,
     constants: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<RsThermodynamicConstants> {
     Ok(extract_constants(py, constants)?.unwrap_or_default())
+}
+
+#[inline]
+fn estimate_mem<A: StreamingAccumulator>(
+    acc: &A,
+    chunk_levels: usize,
+) -> PyResult<StreamingMemoryEstimate> {
+    acc.estimate_memory_bytes(chunk_levels)
+        .map(StreamingMemoryEstimate::from_rs)
+        .map_err(error_to_py)
+}
+
+#[inline]
+fn merge_acc<A: MergeableAccumulator>(dst: &mut A, src: &A) -> PyResult<()> {
+    dst.merge(src).map_err(error_to_py)
 }
 
 // ============================================================================
@@ -628,11 +663,8 @@ impl HydrostaticStreamState {
         phis: Option<&Bound<'_, PyAny>>,
         constants: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let tc = parse_constants(py, constants)?;
         let inner =
             RsHydrostaticStreamState::new_hybrid(&ak_v, &bk_v, &ps_v, phis_v.as_deref(), tc)
                 .map_err(error_to_py)?;
@@ -708,11 +740,12 @@ pub struct ChunkSeamState {
     inner: RsChunkSeamState,
 }
 
+#[inline(never)]
 fn parse_direction(direction: &str) -> PyResult<StreamDirection> {
     match direction {
         "bottom_up" => Ok(StreamDirection::BottomUp),
         "top_down" => Ok(StreamDirection::TopDown),
-        other => Err(PyValueError::new_err(format!(
+        other => Err(value_err(format!(
             "direction must be 'bottom_up' or 'top_down', got {other:?}"
         ))),
     }
@@ -791,9 +824,10 @@ impl ChunkSeamState {
 }
 
 // ============================================================================
-// Phase 1: StreamingColumnIntegralAccumulator
+// StreamingColumnIntegralAccumulator
 // ============================================================================
 
+#[inline(never)]
 fn parse_col_mode(
     mode: &str,
     divide_by_g: bool,
@@ -813,10 +847,24 @@ fn parse_col_mode(
             has_ke,
             skipna,
         }),
-        other => Err(PyValueError::new_err(format!(
+        other => Err(value_err(format!(
             "unknown StreamingColumnIntegralAccumulator mode {other:?}"
         ))),
     }
+}
+
+#[inline(never)]
+fn extract_col_common_opts(
+    ncol: usize,
+    phis: Option<&Bound<'_, PyAny>>,
+    p_top: Option<&Bound<'_, PyAny>>,
+    p_bottom: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Option<Vec<f64>>, ParsedBound, ParsedBound)> {
+    Ok((
+        extract_opt_flat_f64(phis, "phis")?,
+        parse_bound(p_top, "p_top", ncol)?,
+        parse_bound(p_bottom, "p_bottom", ncol)?,
+    ))
 }
 
 #[pyclass(name = "StreamingColumnIntegralAccumulator")]
@@ -847,14 +895,8 @@ impl StreamingColumnIntegralAccumulator {
         has_ke: bool,
     ) -> PyResult<Self> {
         let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
-        let ncol = ps_v.len();
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let pt_b = parse_bound(p_top, "p_top", ncol)?;
-        let pb_b = parse_bound(p_bottom, "p_bottom", ncol)?;
-        let tc = parse_constants(py, constants)?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ps_v.len(), phis, p_top, p_bottom)?;
         let inner = RsStreamingColumnIntegralAccumulator::new_hybrid(
             m,
             &ak_v,
@@ -892,9 +934,7 @@ impl StreamingColumnIntegralAccumulator {
         let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
         let ph_v = extract_1d_f64(p_half_1d, "p_half_1d")?;
         let ps_v = extract_opt_flat_f64(ps, "ps")?;
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let pt_b = parse_bound(p_top, "p_top", ncol)?;
-        let pb_b = parse_bound(p_bottom, "p_bottom", ncol)?;
+        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
         let tc = parse_constants(py, constants)?;
         let inner = RsStreamingColumnIntegralAccumulator::new_half_pressure_1d(
             m,
@@ -933,9 +973,7 @@ impl StreamingColumnIntegralAccumulator {
     ) -> PyResult<Self> {
         let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
         let ps_v = extract_opt_flat_f64(ps, "ps")?;
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let pt_b = parse_bound(p_top, "p_top", ncol)?;
-        let pb_b = parse_bound(p_bottom, "p_bottom", ncol)?;
+        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
         let tc = parse_constants(py, constants)?;
         let inner = RsStreamingColumnIntegralAccumulator::new_half_pressure_chunked(
             m,
@@ -975,9 +1013,7 @@ impl StreamingColumnIntegralAccumulator {
         let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
         let pf_v = extract_1d_f64(p_full_1d, "p_full_1d")?;
         let ps_v = extract_opt_flat_f64(ps, "ps")?;
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let pt_b = parse_bound(p_top, "p_top", ncol)?;
-        let pb_b = parse_bound(p_bottom, "p_bottom", ncol)?;
+        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
         let tc = parse_constants(py, constants)?;
         let inner = RsStreamingColumnIntegralAccumulator::new_full_pressure_1d(
             m,
@@ -1017,9 +1053,7 @@ impl StreamingColumnIntegralAccumulator {
         let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
         let dir = parse_direction(direction)?;
         let ps_v = extract_opt_flat_f64(ps, "ps")?;
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let pt_b = parse_bound(p_top, "p_top", ncol)?;
-        let pb_b = parse_bound(p_bottom, "p_bottom", ncol)?;
+        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
         let tc = parse_constants(py, constants)?;
         let inner = RsStreamingColumnIntegralAccumulator::new_full_pressure_chunked(
             m,
@@ -1070,81 +1104,33 @@ impl StreamingColumnIntegralAccumulator {
         let cl = ke - ks;
         let ncol = self.inner.ncol();
         let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
-        let p_parsed = if let Some(pc) = p_chunk.filter(|x| !x.is_none()) {
-            let sh_lev = pc
-                .getattr("shape")
-                .and_then(|s| {
-                    let dims: Vec<usize> = s.extract()?;
-                    Ok(*dims.get(1).or(dims.first()).unwrap_or(&cl))
-                })
-                .unwrap_or(cl);
-            Some(extract_coord_chunk(pc, "p_chunk", ncol, sh_lev)?)
-        } else {
-            None
-        };
+        let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
 
-        let vr = vbuf.as_raw();
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_raw(), *p1d));
+        let vr = vbuf.as_slice();
+        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
+
+        macro_rules! call_scalar {
+            ($t:ty, $p:ty, $v:expr, $ps:expr, $p1d:expr) => {
+                self.inner
+                    .update_scalar_chunk::<$t, $p>(ks, ke, $v, $ps, $p1d, n_outer, n_inner)
+            };
+        }
 
         detach_scoped(py, || match (vr.is_f32(), pr) {
-            (true, None) => self.inner.update_scalar_chunk::<f32, f64>(
-                ks,
-                ke,
-                vr.as_f32(),
-                None,
-                false,
-                n_outer,
-                n_inner,
-            ),
-            (false, None) => self.inner.update_scalar_chunk::<f64, f64>(
-                ks,
-                ke,
-                vr.as_f64(),
-                None,
-                false,
-                n_outer,
-                n_inner,
-            ),
+            (true, None) => call_scalar!(f32, f64, vr.as_f32(), None, false),
+            (false, None) => call_scalar!(f64, f64, vr.as_f64(), None, false),
             (true, Some((p_raw, p1d))) if p_raw.is_f32() => {
-                self.inner.update_scalar_chunk::<f32, f32>(
-                    ks,
-                    ke,
-                    vr.as_f32(),
-                    Some(p_raw.as_f32()),
-                    p1d,
-                    n_outer,
-                    n_inner,
-                )
+                call_scalar!(f32, f32, vr.as_f32(), Some(p_raw.as_f32()), p1d)
             }
-            (true, Some((p_raw, p1d))) => self.inner.update_scalar_chunk::<f32, f64>(
-                ks,
-                ke,
-                vr.as_f32(),
-                Some(p_raw.as_f64()),
-                p1d,
-                n_outer,
-                n_inner,
-            ),
+            (true, Some((p_raw, p1d))) => {
+                call_scalar!(f32, f64, vr.as_f32(), Some(p_raw.as_f64()), p1d)
+            }
             (false, Some((p_raw, p1d))) if p_raw.is_f32() => {
-                self.inner.update_scalar_chunk::<f64, f32>(
-                    ks,
-                    ke,
-                    vr.as_f64(),
-                    Some(p_raw.as_f32()),
-                    p1d,
-                    n_outer,
-                    n_inner,
-                )
+                call_scalar!(f64, f32, vr.as_f64(), Some(p_raw.as_f32()), p1d)
             }
-            (false, Some((p_raw, p1d))) => self.inner.update_scalar_chunk::<f64, f64>(
-                ks,
-                ke,
-                vr.as_f64(),
-                Some(p_raw.as_f64()),
-                p1d,
-                n_outer,
-                n_inner,
-            ),
+            (false, Some((p_raw, p1d))) => {
+                call_scalar!(f64, f64, vr.as_f64(), Some(p_raw.as_f64()), p1d)
+            }
         })
         .map_err(error_to_py)
     }
@@ -1167,94 +1153,53 @@ impl StreamingColumnIntegralAccumulator {
         let (ubuf, uo, ui) = extract_strided_chunk(u, "u", ncol, cl)?;
         let (vbuf, vo, vi) = extract_strided_chunk(v, "v", ncol, cl)?;
         if (uo, ui) != (n_outer, n_inner) || (vo, vi) != (n_outer, n_inner) {
-            return Err(PyValueError::new_err("q, u, v layouts must match"));
+            return Err(value_err("q, u, v layouts must match".to_owned()));
         }
-        let p_parsed = if let Some(pc) = p_chunk.filter(|x| !x.is_none()) {
-            let sh_lev = pc
-                .getattr("shape")
-                .and_then(|s| {
-                    let dims: Vec<usize> = s.extract()?;
-                    Ok(*dims.get(1).or(dims.first()).unwrap_or(&cl))
-                })
-                .unwrap_or(cl);
-            Some(extract_coord_chunk(pc, "p_chunk", ncol, sh_lev)?)
-        } else {
-            None
-        };
-        let (qr, ur, vr) = (qbuf.as_raw(), ubuf.as_raw(), vbuf.as_raw());
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_raw(), *p1d));
+        let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
+        let (qr, ur, vr) = (qbuf.as_slice(), ubuf.as_slice(), vbuf.as_slice());
+        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
         let all_f32 = qr.is_f32() && ur.is_f32() && vr.is_f32();
+
+        macro_rules! call_ivt {
+            ($t:ty, $p:ty, $q:expr, $u:expr, $v:expr, $ps:expr, $p1d:expr) => {
+                self.inner
+                    .update_ivt_chunk::<$t, $p>(ks, ke, $q, $u, $v, $ps, $p1d, n_outer, n_inner)
+            };
+        }
+
         detach_scoped(py, || {
             if all_f32 {
                 match pr {
-                    None => self.inner.update_ivt_chunk::<f32, f64>(
-                        ks,
-                        ke,
+                    None => call_ivt!(f32, f64, qr.as_f32(), ur.as_f32(), vr.as_f32(), None, false),
+                    Some((p_raw, p1d)) if p_raw.is_f32() => call_ivt!(
+                        f32,
+                        f32,
                         qr.as_f32(),
                         ur.as_f32(),
                         vr.as_f32(),
-                        None,
-                        false,
-                        n_outer,
-                        n_inner,
+                        Some(p_raw.as_f32()),
+                        p1d
                     ),
-                    Some((p_raw, p1d)) if p_raw.is_f32() => {
-                        self.inner.update_ivt_chunk::<f32, f32>(
-                            ks,
-                            ke,
-                            qr.as_f32(),
-                            ur.as_f32(),
-                            vr.as_f32(),
-                            Some(p_raw.as_f32()),
-                            p1d,
-                            n_outer,
-                            n_inner,
-                        )
-                    }
-                    Some((p_raw, p1d)) => self.inner.update_ivt_chunk::<f32, f64>(
-                        ks,
-                        ke,
+                    Some((p_raw, p1d)) => call_ivt!(
+                        f32,
+                        f64,
                         qr.as_f32(),
                         ur.as_f32(),
                         vr.as_f32(),
                         Some(p_raw.as_f64()),
-                        p1d,
-                        n_outer,
-                        n_inner,
+                        p1d
                     ),
                 }
             } else {
-                let q64 = qr.as_f64_cow();
-                let u64 = ur.as_f64_cow();
-                let v64 = vr.as_f64_cow();
+                let (q64, u64, v64) = (qr.as_f64_cow(), ur.as_f64_cow(), vr.as_f64_cow());
                 match pr {
-                    None => self.inner.update_ivt_chunk::<f64, f64>(
-                        ks, ke, &q64, &u64, &v64, None, false, n_outer, n_inner,
-                    ),
+                    None => call_ivt!(f64, f64, &q64, &u64, &v64, None, false),
                     Some((p_raw, p1d)) if p_raw.is_f32() => {
-                        self.inner.update_ivt_chunk::<f64, f32>(
-                            ks,
-                            ke,
-                            &q64,
-                            &u64,
-                            &v64,
-                            Some(p_raw.as_f32()),
-                            p1d,
-                            n_outer,
-                            n_inner,
-                        )
+                        call_ivt!(f64, f32, &q64, &u64, &v64, Some(p_raw.as_f32()), p1d)
                     }
-                    Some((p_raw, p1d)) => self.inner.update_ivt_chunk::<f64, f64>(
-                        ks,
-                        ke,
-                        &q64,
-                        &u64,
-                        &v64,
-                        Some(p_raw.as_f64()),
-                        p1d,
-                        n_outer,
-                        n_inner,
-                    ),
+                    Some((p_raw, p1d)) => {
+                        call_ivt!(f64, f64, &q64, &u64, &v64, Some(p_raw.as_f64()), p1d)
+                    }
                 }
             }
         })
@@ -1279,46 +1224,31 @@ impl StreamingColumnIntegralAccumulator {
         let cl = ke - ks;
         let ncol = self.inner.ncol();
         let (tbuf, n_outer, n_inner) = extract_strided_chunk(t, "t", ncol, cl)?;
-        let qbuf = q
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "q", ncol, cl))
-            .transpose()?;
-        let phibuf = phi
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "phi", ncol, cl))
-            .transpose()?;
-        let ubuf = u
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "u", ncol, cl))
-            .transpose()?;
-        let vbuf = v
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "v", ncol, cl))
-            .transpose()?;
-        let p_parsed = if let Some(pc) = p_chunk.filter(|x| !x.is_none()) {
-            let sh_lev = pc
-                .getattr("shape")
-                .and_then(|s| {
-                    let dims: Vec<usize> = s.extract()?;
-                    Ok(*dims.get(1).or(dims.first()).unwrap_or(&cl))
-                })
-                .unwrap_or(cl);
-            Some(extract_coord_chunk(pc, "p_chunk", ncol, sh_lev)?)
-        } else {
-            None
-        };
+        let qbuf = extract_opt_strided_chunk(q, "q", ncol, cl)?;
+        let phibuf = extract_opt_strided_chunk(phi, "phi", ncol, cl)?;
+        let ubuf = extract_opt_strided_chunk(u, "u", ncol, cl)?;
+        let vbuf = extract_opt_strided_chunk(v, "v", ncol, cl)?;
+        let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
 
-        let tr = tbuf.as_raw();
-        let qr = qbuf.as_ref().map(|b| b.0.as_raw());
-        let phir = phibuf.as_ref().map(|b| b.0.as_raw());
-        let ur = ubuf.as_ref().map(|b| b.0.as_raw());
-        let vr = vbuf.as_ref().map(|b| b.0.as_raw());
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_raw(), *p1d));
+        let tr = tbuf.as_slice();
+        let qr = qbuf.as_ref().map(|b| b.0.as_slice());
+        let phir = phibuf.as_ref().map(|b| b.0.as_slice());
+        let ur = ubuf.as_ref().map(|b| b.0.as_slice());
+        let vr = vbuf.as_ref().map(|b| b.0.as_slice());
+        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
 
         let all_t_f32 = tr.is_f32()
             && qr.is_none_or(|r| r.is_f32())
             && ur.is_none_or(|r| r.is_f32())
             && vr.is_none_or(|r| r.is_f32());
+
+        macro_rules! call_energy {
+            ($t:ty, $phi:ty, $p:ty, $ts:expr, $qs:expr, $phs:expr, $us:expr, $vs:expr, $ps:expr, $p1d:expr) => {
+                self.inner.update_energy_chunk::<$t, $phi, $p>(
+                    ks, ke, $ts, $qs, $phs, $us, $vs, $ps, $p1d, n_outer, n_inner,
+                )
+            };
+        }
 
         detach_scoped(py, || {
             if all_t_f32 {
@@ -1327,122 +1257,88 @@ impl StreamingColumnIntegralAccumulator {
                 let us = ur.map(|r| r.as_f32());
                 let vs = vr.map(|r| r.as_f32());
                 match (phir, pr) {
-                    (None, None) => self.inner.update_energy_chunk::<f32, f32, f64>(
-                        ks, ke, ts, qs, None, us, vs, None, false, n_outer, n_inner,
-                    ),
+                    (None, None) => call_energy!(f32, f32, f64, ts, qs, None, us, vs, None, false),
                     (Some(pb), None) if pb.is_f32() => {
-                        self.inner.update_energy_chunk::<f32, f32, f64>(
-                            ks,
-                            ke,
+                        call_energy!(
+                            f32,
+                            f32,
+                            f64,
                             ts,
                             qs,
                             Some(pb.as_f32()),
                             us,
                             vs,
                             None,
-                            false,
-                            n_outer,
-                            n_inner,
+                            false
                         )
                     }
-                    (Some(pb), None) => self.inner.update_energy_chunk::<f32, f64, f64>(
-                        ks,
-                        ke,
-                        ts,
-                        qs,
-                        Some(pb.as_f64()),
-                        us,
-                        vs,
-                        None,
-                        false,
-                        n_outer,
-                        n_inner,
-                    ),
-                    (None, Some((pc, p1d))) if pc.is_f32() => {
-                        self.inner.update_energy_chunk::<f32, f32, f32>(
-                            ks,
-                            ke,
-                            ts,
-                            qs,
-                            None,
-                            us,
-                            vs,
-                            Some(pc.as_f32()),
-                            p1d,
-                            n_outer,
-                            n_inner,
-                        )
-                    }
-                    (None, Some((pc, p1d))) => self.inner.update_energy_chunk::<f32, f32, f64>(
-                        ks,
-                        ke,
-                        ts,
-                        qs,
-                        None,
-                        us,
-                        vs,
-                        Some(pc.as_f64()),
-                        p1d,
-                        n_outer,
-                        n_inner,
-                    ),
-                    (Some(pb), Some((pc, p1d))) if pb.is_f32() && pc.is_f32() => {
-                        self.inner.update_energy_chunk::<f32, f32, f32>(
-                            ks,
-                            ke,
-                            ts,
-                            qs,
-                            Some(pb.as_f32()),
-                            us,
-                            vs,
-                            Some(pc.as_f32()),
-                            p1d,
-                            n_outer,
-                            n_inner,
-                        )
-                    }
-                    (Some(pb), Some((pc, p1d))) if pb.is_f32() => {
-                        self.inner.update_energy_chunk::<f32, f32, f64>(
-                            ks,
-                            ke,
-                            ts,
-                            qs,
-                            Some(pb.as_f32()),
-                            us,
-                            vs,
-                            Some(pc.as_f64()),
-                            p1d,
-                            n_outer,
-                            n_inner,
-                        )
-                    }
-                    (Some(pb), Some((pc, p1d))) if pc.is_f32() => {
-                        self.inner.update_energy_chunk::<f32, f64, f32>(
-                            ks,
-                            ke,
+                    (Some(pb), None) => {
+                        call_energy!(
+                            f32,
+                            f64,
+                            f64,
                             ts,
                             qs,
                             Some(pb.as_f64()),
                             us,
                             vs,
-                            Some(pc.as_f32()),
-                            p1d,
-                            n_outer,
-                            n_inner,
+                            None,
+                            false
                         )
                     }
-                    (Some(pb), Some((pc, p1d))) => self.inner.update_energy_chunk::<f32, f64, f64>(
-                        ks,
-                        ke,
+                    (None, Some((pc, p1d))) if pc.is_f32() => {
+                        call_energy!(f32, f32, f32, ts, qs, None, us, vs, Some(pc.as_f32()), p1d)
+                    }
+                    (None, Some((pc, p1d))) => {
+                        call_energy!(f32, f32, f64, ts, qs, None, us, vs, Some(pc.as_f64()), p1d)
+                    }
+                    (Some(pb), Some((pc, p1d))) if pb.is_f32() && pc.is_f32() => call_energy!(
+                        f32,
+                        f32,
+                        f32,
+                        ts,
+                        qs,
+                        Some(pb.as_f32()),
+                        us,
+                        vs,
+                        Some(pc.as_f32()),
+                        p1d
+                    ),
+                    (Some(pb), Some((pc, p1d))) if pb.is_f32() => call_energy!(
+                        f32,
+                        f32,
+                        f64,
+                        ts,
+                        qs,
+                        Some(pb.as_f32()),
+                        us,
+                        vs,
+                        Some(pc.as_f64()),
+                        p1d
+                    ),
+                    (Some(pb), Some((pc, p1d))) if pc.is_f32() => call_energy!(
+                        f32,
+                        f64,
+                        f32,
+                        ts,
+                        qs,
+                        Some(pb.as_f64()),
+                        us,
+                        vs,
+                        Some(pc.as_f32()),
+                        p1d
+                    ),
+                    (Some(pb), Some((pc, p1d))) => call_energy!(
+                        f32,
+                        f64,
+                        f64,
                         ts,
                         qs,
                         Some(pb.as_f64()),
                         us,
                         vs,
                         Some(pc.as_f64()),
-                        p1d,
-                        n_outer,
-                        n_inner,
+                        p1d
                     ),
                 }
             } else {
@@ -1450,48 +1346,43 @@ impl StreamingColumnIntegralAccumulator {
                 let q64 = qr.map(|r| r.as_f64_cow());
                 let u64 = ur.map(|r| r.as_f64_cow());
                 let v64 = vr.map(|r| r.as_f64_cow());
-                let phi64 = phir.map(|r| r.as_f64_cow());
+                let phi64 = phir.map(|b| b.as_f64_cow());
                 match pr {
-                    None => self.inner.update_energy_chunk::<f64, f64, f64>(
-                        ks,
-                        ke,
+                    None => call_energy!(
+                        f64,
+                        f64,
+                        f64,
                         &t64,
                         q64.as_deref(),
                         phi64.as_deref(),
                         u64.as_deref(),
                         v64.as_deref(),
                         None,
-                        false,
-                        n_outer,
-                        n_inner,
+                        false
                     ),
-                    Some((pc, p1d)) if pc.is_f32() => {
-                        self.inner.update_energy_chunk::<f64, f64, f32>(
-                            ks,
-                            ke,
-                            &t64,
-                            q64.as_deref(),
-                            phi64.as_deref(),
-                            u64.as_deref(),
-                            v64.as_deref(),
-                            Some(pc.as_f32()),
-                            p1d,
-                            n_outer,
-                            n_inner,
-                        )
-                    }
-                    Some((pc, p1d)) => self.inner.update_energy_chunk::<f64, f64, f64>(
-                        ks,
-                        ke,
+                    Some((pc, p1d)) if pc.is_f32() => call_energy!(
+                        f64,
+                        f64,
+                        f32,
+                        &t64,
+                        q64.as_deref(),
+                        phi64.as_deref(),
+                        u64.as_deref(),
+                        v64.as_deref(),
+                        Some(pc.as_f32()),
+                        p1d
+                    ),
+                    Some((pc, p1d)) => call_energy!(
+                        f64,
+                        f64,
+                        f64,
                         &t64,
                         q64.as_deref(),
                         phi64.as_deref(),
                         u64.as_deref(),
                         v64.as_deref(),
                         Some(pc.as_f64()),
-                        p1d,
-                        n_outer,
-                        n_inner,
+                        p1d
                     ),
                 }
             }
@@ -1518,26 +1409,16 @@ impl StreamingColumnIntegralAccumulator {
                 Ok(tup.into_pyobject(py)?.into_any().unbind())
             }
             StreamingColumnIntegralOutput::ColumnEnergy(ce) => {
-                let d = PyDict::new(py);
-                d.set_item("dse", vec_to_py1d(py, ce.dse))?;
-                match ce.mse {
-                    Some(m) => d.set_item("mse", vec_to_py1d(py, m))?,
-                    None => d.set_item("mse", py.None())?,
-                }
-                match ce.ke {
-                    Some(k) => d.set_item("ke", vec_to_py1d(py, k))?,
-                    None => d.set_item("ke", py.None())?,
-                }
+                let d = dict_from_f64_vecs(py, vec![("dse", ce.dse)])?;
+                dict_set_opt_f64(py, &d, "mse", ce.mse)?;
+                dict_set_opt_f64(py, &d, "ke", ce.ke)?;
                 Ok(d.into_any().unbind())
             }
         }
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -1545,58 +1426,66 @@ impl StreamingColumnIntegralAccumulator {
     }
 
     fn merge(&mut self, other: &Self) -> PyResult<()> {
-        self.inner.merge(&other.inner).map_err(error_to_py)
+        merge_acc(&mut self.inner, &other.inner)
     }
 }
 
 // ============================================================================
-// Phase 1: StreamingBudgetAccumulator + finalize_budget
+// StreamingBudgetAccumulator + finalize_budget
 // ============================================================================
 
+#[inline(never)]
 fn budget_moments_to_py<'py>(
     py: Python<'py>,
     m: BudgetMomentResult,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("m_dry", vec_to_py1d(py, m.m_dry))?;
-    d.set_item("m_q", vec_to_py1d(py, m.m_q))?;
-    d.set_item("m_lq", vec_to_py1d(py, m.m_lq))?;
-    d.set_item("m_h", vec_to_py1d(py, m.m_h))?;
-    d.set_item("f_dry_u", vec_to_py1d(py, m.f_dry_u))?;
-    d.set_item("f_dry_v", vec_to_py1d(py, m.f_dry_v))?;
-    d.set_item("f_q_u", vec_to_py1d(py, m.f_q_u))?;
-    d.set_item("f_q_v", vec_to_py1d(py, m.f_q_v))?;
-    d.set_item("f_lq_u", vec_to_py1d(py, m.f_lq_u))?;
-    d.set_item("f_lq_v", vec_to_py1d(py, m.f_lq_v))?;
-    d.set_item("f_h_u", vec_to_py1d(py, m.f_h_u))?;
-    d.set_item("f_h_v", vec_to_py1d(py, m.f_h_v))?;
-    d.set_item("m_uu", vec_to_py1d(py, m.m_uu))?;
-    d.set_item("m_uv", vec_to_py1d(py, m.m_uv))?;
-    d.set_item("m_vv", vec_to_py1d(py, m.m_vv))?;
-    d.set_item("f_ku", vec_to_py1d(py, m.f_ku))?;
-    d.set_item("f_kv", vec_to_py1d(py, m.f_kv))?;
-    Ok(d)
+    dict_from_f64_vecs(
+        py,
+        vec![
+            ("m_dry", m.m_dry),
+            ("m_q", m.m_q),
+            ("m_lq", m.m_lq),
+            ("m_h", m.m_h),
+            ("f_dry_u", m.f_dry_u),
+            ("f_dry_v", m.f_dry_v),
+            ("f_q_u", m.f_q_u),
+            ("f_q_v", m.f_q_v),
+            ("f_lq_u", m.f_lq_u),
+            ("f_lq_v", m.f_lq_v),
+            ("f_h_u", m.f_h_u),
+            ("f_h_v", m.f_h_v),
+            ("m_uu", m.m_uu),
+            ("m_uv", m.m_uv),
+            ("m_vv", m.m_vv),
+            ("f_ku", m.f_ku),
+            ("f_kv", m.f_kv),
+        ],
+    )
 }
 
+#[inline(never)]
 fn finalized_budget_to_py<'py>(
     py: Python<'py>,
     f: FinalizedBudgetResult,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("f_dry_u", vec_to_py1d(py, f.f_dry_u))?;
-    d.set_item("f_dry_v", vec_to_py1d(py, f.f_dry_v))?;
-    d.set_item("f_q_u", vec_to_py1d(py, f.f_q_u))?;
-    d.set_item("f_q_v", vec_to_py1d(py, f.f_q_v))?;
-    d.set_item("f_lq_u", vec_to_py1d(py, f.f_lq_u))?;
-    d.set_item("f_lq_v", vec_to_py1d(py, f.f_lq_v))?;
-    d.set_item("f_h_u", vec_to_py1d(py, f.f_h_u))?;
-    d.set_item("f_h_v", vec_to_py1d(py, f.f_h_v))?;
-    d.set_item("m_k", vec_to_py1d(py, f.m_k))?;
-    d.set_item("f_ku", vec_to_py1d(py, f.f_ku))?;
-    d.set_item("f_kv", vec_to_py1d(py, f.f_kv))?;
-    d.set_item("f_total_u", vec_to_py1d(py, f.f_total_u))?;
-    d.set_item("f_total_v", vec_to_py1d(py, f.f_total_v))?;
-    Ok(d)
+    dict_from_f64_vecs(
+        py,
+        vec![
+            ("f_dry_u", f.f_dry_u),
+            ("f_dry_v", f.f_dry_v),
+            ("f_q_u", f.f_q_u),
+            ("f_q_v", f.f_q_v),
+            ("f_lq_u", f.f_lq_u),
+            ("f_lq_v", f.f_lq_v),
+            ("f_h_u", f.f_h_u),
+            ("f_h_v", f.f_h_v),
+            ("m_k", f.m_k),
+            ("f_ku", f.f_ku),
+            ("f_kv", f.f_kv),
+            ("f_total_u", f.f_total_u),
+            ("f_total_v", f.f_total_v),
+        ],
+    )
 }
 
 #[pyclass(name = "StreamingBudgetAccumulator")]
@@ -1622,11 +1511,8 @@ impl StreamingBudgetAccumulator {
         divide_by_g: bool,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let tc = parse_constants(py, constants)?;
         let cfg = BudgetConfig {
             divide_by_g,
             skipna,
@@ -1725,211 +1611,167 @@ impl StreamingBudgetAccumulator {
             || (qo, qi) != (n_outer, n_inner)
             || (to, ti) != (n_outer, n_inner)
         {
-            return Err(PyValueError::new_err(
-                "u, v, q, t must share identical chunk shapes",
+            return Err(value_err(
+                "u, v, q, t must share identical chunk shapes".to_owned(),
             ));
         }
-        let phibuf = phi
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "phi", ncol, cl))
-            .transpose()?;
+        let phibuf = extract_opt_strided_chunk(phi, "phi", ncol, cl)?;
         let p_parsed = p_half
             .filter(|x| !x.is_none())
             .map(|x| extract_coord_chunk(x, "p_half", ncol, cl + 1))
             .transpose()?;
 
-        let (ur, vr, qr, tr) = (ubuf.as_raw(), vbuf.as_raw(), qbuf.as_raw(), tbuf.as_raw());
-        let phir = phibuf.as_ref().map(|b| b.0.as_raw());
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_raw(), *p1d));
-        let all_f32 = ur.is_f32() && vr.is_f32() && qr.is_f32() && tr.is_f32();
         let is_hyb = self.inner.hydrostatic().is_hybrid();
+        if is_hyb && p_parsed.is_some() {
+            return Err(error_to_py(FullposError::InvalidArgument(
+                "p_half must be None for hybrid StreamingBudgetAccumulator".to_owned(),
+            )));
+        }
+        if !is_hyb && p_parsed.is_none() {
+            return Err(error_to_py(FullposError::InvalidArgument(
+                "p_half is required for pressure-mode StreamingBudgetAccumulator".to_owned(),
+            )));
+        }
+
+        let (ur, vr, qr, tr) = (
+            ubuf.as_slice(),
+            vbuf.as_slice(),
+            qbuf.as_slice(),
+            tbuf.as_slice(),
+        );
+        let phir = phibuf.as_ref().map(|b| b.0.as_slice());
+        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
+        let all_f32 = ur.is_f32() && vr.is_f32() && qr.is_f32() && tr.is_f32();
+
+        macro_rules! call_hyb {
+            ($t:ty, $phi:ty, $u:expr, $v:expr, $q:expr, $ts:expr, $phs:expr) => {
+                self.inner.update_hybrid_chunk::<$t, $phi>(
+                    ks, ke, $u, $v, $q, $ts, $phs, n_outer, n_inner,
+                )
+            };
+        }
+        macro_rules! call_pres {
+            ($t:ty, $p:ty, $phi:ty, $u:expr, $v:expr, $q:expr, $ts:expr, $ps:expr, $p1d:expr, $phs:expr) => {
+                self.inner.update_pressure_chunk::<$t, $p, $phi>(
+                    ks, ke, $u, $v, $q, $ts, $ps, $p1d, $phs, n_outer, n_inner,
+                )
+            };
+        }
 
         detach_scoped(py, || {
             if is_hyb {
-                if pr.is_some() {
-                    return Err(FullposError::InvalidArgument(
-                        "p_half must be None for hybrid StreamingBudgetAccumulator".to_string(),
-                    ));
-                }
                 if all_f32 {
+                    let (us, vs, qs, ts) = (ur.as_f32(), vr.as_f32(), qr.as_f32(), tr.as_f32());
                     match phir {
-                        None => self.inner.update_hybrid_chunk::<f32, f64>(
-                            ks,
-                            ke,
-                            ur.as_f32(),
-                            vr.as_f32(),
-                            qr.as_f32(),
-                            tr.as_f32(),
-                            None,
-                            n_outer,
-                            n_inner,
-                        ),
-                        Some(pb) if pb.is_f32() => self.inner.update_hybrid_chunk::<f32, f32>(
-                            ks,
-                            ke,
-                            ur.as_f32(),
-                            vr.as_f32(),
-                            qr.as_f32(),
-                            tr.as_f32(),
-                            Some(pb.as_f32()),
-                            n_outer,
-                            n_inner,
-                        ),
-                        Some(pb) => self.inner.update_hybrid_chunk::<f32, f64>(
-                            ks,
-                            ke,
-                            ur.as_f32(),
-                            vr.as_f32(),
-                            qr.as_f32(),
-                            tr.as_f32(),
-                            Some(pb.as_f64()),
-                            n_outer,
-                            n_inner,
-                        ),
+                        None => call_hyb!(f32, f64, us, vs, qs, ts, None),
+                        Some(pb) if pb.is_f32() => {
+                            call_hyb!(f32, f32, us, vs, qs, ts, Some(pb.as_f32()))
+                        }
+                        Some(pb) => call_hyb!(f32, f64, us, vs, qs, ts, Some(pb.as_f64())),
                     }
                 } else {
-                    let u64 = ur.as_f64_cow();
-                    let v64 = vr.as_f64_cow();
-                    let q64 = qr.as_f64_cow();
-                    let t64 = tr.as_f64_cow();
+                    let (u64, v64, q64, t64) = (
+                        ur.as_f64_cow(),
+                        vr.as_f64_cow(),
+                        qr.as_f64_cow(),
+                        tr.as_f64_cow(),
+                    );
                     let p64 = phir.map(|b| b.as_f64_cow());
-                    self.inner.update_hybrid_chunk::<f64, f64>(
-                        ks,
-                        ke,
-                        &u64,
-                        &v64,
-                        &q64,
-                        &t64,
-                        p64.as_deref(),
-                        n_outer,
-                        n_inner,
-                    )
+                    call_hyb!(f64, f64, &u64, &v64, &q64, &t64, p64.as_deref())
                 }
             } else {
-                let Some((pb, p1d)) = pr else {
-                    return Err(FullposError::InvalidArgument(
-                        "p_half is required for pressure-mode StreamingBudgetAccumulator"
-                            .to_string(),
-                    ));
-                };
+                let (pb, p1d) = pr.expect("checked non-None above");
                 if all_f32 {
+                    let (us, vs, qs, ts) = (ur.as_f32(), vr.as_f32(), qr.as_f32(), tr.as_f32());
                     match (pb.is_f32(), phir) {
-                        (true, None) => self.inner.update_pressure_chunk::<f32, f32, f64>(
-                            ks,
-                            ke,
-                            ur.as_f32(),
-                            vr.as_f32(),
-                            qr.as_f32(),
-                            tr.as_f32(),
+                        (true, None) => {
+                            call_pres!(f32, f32, f64, us, vs, qs, ts, pb.as_f32(), p1d, None)
+                        }
+                        (false, None) => {
+                            call_pres!(f32, f64, f64, us, vs, qs, ts, pb.as_f64(), p1d, None)
+                        }
+                        (true, Some(qb)) if qb.is_f32() => call_pres!(
+                            f32,
+                            f32,
+                            f32,
+                            us,
+                            vs,
+                            qs,
+                            ts,
                             pb.as_f32(),
                             p1d,
-                            None,
-                            n_outer,
-                            n_inner,
+                            Some(qb.as_f32())
                         ),
-                        (false, None) => self.inner.update_pressure_chunk::<f32, f64, f64>(
-                            ks,
-                            ke,
-                            ur.as_f32(),
-                            vr.as_f32(),
-                            qr.as_f32(),
-                            tr.as_f32(),
+                        (false, Some(qb)) if qb.is_f32() => call_pres!(
+                            f32,
+                            f64,
+                            f32,
+                            us,
+                            vs,
+                            qs,
+                            ts,
                             pb.as_f64(),
                             p1d,
-                            None,
-                            n_outer,
-                            n_inner,
+                            Some(qb.as_f32())
                         ),
-                        (true, Some(qb)) if qb.is_f32() => {
-                            self.inner.update_pressure_chunk::<f32, f32, f32>(
-                                ks,
-                                ke,
-                                ur.as_f32(),
-                                vr.as_f32(),
-                                qr.as_f32(),
-                                tr.as_f32(),
-                                pb.as_f32(),
-                                p1d,
-                                Some(qb.as_f32()),
-                                n_outer,
-                                n_inner,
-                            )
-                        }
-                        (false, Some(qb)) if qb.is_f32() => {
-                            self.inner.update_pressure_chunk::<f32, f64, f32>(
-                                ks,
-                                ke,
-                                ur.as_f32(),
-                                vr.as_f32(),
-                                qr.as_f32(),
-                                tr.as_f32(),
-                                pb.as_f64(),
-                                p1d,
-                                Some(qb.as_f32()),
-                                n_outer,
-                                n_inner,
-                            )
-                        }
-                        (true, Some(qb)) => self.inner.update_pressure_chunk::<f32, f32, f64>(
-                            ks,
-                            ke,
-                            ur.as_f32(),
-                            vr.as_f32(),
-                            qr.as_f32(),
-                            tr.as_f32(),
+                        (true, Some(qb)) => call_pres!(
+                            f32,
+                            f32,
+                            f64,
+                            us,
+                            vs,
+                            qs,
+                            ts,
                             pb.as_f32(),
                             p1d,
-                            Some(qb.as_f64()),
-                            n_outer,
-                            n_inner,
+                            Some(qb.as_f64())
                         ),
-                        (false, Some(qb)) => self.inner.update_pressure_chunk::<f32, f64, f64>(
-                            ks,
-                            ke,
-                            ur.as_f32(),
-                            vr.as_f32(),
-                            qr.as_f32(),
-                            tr.as_f32(),
+                        (false, Some(qb)) => call_pres!(
+                            f32,
+                            f64,
+                            f64,
+                            us,
+                            vs,
+                            qs,
+                            ts,
                             pb.as_f64(),
                             p1d,
-                            Some(qb.as_f64()),
-                            n_outer,
-                            n_inner,
+                            Some(qb.as_f64())
                         ),
                     }
                 } else {
-                    let u64 = ur.as_f64_cow();
-                    let v64 = vr.as_f64_cow();
-                    let q64 = qr.as_f64_cow();
-                    let t64 = tr.as_f64_cow();
+                    let (u64, v64, q64, t64) = (
+                        ur.as_f64_cow(),
+                        vr.as_f64_cow(),
+                        qr.as_f64_cow(),
+                        tr.as_f64_cow(),
+                    );
                     let phi64 = phir.map(|b| b.as_f64_cow());
                     if pb.is_f32() {
-                        self.inner.update_pressure_chunk::<f64, f32, f64>(
-                            ks,
-                            ke,
+                        call_pres!(
+                            f64,
+                            f32,
+                            f64,
                             &u64,
                             &v64,
                             &q64,
                             &t64,
                             pb.as_f32(),
                             p1d,
-                            phi64.as_deref(),
-                            n_outer,
-                            n_inner,
+                            phi64.as_deref()
                         )
                     } else {
-                        self.inner.update_pressure_chunk::<f64, f64, f64>(
-                            ks,
-                            ke,
+                        call_pres!(
+                            f64,
+                            f64,
+                            f64,
                             &u64,
                             &v64,
                             &q64,
                             &t64,
                             pb.as_f64(),
                             p1d,
-                            phi64.as_deref(),
-                            n_outer,
-                            n_inner,
+                            phi64.as_deref()
                         )
                     }
                 }
@@ -1965,10 +1807,7 @@ impl StreamingBudgetAccumulator {
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -1976,7 +1815,7 @@ impl StreamingBudgetAccumulator {
     }
 
     fn merge(&mut self, other: &Self) -> PyResult<()> {
-        self.inner.merge(&other.inner).map_err(error_to_py)
+        merge_acc(&mut self.inner, &other.inner)
     }
 }
 
@@ -1990,7 +1829,7 @@ fn finalize_budget<'py>(
     let get_v = |key: &str| -> PyResult<Vec<f64>> {
         let item = moments
             .get_item(key)?
-            .ok_or_else(|| PyValueError::new_err(format!("moments dict missing key {key:?}")))?;
+            .ok_or_else(|| value_err(format!("moments dict missing key {key:?}")))?;
         extract_flat_f64(&item, key)
     };
     let rs_m = BudgetMomentResult {
@@ -2019,9 +1858,10 @@ fn finalize_budget<'py>(
 }
 
 // ============================================================================
-// Phase 2: Conservative Remapping, Vertical Interpolation, Ocean
+// Conservative Remapping, Vertical Interpolation, Ocean
 // ============================================================================
 
+#[inline(never)]
 fn parse_remap_cfg(
     method: &str,
     out_of_bounds: &str,
@@ -2031,9 +1871,9 @@ fn parse_remap_cfg(
         "pwc" | "piecewise_constant" | "constant" => ConservativeRemapMethod::PiecewiseConstant,
         "ppm" | "piecewise_parabolic" => ConservativeRemapMethod::Ppm,
         other => {
-            return Err(PyValueError::new_err(format!(
+            return Err(value_err(format!(
                 "unknown conservative remap method {other:?}"
-            )))
+            )));
         }
     };
     let oob = match out_of_bounds.to_ascii_lowercase().as_str() {
@@ -2041,9 +1881,7 @@ fn parse_remap_cfg(
         "clamp" => OutOfBoundsPolicy::Clamp,
         "renormalize" => OutOfBoundsPolicy::Renormalize,
         other => {
-            return Err(PyValueError::new_err(format!(
-                "unknown out_of_bounds policy {other:?}"
-            )))
+            return Err(value_err(format!("unknown out_of_bounds policy {other:?}")));
         }
     };
     Ok(ConservativeRemapConfig {
@@ -2079,18 +1917,7 @@ impl StreamingConservativeRemapAccumulator {
         let ps_v = extract_flat_f64(ps, "ps")?;
         let ncol = ps_v.len();
         let (tgt_v, tgt_is_1d, nout) =
-            if let Ok(r1) = tgt_p_half.extract::<PyReadonlyArray1<'_, f64>>() {
-                let v: Vec<f64> = r1.as_array().iter().copied().collect();
-                let n = v.len().saturating_sub(1);
-                (v, true, n)
-            } else {
-                let r2 = tgt_p_half.extract::<PyReadonlyArray2<'_, f64>>()?;
-                let sh = r2.shape();
-                if sh[0] != ncol || sh[1] < 2 {
-                    return Err(PyValueError::new_err("invalid tgt_p_half shape"));
-                }
-                (copy_2d(&r2), false, sh[1] - 1)
-            };
+            extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
         let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
         let inner = RsStreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
             &ak_v,
@@ -2121,18 +1948,7 @@ impl StreamingConservativeRemapAccumulator {
     ) -> PyResult<Self> {
         let src_v = extract_opt_1d_f64(src_p_half_1d, "src_p_half_1d")?;
         let (tgt_v, tgt_is_1d, nout) =
-            if let Ok(r1) = tgt_p_half.extract::<PyReadonlyArray1<'_, f64>>() {
-                let v: Vec<f64> = r1.as_array().iter().copied().collect();
-                let n = v.len().saturating_sub(1);
-                (v, true, n)
-            } else {
-                let r2 = tgt_p_half.extract::<PyReadonlyArray2<'_, f64>>()?;
-                let sh = r2.shape();
-                if sh[0] != ncol || sh[1] < 2 {
-                    return Err(PyValueError::new_err("invalid tgt_p_half shape"));
-                }
-                (copy_2d(&r2), false, sh[1] - 1)
-            };
+            extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
         let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
         let inner = RsStreamingConservativeRemapAccumulator::new_pressures(
             ncol,
@@ -2181,64 +1997,27 @@ impl StreamingConservativeRemapAccumulator {
             .map(|x| extract_coord_chunk(x, "src_p_half", ncol, cl + 1))
             .transpose()?;
 
-        let vr = vbuf.as_raw();
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_raw(), *p1d));
+        let vr = vbuf.as_slice();
+        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
+
+        macro_rules! call_remap {
+            ($t:ty, $p:ty, $v:expr, $ps:expr, $p1d:expr) => {
+                self.inner
+                    .update_chunk::<$t, $p>(ks, ke, $v, $ps, $p1d, n_outer, n_inner)
+            };
+        }
 
         detach_scoped(py, || match (vr.is_f32(), pr) {
-            (true, None) => self.inner.update_chunk::<f32, f64>(
-                ks,
-                ke,
-                vr.as_f32(),
-                None,
-                false,
-                n_outer,
-                n_inner,
-            ),
-            (false, None) => self.inner.update_chunk::<f64, f64>(
-                ks,
-                ke,
-                vr.as_f64(),
-                None,
-                false,
-                n_outer,
-                n_inner,
-            ),
-            (true, Some((pb, p1d))) if pb.is_f32() => self.inner.update_chunk::<f32, f32>(
-                ks,
-                ke,
-                vr.as_f32(),
-                Some(pb.as_f32()),
-                p1d,
-                n_outer,
-                n_inner,
-            ),
-            (true, Some((pb, p1d))) => self.inner.update_chunk::<f32, f64>(
-                ks,
-                ke,
-                vr.as_f32(),
-                Some(pb.as_f64()),
-                p1d,
-                n_outer,
-                n_inner,
-            ),
-            (false, Some((pb, p1d))) if pb.is_f32() => self.inner.update_chunk::<f64, f32>(
-                ks,
-                ke,
-                vr.as_f64(),
-                Some(pb.as_f32()),
-                p1d,
-                n_outer,
-                n_inner,
-            ),
-            (false, Some((pb, p1d))) => self.inner.update_chunk::<f64, f64>(
-                ks,
-                ke,
-                vr.as_f64(),
-                Some(pb.as_f64()),
-                p1d,
-                n_outer,
-                n_inner,
-            ),
+            (true, None) => call_remap!(f32, f64, vr.as_f32(), None, false),
+            (false, None) => call_remap!(f64, f64, vr.as_f64(), None, false),
+            (true, Some((pb, p1d))) if pb.is_f32() => {
+                call_remap!(f32, f32, vr.as_f32(), Some(pb.as_f32()), p1d)
+            }
+            (true, Some((pb, p1d))) => call_remap!(f32, f64, vr.as_f32(), Some(pb.as_f64()), p1d),
+            (false, Some((pb, p1d))) if pb.is_f32() => {
+                call_remap!(f64, f32, vr.as_f64(), Some(pb.as_f32()), p1d)
+            }
+            (false, Some((pb, p1d))) => call_remap!(f64, f64, vr.as_f64(), Some(pb.as_f64()), p1d),
         })
         .map_err(error_to_py)
     }
@@ -2257,10 +2036,7 @@ impl StreamingConservativeRemapAccumulator {
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -2272,6 +2048,17 @@ impl StreamingConservativeRemapAccumulator {
 #[derive(Clone)]
 pub struct StreamingVerticalInterpAccumulator {
     inner: RsStreamingVerticalInterpAccumulator,
+}
+
+#[inline(never)]
+fn parse_vertical_interp_mode(mode: &str, extrapolate: bool) -> PyResult<VerticalStreamInterpMode> {
+    match mode.to_ascii_lowercase().as_str() {
+        "ppq" => Ok(VerticalStreamInterpMode::Ppq),
+        "ppt" => Ok(VerticalStreamInterpMode::Ppt { extrapolate }),
+        "ppuv" => Ok(VerticalStreamInterpMode::Ppuv),
+        "ppgeop" => Ok(VerticalStreamInterpMode::Ppgeop { extrapolate }),
+        other => Err(value_err(format!("unknown vertical interp mode {other:?}"))),
+    }
 }
 
 #[pymethods]
@@ -2291,36 +2078,16 @@ impl StreamingVerticalInterpAccumulator {
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let vm = match mode.to_ascii_lowercase().as_str() {
-            "ppq" => VerticalStreamInterpMode::Ppq,
-            "ppt" => VerticalStreamInterpMode::Ppt { extrapolate },
-            "ppuv" => VerticalStreamInterpMode::Ppuv,
-            "ppgeop" => VerticalStreamInterpMode::Ppgeop { extrapolate },
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown vertical interp mode {other:?}"
-                )))
-            }
-        };
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
-        let ncol = ps_v.len();
+        let vm = parse_vertical_interp_mode(mode, extrapolate)?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let orog_v = extract_opt_flat_f64(orog, "orog")?;
-        let (tgt_v, tgt_1d, nout) =
-            if let Ok(r1) = target_pressures.extract::<PyReadonlyArray1<'_, f64>>() {
-                let v: Vec<f64> = r1.as_array().iter().copied().collect();
-                let n = v.len();
-                (v, true, n)
-            } else {
-                let r2 = target_pressures.extract::<PyReadonlyArray2<'_, f64>>()?;
-                let sh = r2.shape();
-                if sh[0] != ncol {
-                    return Err(PyValueError::new_err("target_pressures ncol mismatch"));
-                }
-                (copy_2d(&r2), false, sh[1])
-            };
-        let tc = parse_constants(py, constants)?;
+        let (tgt_v, tgt_1d, nout) = extract_target_1d_or_2d(
+            target_pressures,
+            ps_v.len(),
+            "target_pressures ncol mismatch",
+            0,
+            false,
+        )?;
         let inner = RsStreamingVerticalInterpAccumulator::new_hybrid(
             vm,
             &ak_v,
@@ -2365,13 +2132,10 @@ impl StreamingVerticalInterpAccumulator {
         let cl = ke - ks;
         let ncol = self.inner.ncol();
         let (b0, n_outer, n_inner) = extract_strided_chunk(f0, "f0", ncol, cl)?;
-        let b1 = f1
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "f1", ncol, cl))
-            .transpose()?;
+        let b1 = extract_opt_strided_chunk(f1, "f1", ncol, cl)?;
 
-        let r0 = b0.as_raw();
-        let r1 = b1.as_ref().map(|x| x.0.as_raw());
+        let r0 = b0.as_slice();
+        let r1 = b1.as_ref().map(|x| x.0.as_slice());
 
         detach_scoped(py, || {
             if r0.is_f32() && r1.is_none_or(|x| x.is_f32()) {
@@ -2401,21 +2165,18 @@ impl StreamingVerticalInterpAccumulator {
             .map_err(error_to_py)?;
         let ncol = self.inner.ncol();
         let nout = self.inner.nout();
-        let a0 = vec_to_py2d(py, v0, ncol, nout)?;
+        let a0 = into_c_pyarray2(py, v0, ncol, nout)?;
         match v1_opt {
-            None => Ok(a0.into_any().unbind()),
+            None => Ok(a0.unbind()),
             Some(v1) => {
-                let a1 = vec_to_py2d(py, v1, ncol, nout)?;
+                let a1 = into_c_pyarray2(py, v1, ncol, nout)?;
                 Ok((a0, a1).into_pyobject(py)?.into_any().unbind())
             }
         }
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -2427,6 +2188,53 @@ impl StreamingVerticalInterpAccumulator {
 #[derive(Clone)]
 pub struct StreamingOceanVerticalAccumulator {
     inner: RsStreamingOceanVerticalAccumulator,
+}
+
+#[inline(never)]
+fn parse_ocean_mode(
+    mode: &str,
+    method: &str,
+    extrapolate: &str,
+    eos: &str,
+    p_ref: f64,
+    inversion_mode: &str,
+) -> PyResult<OceanStreamMode> {
+    let dm = match method.to_ascii_lowercase().as_str() {
+        "linear" => OceanDepthMethod::Linear,
+        "pchip" => OceanDepthMethod::Pchip,
+        other => return Err(value_err(format!("unknown ocean method {other:?}"))),
+    };
+    let ex = match extrapolate.to_ascii_lowercase().as_str() {
+        "nan" => OceanExtrapolateMode::Nan,
+        "clamp" => OceanExtrapolateMode::Clamp,
+        other => return Err(value_err(format!("unknown ocean extrapolate {other:?}"))),
+    };
+    let oe = match eos.to_ascii_lowercase().as_str() {
+        "teos10" | "gsw" => OceanEos::Teos10,
+        "eos80" | "unesco" => OceanEos::Eos80,
+        "jm95" | "jackett_mcdougall95" => OceanEos::JackettMcDougall95,
+        other => return Err(value_err(format!("unknown ocean eos {other:?}"))),
+    };
+    let im = match inversion_mode.to_ascii_lowercase().as_str() {
+        "monotone_envelope" | "envelope" => IsopycnalInversionMode::MonotoneEnvelope,
+        "deepest" | "deepest_crossing" => IsopycnalInversionMode::DeepestCrossing,
+        "first" | "first_crossing" | "shallowest" => IsopycnalInversionMode::FirstCrossing,
+        other => return Err(value_err(format!("unknown inversion_mode {other:?}"))),
+    };
+    match mode.to_ascii_lowercase().as_str() {
+        "conservative" | "conservative_depth" => Ok(OceanStreamMode::ConservativeDepth),
+        "depth" => Ok(OceanStreamMode::Depth {
+            method: dm,
+            extrapolate: ex,
+        }),
+        "isopycnal" => Ok(OceanStreamMode::Isopycnal {
+            eos: oe,
+            p_ref,
+            inversion_mode: im,
+            extrapolate: ex,
+        }),
+        other => Err(value_err(format!("unknown ocean mode {other:?}"))),
+    }
 }
 
 #[pymethods]
@@ -2448,84 +2256,15 @@ impl StreamingOceanVerticalAccumulator {
         inversion_mode: &str,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let dm = match method.to_ascii_lowercase().as_str() {
-            "linear" => OceanDepthMethod::Linear,
-            "pchip" => OceanDepthMethod::Pchip,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown ocean method {other:?}"
-                )))
-            }
-        };
-        let ex = match extrapolate.to_ascii_lowercase().as_str() {
-            "nan" => OceanExtrapolateMode::Nan,
-            "clamp" => OceanExtrapolateMode::Clamp,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown ocean extrapolate {other:?}"
-                )))
-            }
-        };
-        let oe = match eos.to_ascii_lowercase().as_str() {
-            "teos10" | "gsw" => OceanEos::Teos10,
-            "eos80" | "unesco" => OceanEos::Eos80,
-            "jm95" | "jackett_mcdougall95" => OceanEos::JackettMcDougall95,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown ocean eos {other:?}"
-                )))
-            }
-        };
-        let im = match inversion_mode.to_ascii_lowercase().as_str() {
-            "monotone_envelope" | "envelope" => IsopycnalInversionMode::MonotoneEnvelope,
-            "deepest" | "deepest_crossing" => IsopycnalInversionMode::DeepestCrossing,
-            "first" | "first_crossing" | "shallowest" => IsopycnalInversionMode::FirstCrossing,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown inversion_mode {other:?}"
-                )))
-            }
-        };
-        let om = match mode.to_ascii_lowercase().as_str() {
-            "conservative" | "conservative_depth" => OceanStreamMode::ConservativeDepth,
-            "depth" => OceanStreamMode::Depth {
-                method: dm,
-                extrapolate: ex,
-            },
-            "isopycnal" => OceanStreamMode::Isopycnal {
-                eos: oe,
-                p_ref,
-                inversion_mode: im,
-                extrapolate: ex,
-            },
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown ocean mode {other:?}"
-                )))
-            }
-        };
-        let (dst_v, dst_1d, nout) =
-            if let Ok(r1) = dst_coords.extract::<PyReadonlyArray1<'_, f64>>() {
-                let v: Vec<f64> = r1.as_array().iter().copied().collect();
-                let n = if matches!(om, OceanStreamMode::ConservativeDepth) {
-                    v.len().saturating_sub(1)
-                } else {
-                    v.len()
-                };
-                (v, true, n)
-            } else {
-                let r2 = dst_coords.extract::<PyReadonlyArray2<'_, f64>>()?;
-                let sh = r2.shape();
-                if sh[0] != ncol {
-                    return Err(PyValueError::new_err("dst_coords ncol mismatch"));
-                }
-                let n = if matches!(om, OceanStreamMode::ConservativeDepth) {
-                    sh[1].saturating_sub(1)
-                } else {
-                    sh[1]
-                };
-                (copy_2d(&r2), false, n)
-            };
+        let om = parse_ocean_mode(mode, method, extrapolate, eos, p_ref, inversion_mode)?;
+        let subtract_one = matches!(om, OceanStreamMode::ConservativeDepth);
+        let (dst_v, dst_1d, nout) = extract_target_1d_or_2d(
+            dst_coords,
+            ncol,
+            "dst_coords ncol mismatch",
+            0,
+            subtract_one,
+        )?;
         let bd_v = extract_opt_flat_f64(bottom_depth, "bottom_depth")?;
         let inner = RsStreamingOceanVerticalAccumulator::new(
             om,
@@ -2572,86 +2311,39 @@ impl StreamingOceanVerticalAccumulator {
         let cl = ke - ks;
         let ncol = self.inner.ncol();
         let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
-        let c_lev = coord
-            .getattr("shape")
-            .and_then(|s| {
-                let dims: Vec<usize> = s.extract()?;
-                Ok(*dims.get(1).or(dims.first()).unwrap_or(&cl))
-            })
-            .unwrap_or(cl);
-        let (cbuf, coord_1d) = extract_coord_chunk(coord, "coord", ncol, c_lev)?;
-        let tbuf = temp
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "temp", ncol, cl))
-            .transpose()?;
-        let sbuf = sal
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "sal", ncol, cl))
-            .transpose()?;
+        let (cbuf, coord_1d) =
+            extract_opt_coord_inferred(Some(coord), "coord", ncol, cl)?.expect("coord is non-None");
+        let tbuf = extract_opt_strided_chunk(temp, "temp", ncol, cl)?;
+        let sbuf = extract_opt_strided_chunk(sal, "sal", ncol, cl)?;
 
-        let (vr, cr) = (vbuf.as_raw(), cbuf.as_raw());
-        let tr = tbuf.as_ref().map(|x| x.0.as_raw());
-        let sr = sbuf.as_ref().map(|x| x.0.as_raw());
+        let (vr, cr) = (vbuf.as_slice(), cbuf.as_slice());
+        let tr = tbuf.as_ref().map(|x| x.0.as_slice());
+        let sr = sbuf.as_ref().map(|x| x.0.as_slice());
         let all_f32 = vr.is_f32() && tr.is_none_or(|x| x.is_f32()) && sr.is_none_or(|x| x.is_f32());
+
+        macro_rules! call_ocean {
+            ($t:ty, $c:ty, $vs:expr, $cs:expr, $ts:expr, $ss:expr) => {
+                self.inner
+                    .update_chunk::<$t, $c>(ks, ke, $vs, $cs, coord_1d, $ts, $ss, n_outer, n_inner)
+            };
+        }
 
         detach_scoped(py, || {
             if all_f32 {
-                let vs = vr.as_f32();
-                let ts = tr.map(|x| x.as_f32());
-                let ss = sr.map(|x| x.as_f32());
+                let (vs, ts, ss) = (vr.as_f32(), tr.map(|x| x.as_f32()), sr.map(|x| x.as_f32()));
                 if cr.is_f32() {
-                    self.inner.update_chunk::<f32, f32>(
-                        ks,
-                        ke,
-                        vs,
-                        cr.as_f32(),
-                        coord_1d,
-                        ts,
-                        ss,
-                        n_outer,
-                        n_inner,
-                    )
+                    call_ocean!(f32, f32, vs, cr.as_f32(), ts, ss)
                 } else {
-                    self.inner.update_chunk::<f32, f64>(
-                        ks,
-                        ke,
-                        vs,
-                        cr.as_f64(),
-                        coord_1d,
-                        ts,
-                        ss,
-                        n_outer,
-                        n_inner,
-                    )
+                    call_ocean!(f32, f64, vs, cr.as_f64(), ts, ss)
                 }
             } else {
                 let v64 = vr.as_f64_cow();
                 let t64 = tr.map(|x| x.as_f64_cow());
                 let s64 = sr.map(|x| x.as_f64_cow());
                 if cr.is_f32() {
-                    self.inner.update_chunk::<f64, f32>(
-                        ks,
-                        ke,
-                        &v64,
-                        cr.as_f32(),
-                        coord_1d,
-                        t64.as_deref(),
-                        s64.as_deref(),
-                        n_outer,
-                        n_inner,
-                    )
+                    call_ocean!(f64, f32, &v64, cr.as_f32(), t64.as_deref(), s64.as_deref())
                 } else {
-                    self.inner.update_chunk::<f64, f64>(
-                        ks,
-                        ke,
-                        &v64,
-                        cr.as_f64(),
-                        coord_1d,
-                        t64.as_deref(),
-                        s64.as_deref(),
-                        n_outer,
-                        n_inner,
-                    )
+                    call_ocean!(f64, f64, &v64, cr.as_f64(), t64.as_deref(), s64.as_deref())
                 }
             }
         })
@@ -2672,10 +2364,7 @@ impl StreamingOceanVerticalAccumulator {
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -2684,7 +2373,7 @@ impl StreamingOceanVerticalAccumulator {
 }
 
 // ============================================================================
-// Phase 3: Early-Exit Bottom-Up Weather & Severe-Weather Accumulators
+// Early-Exit Bottom-Up Weather & Severe-Weather Accumulators
 // ============================================================================
 
 #[pyclass(name = "StreamingFreezingLevelAccumulator")]
@@ -2712,30 +2401,19 @@ impl StreamingFreezingLevelAccumulator {
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let zs_v = extract_opt_flat_f64(z_sfc, "z_sfc")?;
         let cm = match crossing_mode.to_ascii_lowercase().as_str() {
             "highest" => FreezingCrossingMode::Highest,
             "lowest" => FreezingCrossingMode::Lowest,
             "surface_zero" => FreezingCrossingMode::SurfaceZero,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown crossing_mode {other:?}"
-                )))
-            }
+            other => return Err(value_err(format!("unknown crossing_mode {other:?}"))),
         };
         let sm = match subfreezing_mode.to_ascii_lowercase().as_str() {
             "surface" => SubfreezingMode::Surface,
             "nan" => SubfreezingMode::Nan,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown subfreezing_mode {other:?}"
-                )))
-            }
+            other => return Err(value_err(format!("unknown subfreezing_mode {other:?}"))),
         };
-        let tc = parse_constants(py, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
         let inner = RsStreamingFreezingLevelAccumulator::new_hybrid(
@@ -2765,12 +2443,9 @@ impl StreamingFreezingLevelAccumulator {
         let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
         let cl = ke - ks;
         let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let qb = q
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "q", self.ncol, cl))
-            .transpose()?;
-        let tr = tb.as_raw();
-        let qr = qb.as_ref().map(|x| x.0.as_raw());
+        let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+        let tr = tb.as_slice();
+        let qr = qb.as_ref().map(|x| x.0.as_slice());
         detach_scoped(py, || {
             if tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
                 self.inner
@@ -2791,21 +2466,18 @@ impl StreamingFreezingLevelAccumulator {
             .inner
             .finalize_with_consume(consume)
             .map_err(error_to_py)?;
-        let d = PyDict::new(py);
-        d.set_item("height", vec_to_py1d(py, res.height))?;
-        d.set_item(
-            "height_above_orography",
-            vec_to_py1d(py, res.height_above_orography),
-        )?;
-        d.set_item("pressure", vec_to_py1d(py, res.pressure))?;
-        Ok(d)
+        dict_from_f64_vecs(
+            py,
+            vec![
+                ("height", res.height),
+                ("height_above_orography", res.height_above_orography),
+                ("pressure", res.pressure),
+            ],
+        )
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -2837,11 +2509,8 @@ impl StreamingCloudBaseAccumulator {
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let zs_v = extract_opt_flat_f64(z_sfc, "z_sfc")?;
-        let tc = parse_constants(py, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
         let inner = RsStreamingCloudBaseAccumulator::new_hybrid(
@@ -2872,12 +2541,9 @@ impl StreamingCloudBaseAccumulator {
         let cl = ke - ks;
         let (ccb, no, ni) = extract_strided_chunk(cc, "cc", self.ncol, cl)?;
         let (tb, _, _) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let qb = q
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "q", self.ncol, cl))
-            .transpose()?;
-        let (ccr, tr) = (ccb.as_raw(), tb.as_raw());
-        let qr = qb.as_ref().map(|x| x.0.as_raw());
+        let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+        let (ccr, tr) = (ccb.as_slice(), tb.as_slice());
+        let qr = qb.as_ref().map(|x| x.0.as_slice());
         detach_scoped(py, || {
             if ccr.is_f32() && tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
                 self.inner.update_chunk::<f32>(
@@ -2906,33 +2572,22 @@ impl StreamingCloudBaseAccumulator {
             .inner
             .finalize_with_consume(consume)
             .map_err(error_to_py)?;
-        let d = PyDict::new(py);
-        d.set_item("cloud_base", vec_to_py1d(py, res.cloud_base))?;
-        d.set_item("ceiling", vec_to_py1d(py, res.ceiling))?;
-        d.set_item(
-            "cloud_base_above_orography",
-            vec_to_py1d(py, res.cloud_base_above_orography),
+        let d = dict_from_f64_vecs(
+            py,
+            vec![
+                ("cloud_base", res.cloud_base),
+                ("ceiling", res.ceiling),
+                ("cloud_base_above_orography", res.cloud_base_above_orography),
+                ("ceiling_above_orography", res.ceiling_above_orography),
+            ],
         )?;
-        d.set_item(
-            "ceiling_above_orography",
-            vec_to_py1d(py, res.ceiling_above_orography),
-        )?;
-        match res.cloud_base_pressure {
-            Some(v) => d.set_item("cloud_base_pressure", vec_to_py1d(py, v))?,
-            None => d.set_item("cloud_base_pressure", py.None())?,
-        }
-        match res.ceiling_pressure {
-            Some(v) => d.set_item("ceiling_pressure", vec_to_py1d(py, v))?,
-            None => d.set_item("ceiling_pressure", py.None())?,
-        }
+        dict_set_opt_f64(py, &d, "cloud_base_pressure", res.cloud_base_pressure)?;
+        dict_set_opt_f64(py, &d, "ceiling_pressure", res.ceiling_pressure)?;
         Ok(d)
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -2965,13 +2620,10 @@ impl StreamingSrhAccumulator {
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let su_v = extract_flat_f64(storm_u, "storm_u")?;
         let sv_v = extract_flat_f64(storm_v, "storm_v")?;
         let orog_v = extract_opt_flat_f64(orog, "orog")?;
-        let tc = parse_constants(py, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
         let inner = RsStreamingSrhAccumulator::new_hybrid(
@@ -3005,12 +2657,9 @@ impl StreamingSrhAccumulator {
         let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
         let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
         let (tb, _, _) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let qb = q
-            .filter(|x| !x.is_none())
-            .map(|x| extract_strided_chunk(x, "q", self.ncol, cl))
-            .transpose()?;
-        let (ur, vr, tr) = (ub.as_raw(), vb.as_raw(), tb.as_raw());
-        let qr = qb.as_ref().map(|x| x.0.as_raw());
+        let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+        let (ur, vr, tr) = (ub.as_slice(), vb.as_slice(), tb.as_slice());
+        let qr = qb.as_ref().map(|x| x.0.as_slice());
         detach_scoped(py, || {
             if ur.is_f32() && vr.is_f32() && tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
                 self.inner.update_chunk::<f32>(
@@ -3041,18 +2690,18 @@ impl StreamingSrhAccumulator {
             .inner
             .finalize_with_consume(consume)
             .map_err(error_to_py)?;
-        let d = PyDict::new(py);
-        d.set_item("srh", vec_to_py1d(py, res.srh))?;
-        d.set_item("storm_u", vec_to_py1d(py, res.storm_u))?;
-        d.set_item("storm_v", vec_to_py1d(py, res.storm_v))?;
-        Ok(d)
+        dict_from_f64_vecs(
+            py,
+            vec![
+                ("srh", res.srh),
+                ("storm_u", res.storm_u),
+                ("storm_v", res.storm_v),
+            ],
+        )
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -3113,7 +2762,7 @@ impl StreamingWindGustAccumulator {
         let cl = ke - ks;
         let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
         let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
-        let (ur, vr) = (ub.as_raw(), vb.as_raw());
+        let (ur, vr) = (ub.as_slice(), vb.as_slice());
         detach_scoped(py, || {
             if ur.is_f32() && vr.is_f32() {
                 self.inner
@@ -3141,10 +2790,7 @@ impl StreamingWindGustAccumulator {
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -3173,10 +2819,7 @@ impl StreamingPrecipitationTypeAccumulator {
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
-        let tc = parse_constants(py, constants)?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
         let inner = RsStreamingPrecipitationTypeAccumulator::new_hybrid(
@@ -3204,7 +2847,7 @@ impl StreamingPrecipitationTypeAccumulator {
         let cl = ke - ks;
         let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
         let pr_v = extract_opt_flat_f64(precip, "precip")?;
-        let tr = tb.as_raw();
+        let tr = tb.as_slice();
         detach_scoped(py, || {
             if tr.is_f32() {
                 self.inner
@@ -3232,10 +2875,7 @@ impl StreamingPrecipitationTypeAccumulator {
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -3265,11 +2905,8 @@ impl StreamingCapeCinAccumulator {
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let orog_v = extract_opt_flat_f64(orog, "orog")?;
-        let tc = parse_constants(py, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
         let inner = RsStreamingCapeCinAccumulator::new_hybrid(
@@ -3298,7 +2935,7 @@ impl StreamingCapeCinAccumulator {
         let cl = ke - ks;
         let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
         let (qb, _, _) = extract_strided_chunk(q, "q", self.ncol, cl)?;
-        let (tr, qr) = (tb.as_raw(), qb.as_raw());
+        let (tr, qr) = (tb.as_slice(), qb.as_slice());
         detach_scoped(py, || {
             if tr.is_f32() && qr.is_f32() {
                 self.inner
@@ -3318,20 +2955,20 @@ impl StreamingCapeCinAccumulator {
             .inner
             .finalize_with_consume(consume)
             .map_err(error_to_py)?;
-        let d = PyDict::new(py);
-        d.set_item("cape", vec_to_py1d(py, res.cape))?;
-        d.set_item("cin", vec_to_py1d(py, res.cin))?;
-        d.set_item("lcl_pressure", vec_to_py1d(py, res.lcl_pressure))?;
-        d.set_item("lfc_pressure", vec_to_py1d(py, res.lfc_pressure))?;
-        d.set_item("el_pressure", vec_to_py1d(py, res.el_pressure))?;
-        Ok(d)
+        dict_from_f64_vecs(
+            py,
+            vec![
+                ("cape", res.cape),
+                ("cin", res.cin),
+                ("lcl_pressure", res.lcl_pressure),
+                ("lfc_pressure", res.lfc_pressure),
+                ("el_pressure", res.el_pressure),
+            ],
+        )
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
@@ -3361,10 +2998,7 @@ impl StreamingTropopauseAccumulator {
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
     ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
-        let tc = parse_constants(py, constants)?;
+        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
         let inner = RsStreamingTropopauseAccumulator::new_hybrid(
@@ -3390,7 +3024,7 @@ impl StreamingTropopauseAccumulator {
         let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
         let cl = ke - ks;
         let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let tr = tb.as_raw();
+        let tr = tb.as_slice();
         detach_scoped(py, || {
             if tr.is_f32() {
                 self.inner.update_chunk::<f32>(ks, ke, tr.as_f32(), no, ni)
@@ -3408,21 +3042,19 @@ impl StreamingTropopauseAccumulator {
             .inner
             .finalize_with_consume(consume)
             .map_err(error_to_py)?;
-        let d = PyDict::new(py);
+        let d = dict_from_f64_vecs(
+            py,
+            vec![("pressure", res.pressure), ("temperature", res.temperature)],
+        )?;
         d.set_item(
             "level_index",
             Array1::from_vec(res.level_index).into_pyarray(py),
         )?;
-        d.set_item("pressure", vec_to_py1d(py, res.pressure))?;
-        d.set_item("temperature", vec_to_py1d(py, res.temperature))?;
         Ok(d)
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        self.inner
-            .estimate_memory_bytes(chunk_levels)
-            .map(StreamingMemoryEstimate::from_rs)
-            .map_err(error_to_py)
+        estimate_mem(&self.inner, chunk_levels)
     }
 
     fn reset(&mut self) {
