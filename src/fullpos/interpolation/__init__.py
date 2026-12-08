@@ -6,6 +6,8 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
+    "CooperativeHostLease": (".zarr_io", "CooperativeHostLease"),
+    "CooperativeLedgerSnapshot": (".zarr_io", "CooperativeLedgerSnapshot"),
     "DEFAULT_CHUNK_SIZE": (".regridder", "DEFAULT_CHUNK_SIZE"),
     "Regridder": (".regridder", "Regridder"),
     "StreamRegridPlan": (".zarr_io", "StreamRegridPlan"),
@@ -53,6 +55,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "plan_stream_regrid": (".zarr_io", "plan_stream_regrid"),
     "plan_worker_pool": (".zarr_io", "plan_worker_pool"),
     "probe_system_memory": (".zarr_io", "probe_system_memory"),
+    "read_cooperative_ledger": (".zarr_io", "read_cooperative_ledger"),
     "projected_grid_forward_kernel": (".kernels", "projected_grid_forward_kernel"),
     "projected_grid_latlon_and_rotation_kernel": (
         ".kernels",
@@ -202,11 +205,14 @@ if TYPE_CHECKING:
         save_scrip_weights as save_scrip_weights,
     )
     from .zarr_io import (
+        CooperativeHostLease as CooperativeHostLease,
+        CooperativeLedgerSnapshot as CooperativeLedgerSnapshot,
         StreamRegridPlan as StreamRegridPlan,
         WorkerPoolPlan as WorkerPoolPlan,
         plan_stream_regrid as plan_stream_regrid,
         plan_worker_pool as plan_worker_pool,
         probe_system_memory as probe_system_memory,
+        read_cooperative_ledger as read_cooperative_ledger,
         regrid_zarr as regrid_zarr,
         stream_regrid as stream_regrid,
     )

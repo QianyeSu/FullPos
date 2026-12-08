@@ -19,6 +19,7 @@ from .column_integral import (
     _coefficients_from_grib_pv,
     _detect_vertical_dim,
     _flatten_surface,
+    _iter_adaptive_vertical_ranges,
     _leading_chunk_selections,
     _native_col_fn,
     _normalize_xr_surface_field,
@@ -26,6 +27,7 @@ from .column_integral import (
     _prepare_numpy_surface_field,
     _prod,
     _resolve_numpy_coord_kwargs,
+    _resolve_vertical_streaming_plan,
     _resolve_xr_coord_mode,
     _select_hybrid_subset,
     _slice_aligned,
@@ -112,7 +114,8 @@ def _run_column_cumsum_da_values(
     level_location: str,
     divide_by_g: bool,
     skipna: bool,
-    chunks: dict[str, int] | None,
+    chunks: Any,
+    auto_stream: bool | None = None,
     keep_attrs: bool,
     history_entry: str,
     constants=None,
@@ -124,31 +127,80 @@ def _run_column_cumsum_da_values(
     out_dims = tuple(out_vdim if str(d) == vertical_dim else str(d) for d in da.dims)
     out_shape = tuple(out_nlev if str(d) == out_vdim else da.sizes[d] for d in out_dims)
 
-    selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=chunks))
+    should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+        _resolve_vertical_streaming_plan(
+            da,
+            vdim=vertical_dim,
+            chunks=chunks,
+            auto_stream=auto_stream,
+        )
+    )
+    can_stream = should_stream and (coord_mode == "hybrid" or p_1d)
+    selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
 
     fn = _native_col_fn("column_cumsum")
     for selection in selections:
         block = da.isel(selection) if selection else da
-        vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
-        coord_kw = _build_coord_kwargs_for_selection(
-            coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
-        )
-        pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
-        pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
-        native = fn(
-            vals_3d,
-            **coord_kw,
-            p_top=pt_arg,
-            p_bottom=pb_arg,
-            direction=direction,
-            level_location=level_location,
-            divide_by_g=bool(divide_by_g),
-            skipna=bool(skipna),
-            constants=constants,
-        )
-        unflat = np.asarray(native).reshape(outer_shape + (out_nlev,) + inner_shape)
+        if can_stream:
+            block_v_axis = block.dims.index(vertical_dim)
+            ps_sel = _slice_aligned(ps, selection)
+            pt_sel = _slice_aligned(pt_da, selection)
+            pb_sel = _slice_aligned(pb_da, selection)
+            acc_coord_kw: dict[str, Any]
+            if coord_mode == "hybrid":
+                acc_coord_kw = {"hybrid_coefficients": (ak, bk)}
+            elif coord_mode == "p_half":
+                acc_coord_kw = {"half_pressures": np.asarray(p_obj, dtype=np.float64)}
+            else:
+                acc_coord_kw = {"pressure": np.asarray(p_obj, dtype=np.float64)}
+            acc = StreamingColumnCumsumAccumulator(
+                block.shape,
+                axis=block_v_axis,
+                **acc_coord_kw,
+                surface_pressure=ps_sel,
+                p_top=pt_sel,
+                p_bottom=pb_sel,
+                direction=direction,
+                level_location=level_location,
+                divide_by_g=bool(divide_by_g),
+                skipna=bool(skipna),
+                dtype=out_dtype,
+                constants=constants,
+            )
+            pieces: list[np.ndarray] = []
+            for k_start, k_stop in _iter_adaptive_vertical_ranges(
+                acc,
+                nlev=int(block.sizes[vertical_dim]),
+                direction=direction,
+                explicit_chunk_levels=v_chunk_explicit,
+                storage_chunk_levels=storage_chunk_levels,
+            ):
+                sub_block = block.isel({vertical_dim: slice(k_start, k_stop)})
+                pieces.append(acc.update(sub_block, k_start=k_start, k_stop=k_stop))
+            if direction == "bottom_up":
+                pieces.reverse()
+            unflat = pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=block_v_axis)
+        else:
+            vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
+            coord_kw = _build_coord_kwargs_for_selection(
+                coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
+            )
+            pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
+            pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+            native = fn(
+                vals_3d,
+                **coord_kw,
+                p_top=pt_arg,
+                p_bottom=pb_arg,
+                direction=direction,
+                level_location=level_location,
+                divide_by_g=bool(divide_by_g),
+                skipna=bool(skipna),
+                constants=constants,
+            )
+            unflat = np.asarray(native).reshape(outer_shape + (out_nlev,) + inner_shape)
         if single_chunk:
             out_values = unflat
         else:
@@ -185,7 +237,8 @@ def column_cumsum(
     axis: int = -1,
     vertical_dim: str | None = None,
     variables=None,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ):
@@ -287,6 +340,7 @@ def column_cumsum(
                 divide_by_g=divide_by_g,
                 skipna=skipna,
                 chunks=chunks,
+                auto_stream=auto_stream,
                 keep_attrs=keep_attrs,
                 history_entry=hist,
                 constants=tc,
@@ -354,6 +408,7 @@ def column_cumsum(
                 divide_by_g=divide_by_g,
                 skipna=skipna,
                 chunks=chunks,
+                auto_stream=auto_stream,
                 keep_attrs=keep_attrs,
                 history_entry=hist,
                 constants=tc,

@@ -16,8 +16,11 @@ except PackageNotFoundError:  # pragma: no cover - local source tree fallback
     __version__ = "0.3.0"
 
 _OBJECT_EXPORTS = {
+    "AdaptiveVerticalChunker": ("fullpos.vertical", "AdaptiveVerticalChunker"),
     "ArakawaCGrid": ("fullpos.ocean_cgrid", "ArakawaCGrid"),
     "ChunkSeamState": ("fullpos.vertical", "ChunkSeamState"),
+    "CooperativeHostLease": ("fullpos.interpolation.zarr_io", "CooperativeHostLease"),
+    "CooperativeLedgerSnapshot": ("fullpos.interpolation.zarr_io", "CooperativeLedgerSnapshot"),
     "CubedSphereGrid": ("fullpos.grids", "CubedSphereGrid"),
     "CurvilinearGrid": ("fullpos.grids", "CurvilinearGrid"),
     "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
@@ -28,6 +31,7 @@ _OBJECT_EXPORTS = {
     "ProjectedGrid": ("fullpos.grids", "ProjectedGrid"),
     "Regridder": ("fullpos.regridder", "Regridder"),
     "RegularLatLonGrid": ("fullpos.grids", "RegularLatLonGrid"),
+    "ResourceBudget": ("fullpos._resource_budget", "ResourceBudget"),
     "SpectralFilter": ("fullpos.filters", "SpectralFilter"),
     "StreamRegridPlan": ("fullpos.interpolation.zarr_io", "StreamRegridPlan"),
     "StreamingBudgetAccumulator": ("fullpos.vertical", "StreamingBudgetAccumulator"),
@@ -197,11 +201,13 @@ _OBJECT_EXPORTS = {
     "pressure_pp2dint": ("fullpos.vertical", "pressure_pp2dint"),
     "probe_system_memory": ("fullpos.interpolation.zarr_io", "probe_system_memory"),
     "quadratic12_interpolate": ("fullpos.interpolation", "quadratic12_interpolate"),
+    "read_cooperative_ledger": ("fullpos.interpolation.zarr_io", "read_cooperative_ledger"),
     "regrid": ("fullpos.api", "regrid"),
     "regrid_staggered_vector": ("fullpos.ocean_cgrid", "regrid_staggered_vector"),
     "regrid_values": ("fullpos.api", "regrid_values"),
     "regrid_vector": ("fullpos.interpolation", "regrid_vector"),
     "regrid_zarr": ("fullpos.interpolation.zarr_io", "regrid_zarr"),
+    "resource_budget": ("fullpos._resource_budget", "resource_budget"),
     "register_xarray_accessor": ("fullpos._xarray_compat", "register_xarray_accessor"),
     "regular_latlon_grid": ("fullpos.grids", "regular_latlon_grid"),
     "remap_model_levels_3d": ("fullpos.vertical", "remap_model_levels_3d"),
@@ -409,13 +415,20 @@ if TYPE_CHECKING:
         save_scrip_weights as save_scrip_weights,
     )
     from .interpolation.zarr_io import (
+        CooperativeHostLease as CooperativeHostLease,
+        CooperativeLedgerSnapshot as CooperativeLedgerSnapshot,
         StreamRegridPlan as StreamRegridPlan,
         WorkerPoolPlan as WorkerPoolPlan,
         plan_stream_regrid as plan_stream_regrid,
         plan_worker_pool as plan_worker_pool,
         probe_system_memory as probe_system_memory,
+        read_cooperative_ledger as read_cooperative_ledger,
         regrid_zarr as regrid_zarr,
         stream_regrid as stream_regrid,
+    )
+    from ._resource_budget import (
+        ResourceBudget as ResourceBudget,
+        resource_budget as resource_budget,
     )
     from .lam_ezone import (
         lam_crop_ci_domain as lam_crop_ci_domain,
@@ -528,6 +541,7 @@ if TYPE_CHECKING:
         sample_trajectories as sample_trajectories,
         ChunkSeamState as ChunkSeamState,
         HydrostaticStreamState as HydrostaticStreamState,
+        AdaptiveVerticalChunker as AdaptiveVerticalChunker,
         StreamingBudgetAccumulator as StreamingBudgetAccumulator,
         StreamingCapeCinAccumulator as StreamingCapeCinAccumulator,
         StreamingCloudBaseAccumulator as StreamingCloudBaseAccumulator,
@@ -541,6 +555,7 @@ if TYPE_CHECKING:
         StreamingTropopauseAccumulator as StreamingTropopauseAccumulator,
         StreamingVerticalInterpAccumulator as StreamingVerticalInterpAccumulator,
         StreamingWindGustAccumulator as StreamingWindGustAccumulator,
+        adjust_vertical_chunk_levels as adjust_vertical_chunk_levels,
         finalize_budget as finalize_budget,
         plan_vertical_chunk_levels as plan_vertical_chunk_levels,
         vertical_capabilities as vertical_capabilities,

@@ -3,15 +3,33 @@
 //! and GIL-released parallel block tile repacker.
 
 use fullpos_core::planner::{
-    adjust_batch_window_multiprocess as rs_adjust_batch_window_multiprocess,
+    adjust_batch_window_with_shared_env as rs_adjust_batch_window_with_shared_env,
+    adjust_vertical_chunk_levels_with_env as rs_adjust_vertical_chunk_levels_with_env,
     consolidate_chunks as rs_consolidate_chunks,
     multistage_rechunking_plan as rs_multistage_rechunking_plan,
-    plan_streaming_rechunk_with_vertical_env as rs_plan_streaming_rechunk_with_vertical_env,
-    plan_worker_pool_with_full_env as rs_plan_worker_pool_with_full_env,
+    parse_max_mem_env as rs_parse_max_mem_env,
+    plan_streaming_rechunk_with_topology_env as rs_plan_streaming_rechunk_with_topology_env,
+    plan_worker_pool_with_topology_env as rs_plan_worker_pool_with_topology_env,
     probe_allocation_parallelism as rs_probe_allocation_parallelism,
     probe_system_memory as rs_probe_system_memory,
     repack_contiguous_tiles as rs_repack_contiguous_tiles, RechunkStage, SystemMemoryInfo,
 };
+
+fn py_workers_env() -> Option<String> {
+    std::env::var("FULLPOS_NUM_WORKERS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SKYBORN_NUM_WORKERS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
+fn py_max_mem_env() -> Option<u128> {
+    let raw = std::env::var("FULLPOS_MAX_MEM_BYTES").ok();
+    rs_parse_max_mem_env(raw.as_deref())
+}
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -29,6 +47,9 @@ fn mem_info_to_dict<'py>(py: Python<'py>, info: &SystemMemoryInfo) -> PyResult<B
     d.set_item("scheduler_limit_bytes", info.scheduler_limit_bytes)?;
     d.set_item("logical_cpus", info.logical_cpus)?;
     d.set_item("allocation_cpus", rs_probe_allocation_parallelism())?;
+    d.set_item("compressed_bytes", info.compressed_bytes)?;
+    d.set_item("physical_cpus", info.physical_cpus)?;
+    d.set_item("numa_nodes", info.numa_nodes)?;
     d.set_item("probe_source", &info.probe_source)?;
     Ok(d)
 }
@@ -104,33 +125,43 @@ fn multistage_rechunking_plan(
 }
 
 fn mem_info_from_dict(d: &Bound<'_, PyDict>) -> PyResult<(SystemMemoryInfo, Option<usize>)> {
-    let total_bytes: u64 = d
-        .get_item("total_bytes")?
-        .ok_or_else(|| PyValueError::new_err("mem_info missing total_bytes"))?
-        .extract()?;
-    let available_bytes: u64 = d
-        .get_item("available_bytes")?
-        .ok_or_else(|| PyValueError::new_err("mem_info missing available_bytes"))?
-        .extract()?;
-    let process_rss_bytes: u64 = d
-        .get_item("process_rss_bytes")?
-        .map_or(Ok(0), |v| v.extract())?;
-    let cgroup_limit_bytes: Option<u64> = d
-        .get_item("cgroup_limit_bytes")?
-        .map_or(Ok(None), |v| v.extract())?;
-    let cgroup_usage_bytes: Option<u64> = d
-        .get_item("cgroup_usage_bytes")?
-        .map_or(Ok(None), |v| v.extract())?;
-    let scheduler_limit_bytes: Option<u64> = d
-        .get_item("scheduler_limit_bytes")?
-        .map_or(Ok(None), |v| v.extract())?;
-    let logical_cpus: usize = d.get_item("logical_cpus")?.map_or(Ok(1), |v| v.extract())?;
-    let allocation_cpus: Option<usize> = d
-        .get_item("allocation_cpus")?
-        .map_or(Ok(None), |v| v.extract())?;
-    let probe_source: String = d
-        .get_item("probe_source")?
-        .map_or(Ok("override".to_string()), |v| v.extract())?;
+    let mut total_bytes: Option<u64> = None;
+    let mut available_bytes: Option<u64> = None;
+    let mut process_rss_bytes: u64 = 0;
+    let mut cgroup_limit_bytes: Option<u64> = None;
+    let mut cgroup_usage_bytes: Option<u64> = None;
+    let mut scheduler_limit_bytes: Option<u64> = None;
+    let mut logical_cpus: usize = 1;
+    let mut allocation_cpus: Option<usize> = None;
+    let mut compressed_bytes: Option<u64> = None;
+    let mut physical_cpus: Option<usize> = None;
+    let mut numa_nodes: usize = 1;
+    let mut probe_source: Option<String> = None;
+
+    for (k, v) in d.iter() {
+        if let Ok(key) = k.extract::<&str>() {
+            match key {
+                "total_bytes" => total_bytes = Some(v.extract()?),
+                "available_bytes" => available_bytes = Some(v.extract()?),
+                "process_rss_bytes" => process_rss_bytes = v.extract()?,
+                "cgroup_limit_bytes" => cgroup_limit_bytes = v.extract()?,
+                "cgroup_usage_bytes" => cgroup_usage_bytes = v.extract()?,
+                "scheduler_limit_bytes" => scheduler_limit_bytes = v.extract()?,
+                "logical_cpus" => logical_cpus = v.extract()?,
+                "allocation_cpus" => allocation_cpus = v.extract()?,
+                "compressed_bytes" => compressed_bytes = v.extract()?,
+                "physical_cpus" => physical_cpus = v.extract()?,
+                "numa_nodes" => numa_nodes = v.extract()?,
+                "probe_source" => probe_source = Some(v.extract()?),
+                _ => {}
+            }
+        }
+    }
+    let total_bytes =
+        total_bytes.ok_or_else(|| PyValueError::new_err("mem_info missing total_bytes"))?;
+    let available_bytes =
+        available_bytes.ok_or_else(|| PyValueError::new_err("mem_info missing available_bytes"))?;
+    let logical_cpus = logical_cpus.max(1);
     Ok((
         SystemMemoryInfo {
             total_bytes,
@@ -139,11 +170,26 @@ fn mem_info_from_dict(d: &Bound<'_, PyDict>) -> PyResult<(SystemMemoryInfo, Opti
             cgroup_limit_bytes,
             cgroup_usage_bytes,
             scheduler_limit_bytes,
-            logical_cpus: logical_cpus.max(1),
-            probe_source,
+            logical_cpus,
+            compressed_bytes,
+            physical_cpus: physical_cpus.unwrap_or(logical_cpus).max(1),
+            numa_nodes: numa_nodes.max(1),
+            probe_source: probe_source.unwrap_or_else(|| "override".to_string()),
         },
         allocation_cpus.map(|c| c.max(1)),
     ))
+}
+
+fn resolve_mem_override(
+    mem_info_override: Option<&Bound<'_, PyDict>>,
+) -> PyResult<(Option<SystemMemoryInfo>, Option<usize>)> {
+    match mem_info_override {
+        Some(d) => {
+            let (info, alloc_opt) = mem_info_from_dict(d)?;
+            Ok((Some(info), alloc_opt))
+        }
+        None => Ok((None, Some(rs_probe_allocation_parallelism()))),
+    }
 }
 
 /// Compute a dynamic streaming & Zarr v3 sharding / two-stage spill plan.
@@ -167,6 +213,9 @@ fn mem_info_from_dict(d: &Bound<'_, PyDict>) -> PyResult<(SystemMemoryInfo, Opti
     extra_private_bytes=0,
     total_levels=None,
     per_level_bytes=None,
+    shared_mmap_bytes=0,
+    storage_chunk_levels=None,
+    prefetch_buffers=1,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_streaming_rechunk<'py>(
@@ -189,41 +238,48 @@ fn plan_streaming_rechunk<'py>(
     extra_private_bytes: u64,
     total_levels: Option<usize>,
     per_level_bytes: Option<u64>,
+    shared_mmap_bytes: u64,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let parsed_override = mem_info_override.map(mem_info_from_dict).transpose()?;
-    let (mem_override, alloc_cpus_override) = match parsed_override {
-        Some((info, alloc_opt)) => (Some(info), alloc_opt),
-        None => (None, Some(rs_probe_allocation_parallelism())),
-    };
-    let fullpos_workers_env = std::env::var("FULLPOS_NUM_WORKERS").ok();
+    let (mem_override, alloc_cpus_override) = resolve_mem_override(mem_info_override)?;
+    let fullpos_workers_env = py_workers_env();
+    let eff_max_mem = explicit_max_mem_bytes.or_else(py_max_mem_env);
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
-    let plan = py
-        .detach(|| {
-            rs_plan_streaming_rechunk_with_vertical_env(
-                &outer_shape,
-                horiz_src_elements,
-                &horiz_tgt_shape,
-                itemsize,
-                num_concurrent_vars,
-                source_outer_chunks.as_deref(),
-                target_outer_chunks.as_deref(),
-                target_horiz_chunks.as_deref(),
-                explicit_batch_size,
-                explicit_max_mem_bytes,
-                zarr_v3_sharding_available,
-                has_vertical_fn,
-                dim0_inherited_batch,
-                mem_override.as_ref(),
-                num_workers,
-                extra_private_bytes,
-                total_levels,
-                per_level_bytes,
-                fullpos_workers_env.as_deref(),
-                rayon_threads_env.as_deref(),
-                alloc_cpus_override,
-            )
-        })
-        .map_err(error_to_py)?;
+    let run = || {
+        rs_plan_streaming_rechunk_with_topology_env(
+            &outer_shape,
+            horiz_src_elements,
+            &horiz_tgt_shape,
+            itemsize,
+            num_concurrent_vars,
+            source_outer_chunks.as_deref(),
+            target_outer_chunks.as_deref(),
+            target_horiz_chunks.as_deref(),
+            explicit_batch_size,
+            eff_max_mem,
+            zarr_v3_sharding_available,
+            has_vertical_fn,
+            dim0_inherited_batch,
+            mem_override.as_ref(),
+            num_workers,
+            extra_private_bytes,
+            shared_mmap_bytes,
+            total_levels,
+            per_level_bytes,
+            storage_chunk_levels,
+            prefetch_buffers,
+            fullpos_workers_env.as_deref(),
+            rayon_threads_env.as_deref(),
+            alloc_cpus_override,
+        )
+    };
+    let plan = if mem_override.is_some() {
+        run()
+    } else {
+        py.detach(run)
+    }
+    .map_err(error_to_py)?;
 
     let d = PyDict::new(py);
     d.set_item("probe_source", &plan.probe_source)?;
@@ -248,6 +304,7 @@ fn plan_streaming_rechunk<'py>(
     d.set_item("num_workers", plan.num_workers)?;
     d.set_item("rayon_threads_per_worker", plan.rayon_threads_per_worker)?;
     d.set_item("extra_private_bytes", plan.extra_private_bytes)?;
+    d.set_item("shared_mmap_bytes", plan.shared_mmap_bytes)?;
     d.set_item("vertical_chunk_levels", plan.vertical_chunk_levels)?;
     d.set_item("oversubscribed", plan.oversubscribed)?;
     d.set_item("warnings", plan.warnings)?;
@@ -269,6 +326,7 @@ fn plan_streaming_rechunk<'py>(
     pareto_cap_bytes=None,
     num_workers=None,
     extra_private_bytes=0,
+    shared_mmap_bytes=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn adjust_batch_window(
@@ -285,8 +343,10 @@ fn adjust_batch_window(
     pareto_cap_bytes: Option<u128>,
     num_workers: Option<usize>,
     extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
 ) -> PyResult<Bound<'_, PyDict>> {
-    let adj = rs_adjust_batch_window_multiprocess(
+    let fullpos_workers_env = py_workers_env();
+    let adj = rs_adjust_batch_window_with_shared_env(
         &current_batch,
         &align_chunks,
         &outer_shape,
@@ -299,10 +359,72 @@ fn adjust_batch_window(
         pareto_cap_bytes,
         num_workers,
         extra_private_bytes,
+        shared_mmap_bytes,
+        fullpos_workers_env.as_deref(),
     )
     .map_err(error_to_py)?;
     let d = PyDict::new(py);
     d.set_item("next_batch", adj.next_batch)?;
+    d.set_item("action", &adj.action)?;
+    d.set_item("rss_delta_bytes", adj.rss_delta_bytes)?;
+    d.set_item("effective_budget_bytes", adj.effective_budget_bytes)?;
+    Ok(d)
+}
+
+/// Closed-loop vertical chunk governor adjusting `chunk_levels` under live RSS pressure.
+#[pyfunction]
+#[pyo3(signature = (
+    current_chunk_levels,
+    total_levels,
+    storage_chunk_levels=None,
+    baseline_rss_bytes=0,
+    current_rss_bytes=0,
+    available_bytes=0,
+    budget_bytes=1,
+    per_level_bytes=1,
+    prefetch_buffers=1,
+    allow_grow=false,
+    num_workers=None,
+    extra_private_bytes=0,
+    shared_mmap_bytes=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn adjust_vertical_chunk_levels(
+    py: Python<'_>,
+    current_chunk_levels: usize,
+    total_levels: usize,
+    storage_chunk_levels: Option<usize>,
+    baseline_rss_bytes: u64,
+    current_rss_bytes: u64,
+    available_bytes: u64,
+    budget_bytes: u128,
+    per_level_bytes: u64,
+    prefetch_buffers: usize,
+    allow_grow: bool,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+) -> PyResult<Bound<'_, PyDict>> {
+    let fullpos_workers_env = py_workers_env();
+    let adj = rs_adjust_vertical_chunk_levels_with_env(
+        current_chunk_levels,
+        total_levels,
+        storage_chunk_levels,
+        baseline_rss_bytes,
+        current_rss_bytes,
+        available_bytes,
+        budget_bytes,
+        per_level_bytes,
+        prefetch_buffers,
+        allow_grow,
+        num_workers,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        fullpos_workers_env.as_deref(),
+    )
+    .map_err(error_to_py)?;
+    let d = PyDict::new(py);
+    d.set_item("next_chunk_levels", adj.next_chunk_levels)?;
     d.set_item("action", &adj.action)?;
     d.set_item("rss_delta_bytes", adj.rss_delta_bytes)?;
     d.set_item("effective_budget_bytes", adj.effective_budget_bytes)?;
@@ -323,6 +445,11 @@ fn adjust_batch_window(
     per_level_bytes=None,
     explicit_max_mem_bytes=None,
     mem_info_override=None,
+    shared_mmap_bytes=0,
+    storage_chunk_levels=None,
+    prefetch_buffers=1,
+    prefer_physical_cores=false,
+    clamp_low_ram=true,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_worker_pool<'py>(
@@ -338,34 +465,45 @@ fn plan_worker_pool<'py>(
     per_level_bytes: Option<u64>,
     explicit_max_mem_bytes: Option<u128>,
     mem_info_override: Option<&Bound<'py, PyDict>>,
+    shared_mmap_bytes: u64,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+    prefer_physical_cores: bool,
+    clamp_low_ram: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let parsed_override = mem_info_override.map(mem_info_from_dict).transpose()?;
-    let (mem_override, alloc_cpus_override) = match parsed_override {
-        Some((info, alloc_opt)) => (Some(info), alloc_opt),
-        None => (None, Some(rs_probe_allocation_parallelism())),
-    };
-    let fullpos_workers_env = std::env::var("FULLPOS_NUM_WORKERS").ok();
+    let (mem_override, alloc_cpus_override) = resolve_mem_override(mem_info_override)?;
+    let fullpos_workers_env = py_workers_env();
+    let eff_max_mem = explicit_max_mem_bytes.or_else(py_max_mem_env);
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
-    let plan = py
-        .detach(|| {
-            rs_plan_worker_pool_with_full_env(
-                task_count,
-                per_worker_base_bytes,
-                extra_private_bytes,
-                per_task_bytes,
-                min_worker_budget_bytes,
-                max_workers,
-                threads_per_worker,
-                total_levels,
-                per_level_bytes,
-                explicit_max_mem_bytes,
-                mem_override.as_ref(),
-                fullpos_workers_env.as_deref(),
-                rayon_threads_env.as_deref(),
-                alloc_cpus_override,
-            )
-        })
-        .map_err(error_to_py)?;
+    let run = || {
+        rs_plan_worker_pool_with_topology_env(
+            task_count,
+            per_worker_base_bytes,
+            extra_private_bytes,
+            shared_mmap_bytes,
+            per_task_bytes,
+            min_worker_budget_bytes,
+            max_workers,
+            threads_per_worker,
+            total_levels,
+            per_level_bytes,
+            storage_chunk_levels,
+            prefetch_buffers,
+            prefer_physical_cores,
+            clamp_low_ram,
+            eff_max_mem,
+            mem_override.as_ref(),
+            fullpos_workers_env.as_deref(),
+            rayon_threads_env.as_deref(),
+            alloc_cpus_override,
+        )
+    };
+    let plan = if mem_override.is_some() {
+        run()
+    } else {
+        py.detach(run)
+    }
+    .map_err(error_to_py)?;
 
     let env_dict = PyDict::new(py);
     for (k, v) in &plan.env_recommendations {
@@ -377,10 +515,16 @@ fn plan_worker_pool<'py>(
     d.set_item("total_bytes", plan.total_bytes)?;
     d.set_item("available_bytes", plan.available_bytes)?;
     d.set_item("logical_cpus", plan.logical_cpus)?;
+    d.set_item("physical_cpus", plan.physical_cpus)?;
+    d.set_item("numa_nodes", plan.numa_nodes)?;
+    d.set_item("numa_aligned", plan.numa_aligned)?;
     d.set_item("num_workers", plan.num_workers)?;
     d.set_item("rayon_threads_per_worker", plan.rayon_threads_per_worker)?;
     d.set_item("per_worker_budget_bytes", plan.per_worker_budget_bytes)?;
     d.set_item("estimated_total_rss_bytes", plan.estimated_total_rss_bytes)?;
+    d.set_item("shared_mmap_bytes", plan.shared_mmap_bytes)?;
+    d.set_item("prefetch_buffers", plan.prefetch_buffers)?;
+    d.set_item("storage_chunk_levels", plan.storage_chunk_levels)?;
     d.set_item("vertical_chunk_levels", plan.vertical_chunk_levels)?;
     d.set_item("task_count", plan.task_count)?;
     d.set_item("waves", plan.waves)?;
@@ -449,6 +593,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(multistage_rechunking_plan, m)?)?;
     m.add_function(wrap_pyfunction!(plan_streaming_rechunk, m)?)?;
     m.add_function(wrap_pyfunction!(adjust_batch_window, m)?)?;
+    m.add_function(wrap_pyfunction!(adjust_vertical_chunk_levels, m)?)?;
     m.add_function(wrap_pyfunction!(plan_worker_pool, m)?)?;
     m.add_function(wrap_pyfunction!(repack_contiguous_tiles, m)?)?;
     Ok(())

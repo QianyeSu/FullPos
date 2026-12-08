@@ -30,6 +30,7 @@ from .column_integral import (
     _coefficients_from_grib_pv,
     _detect_vertical_dim,
     _flatten_surface,
+    _iter_adaptive_vertical_ranges,
     _leading_chunk_selections,
     _native_col_fn,
     _normalize_xr_surface_field,
@@ -37,6 +38,7 @@ from .column_integral import (
     _prepare_numpy_surface_field,
     _prod,
     _resolve_numpy_coord_kwargs,
+    _resolve_vertical_streaming_plan,
     _resolve_xr_coord_mode,
     _select_hybrid_subset,
     _slice_aligned,
@@ -329,7 +331,8 @@ def vertical_velocity(
     skipna: bool = False,
     axis: int = -1,
     vertical_dim: str | None = None,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ):
@@ -390,18 +393,20 @@ def vertical_velocity(
                 raise TypeError("u and v must both be xarray.DataArray when using xarray inputs")
             vdim = _detect_vertical_dim(u, vertical_dim)
             grid_obj = _resolve_grid_for_vvel(grid, u)
-            div_da = _compute_divergence_from_uv_da(
-                u, v, grid_obj=grid_obj, vdim=vdim, ntrunc=ntrunc, keep_attrs=keep_attrs, xr_mod=xr_mod
-            )
+            ref_da = u
         else:
             if not is_dataarray(div):
                 raise TypeError("div must be an xarray.DataArray or NumPy array")
-            div_da = div
-            vdim = _detect_vertical_dim(div_da, vertical_dim)
-            grid_obj = _resolve_grid_for_vvel(grid, div_da) if (u is not None and v is not None and u_grad_lnps is None) else None
+            ref_da = div
+            vdim = _detect_vertical_dim(ref_da, vertical_dim)
+            grid_obj = (
+                _resolve_grid_for_vvel(grid, ref_da)
+                if (u is not None and v is not None and u_grad_lnps is None)
+                else None
+            )
 
         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
-            div_da,
+            ref_da,
             vertical_dim=vdim,
             pressure=pressure,
             half_pressures=half_pressures,
@@ -411,8 +416,26 @@ def vertical_velocity(
             xr_mod=xr_mod,
         )
 
-        # Auto-compute u.grad(ln ps) in hybrid mode if (u, v) were supplied and u_grad_lnps is None
-        if coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None:
+        should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+            _resolve_vertical_streaming_plan(
+                ref_da,
+                vdim=vdim,
+                chunks=chunks,
+                auto_stream=auto_stream,
+            )
+        )
+        can_stream = should_stream and (coord_mode == "hybrid" or p_1d)
+
+        if div is None and not can_stream:
+            assert u is not None and v is not None and grid_obj is not None
+            div_da = _compute_divergence_from_uv_da(
+                u, v, grid_obj=grid_obj, vdim=vdim, ntrunc=ntrunc, keep_attrs=keep_attrs, xr_mod=xr_mod
+            )
+        else:
+            div_da = ref_da
+
+        # Auto-compute u.grad(ln ps) in eager hybrid mode if (u, v) were supplied and u_grad_lnps is None
+        if not can_stream and coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None:
             assert ps is not None
             if grid_obj is None:
                 grid_obj = _resolve_grid_for_vvel(grid, u if is_dataarray(u) else div_da)
@@ -456,11 +479,79 @@ def vertical_velocity(
         )
         out_arr = np.empty(out_shape, dtype=out_dtype)
         v_pos = div_da.dims.index(vdim)
-        selections = list(_leading_chunk_selections(div_da, vertical_dim=vdim, chunks=chunks))
+        selections = list(_leading_chunk_selections(div_da, vertical_dim=vdim, chunks=lead_chunks))
         fn = _native_col_fn("vertical_velocity_continuity")
 
         for sel in selections:
             sub_div = div_da.isel(sel) if sel else div_da
+            if can_stream:
+                block_v_axis = sub_div.dims.index(vdim)
+                ps_sel = _slice_aligned(ps, sel)
+                dt_sel = _slice_aligned(dt_da, sel)
+                ug_sel = _slice_aligned(ug_da, sel)
+                t_sel = _slice_aligned(t_da, sel)
+                q_sel = _slice_aligned(q_da, sel)
+                acc_coord_kw: dict[str, Any]
+                if coord_mode == "hybrid":
+                    acc_coord_kw = {"hybrid_coefficients": (ak, bk)}
+                elif coord_mode == "p_half":
+                    acc_coord_kw = {"half_pressures": np.asarray(p_obj, dtype=np.float64)}
+                else:
+                    acc_coord_kw = {"pressure": np.asarray(p_obj, dtype=np.float64)}
+                acc = StreamingVerticalVelocityAccumulator(
+                    sub_div.shape,
+                    axis=block_v_axis,
+                    grid=grid_obj if div is None else None,
+                    ntrunc=ntrunc,
+                    dlnps_dt=dt_sel,
+                    **acc_coord_kw,
+                    surface_pressure=ps_sel,
+                    output=eff_out,
+                    level_location=eff_loc,
+                    skipna=bool(skipna),
+                    dtype=out_dtype,
+                    constants=tc,
+                )
+                sub_u = u.isel(sel) if (div is None and u is not None and sel) else u
+                sub_v = v.isel(sel) if (div is None and v is not None and sel) else v
+                pieces: list[np.ndarray] = []
+                for k_start, k_stop in _iter_adaptive_vertical_ranges(
+                    acc,
+                    nlev=int(sub_div.sizes[vdim]),
+                    direction="top_down",
+                    explicit_chunk_levels=v_chunk_explicit,
+                    storage_chunk_levels=storage_chunk_levels,
+                ):
+                    vslice = {vdim: slice(k_start, k_stop)}
+                    ug_c = ug_sel.isel(vslice) if ug_sel is not None else None
+                    t_c = t_sel.isel(vslice) if t_sel is not None else None
+                    q_c = q_sel.isel(vslice) if q_sel is not None else None
+                    if div is None:
+                        assert sub_u is not None and sub_v is not None
+                        piece = acc.update(
+                            u_chunk=sub_u.isel(vslice),
+                            v_chunk=sub_v.isel(vslice),
+                            u_grad_lnps_chunk=ug_c,
+                            temperature_chunk=t_c,
+                            specific_humidity_chunk=q_c,
+                            k_start=k_start,
+                            k_stop=k_stop,
+                        )
+                    else:
+                        piece = acc.update(
+                            sub_div.isel(vslice),
+                            u_grad_lnps_chunk=ug_c,
+                            temperature_chunk=t_c,
+                            specific_humidity_chunk=q_c,
+                            k_start=k_start,
+                            k_stop=k_stop,
+                        )
+                    pieces.append(piece)
+                res_nd = pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=block_v_axis)
+                out_view = out_arr if not sel else out_arr[tuple(sel.get(str(d), slice(None)) for d in div_da.dims)]
+                np.copyto(out_view, res_nd)
+                continue
+
             div_3d, outer_s, inner_s = _view_da_strided_3d(sub_div, vdim, out_dtype)
             ncol = _prod(outer_s) * _prod(inner_s)
             ug_3d = _view_da_strided_3d(_slice_aligned(ug_da, sel), vdim, out_dtype)[0] if ug_da is not None else None

@@ -167,5 +167,8 @@ pub use voronoi::{
     apply_voronoi_stats_single, apply_voronoi_stats_single_with_mode, clear_voronoi_caches,
     global_voronoi_cache, VoronoiConfig, VoronoiPlan, VoronoiPlanCache, VoronoiStat,
 };
-pub use weights::{apply_csr_batch, extract_healpix_same_nside_csr, CsrWeights};
+pub use weights::{
+    apply_csr_batch, apply_quadratic12_monotonic_stencil_batch, extract_healpix_same_nside_csr,
+    CsrWeights,
+};
 pub use weights_interop::{coo_1based_to_csr, csr_to_coo_1based, OneBasedIndex};

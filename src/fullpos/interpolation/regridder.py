@@ -619,6 +619,11 @@ class Regridder:
         ``conservative_2nd``, monotonic ``quadratic12``, or non-mean ``voronoi`` stats).
         """
         if self._fpw is not None:
+            if self._fpw.is_stencil_monotonic:
+                raise ValueError(
+                    "method='quadratic12' with shape_preserving/monotonic=True is non-linear "
+                    "(data-dependent clamping) and cannot be exported as a static CSR matrix"
+                )
             return (
                 self._fpw.row_ptr,
                 self._fpw.col_idx,
@@ -647,10 +652,37 @@ class Regridder:
         )
 
     def save_weights(self, path: str | os.PathLike[str]) -> Path:
-        """Persist this regridder's CSR weights and metadata to a 64-byte-aligned ``.fpw`` file."""
+        """Persist this regridder's CSR or fixed-stencil weights to a 64-byte-aligned ``.fpw`` file."""
         from .. import __version__
+        from ._weights import FPW_FLAG_CSR, FPW_FLAG_STENCIL_QUAD12_MONOTONIC
 
-        row_ptr, col_idx, weights, (n_tgt, n_src) = self.to_csr_buffers()
+        flags = FPW_FLAG_CSR
+        if self._fpw is not None:
+            row_ptr, col_idx, weights, (n_tgt, n_src) = (
+                self._fpw.row_ptr,
+                self._fpw.col_idx,
+                self._fpw.weights,
+                (self._fpw.n_tgt, self._fpw.n_src),
+            )
+            flags = self._fpw.flags
+        elif (
+            self.method == "quadratic12"
+            and bool(self.method_kwargs.get("shape_preserving", False))
+            and isinstance(self.source_grid, (GaussianGrid, RegularLatLonGrid))
+            and not isinstance(self.target_grid, HealpixGrid)
+            and not any(k in self.method_kwargs for k in ("src_mask", "source_mask", "target_mask"))
+        ):
+            row_ptr, col_idx, weights, (n_tgt, n_src) = _extract_regular_or_halo_csr(
+                self.source_grid,
+                self.target_grid,
+                self.method,
+                dict(self.method_kwargs),
+                polar_mode=self.polar_mode,
+                extract_stencil=True,
+            )
+            flags = FPW_FLAG_STENCIL_QUAD12_MONOTONIC
+        else:
+            row_ptr, col_idx, weights, (n_tgt, n_src) = self.to_csr_buffers()
         return write_fpw(
             path,
             source_grid=self.source_grid,
@@ -667,6 +699,7 @@ class Regridder:
             n_tgt=n_tgt,
             fullpos_version=__version__,
             weight_metadata=getattr(self, "_weight_metadata", None),
+            flags=flags,
         )
 
     def to_esmf_weights(
@@ -750,18 +783,31 @@ class Regridder:
                 return result
             return _move_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
         flat = arr.reshape((n_src,)) if not leading_shape else arr.reshape((-1, n_src))
-        csr_fn = _load_rs_fn("csr_apply_batch")
-        out = np.asarray(
-            csr_fn(
-                flat,
-                self._fpw.row_ptr,
-                self._fpw.col_idx,
-                self._fpw.weights,
-                n_src,
-                src_mask=mask_arg,
-                missing_mode=self._effective_csr_missing_mode(),
+        if self._fpw.is_stencil_monotonic:
+            stencil_fn = _load_rs_fn("stencil_apply_quadratic12_monotonic_batch")
+            out = np.asarray(
+                stencil_fn(
+                    flat,
+                    self._fpw.col_idx,
+                    self._fpw.weights,
+                    n_src,
+                    src_mask=mask_arg,
+                    missing_mode=self._effective_csr_missing_mode(),
+                )
             )
-        )
+        else:
+            csr_fn = _load_rs_fn("csr_apply_batch")
+            out = np.asarray(
+                csr_fn(
+                    flat,
+                    self._fpw.row_ptr,
+                    self._fpw.col_idx,
+                    self._fpw.weights,
+                    n_src,
+                    src_mask=mask_arg,
+                    missing_mode=self._effective_csr_missing_mode(),
+                )
+            )
         result = out.reshape(leading_shape + target_shape)
         if moved_back is None:
             return result
@@ -1249,7 +1295,7 @@ class Regridder:
 
     def _is_csr_vector_supported(self) -> bool:
         if self._fpw is not None:
-            return True
+            return not self._fpw.is_stencil_monotonic
         if (
             self.method == "linear"
             and isinstance(self.source_grid, GaussianGrid)
@@ -2845,6 +2891,7 @@ def _extract_regular_or_halo_csr(
     kw: dict[str, Any],
     *,
     polar_mode: str,
+    extract_stencil: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
     eff_method = "bilinear" if method == "linear" else method
     if eff_method not in {"bilinear", "quadratic12", "nearest", "average"}:
@@ -2891,7 +2938,18 @@ def _extract_regular_or_halo_csr(
         nextafter_lon=eff_method in {"nearest", "average"},
     )
 
-    if eff_method in {"bilinear", "quadratic12"}:
+    if extract_stencil and eff_method == "quadratic12":
+        # RegularLatLon sources always execute on MaskedHorizontalPlan (slextpol polar rows).
+        eff_polar = "slextpol" if isinstance(src, RegularLatLonGrid) else polar_mode
+        row_ptr, col_idx, weights, shape = _load_rs_fn("stencil_extract_quadratic12_monotonic")(
+            nloen,
+            s_lats_rad,
+            t_lats_rad,
+            t_lons_rad,
+            monotonic=True,
+            polar_mode=eff_polar,
+        )
+    elif eff_method in {"bilinear", "quadratic12"}:
         # RegularLatLon sources always execute on MaskedHorizontalPlan (slextpol polar rows).
         eff_polar = "slextpol" if isinstance(src, RegularLatLonGrid) else polar_mode
         row_ptr, col_idx, weights, shape = _load_rs_fn("csr_extract_regular")(
@@ -2921,6 +2979,14 @@ def _extract_regular_or_halo_csr(
         c_orig = (orig_nlon - 1 - c_norm) if flip_lon else c_norm
         col_idx = (r_orig * orig_nlon + c_orig).astype(np.uint32, copy=False)
         shape = (shape[0], orig_nlat * orig_nlon)
+
+    if extract_stencil:
+        if tgt_disk_mask is not None:
+            row_keep = tgt_disk_mask.astype(bool, copy=False)
+            weights_2d = np.array(weights, dtype=np.float64, copy=True).reshape((-1, 12))
+            weights_2d[~row_keep, :] = 0.0
+            weights = np.ascontiguousarray(weights_2d.reshape((-1,)))
+        return row_ptr, col_idx, weights, shape
 
     return _mask_csr_offdisk_rows(row_ptr, col_idx, weights, shape, tgt_disk_mask)
 

@@ -10,11 +10,13 @@ upfront, promote scalars in-register inside cache-resident Rust tiles, and expos
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from .._resource_budget import get_active_resource_budget
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..native import add_native_runtime_dir
 from .constants import ThermodynamicConstantsLike, coerce_constants
@@ -1380,37 +1382,289 @@ class StreamingTropopauseAccumulator:
         self._rs.reset()
 
 
+def adjust_vertical_chunk_levels(
+    current_chunk_levels: int,
+    total_levels: int,
+    *,
+    storage_chunk_levels: int | None = None,
+    baseline_rss_bytes: int | None = None,
+    current_rss_bytes: int | None = None,
+    available_bytes: int | None = None,
+    budget_bytes: int,
+    per_level_bytes: int,
+    prefetch_buffers: int = 1,
+    allow_grow: bool = False,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
+    shared_mmap_bytes: int = 0,
+    mem_info_override: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Adjust ``vertical_chunk_levels`` between chunks under live RSS pressure."""
+    if (
+        current_rss_bytes is None
+        or available_bytes is None
+        or baseline_rss_bytes is None
+    ):
+        probe = (
+            dict(mem_info_override)
+            if mem_info_override is not None
+            else dict(_native_sym("probe_system_memory")())
+        )
+        if current_rss_bytes is None:
+            current_rss_bytes = int(probe["process_rss_bytes"])
+        if available_bytes is None:
+            available_bytes = int(probe["available_bytes"])
+        if baseline_rss_bytes is None:
+            baseline_rss_bytes = int(current_rss_bytes)
+    raw = _native_sym("adjust_vertical_chunk_levels")(
+        int(current_chunk_levels),
+        int(total_levels),
+        int(storage_chunk_levels) if storage_chunk_levels is not None else None,
+        int(baseline_rss_bytes),
+        int(current_rss_bytes),
+        int(available_bytes),
+        int(budget_bytes),
+        max(1, int(per_level_bytes)),
+        max(1, int(prefetch_buffers)),
+        bool(allow_grow),
+        int(num_workers) if num_workers is not None else None,
+        max(0, int(extra_private_bytes)),
+        max(0, int(shared_mmap_bytes)),
+    )
+    return {
+        "next_chunk_levels": int(raw["next_chunk_levels"]),
+        "action": str(raw["action"]),
+        "rss_delta_bytes": int(raw["rss_delta_bytes"]),
+        "effective_budget_bytes": int(raw["effective_budget_bytes"]),
+    }
+
+
+def _unwrap_mem_est(est: Any) -> dict[str, int]:
+    if isinstance(est, Mapping):
+        return {
+            "state_bytes": int(est["state_bytes"]),
+            "tile_scratch_bytes": int(est["tile_scratch_bytes"]),
+            "nlev": int(est["nlev"]),
+            "per_level_input_bytes": int(est["per_level_input_bytes"]),
+        }
+    return {
+        "state_bytes": int(est.state_bytes),
+        "tile_scratch_bytes": int(est.tile_scratch_bytes),
+        "nlev": int(est.nlev),
+        "per_level_input_bytes": int(est.per_level_input_bytes),
+    }
+
+
+@dataclass
+class AdaptiveVerticalChunker:
+    """Closed-loop vertical chunk stepper sampling memory pressure between chunks."""
+
+    total_levels: int
+    per_level_bytes: int
+    initial_chunk_levels: int
+    budget_bytes: int
+    direction: str = "top_down"
+    storage_chunk_levels: int | None = None
+    prefetch_buffers: int = 1
+    allow_grow: bool = False
+    num_workers: int = 1
+    extra_private_bytes: int = 0
+    shared_mmap_bytes: int = 0
+    baseline_rss_bytes: int = 0
+    probe_fn: Callable[[], Mapping[str, Any]] | None = None
+    history: list[dict[str, Any]] = field(default_factory=list)
+    chunk_levels: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.total_levels <= 0:
+            raise ValueError("total_levels must be positive")
+        if self.per_level_bytes <= 0:
+            raise ValueError("per_level_bytes must be positive")
+        if self.initial_chunk_levels <= 0:
+            raise ValueError("initial_chunk_levels must be positive")
+        if self.direction not in {"top_down", "bottom_up"}:
+            raise ValueError(f"direction must be 'top_down' or 'bottom_up', got {self.direction!r}")
+        if self.storage_chunk_levels is not None and self.storage_chunk_levels <= 0:
+            raise ValueError("storage_chunk_levels must be positive")
+        if self.prefetch_buffers <= 0:
+            raise ValueError("prefetch_buffers must be positive")
+        self.chunk_levels = min(int(self.initial_chunk_levels), int(self.total_levels))
+
+    @classmethod
+    def from_accumulator(
+        cls,
+        accumulator: Any,
+        *,
+        direction: str = "top_down",
+        storage_chunk_levels: int | None = None,
+        prefetch_buffers: int | None = None,
+        allow_grow: bool = False,
+        shared_mmap_bytes: int | None = None,
+        extra_private_bytes: int | None = None,
+        max_mem: int | float | str | None = "auto",
+        clamp_low_ram: bool | None = None,
+        mem_info_override: Mapping[str, Any] | None = None,
+        probe_fn: Callable[[], Mapping[str, Any]] | None = None,
+    ) -> AdaptiveVerticalChunker:
+        """Construct an :class:`AdaptiveVerticalChunker` directly from an accumulator."""
+        budget = get_active_resource_budget()
+        eff_extra = (
+            int(extra_private_bytes)
+            if extra_private_bytes is not None
+            else (int(budget.extra_private_bytes) if budget is not None and budget.extra_private_bytes is not None else 0)
+        )
+        eff_shared = (
+            int(shared_mmap_bytes)
+            if shared_mmap_bytes is not None
+            else (int(budget.shared_mmap_bytes) if budget is not None and budget.shared_mmap_bytes is not None else 0)
+        )
+        eff_prefetch = (
+            int(prefetch_buffers)
+            if prefetch_buffers is not None
+            else (int(budget.prefetch_buffers) if budget is not None and budget.prefetch_buffers is not None else 1)
+        )
+        eff_sc = (
+            storage_chunk_levels
+            if storage_chunk_levels is not None
+            else (budget.storage_chunk_levels if budget is not None and budget.storage_chunk_levels is not None else None)
+        )
+        est = _unwrap_mem_est(accumulator.estimate_memory_bytes(1))
+        total_extra = eff_extra + est["state_bytes"] + est["tile_scratch_bytes"]
+        plan = plan_vertical_chunk_levels(
+            accumulator,
+            extra_private_bytes=extra_private_bytes,
+            shared_mmap_bytes=shared_mmap_bytes,
+            storage_chunk_levels=eff_sc,
+            prefetch_buffers=eff_prefetch,
+            max_mem=max_mem,
+            clamp_low_ram=clamp_low_ram,
+            mem_info_override=mem_info_override,
+        )
+        baseline_rss = (
+            int(mem_info_override["process_rss_bytes"])
+            if mem_info_override is not None and "process_rss_bytes" in mem_info_override
+            else int(_native_sym("probe_system_memory")()["process_rss_bytes"])
+        )
+        init_levels = (
+            int(budget.vertical_chunk_levels)
+            if budget is not None and budget.vertical_chunk_levels is not None
+            else int(plan.vertical_chunk_levels or est["nlev"])
+        )
+        return cls(
+            total_levels=est["nlev"],
+            per_level_bytes=max(1, est["per_level_input_bytes"]),
+            initial_chunk_levels=max(1, init_levels),
+            budget_bytes=max(1, int(plan.per_worker_budget_bytes)),
+            direction=direction,
+            storage_chunk_levels=eff_sc,
+            prefetch_buffers=max(1, eff_prefetch),
+            allow_grow=allow_grow,
+            num_workers=max(1, int(plan.num_workers)),
+            extra_private_bytes=total_extra,
+            shared_mmap_bytes=eff_shared,
+            baseline_rss_bytes=baseline_rss,
+            probe_fn=probe_fn,
+        )
+
+    def _sample(self) -> Mapping[str, Any]:
+        if self.probe_fn is not None:
+            return self.probe_fn()
+        return dict(_native_sym("probe_system_memory")())
+
+    def adapt(self, mem_info: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Re-evaluate ``chunk_levels`` against live or provided memory telemetry."""
+        probe = mem_info if mem_info is not None else self._sample()
+        adj = adjust_vertical_chunk_levels(
+            self.chunk_levels,
+            self.total_levels,
+            storage_chunk_levels=self.storage_chunk_levels,
+            baseline_rss_bytes=self.baseline_rss_bytes,
+            current_rss_bytes=int(probe["process_rss_bytes"]),
+            available_bytes=int(probe["available_bytes"]),
+            budget_bytes=self.budget_bytes,
+            per_level_bytes=self.per_level_bytes,
+            prefetch_buffers=self.prefetch_buffers,
+            allow_grow=self.allow_grow,
+            num_workers=self.num_workers,
+            extra_private_bytes=self.extra_private_bytes,
+            shared_mmap_bytes=self.shared_mmap_bytes,
+        )
+        if adj["next_chunk_levels"] != self.chunk_levels or adj["action"] != "hold":
+            self.history.append({"prev_chunk_levels": self.chunk_levels, **adj})
+        self.chunk_levels = max(1, int(adj["next_chunk_levels"]))
+        return adj
+
+    def __iter__(self) -> Iterator[tuple[int, int]]:
+        if self.direction == "top_down":
+            pos = 0
+            while pos < self.total_levels:
+                step = min(self.chunk_levels, self.total_levels - pos)
+                k_start, k_stop = pos, pos + step
+                yield (k_start, k_stop)
+                pos = k_stop
+                if pos < self.total_levels:
+                    self.adapt()
+        else:
+            rem = self.total_levels
+            while rem > 0:
+                step = min(self.chunk_levels, rem)
+                k_start, k_stop = rem - step, rem
+                yield (k_start, k_stop)
+                rem = k_start
+                if rem > 0:
+                    self.adapt()
+
+
 def plan_vertical_chunk_levels(
     accumulator: Any,
     *,
     task_count: int | None = None,
     per_worker_base_bytes: int = 0,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     max_workers: int | None = None,
     threads_per_worker: int | None = None,
     max_mem: int | float | str | None = "auto",
     mem_info_override: Mapping[str, Any] | None = None,
+    shared_mmap_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int | None = None,
+    prefer_physical_cores: bool | None = None,
+    clamp_low_ram: bool | None = None,
+    cooperative_ledger: Any = None,
 ) -> Any:
     """Co-size ``num_workers``, ``rayon_threads_per_worker``, and ``vertical_chunk_levels``
     directly from ``accumulator.estimate_memory_bytes(1)`` via :func:`fullpos.plan_worker_pool`."""
     from ..interpolation.zarr_io import plan_worker_pool
 
-    est = accumulator.estimate_memory_bytes(1)
-    total_extra = int(extra_private_bytes) + int(est.state_bytes) + int(est.tile_scratch_bytes)
+    budget = get_active_resource_budget()
+    raw_extra = (
+        extra_private_bytes
+        if extra_private_bytes is not None
+        else (budget.extra_private_bytes if budget is not None and budget.extra_private_bytes is not None else 0)
+    )
+    est = _unwrap_mem_est(accumulator.estimate_memory_bytes(1))
+    total_extra = int(raw_extra) + est["state_bytes"] + est["tile_scratch_bytes"]
     return plan_worker_pool(
         task_count=task_count,
         per_worker_base_bytes=int(per_worker_base_bytes),
         extra_private_bytes=total_extra,
-        total_levels=int(est.nlev),
-        per_level_bytes=max(1, int(est.per_level_input_bytes)),
+        total_levels=est["nlev"],
+        per_level_bytes=max(1, est["per_level_input_bytes"]),
         max_workers=max_workers,
         threads_per_worker=threads_per_worker,
         max_mem=max_mem,
         mem_info_override=mem_info_override,
+        shared_mmap_bytes=shared_mmap_bytes,
+        storage_chunk_levels=storage_chunk_levels,
+        prefetch_buffers=prefetch_buffers,
+        prefer_physical_cores=prefer_physical_cores,
+        clamp_low_ram=clamp_low_ram,
+        cooperative_ledger=cooperative_ledger,
     )
 
 
 __all__ = [
+    "AdaptiveVerticalChunker",
     "ChunkSeamState",
     "HydrostaticStreamState",
     "StreamingBudgetAccumulator",
@@ -1426,6 +1680,7 @@ __all__ = [
     "StreamingTropopauseAccumulator",
     "StreamingVerticalInterpAccumulator",
     "StreamingWindGustAccumulator",
+    "adjust_vertical_chunk_levels",
     "finalize_budget",
     "plan_vertical_chunk_levels",
 ]

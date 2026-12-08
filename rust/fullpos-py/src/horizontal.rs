@@ -22,6 +22,7 @@ use fullpos_horizontal::{
     apply_csr_batch as rs_apply_csr_batch, apply_knn_batch as rs_apply_knn_batch,
     apply_knn_single as rs_apply_knn_single,
     apply_mass_weighted_conservative_batch as rs_apply_mass_weighted_conservative_batch,
+    apply_quadratic12_monotonic_stencil_batch as rs_apply_quadratic12_monotonic_stencil_batch,
     apply_restructure_batch as rs_apply_restructure_batch,
     apply_restructure_single as rs_apply_restructure_single,
     apply_voronoi_batch_with_mode as rs_apply_voronoi_batch_with_mode,
@@ -6623,7 +6624,159 @@ fn csr_extract_fe<'py>(
     csr_to_py_tuple(py, csr)
 }
 
-/// Register all 35 horizontal interpolation, physical-correction, projection, conservative,
+#[allow(clippy::too_many_arguments)]
+fn stencil_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: MissingValueMode,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let ndim: usize = values.getattr("ndim")?.extract()?;
+    if !col_idx.len().is_multiple_of(12) {
+        return Err(PyValueError::new_err(
+            "stencil col_idx length must be divisible by 12",
+        ));
+    }
+    let n_tgt = col_idx.len() / 12;
+    if ndim == 1 {
+        let vals_b = borrow_1d::<T>(py, values, dtype_name)?;
+        let vals = vals_b.as_slice();
+        let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
+        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let out = py
+            .detach(|| {
+                rs_apply_quadratic12_monotonic_stencil_batch(
+                    col_idx,
+                    weights,
+                    n_src,
+                    vals,
+                    1,
+                    mask_s,
+                    missing_mode,
+                )
+            })
+            .map_err(error_to_py)?;
+        Ok(into_pyarray1(py, out))
+    } else if ndim == 2 {
+        let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
+        let (nfields, cols) = vals_b.shape();
+        if cols != n_src {
+            return Err(PyValueError::new_err(format!(
+                "expected trailing source dimension {n_src}, got {cols}"
+            )));
+        }
+        let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?;
+        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let vals = vals_b.as_row_major_slice();
+        let out = py
+            .detach(|| {
+                rs_apply_quadratic12_monotonic_stencil_batch(
+                    col_idx,
+                    weights,
+                    n_src,
+                    vals,
+                    nfields,
+                    mask_s,
+                    missing_mode,
+                )
+            })
+            .map_err(error_to_py)?;
+        into_c_pyarray2(py, out, nfields, n_tgt)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "stencil_apply_quadratic12_monotonic_batch expects 1D or 2D array, got {ndim}D"
+        )))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (nloen, source_lats, target_lats, target_lons, monotonic=None, polar_mode="legacy"))]
+fn stencil_extract_quadratic12_monotonic<'py>(
+    py: Python<'py>,
+    nloen: &Bound<'py, PyAny>,
+    source_lats: &Bound<'py, PyAny>,
+    target_lats: &Bound<'py, PyAny>,
+    target_lons: &Bound<'py, PyAny>,
+    monotonic: Option<&Bound<'py, PyAny>>,
+    polar_mode: &str,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let (parsed_method, mono, parsed_polar) =
+        parse_regular_options("quadratic12", monotonic, polar_mode)?;
+    let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
+        parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
+    let src_lats = src_lats_b.as_slice();
+    let tgt_lats = tgt_lats_b.as_slice();
+    let tgt_lons = tgt_lons_b.as_slice();
+    let csr = py
+        .detach(|| {
+            let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                parsed_polar,
+            )?;
+            let (n_tgt, n_src, col_idx, weights) = plan.extract_quadratic12_stencil()?;
+            let row_ptr: Vec<u64> = (0..=n_tgt).map(|i| (i * 12) as u64).collect();
+            Ok::<_, FullposError>(CsrWeights {
+                n_tgt,
+                n_src,
+                row_ptr,
+                col_idx,
+                weights,
+            })
+        })
+        .map_err(error_to_py)?;
+    csr_to_py_tuple(py, csr)
+}
+
+#[pyfunction]
+#[pyo3(signature = (values, col_idx, weights, n_src, src_mask=None, missing_mode="missing_if_heaviest"))]
+#[allow(clippy::too_many_arguments)]
+fn stencil_apply_quadratic12_monotonic_batch<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    col_idx: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+    n_src: usize,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let ci_b = borrow_1d::<u32>(py, col_idx, "uint32")?;
+    let w_b = borrow_1d::<f64>(py, weights, "float64")?;
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
+    if is_f32_nd(values) {
+        stencil_apply_typed::<f32>(
+            py,
+            values,
+            ci_b.as_slice(),
+            w_b.as_slice(),
+            n_src,
+            src_mask,
+            miss_enum,
+            "float32",
+        )
+    } else {
+        stencil_apply_typed::<f64>(
+            py,
+            values,
+            ci_b.as_slice(),
+            w_b.as_slice(),
+            n_src,
+            src_mask,
+            miss_enum,
+            "float64",
+        )
+    }
+}
+
+/// Register all horizontal interpolation, physical-correction, projection, conservative,
 /// HEALPix, and Phase 7 MIR unstructured (`knn`, `restructure`, `voronoi`, `fe`) functions
 /// onto `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -6679,5 +6832,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(csr_extract_restructure, m)?)?;
     m.add_function(wrap_pyfunction!(csr_extract_voronoi, m)?)?;
     m.add_function(wrap_pyfunction!(csr_extract_fe, m)?)?;
+    m.add_function(wrap_pyfunction!(stencil_extract_quadratic12_monotonic, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        stencil_apply_quadratic12_monotonic_batch,
+        m
+    )?)?;
     Ok(())
 }

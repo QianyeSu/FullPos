@@ -18,14 +18,19 @@ pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpe
 pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};
 pub use planner::{
     adjust_batch_window, adjust_batch_window_capped, adjust_batch_window_multiprocess,
-    adjust_batch_window_with_env, allocation_parallelism, consolidate_chunks,
-    effective_parallelism, multistage_rechunking_plan, plan_streaming_rechunk,
-    plan_streaming_rechunk_multiprocess, plan_streaming_rechunk_with_env,
-    plan_streaming_rechunk_with_opts, plan_streaming_rechunk_with_vertical_env, plan_worker_pool,
-    plan_worker_pool_with_env, plan_worker_pool_with_full_env, probe_allocation_parallelism,
-    probe_system_memory, repack_contiguous_tiles, resolve_num_workers,
-    resolve_num_workers_from_env, AdjustedBatchWindow, CgroupLevelSample, MultiStageRechunkPlan,
-    RechunkStage, StreamingRechunkPlan, SystemMemoryInfo, WorkerPoolPlan,
+    adjust_batch_window_with_env, adjust_batch_window_with_shared_env,
+    adjust_vertical_chunk_levels, adjust_vertical_chunk_levels_with_env,
+    align_vertical_chunk_levels, allocation_parallelism, allocation_parallelism_full,
+    consolidate_chunks, effective_parallelism, multistage_rechunking_plan, parse_max_mem_env,
+    plan_streaming_rechunk, plan_streaming_rechunk_multiprocess, plan_streaming_rechunk_with_env,
+    plan_streaming_rechunk_with_opts, plan_streaming_rechunk_with_topology_env,
+    plan_streaming_rechunk_with_vertical_env, plan_worker_pool, plan_worker_pool_with_env,
+    plan_worker_pool_with_full_env, plan_worker_pool_with_topology,
+    plan_worker_pool_with_topology_env, probe_allocation_parallelism, probe_system_memory,
+    repack_contiguous_tiles, resolve_num_workers, resolve_num_workers_from_env,
+    resolve_num_workers_from_env_pair, AdjustedBatchWindow, AdjustedVerticalChunkLevels,
+    CgroupLevelSample, MultiStageRechunkPlan, RechunkStage, StreamingRechunkPlan, SystemMemoryInfo,
+    WorkerPoolPlan,
 };
 pub use precision::{FullposFloat, PAR_WORK_THRESHOLD};
 
