@@ -33,6 +33,7 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::borrow::Cow;
 
 use crate::constants::extract_constants;
 use crate::error_to_py;
@@ -66,10 +67,11 @@ impl<'a> RawSlice<'a> {
         }
     }
 
-    fn to_f64_vec(self) -> Vec<f64> {
+    #[inline]
+    fn as_f64_cow(self) -> Cow<'a, [f64]> {
         match self {
-            Self::F64(s) => s.to_vec(),
-            Self::F32(s) => s.iter().map(|&x| x as f64).collect(),
+            Self::F64(s) => Cow::Borrowed(s),
+            Self::F32(s) => Cow::Owned(s.iter().map(|&x| x as f64).collect()),
         }
     }
 }
@@ -1209,9 +1211,9 @@ impl StreamingColumnIntegralAccumulator {
                     ),
                 }
             } else {
-                let q64 = qr.to_f64_vec();
-                let u64 = ur.to_f64_vec();
-                let v64 = vr.to_f64_vec();
+                let q64 = qr.as_f64_cow();
+                let u64 = ur.as_f64_cow();
+                let v64 = vr.as_f64_cow();
                 match pr {
                     None => self.inner.update_ivt_chunk::<f64, f64>(
                         ks, ke, &q64, &u64, &v64, None, false, n_outer, n_inner,
@@ -1427,11 +1429,11 @@ impl StreamingColumnIntegralAccumulator {
                     ),
                 }
             } else {
-                let t64 = tr.to_f64_vec();
-                let q64 = qr.map(|r| r.to_f64_vec());
-                let u64 = ur.map(|r| r.to_f64_vec());
-                let v64 = vr.map(|r| r.to_f64_vec());
-                let phi64 = phir.map(|r| r.to_f64_vec());
+                let t64 = tr.as_f64_cow();
+                let q64 = qr.map(|r| r.as_f64_cow());
+                let u64 = ur.map(|r| r.as_f64_cow());
+                let v64 = vr.map(|r| r.as_f64_cow());
+                let phi64 = phir.map(|r| r.as_f64_cow());
                 match pr {
                     None => self.inner.update_energy_chunk::<f64, f64, f64>(
                         ks,
@@ -1757,11 +1759,11 @@ impl StreamingBudgetAccumulator {
                         ),
                     }
                 } else {
-                    let u64 = ur.to_f64_vec();
-                    let v64 = vr.to_f64_vec();
-                    let q64 = qr.to_f64_vec();
-                    let t64 = tr.to_f64_vec();
-                    let p64 = phir.map(|b| b.to_f64_vec());
+                    let u64 = ur.as_f64_cow();
+                    let v64 = vr.as_f64_cow();
+                    let q64 = qr.as_f64_cow();
+                    let t64 = tr.as_f64_cow();
+                    let p64 = phir.map(|b| b.as_f64_cow());
                     self.inner.update_hybrid_chunk::<f64, f64>(
                         ks,
                         ke,
@@ -1867,11 +1869,11 @@ impl StreamingBudgetAccumulator {
                         ),
                     }
                 } else {
-                    let u64 = ur.to_f64_vec();
-                    let v64 = vr.to_f64_vec();
-                    let q64 = qr.to_f64_vec();
-                    let t64 = tr.to_f64_vec();
-                    let phi64 = phir.map(|b| b.to_f64_vec());
+                    let u64 = ur.as_f64_cow();
+                    let v64 = vr.as_f64_cow();
+                    let q64 = qr.as_f64_cow();
+                    let t64 = tr.as_f64_cow();
+                    let phi64 = phir.map(|b| b.as_f64_cow());
                     if pb.is_f32() {
                         self.inner.update_pressure_chunk::<f64, f32, f64>(
                             ks,
@@ -2342,8 +2344,8 @@ impl StreamingVerticalInterpAccumulator {
                     n_inner,
                 )
             } else {
-                let c0 = r0.to_f64_vec();
-                let c1 = r1.map(|x| x.to_f64_vec());
+                let c0 = r0.as_f64_cow();
+                let c1 = r1.map(|x| x.as_f64_cow());
                 self.inner
                     .update_chunk::<f64>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
             }
@@ -2571,9 +2573,9 @@ impl StreamingOceanVerticalAccumulator {
                     )
                 }
             } else {
-                let v64 = vr.to_f64_vec();
-                let t64 = tr.map(|x| x.to_f64_vec());
-                let s64 = sr.map(|x| x.to_f64_vec());
+                let v64 = vr.as_f64_cow();
+                let t64 = tr.map(|x| x.as_f64_cow());
+                let s64 = sr.map(|x| x.as_f64_cow());
                 if cr.is_f32() {
                     self.inner.update_chunk::<f64, f32>(
                         ks,
@@ -2719,8 +2721,8 @@ impl StreamingFreezingLevelAccumulator {
                     ni,
                 )
             } else {
-                let t64 = tr.to_f64_vec();
-                let q64 = qr.map(|x| x.to_f64_vec());
+                let t64 = tr.as_f64_cow();
+                let q64 = qr.map(|x| x.as_f64_cow());
                 self.inner
                     .update_chunk::<f64>(ks, ke, &t64, q64.as_deref(), no, ni)
             }
@@ -2829,9 +2831,9 @@ impl StreamingCloudBaseAccumulator {
                     ni,
                 )
             } else {
-                let cc64 = ccr.to_f64_vec();
-                let t64 = tr.to_f64_vec();
-                let q64 = qr.map(|x| x.to_f64_vec());
+                let cc64 = ccr.as_f64_cow();
+                let t64 = tr.as_f64_cow();
+                let q64 = qr.map(|x| x.as_f64_cow());
                 self.inner
                     .update_chunk::<f64>(ks, ke, &cc64, &t64, q64.as_deref(), no, ni)
             }
@@ -2959,10 +2961,10 @@ impl StreamingSrhAccumulator {
                     ni,
                 )
             } else {
-                let u64 = ur.to_f64_vec();
-                let v64 = vr.to_f64_vec();
-                let t64 = tr.to_f64_vec();
-                let q64 = qr.map(|x| x.to_f64_vec());
+                let u64 = ur.as_f64_cow();
+                let v64 = vr.as_f64_cow();
+                let t64 = tr.as_f64_cow();
+                let q64 = qr.map(|x| x.as_f64_cow());
                 self.inner
                     .update_chunk::<f64>(ks, ke, &u64, &v64, &t64, q64.as_deref(), no, ni)
             }
@@ -3050,8 +3052,8 @@ impl StreamingWindGustAccumulator {
                 self.inner
                     .update_chunk::<f32>(ks, ke, ur.as_f32(), vr.as_f32(), no, ni)
             } else {
-                let u64 = ur.to_f64_vec();
-                let v64 = vr.to_f64_vec();
+                let u64 = ur.as_f64_cow();
+                let v64 = vr.as_f64_cow();
                 self.inner.update_chunk::<f64>(ks, ke, &u64, &v64, no, ni)
             }
         })
@@ -3133,7 +3135,7 @@ impl StreamingPrecipitationTypeAccumulator {
                 self.inner
                     .update_chunk::<f32>(ks, ke, tr.as_f32(), pr_v.as_deref(), no, ni)
             } else {
-                let t64 = tr.to_f64_vec();
+                let t64 = tr.as_f64_cow();
                 self.inner
                     .update_chunk::<f64>(ks, ke, &t64, pr_v.as_deref(), no, ni)
             }
@@ -3219,8 +3221,8 @@ impl StreamingCapeCinAccumulator {
                 self.inner
                     .update_chunk::<f32>(ks, ke, tr.as_f32(), qr.as_f32(), no, ni)
             } else {
-                let t64 = tr.to_f64_vec();
-                let q64 = qr.to_f64_vec();
+                let t64 = tr.as_f64_cow();
+                let q64 = qr.as_f64_cow();
                 self.inner.update_chunk::<f64>(ks, ke, &t64, &q64, no, ni)
             }
         })
@@ -3306,7 +3308,7 @@ impl StreamingTropopauseAccumulator {
             if tr.is_f32() {
                 self.inner.update_chunk::<f32>(ks, ke, tr.as_f32(), no, ni)
             } else {
-                let t64 = tr.to_f64_vec();
+                let t64 = tr.as_f64_cow();
                 self.inner.update_chunk::<f64>(ks, ke, &t64, no, ni)
             }
         })

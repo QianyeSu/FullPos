@@ -1313,7 +1313,6 @@ impl StreamingColumnIntegralAccumulator {
         thermo: C,
     ) -> Result<()> {
         let skipna = self.mode.skipna();
-        let has_bounds = self.has_bounds();
 
         let p_f64_opt: Option<Vec<f64>> = match &self.coord {
             ColCoordKind::HalfPressuresChunked { .. } => {

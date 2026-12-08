@@ -1095,7 +1095,7 @@ impl StreamingVerticalInterpAccumulator {
         };
         let (prev_v0, rest_f0) = f0_all.split_at_mut(ncol);
         let (top_v0_1, top_v0_2) = rest_f0.split_at_mut(ncol);
-        let (mut prev_v1, mut top_v1_1, mut top_v1_2): (&mut [f64], &mut [f64], &mut [f64]) =
+        let (prev_v1, top_v1_1, top_v1_2): (&mut [f64], &mut [f64], &mut [f64]) =
             if sm.n_fields >= 2 {
                 let (p1, r1) = f1_all.split_at_mut(ncol);
                 let (t1, t2) = r1.split_at_mut(ncol);
