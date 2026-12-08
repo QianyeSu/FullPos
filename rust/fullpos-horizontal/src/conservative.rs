@@ -1077,6 +1077,38 @@ impl SepRingsScratch {
 // ============================================================================
 
 /// Stack-allocated 2D polygon in `(λ, z)` coordinates for `Quad2D` vs `Quad2D` clipping
+pub(crate) trait Pt2: Copy {
+    fn xy(self) -> (f64, f64);
+}
+
+impl Pt2 for (f64, f64) {
+    #[inline(always)]
+    fn xy(self) -> (f64, f64) {
+        self
+    }
+}
+
+impl Pt2 for [f64; 2] {
+    #[inline(always)]
+    fn xy(self) -> (f64, f64) {
+        (self[0], self[1])
+    }
+}
+
+#[inline(always)]
+fn shoelace_area(pts: &[(f64, f64)]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut s = 0.0_f64;
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        s += x0 * y1 - x1 * y0;
+    }
+    0.5 * s.abs()
+}
+
 /// (intersection of two convex quads has at most 8 vertices; 12-slot buffer is 200 B).
 #[derive(Clone, Copy)]
 pub(crate) struct Poly2D<const N: usize = 12> {
@@ -1094,25 +1126,85 @@ impl<const N: usize> Poly2D<N> {
     }
 
     #[inline]
-    fn push(&mut self, p: (f64, f64)) {
-        debug_assert!(self.len < self.pts.len());
+    pub(crate) fn try_push(&mut self, p: (f64, f64)) -> bool {
+        if self.len >= self.pts.len() {
+            return false;
+        }
         self.pts[self.len] = p;
         self.len += 1;
+        true
     }
 
     #[inline]
     fn area(&self) -> f64 {
-        if self.len < 3 {
-            return 0.0;
-        }
-        let mut s = 0.0_f64;
-        for i in 0..self.len {
-            let (x0, y0) = self.pts[i];
-            let (x1, y1) = self.pts[(i + 1) % self.len];
-            s += x0 * y1 - x1 * y0;
-        }
-        0.5 * s.abs()
+        shoelace_area(&self.pts[..self.len])
     }
+}
+
+#[inline(always)]
+fn clip_halfplane_emit<F, E>(pts: &[(f64, f64)], eval: F, mut emit: E) -> bool
+where
+    F: Fn((f64, f64)) -> f64,
+    E: FnMut((f64, f64)) -> bool,
+{
+    if pts.len() < 3 {
+        return true;
+    }
+    let mut prev = pts[pts.len() - 1];
+    let mut d_prev = eval(prev);
+    for &curr in pts {
+        let d_curr = eval(curr);
+        let in_prev = d_prev >= 0.0;
+        let in_curr = d_curr >= 0.0;
+        if in_prev && in_curr {
+            if !emit(curr) {
+                return false;
+            }
+        } else if in_prev && !in_curr {
+            let denom = d_prev - d_curr;
+            if denom.abs() > 0.0 {
+                let t = (d_prev / denom).clamp(0.0, 1.0);
+                if !emit((
+                    prev.0 + t * (curr.0 - prev.0),
+                    prev.1 + t * (curr.1 - prev.1),
+                )) {
+                    return false;
+                }
+            }
+        } else if !in_prev && in_curr {
+            let denom = d_prev - d_curr;
+            if denom.abs() > 0.0 {
+                let t = (d_prev / denom).clamp(0.0, 1.0);
+                if !emit((
+                    prev.0 + t * (curr.0 - prev.0),
+                    prev.1 + t * (curr.1 - prev.1),
+                )) {
+                    return false;
+                }
+            }
+            if !emit(curr) {
+                return false;
+            }
+        }
+        prev = curr;
+        d_prev = d_curr;
+    }
+    true
+}
+
+/// Clip `poly` against a half-plane (`eval(p) >= 0.0` is inside) into `out` (stack-only),
+/// returning `false` if `out` exceeds its fixed capacity `N`.
+#[inline]
+pub(crate) fn clip_halfplane_checked<const N: usize, F>(
+    poly: &Poly2D<N>,
+    out: &mut Poly2D<N>,
+    eval: F,
+) -> bool
+where
+    F: Fn((f64, f64)) -> f64,
+{
+    out.len = 0;
+    clip_halfplane_emit(&poly.pts[..poly.len], eval, |p| out.try_push(p))
 }
 
 /// Clip `poly` against a half-plane (`eval(p) >= 0.0` is inside) into `out` (stack-only).
@@ -1121,41 +1213,8 @@ pub(crate) fn clip_halfplane<const N: usize, F>(poly: &Poly2D<N>, out: &mut Poly
 where
     F: Fn((f64, f64)) -> f64,
 {
-    out.len = 0;
-    if poly.len < 3 {
-        return;
-    }
-    let mut prev = poly.pts[poly.len - 1];
-    let mut d_prev = eval(prev);
-    for &curr in &poly.pts[..poly.len] {
-        let d_curr = eval(curr);
-        let in_prev = d_prev >= 0.0;
-        let in_curr = d_curr >= 0.0;
-        if in_prev && in_curr {
-            out.push(curr);
-        } else if in_prev && !in_curr {
-            let denom = d_prev - d_curr;
-            if denom.abs() > 0.0 {
-                let t = (d_prev / denom).clamp(0.0, 1.0);
-                out.push((
-                    prev.0 + t * (curr.0 - prev.0),
-                    prev.1 + t * (curr.1 - prev.1),
-                ));
-            }
-        } else if !in_prev && in_curr {
-            let denom = d_prev - d_curr;
-            if denom.abs() > 0.0 {
-                let t = (d_prev / denom).clamp(0.0, 1.0);
-                out.push((
-                    prev.0 + t * (curr.0 - prev.0),
-                    prev.1 + t * (curr.1 - prev.1),
-                ));
-            }
-            out.push(curr);
-        }
-        prev = curr;
-        d_prev = d_curr;
-    }
+    let ok = clip_halfplane_checked(poly, out, eval);
+    debug_assert!(ok, "Poly2D<{N}> capacity exceeded in clip_halfplane");
 }
 
 /// Compact stack-allocated convex polygon with at most 4 vertices (`72 B`).
@@ -1205,19 +1264,66 @@ impl Quad2D {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn clip_poly_heap_from_edge(
+    mut cur: Vec<(f64, f64)>,
+    clipper: &Quad2D,
+    clip_shift_x: f64,
+    start_edge: usize,
+) -> f64 {
+    let cn = clipper.len as usize;
+    if cur.len() < 3 || cn < 3 {
+        return 0.0;
+    }
+    let mut nxt = Vec::with_capacity(cur.len() + 4);
+    for i in start_edge..cn {
+        let (ax_raw, ay) = clipper.pts[i];
+        let (bx_raw, by) = clipper.pts[(i + 1) % cn];
+        let ax = ax_raw + clip_shift_x;
+        let bx = bx_raw + clip_shift_x;
+        let ex = bx - ax;
+        let ey = by - ay;
+        nxt.clear();
+        clip_halfplane_emit(
+            &cur,
+            |(px, py)| ex * (py - ay) - ey * (px - ax),
+            |p| {
+                nxt.push(p);
+                true
+            },
+        );
+        if nxt.len() < 3 {
+            return 0.0;
+        }
+        core::mem::swap(&mut cur, &mut nxt);
+    }
+    shoelace_area(&cur)
+}
+
 #[inline]
-pub(crate) fn clip_poly_to_convex_quad_area<const N: usize>(
-    subject: &[(f64, f64)],
+pub(crate) fn clip_poly_to_convex_quad_area<const N: usize, P: Pt2>(
+    subject: &[P],
     clipper: &Quad2D,
     clip_shift_x: f64,
 ) -> f64 {
     let sn = subject.len();
     let cn = clipper.len as usize;
-    if sn < 3 || cn < 3 || sn > N {
+    if sn < 3 || cn < 3 {
         return 0.0;
     }
+    if sn > N {
+        return clip_poly_heap_from_edge(
+            subject.iter().map(|p| p.xy()).collect(),
+            clipper,
+            clip_shift_x,
+            0,
+        );
+    }
     let mut buf_a = Poly2D::<N>::empty();
-    buf_a.pts[..sn].copy_from_slice(subject);
+    for (dst, &src) in buf_a.pts[..sn].iter_mut().zip(subject.iter()) {
+        *dst = src.xy();
+    }
     buf_a.len = sn;
     let mut buf_b = Poly2D::<N>::empty();
     let mut cur = &mut buf_a;
@@ -1229,7 +1335,9 @@ pub(crate) fn clip_poly_to_convex_quad_area<const N: usize>(
         let bx = bx_raw + clip_shift_x;
         let ex = bx - ax;
         let ey = by - ay;
-        clip_halfplane(cur, nxt, |(px, py)| ex * (py - ay) - ey * (px - ax));
+        if !clip_halfplane_checked(cur, nxt, |(px, py)| ex * (py - ay) - ey * (px - ax)) {
+            return clip_poly_heap_from_edge(cur.pts[..cur.len].to_vec(), clipper, clip_shift_x, i);
+        }
         if nxt.len < 3 {
             return 0.0;
         }
@@ -1243,7 +1351,11 @@ pub(crate) fn clip_poly_to_convex_quad_area<const N: usize>(
 /// with zero struct copies per edge.
 #[inline]
 fn clip_quad_to_convex_quad_area(subject: &Quad2D, clipper: &Quad2D, clip_shift_x: f64) -> f64 {
-    clip_poly_to_convex_quad_area::<12>(&subject.pts[..subject.len as usize], clipper, clip_shift_x)
+    clip_poly_to_convex_quad_area::<12, _>(
+        &subject.pts[..subject.len as usize],
+        clipper,
+        clip_shift_x,
+    )
 }
 
 #[inline]

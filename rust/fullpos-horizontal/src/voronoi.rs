@@ -36,9 +36,7 @@ use crate::spatial::{
     approx_eq_d2, arc_m_to_unit_chord2, chord_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch,
     SphereKdTree, EARTH_RADIUS_M,
 };
-use crate::stats_kernels::{
-    eval_stats_range_with_mode, resolve_field_validity, StatKind, StatScratch,
-};
+use crate::stats_kernels::{eval_stats_range_with_mode, StatKind, StatScratch};
 
 /// Target-cell tile size for single/few-field parallel execution.
 const VORONOI_TARGET_TILE: usize = 4_096;
@@ -1132,8 +1130,6 @@ impl VoronoiPlan {
                     .for_each_init(
                         || StatScratch::for_stat(stat_kind, false),
                         |scratch, (out_f, src_f)| {
-                            let (mode, all_valid) =
-                                resolve_field_validity(src_f, None, missing_mode);
                             eval_stats_range_with_mode(
                                 &self.row_ptr,
                                 &self.src_idx,
@@ -1147,8 +1143,8 @@ impl VoronoiPlan {
                                 0.5,
                                 self.disambiguate_max,
                                 false,
-                                mode,
-                                all_valid,
+                                missing_mode,
+                                false,
                                 scratch,
                             );
                         },
@@ -1160,7 +1156,6 @@ impl VoronoiPlan {
                 .chunks_exact_mut(self.n_tgt)
                 .zip(values.chunks_exact(self.n_src))
             {
-                let (mode, all_valid) = resolve_field_validity(src_f, None, missing_mode);
                 eval_stats_range_with_mode(
                     &self.row_ptr,
                     &self.src_idx,
@@ -1174,8 +1169,8 @@ impl VoronoiPlan {
                     0.5,
                     self.disambiguate_max,
                     false,
-                    mode,
-                    all_valid,
+                    missing_mode,
+                    false,
                     &mut scratch,
                 );
             }
@@ -1201,7 +1196,6 @@ impl VoronoiPlan {
         par_tiles: bool,
     ) {
         let stat_kind = stat.to_stat_kind();
-        let (eff_mode, all_valid) = resolve_field_validity(src, None, missing_mode);
         if par_tiles && self.n_tgt > 1 {
             // Adaptive tile size so coarse target grids with high source degree (e.g. ORCA025 -> 5 deg)
             // still fan out cleanly across all Rayon threads with zero extra memory.
@@ -1226,8 +1220,8 @@ impl VoronoiPlan {
                             0.5,
                             self.disambiguate_max,
                             false,
-                            eff_mode,
-                            all_valid,
+                            missing_mode,
+                            false,
                             scratch,
                         );
                     },
@@ -1249,8 +1243,8 @@ impl VoronoiPlan {
             0.5,
             self.disambiguate_max,
             false,
-            eff_mode,
-            all_valid,
+            missing_mode,
+            false,
             &mut scratch,
         );
     }

@@ -1165,17 +1165,11 @@ fn build_cubed_vs_ring_triplets(
     }
 }
 
-/// Stack-allocated Sutherland–Hodgman clipping of a `(lon, z)` polygon against a `Quad2D`.
+/// Sutherland–Hodgman clipping of a `(lon, z)` polygon against a `Quad2D`
+/// (stack-allocated fast path up to 64 vertices with cold heap fallback).
 #[inline]
 fn clip_quad2d_poly(subject: &[[f64; 2]], clipper: &Quad2D, clip_shift_x: f64) -> f64 {
-    if subject.len() < 3 || clipper.len < 3 || subject.len() > 64 {
-        return 0.0;
-    }
-    let mut pts = [(0.0, 0.0); 64];
-    for (dst, src) in pts[..subject.len()].iter_mut().zip(subject.iter()) {
-        *dst = (src[0], src[1]);
-    }
-    clip_poly_to_convex_quad_area::<64>(&pts[..subject.len()], clipper, clip_shift_x)
+    clip_poly_to_convex_quad_area::<64, _>(subject, clipper, clip_shift_x)
 }
 
 fn cubed_quad_to_lon_z_polys(

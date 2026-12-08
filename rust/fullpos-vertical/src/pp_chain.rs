@@ -2301,15 +2301,17 @@ pub(crate) fn validate_batch_common(
 
 trait PpTargetSource: Sync {
     const MAX_CHUNK_COLS: usize;
-    fn fill_col<'a>(
+    #[inline(always)]
+    fn precomputed_lnp(&self) -> Option<&[f64]> {
+        None
+    }
+    fn fill_p_col<'a>(
         &'a self,
         j: usize,
         ps_j: f64,
         nout: usize,
-        need_lnp: bool,
         p_buf: &'a mut [f64],
-        lnp_buf: &'a mut [f64],
-    ) -> Result<(&'a [f64], &'a [f64])>;
+    ) -> Result<&'a [f64]>;
 }
 
 struct UniformTargets<'a> {
@@ -2320,16 +2322,18 @@ struct UniformTargets<'a> {
 impl PpTargetSource for UniformTargets<'_> {
     const MAX_CHUNK_COLS: usize = 1024;
     #[inline(always)]
-    fn fill_col<'a>(
+    fn precomputed_lnp(&self) -> Option<&[f64]> {
+        Some(self.lnp)
+    }
+    #[inline(always)]
+    fn fill_p_col<'a>(
         &'a self,
         _j: usize,
         _ps_j: f64,
         _nout: usize,
-        _need_lnp: bool,
         _p_buf: &'a mut [f64],
-        _lnp_buf: &'a mut [f64],
-    ) -> Result<(&'a [f64], &'a [f64])> {
-        Ok((self.levels, self.lnp))
+    ) -> Result<&'a [f64]> {
+        Ok(self.levels)
     }
 }
 
@@ -2338,22 +2342,14 @@ struct ColumnTargets<'a>(&'a [f64]);
 impl PpTargetSource for ColumnTargets<'_> {
     const MAX_CHUNK_COLS: usize = 1024;
     #[inline(always)]
-    fn fill_col<'a>(
+    fn fill_p_col<'a>(
         &'a self,
         j: usize,
         _ps_j: f64,
         nout: usize,
-        need_lnp: bool,
         _p_buf: &'a mut [f64],
-        lnp_buf: &'a mut [f64],
-    ) -> Result<(&'a [f64], &'a [f64])> {
-        let p_slice = &self.0[j * nout..(j + 1) * nout];
-        if need_lnp {
-            for (k, &p) in p_slice.iter().enumerate() {
-                lnp_buf[k] = p.ln();
-            }
-        }
-        Ok((p_slice, lnp_buf))
+    ) -> Result<&'a [f64]> {
+        Ok(&self.0[j * nout..(j + 1) * nout])
     }
 }
 
@@ -2365,22 +2361,15 @@ struct HybridTargets<'a> {
 impl PpTargetSource for HybridTargets<'_> {
     const MAX_CHUNK_COLS: usize = 512;
     #[inline(always)]
-    fn fill_col<'a>(
+    fn fill_p_col<'a>(
         &'a self,
         j: usize,
         ps_j: f64,
         _nout: usize,
-        need_lnp: bool,
         p_buf: &'a mut [f64],
-        lnp_buf: &'a mut [f64],
-    ) -> Result<(&'a [f64], &'a [f64])> {
+    ) -> Result<&'a [f64]> {
         fill_hybrid_target_pressures_col(ps_j, self.ak, self.bk, p_buf, j)?;
-        if need_lnp {
-            for (k, &p) in p_buf.iter().enumerate() {
-                lnp_buf[k] = p.ln();
-            }
-        }
-        Ok((p_buf, lnp_buf))
+        Ok(p_buf)
     }
 }
 
@@ -2531,14 +2520,28 @@ fn run_pp_tiled_scalar<T: FullposFloat, Src: PpTargetSource, Op: PpScalarOp>(
 
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
-            let (p_slice, lnp_slice) =
-                src.fill_col(j, ps[j], nout, Op::NEED_LNP, &mut p_buf, &mut lnp_buf)?;
+            let p_slice = src.fill_p_col(j, ps[j], nout, &mut p_buf)?;
             compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
             op.fill_tables(&mut tables, &presh, &presf, &prefix);
             brackets.clear();
-            for &p in p_slice {
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
+            let lnp_slice: &[f64] = if let Some(pre) = src.precomputed_lnp() {
+                for &p in p_slice {
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                pre
+            } else if Op::NEED_LNP {
+                let lnp_out = &mut lnp_buf[..p_slice.len()];
+                for (lnp_dst, &p) in lnp_out.iter_mut().zip(p_slice.iter()) {
+                    *lnp_dst = p.ln();
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                lnp_out
+            } else {
+                for &p in p_slice {
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                &[]
+            };
             let v_slice = &values[j * nlev..(j + 1) * nlev];
             for k in 0..nlev {
                 col_vals[k] = v_slice[k].to_f64();
@@ -2606,14 +2609,23 @@ fn run_pp_tiled_uv<T: FullposFloat, Src: PpTargetSource>(
 
         for local_j in 0..chunk_cols {
             let j = col_start + local_j;
-            let (p_slice, lnp_slice) =
-                src.fill_col(j, ps[j], nout, true, &mut p_buf, &mut lnp_buf)?;
+            let p_slice = src.fill_p_col(j, ps[j], nout, &mut p_buf)?;
             compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
             tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
             brackets.clear();
-            for &p in p_slice {
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
+            let lnp_slice: &[f64] = if let Some(pre) = src.precomputed_lnp() {
+                for &p in p_slice {
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                pre
+            } else {
+                let lnp_out = &mut lnp_buf[..p_slice.len()];
+                for (lnp_dst, &p) in lnp_out.iter_mut().zip(p_slice.iter()) {
+                    *lnp_dst = p.ln();
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                lnp_out
+            };
             let u_s = &u[j * nlev..(j + 1) * nlev];
             let v_s = &v[j * nlev..(j + 1) * nlev];
             for k in 0..nlev {
@@ -2974,6 +2986,7 @@ pub fn column_pressure_ppuv<T: FullposFloat>(
     run_pp_tiled_uv(u, v, ncol, nlev, nout, ak, bk, ps, &ColumnTargets(targets))
 }
 
+#[inline(always)]
 fn fill_hybrid_target_pressures_col(
     ps_j: f64,
     target_ak: &[f64],

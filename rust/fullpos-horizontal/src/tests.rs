@@ -5036,3 +5036,40 @@ fn test_conservative_2nd_second_order_convergence_on_spherical_harmonic() {
     );
     assert!(errs_2nd[2] < errs_1st[2] * 0.25);
 }
+
+#[test]
+fn test_poly2d_overflow_cold_heap_fallback() {
+    use crate::conservative::{clip_poly_to_convex_quad_area, Quad2D};
+
+    let unit_sq = Quad2D {
+        pts: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        len: 4,
+    };
+
+    // Case 1: >64 subject vertices triggers cold heap fallback on entry (`sn > 64`).
+    let n_verts = 80_usize;
+    let r = 0.4_f64;
+    let poly_80: Vec<[f64; 2]> = (0..n_verts)
+        .map(|k| {
+            let theta = 2.0 * std::f64::consts::PI * (k as f64) / (n_verts as f64);
+            [0.5 + r * theta.cos(), 0.5 + r * theta.sin()]
+        })
+        .collect();
+    let expected_80 =
+        0.5 * (n_verts as f64) * r * r * (2.0 * std::f64::consts::PI / (n_verts as f64)).sin();
+    let area_80 = clip_poly_to_convex_quad_area::<64, _>(&poly_80, &unit_sq, 0.0);
+    assert!(
+        (area_80 - expected_80).abs() < 1e-12 && area_80 > 0.0,
+        "expected {expected_80}, got {area_80}"
+    );
+
+    // Case 2: 4-vertex rotated square clipped against `[0, 1]^2` yields an 8-gon,
+    // overflowing `N = 4` mid-clip and spilling via `clip_halfplane_checked`.
+    let diamond = [(0.5, -0.2), (1.2, 0.5), (0.5, 1.2), (-0.2, 0.5)];
+    let area_diamond = clip_poly_to_convex_quad_area::<4, _>(&diamond, &unit_sq, 0.0);
+    let area_diamond_stack = clip_poly_to_convex_quad_area::<12, _>(&diamond, &unit_sq, 0.0);
+    assert!(
+        (area_diamond - area_diamond_stack).abs() < 1e-12 && area_diamond > 0.0,
+        "mid-clip spill mismatch: heap={area_diamond}, stack={area_diamond_stack}"
+    );
+}

@@ -719,7 +719,7 @@ fn accumulate_pwc_cell(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn cw_slope_at(dp: &[f64], q: &[f64], k: usize) -> f64 {
     if k == 0 || k + 1 >= dp.len() {
         return 0.0;
@@ -727,7 +727,7 @@ fn cw_slope_at(dp: &[f64], q: &[f64], k: usize) -> f64 {
     cw_monotone_slope(dp[k - 1], dp[k], dp[k + 1], q[k - 1], q[k], q[k + 1])
 }
 
-#[inline]
+#[inline(always)]
 fn cw_edge_right(
     dp: &[f64],
     q: &[f64],
@@ -757,6 +757,7 @@ fn cw_edge_right(
     )
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn emit_ppm_from_window(
     plo: &[f64],

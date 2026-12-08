@@ -32,7 +32,7 @@ use crate::plan::{
     should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache, Fingerprint,
 };
 use crate::stats_kernels::{
-    eval_stats_range_with_mode, resolve_field_validity, StatKind, StatScratch,
+    eval_stats_range_with_mode, resolve_field_validity_for_stat, StatKind, StatScratch,
 };
 use crate::vector::ZeroAllocFloat;
 
@@ -430,8 +430,12 @@ impl GridBoxStatsPlan {
                         || StatScratch::for_stat(stat_kind, options.weighted_quantile),
                         |scratch, (f, (out_f, src_f))| {
                             let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
-                            let (eff_mode, all_valid) =
-                                resolve_field_validity(src_f, mask_f, missing_mode);
+                            let (eff_mode, all_valid) = resolve_field_validity_for_stat(
+                                src_f,
+                                mask_f,
+                                missing_mode,
+                                stat_kind,
+                            );
                             eval_stats_range_with_mode(
                                 row_ptr,
                                 col_idx,
@@ -460,7 +464,8 @@ impl GridBoxStatsPlan {
                 .enumerate()
             {
                 let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
-                let (eff_mode, all_valid) = resolve_field_validity(src_f, mask_f, missing_mode);
+                let (eff_mode, all_valid) =
+                    resolve_field_validity_for_stat(src_f, mask_f, missing_mode, stat_kind);
                 eval_stats_range_with_mode(
                     row_ptr,
                     col_idx,
@@ -515,7 +520,7 @@ fn apply_field_into<T: ZeroAllocFloat>(
     missing_mode: MissingValueMode,
     par_tiles: bool,
 ) {
-    let (eff_mode, all_valid) = resolve_field_validity(src, src_mask, missing_mode);
+    let (eff_mode, all_valid) = resolve_field_validity_for_stat(src, src_mask, missing_mode, stat);
     if par_tiles && n_tgt > 1 {
         let avg_deg = (col_idx.len() / n_tgt.max(1)).max(1);
         let min_tile = (256 / avg_deg).max(1);

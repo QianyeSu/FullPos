@@ -99,107 +99,89 @@ pub(crate) fn resolve_field_validity<T: FullposFloat>(
     (eff_mode, all_valid)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn eval_stats_range_with_mode<T: FullposFloat, R: RowPtrIndex>(
+pub(crate) fn resolve_field_validity_for_stat<T: FullposFloat>(
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+    stat: StatKind,
+) -> (MissingValueMode, bool) {
+    if src_mask.is_none()
+        && missing_mode.is_renormalize()
+        && matches!(stat, StatKind::Mean | StatKind::Sum)
+    {
+        return (missing_mode, false);
+    }
+    resolve_field_validity(src, src_mask, missing_mode)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_heaviest_range<T: FullposFloat, R: RowPtrIndex>(
     row_ptr: &[R],
     col_idx: &[u32],
     weights: &[f64],
-    has_zero_weight_row: bool,
     src: &[T],
     src_mask: Option<&[bool]>,
     dst: &mut [T],
     row_start: usize,
     stat: StatKind,
-    q: f64,
-    disambiguate_max: bool,
-    weighted_quantile: bool,
-    missing_mode: MissingValueMode,
-    all_valid: bool,
-    scratch: &mut StatScratch,
 ) {
-    if missing_mode == MissingValueMode::Heaviest {
-        let nan = T::from_f64(f64::NAN);
-        for (local_i, out_cell) in dst.iter_mut().enumerate() {
-            let i = row_start + local_i;
-            let s = row_ptr[i].as_usize();
-            let e = row_ptr[i + 1].as_usize();
-            if s == e {
-                *out_cell = if stat == StatKind::Count {
-                    T::ZERO
-                } else {
-                    nan
-                };
-                continue;
-            }
-            let best_off = if weights.is_empty() {
-                0
+    let nan = T::from_f64(f64::NAN);
+    for (local_i, out_cell) in dst.iter_mut().enumerate() {
+        let i = row_start + local_i;
+        let s = row_ptr[i].as_usize();
+        let e = row_ptr[i + 1].as_usize();
+        if s == e {
+            *out_cell = if stat == StatKind::Count {
+                T::ZERO
             } else {
-                heaviest_weight_index(&weights[s..e]).unwrap_or(0)
+                nan
             };
-            let idx = col_idx[s + best_off] as usize;
-            let v = src[idx];
-            let vf = v.to_f64();
-            *out_cell = if !is_valid_src(src_mask, idx, vf) {
-                if stat == StatKind::Count {
-                    T::ZERO
-                } else {
-                    nan
-                }
-            } else {
-                match stat {
-                    StatKind::Count => T::from_f64(1.0),
-                    StatKind::Variance | StatKind::StdDev => T::ZERO,
-                    StatKind::MedianIntegral | StatKind::ModeIntegral => {
-                        T::from_f64((vf.round() as i64) as f64)
-                    }
-                    StatKind::Mode => T::from_f64(if vf == 0.0 { 0.0 } else { vf }),
-                    StatKind::ModeBoolean => T::from_f64(if vf >= 0.5 { 1.0 } else { 0.0 }),
-                    _ => v,
-                }
-            };
+            continue;
         }
-        return;
+        let best_off = if weights.is_empty() {
+            0
+        } else {
+            heaviest_weight_index(&weights[s..e]).unwrap_or(0)
+        };
+        let idx = col_idx[s + best_off] as usize;
+        let v = src[idx];
+        let vf = v.to_f64();
+        *out_cell = if !is_valid_src(src_mask, idx, vf) {
+            if stat == StatKind::Count {
+                T::ZERO
+            } else {
+                nan
+            }
+        } else {
+            match stat {
+                StatKind::Count => T::from_f64(1.0),
+                StatKind::Variance | StatKind::StdDev => T::ZERO,
+                StatKind::MedianIntegral | StatKind::ModeIntegral => {
+                    T::from_f64((vf.round() as i64) as f64)
+                }
+                StatKind::Mode => T::from_f64(vf + 0.0),
+                StatKind::ModeBoolean => T::from_f64(if vf >= 0.5 { 1.0 } else { 0.0 }),
+                _ => v,
+            }
+        };
     }
+}
 
-    if all_valid {
-        eval_stats_range_with_scratch::<T, R, true>(
-            row_ptr,
-            col_idx,
-            weights,
-            has_zero_weight_row,
-            src,
-            src_mask,
-            dst,
-            row_start,
-            stat,
-            q,
-            disambiguate_max,
-            weighted_quantile,
-            scratch,
-        );
-    } else {
-        eval_stats_range_with_scratch::<T, R, false>(
-            row_ptr,
-            col_idx,
-            weights,
-            has_zero_weight_row,
-            src,
-            src_mask,
-            dst,
-            row_start,
-            stat,
-            q,
-            disambiguate_max,
-            weighted_quantile,
-            scratch,
-        );
-    }
-
-    if missing_mode.is_renormalize() {
-        return;
-    }
-
+#[cold]
+#[inline(never)]
+fn apply_missing_postpass<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    weights: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    missing_mode: MissingValueMode,
+) {
     let nan = T::from_f64(f64::NAN);
     match missing_mode {
         MissingValueMode::MissingIfAny => {
@@ -249,7 +231,7 @@ pub(crate) fn eval_stats_range_with_mode<T: FullposFloat, R: RowPtrIndex>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_stats_range_with_scratch<T: FullposFloat, R: RowPtrIndex, const ALL_VALID: bool>(
+pub(crate) fn eval_stats_range_with_mode<T: FullposFloat, R: RowPtrIndex>(
     row_ptr: &[R],
     col_idx: &[u32],
     weights: &[f64],
@@ -262,96 +244,259 @@ fn eval_stats_range_with_scratch<T: FullposFloat, R: RowPtrIndex, const ALL_VALI
     q: f64,
     disambiguate_max: bool,
     weighted_quantile: bool,
+    missing_mode: MissingValueMode,
+    all_valid: bool,
     scratch: &mut StatScratch,
 ) {
+    if missing_mode == MissingValueMode::Heaviest {
+        eval_heaviest_range(
+            row_ptr, col_idx, weights, src, src_mask, dst, row_start, stat,
+        );
+        return;
+    }
+
     match stat {
         StatKind::Mean => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i].as_usize();
-                let e = row_ptr[i + 1].as_usize();
-                let len = e - s;
-                if len == 0 {
-                    *out_cell = T::from_f64(f64::NAN);
-                    continue;
-                }
-                let cols = &col_idx[s..e];
-                if ALL_VALID {
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    *out_cell = T::from_f64(sum / (len as f64));
-                } else {
-                    let mut sum = 0.0_f64;
-                    let mut cnt = 0_usize;
-                    for &j in cols {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) {
-                            sum += v;
-                            cnt += 1;
-                        }
-                    }
-                    *out_cell = T::from_f64(if cnt > 0 {
-                        sum / (cnt as f64)
-                    } else {
-                        f64::NAN
-                    });
-                }
-            }
+            eval_mean_range(row_ptr, col_idx, src, src_mask, dst, row_start, all_valid);
         }
-        StatKind::WeightedMean => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i].as_usize();
-                let e = row_ptr[i + 1].as_usize();
-                let len = e - s;
-                if len == 0 {
-                    *out_cell = T::from_f64(f64::NAN);
-                    continue;
-                }
-                let cols = &col_idx[s..e];
-                let ws = &weights[s..e];
-                if ALL_VALID {
-                    if len == 1 && !has_zero_weight_row {
-                        *out_cell = T::from_f64(src[cols[0] as usize].to_f64());
-                        continue;
-                    }
-                    let mut sum_wv = 0.0_f64;
-                    if !has_zero_weight_row {
-                        for (&j, &w) in cols.iter().zip(ws.iter()) {
-                            sum_wv += w * src[j as usize].to_f64();
-                        }
-                        *out_cell = T::from_f64(sum_wv);
-                    } else {
-                        let mut sum_w = 0.0_f64;
-                        for (&j, &w) in cols.iter().zip(ws.iter()) {
-                            sum_wv += w * src[j as usize].to_f64();
-                            sum_w += w;
-                        }
-                        *out_cell = T::from_f64(if sum_w > 0.0 { sum_wv } else { f64::NAN });
-                    }
-                } else {
-                    let mut fsum_wv = 0.0_f64;
-                    let mut fsum_w = 0.0_f64;
-                    for (&j, &w) in cols.iter().zip(ws.iter()) {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) && w > 0.0 {
-                            fsum_wv += w * v;
-                            fsum_w += w;
-                        }
-                    }
-                    *out_cell = T::from_f64(if fsum_w > 0.0 {
-                        fsum_wv / fsum_w
-                    } else {
-                        f64::NAN
-                    });
-                }
-            }
-        }
+        StatKind::WeightedMean => eval_weighted_mean_range(
+            row_ptr,
+            col_idx,
+            weights,
+            has_zero_weight_row,
+            src,
+            src_mask,
+            dst,
+            row_start,
+            all_valid,
+        ),
         StatKind::Sum => {
+            eval_sum_range(row_ptr, col_idx, src, src_mask, dst, row_start, all_valid);
+        }
+        StatKind::Min => {
+            eval_min_range(row_ptr, col_idx, src, src_mask, dst, row_start, all_valid);
+        }
+        StatKind::Max => {
+            eval_max_range(row_ptr, col_idx, src, src_mask, dst, row_start, all_valid);
+        }
+        StatKind::Count => {
+            eval_count_range(row_ptr, col_idx, src, src_mask, dst, row_start, all_valid);
+        }
+        StatKind::Variance => eval_variance_range(
+            row_ptr, col_idx, src, src_mask, dst, row_start, all_valid, false,
+        ),
+        StatKind::StdDev => eval_variance_range(
+            row_ptr, col_idx, src, src_mask, dst, row_start, all_valid, true,
+        ),
+        StatKind::Median => eval_median_range(
+            row_ptr,
+            col_idx,
+            src,
+            src_mask,
+            dst,
+            row_start,
+            all_valid,
+            &mut scratch.f64_buf,
+        ),
+        StatKind::Quantile => eval_quantile_range(
+            row_ptr,
+            col_idx,
+            weights,
+            src,
+            src_mask,
+            dst,
+            row_start,
+            q,
+            weighted_quantile,
+            all_valid,
+            scratch,
+        ),
+        StatKind::MedianIntegral => eval_median_integral_range(
+            row_ptr,
+            col_idx,
+            src,
+            src_mask,
+            dst,
+            row_start,
+            disambiguate_max,
+            all_valid,
+            &mut scratch.i64_buf,
+        ),
+        StatKind::Mode => eval_mode_range(
+            row_ptr,
+            col_idx,
+            src,
+            src_mask,
+            dst,
+            row_start,
+            disambiguate_max,
+            all_valid,
+            &mut scratch.f64_buf,
+        ),
+        StatKind::ModeIntegral => eval_mode_integral_range(
+            row_ptr,
+            col_idx,
+            src,
+            src_mask,
+            dst,
+            row_start,
+            disambiguate_max,
+            all_valid,
+            &mut scratch.i64_buf,
+        ),
+        StatKind::ModeBoolean => eval_mode_boolean_range(
+            row_ptr,
+            col_idx,
+            src,
+            src_mask,
+            dst,
+            row_start,
+            disambiguate_max,
+            all_valid,
+        ),
+    }
+
+    if !missing_mode.is_renormalize() {
+        apply_missing_postpass(
+            row_ptr,
+            col_idx,
+            weights,
+            src,
+            src_mask,
+            dst,
+            row_start,
+            missing_mode,
+        );
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn eval_mean_nan_fallback<T: FullposFloat>(cols: &[u32], src: &[T]) -> f64 {
+    let mut fsum = 0.0_f64;
+    let mut cnt = 0_usize;
+    for &j in cols {
+        let v = src[j as usize].to_f64();
+        if v.is_finite() {
+            fsum += v;
+            cnt += 1;
+        }
+    }
+    if cnt > 0 {
+        fsum / (cnt as f64)
+    } else {
+        f64::NAN
+    }
+}
+
+#[inline(never)]
+fn eval_mean_masked_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    mask: &[bool],
+    dst: &mut [T],
+    row_start: usize,
+) {
+    for (local_i, out_cell) in dst.iter_mut().enumerate() {
+        let i = row_start + local_i;
+        let s = row_ptr[i].as_usize();
+        let e = row_ptr[i + 1].as_usize();
+        let mut sum = 0.0_f64;
+        let mut cnt = 0_usize;
+        for &j in &col_idx[s..e] {
+            let idx = j as usize;
+            let v = src[idx].to_f64();
+            if mask[idx] && v.is_finite() {
+                sum += v;
+                cnt += 1;
+            }
+        }
+        *out_cell = T::from_f64(if cnt > 0 {
+            sum / (cnt as f64)
+        } else {
+            f64::NAN
+        });
+    }
+}
+
+fn eval_mean_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    all_valid: bool,
+) {
+    if !all_valid {
+        if let Some(mask) = src_mask {
+            eval_mean_masked_range(row_ptr, col_idx, src, mask, dst, row_start);
+            return;
+        }
+    }
+    for (local_i, out_cell) in dst.iter_mut().enumerate() {
+        let i = row_start + local_i;
+        let s = row_ptr[i].as_usize();
+        let e = row_ptr[i + 1].as_usize();
+        let len = e - s;
+        if len == 0 {
+            *out_cell = T::from_f64(f64::NAN);
+            continue;
+        }
+        let cols = &col_idx[s..e];
+        if len == 1 {
+            let v = src[cols[0] as usize].to_f64();
+            *out_cell = T::from_f64(if v.is_finite() { v } else { f64::NAN });
+            continue;
+        }
+        let mut sum = 0.0_f64;
+        for &j in cols {
+            sum += src[j as usize].to_f64();
+        }
+        if sum.is_finite() {
+            *out_cell = T::from_f64(sum / (len as f64));
+        } else {
+            *out_cell = T::from_f64(eval_mean_nan_fallback(cols, src));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_weighted_mean_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    weights: &[f64],
+    has_zero_weight_row: bool,
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    all_valid: bool,
+) {
+    if all_valid {
+        if !has_zero_weight_row {
+            for (local_i, out_cell) in dst.iter_mut().enumerate() {
+                let i = row_start + local_i;
+                let s = row_ptr[i].as_usize();
+                let e = row_ptr[i + 1].as_usize();
+                let len = e - s;
+                if len == 0 {
+                    *out_cell = T::from_f64(f64::NAN);
+                    continue;
+                }
+                let cols = &col_idx[s..e];
+                if len == 1 {
+                    *out_cell = T::from_f64(src[cols[0] as usize].to_f64());
+                    continue;
+                }
+                let mut sum_wv = 0.0_f64;
+                for (&j, &w) in cols.iter().zip(&weights[s..e]) {
+                    sum_wv += w * src[j as usize].to_f64();
+                }
+                *out_cell = T::from_f64(sum_wv);
+            }
+        } else {
             for (local_i, out_cell) in dst.iter_mut().enumerate() {
                 let i = row_start + local_i;
                 let s = row_ptr[i].as_usize();
@@ -360,265 +505,468 @@ fn eval_stats_range_with_scratch<T: FullposFloat, R: RowPtrIndex, const ALL_VALI
                     *out_cell = T::from_f64(f64::NAN);
                     continue;
                 }
-                let cols = &col_idx[s..e];
-                if ALL_VALID {
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    *out_cell = T::from_f64(sum);
-                } else {
-                    let mut sum = 0.0_f64;
-                    let mut cnt = 0_usize;
-                    for &j in cols {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) {
-                            sum += v;
-                            cnt += 1;
-                        }
-                    }
-                    *out_cell = T::from_f64(if cnt > 0 { sum } else { f64::NAN });
+                let mut sum_wv = 0.0_f64;
+                let mut sum_w = 0.0_f64;
+                for (&j, &w) in col_idx[s..e].iter().zip(&weights[s..e]) {
+                    sum_wv += w * src[j as usize].to_f64();
+                    sum_w += w;
                 }
+                *out_cell = T::from_f64(if sum_w > 0.0 { sum_wv } else { f64::NAN });
             }
         }
-        StatKind::Min => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i].as_usize();
-                let e = row_ptr[i + 1].as_usize();
-                let mut best = f64::INFINITY;
-                if ALL_VALID {
-                    for &j in &col_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v < best {
-                            best = v;
-                        }
-                    }
-                } else {
-                    for &j in &col_idx[s..e] {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) && v < best {
-                            best = v;
-                        }
-                    }
-                }
-                *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            if s == e {
+                *out_cell = T::from_f64(f64::NAN);
+                continue;
             }
-        }
-        StatKind::Max => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i].as_usize();
-                let e = row_ptr[i + 1].as_usize();
-                let mut best = f64::NEG_INFINITY;
-                if ALL_VALID {
-                    for &j in &col_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v > best {
-                            best = v;
-                        }
-                    }
-                } else {
-                    for &j in &col_idx[s..e] {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) && v > best {
-                            best = v;
-                        }
-                    }
+            let mut fsum_wv = 0.0_f64;
+            let mut fsum_w = 0.0_f64;
+            for (&j, &w) in col_idx[s..e].iter().zip(&weights[s..e]) {
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if is_valid_src(src_mask, idx, v) && w > 0.0 {
+                    fsum_wv += w * v;
+                    fsum_w += w;
                 }
-                *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
             }
+            *out_cell = T::from_f64(if fsum_w > 0.0 {
+                fsum_wv / fsum_w
+            } else {
+                f64::NAN
+            });
         }
-        StatKind::Count => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i].as_usize();
-                let e = row_ptr[i + 1].as_usize();
-                let cnt = if ALL_VALID {
-                    e - s
-                } else {
-                    let mut c = 0_usize;
-                    for &j in &col_idx[s..e] {
-                        let idx = j as usize;
-                        if is_valid_src(src_mask, idx, src[idx].to_f64()) {
-                            c += 1;
-                        }
-                    }
-                    c
-                };
-                *out_cell = T::from_f64(cnt as f64);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn eval_sum_nan_fallback<T: FullposFloat>(cols: &[u32], src: &[T]) -> f64 {
+    let mut fsum = 0.0_f64;
+    let mut cnt = 0_usize;
+    for &j in cols {
+        let v = src[j as usize].to_f64();
+        if v.is_finite() {
+            fsum += v;
+            cnt += 1;
+        }
+    }
+    if cnt > 0 {
+        fsum
+    } else {
+        f64::NAN
+    }
+}
+
+fn eval_sum_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    all_valid: bool,
+) {
+    if all_valid || src_mask.is_none() {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            if s == e {
+                *out_cell = T::from_f64(f64::NAN);
+                continue;
             }
+            let cols = &col_idx[s..e];
+            let mut sum = 0.0_f64;
+            for &j in cols {
+                sum += src[j as usize].to_f64();
+            }
+            *out_cell = T::from_f64(if sum.is_finite() {
+                sum
+            } else {
+                eval_sum_nan_fallback(cols, src)
+            });
         }
-        StatKind::Variance | StatKind::StdDev => {
-            let take_sqrt = stat == StatKind::StdDev;
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i].as_usize();
-                let e = row_ptr[i + 1].as_usize();
-                let len = e - s;
-                if len == 0 {
-                    *out_cell = T::from_f64(f64::NAN);
-                    continue;
+    } else {
+        let mask = src_mask.unwrap();
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let mut sum = 0.0_f64;
+            let mut cnt = 0_usize;
+            for &j in &col_idx[s..e] {
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if mask[idx] && v.is_finite() {
+                    sum += v;
+                    cnt += 1;
                 }
-                let cols = &col_idx[s..e];
-                if ALL_VALID {
-                    if len == 1 {
-                        *out_cell = T::ZERO;
-                        continue;
-                    }
-                    if len == 2 {
-                        let d = src[cols[0] as usize].to_f64() - src[cols[1] as usize].to_f64();
-                        let var = 0.5 * d * d;
-                        *out_cell = T::from_f64(if take_sqrt { var.sqrt() } else { var });
-                        continue;
-                    }
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    let inv_n = 1.0 / (len as f64);
-                    let mean = sum * inv_n;
-                    let mut s2 = 0.0_f64;
-                    let mut s1 = 0.0_f64;
-                    for &j in cols {
-                        let d = src[j as usize].to_f64() - mean;
+            }
+            *out_cell = T::from_f64(if cnt > 0 { sum } else { f64::NAN });
+        }
+    }
+}
+
+fn eval_min_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    all_valid: bool,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let mut best = f64::INFINITY;
+            for &j in &col_idx[s..e] {
+                let v = src[j as usize].to_f64();
+                if v < best {
+                    best = v;
+                }
+            }
+            *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
+        }
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let mut best = f64::INFINITY;
+            for &j in &col_idx[s..e] {
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if is_valid_src(src_mask, idx, v) && v < best {
+                    best = v;
+                }
+            }
+            *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
+        }
+    }
+}
+
+fn eval_max_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    all_valid: bool,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let mut best = f64::NEG_INFINITY;
+            for &j in &col_idx[s..e] {
+                let v = src[j as usize].to_f64();
+                if v > best {
+                    best = v;
+                }
+            }
+            *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
+        }
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let mut best = f64::NEG_INFINITY;
+            for &j in &col_idx[s..e] {
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if is_valid_src(src_mask, idx, v) && v > best {
+                    best = v;
+                }
+            }
+            *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
+        }
+    }
+}
+
+fn eval_count_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    all_valid: bool,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let cnt = row_ptr[i + 1].as_usize() - row_ptr[i].as_usize();
+            *out_cell = T::from_f64(cnt as f64);
+        }
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let mut cnt = 0_usize;
+            for &j in &col_idx[s..e] {
+                let idx = j as usize;
+                if is_valid_src(src_mask, idx, src[idx].to_f64()) {
+                    cnt += 1;
+                }
+            }
+            *out_cell = T::from_f64(cnt as f64);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_variance_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    all_valid: bool,
+    take_sqrt: bool,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let len = e - s;
+            if len == 0 {
+                *out_cell = T::from_f64(f64::NAN);
+                continue;
+            }
+            if len == 1 {
+                *out_cell = T::ZERO;
+                continue;
+            }
+            let cols = &col_idx[s..e];
+            if len == 2 {
+                let d = src[cols[0] as usize].to_f64() - src[cols[1] as usize].to_f64();
+                let var = 0.5 * d * d;
+                *out_cell = T::from_f64(if take_sqrt { var.sqrt() } else { var });
+                continue;
+            }
+            let mut sum = 0.0_f64;
+            for &j in cols {
+                sum += src[j as usize].to_f64();
+            }
+            let inv_n = 1.0 / (len as f64);
+            let mean = sum * inv_n;
+            let mut s2 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            for &j in cols {
+                let d = src[j as usize].to_f64() - mean;
+                s2 += d * d;
+                s1 += d;
+            }
+            let m2 = (s2 - (s1 * s1) * inv_n).max(0.0);
+            let var = m2 / ((len - 1) as f64);
+            *out_cell = T::from_f64(if take_sqrt { var.sqrt() } else { var });
+        }
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            if s == e {
+                *out_cell = T::from_f64(f64::NAN);
+                continue;
+            }
+            let cols = &col_idx[s..e];
+            let mut fsum = 0.0_f64;
+            let mut cnt = 0_usize;
+            for &j in cols {
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if is_valid_src(src_mask, idx, v) {
+                    fsum += v;
+                    cnt += 1;
+                }
+            }
+            let val = if cnt == 0 {
+                f64::NAN
+            } else if cnt == 1 {
+                0.0
+            } else {
+                let inv_n = 1.0 / (cnt as f64);
+                let mean = fsum * inv_n;
+                let mut s2 = 0.0_f64;
+                let mut s1 = 0.0_f64;
+                for &j in cols {
+                    let idx = j as usize;
+                    let v = src[idx].to_f64();
+                    if is_valid_src(src_mask, idx, v) {
+                        let d = v - mean;
                         s2 += d * d;
                         s1 += d;
                     }
-                    let m2 = (s2 - (s1 * s1) * inv_n).max(0.0);
-                    let var = m2 / ((len - 1) as f64);
-                    *out_cell = T::from_f64(if take_sqrt { var.sqrt() } else { var });
-                } else {
-                    let mut fsum = 0.0_f64;
-                    let mut cnt = 0_usize;
-                    for &j in cols {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) {
-                            fsum += v;
-                            cnt += 1;
-                        }
-                    }
-                    let val = if cnt == 0 {
-                        f64::NAN
-                    } else if cnt == 1 {
-                        0.0
-                    } else {
-                        let inv_n = 1.0 / (cnt as f64);
-                        let mean = fsum * inv_n;
-                        let mut s2 = 0.0_f64;
-                        let mut s1 = 0.0_f64;
-                        for &j in cols {
-                            let idx = j as usize;
-                            let v = src[idx].to_f64();
-                            if is_valid_src(src_mask, idx, v) {
-                                let d = v - mean;
-                                s2 += d * d;
-                                s1 += d;
-                            }
-                        }
-                        let m2 = (s2 - (s1 * s1) * inv_n).max(0.0);
-                        let var = m2 / ((cnt - 1) as f64);
-                        if take_sqrt {
-                            var.sqrt()
-                        } else {
-                            var
-                        }
-                    };
-                    *out_cell = T::from_f64(val);
                 }
+                let m2 = (s2 - (s1 * s1) * inv_n).max(0.0);
+                let var = m2 / ((cnt - 1) as f64);
+                if take_sqrt {
+                    var.sqrt()
+                } else {
+                    var
+                }
+            };
+            *out_cell = T::from_f64(val);
+        }
+    }
+}
+
+#[inline]
+fn eval_median_f64(buf: &mut [f64]) -> f64 {
+    let n = buf.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n == 1 {
+        return buf[0];
+    }
+    let mid = n / 2;
+    if n <= ORDER_SORT_CUTOFF {
+        buf.sort_unstable_by(f64::total_cmp);
+        if n % 2 == 1 {
+            buf[mid]
+        } else {
+            0.5 * (buf[mid - 1] + buf[mid])
+        }
+    } else {
+        let (_, &mut hi, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
+        if n % 2 == 1 {
+            hi
+        } else {
+            let lo = buf[..mid].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            0.5 * (lo + hi)
+        }
+    }
+}
+
+#[inline(never)]
+fn eval_median_masked_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    mask: &[bool],
+    dst: &mut [T],
+    row_start: usize,
+    buf: &mut Vec<f64>,
+) {
+    for (local_i, out_cell) in dst.iter_mut().enumerate() {
+        let i = row_start + local_i;
+        let s = row_ptr[i].as_usize();
+        let e = row_ptr[i + 1].as_usize();
+        buf.clear();
+        for &j in &col_idx[s..e] {
+            let idx = j as usize;
+            let v = src[idx].to_f64();
+            if mask[idx] && v.is_finite() {
+                buf.push(v);
             }
         }
-        StatKind::Median => {
-            let buf = &mut scratch.f64_buf;
+        *out_cell = T::from_f64(eval_median_f64(buf));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_median_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    all_valid: bool,
+    buf: &mut Vec<f64>,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            buf.clear();
+            for &j in &col_idx[s..e] {
+                buf.push(src[j as usize].to_f64());
+            }
+            *out_cell = T::from_f64(eval_median_f64(buf));
+        }
+    } else if let Some(mask) = src_mask {
+        eval_median_masked_range(row_ptr, col_idx, src, mask, dst, row_start, buf);
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            buf.clear();
+            for &j in &col_idx[s..e] {
+                let v = src[j as usize].to_f64();
+                if v.is_finite() {
+                    buf.push(v);
+                }
+            }
+            *out_cell = T::from_f64(eval_median_f64(buf));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_quantile_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    weights: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    q: f64,
+    weighted_quantile: bool,
+    all_valid: bool,
+    scratch: &mut StatScratch,
+) {
+    if weighted_quantile {
+        let vw_buf = &mut scratch.vw_buf;
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            vw_buf.clear();
+            for (&j, &w) in col_idx[s..e].iter().zip(&weights[s..e]) {
+                if w <= 0.0 {
+                    continue;
+                }
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if all_valid || is_valid_src(src_mask, idx, v) {
+                    vw_buf.push((v + 0.0, w));
+                }
+            }
+            *out_cell = T::from_f64(eval_quantile_weighted(vw_buf, q));
+        }
+    } else {
+        let buf = &mut scratch.f64_buf;
+        if all_valid {
             for (local_i, out_cell) in dst.iter_mut().enumerate() {
                 let i = row_start + local_i;
-                collect_valid_f64::<T, ALL_VALID>(
-                    col_idx,
-                    row_ptr[i].as_usize(),
-                    row_ptr[i + 1].as_usize(),
-                    src,
-                    src_mask,
-                    buf,
-                );
-                *out_cell = T::from_f64(eval_quantile_unweighted(buf, 0.5));
-            }
-        }
-        StatKind::Quantile => {
-            if weighted_quantile {
-                let vw_buf = &mut scratch.vw_buf;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i].as_usize();
-                    let e = row_ptr[i + 1].as_usize();
-                    vw_buf.clear();
-                    for (&j, &w) in col_idx[s..e].iter().zip(&weights[s..e]) {
-                        if w <= 0.0 {
-                            continue;
-                        }
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if ALL_VALID || is_valid_src(src_mask, idx, v) {
-                            vw_buf.push((if v == 0.0 { 0.0 } else { v }, w));
-                        }
-                    }
-                    *out_cell = T::from_f64(eval_quantile_weighted(vw_buf, q));
+                let s = row_ptr[i].as_usize();
+                let e = row_ptr[i + 1].as_usize();
+                buf.clear();
+                for &j in &col_idx[s..e] {
+                    buf.push(src[j as usize].to_f64());
                 }
-            } else {
-                let buf = &mut scratch.f64_buf;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    collect_valid_f64::<T, ALL_VALID>(
-                        col_idx,
-                        row_ptr[i].as_usize(),
-                        row_ptr[i + 1].as_usize(),
-                        src,
-                        src_mask,
-                        buf,
-                    );
-                    *out_cell = T::from_f64(eval_quantile_unweighted(buf, q));
-                }
+                *out_cell = T::from_f64(eval_quantile_unweighted(buf, q));
             }
-        }
-        StatKind::MedianIntegral => {
-            let buf = &mut scratch.i64_buf;
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                collect_valid_i64::<T, ALL_VALID>(
-                    col_idx,
-                    row_ptr[i].as_usize(),
-                    row_ptr[i + 1].as_usize(),
-                    src,
-                    src_mask,
-                    buf,
-                );
-                let n = buf.len();
-                let val = if n == 0 {
-                    f64::NAN
-                } else if n == 1 {
-                    buf[0] as f64
-                } else {
-                    let target_pos = if n % 2 == 1 || disambiguate_max {
-                        n / 2
-                    } else {
-                        n / 2 - 1
-                    };
-                    if n <= ORDER_SORT_CUTOFF {
-                        buf.sort_unstable();
-                        buf[target_pos] as f64
-                    } else {
-                        let (_, &mut med, _) = buf.select_nth_unstable(target_pos);
-                        med as f64
-                    }
-                };
-                *out_cell = T::from_f64(val);
-            }
-        }
-        StatKind::Mode => {
-            let buf = &mut scratch.f64_buf;
+        } else {
             for (local_i, out_cell) in dst.iter_mut().enumerate() {
                 let i = row_start + local_i;
                 let s = row_ptr[i].as_usize();
@@ -627,83 +975,289 @@ fn eval_stats_range_with_scratch<T: FullposFloat, R: RowPtrIndex, const ALL_VALI
                 for &j in &col_idx[s..e] {
                     let idx = j as usize;
                     let v = src[idx].to_f64();
-                    if ALL_VALID || is_valid_src(src_mask, idx, v) {
-                        buf.push(if v == 0.0 { 0.0 } else { v });
+                    if is_valid_src(src_mask, idx, v) {
+                        buf.push(v);
                     }
                 }
-                let val = if buf.is_empty() {
-                    f64::NAN
-                } else if buf.len() == 1 {
-                    buf[0]
-                } else {
-                    buf.sort_unstable_by(f64::total_cmp);
-                    pick_mode_from_sorted(buf, disambiguate_max)
-                };
-                *out_cell = T::from_f64(val);
+                *out_cell = T::from_f64(eval_quantile_unweighted(buf, q));
             }
         }
-        StatKind::ModeIntegral => {
-            let buf = &mut scratch.i64_buf;
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                collect_valid_i64::<T, ALL_VALID>(
-                    col_idx,
-                    row_ptr[i].as_usize(),
-                    row_ptr[i + 1].as_usize(),
-                    src,
-                    src_mask,
-                    buf,
-                );
-                let val = if buf.is_empty() {
-                    f64::NAN
-                } else if buf.len() == 1 {
-                    buf[0] as f64
-                } else {
-                    buf.sort_unstable();
-                    pick_mode_from_sorted(buf, disambiguate_max) as f64
-                };
-                *out_cell = T::from_f64(val);
+    }
+}
+
+#[inline]
+fn eval_median_i64(buf: &mut [i64], disambiguate_max: bool) -> f64 {
+    let n = buf.len();
+    if n == 0 {
+        f64::NAN
+    } else if n == 1 {
+        buf[0] as f64
+    } else {
+        let target_pos = if n % 2 == 1 || disambiguate_max {
+            n / 2
+        } else {
+            n / 2 - 1
+        };
+        if n <= ORDER_SORT_CUTOFF {
+            buf.sort_unstable();
+            buf[target_pos] as f64
+        } else {
+            let (_, &mut med, _) = buf.select_nth_unstable(target_pos);
+            med as f64
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_median_integral_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    disambiguate_max: bool,
+    all_valid: bool,
+    buf: &mut Vec<i64>,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            buf.clear();
+            for &j in &col_idx[s..e] {
+                buf.push(src[j as usize].to_f64().round() as i64);
+            }
+            *out_cell = T::from_f64(eval_median_i64(buf, disambiguate_max));
+        }
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            buf.clear();
+            for &j in &col_idx[s..e] {
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if is_valid_src(src_mask, idx, v) {
+                    buf.push(v.round() as i64);
+                }
+            }
+            *out_cell = T::from_f64(eval_median_i64(buf, disambiguate_max));
+        }
+    }
+}
+
+#[inline]
+fn eval_mode_f64(buf: &mut [f64], disambiguate_max: bool) -> f64 {
+    if buf.is_empty() {
+        f64::NAN
+    } else if buf.len() == 1 {
+        buf[0]
+    } else {
+        buf.sort_unstable_by(f64::total_cmp);
+        pick_mode_from_sorted(buf, disambiguate_max)
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_mode_masked_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    mask: &[bool],
+    dst: &mut [T],
+    row_start: usize,
+    disambiguate_max: bool,
+    buf: &mut Vec<f64>,
+) {
+    for (local_i, out_cell) in dst.iter_mut().enumerate() {
+        let i = row_start + local_i;
+        let s = row_ptr[i].as_usize();
+        let e = row_ptr[i + 1].as_usize();
+        buf.clear();
+        for &j in &col_idx[s..e] {
+            let idx = j as usize;
+            let v = src[idx].to_f64();
+            if mask[idx] && v.is_finite() {
+                buf.push(v + 0.0);
             }
         }
-        StatKind::ModeBoolean => {
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i].as_usize();
-                let e = row_ptr[i + 1].as_usize();
-                let mut majority = 0_i64;
-                let mut any = false;
-                if ALL_VALID {
-                    any = s < e;
-                    for &j in &col_idx[s..e] {
-                        if src[j as usize].to_f64() >= 0.5 {
-                            majority += 1;
-                        } else {
-                            majority -= 1;
-                        }
-                    }
+        *out_cell = T::from_f64(eval_mode_f64(buf, disambiguate_max));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_mode_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    disambiguate_max: bool,
+    all_valid: bool,
+    buf: &mut Vec<f64>,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            buf.clear();
+            for &j in &col_idx[s..e] {
+                buf.push(src[j as usize].to_f64() + 0.0);
+            }
+            *out_cell = T::from_f64(eval_mode_f64(buf, disambiguate_max));
+        }
+    } else if let Some(mask) = src_mask {
+        eval_mode_masked_range(
+            row_ptr,
+            col_idx,
+            src,
+            mask,
+            dst,
+            row_start,
+            disambiguate_max,
+            buf,
+        );
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            buf.clear();
+            for &j in &col_idx[s..e] {
+                let v = src[j as usize].to_f64();
+                if v.is_finite() {
+                    buf.push(v + 0.0);
+                }
+            }
+            *out_cell = T::from_f64(eval_mode_f64(buf, disambiguate_max));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_mode_integral_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    disambiguate_max: bool,
+    all_valid: bool,
+    buf: &mut Vec<i64>,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            buf.clear();
+            for &j in &col_idx[s..e] {
+                buf.push(src[j as usize].to_f64().round() as i64);
+            }
+            let val = if buf.is_empty() {
+                f64::NAN
+            } else if buf.len() == 1 {
+                buf[0] as f64
+            } else {
+                buf.sort_unstable();
+                pick_mode_from_sorted(buf, disambiguate_max) as f64
+            };
+            *out_cell = T::from_f64(val);
+        }
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            buf.clear();
+            for &j in &col_idx[s..e] {
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if is_valid_src(src_mask, idx, v) {
+                    buf.push(v.round() as i64);
+                }
+            }
+            let val = if buf.is_empty() {
+                f64::NAN
+            } else if buf.len() == 1 {
+                buf[0] as f64
+            } else {
+                buf.sort_unstable();
+                pick_mode_from_sorted(buf, disambiguate_max) as f64
+            };
+            *out_cell = T::from_f64(val);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_mode_boolean_range<T: FullposFloat, R: RowPtrIndex>(
+    row_ptr: &[R],
+    col_idx: &[u32],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    dst: &mut [T],
+    row_start: usize,
+    disambiguate_max: bool,
+    all_valid: bool,
+) {
+    if all_valid {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let any = s < e;
+            let mut majority = 0_i64;
+            for &j in &col_idx[s..e] {
+                if src[j as usize].to_f64() >= 0.5 {
+                    majority += 1;
                 } else {
-                    for &j in &col_idx[s..e] {
-                        let idx = j as usize;
-                        let v = src[idx].to_f64();
-                        if is_valid_src(src_mask, idx, v) {
-                            any = true;
-                            if v >= 0.5 {
-                                majority += 1;
-                            } else {
-                                majority -= 1;
-                            }
-                        }
+                    majority -= 1;
+                }
+            }
+            let val = if !any {
+                f64::NAN
+            } else if majority > 0 || (majority == 0 && disambiguate_max) {
+                1.0
+            } else {
+                0.0
+            };
+            *out_cell = T::from_f64(val);
+        }
+    } else {
+        for (local_i, out_cell) in dst.iter_mut().enumerate() {
+            let i = row_start + local_i;
+            let s = row_ptr[i].as_usize();
+            let e = row_ptr[i + 1].as_usize();
+            let mut majority = 0_i64;
+            let mut any = false;
+            for &j in &col_idx[s..e] {
+                let idx = j as usize;
+                let v = src[idx].to_f64();
+                if is_valid_src(src_mask, idx, v) {
+                    any = true;
+                    if v >= 0.5 {
+                        majority += 1;
+                    } else {
+                        majority -= 1;
                     }
                 }
-                let val = if !any {
-                    f64::NAN
-                } else if majority > 0 || (majority == 0 && disambiguate_max) {
-                    1.0
-                } else {
-                    0.0
-                };
-                *out_cell = T::from_f64(val);
             }
+            let val = if !any {
+                f64::NAN
+            } else if majority > 0 || (majority == 0 && disambiguate_max) {
+                1.0
+            } else {
+                0.0
+            };
+            *out_cell = T::from_f64(val);
         }
     }
 }
@@ -730,56 +1284,6 @@ fn pick_mode_from_sorted<T: Copy + PartialEq>(sorted: &[T], disambiguate_max: bo
         best_val = cur_val;
     }
     best_val
-}
-
-#[inline(always)]
-fn collect_valid_f64<T: FullposFloat, const ALL_VALID: bool>(
-    col_idx: &[u32],
-    s: usize,
-    e: usize,
-    src: &[T],
-    src_mask: Option<&[bool]>,
-    buf: &mut Vec<f64>,
-) {
-    buf.clear();
-    if ALL_VALID {
-        for &j in &col_idx[s..e] {
-            buf.push(src[j as usize].to_f64());
-        }
-    } else {
-        for &j in &col_idx[s..e] {
-            let idx = j as usize;
-            let v = src[idx].to_f64();
-            if is_valid_src(src_mask, idx, v) {
-                buf.push(v);
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn collect_valid_i64<T: FullposFloat, const ALL_VALID: bool>(
-    col_idx: &[u32],
-    s: usize,
-    e: usize,
-    src: &[T],
-    src_mask: Option<&[bool]>,
-    buf: &mut Vec<i64>,
-) {
-    buf.clear();
-    if ALL_VALID {
-        for &j in &col_idx[s..e] {
-            buf.push(src[j as usize].to_f64().round() as i64);
-        }
-    } else {
-        for &j in &col_idx[s..e] {
-            let idx = j as usize;
-            let v = src[idx].to_f64();
-            if is_valid_src(src_mask, idx, v) {
-                buf.push(v.round() as i64);
-            }
-        }
-    }
 }
 
 #[inline]
