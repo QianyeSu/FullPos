@@ -140,7 +140,7 @@ fn assert_close_slice(a: &[f64], b: &[f64], rtol: f64, atol: f64, ctx: &str) {
 }
 
 #[test]
-fn test_phase1_column_integral_and_budget_parity_all_chunks() {
+fn test_column_integral_and_budget_parity_all_chunks() {
     let (ak, bk) = build_l20_hybrid();
     let nlev = ak.len() - 1;
     let n_outer = 2usize;
@@ -530,7 +530,7 @@ fn test_phase1_column_integral_and_budget_parity_all_chunks() {
 }
 
 #[test]
-fn test_phase2_conservative_pp_and_ocean_streaming_parity() {
+fn test_conservative_pp_and_ocean_streaming_parity() {
     let (ak, bk) = build_l20_hybrid();
     let nlev = ak.len() - 1;
     let ncol = 6usize;
@@ -926,7 +926,7 @@ fn test_phase2_conservative_pp_and_ocean_streaming_parity() {
 }
 
 #[test]
-fn test_phase3_early_exit_and_chunk_invariance() {
+fn test_weather_early_exit_and_chunk_invariance() {
     let (ak, bk) = build_l20_hybrid();
     let nlev = ak.len() - 1;
     let ncol = 4usize;

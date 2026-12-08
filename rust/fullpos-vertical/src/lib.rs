@@ -109,8 +109,8 @@ pub mod sl3d;
 pub mod stream_state;
 pub mod streaming_budget;
 pub mod streaming_column;
-pub mod streaming_phase2;
-pub mod streaming_phase3;
+pub mod streaming_remap;
+pub mod streaming_weather;
 pub use ocean::{
     ocean_conservative_remap_depth, ocean_conservative_remap_depth_strided,
     ocean_potential_density, ocean_potential_density_point, ocean_potential_density_typed,
@@ -141,11 +141,11 @@ pub use streaming_budget::{
 pub use streaming_column::{
     StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
 };
-pub use streaming_phase2::{
+pub use streaming_remap::{
     OceanStreamMode, StreamingConservativeRemapAccumulator, StreamingOceanVerticalAccumulator,
     StreamingVerticalInterpAccumulator, VerticalStreamInterpMode,
 };
-pub use streaming_phase3::{
+pub use streaming_weather::{
     StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator, StreamingFreezingLevelAccumulator,
     StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
     StreamingWindGustAccumulator,

@@ -1,4 +1,4 @@
-"""Stateful cross-chunk vertical streaming accumulators (Phase 1, Phase 2, Phase 3)
+"""Stateful cross-chunk vertical streaming accumulators
 and memory-budget co-sizing helpers.
 
 All wrappers accept native ``float32`` / ``float64`` NumPy arrays (and optional

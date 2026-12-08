@@ -1,4 +1,4 @@
-//! Phase 2 cross-chunk vertical streaming accumulators:
+//! Cross-chunk vertical remapping, interpolation, and ocean streaming accumulators:
 //! - [`StreamingConservativeRemapAccumulator`]: 1st-order & 2nd/3rd-order PPM conservative
 //!   pressure-thickness remapping across chunks `[k_start, k_stop)` using `ChunkSeamState`.
 //! - [`StreamingVerticalInterpAccumulator`]: OpenIFS `PPQ`, `PPT`, `PPUV`, and `PPGEOP`

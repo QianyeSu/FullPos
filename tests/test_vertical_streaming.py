@@ -101,7 +101,7 @@ def test_lazy_imports_and_public_exports() -> None:
 
 
 @pytest.mark.parametrize("chunk_levels", [1, 4, 16, 20])
-def test_phase1_column_integral_and_budget_parity(chunk_levels: int) -> None:
+def test_column_integral_and_budget_streaming_parity(chunk_levels: int) -> None:
     d = _synthetic_atmosphere(ncol=8, nlev=20)
     ak, bk, ps, orog = d["ak"], d["bk"], d["ps"], d["orog"]
     t, q, u, v = d["t"], d["q"], d["u"], d["v"]
@@ -226,7 +226,7 @@ def test_phase1_column_integral_and_budget_parity(chunk_levels: int) -> None:
 
 
 @pytest.mark.parametrize("chunk_levels", [1, 4, 16, 20])
-def test_phase2_streaming_parity(chunk_levels: int) -> None:
+def test_remap_and_interp_streaming_parity(chunk_levels: int) -> None:
     d = _synthetic_atmosphere(ncol=6, nlev=20)
     ak, bk, ps, orog = d["ak"], d["bk"], d["ps"], d["orog"]
     t, q, u, v = d["t"], d["q"], d["u"], d["v"]
@@ -279,7 +279,7 @@ def test_phase2_streaming_parity(chunk_levels: int) -> None:
                 np.testing.assert_allclose(out, ref, rtol=1e-12, atol=1e-9)
 
 
-def test_phase2_ocean_and_phase3_early_exit() -> None:
+def test_ocean_and_weather_early_exit_streaming() -> None:
     # Ocean streaming depth PCHIP & conservative
     nz = 12
     ncol = 4
@@ -305,7 +305,7 @@ def test_phase2_ocean_and_phase3_early_exit() -> None:
         acc_oc.update(ks, ke, vals[:, ks:ke], z_mid[ks:ke])
     np.testing.assert_allclose(acc_oc.finalize(), ref_pchip, rtol=1e-12, atol=1e-12)
 
-    # Phase 3: Early exit on FreezingLevel(lowest) & CloudBase
+    # Early exit on FreezingLevel(lowest) & CloudBase
     d = _synthetic_atmosphere(ncol=4, nlev=20)
     ak, bk, ps = d["ak"], d["bk"], d["ps"]
     zs = d["orog"] / 9.80665
@@ -336,7 +336,7 @@ def test_phase2_ocean_and_phase3_early_exit() -> None:
     got_cb = cb_acc.finalize()
     np.testing.assert_allclose(got_cb["cloud_base"], ref_cb["cloud_base"], rtol=1e-12, atol=1e-6)
 
-    # Phase 3 chunk invariance on freezing_level, srh, wind_gust, ptype, cape_cin, tropopause
+    # Weather chunk invariance on freezing_level, srh, wind_gust, ptype, cape_cin, tropopause
     t_fz = t + np.array([12.0, 12.0, 0.0, 0.0])[:, None]
     fz_ref = fp.diagnose_freezing_level(
         t_fz,
