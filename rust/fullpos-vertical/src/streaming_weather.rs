@@ -1,4 +1,4 @@
-//! Phase 3 bottom-up severe-weather and PBL streaming diagnostics with early exit:
+//! Bottom-up severe-weather and PBL streaming diagnostics with early exit:
 //! - [`StreamingFreezingLevelAccumulator`] (`diagnose_freezing_level`)
 //! - [`StreamingCloudBaseAccumulator`] (`diagnose_cloud_base`)
 //! - [`StreamingSrhAccumulator`] (`diagnose_srh`)
