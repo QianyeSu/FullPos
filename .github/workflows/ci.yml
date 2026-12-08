@@ -164,8 +164,8 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check Clippy correctness lints
-        run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness
+      - name: Check Clippy correctness & disallowed-methods lints
+        run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::disallowed_methods
 
   rust-test:
     name: Rust workspace release tests (${{ matrix.os }})
@@ -271,11 +271,12 @@ jobs:
   hygiene-check:
     name: Workflow actionlint & privacy path scan
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Lint GitHub Actions workflows
         env:
@@ -287,24 +288,49 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
           "$RUNNER_TEMP/actionlint/actionlint"
 
-      - name: Privacy & local path hygiene scan
+      - name: Privacy, lazy-import, and PR-diff architectural guardrails
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_REF}" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+            python3 -B tools/check_ci_guardrails.py --base-ref "origin/${BASE_REF}"
+          else
+            python3 -B tools/check_ci_guardrails.py
+          fi
+
+      - name: Python static lint (ruff)
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: "check --no-cache src/fullpos tests"
+
+      - name: Copy-paste duplication guard (jscpd <= 2%)
+        run: |
+          set -euo pipefail
           python3 -B - <<'PY'
           import pathlib
-          users_prefix = "/" + "Users/"
-          vols_prefix = "/" + "Volumes/"
-          leaks = []
-          for root_name in ("rust", "src", "tests", "tools", ".github"):
-              root = pathlib.Path(root_name)
-              if not root.exists():
-                  continue
-              for path in sorted(root.rglob("*")):
-                  if not path.is_file():
-                      continue
-                  text = path.read_text(encoding="utf-8", errors="ignore")
-                  for lineno, line in enumerate(text.splitlines(), 1):
-                      if users_prefix in line or vols_prefix in line:
-                          leaks.append(f"{path}:{lineno}: {line.strip()}")
-          assert not leaks, "Leaked local paths found:\n" + "\n".join(leaks)
-          print("PRIVACY_PATHS_CLEAN")
+          for label, base, ext in (("Python (src/)", "src", "*.py"), ("Rust (rust/)", "rust", "*.rs")):
+              files = [p for p in pathlib.Path(base).rglob(ext) if "tests" not in p.parts and p.name != "tests.rs"]
+              lines = sum(len(p.read_text(encoding="utf-8", errors="ignore").splitlines()) for p in files)
+              print(f"[jscpd] Scope {label}: {len(files)} files, {lines} lines", flush=True)
           PY
+          set +e
+          stdbuf -oL npx --yes jscpd@4.0.5 \
+            --min-lines 30 \
+            --min-tokens 120 \
+            --max-lines 100000 \
+            --max-size 10mb \
+            --threshold 2 \
+            --ignore "**/tests/**,**/tests.rs,**/target/**,**/extern/**,**/*.pyi,tools/archive/**" \
+            --reporters console \
+            rust src | tee "$RUNNER_TEMP/jscpd.txt"
+          RC=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "### Copy-Paste Duplication Guard (jscpd <= 2%)"
+            echo '```text'
+            tail -n 35 "$RUNNER_TEMP/jscpd.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$RC"

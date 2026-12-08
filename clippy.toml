@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "pyo3::marker::Python::detach", reason = "Use crate::detach_scoped(...) so Rayon scopes honor fullpos.scoped_threads(...); annotate genuinely serial calls with #[allow(clippy::disallowed_methods)]." },
+]
