@@ -456,10 +456,11 @@ def _write_cpd_markdown_summary(
     total: LangCpdSummary,
     top_matches: list[CloneMatch],
     *,
+    total_clones: int,
     threshold: float,
     elapsed: float,
 ) -> None:
-    """Append a Markdown summary table and top clones to GITHUB_STEP_SUMMARY."""
+    """Append a Markdown summary table and structured duplicate report to GITHUB_STEP_SUMMARY."""
     status = "PASS" if total.lines_pct <= threshold else "FAIL"
     lines = [
         f"### Copy-Paste Duplication Guard ({status}: {total.lines_pct:.2f}% <= {threshold:.2f}% in {elapsed:.2f}s)",
@@ -474,13 +475,22 @@ def _write_cpd_markdown_summary(
             f"| {r.dup_lines} ({r.lines_pct:.2f}%) | {r.dup_tokens} ({r.tokens_pct:.2f}%) |"
         )
     if top_matches:
-        lines.extend(["", "<details><summary>Top detected clones</summary>", "", "```text"])
-        for m in top_matches:
+        lines.extend(
+            [
+                "",
+                f"<details><summary>Duplicate clone report (top {len(top_matches)} of {total_clones})</summary>",
+                "",
+                "| # | Format | Lines | Tokens | Location A | Location B |",
+                "| ---: | --- | ---: | ---: | --- | --- |",
+            ]
+        )
+        for idx, m in enumerate(top_matches, 1):
+            span_lines = max(m.end_a - m.start_a + 1, m.end_b - m.start_b + 1)
             lines.append(
-                f"({m.lang}, {m.token_count} tokens) "
-                f"{m.file_a}:{m.start_a}-{m.end_a} <-> {m.file_b}:{m.start_b}-{m.end_b}"
+                f"| {idx} | {m.lang} | {span_lines} | {m.token_count} "
+                f"| `{m.file_a}:{m.start_a}-{m.end_a}` | `{m.file_b}:{m.start_b}-{m.end_b}` |"
             )
-        lines.extend(["```", "</details>", ""])
+        lines.extend(["", "</details>", ""])
     with pathlib.Path(summary_path).open("a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
 
@@ -546,27 +556,37 @@ def run_cpd(
         dup_tokens=sum(r.dup_tokens for r in rows),
     )
     elapsed = time.perf_counter() - t0
-    top_matches = sorted(all_matches, key=lambda m: (-m.token_count, m.file_a, m.start_a))[:15]
+    sorted_matches = sorted(all_matches, key=lambda m: (-m.token_count, m.file_a, m.start_a))
+    console_clones = sorted_matches[:20]
+    summary_clones = sorted_matches[:25]
 
-    print(
-        f"[cpd] Stage 3/3: completed in {elapsed:.2f}s (threshold <= {threshold:.2f}%)",
-        flush=True,
-    )
-    for table_line in _format_cpd_console_table(rows, total):
-        print(table_line, flush=True)
-    for m in top_matches:
+    print(f"[cpd] Stage 3/3: clone report (showing top {len(console_clones)} of {total.clones}):", flush=True)
+    for m in console_clones:
+        span_lines = max(m.end_a - m.start_a + 1, m.end_b - m.start_b + 1)
+        print(f"Clone found ({m.lang}):", flush=True)
         print(
-            f"[cpd]   clone ({m.lang}, {m.token_count} tokens): "
-            f"{m.file_a}:{m.start_a}-{m.end_a} <-> {m.file_b}:{m.start_b}-{m.end_b}",
+            f" - {m.file_a} [{m.start_a} - {m.end_a}] ({span_lines} lines, {m.token_count} tokens)",
             flush=True,
         )
+        print(f"   {m.file_b} [{m.start_b} - {m.end_b}]", flush=True)
+    if total.clones > len(console_clones):
+        print(f"... ({total.clones - len(console_clones)} additional smaller clones omitted)", flush=True)
+
+    for table_line in _format_cpd_console_table(rows, total):
+        print(table_line, flush=True)
+    print(
+        f"Found {total.clones} clones ({total.lines_pct:.2f}% duplicated lines, "
+        f"threshold <= {threshold:.2f}%) in {elapsed:.2f}s.",
+        flush=True,
+    )
 
     if summary_path:
         _write_cpd_markdown_summary(
             summary_path,
             rows,
             total,
-            top_matches,
+            summary_clones,
+            total_clones=total.clones,
             threshold=threshold,
             elapsed=elapsed,
         )
