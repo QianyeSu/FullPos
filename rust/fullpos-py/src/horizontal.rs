@@ -70,7 +70,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use rayon::prelude::*;
 
-use crate::{error_to_py, extract_truthy};
+use crate::{detach_scoped, error_to_py, extract_truthy};
 
 /// Borrow a 1D NumPy array of exact element type `T` with zero copy when contiguous,
 /// otherwise coerce via `numpy.ascontiguousarray(obj, dtype=dtype_name)` matching
@@ -396,26 +396,25 @@ fn run_fpint4_typed<'py, T: Element + fullpos_core::FullposFloat>(
     let pwxy_s = pwxy.as_col_major_slice();
     let pundef_t = T::from_f64(pundef);
 
-    let out = py
-        .detach(move || {
-            let inputs = Fpint4Inputs {
-                pbuf: pbuf_s,
-                kl0: kl0_s,
-                kfproma,
-                kfprow,
-                pwxx: pwxx_s,
-                pwxy: pwxy_s,
-                kbox,
-                kder,
-                kdmp,
-                ldnrst,
-                ldmask,
-                ldml,
-                pundef: pundef_t,
-            };
-            rs_fpint4_kernel(&inputs)
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, move || {
+        let inputs = Fpint4Inputs {
+            pbuf: pbuf_s,
+            kl0: kl0_s,
+            kfproma,
+            kfprow,
+            pwxx: pwxx_s,
+            pwxy: pwxy_s,
+            kbox,
+            kder,
+            kdmp,
+            ldnrst,
+            ldmask,
+            ldml,
+            pundef: pundef_t,
+        };
+        rs_fpint4_kernel(&inputs)
+    })
+    .map_err(error_to_py)?;
 
     into_fortran_pyarray2(py, out, kfproma, kfields)
 }
@@ -528,27 +527,26 @@ fn run_fpint12_typed<'py, T: Element + fullpos_core::FullposFloat>(
     let pwxy_s = pwxy.as_col_major_slice();
     let pundef_t = T::from_f64(pundef);
 
-    let out = py
-        .detach(move || {
-            let inputs = Fpint12Inputs {
-                pbuf: pbuf_s,
-                kl0: kl0_s,
-                kfproma,
-                kfprow,
-                pwxx: pwxx_s,
-                pwxy: pwxy_s,
-                kbox,
-                kder,
-                kdmp,
-                ldnrst,
-                ldmono,
-                ldmask,
-                ldml,
-                pundef: pundef_t,
-            };
-            rs_fpint12_kernel(&inputs)
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, move || {
+        let inputs = Fpint12Inputs {
+            pbuf: pbuf_s,
+            kl0: kl0_s,
+            kfproma,
+            kfprow,
+            pwxx: pwxx_s,
+            pwxy: pwxy_s,
+            kbox,
+            kder,
+            kdmp,
+            ldnrst,
+            ldmono,
+            ldmask,
+            ldml,
+            pundef: pundef_t,
+        };
+        rs_fpint12_kernel(&inputs)
+    })
+    .map_err(error_to_py)?;
 
     into_fortran_pyarray2(py, out, kfproma, kfields)
 }
@@ -656,26 +654,25 @@ fn run_fpavg_or_near_typed<'py, T: Element + fullpos_core::FullposFloat>(
     let pmask_s = pmask.as_col_major_slice();
     let pundef_t = T::from_f64(pundef);
 
-    let out = py
-        .detach(move || {
-            let inputs = HaloKernelInputs {
-                pbuf: pbuf_s,
-                ks0: ks0_s,
-                kfproma,
-                kslwide,
-                pmask: pmask_s,
-                kmasks,
-                kmask,
-                ldmask,
-                pundef: pundef_t,
-            };
-            if use_near {
-                rs_fpnear_kernel(&inputs)
-            } else {
-                rs_fpavg_kernel(&inputs)
-            }
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, move || {
+        let inputs = HaloKernelInputs {
+            pbuf: pbuf_s,
+            ks0: ks0_s,
+            kfproma,
+            kslwide,
+            pmask: pmask_s,
+            kmasks,
+            kmask,
+            ldmask,
+            pundef: pundef_t,
+        };
+        if use_near {
+            rs_fpnear_kernel(&inputs)
+        } else {
+            rs_fpavg_kernel(&inputs)
+        }
+    })
+    .map_err(error_to_py)?;
 
     into_fortran_pyarray2(py, out, kfproma, kfields)
 }
@@ -809,38 +806,36 @@ fn horizontal_regular_kernel<'py>(
     if is_f32_array(values, 1) {
         let vals_b = borrow_1d::<f32>(py, values, "float32")?;
         let vals = vals_b.as_slice();
-        let out = py
-            .detach(move || {
-                horizontal_regular_kernel_for_grid_with_polar_mode(
-                    vals,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    parsed_polar,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_regular_kernel_for_grid_with_polar_mode(
+                vals,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                parsed_polar,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     } else {
         let vals_b = borrow_1d::<f64>(py, values, "float64")?;
         let vals = vals_b.as_slice();
-        let out = py
-            .detach(move || {
-                horizontal_regular_kernel_for_grid_with_polar_mode(
-                    vals,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    parsed_polar,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_regular_kernel_for_grid_with_polar_mode(
+                vals,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                parsed_polar,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     }
 }
@@ -878,21 +873,20 @@ fn horizontal_regular_kernel_batch<'py>(
         }
         grid.validate_field_len(nsrc).map_err(error_to_py)?;
         let vals = vals_b.as_col_major_slice();
-        let out = py
-            .detach(move || {
-                horizontal_regular_kernel_batch_for_grid_with_polar_mode(
-                    vals,
-                    nfields,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    parsed_polar,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_regular_kernel_batch_for_grid_with_polar_mode(
+                vals,
+                nfields,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                parsed_polar,
+            )
+        })
+        .map_err(error_to_py)?;
         into_fortran_pyarray2(py, out, ntarget, nfields)
     } else {
         let vals_b = borrow_2d_fortran::<f64>(py, values, "float64")?;
@@ -904,21 +898,20 @@ fn horizontal_regular_kernel_batch<'py>(
         }
         grid.validate_field_len(nsrc).map_err(error_to_py)?;
         let vals = vals_b.as_col_major_slice();
-        let out = py
-            .detach(move || {
-                horizontal_regular_kernel_batch_for_grid_with_polar_mode(
-                    vals,
-                    nfields,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    parsed_polar,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_regular_kernel_batch_for_grid_with_polar_mode(
+                vals,
+                nfields,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                parsed_polar,
+            )
+        })
+        .map_err(error_to_py)?;
         into_fortran_pyarray2(py, out, ntarget, nfields)
     }
 }
@@ -956,21 +949,20 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
         }
         grid.validate_field_len(nsrc).map_err(error_to_py)?;
         let vals = vals_b.as_row_major_slice();
-        let out = py
-            .detach(move || {
-                horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
-                    vals,
-                    nfields,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    parsed_polar,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
+                vals,
+                nfields,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                parsed_polar,
+            )
+        })
+        .map_err(error_to_py)?;
         into_c_pyarray2(py, out, nfields, ntarget)
     } else {
         let vals_b = borrow_2d_c::<f64>(py, values, "float64")?;
@@ -982,21 +974,20 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
         }
         grid.validate_field_len(nsrc).map_err(error_to_py)?;
         let vals = vals_b.as_row_major_slice();
-        let out = py
-            .detach(move || {
-                horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
-                    vals,
-                    nfields,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    parsed_polar,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
+                vals,
+                nfields,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                parsed_polar,
+            )
+        })
+        .map_err(error_to_py)?;
         into_c_pyarray2(py, out, nfields, ntarget)
     }
 }
@@ -1036,36 +1027,34 @@ fn horizontal_halo_kernel<'py>(
     if is_f32_array(values, 1) {
         let vals_b = borrow_1d::<f32>(py, values, "float32")?;
         let vals = vals_b.as_slice();
-        let out = py
-            .detach(move || {
-                horizontal_halo_kernel_for_grid(
-                    vals,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    kslw,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_halo_kernel_for_grid(
+                vals,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                kslw,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     } else {
         let vals_b = borrow_1d::<f64>(py, values, "float64")?;
         let vals = vals_b.as_slice();
-        let out = py
-            .detach(move || {
-                horizontal_halo_kernel_for_grid(
-                    vals,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    kslw,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_halo_kernel_for_grid(
+                vals,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                kslw,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     }
 }
@@ -1102,20 +1091,19 @@ fn horizontal_halo_kernel_batch<'py>(
         }
         grid.validate_field_len(nsrc).map_err(error_to_py)?;
         let vals = vals_b.as_col_major_slice();
-        let out = py
-            .detach(move || {
-                horizontal_halo_kernel_batch_for_grid(
-                    vals,
-                    nfields,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    kslw,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_halo_kernel_batch_for_grid(
+                vals,
+                nfields,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                kslw,
+            )
+        })
+        .map_err(error_to_py)?;
         into_fortran_pyarray2(py, out, ntarget, nfields)
     } else {
         let vals_b = borrow_2d_fortran::<f64>(py, values, "float64")?;
@@ -1127,20 +1115,19 @@ fn horizontal_halo_kernel_batch<'py>(
         }
         grid.validate_field_len(nsrc).map_err(error_to_py)?;
         let vals = vals_b.as_col_major_slice();
-        let out = py
-            .detach(move || {
-                horizontal_halo_kernel_batch_for_grid(
-                    vals,
-                    nfields,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    kslw,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_halo_kernel_batch_for_grid(
+                vals,
+                nfields,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                kslw,
+            )
+        })
+        .map_err(error_to_py)?;
         into_fortran_pyarray2(py, out, ntarget, nfields)
     }
 }
@@ -1417,22 +1404,21 @@ fn run_fpint4x_typed<'py, T: Element + fullpos_core::FullposFloat>(
     let pwxx_s = pwxx.as_col_major_slice();
     let pundef_t = T::from_f64(pundef);
 
-    let out = py
-        .detach(move || {
-            let inputs = Fpint4xInputs {
-                pbuf: pbuf_s,
-                kl0: kl0_s,
-                kfproma,
-                kfprow,
-                kfldbuf: kfields,
-                pwxx: pwxx_s,
-                kpsl,
-                ldmask,
-                pundef: pundef_t,
-            };
-            rs_fpint4x_kernel(&inputs)
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, move || {
+        let inputs = Fpint4xInputs {
+            pbuf: pbuf_s,
+            kl0: kl0_s,
+            kfproma,
+            kfprow,
+            kfldbuf: kfields,
+            pwxx: pwxx_s,
+            kpsl,
+            ldmask,
+            pundef: pundef_t,
+        };
+        rs_fpint4x_kernel(&inputs)
+    })
+    .map_err(error_to_py)?;
 
     into_fortran_pyarray2(py, out, kfproma, kfields)
 }
@@ -1582,40 +1568,38 @@ fn horizontal_masked_regular_kernel<'py>(
     if is_f32_array(values, 1) {
         let vals_b = borrow_1d::<f32>(py, values, "float32")?;
         let vals = vals_b.as_slice();
-        let out = py
-            .detach(move || {
-                horizontal_masked_kernel_for_grid(
-                    vals,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    kslw,
-                    opts,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_masked_kernel_for_grid(
+                vals,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                kslw,
+                opts,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     } else {
         let vals_b = borrow_1d::<f64>(py, values, "float64")?;
         let vals = vals_b.as_slice();
-        let out = py
-            .detach(move || {
-                horizontal_masked_kernel_for_grid(
-                    vals,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    kslw,
-                    opts,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_masked_kernel_for_grid(
+                vals,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                kslw,
+                opts,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     }
 }
@@ -1687,22 +1671,21 @@ fn horizontal_masked_regular_kernel_batch<'py>(
             missing_mode: miss_enum,
         };
         let vals = vals_b.as_row_major_slice();
-        let out = py
-            .detach(move || {
-                horizontal_masked_kernel_batch_field_major_for_grid(
-                    vals,
-                    nfields,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    kslw,
-                    opts,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_masked_kernel_batch_field_major_for_grid(
+                vals,
+                nfields,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                kslw,
+                opts,
+            )
+        })
+        .map_err(error_to_py)?;
         into_c_pyarray2(py, out, nfields, ntarget)
     } else {
         let vals_b = borrow_2d_c::<f64>(py, values, "float64")?;
@@ -1723,22 +1706,21 @@ fn horizontal_masked_regular_kernel_batch<'py>(
             missing_mode: miss_enum,
         };
         let vals = vals_b.as_row_major_slice();
-        let out = py
-            .detach(move || {
-                horizontal_masked_kernel_batch_field_major_for_grid(
-                    vals,
-                    nfields,
-                    grid,
-                    src_lats,
-                    tgt_lats,
-                    tgt_lons,
-                    parsed_method,
-                    mono,
-                    kslw,
-                    opts,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            horizontal_masked_kernel_batch_field_major_for_grid(
+                vals,
+                nfields,
+                grid,
+                src_lats,
+                tgt_lats,
+                tgt_lons,
+                parsed_method,
+                mono,
+                kslw,
+                opts,
+            )
+        })
+        .map_err(error_to_py)?;
         into_c_pyarray2(py, out, nfields, ntarget)
     }
 }
@@ -2020,11 +2002,10 @@ fn correct_surface_orography<'py>(
         let q2m_s = q2m_b.as_ref().map(|b| b.as_slice());
         let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
 
-        let out = py
-            .detach(move || {
-                rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
+        })
+        .map_err(error_to_py)?;
 
         if let Some(v) = out.sp {
             dict.set_item("sp", into_c_pyarray_nd(py, v, &shape)?)?;
@@ -2059,11 +2040,10 @@ fn correct_surface_orography<'py>(
         let q2m_s = q2m_b.as_ref().map(|b| b.as_slice());
         let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
 
-        let out = py
-            .detach(move || {
-                rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
+        })
+        .map_err(error_to_py)?;
 
         if let Some(v) = out.sp {
             dict.set_item("sp", into_c_pyarray_nd(py, v, &shape)?)?;
@@ -2123,8 +2103,7 @@ fn clip_physical_field<'py>(
             sea_val,
             threshold,
         };
-        let out = py
-            .detach(move || rs_clip_physical_field(vals_s, kind, opts))
+        let out = detach_scoped(py, move || rs_clip_physical_field(vals_s, kind, opts))
             .map_err(error_to_py)?;
         into_c_pyarray_nd(py, out, &shape)
     } else {
@@ -2141,8 +2120,7 @@ fn clip_physical_field<'py>(
             sea_val,
             threshold,
         };
-        let out = py
-            .detach(move || rs_clip_physical_field(vals_s, kind, opts))
+        let out = detach_scoped(py, move || rs_clip_physical_field(vals_s, kind, opts))
             .map_err(error_to_py)?;
         into_c_pyarray_nd(py, out, &shape)
     }
@@ -2201,26 +2179,25 @@ fn fphor12_clip<'py>(
         let max_s = max_b.as_ref().map(|b| b.as_slice());
         let sc_s = sc_b.as_ref().map(|b| b.as_slice());
         let tt_s = tt_b.as_ref().map(|b| b.as_slice());
-        let out = py
-            .detach(move || {
-                rs_fphor12_clip(
-                    vals_s,
-                    mode,
-                    lsm_s,
-                    sea_s,
-                    min_s,
-                    max_s,
-                    sc_s,
-                    tt_s,
-                    default_lsm,
-                    default_sea,
-                    default_min,
-                    default_max,
-                    default_scale,
-                    default_threshold,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            rs_fphor12_clip(
+                vals_s,
+                mode,
+                lsm_s,
+                sea_s,
+                min_s,
+                max_s,
+                sc_s,
+                tt_s,
+                default_lsm,
+                default_sea,
+                default_min,
+                default_max,
+                default_scale,
+                default_threshold,
+            )
+        })
+        .map_err(error_to_py)?;
         into_c_pyarray_nd(py, out, &shape)
     } else {
         let vals_b = borrow_nd_c::<f64>(py, values, "float64")?;
@@ -2238,26 +2215,25 @@ fn fphor12_clip<'py>(
         let max_s = max_b.as_ref().map(|b| b.as_slice());
         let sc_s = sc_b.as_ref().map(|b| b.as_slice());
         let tt_s = tt_b.as_ref().map(|b| b.as_slice());
-        let out = py
-            .detach(move || {
-                rs_fphor12_clip(
-                    vals_s,
-                    mode,
-                    lsm_s,
-                    sea_s,
-                    min_s,
-                    max_s,
-                    sc_s,
-                    tt_s,
-                    default_lsm,
-                    default_sea,
-                    default_min,
-                    default_max,
-                    default_scale,
-                    default_threshold,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            rs_fphor12_clip(
+                vals_s,
+                mode,
+                lsm_s,
+                sea_s,
+                min_s,
+                max_s,
+                sc_s,
+                tt_s,
+                default_lsm,
+                default_sea,
+                default_min,
+                default_max,
+                default_scale,
+                default_threshold,
+            )
+        })
+        .map_err(error_to_py)?;
         into_c_pyarray_nd(py, out, &shape)
     }
 }
@@ -2337,13 +2313,12 @@ fn diagnose_surface_achmt<'py>(
         let zl_s = zl_b.as_ref().map(|b| b.as_slice());
         let ps_s = ps_b.as_ref().map(|b| b.as_slice());
 
-        let out = py
-            .detach(move || {
-                rs_diagnose_surface_achmt(
-                    tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            rs_diagnose_surface_achmt(
+                tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
+            )
+        })
+        .map_err(error_to_py)?;
 
         dict.set_item("t2m", into_c_pyarray_nd(py, out.t2m, &shape)?)?;
         dict.set_item("q2m", into_c_pyarray_nd(py, out.q2m, &shape)?)?;
@@ -2382,13 +2357,12 @@ fn diagnose_surface_achmt<'py>(
         let zl_s = zl_b.as_ref().map(|b| b.as_slice());
         let ps_s = ps_b.as_ref().map(|b| b.as_slice());
 
-        let out = py
-            .detach(move || {
-                rs_diagnose_surface_achmt(
-                    tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, move || {
+            rs_diagnose_surface_achmt(
+                tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
+            )
+        })
+        .map_err(error_to_py)?;
 
         dict.set_item("t2m", into_c_pyarray_nd(py, out.t2m, &shape)?)?;
         dict.set_item("q2m", into_c_pyarray_nd(py, out.q2m, &shape)?)?;
@@ -2426,8 +2400,7 @@ fn rotate_vector_field<'py>(
             c_b.as_slice(),
             s_b.as_slice(),
         );
-        let (uo, vo) = py
-            .detach(move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
+        let (uo, vo) = detach_scoped(py, move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
             .map_err(error_to_py)?;
         Ok((
             into_c_pyarray_nd(py, uo, &shape)?,
@@ -2445,8 +2418,7 @@ fn rotate_vector_field<'py>(
             c_b.as_slice(),
             s_b.as_slice(),
         );
-        let (uo, vo) = py
-            .detach(move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
+        let (uo, vo) = detach_scoped(py, move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
             .map_err(error_to_py)?;
         Ok((
             into_c_pyarray_nd(py, uo, &shape)?,
@@ -2481,9 +2453,10 @@ fn rotate_tensor_field<'py>(
             c_b.as_slice(),
             s_b.as_slice(),
         );
-        let (o11, o12, o22) = py
-            .detach(move || rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse))
-            .map_err(error_to_py)?;
+        let (o11, o12, o22) = detach_scoped(py, move || {
+            rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse)
+        })
+        .map_err(error_to_py)?;
         Ok((
             into_c_pyarray_nd(py, o11, &shape)?,
             into_c_pyarray_nd(py, o12, &shape)?,
@@ -2503,9 +2476,10 @@ fn rotate_tensor_field<'py>(
             c_b.as_slice(),
             s_b.as_slice(),
         );
-        let (o11, o12, o22) = py
-            .detach(move || rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse))
-            .map_err(error_to_py)?;
+        let (o11, o12, o22) = detach_scoped(py, move || {
+            rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse)
+        })
+        .map_err(error_to_py)?;
         Ok((
             into_c_pyarray_nd(py, o11, &shape)?,
             into_c_pyarray_nd(py, o12, &shape)?,
@@ -2606,9 +2580,7 @@ fn projected_grid_latlon_and_rotation<'py>(
         semi_major_axis,
         semi_minor_axis,
     )?;
-    let geom = py
-        .detach(move || spec.grid_latlon_and_rotation())
-        .map_err(error_to_py)?;
+    let geom = detach_scoped(py, move || spec.grid_latlon_and_rotation()).map_err(error_to_py)?;
     Ok((
         into_c_pyarray2(py, geom.lats_deg, geom.ny, geom.nx)?,
         into_c_pyarray2(py, geom.lons_deg, geom.ny, geom.nx)?,
@@ -2712,9 +2684,7 @@ fn projected_grid_forward<'py>(
     let shape = lat_b.shape().to_vec();
     let lat_s = lat_b.as_slice();
     let lon_s = lon_b.as_slice();
-    let (xs, ys) = py
-        .detach(move || spec.forward(lat_s, lon_s))
-        .map_err(error_to_py)?;
+    let (xs, ys) = detach_scoped(py, move || spec.forward(lat_s, lon_s)).map_err(error_to_py)?;
     Ok((
         into_c_pyarray_nd(py, xs, &shape)?,
         into_c_pyarray_nd(py, ys, &shape)?,
@@ -2815,9 +2785,7 @@ fn projected_grid_inverse<'py>(
     let shape = x_b.shape().to_vec();
     let x_s = x_b.as_slice();
     let y_s = y_b.as_slice();
-    let (lats, lons) = py
-        .detach(move || spec.inverse(x_s, y_s))
-        .map_err(error_to_py)?;
+    let (lats, lons) = detach_scoped(py, move || spec.inverse(x_s, y_s)).map_err(error_to_py)?;
     Ok((
         into_c_pyarray_nd(py, lats, &shape)?,
         into_c_pyarray_nd(py, lons, &shape)?,
@@ -2909,9 +2877,7 @@ fn projected_grid_scale_factors<'py>(
         semi_major_axis,
         semi_minor_axis,
     )?;
-    let (h, k) = py
-        .detach(move || spec.grid_scale_factors())
-        .map_err(error_to_py)?;
+    let (h, k) = detach_scoped(py, move || spec.grid_scale_factors()).map_err(error_to_py)?;
     Ok((
         into_c_pyarray2(py, h, ny, nx)?,
         into_c_pyarray2(py, k, ny, nx)?,
@@ -2960,9 +2926,7 @@ fn cached_gauss_quad(py: Python<'_>, nlat: usize) -> PyResult<Arc<GaussQuadEntry
             return Ok(Arc::clone(entry));
         }
     }
-    let quad = py
-        .detach(|| fullpos_spectral::sugaw(nlat))
-        .map_err(error_to_py)?;
+    let quad = detach_scoped(py, || fullpos_spectral::sugaw(nlat)).map_err(error_to_py)?;
     let lats_rad: Vec<f64> = quad.mu.iter().map(|&m| m.asin()).collect();
     let entry = Arc::new(GaussQuadEntry {
         lats_rad,
@@ -3171,15 +3135,14 @@ fn modify_precipitation_typed<'py, T: Element + fullpos_core::FullposFloat>(
     };
 
     let is_single = nfields == 1 && (shape.len() == 1 || (source_pl.is_none() && shape.len() == 2));
-    let out = py
-        .detach(|| {
-            if is_single {
-                rs_modify_precipitation_field(val_s, &grid)
-            } else {
-                rs_modify_precipitation_field_batch(val_s, &grid, nfields)
-            }
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        if is_single {
+            rs_modify_precipitation_field(val_s, &grid)
+        } else {
+            rs_modify_precipitation_field_batch(val_s, &grid, nfields)
+        }
+    })
+    .map_err(error_to_py)?;
     into_c_pyarray_nd(py, out, &shape)
 }
 
@@ -3206,9 +3169,7 @@ fn grid_cell_areas<'py>(
     grid_spec: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let grid = parse_conservative_grid(py, grid_spec)?;
-    let areas = py
-        .detach(|| rs_grid_cell_areas(&grid))
-        .map_err(error_to_py)?;
+    let areas = detach_scoped(py, || rs_grid_cell_areas(&grid)).map_err(error_to_py)?;
     Ok(into_pyarray1(py, areas))
 }
 
@@ -3236,8 +3197,7 @@ fn apply_conservative_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| rs_apply_conservative_single_with_mode(val_s, src, tgt, mask_s, missing_mode))
+            let out = detach_scoped(py, || rs_apply_conservative_single_with_mode(val_s, src, tgt, mask_s, missing_mode))
                 .map_err(error_to_py)?;
             Ok(into_pyarray1(py, out))
         }
@@ -3249,8 +3209,7 @@ fn apply_conservative_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
+            let out = detach_scoped(py, || {
                     rs_apply_conservative_batch_with_mode(val_s, nf, src, tgt, mask_s, missing_mode)
                 })
                 .map_err(error_to_py)?;
@@ -3309,8 +3268,7 @@ fn apply_conservative_2nd_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
+            let out = detach_scoped(py, || {
                     rs_apply_conservative_2nd_single_with_mode(
                         val_s,
                         src,
@@ -3331,8 +3289,7 @@ fn apply_conservative_2nd_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
+            let out = detach_scoped(py, || {
                     rs_apply_conservative_2nd_batch_with_mode(
                         val_s,
                         nf,
@@ -3452,7 +3409,7 @@ fn apply_mass_weighted_typed<'py, T: Element + fullpos_core::FullposFloat>(
             dp: dp_b.as_slice(),
             shared,
         };
-        py.detach(|| {
+        detach_scoped(py, || {
             rs_apply_mass_weighted_conservative_batch(
                 val_s,
                 dp_in,
@@ -3491,7 +3448,7 @@ fn apply_mass_weighted_typed<'py, T: Element + fullpos_core::FullposFloat>(
             nlev,
             inner_stride,
         };
-        py.detach(|| {
+        detach_scoped(py, || {
             rs_apply_mass_weighted_conservative_batch(
                 val_s,
                 dp_in,
@@ -3664,7 +3621,7 @@ fn healpix_pixel_latlon_rad<'py>(
     order: &str,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let spec = parse_healpix_spec(nside, order)?;
-    let (lats, lons) = py.detach(|| rs_healpix_pixel_latlon_rad(spec));
+    let (lats, lons) = detach_scoped(py, || rs_healpix_pixel_latlon_rad(spec));
     Ok((into_pyarray1(py, lats), into_pyarray1(py, lons)))
 }
 
@@ -3703,9 +3660,10 @@ fn healpix_reorder_typed<'py, T: Element + Copy + Send + Sync>(
             )));
         }
     };
-    let out = py
-        .detach(|| rs_healpix_reorder_batch(val_s, nfields, spec, to_order))
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        rs_healpix_reorder_batch(val_s, nfields, spec, to_order)
+    })
+    .map_err(error_to_py)?;
     into_c_pyarray_nd(py, out, &shape)
 }
 
@@ -3749,8 +3707,7 @@ fn healpix_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
                     source.npoints
                 )));
             }
-            let out = py
-                .detach(|| {
+            let out = detach_scoped(py, || {
                     rs_healpix_interpolate_single(
                         val_s,
                         source,
@@ -3769,8 +3726,7 @@ fn healpix_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
                     source.npoints
                 )));
             }
-            let out = py
-                .detach(|| {
+            let out = detach_scoped(py, || {
                     rs_healpix_interpolate_batch(
                         val_s,
                         nf,
@@ -3862,9 +3818,10 @@ fn healpix_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
                     source.npoints
                 )));
             }
-            let out = py
-                .detach(|| rs_healpix_to_healpix_batch(val_s, 1, source, target, method))
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                rs_healpix_to_healpix_batch(val_s, 1, source, target, method)
+            })
+            .map_err(error_to_py)?;
             Ok(into_pyarray1(py, out))
         }
         [nf, np] => {
@@ -3874,9 +3831,10 @@ fn healpix_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
                     source.npoints
                 )));
             }
-            let out = py
-                .detach(|| rs_healpix_to_healpix_batch(val_s, nf, source, target, method))
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                rs_healpix_to_healpix_batch(val_s, nf, source, target, method)
+            })
+            .map_err(error_to_py)?;
             into_c_pyarray2(py, out, nf, target.npoints)
         }
         _ => Err(PyValueError::new_err(format!(
@@ -3969,19 +3927,18 @@ fn grid_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
         )));
     }
 
-    let out = py
-        .detach(|| {
-            rs_grid_to_healpix_batch(
-                val_s,
-                nfields,
-                source_grid,
-                source_lats_rad,
-                target_hp,
-                method,
-                polar_mode,
-            )
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        rs_grid_to_healpix_batch(
+            val_s,
+            nfields,
+            source_grid,
+            source_lats_rad,
+            target_hp,
+            method,
+            polar_mode,
+        )
+    })
+    .map_err(error_to_py)?;
     if is_single {
         Ok(into_pyarray1(py, out))
     } else {
@@ -4276,30 +4233,29 @@ fn knn_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
-                    let lsm_cfg = match (src_lsm, tgt_lsm) {
-                        (Some(s), Some(t)) => Some(LsmWeightConfig {
-                            src_lsm: s.to_vec(),
-                            tgt_lsm: t.to_vec(),
-                            adjustment: lsm_adjustment,
-                        }),
-                        _ => None,
-                    };
-                    rs_apply_knn_single(
-                        val_s,
-                        src_lats,
-                        src_lons,
-                        tgt_lats,
-                        tgt_lons,
-                        pick,
-                        weighting,
-                        lsm_cfg.as_ref(),
-                        mask_s,
-                        missing_mode,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                let lsm_cfg = match (src_lsm, tgt_lsm) {
+                    (Some(s), Some(t)) => Some(LsmWeightConfig {
+                        src_lsm: s.to_vec(),
+                        tgt_lsm: t.to_vec(),
+                        adjustment: lsm_adjustment,
+                    }),
+                    _ => None,
+                };
+                rs_apply_knn_single(
+                    val_s,
+                    src_lats,
+                    src_lons,
+                    tgt_lats,
+                    tgt_lons,
+                    pick,
+                    weighting,
+                    lsm_cfg.as_ref(),
+                    mask_s,
+                    missing_mode,
+                )
+            })
+            .map_err(error_to_py)?;
             Ok(into_pyarray1(py, out))
         }
         [nf, np] => {
@@ -4310,31 +4266,30 @@ fn knn_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
-                    let lsm_cfg = match (src_lsm, tgt_lsm) {
-                        (Some(s), Some(t)) => Some(LsmWeightConfig {
-                            src_lsm: s.to_vec(),
-                            tgt_lsm: t.to_vec(),
-                            adjustment: lsm_adjustment,
-                        }),
-                        _ => None,
-                    };
-                    rs_apply_knn_batch(
-                        val_s,
-                        nf,
-                        src_lats,
-                        src_lons,
-                        tgt_lats,
-                        tgt_lons,
-                        pick,
-                        weighting,
-                        lsm_cfg.as_ref(),
-                        mask_s,
-                        missing_mode,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                let lsm_cfg = match (src_lsm, tgt_lsm) {
+                    (Some(s), Some(t)) => Some(LsmWeightConfig {
+                        src_lsm: s.to_vec(),
+                        tgt_lsm: t.to_vec(),
+                        adjustment: lsm_adjustment,
+                    }),
+                    _ => None,
+                };
+                rs_apply_knn_batch(
+                    val_s,
+                    nf,
+                    src_lats,
+                    src_lons,
+                    tgt_lats,
+                    tgt_lons,
+                    pick,
+                    weighting,
+                    lsm_cfg.as_ref(),
+                    mask_s,
+                    missing_mode,
+                )
+            })
+            .map_err(error_to_py)?;
             into_c_pyarray2(py, out, nf, n_tgt)
         }
         _ => Err(PyValueError::new_err(format!(
@@ -4482,20 +4437,19 @@ fn restructure_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
-                    rs_apply_restructure_single(
-                        val_s,
-                        src_lats,
-                        src_lons,
-                        tgt_lats,
-                        tgt_lons,
-                        max_distance_m,
-                        mask_s,
-                        fill_value,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                rs_apply_restructure_single(
+                    val_s,
+                    src_lats,
+                    src_lons,
+                    tgt_lats,
+                    tgt_lons,
+                    max_distance_m,
+                    mask_s,
+                    fill_value,
+                )
+            })
+            .map_err(error_to_py)?;
             Ok(into_pyarray1(py, out))
         }
         [nf, np] => {
@@ -4506,21 +4460,20 @@ fn restructure_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
-                    rs_apply_restructure_batch(
-                        val_s,
-                        nf,
-                        src_lats,
-                        src_lons,
-                        tgt_lats,
-                        tgt_lons,
-                        max_distance_m,
-                        mask_s,
-                        fill_value,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                rs_apply_restructure_batch(
+                    val_s,
+                    nf,
+                    src_lats,
+                    src_lons,
+                    tgt_lats,
+                    tgt_lons,
+                    max_distance_m,
+                    mask_s,
+                    fill_value,
+                )
+            })
+            .map_err(error_to_py)?;
             into_c_pyarray2(py, out, nf, n_tgt)
         }
         _ => Err(PyValueError::new_err(format!(
@@ -4660,39 +4613,38 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
-                    let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
-                    let input = masked.as_deref().unwrap_or(val_s);
-                    match stat {
-                        Some(st) => rs_apply_voronoi_stats_single_with_mode(
-                            input,
-                            src_lats,
-                            src_lons,
-                            tgt_lats,
-                            tgt_lons,
-                            src_weights,
-                            src_lsm,
-                            tgt_lsm,
-                            config,
-                            st,
-                            missing_mode,
-                        ),
-                        None => rs_apply_voronoi_single_with_mode(
-                            input,
-                            src_lats,
-                            src_lons,
-                            tgt_lats,
-                            tgt_lons,
-                            src_weights,
-                            src_lsm,
-                            tgt_lsm,
-                            config,
-                            missing_mode,
-                        ),
-                    }
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
+                let input = masked.as_deref().unwrap_or(val_s);
+                match stat {
+                    Some(st) => rs_apply_voronoi_stats_single_with_mode(
+                        input,
+                        src_lats,
+                        src_lons,
+                        tgt_lats,
+                        tgt_lons,
+                        src_weights,
+                        src_lsm,
+                        tgt_lsm,
+                        config,
+                        st,
+                        missing_mode,
+                    ),
+                    None => rs_apply_voronoi_single_with_mode(
+                        input,
+                        src_lats,
+                        src_lons,
+                        tgt_lats,
+                        tgt_lons,
+                        src_weights,
+                        src_lsm,
+                        tgt_lsm,
+                        config,
+                        missing_mode,
+                    ),
+                }
+            })
+            .map_err(error_to_py)?;
             Ok(into_pyarray1(py, out))
         }
         [nf, np] => {
@@ -4703,41 +4655,40 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
-                    let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
-                    let input = masked.as_deref().unwrap_or(val_s);
-                    match stat {
-                        Some(st) => rs_apply_voronoi_stats_batch_with_mode(
-                            input,
-                            nf,
-                            src_lats,
-                            src_lons,
-                            tgt_lats,
-                            tgt_lons,
-                            src_weights,
-                            src_lsm,
-                            tgt_lsm,
-                            config,
-                            st,
-                            missing_mode,
-                        ),
-                        None => rs_apply_voronoi_batch_with_mode(
-                            input,
-                            nf,
-                            src_lats,
-                            src_lons,
-                            tgt_lats,
-                            tgt_lons,
-                            src_weights,
-                            src_lsm,
-                            tgt_lsm,
-                            config,
-                            missing_mode,
-                        ),
-                    }
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
+                let input = masked.as_deref().unwrap_or(val_s);
+                match stat {
+                    Some(st) => rs_apply_voronoi_stats_batch_with_mode(
+                        input,
+                        nf,
+                        src_lats,
+                        src_lons,
+                        tgt_lats,
+                        tgt_lons,
+                        src_weights,
+                        src_lsm,
+                        tgt_lsm,
+                        config,
+                        st,
+                        missing_mode,
+                    ),
+                    None => rs_apply_voronoi_batch_with_mode(
+                        input,
+                        nf,
+                        src_lats,
+                        src_lons,
+                        tgt_lats,
+                        tgt_lons,
+                        src_weights,
+                        src_lsm,
+                        tgt_lsm,
+                        config,
+                        missing_mode,
+                    ),
+                }
+            })
+            .map_err(error_to_py)?;
             into_c_pyarray2(py, out, nf, n_tgt)
         }
         _ => Err(PyValueError::new_err(format!(
@@ -5847,19 +5798,17 @@ fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
-                    let plan = get_or_build_py_fe_plan(
-                        src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm,
-                        options,
-                    )?;
-                    let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
-                    let input = masked.as_deref().unwrap_or(val_s);
-                    let mut out = vec![T::ZERO; plan.n_tgt()];
-                    plan.apply_single_into_with_mode(input, &mut out, options.missing_mode)?;
-                    Ok::<Vec<T>, FullposError>(out)
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                let plan = get_or_build_py_fe_plan(
+                    src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm, options,
+                )?;
+                let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
+                let input = masked.as_deref().unwrap_or(val_s);
+                let mut out = vec![T::ZERO; plan.n_tgt()];
+                plan.apply_single_into_with_mode(input, &mut out, options.missing_mode)?;
+                Ok::<Vec<T>, FullposError>(out)
+            })
+            .map_err(error_to_py)?;
             Ok(into_pyarray1(py, out))
         }
         [nf, np] => {
@@ -5870,22 +5819,20 @@ fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
             }
             let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = py
-                .detach(|| {
-                    let plan = get_or_build_py_fe_plan(
-                        src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm,
-                        options,
-                    )?;
-                    let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
-                    let input = masked.as_deref().unwrap_or(val_s);
-                    let total = nf.checked_mul(plan.n_tgt()).ok_or_else(|| {
-                        FullposError::InvalidArgument("FE output batch size overflow".into())
-                    })?;
-                    let mut out = vec![T::ZERO; total];
-                    plan.apply_batch_into_with_mode(input, nf, &mut out, options.missing_mode)?;
-                    Ok::<Vec<T>, FullposError>(out)
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                let plan = get_or_build_py_fe_plan(
+                    src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm, options,
+                )?;
+                let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
+                let input = masked.as_deref().unwrap_or(val_s);
+                let total = nf.checked_mul(plan.n_tgt()).ok_or_else(|| {
+                    FullposError::InvalidArgument("FE output batch size overflow".into())
+                })?;
+                let mut out = vec![T::ZERO; total];
+                plan.apply_batch_into_with_mode(input, nf, &mut out, options.missing_mode)?;
+                Ok::<Vec<T>, FullposError>(out)
+            })
+            .map_err(error_to_py)?;
             into_c_pyarray2(py, out, nf, n_tgt)
         }
         _ => Err(PyValueError::new_err(format!(
@@ -6060,7 +6007,7 @@ fn fe_longest_diagonal<'py>(
     let mesh_spec = mesh_spec_b.as_ref();
     let s_lats = s_lats_b.as_slice();
     let s_lons = s_lons_b.as_slice();
-    py.detach(|| {
+    detach_scoped(py, || {
         let mesh = build_fe_mesh_from_ref(s_lats, s_lons, mesh_spec)?;
         rs_calculate_cell_longest_diagonal(&mesh)
     })
@@ -6100,20 +6047,19 @@ fn csr_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
         let vals = vals_b.as_slice();
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
         let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-        let out = py
-            .detach(|| {
-                rs_apply_csr_batch(
-                    row_ptr,
-                    col_idx,
-                    weights,
-                    n_src,
-                    vals,
-                    1,
-                    mask_s,
-                    missing_mode,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            rs_apply_csr_batch(
+                row_ptr,
+                col_idx,
+                weights,
+                n_src,
+                vals,
+                1,
+                mask_s,
+                missing_mode,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     } else if ndim == 2 {
         let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
@@ -6126,20 +6072,19 @@ fn csr_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
         let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?;
         let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
         let vals = vals_b.as_row_major_slice();
-        let out = py
-            .detach(|| {
-                rs_apply_csr_batch(
-                    row_ptr,
-                    col_idx,
-                    weights,
-                    n_src,
-                    vals,
-                    nfields,
-                    mask_s,
-                    missing_mode,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            rs_apply_csr_batch(
+                row_ptr,
+                col_idx,
+                weights,
+                n_src,
+                vals,
+                nfields,
+                mask_s,
+                missing_mode,
+            )
+        })
+        .map_err(error_to_py)?;
         into_c_pyarray2(py, out, nfields, n_tgt)
     } else {
         Err(PyValueError::new_err(format!(
@@ -6213,20 +6158,19 @@ fn csr_extract_regular<'py>(
     let src_lats = src_lats_b.as_slice();
     let tgt_lats = tgt_lats_b.as_slice();
     let tgt_lons = tgt_lons_b.as_slice();
-    let csr = py
-        .detach(|| {
-            let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                parsed_polar,
-            )?;
-            plan.to_csr()
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            parsed_polar,
+        )?;
+        plan.to_csr()
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6247,19 +6191,18 @@ fn csr_extract_halo<'py>(
     let src_lats = src_lats_b.as_slice();
     let tgt_lats = tgt_lats_b.as_slice();
     let tgt_lons = tgt_lons_b.as_slice();
-    let csr = py
-        .detach(|| {
-            let plan = global_horizontal_cache().get_or_build_halo_for_grid(
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                kslw,
-            )?;
-            plan.to_csr()
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        let plan = global_horizontal_cache().get_or_build_halo_for_grid(
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            kslw,
+        )?;
+        plan.to_csr()
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6271,12 +6214,11 @@ fn csr_extract_conservative<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let src_grid = parse_conservative_grid(py, source_grid)?;
     let tgt_grid = parse_conservative_grid(py, target_grid)?;
-    let csr = py
-        .detach(|| {
-            let plan = global_conservative_cache().get_or_build(&src_grid, &tgt_grid)?;
-            plan.to_csr()
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        let plan = global_conservative_cache().get_or_build(&src_grid, &tgt_grid)?;
+        plan.to_csr()
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6296,12 +6238,11 @@ fn csr_extract_healpix<'py>(
     let t_lons_b = borrow_1d::<f64>(py, target_lons_rad, "float64")?;
     let t_lats = t_lats_b.as_slice();
     let t_lons = t_lons_b.as_slice();
-    let csr = py
-        .detach(|| {
-            let plan = global_healpix_cache().get_or_build(spec, t_lats, t_lons, meth)?;
-            plan.to_csr()
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        let plan = global_healpix_cache().get_or_build(spec, t_lats, t_lons, meth)?;
+        plan.to_csr()
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6318,17 +6259,16 @@ fn csr_extract_healpix_to_healpix<'py>(
     let src_spec = parse_healpix_spec(source_nside, source_order)?;
     let tgt_spec = parse_healpix_spec(target_nside, target_order)?;
     let meth = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
-    let csr = py
-        .detach(|| {
-            if src_spec.nside == tgt_spec.nside {
-                rs_extract_healpix_same_nside_csr(src_spec, tgt_spec)
-            } else {
-                let (t_lats, t_lons) = rs_healpix_pixel_latlon_rad(tgt_spec);
-                let plan = global_healpix_cache().get_or_build(src_spec, &t_lats, &t_lons, meth)?;
-                plan.to_csr()
-            }
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        if src_spec.nside == tgt_spec.nside {
+            rs_extract_healpix_same_nside_csr(src_spec, tgt_spec)
+        } else {
+            let (t_lats, t_lons) = rs_healpix_pixel_latlon_rad(tgt_spec);
+            let plan = global_healpix_cache().get_or_build(src_spec, &t_lats, &t_lons, meth)?;
+            plan.to_csr()
+        }
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6401,20 +6341,19 @@ fn csr_extract_knn<'py>(
     let s_lons = s_lons_b.as_slice();
     let t_lats = t_lats_b.as_slice();
     let t_lons = t_lons_b.as_slice();
-    let csr = py
-        .detach(|| {
-            let plan = global_knn_cache().get_or_build(
-                s_lats,
-                s_lons,
-                t_lats,
-                t_lons,
-                pick_enum,
-                weight_enum,
-                lsm_cfg.as_ref(),
-            )?;
-            plan.to_csr()
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        let plan = global_knn_cache().get_or_build(
+            s_lats,
+            s_lons,
+            t_lats,
+            t_lons,
+            pick_enum,
+            weight_enum,
+            lsm_cfg.as_ref(),
+        )?;
+        plan.to_csr()
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6436,18 +6375,17 @@ fn csr_extract_restructure<'py>(
     let s_lons = s_lons_b.as_slice();
     let t_lats = t_lats_b.as_slice();
     let t_lons = t_lons_b.as_slice();
-    let csr = py
-        .detach(|| {
-            let plan = global_restructure_cache().get_or_build(
-                s_lats,
-                s_lons,
-                t_lats,
-                t_lons,
-                max_distance_m,
-            )?;
-            plan.to_csr()
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        let plan = global_restructure_cache().get_or_build(
+            s_lats,
+            s_lons,
+            t_lats,
+            t_lons,
+            max_distance_m,
+        )?;
+        plan.to_csr()
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6520,14 +6458,13 @@ fn csr_extract_voronoi<'py>(
     let w_slice = weights_b.as_ref().map(Borrowed1D::as_slice);
     let sl_slice = s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
     let tl_slice = t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
-    let csr = py
-        .detach(|| {
-            let plan = global_voronoi_cache().get_or_build(
-                s_lats, s_lons, t_lats, t_lons, w_slice, sl_slice, tl_slice, &cfg,
-            )?;
-            plan.to_csr()
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        let plan = global_voronoi_cache().get_or_build(
+            s_lats, s_lons, t_lats, t_lons, w_slice, sl_slice, tl_slice, &cfg,
+        )?;
+        plan.to_csr()
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6613,14 +6550,13 @@ fn csr_extract_fe<'py>(
     let mesh_spec = mesh_spec_b.as_ref();
     let sl_slice = s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
     let tl_slice = t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
-    let csr = py
-        .detach(|| {
-            let plan = get_or_build_py_fe_plan(
-                s_lats, s_lons, t_lats, t_lons, mesh_spec, sl_slice, tl_slice, options,
-            )?;
-            plan.to_csr()
-        })
-        .map_err(error_to_py)?;
+    let csr = detach_scoped(py, || {
+        let plan = get_or_build_py_fe_plan(
+            s_lats, s_lons, t_lats, t_lons, mesh_spec, sl_slice, tl_slice, options,
+        )?;
+        plan.to_csr()
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -6647,19 +6583,18 @@ fn stencil_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
         let vals = vals_b.as_slice();
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
         let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-        let out = py
-            .detach(|| {
-                rs_apply_quadratic12_monotonic_stencil_batch(
-                    col_idx,
-                    weights,
-                    n_src,
-                    vals,
-                    1,
-                    mask_s,
-                    missing_mode,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            rs_apply_quadratic12_monotonic_stencil_batch(
+                col_idx,
+                weights,
+                n_src,
+                vals,
+                1,
+                mask_s,
+                missing_mode,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     } else if ndim == 2 {
         let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
@@ -6672,19 +6607,18 @@ fn stencil_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
         let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?;
         let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
         let vals = vals_b.as_row_major_slice();
-        let out = py
-            .detach(|| {
-                rs_apply_quadratic12_monotonic_stencil_batch(
-                    col_idx,
-                    weights,
-                    n_src,
-                    vals,
-                    nfields,
-                    mask_s,
-                    missing_mode,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            rs_apply_quadratic12_monotonic_stencil_batch(
+                col_idx,
+                weights,
+                n_src,
+                vals,
+                nfields,
+                mask_s,
+                missing_mode,
+            )
+        })
+        .map_err(error_to_py)?;
         into_c_pyarray2(py, out, nfields, n_tgt)
     } else {
         Err(PyValueError::new_err(format!(
@@ -6711,28 +6645,27 @@ fn stencil_extract_quadratic12_monotonic<'py>(
     let src_lats = src_lats_b.as_slice();
     let tgt_lats = tgt_lats_b.as_slice();
     let tgt_lons = tgt_lons_b.as_slice();
-    let csr = py
-        .detach(|| {
-            let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                parsed_polar,
-            )?;
-            let (n_tgt, n_src, col_idx, weights) = plan.extract_quadratic12_stencil()?;
-            let row_ptr: Vec<u64> = (0..=n_tgt).map(|i| (i * 12) as u64).collect();
-            Ok::<_, FullposError>(CsrWeights {
-                n_tgt,
-                n_src,
-                row_ptr,
-                col_idx,
-                weights,
-            })
+    let csr = detach_scoped(py, || {
+        let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            parsed_polar,
+        )?;
+        let (n_tgt, n_src, col_idx, weights) = plan.extract_quadratic12_stencil()?;
+        let row_ptr: Vec<u64> = (0..=n_tgt).map(|i| (i * 12) as u64).collect();
+        Ok::<_, FullposError>(CsrWeights {
+            n_tgt,
+            n_src,
+            row_ptr,
+            col_idx,
+            weights,
         })
-        .map_err(error_to_py)?;
+    })
+    .map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 

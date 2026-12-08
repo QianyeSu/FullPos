@@ -30,7 +30,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::error_to_py;
+use crate::{detach_scoped, error_to_py};
 
 /// Validate and convert a signed Python truncation argument to `usize`.
 fn parse_trunc(trunc: i64) -> PyResult<usize> {
@@ -210,7 +210,7 @@ where
             let slice = rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| op(slice)).map_err(error_to_py)?;
+            detach_scoped(py, || op(slice)).map_err(error_to_py)?;
         }
         Ok(out.into_any())
     } else {
@@ -223,7 +223,7 @@ where
             let slice = rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| op(slice)).map_err(error_to_py)?;
+            detach_scoped(py, || op(slice)).map_err(error_to_py)?;
         }
         Ok(out.into_any())
     }
@@ -248,8 +248,7 @@ fn fit_typed<'py, T: Element + FullposFloat>(
             grid.npoints
         )));
     }
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
     let ro = arr.readonly();
@@ -291,8 +290,7 @@ fn synthesis_typed<'py, T: Element + FullposFloat>(
         dtype_name,
         "coefficients must be 1D or 2D with shape (nfield, nspec2); pl must be a 1D array",
     )?;
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
     if input_coeffs != nspec2 {
@@ -347,14 +345,13 @@ fn regrid_typed<'py, T: Element + FullposFloat>(
             src_grid.npoints
         )));
     }
-    let (src_plan, dst_plan) = py
-        .detach(|| {
-            let cache = global_spectral_cache();
-            let s = cache.get_or_build(src_grid, trunc)?;
-            let d = cache.get_or_build(dst_grid, trunc)?;
-            Ok((s, d))
-        })
-        .map_err(error_to_py)?;
+    let (src_plan, dst_plan) = detach_scoped(py, || {
+        let cache = global_spectral_cache();
+        let s = cache.get_or_build(src_grid, trunc)?;
+        let d = cache.get_or_build(dst_grid, trunc)?;
+        Ok((s, d))
+    })
+    .map_err(error_to_py)?;
     let dst_npoints = dst_plan.geometry.grid.npoints;
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "values")?;
@@ -415,8 +412,7 @@ fn vordiv_synthesis_typed<'py, T: Element + FullposFloat>(
         ));
     }
 
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
     if vor_coeffs != nspec2 {
@@ -441,8 +437,10 @@ fn vordiv_synthesis_typed<'py, T: Element + FullposFloat>(
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        py.detach(|| plan.vordiv_synthesis_into(vor_slice, div_slice, nvordiv, out_slice))
-            .map_err(error_to_py)?;
+        detach_scoped(py, || {
+            plan.vordiv_synthesis_into(vor_slice, div_slice, nvordiv, out_slice)
+        })
+        .map_err(error_to_py)?;
     }
     Ok(out.into_any())
 }
@@ -514,8 +512,7 @@ fn vector_scalar_diagnostics_typed<'py, T: Element + FullposFloat>(
         )));
     }
 
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
 
@@ -557,7 +554,7 @@ fn vector_scalar_diagnostics_typed<'py, T: Element + FullposFloat>(
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("scalar_ew output error: {e}")))?;
 
-        py.detach(|| {
+        detach_scoped(py, || {
             plan.vector_scalar_diagnostics_into(
                 u_slice, v_slice, sc_slice, nvordiv, nscalar, vort_s, div_s, ns_s, ew_s,
             )
@@ -600,8 +597,7 @@ fn gaussian_latitudes_ecmwf<'py>(
     py: Python<'py>,
     nlat: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let lats = py
-        .detach(|| fullpos_spectral::gaussian_latitudes_ecmwf(nlat))
+    let lats = detach_scoped(py, || fullpos_spectral::gaussian_latitudes_ecmwf(nlat))
         .map_err(error_to_py)?;
     Ok(lats.into_pyarray(py))
 }
@@ -758,8 +754,7 @@ fn spectral_filter_fused_typed<'py, T: Element + FullposFloat>(
         }
     };
 
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
     let ro = arr.readonly();
@@ -844,19 +839,18 @@ fn build_stretched_filter_matrix<'py>(
         gaussian_exponent,
     )?;
 
-    let (mat, packed, offsets) = py
-        .detach(|| {
-            let m = global_stretched_filter_cache().get_or_build(
-                nsmax,
-                rstret,
-                &kind,
-                kfpcmax_u,
-                max_deviation,
-            )?;
-            let (p, o) = m.packed_blocks();
-            Ok((m, p, o))
-        })
-        .map_err(error_to_py)?;
+    let (mat, packed, offsets) = detach_scoped(py, || {
+        let m = global_stretched_filter_cache().get_or_build(
+            nsmax,
+            rstret,
+            &kind,
+            kfpcmax_u,
+            max_deviation,
+        )?;
+        let (p, o) = m.packed_blocks();
+        Ok((m, p, o))
+    })
+    .map_err(error_to_py)?;
 
     let offsets_i64: Vec<i64> = offsets.into_iter().map(|v| v as i64).collect();
     let dict = PyDict::new(py);
@@ -956,8 +950,7 @@ fn apply_stretched_filter_grid_typed<'py, T: Element + FullposFloat>(
     let packed_ro = packed_arr.readonly();
     let packed_slice = borrow_c_slice(&packed_arr, &packed_ro, "packed_matrix")?;
 
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, nsmax))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, nsmax))
         .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
     let ro = arr.readonly();
@@ -1012,19 +1005,18 @@ fn stretched_filter_fused_typed<'py, T: Element + FullposFloat>(
             grid.npoints
         )));
     }
-    let (plan, mat) = py
-        .detach(|| {
-            let p = global_spectral_cache().get_or_build(grid, nsmax)?;
-            let m = global_stretched_filter_cache().get_or_build(
-                nsmax,
-                rstret,
-                kind,
-                kfpcmax,
-                max_deviation,
-            )?;
-            Ok((p, m))
-        })
-        .map_err(error_to_py)?;
+    let (plan, mat) = detach_scoped(py, || {
+        let p = global_spectral_cache().get_or_build(grid, nsmax)?;
+        let m = global_stretched_filter_cache().get_or_build(
+            nsmax,
+            rstret,
+            kind,
+            kfpcmax,
+            max_deviation,
+        )?;
+        Ok((p, m))
+    })
+    .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "values")?;
@@ -1214,8 +1206,7 @@ fn uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
             grid.npoints
         )));
     }
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
     let nspec2 = plan.geometry.nspec2;
@@ -1236,7 +1227,7 @@ fn uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
         let div_s = div_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("divergence output error: {e}")))?;
-        py.detach(|| {
+        detach_scoped(py, || {
             plan.uv_to_vordiv_spectral_into(
                 u_slice,
                 v_slice,
@@ -1307,8 +1298,7 @@ fn fpuv2kp_spectral_typed<'py, T: Element + FullposFloat>(
     let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
     let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
 
-    let (psi_vec, chi_vec) = py
-        .detach(|| rs_fpuv2kp_spectral(vor_s, div_s, nfld, trunc))
+    let (psi_vec, chi_vec) = detach_scoped(py, || rs_fpuv2kp_spectral(vor_s, div_s, nfld, trunc))
         .map_err(error_to_py)?;
     let psi_out = into_pyarray_1d_or_2d(py, psi_vec, vor_ndim, nfld, nspec2)?;
     let chi_out = into_pyarray_1d_or_2d(py, chi_vec, vor_ndim, nfld, nspec2)?;
@@ -1368,8 +1358,7 @@ fn helmholtz_dict_typed<'py, T: Element + FullposFloat>(
             grid.npoints
         )));
     }
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
     let npoints = plan.geometry.grid.npoints;
@@ -1484,7 +1473,7 @@ fn helmholtz_dict_typed<'py, T: Element + FullposFloat>(
                 .map_err(|e| PyValueError::new_err(format!("ke output error: {e}")))?,
         };
 
-        py.detach(|| {
+        detach_scoped(py, || {
             plan.helmholtz_decompose_into(
                 u_slice,
                 v_slice,
@@ -1715,9 +1704,10 @@ fn spectral_norms_typed<'py, T: Element + FullposFloat>(
 
     let ro = arr.readonly();
     let slice = borrow_c_slice(&arr, &ro, "coefficients")?;
-    let res = py
-        .detach(|| rs_spectral_norms(slice, nfld, trunc, metric_vec.as_deref(), zero_below_eps))
-        .map_err(error_to_py)?;
+    let res = detach_scoped(py, || {
+        rs_spectral_norms(slice, nfld, trunc, metric_vec.as_deref(), zero_below_eps)
+    })
+    .map_err(error_to_py)?;
 
     let stride = trunc + 1;
     let dict = PyDict::new(py);
@@ -1767,12 +1757,11 @@ fn stretched_map_factor<'py>(
     rstret: f64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let grid = extract_grid_spec(py, pl, "pl")?;
-    let gm = py
-        .detach(|| {
-            let quad = sugaw(grid.nlat)?;
-            stretched_map_factor_grid(&quad, &grid, rstret)
-        })
-        .map_err(error_to_py)?;
+    let gm = detach_scoped(py, || {
+        let quad = sugaw(grid.nlat)?;
+        stretched_map_factor_grid(&quad, &grid, rstret)
+    })
+    .map_err(error_to_py)?;
     Ok(gm.into_pyarray(py))
 }
 
@@ -1791,9 +1780,8 @@ fn cesaro_filter_profile<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let trunc = parse_trunc(trunc)?;
     let tmin = parse_nonneg(tmin, "tmin")?;
-    let profile = py
-        .detach(|| rs_cesaro_filter_profile(trunc, k, tmin))
-        .map_err(error_to_py)?;
+    let profile =
+        detach_scoped(py, || rs_cesaro_filter_profile(trunc, k, tmin)).map_err(error_to_py)?;
     Ok(profile.into_pyarray(py))
 }
 
@@ -1819,9 +1807,10 @@ fn apply_cesaro_spectral_typed<'py, T: Element + FullposFloat>(
     }
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
-    let out_vec = py
-        .detach(|| rs_apply_cesaro_spectral(in_slice, nfld, trunc, k, tmin))
-        .map_err(error_to_py)?;
+    let out_vec = detach_scoped(py, || {
+        rs_apply_cesaro_spectral(in_slice, nfld, trunc, k, tmin)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(py, out_vec, ndim, nfld, nspec2)
 }
 
@@ -1869,9 +1858,10 @@ fn apply_bandpass_spectral_typed<'py, T: Element + FullposFloat>(
     }
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
-    let out_vec = py
-        .detach(|| rs_apply_bandpass_spectral(in_slice, nfld, trunc, min_m, max_m, min_n, max_n))
-        .map_err(error_to_py)?;
+    let out_vec = detach_scoped(py, || {
+        rs_apply_bandpass_spectral(in_slice, nfld, trunc, min_m, max_m, min_n, max_n)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(py, out_vec, ndim, nfld, nspec2)
 }
 
@@ -1942,15 +1932,15 @@ fn bandpass_filter_fused_typed<'py, T: Element + FullposFloat>(
             grid.npoints
         )));
     }
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let npoints = plan.geometry.grid.npoints;
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "values")?;
-    let out_vec = py
-        .detach(|| plan.filter_bandpass(in_slice, nfld, min_m, max_m, min_n, max_n))
-        .map_err(error_to_py)?;
+    let out_vec = detach_scoped(py, || {
+        plan.filter_bandpass(in_slice, nfld, min_m, max_m, min_n, max_n)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(py, out_vec, ndim, nfld, npoints)
 }
 
@@ -2048,9 +2038,10 @@ fn kinetic_energy_spectrum_spectral_typed<'py, T: Element + FullposFloat>(
     let div_ro = div_arr.readonly();
     let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
     let div_s = borrow_c_slice(&div_arr, &div_ro, "divergence")?;
-    let (total, rotational, divergent) = py
-        .detach(|| rs_kinetic_energy_spectrum_spectral(vor_s, div_s, nfld, trunc))
-        .map_err(error_to_py)?;
+    let (total, rotational, divergent) = detach_scoped(py, || {
+        rs_kinetic_energy_spectrum_spectral(vor_s, div_s, nfld, trunc)
+    })
+    .map_err(error_to_py)?;
     kinetic_energy_spectrum_dict(py, total, rotational, divergent, vor_ndim, nfld, trunc)
 }
 
@@ -2104,19 +2095,17 @@ fn kinetic_energy_spectrum_grid_typed<'py, T: Element + FullposFloat>(
             grid.npoints
         )));
     }
-    let plan = py
-        .detach(|| global_spectral_cache().get_or_build(grid, trunc))
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
         .map_err(error_to_py)?;
     let map_factor = resolve_map_factor(py, gm, rstret, &plan)?;
     let u_ro = u_arr.readonly();
     let v_ro = v_arr.readonly();
     let u_slice = borrow_c_slice(&u_arr, &u_ro, "u")?;
     let v_slice = borrow_c_slice(&v_arr, &v_ro, "v")?;
-    let (total, rotational, divergent) = py
-        .detach(|| {
-            plan.kinetic_energy_spectrum_grid(u_slice, v_slice, nfld, map_factor.as_map_factor())
-        })
-        .map_err(error_to_py)?;
+    let (total, rotational, divergent) = detach_scoped(py, || {
+        plan.kinetic_energy_spectrum_grid(u_slice, v_slice, nfld, map_factor.as_map_factor())
+    })
+    .map_err(error_to_py)?;
     kinetic_energy_spectrum_dict(py, total, rotational, divergent, u_ndim, nfld, trunc)
 }
 
@@ -2225,7 +2214,7 @@ where
             let slice = rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| op(slice)).map_err(error_to_py)?;
+            detach_scoped(py, || op(slice)).map_err(error_to_py)?;
         }
         Ok(out.into_any())
     } else {
@@ -2235,7 +2224,7 @@ where
             let slice = rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| op(slice)).map_err(error_to_py)?;
+            detach_scoped(py, || op(slice)).map_err(error_to_py)?;
         }
         Ok(out.into_any())
     }
@@ -2357,9 +2346,10 @@ fn lam_fit_typed<'py, T: Element + FullposFloat>(
         dtype_name,
         "lam_fit values must be 2D (ny, nx) or 3D (nfields, ny, nx)",
     )?;
-    let plan = py
-        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
+    })
+    .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "values")?;
@@ -2405,9 +2395,10 @@ fn lam_synthesis_typed<'py, T: Element + FullposFloat>(
         dtype_name,
         "lam_synthesis coefficients must be 1D (nspec2,) or 2D (nfields, nspec2)",
     )?;
-    let plan = py
-        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
+    })
+    .map_err(error_to_py)?;
     if cols != plan.geometry.nspec2 {
         return Err(PyValueError::new_err(format!(
             "coefficients length ({cols}) does not match LAM nspec2 ({})",
@@ -2458,9 +2449,10 @@ fn lam_derivatives_typed<'py, T: Element + FullposFloat>(
         dtype_name,
         "lam_derivatives values must be 2D (ny, nx) or 3D (nfields, ny, nx)",
     )?;
-    let plan = py
-        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
+    })
+    .map_err(error_to_py)?;
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "values")?;
 
@@ -2476,8 +2468,10 @@ fn lam_derivatives_typed<'py, T: Element + FullposFloat>(
             let dy_s = dy_rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| plan.derivatives_grid_into(in_slice, nfld, dx_s, dy_s))
-                .map_err(error_to_py)?;
+            detach_scoped(py, || {
+                plan.derivatives_grid_into(in_slice, nfld, dx_s, dy_s)
+            })
+            .map_err(error_to_py)?;
         }
         Ok((out_dx.into_any(), out_dy.into_any()))
     } else {
@@ -2492,8 +2486,10 @@ fn lam_derivatives_typed<'py, T: Element + FullposFloat>(
             let dy_s = dy_rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| plan.derivatives_grid_into(in_slice, nfld, dx_s, dy_s))
-                .map_err(error_to_py)?;
+            detach_scoped(py, || {
+                plan.derivatives_grid_into(in_slice, nfld, dx_s, dy_s)
+            })
+            .map_err(error_to_py)?;
         }
         Ok((out_dx.into_any(), out_dy.into_any()))
     }
@@ -2535,9 +2531,10 @@ fn lam_derivatives_spectral_typed<'py, T: Element + FullposFloat>(
         dtype_name,
         "lam_derivatives_spectral coefficients must be 1D (nspec2,) or 2D (nfields, nspec2)",
     )?;
-    let plan = py
-        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
+    })
+    .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
     if cols != nspec2 {
         return Err(PyValueError::new_err(format!(
@@ -2558,8 +2555,10 @@ fn lam_derivatives_spectral_typed<'py, T: Element + FullposFloat>(
             let dy_s = dy_rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| plan.derivatives_spectral_into(in_slice, nfld, dx_s, dy_s))
-                .map_err(error_to_py)?;
+            detach_scoped(py, || {
+                plan.derivatives_spectral_into(in_slice, nfld, dx_s, dy_s)
+            })
+            .map_err(error_to_py)?;
         }
         Ok((out_dx.into_any(), out_dy.into_any()))
     } else {
@@ -2574,8 +2573,10 @@ fn lam_derivatives_spectral_typed<'py, T: Element + FullposFloat>(
             let dy_s = dy_rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| plan.derivatives_spectral_into(in_slice, nfld, dx_s, dy_s))
-                .map_err(error_to_py)?;
+            detach_scoped(py, || {
+                plan.derivatives_spectral_into(in_slice, nfld, dx_s, dy_s)
+            })
+            .map_err(error_to_py)?;
         }
         Ok((out_dx.into_any(), out_dy.into_any()))
     }
@@ -2652,9 +2653,10 @@ fn lam_uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
             "v_spec must have the same shape as u_spec",
         ));
     }
-    let plan = py
-        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
+    })
+    .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
     if u_cols != nspec2 {
         return Err(PyValueError::new_err(format!(
@@ -2680,7 +2682,7 @@ fn lam_uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
             let div_s = div_rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| {
+            detach_scoped(py, || {
                 plan.uv_to_vordiv_spectral_into(
                     u_s,
                     v_s,
@@ -2711,7 +2713,7 @@ fn lam_uv_to_vordiv_typed<'py, T: Element + FullposFloat>(
             let div_s = div_rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| {
+            detach_scoped(py, || {
                 plan.uv_to_vordiv_spectral_into(
                     u_s,
                     v_s,
@@ -2789,9 +2791,10 @@ fn lam_vordiv_to_uv_typed<'py, T: Element + FullposFloat>(
     }
     let mu_vec = extract_optional_mean_vec(py, mean_u, nfld, "mean_u")?;
     let mv_vec = extract_optional_mean_vec(py, mean_v, nfld, "mean_v")?;
-    let plan = py
-        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
+    })
+    .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
     if vor_cols != nspec2 {
         return Err(PyValueError::new_err(format!(
@@ -2817,8 +2820,10 @@ fn lam_vordiv_to_uv_typed<'py, T: Element + FullposFloat>(
             let v_s = v_rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| plan.vordiv_to_uv_spectral_into(vor_s, div_s, nfld, mu_s, mv_s, u_s, v_s))
-                .map_err(error_to_py)?;
+            detach_scoped(py, || {
+                plan.vordiv_to_uv_spectral_into(vor_s, div_s, nfld, mu_s, mv_s, u_s, v_s)
+            })
+            .map_err(error_to_py)?;
         }
         Ok((u_out.into_any(), v_out.into_any()))
     } else {
@@ -2833,8 +2838,10 @@ fn lam_vordiv_to_uv_typed<'py, T: Element + FullposFloat>(
             let v_s = v_rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-            py.detach(|| plan.vordiv_to_uv_spectral_into(vor_s, div_s, nfld, mu_s, mv_s, u_s, v_s))
-                .map_err(error_to_py)?;
+            detach_scoped(py, || {
+                plan.vordiv_to_uv_spectral_into(vor_s, div_s, nfld, mu_s, mv_s, u_s, v_s)
+            })
+            .map_err(error_to_py)?;
         }
         Ok((u_out.into_any(), v_out.into_any()))
     }
@@ -2885,9 +2892,10 @@ fn lam_spectral_filter_typed<'py, T: Element + FullposFloat>(
         dtype_name,
         "lam_spectral_filter values must be 2D (ny, nx) or 3D (nfields, ny, nx)",
     )?;
-    let plan = py
-        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
+    })
+    .map_err(error_to_py)?;
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "values")?;
     run_into_2d_or_3d_lam::<T, _>(py, ndim, nfld, ny, nx, |out_slice| {
@@ -2940,9 +2948,10 @@ fn lam_spectral_filter_coeffs_typed<'py, T: Element + FullposFloat>(
         dtype_name,
         "lam_spectral_filter_coeffs coefficients must be 1D (nspec2,) or 2D (nfields, nspec2)",
     )?;
-    let plan = py
-        .detach(|| global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_lam_spectral_cache().get_or_build(nx, ny, dx, dy, nmsmax, nsmax)
+    })
+    .map_err(error_to_py)?;
     let nspec2 = plan.geometry.nspec2;
     if cols != nspec2 {
         return Err(PyValueError::new_err(format!(
@@ -3033,9 +3042,8 @@ fn lam_spectral_norms_typed<'py, T: Element + FullposFloat>(
     }
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
-    let res = py
-        .detach(|| rs_lam_spectral_norms(in_slice, nfld, &geom))
-        .map_err(error_to_py)?;
+    let res =
+        detach_scoped(py, || rs_lam_spectral_norms(in_slice, nfld, &geom)).map_err(error_to_py)?;
     let dict = PyDict::new(py);
     if ndim == 1 {
         dict.set_item("rms", res.rms[0])?;
@@ -3091,9 +3099,10 @@ fn healpix_synthesis_typed<'py, T: Element + FullposFloat>(
             "coefficients length ({cols}) does not match truncation T{trunc} (nspec2={nspec2})"
         )));
     }
-    let plan = py
-        .detach(|| global_healpix_spectral_cache().get_or_build(spec, trunc))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_healpix_spectral_cache().get_or_build(spec, trunc)
+    })
+    .map_err(error_to_py)?;
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "coefficients")?;
     run_into_1d_or_2d::<T, _>(py, ndim, nfld, spec.npoints, |out_slice| {
@@ -3157,9 +3166,10 @@ fn healpix_vordiv_synthesis_typed<'py, T: Element + FullposFloat>(
             "vorticity/divergence length ({vor_cols}) does not match T{trunc} (nspec2={nspec2})"
         )));
     }
-    let plan = py
-        .detach(|| global_healpix_spectral_cache().get_or_build(spec, trunc))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_healpix_spectral_cache().get_or_build(spec, trunc)
+    })
+    .map_err(error_to_py)?;
     let vor_ro = vor_arr.readonly();
     let div_ro = div_arr.readonly();
     let vor_s = borrow_c_slice(&vor_arr, &vor_ro, "vorticity")?;
@@ -3171,8 +3181,10 @@ fn healpix_vordiv_synthesis_typed<'py, T: Element + FullposFloat>(
         let out_s = out_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        py.detach(|| plan.vordiv_synthesis_into(vor_s, div_s, nvordiv, out_s))
-            .map_err(error_to_py)?;
+        detach_scoped(py, || {
+            plan.vordiv_synthesis_into(vor_s, div_s, nvordiv, out_s)
+        })
+        .map_err(error_to_py)?;
     }
     Ok(out.into_any())
 }
@@ -3219,9 +3231,10 @@ fn healpix_fit_typed<'py, T: Element + FullposFloat>(
             spec.npoints
         )));
     }
-    let plan = py
-        .detach(|| global_healpix_spectral_cache().get_or_build(spec, trunc))
-        .map_err(error_to_py)?;
+    let plan = detach_scoped(py, || {
+        global_healpix_spectral_cache().get_or_build(spec, trunc)
+    })
+    .map_err(error_to_py)?;
     let nspec2 = plan.nspec2;
     let ro = arr.readonly();
     let in_slice = borrow_c_slice(&arr, &ro, "values")?;

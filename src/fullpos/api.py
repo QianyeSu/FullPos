@@ -31,6 +31,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "StretchedSpectralFilter": (".filters", "StretchedSpectralFilter"),
     "UnstructuredGrid": (".grids", "UnstructuredGrid"),
     "WorkerPoolPlan": (".interpolation.zarr_io", "WorkerPoolPlan"),
+    "active_rayon_threads": ("._resource_budget", "active_rayon_threads"),
     "apache_pressure_interpolate": (".vertical", "apache_pressure_interpolate"),
     "adjust_vertical_chunk_levels": (".vertical", "adjust_vertical_chunk_levels"),
     "apply_stretched_filter": (".filters", "apply_stretched_filter"),
@@ -143,6 +144,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "rotate_winds_to_grid": (".interpolation.horizontal", "rotate_winds_to_grid"),
     "rotated_latlon_grid": (".grids", "rotated_latlon_grid"),
     "sample_trajectories": (".vertical", "sample_trajectories"),
+    "scoped_threads": ("._resource_budget", "scoped_threads"),
     "schmidt_coordinates": (".schmidt", "schmidt_coordinates"),
     "schmidt_map_factor": (".schmidt", "schmidt_map_factor"),
     "schmidt_rotate_winds": (".schmidt", "schmidt_rotate_winds"),
@@ -265,7 +267,9 @@ if TYPE_CHECKING:
     )
     from ._resource_budget import (
         ResourceBudget as ResourceBudget,
+        active_rayon_threads as active_rayon_threads,
         resource_budget as resource_budget,
+        scoped_threads as scoped_threads,
     )
     from .lam_ezone import (
         lam_crop_ci_domain as lam_crop_ci_domain,

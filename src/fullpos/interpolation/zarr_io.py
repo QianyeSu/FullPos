@@ -35,7 +35,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._resource_budget import get_active_resource_budget
+from .._resource_budget import get_active_resource_budget, scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import parse_grid
 from ..metadata import (
@@ -3362,6 +3362,7 @@ def stream_regrid(
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
     num_workers: int | None = None,
+    num_threads: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
@@ -3411,6 +3412,7 @@ def stream_regrid(
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
     num_workers: int | None = None,
+    num_threads: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
@@ -3460,6 +3462,7 @@ def stream_regrid(
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
     num_workers: int | None = None,
+    num_threads: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
@@ -3509,6 +3512,7 @@ def stream_regrid(
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
     num_workers: int | None = None,
+    num_threads: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
@@ -3557,6 +3561,7 @@ def stream_regrid(
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
     num_workers: int | None = None,
+    num_threads: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
@@ -3639,58 +3644,89 @@ def stream_regrid(
             and target_info["zarr_format"] == 3
             and target_info["zarr_major"] >= 3
         )
-        plan, stream_dims, stream_shape, explicit_batch_size, explicit_max_mem = _compute_stream_plan(
-            src_obj,
-            src_ds,
-            rg,
-            scalar_vars=scalar_vars,
-            vector_pairs=pairs,
-            horiz_specs=horiz_specs,
-            candidate_vars=candidate_vars,
-            chunks=chunks,
-            batch_size=batch_size,
-            max_mem=max_mem,
-            vertical_fn=vertical_fn,
-            zarr_format=zarr_format,
-            zarr_v3_sharding_available=sharding_ok,
-            num_workers=num_workers,
-            extra_private_bytes=extra_private_bytes,
-            shared_mmap_bytes=shared_mmap_bytes,
-            total_levels=total_levels,
-            per_level_bytes=per_level_bytes,
-            storage_chunk_levels=storage_chunk_levels,
-            prefetch_buffers=prefetch_buffers,
-            memory_estimate=memory_estimate,
-            accumulator=accumulator,
-        )
-
-        if target_info is None:
-            return _stream_in_memory(
+        with scoped_threads(num_threads):
+            plan, stream_dims, stream_shape, explicit_batch_size, explicit_max_mem = _compute_stream_plan(
                 src_obj,
+                src_ds,
                 rg,
-                was_dataarray=was_dataarray,
-                opened_from_store=opened_from_store,
-                variables=variables,
-                skip_non_horizontal=skip_non_horizontal,
                 scalar_vars=scalar_vars,
                 vector_pairs=pairs,
-                non_horiz_vars=non_horiz_vars,
                 horiz_specs=horiz_specs,
+                candidate_vars=candidate_vars,
                 chunks=chunks,
-                batch_size=explicit_batch_size,
+                batch_size=batch_size,
+                max_mem=max_mem,
                 vertical_fn=vertical_fn,
-                keep_attrs=keep_attrs,
-                rotate_from_grid=rotate_from_grid,
-                rotate_to_grid=rotate_to_grid,
-                src_mask=src_mask,
-                chunk_size=chunk_size,
-                plan=plan,
-                explicit_batch_size=explicit_batch_size,
+                zarr_format=zarr_format,
+                zarr_v3_sharding_available=sharding_ok,
+                num_workers=num_workers,
+                extra_private_bytes=extra_private_bytes,
+                shared_mmap_bytes=shared_mmap_bytes,
+                total_levels=total_levels,
+                per_level_bytes=per_level_bytes,
+                storage_chunk_levels=storage_chunk_levels,
+                prefetch_buffers=prefetch_buffers,
+                memory_estimate=memory_estimate,
+                accumulator=accumulator,
             )
 
-        eff_cs = rg.chunk_size if chunk_size is None else chunk_size
-        if plan.strategy == "two_stage_temp_store":
-            return _execute_two_stage_rechunk(
+            if target_info is None:
+                return _stream_in_memory(
+                    src_obj,
+                    rg,
+                    was_dataarray=was_dataarray,
+                    opened_from_store=opened_from_store,
+                    variables=variables,
+                    skip_non_horizontal=skip_non_horizontal,
+                    scalar_vars=scalar_vars,
+                    vector_pairs=pairs,
+                    non_horiz_vars=non_horiz_vars,
+                    horiz_specs=horiz_specs,
+                    chunks=chunks,
+                    batch_size=explicit_batch_size,
+                    vertical_fn=vertical_fn,
+                    keep_attrs=keep_attrs,
+                    rotate_from_grid=rotate_from_grid,
+                    rotate_to_grid=rotate_to_grid,
+                    src_mask=src_mask,
+                    chunk_size=chunk_size,
+                    plan=plan,
+                    explicit_batch_size=explicit_batch_size,
+                )
+
+            eff_cs = rg.chunk_size if chunk_size is None else chunk_size
+            if plan.strategy == "two_stage_temp_store":
+                return _execute_two_stage_rechunk(
+                    src_obj,
+                    src_ds,
+                    rg,
+                    target_info,
+                    was_dataarray=was_dataarray,
+                    da_var_name=da_var_name,
+                    opened_from_store=opened_from_store,
+                    scalar_vars=scalar_vars,
+                    pairs=pairs,
+                    non_horiz_vars=non_horiz_vars,
+                    horiz_specs=horiz_specs,
+                    stream_dims=stream_dims,
+                    stream_shape=stream_shape,
+                    plan=plan,
+                    explicit_batch_size=explicit_batch_size,
+                    explicit_max_mem=explicit_max_mem,
+                    chunks=chunks,
+                    vertical_fn=vertical_fn,
+                    keep_attrs=keep_attrs,
+                    rotate_from_grid=rotate_from_grid,
+                    rotate_to_grid=rotate_to_grid,
+                    src_mask=src_mask,
+                    eff_cs=eff_cs,
+                    encoding=encoding,
+                    commit_message=commit_message,
+                    output_store=output_store,
+                    temp_store=temp_store,
+                )
+
+            return _stream_to_zarr_direct(
                 src_obj,
                 src_ds,
                 rg,
@@ -3704,6 +3740,9 @@ def stream_regrid(
                 horiz_specs=horiz_specs,
                 stream_dims=stream_dims,
                 stream_shape=stream_shape,
+                batch_size_map=plan.batch_sizes,
+                write_chunk_map=plan.write_chunks,
+                shard_chunk_map=plan.shard_chunks,
                 plan=plan,
                 explicit_batch_size=explicit_batch_size,
                 explicit_max_mem=explicit_max_mem,
@@ -3716,40 +3755,7 @@ def stream_regrid(
                 eff_cs=eff_cs,
                 encoding=encoding,
                 commit_message=commit_message,
-                output_store=output_store,
-                temp_store=temp_store,
             )
-
-        return _stream_to_zarr_direct(
-            src_obj,
-            src_ds,
-            rg,
-            target_info,
-            was_dataarray=was_dataarray,
-            da_var_name=da_var_name,
-            opened_from_store=opened_from_store,
-            scalar_vars=scalar_vars,
-            pairs=pairs,
-            non_horiz_vars=non_horiz_vars,
-            horiz_specs=horiz_specs,
-            stream_dims=stream_dims,
-            stream_shape=stream_shape,
-            batch_size_map=plan.batch_sizes,
-            write_chunk_map=plan.write_chunks,
-            shard_chunk_map=plan.shard_chunks,
-            plan=plan,
-            explicit_batch_size=explicit_batch_size,
-            explicit_max_mem=explicit_max_mem,
-            chunks=chunks,
-            vertical_fn=vertical_fn,
-            keep_attrs=keep_attrs,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            eff_cs=eff_cs,
-            encoding=encoding,
-            commit_message=commit_message,
-        )
     finally:
         if opened_from_store and hasattr(src_obj, "close"):
             try:
@@ -3793,6 +3799,7 @@ def regrid_zarr(
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
     num_workers: int | None = None,
+    num_threads: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
@@ -3843,6 +3850,7 @@ def regrid_zarr(
         encoding=encoding,
         temp_store=temp_store,
         num_workers=num_workers,
+        num_threads=num_threads,
         extra_private_bytes=extra_private_bytes,
         shared_mmap_bytes=shared_mmap_bytes,
         total_levels=total_levels,

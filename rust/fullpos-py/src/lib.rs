@@ -32,10 +32,33 @@ mod vertical_remap;
 mod weather;
 mod weights_interop;
 
+use std::mem::{ManuallyDrop, MaybeUninit};
+
 use fullpos_core::FullposError;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict};
+
+#[inline(never)]
+fn detach_scoped_dyn(py: Python<'_>, f: &mut (dyn FnMut() + Send)) {
+    let scoped = fullpos_core::current_scoped_threads();
+    py.detach(|| fullpos_core::run_with_resolved_dyn(scoped, f));
+}
+
+/// Release the Python GIL and execute `f` inside any active scoped Rayon thread pool.
+#[inline]
+pub(crate) fn detach_scoped<R: Send>(py: Python<'_>, f: impl FnOnce() -> R + Send) -> R {
+    let mut func = ManuallyDrop::new(f);
+    let mut out = MaybeUninit::<R>::uninit();
+    let mut thunk = || {
+        // SAFETY: `thunk` is invoked once by `detach_scoped_dyn`.
+        let cb = unsafe { ManuallyDrop::take(&mut func) };
+        out.write(cb());
+    };
+    detach_scoped_dyn(py, &mut thunk);
+    // SAFETY: `thunk` always initializes `out` before returning normally.
+    unsafe { out.assume_init() }
+}
 
 /// Convert a [`FullposError`] into the appropriate Python exception type.
 pub(crate) fn error_to_py(err: FullposError) -> PyErr {
@@ -84,11 +107,46 @@ fn clear_caches() {
     horizontal::clear_local_caches();
 }
 
+/// Set or clear the calling thread's scoped Rayon thread count override.
+#[pyfunction]
+#[pyo3(signature = (n=None))]
+fn set_scoped_threads(n: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    let target = match n {
+        None => None,
+        Some(obj) => {
+            if obj.is_none() {
+                None
+            } else if obj.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(
+                    "num_threads must be a positive integer or None",
+                ));
+            } else {
+                let v: isize = obj.extract()?;
+                if v < 1 {
+                    return Err(PyValueError::new_err(format!(
+                        "num_threads must be >= 1 or None, got {v}"
+                    )));
+                }
+                Some(v as usize)
+            }
+        }
+    };
+    Ok(fullpos_core::set_scoped_threads(target))
+}
+
+/// Return the effective Rayon thread count on the calling thread.
+#[pyfunction]
+fn active_rayon_threads() -> usize {
+    fullpos_core::active_rayon_threads()
+}
+
 /// Python extension entrypoint for `fullpos._fullpos_rs`.
 #[pymodule]
 fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(active_rayon_threads, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
+    m.add_function(wrap_pyfunction!(set_scoped_threads, m)?)?;
     area::register(m)?;
     circulation::register(m)?;
     conservative_fct::register(m)?;

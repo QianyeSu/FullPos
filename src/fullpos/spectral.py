@@ -11,6 +11,7 @@ from ._grid_utils import (
     _move_horizontal_to_end,
     _native_pl,
 )
+from ._resource_budget import scoped_threads
 from .errors import FullposBackendError
 from .grids import GaussianGrid, parse_grid
 from .native import add_native_runtime_dir, native_runtime_info
@@ -146,6 +147,7 @@ def spectral_fit(
     axis: int | tuple[int, ...] = -1,
     chunk_size: int | None = 64,
     missing_policy: str = "error",
+    num_threads: int | None = None,
 ) -> np.ndarray:
     """Fit grid-point field(s) to native ECTRANS spectral coefficients.
 
@@ -153,23 +155,24 @@ def spectral_fit(
     layout with length ``(ntrunc + 1) * (ntrunc + 2)``. Leading dimensions are
     preserved.
     """
-    source_grid = _ensure_grid(grid)
-    ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-    arr = np.asarray(values)
-    expected_shape = _horizontal_shape(source_grid)
-    moved, leading_shape, _ = _move_horizontal_to_end(arr, expected_shape, axis)
-    if not moved.flags.c_contiguous:
-        work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
-        moved = np.ascontiguousarray(moved, dtype=work_dtype)
-    flat = moved.reshape((-1, source_grid.size))
-    coeffs = spectral_fit_chunks(
-        flat,
-        grid=source_grid,
-        ntrunc=ntrunc,
-        chunk_size=chunk_size,
-        missing_policy=missing_policy,
-    )
-    return coeffs.reshape(leading_shape + (coeffs.shape[-1],))
+    with scoped_threads(num_threads):
+        source_grid = _ensure_grid(grid)
+        ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+        arr = np.asarray(values)
+        expected_shape = _horizontal_shape(source_grid)
+        moved, leading_shape, _ = _move_horizontal_to_end(arr, expected_shape, axis)
+        if not moved.flags.c_contiguous:
+            work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+            moved = np.ascontiguousarray(moved, dtype=work_dtype)
+        flat = moved.reshape((-1, source_grid.size))
+        coeffs = spectral_fit_chunks(
+            flat,
+            grid=source_grid,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+        )
+        return coeffs.reshape(leading_shape + (coeffs.shape[-1],))
 
 
 def spectral_synthesis(
@@ -179,37 +182,39 @@ def spectral_synthesis(
     ntrunc: int | None = None,
     axis: int = -1,
     chunk_size: int | None = 64,
+    num_threads: int | None = None,
 ) -> np.ndarray:
     """Synthesize grid-point field(s) from native ECTRANS spectral coefficients.
 
     ``coefficients`` must use the same global real/imag layout returned by
     :func:`spectral_fit`.
     """
-    target_grid = _ensure_grid(grid)
-    arr = np.asarray(coefficients)
-    if arr.ndim == 0:
-        raise ValueError("coefficients must have at least one dimension")
-    coeff_axis = int(axis)
-    if coeff_axis < 0:
-        coeff_axis += arr.ndim
-    if coeff_axis < 0 or coeff_axis >= arr.ndim:
-        raise ValueError("axis is out of bounds")
-    moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
-    leading_shape = moved.shape[:-1]
-    coeff_count = moved.shape[-1]
-    ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
-    if not moved.flags.c_contiguous:
-        work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
-        moved = np.ascontiguousarray(moved, dtype=work_dtype)
-    flat = moved.reshape((-1, coeff_count))
-    values = spectral_synthesis_chunks(
-        flat,
-        grid=target_grid,
-        ntrunc=ntrunc,
-        chunk_size=chunk_size,
-    )
-    target_shape = _horizontal_shape(target_grid)
-    return values.reshape(leading_shape + target_shape)
+    with scoped_threads(num_threads):
+        target_grid = _ensure_grid(grid)
+        arr = np.asarray(coefficients)
+        if arr.ndim == 0:
+            raise ValueError("coefficients must have at least one dimension")
+        coeff_axis = int(axis)
+        if coeff_axis < 0:
+            coeff_axis += arr.ndim
+        if coeff_axis < 0 or coeff_axis >= arr.ndim:
+            raise ValueError("axis is out of bounds")
+        moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
+        leading_shape = moved.shape[:-1]
+        coeff_count = moved.shape[-1]
+        ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
+        if not moved.flags.c_contiguous:
+            work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+            moved = np.ascontiguousarray(moved, dtype=work_dtype)
+        flat = moved.reshape((-1, coeff_count))
+        values = spectral_synthesis_chunks(
+            flat,
+            grid=target_grid,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+        )
+        target_shape = _horizontal_shape(target_grid)
+        return values.reshape(leading_shape + target_shape)
 
 
 def spectral_fit_values(
@@ -866,6 +871,7 @@ def spectral_vordiv(
     missing_policy: str = "error",
     gm: np.ndarray | None = None,
     rstret: float | None = None,
+    num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Transform grid-point horizontal wind ``(u, v)`` to spectral ``(vorticity, divergence)``.
 
@@ -873,45 +879,19 @@ def spectral_vordiv(
     Gaussian grids, native ``float32``/``float64`` I/O, and optional conformal map-factor
     scaling (``gm`` or ``rstret >= 1.0``).
     """
-    source_grid = _ensure_grid(grid)
-    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-    u_flat, v_flat, leading_shape, _inv_perm, work_dtype = _prepare_wind_pair(
-        u, v, grid=source_grid, axis=axis, missing_policy=missing_policy
-    )
-    gm_arg = _prepare_gm_arg(gm, source_grid)
-    pl = _native_pl(source_grid)
-    backend = _import_helmholtz_backend()
+    with scoped_threads(num_threads):
+        source_grid = _ensure_grid(grid)
+        resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+        u_flat, v_flat, leading_shape, _inv_perm, work_dtype = _prepare_wind_pair(
+            u, v, grid=source_grid, axis=axis, missing_policy=missing_policy
+        )
+        gm_arg = _prepare_gm_arg(gm, source_grid)
+        pl = _native_pl(source_grid)
+        backend = _import_helmholtz_backend()
 
-    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
-    if len(slices) == 1:
-        start, stop = slices[0]
-        u_slice = u_flat[start:stop]
-        v_slice = v_flat[start:stop]
-        u_c = (
-            u_slice
-            if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-            else np.ascontiguousarray(u_slice, dtype=work_dtype)
-        )
-        v_c = (
-            v_slice
-            if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-            else np.ascontiguousarray(v_slice, dtype=work_dtype)
-        )
-        vor_c, div_c = backend.uv_to_vordiv(
-            u_c,
-            v_c,
-            pl,
-            int(resolved_ntrunc),
-            gm=gm_arg,
-            rstret=None if rstret is None else float(rstret),
-        )
-        vor_all = np.asarray(vor_c, dtype=work_dtype)
-        div_all = np.asarray(div_c, dtype=work_dtype)
-    else:
-        nspec2 = _nspec2_from_ntrunc(resolved_ntrunc)
-        vor_all = np.empty((u_flat.shape[0], nspec2), dtype=work_dtype)
-        div_all = np.empty((u_flat.shape[0], nspec2), dtype=work_dtype)
-        for start, stop in slices:
+        slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
+        if len(slices) == 1:
+            start, stop = slices[0]
             u_slice = u_flat[start:stop]
             v_slice = v_flat[start:stop]
             u_c = (
@@ -932,11 +912,38 @@ def spectral_vordiv(
                 gm=gm_arg,
                 rstret=None if rstret is None else float(rstret),
             )
-            vor_all[start:stop] = np.asarray(vor_c, dtype=work_dtype)
-            div_all[start:stop] = np.asarray(div_c, dtype=work_dtype)
+            vor_all = np.asarray(vor_c, dtype=work_dtype)
+            div_all = np.asarray(div_c, dtype=work_dtype)
+        else:
+            nspec2 = _nspec2_from_ntrunc(resolved_ntrunc)
+            vor_all = np.empty((u_flat.shape[0], nspec2), dtype=work_dtype)
+            div_all = np.empty((u_flat.shape[0], nspec2), dtype=work_dtype)
+            for start, stop in slices:
+                u_slice = u_flat[start:stop]
+                v_slice = v_flat[start:stop]
+                u_c = (
+                    u_slice
+                    if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
+                    else np.ascontiguousarray(u_slice, dtype=work_dtype)
+                )
+                v_c = (
+                    v_slice
+                    if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
+                    else np.ascontiguousarray(v_slice, dtype=work_dtype)
+                )
+                vor_c, div_c = backend.uv_to_vordiv(
+                    u_c,
+                    v_c,
+                    pl,
+                    int(resolved_ntrunc),
+                    gm=gm_arg,
+                    rstret=None if rstret is None else float(rstret),
+                )
+                vor_all[start:stop] = np.asarray(vor_c, dtype=work_dtype)
+                div_all[start:stop] = np.asarray(div_c, dtype=work_dtype)
 
-    out_shape = leading_shape + (vor_all.shape[-1],)
-    return vor_all.reshape(out_shape), div_all.reshape(out_shape)
+        out_shape = leading_shape + (vor_all.shape[-1],)
+        return vor_all.reshape(out_shape), div_all.reshape(out_shape)
 
 
 def spectral_streamfunction_velocity_potential(

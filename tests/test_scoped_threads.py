@@ -1,0 +1,295 @@
+"""Tests for scoped Rayon thread-pool control across Rust and Python entrypoints."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+from pathlib import Path
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import fullpos
+from fullpos import (
+    Regridder,
+    active_rayon_threads,
+    column_integral,
+    regrid_zarr,
+    resource_budget,
+    scoped_threads,
+    spectral_fit,
+    spectral_synthesis,
+    spectral_vordiv,
+    stream_regrid,
+)
+from fullpos._resource_budget import active_num_threads, get_active_resource_budget
+from fullpos.grids import (
+    GaussianGrid,
+    gaussian_latitudes,
+    parse_grid,
+    regular_latlon_grid,
+    regular_longitudes,
+)
+
+
+def _has_native_backend() -> bool:
+    try:
+        import fullpos._fullpos_rs  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+
+
+def test_rust_scoped_thread_switching_and_validation() -> None:
+    import fullpos._fullpos_rs as rs
+
+    default_threads = rs.active_rayon_threads()
+    assert default_threads >= 1
+    assert active_rayon_threads() == default_threads
+
+    prev = rs.set_scoped_threads(2)
+    assert prev is None
+    try:
+        assert rs.active_rayon_threads() == 2
+        assert rs.set_scoped_threads(4) == 2
+        assert rs.active_rayon_threads() == 4
+        assert rs.set_scoped_threads(1) == 4
+        assert rs.active_rayon_threads() == 1
+    finally:
+        rs.set_scoped_threads(None)
+
+    assert rs.active_rayon_threads() == default_threads
+
+    for bad in (0, -1, -8, True, False):
+        with pytest.raises(ValueError):
+            rs.set_scoped_threads(bad)
+
+
+def test_four_level_thread_precedence_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fullpos._fullpos_rs as rs
+
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    default_threads = rs.active_rayon_threads()
+
+    assert active_num_threads() is None
+    assert active_rayon_threads() == default_threads
+
+    # Level 3: SKYBORN_NUM_THREADS fallback, overridden by FULLPOS_NUM_THREADS
+    monkeypatch.setenv("SKYBORN_NUM_THREADS", "3")
+    assert active_num_threads() == 3
+    assert active_rayon_threads() == 3
+
+    monkeypatch.setenv("FULLPOS_NUM_THREADS", "2")
+    assert active_num_threads() == 2
+    assert active_rayon_threads() == 2
+
+    # Whitespace-only FULLPOS_NUM_THREADS falls back to SKYBORN_NUM_THREADS
+    monkeypatch.setenv("FULLPOS_NUM_THREADS", "   ")
+    assert active_num_threads() == 3
+
+    # Level 2: active resource_budget beats env vars (both max_threads and num_threads)
+    monkeypatch.setenv("FULLPOS_NUM_THREADS", "5")
+    with resource_budget(max_threads=4):
+        assert active_num_threads() == 4
+        assert active_rayon_threads() == 4
+
+    with resource_budget(max_threads=4, num_threads=2) as b:
+        assert b.max_threads == 2
+        assert b.num_threads == 2
+        assert active_num_threads() == 2
+        assert active_rayon_threads() == 2
+
+        # Level 1: explicit scoped_threads(1) beats active resource_budget and env vars
+        with scoped_threads(1):
+            assert active_num_threads() == 1
+            assert active_rayon_threads() == 1
+        assert active_rayon_threads() == 2
+
+    assert active_rayon_threads() == 5
+
+    # Invalid env vars raise ValueError when reached
+    monkeypatch.setenv("FULLPOS_NUM_THREADS", "0")
+    with pytest.raises(ValueError, match="FULLPOS_NUM_THREADS"):
+        active_num_threads()
+
+    monkeypatch.setenv("FULLPOS_NUM_THREADS", "abc")
+    with pytest.raises(ValueError, match="FULLPOS_NUM_THREADS"):
+        active_num_threads()
+
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.setenv("SKYBORN_NUM_THREADS", "-2")
+    with pytest.raises(ValueError, match="SKYBORN_NUM_THREADS"):
+        active_num_threads()
+
+    # Invalid explicit values rejected immediately
+    for bad in (0, -3, True, False):
+        with pytest.raises(ValueError):
+            resource_budget(num_threads=bad)
+        with pytest.raises(ValueError):
+            scoped_threads(bad)
+
+
+def test_nested_resource_budget_restores_on_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fullpos._fullpos_rs as rs
+
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    default_threads = rs.active_rayon_threads()
+
+    with resource_budget(num_threads=4) as outer:
+        assert outer.num_threads == 4
+        assert rs.active_rayon_threads() == 4
+
+        with resource_budget(max_mem="1GiB") as inherited:
+            assert inherited.num_threads == 4
+            assert rs.active_rayon_threads() == 4
+
+            with (
+                pytest.raises(RuntimeError, match="inner failure"),
+                resource_budget(num_threads=2),
+            ):
+                assert get_active_resource_budget() is not None
+                assert rs.active_rayon_threads() == 2
+                raise RuntimeError("inner failure")
+
+            assert get_active_resource_budget() is inherited
+            assert rs.active_rayon_threads() == 4
+
+        assert get_active_resource_budget() is outer
+        assert rs.active_rayon_threads() == 4
+
+    assert get_active_resource_budget() is None
+    assert rs.active_rayon_threads() == default_threads
+
+
+def test_compute_entrypoints_with_num_threads_and_resource_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+
+    # 1. Regridder (bilinear & spectral)
+    src_ll = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
+    tgt_ll = regular_latlon_grid(lat_step=30.0, lon_step=30.0)
+    rng = np.random.default_rng(7)
+    arr_ll = rng.normal(size=(3, src_ll.nlat, src_ll.nlon))
+    rg_bilinear = Regridder(src_ll, tgt_ll, method="bilinear")
+    ref_bi = rg_bilinear(arr_ll)
+    out_bi_2 = rg_bilinear(arr_ll, num_threads=2)
+    out_bi_1 = rg_bilinear(arr_ll, num_threads=1)
+    np.testing.assert_allclose(out_bi_2, ref_bi, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_bi_1, ref_bi, rtol=1e-12, atol=1e-12)
+
+    f16 = parse_grid("F16")
+    f8 = parse_grid("F8")
+    assert isinstance(f16, GaussianGrid)
+    assert isinstance(f8, GaussianGrid)
+    arr_g = rng.normal(size=(2, f16.nlat, f16.work_nlon))
+    rg_spec = Regridder(f16, f8)
+    np.testing.assert_allclose(rg_spec(arr_g, num_threads=2), rg_spec(arr_g), rtol=1e-12, atol=1e-12)
+
+    # 2. Spectral fit / synthesis / vordiv
+    coeffs_ref = spectral_fit(arr_g, grid=f16)
+    coeffs_2 = spectral_fit(arr_g, grid=f16, num_threads=2)
+    np.testing.assert_allclose(coeffs_2, coeffs_ref, rtol=1e-12, atol=1e-12)
+
+    grid_ref = spectral_synthesis(coeffs_ref, grid=f16)
+    grid_2 = spectral_synthesis(coeffs_ref, grid=f16, num_threads=2)
+    np.testing.assert_allclose(grid_2, grid_ref, rtol=1e-12, atol=1e-12)
+
+    u = rng.normal(size=(2, f16.nlat, f16.work_nlon))
+    v = rng.normal(size=(2, f16.nlat, f16.work_nlon))
+    vor_ref, div_ref = spectral_vordiv(u, v, grid=f16)
+    vor_2, div_2 = spectral_vordiv(u, v, grid=f16, num_threads=2)
+    np.testing.assert_allclose(vor_2, vor_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(div_2, div_ref, rtol=1e-12, atol=1e-12)
+
+    # 3. column_integral (NumPy + xarray DataArray)
+    plev = np.array([20000.0, 50000.0, 85000.0, 100000.0], dtype=np.float64)
+    q = rng.uniform(0.0, 0.02, size=(4, 16, 4))
+    ci_ref = column_integral(q, pressure=plev, axis=-1)
+    ci_2 = column_integral(q, pressure=plev, axis=-1, num_threads=2)
+    np.testing.assert_allclose(ci_2, ci_ref, rtol=1e-12, atol=1e-12)
+
+    da_q = xr.DataArray(q, dims=("time", "ncol", "level"), coords={"level": plev})
+    with resource_budget(num_threads=2):
+        assert active_rayon_threads() == 2
+        da_ci = column_integral(da_q, pressure=plev)
+    np.testing.assert_allclose(da_ci.values, ci_ref, rtol=1e-12, atol=1e-12)
+
+    # 4. stream_regrid & regrid_zarr
+    f4 = parse_grid("F4")
+    assert isinstance(f4, GaussianGrid)
+    lats = gaussian_latitudes(f4.nlat)
+    lons = regular_longitudes(f4.work_nlon)
+    da_stream = xr.DataArray(
+        rng.normal(size=(4, f4.nlat, f4.work_nlon)),
+        dims=("time", "latitude", "longitude"),
+        coords={"time": np.arange(4), "latitude": lats, "longitude": lons},
+        name="t",
+    )
+    streamed_ref = stream_regrid(da_stream, target_grid=tgt_ll, method="bilinear")
+    streamed_2 = stream_regrid(da_stream, target_grid=tgt_ll, method="bilinear", num_threads=2)
+    np.testing.assert_allclose(streamed_2.values, streamed_ref.values, rtol=1e-12, atol=1e-12)
+
+    zarr = pytest.importorskip("zarr")
+    assert zarr is not None
+    src_store = tmp_path / "src.zarr"
+    dst_store = tmp_path / "dst.zarr"
+    da_stream.to_dataset().to_zarr(src_store, mode="w")
+    out_ds = regrid_zarr(src_store, dst_store, target_grid=tgt_ll, method="bilinear", num_threads=2)
+    np.testing.assert_allclose(out_ds["t"].values, streamed_ref.values, rtol=1e-12, atol=1e-12)
+
+
+def test_asyncio_and_worker_thread_contextvar_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fullpos._fullpos_rs as rs
+
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    default_threads = rs.active_rayon_threads()
+
+    f16 = parse_grid("F16")
+    assert isinstance(f16, GaussianGrid)
+    rng = np.random.default_rng(11)
+    arr = rng.normal(size=(2, f16.nlat, f16.work_nlon))
+    ref = spectral_fit(arr, grid=f16)
+
+    async def _run() -> tuple[int, int, np.ndarray]:
+        with resource_budget(num_threads=2):
+            ctx = contextvars.copy_context()
+
+            def _worker() -> tuple[int, int, np.ndarray]:
+                # Worker thread starts with Rust SCOPED_THREADS = None, yet active_rayon_threads()
+                # and compute entrypoints sync from the propagated Python ContextVar.
+                before_rs = rs.active_rayon_threads()
+                synced = active_rayon_threads()
+                fitted = spectral_fit(arr, grid=f16)
+                # Ensure compute entrypoint left worker's thread-local clean.
+                after_rs = rs.active_rayon_threads()
+                assert after_rs == before_rs
+                return synced, after_rs, fitted
+
+            return await asyncio.to_thread(ctx.run, _worker)
+
+    synced, worker_after_rs, fitted = asyncio.run(_run())
+    assert synced == 2
+    assert worker_after_rs == default_threads
+    np.testing.assert_allclose(fitted, ref, rtol=1e-12, atol=1e-12)
+    assert rs.active_rayon_threads() == default_threads
+
+
+def test_public_exports() -> None:
+    assert fullpos.active_rayon_threads is active_rayon_threads
+    assert fullpos.scoped_threads is scoped_threads
+    assert fullpos.api.active_rayon_threads is active_rayon_threads
+    assert fullpos.api.scoped_threads is scoped_threads
