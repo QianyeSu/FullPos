@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 from .._grid_utils import _referenced_grid_mapping_names, is_grid_mapping_coord
+from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import (
     append_history,
@@ -785,6 +786,7 @@ def remap_model_levels_3d(
     axis: int | tuple[int, ...] | None = None,
     vertical_axis: int | None = None,
     constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
 ):
     """End-to-end OpenIFS ``927`` 3D terrain-following horizontal-vertical remapping.
 
@@ -806,52 +808,54 @@ def remap_model_levels_3d(
     ``xr.Variable`` + shared ``coords`` with CF ``grid_mapping`` and ``GRIB_*``
     hygiene) or a ``Mapping[str, np.ndarray]`` (zero ``xarray`` import overhead).
     """
-    tc = coerce_constants(constants)
-    g_val = gravity_for_constants(tc)
-    if target_hybrid_coefficients is not None and target_pressure_levels is not None:
-        raise ValueError(
-            "specify at most one of target_hybrid_coefficients or target_pressure_levels"
-        )
-
-    native = _get_vertical_native()
-
-    if not is_dataset(values):
-        if isinstance(values, Mapping):
-            return _remap_mapping_3d(
-                values,
-                target_grid=target_grid,
-                source_grid=source_grid,
-                regridder=regridder,
-                method=method,
-                ntrunc=ntrunc,
-                chunk_size=chunk_size,
-                missing_policy=missing_policy,
-                hybrid_coefficients=hybrid_coefficients,
-                target_hybrid_coefficients=target_hybrid_coefficients,
-                target_pressure_levels=target_pressure_levels,
-                surface_pressure=surface_pressure,
-                target_surface_pressure=target_surface_pressure,
-                source_orography=source_orography,
-                target_orography=target_orography,
-                orography_is_geopotential=orography_is_geopotential,
-                lescale=lescale,
-                pdpblc=pdpblc,
-                sp_correction_method=sp_correction_method,
-                tracers=tracers,
-                vector_3d=vector_3d,
-                rotate_from_grid=rotate_from_grid,
-                rotate_to_grid=rotate_to_grid,
-                axis=axis,
-                vertical_axis=vertical_axis,
-                native=native,
-                constants=tc,
+    with scoped_threads(num_threads):
+        tc = coerce_constants(constants)
+        g_val = gravity_for_constants(tc)
+        if target_hybrid_coefficients is not None and target_pressure_levels is not None:
+            raise ValueError(
+                "specify at most one of target_hybrid_coefficients or target_pressure_levels"
             )
-        raise TypeError("remap_model_levels_3d requires an xarray.Dataset or Mapping[str, np.ndarray]")
 
-    xr = import_xarray()
-    from ..regridder import Regridder
+        native = _get_vertical_native()
 
-    active_regridder = regridder
+        if not is_dataset(values):
+            if isinstance(values, Mapping):
+                return _remap_mapping_3d(
+                    values,
+                    target_grid=target_grid,
+                    source_grid=source_grid,
+                    regridder=regridder,
+                    method=method,
+                    ntrunc=ntrunc,
+                    chunk_size=chunk_size,
+                    missing_policy=missing_policy,
+                    hybrid_coefficients=hybrid_coefficients,
+                    target_hybrid_coefficients=target_hybrid_coefficients,
+                    target_pressure_levels=target_pressure_levels,
+                    surface_pressure=surface_pressure,
+                    target_surface_pressure=target_surface_pressure,
+                    source_orography=source_orography,
+                    target_orography=target_orography,
+                    orography_is_geopotential=orography_is_geopotential,
+                    lescale=lescale,
+                    pdpblc=pdpblc,
+                    sp_correction_method=sp_correction_method,
+                    tracers=tracers,
+                    vector_3d=vector_3d,
+                    rotate_from_grid=rotate_from_grid,
+                    rotate_to_grid=rotate_to_grid,
+                    axis=axis,
+                    vertical_axis=vertical_axis,
+                    native=native,
+                    constants=tc,
+                )
+            raise TypeError("remap_model_levels_3d requires an xarray.Dataset or Mapping[str, np.ndarray]")
+
+    with scoped_threads(num_threads):
+        xr = import_xarray()
+        from ..regridder import Regridder
+
+        active_regridder = regridder
     if active_regridder is None and target_grid is not None:
         active_regridder = Regridder.from_dataset(
             values,
@@ -1191,24 +1195,25 @@ def remap_model_levels_3d(
         if tgt_p_levels is not None
         else {"target_ak": ak_tgt, "target_bk": bk_tgt}
     )
-    t_out, u_out, v_out, q_out, tr_outs = native.apache_remap_927(
-        t_3d,
-        ak_src,
-        bk_src,
-        ps_h.reshape(-1),
-        u=u_3d,
-        v=v_3d,
-        q=q_3d,
-        tracers=tr_3ds or None,
-        target_ps=ps_tgt.reshape(-1),
-        source_orography=None if oro1_h is None else oro1_h.reshape(-1),
-        target_orography=None if oro2_h is None else oro2_h.reshape(-1),
-        enable_lescale=bool(lescale),
-        pdpblc=float(pdpblc),
-        use_ctstar=(oro1_h is not None or oro2_h is not None),
-        constants=tc,
-        **tgt_kwargs,
-    )
+    with scoped_threads(num_threads):
+        t_out, u_out, v_out, q_out, tr_outs = native.apache_remap_927(
+            t_3d,
+            ak_src,
+            bk_src,
+            ps_h.reshape(-1),
+            u=u_3d,
+            v=v_3d,
+            q=q_3d,
+            tracers=tr_3ds or None,
+            target_ps=ps_tgt.reshape(-1),
+            source_orography=None if oro1_h is None else oro1_h.reshape(-1),
+            target_orography=None if oro2_h is None else oro2_h.reshape(-1),
+            enable_lescale=bool(lescale),
+            pdpblc=float(pdpblc),
+            use_ctstar=(oro1_h is not None or oro2_h is not None),
+            constants=tc,
+            **tgt_kwargs,
+        )
 
     # Step (d): Assemble output Dataset directly via xr.Variable + shared coords (zero merge_core overhead).
     shared_coords, tgt_h_dims = _build_3d_shared_coords(

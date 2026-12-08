@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
-import xarray as xr
+
+from .._xarray_compat import import_xarray
 
 from .._grid_utils import (
     _find_packed_dim,
@@ -21,6 +24,9 @@ from ..metadata import (
     update_target_grid_attrs,
 )
 from ..spectral import spectral_regrid_chunks
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 def regrid_data_array(
@@ -77,6 +83,7 @@ def regrid_data_array(
         coords["latitude"] = gaussian_latitudes(target_grid.nlat)
         coords["longitude"] = regular_longitudes(target_grid.work_nlon)
 
+    xr = import_xarray()
     return xr.DataArray(
         stacked,
         dims=out_dims,
@@ -108,7 +115,9 @@ def _output_attrs(
     ntrunc: int | None,
     chunk_size: int | None,
 ) -> dict:
-    out = dict(attrs) if keep_attrs else {}
+    if not keep_attrs:
+        return {}
+    out = dict(attrs)
     out = preserve_source_grid_attrs(out, source_grid)
     out = update_target_grid_attrs(out, target_grid)
     out = append_history(

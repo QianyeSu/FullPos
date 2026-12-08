@@ -1302,7 +1302,9 @@ class FullposDataArrayAccessor:
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
         num_workers: int | None = None,
+        num_threads: int | None = None,
         extra_private_bytes: int = 0,
+        clamp_low_ram: bool | None = None,
         **method_kwargs: Any,
     ) -> StreamRegridPlan:
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
@@ -1338,7 +1340,9 @@ class FullposDataArrayAccessor:
             encoding=encoding,
             temp_store=temp_store,
             num_workers=num_workers,
+            num_threads=num_threads,
             extra_private_bytes=extra_private_bytes,
+            clamp_low_ram=clamp_low_ram,
             **method_kwargs,
         )
 
@@ -1405,60 +1409,75 @@ class FullposDataArrayAccessor:
         hybrid_coefficients: tuple[Any, Any] | None = None,
         surface_pressure: Any = None,
         pressure: Any = None,
+        half_pressures: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        divide_by_g: bool = True,
+        skipna: bool = False,
         level_dim: str | None = None,
+        vertical_dim: str | None = None,
         axis: int | None = None,
-        chunk_levels: int = 16,
+        chunk_levels: int | None = None,
+        chunks: Any = None,
+        max_mem: float | str | None = None,
+        clamp_low_ram: bool | None = None,
+        keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
         thermodynamic_constants: Any = None,
+        num_threads: int | None = None,
     ) -> "xr.DataArray":
-        """Compute vertical column mass integral using bounded-memory level-chunk streaming."""
-        import numpy as np
-        import xarray as xr
+        """Compute vertical column mass integral using bounded-memory adaptive level-chunk streaming."""
+        from contextlib import nullcontext
 
-        if hybrid_coefficients is not None:
-            ak, bk = hybrid_coefficients
+        if constants is not None and thermodynamic_constants is not None and constants is not thermodynamic_constants:
+            raise ValueError("specify at most one of constants or thermodynamic_constants")
+        eff_constants = constants if constants is not None else thermodynamic_constants
+
+        if hybrid_coefficients is None and ak is not None and bk is not None:
+            hybrid_coefficients = (ak, bk)
+
         da = self._obj
-        dims = list(da.dims)
-        lev_dim = _resolve_stream_level_dim(
-            dims, da.sizes, level_dim=level_dim, axis=axis, ak=ak, pressure=pressure
+        eff_vdim = vertical_dim if vertical_dim is not None else level_dim
+        if eff_vdim is None and axis is not None:
+            ax = int(axis) % da.ndim if da.ndim > 0 else 0
+            eff_vdim = str(da.dims[ax])
+        if eff_vdim is None:
+            eff_vdim = _get_fn("._vertical.column_integral", "_detect_vertical_dim")(da, None)
+
+        eff_chunks: Any = chunks
+        if chunk_levels is not None:
+            step = max(1, int(chunk_levels))
+            if eff_chunks is None:
+                eff_chunks = {eff_vdim: step}
+            elif isinstance(eff_chunks, Mapping):
+                eff_chunks = {**dict(eff_chunks), eff_vdim: step}
+
+        budget_ctx = (
+            _get_fn("._resource_budget", "resource_budget")(
+                max_mem=max_mem,
+                clamp_low_ram=clamp_low_ram,
+            )
+            if (max_mem is not None or clamp_low_ram is not None)
+            else nullcontext()
         )
-        non_lev_dims = [d for d in dims if d != lev_dim]
-        da_t = da.transpose(*non_lev_dims, lev_dim)
-        non_lev_shape = tuple(int(da_t.sizes[d]) for d in non_lev_dims)
-        nlev = int(da_t.sizes[lev_dim])
-        ncol = int(np.prod(non_lev_shape)) if non_lev_shape else 1
-
-        AccCls = _get_fn("._vertical.streaming", "StreamingColumnIntegralAccumulator")
-        if ak is not None and bk is not None:
-            if surface_pressure is None:
-                raise ValueError("surface_pressure is required for hybrid-coordinate streaming_column_integral")
-            ps_arr = np.ascontiguousarray(np.asarray(surface_pressure)).reshape(-1)
-            acc = AccCls.hybrid(
-                "generic",
-                ak,
-                bk,
-                ps_arr,
-                constants=thermodynamic_constants,
-                input_itemsize=int(da.dtype.itemsize),
+        with budget_ctx:
+            return _get_fn("._vertical.column_integral", "column_integral")(
+                da,
+                pressure=pressure,
+                half_pressures=half_pressures,
+                hybrid_coefficients=hybrid_coefficients,
+                surface_pressure=surface_pressure,
+                p_top=p_top,
+                p_bottom=p_bottom,
+                divide_by_g=divide_by_g,
+                skipna=skipna,
+                vertical_dim=eff_vdim,
+                chunks=eff_chunks,
+                auto_stream=True,
+                keep_attrs=keep_attrs,
+                constants=eff_constants,
+                num_threads=num_threads,
             )
-        elif pressure is not None:
-            acc = AccCls.full_pressure_1d(
-                "generic",
-                ncol,
-                pressure,
-                constants=thermodynamic_constants,
-                input_itemsize=int(da.dtype.itemsize),
-            )
-        else:
-            raise ValueError("Provide either (ak, bk, surface_pressure) or pressure")
-
-        step = max(1, int(chunk_levels))
-        for ks in range(0, nlev, step):
-            ke = min(nlev, ks + step)
-            chunk = np.ascontiguousarray(da_t.isel({lev_dim: slice(ks, ke)}).values).reshape(ncol, ke - ks)
-            acc.update(ks, ke, chunk)
-        out = np.asarray(acc.finalize()).reshape(non_lev_shape)
-        coords = {d: da.coords[d] for d in non_lev_dims if d in da.coords}
-        return xr.DataArray(out, dims=tuple(non_lev_dims), coords=coords, name=da.name, attrs=dict(da.attrs))
 
     def stream_regrid(
         self,
@@ -1493,7 +1512,9 @@ class FullposDataArrayAccessor:
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
         num_workers: int | None = None,
+        num_threads: int | None = None,
         extra_private_bytes: int = 0,
+        clamp_low_ram: bool | None = None,
         **method_kwargs: Any,
     ) -> xr.DataArray | xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
@@ -1529,7 +1550,9 @@ class FullposDataArrayAccessor:
             encoding=encoding,
             temp_store=temp_store,
             num_workers=num_workers,
+            num_threads=num_threads,
             extra_private_bytes=extra_private_bytes,
+            clamp_low_ram=clamp_low_ram,
             **method_kwargs,
         )
 
@@ -2801,7 +2824,9 @@ class FullposDatasetAccessor:
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
         num_workers: int | None = None,
+        num_threads: int | None = None,
         extra_private_bytes: int = 0,
+        clamp_low_ram: bool | None = None,
         **method_kwargs: Any,
     ) -> StreamRegridPlan:
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
@@ -2840,7 +2865,9 @@ class FullposDatasetAccessor:
             encoding=encoding,
             temp_store=temp_store,
             num_workers=num_workers,
+            num_threads=num_threads,
             extra_private_bytes=extra_private_bytes,
+            clamp_low_ram=clamp_low_ram,
             **method_kwargs,
         )
 
@@ -2912,96 +2939,235 @@ class FullposDatasetAccessor:
         hybrid_coefficients: tuple[Any, Any] | None = None,
         surface_pressure: Any = None,
         pressure: Any = None,
+        half_pressures: Any = None,
         u_var: str = "u",
         v_var: str = "v",
         q_var: str = "q",
         t_var: str = "t",
         phi_var: str | None = None,
         level_dim: str | None = None,
+        vertical_dim: str | None = None,
         axis: int | None = None,
-        chunk_levels: int = 16,
+        chunk_levels: int | None = None,
+        chunks: Any = None,
+        max_mem: float | str | None = None,
+        clamp_low_ram: bool | None = None,
         du: Any = None,
         dv: Any = None,
+        keep_attrs: bool = True,
+        constants: ThermodynamicConstantsLike = None,
         thermodynamic_constants: Any = None,
+        num_threads: int | None = None,
     ) -> "xr.Dataset":
-        """Compute single-pass cache-tiled vertical budget moments (and closed-form flux corrections) via level-chunk streaming."""
-        import numpy as np
-        import xarray as xr
+        """Compute single-pass cache-tiled vertical budget moments (and closed-form flux corrections) via adaptive level-chunk streaming."""
+        from contextlib import nullcontext
 
-        if hybrid_coefficients is not None:
-            ak, bk = hybrid_coefficients
+        import numpy as np
+
+        xr = import_xarray()
+        if constants is not None and thermodynamic_constants is not None and constants is not thermodynamic_constants:
+            raise ValueError("specify at most one of constants or thermodynamic_constants")
+        eff_constants = constants if constants is not None else thermodynamic_constants
+
+        coerce_constants = _get_fn("._vertical.constants", "coerce_constants")
+        format_history_with_constants = _get_fn("._vertical.constants", "format_history_with_constants")
+        append_history = _get_fn(".metadata", "append_history")
+        scoped_threads = _get_fn("._resource_budget", "scoped_threads")
+        resource_budget = _get_fn("._resource_budget", "resource_budget")
+
+        col_mod = import_module("._vertical.column_integral", __package__)
+        BudCls = _get_fn("._vertical.streaming", "StreamingBudgetAccumulator")
+        finalize_budget_fn = _get_fn("._vertical.streaming", "finalize_budget")
+
+        tc = coerce_constants(eff_constants)
+        if hybrid_coefficients is None and ak is not None and bk is not None:
+            hybrid_coefficients = (ak, bk)
+
         ds = self._obj
         u_da = ds[u_var]
-        dims = list(u_da.dims)
-        lev_dim = _resolve_stream_level_dim(
-            dims, u_da.sizes, level_dim=level_dim, axis=axis, ak=ak, pressure=pressure
+        eff_vdim = vertical_dim if vertical_dim is not None else level_dim
+        if eff_vdim is None and axis is not None:
+            eff_vdim = str(u_da.dims[int(axis) % u_da.ndim])
+        lev_dim = col_mod._detect_vertical_dim(u_da, eff_vdim)
+
+        v_da = col_mod._align_xr_matching_da(ds[v_var], u_da, lev_dim, v_var, xr)
+        q_da = col_mod._align_xr_matching_da(ds[q_var], u_da, lev_dim, q_var, xr)
+        t_da = col_mod._align_xr_matching_da(ds[t_var], u_da, lev_dim, t_var, xr)
+        phi_da = (
+            col_mod._align_xr_matching_da(ds[phi_var], u_da, lev_dim, phi_var, xr)
+            if phi_var is not None and phi_var in ds
+            else None
         )
-        non_lev_dims = [d for d in dims if d != lev_dim]
-        non_lev_shape = tuple(int(u_da.sizes[d]) for d in non_lev_dims)
-        nlev = int(u_da.sizes[lev_dim])
-        ncol = int(np.prod(non_lev_shape)) if non_lev_shape else 1
 
-        BudCls = _get_fn("._vertical.streaming", "StreamingBudgetAccumulator")
-        p_half_1d = None
-        if ak is not None and bk is not None:
-            if surface_pressure is None:
-                raise ValueError("surface_pressure is required for hybrid-coordinate streaming_budget")
-            ps_arr = np.ascontiguousarray(np.asarray(surface_pressure)).reshape(-1)
-            acc = BudCls.hybrid(ak, bk, ps_arr, constants=thermodynamic_constants)
-        elif pressure is not None:
-            p_arr = np.asarray(pressure, dtype=np.float64)
-            if p_arr.ndim == 1 and p_arr.size == nlev + 1:
-                p_half_1d = np.broadcast_to(p_arr[None, :], (ncol, nlev + 1))
-            elif p_arr.ndim == 1 and p_arr.size == nlev and nlev >= 2:
-                edges = np.empty(nlev + 1, dtype=np.float64)
-                edges[1:-1] = 0.5 * (p_arr[:-1] + p_arr[1:])
-                edges[0] = max(0.0, p_arr[0] - 0.5 * (p_arr[1] - p_arr[0]))
-                edges[-1] = p_arr[-1] + 0.5 * (p_arr[-1] - p_arr[-2])
-                p_half_1d = np.broadcast_to(edges[None, :], (ncol, nlev + 1))
-            else:
-                raise ValueError("pressure for streaming_budget must be 1D half-level (nlev+1) or full-level (nlev)")
-            acc = BudCls.pressure(ncol, nlev, constants=thermodynamic_constants)
-        else:
-            raise ValueError("Provide either (ak, bk, surface_pressure) or pressure")
+        coord_mode, ak_r, bk_r, ps_da, p_1d, p_obj, p_vdim = col_mod._resolve_xr_coord_mode(
+            u_da,
+            vertical_dim=lev_dim,
+            pressure=pressure,
+            half_pressures=half_pressures,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            ds_context=ds,
+            xr_mod=xr,
+        )
+        du_da = col_mod._normalize_xr_surface_field(du, u_da, lev_dim, "du", xr)
+        dv_da = col_mod._normalize_xr_surface_field(dv, u_da, lev_dim, "dv", xr)
 
-        u_t = ds[u_var].transpose(*non_lev_dims, lev_dim)
-        v_t = ds[v_var].transpose(*non_lev_dims, lev_dim)
-        q_t = ds[q_var].transpose(*non_lev_dims, lev_dim)
-        t_t = ds[t_var].transpose(*non_lev_dims, lev_dim)
-        phi_t = ds[phi_var].transpose(*non_lev_dims, lev_dim) if phi_var is not None and phi_var in ds else None
+        eff_chunks: Any = chunks
+        if chunk_levels is not None:
+            step_val = max(1, int(chunk_levels))
+            if eff_chunks is None:
+                eff_chunks = {lev_dim: step_val}
+            elif isinstance(eff_chunks, Mapping):
+                eff_chunks = {**dict(eff_chunks), lev_dim: step_val}
 
-        step = max(1, int(chunk_levels))
-        ke = nlev
-        while ke > 0:
-            ks = max(0, ke - step)
-            sl = {lev_dim: slice(ks, ke)}
-            u_c = np.ascontiguousarray(u_t.isel(sl).values).reshape(ncol, ke - ks)
-            v_c = np.ascontiguousarray(v_t.isel(sl).values).reshape(ncol, ke - ks)
-            q_c = np.ascontiguousarray(q_t.isel(sl).values).reshape(ncol, ke - ks)
-            t_c = np.ascontiguousarray(t_t.isel(sl).values).reshape(ncol, ke - ks)
-            phi_c = (
-                np.ascontiguousarray(phi_t.isel(sl).values).reshape(ncol, ke - ks)
-                if phi_t is not None
-                else None
+        _, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+            col_mod._resolve_vertical_streaming_plan(
+                u_da,
+                vdim=lev_dim,
+                chunks=eff_chunks,
+                auto_stream=True,
             )
-            ph_c = np.ascontiguousarray(p_half_1d[:, ks : ke + 1]) if p_half_1d is not None else None
-            acc.update(ks, ke, u_c, v_c, q_c, t_c, phi=phi_c, p_half=ph_c)
-            ke = ks
+        )
 
-        moments = acc.finalize()
-        if du is not None and dv is not None:
-            du_arr = np.ascontiguousarray(np.asarray(du), dtype=np.float64).reshape(-1)
-            dv_arr = np.ascontiguousarray(np.asarray(dv), dtype=np.float64).reshape(-1)
-            out_dict = _get_fn("._vertical.streaming", "finalize_budget")(moments, du_arr, dv_arr)
-        else:
-            out_dict = moments
+        work_dtype = (
+            np.dtype(np.float32)
+            if (
+                u_da.dtype == np.float32
+                and v_da.dtype == np.float32
+                and q_da.dtype == np.float32
+                and t_da.dtype == np.float32
+                and (phi_da is None or phi_da.dtype == np.float32)
+            )
+            else np.dtype(np.float64)
+        )
+        out_dims = tuple(str(d) for d in u_da.dims if d != lev_dim)
+        out_shape = tuple(int(u_da.sizes[d]) for d in out_dims)
+        selections = list(col_mod._leading_chunk_selections(u_da, vertical_dim=lev_dim, chunks=lead_chunks))
+        single_chunk = len(selections) == 1
 
-        coords = {d: ds.coords[d] for d in non_lev_dims if d in ds.coords}
+        p_half_1d_full: np.ndarray | None = None
+        if coord_mode == "p_half" and p_1d:
+            p_half_1d_full = np.asarray(p_obj, dtype=np.float64).reshape(-1)
+        elif coord_mode == "p_full" and p_1d:
+            p_half_1d_full = np.asarray(
+                _get_fn("._vertical.conservative", "pressure_half_levels_from_centers")(p_obj),
+                dtype=np.float64,
+            ).reshape(-1)
+
+        budget_ctx = (
+            resource_budget(max_mem=max_mem, clamp_low_ram=clamp_low_ram)
+            if (max_mem is not None or clamp_low_ram is not None)
+            else nullcontext()
+        )
+        out_arrays: dict[str, np.ndarray] = {}
+        with budget_ctx, scoped_threads(num_threads):
+            for selection in selections:
+                u_blk = u_da.isel(selection) if selection else u_da
+                v_blk = v_da.isel(selection) if selection else v_da
+                q_blk = q_da.isel(selection) if selection else q_da
+                t_blk = t_da.isel(selection) if selection else t_da
+                phi_blk = None if phi_da is None else (phi_da.isel(selection) if selection else phi_da)
+                v_pos = u_blk.dims.index(lev_dim)
+                outer_shape = tuple(int(u_blk.sizes[d]) for d in u_blk.dims[:v_pos])
+                inner_shape = tuple(int(u_blk.sizes[d]) for d in u_blk.dims[v_pos + 1 :])
+                nlev = int(u_blk.sizes[lev_dim])
+                ncol = col_mod._prod(outer_shape) * col_mod._prod(inner_shape)
+
+                ps_sel = col_mod._slice_aligned(ps_da, selection)
+                ps_arg = col_mod._flatten_surface(ps_sel) if ps_sel is not None else None
+                if coord_mode == "hybrid":
+                    acc = BudCls.hybrid(ak_r, bk_r, ps_arg, constants=tc)
+                else:
+                    acc = BudCls.pressure(ncol, nlev, constants=tc)
+
+                p_blk_base = None if p_1d else col_mod._slice_aligned(p_obj, selection)
+                for ks, ke in col_mod._iter_adaptive_vertical_ranges(
+                    acc,
+                    nlev=nlev,
+                    direction="bottom_up",
+                    explicit_chunk_levels=v_chunk_explicit,
+                    storage_chunk_levels=storage_chunk_levels,
+                ):
+                    sl = {lev_dim: slice(ks, ke)}
+                    u_3d, _, _ = col_mod._view_da_strided_3d(u_blk.isel(sl), lev_dim, work_dtype)
+                    v_3d, _, _ = col_mod._view_da_strided_3d(v_blk.isel(sl), lev_dim, work_dtype)
+                    q_3d, _, _ = col_mod._view_da_strided_3d(q_blk.isel(sl), lev_dim, work_dtype)
+                    t_3d, _, _ = col_mod._view_da_strided_3d(t_blk.isel(sl), lev_dim, work_dtype)
+                    phi_3d = (
+                        col_mod._view_da_strided_3d(phi_blk.isel(sl), lev_dim, work_dtype)[0]
+                        if phi_blk is not None
+                        else None
+                    )
+                    ph_c: np.ndarray | None = None
+                    if p_half_1d_full is not None:
+                        ph_c = np.ascontiguousarray(p_half_1d_full[ks : ke + 1], dtype=np.float64)
+                    elif p_blk_base is not None:
+                        assert p_vdim is not None
+                        if coord_mode == "p_half":
+                            p_sub = p_blk_base.isel({p_vdim: slice(ks, ke + 1)})
+                            ph_c, _, _ = col_mod._view_da_strided_3d(p_sub, p_vdim, np.dtype(np.float64))
+                        else:
+                            lo = max(0, ks - 1)
+                            hi = min(nlev, ke + 1)
+                            p_sub = p_blk_base.isel({p_vdim: slice(lo, hi)})
+                            p_win, _, _ = col_mod._view_da_strided_3d(p_sub, p_vdim, np.dtype(np.float64))
+                            p_2d = np.ascontiguousarray(np.moveaxis(p_win, 1, -1)).reshape(-1, hi - lo)
+                            ph_buf = np.empty((p_2d.shape[0], ke - ks + 1), dtype=np.float64)
+                            for off, k_iface in enumerate(range(ks, ke + 1)):
+                                idx_win = k_iface - lo
+                                if k_iface == 0:
+                                    if p_2d.shape[1] >= 2:
+                                        ph_buf[:, off] = np.maximum(0.0, p_2d[:, 0] - 0.5 * (p_2d[:, 1] - p_2d[:, 0]))
+                                    else:
+                                        ph_buf[:, off] = 0.0
+                                elif k_iface == nlev:
+                                    if ps_arg is not None:
+                                        ph_buf[:, off] = ps_arg
+                                    elif p_2d.shape[1] >= 2:
+                                        ph_buf[:, off] = p_2d[:, -1] + 0.5 * (p_2d[:, -1] - p_2d[:, -2])
+                                    else:
+                                        ph_buf[:, off] = p_2d[:, -1]
+                                else:
+                                    ph_buf[:, off] = 0.5 * (p_2d[:, idx_win - 1] + p_2d[:, idx_win])
+                            ph_c = ph_buf
+                    acc.update(ks, ke, u_3d, v_3d, q_3d, t_3d, phi=phi_3d, p_half=ph_c)
+
+                moments = acc.finalize()
+                if du_da is not None and dv_da is not None:
+                    du_sel = col_mod._flatten_surface(col_mod._slice_aligned(du_da, selection))
+                    dv_sel = col_mod._flatten_surface(col_mod._slice_aligned(dv_da, selection))
+                    block_dict = finalize_budget_fn(moments, du_sel, dv_sel)
+                else:
+                    block_dict = moments
+
+                for key, val in block_dict.items():
+                    unflat = col_mod._reshape_collapsed(np.asarray(val), outer_shape, inner_shape)
+                    if single_chunk:
+                        out_arrays[key] = unflat
+                    else:
+                        buf = out_arrays.get(key)
+                        if buf is None:
+                            buf = np.empty(out_shape, dtype=unflat.dtype)
+                            out_arrays[key] = buf
+                        idx = tuple(selection.get(d, slice(None)) for d in out_dims)
+                        buf[idx] = unflat
+
+        shared_coords = col_mod._build_shared_ds_coords(ds, lev_dim, out_dims, xr)
+        base_var_attrs = col_mod._clean_surface_attrs(u_da.attrs, keep_attrs=keep_attrs)
+        base_var_attrs["vertical_backend"] = "FULLPOS"
         data_vars = {
-            k: (tuple(non_lev_dims), np.asarray(v).reshape(non_lev_shape))
-            for k, v in out_dict.items()
+            k: xr.Variable(out_dims, arr, dict(base_var_attrs))
+            for k, arr in out_arrays.items()
         }
-        return xr.Dataset(data_vars=data_vars, coords=coords)
+        ds_attrs = col_mod._clean_surface_attrs(ds.attrs, keep_attrs=keep_attrs)
+        ds_attrs["vertical_backend"] = "FULLPOS"
+        if keep_attrs:
+            hist = format_history_with_constants(
+                f"fullpos streaming_budget coord_mode={coord_mode}",
+                tc,
+            )
+            ds_attrs = append_history(ds_attrs, hist)
+        return xr.Dataset(data_vars=data_vars, coords=shared_coords, attrs=ds_attrs)
 
     def stream_regrid(
         self,
@@ -3039,7 +3205,9 @@ class FullposDatasetAccessor:
         encoding: Mapping[str, Any] | None = None,
         temp_store: Any = None,
         num_workers: int | None = None,
+        num_threads: int | None = None,
         extra_private_bytes: int = 0,
+        clamp_low_ram: bool | None = None,
         **method_kwargs: Any,
     ) -> xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
@@ -3078,7 +3246,9 @@ class FullposDatasetAccessor:
             encoding=encoding,
             temp_store=temp_store,
             num_workers=num_workers,
+            num_threads=num_threads,
             extra_private_bytes=extra_private_bytes,
+            clamp_low_ram=clamp_low_ram,
             **method_kwargs,
         )
 

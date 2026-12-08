@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
-import xarray as xr
 
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
+
+if TYPE_CHECKING:
+    import xarray as xr
 from .common import build_vertical_coords
 from .constants import (
     ThermodynamicConstantsLike,
@@ -92,7 +96,8 @@ def interpolate_to_model_levels(
         target_surface_pressure=target_surface_pressure,
         orography_geopotential=orography_geopotential,
     )
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr_mod = import_xarray()
         from .diagnostics import (
             _compute_derived_geopotential_column_target,
             _compute_derived_rh_model_levels,
@@ -323,7 +328,7 @@ def interpolate_to_model_levels(
                 pre_identity=is_identity,
                 constants=tc,
             )
-        out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
@@ -509,7 +514,7 @@ def _validate_model_level_request(
     allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before model-level interpolation."""
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
         from .diagnostics import _split_dataset_variables
 
         reference, selected, _derived = _split_dataset_variables(
@@ -519,7 +524,7 @@ def _validate_model_level_request(
             allow_surface_z_override=allow_surface_z_override,
         )
         return reference, selected
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         _validate_pressure_data_array(values, chunks=chunks)
         return values, None
     raise TypeError("model-level interpolation currently requires xarray DataArray or Dataset input")
@@ -881,4 +886,5 @@ def _wrap_model_level_output(
             attrs,
             format_history_with_constants("fullpos vertical_interpolate target=model_level", constants),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

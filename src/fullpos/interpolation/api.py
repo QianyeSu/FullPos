@@ -10,6 +10,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._resource_budget import scoped_threads
 from .._types import GridLike
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
@@ -35,6 +36,7 @@ from ..metadata import (
     format_regrid_history,
     infer_source_grid,
     resolve_source_grid,
+    update_target_grid_attrs,
 )
 from ..surface import masked_regrid_values
 from ._policy import resolve_optional_nonlinear_policy
@@ -175,6 +177,7 @@ def regrid(
     nonlinear: str | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
     **method_kwargs: Any,
 ) -> xr.DataArray: ...
 
@@ -196,6 +199,7 @@ def regrid(
     nonlinear: str | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
     **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
@@ -217,6 +221,7 @@ def regrid(
     nonlinear: str | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
     **method_kwargs: Any,
 ) -> np.ndarray: ...
 
@@ -237,6 +242,7 @@ def regrid(
     nonlinear: str | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
     **method_kwargs: Any,
 ) -> Any:
     """Regrid xarray data between supported ECMWF Gaussian, regular lat/lon, regional projection, HEALPix, unstructured, and curvilinear grids.
@@ -280,6 +286,46 @@ def regrid(
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
+    with scoped_threads(num_threads):
+        return _regrid_impl(
+            obj,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=method,
+            polar_mode=polar_mode,
+            variables=variables,
+            missing_value=missing_value,
+            ntrunc=ntrunc,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
+            **method_kwargs,
+        )
+
+
+def _regrid_impl(
+    obj: Any,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike,
+    method: str = "linear",
+    polar_mode: str = "legacy",
+    variables: Any = None,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
+    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunks: dict[str, int] | None = None,
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
+    **method_kwargs: Any,
+) -> Any:
     if is_xarray(obj) and _is_dask_xarray(obj):
         return _regrid_dask_xarray(
             obj,
@@ -296,6 +342,7 @@ def regrid(
             nonlinear=nonlinear,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
             **method_kwargs,
         )
     normalized_top = str(method).strip().lower().replace("-", "_")
@@ -547,7 +594,9 @@ def regrid(
             method=method,
             missing_value=missing_value,
         )
-        return regridder.regrid_data_array(obj, keep_attrs=keep_attrs)
+        return regridder.regrid_data_array(
+            obj, keep_attrs=keep_attrs, num_threads=num_threads
+        )
 
     if is_dataset(obj):
         xr = import_xarray()
@@ -555,7 +604,7 @@ def regrid(
         missing = [name for name in selected if name not in obj.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=clear_grid_grib_attrs(obj.attrs))
+        out = xr.Dataset(attrs=clear_grid_grib_attrs(obj.attrs) if keep_attrs else {})
         _copy_safe_coords(obj, out)
         regridder_cache: dict[tuple[object, object], Regridder] = {}
         from ..metadata import resolve_target_grid
@@ -594,7 +643,9 @@ def regrid(
                     f"source grid {variable_source_grid!r}"
                 )
             try:
-                out[name] = regridder.regrid_data_array(data_array, keep_attrs=keep_attrs)
+                out[name] = regridder.regrid_data_array(
+                    data_array, keep_attrs=keep_attrs, num_threads=num_threads
+                )
             except Exception as exc:
                 raise type(exc)(
                     f"failed to regrid variable {name!r} "
@@ -606,20 +657,26 @@ def regrid(
                 if name not in out.data_vars:
                     if is_grid_mapping_coord(name, data_array, referenced_names=ds_refs):
                         continue
-                    out[name] = _strip_grid_mapping_coords(
+                    nh = _strip_grid_mapping_coords(
                         data_array, referenced_names=ds_refs
                     )
-        out.attrs = append_history(
-            out.attrs,
-            format_regrid_history(
-                source_grid=source_grid or "inferred",
-                target_grid=target_grid,
-                method=method,
-                ntrunc=ntrunc,
-                chunk_size=chunk_size,
-                variables=selected,
-            ),
-        )
+                    if not keep_attrs:
+                        nh = nh.copy(deep=False)
+                        nh.attrs = {}
+                    out[name] = nh
+        if keep_attrs:
+            out.attrs = update_target_grid_attrs(out.attrs, target_grid)
+            out.attrs = append_history(
+                out.attrs,
+                format_regrid_history(
+                    source_grid=source_grid or "inferred",
+                    target_grid=target_grid,
+                    method=method,
+                    ntrunc=ntrunc,
+                    chunk_size=chunk_size,
+                    variables=selected,
+                ),
+            )
         return out
 
     raise TypeError("obj must be an xarray DataArray or Dataset")
@@ -638,6 +695,7 @@ def regrid_values(
     method="linear",
     polar_mode="legacy",
     missing_value=None,
+    num_threads: int | None = None,
     **method_kwargs,
 ):
     """Regrid NumPy-like values between supported ECMWF Gaussian, regular lat/lon, regional projection, HEALPix, unstructured, and curvilinear grids.
@@ -647,6 +705,40 @@ def regrid_values(
     F/LL or curvilinear 2D grids. Leading dimensions are treated as independent
     fields and processed in chunks.
     """
+    with scoped_threads(num_threads):
+        return _regrid_values_impl(
+            values,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            ntrunc=ntrunc,
+            axis=axis,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            method=method,
+            polar_mode=polar_mode,
+            missing_value=missing_value,
+            num_threads=num_threads,
+            **method_kwargs,
+        )
+
+
+def _regrid_values_impl(
+    values,
+    *,
+    source_grid,
+    target_grid,
+    ntrunc=None,
+    axis=-1,
+    chunk_size=DEFAULT_CHUNK_SIZE,
+    missing_policy="error",
+    nonlinear: str | None = None,
+    method="linear",
+    polar_mode="legacy",
+    missing_value=None,
+    num_threads: int | None = None,
+    **method_kwargs,
+):
     if _is_dask_array(values):
         regridder = Regridder(
             source_grid,
@@ -660,7 +752,7 @@ def regrid_values(
             missing_value=missing_value,
             **method_kwargs,
         )
-        return regridder.regrid_values(values, axis=axis)
+        return regridder.regrid_values(values, axis=axis, num_threads=num_threads)
     normalized = str(method).strip().lower().replace("-", "_")
     if is_unstructured_method(normalized):
         policy = resolve_optional_nonlinear_policy(
@@ -887,7 +979,7 @@ def regrid_values(
         method=method,
         missing_value=missing_value,
     )
-    return regridder.regrid_values(values, axis=axis)
+    return regridder.regrid_values(values, axis=axis, num_threads=num_threads)
 
 
 @overload
@@ -904,6 +996,7 @@ def spectral_regrid(
     nonlinear: str | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
 ) -> xr.DataArray: ...
 
 
@@ -921,6 +1014,7 @@ def spectral_regrid(
     nonlinear: str | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
 ) -> xr.Dataset: ...
 
 
@@ -937,6 +1031,7 @@ def spectral_regrid(
     nonlinear: str | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
 ) -> Any:
     """Regrid xarray data between Gaussian grids with native ECTRANS.
 
@@ -973,8 +1068,10 @@ def spectral_regrid(
         ntrunc=ntrunc,
         chunk_size=chunk_size,
         missing_policy=missing_policy,
+        nonlinear=nonlinear,
         keep_attrs=keep_attrs,
         skip_non_horizontal=skip_non_horizontal,
+        num_threads=num_threads,
     )
 
 
@@ -988,6 +1085,7 @@ def spectral_regrid_values(
     chunk_size=DEFAULT_CHUNK_SIZE,
     missing_policy="error",
     missing_value=None,
+    num_threads: int | None = None,
 ):
     """Regrid NumPy-like values between Gaussian grids with native ECTRANS."""
     if (
@@ -1015,6 +1113,7 @@ def spectral_regrid_values(
         missing_policy=missing_policy,
         method="spectral",
         missing_value=missing_value,
+        num_threads=num_threads,
     )
 
 
@@ -1084,7 +1183,8 @@ def _regrid_from_regular_latlon(
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
         )
-        out.attrs["fullpos_regrid_method"] = "masked"
+        if keep_attrs:
+            out.attrs["fullpos_regrid_method"] = "masked"
         return out
     horizontal_method = "bilinear" if normalized == "linear" else method
     return horizontal_interpolate(
@@ -1202,7 +1302,7 @@ def _regrid_regular_latlon(
         method="masked" if is_masked else horizontal_method,
         keep_attrs=keep_attrs,
     )
-    if is_masked:
+    if is_masked and keep_attrs:
         finalized.attrs["fullpos_regrid_method"] = "masked"
     return finalized
 
@@ -1302,10 +1402,10 @@ def _finalize_regular_latlon_output(
     out = _strip_grid_mapping_coords(out, referenced_names=refs)
     if is_dataset(out):
         out = _assign_regular_latlon_dims(out, latitudes=latitudes, longitudes=longitudes)
-        ll_attrs = _regular_ll_attrs(latitudes=latitudes, longitudes=longitudes)
-        attrs = clear_grid_grib_attrs(out.attrs) if keep_attrs else {}
-        attrs.update(ll_attrs)
         if keep_attrs:
+            ll_attrs = _regular_ll_attrs(latitudes=latitudes, longitudes=longitudes)
+            attrs = clear_grid_grib_attrs(out.attrs)
+            attrs.update(ll_attrs)
             attrs = append_history(
                 attrs,
                 _regular_ll_history(
@@ -1314,22 +1414,28 @@ def _finalize_regular_latlon_output(
                     method=method,
                 ),
             )
-        out.attrs = attrs
-        for name in out.data_vars:
-            if {"latitude", "longitude"}.issubset(out[name].dims):
-                var_attrs = clear_grid_grib_attrs(out[name].attrs) if keep_attrs else {}
-                var_attrs.update(ll_attrs)
-                out[name].attrs = var_attrs
+            out.attrs = attrs
+            for name in out.data_vars:
+                if {"latitude", "longitude"}.issubset(out[name].dims):
+                    var_attrs = clear_grid_grib_attrs(out[name].attrs)
+                    var_attrs.update(ll_attrs)
+                    out[name].attrs = var_attrs
+        else:
+            out.attrs = {}
+            for name in out.data_vars:
+                out[name].attrs = {}
         return out
     out = _assign_regular_latlon_dims(out, latitudes=latitudes, longitudes=longitudes)
-    attrs = clear_grid_grib_attrs(out.attrs) if keep_attrs else {}
-    attrs.update(_regular_ll_attrs(latitudes=latitudes, longitudes=longitudes))
     if keep_attrs:
+        attrs = clear_grid_grib_attrs(out.attrs)
+        attrs.update(_regular_ll_attrs(latitudes=latitudes, longitudes=longitudes))
         attrs = append_history(
             attrs,
             _regular_ll_history(source_grid=source_grid, target_name=target_name, method=method),
         )
-    out.attrs = attrs
+        out.attrs = attrs
+    else:
+        out.attrs = {}
     return out
 
 
@@ -1413,6 +1519,7 @@ def _regrid_dask_xarray(
     nonlinear: str | None,
     keep_attrs: bool,
     skip_non_horizontal: bool,
+    num_threads: int | None = None,
     **method_kwargs,
 ):
     if chunks:
@@ -1464,7 +1571,9 @@ def _regrid_dask_xarray(
             missing_value=missing_value,
             **method_kwargs,
         )
-        return regridder.regrid_data_array(eff_obj, keep_attrs=keep_attrs)
+        return regridder.regrid_data_array(
+            eff_obj, keep_attrs=keep_attrs, num_threads=num_threads
+        )
 
     if is_dataset(obj):
         xr = import_xarray()
@@ -1524,24 +1633,32 @@ def _regrid_dask_xarray(
                 regridder_cache[cache_key] = regridder
             else:
                 regridder = cached_regridder
-            out[name] = regridder.regrid_data_array(da, keep_attrs=keep_attrs)
+            out[name] = regridder.regrid_data_array(
+                da, keep_attrs=keep_attrs, num_threads=num_threads
+            )
         if variables is None and skip_non_horizontal:
             ds_refs = _referenced_grid_mapping_names(obj)
             for name, da in obj.data_vars.items():
                 if name not in out.data_vars:
                     if is_grid_mapping_coord(name, da, referenced_names=ds_refs):
                         continue
-                    out[name] = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
-        out.attrs = append_history(
-            out.attrs,
-            format_regrid_history(
-                source_grid=source_grid or "inferred",
-                target_grid=target_grid,
-                method=method,
-                ntrunc=ntrunc,
-                chunk_size=chunk_size,
-                variables=selected,
-            ),
-        )
+                    nh = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
+                    if not keep_attrs:
+                        nh = nh.copy(deep=False)
+                        nh.attrs = {}
+                    out[name] = nh
+        if keep_attrs:
+            out.attrs = update_target_grid_attrs(out.attrs, target_grid)
+            out.attrs = append_history(
+                out.attrs,
+                format_regrid_history(
+                    source_grid=source_grid or "inferred",
+                    target_grid=target_grid,
+                    method=method,
+                    ntrunc=ntrunc,
+                    chunk_size=chunk_size,
+                    variables=selected,
+                ),
+            )
         return out
     raise TypeError("obj must be an xarray DataArray or Dataset")

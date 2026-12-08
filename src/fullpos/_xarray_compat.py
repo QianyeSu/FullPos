@@ -23,6 +23,32 @@ _CACHED_XR_PAIR: tuple[Any, Any] | None = None
 _SUPPRESS_AUTO_REGISTER: bool = False
 
 
+def is_dask_array(obj: Any) -> bool:
+    """Return ``True`` if ``obj`` is a Dask array without eagerly importing ``dask``."""
+    if type(obj).__module__ in _FAST_NON_XARRAY_MODULES:
+        return False
+    da_mod = sys.modules.get("dask.array")
+    if da_mod is not None and isinstance(obj, da_mod.Array):
+        return True
+    return (
+        hasattr(obj, "dask")
+        and hasattr(obj, "chunks")
+        and callable(getattr(obj, "map_blocks", None))
+    )
+
+
+def is_dask_xarray(obj: Any) -> bool:
+    """Return ``True`` if an xarray object holds Dask-backed data."""
+    if is_dataarray(obj):
+        return getattr(obj, "chunks", None) is not None or is_dask_array(obj.data)
+    if is_dataset(obj):
+        return any(
+            getattr(da, "chunks", None) is not None or is_dask_array(da.data)
+            for da in obj.data_vars.values()
+        )
+    return False
+
+
 def _loaded_xarray() -> Any:
     return sys.modules.get("xarray")
 

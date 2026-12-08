@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
@@ -1095,6 +1096,7 @@ def vertical_conservative_remap(
     variables=None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    num_threads: int | None = None,
 ):
     """Conservatively remap atmospheric vertical profiles by pressure thickness.
 
@@ -1165,8 +1167,28 @@ def vertical_conservative_remap(
     oob = _normalize_out_of_bounds(out_of_bounds)
     pos_def = bool(positive_definite)
 
-    if is_xarray(values):
-        return _remap_xarray(
+    with scoped_threads(num_threads):
+        if is_xarray(values):
+            return _remap_xarray(
+                values,
+                source_half_pressures=source_half_pressures,
+                target_half_pressures=target_half_pressures,
+                hybrid_coefficients=hybrid_coefficients,
+                surface_pressure=surface_pressure,
+                target_hybrid_coefficients=target_hybrid_coefficients,
+                target_surface_pressure=target_surface_pressure,
+                target_levels=target_levels,
+                canonical_method=canonical_method,
+                out_of_bounds=oob,
+                positive_definite=pos_def,
+                vertical_dim=vertical_dim,
+                target_dim=target_dim,
+                variables=variables,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+            )
+
+        return _remap_numpy(
             values,
             source_half_pressures=source_half_pressures,
             target_half_pressures=target_half_pressures,
@@ -1178,27 +1200,8 @@ def vertical_conservative_remap(
             canonical_method=canonical_method,
             out_of_bounds=oob,
             positive_definite=pos_def,
-            vertical_dim=vertical_dim,
-            target_dim=target_dim,
-            variables=variables,
-            chunks=chunks,
-            keep_attrs=keep_attrs,
+            axis=axis,
         )
-
-    return _remap_numpy(
-        values,
-        source_half_pressures=source_half_pressures,
-        target_half_pressures=target_half_pressures,
-        hybrid_coefficients=hybrid_coefficients,
-        surface_pressure=surface_pressure,
-        target_hybrid_coefficients=target_hybrid_coefficients,
-        target_surface_pressure=target_surface_pressure,
-        target_levels=target_levels,
-        canonical_method=canonical_method,
-        out_of_bounds=oob,
-        positive_definite=pos_def,
-        axis=axis,
-    )
 
 
 __all__ = [

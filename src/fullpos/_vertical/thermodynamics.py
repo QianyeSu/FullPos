@@ -1598,7 +1598,7 @@ def cap_saturation_humidity(
                 ] = unflat
         attrs = dict(specific_humidity.attrs) if keep_attrs else {}
         attrs["vertical_native_path"] = "FPSATURCAP"
-        if keep_attrs and tc is not None:
+        if keep_attrs:
             attrs = append_history(attrs, format_history_with_constants("fullpos cap_saturation_humidity", tc))
         return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name=specific_humidity.name, attrs=attrs)
 
@@ -1705,6 +1705,8 @@ def pressure_pp2dint(
             coords["isobaricInPa"] = lv
             attrs = dict(values.attrs) if keep_attrs else {}
             attrs["vertical_native_path"] = "PP2DINT"
+            if keep_attrs:
+                attrs = append_history(attrs, f"fullpos pressure_pp2dint log_pressure={bool(log_pressure)}")
             return xr.DataArray(out, dims=out_dims, coords=coords, name=values.name, attrs=attrs)
 
         # Per-column target_pressures
@@ -1746,6 +1748,8 @@ def pressure_pp2dint(
             coords[tgt_vert_dim] = tgt_da.coords[tgt_vert_dim]
         attrs = dict(values.attrs) if keep_attrs else {}
         attrs["vertical_native_path"] = "PP2DINT"
+        if keep_attrs:
+            attrs = append_history(attrs, f"fullpos pressure_pp2dint log_pressure={bool(log_pressure)}")
         return xr.DataArray(out, dims=out_dims, coords=coords, name=values.name, attrs=attrs)
 
     # NumPy path
@@ -1852,7 +1856,7 @@ def gpept(
                 ] = unflat
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs.update({"units": "K", "long_name": "equivalent potential temperature", "vertical_native_path": "GPEPT"})
-        if keep_attrs and tc is not None:
+        if keep_attrs:
             attrs = append_history(attrs, format_history_with_constants("fullpos gpept", tc))
         return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name="theta_e", attrs=attrs)
 
@@ -1977,7 +1981,7 @@ def gpiet(
                 ] = unflat
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs.update({"units": "K", "long_name": "isobaric equivalent temperature", "vertical_native_path": "GPIET"})
-        if keep_attrs and tc is not None:
+        if keep_attrs:
             attrs = append_history(attrs, format_history_with_constants("fullpos gpiet", tc))
         return xr.DataArray(out, dims=temperature.dims, coords=temperature.coords, name="t_ie", attrs=attrs)
 
@@ -2046,7 +2050,7 @@ def ctvtot(
         res = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs["vertical_native_path"] = "CTVTOT"
-        if keep_attrs and tc is not None:
+        if keep_attrs:
             attrs = append_history(attrs, format_history_with_constants("fullpos ctvtot", tc))
         name = "tv" if to_virtual else "t"
         return xr.DataArray(res, dims=temperature.dims, coords=temperature.coords, name=name, attrs=attrs)

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import xarray as xr
+
+from .._xarray_compat import import_xarray
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 def metric_block(reference: Any, candidate: Any) -> dict[str, float | int]:
@@ -44,6 +48,7 @@ def pressure_metric_summary(
     level_dim: str | None = None,
 ) -> dict[str, Any]:
     """Compare two pressure-level fields and return overall/per-level metrics."""
+    xr = import_xarray()
     ref, cand = xr.align(reference, candidate, join="exact")
     dim = level_dim or _find_pressure_level_dim(ref)
     summary: dict[str, Any] = {
