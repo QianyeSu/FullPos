@@ -368,6 +368,29 @@ def test_num_threads_and_dask_laziness_ocean_and_cgrid(monkeypatch: pytest.Monke
     assert is_dask_array(ur_lazy.data) and is_dask_array(vr_lazy.data)
     _ = ur_lazy.compute()
 
+    # Non-trailing Dask 2D -> 1D staggered regridding must remain lazy (no eager compute in _move_dask_h_from_end)
+    u_nt_np = np.ones((6, 2, 8), dtype=np.float64) * 1.5
+    v_nt_np = np.ones((6, 2, 8), dtype=np.float64) * -0.5
+    u_nt = dask_da.from_array(u_nt_np, chunks=(6, 1, 8))
+    v_nt = dask_da.from_array(v_nt_np, chunks=(6, 1, 8))
+    uo_1d, vo_1d = regrid_staggered_vector(
+        u_nt,
+        v_nt,
+        source_grid=cg,
+        target_grid="H2",
+        axis=(0, 2),
+        method="nearest",
+        num_threads=1,
+    )
+    assert is_dask_array(uo_1d) and is_dask_array(vo_1d)
+    assert uo_1d.shape == (48, 2)
+    assert vo_1d.shape == (48, 2)
+    u_ref_1d, v_ref_1d = regrid_staggered_vector(
+        u_nt_np, v_nt_np, source_grid=cg, target_grid="H2", axis=(0, 2), method="nearest"
+    )
+    np.testing.assert_allclose(uo_1d.compute(), u_ref_1d, equal_nan=True)
+    np.testing.assert_allclose(vo_1d.compute(), v_ref_1d, equal_nan=True)
+
 
 def test_num_threads_and_dask_laziness_filters_and_spectral(monkeypatch: pytest.MonkeyPatch) -> None:
     xr = pytest.importorskip("xarray")
@@ -525,6 +548,102 @@ def test_num_threads_vertical_entrypoints(monkeypatch: pytest.MonkeyPatch) -> No
         num_threads=1,
     )
     assert seen.count(1) >= 6
+
+
+def test_remap_model_levels_3d_dataset_single_scoped_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    xr = pytest.importorskip("xarray")
+    from fullpos._vertical import remap_927 as remap_mod
+
+    active: list[int | None] = []
+    events: list[tuple[str, int | None]] = []
+    observed_stages: dict[str, list[int | None]] = {}
+    orig_scoped = remap_mod.scoped_threads
+
+    @contextlib.contextmanager
+    def _spy_scoped(n: int | None):
+        events.append(("enter", n))
+        active.append(n)
+        try:
+            with orig_scoped(n):
+                yield
+        finally:
+            active.pop()
+            events.append(("exit", n))
+
+    def _record(stage: str) -> None:
+        observed_stages[stage] = list(active)
+
+    orig_from_ds = Regridder.from_dataset
+    orig_surf = remap_mod._surface_array_for_columns
+    orig_regrid = remap_mod._regrid_to_target
+    orig_sp = remap_mod._compute_target_sp
+    orig_get_native = remap_mod._get_vertical_native
+
+    class _NativeProxy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def apache_remap_927(self, *args: Any, **kwargs: Any) -> Any:
+            _record("apache_remap_927")
+            return self._inner.apache_remap_927(*args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    def _wrap_from_ds(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        _record("from_dataset")
+        return orig_from_ds(*args, **kwargs)
+
+    def _wrap_surf(*args: Any, **kwargs: Any) -> Any:
+        _record("surface_array")
+        return orig_surf(*args, **kwargs)
+
+    def _wrap_regrid(*args: Any, **kwargs: Any) -> Any:
+        _record("regrid_to_target")
+        return orig_regrid(*args, **kwargs)
+
+    def _wrap_sp(*args: Any, **kwargs: Any) -> Any:
+        _record("compute_target_sp")
+        return orig_sp(*args, **kwargs)
+
+    monkeypatch.setattr(remap_mod, "scoped_threads", _spy_scoped)
+    monkeypatch.setattr(Regridder, "from_dataset", classmethod(_wrap_from_ds))
+    monkeypatch.setattr(remap_mod, "_surface_array_for_columns", _wrap_surf)
+    monkeypatch.setattr(remap_mod, "_regrid_to_target", _wrap_regrid)
+    monkeypatch.setattr(remap_mod, "_compute_target_sp", _wrap_sp)
+    monkeypatch.setattr(remap_mod, "_get_vertical_native", lambda: _NativeProxy(orig_get_native()))
+
+    src = _gaussian_grid("F16")
+    nlev = 4
+    ak = np.array([0.0, 10000.0, 25000.0, 50000.0, 0.0])
+    bk = np.array([0.0, 0.0, 0.15, 0.5, 1.0])
+    lats = gaussian_latitudes(src.nlat)
+    lons = np.linspace(0.0, 360.0, src.work_nlon, endpoint=False)
+    ds = xr.Dataset(
+        {
+            "t": (("hybrid", "latitude", "longitude"), np.full((nlev, src.nlat, src.work_nlon), 280.0)),
+            "u": (("hybrid", "latitude", "longitude"), np.full((nlev, src.nlat, src.work_nlon), 2.0)),
+            "v": (("hybrid", "latitude", "longitude"), np.full((nlev, src.nlat, src.work_nlon), -1.0)),
+            "q": (("hybrid", "latitude", "longitude"), np.full((nlev, src.nlat, src.work_nlon), 0.01)),
+            "sp": (("latitude", "longitude"), np.full((src.nlat, src.work_nlon), 101325.0)),
+        },
+        coords={"hybrid": np.arange(1, nlev + 1), "latitude": lats, "longitude": lons},
+    )
+    tgt = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
+    out = remap_model_levels_3d(
+        ds,
+        target_grid=tgt,
+        method="linear",
+        hybrid_coefficients=(ak, bk),
+        target_pressure_levels=np.array([50000.0, 85000.0]),
+        num_threads=2,
+    )
+    assert "t" in out.data_vars
+    assert events == [("enter", 2), ("exit", 2)]
+    for stage in ("from_dataset", "surface_array", "regrid_to_target", "compute_target_sp", "apache_remap_927"):
+        assert observed_stages.get(stage) == [2], f"{stage} ran outside scoped_threads(2): {observed_stages}"
 
 
 # ---------------------------------------------------------------------------

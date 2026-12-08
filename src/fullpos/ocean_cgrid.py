@@ -871,7 +871,25 @@ def _move_dask_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tupl
 
         if len(tgt_shape) == n_h:
             return dask_da.moveaxis(arr, (-2, -1), moved_back)
-        return _move_horizontal_from_end(arr.compute(), tgt_shape, moved_back, n_h)
+        target_ndim = len(tgt_shape)
+        leading_count = arr.ndim - target_ndim
+        input_ndim = leading_count + n_h
+        source_axes = tuple(ax if ax >= 0 else ax + input_ndim for ax in moved_back)
+        leading_source_axes = [ax for ax in range(input_ndim) if ax not in source_axes]
+        leading_map = dict(zip(leading_source_axes, range(leading_count)))
+        target_axes = list(range(leading_count, arr.ndim))
+        insert_at = min(source_axes)
+        output_order: list[int] = []
+        inserted = False
+        for ax in range(input_ndim):
+            if ax == insert_at:
+                output_order.extend(target_axes)
+                inserted = True
+            if ax not in source_axes:
+                output_order.append(leading_map[ax])
+        if not inserted:
+            output_order.extend(target_axes)
+        return dask_da.transpose(arr, output_order)
     return _move_horizontal_from_end(arr, tgt_shape, moved_back, n_h)
 
 
