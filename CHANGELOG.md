@@ -22,7 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Cross-chunk zero-copy streaming & MSF polish (#66, #69, #74)**: reduced vertical streaming overhead via borrowed homogeneous `Cow` slices, tiled MSF scratch reuse, `consume=True` zero-copy `finalize`, and zero eager Dask `.compute()` triggers (`#80`/`#84`).
 
 ### Fixed & Changed
-- **API exports, lazy `xarray` imports, and CI/platform stability (#72, #73, #75, #80, #84, #88)**: fixed top-level `_OBJECT_EXPORTS`, `spectral_regrid(nonlinear=...)`, `Diagnose`/legacy constant validation parity, lazy `_xarray_compat` boundaries on pure-NumPy vertical paths, ARM64/Windows CI compatibility (including `90`-minute Windows wheel build timeout), domain-based streaming module naming, and comprehensive documentation (public Python docstrings & Rustdoc enrichment, `AGENTS.md` §7 cross-layer code topology map, `tools/code_topology.py`, `llms.txt`, and `docs/implementation_status.rst`).
+- **API exports, lazy `xarray` imports, and CI/platform stability (#72, #73, #75, #80, #84, #88)**: fixed top-level `_OBJECT_EXPORTS`, `spectral_regrid(nonlinear=...)`, `Diagnose`/legacy constant validation parity, lazy `_xarray_compat` boundaries on pure-NumPy vertical paths, ARM64/Windows CI compatibility (including `90`-minute wheel build timeouts across all platforms), domain-based streaming module naming, and comprehensive documentation (public Python docstrings & Rustdoc enrichment, `AGENTS.md` §7 cross-layer code topology map, `tools/code_topology.py`, `llms.txt`, and `docs/implementation_status.rst`).
 
 ## [0.3.0] - 2026-12-07
 
