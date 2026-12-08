@@ -457,7 +457,7 @@ accumulators with a unified lifecycle:
 -> ``reset()`` (plus ``merge(other)`` on ``StreamingColumnIntegralAccumulator``
 and ``StreamingBudgetAccumulator``):
 
-* **Phase 1 & Circulation / Budget**:
+* **Column Integrals, Budgets & Circulation**:
   :class:`~fullpos.StreamingColumnIntegralAccumulator` (``"generic"``,
   ``"tcwv"``, ``"ivt"``, ``"column_energy"``),
   :class:`~fullpos.StreamingBudgetAccumulator` (17 column moisture/energy moments
@@ -465,12 +465,12 @@ and ``StreamingBudgetAccumulator``):
   :class:`~fullpos.StreamingColumnCumsumAccumulator`,
   :class:`~fullpos.StreamingMassStreamfunctionAccumulator`, and
   :class:`~fullpos.StreamingVerticalVelocityAccumulator`.
-* **Phase 2 Vertical Remapping & Interpolation**:
+* **Vertical Remapping, Interpolation & Ocean Profiles**:
   :class:`~fullpos.StreamingConservativeRemapAccumulator` (``"pwc"`` / ``"ppm"``),
   :class:`~fullpos.StreamingVerticalInterpAccumulator` (``"ppq"``, ``"ppt"``,
   ``"ppuv"``, ``"ppgeop"``), and
   :class:`~fullpos.StreamingOceanVerticalAccumulator`.
-* **Phase 3 Bottom-Up Early-Exit Weather & PBL**:
+* **Bottom-Up Early-Exit Weather & PBL Diagnostics**:
   :class:`~fullpos.StreamingFreezingLevelAccumulator`,
   :class:`~fullpos.StreamingCloudBaseAccumulator`,
   :class:`~fullpos.StreamingSrhAccumulator`,

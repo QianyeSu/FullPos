@@ -134,7 +134,7 @@ Every cross-chunk vertical accumulator runs in cache-resident Rust tiles, preser
 
 1. **`estimate_memory_bytes(chunk_levels)`**: Pre-flight sizing before allocating chunk buffers. Returns a `StreamingMemoryEstimate` (or `dict[str, int]` on `StreamingColumnCumsumAccumulator`, `StreamingMassStreamfunctionAccumulator`, and `StreamingVerticalVelocityAccumulator`) with `state_bytes`, `per_level_input_bytes`, `per_chunk_input_bytes`, `tile_scratch_bytes`, `peak_bytes`, `ncol`, `nlev`, and `chunk_levels`.
 2. **`update(...)`** *(or `update_scalar` / `update_ivt` / `update_energy` on `StreamingColumnIntegralAccumulator`)*: Ingests a contiguous vertical chunk `[k_start, k_stop)` without loading the remaining levels.
-   - *Early-exit accumulators (Phase 3)* return a `bool` (`all_done`): when `True`, every column has converged and callers can `break` out of the vertical chunk loop immediately without reading upper-level chunks.
+   - *Bottom-up early-exit accumulators* return a `bool` (`all_done`): when `True`, every column has converged and callers can `break` out of the vertical chunk loop immediately without reading upper-level chunks.
 3. **`finalize(...)`**: Produces the final result array(s) or dictionary.
    - `StreamingBudgetAccumulator` also provides `finalize_budget(du, dv)` (matching standalone `finalize_budget(moments, du, dv)`) for closed-form barotropic flux reconstruction.
    - `StreamingMassStreamfunctionAccumulator.finalize(barotropic_wind=...)` accepts optional 2D `(du/dv)` barotropic adjustment.
@@ -150,16 +150,16 @@ Every cross-chunk vertical accumulator runs in cache-resident Rust tiles, preser
 | `StreamingColumnCumsumAccumulator` | `StreamingColumnCumsumAccumulator(shape, ...)` | `"top_down"` or `"bottom_up"`; emits cumulative slice per `update()`, total on `finalize()` | No | No |
 | `StreamingMassStreamfunctionAccumulator` | `StreamingMassStreamfunctionAccumulator(shape, grid=..., target_pressures=..., ...)` | `"top_down"` or `"bottom_up"` across all 7 grid families; `finalize(barotropic_wind=...)` | No | No |
 | `StreamingVerticalVelocityAccumulator` | `StreamingVerticalVelocityAccumulator(shape, grid=..., ...)` | `"top_down"`; accepts `div_chunk` or `(u_chunk, v_chunk)`; emits `omega` / `w` / `sigma_dot` per chunk, `dp_s/dt` on `finalize()` | No | No |
-| `StreamingConservativeRemapAccumulator` | `.hybrid_to_pressures(...)`, `.pressures(...)` | Phase 2 conservative `"pwc"` / `"ppm"` remapping across chunks | No | No |
-| `StreamingVerticalInterpAccumulator` | `.hybrid(mode, ...)` (`"ppq"`, `"ppt"`, `"ppuv"`, `"ppgeop"`) | Phase 2 OpenIFS pointwise vertical interpolation across chunks | No | No |
-| `StreamingOceanVerticalAccumulator` | `.create(mode, ncol, nlev, dst_coords, ...)` | Phase 2 ocean depth/sigma/isopycnal interpolation & conservative depth remapping | No | No |
-| `StreamingFreezingLevelAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up 0 deg C (or `target_temp`) crossing | No | Yes (`bool`) |
-| `StreamingCloudBaseAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up cloud base & ceiling | No | Yes (`bool`) |
-| `StreamingSrhAccumulator` | `.hybrid(ak, bk, ps, storm_u, storm_v, ...)` | Phase 3 bottom-up storm-relative helicity up to `top_height_m` | No | Yes (`bool`) |
-| `StreamingWindGustAccumulator` | `.hybrid(ak, bk, ps, u10, v10, ...)` | Phase 3 bottom-up wind gust (early exit above 850 hPa) | No | Yes (`bool`) |
-| `StreamingPrecipitationTypeAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up WMO precipitation type up to `top_pressure_pa` | No | Yes (`bool`) |
-| `StreamingCapeCinAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up CAPE/CIN up to `top_pressure_pa` | No | Yes (`bool`) |
-| `StreamingTropopauseAccumulator` | `.hybrid(ak, bk, ps, ...)` | Phase 3 bottom-up WMO tropopause (early exit above `p_min_pa`) | No | Yes (`bool`) |
+| `StreamingConservativeRemapAccumulator` | `.hybrid_to_pressures(...)`, `.pressures(...)` | Conservative `"pwc"` / `"ppm"` remapping across chunks | No | No |
+| `StreamingVerticalInterpAccumulator` | `.hybrid(mode, ...)` (`"ppq"`, `"ppt"`, `"ppuv"`, `"ppgeop"`) | OpenIFS pointwise vertical interpolation across chunks | No | No |
+| `StreamingOceanVerticalAccumulator` | `.create(mode, ncol, nlev, dst_coords, ...)` | Ocean depth/sigma/isopycnal interpolation & conservative depth remapping | No | No |
+| `StreamingFreezingLevelAccumulator` | `.hybrid(ak, bk, ps, ...)` | Bottom-up 0 deg C (or `target_temp`) crossing | No | Yes (`bool`) |
+| `StreamingCloudBaseAccumulator` | `.hybrid(ak, bk, ps, ...)` | Bottom-up cloud base & ceiling | No | Yes (`bool`) |
+| `StreamingSrhAccumulator` | `.hybrid(ak, bk, ps, storm_u, storm_v, ...)` | Bottom-up storm-relative helicity up to `top_height_m` | No | Yes (`bool`) |
+| `StreamingWindGustAccumulator` | `.hybrid(ak, bk, ps, u10, v10, ...)` | Bottom-up wind gust (early exit above 850 hPa) | No | Yes (`bool`) |
+| `StreamingPrecipitationTypeAccumulator` | `.hybrid(ak, bk, ps, ...)` | Bottom-up WMO precipitation type up to `top_pressure_pa` | No | Yes (`bool`) |
+| `StreamingCapeCinAccumulator` | `.hybrid(ak, bk, ps, ...)` | Bottom-up CAPE/CIN up to `top_pressure_pa` | No | Yes (`bool`) |
+| `StreamingTropopauseAccumulator` | `.hybrid(ak, bk, ps, ...)` | Bottom-up WMO tropopause (early exit above `p_min_pa`) | No | Yes (`bool`) |
 
 **Low-level state & estimate primitives** (also exported at top level & `fullpos.vertical`):
 - `HydrostaticStreamState` (`new_hybrid`, `new_pressure`) — bottom-up cross-chunk hydrostatic pressure & geopotential state.

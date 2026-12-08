@@ -318,11 +318,11 @@ v0.4 Vertical, Circulation & Planner Upgrades (``#65–#69``)
   ``.fp.plan_worker_pool()`` alongside ``plan_stream_regrid`` / ``stream_regrid``
   co-sizing.
 * **Stateful cross-chunk vertical streaming accumulators (``#66``)**:
-  added Phase 1 (:class:`~fullpos.StreamingColumnIntegralAccumulator`,
+  added column/budget accumulators (:class:`~fullpos.StreamingColumnIntegralAccumulator`,
   :class:`~fullpos.StreamingBudgetAccumulator`, :func:`~fullpos.finalize_budget`),
-  Phase 2 (:class:`~fullpos.StreamingConservativeRemapAccumulator`,
+  vertical remapping/interpolation/ocean accumulators (:class:`~fullpos.StreamingConservativeRemapAccumulator`,
   :class:`~fullpos.StreamingVerticalInterpAccumulator`,
-  :class:`~fullpos.StreamingOceanVerticalAccumulator`), and Phase 3 early-exit
+  :class:`~fullpos.StreamingOceanVerticalAccumulator`), and bottom-up early-exit
   weather/PBL accumulators (:class:`~fullpos.StreamingFreezingLevelAccumulator`,
   :class:`~fullpos.StreamingCloudBaseAccumulator`,
   :class:`~fullpos.StreamingSrhAccumulator`,
