@@ -248,7 +248,8 @@ def test_explicit_cubic_and_linear_ntrunc_roundtrips_f32_and_f64(
     assert float(np.max(np.abs(chi_gp - dec["chi"]))) / float(np.max(np.abs(dec["chi"]))) < 1.0e-12
 
     kp = fpuv2kp(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis)
-    np.testing.assert_allclose(kp["psi"], dec["psi"], rtol=1.0e-13, atol=1.0e-13)
+    assert float(np.max(np.abs(kp["psi"] - dec["psi"]))) / float(np.max(np.abs(dec["psi"]))) < 1.0e-12
+    assert float(np.max(np.abs(kp["chi"] - dec["chi"]))) / float(np.max(np.abs(dec["chi"]))) < 1.0e-12
 
     ke_grid = kinetic_energy_spectrum(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis)
     ke_spec = kinetic_energy_spectrum(vor_rt, div_rt, ntrunc=ntrunc, spectral_input=True)

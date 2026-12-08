@@ -197,7 +197,10 @@ impl ThermodynamicConstants {
     }
 
     #[classmethod]
-    fn from_mapping(cls: &Bound<'_, pyo3::types::PyType>, mapping: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn from_mapping(
+        cls: &Bound<'_, pyo3::types::PyType>,
+        mapping: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
         let inner = parse_mapping_to_rust(cls.py(), mapping)?;
         Ok(Self { inner })
     }
@@ -399,7 +402,11 @@ impl ThermodynamicConstants {
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let py = other.py();
         if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-            Ok((self.inner == rhs.inner).into_pyobject(py)?.to_owned().into_any().unbind())
+            Ok((self.inner == rhs.inner)
+                .into_pyobject(py)?
+                .to_owned()
+                .into_any()
+                .unbind())
         } else {
             Ok(py.NotImplemented())
         }

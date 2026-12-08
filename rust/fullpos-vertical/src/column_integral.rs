@@ -2224,7 +2224,9 @@ pub fn diagnose_tcwv_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
     skipna: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    diagnose_tcwv_strided_with_constants(q, ncol, nlev, 1, coord, p_top, p_bottom, skipna, constants)
+    diagnose_tcwv_strided_with_constants(
+        q, ncol, nlev, 1, coord, p_top, p_bottom, skipna, constants,
+    )
 }
 
 /// Fused single-pass Integrated Vapor Transport `(ivt_u, ivt_v, ivt)` [`kg m-1 s-1`]
@@ -3415,7 +3417,8 @@ fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: Th
                                 let mut s_ke = 0.0_f64;
                                 for k in 0..nlev {
                                     let w = da[k] + db[k] * ps_j;
-                                    let dse_k = thermo.cp_dry() * t_col[k].to_f64() + phi_col[k].to_f64();
+                                    let dse_k =
+                                        thermo.cp_dry() * t_col[k].to_f64() + phi_col[k].to_f64();
                                     s_dse += dse_k * w;
                                     if let Some(qc) = q_col {
                                         s_q += qc[k].to_f64() * w;
@@ -3451,7 +3454,8 @@ fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: Th
                                 } else {
                                     cdse[lj] = T::from_f64(s_dse / thermo.g());
                                     if let Some(ref mut ms) = cmse {
-                                        ms[lj] = T::from_f64((s_dse + thermo.lv() * s_q) / thermo.g());
+                                        ms[lj] =
+                                            T::from_f64((s_dse + thermo.lv() * s_q) / thermo.g());
                                     }
                                     if let Some(ref mut kes) = cke {
                                         kes[lj] = T::from_f64(s_ke / thermo.g());
@@ -3778,8 +3782,9 @@ fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: Th
                                     if finite_ok {
                                         cdse[lj + m] = T::from_f64(s_dse[m] / thermo.g());
                                         if let Some(ref mut ms) = cmse {
-                                            ms[lj + m] =
-                                                T::from_f64((s_dse[m] + thermo.lv() * s_q[m]) / thermo.g());
+                                            ms[lj + m] = T::from_f64(
+                                                (s_dse[m] + thermo.lv() * s_q[m]) / thermo.g(),
+                                            );
                                         }
                                         if let Some(ref mut kes) = cke {
                                             kes[lj + m] = T::from_f64(s_ke[m] / thermo.g());
@@ -4401,7 +4406,8 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat, C: ThermoConstSource>(
                     let pr = &phi[off..off + tile_cols];
                     for lj in 0..tile_cols {
                         let w = da_k + db_k * ps_row[lj];
-                        scratch.acc0[lj] += (thermo.cp_dry() * tr[lj].to_f64() + pr[lj].to_f64()) * w;
+                        scratch.acc0[lj] +=
+                            (thermo.cp_dry() * tr[lj].to_f64() + pr[lj].to_f64()) * w;
                     }
                     if let Some(qs) = q {
                         let qr = &qs[off..off + tile_cols];
@@ -4467,8 +4473,9 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat, C: ThermoConstSource>(
                     } else {
                         sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
                         if let Some(ref mut m_seg) = sm {
-                            m_seg[lj] =
-                                T::from_f64((scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g());
+                            m_seg[lj] = T::from_f64(
+                                (scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g(),
+                            );
                         }
                         if let Some(ref mut k_seg) = sk {
                             k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
@@ -4810,7 +4817,8 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource
                                 if let Some(qs) = q {
                                     let qv = qs[idx].to_f64();
                                     if qv.is_finite() {
-                                        smse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qv) * w;
+                                        smse +=
+                                            (thermo.cp_dry() * tk + phi_k + thermo.lv() * qv) * w;
                                         am = true;
                                     }
                                 }
@@ -4834,17 +4842,31 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource
                             step_skip(k);
                         }
                     }
-                    sd[lj] = T::from_f64(if any_w && !ad { f64::NAN } else { sdse / thermo.g() });
+                    sd[lj] = T::from_f64(if any_w && !ad {
+                        f64::NAN
+                    } else {
+                        sdse / thermo.g()
+                    });
                     if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64(if any_w && !am { f64::NAN } else { smse / thermo.g() });
+                        m_seg[lj] = T::from_f64(if any_w && !am {
+                            f64::NAN
+                        } else {
+                            smse / thermo.g()
+                        });
                     }
                     if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = T::from_f64(if any_w && !ak_f { f64::NAN } else { ske / thermo.g() });
+                        k_seg[lj] = T::from_f64(if any_w && !ak_f {
+                            f64::NAN
+                        } else {
+                            ske / thermo.g()
+                        });
                     }
                 } else {
                     sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
                     if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64((scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g());
+                        m_seg[lj] = T::from_f64(
+                            (scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g(),
+                        );
                     }
                     if let Some(ref mut k_seg) = sk {
                         k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
@@ -5201,7 +5223,8 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
                     let tr = &t[off..off + tile_cols];
                     let pr = &phi_slice[off..off + tile_cols];
                     for lj in 0..tile_cols {
-                        scratch.acc0[lj] += (thermo.cp_dry() * tr[lj].to_f64() + pr[lj].to_f64()) * wk;
+                        scratch.acc0[lj] +=
+                            (thermo.cp_dry() * tr[lj].to_f64() + pr[lj].to_f64()) * wk;
                     }
                     if let Some(qs) = q {
                         let qr = &qs[off..off + tile_cols];
@@ -5226,8 +5249,9 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
                     if ok {
                         sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
                         if let Some(ref mut m_seg) = sm {
-                            m_seg[lj] =
-                                T::from_f64((scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g());
+                            m_seg[lj] = T::from_f64(
+                                (scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g(),
+                            );
                         }
                         if let Some(ref mut k_seg) = sk {
                             k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
@@ -5411,7 +5435,8 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
                         if ok {
                             cdse[lj + m] = T::from_f64(s_dse[m] / thermo.g());
                             if let Some(ref mut ms) = cmse {
-                                ms[lj + m] = T::from_f64((s_dse[m] + thermo.lv() * s_q[m]) / thermo.g());
+                                ms[lj + m] =
+                                    T::from_f64((s_dse[m] + thermo.lv() * s_q[m]) / thermo.g());
                             }
                             if let Some(ref mut kes) = cke {
                                 kes[lj + m] = T::from_f64(s_ke[m] / thermo.g());
@@ -5576,7 +5601,9 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
                 if ok {
                     sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
                     if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64((scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g());
+                        m_seg[lj] = T::from_f64(
+                            (scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g(),
+                        );
                     }
                     if let Some(ref mut k_seg) = sk {
                         k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
@@ -6061,8 +6088,8 @@ pub fn diagnose_column_energy_with_constants<T: ZeroAllocFloat, P: FullposFloat>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fullpos_core::constants::{RG, RLVTT};
     use crate::hydrostatic::{gpgeo, gphpre, gprcp};
+    use fullpos_core::constants::{RG, RLVTT};
 
     #[test]
     fn test_constant_field_discrete_mass_conservation() {

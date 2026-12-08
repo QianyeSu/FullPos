@@ -145,10 +145,7 @@ impl StreamingBudgetAccumulator {
         Self::from_hydrostatic(hydrostatic, config)
     }
 
-    fn from_hydrostatic(
-        hydrostatic: HydrostaticStreamState,
-        config: BudgetConfig,
-    ) -> Result<Self> {
+    fn from_hydrostatic(hydrostatic: HydrostaticStreamState, config: BudgetConfig) -> Result<Self> {
         if config.input_itemsize != 4 && config.input_itemsize != 8 {
             return Err(FullposError::InvalidArgument(format!(
                 "input_itemsize must be 4 or 8 bytes, got {}",
@@ -246,7 +243,8 @@ impl StreamingBudgetAccumulator {
     ) -> Result<()> {
         if !self.hydrostatic.is_hybrid() {
             return Err(FullposError::InvalidArgument(
-                "update_hybrid_chunk called on pressure-mode StreamingBudgetAccumulator".to_string(),
+                "update_hybrid_chunk called on pressure-mode StreamingBudgetAccumulator"
+                    .to_string(),
             ));
         }
         if phi_chunk.is_none() {
@@ -295,15 +293,7 @@ impl StreamingBudgetAccumulator {
         } else {
             let custom = constants.into_custom()?;
             self.update_hybrid_chunk_impl(
-                k_start,
-                k_stop,
-                u_chunk,
-                v_chunk,
-                q_chunk,
-                t_chunk,
-                phi_chunk,
-                n_outer,
-                n_inner,
+                k_start, k_stop, u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk, n_outer, n_inner,
                 custom,
             );
         }
@@ -594,16 +584,7 @@ impl StreamingBudgetAccumulator {
                             return true;
                         }
                         accumulate_layer_moments(
-                            &mut tile,
-                            lj,
-                            u0,
-                            v0,
-                            q0,
-                            t0,
-                            phi_k,
-                            dp,
-                            t_ref_h,
-                            thermo,
+                            &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
                         );
                         true
                     };
@@ -713,16 +694,7 @@ impl StreamingBudgetAccumulator {
                             continue;
                         }
                         accumulate_layer_moments(
-                            &mut tile,
-                            lj,
-                            u0,
-                            v0,
-                            q0,
-                            t0,
-                            phi_k,
-                            dp,
-                            t_ref_h,
-                            thermo,
+                            &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
                         );
                     }
                 } else {
@@ -776,16 +748,7 @@ impl StreamingBudgetAccumulator {
                             continue;
                         }
                         accumulate_layer_moments(
-                            &mut tile,
-                            lj,
-                            u0,
-                            v0,
-                            q0,
-                            t0,
-                            phi_k,
-                            dp,
-                            t_ref_h,
-                            thermo,
+                            &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
                         );
                     }
                 }
@@ -898,7 +861,11 @@ impl StreamingBudgetAccumulator {
                         let phi_k = match phi_col {
                             Some(pc) => pc[lk].to_f64(),
                             None => {
-                                if !pt.is_finite() || !pb.is_finite() || !t0.is_finite() || !q0.is_finite() {
+                                if !pt.is_finite()
+                                    || !pb.is_finite()
+                                    || !t0.is_finite()
+                                    || !q0.is_finite()
+                                {
                                     f64::NAN
                                 } else {
                                     let k_glob = k_start + lk;
@@ -935,16 +902,7 @@ impl StreamingBudgetAccumulator {
                             return true;
                         }
                         accumulate_layer_moments(
-                            &mut tile,
-                            lj,
-                            u0,
-                            v0,
-                            q0,
-                            t0,
-                            phi_k,
-                            dp,
-                            t_ref_h,
-                            thermo,
+                            &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
                         );
                         true
                     };
@@ -1042,7 +1000,11 @@ impl StreamingBudgetAccumulator {
                     let phi_k = match phi_row {
                         Some(pr) => pr[lj].to_f64(),
                         None => {
-                            if !pt.is_finite() || !pb.is_finite() || !t0.is_finite() || !q0.is_finite() {
+                            if !pt.is_finite()
+                                || !pb.is_finite()
+                                || !t0.is_finite()
+                                || !q0.is_finite()
+                            {
                                 f64::NAN
                             } else {
                                 let (lnpr, alph) = eval_gphpre_layer_fast(
@@ -1072,16 +1034,7 @@ impl StreamingBudgetAccumulator {
                         continue;
                     }
                     accumulate_layer_moments(
-                        &mut tile,
-                        lj,
-                        u0,
-                        v0,
-                        q0,
-                        t0,
-                        phi_k,
-                        dp,
-                        t_ref_h,
-                        thermo,
+                        &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
                     );
                 }
             };

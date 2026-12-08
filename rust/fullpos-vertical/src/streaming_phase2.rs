@@ -9,7 +9,9 @@
 use fullpos_core::constants::{RDTDZ1, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
 
-use crate::conservative_remap::{ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy};
+use crate::conservative_remap::{
+    ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy,
+};
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::ocean::{
     ocean_potential_density_point, IsopycnalInversionMode, OceanDepthMethod, OceanEos,
@@ -222,7 +224,11 @@ impl StreamingConservativeRemapAccumulator {
                 "nlev and nout must be positive".to_string(),
             ));
         }
-        let expected_tgt = if tgt_is_1d { nout + 1 } else { ncol * (nout + 1) };
+        let expected_tgt = if tgt_is_1d {
+            nout + 1
+        } else {
+            ncol * (nout + 1)
+        };
         if tgt_p_half.len() != expected_tgt {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("tgt_p_half len {expected_tgt}"),
@@ -757,7 +763,13 @@ fn cw_slope_at(dp: &[f64], q: &[f64], k: usize) -> f64 {
 }
 
 #[inline]
-fn cw_edge_right(dp: &[f64], q: &[f64], k: usize, is_first_total: bool, is_last_total: bool) -> f64 {
+fn cw_edge_right(
+    dp: &[f64],
+    q: &[f64],
+    k: usize,
+    is_first_total: bool,
+    is_last_total: bool,
+) -> f64 {
     let n = dp.len();
     if is_last_total || k + 1 >= n {
         return q[k];
@@ -978,7 +990,11 @@ impl StreamingVerticalInterpAccumulator {
             seam,
             constants,
             out0: vec![f64::NAN; out_len],
-            out1: if need_out1 { vec![f64::NAN; out_len] } else { Vec::new() },
+            out1: if need_out1 {
+                vec![f64::NAN; out_len]
+            } else {
+                Vec::new()
+            },
             assigned: vec![0; out_len],
             input_itemsize,
         })
@@ -1030,10 +1046,20 @@ impl StreamingVerticalInterpAccumulator {
             }
         }
         if self.constants.is_default() {
-            self.update_chunk_impl(k_start, k_stop, f0_chunk, f1_chunk, n_outer, n_inner, DefaultThermo)
+            self.update_chunk_impl(
+                k_start,
+                k_stop,
+                f0_chunk,
+                f1_chunk,
+                n_outer,
+                n_inner,
+                DefaultThermo,
+            )
         } else {
             let custom = self.constants.into_custom()?;
-            self.update_chunk_impl(k_start, k_stop, f0_chunk, f1_chunk, n_outer, n_inner, custom)
+            self.update_chunk_impl(
+                k_start, k_stop, f0_chunk, f1_chunk, n_outer, n_inner, custom,
+            )
         }
     }
 
@@ -1283,7 +1309,8 @@ impl StreamingVerticalInterpAccumulator {
                                         let zgam = (lnp_lo + lnp_hi - 2.0 * lnh) / denom;
                                         let t_val = st_t
                                             + dev_hi
-                                            + (dev_lo - dev_hi) * (zxx + 3.0 * zgam * zxx * (zxx - 1.0));
+                                            + (dev_lo - dev_hi)
+                                                * (zxx + 3.0 * zgam * zxx * (zxx - 1.0));
                                         (t_val, 0.0)
                                     }
                                     VerticalStreamInterpMode::Ppgeop { .. } => {
@@ -1579,7 +1606,14 @@ impl StreamingOceanVerticalAccumulator {
                 ..
             }
         );
-        let mut seam = ChunkSeamState::new(ncol, nlev, overlap, n_fields, StreamDirection::TopDown, track_done)?;
+        let mut seam = ChunkSeamState::new(
+            ncol,
+            nlev,
+            overlap,
+            n_fields,
+            StreamDirection::TopDown,
+            track_done,
+        )?;
         seam.fill_nan();
         let out_elems = ncol * nout;
         Ok(Self {
@@ -1786,7 +1820,10 @@ impl StreamingOceanVerticalAccumulator {
                                 (coord_chunk[off].to_f64(), coord_chunk[off + 1].to_f64())
                             } else {
                                 let off = (o * (chunk_levels + 1) + lk) * n_inner + ci;
-                                (coord_chunk[off].to_f64(), coord_chunk[off + n_inner].to_f64())
+                                (
+                                    coord_chunk[off].to_f64(),
+                                    coord_chunk[off + n_inner].to_f64(),
+                                )
                             };
                             if !val.is_finite() || !e0.is_finite() || !e1.is_finite() {
                                 continue;
@@ -1866,10 +1903,7 @@ impl StreamingOceanVerticalAccumulator {
                                                 continue;
                                             }
                                         }
-                                        if zq >= z_lo
-                                            && zq <= z_hi
-                                            && assigned[out_base + m] == 0
-                                        {
+                                        if zq >= z_lo && zq <= z_hi && assigned[out_base + m] == 0 {
                                             let w = (zq - pz) / (zk - pz);
                                             out[out_base + m] = (1.0 - w) * pv + w * val;
                                             assigned[out_base + m] = 1;
@@ -1892,13 +1926,16 @@ impl StreamingOceanVerticalAccumulator {
                                 plen += 1;
                                 pchip_len[j] = plen as u8;
 
-                                if plen == 3 && assigned[out_base..out_base + nout].iter().all(|&a| a == 0)
-                                    || (plen == 3 && pchip_z[pbase] == pchip_z[pbase])
+                                if plen == 3
+                                    && (assigned[out_base..out_base + nout].iter().all(|&a| a == 0)
+                                        || pchip_z[pbase].is_finite())
                                 {
                                     // When 3rd point arrives (first segment [0, 1] ready with d0 and d1)
                                     let x = &pchip_z[pbase..pbase + 3];
                                     let y = &pchip_v[pbase..pbase + 3];
-                                    if !pchip_d_prev[j].is_finite() || pchip_d_prev[j] == 0.0 && k_start + lk <= 2 {
+                                    if !pchip_d_prev[j].is_finite()
+                                        || pchip_d_prev[j] == 0.0 && k_start + lk <= 2
+                                    {
                                         let h0 = x[1] - x[0];
                                         let h1 = x[2] - x[1];
                                         let m0 = (y[1] - y[0]) / h0;
@@ -1987,14 +2024,14 @@ impl StreamingOceanVerticalAccumulator {
                                 continue;
                             }
                             let sig_raw = ocean_potential_density_point(tk, sk, p_ref, eos, true);
-                            let sig_k = if inversion_mode == IsopycnalInversionMode::MonotoneEnvelope
-                            {
-                                let env = fmax_fast(sigma_env[j], sig_raw);
-                                sigma_env[j] = env;
-                                env
-                            } else {
-                                sig_raw
-                            };
+                            let sig_k =
+                                if inversion_mode == IsopycnalInversionMode::MonotoneEnvelope {
+                                    let env = fmax_fast(sigma_env[j], sig_raw);
+                                    sigma_env[j] = env;
+                                    env
+                                } else {
+                                    sig_raw
+                                };
                             if has_wet[j] == 0 {
                                 first_val[j] = val;
                                 has_wet[j] = 1;
@@ -2004,7 +2041,11 @@ impl StreamingOceanVerticalAccumulator {
                             let ps = prev_s[j];
                             let pv = prev_v[j];
                             if ps.is_finite() && pv.is_finite() {
-                                let (s_lo, s_hi) = if ps <= sig_k { (ps, sig_k) } else { (sig_k, ps) };
+                                let (s_lo, s_hi) = if ps <= sig_k {
+                                    (ps, sig_k)
+                                } else {
+                                    (sig_k, ps)
+                                };
                                 for m in 0..nout {
                                     let sq = dst_coords[dst_off + m];
                                     if sq >= s_lo && sq <= s_hi {
@@ -2178,7 +2219,8 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
                         let first_z = self.seam.coord_seam_slice(0)?[j];
                         for m in 0..nout {
                             if assigned[base + m] == 0 {
-                                let target = self.dst_coords[if self.dst_is_1d { m } else { base + m }];
+                                let target =
+                                    self.dst_coords[if self.dst_is_1d { m } else { base + m }];
                                 out[base + m] = if self.positive_down && target <= first_z {
                                     self.first_val[j]
                                 } else {

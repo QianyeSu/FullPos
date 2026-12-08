@@ -331,7 +331,13 @@ pub(crate) struct HybridGeom {
 }
 
 impl HybridGeom {
-    pub(crate) fn new(ak: &[f64], bk: &[f64], nlev: usize, ps: &[f64], ncol: usize) -> Result<Self> {
+    pub(crate) fn new(
+        ak: &[f64],
+        bk: &[f64],
+        nlev: usize,
+        ps: &[f64],
+        ncol: usize,
+    ) -> Result<Self> {
         if ak.len() != nlev + 1 || bk.len() != nlev + 1 {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("ak/bk len {}", nlev + 1),
@@ -488,7 +494,9 @@ impl Pressure1DGeom {
             p_hi.push(hi);
             dp.push(hi - lo);
         }
-        Ok(Self::finalize(p_lo, p_hi, dp, reversed, false, p_top, p_bottom, has_ps))
+        Ok(Self::finalize(
+            p_lo, p_hi, dp, reversed, false, p_top, p_bottom, has_ps,
+        ))
     }
 
     pub(crate) fn from_full<P: FullposFloat>(
@@ -582,7 +590,9 @@ impl Pressure1DGeom {
                 dp.push(hi - lo);
             }
         }
-        Ok(Self::finalize(p_lo, p_hi, dp, reversed, true, p_top, p_bottom, has_ps))
+        Ok(Self::finalize(
+            p_lo, p_hi, dp, reversed, true, p_top, p_bottom, has_ps,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1085,13 +1095,7 @@ fn step_cumsum_state(
 }
 
 #[inline(always)]
-fn read_final_state_val(
-    sum: f64,
-    flags: u8,
-    skipna: bool,
-    divide_by_g: bool,
-    rg: f64,
-) -> f64 {
+fn read_final_state_val(sum: f64, flags: u8, skipna: bool, divide_by_g: bool, rg: f64) -> f64 {
     if (flags & (FLAG_COL_INVALID | FLAG_POISONED)) != 0
         || (skipna && (flags & FLAG_ANY_POS) != 0 && (flags & FLAG_ANY_FINITE) == 0)
     {
@@ -1305,9 +1309,9 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                             } else {
                                 ak[0] + bk[0] * ps_j
                             };
-                            let Some((et, eb)) =
-                                resolve_col_bounds(col_top, col_bot, p_top, p_bottom, None, false, j)
-                            else {
+                            let Some((et, eb)) = resolve_col_bounds(
+                                col_top, col_bot, p_top, p_bottom, None, false, j,
+                            ) else {
                                 dst.fill(T::from_f64(f64::NAN));
                                 continue;
                             };
@@ -1372,7 +1376,9 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
 
             let plane_runner = |o: usize, out_plane: &mut [T]| {
                 let n_tiles = n_inner.div_ceil(STRIDED_TILE_COLS);
-                let run_subtile = |scratch: &mut CumsumScratch<P>, t_idx: usize, out_p: &mut [T]| {
+                let run_subtile = |scratch: &mut CumsumScratch<P>,
+                                   t_idx: usize,
+                                   out_p: &mut [T]| {
                     let col_start = t_idx * STRIDED_TILE_COLS;
                     let tile_cols = (n_inner - col_start).min(STRIDED_TILE_COLS);
                     let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
@@ -1406,7 +1412,8 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
 
                     if is_half_out {
                         let k0 = boundary_zero_index(forward, nlev);
-                        let row0 = &mut out_p[k0 * n_inner + col_start..k0 * n_inner + col_start + tile_cols];
+                        let row0 = &mut out_p
+                            [k0 * n_inner + col_start..k0 * n_inner + col_start + tile_cols];
                         for lj in 0..tile_cols {
                             row0[lj] = if (scratch.flags_tile[lj] & FLAG_COL_INVALID) != 0 {
                                 T::from_f64(f64::NAN)
@@ -1418,14 +1425,15 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
 
                     let v_base = o * nlev * n_inner + col_start;
                     let step_k = |k: usize, scratch: &mut CumsumScratch<P>, out_p: &mut [T]| {
-                        let in_row = &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
+                        let in_row =
+                            &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
                         let out_k = if is_half_out {
                             write_half_step_index(forward, k)
                         } else {
                             k
                         };
-                        let out_row =
-                            &mut out_p[out_k * n_inner + col_start..out_k * n_inner + col_start + tile_cols];
+                        let out_row = &mut out_p
+                            [out_k * n_inner + col_start..out_k * n_inner + col_start + tile_cols];
                         if !has_bounds {
                             let da_k = da[k];
                             let db_k = db[k];
@@ -1452,7 +1460,8 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                                 let p0 = a0 + b0 * ps_j;
                                 let p1 = a1 + b1 * ps_j;
                                 let (lo, hi) = if !hyb.reversed { (p0, p1) } else { (p1, p0) };
-                                let w = layer_overlap(lo, hi, scratch.et_tile[lj], scratch.eb_tile[lj]);
+                                let w =
+                                    layer_overlap(lo, hi, scratch.et_tile[lj], scratch.eb_tile[lj]);
                                 let val = step_cumsum_state(
                                     in_row[lj].to_f64(),
                                     w,
@@ -1541,8 +1550,8 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                                 }
                             }
                             let mut step_k = |k: usize| {
-                                let in_row =
-                                    &values[k * n_inner + col_start..k * n_inner + col_start + tile_cols];
+                                let in_row = &values
+                                    [k * n_inner + col_start..k * n_inner + col_start + tile_cols];
                                 let out_k = if is_half_out {
                                     write_half_step_index(forward, k)
                                 } else {
@@ -1555,7 +1564,12 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                                         da[k] + db[k] * ps_j
                                     } else {
                                         let (lo, hi) = hyb.layer_bounds(k, ps_j);
-                                        layer_overlap(lo, hi, scratch.et_tile[lj], scratch.eb_tile[lj])
+                                        layer_overlap(
+                                            lo,
+                                            hi,
+                                            scratch.et_tile[lj],
+                                            scratch.eb_tile[lj],
+                                        )
                                     };
                                     let val = step_cumsum_state(
                                         in_row[lj].to_f64(),
@@ -1693,20 +1707,21 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                         scratch.flags_tile[..tile_cols].fill(0);
                         if is_half_out {
                             let k0 = boundary_zero_index(forward, nlev);
-                            out_plane[k0 * n_inner + col_start..k0 * n_inner + col_start + tile_cols]
+                            out_plane
+                                [k0 * n_inner + col_start..k0 * n_inner + col_start + tile_cols]
                                 .fill(T::ZERO);
                         }
                         let mut step_k = |k: usize| {
                             let wk = weights[k];
-                            let in_row =
-                                &values[v_base + k * n_inner + col_start..v_base + k * n_inner + col_start + tile_cols];
+                            let in_row = &values[v_base + k * n_inner + col_start
+                                ..v_base + k * n_inner + col_start + tile_cols];
                             let out_k = if is_half_out {
                                 write_half_step_index(forward, k)
                             } else {
                                 k
                             };
-                            let out_row = &mut out_plane
-                                [out_k * n_inner + col_start..out_k * n_inner + col_start + tile_cols];
+                            let out_row = &mut out_plane[out_k * n_inner + col_start
+                                ..out_k * n_inner + col_start + tile_cols];
                             for lj in 0..tile_cols {
                                 let val = step_cumsum_state(
                                     in_row[lj].to_f64(),
@@ -1745,62 +1760,63 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
 
             // 1D pressures with per-column ps or per-column bounds
             if n_inner == 1 {
-                let run_tile = |scratch: &mut CumsumScratch<P>, col_start: usize, out_chunk: &mut [T]| {
-                    let tile_cols = out_chunk.len() / out_nlev;
-                    for lj in 0..tile_cols {
-                        let j = col_start + lj;
-                        let ps_j = ps.map(|s| s[j]);
-                        let dst = &mut out_chunk[lj * out_nlev..(lj + 1) * out_nlev];
-                        if compute_pressure_weights_inplace(
-                            &p1d.p_lo,
-                            &p1d.p_hi,
-                            is_full,
-                            p_top,
-                            p_bottom,
-                            ps_j,
-                            j,
-                            &mut scratch.w_buf,
-                        )
-                        .is_none()
-                        {
-                            dst.fill(T::from_f64(f64::NAN));
-                            continue;
-                        }
-                        let col = &values[j * nlev..(j + 1) * nlev];
-                        let mut sum = 0.0_f64;
-                        let mut flags = 0_u8;
-                        if is_half_out {
-                            dst[boundary_zero_index(forward, nlev)] = T::ZERO;
-                        }
-                        if forward {
-                            for k in 0..nlev {
-                                let val = step_cumsum_state(
-                                    col[k].to_f64(),
-                                    scratch.w_buf[k],
-                                    skipna,
-                                    divide_by_g,
-                                    rg,
-                                    &mut sum,
-                                    &mut flags,
-                                );
-                                dst[if is_half_out { k + 1 } else { k }] = T::from_f64(val);
+                let run_tile =
+                    |scratch: &mut CumsumScratch<P>, col_start: usize, out_chunk: &mut [T]| {
+                        let tile_cols = out_chunk.len() / out_nlev;
+                        for lj in 0..tile_cols {
+                            let j = col_start + lj;
+                            let ps_j = ps.map(|s| s[j]);
+                            let dst = &mut out_chunk[lj * out_nlev..(lj + 1) * out_nlev];
+                            if compute_pressure_weights_inplace(
+                                &p1d.p_lo,
+                                &p1d.p_hi,
+                                is_full,
+                                p_top,
+                                p_bottom,
+                                ps_j,
+                                j,
+                                &mut scratch.w_buf,
+                            )
+                            .is_none()
+                            {
+                                dst.fill(T::from_f64(f64::NAN));
+                                continue;
                             }
-                        } else {
-                            for k in (0..nlev).rev() {
-                                let val = step_cumsum_state(
-                                    col[k].to_f64(),
-                                    scratch.w_buf[k],
-                                    skipna,
-                                    divide_by_g,
-                                    rg,
-                                    &mut sum,
-                                    &mut flags,
-                                );
-                                dst[k] = T::from_f64(val);
+                            let col = &values[j * nlev..(j + 1) * nlev];
+                            let mut sum = 0.0_f64;
+                            let mut flags = 0_u8;
+                            if is_half_out {
+                                dst[boundary_zero_index(forward, nlev)] = T::ZERO;
+                            }
+                            if forward {
+                                for k in 0..nlev {
+                                    let val = step_cumsum_state(
+                                        col[k].to_f64(),
+                                        scratch.w_buf[k],
+                                        skipna,
+                                        divide_by_g,
+                                        rg,
+                                        &mut sum,
+                                        &mut flags,
+                                    );
+                                    dst[if is_half_out { k + 1 } else { k }] = T::from_f64(val);
+                                }
+                            } else {
+                                for k in (0..nlev).rev() {
+                                    let val = step_cumsum_state(
+                                        col[k].to_f64(),
+                                        scratch.w_buf[k],
+                                        skipna,
+                                        divide_by_g,
+                                        rg,
+                                        &mut sum,
+                                        &mut flags,
+                                    );
+                                    dst[k] = T::from_f64(val);
+                                }
                             }
                         }
-                    }
-                };
+                    };
                 if should_parallelize(ncol * nlev) {
                     out.par_chunks_mut(VERTICAL_TILE_COLS * out_nlev)
                         .enumerate()
@@ -1850,8 +1866,8 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                     }
                     if is_half_out {
                         let k0 = boundary_zero_index(forward, nlev);
-                        let row0 =
-                            &mut out_plane[k0 * n_inner + col_start..k0 * n_inner + col_start + tile_cols];
+                        let row0 = &mut out_plane
+                            [k0 * n_inner + col_start..k0 * n_inner + col_start + tile_cols];
                         for lj in 0..tile_cols {
                             row0[lj] = if (scratch.flags_tile[lj] & FLAG_COL_INVALID) != 0 {
                                 T::from_f64(f64::NAN)
@@ -1863,8 +1879,8 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                     let mut step_k = |k: usize| {
                         let lo = p1d.p_lo[k];
                         let hi = p1d.p_hi[k];
-                        let in_row =
-                            &values[v_base + k * n_inner + col_start..v_base + k * n_inner + col_start + tile_cols];
+                        let in_row = &values[v_base + k * n_inner + col_start
+                            ..v_base + k * n_inner + col_start + tile_cols];
                         let out_k = if is_half_out {
                             write_half_step_index(forward, k)
                         } else {
@@ -2185,15 +2201,7 @@ pub fn column_cumsum_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
     column_cumsum_strided_with_constants(
-        values,
-        ncol,
-        nlev,
-        1,
-        coord,
-        p_top,
-        p_bottom,
-        config,
-        constants,
+        values, ncol, nlev, 1, coord, p_top, p_bottom, config, constants,
     )
 }
 
@@ -2404,9 +2412,11 @@ impl StreamingColumnCumsumState {
                     * std::mem::size_of::<f64>()) as u64
             }
             StreamingCumsumCoord::Pressure1D { geom, ps } => {
-                let p_bytes =
-                    (geom.p_lo.len() + geom.p_hi.len() + geom.dp.len()) * std::mem::size_of::<f64>();
-                let ps_bytes = ps.as_ref().map_or(0, |v| v.len() * std::mem::size_of::<f64>());
+                let p_bytes = (geom.p_lo.len() + geom.p_hi.len() + geom.dp.len())
+                    * std::mem::size_of::<f64>();
+                let ps_bytes = ps
+                    .as_ref()
+                    .map_or(0, |v| v.len() * std::mem::size_of::<f64>());
                 (p_bytes + ps_bytes) as u64
             }
         };
@@ -2490,7 +2500,10 @@ impl StreamingColumnCumsumState {
             })?;
             let ke = k_stop.unwrap_or(expected_stop);
             let ks = k_start.unwrap_or_else(|| ke.saturating_sub(chunk_levels));
-            if ke != expected_stop || ke.saturating_sub(ks) != chunk_levels || ks + chunk_levels != ke {
+            if ke != expected_stop
+                || ke.saturating_sub(ks) != chunk_levels
+                || ks + chunk_levels != ke
+            {
                 return Err(FullposError::InvalidArgument(format!(
                     "expected contiguous reverse chunk [{}, {expected_stop}), got [{ks}, {ke}) (chunk_levels={chunk_levels}, nlev={})",
                     expected_stop.saturating_sub(chunk_levels),
@@ -2644,7 +2657,11 @@ impl StreamingColumnCumsumState {
                                 &mut sum_slice[lj],
                                 &mut flag_slice[lj],
                             );
-                            let out_k = if include_boundary { local_k + 1 } else { local_k };
+                            let out_k = if include_boundary {
+                                local_k + 1
+                            } else {
+                                local_k
+                            };
                             dst[out_k] = T::from_f64(val);
                         }
                     } else {
@@ -2675,67 +2692,70 @@ impl StreamingColumnCumsumState {
                 run_tile(0, &mut self.running_sum, &mut self.flags, &mut out);
             }
         } else {
-            let plane_runner = |o: usize,
-                                sum_plane: &mut [f64],
-                                flag_plane: &mut [u8],
-                                out_plane: &mut [T]| {
-                let v_base = o * chunk_levels * n_inner;
-                if include_boundary {
-                    let k0 = if forward { 0 } else { out_chunk_nlev - 1 };
-                    let row0 = &mut out_plane[k0 * n_inner..(k0 + 1) * n_inner];
-                    for lj in 0..n_inner {
-                        row0[lj] = if (flag_plane[lj] & FLAG_COL_INVALID) != 0 {
-                            T::from_f64(f64::NAN)
-                        } else {
-                            T::ZERO
-                        };
-                    }
-                }
-                if forward {
-                    for local_k in 0..chunk_levels {
-                        let k_global = ks + local_k;
-                        let in_row = &values_chunk
-                            [v_base + local_k * n_inner..v_base + (local_k + 1) * n_inner];
-                        let out_k = if include_boundary { local_k + 1 } else { local_k };
-                        let out_row = &mut out_plane[out_k * n_inner..(out_k + 1) * n_inner];
+            let plane_runner =
+                |o: usize, sum_plane: &mut [f64], flag_plane: &mut [u8], out_plane: &mut [T]| {
+                    let v_base = o * chunk_levels * n_inner;
+                    if include_boundary {
+                        let k0 = if forward { 0 } else { out_chunk_nlev - 1 };
+                        let row0 = &mut out_plane[k0 * n_inner..(k0 + 1) * n_inner];
                         for lj in 0..n_inner {
-                            let j = o * n_inner + lj;
-                            let w = step_weight(j, k_global);
-                            let val = step_cumsum_state(
-                                in_row[lj].to_f64(),
-                                w,
-                                skipna,
-                                divide_by_g,
-                                rg,
-                                &mut sum_plane[lj],
-                                &mut flag_plane[lj],
-                            );
-                            out_row[lj] = T::from_f64(val);
+                            row0[lj] = if (flag_plane[lj] & FLAG_COL_INVALID) != 0 {
+                                T::from_f64(f64::NAN)
+                            } else {
+                                T::ZERO
+                            };
                         }
                     }
-                } else {
-                    for local_k in (0..chunk_levels).rev() {
-                        let k_global = ks + local_k;
-                        let in_row = &values_chunk
-                            [v_base + local_k * n_inner..v_base + (local_k + 1) * n_inner];
-                        let out_row = &mut out_plane[local_k * n_inner..(local_k + 1) * n_inner];
-                        for lj in 0..n_inner {
-                            let j = o * n_inner + lj;
-                            let w = step_weight(j, k_global);
-                            let val = step_cumsum_state(
-                                in_row[lj].to_f64(),
-                                w,
-                                skipna,
-                                divide_by_g,
-                                rg,
-                                &mut sum_plane[lj],
-                                &mut flag_plane[lj],
-                            );
-                            out_row[lj] = T::from_f64(val);
+                    if forward {
+                        for local_k in 0..chunk_levels {
+                            let k_global = ks + local_k;
+                            let in_row = &values_chunk
+                                [v_base + local_k * n_inner..v_base + (local_k + 1) * n_inner];
+                            let out_k = if include_boundary {
+                                local_k + 1
+                            } else {
+                                local_k
+                            };
+                            let out_row = &mut out_plane[out_k * n_inner..(out_k + 1) * n_inner];
+                            for lj in 0..n_inner {
+                                let j = o * n_inner + lj;
+                                let w = step_weight(j, k_global);
+                                let val = step_cumsum_state(
+                                    in_row[lj].to_f64(),
+                                    w,
+                                    skipna,
+                                    divide_by_g,
+                                    rg,
+                                    &mut sum_plane[lj],
+                                    &mut flag_plane[lj],
+                                );
+                                out_row[lj] = T::from_f64(val);
+                            }
+                        }
+                    } else {
+                        for local_k in (0..chunk_levels).rev() {
+                            let k_global = ks + local_k;
+                            let in_row = &values_chunk
+                                [v_base + local_k * n_inner..v_base + (local_k + 1) * n_inner];
+                            let out_row =
+                                &mut out_plane[local_k * n_inner..(local_k + 1) * n_inner];
+                            for lj in 0..n_inner {
+                                let j = o * n_inner + lj;
+                                let w = step_weight(j, k_global);
+                                let val = step_cumsum_state(
+                                    in_row[lj].to_f64(),
+                                    w,
+                                    skipna,
+                                    divide_by_g,
+                                    rg,
+                                    &mut sum_plane[lj],
+                                    &mut flag_plane[lj],
+                                );
+                                out_row[lj] = T::from_f64(val);
+                            }
                         }
                     }
-                }
-            };
+                };
             if should_parallelize(self.ncol * chunk_levels) && n_outer > 1 {
                 self.running_sum
                     .par_chunks_exact_mut(n_inner)

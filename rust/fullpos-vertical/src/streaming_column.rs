@@ -477,7 +477,11 @@ impl StreamingColumnIntegralAccumulator {
         }
         // `overlap_levels = 2`: slot 0 holds `p_prev`, slot 1 holds deferred `p_curr`,
         // `field_seams` slot 0/1 holds deferred field values.
-        let n_fields = mode.num_inputs() + usize::from(matches!(mode, StreamingColumnIntegralMode::ColumnEnergy { .. }));
+        let n_fields = mode.num_inputs()
+            + usize::from(matches!(
+                mode,
+                StreamingColumnIntegralMode::ColumnEnergy { .. }
+            ));
         let seam = ChunkSeamState::new(ncol, nlev, 2, n_fields, direction, false)?;
         let reversed_guess = matches!(direction, StreamDirection::TopDown);
         let hydro = if matches!(mode, StreamingColumnIntegralMode::ColumnEnergy { .. }) {
@@ -791,7 +795,8 @@ impl StreamingColumnIntegralAccumulator {
         if let Some(vs) = v_chunk {
             checks.push(("v", vs.len()));
         }
-        let chunk_levels = self.validate_chunk_common(k_start, k_stop, &checks, n_outer, n_inner)?;
+        let chunk_levels =
+            self.validate_chunk_common(k_start, k_stop, &checks, n_outer, n_inner)?;
         if self.constants.is_default() {
             self.dispatch_energy_chunk(
                 k_start,
@@ -843,18 +848,18 @@ impl StreamingColumnIntegralAccumulator {
             )));
         }
         let chunk_levels = k_stop - k_start;
-        let expected_ncol = n_outer.checked_mul(n_inner).ok_or_else(|| {
-            FullposError::InvalidArgument("column count overflow".to_string())
-        })?;
+        let expected_ncol = n_outer
+            .checked_mul(n_inner)
+            .ok_or_else(|| FullposError::InvalidArgument("column count overflow".to_string()))?;
         if expected_ncol != self.ncol {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("ncol {}", self.ncol),
                 actual: expected_ncol.to_string(),
             });
         }
-        let expected_len = expected_ncol.checked_mul(chunk_levels).ok_or_else(|| {
-            FullposError::InvalidArgument("chunk length overflow".to_string())
-        })?;
+        let expected_len = expected_ncol
+            .checked_mul(chunk_levels)
+            .ok_or_else(|| FullposError::InvalidArgument("chunk length overflow".to_string()))?;
         for &(name, len) in arrays {
             if len != expected_len {
                 return Err(FullposError::DimensionMismatch {
@@ -1428,8 +1433,12 @@ impl StreamingColumnIntegralAccumulator {
                     hp.phi_half,
                 )
             }
-            ColCoordKind::HalfPressures1D { p_lo, p_hi, hydro, .. }
-            | ColCoordKind::FullPressures1D { p_lo, p_hi, hydro, .. } => (
+            ColCoordKind::HalfPressures1D {
+                p_lo, p_hi, hydro, ..
+            }
+            | ColCoordKind::FullPressures1D {
+                p_lo, p_hi, hydro, ..
+            } => (
                 CoordView::Fixed1D { p_lo, p_hi },
                 match hydro {
                     Some(ref mut h) => h.update_parts_mut().phi_half,
@@ -1510,16 +1519,8 @@ impl StreamingColumnIntegralAccumulator {
                         CoordView::Fixed1D { p_lo, p_hi } => {
                             let lo = p_lo[k_glob];
                             let hi = p_hi[k_glob];
-                            let top = if !reversed {
-                                p_lo[0]
-                            } else {
-                                p_lo[nlev - 1]
-                            };
-                            let bot = if !reversed {
-                                p_hi[nlev - 1]
-                            } else {
-                                p_hi[0]
-                            };
+                            let top = if !reversed { p_lo[0] } else { p_lo[nlev - 1] };
+                            let bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
                             let (lp, al) = if phi_chunk.is_some() {
                                 (0.0, 0.0)
                             } else {
@@ -1694,7 +1695,12 @@ impl StreamingColumnIntegralAccumulator {
         Some((et, eb))
     }
 
-    fn finalize_full_pressure_tail(&self, acc0: &mut [f64], any0: &mut [u8], nan0: &mut [u8]) -> Result<()> {
+    fn finalize_full_pressure_tail(
+        &self,
+        acc0: &mut [f64],
+        any0: &mut [u8],
+        nan0: &mut [u8],
+    ) -> Result<()> {
         let ColCoordKind::FullPressuresChunked {
             ref seam,
             deferred_is_first,
@@ -1725,7 +1731,11 @@ impl StreamingColumnIntegralAccumulator {
                 let pp = p_prev[j];
                 let e_mid = 0.5 * (pp + pc);
                 let e_end = pc + 0.5 * (pc - pp);
-                let e_end_clamped = if pc < pp { fmax_fast(0.0, e_end) } else { e_end };
+                let e_end_clamped = if pc < pp {
+                    fmax_fast(0.0, e_end)
+                } else {
+                    e_end
+                };
                 (e_mid, e_end_clamped)
             };
             let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
@@ -1775,8 +1785,20 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         }
         match &self.coord {
             ColCoordKind::Hybrid { hydro } => state_bytes += hydro.memory_bytes(),
-            ColCoordKind::HalfPressures1D { p_lo, p_hi, dp, hydro, .. }
-            | ColCoordKind::FullPressures1D { p_lo, p_hi, dp, hydro, .. } => {
+            ColCoordKind::HalfPressures1D {
+                p_lo,
+                p_hi,
+                dp,
+                hydro,
+                ..
+            }
+            | ColCoordKind::FullPressures1D {
+                p_lo,
+                p_hi,
+                dp,
+                hydro,
+                ..
+            } => {
                 state_bytes += ((p_lo.len() + p_hi.len() + dp.len()) as u64) * 8;
                 if let Some(h) = hydro {
                     state_bytes += h.memory_bytes();
@@ -1799,7 +1821,9 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
             .saturating_mul(self.ncol as u64)
             .saturating_mul(self.input_itemsize as u64);
         let threads = rayon::current_num_threads().max(1) as u64;
-        let tile_scratch_bytes = threads.saturating_mul(STREAM_TILE_COLS as u64).saturating_mul(64);
+        let tile_scratch_bytes = threads
+            .saturating_mul(STREAM_TILE_COLS as u64)
+            .saturating_mul(64);
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -1872,16 +1896,12 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         };
 
         match self.mode {
-            StreamingColumnIntegralMode::Generic { .. } => {
-                Ok(StreamingColumnIntegralOutput::Generic(finish_vec(
-                    &a0, &any0, &nan0,
-                )))
-            }
-            StreamingColumnIntegralMode::Tcwv { .. } => {
-                Ok(StreamingColumnIntegralOutput::Tcwv(finish_vec(
-                    &a0, &any0, &nan0,
-                )))
-            }
+            StreamingColumnIntegralMode::Generic { .. } => Ok(
+                StreamingColumnIntegralOutput::Generic(finish_vec(&a0, &any0, &nan0)),
+            ),
+            StreamingColumnIntegralMode::Tcwv { .. } => Ok(StreamingColumnIntegralOutput::Tcwv(
+                finish_vec(&a0, &any0, &nan0),
+            )),
             StreamingColumnIntegralMode::Ivt { .. } => {
                 let u = finish_vec(&a0, &any0, &nan0);
                 let v = finish_vec(&self.acc1, &self.any1, &self.nan1);
@@ -1929,10 +1949,8 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
                     .to_string(),
             ));
         }
-        if matches!(
-            self.mode,
-            StreamingColumnIntegralMode::ColumnEnergy { .. }
-        ) && (!self.has_explicit_phi || !other.has_explicit_phi)
+        if matches!(self.mode, StreamingColumnIntegralMode::ColumnEnergy { .. })
+            && (!self.has_explicit_phi || !other.has_explicit_phi)
         {
             return Err(FullposError::InvalidArgument(
                 "merging ColumnEnergy accumulators across vertical chunks requires explicit geopotential"

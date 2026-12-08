@@ -17,16 +17,18 @@
 //! native `f32`/`f64`, and handle arbitrary `(n_outer, nlev, n_inner)` strided layouts.
 
 use fullpos_core::constants::{
-    RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RHYDR0, RPMEPO,
-    RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO,
-    RTSTR2, RTSTRA, RTSUR, RTTROP, TOPPRES, VP00,
+    RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RHYDR0, RPMEPO, RPMES2,
+    RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA,
+    RTSUR, RTTROP, TOPPRES, VP00,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
-use crate::hydrostatic::{gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix};
+use crate::hydrostatic::{
+    gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix,
+};
 use crate::ocean::{StridedLayout, SurfaceLayout};
 use crate::targets::VERTICAL_TILE_COLS;
 
@@ -1706,12 +1708,6 @@ fn diagnose_wind_gust_impl<T: FullposFloat, C: ThermoConstSource>(
 
 /// Compute isobaric wet-bulb temperature `T_w` [K] at `(t [K], q [kg kg-1], p [Pa])`
 /// using OpenIFS `YOETHF` saturation vapor pressure and fast `ln`/`exp` (`<= 2 ULP`).
-#[cfg(test)]
-#[inline]
-pub(crate) fn wet_bulb_temperature(t: f64, q: f64, p: f64) -> f64 {
-    wet_bulb_temperature_with_tc(t, q, p, DefaultThermo)
-}
-
 #[inline]
 pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
     t: f64,
@@ -1781,7 +1777,13 @@ pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
 /// Integrate positive (`T > T_melt`) and negative (`T < T_melt`) area over segment `[a, b]`
 /// with exact zero-crossing split, returning `(pos_area, neg_area)` in [J kg-1].
 #[inline]
-fn split_melting_refreezing_energy(t_a: f64, t_b: f64, dlnp: f64, t_melt: f64, rd: f64) -> (f64, f64) {
+fn split_melting_refreezing_energy(
+    t_a: f64,
+    t_b: f64,
+    dlnp: f64,
+    t_melt: f64,
+    rd: f64,
+) -> (f64, f64) {
     if dlnp <= 0.0 {
         return (0.0, 0.0);
     }
@@ -2095,82 +2097,88 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
     let total_cols = n_outer * n_inner;
     let mut out = vec![0_i32; total_cols];
 
-    let run_chunk = |global_start: usize,
-                     chunk: &mut [i32],
-                     sc: &mut WeatherTileScratch|
-     -> Result<()> {
-        let mut offset = 0;
-        while offset < chunk.len() {
-            let (outer, col_start, tile_len) =
-                tile_bounds(global_start + offset, chunk.len() - offset, n_inner);
+    let run_chunk =
+        |global_start: usize, chunk: &mut [i32], sc: &mut WeatherTileScratch| -> Result<()> {
+            let mut offset = 0;
+            while offset < chunk.len() {
+                let (outer, col_start, tile_len) =
+                    tile_bounds(global_start + offset, chunk.len() - offset, n_inner);
 
-            // Gate dry columns before gathering any 3D t/q data
-            let mut wet_mask = [true; SUB_TILE_COLS];
-            if let Some(ref pr_l) = precip {
-                let mut any_wet = false;
-                for (local_j, wm) in wet_mask[..tile_len].iter_mut().enumerate() {
-                    let col = col_start + local_j;
-                    let pv = get_surface_f64(pr_l, outer, col, n_inner);
-                    if pv.is_finite() && pv > precip_threshold {
-                        *wm = true;
-                        any_wet = true;
-                    } else {
-                        *wm = false;
-                        chunk[offset + local_j] = 0;
+                // Gate dry columns before gathering any 3D t/q data
+                let mut wet_mask = [true; SUB_TILE_COLS];
+                if let Some(ref pr_l) = precip {
+                    let mut any_wet = false;
+                    for (local_j, wm) in wet_mask[..tile_len].iter_mut().enumerate() {
+                        let col = col_start + local_j;
+                        let pv = get_surface_f64(pr_l, outer, col, n_inner);
+                        if pv.is_finite() && pv > precip_threshold {
+                            *wm = true;
+                            any_wet = true;
+                        } else {
+                            *wm = false;
+                            chunk[offset + local_j] = 0;
+                        }
+                    }
+                    if !any_wet {
+                        offset += tile_len;
+                        continue;
                     }
                 }
-                if !any_wet {
-                    offset += tile_len;
-                    continue;
-                }
-            }
 
-            gather_strided_tile(
-                &temperature,
-                outer,
-                col_start,
-                tile_len,
-                nlev,
-                n_inner,
-                &mut sc.t_tile,
-            );
+                gather_strided_tile(
+                    &temperature,
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut sc.t_tile,
+                );
 
-            for (local_j, &is_wet) in wet_mask[..tile_len].iter().enumerate() {
-                if !is_wet {
-                    continue;
-                }
-                let col = col_start + local_j;
-                let idx = offset + local_j;
-                let ps_val = get_surface_f64(&surface_pressure, outer, col, n_inner);
-                if !ps_val.is_finite() || ps_val <= 0.0 {
-                    chunk[idx] = 0;
-                    continue;
-                }
-                let range = local_j * nlev..(local_j + 1) * nlev;
-                let t_col = &sc.t_tile[range];
-                let ts_opt = t_sfc
-                    .as_ref()
-                    .map(|ts| get_surface_f64(ts, outer, col, n_inner));
-                let p_fn = |k: usize| {
-                    let pb = if k + 1 == nlev {
-                        ps_val
-                    } else {
-                        ak[k + 1] + bk[k + 1] * ps_val
-                    };
-                    0.5 * ((ak[k] + bk[k] * ps_val) + pb)
-                };
-                let q_fn = |k: usize| {
-                    specific_humidity
+                for (local_j, &is_wet) in wet_mask[..tile_len].iter().enumerate() {
+                    if !is_wet {
+                        continue;
+                    }
+                    let col = col_start + local_j;
+                    let idx = offset + local_j;
+                    let ps_val = get_surface_f64(&surface_pressure, outer, col, n_inner);
+                    if !ps_val.is_finite() || ps_val <= 0.0 {
+                        chunk[idx] = 0;
+                        continue;
+                    }
+                    let range = local_j * nlev..(local_j + 1) * nlev;
+                    let t_col = &sc.t_tile[range];
+                    let ts_opt = t_sfc
                         .as_ref()
-                        .map(|ql| get_strided_at(ql, outer, k, col, nlev, n_inner))
-                };
-                chunk[idx] =
-                    classify_ptype_col_lazy(t_col, q_fn, p_fn, 0, nlev - 1, ts_opt, use_wet_bulb, thermo);
+                        .map(|ts| get_surface_f64(ts, outer, col, n_inner));
+                    let p_fn = |k: usize| {
+                        let pb = if k + 1 == nlev {
+                            ps_val
+                        } else {
+                            ak[k + 1] + bk[k + 1] * ps_val
+                        };
+                        0.5 * ((ak[k] + bk[k] * ps_val) + pb)
+                    };
+                    let q_fn = |k: usize| {
+                        specific_humidity
+                            .as_ref()
+                            .map(|ql| get_strided_at(ql, outer, k, col, nlev, n_inner))
+                    };
+                    chunk[idx] = classify_ptype_col_lazy(
+                        t_col,
+                        q_fn,
+                        p_fn,
+                        0,
+                        nlev - 1,
+                        ts_opt,
+                        use_wet_bulb,
+                        thermo,
+                    );
+                }
+                offset += tile_len;
             }
-            offset += tile_len;
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     if should_parallelize(total_cols * nlev) {
         out.par_chunks_mut(VERTICAL_TILE_COLS)
@@ -2998,7 +3006,8 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                 if k_base.is_none() && lcl_fallback {
                     if let Some(ref ql) = specific_humidity {
                         let q0 = get_strided_at(ql, outer, nlev - 1, col, nlev, n_inner);
-                        let (zl, pl) = lcl_from_state_with_tc(p_bot_full, t_bot, q0, z_bot_full, thermo);
+                        let (zl, pl) =
+                            lcl_from_state_with_tc(p_bot_full, t_bot, q0, z_bot_full, thermo);
                         zb = zl;
                         pb = pl;
                     }
@@ -3433,7 +3442,8 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                             let q_hi = sc.q_tile[local_j * nlev + k];
                             let ql = if q_lo.is_finite() { q_lo.max(0.0) } else { 0.0 };
                             let qh = if q_hi.is_finite() { q_hi.max(0.0) } else { 0.0 };
-                            0.5 * (t_lo * (1.0 + thermo.retv() * ql) + t_hi * (1.0 + thermo.retv() * qh))
+                            0.5 * (t_lo * (1.0 + thermo.retv() * ql)
+                                + t_hi * (1.0 + thermo.retv() * qh))
                         } else {
                             0.5 * (t_lo + t_hi)
                         };
@@ -3621,9 +3631,8 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fullpos_core::constants::RG;
-    use crate::hydrostatic::gprcp_point;
     use crate::hydrostatic::{gpgeo, gphpre};
+    use fullpos_core::constants::RG;
 
     #[test]
     fn test_fpz0_inversions_and_subfreezing() {
@@ -3681,7 +3690,10 @@ mod tests {
         let q = [1e-5_f64, 5e-4, 2e-3, 6e-3, 1.2e-2];
         let zs = [250.0_f64];
         let hp = gphpre(&ak, &bk, &sp).unwrap();
-        let rgas: Vec<f64> = q.iter().map(|&qv| gprcp_point(qv).0).collect();
+        let rgas: Vec<f64> = q
+            .iter()
+            .map(|&qv| gprcp_point_with(qv, DefaultThermo).0)
+            .collect();
         let gp = gpgeo(&t, &rgas, &hp, &[zs[0] * RG]).unwrap();
         let z_full: Vec<f64> = gp.phi_full.iter().map(|&phi| phi / RG).collect();
         let w = (273.15 - t[2]) / (t[3] - t[2]);

@@ -72,13 +72,7 @@ fn eval_gphpre_alpha_lnpr(
 }
 
 #[inline(always)]
-fn omega_to_w<C: ThermoConstSource>(
-    omega: f64,
-    p: f64,
-    t: f64,
-    q: Option<f64>,
-    thermo: C,
-) -> f64 {
+fn omega_to_w<C: ThermoConstSource>(omega: f64, p: f64, t: f64, q: Option<f64>, thermo: C) -> f64 {
     if !omega.is_finite() || !t.is_finite() || !p.is_finite() || p <= 0.0 {
         return f64::NAN;
     }
@@ -195,9 +189,7 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
     }
     if config.output == VerticalVelocityOutput::W {
         let t = temperature.ok_or_else(|| {
-            FullposError::InvalidArgument(
-                "temperature is required when output='w'".to_string(),
-            )
+            FullposError::InvalidArgument("temperature is required when output='w'".to_string())
         })?;
         if t.len() != total {
             return Err(FullposError::DimensionMismatch {
@@ -225,7 +217,8 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
             let hyb = HybridGeom::new(ak, bk, nlev, ps, ncol)?;
             if hyb.reversed {
                 return Err(FullposError::InvalidArgument(
-                    "vertical_velocity hybrid mode expects top-to-bottom ordering (p[0] < p[nlev])".to_string(),
+                    "vertical_velocity hybrid mode expects top-to-bottom ordering (p[0] < p[nlev])"
+                        .to_string(),
                 ));
             }
             // Build effective continuity integrand:
@@ -254,7 +247,8 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                                 let ps_j = ps[j];
                                 let dp_k = da_k + db_k * ps_j;
                                 let idx = (o * nlev + k) * n_inner + lj;
-                                buf[idx] = div[idx].to_f64() + (db_k / dp_k) * ps_j * ug[idx].to_f64();
+                                buf[idx] =
+                                    div[idx].to_f64() + (db_k / dp_k) * ps_j * ug[idx].to_f64();
                             }
                         }
                     }
@@ -452,11 +446,7 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
             Ok(out)
         }
 
-        VerticalCoord::HalfPressures {
-            p_half,
-            is_1d,
-            ps,
-        }
+        VerticalCoord::HalfPressures { p_half, is_1d, ps }
         | VerticalCoord::FullPressures {
             p_full: p_half,
             is_1d,
@@ -486,11 +476,7 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                         ps,
                     }
                 } else {
-                    VerticalCoord::HalfPressures {
-                        p_half,
-                        is_1d,
-                        ps,
-                    }
+                    VerticalCoord::HalfPressures { p_half, is_1d, ps }
                 },
                 BoundSpec::None,
                 BoundSpec::None,
@@ -511,9 +497,21 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
             // Compute pressure centers for full-level omega or W conversion
             let p1d_opt = if is_1d {
                 Some(if is_full {
-                    Pressure1DGeom::from_full(p_half, nlev, BoundSpec::None, BoundSpec::None, ps.is_some())?
+                    Pressure1DGeom::from_full(
+                        p_half,
+                        nlev,
+                        BoundSpec::None,
+                        BoundSpec::None,
+                        ps.is_some(),
+                    )?
                 } else {
-                    Pressure1DGeom::from_half(p_half, nlev, BoundSpec::None, BoundSpec::None, ps.is_some())?
+                    Pressure1DGeom::from_half(
+                        p_half,
+                        nlev,
+                        BoundSpec::None,
+                        BoundSpec::None,
+                        ps.is_some(),
+                    )?
                 })
             } else {
                 None
@@ -550,7 +548,8 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                             let om = -s_col[kh].to_f64();
                             let pk = get_p_full(j, kh.min(nlev - 1));
                             let tk = temperature.unwrap()[j * nlev + kh.min(nlev - 1)].to_f64();
-                            let qk = specific_humidity.map(|q| q[j * nlev + kh.min(nlev - 1)].to_f64());
+                            let qk =
+                                specific_humidity.map(|q| q[j * nlev + kh.min(nlev - 1)].to_f64());
                             dst[kh] = T::from_f64(omega_to_w(om, pk, tk, qk, thermo));
                         }
                     } else {
@@ -576,8 +575,12 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                             for kh in 0..=nlev {
                                 let om = -s_half[(o * (nlev + 1) + kh) * n_inner + lj].to_f64();
                                 let pk = get_p_full(j, kh.min(nlev - 1));
-                                let tk = temperature.unwrap()[(o * nlev + kh.min(nlev - 1)) * n_inner + lj].to_f64();
-                                let qk = specific_humidity.map(|q| q[(o * nlev + kh.min(nlev - 1)) * n_inner + lj].to_f64());
+                                let tk = temperature.unwrap()
+                                    [(o * nlev + kh.min(nlev - 1)) * n_inner + lj]
+                                    .to_f64();
+                                let qk = specific_humidity.map(|q| {
+                                    q[(o * nlev + kh.min(nlev - 1)) * n_inner + lj].to_f64()
+                                });
                                 out[(o * out_nlev + kh) * n_inner + lj] =
                                     T::from_f64(omega_to_w(om, pk, tk, qk, thermo));
                             }
@@ -590,8 +593,10 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                                     om
                                 } else {
                                     let pk = get_p_full(j, k);
-                                    let tk = temperature.unwrap()[(o * nlev + k) * n_inner + lj].to_f64();
-                                    let qk = specific_humidity.map(|q| q[(o * nlev + k) * n_inner + lj].to_f64());
+                                    let tk = temperature.unwrap()[(o * nlev + k) * n_inner + lj]
+                                        .to_f64();
+                                    let qk = specific_humidity
+                                        .map(|q| q[(o * nlev + k) * n_inner + lj].to_f64());
                                     omega_to_w(om, pk, tk, qk, thermo)
                                 };
                                 out[(o * out_nlev + k) * n_inner + lj] = T::from_f64(val);
@@ -650,7 +655,8 @@ impl StreamingVerticalVelocityState {
         let hyb = HybridGeom::new(ak, bk, nlev, ps, ncol)?;
         if hyb.reversed {
             return Err(FullposError::InvalidArgument(
-                "StreamingVerticalVelocityState hybrid mode expects top-to-bottom ordering".to_string(),
+                "StreamingVerticalVelocityState hybrid mode expects top-to-bottom ordering"
+                    .to_string(),
             ));
         }
         let cumsum = StreamingColumnCumsumState::new_hybrid(
@@ -708,13 +714,26 @@ impl StreamingVerticalVelocityState {
             ));
         }
         let p1d = if is_full {
-            Pressure1DGeom::from_full(pressures, nlev, BoundSpec::None, BoundSpec::None, ps.is_some())?
+            Pressure1DGeom::from_full(
+                pressures,
+                nlev,
+                BoundSpec::None,
+                BoundSpec::None,
+                ps.is_some(),
+            )?
         } else {
-            Pressure1DGeom::from_half(pressures, nlev, BoundSpec::None, BoundSpec::None, ps.is_some())?
+            Pressure1DGeom::from_half(
+                pressures,
+                nlev,
+                BoundSpec::None,
+                BoundSpec::None,
+                ps.is_some(),
+            )?
         };
         if p1d.reversed {
             return Err(FullposError::InvalidArgument(
-                "StreamingVerticalVelocityState pressure mode expects ascending pressures".to_string(),
+                "StreamingVerticalVelocityState pressure mode expects ascending pressures"
+                    .to_string(),
             ));
         }
         let cumsum = StreamingColumnCumsumState::new_pressure_1d(
@@ -776,10 +795,11 @@ impl StreamingVerticalVelocityState {
         chunk_levels: usize,
         is_f32: bool,
     ) -> Result<StreamingMemoryEstimate> {
-        let est = self.cumsum.estimate_memory_bytes_typed(chunk_levels, is_f32)?;
+        let est = self
+            .cumsum
+            .estimate_memory_bytes_typed(chunk_levels, is_f32)?;
         let ncol = self.cumsum.ncol();
-        let extra_state = (self.prev_s.len()
-            + self.dlnps_dt.as_ref().map_or(0, |v| v.len()))
+        let extra_state = (self.prev_s.len() + self.dlnps_dt.as_ref().map_or(0, |v| v.len()))
             * std::mem::size_of::<f64>();
         let state_bytes = est.state_bytes.saturating_add(extra_state as u64);
         let threads = rayon::current_num_threads().max(1) as u64;
@@ -859,50 +879,50 @@ impl StreamingVerticalVelocityState {
         let is_first_chunk = self.cumsum.steps_done() == 0;
 
         // Build effective integrand chunk for StreamingColumnCumsumState
-        let eff_div_chunk: Vec<f64> = if let (Some(ref hyb), Some(ug)) = (&self.hyb, u_grad_lnps_chunk)
-        {
-            let ps_s = self.ps.as_ref().unwrap();
-            let mut buf = vec![0.0_f64; expected_in];
-            if n_inner == 1 {
-                for j in 0..ncol {
-                    let ps_j = ps_s[j];
-                    for lk in 0..chunk_levels {
-                        let k_glob = ks + lk;
-                        let idx = j * chunk_levels + lk;
-                        let dp_k = hyb.da[k_glob] + hyb.db[k_glob] * ps_j;
-                        buf[idx] = div_chunk[idx].to_f64()
-                            + (hyb.db[k_glob] / dp_k) * ps_j * ug[idx].to_f64();
+        let eff_div_chunk: Vec<f64> =
+            if let (Some(ref hyb), Some(ug)) = (&self.hyb, u_grad_lnps_chunk) {
+                let ps_s = self.ps.as_ref().unwrap();
+                let mut buf = vec![0.0_f64; expected_in];
+                if n_inner == 1 {
+                    for j in 0..ncol {
+                        let ps_j = ps_s[j];
+                        for lk in 0..chunk_levels {
+                            let k_glob = ks + lk;
+                            let idx = j * chunk_levels + lk;
+                            let dp_k = hyb.da[k_glob] + hyb.db[k_glob] * ps_j;
+                            buf[idx] = div_chunk[idx].to_f64()
+                                + (hyb.db[k_glob] / dp_k) * ps_j * ug[idx].to_f64();
+                        }
                     }
-                }
-            } else {
-                for o in 0..n_outer {
-                    for lk in 0..chunk_levels {
-                        let k_glob = ks + lk;
-                        let da_k = hyb.da[k_glob];
-                        let db_k = hyb.db[k_glob];
-                        for lj in 0..n_inner {
-                            let j = o * n_inner + lj;
-                            let ps_j = ps_s[j];
-                            let dp_k = da_k + db_k * ps_j;
-                            let idx = (o * chunk_levels + lk) * n_inner + lj;
-                            buf[idx] =
-                                div_chunk[idx].to_f64() + (db_k / dp_k) * ps_j * ug[idx].to_f64();
+                } else {
+                    for o in 0..n_outer {
+                        for lk in 0..chunk_levels {
+                            let k_glob = ks + lk;
+                            let da_k = hyb.da[k_glob];
+                            let db_k = hyb.db[k_glob];
+                            for lj in 0..n_inner {
+                                let j = o * n_inner + lj;
+                                let ps_j = ps_s[j];
+                                let dp_k = da_k + db_k * ps_j;
+                                let idx = (o * chunk_levels + lk) * n_inner + lj;
+                                buf[idx] = div_chunk[idx].to_f64()
+                                    + (db_k / dp_k) * ps_j * ug[idx].to_f64();
+                            }
                         }
                     }
                 }
-            }
-            buf
-        } else {
-            div_chunk.iter().map(|v| v.to_f64()).collect()
-        };
+                buf
+            } else {
+                div_chunk.iter().map(|v| v.to_f64()).collect()
+            };
 
         // Advance StreamingColumnCumsumState (returns half-level S_chunk!)
         let s_half_chunk =
             self.cumsum
                 .update_chunk(&eff_div_chunk, chunk_levels, Some(ks), Some(ke))?;
         let s_chunk_nlev = chunk_levels + usize::from(is_first_chunk);
-        let out_chunk_nlev =
-            chunk_levels + usize::from(self.config.level_location == LevelLocation::Half && is_first_chunk);
+        let out_chunk_nlev = chunk_levels
+            + usize::from(self.config.level_location == LevelLocation::Half && is_first_chunk);
         let mut out = T::alloc_zeroed(ncol * out_chunk_nlev);
 
         let custom_thermo;
@@ -920,128 +940,129 @@ impl StreamingVerticalVelocityState {
                     "StreamingVerticalVelocityState with output='sigma_dot' requires dlnps_dt for single-pass chunk emission".to_string(),
                 ));
             }
-            let emit_hybrid_col = |j: usize,
-                                   prev_s_val: &mut f64,
-                                   s_at: &dyn Fn(usize) -> f64,
-                                   div_at: &dyn Fn(usize) -> f64,
-                                   ug_at: &dyn Fn(usize) -> f64,
-                                   t_at: &dyn Fn(usize) -> f64,
-                                   q_at: &dyn Fn(usize) -> Option<f64>,
-                                   out_at: &mut dyn FnMut(usize, T)| {
-                let ps_j = ps_s[j];
-                if self.config.level_location == LevelLocation::Half {
-                    if is_first_chunk {
-                        out_at(0, T::ZERO);
-                    }
-                    for lk in 0..chunk_levels {
-                        let k_glob = ks + lk;
-                        let kh_glob = k_glob + 1;
-                        let s_idx = if is_first_chunk { lk + 1 } else { lk };
-                        let s_cur = s_at(s_idx);
-                        let p_h = hyb.ak[kh_glob] + hyb.bk[kh_glob] * ps_j;
-                        let val = match self.config.output {
-                            VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
-                                let ug_h = if u_grad_lnps_chunk.is_none() {
-                                    0.0
-                                } else {
-                                    ug_at(lk)
-                                };
-                                let om = hyb.bk[kh_glob] * ps_j * ug_h - s_cur;
-                                if self.config.output == VerticalVelocityOutput::Omega {
-                                    om
-                                } else if is_default {
-                                    omega_to_w(om, p_h, t_at(lk), q_at(lk), DefaultThermo)
-                                } else {
-                                    omega_to_w(
-                                        om,
-                                        p_h,
-                                        t_at(lk),
-                                        q_at(lk),
-                                        custom_thermo.unwrap(),
-                                    )
+            let emit_hybrid_col =
+                |j: usize,
+                 prev_s_val: &mut f64,
+                 s_at: &dyn Fn(usize) -> f64,
+                 div_at: &dyn Fn(usize) -> f64,
+                 ug_at: &dyn Fn(usize) -> f64,
+                 t_at: &dyn Fn(usize) -> f64,
+                 q_at: &dyn Fn(usize) -> Option<f64>,
+                 out_at: &mut dyn FnMut(usize, T)| {
+                    let ps_j = ps_s[j];
+                    if self.config.level_location == LevelLocation::Half {
+                        if is_first_chunk {
+                            out_at(0, T::ZERO);
+                        }
+                        for lk in 0..chunk_levels {
+                            let k_glob = ks + lk;
+                            let kh_glob = k_glob + 1;
+                            let s_idx = if is_first_chunk { lk + 1 } else { lk };
+                            let s_cur = s_at(s_idx);
+                            let p_h = hyb.ak[kh_glob] + hyb.bk[kh_glob] * ps_j;
+                            let val = match self.config.output {
+                                VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
+                                    let ug_h = if u_grad_lnps_chunk.is_none() {
+                                        0.0
+                                    } else {
+                                        ug_at(lk)
+                                    };
+                                    let om = hyb.bk[kh_glob] * ps_j * ug_h - s_cur;
+                                    if self.config.output == VerticalVelocityOutput::Omega {
+                                        om
+                                    } else if is_default {
+                                        omega_to_w(om, p_h, t_at(lk), q_at(lk), DefaultThermo)
+                                    } else {
+                                        omega_to_w(
+                                            om,
+                                            p_h,
+                                            t_at(lk),
+                                            q_at(lk),
+                                            custom_thermo.unwrap(),
+                                        )
+                                    }
                                 }
-                            }
-                            VerticalVelocityOutput::SigmaDot => {
-                                let dps_dt = ps_j * self.dlnps_dt.as_ref().unwrap()[j];
-                                let evel_p = -hyb.bk[kh_glob] * dps_dt - s_cur;
-                                let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
-                                    + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
-                                let dp_deta = if d_eta.abs() > 1.0e-12 {
-                                    ((hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j)
-                                        - (hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j))
-                                        / d_eta
-                                } else {
-                                    ps_j
-                                };
-                                evel_p / dp_deta
-                            }
-                        };
-                        let out_k = if is_first_chunk { lk + 1 } else { lk };
-                        out_at(out_k, T::from_f64(val));
-                        *prev_s_val = s_cur;
-                    }
-                } else {
-                    for lk in 0..chunk_levels {
-                        let k_glob = ks + lk;
-                        let s_idx = if is_first_chunk { lk + 1 } else { lk };
-                        let s_cur = s_at(s_idx);
-                        let s_top = *prev_s_val;
-                        let p_top = hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j;
-                        let p_bot = hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j;
-                        let dp_k = p_bot - p_top;
-                        let rdp = 1.0 / dp_k;
-                        let val = match self.config.output {
-                            VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
-                                let (lnpr, alph) = eval_gphpre_alpha_lnpr(
-                                    p_top,
-                                    p_bot,
-                                    k_glob == 0,
-                                    self.has_zero_top,
-                                );
-                                let p_full = 0.5 * (p_top + p_bot);
-                                let db_k = hyb.db[k_glob];
-                                let rtgr = rdp * (db_k + self.vc[k_glob] * lnpr * rdp);
-                                let vp = ps_j * ug_at(lk);
-                                let dk = div_at(lk);
-                                let om = (rtgr * vp
-                                    - rdp * alph * db_k * vp
-                                    - alph * dk
-                                    - rdp * s_top * lnpr)
-                                    * p_full;
-                                if self.config.output == VerticalVelocityOutput::Omega {
-                                    om
-                                } else if is_default {
-                                    omega_to_w(om, p_full, t_at(lk), q_at(lk), DefaultThermo)
-                                } else {
-                                    omega_to_w(
-                                        om,
-                                        p_full,
-                                        t_at(lk),
-                                        q_at(lk),
-                                        custom_thermo.unwrap(),
-                                    )
+                                VerticalVelocityOutput::SigmaDot => {
+                                    let dps_dt = ps_j * self.dlnps_dt.as_ref().unwrap()[j];
+                                    let evel_p = -hyb.bk[kh_glob] * dps_dt - s_cur;
+                                    let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
+                                        + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
+                                    let dp_deta = if d_eta.abs() > 1.0e-12 {
+                                        ((hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j)
+                                            - (hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j))
+                                            / d_eta
+                                    } else {
+                                        ps_j
+                                    };
+                                    evel_p / dp_deta
                                 }
-                            }
-                            VerticalVelocityOutput::SigmaDot => {
-                                let dps_dt = ps_j * self.dlnps_dt.as_ref().unwrap()[j];
-                                let evel_top = -hyb.bk[k_glob] * dps_dt - s_top;
-                                let evel_bot = -hyb.bk[k_glob + 1] * dps_dt - s_cur;
-                                let evel_mid = 0.5 * (evel_top + evel_bot);
-                                let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
-                                    + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
-                                let dp_deta = if d_eta.abs() > 1.0e-12 {
-                                    dp_k / d_eta
-                                } else {
-                                    ps_j
-                                };
-                                evel_mid / dp_deta
-                            }
-                        };
-                        out_at(lk, T::from_f64(val));
-                        *prev_s_val = s_cur;
+                            };
+                            let out_k = if is_first_chunk { lk + 1 } else { lk };
+                            out_at(out_k, T::from_f64(val));
+                            *prev_s_val = s_cur;
+                        }
+                    } else {
+                        for lk in 0..chunk_levels {
+                            let k_glob = ks + lk;
+                            let s_idx = if is_first_chunk { lk + 1 } else { lk };
+                            let s_cur = s_at(s_idx);
+                            let s_top = *prev_s_val;
+                            let p_top = hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j;
+                            let p_bot = hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j;
+                            let dp_k = p_bot - p_top;
+                            let rdp = 1.0 / dp_k;
+                            let val = match self.config.output {
+                                VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
+                                    let (lnpr, alph) = eval_gphpre_alpha_lnpr(
+                                        p_top,
+                                        p_bot,
+                                        k_glob == 0,
+                                        self.has_zero_top,
+                                    );
+                                    let p_full = 0.5 * (p_top + p_bot);
+                                    let db_k = hyb.db[k_glob];
+                                    let rtgr = rdp * (db_k + self.vc[k_glob] * lnpr * rdp);
+                                    let vp = ps_j * ug_at(lk);
+                                    let dk = div_at(lk);
+                                    let om = (rtgr * vp
+                                        - rdp * alph * db_k * vp
+                                        - alph * dk
+                                        - rdp * s_top * lnpr)
+                                        * p_full;
+                                    if self.config.output == VerticalVelocityOutput::Omega {
+                                        om
+                                    } else if is_default {
+                                        omega_to_w(om, p_full, t_at(lk), q_at(lk), DefaultThermo)
+                                    } else {
+                                        omega_to_w(
+                                            om,
+                                            p_full,
+                                            t_at(lk),
+                                            q_at(lk),
+                                            custom_thermo.unwrap(),
+                                        )
+                                    }
+                                }
+                                VerticalVelocityOutput::SigmaDot => {
+                                    let dps_dt = ps_j * self.dlnps_dt.as_ref().unwrap()[j];
+                                    let evel_top = -hyb.bk[k_glob] * dps_dt - s_top;
+                                    let evel_bot = -hyb.bk[k_glob + 1] * dps_dt - s_cur;
+                                    let evel_mid = 0.5 * (evel_top + evel_bot);
+                                    let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
+                                        + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
+                                    let dp_deta = if d_eta.abs() > 1.0e-12 {
+                                        dp_k / d_eta
+                                    } else {
+                                        ps_j
+                                    };
+                                    evel_mid / dp_deta
+                                }
+                            };
+                            out_at(lk, T::from_f64(val));
+                            *prev_s_val = s_cur;
+                        }
                     }
-                }
-            };
+                };
 
             if n_inner == 1 {
                 for j in 0..ncol {
@@ -1162,9 +1183,15 @@ impl StreamingVerticalVelocityState {
                         specific_humidity_chunk.map(|q| q[j * chunk_levels + lk].to_f64())
                     };
                     let dst = &mut out[j * out_chunk_nlev..(j + 1) * out_chunk_nlev];
-                    emit_pres_col(&mut self.prev_s[j], &|k| s_col[k], &t_at, &q_at, &mut |k, v| {
-                        dst[k] = v;
-                    });
+                    emit_pres_col(
+                        &mut self.prev_s[j],
+                        &|k| s_col[k],
+                        &t_at,
+                        &q_at,
+                        &mut |k, v| {
+                            dst[k] = v;
+                        },
+                    );
                 }
             } else {
                 for o in 0..n_outer {
@@ -1179,13 +1206,9 @@ impl StreamingVerticalVelocityState {
                             specific_humidity_chunk
                                 .map(|q| q[(o * chunk_levels + lk) * n_inner + lj].to_f64())
                         };
-                        emit_pres_col(
-                            &mut self.prev_s[j],
-                            &s_at,
-                            &t_at,
-                            &q_at,
-                            &mut |k, v| out[(o * out_chunk_nlev + k) * n_inner + lj] = v,
-                        );
+                        emit_pres_col(&mut self.prev_s[j], &s_at, &t_at, &q_at, &mut |k, v| {
+                            out[(o * out_chunk_nlev + k) * n_inner + lj] = v
+                        });
                     }
                 }
             }

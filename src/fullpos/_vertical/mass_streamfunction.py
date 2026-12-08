@@ -560,14 +560,14 @@ def mass_streamfunction(
             bw_flat = _flatten_surface_for_msf(barotropic_wind, lead_shape, horiz_shape, "barotropic_wind")
             if target_pressures is None:
                 raise ValueError("target_pressures is required for hybrid mass_streamfunction")
-            tgt_pa = np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
+            tgt_pa_hyb = np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
             psi_raw, ax_coords = _native_col_fn("mass_streamfunction_native")(
                 w_in,
                 grid_spec=grid_spec,
                 ak=ak,
                 bk=bk,
                 ps=ps_flat,
-                target_pressures=tgt_pa,
+                target_pressures=tgt_pa_hyb,
                 axis=eff_axis,
                 lat_min=float(lat_min),
                 lat_max=float(lat_max),
@@ -579,11 +579,11 @@ def mass_streamfunction(
                 barotropic_wind=bw_flat,
                 constants=tc,
             )
-            p_out_coord = tgt_pa
+            p_out_coord = tgt_pa_hyb
         else:
             ps_flat = _flatten_surface_for_msf(surface_pressure, lead_shape, horiz_shape, "surface_pressure")
             bw_flat = _flatten_surface_for_msf(barotropic_wind, lead_shape, horiz_shape, "barotropic_wind")
-            tgt_pa = (
+            tgt_pa: np.ndarray | None = (
                 None
                 if target_pressures is None
                 else np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
@@ -673,7 +673,7 @@ def mass_streamfunction(
     w_in, lead_shape, is_3d = _reshape_wind_to_3d(arr, horiz_shape, vertical_axis)
     ps_flat = _flatten_surface_for_msf(surface_pressure, lead_shape, horiz_shape, "surface_pressure")
     bw_flat = _flatten_surface_for_msf(barotropic_wind, lead_shape, horiz_shape, "barotropic_wind")
-    tgt_pa = (
+    tgt_pa_np: np.ndarray | None = (
         None
         if target_pressures is None
         else np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
@@ -687,20 +687,20 @@ def mass_streamfunction(
     coord_kw: dict[str, Any]
     if hybrid_coefficients is not None:
         ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
-        if tgt_pa is None:
+        if tgt_pa_np is None:
             raise ValueError("target_pressures is required for hybrid mass_streamfunction")
-        coord_kw = {"ak": ak, "bk": bk, "ps": ps_flat, "target_pressures": tgt_pa}
+        coord_kw = {"ak": ak, "bk": bk, "ps": ps_flat, "target_pressures": tgt_pa_np}
     elif half_pressures is not None:
         coord_kw = {
             "p_half": np.ascontiguousarray(np.asarray(half_pressures, dtype=np.float64)).reshape(-1),
             "ps": ps_flat,
-            "target_pressures": tgt_pa,
+            "target_pressures": tgt_pa_np,
         }
     else:
         coord_kw = {
             "p_full": np.ascontiguousarray(np.asarray(pressure, dtype=np.float64)).reshape(-1),
             "ps": ps_flat,
-            "target_pressures": tgt_pa,
+            "target_pressures": tgt_pa_np,
         }
 
     psi_raw, ax_coords = _native_col_fn("mass_streamfunction_native")(

@@ -25,8 +25,9 @@ use crate::hydrostatic::{
     should_parallelize, validate_hybrid_ab, HybridTopPrefix,
 };
 use crate::pp_chain::{
-    ctstar_point_with_tc, ppflev_point, ppq_col, ppq_col_blend_masked, ppt_col_blend_masked_with_tc,
-    ppt_col_with_tc, ppuv_col, ppuv_col_blend_masked, PpBracketPoint, PpColTables,
+    ctstar_point_with_tc, ppflev_point, ppq_col, ppq_col_blend_masked,
+    ppt_col_blend_masked_with_tc, ppt_col_with_tc, ppuv_col, ppuv_col_blend_masked, PpBracketPoint,
+    PpColTables,
 };
 use crate::targets::{
     fpps_col_with_tc, fpview_col, fpview_weights, is_identity_hybrid_grid, VERTICAL_TILE_COLS,
@@ -367,7 +368,8 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             &mut s.geoph,
             &mut s.geopf,
         );
-        let (ptstar, _) = ctstar_point_with_tc(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1, thermo);
+        let (ptstar, _) =
+            ctstar_point_with_tc(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1, thermo);
         let mut p_out = [0.0_f64; 1];
         fpps_col_with_tc(
             &s.geoph,
@@ -1547,7 +1549,8 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                     s.pepr2f_buf
                         .copy_from_slice(&targets[j * nout..(j + 1) * nout]);
                 }
-                let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(&ctx, s, j, thermo)?;
+                let (run_escale, is_id, k_src_start) =
+                    prepare_and_run_core_col(&ctx, s, j, thermo)?;
 
                 let out_r = lj * nout..(lj + 1) * nout;
                 for lev in 0..nout {
@@ -1778,7 +1781,8 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                     s.pepr2f_buf
                         .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
                 }
-                let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(&ctx, s, j, thermo)?;
+                let (run_escale, is_id, k_src_start) =
+                    prepare_and_run_core_col(&ctx, s, j, thermo)?;
                 s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
                 if has_uv {
                     s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);

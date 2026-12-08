@@ -2281,7 +2281,8 @@ pub fn adjust_batch_window_with_env(
     let rss_delta = current_rss_bytes.saturating_sub(baseline_rss_bytes);
     let rss_delta_128 = rss_delta as u128;
     let raw_headroom = (available_bytes as u128).saturating_mul(70) / 100;
-    let headroom = (raw_headroom / (eff_workers as u128)).saturating_sub(extra_private_bytes as u128);
+    let headroom =
+        (raw_headroom / (eff_workers as u128)).saturating_sub(extra_private_bytes as u128);
     let effective_budget = budget_bytes.min(headroom.max(1));
 
     let cur_planes = checked_prod_u128(current_batch).max(1);
@@ -3319,19 +3320,31 @@ VmRSS:\t  262144 kB
         assert!(!balanced.low_ram_clamped);
         assert!(!balanced.oversubscribed);
         assert_eq!(
-            balanced.env_recommendations.get("RAYON_NUM_THREADS").map(String::as_str),
+            balanced
+                .env_recommendations
+                .get("RAYON_NUM_THREADS")
+                .map(String::as_str),
             Some("5")
         );
         assert_eq!(
-            balanced.env_recommendations.get("OMP_NUM_THREADS").map(String::as_str),
+            balanced
+                .env_recommendations
+                .get("OMP_NUM_THREADS")
+                .map(String::as_str),
             Some("1")
         );
         assert_eq!(
-            balanced.env_recommendations.get("OPENBLAS_NUM_THREADS").map(String::as_str),
+            balanced
+                .env_recommendations
+                .get("OPENBLAS_NUM_THREADS")
+                .map(String::as_str),
             Some("1")
         );
         assert_eq!(
-            balanced.env_recommendations.get("FULLPOS_NUM_WORKERS").map(String::as_str),
+            balanced
+                .env_recommendations
+                .get("FULLPOS_NUM_WORKERS")
+                .map(String::as_str),
             Some("12")
         );
         assert!(balanced.estimated_total_rss_bytes <= 96 * (GIB as u128));

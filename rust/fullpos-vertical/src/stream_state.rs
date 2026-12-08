@@ -317,8 +317,8 @@ impl HydrostaticStreamState {
         }
 
         let top_idx = if !reversed { 0 } else { nlev };
-        let has_zero_top =
-            ak[top_idx] + bk[top_idx] * ps_min <= TOPPRES || ak[top_idx] + bk[top_idx] * ps_max <= TOPPRES;
+        let has_zero_top = ak[top_idx] + bk[top_idx] * ps_min <= TOPPRES
+            || ak[top_idx] + bk[top_idx] * ps_max <= TOPPRES;
 
         let mut n_pure_p = 0;
         let mut prefix_dp = Vec::new();
@@ -715,14 +715,21 @@ impl HydrostaticStreamState {
                     let q_col = q_chunk.map(|s| &s[off..off + chunk_levels]);
                     let mut phi_b = *phi_bot;
 
-                    let step_k = |lk: usize, k_glob: usize, phi_b: &mut f64, out: &mut Option<&mut [f64]>| {
+                    let step_k = |lk: usize,
+                                  k_glob: usize,
+                                  phi_b: &mut f64,
+                                  out: &mut Option<&mut [f64]>| {
                         let (lnpr, alph) = if !reversed && k_glob < n_pure_p {
                             (prefix_lnpr[k_glob], prefix_alph[k_glob])
                         } else {
                             let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                             let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                             let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                            let is_top = if !reversed { k_glob == 0 } else { k_glob == nlev - 1 };
+                            let is_top = if !reversed {
+                                k_glob == 0
+                            } else {
+                                k_glob == nlev - 1
+                            };
                             eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top)
                         };
                         let tk = t_col[lk].to_f64();
@@ -779,74 +786,76 @@ impl HydrostaticStreamState {
         }
 
         // Strided `(n_outer, chunk_levels, n_inner)` with `n_inner > 1`
-        let run_row_tile = |o: usize,
-                            col_start: usize,
-                            phi_seg: &mut [f64],
-                            mut out_o: Option<&mut [f64]>| {
-            let tile_cols = phi_seg.len();
-            let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
-            let base = o * chunk_levels * n_inner + col_start;
+        let run_row_tile =
+            |o: usize, col_start: usize, phi_seg: &mut [f64], mut out_o: Option<&mut [f64]>| {
+                let tile_cols = phi_seg.len();
+                let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+                let base = o * chunk_levels * n_inner + col_start;
 
-            let mut step_lk = |lk: usize, k_glob: usize| {
-                let row_off = base + lk * n_inner;
-                let t_row = &t_chunk[row_off..row_off + tile_cols];
-                let q_row = q_chunk.map(|s| &s[row_off..row_off + tile_cols]);
-                let out_row_off = lk * n_inner + col_start;
-                if !reversed && k_glob < n_pure_p {
-                    let lnpr = prefix_lnpr[k_glob];
-                    let alph = prefix_alph[k_glob];
-                    for lj in 0..tile_cols {
-                        let tk = t_row[lj].to_f64();
-                        let r_moist = if has_q {
-                            thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                let mut step_lk = |lk: usize, k_glob: usize| {
+                    let row_off = base + lk * n_inner;
+                    let t_row = &t_chunk[row_off..row_off + tile_cols];
+                    let q_row = q_chunk.map(|s| &s[row_off..row_off + tile_cols]);
+                    let out_row_off = lk * n_inner + col_start;
+                    if !reversed && k_glob < n_pure_p {
+                        let lnpr = prefix_lnpr[k_glob];
+                        let alph = prefix_alph[k_glob];
+                        for lj in 0..tile_cols {
+                            let tk = t_row[lj].to_f64();
+                            let r_moist = if has_q {
+                                thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                            } else {
+                                thermo.rd()
+                            };
+                            let rt = r_moist * tk;
+                            let phi_k = phi_seg[lj] + alph * rt;
+                            phi_seg[lj] += rt * lnpr;
+                            if let Some(ref mut o_buf) = out_o {
+                                o_buf[out_row_off + lj] = phi_k;
+                            }
+                        }
+                    } else {
+                        let a0 = ak[k_glob];
+                        let b0 = bk[k_glob];
+                        let a1 = ak[k_glob + 1];
+                        let b1 = bk[k_glob + 1];
+                        let is_top = if !reversed {
+                            k_glob == 0
                         } else {
-                            thermo.rd()
+                            k_glob == nlev - 1
                         };
-                        let rt = r_moist * tk;
-                        let phi_k = phi_seg[lj] + alph * rt;
-                        phi_seg[lj] += rt * lnpr;
-                        if let Some(ref mut o_buf) = out_o {
-                            o_buf[out_row_off + lj] = phi_k;
+                        for lj in 0..tile_cols {
+                            let ps_j = ps_row[lj];
+                            let p0 = a0 + b0 * ps_j;
+                            let p1 = a1 + b1 * ps_j;
+                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                            let (lnpr, alph) = eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top);
+                            let tk = t_row[lj].to_f64();
+                            let r_moist = if has_q {
+                                thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                            } else {
+                                thermo.rd()
+                            };
+                            let rt = r_moist * tk;
+                            let phi_k = phi_seg[lj] + alph * rt;
+                            phi_seg[lj] += rt * lnpr;
+                            if let Some(ref mut o_buf) = out_o {
+                                o_buf[out_row_off + lj] = phi_k;
+                            }
                         }
                     }
+                };
+
+                if !reversed {
+                    for lk in (0..chunk_levels).rev() {
+                        step_lk(lk, k_start + lk);
+                    }
                 } else {
-                    let a0 = ak[k_glob];
-                    let b0 = bk[k_glob];
-                    let a1 = ak[k_glob + 1];
-                    let b1 = bk[k_glob + 1];
-                    let is_top = if !reversed { k_glob == 0 } else { k_glob == nlev - 1 };
-                    for lj in 0..tile_cols {
-                        let ps_j = ps_row[lj];
-                        let p0 = a0 + b0 * ps_j;
-                        let p1 = a1 + b1 * ps_j;
-                        let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                        let (lnpr, alph) = eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top);
-                        let tk = t_row[lj].to_f64();
-                        let r_moist = if has_q {
-                            thermo.r_moist(q_row.unwrap()[lj].to_f64())
-                        } else {
-                            thermo.rd()
-                        };
-                        let rt = r_moist * tk;
-                        let phi_k = phi_seg[lj] + alph * rt;
-                        phi_seg[lj] += rt * lnpr;
-                        if let Some(ref mut o_buf) = out_o {
-                            o_buf[out_row_off + lj] = phi_k;
-                        }
+                    for lk in 0..chunk_levels {
+                        step_lk(lk, k_start + lk);
                     }
                 }
             };
-
-            if !reversed {
-                for lk in (0..chunk_levels).rev() {
-                    step_lk(lk, k_start + lk);
-                }
-            } else {
-                for lk in 0..chunk_levels {
-                    step_lk(lk, k_start + lk);
-                }
-            }
-        };
 
         if let Some(out_slice) = phi_full_out {
             let out_o_len = chunk_levels * n_inner;
@@ -1029,7 +1038,11 @@ impl HydrostaticStreamState {
                         };
                         let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                         let k_glob = k_start + lk;
-                        let is_top = if !reversed { k_glob == 0 } else { k_glob == nlev - 1 };
+                        let is_top = if !reversed {
+                            k_glob == 0
+                        } else {
+                            k_glob == nlev - 1
+                        };
                         let (lnpr, alph) = eval_gphpre_layer_fast(pt, pb, is_top, pt <= TOPPRES);
                         let tk = t_col[lk].to_f64();
                         let r_moist = match q_col {
@@ -1084,75 +1097,80 @@ impl HydrostaticStreamState {
             return;
         }
 
-        let run_row = |o: usize,
-                       col_start: usize,
-                       phi_seg: &mut [f64],
-                       mut out_o: Option<&mut [f64]>| {
-            let tile_cols = phi_seg.len();
-            let base = o * chunk_levels * n_inner + col_start;
-            let p_base = o * (chunk_levels + 1) * n_inner + col_start;
+        let run_row =
+            |o: usize, col_start: usize, phi_seg: &mut [f64], mut out_o: Option<&mut [f64]>| {
+                let tile_cols = phi_seg.len();
+                let base = o * chunk_levels * n_inner + col_start;
+                let p_base = o * (chunk_levels + 1) * n_inner + col_start;
 
-            let mut step_lk = |lk: usize| {
-                let row_off = base + lk * n_inner;
-                let t_row = &t_chunk[row_off..row_off + tile_cols];
-                let q_row = q_chunk.map(|s| &s[row_off..row_off + tile_cols]);
-                let out_row_off = lk * n_inner + col_start;
-                let k_glob = k_start + lk;
-                let is_top = if !reversed { k_glob == 0 } else { k_glob == nlev - 1 };
+                let mut step_lk = |lk: usize| {
+                    let row_off = base + lk * n_inner;
+                    let t_row = &t_chunk[row_off..row_off + tile_cols];
+                    let q_row = q_chunk.map(|s| &s[row_off..row_off + tile_cols]);
+                    let out_row_off = lk * n_inner + col_start;
+                    let k_glob = k_start + lk;
+                    let is_top = if !reversed {
+                        k_glob == 0
+                    } else {
+                        k_glob == nlev - 1
+                    };
 
-                if p_is_1d {
-                    let p0 = p_half_chunk[lk].to_f64();
-                    let p1 = p_half_chunk[lk + 1].to_f64();
-                    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                    let (lnpr, alph) = eval_gphpre_layer_fast(pt, pb, is_top, pt <= TOPPRES);
-                    for lj in 0..tile_cols {
-                        let tk = t_row[lj].to_f64();
-                        let r_moist = if has_q {
-                            thermo.r_moist(q_row.unwrap()[lj].to_f64())
-                        } else {
-                            thermo.rd()
-                        };
-                        let rt = r_moist * tk;
-                        let phi_k = phi_seg[lj] + alph * rt;
-                        phi_seg[lj] += rt * lnpr;
-                        if let Some(ref mut o_buf) = out_o {
-                            o_buf[out_row_off + lj] = phi_k;
-                        }
-                    }
-                } else {
-                    let p0_row = &p_half_chunk[p_base + lk * n_inner..p_base + lk * n_inner + tile_cols];
-                    let p1_row = &p_half_chunk[p_base + (lk + 1) * n_inner..p_base + (lk + 1) * n_inner + tile_cols];
-                    for lj in 0..tile_cols {
-                        let p0 = p0_row[lj].to_f64();
-                        let p1 = p1_row[lj].to_f64();
+                    if p_is_1d {
+                        let p0 = p_half_chunk[lk].to_f64();
+                        let p1 = p_half_chunk[lk + 1].to_f64();
                         let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                         let (lnpr, alph) = eval_gphpre_layer_fast(pt, pb, is_top, pt <= TOPPRES);
-                        let tk = t_row[lj].to_f64();
-                        let r_moist = if has_q {
-                            thermo.r_moist(q_row.unwrap()[lj].to_f64())
-                        } else {
-                            thermo.rd()
-                        };
-                        let rt = r_moist * tk;
-                        let phi_k = phi_seg[lj] + alph * rt;
-                        phi_seg[lj] += rt * lnpr;
-                        if let Some(ref mut o_buf) = out_o {
-                            o_buf[out_row_off + lj] = phi_k;
+                        for lj in 0..tile_cols {
+                            let tk = t_row[lj].to_f64();
+                            let r_moist = if has_q {
+                                thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                            } else {
+                                thermo.rd()
+                            };
+                            let rt = r_moist * tk;
+                            let phi_k = phi_seg[lj] + alph * rt;
+                            phi_seg[lj] += rt * lnpr;
+                            if let Some(ref mut o_buf) = out_o {
+                                o_buf[out_row_off + lj] = phi_k;
+                            }
                         }
+                    } else {
+                        let p0_row =
+                            &p_half_chunk[p_base + lk * n_inner..p_base + lk * n_inner + tile_cols];
+                        let p1_row = &p_half_chunk
+                            [p_base + (lk + 1) * n_inner..p_base + (lk + 1) * n_inner + tile_cols];
+                        for lj in 0..tile_cols {
+                            let p0 = p0_row[lj].to_f64();
+                            let p1 = p1_row[lj].to_f64();
+                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                            let (lnpr, alph) =
+                                eval_gphpre_layer_fast(pt, pb, is_top, pt <= TOPPRES);
+                            let tk = t_row[lj].to_f64();
+                            let r_moist = if has_q {
+                                thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                            } else {
+                                thermo.rd()
+                            };
+                            let rt = r_moist * tk;
+                            let phi_k = phi_seg[lj] + alph * rt;
+                            phi_seg[lj] += rt * lnpr;
+                            if let Some(ref mut o_buf) = out_o {
+                                o_buf[out_row_off + lj] = phi_k;
+                            }
+                        }
+                    }
+                };
+
+                if !reversed {
+                    for lk in (0..chunk_levels).rev() {
+                        step_lk(lk);
+                    }
+                } else {
+                    for lk in 0..chunk_levels {
+                        step_lk(lk);
                     }
                 }
             };
-
-            if !reversed {
-                for lk in (0..chunk_levels).rev() {
-                    step_lk(lk);
-                }
-            } else {
-                for lk in 0..chunk_levels {
-                    step_lk(lk);
-                }
-            }
-        };
 
         if let Some(out_slice) = phi_full_out {
             let out_o_len = chunk_levels * n_inner;
@@ -1250,7 +1268,11 @@ impl ChunkSeamState {
             half_seam: Vec::new(),
             field_seams: vec![0.0_f64; field_elems],
             n_fields,
-            done: if track_done { vec![0_u8; ncol] } else { Vec::new() },
+            done: if track_done {
+                vec![0_u8; ncol]
+            } else {
+                Vec::new()
+            },
             done_count: 0,
         })
     }
@@ -1294,7 +1316,12 @@ impl ChunkSeamState {
     }
 
     /// Advance the chunk cursor after processing `[k_start, k_stop)` and update `populated_levels`.
-    pub fn commit_chunk_range(&mut self, k_start: usize, k_stop: usize, populated: usize) -> Result<()> {
+    pub fn commit_chunk_range(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        populated: usize,
+    ) -> Result<()> {
         self.validate_chunk_range(k_start, k_stop)?;
         self.next_k = match self.direction {
             StreamDirection::TopDown => k_stop,
