@@ -12,6 +12,7 @@ pub mod grid;
 pub mod healpix;
 pub mod planner;
 pub mod precision;
+pub mod thread_pool;
 
 pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
@@ -33,6 +34,10 @@ pub use planner::{
     WorkerPoolPlan,
 };
 pub use precision::{FullposFloat, PAR_WORK_THRESHOLD};
+pub use thread_pool::{
+    active_rayon_threads, current_scoped_threads, run_with_resolved, run_with_resolved_dyn,
+    run_with_threads, set_scoped_threads,
+};
 
 #[cfg(test)]
 mod tests {

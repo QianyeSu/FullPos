@@ -25,6 +25,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     CubedSphereGrid,
@@ -118,6 +119,7 @@ def _dask_regrid_block(
     *,
     regridder: Regridder,
     chunk_size: int | None,
+    num_threads: int | None = None,
 ) -> np.ndarray:
     """Execute one concrete chunk inside ``dask.array.map_blocks``."""
     if block.size == 0:
@@ -125,7 +127,12 @@ def _dask_regrid_block(
         leading_shape = block.shape[: block.ndim - horiz_ndim]
         work_dtype = np.float32 if block.dtype == np.float32 else np.float64
         return np.empty(leading_shape + regridder.target_shape, dtype=work_dtype)
-    return regridder.regrid_values(block, axis=-1, chunk_size=chunk_size)
+    return regridder.regrid_values(
+        block,
+        axis=-1,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+    )
 
 
 def _dask_regrid_vector_block(
@@ -819,6 +826,7 @@ class Regridder:
         *,
         axis: int | tuple[int, ...] = -1,
         chunk_size: int | None = None,
+        num_threads: int | None = None,
     ):
         import dask.array as da
 
@@ -854,6 +862,7 @@ class Regridder:
             moved,
             regridder=self,
             chunk_size=chunk_size,
+            num_threads=num_threads,
             dtype=work_dtype,
             chunks=out_chunks,
             drop_axis=drop_axis,
@@ -892,93 +901,98 @@ class Regridder:
         *,
         axis: int | tuple[int, ...] = -1,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ):
         """Regrid NumPy or lazy Dask array values using this object's configured grid pair."""
-        resolved_chunk_size = self._resolve_chunk_size(chunk_size)
-        if _is_dask_array(values):
-            return self._regrid_dask_values(
-                values, axis=axis, chunk_size=resolved_chunk_size
-            )
-
-        arr_probe = np.asarray(values)
-        if arr_probe.ndim > len(self.source_shape):
-            axes_probe = _resolve_horizontal_axes(arr_probe, self.source_shape, axis)
-            leading_probe = tuple(
-                arr_probe.shape[i] for i in range(arr_probe.ndim) if i not in axes_probe
-            )
-            if 0 in leading_probe:
-                work_dtype = np.float32 if arr_probe.dtype == np.float32 else np.float64
-                _, _, moved_back_probe = _move_horizontal_to_end(
-                    arr_probe, self.source_shape, axis
-                )
-                empty_res = np.empty(leading_probe + self.target_shape, dtype=work_dtype)
-                if moved_back_probe is None:
-                    return empty_res
-                return _move_horizontal_from_end(
-                    empty_res, self.target_shape, moved_back_probe, len(self.source_shape)
+        with scoped_threads(num_threads):
+            resolved_chunk_size = self._resolve_chunk_size(chunk_size)
+            if _is_dask_array(values):
+                return self._regrid_dask_values(
+                    values,
+                    axis=axis,
+                    chunk_size=resolved_chunk_size,
+                    num_threads=num_threads,
                 )
 
-        if self._fpw is not None:
-            return self._regrid_csr_numpy(values, axis=axis)
+            arr_probe = np.asarray(values)
+            if arr_probe.ndim > len(self.source_shape):
+                axes_probe = _resolve_horizontal_axes(arr_probe, self.source_shape, axis)
+                leading_probe = tuple(
+                    arr_probe.shape[i] for i in range(arr_probe.ndim) if i not in axes_probe
+                )
+                if 0 in leading_probe:
+                    work_dtype = np.float32 if arr_probe.dtype == np.float32 else np.float64
+                    _, _, moved_back_probe = _move_horizontal_to_end(
+                        arr_probe, self.source_shape, axis
+                    )
+                    empty_res = np.empty(leading_probe + self.target_shape, dtype=work_dtype)
+                    if moved_back_probe is None:
+                        return empty_res
+                    return _move_horizontal_from_end(
+                        empty_res, self.target_shape, moved_back_probe, len(self.source_shape)
+                    )
 
-        if (
-            self.method == "masked"
-            and isinstance(self.source_grid, GaussianGrid)
-            and isinstance(self.target_grid, GaussianGrid)
-        ):
-            return masked_regrid_values(
+            if self._fpw is not None:
+                return self._regrid_csr_numpy(values, axis=axis)
+
+            if (
+                self.method == "masked"
+                and isinstance(self.source_grid, GaussianGrid)
+                and isinstance(self.target_grid, GaussianGrid)
+            ):
+                return masked_regrid_values(
+                    values,
+                    source_grid=self.source_grid,
+                    target_grid=self.target_grid,
+                    axis=axis,
+                    chunk_size=resolved_chunk_size,
+                    missing_value=self.missing_value,
+                    nonlinear=self.nonlinear,
+                )
+
+            if (
+                self.method == "linear"
+                and isinstance(self.source_grid, GaussianGrid)
+                and isinstance(self.target_grid, GaussianGrid)
+            ):
+                arr = np.asarray(values)
+                expected_shape = _horizontal_shape(self.source_grid)
+                horizontal_ndim = len(expected_shape)
+                arr, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
+                if not arr.flags.c_contiguous:
+                    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+                    arr = np.ascontiguousarray(arr, dtype=work_dtype)
+                flat = arr.reshape((-1, self.source_grid.size))
+                out = spectral_regrid_chunks(
+                    flat,
+                    source_grid=self.source_grid,
+                    target_grid=self.target_grid,
+                    ntrunc=self.ntrunc,
+                    chunk_size=resolved_chunk_size,
+                    missing_policy=self.missing_policy,
+                )
+                target_shape = _horizontal_shape(self.target_grid)
+                result = out.reshape(leading_shape + target_shape)
+                if moved_back is None:
+                    return result
+                return _move_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
+
+            from .api import regrid_values as _regrid_values
+
+            return _regrid_values(
                 values,
                 source_grid=self.source_grid,
                 target_grid=self.target_grid,
+                ntrunc=self.ntrunc,
                 axis=axis,
                 chunk_size=resolved_chunk_size,
-                missing_value=self.missing_value,
-                nonlinear=self.nonlinear,
-            )
-
-        if (
-            self.method == "linear"
-            and isinstance(self.source_grid, GaussianGrid)
-            and isinstance(self.target_grid, GaussianGrid)
-        ):
-            arr = np.asarray(values)
-            expected_shape = _horizontal_shape(self.source_grid)
-            horizontal_ndim = len(expected_shape)
-            arr, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
-            if not arr.flags.c_contiguous:
-                work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
-                arr = np.ascontiguousarray(arr, dtype=work_dtype)
-            flat = arr.reshape((-1, self.source_grid.size))
-            out = spectral_regrid_chunks(
-                flat,
-                source_grid=self.source_grid,
-                target_grid=self.target_grid,
-                ntrunc=self.ntrunc,
-                chunk_size=resolved_chunk_size,
                 missing_policy=self.missing_policy,
+                nonlinear=self.nonlinear,
+                method=self.method,
+                polar_mode=self.polar_mode,
+                missing_value=self.missing_value,
+                **self.method_kwargs,
             )
-            target_shape = _horizontal_shape(self.target_grid)
-            result = out.reshape(leading_shape + target_shape)
-            if moved_back is None:
-                return result
-            return _move_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
-
-        from .api import regrid_values as _regrid_values
-
-        return _regrid_values(
-            values,
-            source_grid=self.source_grid,
-            target_grid=self.target_grid,
-            ntrunc=self.ntrunc,
-            axis=axis,
-            chunk_size=resolved_chunk_size,
-            missing_policy=self.missing_policy,
-            nonlinear=self.nonlinear,
-            method=self.method,
-            polar_mode=self.polar_mode,
-            missing_value=self.missing_value,
-            **self.method_kwargs,
-        )
 
     def regrid_data_array(
         self,
@@ -986,77 +1000,84 @@ class Regridder:
         *,
         keep_attrs: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> xr.DataArray:
         """Regrid an ``xarray.DataArray`` (eager or Dask-backed) lazily if Dask-backed."""
-        resolved_chunk_size = self._resolve_chunk_size(chunk_size)
-        is_dask = _is_dask_xarray(obj)
+        with scoped_threads(num_threads):
+            resolved_chunk_size = self._resolve_chunk_size(chunk_size)
+            is_dask = _is_dask_xarray(obj)
 
-        if (
-            not is_dask
-            and self._fpw is None
-            and self.method == "masked"
-            and isinstance(self.source_grid, GaussianGrid)
-            and isinstance(self.target_grid, GaussianGrid)
-        ):
-            return masked_regrid_data_array(
-                obj,
-                source_grid=self.source_grid,
-                target_grid=self.target_grid,
-                chunk_size=resolved_chunk_size,
-                missing_value=self.missing_value,
+            if (
+                not is_dask
+                and self._fpw is None
+                and self.method == "masked"
+                and isinstance(self.source_grid, GaussianGrid)
+                and isinstance(self.target_grid, GaussianGrid)
+            ):
+                return masked_regrid_data_array(
+                    obj,
+                    source_grid=self.source_grid,
+                    target_grid=self.target_grid,
+                    chunk_size=resolved_chunk_size,
+                    missing_value=self.missing_value,
+                    keep_attrs=keep_attrs,
+                    nonlinear=self.nonlinear,
+                )
+
+            if (
+                not is_dask
+                and self._fpw is None
+                and self.method == "linear"
+                and isinstance(self.source_grid, GaussianGrid)
+                and isinstance(self.target_grid, GaussianGrid)
+            ):
+                from .xarray import regrid_data_array
+
+                return regrid_data_array(
+                    obj,
+                    source_grid=self.source_grid,
+                    target_grid=self.target_grid,
+                    ntrunc=self.ntrunc,
+                    chunk_size=resolved_chunk_size,
+                    missing_policy=self.missing_policy,
+                    keep_attrs=keep_attrs,
+                )
+
+            hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
+            target_order = (*leading_dims, *hdims)
+            transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
+            data_in = transposed.data if is_dask else np.asarray(transposed.values)
+            if is_dask or not (leading_dims and 0 in transposed.shape[: len(leading_dims)]):
+                data_out = self.regrid_values(
+                    data_in,
+                    axis=-1,
+                    chunk_size=resolved_chunk_size,
+                    num_threads=num_threads,
+                )
+            else:
+                work_dtype = np.float32 if data_in.dtype == np.float32 else np.float64
+                data_out = np.empty(
+                    transposed.shape[: len(leading_dims)] + self.target_shape,
+                    dtype=work_dtype,
+                )
+
+            xr = import_xarray()
+            out_dims = tuple(leading_dims) + self.target_dims
+            coords = _leading_coords(obj, leading_dims)
+            coords.update(self.target_coords)
+
+            attrs = self._build_scalar_da_attrs(
+                obj.attrs,
                 keep_attrs=keep_attrs,
-                nonlinear=self.nonlinear,
-            )
-
-        if (
-            not is_dask
-            and self._fpw is None
-            and self.method == "linear"
-            and isinstance(self.source_grid, GaussianGrid)
-            and isinstance(self.target_grid, GaussianGrid)
-        ):
-            from .xarray import regrid_data_array
-
-            return regrid_data_array(
-                obj,
-                source_grid=self.source_grid,
-                target_grid=self.target_grid,
-                ntrunc=self.ntrunc,
                 chunk_size=resolved_chunk_size,
-                missing_policy=self.missing_policy,
-                keep_attrs=keep_attrs,
             )
-
-        hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
-        target_order = (*leading_dims, *hdims)
-        transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
-        data_in = transposed.data if is_dask else np.asarray(transposed.values)
-        if is_dask or not (leading_dims and 0 in transposed.shape[: len(leading_dims)]):
-            data_out = self.regrid_values(data_in, axis=-1, chunk_size=resolved_chunk_size)
-        else:
-            work_dtype = np.float32 if data_in.dtype == np.float32 else np.float64
-            data_out = np.empty(
-                transposed.shape[: len(leading_dims)] + self.target_shape,
-                dtype=work_dtype,
+            return xr.DataArray(
+                data_out,
+                dims=out_dims,
+                coords=coords,
+                name=obj.name,
+                attrs=attrs,
             )
-
-        xr = import_xarray()
-        out_dims = tuple(leading_dims) + self.target_dims
-        coords = _leading_coords(obj, leading_dims)
-        coords.update(self.target_coords)
-
-        attrs = self._build_scalar_da_attrs(
-            obj.attrs,
-            keep_attrs=keep_attrs,
-            chunk_size=resolved_chunk_size,
-        )
-        return xr.DataArray(
-            data_out,
-            dims=out_dims,
-            coords=coords,
-            name=obj.name,
-            attrs=attrs,
-        )
 
     def _build_scalar_da_attrs(
         self,
@@ -1111,61 +1132,66 @@ class Regridder:
         keep_attrs: bool = True,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> xr.Dataset:
         """Regrid an ``xarray.Dataset`` (eager or Dask-backed) using this regridder."""
-        xr = import_xarray()
-        selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in obj.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in dataset: {missing}")
+        with scoped_threads(num_threads):
+            xr = import_xarray()
+            selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
+            missing = [name for name in selected if name not in obj.data_vars]
+            if missing:
+                raise KeyError(f"variables not found in dataset: {missing}")
 
-        resolved_chunk_size = self._resolve_chunk_size(chunk_size)
-        ds_attrs = clear_grid_grib_attrs(obj.attrs) if keep_attrs else {}
-        ds_attrs = update_target_grid_attrs(ds_attrs, self.target_grid)
-        ds_attrs = append_history(
-            ds_attrs,
-            format_regrid_history(
-                source_grid=self.source_grid,
-                target_grid=self.target_grid,
-                method=self.method,
-                ntrunc=self.ntrunc,
-                chunk_size=resolved_chunk_size,
-                variables=selected,
-            ),
-        )
-        out = xr.Dataset(attrs=ds_attrs)
-
-        src_hnames = set(self.source_dims) | {"values", "latitude", "longitude", "lat", "lon", "y", "x"}
-        referenced = _referenced_grid_mapping_names(obj)
-        for name, coord in obj.coords.items():
-            if not set(coord.dims).isdisjoint(src_hnames):
-                continue
-            if coord.ndim == 0 and is_grid_mapping_coord(
-                name, coord, referenced_names=referenced
-            ):
-                continue
-            out.coords[name] = getattr(coord, "variable", coord)
-
-        for name in selected:
-            da = obj[name]
-            if not _has_horizontal_dims_for_grid(da, self.source_grid):
-                if variables is None and skip_non_horizontal:
-                    continue
-                raise ValueError(
-                    f"variable {name!r} does not have horizontal dimensions matching "
-                    f"source grid {_grid_name(self.source_grid)!r} {self.source_shape}"
-                )
-            out[name] = self.regrid_data_array(
-                da, keep_attrs=keep_attrs, chunk_size=resolved_chunk_size
+            resolved_chunk_size = self._resolve_chunk_size(chunk_size)
+            ds_attrs = clear_grid_grib_attrs(obj.attrs) if keep_attrs else {}
+            ds_attrs = update_target_grid_attrs(ds_attrs, self.target_grid)
+            ds_attrs = append_history(
+                ds_attrs,
+                format_regrid_history(
+                    source_grid=self.source_grid,
+                    target_grid=self.target_grid,
+                    method=self.method,
+                    ntrunc=self.ntrunc,
+                    chunk_size=resolved_chunk_size,
+                    variables=selected,
+                ),
             )
+            out = xr.Dataset(attrs=ds_attrs)
 
-        if variables is None and skip_non_horizontal:
-            for name, da in obj.data_vars.items():
-                if name not in out.data_vars:
-                    if is_grid_mapping_coord(name, da, referenced_names=referenced):
+            src_hnames = set(self.source_dims) | {"values", "latitude", "longitude", "lat", "lon", "y", "x"}
+            referenced = _referenced_grid_mapping_names(obj)
+            for name, coord in obj.coords.items():
+                if not set(coord.dims).isdisjoint(src_hnames):
+                    continue
+                if coord.ndim == 0 and is_grid_mapping_coord(
+                    name, coord, referenced_names=referenced
+                ):
+                    continue
+                out.coords[name] = getattr(coord, "variable", coord)
+
+            for name in selected:
+                da = obj[name]
+                if not _has_horizontal_dims_for_grid(da, self.source_grid):
+                    if variables is None and skip_non_horizontal:
                         continue
-                    out[name] = _strip_grid_mapping_coords(da, referenced_names=referenced)
-        return out
+                    raise ValueError(
+                        f"variable {name!r} does not have horizontal dimensions matching "
+                        f"source grid {_grid_name(self.source_grid)!r} {self.source_shape}"
+                    )
+                out[name] = self.regrid_data_array(
+                    da,
+                    keep_attrs=keep_attrs,
+                    chunk_size=resolved_chunk_size,
+                    num_threads=num_threads,
+                )
+
+            if variables is None and skip_non_horizontal:
+                for name, da in obj.data_vars.items():
+                    if name not in out.data_vars:
+                        if is_grid_mapping_coord(name, da, referenced_names=referenced):
+                            continue
+                        out[name] = _strip_grid_mapping_coords(da, referenced_names=referenced)
+            return out
 
     @overload
     def apply(
@@ -1177,6 +1203,7 @@ class Regridder:
         variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> xr.DataArray: ...
 
     @overload
@@ -1189,6 +1216,7 @@ class Regridder:
         variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> xr.Dataset: ...
 
     @overload
@@ -1201,6 +1229,7 @@ class Regridder:
         variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> np.ndarray: ...
 
     def apply(
@@ -1212,20 +1241,22 @@ class Regridder:
         variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> Any:
         """Apply this regridder to an ``xarray.DataArray``, ``xarray.Dataset``, NumPy array, or Dask array."""
-        if is_xarray(obj):
-            if is_dataset(obj):
-                return self.regrid_dataset(
-                    obj,
-                    variables=variables,
-                    keep_attrs=keep_attrs,
-                    skip_non_horizontal=skip_non_horizontal,
-                    chunk_size=chunk_size,
-                )
-            if is_dataarray(obj):
-                return self.regrid_data_array(obj, keep_attrs=keep_attrs, chunk_size=chunk_size)
-        return self.regrid_values(obj, axis=axis, chunk_size=chunk_size)
+        with scoped_threads(num_threads):
+            if is_xarray(obj):
+                if is_dataset(obj):
+                    return self.regrid_dataset(
+                        obj,
+                        variables=variables,
+                        keep_attrs=keep_attrs,
+                        skip_non_horizontal=skip_non_horizontal,
+                        chunk_size=chunk_size,
+                    )
+                if is_dataarray(obj):
+                    return self.regrid_data_array(obj, keep_attrs=keep_attrs, chunk_size=chunk_size)
+            return self.regrid_values(obj, axis=axis, chunk_size=chunk_size, num_threads=num_threads)
 
     @overload
     def __call__(
@@ -1237,6 +1268,7 @@ class Regridder:
         variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> xr.DataArray: ...
 
     @overload
@@ -1249,6 +1281,7 @@ class Regridder:
         variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> xr.Dataset: ...
 
     @overload
@@ -1261,6 +1294,7 @@ class Regridder:
         variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> np.ndarray: ...
 
     def __call__(
@@ -1272,6 +1306,7 @@ class Regridder:
         variables: Any = None,
         skip_non_horizontal: bool = True,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
     ) -> Any:
         """Callable shortcut dispatching to :meth:`regrid_data_array`, :meth:`regrid_dataset`, or :meth:`regrid_values`."""
         return self.apply(
@@ -1281,6 +1316,7 @@ class Regridder:
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
             chunk_size=chunk_size,
+            num_threads=num_threads,
         )
 
     def apply_values(

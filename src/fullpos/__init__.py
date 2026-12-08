@@ -63,6 +63,7 @@ _OBJECT_EXPORTS = {
     "ThermodynamicConstants": ("fullpos.vertical", "ThermodynamicConstants"),
     "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
     "WorkerPoolPlan": ("fullpos.interpolation.zarr_io", "WorkerPoolPlan"),
+    "active_rayon_threads": ("fullpos._resource_budget", "active_rayon_threads"),
     "agrid_to_cgrid": ("fullpos.ocean_cgrid", "agrid_to_cgrid"),
     "apache_pressure_interpolate": ("fullpos.vertical", "apache_pressure_interpolate"),
     "apply_stretched_filter": ("fullpos.filters", "apply_stretched_filter"),
@@ -217,6 +218,7 @@ _OBJECT_EXPORTS = {
     "rotate_winds_to_grid": ("fullpos.interpolation.horizontal", "rotate_winds_to_grid"),
     "rotated_latlon_grid": ("fullpos.grids", "rotated_latlon_grid"),
     "sample_trajectories": ("fullpos.vertical", "sample_trajectories"),
+    "scoped_threads": ("fullpos._resource_budget", "scoped_threads"),
     "save_esmf_weights": ("fullpos.interpolation.weights_io", "save_esmf_weights"),
     "save_filter_matrix": ("fullpos.filters", "save_filter_matrix"),
     "save_scrip_weights": ("fullpos.interpolation.weights_io", "save_scrip_weights"),
@@ -428,7 +430,9 @@ if TYPE_CHECKING:
     )
     from ._resource_budget import (
         ResourceBudget as ResourceBudget,
+        active_rayon_threads as active_rayon_threads,
         resource_budget as resource_budget,
+        scoped_threads as scoped_threads,
     )
     from .lam_ezone import (
         lam_crop_ci_domain as lam_crop_ci_domain,

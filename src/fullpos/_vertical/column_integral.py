@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
@@ -1088,6 +1089,7 @@ def column_integral(
     auto_stream: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
 ):
     """Compute pressure-weighted vertical column integral ``(1/g) * integral X dp``.
 
@@ -1129,192 +1131,193 @@ def column_integral(
     keep_attrs : bool, default True
         Preserve CF attributes, horizontal/CRS ``grid_mapping`` coordinates, and append history.
     """
-    tc = coerce_constants(constants)
-    if is_xarray(values):
-        xr_mod = import_xarray()
-        is_ds = is_dataset(values)
-        if is_ds:
-            if variables is None:
-                if vertical_dim is not None:
-                    selected = tuple(
-                        str(n) for n, da in values.data_vars.items() if vertical_dim in da.dims
-                    )
+    with scoped_threads(num_threads):
+        tc = coerce_constants(constants)
+        if is_xarray(values):
+            xr_mod = import_xarray()
+            is_ds = is_dataset(values)
+            if is_ds:
+                if variables is None:
+                    if vertical_dim is not None:
+                        selected = tuple(
+                            str(n) for n, da in values.data_vars.items() if vertical_dim in da.dims
+                        )
+                    else:
+                        selected = tuple(
+                            str(n)
+                            for n, da in values.data_vars.items()
+                            if any(c in da.dims for c in _VERTICAL_DIM_CANDIDATES)
+                        )
+                    if not selected:
+                        raise ValueError(
+                            "Dataset contains no variables with a recognized vertical dimension; "
+                            "pass variables=... and/or vertical_dim=..."
+                        )
                 else:
-                    selected = tuple(
-                        str(n)
-                        for n, da in values.data_vars.items()
-                        if any(c in da.dims for c in _VERTICAL_DIM_CANDIDATES)
-                    )
-                if not selected:
-                    raise ValueError(
-                        "Dataset contains no variables with a recognized vertical dimension; "
-                        "pass variables=... and/or vertical_dim=..."
-                    )
+                    selected = tuple(str(v) for v in variables)
+                    missing = [v for v in selected if v not in values.data_vars]
+                    if missing:
+                        raise KeyError(f"variables not found in dataset: {missing}")
+                    if not selected:
+                        raise ValueError("variables must contain at least one variable name")
+                reference = values[selected[0]]
             else:
-                selected = tuple(str(v) for v in variables)
-                missing = [v for v in selected if v not in values.data_vars]
-                if missing:
-                    raise KeyError(f"variables not found in dataset: {missing}")
-                if not selected:
-                    raise ValueError("variables must contain at least one variable name")
-            reference = values[selected[0]]
-        else:
-            selected = ()
-            assert is_dataarray(values)
-            reference = values
+                selected = ()
+                assert is_dataarray(values)
+                reference = values
 
-        vdim = _detect_vertical_dim(reference, vertical_dim)
-        if is_ds:
+            vdim = _detect_vertical_dim(reference, vertical_dim)
+            if is_ds:
+                for name in selected:
+                    da = values[name]
+                    if vdim not in da.dims:
+                        raise ValueError(
+                            f"dataset variable {name!r} does not contain vertical dimension {vdim!r}"
+                        )
+                    if da.sizes[vdim] != reference.sizes[vdim]:
+                        raise ValueError(
+                            f"dataset variable {name!r} has {vdim}={da.sizes[vdim]}, expected {reference.sizes[vdim]}"
+                        )
+
+            coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+                reference,
+                vertical_dim=vdim,
+                pressure=pressure,
+                half_pressures=half_pressures,
+                hybrid_coefficients=hybrid_coefficients,
+                surface_pressure=surface_pressure,
+                ds_context=values if is_ds else None,
+                xr_mod=xr_mod,
+            )
+            pt_da = _normalize_xr_surface_field(p_top, reference, vdim, "p_top", xr_mod)
+            pb_da = _normalize_xr_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
+            hist = format_history_with_constants(
+                f"fullpos column_integral divide_by_g={bool(divide_by_g)} skipna={bool(skipna)}",
+                tc,
+            )
+
+            if not is_ds:
+                extra = {}
+                if keep_attrs and divide_by_g:
+                    u_str = str(reference.attrs.get("units", "")).strip()
+                    if u_str in {"kg kg-1", "kg kg**-1", "kg/kg"}:
+                        extra["units"] = "kg m-2"
+                return _run_column_integral_da(
+                    reference,
+                    vertical_dim=vdim,
+                    coord_mode=coord_mode,
+                    ak=ak,
+                    bk=bk,
+                    ps=ps,
+                    p_1d=p_1d,
+                    p_obj=p_obj,
+                    p_vdim=p_vdim,
+                    pt_da=pt_da,
+                    pb_da=pb_da,
+                    divide_by_g=divide_by_g,
+                    skipna=skipna,
+                    chunks=chunks,
+                    auto_stream=auto_stream,
+                    keep_attrs=keep_attrs,
+                    xr_mod=xr_mod,
+                    extra_attrs=extra,
+                    history_entry=hist,
+                    constants=tc,
+                )
+
+            all_out_dims = list(dict.fromkeys(str(d) for name in selected for d in values[name].dims if d != vdim))
+            shared_coords = _build_shared_ds_coords(values, vdim, tuple(all_out_dims), xr_mod)
+            data_vars: dict[str, Any] = {}
             for name in selected:
                 da = values[name]
-                if vdim not in da.dims:
-                    raise ValueError(
-                        f"dataset variable {name!r} does not contain vertical dimension {vdim!r}"
+                da_ps = (
+                    _normalize_xr_surface_field(
+                        ps, da, vdim, "surface_pressure", xr_mod, allow_lnsp=False
                     )
-                if da.sizes[vdim] != reference.sizes[vdim]:
-                    raise ValueError(
-                        f"dataset variable {name!r} has {vdim}={da.sizes[vdim]}, expected {reference.sizes[vdim]}"
+                    if (ps is not None and da.dims != reference.dims)
+                    else ps
+                )
+                da_p_obj = p_obj
+                if not p_1d and da.dims != reference.dims:
+                    exp_n = da.sizes[vdim] + (1 if coord_mode == "p_half" else 0)
+                    _, da_p_obj, _ = _align_xr_pressure(
+                        p_obj,
+                        da,
+                        vdim,
+                        exp_n,
+                        "pressure",
+                        xr_mod,
                     )
+                da_pt = (
+                    _normalize_xr_surface_field(pt_da, da, vdim, "p_top", xr_mod)
+                    if (pt_da is not None and da.dims != reference.dims)
+                    else pt_da
+                )
+                da_pb = (
+                    _normalize_xr_surface_field(pb_da, da, vdim, "p_bottom", xr_mod)
+                    if (pb_da is not None and da.dims != reference.dims)
+                    else pb_da
+                )
+                extra = {}
+                if keep_attrs and divide_by_g:
+                    u_str = str(da.attrs.get("units", "")).strip()
+                    if u_str in {"kg kg-1", "kg kg**-1", "kg/kg"}:
+                        extra["units"] = "kg m-2"
+                out_dims, out_arr, var_attrs = _run_column_integral_da_values(
+                    da,
+                    vertical_dim=vdim,
+                    coord_mode=coord_mode,
+                    ak=ak,
+                    bk=bk,
+                    ps=da_ps,
+                    p_1d=p_1d,
+                    p_obj=da_p_obj,
+                    p_vdim=p_vdim,
+                    pt_da=da_pt,
+                    pb_da=da_pb,
+                    divide_by_g=divide_by_g,
+                    skipna=skipna,
+                    chunks=chunks,
+                    auto_stream=auto_stream,
+                    keep_attrs=keep_attrs,
+                    extra_attrs=extra,
+                    history_entry=hist,
+                    constants=tc,
+                )
+                data_vars[name] = xr_mod.Variable(out_dims, out_arr, var_attrs)
 
-        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
-            reference,
-            vertical_dim=vdim,
+            ds_attrs = _clean_surface_attrs(values.attrs, keep_attrs=keep_attrs)
+            ds_attrs["vertical_backend"] = "FULLPOS"
+            if keep_attrs:
+                ds_attrs = append_history(ds_attrs, hist)
+            return xr_mod.Dataset(data_vars, coords=shared_coords, attrs=ds_attrs)
+
+        arr = np.asarray(values)
+        work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
+        nlev = vals_3d.shape[1]
+        coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
             pressure=pressure,
             half_pressures=half_pressures,
             hybrid_coefficients=hybrid_coefficients,
             surface_pressure=surface_pressure,
-            ds_context=values if is_ds else None,
-            xr_mod=xr_mod,
+            p_top=p_top,
+            p_bottom=p_bottom,
+            outer_shape=outer_shape,
+            inner_shape=inner_shape,
+            norm_axis=norm_axis,
+            nlev=nlev,
         )
-        pt_da = _normalize_xr_surface_field(p_top, reference, vdim, "p_top", xr_mod)
-        pb_da = _normalize_xr_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
-        hist = format_history_with_constants(
-            f"fullpos column_integral divide_by_g={bool(divide_by_g)} skipna={bool(skipna)}",
-            tc,
+        out = _native_col_fn("column_integral")(
+            vals_3d,
+            **coord_kw,
+            p_top=pt_arg,
+            p_bottom=pb_arg,
+            divide_by_g=bool(divide_by_g),
+            skipna=bool(skipna),
+            constants=tc,
         )
-
-        if not is_ds:
-            extra = {}
-            if keep_attrs and divide_by_g:
-                u_str = str(reference.attrs.get("units", "")).strip()
-                if u_str in {"kg kg-1", "kg kg**-1", "kg/kg"}:
-                    extra["units"] = "kg m-2"
-            return _run_column_integral_da(
-                reference,
-                vertical_dim=vdim,
-                coord_mode=coord_mode,
-                ak=ak,
-                bk=bk,
-                ps=ps,
-                p_1d=p_1d,
-                p_obj=p_obj,
-                p_vdim=p_vdim,
-                pt_da=pt_da,
-                pb_da=pb_da,
-                divide_by_g=divide_by_g,
-                skipna=skipna,
-                chunks=chunks,
-                auto_stream=auto_stream,
-                keep_attrs=keep_attrs,
-                xr_mod=xr_mod,
-                extra_attrs=extra,
-                history_entry=hist,
-                constants=tc,
-            )
-
-        all_out_dims = list(dict.fromkeys(str(d) for name in selected for d in values[name].dims if d != vdim))
-        shared_coords = _build_shared_ds_coords(values, vdim, tuple(all_out_dims), xr_mod)
-        data_vars: dict[str, Any] = {}
-        for name in selected:
-            da = values[name]
-            da_ps = (
-                _normalize_xr_surface_field(
-                    ps, da, vdim, "surface_pressure", xr_mod, allow_lnsp=False
-                )
-                if (ps is not None and da.dims != reference.dims)
-                else ps
-            )
-            da_p_obj = p_obj
-            if not p_1d and da.dims != reference.dims:
-                exp_n = da.sizes[vdim] + (1 if coord_mode == "p_half" else 0)
-                _, da_p_obj, _ = _align_xr_pressure(
-                    p_obj,
-                    da,
-                    vdim,
-                    exp_n,
-                    "pressure",
-                    xr_mod,
-                )
-            da_pt = (
-                _normalize_xr_surface_field(pt_da, da, vdim, "p_top", xr_mod)
-                if (pt_da is not None and da.dims != reference.dims)
-                else pt_da
-            )
-            da_pb = (
-                _normalize_xr_surface_field(pb_da, da, vdim, "p_bottom", xr_mod)
-                if (pb_da is not None and da.dims != reference.dims)
-                else pb_da
-            )
-            extra = {}
-            if keep_attrs and divide_by_g:
-                u_str = str(da.attrs.get("units", "")).strip()
-                if u_str in {"kg kg-1", "kg kg**-1", "kg/kg"}:
-                    extra["units"] = "kg m-2"
-            out_dims, out_arr, var_attrs = _run_column_integral_da_values(
-                da,
-                vertical_dim=vdim,
-                coord_mode=coord_mode,
-                ak=ak,
-                bk=bk,
-                ps=da_ps,
-                p_1d=p_1d,
-                p_obj=da_p_obj,
-                p_vdim=p_vdim,
-                pt_da=da_pt,
-                pb_da=da_pb,
-                divide_by_g=divide_by_g,
-                skipna=skipna,
-                chunks=chunks,
-                auto_stream=auto_stream,
-                keep_attrs=keep_attrs,
-                extra_attrs=extra,
-                history_entry=hist,
-                constants=tc,
-            )
-            data_vars[name] = xr_mod.Variable(out_dims, out_arr, var_attrs)
-
-        ds_attrs = _clean_surface_attrs(values.attrs, keep_attrs=keep_attrs)
-        ds_attrs["vertical_backend"] = "FULLPOS"
-        if keep_attrs:
-            ds_attrs = append_history(ds_attrs, hist)
-        return xr_mod.Dataset(data_vars, coords=shared_coords, attrs=ds_attrs)
-
-    arr = np.asarray(values)
-    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
-    nlev = vals_3d.shape[1]
-    coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
-        pressure=pressure,
-        half_pressures=half_pressures,
-        hybrid_coefficients=hybrid_coefficients,
-        surface_pressure=surface_pressure,
-        p_top=p_top,
-        p_bottom=p_bottom,
-        outer_shape=outer_shape,
-        inner_shape=inner_shape,
-        norm_axis=norm_axis,
-        nlev=nlev,
-    )
-    out = _native_col_fn("column_integral")(
-        vals_3d,
-        **coord_kw,
-        p_top=pt_arg,
-        p_bottom=pb_arg,
-        divide_by_g=bool(divide_by_g),
-        skipna=bool(skipna),
-        constants=tc,
-    )
-    return _reshape_collapsed(out, outer_shape, inner_shape)
+        return _reshape_collapsed(out, outer_shape, inner_shape)
 
 
 def diagnose_tcwv(

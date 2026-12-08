@@ -22,7 +22,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
-use crate::{error_to_py, extract_truthy};
+use crate::{detach_scoped, error_to_py, extract_truthy};
 
 enum Buf1D<'py, T: Element> {
     Borrowed(PyReadonlyArray1<'py, T>),
@@ -679,7 +679,7 @@ fn column_integral<'py>(
                     let bk_b = extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?;
                     let ps_b = extract_ps_required(py, ps, ncol)?;
                     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
-                    py.detach(|| {
+                    detach_scoped(py, || {
                         let coord = VerticalCoord::Hybrid {
                             ak: ak_s,
                             bk: bk_s,
@@ -714,7 +714,7 @@ fn column_integral<'py>(
                             pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, "pressure",
                         )?;
                         let p_s = pb.as_slice();
-                        py.detach(|| {
+                        detach_scoped(py, || {
                             let coord = if is_full {
                                 VerticalCoord::FullPressures {
                                     p_full: p_s,
@@ -745,7 +745,7 @@ fn column_integral<'py>(
                             pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, "pressure",
                         )?;
                         let p_s = pb.as_slice();
-                        py.detach(|| {
+                        detach_scoped(py, || {
                             let coord = if is_full {
                                 VerticalCoord::FullPressures {
                                     p_full: p_s,
@@ -834,7 +834,7 @@ fn diagnose_tcwv<'py>(
                     let bk_b = extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?;
                     let ps_b = extract_ps_required(py, ps, ncol)?;
                     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
-                    py.detach(|| {
+                    detach_scoped(py, || {
                         let coord = VerticalCoord::Hybrid {
                             ak: ak_s,
                             bk: bk_s,
@@ -868,7 +868,7 @@ fn diagnose_tcwv<'py>(
                             pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, "pressure",
                         )?;
                         let p_s = pb.as_slice();
-                        py.detach(|| {
+                        detach_scoped(py, || {
                             let coord = if is_full {
                                 VerticalCoord::FullPressures {
                                     p_full: p_s,
@@ -899,7 +899,7 @@ fn diagnose_tcwv<'py>(
                             pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, "pressure",
                         )?;
                         let p_s = pb.as_slice();
-                        py.detach(|| {
+                        detach_scoped(py, || {
                             let coord = if is_full {
                                 VerticalCoord::FullPressures {
                                     p_full: p_s,
@@ -995,7 +995,7 @@ fn diagnose_ivt<'py>(
                     let bk_b = extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?;
                     let ps_b = extract_ps_required(py, ps, ncol)?;
                     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
-                    py.detach(|| {
+                    detach_scoped(py, || {
                         let coord = VerticalCoord::Hybrid {
                             ak: ak_s,
                             bk: bk_s,
@@ -1030,7 +1030,7 @@ fn diagnose_ivt<'py>(
                             pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, "pressure",
                         )?;
                         let p_s = pb.as_slice();
-                        py.detach(|| {
+                        detach_scoped(py, || {
                             let coord = if is_full {
                                 VerticalCoord::FullPressures {
                                     p_full: p_s,
@@ -1063,7 +1063,7 @@ fn diagnose_ivt<'py>(
                             pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, "pressure",
                         )?;
                         let p_s = pb.as_slice();
-                        py.detach(|| {
+                        detach_scoped(py, || {
                             let coord = if is_full {
                                 VerticalCoord::FullPressures {
                                     p_full: p_s,
@@ -1223,7 +1223,7 @@ fn diagnose_column_energy<'py>(
                     let bk_b = extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?;
                     let ps_b = extract_ps_required(py, ps, ncol)?;
                     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
-                    py.detach(|| {
+                    detach_scoped(py, || {
                         let coord = VerticalCoord::Hybrid {
                             ak: ak_s,
                             bk: bk_s,
@@ -1259,7 +1259,7 @@ fn diagnose_column_energy<'py>(
                             pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, "pressure",
                         )?;
                         let p_s = pb.as_slice();
-                        py.detach(|| {
+                        detach_scoped(py, || {
                             let coord = if is_full {
                                 VerticalCoord::FullPressures {
                                     p_full: p_s,
@@ -1294,7 +1294,7 @@ fn diagnose_column_energy<'py>(
                             pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, "pressure",
                         )?;
                         let p_s = pb.as_slice();
-                        py.detach(|| {
+                        detach_scoped(py, || {
                             let coord = if is_full {
                                 VerticalCoord::FullPressures {
                                     p_full: p_s,
