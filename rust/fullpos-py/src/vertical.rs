@@ -1629,7 +1629,7 @@ fn diagnose_relative_humidity<'py>(
 
 /// Search 1-based model level index matching target pressure(s) `para` via OpenIFS CY49R1 `SEAPRE`.
 #[pyfunction]
-#[pyo3(signature = (para, pstpre=None, ak=None, bk=None, ps_ref=None))]
+#[pyo3(signature = (para, pstpre=None, ak=None, bk=None, ps_ref=None, constants=None))]
 fn seapre_level_search<'py>(
     py: Python<'py>,
     para: &Bound<'py, PyAny>,
@@ -1637,7 +1637,9 @@ fn seapre_level_search<'py>(
     ak: Option<&Bound<'py, PyAny>>,
     bk: Option<&Bound<'py, PyAny>>,
     ps_ref: Option<f64>,
+    constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _tc_opt = extract_constants(py, constants)?;
     let para_b = borrow_1d::<f64>(py, para, "para", "float64")?;
     let para_s = para_b.as_slice();
     let has_pstpre = matches!(pstpre, Some(o) if !o.is_none());

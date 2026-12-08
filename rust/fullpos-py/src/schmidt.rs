@@ -14,11 +14,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::error_to_py;
 use crate::ffi::{
     borrow_nd_c, borrow_nd_c_min_ndim, borrow_nonneg_usize_1d, into_pyarray_dyn, is_f32_ndarray,
     leading_count, BufND,
 };
+use crate::{detach_scoped, error_to_py};
 
 fn parse_trunc(trunc: i64) -> PyResult<usize> {
     if trunc < 0 {
@@ -82,9 +82,8 @@ fn schmidt_coordinates<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let grid = extract_grid_spec(py, pl, "pl")?;
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
-    let coords = py
-        .detach(|| schmidt_grid_coordinates(&grid, &params))
-        .map_err(error_to_py)?;
+    let coords =
+        detach_scoped(py, || schmidt_grid_coordinates(&grid, &params)).map_err(error_to_py)?;
 
     let dict = PyDict::new(py);
     dict.set_item("lon_geo", coords.lon_geo_deg.into_pyarray(py))?;
@@ -132,15 +131,14 @@ fn schmidt_transform_points<'py>(
     let lon_s = lon_arr.as_slice();
     let lat_s = lat_arr.as_slice();
 
-    let res = py
-        .detach(|| {
-            if comp_to_geo {
-                schmidt_to_geographic(lon_s, lat_s, &params)
-            } else {
-                geographic_to_schmidt(lon_s, lat_s, &params)
-            }
-        })
-        .map_err(error_to_py)?;
+    let res = detach_scoped(py, || {
+        if comp_to_geo {
+            schmidt_to_geographic(lon_s, lat_s, &params)
+        } else {
+            geographic_to_schmidt(lon_s, lat_s, &params)
+        }
+    })
+    .map_err(error_to_py)?;
 
     let dict = PyDict::new(py);
     dict.set_item("lon", into_pyarray_dyn(py, res.lon_deg, &shape)?)?;
@@ -163,16 +161,15 @@ fn schmidt_map_factor<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let grid = extract_grid_spec(py, pl, "pl")?;
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
-    let gm = py
-        .detach(|| {
-            let quad = sugaw(grid.nlat)?;
-            if per_lat {
-                schmidt_map_factor_per_lat(&quad, &params)
-            } else {
-                stretched_map_factor_grid(&quad, &grid, params.rstret)
-            }
-        })
-        .map_err(error_to_py)?;
+    let gm = detach_scoped(py, || {
+        let quad = sugaw(grid.nlat)?;
+        if per_lat {
+            schmidt_map_factor_per_lat(&quad, &params)
+        } else {
+            stretched_map_factor_grid(&quad, &grid, params.rstret)
+        }
+    })
+    .map_err(error_to_py)?;
     Ok(gm.into_pyarray(py))
 }
 
@@ -209,20 +206,17 @@ fn schmidt_map_factor_points<'py>(
     };
     let lon_s = lon_arr.as_slice();
     let lat_s = lat_arr.as_slice();
-    let out = py
-        .detach(|| {
-            if is_geo {
-                schmidt_map_factor_geo(lon_s, lat_s, &params)
-            } else {
-                Ok(lat_s
-                    .iter()
-                    .map(|&phi| {
-                        schmidt_map_factor_at_mu_comp(phi.to_radians().sin(), params.rstret)
-                    })
-                    .collect())
-            }
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        if is_geo {
+            schmidt_map_factor_geo(lon_s, lat_s, &params)
+        } else {
+            Ok(lat_s
+                .iter()
+                .map(|&phi| schmidt_map_factor_at_mu_comp(phi.to_radians().sin(), params.rstret))
+                .collect())
+        }
+    })
+    .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
 }
 
@@ -284,7 +278,7 @@ fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
             None => None,
         };
         let mf_s = mf_arr.as_ref().map(BufND::as_slice);
-        py.detach(|| {
+        detach_scoped(py, || {
             schmidt_rotate_winds_into(
                 u_s,
                 v_s,
@@ -301,7 +295,7 @@ fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
         .map_err(error_to_py)?;
     } else if let Some(pl_obj) = pl {
         let grid = extract_grid_spec(py, pl_obj, "pl")?;
-        py.detach(|| {
+        detach_scoped(py, || {
             schmidt_rotate_winds_grid_into(
                 u_s,
                 v_s,
@@ -405,7 +399,7 @@ fn schmidt_fit_typed<'py, T: Element + FullposFloat>(
         let out_s = rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        py.detach(|| {
+        detach_scoped(py, || {
             schmidt_spectral_fit_into(in_s, nfld, &grid, trunc, &params, map_factor_power, out_s)
         })
         .map_err(error_to_py)?;
@@ -462,7 +456,7 @@ fn schmidt_synthesis_typed<'py, T: Element + FullposFloat>(
         let out_s = rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        py.detach(|| {
+        detach_scoped(py, || {
             schmidt_spectral_synthesis_into(
                 in_s,
                 nfld,
@@ -544,7 +538,7 @@ fn schmidt_regrid_typed<'py, T: Element + FullposFloat>(
         let out_s = rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        py.detach(|| {
+        detach_scoped(py, || {
             schmidt_spectral_regrid_into(
                 in_s,
                 nfld,
@@ -638,7 +632,7 @@ fn schmidt_regrid_vector_typed<'py, T: Element + FullposFloat>(
         let out_v_s = rw_v
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out_v buffer error: {e}")))?;
-        py.detach(|| {
+        detach_scoped(py, || {
             schmidt_spectral_regrid_vector_into(
                 u_s,
                 v_s,

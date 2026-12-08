@@ -2085,6 +2085,7 @@ def seapre_level_search(
     ak: Any | None = None,
     bk: Any | None = None,
     ps_ref: float | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_tropopause_pressure(
     temperature: Any,

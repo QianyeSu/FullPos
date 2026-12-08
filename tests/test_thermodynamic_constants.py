@@ -651,3 +651,35 @@ def test_vertical_interpolate_apache_and_remap_927_constants() -> None:
     np.testing.assert_array_equal(rm0["t"].values, rmd["t"].values)
     assert not np.allclose(rm0["sp"].values, rmc["sp"].values, rtol=1e-6, atol=0.0)
     assert "constants(" in rmc.attrs["history"]
+
+
+def test_diagnose_seapre_constants_uniformity_and_validation() -> None:
+    import fullpos._fullpos_rs as rs
+    from fullpos import ThermodynamicConstants, diagnose_seapre
+
+    ak, bk = _ifs_ab()
+    pstpre = np.array([10000.0, 30000.0, 50000.0, 75000.0, 90000.0, 100000.0], dtype=np.float64)
+    targets = np.array([5000.0, 25000.0, 60000.0, 101000.0], dtype=np.float64)
+    default = ThermodynamicConstants()
+    custom = {"rd": 287.0, "g": 9.81}
+
+    idx0 = diagnose_seapre(targets, standard_pressures=pstpre)
+    idxd = diagnose_seapre(targets, standard_pressures=pstpre, constants=default)
+    idxc = diagnose_seapre(targets, standard_pressures=pstpre, constants=custom)
+    np.testing.assert_array_equal(idx0, idxd)
+    np.testing.assert_array_equal(idx0, idxc)
+
+    hyb0 = diagnose_seapre(targets, hybrid_coefficients=(ak, bk))
+    hybc = diagnose_seapre(targets, hybrid_coefficients=(ak, bk), constants=custom)
+    np.testing.assert_array_equal(hyb0, hybc)
+
+    rs0 = rs.seapre_level_search(targets, pstpre, None, None, None)
+    rsc = rs.seapre_level_search(targets, pstpre, None, None, None, custom)
+    np.testing.assert_array_equal(rs0, rsc)
+
+    with pytest.raises(ValueError):
+        diagnose_seapre(targets, standard_pressures=pstpre, constants={"g": 0.0})
+    with pytest.raises(TypeError):
+        diagnose_seapre(targets, standard_pressures=pstpre, constants="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        rs.seapre_level_search(targets, pstpre, None, None, None, {"rd": -1.0})

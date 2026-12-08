@@ -786,12 +786,34 @@ pub(crate) fn ppsta_point_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, tc: C)
     ppsta_eval_table_with_tc(p, lnp, &PPSTA_ZP, tc)
 }
 
+#[inline]
+fn ppsta_icao_zp_with_tc<C: ThermoConstSource>(tc: C) -> [f64; 9] {
+    let rd = tc.rd();
+    let rg = tc.g();
+    if rd == RD && rg == RG {
+        return PPSTA_ICAO_ZP;
+    }
+    let zrog = rd / rg;
+    let mut zp = [0.0_f64; 9];
+    zp[0] = PPSTA_ICAO_ZP[0];
+    for i in 0..8 {
+        let dz = PPSTA_ZZ[i + 1] - PPSTA_ZZ[i];
+        let dtdz = PPSTA_ZDTDZ[i];
+        zp[i + 1] = if dtdz != 0.0 {
+            zp[i] * (1.0 + dtdz * dz / PPSTA_ZT[i]).powf(-1.0 / (dtdz * zrog))
+        } else {
+            zp[i] * (-dz / (PPSTA_ZT[i] * zrog)).exp()
+        };
+    }
+    zp
+}
+
 /// Evaluate hydrostatically continuous ICAO standard atmosphere (`susta.F90`, `P0 = 101325 Pa`)
 /// for `PPGEOP` departure integration (zero tropopause height discontinuity).
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn ppsta_icao_point(p: f64, lnp: f64) -> (f64, f64) {
-    ppsta_eval_table_with_tc(p, lnp, &PPSTA_ICAO_ZP, DefaultThermo)
+    ppsta_icao_point_with_tc(p, lnp, DefaultThermo)
 }
 
 #[inline]
@@ -800,7 +822,8 @@ pub(crate) fn ppsta_icao_point_with_tc<C: ThermoConstSource>(
     lnp: f64,
     tc: C,
 ) -> (f64, f64) {
-    ppsta_eval_table_with_tc(p, lnp, &PPSTA_ICAO_ZP, tc)
+    let zp = ppsta_icao_zp_with_tc(tc);
+    ppsta_eval_table_with_tc(p, lnp, &zp, tc)
 }
 
 /// Standard-atmosphere temperature profile helper (`PPSTA`, returning `PSTT` [K]).
@@ -1341,9 +1364,9 @@ pub(crate) fn ppt_col_blend_masked(
     );
 }
 
-/// Single-column `PPT_OLD` (`ppt_old.F90`).
+/// Single-column `PPT_OLD` (`ppt_old.F90`) with generic thermodynamic constants.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ppt_old_col(
+pub(crate) fn ppt_old_col_with_tc<C: ThermoConstSource>(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_p: &[f64],
@@ -1354,20 +1377,23 @@ pub(crate) fn ppt_old_col(
     ptf: &[f64],
     out: &mut [f64],
     zptf_buf: &mut [f64],
+    tc: C,
 ) {
+    let rd = tc.rd();
+    let rg = tc.g();
     let nlev = tables.nlev;
     zptf_buf[0] = ptf[0];
     zptf_buf[1..=nlev].copy_from_slice(&ptf[..nlev]);
 
     let zalpha = if ldextr {
         let ztx = 298.0;
-        let zfi2000 = 2000.0 * RG;
-        let zfi2500 = 2500.0 * RG;
+        let zfi2000 = 2000.0 * rg;
+        let zfi2500 = 2500.0 * rg;
         let zusdfi = 1.0 / (zfi2500 - zfi2000);
-        let zalphac = -RDTDZ1 * RD / RG;
+        let zalphac = -RDTDZ1 * rd / rg;
         let ztplat = pt0.min(ztx);
         let zcoefpl = ((porog - zfi2000) * zusdfi).clamp(0.0, 1.0);
-        (zalphac + (RD * zcoefpl * (ztplat - pt0)) / porog.max(zfi2000)).max(0.0)
+        (zalphac + (rd * zcoefpl * (ztplat - pt0)) / porog.max(zfi2000)).max(0.0)
     } else {
         0.0
     };
@@ -1391,6 +1417,35 @@ pub(crate) fn ppt_old_col(
             out[lev] = ptf[nlev - 1];
         }
     }
+}
+
+/// Single-column `PPT_OLD` (`ppt_old.F90`).
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn ppt_old_col(
+    tables: &PpColTables,
+    brackets: &[PpBracketPoint],
+    target_p: &[f64],
+    ldextr: bool,
+    porog: f64,
+    ptstar: f64,
+    pt0: f64,
+    ptf: &[f64],
+    out: &mut [f64],
+    zptf_buf: &mut [f64],
+) {
+    ppt_old_col_with_tc(
+        tables,
+        brackets,
+        target_p,
+        ldextr,
+        porog,
+        ptstar,
+        pt0,
+        ptf,
+        out,
+        zptf_buf,
+        DefaultThermo,
+    );
 }
 
 /// Single-point OpenIFS `PPPMER` mean sea-level pressure reduction (`pppmer.F90`).
@@ -1747,6 +1802,49 @@ pub fn ppt_old(
     temperature: &[f64],
     target_pressures: &[f64],
 ) -> Result<Vec<f64>> {
+    ppt_old_impl(
+        state,
+        brackets,
+        temperature,
+        target_pressures,
+        DefaultThermo,
+    )
+}
+
+/// Legacy temperature vertical interpolation (`PPT_OLD`) with custom [`ThermodynamicConstants`].
+pub fn ppt_old_with_constants(
+    state: &PpInitState,
+    brackets: &PpLevelBrackets,
+    temperature: &[f64],
+    target_pressures: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        ppt_old_impl(
+            state,
+            brackets,
+            temperature,
+            target_pressures,
+            DefaultThermo,
+        )
+    } else {
+        ppt_old_impl(
+            state,
+            brackets,
+            temperature,
+            target_pressures,
+            constants.into_custom()?,
+        )
+    }
+}
+
+fn ppt_old_impl<C: ThermoConstSource>(
+    state: &PpInitState,
+    brackets: &PpLevelBrackets,
+    temperature: &[f64],
+    target_pressures: &[f64],
+    tc: C,
+) -> Result<Vec<f64>> {
     validate_pp_inputs(state, brackets, temperature, target_pressures)?;
     let ncol = state.ncol;
     let nlev = state.nlev;
@@ -1775,7 +1873,7 @@ pub fn ppt_old(
                 ldbels: brackets.ldbels[base + lev],
             });
         }
-        ppt_old_col(
+        ppt_old_col_with_tc(
             &tables,
             &b_col,
             &target_pressures[base..base + nout],
@@ -1786,6 +1884,7 @@ pub fn ppt_old(
             tcol,
             &mut out[base..base + nout],
             &mut zptf_buf,
+            tc,
         );
     }
     Ok(out)
@@ -2085,6 +2184,54 @@ pub fn ppgeop(
     temperature: &[f64],
     target_pressures: &[f64],
 ) -> Result<Vec<f64>> {
+    ppgeop_impl(
+        state,
+        brackets,
+        phi_full,
+        temperature,
+        target_pressures,
+        DefaultThermo,
+    )
+}
+
+/// Geopotential vertical interpolation & underground extrapolation (`PPGEOP`) with custom [`ThermodynamicConstants`].
+pub fn ppgeop_with_constants(
+    state: &PpInitState,
+    brackets: &PpLevelBrackets,
+    phi_full: &[f64],
+    temperature: &[f64],
+    target_pressures: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        ppgeop_impl(
+            state,
+            brackets,
+            phi_full,
+            temperature,
+            target_pressures,
+            DefaultThermo,
+        )
+    } else {
+        ppgeop_impl(
+            state,
+            brackets,
+            phi_full,
+            temperature,
+            target_pressures,
+            constants.into_custom()?,
+        )
+    }
+}
+
+fn ppgeop_impl<C: ThermoConstSource>(
+    state: &PpInitState,
+    brackets: &PpLevelBrackets,
+    phi_full: &[f64],
+    temperature: &[f64],
+    target_pressures: &[f64],
+    tc: C,
+) -> Result<Vec<f64>> {
     validate_pp_inputs(state, brackets, temperature, target_pressures)?;
     if phi_full.len() != temperature.len() {
         return Err(FullposError::dim_mismatch(
@@ -2092,6 +2239,7 @@ pub fn ppgeop(
             phi_full.len().to_string(),
         ));
     }
+    let rd = tc.rd();
     let ncol = state.ncol;
     let nlev = state.nlev;
     let nlev_h = nlev + 1;
@@ -2100,15 +2248,17 @@ pub fn ppgeop(
 
     let mut lnpr = vec![0.0_f64; nlev];
     let mut alph = vec![0.0_f64; nlev];
+    let mut zt_dep = vec![0.0_f64; nlev];
     let mut zsttf = vec![0.0_f64; nlev + 1];
     let mut zfldh = vec![0.0_f64; nlev_h];
     let mut zfldf = vec![0.0_f64; nlev];
-    let r0 = vec![RD; nlev];
+    let mut lnp_col = vec![0.0_f64; nout];
+    let mut b_col = Vec::with_capacity(nout);
+    let r0 = vec![rd; nlev];
 
     for j in 0..ncol {
         let tables = col_tables_from_state(state, j);
         let ph = &state.presh[j * nlev_h..(j + 1) * nlev_h];
-        let pf = &state.presf[j * nlev..(j + 1) * nlev];
         let tcol = &temperature[j * nlev..(j + 1) * nlev];
         let phicol = &phi_full[j * nlev..(j + 1) * nlev];
 
@@ -2128,51 +2278,11 @@ pub fn ppgeop(
         }
 
         // Recover column surface geopotential (orography) from bottom full-level geopotential.
-        let orog = phicol[nlev - 1] - alph[nlev - 1] * RD * tcol[nlev - 1];
+        let orog = phicol[nlev - 1] - alph[nlev - 1] * rd * tcol[nlev - 1];
         let ptstar = tcol[nlev - 1];
 
-        // Compute temperature departures from continuous ICAO standard atmosphere.
-        for k in 0..nlev {
-            let (st_t, _) = ppsta_icao_point(pf[k], tables.ln_presf[k + 1]);
-            zsttf[k + 1] = tcol[k] - st_t;
-        }
-        gpgeo_col(
-            &zsttf[1..=nlev],
-            &r0,
-            &lnpr,
-            &alph,
-            0.0,
-            &mut zfldh,
-            &mut zfldf,
-        );
-        for v in zsttf.iter_mut().take(nlev + 1).skip(1) {
-            *v *= RD;
-        }
-        zsttf[0] = zsttf[1];
-
-        let (_, zstzh) = ppsta_icao_point(ph[nlev], tables.ln_presh[nlev]);
-
-        // Downward extrapolation parameters (ppgeop.F90 lines 306-327).
-        let ztx = 290.5;
-        let zty = 255.0;
-        let zdtdzsg = -RDTDZ1 / RG;
-        let ztstar = if ptstar < zty {
-            0.5 * (zty + ptstar)
-        } else if ptstar < ztx {
-            ptstar
-        } else {
-            0.5 * (ztx + ptstar)
-        };
-        let mut zt0 = ztstar + zdtdzsg * orog;
-        if ztx > ztstar && zt0 > ztx {
-            zt0 = ztx;
-        } else if ztx <= ztstar && zt0 > ztstar {
-            zt0 = ztstar;
-        }
-        let zorog = fortran_sign(orog.abs().max(1.0), orog);
-        let zalpha = RD * (zt0 - ztstar) / zorog;
-
         let base = j * nout;
+        b_col.clear();
         for lev in 0..nout {
             let p = target_pressures[base + lev];
             if p <= 0.0 {
@@ -2180,49 +2290,64 @@ pub fn ppgeop(
                     "ppgeop: target pressure must be positive, got {p}"
                 )));
             }
-            let lnp = p.ln();
-            let ldbelo = brackets.ldbelo[base + lev];
-            let ldbels = brackets.ldbels[base + lev];
-            if ldbels {
-                let zlnprt = lnp - tables.ln_presh[nlev];
-                let zalflpr = zalpha * zlnprt;
-                out[base + lev] =
-                    orog - RD * ztstar * zlnprt * (1.0 + zalflpr * (0.5 + zalflpr / 6.0));
-            } else {
-                let dep = if !ldbelo {
-                    let ibl = brackets.klevb[base + lev];
-                    let ln_ibl = tables.ln_presf[ibl];
-                    let ln_iab = tables.ln_presf[ibl - 1];
-                    let ln_h_iab = tables.ln_presh[ibl - 1];
-                    let denom = ln_ibl - ln_iab;
-                    let zxx = if denom == 0.0 {
-                        0.0
-                    } else {
-                        (ln_ibl - lnp) / denom
-                    };
-                    let zgam = if denom == 0.0 {
-                        0.0
-                    } else {
-                        (ln_iab + ln_ibl - 2.0 * ln_h_iab) / denom
-                    };
-                    let zval = (0.5 + zgam * (zxx - 1.5)) * zxx;
-                    zfldf[ibl - 1]
-                        + (ln_ibl - lnp) * (zsttf[ibl] + (zsttf[ibl - 1] - zsttf[ibl]) * zval)
-                } else {
-                    let zxx = (tables.ln_presh[nlev] - lnp)
-                        / (tables.ln_presh[nlev] - tables.ln_presf[nlev]);
-                    zxx * zfldf[nlev - 1]
-                };
-                let (_, zstzp) = ppsta_icao_point(p, lnp);
-                out[base + lev] = orog - zstzh + zstzp + dep;
-            }
+            lnp_col[lev] = p.ln();
+            b_col.push(PpBracketPoint {
+                klevb_half: brackets.klevb_half[base + lev],
+                klevb_full: brackets.klevb[base + lev],
+                ldbelo: brackets.ldbelo[base + lev],
+                ldbels: brackets.ldbels[base + lev],
+            });
         }
+
+        ppgeop_col_with_tc(
+            &tables,
+            &b_col,
+            &target_pressures[base..base + nout],
+            &lnp_col,
+            orog,
+            ptstar,
+            &r0,
+            &lnpr,
+            &alph,
+            tcol,
+            &mut out[base..base + nout],
+            &mut zt_dep,
+            &mut zfldh,
+            &mut zfldf,
+            &mut zsttf,
+            tc,
+        );
     }
     Ok(out)
 }
 
 /// Mean sea-level pressure reduction (`PPPMER`, `pppmer.F90`).
 pub fn pppmer(ps: &[f64], orog: &[f64], t_star: &[f64], t0: &[f64]) -> Result<Vec<f64>> {
+    pppmer_impl(ps, orog, t_star, t0, DefaultThermo)
+}
+
+/// Mean sea-level pressure reduction (`PPPMER`) with custom [`ThermodynamicConstants`].
+pub fn pppmer_with_constants(
+    ps: &[f64],
+    orog: &[f64],
+    t_star: &[f64],
+    t0: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<f64>> {
+    if constants.is_default() {
+        pppmer_impl(ps, orog, t_star, t0, DefaultThermo)
+    } else {
+        pppmer_impl(ps, orog, t_star, t0, constants.into_custom()?)
+    }
+}
+
+fn pppmer_impl<C: ThermoConstSource>(
+    ps: &[f64],
+    orog: &[f64],
+    t_star: &[f64],
+    t0: &[f64],
+    tc: C,
+) -> Result<Vec<f64>> {
     let ncol = ps.len();
     if orog.len() != ncol || t_star.len() != ncol || t0.len() != ncol {
         return Err(FullposError::dim_mismatch(
@@ -2232,7 +2357,7 @@ pub fn pppmer(ps: &[f64], orog: &[f64], t_star: &[f64], t0: &[f64]) -> Result<Ve
     }
     let mut out = vec![0.0_f64; ncol];
     for j in 0..ncol {
-        out[j] = pppmer_point(ps[j], orog[j], t_star[j], t0[j], false);
+        out[j] = pppmer_point_with_tc(ps[j], orog[j], t_star[j], t0[j], false, tc);
     }
     Ok(out)
 }
@@ -4292,5 +4417,193 @@ mod tier1_parity_tests {
         for i in 0..tiled_f32.len() {
             assert!((tiled_f32[i] as f64 - tiled_1d[i]).abs() <= 1e-4);
         }
+    }
+
+    #[test]
+    fn test_legacy_pp_chain_thermodynamic_constants_parity() {
+        let def = ThermodynamicConstants::default();
+        let custom = ThermodynamicConstants::from_overrides(
+            Some(290.0),
+            None,
+            None,
+            Some(9.75),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let custom_tc = custom.into_custom().unwrap();
+
+        // 1. Continuous ICAO standard-atmosphere interface pressures under custom (rd, g)
+        let zp_def = ppsta_icao_zp_with_tc(DefaultThermo);
+        assert_eq!(zp_def, PPSTA_ICAO_ZP);
+        let zp_cust = ppsta_icao_zp_with_tc(custom_tc);
+        assert_eq!(zp_cust[0], 101_325.0);
+        assert_ne!(zp_cust[1], zp_def[1]);
+        for i in 1..8 {
+            let p_iface = zp_cust[i];
+            let lnp = p_iface.ln();
+            let (t_above, phi_above) =
+                ppsta_icao_point_with_tc(p_iface * (1.0 - 1e-11), lnp - 1e-11, custom_tc);
+            let (t_below, phi_below) =
+                ppsta_icao_point_with_tc(p_iface * (1.0 + 1e-11), lnp + 1e-11, custom_tc);
+            assert!(
+                (t_above - t_below).abs() < 1e-7,
+                "ICAO interface {i} temperature jump: {t_above} vs {t_below}"
+            );
+            assert!(
+                ((phi_above - phi_below) / custom.g).abs() < 1e-4,
+                "ICAO interface {i} height jump: {} vs {}",
+                phi_above / custom.g,
+                phi_below / custom.g
+            );
+        }
+
+        // 2. Legacy ppgeop_with_constants matches ppgeop on defaults and pressure_ppgeop_with_constants on custom
+        let ak = [0.0, 5_000.0, 20_000.0, 35_000.0, 20_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.0, 0.15, 0.6, 1.0];
+        let nlev = 5;
+        let ps = [101_000.0, 92_000.0];
+        let ncol = ps.len();
+        let orog = [100.0 * custom.g, 800.0 * custom.g];
+        let t_col = [
+            220.0, 235.0, 255.0, 275.0, 288.0, 218.0, 232.0, 252.0, 272.0, 284.0,
+        ];
+        let levels = [30_000.0, 70_000.0, 105_000.0];
+        let nout = levels.len();
+
+        let mut presh = vec![0.0; ncol * (nlev + 1)];
+        let mut presf = vec![0.0; ncol * nlev];
+        let mut phi_full_def = vec![0.0; ncol * nlev];
+        let mut phi_full_cust = vec![0.0; ncol * nlev];
+        let mut lnpr = vec![0.0; nlev];
+        let mut alph = vec![0.0; nlev];
+        let r0_def = vec![RD; nlev];
+        let r0_cust = vec![custom.rd; nlev];
+        let mut fldh = vec![0.0; nlev + 1];
+        for j in 0..ncol {
+            let ph = &mut presh[j * (nlev + 1)..(j + 1) * (nlev + 1)];
+            let pf = &mut presf[j * nlev..(j + 1) * nlev];
+            compute_pp_pressures_col(&ak, &bk, ps[j], ph, pf);
+            for k in 0..nlev {
+                if k == 0 && ph[k] <= 0.1 {
+                    lnpr[k] = (ph[k + 1] / 0.1).ln();
+                    alph[k] = core::f64::consts::LN_2;
+                } else {
+                    let lr = (ph[k + 1] / ph[k]).ln();
+                    lnpr[k] = lr;
+                    alph[k] = 1.0 - ph[k] * lr / (ph[k + 1] - ph[k]);
+                }
+            }
+            gpgeo_col(
+                &t_col[j * nlev..(j + 1) * nlev],
+                &r0_def,
+                &lnpr,
+                &alph,
+                orog[j],
+                &mut fldh,
+                &mut phi_full_def[j * nlev..(j + 1) * nlev],
+            );
+            gpgeo_col(
+                &t_col[j * nlev..(j + 1) * nlev],
+                &r0_cust,
+                &lnpr,
+                &alph,
+                orog[j],
+                &mut fldh,
+                &mut phi_full_cust[j * nlev..(j + 1) * nlev],
+            );
+        }
+        let state = ppinit(&presh, &presf, ncol, nlev).unwrap();
+        let mut targets_2d = vec![0.0; ncol * nout];
+        for j in 0..ncol {
+            targets_2d[j * nout..(j + 1) * nout].copy_from_slice(&levels);
+        }
+        let brackets = ppflev(&state, &targets_2d, nout).unwrap();
+
+        let g0 = ppgeop(&state, &brackets, &phi_full_def, &t_col, &targets_2d).unwrap();
+        let gd = ppgeop_with_constants(&state, &brackets, &phi_full_def, &t_col, &targets_2d, &def)
+            .unwrap();
+        assert_eq!(g0, gd);
+
+        let gc = ppgeop_with_constants(
+            &state,
+            &brackets,
+            &phi_full_cust,
+            &t_col,
+            &targets_2d,
+            &custom,
+        )
+        .unwrap();
+        let tiled_gc = pressure_ppgeop_with_constants(
+            &t_col, None, ncol, nlev, &ak, &bk, &ps, &orog, &levels, false, &custom,
+        )
+        .unwrap();
+        for j in 0..ncol {
+            for lev in 0..nout {
+                let idx = j * nout + lev;
+                if lev < 2 {
+                    assert!(
+                        (gc[idx] - tiled_gc[idx]).abs() <= 1e-10 * tiled_gc[idx].abs().max(1.0),
+                        "ppgeop_with_constants vs pressure_ppgeop_with_constants mismatch at {idx}: {} vs {}",
+                        gc[idx],
+                        tiled_gc[idx]
+                    );
+                } else {
+                    // Below surface: legacy ppgeop uses ptstar = tcol[nlev - 1]
+                    let ptstar = t_col[j * nlev + nlev - 1];
+                    let zdtdzsg = -RDTDZ1 / custom.g;
+                    let ztstar = ptstar.clamp(255.0, 290.5);
+                    let mut zt0 = ztstar + zdtdzsg * orog[j];
+                    if 290.5 > ztstar && zt0 > 290.5 {
+                        zt0 = 290.5;
+                    } else if 290.5 <= ztstar && zt0 > ztstar {
+                        zt0 = ztstar;
+                    }
+                    let zorog = fortran_sign(orog[j].abs().max(1.0), orog[j]);
+                    let zalpha = custom.rd * (zt0 - ztstar) / zorog;
+                    let zlnprt = (levels[lev] / ps[j]).ln();
+                    let zalflpr = zalpha * zlnprt;
+                    let expected = orog[j]
+                        - custom.rd * ztstar * zlnprt * (1.0 + zalflpr * (0.5 + zalflpr / 6.0));
+                    assert!(
+                        (gc[idx] - expected).abs() <= 1e-10,
+                        "ppgeop_with_constants below-surface mismatch at {idx}: {} vs {}",
+                        gc[idx],
+                        expected
+                    );
+                }
+                assert!((gc[idx] - g0[idx]).abs() > 1e-2);
+            }
+        }
+
+        // 3. Legacy ppt_old_with_constants matches analytical extrapolation for custom (rd, g)
+        let t_old_0 = ppt_old(&state, &brackets, &t_col, &targets_2d).unwrap();
+        let t_old_d = ppt_old_with_constants(&state, &brackets, &t_col, &targets_2d, &def).unwrap();
+        assert_eq!(t_old_0, t_old_d);
+        let t_old_c =
+            ppt_old_with_constants(&state, &brackets, &t_col, &targets_2d, &custom).unwrap();
+        // Below-surface target (index 2 = 105_000 Pa in col 0) depends on RD/RG lapse exponent
+        let zalpha_c = -RDTDZ1 * custom.rd / custom.g;
+        let lnprt = (levels[2] / ps[0]).ln();
+        let a = zalpha_c * lnprt;
+        let expected_t_old = t_col[nlev - 1] * (1.0 + a + 0.5 * a * a + (1.0 / 6.0) * a * a * a);
+        assert!((t_old_c[2] - expected_t_old).abs() < 1e-12);
+        assert!((t_old_c[2] - t_old_0[2]).abs() > 1e-4);
+
+        // 4. Legacy pppmer_with_constants matches pppmer_batch_with_constants
+        let tstar = [285.0, 280.0];
+        let t0 = [290.0, 285.0];
+        let m0 = pppmer(&ps, &orog, &tstar, &t0).unwrap();
+        let md = pppmer_with_constants(&ps, &orog, &tstar, &t0, &def).unwrap();
+        assert_eq!(m0, md);
+        let mc = pppmer_with_constants(&ps, &orog, &tstar, &t0, &custom).unwrap();
+        let batch_mc =
+            pppmer_batch_with_constants(&ps, &orog, &tstar, Some(&t0), None, false, &custom)
+                .unwrap();
+        assert_eq!(mc, batch_mc);
+        assert!((mc[0] - m0[0]).abs() > 1.0);
     }
 }

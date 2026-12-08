@@ -21,7 +21,7 @@ use crate::ffi::{
     borrow_2d_or_3d as extract_values_2d_or_3d, into_pyarray_2d_or_3d as vec_to_pyarray_out,
     is_f32_ndim_range, Buf1D,
 };
-use crate::{error_to_py, extract_truthy};
+use crate::{detach_scoped, error_to_py, extract_truthy};
 
 #[inline]
 fn is_f32_values(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
@@ -167,13 +167,12 @@ fn vertical_conservative_remap_pressures<'py>(
                 "p_half_tgt",
             )?;
             let (v_s, s_s, t_s) = (v_b.as_slice(), s_b.as_slice(), t_b.as_slice());
-            let out = py
-                .detach(|| {
-                    conservative_remap_pressures_strided(
-                        v_s, n_outer, nlev, n_inner, s_s, s_1d, t_s, nout, t_1d, cfg,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                conservative_remap_pressures_strided(
+                    v_s, n_outer, nlev, n_inner, s_s, s_1d, t_s, nout, t_1d, cfg,
+                )
+            })
+            .map_err(error_to_py)?;
             vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
         }};
     }
@@ -240,25 +239,23 @@ fn vertical_conservative_remap_hybrid<'py>(
         let (is_3d, n_outer, nlev, n_inner, v_b) =
             extract_values_2d_or_3d::<f32>(py, values, "values", "float32")?;
         let v_s = v_b.as_slice();
-        let out = py
-            .detach(|| {
-                conservative_remap_hybrid_to_hybrid_strided(
-                    v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, cfg,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            conservative_remap_hybrid_to_hybrid_strided(
+                v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, cfg,
+            )
+        })
+        .map_err(error_to_py)?;
         vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
     } else {
         let (is_3d, n_outer, nlev, n_inner, v_b) =
             extract_values_2d_or_3d::<f64>(py, values, "values", "float64")?;
         let v_s = v_b.as_slice();
-        let out = py
-            .detach(|| {
-                conservative_remap_hybrid_to_hybrid_strided(
-                    v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, cfg,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            conservative_remap_hybrid_to_hybrid_strided(
+                v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, cfg,
+            )
+        })
+        .map_err(error_to_py)?;
         vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
     }
 }
@@ -315,13 +312,12 @@ fn vertical_conservative_remap_hybrid_to_pressures<'py>(
                 "p_half_tgt",
             )?;
             let (v_s, t_s) = (v_b.as_slice(), t_b.as_slice());
-            let out = py
-                .detach(|| {
-                    conservative_remap_hybrid_to_pressures_strided(
-                        v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, t_s, nout, t_1d, cfg,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                conservative_remap_hybrid_to_pressures_strided(
+                    v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, t_s, nout, t_1d, cfg,
+                )
+            })
+            .map_err(error_to_py)?;
             vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
         }};
     }
@@ -393,13 +389,12 @@ fn vertical_conservative_remap_pressures_to_hybrid<'py>(
                 "p_half_src",
             )?;
             let (v_s, s_s) = (v_b.as_slice(), s_b.as_slice());
-            let out = py
-                .detach(|| {
-                    conservative_remap_pressures_to_hybrid_strided(
-                        v_s, n_outer, nlev, n_inner, s_s, s_1d, ak_t, bk_t, ps_t, cfg,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                conservative_remap_pressures_to_hybrid_strided(
+                    v_s, n_outer, nlev, n_inner, s_s, s_1d, ak_t, bk_t, ps_t, cfg,
+                )
+            })
+            .map_err(error_to_py)?;
             vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
         }};
     }

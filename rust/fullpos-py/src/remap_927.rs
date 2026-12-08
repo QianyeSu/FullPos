@@ -19,12 +19,12 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
-use crate::error_to_py;
 use crate::ffi::{
     borrow_1d as extract_1d, borrow_1d_or_2d as extract_1d_or_2d,
     borrow_2d_or_3d as extract_2d_or_3d, into_c_pyarray2, into_pyarray1,
     into_pyarray_2d_or_3d as vec_to_py_values, is_f32_ndim_range, Buf1Or2D, Buf2Or3D,
 };
+use crate::{detach_scoped, error_to_py};
 
 #[inline]
 fn is_f32_values(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
@@ -117,18 +117,17 @@ fn run_apache_927_typed<'py, T: Element + Copy + ZeroAllocFloat>(
     let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
     let tr_slices: Vec<&[T]> = tr_bufs.iter().map(Buf2Or3D::as_slice).collect();
 
-    let res = py
-        .detach(|| match tc_opt.as_ref() {
-            Some(tc) => apache_remap_927_strided_with_constants(
-                n_outer, nlev, n_inner, nout, t_s, u_s, v_s, q_s, &tr_slices, ak_s, bk_s, ps_s,
-                target, tps_s, oro1_s, oro2_s, pts1_s, pts2_s, config, tc,
-            ),
-            None => apache_remap_927_strided(
-                n_outer, nlev, n_inner, nout, t_s, u_s, v_s, q_s, &tr_slices, ak_s, bk_s, ps_s,
-                target, tps_s, oro1_s, oro2_s, pts1_s, pts2_s, config,
-            ),
-        })
-        .map_err(error_to_py)?;
+    let res = detach_scoped(py, || match tc_opt.as_ref() {
+        Some(tc) => apache_remap_927_strided_with_constants(
+            n_outer, nlev, n_inner, nout, t_s, u_s, v_s, q_s, &tr_slices, ak_s, bk_s, ps_s, target,
+            tps_s, oro1_s, oro2_s, pts1_s, pts2_s, config, tc,
+        ),
+        None => apache_remap_927_strided(
+            n_outer, nlev, n_inner, nout, t_s, u_s, v_s, q_s, &tr_slices, ak_s, bk_s, ps_s, target,
+            tps_s, oro1_s, oro2_s, pts1_s, pts2_s, config,
+        ),
+    })
+    .map_err(error_to_py)?;
 
     let t_out = vec_to_py_values(py, res.temperature, is_3d, n_outer, nout, n_inner)?;
     let u_out = res
@@ -402,7 +401,7 @@ fn fpps_terrain_ps<'py>(
         };
         let t_s = t_b.as_slice();
         let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
-        py.detach(|| match tc_opt.as_ref() {
+        detach_scoped(py, || match tc_opt.as_ref() {
             Some(tc) => fpps_terrain_ps_strided_with_constants(
                 t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc,
             ),
@@ -423,7 +422,7 @@ fn fpps_terrain_ps<'py>(
         };
         let t_s = t_b.as_slice();
         let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
-        py.detach(|| match tc_opt.as_ref() {
+        detach_scoped(py, || match tc_opt.as_ref() {
             Some(tc) => fpps_terrain_ps_strided_with_constants(
                 t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc,
             ),

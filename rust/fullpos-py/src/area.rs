@@ -14,11 +14,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::error_to_py;
 use crate::ffi::{
     borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, borrow_nonneg_usize_1d,
     into_pyarray_dyn as into_c_pyarray_nd, is_f32_array, split_outer_tail_2d,
 };
+use crate::{detach_scoped, error_to_py};
 
 #[inline]
 fn borrow_1d<'py, T: Element + Copy>(
@@ -75,13 +75,12 @@ fn crop_regular_2d_typed<'py, T: Element + ZeroAllocFloat>(
     let (leading, n_outer) = split_outer_tail_2d(vals_b.shape(), nlat, nlon)?;
     let vals_slice = vals_b.as_slice();
 
-    let (out_vals, plan) = py
-        .detach(|| -> fullpos_core::Result<_> {
-            let plan = plan_regular_2d_crop(lats, lons, area)?;
-            let out_vals = crop_regular_2d_batch(vals_slice, n_outer, nlat, nlon, &plan)?;
-            Ok((out_vals, plan))
-        })
-        .map_err(error_to_py)?;
+    let (out_vals, plan) = detach_scoped(py, || -> fullpos_core::Result<_> {
+        let plan = plan_regular_2d_crop(lats, lons, area)?;
+        let out_vals = crop_regular_2d_batch(vals_slice, n_outer, nlat, nlon, &plan)?;
+        Ok((out_vals, plan))
+    })
+    .map_err(error_to_py)?;
 
     let mut out_shape = leading;
     out_shape.push(plan.lat_indices.len());
@@ -163,9 +162,10 @@ fn roll_regular_lon_typed<'py, T: Element + ZeroAllocFloat>(
     let n_outer: usize = shape[..shape.len() - 2].iter().copied().product::<usize>();
     let vals_slice = vals_b.as_slice();
 
-    let (out_vals, out_lons) = py
-        .detach(|| roll_regular_longitude_batch(vals_slice, n_outer, nlat, nlon, lons, target_west))
-        .map_err(error_to_py)?;
+    let (out_vals, out_lons) = detach_scoped(py, || {
+        roll_regular_longitude_batch(vals_slice, n_outer, nlat, nlon, lons, target_west)
+    })
+    .map_err(error_to_py)?;
 
     let arr_py = into_c_pyarray_nd(py, out_vals, &shape)?;
     if return_coords {
@@ -226,21 +226,20 @@ fn crop_reduced_gaussian_typed<'py, T: Element + ZeroAllocFloat>(
     let (leading, n_outer) = split_outer_tail_1d(vals_b.shape(), npts_in)?;
     let vals_slice = vals_b.as_slice();
 
-    let (out_vals, pl_out, coords_opt) = py
-        .detach(|| -> fullpos_core::Result<_> {
-            let plan = match (ring_first_lons, ring_dlons) {
-                (Some(fl), Some(dl)) => plan_reduced_subgrid_crop(ring_lats, pl, fl, dl, area)?,
-                _ => plan_reduced_gaussian_crop(ring_lats, pl, ring_first_lons, area)?,
-            };
-            let out_vals = crop_reduced_gaussian_batch(vals_slice, n_outer, npts_in, &plan)?;
-            let coords_opt = if return_coords {
-                Some(materialize_reduced_gaussian_crop_coords(&plan))
-            } else {
-                None
-            };
-            Ok((out_vals, plan.pl_out, coords_opt))
-        })
-        .map_err(error_to_py)?;
+    let (out_vals, pl_out, coords_opt) = detach_scoped(py, || -> fullpos_core::Result<_> {
+        let plan = match (ring_first_lons, ring_dlons) {
+            (Some(fl), Some(dl)) => plan_reduced_subgrid_crop(ring_lats, pl, fl, dl, area)?,
+            _ => plan_reduced_gaussian_crop(ring_lats, pl, ring_first_lons, area)?,
+        };
+        let out_vals = crop_reduced_gaussian_batch(vals_slice, n_outer, npts_in, &plan)?;
+        let coords_opt = if return_coords {
+            Some(materialize_reduced_gaussian_crop_coords(&plan))
+        } else {
+            None
+        };
+        Ok((out_vals, plan.pl_out, coords_opt))
+    })
+    .map_err(error_to_py)?;
 
     let out_npts: usize = pl_out.iter().sum();
     let mut out_shape = leading;
@@ -341,19 +340,18 @@ fn shift_reduced_gaussian_typed<'py, T: Element + ZeroAllocFloat>(
     let (_, n_outer) = split_outer_tail_1d(&shape, npts)?;
     let vals_slice = vals_b.as_slice();
 
-    let (out_vals, out_lons_opt) = py
-        .detach(|| {
-            shift_reduced_gaussian_longitude_batch(
-                vals_slice,
-                n_outer,
-                npts,
-                pl,
-                ring_first_lons,
-                target_west,
-                compute_coords,
-            )
-        })
-        .map_err(error_to_py)?;
+    let (out_vals, out_lons_opt) = detach_scoped(py, || {
+        shift_reduced_gaussian_longitude_batch(
+            vals_slice,
+            n_outer,
+            npts,
+            pl,
+            ring_first_lons,
+            target_west,
+            compute_coords,
+        )
+    })
+    .map_err(error_to_py)?;
 
     let arr_py = into_c_pyarray_nd(py, out_vals, &shape)?;
     if let Some(out_lons) = out_lons_opt {
@@ -421,8 +419,8 @@ fn crop_healpix_typed<'py, T: Element + ZeroAllocFloat>(
     let (leading, n_outer) = split_outer_tail_1d(vals_b.shape(), npts_in)?;
     let vals_slice = vals_b.as_slice();
 
-    let (out_vals, indices, out_lats, out_lons) = py
-        .detach(|| -> fullpos_core::Result<_> {
+    let (out_vals, indices, out_lats, out_lons) =
+        detach_scoped(py, || -> fullpos_core::Result<_> {
             let (indices, lats, lons) = plan_healpix_crop(nside, order, area)?;
             let out_vals = crop_indexed_1d_batch(vals_slice, n_outer, npts_in, &indices)?;
             Ok((out_vals, indices, lats, lons))
@@ -492,8 +490,8 @@ fn crop_indexed_1d_typed<'py, T: Element + ZeroAllocFloat>(
     let (leading, n_outer) = split_outer_tail_1d(vals_b.shape(), npts_in)?;
     let vals_slice = vals_b.as_slice();
 
-    let (out_vals, indices, out_lats, out_lons) = py
-        .detach(|| -> fullpos_core::Result<_> {
+    let (out_vals, indices, out_lats, out_lons) =
+        detach_scoped(py, || -> fullpos_core::Result<_> {
             let (indices, lats_out, lons_out) = plan_indexed_1d_crop(lats, lons, area)?;
             let out_vals = crop_indexed_1d_batch(vals_slice, n_outer, npts_in, &indices)?;
             Ok((out_vals, indices, lats_out, lons_out))
@@ -576,9 +574,10 @@ fn gather_indexed_1d_typed<'py, T: Element + ZeroAllocFloat>(
     let vals_b = borrow_nd_c::<T>(py, values, dtype_name)?;
     let (leading, n_outer) = split_outer_tail_1d(vals_b.shape(), npts_in)?;
     let vals_slice = vals_b.as_slice();
-    let out_vals = py
-        .detach(|| crop_indexed_1d_batch(vals_slice, n_outer, npts_in, indices))
-        .map_err(error_to_py)?;
+    let out_vals = detach_scoped(py, || {
+        crop_indexed_1d_batch(vals_slice, n_outer, npts_in, indices)
+    })
+    .map_err(error_to_py)?;
     let mut out_shape = leading;
     out_shape.push(indices.len());
     into_c_pyarray_nd(py, out_vals, &out_shape)
@@ -617,8 +616,8 @@ fn crop_2d_bbox_typed<'py, T: Element + ZeroAllocFloat>(
     let (leading, n_outer) = split_outer_tail_2d(vals_b.shape(), ny, nx)?;
     let vals_slice = vals_b.as_slice();
 
-    let (out_vals, plan, out_lats_opt, out_lons_opt) = py
-        .detach(|| -> fullpos_core::Result<_> {
+    let (out_vals, plan, out_lats_opt, out_lons_opt) =
+        detach_scoped(py, || -> fullpos_core::Result<_> {
             let plan = plan_2d_bbox_crop(lats_2d, lons_2d, ny, nx, area, periodic_x)?;
             let out_vals = crop_2d_bbox_batch(vals_slice, n_outer, ny, nx, &plan, mask_outside)?;
             let (lats_opt, lons_opt) = if return_coords {
@@ -740,9 +739,10 @@ fn gather_2d_bbox_typed<'py, T: Element + ZeroAllocFloat>(
     let vals_b = borrow_nd_c::<T>(py, values, dtype_name)?;
     let (leading, n_outer) = split_outer_tail_2d(vals_b.shape(), ny, nx)?;
     let vals_slice = vals_b.as_slice();
-    let out_vals = py
-        .detach(|| crop_2d_bbox_batch(vals_slice, n_outer, ny, nx, plan, mask_outside))
-        .map_err(error_to_py)?;
+    let out_vals = detach_scoped(py, || {
+        crop_2d_bbox_batch(vals_slice, n_outer, ny, nx, plan, mask_outside)
+    })
+    .map_err(error_to_py)?;
     let mut out_shape = leading;
     out_shape.push(plan.out_ny);
     out_shape.push(plan.out_nx);
@@ -795,9 +795,8 @@ fn wrap_longitudes<'py>(
     let lons_b = borrow_nd_c::<f64>(py, lons, "float64")?;
     let shape = lons_b.shape().to_vec();
     let slice = lons_b.as_slice();
-    let out = py
-        .detach(|| wrap_longitudes_into(slice, target_west))
-        .map_err(error_to_py)?;
+    let out =
+        detach_scoped(py, || wrap_longitudes_into(slice, target_west)).map_err(error_to_py)?;
     into_c_pyarray_nd(py, out, &shape)
 }
 
