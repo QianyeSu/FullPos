@@ -8,16 +8,15 @@ use fullpos_vertical::{
     ocean_vertical_interp_depth_strided, ocean_vertical_interp_isopycnal_strided, ppflev, ppgeop,
     ppinit, ppq, ppt, ppuv, BoundSpec, BudgetConfig, BudgetFormulation, CapeConfig,
     ColumnIntegralConfig, ConservativeRemapConfig, ConservativeRemapMethod, FreezingCrossingMode,
-    IsopycnalInversionMode, MergeableAccumulator, OceanDepthMethod, OceanEos,
-    OceanExtrapolateMode, OceanStreamMode, OutOfBoundsPolicy, StormMotionMode,
-    StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
-    StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
-    StreamingColumnIntegralOutput, StreamingConservativeRemapAccumulator,
-    StreamingFreezingLevelAccumulator, StreamingOceanVerticalAccumulator,
-    StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
-    StreamingVerticalInterpAccumulator, StreamingWindGustAccumulator, StridedLayout,
-    SubfreezingMode, SurfaceLayout, ThermodynamicConstants, VerticalCoord,
-    VerticalStreamInterpMode,
+    IsopycnalInversionMode, MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
+    OceanStreamMode, OutOfBoundsPolicy, StormMotionMode, StreamingAccumulator,
+    StreamingBudgetAccumulator, StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator,
+    StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
+    StreamingConservativeRemapAccumulator, StreamingFreezingLevelAccumulator,
+    StreamingOceanVerticalAccumulator, StreamingPrecipitationTypeAccumulator,
+    StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingVerticalInterpAccumulator,
+    StreamingWindGustAccumulator, StridedLayout, SubfreezingMode, SurfaceLayout,
+    ThermodynamicConstants, VerticalCoord, VerticalStreamInterpMode,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -1217,26 +1216,13 @@ fn test_budget_formulation_parse_and_merge_rejection() {
         ..BudgetConfig::default()
     };
 
-    let mut acc_c = StreamingBudgetAccumulator::new_hybrid(
-        &ak,
-        &bk,
-        &ps,
-        Some(&orog),
-        tc,
-        cfg_coupled,
-    )
-    .unwrap();
-    let mut acc_a = StreamingBudgetAccumulator::new_hybrid(
-        &ak,
-        &bk,
-        &ps,
-        Some(&orog),
-        tc,
-        cfg_atmo,
-    )
-    .unwrap();
-    let acc_k = StreamingBudgetAccumulator::new_pressure(ncol, nlev, false, None, tc, cfg_classic)
-        .unwrap();
+    let mut acc_c =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg_coupled)
+            .unwrap();
+    let mut acc_a =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg_atmo).unwrap();
+    let acc_k =
+        StreamingBudgetAccumulator::new_pressure(ncol, nlev, false, None, tc, cfg_classic).unwrap();
 
     assert_eq!(acc_c.formulation(), BudgetFormulation::Coupled);
     assert_eq!(acc_a.formulation(), BudgetFormulation::Atmospheric);
@@ -1249,17 +1235,7 @@ fn test_budget_formulation_parse_and_merge_rejection() {
     let tc1 = slice_chunk(&t, ncol, nlev, 1, 0, mid);
     let pc1 = slice_chunk(&phi_exp, ncol, nlev, 1, 0, mid);
     acc_c
-        .update_hybrid_chunk::<f64, f64>(
-            0,
-            mid,
-            &uc1,
-            &vc1,
-            &qc1,
-            &tc1,
-            Some(&pc1),
-            ncol,
-            1,
-        )
+        .update_hybrid_chunk::<f64, f64>(0, mid, &uc1, &vc1, &qc1, &tc1, Some(&pc1), ncol, 1)
         .unwrap();
     let uc2 = slice_chunk(&u, ncol, nlev, 1, mid, nlev);
     let vc2 = slice_chunk(&v, ncol, nlev, 1, mid, nlev);
@@ -1267,17 +1243,7 @@ fn test_budget_formulation_parse_and_merge_rejection() {
     let tc2 = slice_chunk(&t, ncol, nlev, 1, mid, nlev);
     let pc2 = slice_chunk(&phi_exp, ncol, nlev, 1, mid, nlev);
     acc_a
-        .update_hybrid_chunk::<f64, f64>(
-            mid,
-            nlev,
-            &uc2,
-            &vc2,
-            &qc2,
-            &tc2,
-            Some(&pc2),
-            ncol,
-            1,
-        )
+        .update_hybrid_chunk::<f64, f64>(mid, nlev, &uc2, &vc2, &qc2, &tc2, Some(&pc2), ncol, 1)
         .unwrap();
 
     assert!(matches!(
@@ -1486,7 +1452,12 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
             assert_close_slice(&mom_a.f_lq_u, &mom_c.f_lq_u, 1e-14, 1e-10, tag);
             assert_close_slice(&mom_a.f_lq_v, &mom_c.f_lq_v, 1e-14, 1e-10, tag);
 
-            let diff_mh: Vec<f64> = mom_c.m_h.iter().zip(&mom_a.m_h).map(|(c, a)| c - a).collect();
+            let diff_mh: Vec<f64> = mom_c
+                .m_h
+                .iter()
+                .zip(&mom_a.m_h)
+                .map(|(c, a)| c - a)
+                .collect();
             let diff_fhu: Vec<f64> = mom_c
                 .f_h_u
                 .iter()

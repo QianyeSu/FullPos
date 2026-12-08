@@ -3,9 +3,8 @@
 use fullpos_core::FullposError;
 use fullpos_vertical::{
     finalize_budget as rs_finalize_budget, BoundSpec, BudgetConfig, BudgetFormulation,
-    BudgetMomentResult, CapeConfig,
-    ChunkSeamState as RsChunkSeamState, ConservativeRemapConfig, ConservativeRemapMethod,
-    FinalizedBudgetResult, FreezingCrossingMode,
+    BudgetMomentResult, CapeConfig, ChunkSeamState as RsChunkSeamState, ConservativeRemapConfig,
+    ConservativeRemapMethod, FinalizedBudgetResult, FreezingCrossingMode,
     HydrostaticStreamState as RsHydrostaticStreamState, IsopycnalInversionMode,
     MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode, OceanStreamMode,
     OutOfBoundsPolicy, StreamDirection, StreamingAccumulator,
