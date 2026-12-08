@@ -271,7 +271,7 @@ jobs:
   hygiene-check:
     name: Workflow actionlint & privacy path scan
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -305,32 +305,7 @@ jobs:
         with:
           args: "check --no-cache src/fullpos tests"
 
-      - name: Copy-paste duplication guard (jscpd <= 2%)
+      - name: Copy-paste duplication guard (multiprocess CPD <= 2%)
         run: |
           set -euo pipefail
-          python3 -B - <<'PY'
-          import pathlib
-          for label, base, ext in (("Python (src/)", "src", "*.py"), ("Rust (rust/)", "rust", "*.rs")):
-              files = [p for p in pathlib.Path(base).rglob(ext) if "tests" not in p.parts and p.name != "tests.rs"]
-              lines = sum(len(p.read_text(encoding="utf-8", errors="ignore").splitlines()) for p in files)
-              print(f"[jscpd] Scope {label}: {len(files)} files, {lines} lines", flush=True)
-          PY
-          set +e
-          stdbuf -oL npx --yes jscpd@4.0.5 \
-            --min-lines 30 \
-            --min-tokens 120 \
-            --max-lines 100000 \
-            --max-size 10mb \
-            --threshold 2 \
-            --ignore "**/tests/**,**/tests.rs,**/target/**,**/extern/**,**/*.pyi,tools/archive/**" \
-            --reporters console \
-            rust src | tee "$RUNNER_TEMP/jscpd.txt"
-          RC=${PIPESTATUS[0]}
-          set -e
-          {
-            echo "### Copy-Paste Duplication Guard (jscpd <= 2%)"
-            echo '```text'
-            tail -n 35 "$RUNNER_TEMP/jscpd.txt"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$RC"
+          python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 2.0 --cpd-summary "$GITHUB_STEP_SUMMARY"

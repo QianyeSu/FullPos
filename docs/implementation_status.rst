@@ -359,8 +359,8 @@ v0.4.0 Vertical, Circulation, Planner & Runtime Upgrades (``#65–#89``)
   :class:`~fullpos.StreamingMassStreamfunctionAccumulator`,
   :class:`~fullpos.StreamingVerticalVelocityAccumulator`), plus ``.fp``
   accessor bindings.
-* **FFI unification, workspace deduplication & CI guardrails (``#81``, ``#82``, ``#89``)**:
+* **FFI unification, workspace deduplication & CI guardrails (``#81``, ``#82``, ``#89``, ``#90``)**:
   consolidated PyO3 marshaling into ``crate::ffi``, deduplicated Rust & Python
   helpers, enforced ``clippy::disallowed_methods`` on bare ``Python::detach``,
-  and enabled ``ruff``, AST lazy-import checks, PR-diff guards, and full-coverage
-  ``jscpd`` (``<= 2%``).
+  and enabled ``ruff``, AST lazy-import checks, PR-diff guards, and multiprocess
+  rolling-hash token CPD (``<= 2%``).
