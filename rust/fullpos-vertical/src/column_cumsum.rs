@@ -2245,7 +2245,11 @@ pub struct StreamingColumnCumsumState {
 }
 
 impl StreamingColumnCumsumState {
-    /// Construct a new streaming cumulative integrator for `(n_outer, nlev, n_inner)` columns.
+    /// Construct a new streaming cumulative integrator for `(n_outer, nlev, n_inner)` hybrid columns.
+    ///
+    /// Tracks running 2D interface sums `O(ncol)` across contiguous `TopDown` or `BottomUp` slabs
+    /// `[k_start, k_stop)` without allocating 3D pressure arrays; detects reversed `(ak, bk)`
+    /// ordering automatically and clips partial-layer `[p_top, p_bottom]` overlaps.
     #[allow(clippy::too_many_arguments)]
     pub fn new_hybrid(
         n_outer: usize,
@@ -2316,7 +2320,10 @@ impl StreamingColumnCumsumState {
         })
     }
 
-    /// Construct a streaming cumulative integrator for 1D `pressure` or `half_pressures`.
+    /// Construct a streaming cumulative integrator for 1D `pressure` (`is_full = true`) or `half_pressures` (`is_full = false`).
+    ///
+    /// Detects ascending vs descending `pressures` automatically and optionally clamps the bottom
+    /// boundary at `ps` when `ps` is supplied.
     #[allow(clippy::too_many_arguments)]
     pub fn new_pressure_1d<P: FullposFloat>(
         n_outer: usize,
@@ -2803,6 +2810,9 @@ impl StreamingColumnCumsumState {
     }
 
     /// Return finalized 2D `f64` cumulative column total, optionally consuming `running_sum` in-place.
+    ///
+    /// When `consume = true`, moves `running_sum` out via `std::mem::take` (zero-copy) and marks
+    /// the state consumed until `reset()` is called.
     pub fn finalize_f64_with_consume(&mut self, consume: bool) -> Result<Vec<f64>> {
         ensure_not_consumed(self.consumed)?;
         if !consume {

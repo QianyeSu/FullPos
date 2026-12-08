@@ -60,6 +60,11 @@ pub fn nspec2_for_truncation(trunc: usize) -> Result<usize> {
 }
 
 /// Validated descriptor for an ECMWF global Gaussian grid (regular or reduced).
+///
+/// Stores north-to-south latitude ring counts (`nloen` / GRIB2 `pl`) and
+/// precomputed cumulative flat offsets (`row_offsets`) so packed reduced
+/// fields (`O*` / classic `N*`) and rectangular regular fields (`F*`) share a
+/// single zero-allocation row-slicing representation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GaussianGridSpec {
     /// Total number of Gaussian latitude rings (`NDGLG = 2 * N`).
@@ -189,6 +194,10 @@ impl GaussianGridSpec {
     }
 
     /// Validate that a spectral truncation `trunc` is compatible with this Gaussian grid.
+    ///
+    /// Enforces north-south symmetry via [`Self::validate_symmetric_ns`] (required by
+    /// hemispheric even/odd Legendre splitting) and checks `trunc <= max_nloen` so
+    /// FFT transforms along the equatorial ring remain alias-free.
     pub fn validate_spectral_truncation(&self, trunc: usize) -> Result<()> {
         self.validate_symmetric_ns()?;
         let _ = nspec2_for_truncation(trunc)?;

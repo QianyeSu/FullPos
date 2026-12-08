@@ -224,3 +224,49 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 - **Test command**: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest --noconftest -p no:cacheprovider -q tests/`
 - **Rust workspace tests**: `RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py`
 - **Public repo hygiene**: Never commit personal paths, local machine hostnames, internal study identifiers, or `.pyc` bytecode artifacts.
+
+---
+
+## 7. Code Topology & Cross-Layer Modification Map
+
+For live drill-down across crates, PyO3 bindings, Python modules, stubs, and tests, run:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/code_topology.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/code_topology.py --module vertical
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/code_topology.py --symbol StreamingBudgetAccumulator
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/code_topology.py --symbol spectral_wind_synthesis --json
+```
+
+### Workspace Crate Dependency DAG
+
+Derived from `Cargo.toml` and `rust/*/Cargo.toml`:
+
+```text
+fullpos-core (leaf crate: constants, error, grid, healpix, planner, precision, thread_pool)
+  ├── fullpos-horizontal (depends on fullpos-core)
+  ├── fullpos-spectral   (depends on fullpos-core)
+  └── fullpos-vertical   (depends on fullpos-core)
+        └── fullpos-py   (cdylib `fullpos._fullpos_rs`; depends on all 4 domain crates)
+              └── src/fullpos/ (PEP 562 lazy Python wrapper package)
+```
+
+### Cross-Layer Subsystem Map
+
+| Subsystem | Python Public Entry | PyO3 Binding (`rust/fullpos-py/src/`) | Rust Core (`rust/fullpos-*/src/`) | Stub / Docs | Key Rust & Python Tests |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Grids** | `grids.py`, `_grid_utils.py`, `area.py` | `area.rs`, `cubed_sphere.rs`, `horizontal.rs` | `core/{grid,healpix}.rs`, `horizontal/{area,cubed_sphere,grid_bounds,healpix,projection}.rs` | `_fullpos_rs.pyi`, `docs/horizontal.rst` | `tests/test_{grids,area_shift,laea_spaceview_cubedsphere,grib_interop}.py` |
+| **Spectral / LAM / Schmidt** | `spectral.py`, `schmidt.py`, `lam_ezone.py`, `_ectrans.py`, `filters/*.py` | `spectral.rs`, `schmidt.rs`, `lam_ezone.rs`, `frame.rs` | `spectral/{engine,fft,filter,gauss,geometry,healpix,helmholtz,lam,lam_ezone,legendre,schmidt}.rs` | `_fullpos_rs.pyi`, `docs/{spectral,filtering}.rst` | `tests/test_{mir_spectral,spectral_helmholtz,spectral_explicit_ntrunc,lam_etrans,lam_ezone,schmidt_spectral,fpfilter,filtering,filter_profiles,frame_filter}.py` |
+| **Horizontal / MIR / Conservative / Nabla** | `interpolation/{horizontal,conservative,vector,gridbox_stats,unstructured,kernels,weights_io}.py`, `regridder.py`, `operators.py`, `masks.py`, `surface.py` | `horizontal.rs`, `conservative_fct.rs`, `vector.rs`, `gridbox_stats.rs`, `nabla.rs`, `weights_interop.rs` | `horizontal/{conservative,conservative_2nd,conservative_fct,fe,gridbox_stats,kernels,knn,masked,nabla,nonlinear,physical,plan,spatial,stats_kernels,suhow,vector,voronoi,weights,weights_interop}.rs` | `_fullpos_rs.pyi`, `docs/{horizontal,operators}.rst` | `tests/test_{horizontal,horizontal_advanced,horizontal_mask_ll,conservative_2nd,conservative_fct_caas,conservative_healpix,vector_regridding,mir_nabla,mir_nonlinear,mir_unstructured,gridbox_statistics,weights_interop}.py` |
+| **Vertical Batch & Diagnostics** | `vertical.py`, `_vertical/{pressure,eta,height,temperature,potential_temperature,potential_vorticity,model_level,remap_927,sl3d,diagnostics,pos,weather,thermodynamics,constants,column_integral,column_cumsum,mass_streamfunction,vertical_velocity}.py` | `vertical.rs`, `vertical_remap.rs`, `sl3d.rs`, `remap_927.rs`, `weather.rs`, `constants.rs`, `column_integral.rs`, `circulation.rs` | `vertical/{apache,column_cumsum,column_integral,conservative_remap,constants,diagnostics,hydrostatic,mass_streamfunction,pp_chain,sl3d,vertical_velocity,weather}.rs` | `_fullpos_rs.pyi`, `docs/vertical.rst` | `rust/fullpos-vertical/tests/{vertical_suite,test_thermodynamic_constants}.rs`, `tests/test_{vertical,vertical_diagnostics,vertical_conservative_ppm,remap_927_apache,sl3d_interpolation,column_integrals,column_cumsum,mass_streamfunction,vertical_velocity,weather_diagnostics,thermodynamic_constants,pos_diagnostics}.py` |
+| **Vertical Streaming Accumulators** | `_vertical/{streaming,column_cumsum,mass_streamfunction,vertical_velocity}.py` | `streaming.rs`, `circulation.rs`, `column_integral.rs` | `vertical/{stream_state,streaming_budget,streaming_column,streaming_remap,streaming_weather,column_cumsum,mass_streamfunction,vertical_velocity}.rs` | `_fullpos_rs.pyi`, `docs/vertical.rst`, `AGENTS.md` §3 | `rust/fullpos-vertical/tests/streaming_parity.rs`, `tests/test_{vertical_streaming,streaming_low_ram}.py` |
+| **Ocean & Arakawa C-Grid** | `ocean.py`, `ocean_cgrid.py` | `ocean.rs`, `ocean_cgrid.rs` | `vertical/ocean.rs`, `horizontal/ocean_cgrid.rs` | `_fullpos_rs.pyi`, `docs/ocean.rst` | `tests/test_{ocean_vertical,ocean_cgrid}.py` |
+| **Resource Planner & Zarr/GRIB I/O** | `interpolation/zarr_io.py`, `_resource_budget.py`, `native.py`, `diagnostics.py` | `planner.rs`, `vertical_io.rs`, `lib.rs` | `core/{planner,thread_pool,constants,error,precision}.rs` | `_fullpos_rs.pyi`, `docs/{grib,installation}.rst`, `AGENTS.md` §2 | `tests/test_{dynamic_planner,zarr_streaming,scoped_threads,regridder_weights_dask,grib_interop,native}.py` |
+| **Xarray Accessor & Metadata** | `xarray_accessor.py`, `interpolation/xarray.py`, `metadata.py`, `_xarray_compat.py` | Delegates through Python wrappers to `_fullpos_rs` | Delegates through Python wrappers to domain crates | `docs/{xarray,metadata_history,api}.rst` | `tests/test_{xarray_accessor,api,python_api_contracts,typing_stubs}.py` |
+
+### High-Coupling Modification Invariants ("Edit A -> Also Check B")
+
+1. **Public API additions or renames**: Sync `src/fullpos/__init__.py` (`_OBJECT_EXPORTS`, PEP 562 `__all__`), the owning module's `__all__`, `src/fullpos/_fullpos_rs.pyi`, and `src/fullpos/xarray_accessor.py` (when exposed on `.fp`).
+2. **PyO3 signature edits**: Append new optional keyword arguments at the **end** of `#[pyo3(signature = (...))]` to preserve positional compatibility, and forward them by keyword from Python wrappers; never add raw `.detach(` outside `lib.rs`, `frame.rs`, and `planner.rs` (use `crate::detach_scoped`, enforced by `tools/check_ci_guardrails.py`).
+3. **Thermodynamic constants & enthalpy**: `constants.rs` (`c_liquid`, `rd`, `rv`, `cp_dry`, `cp_vapor`, `lv`, `t_ref`, `g`) is shared across `folh()`, `streaming_budget.rs`, and `diagnostics.rs`; keep `ThermodynamicConstants` strictly positive-validated and zero-overhead via `ThermoConstSource` monomorphization (`DefaultThermo` vs `CustomThermo`).
+4. **Vertical Python lazy imports**: Modules under `src/fullpos/_vertical/*.py` must contain **zero** top-level `xarray`, `pandas`, or `dask` imports (enforced by `tools/check_ci_guardrails.py`); route optional checks/imports lazily through `src/fullpos/_xarray_compat.py`.

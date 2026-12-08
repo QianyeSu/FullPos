@@ -205,6 +205,9 @@ impl CGridRegridMethod {
 }
 
 /// Complete inferred Arakawa-C staggered grid coordinates [radians], metrics [m], and masks.
+///
+/// Follows NEMO/`ORCA` staggering where `U(j, i)` sits at `(j, i + 1/2)`, `V(j, i)`
+/// at `(j + 1/2, i)`, and `F(j, i)` at `(j + 1/2, i + 1/2)` relative to `T(j, i)`.
 #[derive(Debug, Clone)]
 pub struct CGridGeometry {
     pub ny: usize,
@@ -434,6 +437,12 @@ fn validate_len_bool(slice: &[bool], expected: usize, name: &str) -> Result<()> 
 
 /// Infer missing `U`/`V`/`F` coordinates [radians], spherical great-circle metrics [m],
 /// and staggered land-sea masks for a `(ny, nx)` Arakawa-C ocean grid.
+///
+/// Requires `ny >= 2`, `nx >= 2`, and `periodic_x = true` whenever `north_fold` is
+/// [`NorthFold::TPivot`] or [`NorthFold::FPivot`]. Any omitted staggered coordinates
+/// are placed at 3D unit-sphere midpoints; omitted scale factors `e1*`/`e2*` default
+/// to great-circle arc lengths on `radius`; omitted `umask`/`vmask`/`fmask` derive from
+/// `tmask` (wet only when all adjacent `T` cells are wet).
 #[allow(clippy::too_many_arguments)]
 pub fn infer_cgrid_geometry(
     ny: usize,

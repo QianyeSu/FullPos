@@ -425,7 +425,8 @@ pub struct LamEzonePlan {
 }
 
 impl LamEzonePlan {
-    /// Build a [`LamEzonePlan`] for physical domain `(ny_ci, nx_ci)` and E-zone widths `(ey, ex)`.
+    /// Build a [`LamEzonePlan`] for physical `C+I` domain `(ny_ci, nx_ci)` and explicit
+    /// E-zone widths `(ey, ex)`, precomputing 1D difference-form blending tables along `X` and `Y`.
     pub fn new(
         ny_ci: usize,
         nx_ci: usize,
@@ -468,7 +469,8 @@ impl LamEzonePlan {
         })
     }
 
-    /// Build a [`LamEzonePlan`] targeting explicit `C+I+E` total dimensions `(ny_ext, nx_ext)`.
+    /// Build a [`LamEzonePlan`] targeting explicit `C+I+E` total dimensions
+    /// `(ny_ext >= ny_ci, nx_ext >= nx_ci)`.
     pub fn for_target_shape(
         ny_ci: usize,
         nx_ci: usize,
@@ -484,7 +486,9 @@ impl LamEzonePlan {
         Self::new(ny_ci, nx_ci, ny_ext - ny_ci, nx_ext - nx_ci, method)
     }
 
-    /// Build a [`LamEzonePlan`] with automatic FFT-friendly (`2^a 3^b 5^c`) total dimensions.
+    /// Build a [`LamEzonePlan`] sizing `(ny_ext, nx_ext)` automatically via
+    /// [`auto_ezone_total_dim`] (at least `max(11, ceil(0.10 * n_ci))` E-zone points rounded
+    /// up to an even `2^a 3^b 5^c` FFT-smooth dimension).
     pub fn auto(ny_ci: usize, nx_ci: usize, method: EzoneMethod) -> Result<Self> {
         if ny_ci == 0 || nx_ci == 0 {
             return Err(FullposError::InvalidGrid(format!(
@@ -630,8 +634,11 @@ impl LamEzonePlan {
         let _ = ny_ext;
     }
 
-    /// Extend a batch of `nfields` C-contiguous 2D fields `(nfields, ny_ci, nx_ci)` into
-    /// pre-allocated `out` `(nfields, ny_ext, nx_ext)` with zero intermediate allocations.
+    /// Extend `nfields` C-contiguous 2D fields `(nfields, ny_ci, nx_ci)` into pre-allocated
+    /// `out` `(nfields, ny_ext, nx_ext)` in a 2-pass separable sweep (X-row pass then
+    /// stride-1 Y-row AXPY) with zero intermediate scratch allocations.
+    ///
+    /// Interior `C+I` cells and constant fields are preserved bit-for-bit.
     pub fn extend_into<T: FullposFloat>(
         &self,
         input: &[T],
@@ -692,8 +699,7 @@ impl LamEzonePlan {
         Ok(())
     }
 
-    /// Extend a batch of `nfields` C-contiguous 2D fields `(nfields, ny_ci, nx_ci)` into a newly
-    /// allocated `Vec<T>` of shape `(nfields, ny_ext, nx_ext)`.
+    /// Allocating wrapper around [`Self::extend_into`] returning `(nfields, ny_ext, nx_ext)`.
     pub fn extend<T: FullposFloat>(&self, input: &[T], nfields: usize) -> Result<Vec<T>> {
         let out_len = nfields
             .checked_mul(self.geometry.ny_ext * self.geometry.nx_ext)
@@ -705,8 +711,8 @@ impl LamEzonePlan {
         Ok(out)
     }
 
-    /// Crop a batch of `nfields` extended `C+I+E` fields `(nfields, ny_ext, nx_ext)` back to
-    /// `C+I` `(nfields, ny_ci, nx_ci)` starting at `(0, 0)` into pre-allocated `out`.
+    /// Crop `nfields` extended `C+I+E` fields `(nfields, ny_ext, nx_ext)` back to `C+I`
+    /// `(nfields, ny_ci, nx_ci)` at `(0, 0)` into `out` via [`lam_crop_ci_domain_into`].
     pub fn crop_into<T: FullposFloat>(
         &self,
         extended: &[T],
@@ -719,8 +725,7 @@ impl LamEzonePlan {
         )
     }
 
-    /// Crop a batch of `nfields` extended `C+I+E` fields `(nfields, ny_ext, nx_ext)` back to
-    /// a newly allocated `Vec<T>` of shape `(nfields, ny_ci, nx_ci)`.
+    /// Allocating wrapper around [`Self::crop_into`] returning `(nfields, ny_ci, nx_ci)`.
     pub fn crop<T: FullposFloat>(&self, extended: &[T], nfields: usize) -> Result<Vec<T>> {
         let g = self.geometry;
         lam_crop_ci_domain(
@@ -729,8 +734,8 @@ impl LamEzonePlan {
     }
 }
 
-/// Extend `nfields` 2D regional `C+I` fields `(nfields, ny_ci, nx_ci)` into pre-allocated
-/// bi-periodic `C+I+E` buffer `out` `(nfields, ny_ci + ey, nx_ci + ex)`.
+/// Convenience wrapper constructing [`LamEzonePlan::new`] and calling
+/// [`LamEzonePlan::extend_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_extend_ezone_into<T: FullposFloat>(
     values: &[T],
@@ -746,8 +751,8 @@ pub fn lam_extend_ezone_into<T: FullposFloat>(
     plan.extend_into(values, nfields, out)
 }
 
-/// Extend `nfields` 2D regional `C+I` fields `(nfields, ny_ci, nx_ci)` into a newly allocated
-/// bi-periodic `C+I+E` vector `(nfields, ny_ci + ey, nx_ci + ex)`.
+/// Convenience wrapper constructing [`LamEzonePlan::new`] and calling
+/// [`LamEzonePlan::extend`].
 pub fn lam_extend_ezone<T: FullposFloat>(
     values: &[T],
     nfields: usize,
@@ -761,8 +766,11 @@ pub fn lam_extend_ezone<T: FullposFloat>(
     plan.extend(values, nfields)
 }
 
-/// Crop `nfields` bi-periodic `C+I+E` fields `(nfields, ny_ext, nx_ext)` back to the physical
-/// `C+I` subdomain `(nfields, ny_ci, nx_ci)` at `(offset_y, offset_x)` into pre-allocated `out`.
+/// Crop `nfields` row-major `C+I+E` fields `(nfields, ny_ext, nx_ext)` back to the physical
+/// `C+I` subdomain `(nfields, ny_ci, nx_ci)` starting at `(offset_y, offset_x)` into `out`.
+///
+/// Uses a single contiguous slice copy per field when `nx_ci == nx_ext` and `offset_x == 0`,
+/// and Rayon row-chunked copies otherwise.
 #[allow(clippy::too_many_arguments)]
 pub fn lam_crop_ci_domain_into<T: FullposFloat>(
     values: &[T],
@@ -878,8 +886,7 @@ pub fn lam_crop_ci_domain_into<T: FullposFloat>(
     Ok(())
 }
 
-/// Crop `nfields` bi-periodic `C+I+E` fields `(nfields, ny_ext, nx_ext)` back to a newly
-/// allocated `Vec<T>` of shape `(nfields, ny_ci, nx_ci)` starting at `(offset_y, offset_x)`.
+/// Allocating wrapper around [`lam_crop_ci_domain_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_crop_ci_domain<T: FullposFloat>(
     values: &[T],

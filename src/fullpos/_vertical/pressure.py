@@ -49,6 +49,12 @@ class _TargetPressureCache:
         self._nbytes: int = 0
 
     def get_or_compute(self, selection: dict[str, slice], compute_fn) -> np.ndarray:
+        """Return cached target pressures for ``selection`` slices, or compute and admit if within 128 MiB.
+
+        Rationale: avoids recomputing identical horizontal pressure slices across
+        multiple variables sharing a Dataset chunk while bounding cache growth by
+        ``_TP_CACHE_MAX_BYTES`` (entries beyond the cap run uncached rather than evicting).
+        """
         key = tuple((k, v.start, v.stop, v.step) for k, v in selection.items()) if selection else ()
         cached = self._entries.get(key)
         if cached is not None:

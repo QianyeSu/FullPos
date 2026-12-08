@@ -661,8 +661,19 @@ def schmidt_spectral_fit(
     axis: int | tuple[int, ...] | None = None,
     missing_policy: str = "error",
 ) -> np.ndarray | xr.DataArray:
-    """Fit grid-point scalar field(s) on a tilted/stretched Schmidt Gaussian grid to
-    spherical harmonic coefficients ``(..., nspec2)``.
+    """Fit grid-point scalar field(s) on a Schmidt Gaussian grid to ``(..., nspec2)`` spectra.
+
+    When ``rstret``/``lon_p``/``lat_p`` are ``None`` and ``values`` is an
+    ``xarray.DataArray``, parameters are inherited from ``fullpos_schmidt_*``
+    attributes (defaulting to ``rstret=1.0, lon_p=0.0, lat_p=90.0``). When
+    ``map_factor_power != 0``, grid values are divided by ``M(mu')**map_factor_power``
+    prior to fitting (e.g., ``map_factor_power=1`` for reduced computational
+    variables).
+
+    ``ntrunc=None`` defaults to ``grid.n - 1``; explicit ``ntrunc`` may extend up
+    to the Gaussian transform limit ``min(nlat - 1, max_nlon // 2 - 1)``.
+    For ``xarray.DataArray`` inputs, replaces horizontal dims with ``"spectral"``
+    and records ``fullpos_schmidt_*`` and CF ``history`` attributes.
     """
     g = _ensure_grid(grid)
     from .spectral import _default_fit_ntrunc
@@ -764,8 +775,14 @@ def schmidt_spectral_synthesis(
     map_factor_power: int = 0,
     axis: int = -1,
 ) -> np.ndarray | xr.DataArray:
-    """Synthesize spherical harmonic coefficients ``(..., nspec2)`` onto a tilted/stretched
-    Schmidt computational Gaussian grid.
+    """Synthesize ``(..., nspec2)`` spectra onto a tilted/stretched Schmidt Gaussian grid.
+
+    Inverse of :func:`schmidt_spectral_fit`. Infers ``ntrunc`` from the spectral
+    axis length ``nspec2`` when ``ntrunc=None`` (validated against ``grid``'s
+    Gaussian transform limit) and multiplies synthesized values by
+    ``M(mu')**map_factor_power`` when ``map_factor_power != 0``. For
+    ``xarray.DataArray`` inputs, detects the ``"spectral"`` dimension by name
+    when ``axis=-1`` and attaches geographic and computational coordinates.
     """
     g = _ensure_grid(grid)
     c, lp, latp = _resolve_schmidt_from_attrs(coefficients, rstret, lon_p, lat_p)
@@ -884,8 +901,19 @@ def schmidt_spectral_regrid(
     axis: int | tuple[int, ...] | None = None,
     missing_policy: str = "error",
 ) -> np.ndarray | xr.DataArray:
-    """Regrid scalar field(s) spectrally between two arbitrary Schmidt Gaussian grids
-    ``(source_grid, src_rstret, src_lon_p, src_lat_p) -> (target_grid, tgt_rstret, tgt_lon_p, tgt_lat_p)``.
+    """Regrid scalar field(s) spectrally between two arbitrary Schmidt Gaussian grids.
+
+    Dispatches across four exact Pure-Rust tiers: identical Schmidt config
+    (zero-overhead ``SpectralPlan``), shared pole with different ``rstret`` (1D
+    ring Legendre + ``FTINV``), unstretched source (exact ``SO(3)`` Wigner-``D``
+    rotation), and general tilted/stretched source-to-target (de-stretch to
+    ``T_geo`` + Wigner-``D`` rotation or blocked 3-term Legendre evaluation).
+
+    ``ntrunc=None`` defaults to ``min(src.n - 1, tgt.n - 1)`` when configurations
+    match, or ``src.n - 1`` otherwise; explicit ``ntrunc`` is bounded by the
+    Gaussian transform limit (``min(src_max, tgt_max)`` for identical configs,
+    else ``src_max``). Preserves ``float32``/``float64`` precision and
+    ``xarray.DataArray`` coordinates/history.
     """
     src_g = _ensure_grid(source_grid)
     tgt_g = _ensure_grid(target_grid)
@@ -1006,9 +1034,16 @@ def schmidt_spectral_regrid_vector(
     axis: int | tuple[int, ...] | None = None,
     missing_policy: str = "error",
 ) -> tuple[np.ndarray | xr.DataArray, np.ndarray | xr.DataArray]:
-    """Regrid horizontal wind pair ``(u, v)`` spectrally between two arbitrary Schmidt Gaussian
-    grids, preserving vorticity/divergence patterns and applying exact 3D/compass basis rotation
-    and conformal map-factor scaling.
+    """Regrid horizontal wind pair ``(u, v)`` spectrally between arbitrary Schmidt Gaussian grids.
+
+    Converts ``(u, v)`` from ``src_frame`` (``"geographic"`` or
+    ``"computational"``) into computational reduced winds ``(u'/M, v'/M)``,
+    extracts spectral vorticity and divergence via ``UVTVD``, transfers spectra
+    across the exact Schmidt geometry tiers described in
+    :func:`schmidt_spectral_regrid` (including ``SO(3)`` Wigner-``D`` rotation),
+    and reconstructs ``tgt_frame`` winds via ``VDTUV`` and conformal compass
+    rotation. Preserves vorticity/divergence patterns and native
+    ``float32``/``float64`` precision.
     """
     src_g = _ensure_grid(source_grid)
     tgt_g = _ensure_grid(target_grid)

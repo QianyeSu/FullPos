@@ -32,6 +32,10 @@ use crate::voronoi::VoronoiPlan;
 const TARGET_TILE_SIZE: usize = 4_096;
 
 /// Extracted Compressed Sparse Row (CSR) weight matrix of shape `(n_tgt, n_src)`.
+///
+/// Compatible with zero-copy `.fpw` (`FPWGHT01`) memory-mapped buffers, SciPy
+/// `csr_matrix`, and [`apply_csr_batch`]; column indices within each target row
+/// are deduplicated and exact-zero entries are pruned.
 #[derive(Debug, Clone)]
 pub struct CsrWeights {
     /// Number of target grid points (`row_ptr.len() - 1`).
@@ -354,6 +358,10 @@ impl RegularHorizontalPlan {
 
 impl HaloHorizontalPlan {
     /// Extract a CSR weight matrix for `Nearest` or `Average` halo plans.
+    ///
+    /// Note: unlike dynamic masked halo kernels, static CSR extraction represents
+    /// unmasked linear weights (`1.0` for nearest, `1 / (4 * kslwide^2)` merged by
+    /// source index for average).
     pub fn to_csr(&self) -> Result<CsrWeights> {
         let n_src = self.source_grid.npoints;
         let n_tgt = self.n_targets;
@@ -676,6 +684,10 @@ fn lon_table_cov_frac(table: &LonOverlapTable, ct: usize) -> f64 {
 impl ConservativePlan {
     /// Extract an exact CSR weight matrix from a [`ConservativePlan`] (`SparseCsr`,
     /// `HealpixQuadtree`, or `SeparableRings`).
+    ///
+    /// Decompresses separable latitude-ring / longitude-arc overlap tables or
+    /// HEALPix parent-child quadtree ratios into explicit `(row_ptr, col_idx, weights)`
+    /// for `.fpw` / ESMF / SCRIP persistence.
     pub fn to_csr(&self) -> Result<CsrWeights> {
         let n_src = self.n_src;
         let n_tgt = self.n_tgt;
@@ -1760,6 +1772,13 @@ fn validate_quad12_stencil_inputs(
 
 /// Apply a pre-extracted 12-point `quadratic12` stencil `(col_idx, weights)` with
 /// runtime OpenIFS `FPINT12` 4-point monotonic clamping across `nfields` fields.
+///
+/// Slots `0..4` hold the enclosing 4-point core corners used for `[min, max]`
+/// monotonicity clamping after evaluating the 12-point polynomial, while slots
+/// `4..12` hold the outer cubic/meridian points. Because clamping is data-dependent,
+/// monotonic `quadratic12` persists as this fixed 12-wide stencil in `.fpw`
+/// (`FPW_FLAG_STENCIL_QUAD12_MONOTONIC`) rather than a static CSR matrix, while
+/// still supporting `src_mask` and [`MissingValueMode`] policies.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
     col_idx: &[u32],

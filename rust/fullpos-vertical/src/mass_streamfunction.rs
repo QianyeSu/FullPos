@@ -1097,23 +1097,28 @@ impl StreamingMassStreamfunctionState {
         })
     }
 
+    /// Record input precision (`f32` vs `f64`) used by `StreamingAccumulator::estimate_memory_bytes`.
     pub fn with_input_is_f32(mut self, input_is_f32: bool) -> Self {
         self.input_is_f32 = input_is_f32;
         self
     }
 
+    /// Output axis coordinates in degrees (latitudes for `Meridional`, longitudes for `Zonal`).
     pub fn axis_coords_deg(&self) -> &[f64] {
         self.hmap.axis_coords_deg()
     }
 
+    /// Number of output axis bins (`nlat`, `nlon`, or `n_bins`).
     pub fn n_axis(&self) -> usize {
         self.hmap.n_axis()
     }
 
+    /// Number of target pressure levels in the output buffer.
     pub fn n_plev(&self) -> usize {
         self.targets.n_plev
     }
 
+    /// Estimate resident state, per-level input, and per-thread tile scratch memory for `chunk_levels`.
     pub fn estimate_memory_bytes_typed(
         &self,
         chunk_levels: usize,
@@ -1144,6 +1149,7 @@ impl StreamingMassStreamfunctionState {
         )
     }
 
+    /// Clear seam buffers, accumulated streamfunction values, and consumed state for reuse.
     pub fn reset(&mut self) {
         let out_len = self.n_outer * self.targets.n_plev * self.hmap.n_axis();
         let total_cols = self.n_outer * self.ncol;
@@ -1506,10 +1512,14 @@ impl StreamingMassStreamfunctionState {
                             } else {
                                 0.0
                             };
+                            // Centered midpoint integral `0.5 * (s_acc + s_bot_next)` places the streamfunction
+                            // at full-level pressure `p_f` (trapezoidal midpoint across `[p_h0, p_h1]`), matching
+                            // top-down `s_full` up to the sign/constant offset `+T_0` resolved at `finalize()`.
                             let s_bot_next = s_acc_t[lj] + dv;
                             let s_bot_full = 0.5 * (s_acc_t[lj] + s_bot_next);
 
-                            // Bracket above `p_f` up to previous seam `(p_f, p_prev]`
+                            // Bracket `[p_full_bot, ps]` (lowest level) or `(p_f, p_prev]` above:
+                            // at the surface `s = 0` (`s_b_neg = 0.0`), linearly bridging `p_full_bot -> ps`.
                             let (p_b, s_b_neg) = if is_bottom_level {
                                 (ps_j, 0.0)
                             } else {
@@ -2172,6 +2182,11 @@ impl StreamingAccumulator for StreamingMassStreamfunctionState {
 }
 
 /// Full-column overturning mass streamfunction `psi` on hybrid coordinates `(ak, bk, ps)`.
+///
+/// Streams `(n_outer, nlev, npoints)` wind (`v` for `Meridional`, `u` for `Zonal`) top-down
+/// onto `target_pressures_pa` (Pa) using [`StreamingMassStreamfunctionState`], applying
+/// centered midpoint integrals, `[p_full_bot, ps]` surface bridging, `below_surface`, and
+/// optional `O(2D)` `barotropic_wind` adjustment.
 #[allow(clippy::too_many_arguments, private_bounds)]
 pub fn mass_streamfunction_hybrid<T: ZeroAllocFloat>(
     wind: &[T],
@@ -2204,7 +2219,11 @@ pub fn mass_streamfunction_hybrid<T: ZeroAllocFloat>(
     state.finalize_with_barotropic(barotropic_wind)
 }
 
-/// Full-column overturning mass streamfunction `psi` on 1D pressure coordinates.
+/// Full-column overturning mass streamfunction `psi` on 1D pressure levels.
+///
+/// Accepts ascending or descending `pressures` (Pa) (`is_full = true` midpoints or `false`
+/// interfaces) and optional `ps` surface truncation; when `target_pressures_pa` is `None`,
+/// emits on the input pressure levels directly.
 #[allow(clippy::too_many_arguments, private_bounds)]
 pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
     wind: &[T],

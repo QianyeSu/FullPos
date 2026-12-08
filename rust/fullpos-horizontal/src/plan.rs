@@ -54,6 +54,10 @@ pub fn should_parallelize(work_items: usize) -> bool {
 
 /// Exact OpenIFS/FULLPOS regular stencil safe-latitude guard matching
 /// `src/fullpos/interpolation/kernels.py::_regular_stencil_safe_mask`.
+///
+/// Returns `true` only when `plat` lies between the 3rd-from-north and 3rd-from-south
+/// source rings so 4-row stencils remain strictly inside the source domain under
+/// [`PolarMode::Legacy`].
 #[inline]
 pub fn is_regular_stencil_safe_lat(plat: f64, source_lats: &[f64]) -> bool {
     let nlat = source_lats.len();
@@ -502,6 +506,10 @@ pub(crate) enum RegularPlanKernel {
 
 /// Precomputed horizontal interpolation plan for regular/reduced Gaussian and lat-lon grids
 /// (`SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`/`LAQMLIMITER`/`LAITRI_WENO` with optional `SLEXTPOL`).
+///
+/// Automatically compacts separable 2D target meshes into per-latitude row descriptors
+/// plus deduplicated per-ring longitude tables (`is_separable() == true`) instead of
+/// flat per-point stencil tables, cutting high-resolution plan memory by ~65x.
 #[derive(Debug, Clone)]
 pub struct RegularHorizontalPlan {
     /// Source row-packed grid geometry.
@@ -2919,6 +2927,10 @@ struct HaloCacheKey {
 
 /// Thread-safe, zero-allocation-lookup, bounded-LRU plan cache for [`RegularHorizontalPlan`]
 /// and [`HaloHorizontalPlan`].
+///
+/// Retains up to [`MAX_CACHED_PLANS`] entries per kind and verifies hits by 128-bit
+/// fingerprint plus exact IEEE-754 coordinate bit comparison, building misses outside
+/// the cache mutex so concurrent readers never stall.
 #[derive(Debug, Default)]
 pub struct HorizontalPlanCache {
     regular: BoundedLruCache<RegularCacheKey, RegularHorizontalPlan>,
@@ -2978,6 +2990,9 @@ impl HorizontalPlanCache {
     }
 
     /// Retrieve a cached [`RegularHorizontalPlan`] or build and insert a new one with explicit [`PolarMode`].
+    ///
+    /// Note: `CubicQm` and `Weno` always promote `polar_mode` to [`PolarMode::Slextpol`]
+    /// because their 4-row / 6-row stencils require smooth virtual polar extensions.
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_build_regular_for_grid_with_polar_mode(
         &self,

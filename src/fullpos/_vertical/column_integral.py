@@ -1228,7 +1228,13 @@ def diagnose_tcwv(
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
 ):
-    """Diagnose Total Column Water Vapor ``TCWV = (1/g) * integral q dp`` [``kg m-2``]."""
+    """Diagnose Total Column Water Vapor ``TCWV = (1/g) * integral q dp`` [``kg m-2``].
+
+    Accepts NumPy arrays (any ``axis``) or ``xarray.DataArray``/``Dataset`` (selecting
+    ``'q'``, ``'specific_humidity'``, or ``'hus'``) with native ``float32``/``float64``
+    zero-upcast streaming. Optional ``p_top``/``p_bottom`` clip the integration
+    bounds; ``constants`` overrides ``g`` and records CF ``history`` provenance.
+    """
     tc = coerce_constants(constants)
     if is_xarray(specific_humidity):
         xr_mod = import_xarray()
@@ -1333,7 +1339,13 @@ def diagnose_ivt(
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
 ):
-    """Diagnose Integrated Vapor Transport ``(ivt_u, ivt_v, ivt)`` [``kg m-1 s-1``] in one fused pass."""
+    """Diagnose Integrated Vapor Transport ``(ivt_u, ivt_v, ivt)`` [``kg m-1 s-1``] in one fused pass.
+
+    Computes ``ivt_u = (1/g) * integral (q * u) dp``, ``ivt_v = (1/g) * integral (q * v) dp``,
+    and ``ivt = hypot(ivt_u, ivt_v)`` directly from 3D ``(q, u, v)`` tiles without
+    materializing intermediate 3D flux or ``dp`` arrays. Returns a 3-tuple of arrays
+    for NumPy inputs or an ``xarray.Dataset`` with CF units for xarray inputs.
+    """
     tc = coerce_constants(constants)
     if is_xarray(specific_humidity):
         xr_mod = import_xarray()

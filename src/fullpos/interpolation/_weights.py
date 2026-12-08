@@ -190,7 +190,12 @@ def _grid_geometry_hash(grid: Any) -> str:
 
 
 def serialize_grid_spec(grid: Any) -> dict[str, Any]:
-    """Serialize any supported FullPos grid object into a JSON-compatible dictionary."""
+    """Serialize any of the seven FullPos grid families into JSON-safe ``.fpw`` metadata.
+
+    Preserves ``pl`` only for ``classic_reduced`` Gaussian grids (octahedral/regular
+    reconstruct from ``name``) and zlib+base64 encodes ``ndarray`` fields for
+    ``UnstructuredGrid`` and ``CurvilinearGrid``.
+    """
     if isinstance(grid, GaussianGrid):
         return {
             "type": "GaussianGrid",
@@ -289,7 +294,7 @@ def serialize_grid_spec(grid: Any) -> dict[str, Any]:
 
 
 def deserialize_grid_spec(spec: dict[str, Any]) -> Any:
-    """Reconstruct a FullPos grid object from serialized ``.fpw`` metadata."""
+    """Reconstruct a FullPos grid descriptor from metadata written by :func:`serialize_grid_spec`."""
     gtype = spec.get("type")
     if gtype == "GaussianGrid":
         if spec.get("kind") == "classic_reduced" and spec.get("pl") is not None:
@@ -383,7 +388,14 @@ def deserialize_grid_spec(spec: dict[str, Any]) -> Any:
 
 @dataclass
 class LoadedFpwWeights:
-    """Decoded ``.fpw`` CSR weight matrix plus optional read-only ``mmap`` backing."""
+    """Decoded ``.fpw`` CSR or 12-point monotonic stencil weights with optional ``mmap`` backing.
+
+    When ``flags == FPW_FLAG_STENCIL_QUAD12_MONOTONIC``, ``col_idx`` and ``weights``
+    store flat ``(n_tgt * 12,)`` fixed 12-point ``SUHOW`` stencils (``row_ptr`` unused
+    beyond endpoint validation) rather than variable-length CSR rows, enabling
+    zero-copy monotonic clamping on ``mmap`` buffers. Call :meth:`close` to release
+    ``mmap`` descriptors explicitly.
+    """
 
     path: Path
     source_grid: Any
@@ -407,7 +419,7 @@ class LoadedFpwWeights:
 
     @property
     def is_stencil_monotonic(self) -> bool:
-        """Return ``True`` if backed by a fixed 12-point monotonic stencil."""
+        """Return ``True`` when ``flags == FPW_FLAG_STENCIL_QUAD12_MONOTONIC`` (``nnz == 12 * n_tgt``)."""
         return self.flags == FPW_FLAG_STENCIL_QUAD12_MONOTONIC
 
     @property
@@ -453,7 +465,13 @@ def write_fpw(
     weight_metadata: dict[str, Any] | None = None,
     flags: int = FPW_FLAG_CSR,
 ) -> Path:
-    """Atomically write CSR or stencil weights and metadata to a 64-byte-aligned ``.fpw`` file."""
+    """Atomically write CSR or 12-point stencil weights to a 64-byte-aligned ``.fpw`` file.
+
+    Little-endian only. Computes dual SHA-256 digests (header+JSON metadata and
+    64-byte-padded ``row_ptr``/``col_idx``/``weights`` payload), embeds deterministic
+    source/target geometry hashes, writes to a sibling temporary file, and atomically
+    replaces ``path`` via ``os.replace``.
+    """
     if sys.byteorder != "little":
         raise NotImplementedError(".fpw weight persistence requires a little-endian host")
     flags_int = int(flags)
@@ -594,7 +612,12 @@ def read_fpw(
     mmap_mode: bool = True,
     verify_checksum: bool = True,
 ) -> LoadedFpwWeights:
-    """Load and validate a ``.fpw`` CSR weight file using optional read-only ``mmap``."""
+    """Load and validate a ``.fpw`` weight file, returning read-only ``mmap`` views when enabled.
+
+    Verifies magic/version, 64-byte section alignment, non-overlapping bounds, header/JSON
+    SHA-256, and source/target geometry hashes. Set ``verify_checksum=False`` to skip
+    the full-array payload SHA-256 pass on trusted local files for faster cold opens.
+    """
     if sys.byteorder != "little":
         raise NotImplementedError(".fpw weight loading requires a little-endian host")
 

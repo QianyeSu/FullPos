@@ -25,6 +25,13 @@ const ULTRA_LOW_RAM_AVAILABLE_CEILING: u64 = 4 * GIB;
 const DEFAULT_WORKER_MIN_BUDGET: u128 = 64 * MIB_128;
 
 /// Optional streaming accumulator memory sizing passed to worker-pool planning.
+///
+/// Mirrors the `estimate_memory_bytes(1)` tuple reported by vertical streaming
+/// accumulators (`state_bytes` retained across chunks, `per_level_input_bytes`
+/// per slab level, and `tile_scratch_bytes` per tile). When `clamp_low_ram` is
+/// enabled, [`plan_worker_pool_with_streaming_env`] reserves an extra
+/// `state_bytes` finalization headroom so non-consuming `finalize()` calls do
+/// not push RSS into swap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamingSizing {
     pub state_bytes: u64,
@@ -90,6 +97,11 @@ pub struct MultiStageRechunkPlan {
 }
 
 /// Dynamic streaming and Zarr v3 sharding / spill execution plan.
+///
+/// Emitted by [`plan_streaming_rechunk_with_topology_env`]; selects
+/// `"direct_single_pass"`, `"zarr_v3_sharded"`, or `"two_stage_temp_store"`
+/// within `budget_bytes` and `pareto_cap_bytes` so out-of-core execution avoids
+/// OS swap while keeping outer chunk I/O aligned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamingRechunkPlan {
     pub probe_source: String,
@@ -118,6 +130,13 @@ pub struct StreamingRechunkPlan {
 }
 
 /// Multi-worker process and Rayon thread pool sizing plan.
+///
+/// Enforces zero-swap personal-machine safety (`<= 32 GiB` total RAM clamps
+/// `num_workers = 1` and caps `vertical_chunk_levels <= min(nlev, 4)`, while
+/// `<= 4 GiB` available RAM forces `vertical_chunk_levels = Some(1)`), accounts
+/// for host-wide `shared_mmap_bytes` once rather than per worker, and emits
+/// `env_recommendations` (`FULLPOS_NUM_WORKERS`, `RAYON_NUM_THREADS`,
+/// `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerPoolPlan {
     pub probe_source: String,
@@ -309,6 +328,10 @@ pub fn allocation_parallelism_full(
     hw_cpus.max(1)
 }
 
+/// Probe live scheduler CPU allocation (`SLURM_*`, `PBS_NCPUS`, `LSB_*`, `NSLOTS`), falling back to `std::thread::available_parallelism`.
+///
+/// Rationale: prevents oversubscribing shared HPC nodes when job-scheduler quotas allocate
+/// fewer cores than visible host hardware threads.
 pub fn probe_allocation_parallelism() -> usize {
     let hw = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1237,6 +1260,7 @@ mod macos_probe {
         ) -> i32;
     }
 
+    /// Probe macOS physical RAM, VM page availability (including compressor pages), task RSS, and physical CPU count.
     pub fn probe() -> SystemMemoryInfo {
         let logical_cpus = effective_parallelism();
 
@@ -1453,6 +1477,7 @@ mod windows_probe {
         ) -> i32;
     }
 
+    /// Probe Windows physical RAM, process working set, and active Job Object memory/CPU limits.
     pub fn probe() -> SystemMemoryInfo {
         let logical_cpus = effective_parallelism();
         let mut status = MemoryStatusEx {
@@ -2197,6 +2222,9 @@ fn build_outer_batches(
 
 /// Compute a complete dynamic streaming & rechunking plan from live OS/cgroup memory,
 /// array geometry, chunk constraints, and Zarr v3 sharding availability.
+///
+/// Delegates to [`plan_streaming_rechunk_with_topology_env`] with default
+/// single-worker, non-inherited axis-0 settings.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_streaming_rechunk(
     outer_shape: &[u64],
@@ -2524,6 +2552,11 @@ pub fn plan_streaming_rechunk_with_vertical_env(
 
 /// Topology- and shared-mmap-aware deterministic streaming planner with host-wide
 /// `shared_mmap_bytes`, `storage_chunk_levels` alignment, and `prefetch_buffers` accounting.
+///
+/// Chooses `"zarr_v3_sharded"` when Zarr v3 sharding is available and target
+/// chunks pack cleanly inside memory-bounded shard windows, `"direct_single_pass"`
+/// when output chunks align with streaming batches, or `"two_stage_temp_store"`
+/// when rechunking transpose conflicts exceed `budget_bytes`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_streaming_rechunk_with_topology_env(
     outer_shape: &[u64],
@@ -3124,6 +3157,12 @@ pub fn adjust_batch_window_with_env(
 }
 
 /// Multi-process closed-loop runtime RSS governor accounting for host-wide `shared_mmap_bytes`.
+///
+/// Shrinks the outermost shrinkable batch axis (preserving integer multiples of
+/// `align_chunks` unless full `budget_bytes` or node headroom is breached) when
+/// `rss_delta > 0.80 * budget_bytes`, unexpected `2x` growth, or node pressure is
+/// observed; coalesces up toward `min(effective_budget, pareto_cap_bytes)` when
+/// `allow_coalesce` is set and `rss_delta <= 0.25 * effective_budget`.
 #[allow(clippy::too_many_arguments)]
 pub fn adjust_batch_window_with_shared_env(
     current_batch: &[u64],
@@ -3397,7 +3436,8 @@ pub fn adjust_vertical_chunk_levels_with_env(
 }
 
 /// Plan a safe multi-worker process and Rayon thread pool configuration from live
-/// OS/cgroup/scheduler memory and CPU limits.
+/// OS/cgroup/scheduler memory and CPU limits; delegates to
+/// [`plan_worker_pool_with_streaming_env`].
 #[allow(clippy::too_many_arguments)]
 pub fn plan_worker_pool(
     task_count: Option<usize>,
@@ -3615,6 +3655,13 @@ pub fn plan_worker_pool_with_topology_env(
 }
 
 /// Topology- and streaming-accumulator-aware worker-pool sizing helper.
+///
+/// Core implementation behind [`plan_worker_pool`] and its deterministic test
+/// entry points: deducts host-wide `shared_mmap_bytes` before dividing memory
+/// across workers, applies the `<= 32 GiB` single-worker and `<= 4 GiB`
+/// `chunk_levels = 1` guards when `clamp_low_ram` is true, aligns threads to
+/// physical/NUMA boundaries when requested, and flags `oversubscribed` if
+/// `num_workers * rayon_threads_per_worker` exceeds effective CPU allocation.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_worker_pool_with_streaming_env(
     task_count: Option<usize>,

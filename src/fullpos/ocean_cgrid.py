@@ -235,6 +235,13 @@ class ArakawaCGrid:
         radius: float = EARTH_RADIUS_ECMWF,
         name: str = "arakawa_c",
     ) -> None:
+        """Validate coordinates, infer missing staggered geometry/metrics/masks in Rust, and freeze buffers.
+
+        Accepts ``t_lat``/``t_lon`` or a 2D ``t_grid`` descriptor. Enabling a tripolar
+        ``north_fold`` (``"T"`` or ``"F"`` pivot) requires ``periodic_x=True``. All
+        stored arrays are converted to contiguous read-only ``float64``/``bool`` buffers;
+        public accessors return writable copies.
+        """
         if t_grid is not None:
             if t_lat is not None or t_lon is not None:
                 raise ValueError("pass either t_lat/t_lon or t_grid, not both")
@@ -405,7 +412,13 @@ class ArakawaCGrid:
         radius: float = EARTH_RADIUS_ECMWF,
         name: str = "arakawa_c",
     ) -> ArakawaCGrid:
-        """Construct an :class:`ArakawaCGrid` from a NEMO/ORCA-like ``xarray.Dataset``."""
+        """Construct an :class:`ArakawaCGrid` from a NEMO/ORCA-style ``xarray.Dataset``.
+
+        Auto-detects common coordinate and metric variable conventions (``t_lat``/``gphit``/
+        ``nav_lat``, ``u_lat``/``gphiu``, ``v_lat``/``gphiv``, ``f_lat``/``gphif``,
+        ``e1*``/``e2*``, and ``tmask``/``umask``/``vmask``/``fmask``); omitted staggered
+        arrays are inferred automatically on the 3D sphere.
+        """
 
         def _pick(*candidates: str):
             for c in candidates:
@@ -518,6 +531,7 @@ class ArakawaCGrid:
 
     @property
     def t_grid(self) -> CurvilinearGrid:
+        """Curvilinear descriptor for tracer (``T``) cell centers with ``e1t * e2t`` areas."""
         return curvilinear_grid(
             self.t_lat,
             self.t_lon,
@@ -529,6 +543,7 @@ class ArakawaCGrid:
 
     @property
     def u_grid(self) -> CurvilinearGrid:
+        """Curvilinear descriptor for zonal-velocity (``U``) staggered faces with ``e1u * e2u`` areas."""
         assert self.u_lat is not None and self.u_lon is not None
         assert self.e1u is not None and self.e2u is not None
         return curvilinear_grid(
@@ -542,6 +557,7 @@ class ArakawaCGrid:
 
     @property
     def v_grid(self) -> CurvilinearGrid:
+        """Curvilinear descriptor for meridional-velocity (``V``) staggered faces with ``e1v * e2v`` areas."""
         assert self.v_lat is not None and self.v_lon is not None
         assert self.e1v is not None and self.e2v is not None
         return curvilinear_grid(
@@ -555,6 +571,7 @@ class ArakawaCGrid:
 
     @property
     def f_grid(self) -> CurvilinearGrid:
+        """Curvilinear descriptor for vorticity/corner (``F``) staggered points with ``e1f * e2f`` areas."""
         assert self.f_lat is not None and self.f_lon is not None
         assert self.e1f is not None and self.e2f is not None
         return curvilinear_grid(
@@ -567,12 +584,15 @@ class ArakawaCGrid:
         )
 
     def lat_values(self) -> np.ndarray:
+        """Return a writable 2D copy of ``T``-point latitudes in degrees, shape ``(ny, nx)``."""
         return self.t_lat.copy()
 
     def lon_values(self) -> np.ndarray:
+        """Return a writable 2D copy of ``T``-point longitudes in degrees, shape ``(ny, nx)``."""
         return self.t_lon.copy()
 
     def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return writable 2D ``T``-point ``(lat_rad, lon_rad)`` copies in radians, shape ``(ny, nx)``."""
         return self._t_lat_rad.copy(), self._t_lon_rad.copy()
 
 

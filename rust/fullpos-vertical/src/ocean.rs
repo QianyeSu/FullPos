@@ -595,7 +595,10 @@ pub fn ocean_potential_density_typed<T: FullposFloat>(
     Ok(out)
 }
 
-/// Double-precision convenience wrapper around [`ocean_potential_density_typed`].
+/// Double-precision wrapper around [`ocean_potential_density_typed`] (`kg m-3` or anomaly).
+///
+/// Supports `OceanEos::Teos10` (`(SA, CT, p)`), `OceanEos::Eos80` (`(S, T, p)`), and
+/// `OceanEos::JackettMcDougall95` (`(S, theta_0, p_ref)`).
 pub fn ocean_potential_density(
     temperature: &[f64],
     salinity: &[f64],
@@ -1346,6 +1349,9 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
 }
 
 /// Convenience 2D `(ncol, nlev)` ocean depth interpolation kernel (`f32`/`f64`).
+///
+/// Dispatches `OceanDepthMethod::Linear` or Fritsch–Carlson monotone `Pchip` with strict
+/// `NaN` masking below `bottom_depth`; see [`ocean_vertical_interp_depth_strided`].
 #[allow(clippy::too_many_arguments)]
 pub fn ocean_vertical_interp_depth<T: FullposFloat>(
     values: &[T],
@@ -1801,6 +1807,9 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
 }
 
 /// Convenience 2D `(ncol, nlev)` conservative ocean thickness remapping kernel (`f32`/`f64`).
+///
+/// Integrates over cell interfaces `src_edges` -> `dst_edges`, preserving partial bottom
+/// cells (`e3t`) and column heat/salt content to `< 1e-13`.
 pub fn ocean_conservative_remap_depth<T: FullposFloat>(
     values: &[T],
     ncol: usize,
@@ -3105,6 +3114,9 @@ pub fn ocean_vertical_interp_isopycnal_strided<T: FullposFloat>(
 }
 
 /// Convenience 2D `(ncol, nlev)` isopycnal interpolation kernel (`f32`/`f64`).
+///
+/// Remaps fields onto `target_sigma` potential-density surfaces while resolving mixed-layer
+/// inversions via `IsopycnalInversionMode` (`FirstCrossing`, `DeepestCrossing`, `MonotoneEnvelope`).
 #[allow(clippy::too_many_arguments)]
 pub fn ocean_vertical_interp_isopycnal<T: FullposFloat>(
     values: StridedLayout<'_, T>,

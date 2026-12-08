@@ -1,11 +1,20 @@
 """Stateful cross-chunk vertical streaming accumulators
 and memory-budget co-sizing helpers.
 
-All wrappers accept native ``float32`` / ``float64`` NumPy arrays (and optional
-``xarray.DataArray`` inputs) without promoting ``float32`` chunks to ``float64``
-upfront, promote scalars in-register inside cache-resident Rust tiles, and expose
-``estimate_memory_bytes(chunk_levels)``, ``update*(...)``, ``finalize(...)``, and
-``reset()``.
+Design invariants
+-----------------
+* **Zero upfront upcasting**: wrappers accept native ``float32`` / ``float64`` NumPy
+  arrays (and optional ``xarray.DataArray`` inputs) without promoting ``float32``
+  slabs to ``float64`` in Python; scalars are promoted in-register inside
+  cache-resident Rust tiles (``<= 4096`` columns).
+* **Bounded-memory chunk lifecycle**: every accumulator exposes
+  ``estimate_memory_bytes(chunk_levels)``, ``update*(k_start, k_stop, ...)``,
+  ``finalize(consume=False)``, and ``reset()``. Passing ``consume=True`` moves
+  internal Rust buffers directly into the output without cloning (preventing
+  further updates until ``reset()``).
+* **Early-exit weather accumulators**: bottom-up severe-weather accumulators
+  return ``bool`` from ``update()``; ``True`` signals all columns have converged
+  so callers can ``break`` before reading upper-level slabs.
 """
 
 from __future__ import annotations
@@ -167,21 +176,38 @@ class _AccumulatorMixin:
         return int(self._rs.nlev)
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        """Return :class:`StreamingMemoryEstimate` for ``chunk_levels``-thick chunks.
+
+        Rationale: lets :func:`plan_vertical_chunk_levels` and
+        :class:`AdaptiveVerticalChunker` size worker pools from resident
+        accumulator state, per-level input footprint, and tile scratch.
+        """
         return self._rs.estimate_memory_bytes(int(chunk_levels))
 
     def reset(self) -> None:
+        """Clear accumulated chunk state and release consumed flags for reuse."""
         self._rs.reset()
 
 
 class StreamingMemoryEstimate:
-    """Memory footprint estimate returned by accumulator ``estimate_memory_bytes(chunk_levels)``."""
+    """Pre-flight byte footprint breakdown returned by ``estimate_memory_bytes(chunk_levels)``.
+
+    Exposes ``state_bytes`` (resident seams/outputs), ``per_level_input_bytes``
+    (driven by ``input_itemsize``), ``per_chunk_input_bytes``, ``tile_scratch_bytes``,
+    and ``peak_bytes`` so :func:`plan_vertical_chunk_levels` and
+    :class:`AdaptiveVerticalChunker` can co-size workers without OOM or OS swap.
+    """
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Any:
         return _native_sym("StreamingMemoryEstimate")(*args, **kwargs)
 
 
 class HydrostaticStreamState:
-    """Bottom-up cross-chunk hydrostatic geopotential & pressure state."""
+    """Bottom-up cross-chunk OpenIFS ``GPHPRE``/``GPGEO`` hydrostatic state.
+
+    Integrates half-level geopotential ``phi_half`` upward from ``phis`` across
+    chunk seams without materializing 3D pressure or geopotential arrays.
+    """
 
     @classmethod
     def new_hybrid(
@@ -193,6 +219,19 @@ class HydrostaticStreamState:
         *,
         constants: ThermodynamicConstantsLike | None = None,
     ) -> Any:
+        """Initialize bottom-up hybrid hydrostatic state from ``p_half = ak + bk * ps``.
+
+        Parameters
+        ----------
+        ak, bk : array-like
+            1D hybrid half-level coefficients of length ``nlev + 1``.
+        ps : array-like
+            Surface pressure [Pa] of arbitrary spatial shape (flattened to ``ncol``).
+        phis : array-like, optional
+            Surface geopotential [m^2 s^-2]; defaults to ``0.0`` when omitted.
+        constants : ThermodynamicConstantsLike, optional
+            Custom thermodynamic constants; defaults to OpenIFS CY49R1 values.
+        """
         ps_flat, _, _, _ = _flatten_surface(ps)
         phis_flat, _, _, _ = _flatten_surface(phis)
         return _native_sym("HydrostaticStreamState").new_hybrid(
@@ -213,6 +252,10 @@ class HydrostaticStreamState:
         phis: Any = None,
         constants: ThermodynamicConstantsLike | None = None,
     ) -> Any:
+        """Initialize cross-chunk hydrostatic state for explicit pressure-level chunks.
+
+        Set ``reversed=True`` when level index ``0`` is surface/bottom rather than TOA.
+        """
         phis_flat, _, _, _ = _flatten_surface(phis)
         return _native_sym("HydrostaticStreamState").new_pressure(
             int(ncol),
@@ -224,7 +267,12 @@ class HydrostaticStreamState:
 
 
 class ChunkSeamState:
-    """Seam boundary state tracking overlap rows and early-exit completion flags."""
+    """Boundary-overlap and completion-mask tracker across contiguous ``[k_start, k_stop)`` slabs.
+
+    Enforces strictly contiguous top-down or bottom-up chunk progression, retains
+    1-level interface values across seams, and tracks per-column ``done`` flags for
+    early-exit accumulators.
+    """
 
     def __new__(
         cls,
@@ -250,7 +298,13 @@ class ChunkSeamState:
 
 class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
     """Cross-chunk streaming accumulator for ``column_integral``, ``diagnose_tcwv``,
-    ``diagnose_ivt``, and ``diagnose_column_energy``."""
+    ``diagnose_ivt``, and ``diagnose_column_energy``.
+
+    Unlike directional accumulators, chunks may arrive in arbitrary contiguous
+    ``[k_start, k_stop)`` order (except bottom-up ``column_energy`` when geopotential
+    ``phi`` is reconstructed hydrostatically on the fly from ``phis``). Supports
+    ``merge(other)`` across disjoint level or column partitions.
+    """
 
     def __init__(
         self,
@@ -288,6 +342,35 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         has_ke: bool = False,
         vertical_axis: int | None = None,
     ) -> StreamingColumnIntegralAccumulator:
+        """Build a hybrid-level column-integral accumulator (``p_half = ak + bk * ps``).
+
+        Parameters
+        ----------
+        mode : {"generic", "tcwv", "ivt", "column_energy", "energy"}
+            Diagnostic kernel: scalar integral, water vapor, vapor transport, or
+            total column static/kinetic energy.
+        ak, bk : array-like
+            1D half-level hybrid coefficients of length ``nlev + 1``.
+        ps : array-like
+            Surface pressure [Pa]; spatial shape/coords are retained for ``finalize``.
+        phis : array-like, optional
+            Surface geopotential [m^2 s^-2] used when integrating bottom-up energy.
+        p_top, p_bottom : float or array-like, optional
+            Scalar or per-column pressure bounds [Pa] clamping ``dp`` overlaps.
+        constants : ThermodynamicConstantsLike, optional
+            Custom thermodynamic constants (defaults to OpenIFS CY49R1).
+        input_itemsize : int, default 8
+            Expected input scalar width in bytes (``4`` for ``float32``, ``8`` for ``float64``)
+            used by ``estimate_memory_bytes`` without upcasting chunks upfront.
+        divide_by_g : bool, default True
+            Scale ``integral dp`` by ``1 / g`` for mass-weighted integrals in ``generic`` mode.
+        skipna : bool, default False
+            Skip non-finite layer values instead of propagating ``NaN`` across the column.
+        has_q, has_ke : bool
+            In ``column_energy`` mode, toggle moist enthalpy and kinetic energy terms.
+        vertical_axis : int, optional
+            Explicit vertical axis index when chunk arrays are not ``(ncol, k)`` or ``(o, k, i)``.
+        """
         ps_flat, dims, coords, shape = _flatten_surface(ps)
         phis_flat, _, _, _ = _flatten_surface(phis)
         pt_arg = _flatten_surface(p_top)[0] if p_top is not None and not np.isscalar(p_top) else p_top
@@ -379,6 +462,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         has_q: bool = True,
         has_ke: bool = False,
     ) -> StreamingColumnIntegralAccumulator:
+        """Build a column-integral accumulator from time-invariant 1D half-level pressures ``p_half_1d`` (length ``nlev + 1``)."""
         return cls._create_pressure(
             "half_pressure_1d",
             mode,
@@ -415,6 +499,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         has_q: bool = True,
         has_ke: bool = False,
     ) -> StreamingColumnIntegralAccumulator:
+        """Build an accumulator expecting ``(cl + 1)`` half-level pressure chunks via ``p_chunk`` in ``update*``."""
         return cls._create_pressure(
             "half_pressure_chunked",
             mode,
@@ -451,6 +536,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         has_q: bool = True,
         has_ke: bool = False,
     ) -> StreamingColumnIntegralAccumulator:
+        """Build an accumulator from 1D full-level pressures ``p_full_1d`` (length ``nlev``), inferring half-level interfaces at midpoints."""
         return cls._create_pressure(
             "full_pressure_1d",
             mode,
@@ -487,6 +573,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         has_q: bool = True,
         has_ke: bool = False,
     ) -> StreamingColumnIntegralAccumulator:
+        """Build an accumulator accepting chunked full-level pressures ``p_chunk`` streamed in ``direction`` (``"bottom_up"`` or ``"top_down"``) across chunk seams."""
         return cls._create_pressure(
             "full_pressure_chunked",
             mode,
@@ -529,6 +616,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         *,
         p_chunk: Any = None,
     ) -> None:
+        """Accumulate a scalar chunk ``values`` over ``[k_start, k_stop)`` (``generic``/``tcwv`` modes), preserving native ``float32``/``float64`` dtype."""
         cl = int(k_stop) - int(k_start)
         v_norm = _reshape_chunk_Preserve_dtype(values, self.ncol, cl, vertical_axis=self._vertical_axis)
         self._rs.update_scalar(int(k_start), int(k_stop), v_norm, self._norm_p(p_chunk))
@@ -543,6 +631,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         *,
         p_chunk: Any = None,
     ) -> None:
+        """Accumulate specific humidity ``q`` and wind ``(u, v)`` over ``[k_start, k_stop)`` for ``ivt`` mode."""
         cl = int(k_stop) - int(k_start)
         qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=self._vertical_axis)
         un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=self._vertical_axis)
@@ -561,6 +650,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         v: Any = None,
         p_chunk: Any = None,
     ) -> None:
+        """Accumulate temperature ``t`` and optional ``q``, geopotential ``phi``, and ``(u, v)`` over ``[k_start, k_stop)`` for ``column_energy`` mode."""
         cl = int(k_stop) - int(k_start)
         tn = _reshape_chunk_Preserve_dtype(t, self.ncol, cl, vertical_axis=self._vertical_axis)
         qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=self._vertical_axis) if q is not None else None
@@ -570,6 +660,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         self._rs.update_energy(int(k_start), int(k_stop), tn, qn, pn, un, vn, self._norm_p(p_chunk))
 
     def update(self, k_start: int, k_stop: int, *args: Any, **kwargs: Any) -> None:
+        """Dispatch chunk ingestion over ``[k_start, k_stop)`` to ``update_scalar``, ``update_ivt``, or ``update_energy`` per ``mode``."""
         if self._mode == "ivt":
             self.update_ivt(k_start, k_stop, *args, **kwargs)
         elif self._mode in ("column_energy", "energy"):
@@ -578,9 +669,16 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             self.update_scalar(k_start, k_stop, *args, **kwargs)
 
     def merge(self, other: StreamingColumnIntegralAccumulator) -> None:
+        """Combine disjoint horizontal/vertical partial sums from ``other`` into ``self`` (fails if mode or constants differ)."""
         self._rs.merge(other._rs)
 
     def finalize(self, consume: bool = False, *, as_xarray: bool = False) -> Any:
+        """Return the finalized integral reshaped to the surface spatial grid.
+
+        Set ``consume=True`` to move Rust buffers without cloning (invalidating
+        further updates until ``reset()``), and ``as_xarray=True`` to wrap output
+        arrays/dicts in lazily imported ``xarray`` objects when spatial dims exist.
+        """
         out = self._rs.finalize(consume=bool(consume))
         if isinstance(out, tuple):
             return tuple(
@@ -967,7 +1065,12 @@ def finalize_budget(
     *,
     as_xarray: bool = False,
 ) -> Any:
-    """Reconstruct exact barotropically adjusted column budgets from accumulated 17 moments and ``(du, dv)``."""
+    """Reconstruct exact barotropically adjusted column budgets from 17 moments and ``(du, dv)``.
+
+    Rationale: barotropic mass-flux correction ``(du, dv)`` is only known after
+    integrating the full column; closing the quadratic kinetic/moisture/enthalpy
+    terms analytically from the 17 stored column moments avoids a second 3D disk pass.
+    """
     spatial_dims: tuple[str, ...] | None = None
     spatial_coords: dict[str, Any] | None = None
     spatial_shape: tuple[int, ...] | None = None
@@ -994,7 +1097,12 @@ def finalize_budget(
 
 
 class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
-    """Cross-chunk conservative vertical remapping accumulator (`pwc` & `ppm`)."""
+    """Cross-chunk conservative vertical remapping accumulator (``pwc`` & ``ppm``).
+
+    Maintains a rolling 2-level seam window for 2nd/3rd-order piecewise-parabolic
+    (``ppm``) slope/curvature limiting across chunk boundaries while accumulating
+    mass-weighted integrals directly into target pressure bins ``(ncol, nout)``.
+    """
 
     def __init__(self, rs_obj: Any) -> None:
         self._rs = rs_obj
@@ -1075,7 +1183,12 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
 
 
 class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
-    """Cross-chunk OpenIFS vertical interpolation (`ppq`, `ppt`, `ppuv`, `ppgeop`)."""
+    """Cross-chunk OpenIFS vertical interpolation (``ppq``, ``ppt``, ``ppuv``, ``ppgeop``).
+
+    Evaluates OpenIFS bracket interpolation across chunk seams using a 1-level
+    overlap buffer, reconstructing ``phi`` bottom-up on the fly for ``ppgeop``
+    without materializing 3D pressure or geopotential arrays.
+    """
 
     def __init__(self, rs_obj: Any) -> None:
         self._rs = rs_obj
@@ -1128,7 +1241,12 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
 
 
 class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
-    """Cross-chunk ocean vertical interpolation and conservative depth remapping accumulator."""
+    """Cross-chunk ocean vertical interpolation and conservative depth remapping accumulator.
+
+    Streams surface-to-bottom ocean chunks across a 4-level rolling window for
+    online PCHIP monotonicity, running density-envelope clamping for isopycnal
+    inversions, and bathymetry-masked cell averaging without 3D depth/sigma buffers.
+    """
 
     def __init__(self, rs_obj: Any) -> None:
         self._rs = rs_obj
@@ -1236,12 +1354,15 @@ class _EarlyExitHybridAccumulatorMixin(Generic[_FinalizeOut]):
         return self._nlev
 
     def finalize(self, consume: bool = False) -> _FinalizeOut:
+        """Finalize early-exit diagnostic arrays/dicts; ``consume=True`` transfers Rust buffer ownership."""
         return self._rs.finalize(consume=bool(consume))
 
     def estimate_memory_bytes(self, chunk_levels: int) -> Any:
+        """See :meth:`_AccumulatorMixin.estimate_memory_bytes`."""
         return self._rs.estimate_memory_bytes(int(chunk_levels))
 
     def reset(self) -> None:
+        """See :meth:`_AccumulatorMixin.reset`."""
         self._rs.reset()
 
 
@@ -1264,6 +1385,12 @@ class StreamingFreezingLevelAccumulator(_EarlyExitHybridAccumulatorMixin[dict[st
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
     ) -> StreamingFreezingLevelAccumulator:
+        """Construct a bottom-up hybrid freezing-level (``FPZ0``) accumulator.
+
+        ``crossing_mode="lowest"`` or ``"surface_zero"`` permits early termination
+        on ``update()`` once every column resolves its first crossing; ``"highest"``
+        scans all levels to locate the uppermost crossing.
+        """
         zs_flat, _, _, _ = _flatten_surface(z_sfc)
         return cls._from_hybrid(
             ak,
@@ -1278,6 +1405,7 @@ class StreamingFreezingLevelAccumulator(_EarlyExitHybridAccumulatorMixin[dict[st
         )
 
     def update(self, k_start: int, k_stop: int, t: Any, q: Any = None) -> bool:
+        """Ingest bottom-up temperature ``t`` [K] (and optional ``q`` [kg kg^-1]) over ``[k_start, k_stop)``; returns ``True`` when all columns are done."""
         cl = int(k_stop) - int(k_start)
         tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
         qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
@@ -1302,6 +1430,7 @@ class StreamingCloudBaseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, n
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
     ) -> StreamingCloudBaseAccumulator:
+        """Construct a bottom-up hybrid cloud-base & BKN ceiling accumulator from cloud-fraction thresholds."""
         zs_flat, _, _, _ = _flatten_surface(z_sfc)
         return cls._from_hybrid(
             ak,
@@ -1315,6 +1444,7 @@ class StreamingCloudBaseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, n
         )
 
     def update(self, k_start: int, k_stop: int, cc: Any, t: Any, q: Any = None) -> bool:
+        """Ingest bottom-up cloud cover ``cc`` [0–1], ``t`` [K], and optional ``q`` over ``[k_start, k_stop)``; returns ``True`` once base and ceiling resolve everywhere."""
         cl = int(k_stop) - int(k_start)
         ccn = _reshape_chunk_Preserve_dtype(cc, self._ncol, cl)
         tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
@@ -1341,6 +1471,7 @@ class StreamingSrhAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndar
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
     ) -> StreamingSrhAccumulator:
+        """Construct a bottom-up Storm-Relative Helicity (``FPSRH``) accumulator up to ``top_height_m`` [m] AGL using storm motion ``(storm_u, storm_v)``."""
         su_flat, _, _, _ = _flatten_surface(storm_u)
         sv_flat, _, _, _ = _flatten_surface(storm_v)
         orog_flat, _, _, _ = _flatten_surface(orog)
@@ -1357,6 +1488,7 @@ class StreamingSrhAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndar
         )
 
     def update(self, k_start: int, k_stop: int, u: Any, v: Any, t: Any, q: Any = None) -> bool:
+        """Ingest bottom-up ``(u, v, t)`` and optional ``q`` over ``[k_start, k_stop)``; returns ``True`` once every column exceeds ``top_height_m`` AGL."""
         cl = int(k_stop) - int(k_start)
         un = _reshape_chunk_Preserve_dtype(u, self._ncol, cl)
         vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl)
@@ -1382,6 +1514,7 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
         c_conv: float = 0.6,
         input_itemsize: int = 8,
     ) -> StreamingWindGustAccumulator:
+        """Construct a bottom-up 10 m + convective-mixing wind-gust accumulator (``|V10| + c_conv * |V850 - V950|``)."""
         return cls._from_hybrid(
             ak,
             bk,
@@ -1393,6 +1526,7 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
         )
 
     def update(self, k_start: int, k_stop: int, u: Any, v: Any) -> bool:
+        """Ingest bottom-up ``(u, v)`` over ``[k_start, k_stop)``; returns ``True`` when all columns cross 850 hPa."""
         cl = int(k_stop) - int(k_start)
         un = _reshape_chunk_Preserve_dtype(u, self._ncol, cl)
         vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl)
@@ -1415,6 +1549,7 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
     ) -> StreamingPrecipitationTypeAccumulator:
+        """Construct a bottom-up WMO 4.201 precipitation-type accumulator stopping above ``top_pressure_pa`` [Pa]."""
         return cls._from_hybrid(
             ak,
             bk,
@@ -1425,6 +1560,7 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
         )
 
     def update(self, k_start: int, k_stop: int, t: Any, precip: Any = None) -> bool:
+        """Ingest bottom-up ``t`` [K] and optional surface ``precip`` over ``[k_start, k_stop)``; returns ``True`` when dry/aloft columns finish."""
         cl = int(k_stop) - int(k_start)
         tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
         pr = _flatten_surface(precip)[0] if precip is not None else None
@@ -1448,6 +1584,7 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
     ) -> StreamingCapeCinAccumulator:
+        """Construct a bottom-up surface-parcel CAPE/CIN accumulator integrated from surface up to ``top_pressure_pa`` [Pa]."""
         orog_flat, _, _, _ = _flatten_surface(orog)
         return cls._from_hybrid(
             ak,
@@ -1460,6 +1597,7 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
         )
 
     def update(self, k_start: int, k_stop: int, t: Any, q: Any) -> bool:
+        """Ingest bottom-up ``(t, q)`` over ``[k_start, k_stop)``; returns ``True`` once every column rises past ``top_pressure_pa``."""
         cl = int(k_stop) - int(k_start)
         tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
         qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl)
@@ -1483,6 +1621,7 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
     ) -> StreamingTropopauseAccumulator:
+        """Construct a bottom-up WMO lapse-rate tropopause (``TROPLEV``) accumulator over ``[p_min_pa, p_max_pa]``."""
         return cls._from_hybrid(
             ak,
             bk,
@@ -1494,6 +1633,7 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
         )
 
     def update(self, k_start: int, k_stop: int, t: Any) -> bool:
+        """Ingest bottom-up temperature ``t`` [K] over ``[k_start, k_stop)``; returns ``True`` once all columns find a WMO tropopause or cross ``p_min_pa``."""
         cl = int(k_stop) - int(k_start)
         tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
         return bool(self._rs.update(int(k_start), int(k_stop), tn))

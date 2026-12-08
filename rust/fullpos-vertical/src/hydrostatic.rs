@@ -7,6 +7,14 @@
 //! - `extern/fullpos/upstream/arpifs/adiab/gprcp.F90`
 //! - `extern/fullpos/upstream/arpifs/adiab/gptet.F90`
 //! - `extern/fullpos/upstream/arpifs/adiab/gppvo.F90`
+//!
+//! # Level Ordering & Top-Pressure Handling
+//! - Model levels are ordered **top-down** (`k = 0` at TOA, `k = nlev - 1` at surface):
+//!   `GPHPRE` advances downward (`p_half[k] = ak[k] + bk[k] * ps`), clamping the top level
+//!   against `TOPPRES` (`RHYDR0 = ln(2)` when `p_{1/2} <= TOPPRES`), while `GPGEO` integrates
+//!   geopotential **bottom-up** from surface orography `phi_half[nlev]`.
+//! - Pure-pressure top levels (`bk[k] == bk[k + 1] == 0`, capped at `nlev - 1`) are factored
+//!   into `HybridTopPrefix` once per batch instead of recomputing per column.
 
 use fullpos_core::constants::{RATM, RHYDR0, RTT, TOPPRES};
 use fullpos_core::{FullposError, FullposFloat, Result};
@@ -858,6 +866,10 @@ pub(crate) fn gpgeo_col(
 }
 
 /// Integrate hydrostatic geopotential at half and full levels (`GPGEO`, CY49R1).
+///
+/// Accumulates **bottom-up** (`k = nlev - 1` down to `0`) from `orography_geopotential`
+/// (`phi_half[nlev]`): `phi_full[k] = phi_half[k + 1] + alph[k] * R_k * T_k` and
+/// `phi_half[k] = phi_half[k + 1] + lnpr[k] * R_k * T_k` using `(alph, lnpr)` from [`gphpre`].
 pub fn gpgeo(
     temperature: &[f64],
     r_moist: &[f64],
@@ -1612,7 +1624,10 @@ fn gppvo_with_gradients_impl<T: FullposFloat, C: ThermoConstSource>(
     })
 }
 
-/// Convenience alias matching `_vertical_native.diagnose_potential_vorticity`.
+/// Diagnose Ertel potential vorticity (`GPPVO`) matching `_vertical_native.diagnose_potential_vorticity`.
+///
+/// Evaluates `PV = -g * [ (zeta + f) * dtheta/dp - (dv/dp * dtheta/dx - du/dp * dtheta/dy) ]`
+/// on top-down hybrid levels `(ak, bk, ps)` using `DefaultThermo` constants.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_potential_vorticity<T: FullposFloat>(
     ncol: usize,

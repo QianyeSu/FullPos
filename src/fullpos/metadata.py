@@ -1,3 +1,10 @@
+"""GRIB2, CF-1.8, and CDO-style provenance metadata helpers for xarray objects.
+
+Preserves non-horizontal GRIB keys (parameter codes, vertical ``GRIB_pv``/``GRIB_NV``,
+timestamps, missing values) while stripping stale Section 3 horizontal geometry and
+CF-1.8 CRS references across regridding, cropping, and longitude-shifting operations.
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -25,7 +32,14 @@ from .grids import (
 
 
 def infer_source_grid(obj) -> str | GaussianGrid | HealpixGrid | RegularLatLonGrid:
-    """Infer the source grid from xarray metadata or dimensions."""
+    """Infer the source grid from xarray GRIB attributes or dimension sizes.
+
+    Inspects ``obj.attrs`` (or the first data variable of an ``xarray.Dataset``) via
+    :func:`infer_grid_from_attrs`. Only falls back to shape-based ``F<n>`` inference
+    when no GRIB grid hints are present (:func:`has_grid_metadata` is ``False``),
+    so malformed or unsupported GRIB metadata fails loudly rather than silently
+    guessing a regular Gaussian grid.
+    """
     if is_dataarray(obj):
         try:
             return infer_grid_from_attrs(obj.attrs)
@@ -46,7 +60,14 @@ def infer_source_grid(obj) -> str | GaussianGrid | HealpixGrid | RegularLatLonGr
 
 
 def resolve_source_grid(obj, source_grid=None):
-    """Resolve an explicit or inferred source grid, preserving packed metadata."""
+    """Resolve an explicit or inferred source grid, preserving packed ``N*`` ``pl`` tables.
+
+    Unlike octahedral ``O<n>`` grids whose row lengths are deterministic, classic
+    reduced ``N<n>`` grids vary by IFS cycle and cannot be reconstructed from a bare
+    ``"N320"`` string alone. When ``source_grid`` is an ``"N*"`` string, this helper
+    infers the exact ``GRIB_pl`` descriptor from ``obj`` first and only falls back to
+    :func:`parse_grid` (regular ``4*N`` layout) if metadata is absent.
+    """
     if isinstance(
         source_grid,
         (
@@ -72,7 +93,13 @@ def resolve_source_grid(obj, source_grid=None):
 
 
 def resolve_target_grid(obj, target_grid):
-    """Resolve a target grid, preserving packed classic N-grid context when available."""
+    """Resolve a target grid, recovering classic reduced ``N*`` ``pl`` context when available.
+
+    For ``"N*"`` string targets matching the source truncation, inspects both current
+    ``GRIB_pl`` attributes and ``fullpos_source_GRIB_pl`` markers written by
+    :func:`preserve_source_grid_attrs` so round-trip spectral or horizontal
+    transforms back to a classic reduced grid recover the original ``pl`` table.
+    """
     if isinstance(
         target_grid,
         (
@@ -100,7 +127,12 @@ def resolve_target_grid(obj, target_grid):
 
 
 def preserve_source_grid_attrs(attrs, source_grid: GaussianGrid) -> dict:
-    """Preserve classic reduced source geometry for later ``target_grid='N*'`` calls."""
+    """Stash classic reduced ``N*`` ``GRIB_pl`` geometry for round-trip ``target_grid='N*'`` calls.
+
+    When ``source_grid.kind == "classic_reduced"``, records ``fullpos_source_GRIB_*``
+    keys on a shallow copy of ``attrs`` so :func:`resolve_target_grid` can restore the
+    original packed row lengths after intermediate transforms on regular or spectral grids.
+    """
     out = dict(attrs)
     if source_grid.kind == "classic_reduced" and source_grid.pl is not None:
         out["fullpos_source_grid"] = source_grid.name
@@ -213,7 +245,12 @@ def clear_grid_grib_attrs(attrs) -> dict:
 
 
 def update_target_grid_attrs(attrs, target_grid) -> dict:
-    """Strip stale source-grid GRIB geometry attrs and apply ``target_grid`` metadata."""
+    """Strip stale source-grid GRIB/CRS geometry and attach ``target_grid`` metadata.
+
+    Delegates stale-key pruning to :func:`clear_grid_grib_attrs`, then writes
+    ``target_grid.to_grib_attrs()`` for structured/HEALPix/cubed-sphere grids or
+    ``GRIB_numberOfPoints`` + ``fullpos_grid_kind`` for unstructured/curvilinear meshes.
+    """
     out = clear_grid_grib_attrs(attrs)
     if isinstance(
         target_grid,
@@ -376,7 +413,13 @@ def update_shifted_longitude_attrs(
     grid=None,
     keep_crs: bool = True,
 ) -> dict:
-    """Update GRIB2 longitude bounds and clear stale Section 3 hash after ``shift_longitude``."""
+    """Update GRIB2 longitude endpoints and clear stale Section 3 MD5 after ``shift_longitude``.
+
+    Always removes ``GRIB_md5GridSection`` (invalidated by zonal roll), optionally
+    strips CF-1.8 CRS attributes when ``keep_crs=False``, updates first/last longitude
+    degrees in ``[0, 360)``, and normalizes ``GRIB_iScansNegatively = 0`` on regular
+    and Gaussian grids.
+    """
     out = dict(attrs)
     out.pop("GRIB_md5GridSection", None)
     if not keep_crs:
@@ -399,7 +442,11 @@ def update_shifted_longitude_attrs(
 
 
 def has_grid_metadata(attrs) -> bool:
-    """Return whether attributes contain enough grid hints to attempt inference."""
+    """Return ``True`` if ``attrs`` carries any GRIB grid-type, resolution, or ``pl`` hint.
+
+    Used by :func:`infer_source_grid` to distinguish absent metadata (allowing shape
+    fallback) from incomplete/unsupported GRIB metadata (which must raise).
+    """
     keys = {
         "GRIB_gridType",
         "gridType",
@@ -418,7 +465,11 @@ def has_grid_metadata(attrs) -> bool:
 
 
 def append_history(attrs, entry: str) -> dict:
-    """Prepend a CDO-style history entry while preserving existing history."""
+    """Prepend a CDO-style timestamped ``history`` line while preserving prior provenance.
+
+    Uses ``"%a %b %d %H:%M:%S %Y: <entry>"`` prepended newest-first with ``\\n``
+    separation so CF/NetCDF provenance inspection surfaces the latest transform first.
+    """
     out = dict(attrs)
     timestamp = datetime.now().strftime("%a %b %d %H:%M:%S %Y")
     line = f"{timestamp}: {entry}"

@@ -5781,7 +5781,11 @@ pub struct NablaPlan {
 }
 
 impl NablaPlan {
-    /// Build a reusable [`NablaPlan`] for any supported [`NablaGrid`].
+    /// Build a reusable unit-sphere [`NablaPlan`] for any supported [`NablaGrid`].
+    ///
+    /// Automatically promotes uniform `ReducedGaussian` specs to the `O(nlat)`
+    /// `RegularPlan` engine and defers `ReducedRings` sparse operator assembly until
+    /// first operator invocation (`gradient` / `div_or_curl` / `laplacian`).
     pub fn build(grid: &NablaGrid) -> Result<Self> {
         let kind = match grid {
             NablaGrid::RegularGaussian {
@@ -6213,7 +6217,7 @@ pub fn clear_nabla_caches() {
     }
 }
 
-/// Cached spherical finite-volume gradient `(df_dx, df_dy)` over a batch of `nfields` fields.
+/// Cached spherical finite-volume gradient `(df_dx, df_dy)` over `nfields` fields; see [`NablaPlan::gradient_batch`].
 pub fn nabla_gradient<T: FullposFloat>(
     values: &[T],
     nfields: usize,
@@ -6225,7 +6229,7 @@ pub fn nabla_gradient<T: FullposFloat>(
     plan.gradient_batch(values, nfields, src_mask, options)
 }
 
-/// Cached spherical finite-volume divergence `div(u, v)` over a batch of `nfields` vector fields.
+/// Cached spherical finite-volume divergence `div(u, v)` over `nfields` vector fields; see [`NablaPlan::divergence_batch`].
 pub fn nabla_divergence<T: FullposFloat>(
     u: &[T],
     v: &[T],
@@ -6238,7 +6242,7 @@ pub fn nabla_divergence<T: FullposFloat>(
     plan.divergence_batch(u, v, nfields, src_mask, options)
 }
 
-/// Cached spherical finite-volume curl / vorticity `curl(u, v)` over a batch of `nfields` vector fields.
+/// Cached spherical finite-volume curl / relative vorticity `curl(u, v)` over `nfields` vector fields; see [`NablaPlan::curl_batch`].
 pub fn nabla_curl<T: FullposFloat>(
     u: &[T],
     v: &[T],
@@ -6251,7 +6255,7 @@ pub fn nabla_curl<T: FullposFloat>(
     plan.curl_batch(u, v, nfields, src_mask, options)
 }
 
-/// Cached spherical finite-volume Laplacian `nabla^2 f` over a batch of `nfields` scalar fields.
+/// Cached spherical finite-volume scalar Laplacian `nabla^2 f` over `nfields` fields; see [`NablaPlan::laplacian_batch`].
 pub fn nabla_laplacian<T: FullposFloat>(
     values: &[T],
     nfields: usize,

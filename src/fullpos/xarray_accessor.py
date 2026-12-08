@@ -288,7 +288,13 @@ def _resolve_stream_common_args(
 
 
 class FullposDataArrayAccessor:
-    """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
+    """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects.
+
+    All underlying FullPos submodules are resolved lazily via :func:`_get_fn` on
+    first method invocation so importing/registering the accessor incurs zero
+    eager backend load; Dask-backed arrays stay uncomputed until explicitly chunked
+    or dispatched.
+    """
 
     __slots__ = ("_obj",)
 
@@ -768,7 +774,11 @@ class FullposDataArrayAccessor:
         method: str | None = None,
         **kwargs: Any,
     ) -> xr.DataArray:
-        """Interpolate vertically via :func:`fullpos.vertical_interpolate`."""
+        """Interpolate vertically via :func:`fullpos.vertical_interpolate`.
+
+        Supports ``target="pressure" | "theta" | "temperature" | "height" | "fl" | "pv" | "eta" | "model_level"``
+        and forwards ``chunks``, ``constants``, and coordinate overrides directly.
+        """
         return _get_fn("._vertical.api", "vertical_interpolate")(
             self._obj,
             target=target,
@@ -935,7 +945,12 @@ class FullposDataArrayAccessor:
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
-        """Compute pressure-weighted column integrals via :func:`fullpos.column_integral`."""
+        """Compute pressure-weighted column integrals via :func:`fullpos.column_integral`.
+
+        Auto-detects ``vertical_dim`` and hybrid/pressure coordinates (including
+        ``lnsp`` -> ``exp(lnsp)`` and GRIB ``pv`` coefficients). Pass ``auto_stream=True``
+        or integer ``chunks`` to stream level slabs under bounded memory.
+        """
         return _get_fn("._vertical.column_integral", "column_integral")(
             self._obj,
             pressure=pressure,
@@ -1044,7 +1059,11 @@ class FullposDataArrayAccessor:
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
-        """Compute cumulative pressure-weighted vertical integrals via :func:`fullpos.column_cumsum`."""
+        """Compute cumulative pressure-weighted vertical integrals via :func:`fullpos.column_cumsum`.
+
+        Supports ``direction="top_down" | "bottom_up"`` and ``level_location="full" | "half"``
+        (``nlev + 1`` interface levels starting at ``0.0``), preserving native dtype.
+        """
         return _get_fn("._vertical.column_cumsum", "column_cumsum")(
             self._obj,
             pressure=pressure,
@@ -1093,7 +1112,12 @@ class FullposDataArrayAccessor:
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
-        """Compute native multi-grid overturning mass streamfunction via :func:`fullpos.mass_streamfunction`."""
+        """Compute native multi-grid overturning mass streamfunction via :func:`fullpos.mass_streamfunction`.
+
+        Reduces ``v`` (``axis="meridional"``) or ``u`` (``axis="zonal"`` over
+        ``[lat_min, lat_max]``) directly onto ``target_pressures`` across all 7 grid
+        families without 3D horizontal regridding.
+        """
         return _get_fn("._vertical.mass_streamfunction", "mass_streamfunction")(
             self._obj,
             grid=grid,
@@ -1143,7 +1167,12 @@ class FullposDataArrayAccessor:
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
-        """Diagnose continuity vertical velocity from divergence via :func:`fullpos.vertical_velocity`."""
+        """Diagnose continuity vertical velocity from divergence via :func:`fullpos.vertical_velocity`.
+
+        Integrates hydrostatic continuity downward from ``omega = 0`` at TOA to emit
+        ``output="omega" | "w" | "sigma_dot"`` on full or half levels; see
+        ``Dataset.fp.vertical_velocity`` when computing from raw ``(u, v)`` winds.
+        """
         return _get_fn("._vertical.vertical_velocity", "vertical_velocity")(
             self._obj,
             u_grad_lnps=u_grad_lnps,
@@ -1430,7 +1459,12 @@ class FullposDataArrayAccessor:
         thermodynamic_constants: Any = None,
         num_threads: int | None = None,
     ) -> "xr.DataArray":
-        """Compute vertical column mass integral using bounded-memory adaptive level-chunk streaming."""
+        """Compute vertical column mass integral using bounded-memory adaptive level-chunk streaming.
+
+        Co-sizes ``chunk_levels`` against ``max_mem`` / active :class:`ResourceBudget`
+        via :class:`StreamingColumnIntegralAccumulator` and iterates contiguous level
+        slabs from ``self._obj`` without loading the full 3D column into RAM.
+        """
         from contextlib import nullcontext
 
         da = self._obj
@@ -1556,7 +1590,12 @@ class FullposDataArrayAccessor:
 
 
 class FullposDatasetAccessor:
-    """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects."""
+    """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects.
+
+    Automatically discovers paired horizontal/vertical coordinates (e.g. ``sp``/``lnsp``,
+    ``GRIB_pv``/``hyai``/``hybi``, ``u``/``v``/``q``/``t``) across Dataset variables
+    and resolves FullPos backends lazily via :func:`_get_fn`.
+    """
 
     __slots__ = ("_obj",)
 
@@ -2276,7 +2315,12 @@ class FullposDatasetAccessor:
         vertical_axis: int | None = None,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
-        """Execute end-to-end 3D horizontal+vertical OpenIFS ``927`` remapping via :func:`fullpos.remap_model_levels_3d`."""
+        """Execute end-to-end 3D horizontal+vertical OpenIFS ``927`` remapping via :func:`fullpos.remap_model_levels_3d`.
+
+        Combines surface-pressure terrain adjustment (``FPPS``/orography), horizontal
+        regridding (plus 3D Cartesian wind rotation when ``vector_3d=True``), and
+        ``APACHE``/``LESCALE`` vertical remapping across selected Dataset variables.
+        """
         return _get_fn("._vertical.remap_927", "remap_model_levels_3d")(
             self._obj,
             target_grid=target_grid,
@@ -2437,7 +2481,11 @@ class FullposDatasetAccessor:
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
-        """Compute pressure-weighted column integrals via :func:`fullpos.column_integral`."""
+        """Compute pressure-weighted column integrals via :func:`fullpos.column_integral`.
+
+        Applies across ``variables`` (or all vertical variables matching ``vertical_dim``)
+        while automatically locating ``surface_pressure`` / ``lnsp`` in the Dataset.
+        """
         return _get_fn("._vertical.column_integral", "column_integral")(
             self._obj,
             pressure=pressure,
@@ -2598,7 +2646,12 @@ class FullposDatasetAccessor:
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
-        """Compute native multi-grid overturning mass streamfunction via :func:`fullpos.mass_streamfunction`."""
+        """Compute native multi-grid overturning mass streamfunction via :func:`fullpos.mass_streamfunction`.
+
+        Auto-resolves meridional ``v`` or zonal ``u`` wind, ``sp``/``lnsp``, and grid
+        metadata from this Dataset, supporting ``below_surface="mask" | "clamp" | "zero"``
+        and optional 2D ``barotropic_wind`` adjustment.
+        """
         return _get_fn("._vertical.mass_streamfunction", "mass_streamfunction")(
             self._obj,
             grid=grid,
@@ -2650,7 +2703,12 @@ class FullposDatasetAccessor:
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
-        """Diagnose continuity vertical velocity from Dataset fields via :func:`fullpos.vertical_velocity`."""
+        """Diagnose continuity vertical velocity from Dataset fields via :func:`fullpos.vertical_velocity`.
+
+        Accepts precomputed divergence or raw ``(u, v)`` winds (computing spectral
+        divergence on Gaussian grids or finite-volume ``nabla_divergence`` otherwise),
+        plus optional ``dlnps_dt`` and ``temperature``/``q`` for ``output="w"`` or ``"sigma_dot"``.
+        """
         return _get_fn("._vertical.vertical_velocity", "vertical_velocity")(
             self._obj,
             grid=grid,

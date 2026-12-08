@@ -275,7 +275,8 @@ pub struct SchmidtPoint {
     pub sin_alpha: f64,
 }
 
-/// Map computational `(lon_comp_rad, mu_comp)` -> geographic `(lon_geo_rad, lat_geo_rad, mu_geo, M, cos_alpha, sin_alpha)`.
+/// Map computational `(lon_comp_rad, mu_comp)` -> geographic `(lon_geo_rad, lat_geo_rad, mu_geo, M, cos_alpha, sin_alpha)`
+/// via pole-safe Schmidt unstretching and inverse `SO(3)` pole rotation, returning [`SchmidtPoint`].
 #[inline]
 pub fn schmidt_to_geographic_point(
     lon_comp_rad: f64,
@@ -336,7 +337,8 @@ pub fn schmidt_to_geographic_point(
     }
 }
 
-/// Map geographic `(lon_geo_rad, lat_geo_rad)` -> computational `(lon_comp_rad, lat_comp_rad, mu_comp, M, cos_alpha, sin_alpha)`.
+/// Map geographic `(lon_geo_rad, lat_geo_rad)` -> computational `(lon_comp_rad, lat_comp_rad, mu_comp, M, cos_alpha, sin_alpha)`
+/// via forward `SO(3)` pole rotation and conformal stretching, returning [`SchmidtPoint`].
 #[inline]
 pub fn geographic_to_schmidt_point(
     lon_geo_rad: f64,
@@ -426,7 +428,9 @@ pub fn schmidt_map_factor_at_geo_point(
     schmidt_map_factor_sq(mu_tilt, params.rstret).sqrt()
 }
 
-/// Vectorized coordinate transformation result `(lon_deg, lat_deg, map_factor, cos_alpha, sin_alpha)`.
+/// Vectorized coordinate transformation result returned by [`schmidt_to_geographic`] and
+/// [`geographic_to_schmidt`], with longitudes/latitudes in degrees and compass rotation
+/// `(cos_alpha, sin_alpha)` mapping geographic -> computational winds.
 #[derive(Debug, Clone)]
 pub struct SchmidtCoordsOutput {
     pub lon_deg: Vec<f64>,
@@ -436,7 +440,8 @@ pub struct SchmidtCoordsOutput {
     pub sin_alpha: Vec<f64>,
 }
 
-/// Transform computational `(lon_comp_deg, lat_comp_deg)` arrays to geographic coordinates.
+/// Transform computational `(lon_comp_deg, lat_comp_deg)` arrays in degrees to geographic
+/// coordinates, conformal map factor `M`, and local wind compass rotation.
 pub fn schmidt_to_geographic(
     lon_comp_deg: &[f64],
     lat_comp_deg: &[f64],
@@ -503,7 +508,8 @@ pub fn schmidt_to_geographic(
     })
 }
 
-/// Transform geographic `(lon_geo_deg, lat_geo_deg)` arrays to computational Schmidt coordinates.
+/// Transform geographic `(lon_geo_deg, lat_geo_deg)` arrays in degrees to computational
+/// Schmidt coordinates, conformal map factor `M`, and local wind compass rotation.
 pub fn geographic_to_schmidt(
     lon_geo_deg: &[f64],
     lat_geo_deg: &[f64],
@@ -570,7 +576,8 @@ pub fn geographic_to_schmidt(
     })
 }
 
-/// Complete computational and mapped geographic coordinates for a Gaussian grid.
+/// Complete computational Gaussian and mapped geographic coordinates for every grid point,
+/// returned by [`schmidt_grid_coordinates`] and [`schmidt_grid_coordinates_with_quad`].
 #[derive(Debug, Clone)]
 pub struct SchmidtGridCoordinates {
     pub lon_geo_deg: Vec<f64>,
@@ -878,9 +885,13 @@ pub fn schmidt_map_factor_per_lat(
     stretched_map_factor_per_lat(quad, params.rstret)
 }
 
-/// Rotate horizontal wind vector pair `(u, v)` (`nfld` fields of length `npts`) between
-/// geographic `(u, v)` and computational `(u', v')` bases using precomputed `(cos_alpha, sin_alpha)`
-/// and optional `map_factor`.
+/// Rotate horizontal wind pair `(u, v)` (`nfld` fields of length `npts`) between geographic
+/// `(u, v)` and computational `(u', v')` bases using precomputed `(cos_alpha, sin_alpha)`.
+///
+/// - `inverse = false`: `u' = cos*u + sin*v`, `v' = -sin*u + cos*v` (divided by `map_factor`
+///   when `scale_by_map_factor = true`).
+/// - `inverse = true`: `u = cos*u' - sin*v'`, `v = sin*u' + cos*v'` (multiplied by
+///   `map_factor` before rotation when `scale_by_map_factor = true`).
 #[allow(clippy::too_many_arguments)]
 pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
     u: &[T],
@@ -1045,7 +1056,9 @@ pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
     Ok(())
 }
 
-/// Rotate horizontal winds `(u, v)` on a Gaussian grid `grid` according to `params`.
+/// Rotate horizontal winds `(u, v)` `(nfld, grid.npoints)` on Gaussian grid `grid` between
+/// geographic and computational frames according to `params`, with a zero-overhead copy fast
+/// path when `params` is unstretched and untilted. Delegates to [`schmidt_rotate_winds_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn schmidt_rotate_winds_grid_into<T: FullposFloat>(
     u: &[T],
@@ -1133,11 +1146,12 @@ fn apply_per_lat_power<T: FullposFloat>(
     }
 }
 
-/// Spectral fit of scalar field(s) `(nfld, npoints)` on a Schmidt computational Gaussian grid.
+/// Spectral fit of scalar field(s) `(nfld, npoints)` on a Schmidt computational Gaussian grid
+/// to ECTRANS spectral coefficients `(nfld, nspec2)`.
 ///
-/// When `map_factor_power == 0` (or `rstret == 1.0`), delegates directly to [`SpectralPlan::fit_into`]
-/// with zero overhead. When `map_factor_power != 0`, divides grid values by `M(mu')^map_factor_power`
-/// in bounded chunks before fitting.
+/// When `map_factor_power == 0` (or `rstret == 1.0`), delegates directly to
+/// [`crate::engine::SpectralPlan::fit_into`] with zero overhead. When `map_factor_power != 0`,
+/// divides grid values by `M(mu')^map_factor_power` in bounded chunks before fitting.
 pub fn schmidt_spectral_fit_into<T: FullposFloat>(
     values: &[T],
     nfld: usize,
@@ -1184,10 +1198,12 @@ pub fn schmidt_spectral_fit_into<T: FullposFloat>(
     Ok(())
 }
 
-/// Spectral synthesis of scalar coefficients `(nfld, nspec2)` onto a Schmidt computational Gaussian grid.
+/// Spectral synthesis of scalar coefficients `(nfld, nspec2)` onto a Schmidt computational
+/// Gaussian grid `(nfld, npoints)`.
 ///
-/// When `map_factor_power == 0` (or `rstret == 1.0`), delegates directly to [`SpectralPlan::synthesis_into`]
-/// with zero overhead. When `map_factor_power != 0`, multiplies synthesized grid values by `M(mu')^map_factor_power`.
+/// When `map_factor_power == 0` (or `rstret == 1.0`), delegates directly to
+/// [`crate::engine::SpectralPlan::synthesis_into`] with zero overhead. When
+/// `map_factor_power != 0`, multiplies synthesized grid values by `M(mu')^map_factor_power`.
 pub fn schmidt_spectral_synthesis_into<T: FullposFloat>(
     coeffs: &[T],
     nfld: usize,
@@ -3011,8 +3027,13 @@ fn slice_as_f64<T: FullposFloat>(s: &[T]) -> Option<&[f64]> {
     }
 }
 
-/// Regrid scalar field(s) `(nfld, src_grid.npoints)` from `(src_grid, src_params)` to
-/// `(tgt_grid, tgt_params)` at spectral truncation `trunc`.
+/// Regrid scalar field(s) `(nfld, src_grid.npoints)` spectrally from `(src_grid, src_params)`
+/// to `(tgt_grid, tgt_params)` at spectral truncation `trunc` (`out` shaped `(nfld, tgt_grid.npoints)`).
+///
+/// Automatically selects the fastest exact tier: Tier 0 (`SpectralPlan` direct) for identical
+/// configs, Tier 1 (1D ring Legendre + `FTINV`) for shared poles, Tier 2 (`SO(3)` Wigner-`D` +
+/// ring Legendre) for unstretched sources, and Tier 3 (1D de-stretch `T -> T_geo` + Wigner-`D`
+/// when `T_geo <= 800`, else blocked 3-term Legendre point evaluation).
 #[allow(clippy::too_many_arguments)]
 pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
     values: &[T],
@@ -3217,8 +3238,14 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
     eval_scalar_at_points_into(&spec_src, nfld, trunc, &lon1_rad, &mu1_pts, out)
 }
 
-/// Regrid horizontal wind vector pair `(u, v)` (`nfld, src_grid.npoints`) from
-/// `(src_grid, src_params)` to `(tgt_grid, tgt_params)` preserving divergence and vorticity.
+/// Regrid horizontal wind vector pair `(u, v)` `(nfld, src_grid.npoints)` spectrally from
+/// `(src_grid, src_params)` in `src_frame` to `(tgt_grid, tgt_params)` in `tgt_frame`,
+/// preserving divergence and vorticity across arbitrary tilted/stretched Schmidt poles.
+///
+/// Converts inputs into computational reduced winds `(u'/M, v'/M)`, transforms to spectral
+/// `(vorticity, divergence)` via `UVTVD`, applies the exact Schmidt transfer tiers documented in
+/// [`schmidt_spectral_regrid_into`], and reconstructs `tgt_frame` winds via `VDTUV` and
+/// conformal compass rotation.
 #[allow(clippy::too_many_arguments)]
 pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
     u: &[T],
