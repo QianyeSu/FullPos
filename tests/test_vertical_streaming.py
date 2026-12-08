@@ -779,3 +779,390 @@ def test_column_integral_3d_pressure_streaming_lazy_and_chunked_accumulators(
             acc_ph.update_scalar(ks, ke, q_col_lev[:, ks:ke], p_chunk=ph_col_lev[:, ks : ke + 1])
         np.testing.assert_allclose(acc_pf.finalize(), ref_pf, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(acc_ph.finalize(), ref_ph, rtol=1e-12, atol=1e-12)
+
+
+def _analytical_budget_reference(
+    u: np.ndarray,
+    v: np.ndarray,
+    q: np.ndarray,
+    t: np.ndarray,
+    p_half: np.ndarray,
+    *,
+    formulation: str,
+    constants: fp.ThermodynamicConstants | None = None,
+    enthalpy_reference_temp: float = 0.0,
+    phis: np.ndarray | None = None,
+    phi: np.ndarray | None = None,
+    du: np.ndarray | None = None,
+    dv: np.ndarray | None = None,
+    has_zero_top: bool = True,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
+    """Closed-form NumPy analytical reference for all 17 moments and finalized budgets."""
+    tc = constants if constants is not None else fp.ThermodynamicConstants()
+    u64 = np.asarray(u, dtype=np.float64)
+    v64 = np.asarray(v, dtype=np.float64)
+    q64 = np.asarray(q, dtype=np.float64)
+    t64 = np.asarray(t, dtype=np.float64)
+    ph64 = np.asarray(p_half, dtype=np.float64)
+    ncol, nlev = u64.shape
+
+    dp = ph64[:, 1:] - ph64[:, :-1]
+    if phi is not None:
+        phi64 = np.asarray(phi, dtype=np.float64)
+    else:
+        phi64 = np.empty_like(t64)
+        phi_b = np.zeros(ncol, dtype=np.float64) if phis is None else np.asarray(phis, dtype=np.float64).copy()
+        for k in range(nlev - 1, -1, -1):
+            pt = ph64[:, k]
+            pb = ph64[:, k + 1]
+            if k == 0 and has_zero_top and np.all(pt <= 0.1):
+                lnpr = np.log(pb / 0.1)
+                alph = np.full(ncol, np.log(2.0), dtype=np.float64)
+            else:
+                lnpr = np.log(pb / pt)
+                alph = 1.0 - (pt / (pb - pt)) * lnpr
+            rt = tc.rd * (1.0 + tc.retv * q64[:, k]) * t64[:, k]
+            phi64[:, k] = phi_b + alph * rt
+            phi_b = phi_b + rt * lnpr
+
+    dry = 1.0 - q64
+    dt_h = t64 - float(enthalpy_reference_temp)
+    norm = formulation.strip().lower()
+    if norm == "coupled":
+        lv_t = tc.lv + (tc.cp_vapor - tc.c_liquid) * (t64 - tc.t_ref)
+        cp_eff = dry * tc.cp_dry + q64 * tc.c_liquid
+    elif norm == "atmospheric":
+        lv_t = tc.lv + (tc.cp_vapor - tc.c_liquid) * (t64 - tc.t_ref)
+        cp_eff = dry * tc.cp_dry
+    elif norm == "classic":
+        lv_t = np.full_like(t64, tc.lv)
+        cp_eff = np.full_like(t64, tc.cp_dry)
+    else:
+        raise ValueError(f"Unknown formulation {formulation!r}")
+
+    lq = lv_t * q64
+    h = cp_eff * dt_h + phi64
+    ke = 0.5 * (u64 * u64 + v64 * v64)
+    inv_g = 1.0 / tc.g
+
+    moments = {
+        "m_dry": np.sum(dry * dp, axis=1) * inv_g,
+        "m_q": np.sum(q64 * dp, axis=1) * inv_g,
+        "m_lq": np.sum(lq * dp, axis=1) * inv_g,
+        "m_h": np.sum(h * dp, axis=1) * inv_g,
+        "f_dry_u": np.sum(dry * u64 * dp, axis=1) * inv_g,
+        "f_dry_v": np.sum(dry * v64 * dp, axis=1) * inv_g,
+        "f_q_u": np.sum(q64 * u64 * dp, axis=1) * inv_g,
+        "f_q_v": np.sum(q64 * v64 * dp, axis=1) * inv_g,
+        "f_lq_u": np.sum(lq * u64 * dp, axis=1) * inv_g,
+        "f_lq_v": np.sum(lq * v64 * dp, axis=1) * inv_g,
+        "f_h_u": np.sum(h * u64 * dp, axis=1) * inv_g,
+        "f_h_v": np.sum(h * v64 * dp, axis=1) * inv_g,
+        "m_uu": np.sum(u64 * u64 * dp, axis=1) * inv_g,
+        "m_uv": np.sum(u64 * v64 * dp, axis=1) * inv_g,
+        "m_vv": np.sum(v64 * v64 * dp, axis=1) * inv_g,
+        "f_ku": np.sum(ke * u64 * dp, axis=1) * inv_g,
+        "f_kv": np.sum(ke * v64 * dp, axis=1) * inv_g,
+    }
+    if du is None or dv is None:
+        return moments, None
+
+    du64 = np.asarray(du, dtype=np.float64)[:, None]
+    dv64 = np.asarray(dv, dtype=np.float64)[:, None]
+    ua = u64 + du64
+    va = v64 + dv64
+    kea = 0.5 * (ua * ua + va * va)
+    fhu = np.sum(h * ua * dp, axis=1) * inv_g
+    fhv = np.sum(h * va * dp, axis=1) * inv_g
+    flqu = np.sum(lq * ua * dp, axis=1) * inv_g
+    flqv = np.sum(lq * va * dp, axis=1) * inv_g
+    fku = np.sum(kea * ua * dp, axis=1) * inv_g
+    fkv = np.sum(kea * va * dp, axis=1) * inv_g
+    finalized = {
+        "f_dry_u": np.sum(dry * ua * dp, axis=1) * inv_g,
+        "f_dry_v": np.sum(dry * va * dp, axis=1) * inv_g,
+        "f_q_u": np.sum(q64 * ua * dp, axis=1) * inv_g,
+        "f_q_v": np.sum(q64 * va * dp, axis=1) * inv_g,
+        "f_lq_u": flqu,
+        "f_lq_v": flqv,
+        "f_h_u": fhu,
+        "f_h_v": fhv,
+        "m_k": np.sum(kea * dp, axis=1) * inv_g,
+        "f_ku": fku,
+        "f_kv": fkv,
+        "f_total_u": fhu + flqu + fku,
+        "f_total_v": fhv + flqv + fkv,
+    }
+    return moments, finalized
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("formulation", ["coupled", "atmospheric", "classic"])
+def test_budget_formulation_analytical_parity_and_deltas(
+    dtype: Any, formulation: str
+) -> None:
+    d = _synthetic_atmosphere(ncol=8, nlev=16)
+    ak, bk, ps, orog, p_half = d["ak"], d["bk"], d["ps"], d["orog"], d["p_half"]
+    nlev = ak.size - 1
+    u = d["u"].astype(dtype)
+    v = d["v"].astype(dtype)
+    q = d["q"].astype(dtype)
+    t = d["t"].astype(dtype)
+    du = 0.35 - 0.08 * np.arange(8, dtype=np.float64)
+    dv = -0.25 + 0.04 * np.arange(8, dtype=np.float64)
+    t_ref_0 = 273.15
+    custom_tc = fp.ThermodynamicConstants(
+        rd=287.058,
+        rv=461.5,
+        g=9.81,
+        cp_dry=1004.7,
+        cp_vapor=1860.0,
+        c_liquid=4190.0,
+        lv=2.5008e6,
+        t_ref=273.15,
+    )
+
+    ref_mom, ref_fin = _analytical_budget_reference(
+        u,
+        v,
+        q,
+        t,
+        p_half,
+        formulation=formulation,
+        constants=custom_tc,
+        enthalpy_reference_temp=t_ref_0,
+        phis=orog,
+        du=du,
+        dv=dv,
+    )
+    assert ref_fin is not None
+
+    # Default formulation must be "coupled"
+    default_acc = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps)
+    assert default_acc.formulation == "coupled"
+
+    acc_hyb = fp.StreamingBudgetAccumulator.hybrid(
+        ak,
+        bk,
+        ps,
+        phis=orog,
+        constants=custom_tc,
+        enthalpy_reference_temp=t_ref_0,
+        formulation=formulation,
+    )
+    assert acc_hyb.formulation == formulation
+
+    acc_pres = fp.StreamingBudgetAccumulator.pressure(
+        8,
+        nlev,
+        reversed=False,
+        phis=orog,
+        constants=custom_tc,
+        enthalpy_reference_temp=t_ref_0,
+        formulation=formulation,
+    )
+    assert acc_pres.formulation == formulation
+
+    # Also test strided 3D (n_outer=2, chunk_levels, n_inner=4) path
+    acc_strided = fp.StreamingBudgetAccumulator.hybrid(
+        ak,
+        bk,
+        ps,
+        phis=orog,
+        constants=custom_tc,
+        enthalpy_reference_temp=t_ref_0,
+        formulation=formulation,
+        vertical_axis=1,
+    )
+    u3 = np.ascontiguousarray(np.swapaxes(u.reshape(2, 4, nlev), 1, 2))
+    v3 = np.ascontiguousarray(np.swapaxes(v.reshape(2, 4, nlev), 1, 2))
+    q3 = np.ascontiguousarray(np.swapaxes(q.reshape(2, 4, nlev), 1, 2))
+    t3 = np.ascontiguousarray(np.swapaxes(t.reshape(2, 4, nlev), 1, 2))
+
+    for ks, ke in _bottom_up_ranges(nlev, 5):
+        acc_hyb.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
+        acc_pres.update(
+            ks,
+            ke,
+            u[:, ks:ke],
+            v[:, ks:ke],
+            q[:, ks:ke],
+            t[:, ks:ke],
+            p_half=p_half[:, ks : ke + 1],
+        )
+        acc_strided.update(ks, ke, u3[:, ks:ke, :], v3[:, ks:ke, :], q3[:, ks:ke, :], t3[:, ks:ke, :])
+
+    got_hyb_m = acc_hyb.finalize()
+    got_hyb_b = acc_hyb.finalize_budget(du, dv)
+    got_pres_m = acc_pres.finalize()
+    got_pres_b = acc_pres.finalize_budget(du, dv)
+    got_strided_b = acc_strided.finalize_budget(du, dv)
+
+    for k, expected in ref_mom.items():
+        np.testing.assert_allclose(got_hyb_m[k], expected, rtol=1e-12, atol=1e-6, err_msg=f"hybrid {k}")
+        np.testing.assert_allclose(got_pres_m[k], expected, rtol=1e-12, atol=1e-6, err_msg=f"pressure {k}")
+    for k, expected in ref_fin.items():
+        np.testing.assert_allclose(got_hyb_b[k], expected, rtol=1e-12, atol=1e-5, err_msg=f"hybrid budget {k}")
+        np.testing.assert_allclose(got_pres_b[k], expected, rtol=1e-12, atol=1e-5, err_msg=f"pressure budget {k}")
+        np.testing.assert_allclose(got_strided_b[k], expected, rtol=1e-12, atol=1e-5, err_msg=f"strided budget {k}")
+
+
+def test_budget_formulation_physical_differences_and_contracts() -> None:
+    d = _synthetic_atmosphere(ncol=6, nlev=12)
+    ak, bk, ps, orog, p_half = d["ak"], d["bk"], d["ps"], d["orog"], d["p_half"]
+    u, v, q, t = d["u"], d["v"], d["q"], d["t"]
+    nlev = ak.size - 1
+    du = np.full(6, 0.2, dtype=np.float64)
+    dv = np.full(6, -0.15, dtype=np.float64)
+    t_ref_0 = 273.15
+    tc = fp.ThermodynamicConstants()
+    dp = p_half[:, 1:] - p_half[:, :-1]
+
+    res_m: dict[str, dict[str, np.ndarray]] = {}
+    res_b: dict[str, dict[str, np.ndarray]] = {}
+    for form in ("coupled", "atmospheric", "classic"):
+        acc = fp.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=t_ref_0, formulation=form
+        )
+        acc.update(0, nlev, u, v, q, t)
+        res_m[form] = acc.finalize()
+        res_b[form] = acc.finalize_budget(du, dv)
+
+    # Exact delta between "coupled" and "atmospheric" equals integral of q * c_liquid * (T - T_0)
+    expected_dm_h = np.sum(q * tc.c_liquid * (t - t_ref_0) * dp, axis=1) / tc.g
+    expected_df_hu = np.sum(q * tc.c_liquid * (t - t_ref_0) * (u + du[:, None]) * dp, axis=1) / tc.g
+    expected_df_hv = np.sum(q * tc.c_liquid * (t - t_ref_0) * (v + dv[:, None]) * dp, axis=1) / tc.g
+
+    np.testing.assert_allclose(
+        res_m["coupled"]["m_h"] - res_m["atmospheric"]["m_h"],
+        expected_dm_h,
+        rtol=1e-11,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        res_b["coupled"]["f_h_u"] - res_b["atmospheric"]["f_h_u"],
+        expected_df_hu,
+        rtol=1e-11,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        res_b["coupled"]["f_h_v"] - res_b["atmospheric"]["f_h_v"],
+        expected_df_hv,
+        rtol=1e-11,
+        atol=1e-5,
+    )
+
+    # f_lq and m_lq are identical between "coupled" and "atmospheric"
+    np.testing.assert_array_equal(res_m["coupled"]["m_lq"], res_m["atmospheric"]["m_lq"])
+    np.testing.assert_array_equal(res_b["coupled"]["f_lq_u"], res_b["atmospheric"]["f_lq_u"])
+    np.testing.assert_array_equal(res_b["coupled"]["f_lq_v"], res_b["atmospheric"]["f_lq_v"])
+
+    # "classic" uses constant lv at t_ref
+    expected_classic_mlq = np.sum(tc.lv * q * dp, axis=1) / tc.g
+    expected_classic_flqu = np.sum(tc.lv * q * (u + du[:, None]) * dp, axis=1) / tc.g
+    np.testing.assert_allclose(res_m["classic"]["m_lq"], expected_classic_mlq, rtol=1e-12, atol=1e-10)
+    np.testing.assert_allclose(res_b["classic"]["f_lq_u"], expected_classic_flqu, rtol=1e-12, atol=1e-10)
+    assert not np.allclose(res_m["classic"]["m_lq"], res_m["coupled"]["m_lq"])
+
+    # Case-insensitive parsing, reset() preservation, invalid ValueError, and merge() guard
+    acc_ci = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, formulation="Atmospheric")
+    assert acc_ci.formulation == "atmospheric"
+    acc_ci.update(0, nlev, u, v, q, t)
+    acc_ci.reset()
+    assert acc_ci.levels_accumulated == 0
+    assert acc_ci.formulation == "atmospheric"
+
+    acc_pres_ci = fp.StreamingBudgetAccumulator.pressure(6, nlev, formulation="  CLASSIC ")
+    assert acc_pres_ci.formulation == "classic"
+    acc_pres_ci.reset()
+    assert acc_pres_ci.formulation == "classic"
+
+    with pytest.raises(ValueError, match="formulation"):
+        fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, formulation="invalid_mode")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="formulation"):
+        fp.StreamingBudgetAccumulator.pressure(6, nlev, formulation="invalid_mode")  # type: ignore[arg-type]
+
+    # Mismatched formulations cannot merge; matching formulations merge cleanly
+    phi_explicit = np.full_like(t, 5_000.0)
+    m_c1 = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, formulation="coupled")
+    m_c2 = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, formulation="coupled")
+    m_a = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, formulation="atmospheric")
+    m_c1.update(0, 6, u[:, :6], v[:, :6], q[:, :6], t[:, :6], phi=phi_explicit[:, :6])
+    m_c2.update(6, nlev, u[:, 6:], v[:, 6:], q[:, 6:], t[:, 6:], phi=phi_explicit[:, 6:])
+    m_a.update(6, nlev, u[:, 6:], v[:, 6:], q[:, 6:], t[:, 6:], phi=phi_explicit[:, 6:])
+
+    with pytest.raises(ValueError, match="mismatched"):
+        m_c1.merge(m_a)
+    m_c1.merge(m_c2)
+    assert m_c1.is_complete
+
+
+def test_xarray_accessor_streaming_budget_formulation() -> None:
+    xr = pytest.importorskip("xarray")
+    fp.register_xarray_accessor()
+    d = _synthetic_atmosphere(ncol=16, nlev=16)
+    ak, bk, ps, p_half = d["ak"], d["bk"], d["ps"], d["p_half"]
+    ds = xr.Dataset(
+        {
+            "u": (("col", "hybrid"), d["u"].astype(np.float64)),
+            "v": (("col", "hybrid"), d["v"].astype(np.float64)),
+            "q": (("col", "hybrid"), d["q"].astype(np.float64)),
+            "t": (("col", "hybrid"), d["t"].astype(np.float64)),
+        },
+        coords={"col": np.arange(16), "hybrid": np.arange(16)},
+    )
+    du = xr.DataArray(np.full(16, 0.3), dims=("col",), coords={"col": np.arange(16)})
+    dv = xr.DataArray(np.full(16, -0.2), dims=("col",), coords={"col": np.arange(16)})
+    t_ref_0 = 273.15
+
+    got_ds = ds.fp.streaming_budget(
+        ak=ak,
+        bk=bk,
+        surface_pressure=ps,
+        chunk_levels=4,
+        du=du,
+        dv=dv,
+        formulation="atmospheric",
+        enthalpy_reference_temp=t_ref_0,
+    )
+    _, ref_fin = _analytical_budget_reference(
+        d["u"],
+        d["v"],
+        d["q"],
+        d["t"],
+        p_half,
+        formulation="atmospheric",
+        enthalpy_reference_temp=t_ref_0,
+        du=du.values,
+        dv=dv.values,
+    )
+    assert ref_fin is not None
+    for k, expected in ref_fin.items():
+        np.testing.assert_allclose(got_ds[k].values, expected, rtol=1e-12, atol=1e-6, err_msg=k)
+
+    # Also verify pressure-coordinate accessor path with formulation="classic"
+    ph_da = xr.DataArray(
+        p_half,
+        dims=("col", "half_level"),
+        coords={"col": np.arange(16), "half_level": np.arange(17)},
+    )
+    got_pres_ds = ds.fp.streaming_budget(
+        half_pressures=ph_da,
+        chunk_levels=4,
+        formulation="classic",
+        enthalpy_reference_temp=t_ref_0,
+    )
+    ref_mom_classic, _ = _analytical_budget_reference(
+        d["u"],
+        d["v"],
+        d["q"],
+        d["t"],
+        p_half,
+        formulation="classic",
+        enthalpy_reference_temp=t_ref_0,
+    )
+    for k, expected in ref_mom_classic.items():
+        np.testing.assert_allclose(got_pres_ds[k].values, expected, rtol=1e-12, atol=1e-6, err_msg=k)
+
+    with pytest.raises(ValueError, match="formulation"):
+        ds.fp.streaming_budget(ak=ak, bk=bk, surface_pressure=ps, formulation="bad_mode")

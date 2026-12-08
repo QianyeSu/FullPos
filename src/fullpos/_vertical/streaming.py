@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 import numpy as np
 
@@ -627,9 +627,70 @@ def _wrap_budget_output(
     }
 
 
+BudgetFormulationLike = Literal["coupled", "atmospheric", "classic"]
+
+
 class StreamingBudgetAccumulator(_AccumulatorMixin):
     """Single-pass cache-tiled streaming accumulator for the 17 column moisture/energy
-    moments with closed-form ``(du, dv)`` reconstruction via ``finalize_budget``."""
+    moments with closed-form ``(du, dv)`` reconstruction via ``finalize_budget``.
+
+    Accumulates the 17 column-integrated ``float64`` moments required to reconstruct
+    mass-consistent atmospheric moisture and total energy budgets without allocating 3D
+    temporary buffers or promoting ``float32`` chunks upfront:
+
+    * Mass and thermodynamic moments: ``m_dry``, ``m_q``, ``m_lq``, ``m_h``
+    * Unadjusted flux moments: ``f_dry_{u,v}``, ``f_q_{u,v}``, ``f_lq_{u,v}``, ``f_h_{u,v}``
+    * Kinetic moments: ``m_uu``, ``m_uv``, ``m_vv``, ``f_ku``, ``f_kv``
+
+    Parameters
+    ----------
+    rs_obj : Any
+        Underlying native Rust ``StreamingBudgetAccumulator`` instance. Usually
+        constructed via :meth:`hybrid` or :meth:`pressure`.
+    spatial_shape : tuple[int, ...] | None, optional
+        Original spatial shape extracted from surface inputs for reshaping outputs.
+    spatial_dims : tuple[str, ...] | None, optional
+        Dimension names corresponding to ``spatial_shape`` for xarray outputs.
+    spatial_coords : dict[str, Any] | None, optional
+        Coordinate mapping associated with ``spatial_dims``.
+    vertical_axis : int | None, optional
+        Axis index of the vertical dimension in input chunks. When ``None``,
+        inferred from chunk shape against ``(ncol, chunk_levels)``.
+
+    Notes
+    -----
+    Three thermodynamic formulations are selectable via ``formulation=``:
+
+    * ``"coupled"`` (default, OpenIFS / Mayer et al. 2017 Eq. 20):
+
+      .. math::
+          h = \\left[(1 - q) c_{pd} + q c_w\\right](T - T_0) + \\Phi, \\qquad
+          L_v(T) = L_{v0} + (c_{pv} - c_w)(T - T_{\\mathrm{ref}})
+
+      Intended for coupled atmosphere-ocean budgets paired with surface water
+      enthalpy fluxes :math:`F_p, F_e`. Reproduces v0.4.0 bit-for-bit.
+    * ``"atmospheric"`` (Mayer et al. 2017 Eq. 24; Mayer et al. 2021 Eq. 3):
+
+      .. math::
+          h = (1 - q) c_{pd}(T - T_0) + \\Phi, \\qquad
+          L_v(T) = L_{v0} + (c_{pv} - c_w)(T - T_{\\mathrm{ref}})
+
+      Self-consistent, reference-temperature-independent formulation for
+      pure-atmosphere horizontal energy flux divergence when :math:`F_p, F_e`
+      are not subtracted.
+    * ``"classic"`` (Peixoto & Oort 1992; Trenberth 1997):
+
+      .. math::
+          h = c_{pd}(T - T_0) + \\Phi, \\qquad
+          L_v = L_{v0}
+
+      Uses dry-air specific heat and constant latent heat ``lv`` at ``t_ref``.
+
+    In all formulations, ``T_0`` is ``enthalpy_reference_temp`` (default ``0.0`` K)
+    and ``c_pd`` (``cp_dry``), ``c_pv`` (``cp_vapor``), ``c_w`` (``c_liquid``),
+    ``L_v0`` (``lv``), and ``T_ref`` (``t_ref``) come from ``constants``
+    (:class:`~fullpos.ThermodynamicConstants`).
+    """
 
     def __init__(
         self,
@@ -657,8 +718,66 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         constants: ThermodynamicConstantsLike | None = None,
         skipna: bool = False,
         enthalpy_reference_temp: float = 0.0,
+        formulation: BudgetFormulationLike = "coupled",
         vertical_axis: int | None = None,
     ) -> StreamingBudgetAccumulator:
+        """Create a hybrid sigma-pressure :class:`StreamingBudgetAccumulator`.
+
+        Constructs an accumulator with on-the-fly hydrostatic geopotential
+        reconstruction (``GPHPRE`` + ``GPGEO``) from ``(ak, bk, ps, phis)``, or
+        accepts explicit per-chunk geopotential ``phi`` in :meth:`update`.
+
+        Parameters
+        ----------
+        ak : array_like
+            Hybrid A interface coefficients of length ``nlev + 1`` [Pa].
+        bk : array_like
+            Hybrid B interface coefficients of length ``nlev + 1`` [1].
+        ps : array_like or xarray.DataArray
+            Surface pressure [Pa] with spatial shape ``(...)`` (flattened to ``ncol``).
+        phis : array_like or xarray.DataArray or None, optional
+            Surface geopotential [m2 s-2]. Defaults to ``None`` (zero surface
+            geopotential).
+        constants : ThermodynamicConstants or Mapping[str, float] or None, optional
+            Thermodynamic and gravitational constants overriding OpenIFS CY49R1
+            ``YOMCST`` defaults (``cp_dry``, ``cp_vapor``, ``c_liquid``, ``lv``,
+            ``t_ref``, ``g``, ``rd``, ``rv``, ``retv``). Defaults to ``None``.
+        skipna : bool, default False
+            If ``True``, skip non-finite layer samples instead of propagating ``NaN``
+            across the column.
+        enthalpy_reference_temp : float, default 0.0
+            Reference temperature ``T_0`` [K] subtracted in sensible enthalpy
+            ``(T - T_0)``.
+        formulation : {"coupled", "atmospheric", "classic"}, default "coupled"
+            Thermodynamic enthalpy and latent-heat formulation (case-insensitive):
+
+            * ``"coupled"`` (OpenIFS / Mayer et al. 2017 Eq. 20):
+              ``h = ((1 - q) * cp_dry + q * c_liquid) * (T - T_0) + Phi``,
+              ``L_v(T) = L_v0 + (cp_vapor - c_liquid) * (T - T_ref)``. Use for
+              coupled atmosphere-ocean budgets paired with surface water enthalpy
+              fluxes ``F_p, F_e``. Reproduces v0.4.0 bit-for-bit.
+            * ``"atmospheric"`` (Mayer et al. 2017 Eq. 24; Mayer et al. 2021 Eq. 3):
+              ``h = (1 - q) * cp_dry * (T - T_0) + Phi``,
+              ``L_v(T) = L_v0 + (cp_vapor - c_liquid) * (T - T_ref)``. Self-consistent,
+              reference-temperature-independent formulation for pure-atmosphere
+              horizontal energy flux divergence when ``F_p, F_e`` are not subtracted.
+            * ``"classic"`` (Peixoto & Oort 1992; Trenberth 1997):
+              ``h = cp_dry * (T - T_0) + Phi``, ``L_v = lv`` (constant at ``t_ref``).
+        vertical_axis : int or None, optional
+            Vertical axis index in subsequent :meth:`update` chunk arrays.
+            Defaults to ``None`` (auto-detected).
+
+        Returns
+        -------
+        StreamingBudgetAccumulator
+            Initialized hybrid-coordinate streaming budget accumulator.
+
+        Raises
+        ------
+        ValueError
+            If ``formulation`` is unrecognized, ``enthalpy_reference_temp`` is
+            non-finite, or coordinate dimensions/constants are invalid.
+        """
         ps_flat, dims, coords, shape = _flatten_surface(ps)
         phis_flat, _, _, _ = _flatten_surface(phis)
         rs_obj = _native_sym("StreamingBudgetAccumulator").hybrid(
@@ -669,6 +788,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             _coerce_const_dict(constants),
             bool(skipna),
             float(enthalpy_reference_temp),
+            formulation=str(formulation),
         )
         return cls(
             rs_obj,
@@ -689,11 +809,76 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         constants: ThermodynamicConstantsLike | None = None,
         skipna: bool = False,
         enthalpy_reference_temp: float = 0.0,
+        formulation: BudgetFormulationLike = "coupled",
         spatial_shape: tuple[int, ...] | None = None,
         spatial_dims: tuple[str, ...] | None = None,
         spatial_coords: dict[str, Any] | None = None,
         vertical_axis: int | None = None,
     ) -> StreamingBudgetAccumulator:
+        """Create a pressure-coordinate :class:`StreamingBudgetAccumulator`.
+
+        Constructs an accumulator that accepts explicit half-level pressure chunks
+        ``p_half`` (shape ``(chunk_levels + 1,)`` or ``(..., chunk_levels + 1)``)
+        and optional explicit geopotential ``phi`` in :meth:`update`.
+
+        Parameters
+        ----------
+        ncol : int
+            Total number of horizontal columns.
+        nlev : int
+            Total number of vertical layers.
+        reversed : bool, default False
+            Set ``True`` if vertical levels are ordered bottom-to-top (decreasing
+            pressure with increasing level index). Defaults to ``False`` (top-to-bottom).
+        phis : array_like or xarray.DataArray or None, optional
+            Surface geopotential [m2 s-2]. Defaults to ``None`` (zero surface
+            geopotential).
+        constants : ThermodynamicConstants or Mapping[str, float] or None, optional
+            Thermodynamic and gravitational constants overriding OpenIFS CY49R1
+            ``YOMCST`` defaults (``cp_dry``, ``cp_vapor``, ``c_liquid``, ``lv``,
+            ``t_ref``, ``g``, ``rd``, ``rv``, ``retv``). Defaults to ``None``.
+        skipna : bool, default False
+            If ``True``, skip non-finite layer samples instead of propagating ``NaN``
+            across the column.
+        enthalpy_reference_temp : float, default 0.0
+            Reference temperature ``T_0`` [K] subtracted in sensible enthalpy
+            ``(T - T_0)``.
+        formulation : {"coupled", "atmospheric", "classic"}, default "coupled"
+            Thermodynamic enthalpy and latent-heat formulation (case-insensitive):
+
+            * ``"coupled"`` (OpenIFS / Mayer et al. 2017 Eq. 20):
+              ``h = ((1 - q) * cp_dry + q * c_liquid) * (T - T_0) + Phi``,
+              ``L_v(T) = L_v0 + (cp_vapor - c_liquid) * (T - T_ref)``. Use for
+              coupled atmosphere-ocean budgets paired with surface water enthalpy
+              fluxes ``F_p, F_e``. Reproduces v0.4.0 bit-for-bit.
+            * ``"atmospheric"`` (Mayer et al. 2017 Eq. 24; Mayer et al. 2021 Eq. 3):
+              ``h = (1 - q) * cp_dry * (T - T_0) + Phi``,
+              ``L_v(T) = L_v0 + (cp_vapor - c_liquid) * (T - T_ref)``. Self-consistent,
+              reference-temperature-independent formulation for pure-atmosphere
+              horizontal energy flux divergence when ``F_p, F_e`` are not subtracted.
+            * ``"classic"`` (Peixoto & Oort 1992; Trenberth 1997):
+              ``h = cp_dry * (T - T_0) + Phi``, ``L_v = lv`` (constant at ``t_ref``).
+        spatial_shape : tuple[int, ...] | None, optional
+            Explicit spatial output shape overriding any shape inferred from ``phis``.
+        spatial_dims : tuple[str, ...] | None, optional
+            Spatial dimension names used when ``as_xarray=True`` in ``finalize``.
+        spatial_coords : dict[str, Any] | None, optional
+            Spatial coordinates attached when ``as_xarray=True`` in ``finalize``.
+        vertical_axis : int | None, optional
+            Vertical axis index in subsequent :meth:`update` chunk arrays.
+            Defaults to ``None`` (auto-detected).
+
+        Returns
+        -------
+        StreamingBudgetAccumulator
+            Initialized pressure-coordinate streaming budget accumulator.
+
+        Raises
+        ------
+        ValueError
+            If ``formulation`` is unrecognized, ``enthalpy_reference_temp`` is
+            non-finite, or coordinate dimensions/constants are invalid.
+        """
         phis_flat, dims, coords, shape = _flatten_surface(phis)
         rs_obj = _native_sym("StreamingBudgetAccumulator").pressure(
             int(ncol),
@@ -703,6 +888,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             _coerce_const_dict(constants),
             bool(skipna),
             float(enthalpy_reference_temp),
+            formulation=str(formulation),
         )
         return cls(
             rs_obj,
@@ -711,6 +897,11 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             spatial_coords=spatial_coords or coords,
             vertical_axis=vertical_axis,
         )
+
+    @property
+    def formulation(self) -> str:
+        """Canonical thermodynamic formulation (``"coupled"``, ``"atmospheric"``, or ``"classic"``)."""
+        return str(self._rs.formulation)
 
     @property
     def levels_accumulated(self) -> int:
@@ -1563,6 +1754,7 @@ def plan_vertical_chunk_levels(
 
 __all__ = [
     "AdaptiveVerticalChunker",
+    "BudgetFormulationLike",
     "ChunkSeamState",
     "HydrostaticStreamState",
     "StreamingBudgetAccumulator",

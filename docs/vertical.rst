@@ -499,6 +499,30 @@ and ``StreamingBudgetAccumulator``):
        acc.update(k_start, k_stop, u_slab, v_slab, q_slab, t_slab)
    budget = acc.finalize_budget(du, dv, as_xarray=True)
 
+:class:`~fullpos.StreamingBudgetAccumulator` (and ``ds.fp.streaming_budget(...)``)
+supports ``formulation="coupled" | "atmospheric" | "classic"`` together with
+``enthalpy_reference_temp`` (``T_0``, default ``0.0`` K):
+
+* **``"coupled"``** (default, OpenIFS / Mayer et al. 2017 Eq. 20):
+  ``h = ((1 - q) * cp_dry + q * c_liquid) * (T - T_0) + Phi`` and
+  ``L_v(T) = L_v0 + (cp_vapor - c_liquid) * (T - T_ref)`` for coupled
+  atmosphere-ocean budgets paired with surface water enthalpy fluxes ``F_p, F_e``.
+* **``"atmospheric"``** (Mayer et al. 2017 Eq. 24; Mayer et al. 2021 Eq. 3):
+  ``h = (1 - q) * cp_dry * (T - T_0) + Phi`` and
+  ``L_v(T) = L_v0 + (cp_vapor - c_liquid) * (T - T_ref)`` for self-consistent,
+  reference-temperature-independent pure-atmosphere horizontal energy flux
+  divergence when ``F_p, F_e`` are not subtracted.
+* **``"classic"``** (Peixoto & Oort 1992; Trenberth 1997):
+  ``h = cp_dry * (T - T_0) + Phi`` and constant ``L_v = lv`` at ``T_ref``.
+
+.. code-block:: python
+
+   acc_atm = StreamingBudgetAccumulator.hybrid(
+       ak137, bk137, surface_ds["sp"],
+       formulation="atmospheric",
+       enthalpy_reference_temp=273.15,
+   )
+
 Runtime ``ThermodynamicConstants``
 ----------------------------------
 
