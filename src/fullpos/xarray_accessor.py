@@ -87,7 +87,7 @@ def _run_kinetic_energy_spectrum(
     else:
         resolve_source_grid = _get_fn(".metadata", "resolve_source_grid")
         parse_grid = _get_fn(".grids", "parse_grid")
-        extract_dims = _get_fn(".interpolation.regridder", "_extract_da_horiz_dims")
+        extract_dims = _get_fn(".interpolation._grid_utils", "_extract_da_horiz_dims")
 
         resolved_grid = resolve_source_grid(u_da, grid) if grid is None else parse_grid(grid)
         hdims, leading_dims = extract_dims(u_da, resolved_grid)
@@ -211,8 +211,8 @@ def _select_dataset_nabla_targets(
         raise KeyError(f"variables not found in Dataset: {missing}")
 
     resolve_grid_fn = _get_fn(".operators", "_resolve_grid")
-    extract_dims_fn = _get_fn(".operators", "_extract_da_horiz_dims")
-    horiz_shape_fn = _get_fn(".operators", "_grid_horiz_shape")
+    extract_dims_fn = _get_fn(".interpolation._grid_utils", "_extract_da_horiz_dims")
+    horiz_shape_fn = _get_fn(".interpolation._grid_utils", "_grid_horiz_shape")
     ref_gm_fn = _get_fn("._grid_utils", "_referenced_grid_mapping_names")
     is_gm_fn = _get_fn("._grid_utils", "is_grid_mapping_coord")
 
@@ -252,35 +252,39 @@ def _select_dataset_nabla_targets(
     return targets, use_skip
 
 
-def _resolve_stream_level_dim(
-    dims: list[Any],
-    sizes: Any,
+def _resolve_stream_common_args(
+    obj: Any,
     *,
-    level_dim: str | None = None,
-    axis: int | None = None,
-    ak: Any = None,
-    pressure: Any = None,
-) -> str:
-    """Resolve the vertical dimension name for chunked streaming accessors."""
-    if level_dim is None:
-        if axis is not None:
-            level_dim = str(dims[axis])
-        else:
-            target_nlev = (len(ak) - 1) if ak is not None else (len(pressure) if pressure is not None else None)
-            for cand in ("hybrid", "level", "lev", "plev", "pressure", "z"):
-                if cand in sizes and (target_nlev is None or int(sizes[cand]) == target_nlev):
-                    level_dim = cand
-                    break
-            if level_dim is None and target_nlev is not None:
-                for d_name in dims:
-                    if int(sizes[d_name]) == target_nlev:
-                        level_dim = str(d_name)
-                        break
-            if level_dim is None:
-                level_dim = str(dims[-1])
-    if level_dim not in sizes:
-        raise ValueError(f"level_dim {level_dim!r} not found in dims {tuple(dims)}")
-    return level_dim
+    constants: Any,
+    thermodynamic_constants: Any,
+    hybrid_coefficients: Any,
+    ak: Any,
+    bk: Any,
+    vertical_dim: str | None,
+    level_dim: str | None,
+    axis: int | None,
+    chunks: Any,
+    chunk_levels: int | None,
+    detect_fn: Any,
+) -> tuple[Any, Any, str, Any]:
+    if constants is not None and thermodynamic_constants is not None and constants is not thermodynamic_constants:
+        raise ValueError("specify at most one of constants or thermodynamic_constants")
+    eff_constants = constants if constants is not None else thermodynamic_constants
+    eff_hybrid = (ak, bk) if (hybrid_coefficients is None and ak is not None and bk is not None) else hybrid_coefficients
+    eff_vdim = vertical_dim if vertical_dim is not None else level_dim
+    if eff_vdim is None and axis is not None:
+        ax = int(axis) % obj.ndim if obj.ndim > 0 else 0
+        eff_vdim = str(obj.dims[ax])
+    if eff_vdim is None:
+        eff_vdim = detect_fn(obj, None)
+    eff_chunks: Any = chunks
+    if chunk_levels is not None:
+        step = max(1, int(chunk_levels))
+        if eff_chunks is None:
+            eff_chunks = {eff_vdim: step}
+        elif isinstance(eff_chunks, Mapping):
+            eff_chunks = {**dict(eff_chunks), eff_vdim: step}
+    return eff_constants, eff_hybrid, eff_vdim, eff_chunks
 
 
 class FullposDataArrayAccessor:
@@ -1429,28 +1433,22 @@ class FullposDataArrayAccessor:
         """Compute vertical column mass integral using bounded-memory adaptive level-chunk streaming."""
         from contextlib import nullcontext
 
-        if constants is not None and thermodynamic_constants is not None and constants is not thermodynamic_constants:
-            raise ValueError("specify at most one of constants or thermodynamic_constants")
-        eff_constants = constants if constants is not None else thermodynamic_constants
-
-        if hybrid_coefficients is None and ak is not None and bk is not None:
-            hybrid_coefficients = (ak, bk)
-
         da = self._obj
-        eff_vdim = vertical_dim if vertical_dim is not None else level_dim
-        if eff_vdim is None and axis is not None:
-            ax = int(axis) % da.ndim if da.ndim > 0 else 0
-            eff_vdim = str(da.dims[ax])
-        if eff_vdim is None:
-            eff_vdim = _get_fn("._vertical.column_integral", "_detect_vertical_dim")(da, None)
-
-        eff_chunks: Any = chunks
-        if chunk_levels is not None:
-            step = max(1, int(chunk_levels))
-            if eff_chunks is None:
-                eff_chunks = {eff_vdim: step}
-            elif isinstance(eff_chunks, Mapping):
-                eff_chunks = {**dict(eff_chunks), eff_vdim: step}
+        detect_vdim = _get_fn("._vertical.column_integral", "_detect_vertical_dim")
+        eff_constants, hybrid_coefficients, eff_vdim, eff_chunks = _resolve_stream_common_args(
+            da,
+            constants=constants,
+            thermodynamic_constants=thermodynamic_constants,
+            hybrid_coefficients=hybrid_coefficients,
+            ak=ak,
+            bk=bk,
+            vertical_dim=vertical_dim,
+            level_dim=level_dim,
+            axis=axis,
+            chunks=chunks,
+            chunk_levels=chunk_levels,
+            detect_fn=detect_vdim,
+        )
 
         budget_ctx = (
             _get_fn("._resource_budget", "resource_budget")(
@@ -2965,10 +2963,6 @@ class FullposDatasetAccessor:
         import numpy as np
 
         xr = import_xarray()
-        if constants is not None and thermodynamic_constants is not None and constants is not thermodynamic_constants:
-            raise ValueError("specify at most one of constants or thermodynamic_constants")
-        eff_constants = constants if constants is not None else thermodynamic_constants
-
         coerce_constants = _get_fn("._vertical.constants", "coerce_constants")
         format_history_with_constants = _get_fn("._vertical.constants", "format_history_with_constants")
         append_history = _get_fn(".metadata", "append_history")
@@ -2979,16 +2973,23 @@ class FullposDatasetAccessor:
         BudCls = _get_fn("._vertical.streaming", "StreamingBudgetAccumulator")
         finalize_budget_fn = _get_fn("._vertical.streaming", "finalize_budget")
 
-        tc = coerce_constants(eff_constants)
-        if hybrid_coefficients is None and ak is not None and bk is not None:
-            hybrid_coefficients = (ak, bk)
-
         ds = self._obj
         u_da = ds[u_var]
-        eff_vdim = vertical_dim if vertical_dim is not None else level_dim
-        if eff_vdim is None and axis is not None:
-            eff_vdim = str(u_da.dims[int(axis) % u_da.ndim])
-        lev_dim = col_mod._detect_vertical_dim(u_da, eff_vdim)
+        eff_constants, hybrid_coefficients, lev_dim, eff_chunks = _resolve_stream_common_args(
+            u_da,
+            constants=constants,
+            thermodynamic_constants=thermodynamic_constants,
+            hybrid_coefficients=hybrid_coefficients,
+            ak=ak,
+            bk=bk,
+            vertical_dim=vertical_dim,
+            level_dim=level_dim,
+            axis=axis,
+            chunks=chunks,
+            chunk_levels=chunk_levels,
+            detect_fn=col_mod._detect_vertical_dim,
+        )
+        tc = coerce_constants(eff_constants)
 
         v_da = col_mod._align_xr_matching_da(ds[v_var], u_da, lev_dim, v_var, xr)
         q_da = col_mod._align_xr_matching_da(ds[q_var], u_da, lev_dim, q_var, xr)
@@ -3011,14 +3012,6 @@ class FullposDatasetAccessor:
         )
         du_da = col_mod._normalize_xr_surface_field(du, u_da, lev_dim, "du", xr)
         dv_da = col_mod._normalize_xr_surface_field(dv, u_da, lev_dim, "dv", xr)
-
-        eff_chunks: Any = chunks
-        if chunk_levels is not None:
-            step_val = max(1, int(chunk_levels))
-            if eff_chunks is None:
-                eff_chunks = {lev_dim: step_val}
-            elif isinstance(eff_chunks, Mapping):
-                eff_chunks = {**dict(eff_chunks), lev_dim: step_val}
 
         _, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
             col_mod._resolve_vertical_streaming_plan(

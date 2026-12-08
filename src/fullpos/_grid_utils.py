@@ -224,14 +224,15 @@ def _grid_name(grid) -> str:
     )
 
 
-def _resolve_horizontal_axes(
-    arr: np.ndarray,
-    expected_shape: tuple[int, ...],
-    axis: int | tuple[int, ...],
+def _normalize_horizontal_axes(
+    ndim: int,
+    horizontal_ndim: int,
+    axis: int | tuple[int, ...] | None,
 ) -> tuple[int, ...]:
-    horizontal_ndim = len(expected_shape)
     axes: tuple[int, ...]
-    if horizontal_ndim == 1:
+    if axis is None:
+        axes = tuple(range(ndim - horizontal_ndim, ndim))
+    elif horizontal_ndim == 1:
         if isinstance(axis, tuple):
             if len(axis) != 1:
                 raise ValueError("1D horizontal input requires a single axis")
@@ -241,18 +242,27 @@ def _resolve_horizontal_axes(
     elif isinstance(axis, tuple):
         axes = tuple(int(v) for v in axis)
     elif int(axis) == -1:
-        axes = tuple(range(arr.ndim - horizontal_ndim, arr.ndim))
+        axes = tuple(range(ndim - horizontal_ndim, ndim))
     else:
         raise ValueError(
             "2D horizontal input uses two horizontal dimensions; "
             "pass axis=(row_axis, col_axis)"
         )
 
-    axes = tuple(a + arr.ndim if a < 0 else a for a in axes)
+    axes = tuple(a + ndim if a < 0 else a for a in axes)
     if len(axes) != horizontal_ndim or len(set(axes)) != horizontal_ndim:
         raise ValueError(f"axis must identify {horizontal_ndim} horizontal dimension(s)")
-    if any(a < 0 or a >= arr.ndim for a in axes):
+    if any(a < 0 or a >= ndim for a in axes):
         raise ValueError("axis is out of bounds")
+    return axes
+
+
+def _resolve_horizontal_axes(
+    arr,
+    expected_shape: tuple[int, ...],
+    axis: int | tuple[int, ...] | None,
+) -> tuple[int, ...]:
+    axes = _normalize_horizontal_axes(arr.ndim, len(expected_shape), axis)
     actual_shape = tuple(arr.shape[a] for a in axes)
     if actual_shape != expected_shape:
         raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
@@ -262,7 +272,7 @@ def _resolve_horizontal_axes(
 def _move_horizontal_to_end(
     arr: np.ndarray,
     expected_shape: tuple[int, ...],
-    axis: int | tuple[int, ...],
+    axis: int | tuple[int, ...] | None = -1,
 ) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
     axes = _resolve_horizontal_axes(arr, expected_shape, axis)
     horizontal_ndim = len(expected_shape)
@@ -279,7 +289,7 @@ def _move_horizontal_to_end(
 def _move_horizontal_to_end_inv_perm(
     arr: np.ndarray,
     expected_shape: tuple[int, ...],
-    axis: int | tuple[int, ...],
+    axis: int | tuple[int, ...] | None = -1,
 ) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
     axes = _resolve_horizontal_axes(arr, expected_shape, axis)
     leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
@@ -293,20 +303,17 @@ def _move_horizontal_to_end_inv_perm(
     return moved, leading_shape, inv_perm
 
 
-def _move_horizontal_from_end(
-    arr: np.ndarray,
-    target_horizontal_shape: tuple[int, ...],
+def _restore_horizontal_order(
+    leading_count: int,
+    target_horizontal_ndim: int,
     original_axes: tuple[int, ...],
     source_horizontal_ndim: int,
-) -> np.ndarray:
-    target_horizontal_ndim = len(target_horizontal_shape)
-    leading_count = arr.ndim - target_horizontal_ndim
+) -> list[int]:
     input_ndim = leading_count + source_horizontal_ndim
-
     source_axes = tuple(axis if axis >= 0 else axis + input_ndim for axis in original_axes)
     leading_source_axes = [axis for axis in range(input_ndim) if axis not in source_axes]
     leading_result_axes = list(range(leading_count))
-    target_result_axes = list(range(leading_count, arr.ndim))
+    target_result_axes = list(range(leading_count, leading_count + target_horizontal_ndim))
 
     result_axis_by_label = dict(zip(leading_source_axes, leading_result_axes))
     insert_at = min(source_axes)
@@ -321,8 +328,21 @@ def _move_horizontal_from_end(
     if not inserted_target:
         desired_labels.extend(("target", idx) for idx in range(target_horizontal_ndim))
 
-    output_order = [
+    return [
         target_result_axes[value] if kind == "target" else result_axis_by_label[value]
         for kind, value in desired_labels
     ]
+
+
+def _move_horizontal_from_end(
+    arr: np.ndarray,
+    target_horizontal_shape: tuple[int, ...],
+    original_axes: tuple[int, ...],
+    source_horizontal_ndim: int,
+) -> np.ndarray:
+    target_horizontal_ndim = len(target_horizontal_shape)
+    leading_count = arr.ndim - target_horizontal_ndim
+    output_order = _restore_horizontal_order(
+        leading_count, target_horizontal_ndim, original_axes, source_horizontal_ndim
+    )
     return np.transpose(arr, output_order)

@@ -9,18 +9,15 @@ from typing import TYPE_CHECKING, Any, overload
 import numpy as np
 
 from .._grid_utils import (
-    _extract_cubed_sphere_da_dims,
-    _find_packed_dim,
     _grid_name,
     _horizontal_shape,
     _leading_coords,
     _move_horizontal_from_end,
     _move_horizontal_to_end,
-    _packed_latitudes,
-    _packed_longitudes,
     _referenced_grid_mapping_names,
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
+    _restore_horizontal_order,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
@@ -43,14 +40,8 @@ from ..grids import (
     UnstructuredGrid,
     _gaussian_latitudes_ecmwf_ro,
     _native_pl_i32,
-    _packed_latitudes_ro,
-    _packed_latlon_rad_2pi_ro,
-    _packed_longitudes_ro,
     _regular_latlon_axes_ro,
-    _regular_longitudes_ro,
-    gaussian_latitudes,
     parse_grid,
-    regular_longitudes,
 )
 from ..metadata import (
     append_history,
@@ -63,8 +54,18 @@ from ..metadata import (
 )
 from ..spectral import spectral_regrid_chunks
 from ..surface import masked_regrid_data_array, masked_regrid_values
+from ._grid_utils import (
+    _copy_non_horiz_coords,
+    _copy_skipped_non_horiz_vars,
+    _extract_da_horiz_dims,
+    _grid_latlon_rad_1d as _target_latlon_rad_1d,
+    _prepare_horiz_aux_or_mask,
+    _prepare_horiz_batch_mask,
+    _target_horiz_coords,
+)
 from ._policy import normalize_nonlinear_policy, resolve_optional_nonlinear_policy
 from ._weights import LoadedFpwWeights, read_fpw, write_fpw
+from .unstructured import is_unstructured_method, resolve_unstructured_dispatch
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -72,22 +73,6 @@ if TYPE_CHECKING:
 
 DEFAULT_CHUNK_SIZE = 64
 _USE_INSTANCE_CHUNK_SIZE = object()
-
-_UNSTRUCTURED_METHODS = frozenset(
-    {
-        "knn",
-        "k_nearest",
-        "knearest",
-        "nearest_lsm",
-        "nearest_lsm_lowest_index",
-        "voronoi",
-        "voronoi_statistics",
-        "voronoi_stats",
-        "fe",
-        "finite_element",
-        "restructure",
-    }
-)
 
 _LINEAR_VORONOI_STATS = frozenset({None, "mean", "weighted_mean"})
 
@@ -490,58 +475,7 @@ class Regridder:
     @property
     def target_coords(self) -> dict[str, Any]:
         """Coordinate arrays suitable for constructing target xarray objects."""
-        tgt = self.target_grid
-        if isinstance(tgt, GaussianGrid):
-            if tgt.is_reduced:
-                return {
-                    "values": np.arange(tgt.size),
-                    "latitude": ("values", _packed_latitudes(tgt)),
-                    "longitude": ("values", _packed_longitudes(tgt)),
-                }
-            return {
-                "latitude": gaussian_latitudes(tgt.nlat),
-                "longitude": regular_longitudes(tgt.work_nlon),
-            }
-        if isinstance(tgt, RegularLatLonGrid):
-            return {
-                "latitude": tgt.lat_values(),
-                "longitude": tgt.lon_values(),
-            }
-        if isinstance(tgt, HealpixGrid):
-            return {
-                "values": np.arange(tgt.npoints),
-                "latitude": ("values", tgt.lat_values()),
-                "longitude": ("values", tgt.lon_values()),
-            }
-        if isinstance(tgt, ProjectedGrid):
-            return {
-                "y": tgt.y_values(),
-                "x": tgt.x_values(),
-                "latitude": (("y", "x"), tgt.lat_values()),
-                "longitude": (("y", "x"), tgt.lon_values()),
-            }
-        if isinstance(tgt, CurvilinearGrid):
-            return {
-                "y": np.arange(tgt.ny),
-                "x": np.arange(tgt.nx),
-                "latitude": (("y", "x"), tgt.lat_values()),
-                "longitude": (("y", "x"), tgt.lon_values()),
-            }
-        if isinstance(tgt, CubedSphereGrid):
-            return {
-                "panel": np.arange(6),
-                "y": np.arange(tgt.n),
-                "x": np.arange(tgt.n),
-                "latitude": (("panel", "y", "x"), tgt.lat_values()),
-                "longitude": (("panel", "y", "x"), tgt.lon_values()),
-            }
-        if isinstance(tgt, UnstructuredGrid):
-            return {
-                "values": np.arange(tgt.npoints),
-                "latitude": ("values", tgt.lat_values()),
-                "longitude": ("values", tgt.lon_values()),
-            }
-        raise TypeError(f"target_coords is not defined for {type(tgt).__name__}")
+        return _target_horiz_coords(self.target_grid)[1]
 
     @property
     def info(self) -> dict[str, Any]:
@@ -752,17 +686,13 @@ class Regridder:
             arr = np.ascontiguousarray(arr, dtype=work_dtype)
         n_src = self._fpw.n_src
         raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
-        mask_arg = None
-        if raw_mask is not None:
-            mask_arr = np.ascontiguousarray(np.asarray(raw_mask, dtype=bool))
-            if mask_arr.shape == expected_shape:
-                mask_arg = mask_arr.reshape((n_src,))
-            elif mask_arr.shape == (n_src,):
-                mask_arg = mask_arr
-            else:
-                raise ValueError(
-                    f"src_mask shape {mask_arr.shape} does not match source shape {expected_shape}"
-                )
+        mask_arg = _prepare_horiz_aux_or_mask(
+            raw_mask,
+            expected_shape=expected_shape,
+            npoints=n_src,
+            name="src_mask",
+            dtype=bool,
+        )
         target_shape = self.target_shape
         if leading_shape and 0 in leading_shape:
             result = np.empty(leading_shape + target_shape, dtype=work_dtype)
@@ -852,27 +782,9 @@ class Regridder:
         if moved_back is None:
             return out
 
-        leading_count = len(leading_axes)
-        input_ndim = leading_count + horizontal_ndim
-        source_axes = tuple(a if a >= 0 else a + input_ndim for a in moved_back)
-        leading_source_axes = [a for a in range(input_ndim) if a not in source_axes]
-        result_axis_by_label = dict(zip(leading_source_axes, range(leading_count)))
-        target_result_axes = list(range(leading_count, out.ndim))
-        insert_at = min(source_axes)
-        desired_labels: list[tuple[str, int]] = []
-        inserted_target = False
-        for ax_idx in range(input_ndim):
-            if ax_idx == insert_at:
-                desired_labels.extend(("target", idx) for idx in range(target_ndim))
-                inserted_target = True
-            if ax_idx not in source_axes:
-                desired_labels.append(("leading", ax_idx))
-        if not inserted_target:
-            desired_labels.extend(("target", idx) for idx in range(target_ndim))
-        output_order = [
-            target_result_axes[val] if kind == "target" else result_axis_by_label[val]
-            for kind, val in desired_labels
-        ]
+        output_order = _restore_horizontal_order(
+            len(leading_axes), target_ndim, moved_back, horizontal_ndim
+        )
         return out.transpose(output_order)
 
     def regrid_values(
@@ -1146,15 +1058,7 @@ class Regridder:
             out = xr.Dataset(attrs=ds_attrs)
 
             src_hnames = set(self.source_dims) | {"values", "latitude", "longitude", "lat", "lon", "y", "x"}
-            referenced = _referenced_grid_mapping_names(obj)
-            for name, coord in obj.coords.items():
-                if not set(coord.dims).isdisjoint(src_hnames):
-                    continue
-                if coord.ndim == 0 and is_grid_mapping_coord(
-                    name, coord, referenced_names=referenced
-                ):
-                    continue
-                out.coords[name] = getattr(coord, "variable", coord)
+            _copy_non_horiz_coords(obj, out, horiz_dims=src_hnames, drop_grid_mapping=True)
 
             for name in selected:
                 da = obj[name]
@@ -1173,15 +1077,7 @@ class Regridder:
                 )
 
             if variables is None and skip_non_horizontal:
-                for name, da in obj.data_vars.items():
-                    if name not in out.data_vars:
-                        if is_grid_mapping_coord(name, da, referenced_names=referenced):
-                            continue
-                        nh = _strip_grid_mapping_coords(da, referenced_names=referenced)
-                        if not keep_attrs:
-                            nh = nh.copy(deep=False)
-                            nh.attrs = {}
-                        out[name] = nh
+                _copy_skipped_non_horiz_vars(obj, out, keep_attrs=keep_attrs)
             return out
 
     @overload
@@ -1374,18 +1270,11 @@ class Regridder:
         leading_shape: tuple[int, ...],
         n_src: int,
     ) -> np.ndarray | None:
-        if raw_mask is None:
-            return None
-        mask_arr = np.ascontiguousarray(np.asarray(raw_mask, dtype=bool))
-        if mask_arr.shape == expected_shape or mask_arr.shape == (n_src,):
-            return mask_arr.reshape((n_src,))
-        nfields = 1 if not leading_shape else int(np.prod(leading_shape))
-        if leading_shape and (
-            mask_arr.shape == leading_shape + expected_shape or mask_arr.shape == (nfields, n_src)
-        ):
-            return mask_arr.reshape((nfields, n_src))
-        raise ValueError(
-            f"src_mask shape {mask_arr.shape} does not match source shape {expected_shape}"
+        return _prepare_horiz_batch_mask(
+            raw_mask,
+            src_shape=expected_shape,
+            leading_shape=leading_shape,
+            n_src=n_src,
         )
 
     def _get_vector_latlon_rad(
@@ -1472,16 +1361,6 @@ class Regridder:
             leading_shape=leading_shape,
             n_src=n_src,
         )
-        if leading_shape and 0 in leading_shape:
-            u_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
-            v_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
-            if moved_back is None:
-                return u_res, v_res
-            return (
-                _move_horizontal_from_end(u_res, target_shape, moved_back, horizontal_ndim),
-                _move_horizontal_from_end(v_res, target_shape, moved_back, horizontal_ndim),
-            )
-
         if leading_shape and 0 in leading_shape:
             u_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
             v_res = np.empty(leading_shape + target_shape, dtype=work_dtype)
@@ -1656,27 +1535,9 @@ class Regridder:
         if moved_back is None:
             return u_out, v_out
 
-        leading_count = len(leading_axes)
-        input_ndim = leading_count + horizontal_ndim
-        source_axes = tuple(a if a >= 0 else a + input_ndim for a in moved_back)
-        leading_source_axes = [a for a in range(input_ndim) if a not in source_axes]
-        result_axis_by_label = dict(zip(leading_source_axes, range(leading_count)))
-        target_result_axes = list(range(leading_count, u_out.ndim))
-        insert_at = min(source_axes)
-        desired_labels: list[tuple[str, int]] = []
-        inserted_target = False
-        for ax_idx in range(input_ndim):
-            if ax_idx == insert_at:
-                desired_labels.extend(("target", idx) for idx in range(target_ndim))
-                inserted_target = True
-            if ax_idx not in source_axes:
-                desired_labels.append(("leading", ax_idx))
-        if not inserted_target:
-            desired_labels.extend(("target", idx) for idx in range(target_ndim))
-        output_order = [
-            target_result_axes[val] if kind == "target" else result_axis_by_label[val]
-            for kind, val in desired_labels
-        ]
+        output_order = _restore_horizontal_order(
+            len(leading_axes), target_ndim, moved_back, horizontal_ndim
+        )
         return u_out.transpose(output_order), v_out.transpose(output_order)
 
     def _apply_vector_array(
@@ -2474,43 +2335,7 @@ def _normalize_method(
 
 
 def _horizontal_dims(grid) -> tuple[str, ...]:
-    if isinstance(grid, CubedSphereGrid):
-        return ("panel", "y", "x")
-    if isinstance(grid, (ProjectedGrid, CurvilinearGrid)):
-        return ("y", "x")
-    if getattr(grid, "is_reduced", False) or len(_horizontal_shape(grid)) == 1:
-        return ("values",)
-    return ("latitude", "longitude")
-
-
-def _extract_da_horiz_dims(obj: xr.DataArray, grid) -> tuple[tuple[str, ...], list[str]]:
-    if isinstance(grid, CubedSphereGrid):
-        return _extract_cubed_sphere_da_dims(obj, grid)
-    shape = _horizontal_shape(grid)
-    if len(shape) == 1:
-        if isinstance(grid, GaussianGrid):
-            hdim = _find_packed_dim(obj, grid)
-            return (hdim,), [str(d) for d in obj.dims if d != hdim]
-        size = shape[0]
-        for dim in ("values", "cell", "cells", "pixel", "pixels", "node", "nodes", "rgrid", *obj.dims):
-            if dim in obj.dims and obj.sizes[dim] == size:
-                return (str(dim),), [str(d) for d in obj.dims if d != dim]
-        raise ValueError(f"could not find 1D horizontal dimension of size {size} in {obj.dims}")
-
-    candidates: tuple[tuple[str, str], ...]
-    if isinstance(grid, (ProjectedGrid, CurvilinearGrid)):
-        candidates = (("y", "x"), ("rlat", "rlon"), ("latitude", "longitude"), ("lat", "lon"))
-    else:
-        candidates = (("latitude", "longitude"), ("lat", "lon"))
-    for d0, d1 in candidates:
-        if d0 in obj.dims and d1 in obj.dims and (obj.sizes[d0], obj.sizes[d1]) == shape:
-            return (d0, d1), [str(d) for d in obj.dims if d not in (d0, d1)]
-    if obj.ndim >= 2 and obj.shape[-2:] == shape:
-        hdims = (str(obj.dims[-2]), str(obj.dims[-1]))
-        return hdims, [str(d) for d in obj.dims if str(d) not in hdims]
-    raise ValueError(
-        f"could not find 2D horizontal dimensions matching shape {shape} in {obj.dims}"
-    )
+    return _target_horiz_coords(grid)[0]
 
 
 def _has_horizontal_dims_for_grid(obj: xr.DataArray, grid) -> bool:
@@ -2519,87 +2344,6 @@ def _has_horizontal_dims_for_grid(obj: xr.DataArray, grid) -> bool:
         return True
     except ValueError:
         return False
-
-
-def _apply_lon_shift_and_nextafter_deg(
-    lons_deg: np.ndarray, *, lon0: float, nextafter_lon: bool
-) -> np.ndarray:
-    eff = np.mod(lons_deg - lon0, 360.0) if lon0 != 0.0 else lons_deg
-    if nextafter_lon:
-        eff = np.nextafter(eff, np.inf)
-    return eff
-
-
-def _target_latlon_rad_1d(
-    grid, *, lon0: float = 0.0, nextafter_lon: bool = False
-) -> tuple[np.ndarray, np.ndarray]:
-    if isinstance(grid, GaussianGrid):
-        if grid.is_reduced:
-            if lon0 == 0.0 and not nextafter_lon:
-                return _packed_latlon_rad_2pi_ro(grid)
-            lats_deg = _packed_latitudes_ro(grid)
-            lons_deg = _apply_lon_shift_and_nextafter_deg(
-                _packed_longitudes_ro(grid), lon0=lon0, nextafter_lon=nextafter_lon
-            )
-            return np.ascontiguousarray(np.deg2rad(lats_deg)), np.ascontiguousarray(
-                np.deg2rad(lons_deg)
-            )
-        lats = np.deg2rad(_gaussian_latitudes_ecmwf_ro(grid.nlat))
-        lons_deg = _apply_lon_shift_and_nextafter_deg(
-            _regular_longitudes_ro(grid.work_nlon), lon0=lon0, nextafter_lon=nextafter_lon
-        )
-        lons = np.deg2rad(lons_deg)
-        return np.repeat(lats, lons.size), np.tile(lons, lats.size)
-    if isinstance(grid, RegularLatLonGrid):
-        lats_deg, lons_deg = _regular_latlon_axes_ro(grid)
-        lons_deg = _apply_lon_shift_and_nextafter_deg(
-            lons_deg, lon0=lon0, nextafter_lon=nextafter_lon
-        )
-        return np.repeat(np.deg2rad(lats_deg), lons_deg.size), np.tile(
-            np.deg2rad(lons_deg), lats_deg.size
-        )
-    if isinstance(grid, HealpixGrid):
-        lats_rad, lons_rad = grid.latlon_rad()
-        if lon0 != 0.0 or nextafter_lon:
-            lons_deg = _apply_lon_shift_and_nextafter_deg(
-                np.rad2deg(lons_rad), lon0=lon0, nextafter_lon=nextafter_lon
-            )
-            lons_rad = np.ascontiguousarray(np.deg2rad(lons_deg))
-        return lats_rad, lons_rad
-    if isinstance(grid, ProjectedGrid):
-        lats_deg, lons_deg, _, _, _ = grid.latlon_and_rotation()
-        lons_deg = _apply_lon_shift_and_nextafter_deg(
-            lons_deg, lon0=lon0, nextafter_lon=nextafter_lon
-        )
-        return (
-            np.ascontiguousarray(np.deg2rad(lats_deg).ravel()),
-            np.ascontiguousarray(np.deg2rad(lons_deg).ravel()),
-        )
-    if isinstance(grid, CurvilinearGrid):
-        lats_rad, lons_rad = grid.latlon_rad()
-        if lon0 != 0.0 or nextafter_lon:
-            lons_deg = _apply_lon_shift_and_nextafter_deg(
-                np.rad2deg(lons_rad), lon0=lon0, nextafter_lon=nextafter_lon
-            )
-            lons_rad = np.deg2rad(lons_deg)
-        return np.ascontiguousarray(lats_rad.ravel()), np.ascontiguousarray(lons_rad.ravel())
-    if isinstance(grid, CubedSphereGrid):
-        lats_rad, lons_rad = grid.latlon_rad()
-        if lon0 != 0.0 or nextafter_lon:
-            lons_deg = _apply_lon_shift_and_nextafter_deg(
-                np.rad2deg(lons_rad), lon0=lon0, nextafter_lon=nextafter_lon
-            )
-            lons_rad = np.deg2rad(lons_deg)
-        return np.ascontiguousarray(lats_rad.ravel()), np.ascontiguousarray(lons_rad.ravel())
-    if isinstance(grid, UnstructuredGrid):
-        lats_rad, lons_rad = grid.latlon_rad()
-        if lon0 != 0.0 or nextafter_lon:
-            lons_deg = _apply_lon_shift_and_nextafter_deg(
-                np.rad2deg(lons_rad), lon0=lon0, nextafter_lon=nextafter_lon
-            )
-            lons_rad = np.ascontiguousarray(np.deg2rad(lons_deg))
-        return np.ascontiguousarray(lats_rad), np.ascontiguousarray(lons_rad)
-    raise TypeError(f"unsupported grid type: {type(grid).__name__}")
 
 
 def _safe_latlon_rad_with_disk_mask(
@@ -2727,7 +2471,7 @@ def _extract_csr_for_regridder(
 
     # 2. Unstructured methods & Unstructured/Curvilinear/Projected/CubedSphere sources
     if (
-        method in _UNSTRUCTURED_METHODS
+        is_unstructured_method(method)
         or isinstance(src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid))
     ):
         return _extract_unstructured_csr(src, tgt, method, kw)
@@ -2748,21 +2492,9 @@ def _extract_unstructured_csr(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
     from .unstructured import _prepare_1d_f64_weights, _prepare_bool_1d_lsm
 
-    eff_method = method
-    if isinstance(src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid)) and method not in _UNSTRUCTURED_METHODS:
-        if method in {"linear", "bilinear"} and (
-            isinstance(src, (CurvilinearGrid, ProjectedGrid, CubedSphereGrid)) or src.has_connectivity
-        ):
-            eff_method = "fe"
-        elif method == "nearest":
-            eff_method = "knn"
-            kw = dict(kw)
-            kw.setdefault("pick", "nearest_lowest_index")
-            kw.setdefault("weighting", "nearest_neighbour")
-        else:
-            raise ValueError(
-                f"unstructured/curvilinear/projected/cubed-sphere source_grid does not support method={method!r}"
-            )
+    dispatched = resolve_unstructured_dispatch(src, method, kw)
+    assert dispatched is not None
+    eff_method, kw = dispatched
 
     s_lats_rad, s_lons_rad, src_disk_mask = _safe_latlon_rad_with_disk_mask(src)
     t_lats_rad, t_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(tgt)

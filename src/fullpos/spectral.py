@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -12,9 +11,19 @@ from ._grid_utils import (
     _native_pl,
 )
 from ._resource_budget import scoped_threads
+from ._spectral_common import (
+    _default_fit_ntrunc,
+    _default_ntrunc,
+    _ensure_grid,
+    _has_nonfinite as _has_nonfinite,
+    _infer_ntrunc_from_nspec2,
+    _max_gaussian_ntrunc as _max_gaussian_ntrunc,
+    _nspec2_from_ntrunc,
+    _validate_grid_batch,
+)
 from ._xarray_compat import is_dask_array
 from .errors import FullposBackendError
-from .grids import GaussianGrid, parse_grid
+from .grids import GaussianGrid
 from .native import add_native_runtime_dir, native_runtime_info
 
 
@@ -585,51 +594,23 @@ def _import_native_backend():
     return _ectrans
 
 
-def _has_nonfinite(arr: np.ndarray) -> bool:
-    if arr.size == 0 or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_:
-        return False
-    if arr.flags.c_contiguous or arr.flags.f_contiguous:
-        flat = arr.ravel(order="K")
-        n = flat.size
-        tile = 65536
-        for start in range(0, n, tile):
-            if not bool(np.isfinite(flat[start : start + tile]).all()):
-                return True
-        return False
-    if np.issubdtype(arr.dtype, np.floating):
-        return not (math.isfinite(float(arr.min())) and math.isfinite(float(arr.max())))
-    return not bool(np.isfinite(arr).all())
-
-
 def _validate_batch(
     values: np.ndarray,
     source_grid: GaussianGrid,
     *,
     missing_policy: str,
 ) -> None:
-    arr = np.asarray(values)
-    if arr.ndim != 2:
-        raise ValueError("batch values must have shape (nfield, npoints)")
-    expected = source_grid.size
-    if arr.shape[1] != expected:
-        raise ValueError(f"batch fields have {arr.shape[1]} points, expected {expected}")
-    policy = _normalize_missing_policy(missing_policy)
-    if policy == "error" and _has_nonfinite(arr):
-        missing_count = int(arr.size - np.isfinite(arr).sum())
-        raise ValueError(
-            "spectral regridding requires finite input; "
-            f"found {missing_count} non-finite value(s) out of {arr.size}. "
-            "Fields with GRIB bitmap or missing values, for example SST over land, "
-            "need masked surface interpolation instead of global spectral interpolation. "
-            "Pass missing_policy='ignore' only to preserve NaN-propagating behavior."
-        )
-
-
-def _normalize_missing_policy(missing_policy: str) -> str:
-    policy = str(missing_policy).lower()
-    if policy not in {"error", "ignore"}:
-        raise ValueError("missing_policy must be 'error' or 'ignore'")
-    return policy
+    _validate_grid_batch(
+        values,
+        source_grid,
+        missing_policy=missing_policy,
+        allow_empty=True,
+        context="spectral regridding",
+        hint=(
+            " Fields with GRIB bitmap or missing values, for example SST over land, "
+            "need masked surface interpolation instead of global spectral interpolation."
+        ),
+    )
 
 
 def _to_native_global(values: np.ndarray, grid: GaussianGrid) -> np.ndarray:
@@ -646,32 +627,6 @@ def _to_native_global(values: np.ndarray, grid: GaussianGrid) -> np.ndarray:
     if arr.shape != expected_shape:
         raise ValueError(f"regular {grid.name} input must have shape {expected_shape}, got {arr.shape}")
     return np.ascontiguousarray(arr.reshape(-1), dtype=np.float64)
-
-
-def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
-    if isinstance(grid, GaussianGrid):
-        return grid
-    parsed = parse_grid(grid)
-    if not isinstance(parsed, GaussianGrid):
-        raise ValueError(f"spectral transforms require a Gaussian grid, got {parsed!r}")
-    return parsed
-
-
-def _max_gaussian_ntrunc(grid: str | GaussianGrid) -> int:
-    """Return the maximum triangular truncation supported by ``grid``'s Gaussian transform."""
-    resolved = _ensure_grid(grid)
-    max_nlon = max(resolved.pl) if resolved.pl is not None else resolved.work_nlon
-    return min(resolved.nlat - 1, max_nlon // 2 - 1)
-
-
-def _default_fit_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
-    if ntrunc is None:
-        return grid.n - 1
-    value = int(ntrunc)
-    max_ntrunc = _max_gaussian_ntrunc(grid)
-    if value < 0 or value > max_ntrunc:
-        raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
-    return value
 
 
 def _default_synthesis_ntrunc(
@@ -706,36 +661,8 @@ def _default_coefficient_ntrunc(ntrunc: int | None, coeff_count: int) -> int:
     return ntrunc
 
 
-def _infer_ntrunc_from_nspec2(coeff_count: int) -> int:
-    count = int(coeff_count)
-    if count <= 0:
-        raise ValueError("coefficient count must be positive")
-    root = (math.isqrt(1 + 4 * count) - 3) // 2
-    if _nspec2_from_ntrunc(root) != count:
-        raise ValueError("ntrunc is required when coefficient count is not triangular")
-    return root
-
-
-def _nspec2_from_ntrunc(ntrunc: int) -> int:
-    return (int(ntrunc) + 1) * (int(ntrunc) + 2)
-
-
-def _default_ntrunc(
-    source_grid: GaussianGrid,
-    target_grid: GaussianGrid,
-    ntrunc: int | None,
-) -> int:
-    if ntrunc is None:
-        return min(source_grid.n - 1, target_grid.n - 1)
-    value = int(ntrunc)
-    max_ntrunc = min(_max_gaussian_ntrunc(source_grid), _max_gaussian_ntrunc(target_grid))
-    if value < 0 or value > max_ntrunc:
-        raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
-    return value
-
-
 def _import_helmholtz_backend():
-    """Return the native Pure-Rust module exposing Phase 4B Helmholtz/`FPUV2KP`/`SPECNORM` kernels."""
+    """Return the native Pure-Rust module exposing Helmholtz/`FPUV2KP`/`SPECNORM` kernels."""
     global _HELMHOLTZ_BACKEND
     if _HELMHOLTZ_BACKEND is not None:
         return _HELMHOLTZ_BACKEND
@@ -1542,7 +1469,7 @@ def kinetic_energy_spectrum(
 
 
 # ---------------------------------------------------------------------------
-# Phase 6: Biperiodic 2D LAM (etrans) & HEALPix Spherical Harmonic API
+# Biperiodic 2D LAM (etrans) & HEALPix Spherical Harmonic API
 # ---------------------------------------------------------------------------
 
 

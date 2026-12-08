@@ -1,32 +1,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
 from .._grid_utils import (
     _chunk_slices,
-    _find_packed_dim,
     _horizontal_shape,
     _leading_coords,
     _move_horizontal_to_end_inv_perm as _move_horizontal_to_end,
     _native_pl,
-    _packed_latitudes,
-    _packed_longitudes,
     _resolve_horizontal_axes,
 )
 from .._resource_budget import scoped_threads
+from .._spectral_common import (
+    _default_fit_ntrunc as _default_ntrunc,
+    _ensure_grid as _ensure_spectral_grid,
+    _validate_grid_batch,
+)
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..errors import FullposBackendError
-from ..grids import (
-    GaussianGrid,
-    gaussian_latitudes,
-    parse_grid,
-    regular_longitudes,
-)
+from ..grids import GaussianGrid
 from ..interpolation import DEFAULT_CHUNK_SIZE
+from ..interpolation._grid_utils import (
+    _extract_da_horiz_dims,
+    _target_horiz_coords,
+)
 from ..metadata import (
     append_history,
     format_regrid_history,
@@ -89,64 +89,7 @@ def _import_native_filter_backend():
 
 
 def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
-    if isinstance(grid, GaussianGrid):
-        return grid
-    parsed = parse_grid(grid)
-    if not isinstance(parsed, GaussianGrid):
-        raise ValueError(f"spectral filter requires a Gaussian grid, got {parsed!r}")
-    return parsed
-
-
-def _default_ntrunc(grid: GaussianGrid, ntrunc: int | None) -> int:
-    from ..spectral import _default_fit_ntrunc
-
-    return _default_fit_ntrunc(grid, ntrunc)
-
-
-def _normalize_missing_policy(missing_policy: str) -> str:
-    policy = str(missing_policy).lower()
-    if policy not in {"error", "ignore"}:
-        raise ValueError("missing_policy must be 'error' or 'ignore'")
-    return policy
-
-
-def _has_nonfinite(arr: np.ndarray) -> bool:
-    if arr.size == 0 or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_:
-        return False
-    if arr.flags.c_contiguous or arr.flags.f_contiguous:
-        flat = arr.ravel(order="K")
-        n = flat.size
-        tile = 65536
-        for start in range(0, n, tile):
-            if not bool(np.isfinite(flat[start : start + tile]).all()):
-                return True
-        return False
-    if np.issubdtype(arr.dtype, np.floating):
-        return not (math.isfinite(float(arr.min())) and math.isfinite(float(arr.max())))
-    return not bool(np.isfinite(arr).all())
-
-
-def _validate_grid_batch(
-    values: np.ndarray,
-    grid: GaussianGrid,
-    *,
-    missing_policy: str,
-) -> None:
-    arr = np.asarray(values)
-    if arr.ndim != 2:
-        raise ValueError("batch values must have shape (nfield, npoints)")
-    if arr.shape[0] == 0:
-        raise ValueError("cannot filter an empty field batch")
-    if arr.shape[1] != grid.size:
-        raise ValueError(f"batch fields have {arr.shape[1]} points, expected {grid.size}")
-    policy = _normalize_missing_policy(missing_policy)
-    if policy == "error" and _has_nonfinite(arr):
-        missing_count = int(arr.size - np.isfinite(arr).sum())
-        raise ValueError(
-            "spectral filtering requires finite input; "
-            f"found {missing_count} non-finite value(s) out of {arr.size}. "
-            "Pass missing_policy='ignore' only to preserve NaN-propagating behavior."
-        )
+    return _ensure_spectral_grid(grid, context="spectral filter")
 
 
 def _build_diagonal_profile(
@@ -303,27 +246,18 @@ def _dask_map_horizontal(
     return dask_da.transpose(mapped, inv_perm)
 
 
-def _filter_data_array_fused(
+def _filter_data_array_gaussian(
     obj: xr.DataArray,
     *,
     grid: GaussianGrid,
     ntrunc: int,
-    weights: np.ndarray | None,
+    chunk_fn,
     chunk_size: int | None,
-    missing_policy: str,
     keep_attrs: bool,
-    history_method: str = "linear",
+    history_method: str,
     num_threads: int | None = None,
 ) -> xr.DataArray:
-    if grid.is_reduced:
-        horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, grid),)
-        leading_dims = [str(dim) for dim in obj.dims if dim != horizontal_dims[0]]
-    else:
-        if "latitude" not in obj.dims or "longitude" not in obj.dims:
-            raise ValueError("regular Gaussian input must have latitude and longitude dims")
-        horizontal_dims = ("latitude", "longitude")
-        leading_dims = [str(dim) for dim in obj.dims if dim not in {"latitude", "longitude"}]
-
+    horizontal_dims, leading_dims = _extract_da_horiz_dims(obj, grid)
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
@@ -332,60 +266,41 @@ def _filter_data_array_fused(
     if is_dask_array(transposed.data):
         out_dtype = np.dtype(np.float32) if transposed.dtype == np.float32 else np.dtype(np.float64)
 
-        def _fused_block(blk: np.ndarray) -> np.ndarray:
+        def _block(blk: np.ndarray) -> np.ndarray:
             arr_b = np.asarray(blk)
             lead_b = arr_b.shape[: len(leading_dims)]
-            flat_b = arr_b.reshape((-1, grid.size))
+            w_dt = np.dtype(np.float32) if arr_b.dtype == np.float32 else np.dtype(np.float64)
+            if not arr_b.flags.c_contiguous:
+                arr_b = np.ascontiguousarray(arr_b, dtype=w_dt)
             with scoped_threads(num_threads):
-                batched_b = _fused_diagonal_chunks(
-                    flat_b,
-                    grid=grid,
-                    ntrunc=ntrunc,
-                    weights=weights,
-                    chunk_size=chunk_size,
-                    missing_policy=missing_policy,
-                )
+                batched_b = chunk_fn(arr_b.reshape((-1, grid.size)))
             return batched_b.reshape(lead_b + h_shape)
 
         stacked: Any = _dask_map_tail(
             transposed.data,
             n_tail=len(horizontal_dims),
-            block_fn=_fused_block,
+            block_fn=_block,
             out_dtype=out_dtype,
         )
     else:
-        flat = np.asarray(transposed.values).reshape((-1, grid.size))
+        vals = np.asarray(transposed.values)
+        work_dtype = np.float32 if vals.dtype == np.float32 else np.float64
+        if not vals.flags.c_contiguous:
+            vals = np.ascontiguousarray(vals, dtype=work_dtype)
         with scoped_threads(num_threads):
-            batched = _fused_diagonal_chunks(
-                flat,
-                grid=grid,
-                ntrunc=ntrunc,
-                weights=weights,
-                chunk_size=chunk_size,
-                missing_policy=missing_policy,
-            )
+            batched = chunk_fn(vals.reshape((-1, grid.size)))
         stacked = batched.reshape(leading_shape + h_shape)
 
     coords = _leading_coords(obj, leading_dims, drop_grid_mapping=not keep_attrs)
-    if grid.is_reduced:
-        out_dims = tuple(leading_dims) + ("values",)
-        coords["values"] = np.arange(grid.size)
-        coords["latitude"] = ("values", _packed_latitudes(grid))
-        coords["longitude"] = ("values", _packed_longitudes(grid))
-    else:
-        out_dims = tuple(leading_dims) + ("latitude", "longitude")
-        coords["latitude"] = gaussian_latitudes(grid.nlat)
-        coords["longitude"] = regular_longitudes(grid.work_nlon)
+    tgt_hdims, tgt_hcoords = _target_horiz_coords(grid)
+    out_dims = tuple(leading_dims) + tgt_hdims
+    coords.update(tgt_hcoords)
 
     if keep_attrs:
         attrs = dict(obj.attrs)
         attrs = preserve_source_grid_attrs(attrs, grid)
-        attrs["GRIB_N"] = grid.n
-        attrs["GRIB_gridType"] = "reduced_gg" if grid.is_reduced else "regular_gg"
-        attrs["GRIB_numberOfPoints"] = grid.size
-        if grid.is_reduced:
-            attrs["GRIB_pl"] = np.asarray(grid.pl, dtype=np.int64)
-        else:
+        attrs.update(grid.to_grib_attrs())
+        if not grid.is_reduced:
             attrs.pop("GRIB_pl", None)
         attrs = append_history(
             attrs,
@@ -407,6 +322,37 @@ def _filter_data_array_fused(
         coords=coords,
         name=obj.name,
         attrs=attrs,
+    )
+
+
+def _filter_data_array_fused(
+    obj: xr.DataArray,
+    *,
+    grid: GaussianGrid,
+    ntrunc: int,
+    weights: np.ndarray | None,
+    chunk_size: int | None,
+    missing_policy: str,
+    keep_attrs: bool,
+    history_method: str = "linear",
+    num_threads: int | None = None,
+) -> xr.DataArray:
+    return _filter_data_array_gaussian(
+        obj,
+        grid=grid,
+        ntrunc=ntrunc,
+        chunk_fn=lambda flat: _fused_diagonal_chunks(
+            flat,
+            grid=grid,
+            ntrunc=ntrunc,
+            weights=weights,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+        ),
+        chunk_size=chunk_size,
+        keep_attrs=keep_attrs,
+        history_method=history_method,
+        num_threads=num_threads,
     )
 
 
@@ -768,12 +714,7 @@ def level_specific_spectral_filter(
 
     if is_dataarray(values):
         resolved_grid = _ensure_grid(resolve_source_grid(values, grid))
-        if resolved_grid.is_reduced:
-            horizontal_dims: tuple[str, ...] = (_find_packed_dim(values, resolved_grid),)
-        else:
-            if "latitude" not in values.dims or "longitude" not in values.dims:
-                raise ValueError("regular Gaussian input must have latitude and longitude dims")
-            horizontal_dims = ("latitude", "longitude")
+        horizontal_dims, _ = _extract_da_horiz_dims(values, resolved_grid)
         if isinstance(level_axis, str):
             if level_axis not in values.dims:
                 raise ValueError(f"level_axis {level_axis!r} not found in dims {values.dims}")
@@ -1514,111 +1455,139 @@ def _filter_data_array_bandpass(
     keep_attrs: bool,
     num_threads: int | None = None,
 ) -> xr.DataArray:
-    if grid.is_reduced:
-        horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, grid),)
-        leading_dims = [str(dim) for dim in obj.dims if dim != horizontal_dims[0]]
-    else:
-        if "latitude" not in obj.dims or "longitude" not in obj.dims:
-            raise ValueError("regular Gaussian input must have latitude and longitude dims")
-        horizontal_dims = ("latitude", "longitude")
-        leading_dims = [str(dim) for dim in obj.dims if dim not in {"latitude", "longitude"}]
-
-    target_dims = (*leading_dims, *horizontal_dims)
-    transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
-    leading_shape = transposed.shape[: len(leading_dims)]
-    h_shape = _horizontal_shape(grid)
-
-    if is_dask_array(transposed.data):
-        out_dtype = np.dtype(np.float32) if transposed.dtype == np.float32 else np.dtype(np.float64)
-
-        def _bp_block(blk: np.ndarray) -> np.ndarray:
-            arr_b = np.asarray(blk)
-            lead_b = arr_b.shape[: len(leading_dims)]
-            w_dt = np.dtype(np.float32) if arr_b.dtype == np.float32 else np.dtype(np.float64)
-            if not arr_b.flags.c_contiguous:
-                arr_b = np.ascontiguousarray(arr_b, dtype=w_dt)
-            with scoped_threads(num_threads):
-                batched_b = _fused_bandpass_chunks(
-                    arr_b.reshape((-1, grid.size)),
-                    grid=grid,
-                    ntrunc=ntrunc,
-                    min_m=min_m,
-                    max_m=max_m,
-                    min_n=min_n,
-                    max_n=max_n,
-                    chunk_size=chunk_size,
-                    missing_policy=missing_policy,
-                )
-            return batched_b.reshape(lead_b + h_shape)
-
-        stacked: Any = _dask_map_tail(
-            transposed.data,
-            n_tail=len(horizontal_dims),
-            block_fn=_bp_block,
-            out_dtype=out_dtype,
-        )
-    else:
-        vals = np.asarray(transposed.values)
-        work_dtype = np.float32 if vals.dtype == np.float32 else np.float64
-        if not vals.flags.c_contiguous:
-            vals = np.ascontiguousarray(vals, dtype=work_dtype)
-        flat = vals.reshape((-1, grid.size))
-        with scoped_threads(num_threads):
-            batched = _fused_bandpass_chunks(
-                flat,
-                grid=grid,
-                ntrunc=ntrunc,
-                min_m=min_m,
-                max_m=max_m,
-                min_n=min_n,
-                max_n=max_n,
-                chunk_size=chunk_size,
-                missing_policy=missing_policy,
-            )
-        stacked = batched.reshape(leading_shape + h_shape)
-
-    coords = _leading_coords(obj, leading_dims, drop_grid_mapping=not keep_attrs)
-    if grid.is_reduced:
-        out_dims = tuple(leading_dims) + ("values",)
-        coords["values"] = np.arange(grid.size)
-        coords["latitude"] = ("values", _packed_latitudes(grid))
-        coords["longitude"] = ("values", _packed_longitudes(grid))
-    else:
-        out_dims = tuple(leading_dims) + ("latitude", "longitude")
-        coords["latitude"] = gaussian_latitudes(grid.nlat)
-        coords["longitude"] = regular_longitudes(grid.work_nlon)
-
-    if keep_attrs:
-        attrs = dict(obj.attrs)
-        attrs = preserve_source_grid_attrs(attrs, grid)
-        attrs["GRIB_N"] = grid.n
-        attrs["GRIB_gridType"] = "reduced_gg" if grid.is_reduced else "regular_gg"
-        attrs["GRIB_numberOfPoints"] = grid.size
-        if grid.is_reduced:
-            attrs["GRIB_pl"] = np.asarray(grid.pl, dtype=np.int64)
-        else:
-            attrs.pop("GRIB_pl", None)
-        attrs = append_history(
-            attrs,
-            format_regrid_history(
-                source_grid=grid,
-                target_grid=grid,
-                method="bandpass_spectral_filter",
-                ntrunc=ntrunc,
-                chunk_size=chunk_size,
-            ),
-        )
-    else:
-        attrs = {}
-
-    xr = import_xarray()
-    return xr.DataArray(
-        stacked,
-        dims=out_dims,
-        coords=coords,
-        name=obj.name,
-        attrs=attrs,
+    return _filter_data_array_gaussian(
+        obj,
+        grid=grid,
+        ntrunc=ntrunc,
+        chunk_fn=lambda flat: _fused_bandpass_chunks(
+            flat,
+            grid=grid,
+            ntrunc=ntrunc,
+            min_m=min_m,
+            max_m=max_m,
+            min_n=min_n,
+            max_n=max_n,
+            chunk_size=chunk_size,
+            missing_policy=missing_policy,
+        ),
+        chunk_size=chunk_size,
+        keep_attrs=keep_attrs,
+        history_method="bandpass_spectral_filter",
+        num_threads=num_threads,
     )
+
+
+def _filter_spectral_coeffs_array(
+    values_or_coeffs,
+    *,
+    ntrunc: int | None,
+    axis: int | tuple[int, ...],
+    run_kernel,
+    num_threads: int | None,
+):
+    if values_or_coeffs.ndim == 0:
+        raise ValueError("coefficients must have at least one dimension")
+    if isinstance(axis, tuple):
+        raise ValueError("spectral axis must be an integer")
+    coeff_axis = int(axis) + values_or_coeffs.ndim if int(axis) < 0 else int(axis)
+    if coeff_axis < 0 or coeff_axis >= values_or_coeffs.ndim:
+        raise ValueError("axis is out of bounds")
+    nspec2 = values_or_coeffs.shape[coeff_axis]
+    resolved_ntrunc = infer_ntrunc_from_nspec2(nspec2) if ntrunc is None else int(ntrunc)
+    expected = (resolved_ntrunc + 1) * (resolved_ntrunc + 2)
+    if nspec2 != expected:
+        raise ValueError(
+            f"coefficients have {nspec2} values, but T{resolved_ntrunc} expects {expected}"
+        )
+    kernel_fn = run_kernel(resolved_ntrunc)
+
+    if is_dask_array(values_or_coeffs):
+        import dask.array as dask_da
+
+        moved_d = (
+            values_or_coeffs
+            if coeff_axis == values_or_coeffs.ndim - 1
+            else dask_da.moveaxis(values_or_coeffs, coeff_axis, -1)
+        )
+        work_dtype = np.dtype(np.float32) if moved_d.dtype == np.float32 else np.dtype(np.float64)
+
+        def _spec_block(blk: np.ndarray) -> np.ndarray:
+            b_arr = np.asarray(blk)
+            lead_b = b_arr.shape[:-1]
+            flat_b = (
+                b_arr
+                if (b_arr.dtype == work_dtype and b_arr.flags.c_contiguous)
+                else np.ascontiguousarray(b_arr, dtype=work_dtype)
+            ).reshape((-1, nspec2))
+            with scoped_threads(num_threads):
+                out_b = kernel_fn(flat_b)
+            return (
+                out_b if out_b.dtype == work_dtype else np.asarray(out_b, dtype=work_dtype)
+            ).reshape(lead_b + (nspec2,))
+
+        mapped = _dask_map_tail(moved_d, n_tail=1, block_fn=_spec_block, out_dtype=work_dtype)
+        return mapped if coeff_axis == values_or_coeffs.ndim - 1 else dask_da.moveaxis(mapped, -1, coeff_axis)
+
+    arr = np.asarray(values_or_coeffs)
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    if coeff_axis == arr.ndim - 1 and arr.ndim <= 2:
+        arr_c = (
+            arr
+            if (arr.dtype == work_dtype and arr.flags.c_contiguous)
+            else np.ascontiguousarray(arr, dtype=work_dtype)
+        )
+        with scoped_threads(num_threads):
+            out = kernel_fn(arr_c)
+        return out if out.dtype == work_dtype else np.asarray(out, dtype=work_dtype)
+
+    moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
+    leading_shape = moved.shape[:-1]
+    flat = (
+        moved
+        if (moved.dtype == work_dtype and moved.flags.c_contiguous)
+        else np.ascontiguousarray(moved, dtype=work_dtype)
+    ).reshape((-1, nspec2))
+    with scoped_threads(num_threads):
+        out_flat = kernel_fn(flat)
+    out_typed = (
+        out_flat if out_flat.dtype == work_dtype else np.asarray(out_flat, dtype=work_dtype)
+    ).reshape(leading_shape + (nspec2,))
+    return out_typed if coeff_axis == arr.ndim - 1 else np.moveaxis(out_typed, -1, coeff_axis)
+
+
+def _filter_grid_array(
+    values_or_coeffs,
+    *,
+    source_grid: GaussianGrid,
+    axis: int | tuple[int, ...],
+    chunk_fn,
+    num_threads: int | None,
+):
+    expected_shape = _horizontal_shape(source_grid)
+    if is_dask_array(values_or_coeffs):
+        def _grid_block(blk: np.ndarray) -> np.ndarray:
+            b_arr = np.asarray(blk)
+            lead_b = b_arr.shape[: b_arr.ndim - len(expected_shape)]
+            w_dt = np.dtype(np.float32) if b_arr.dtype == np.float32 else np.dtype(np.float64)
+            if not b_arr.flags.c_contiguous:
+                b_arr = np.ascontiguousarray(b_arr, dtype=w_dt)
+            with scoped_threads(num_threads):
+                out_b = chunk_fn(b_arr.reshape((-1, source_grid.size)))
+            return out_b.reshape(lead_b + expected_shape)
+
+        return _dask_map_horizontal(values_or_coeffs, expected_shape, axis, _grid_block)
+
+    arr = np.asarray(values_or_coeffs)
+    moved, leading_shape, inv_perm = _move_horizontal_to_end(arr, expected_shape, axis)
+    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+    if not moved.flags.c_contiguous:
+        moved = np.ascontiguousarray(moved, dtype=work_dtype)
+    with scoped_threads(num_threads):
+        out_flat = chunk_fn(moved.reshape((-1, source_grid.size)))
+    result = out_flat.reshape(leading_shape + expected_shape)
+    if inv_perm is not None:
+        result = np.transpose(result, inv_perm)
+    return result
 
 
 @overload
@@ -1720,123 +1689,35 @@ def cesaro_summation_filter(
         )
 
     if grid is None:
-        if values_or_coeffs.ndim == 0:
-            raise ValueError("coefficients must have at least one dimension")
-        if isinstance(axis, tuple):
-            raise ValueError("spectral axis must be an integer")
-        coeff_axis = int(axis) + values_or_coeffs.ndim if int(axis) < 0 else int(axis)
-        if coeff_axis < 0 or coeff_axis >= values_or_coeffs.ndim:
-            raise ValueError("axis is out of bounds")
-        nspec2 = values_or_coeffs.shape[coeff_axis]
-        resolved_ntrunc = infer_ntrunc_from_nspec2(nspec2) if ntrunc is None else int(ntrunc)
-        expected = (resolved_ntrunc + 1) * (resolved_ntrunc + 2)
-        if nspec2 != expected:
-            raise ValueError(
-                f"coefficients have {nspec2} values, but T{resolved_ntrunc} expects {expected}"
-            )
         fn = _NATIVE_CESARO_SPECTRAL_FN
         if fn is None:
             fn = _get_native_filter_fn("apply_cesaro_spectral")
             _NATIVE_CESARO_SPECTRAL_FN = fn
-
-        if is_dask_array(values_or_coeffs):
-            import dask.array as dask_da
-
-            moved_d = (
-                values_or_coeffs
-                if coeff_axis == values_or_coeffs.ndim - 1
-                else dask_da.moveaxis(values_or_coeffs, coeff_axis, -1)
-            )
-            work_dtype = np.dtype(np.float32) if moved_d.dtype == np.float32 else np.dtype(np.float64)
-
-            def _cesaro_spec_block(blk: np.ndarray) -> np.ndarray:
-                b_arr = np.asarray(blk)
-                lead_b = b_arr.shape[:-1]
-                flat_b = (
-                    b_arr
-                    if (b_arr.dtype == work_dtype and b_arr.flags.c_contiguous)
-                    else np.ascontiguousarray(b_arr, dtype=work_dtype)
-                ).reshape((-1, nspec2))
-                with scoped_threads(num_threads):
-                    out_b = fn(flat_b, int(resolved_ntrunc), float(k), int(tmin))
-                return (
-                    out_b if out_b.dtype == work_dtype else np.asarray(out_b, dtype=work_dtype)
-                ).reshape(lead_b + (nspec2,))
-
-            mapped = _dask_map_tail(moved_d, n_tail=1, block_fn=_cesaro_spec_block, out_dtype=work_dtype)
-            return mapped if coeff_axis == values_or_coeffs.ndim - 1 else dask_da.moveaxis(mapped, -1, coeff_axis)
-
-        arr = np.asarray(values_or_coeffs)
-        work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-        if coeff_axis == arr.ndim - 1 and arr.ndim <= 2:
-            arr_c = (
-                arr
-                if (arr.dtype == work_dtype and arr.flags.c_contiguous)
-                else np.ascontiguousarray(arr, dtype=work_dtype)
-            )
-            with scoped_threads(num_threads):
-                out = fn(arr_c, int(resolved_ntrunc), float(k), int(tmin))
-            return out if out.dtype == work_dtype else np.asarray(out, dtype=work_dtype)
-
-        moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
-        leading_shape = moved.shape[:-1]
-        flat = (
-            moved
-            if (moved.dtype == work_dtype and moved.flags.c_contiguous)
-            else np.ascontiguousarray(moved, dtype=work_dtype)
-        ).reshape((-1, nspec2))
-        with scoped_threads(num_threads):
-            out_flat = fn(flat, int(resolved_ntrunc), float(k), int(tmin))
-        out_typed = (
-            out_flat if out_flat.dtype == work_dtype else np.asarray(out_flat, dtype=work_dtype)
-        ).reshape(leading_shape + (nspec2,))
-        return out_typed if coeff_axis == arr.ndim - 1 else np.moveaxis(out_typed, -1, coeff_axis)
+        return _filter_spectral_coeffs_array(
+            values_or_coeffs,
+            ntrunc=ntrunc,
+            axis=axis,
+            run_kernel=lambda trunc: (lambda arr_in: fn(arr_in, int(trunc), float(k), int(tmin))),
+            num_threads=num_threads,
+        )
 
     source_grid = _ensure_grid(grid)
     resolved_ntrunc = _default_ntrunc(source_grid, ntrunc)
     profile = cesaro_filter_profile(resolved_ntrunc, k=k, tmin=tmin)
-    expected_shape = _horizontal_shape(source_grid)
-
-    if is_dask_array(values_or_coeffs):
-        def _cesaro_grid_block(blk: np.ndarray) -> np.ndarray:
-            b_arr = np.asarray(blk)
-            lead_b = b_arr.shape[: b_arr.ndim - len(expected_shape)]
-            w_dt = np.dtype(np.float32) if b_arr.dtype == np.float32 else np.dtype(np.float64)
-            if not b_arr.flags.c_contiguous:
-                b_arr = np.ascontiguousarray(b_arr, dtype=w_dt)
-            with scoped_threads(num_threads):
-                out_b = _fused_diagonal_chunks(
-                    b_arr.reshape((-1, source_grid.size)),
-                    grid=source_grid,
-                    ntrunc=resolved_ntrunc,
-                    weights=profile,
-                    chunk_size=chunk_size,
-                    missing_policy=missing_policy,
-                )
-            return out_b.reshape(lead_b + expected_shape)
-
-        return _dask_map_horizontal(values_or_coeffs, expected_shape, axis, _cesaro_grid_block)
-
-    arr = np.asarray(values_or_coeffs)
-    moved, leading_shape, inv_perm = _move_horizontal_to_end(arr, expected_shape, axis)
-    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
-    if not moved.flags.c_contiguous:
-        moved = np.ascontiguousarray(moved, dtype=work_dtype)
-    flat = moved.reshape((-1, source_grid.size))
-
-    with scoped_threads(num_threads):
-        out_flat = _fused_diagonal_chunks(
+    return _filter_grid_array(
+        values_or_coeffs,
+        source_grid=source_grid,
+        axis=axis,
+        chunk_fn=lambda flat: _fused_diagonal_chunks(
             flat,
             grid=source_grid,
             ntrunc=resolved_ntrunc,
             weights=profile,
             chunk_size=chunk_size,
             missing_policy=missing_policy,
-        )
-    result = out_flat.reshape(leading_shape + expected_shape)
-    if inv_perm is not None:
-        result = np.transpose(result, inv_perm)
-    return result
+        ),
+        num_threads=num_threads,
+    )
 
 
 @overload
@@ -1954,84 +1835,28 @@ def bandpass_spectral_filter(
         )
 
     if grid is None:
-        if values_or_coeffs.ndim == 0:
-            raise ValueError("coefficients must have at least one dimension")
-        if isinstance(axis, tuple):
-            raise ValueError("spectral axis must be an integer")
-        coeff_axis = int(axis) + values_or_coeffs.ndim if int(axis) < 0 else int(axis)
-        if coeff_axis < 0 or coeff_axis >= values_or_coeffs.ndim:
-            raise ValueError("axis is out of bounds")
-        nspec2 = values_or_coeffs.shape[coeff_axis]
-        resolved_ntrunc = infer_ntrunc_from_nspec2(nspec2) if ntrunc is None else int(ntrunc)
-        expected = (resolved_ntrunc + 1) * (resolved_ntrunc + 2)
-        if nspec2 != expected:
-            raise ValueError(
-                f"coefficients have {nspec2} values, but T{resolved_ntrunc} expects {expected}"
-            )
-        lo_m, hi_m, lo_n, hi_n = _validate_bandpass_bounds(
-            resolved_ntrunc,
-            min_m,
-            resolved_ntrunc if max_m is None else max_m,
-            min_n,
-            resolved_ntrunc if max_n is None else max_n,
-        )
         fn = _NATIVE_BANDPASS_SPECTRAL_FN
         if fn is None:
             fn = _get_native_filter_fn("apply_bandpass_spectral")
             _NATIVE_BANDPASS_SPECTRAL_FN = fn
 
-        if is_dask_array(values_or_coeffs):
-            import dask.array as dask_da
-
-            moved_d = (
-                values_or_coeffs
-                if coeff_axis == values_or_coeffs.ndim - 1
-                else dask_da.moveaxis(values_or_coeffs, coeff_axis, -1)
+        def _make_bp_kernel(trunc: int):
+            lo_m, hi_m, lo_n, hi_n = _validate_bandpass_bounds(
+                trunc,
+                min_m,
+                trunc if max_m is None else max_m,
+                min_n,
+                trunc if max_n is None else max_n,
             )
-            work_dtype = np.dtype(np.float32) if moved_d.dtype == np.float32 else np.dtype(np.float64)
+            return lambda arr_in: fn(arr_in, int(trunc), lo_m, hi_m, lo_n, hi_n)
 
-            def _bp_spec_block(blk: np.ndarray) -> np.ndarray:
-                b_arr = np.asarray(blk)
-                lead_b = b_arr.shape[:-1]
-                flat_b = (
-                    b_arr
-                    if (b_arr.dtype == work_dtype and b_arr.flags.c_contiguous)
-                    else np.ascontiguousarray(b_arr, dtype=work_dtype)
-                ).reshape((-1, nspec2))
-                with scoped_threads(num_threads):
-                    out_b = fn(flat_b, int(resolved_ntrunc), lo_m, hi_m, lo_n, hi_n)
-                return (
-                    out_b if out_b.dtype == work_dtype else np.asarray(out_b, dtype=work_dtype)
-                ).reshape(lead_b + (nspec2,))
-
-            mapped = _dask_map_tail(moved_d, n_tail=1, block_fn=_bp_spec_block, out_dtype=work_dtype)
-            return mapped if coeff_axis == values_or_coeffs.ndim - 1 else dask_da.moveaxis(mapped, -1, coeff_axis)
-
-        arr = np.asarray(values_or_coeffs)
-        work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-        if coeff_axis == arr.ndim - 1 and arr.ndim <= 2:
-            arr_c = (
-                arr
-                if (arr.dtype == work_dtype and arr.flags.c_contiguous)
-                else np.ascontiguousarray(arr, dtype=work_dtype)
-            )
-            with scoped_threads(num_threads):
-                out = fn(arr_c, int(resolved_ntrunc), lo_m, hi_m, lo_n, hi_n)
-            return out if out.dtype == work_dtype else np.asarray(out, dtype=work_dtype)
-
-        moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
-        leading_shape = moved.shape[:-1]
-        flat = (
-            moved
-            if (moved.dtype == work_dtype and moved.flags.c_contiguous)
-            else np.ascontiguousarray(moved, dtype=work_dtype)
-        ).reshape((-1, nspec2))
-        with scoped_threads(num_threads):
-            out_flat = fn(flat, int(resolved_ntrunc), lo_m, hi_m, lo_n, hi_n)
-        out_typed = (
-            out_flat if out_flat.dtype == work_dtype else np.asarray(out_flat, dtype=work_dtype)
-        ).reshape(leading_shape + (nspec2,))
-        return out_typed if coeff_axis == arr.ndim - 1 else np.moveaxis(out_typed, -1, coeff_axis)
+        return _filter_spectral_coeffs_array(
+            values_or_coeffs,
+            ntrunc=ntrunc,
+            axis=axis,
+            run_kernel=_make_bp_kernel,
+            num_threads=num_threads,
+        )
 
     source_grid = _ensure_grid(grid)
     resolved_ntrunc = _default_ntrunc(source_grid, ntrunc)
@@ -2042,40 +1867,11 @@ def bandpass_spectral_filter(
         min_n,
         resolved_ntrunc if max_n is None else max_n,
     )
-    expected_shape = _horizontal_shape(source_grid)
-
-    if is_dask_array(values_or_coeffs):
-        def _bp_grid_block(blk: np.ndarray) -> np.ndarray:
-            b_arr = np.asarray(blk)
-            lead_b = b_arr.shape[: b_arr.ndim - len(expected_shape)]
-            w_dt = np.dtype(np.float32) if b_arr.dtype == np.float32 else np.dtype(np.float64)
-            if not b_arr.flags.c_contiguous:
-                b_arr = np.ascontiguousarray(b_arr, dtype=w_dt)
-            with scoped_threads(num_threads):
-                out_b = _fused_bandpass_chunks(
-                    b_arr.reshape((-1, source_grid.size)),
-                    grid=source_grid,
-                    ntrunc=resolved_ntrunc,
-                    min_m=lo_m,
-                    max_m=hi_m,
-                    min_n=lo_n,
-                    max_n=hi_n,
-                    chunk_size=chunk_size,
-                    missing_policy=missing_policy,
-                )
-            return out_b.reshape(lead_b + expected_shape)
-
-        return _dask_map_horizontal(values_or_coeffs, expected_shape, axis, _bp_grid_block)
-
-    arr = np.asarray(values_or_coeffs)
-    moved, leading_shape, inv_perm = _move_horizontal_to_end(arr, expected_shape, axis)
-    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
-    if not moved.flags.c_contiguous:
-        moved = np.ascontiguousarray(moved, dtype=work_dtype)
-    flat = moved.reshape((-1, source_grid.size))
-
-    with scoped_threads(num_threads):
-        out_flat = _fused_bandpass_chunks(
+    return _filter_grid_array(
+        values_or_coeffs,
+        source_grid=source_grid,
+        axis=axis,
+        chunk_fn=lambda flat: _fused_bandpass_chunks(
             flat,
             grid=source_grid,
             ntrunc=resolved_ntrunc,
@@ -2085,8 +1881,6 @@ def bandpass_spectral_filter(
             max_n=hi_n,
             chunk_size=chunk_size,
             missing_policy=missing_policy,
-        )
-    result = out_flat.reshape(leading_shape + expected_shape)
-    if inv_perm is not None:
-        result = np.transpose(result, inv_perm)
-    return result
+        ),
+        num_threads=num_threads,
+    )

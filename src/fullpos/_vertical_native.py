@@ -1,9 +1,9 @@
 """Thin compatibility shim forwarding ``fullpos._vertical_native`` to ``fullpos._fullpos_rs``.
 
 Re-exports all 39 OpenIFS CY49R1 vertical interpolation and POS diagnostic
-symbols (including Phase 3D ``PPGEOP``/``PPPMER``/``GPRH``, Phase 4A
+symbols (including ``PPGEOP``/``PPPMER``/``GPRH``,
 ``SEAPRE``/``TROPLEV``/``PPVVEL``/``PPTHPW``/``FPCINCAPE``/``FPCICA``/``FPSRH``,
-and Phase 6 ``PP2DINT``/``FPSATURCAP``/``GPEPT``/``GPIET``/``CTVTOT``) from the
+and ``PP2DINT``/``FPSATURCAP``/``GPEPT``/``GPIET``/``CTVTOT``) from the
 standalone Pure-Rust extension module ``fullpos._fullpos_rs``.
 """
 

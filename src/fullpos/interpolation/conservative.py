@@ -8,12 +8,24 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 import numpy as np
 
 from .._grid_utils import (
-    _extract_cubed_sphere_da_dims,
     _leading_coords,
     _referenced_grid_mapping_names,
     _resolve_input_horiz_shape,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
+)
+from ._grid_utils import (
+    _apply_var_attrs_patch,
+    _build_grid_attr_patch,
+    _extract_da_horiz_dims,
+    _finalize_dataset_coords_and_attrs,
+    _grid_horiz_shape,
+    _grid_size,
+    _move_horiz_to_end,
+    _prepare_horiz_batch_mask as _prepare_conservative_mask,
+    _restore_horiz_axes,
+    _target_horiz_coords,
+    _target_horiz_vars,
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
@@ -25,12 +37,8 @@ from ..grids import (
     _cached_healpix_latlon_rad,
     _gaussian_latitudes_ecmwf_ro,
     _native_pl_i32,
-    _packed_latitudes_ro,
     _packed_latlon_rad_2pi_ro,
-    _packed_longitudes_ro,
     _regular_latlon_axes_ro,
-    grid_latitudes,
-    grid_longitudes,
     parse_grid,
     parse_healpix_grid,
 )
@@ -131,24 +139,6 @@ def grid_cell_areas(grid) -> np.ndarray:
     return np.asarray(fn(spec), dtype=np.float64)
 
 
-def _grid_horiz_shape(grid) -> tuple[int, ...]:
-    if isinstance(grid, CubedSphereGrid):
-        return (6, grid.n, grid.n)
-    if isinstance(grid, HealpixGrid):
-        return (grid.npoints,)
-    if isinstance(grid, GaussianGrid):
-        return (grid.size,) if grid.is_reduced else (grid.nlat, grid.work_nlon)
-    if isinstance(grid, RegularLatLonGrid):
-        return (grid.nlat, grid.nlon)
-    if isinstance(grid, ProjectedGrid):
-        return (grid.ny, grid.nx)
-    raise ValueError(f"unsupported grid type: {type(grid).__name__}")
-
-
-def _grid_size(grid) -> int:
-    return int(np.prod(_grid_horiz_shape(grid)))
-
-
 def _grid_packed_latlon_rad(grid) -> tuple[np.ndarray, np.ndarray]:
     """Return target ``(lats_rad, lons_rad)`` applying ``deg2rad`` on 1D axes before meshgrid."""
     if isinstance(grid, CubedSphereGrid):
@@ -172,142 +162,6 @@ def _grid_packed_latlon_rad(grid) -> tuple[np.ndarray, np.ndarray]:
     raise ValueError(f"unsupported grid type: {type(grid).__name__}")
 
 
-def _prepare_conservative_mask(
-    raw_mask,
-    *,
-    src_shape: tuple[int, ...],
-    leading_shape: tuple[int, ...],
-    n_src: int,
-    axis: int | tuple[int, ...] = -1,
-    da_dims: tuple[str, ...] | None = None,
-    leading_dims: list[str] | None = None,
-    hdims: tuple[str, ...] | None = None,
-) -> np.ndarray | None:
-    """Prepare 1D shared ``(n_src,)`` or 2D per-field ``(nfields, n_src)`` boolean mask without redundant copies."""
-    if raw_mask is None:
-        return None
-    if is_dataarray(raw_mask):
-        if leading_dims is not None and hdims is not None and set(raw_mask.dims) == set(leading_dims) | set(hdims):
-            m = np.asarray(raw_mask.transpose(*leading_dims, *hdims).values)
-        elif hdims is not None and set(raw_mask.dims) == set(hdims):
-            m = np.asarray(raw_mask.transpose(*hdims).values)
-        else:
-            m = np.asarray(raw_mask.values)
-    else:
-        m = np.asarray(raw_mask)
-
-    if m.shape == src_shape or m.shape == (n_src,):
-        mc = m if (m.dtype == np.bool_ and m.flags.c_contiguous) else np.ascontiguousarray(m, dtype=bool)
-        return mc.reshape((n_src,))
-
-    full_expected = leading_shape + src_shape
-    nfields = 1 if not leading_shape else int(np.prod(leading_shape))
-    if leading_shape and (m.shape == full_expected or m.shape == (nfields, n_src)):
-        mc = m if (m.dtype == np.bool_ and m.flags.c_contiguous) else np.ascontiguousarray(m, dtype=bool)
-        return mc.reshape((nfields, n_src))
-
-    if leading_shape and da_dims is None and m.ndim == len(full_expected):
-        moved_m, moved_lead, _ = _move_horiz_to_end(m, src_shape, axis)
-        if moved_lead == leading_shape:
-            mc = (
-                moved_m
-                if (moved_m.dtype == np.bool_ and moved_m.flags.c_contiguous)
-                else np.ascontiguousarray(moved_m, dtype=bool)
-            )
-            return mc.reshape((nfields, n_src))
-
-    raise ValueError(
-        f"src_mask shape {m.shape} does not match source horizontal shape {src_shape} "
-        f"or full batch shape {full_expected}"
-    )
-
-
-def _move_horiz_to_end(
-    arr: np.ndarray,
-    expected_shape: tuple[int, ...],
-    axis: int | tuple[int, ...],
-) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
-    hndim = len(expected_shape)
-    axes: tuple[int, ...]
-    if hndim == 1:
-        if isinstance(axis, tuple):
-            if len(axis) != 1:
-                raise ValueError(f"invalid horizontal axis={axis!r} for 1D grid")
-            axes = (int(axis[0]),)
-        else:
-            axes = (int(axis),)
-    elif isinstance(axis, tuple):
-        axes = tuple(int(a) for a in axis)
-    elif int(axis) == -1:
-        axes = tuple(range(arr.ndim - hndim, arr.ndim))
-    else:
-        raise ValueError(
-            "regular 2D grids require axis=-1 or axis=(lat_axis, lon_axis)"
-        )
-    axes = tuple(a + arr.ndim if a < 0 else a for a in axes)
-    if len(axes) != hndim or len(set(axes)) != hndim or any(a < 0 or a >= arr.ndim for a in axes):
-        raise ValueError(f"invalid horizontal axis={axis!r} for array ndim={arr.ndim}")
-    actual = tuple(arr.shape[a] for a in axes)
-    if actual != expected_shape:
-        raise ValueError(f"expected horizontal shape {expected_shape}, got {actual}")
-    leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-    if axes == tuple(range(arr.ndim - hndim, arr.ndim)):
-        return arr, arr.shape[: arr.ndim - hndim], None
-    moved = np.transpose(arr, leading_axes + axes)
-    return moved, moved.shape[: arr.ndim - hndim], axes
-
-
-def _restore_horiz_axes(
-    arr: np.ndarray,
-    target_shape: tuple[int, ...],
-    original_axes: tuple[int, ...] | None,
-    source_hndim: int,
-) -> np.ndarray:
-    if original_axes is None:
-        return arr
-    target_hndim = len(target_shape)
-    leading_count = arr.ndim - target_hndim
-    input_ndim = leading_count + source_hndim
-    src_axes = tuple(a if a >= 0 else a + input_ndim for a in original_axes)
-    leading_src = [i for i in range(input_ndim) if i not in src_axes]
-    map_lead = dict(zip(leading_src, range(leading_count)))
-    tgt_axes = list(range(leading_count, arr.ndim))
-    insert_at = min(src_axes)
-    order: list[int] = []
-    inserted = False
-    for i in range(input_ndim):
-        if i == insert_at:
-            order.extend(tgt_axes)
-            inserted = True
-        if i not in src_axes:
-            order.append(map_lead[i])
-    if not inserted:
-        order.extend(tgt_axes)
-    return np.transpose(arr, order)
-
-
-def _extract_da_horiz_dims(da: xr.DataArray, grid) -> tuple[tuple[str, ...], list[str]]:
-    if isinstance(grid, CubedSphereGrid):
-        return _extract_cubed_sphere_da_dims(da, grid)
-    if isinstance(grid, HealpixGrid) or (isinstance(grid, GaussianGrid) and grid.is_reduced):
-        size = _grid_size(grid)
-        for dim in ("values", "cell", "cells", "pixel", "pixels", "rgrid", *da.dims):
-            if dim in da.dims and da.sizes[dim] == size:
-                dim_s = str(dim)
-                return (dim_s,), [str(d) for d in da.dims if d != dim]
-        raise ValueError(f"could not find 1D horizontal dimension of size {size} in {da.dims}")
-    hdims: tuple[str, ...]
-    if "latitude" in da.dims and "longitude" in da.dims:
-        hdims = ("latitude", "longitude")
-    elif "lat" in da.dims and "lon" in da.dims:
-        hdims = ("lat", "lon")
-    elif da.ndim >= 2 and da.shape[-2:] == _grid_horiz_shape(grid):
-        hdims = (str(da.dims[-2]), str(da.dims[-1]))
-    else:
-        raise ValueError(f"could not identify 2D horizontal dims for {grid!r} in {da.dims}")
-    return hdims, [str(d) for d in da.dims if d not in hdims]
-
-
 def _wrap_da_target(
     out_arr: np.ndarray,
     source_da: xr.DataArray,
@@ -323,33 +177,9 @@ def _wrap_da_target(
     if isinstance(source_grid, GaussianGrid):
         attrs = preserve_source_grid_attrs(attrs, source_grid)
 
-    if isinstance(target_grid, HealpixGrid):
-        dims = tuple(leading_dims) + ("values",)
-        coords["values"] = np.arange(target_grid.npoints)
-        coords["latitude"] = ("values", target_grid.lat_values())
-        coords["longitude"] = ("values", target_grid.lon_values())
-    elif isinstance(target_grid, GaussianGrid) and target_grid.is_reduced:
-        dims = tuple(leading_dims) + ("values",)
-        coords["values"] = np.arange(target_grid.size)
-        coords["latitude"] = ("values", _packed_latitudes_ro(target_grid).copy())
-        coords["longitude"] = ("values", _packed_longitudes_ro(target_grid).copy())
-    elif isinstance(target_grid, CubedSphereGrid):
-        dims = tuple(leading_dims) + ("panel", "y", "x")
-        coords["panel"] = np.arange(6)
-        coords["y"] = np.arange(target_grid.n)
-        coords["x"] = np.arange(target_grid.n)
-        coords["latitude"] = (("panel", "y", "x"), target_grid.lat_values())
-        coords["longitude"] = (("panel", "y", "x"), target_grid.lon_values())
-    elif isinstance(target_grid, ProjectedGrid):
-        dims = tuple(leading_dims) + ("y", "x")
-        coords["y"] = target_grid.y_values()
-        coords["x"] = target_grid.x_values()
-        coords["latitude"] = (("y", "x"), target_grid.lat_values())
-        coords["longitude"] = (("y", "x"), target_grid.lon_values())
-    else:
-        dims = tuple(leading_dims) + ("latitude", "longitude")
-        coords["latitude"] = grid_latitudes(target_grid)
-        coords["longitude"] = grid_longitudes(target_grid)
+    hdims, hcoords = _target_horiz_coords(target_grid)
+    dims = tuple(leading_dims) + hdims
+    coords.update(hcoords)
 
     attrs = update_target_grid_attrs(attrs, target_grid)
     attrs["fullpos_regrid_method"] = method
@@ -373,133 +203,6 @@ def _resolve_source_for_obj(obj, source_grid):
         inferred = infer_source_grid(obj)
         return parse_grid(inferred)
     raise ValueError("source_grid is required for NumPy array inputs")
-
-
-def _target_horiz_vars(xr, target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
-    if isinstance(target_grid, HealpixGrid):
-        dims: tuple[str, ...] = ("values",)
-        coord_vars: dict[str, Any] = {
-            "values": xr.Variable(("values",), np.arange(target_grid.npoints)),
-            "latitude": xr.Variable(("values",), target_grid.lat_values()),
-            "longitude": xr.Variable(("values",), target_grid.lon_values()),
-        }
-        return dims, coord_vars
-    if isinstance(target_grid, GaussianGrid) and target_grid.is_reduced:
-        dims = ("values",)
-        coord_vars = {
-            "values": xr.Variable(("values",), np.arange(target_grid.size)),
-            "latitude": xr.Variable(("values",), _packed_latitudes_ro(target_grid).copy()),
-            "longitude": xr.Variable(("values",), _packed_longitudes_ro(target_grid).copy()),
-        }
-        return dims, coord_vars
-    if isinstance(target_grid, CubedSphereGrid):
-        dims = ("panel", "y", "x")
-        coord_vars = {
-            "panel": xr.Variable(("panel",), np.arange(6)),
-            "y": xr.Variable(("y",), np.arange(target_grid.n)),
-            "x": xr.Variable(("x",), np.arange(target_grid.n)),
-            "latitude": xr.Variable(("panel", "y", "x"), target_grid.lat_values()),
-            "longitude": xr.Variable(("panel", "y", "x"), target_grid.lon_values()),
-        }
-        return dims, coord_vars
-    if isinstance(target_grid, ProjectedGrid):
-        dims = ("y", "x")
-        coord_vars = {
-            "y": xr.Variable(("y",), target_grid.y_values()),
-            "x": xr.Variable(("x",), target_grid.x_values()),
-            "latitude": xr.Variable(("y", "x"), target_grid.lat_values()),
-            "longitude": xr.Variable(("y", "x"), target_grid.lon_values()),
-        }
-        return dims, coord_vars
-    dims = ("latitude", "longitude")
-    coord_vars = {
-        "latitude": xr.Variable(("latitude",), grid_latitudes(target_grid)),
-        "longitude": xr.Variable(("longitude",), grid_longitudes(target_grid)),
-    }
-    return dims, coord_vars
-
-
-def _build_grid_attr_patch(
-    src_parsed,
-    tgt_parsed,
-    *,
-    tgt_patch: dict[str, Any],
-    method_label: str,
-) -> tuple[dict[str, Any], str]:
-    patch: dict[str, Any] = {}
-    if isinstance(src_parsed, GaussianGrid):
-        patch.update(preserve_source_grid_attrs({}, src_parsed))
-    patch.update(tgt_patch)
-    patch["fullpos_regrid_method"] = method_label
-    history_line = append_history(
-        {},
-        format_regrid_history(
-            source_grid=src_parsed,
-            target_grid=tgt_parsed,
-            method=method_label,
-            chunk_size=None,
-        ),
-    )["history"]
-    return patch, history_line
-
-
-def _apply_var_attrs_patch(
-    source_attrs: Mapping[str, Any],
-    *,
-    grid_patch: dict[str, Any],
-    history_line: str,
-    keep_attrs: bool,
-) -> dict[str, Any]:
-    if not keep_attrs or not source_attrs:
-        out = dict(grid_patch)
-        out["history"] = history_line
-        return out
-    out = clear_grid_grib_attrs(source_attrs)
-    out.update(grid_patch)
-    prev = out.get("history")
-    out["history"] = f"{history_line}\n{prev}" if prev else history_line
-    return out
-
-
-def _finalize_dataset_coords_and_attrs(
-    values: xr.Dataset,
-    *,
-    data_vars: dict[str, Any],
-    used_dims: set[str],
-    replaced_hdims: set[str],
-    ds_coords: dict[str, Any],
-    ds_refs: set[str] | None,
-    source_grid,
-    tgt_parsed,
-    method_label: str,
-    keep_attrs: bool,
-) -> dict[str, Any]:
-    for cname, coord in values.coords.items():
-        cname_str = str(cname)
-        if cname_str in ds_coords:
-            continue
-        c_dims = {str(d) for d in coord.dims}
-        if c_dims & replaced_hdims:
-            continue
-        if not c_dims.issubset(used_dims):
-            continue
-        if coord.ndim == 0 and is_grid_mapping_coord(
-            cname_str, coord, referenced_names=ds_refs
-        ):
-            continue
-        ds_coords[cname_str] = coord.variable
-
-    ds_attrs = clear_grid_grib_attrs(values.attrs) if keep_attrs else {}
-    return append_history(
-        ds_attrs,
-        format_regrid_history(
-            source_grid=source_grid or "inferred",
-            target_grid=tgt_parsed,
-            method=method_label,
-            chunk_size=None,
-            variables=list(data_vars),
-        ),
-    )
 
 
 def _normalize_conservative_order_and_limiter(

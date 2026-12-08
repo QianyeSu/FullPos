@@ -36,6 +36,7 @@ from .._grid_utils import (
     _move_horizontal_to_end,
     _resolve_input_horiz_shape,
 )
+from ._grid_utils import _grid_latlon_rad_1d
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..grids import (
     CurvilinearGrid,
@@ -99,10 +100,8 @@ def _resolve_grid_latlon_rad_1d(
     if grid is not None:
         if lats is not None or lons is not None:
             raise ValueError("pass either grid or lats/lons, not both")
-        from .regridder import _target_latlon_rad_1d
-
         parsed = parse_grid(grid)
-        lats_rad, lons_rad = _target_latlon_rad_1d(parsed)
+        lats_rad, lons_rad = _grid_latlon_rad_1d(parsed)
         return lats_rad, lons_rad, _horizontal_shape(parsed), parsed
 
     if lats is None or lons is None:

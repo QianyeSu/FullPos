@@ -894,7 +894,7 @@ def _wrap_diagnostic_output(
 
 
 # ---------------------------------------------------------------------------
-# Phase 3D: OpenIFS CY49R1 POS Classic Diagnostics (`PPGEOP`, `PPPMER`, `GPRH`)
+# OpenIFS CY49R1 POS Classic Diagnostics (`PPGEOP`, `PPPMER`, `GPRH`)
 # ---------------------------------------------------------------------------
 
 
@@ -1624,7 +1624,7 @@ def _is_derived_pos_variable(
     explicit_variables: bool,
     allow_surface_z_override: bool = False,
 ) -> bool:
-    """Return True when ``name`` should be synthesized via Phase 3D POS diagnostics."""
+    """Return True when ``name`` should be synthesized via POS diagnostics."""
     if not explicit_variables or name not in DERIVED_POS_VARIABLES:
         return False
     if name in obj.data_vars:
@@ -1644,7 +1644,7 @@ def _derived_var_names(
     explicit_variables: bool,
     allow_surface_z_override: bool = False,
 ) -> set[str]:
-    """Return the subset of ``selected`` to synthesize via Phase 3D POS diagnostics."""
+    """Return the subset of ``selected`` to synthesize via POS diagnostics."""
     return {
         name
         for name in selected

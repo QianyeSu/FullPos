@@ -386,7 +386,7 @@ def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:
         rel = float(np.max(np.abs(dec_f32[key].astype(np.float64) - dec_f64[key]))) / scale
         assert rel < 1.0e-5, f"{key}: f32 rel diff = {rel:.3e}"
 
-    # Direct PyO3 F-contiguous safety audit (zero Bug V1 transpose hazard!).
+    # Direct PyO3 F-contiguous safety check (zero transpose hazard).
     u_f_order = np.asfortranarray(u_f64)
     v_f_order = np.asfortranarray(v_f64)
     vor_f_order = np.asfortranarray(vor_s)

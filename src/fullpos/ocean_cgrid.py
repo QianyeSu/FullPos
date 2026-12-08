@@ -32,6 +32,7 @@ from ._grid_utils import (
     _move_horizontal_from_end,
     _move_horizontal_to_end,
     _referenced_grid_mapping_names,
+    _restore_horizontal_order,
     is_grid_mapping_coord,
 )
 from ._resource_budget import scoped_threads
@@ -49,6 +50,7 @@ from .grids import (
     ProjectedGrid,
     RegularLatLonGrid,
     UnstructuredGrid,
+    _opt_array_equal as _optional_array_equal,
     curvilinear_grid,
     parse_grid,
 )
@@ -151,17 +153,6 @@ def _ro_bool(arr: np.ndarray) -> np.ndarray:
     out = np.ascontiguousarray(arr, dtype=bool)
     out.setflags(write=False)
     return out
-
-
-def _optional_array_equal(
-    a: np.ndarray[Any, Any] | None,
-    b: np.ndarray[Any, Any] | None,
-) -> bool:
-    if a is b:
-        return True
-    if a is None or b is None:
-        return False
-    return bool(np.array_equal(a, b))
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -873,22 +864,7 @@ def _move_dask_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tupl
             return dask_da.moveaxis(arr, (-2, -1), moved_back)
         target_ndim = len(tgt_shape)
         leading_count = arr.ndim - target_ndim
-        input_ndim = leading_count + n_h
-        source_axes = tuple(ax if ax >= 0 else ax + input_ndim for ax in moved_back)
-        leading_source_axes = [ax for ax in range(input_ndim) if ax not in source_axes]
-        leading_map = dict(zip(leading_source_axes, range(leading_count)))
-        target_axes = list(range(leading_count, arr.ndim))
-        insert_at = min(source_axes)
-        output_order: list[int] = []
-        inserted = False
-        for ax in range(input_ndim):
-            if ax == insert_at:
-                output_order.extend(target_axes)
-                inserted = True
-            if ax not in source_axes:
-                output_order.append(leading_map[ax])
-        if not inserted:
-            output_order.extend(target_axes)
+        output_order = _restore_horizontal_order(leading_count, target_ndim, moved_back, n_h)
         return dask_da.transpose(arr, output_order)
     return _move_horizontal_from_end(arr, tgt_shape, moved_back, n_h)
 
@@ -1705,15 +1681,16 @@ def _resolve_target_payload(
             },
         }
 
-    from .interpolation.regridder import Regridder, _target_latlon_rad_1d
+    from .interpolation._grid_utils import (
+        _grid_horiz_shape,
+        _grid_latlon_rad_1d,
+        _target_horiz_coords,
+    )
 
     parsed = parse_grid(target_grid)
-    rg_dummy = Regridder.__new__(Regridder)
-    rg_dummy.target_grid = parsed
-    tgt_shape = tuple(int(d) for d in rg_dummy.target_shape)
-    tgt_dims = rg_dummy.target_dims
-    tgt_coords = rg_dummy.target_coords
-    lats_rad, lons_rad = _target_latlon_rad_1d(parsed)
+    tgt_shape = _grid_horiz_shape(parsed)
+    tgt_dims, tgt_coords = _target_horiz_coords(parsed)
+    lats_rad, lons_rad = _grid_latlon_rad_1d(parsed)
     lats_1d = np.ascontiguousarray(lats_rad.ravel(), dtype=np.float64)
     lons_1d = np.ascontiguousarray(lons_rad.ravel(), dtype=np.float64)
 

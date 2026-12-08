@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -12,6 +11,12 @@ from ..metadata import append_history
 if TYPE_CHECKING:
     import xarray as xr
 from ..native import add_native_runtime_dir
+from ._hybrid import (
+    _coefficients_from_grib_pv,
+    _coefficients_from_source,
+    _normalize_surface_pressure,
+    _select_hybrid_coefficients_for_levels,
+)
 from .common import build_vertical_coords
 from .constants import (
     ThermodynamicConstantsLike,
@@ -1122,53 +1127,6 @@ def _resolve_hybrid_coefficients(
     )
 
 
-def _coefficients_from_grib_pv(pv) -> tuple[np.ndarray, np.ndarray]:
-    """Split GRIB_pv metadata into native A and B half-level arrays."""
-    arr = np.asarray(pv, dtype=np.float64).reshape(-1)
-    if arr.size == 0 or arr.size % 2 != 0:
-        raise ValueError("GRIB_pv must contain an even number of A/B half-level coefficients")
-    half = arr.size // 2
-    return arr[:half].copy(), arr[half:].copy()
-
-
-def _select_hybrid_coefficients_for_levels(
-    obj: xr.DataArray,
-    *,
-    hybrid_dim: str,
-    ak: np.ndarray,
-    bk: np.ndarray,
-    expected_half_levels: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Select matching half-level coefficients for a contiguous level subset."""
-    if ak.size == expected_half_levels and bk.size == expected_half_levels:
-        return ak, bk
-    if ak.size != bk.size or hybrid_dim not in obj.coords:
-        return ak, bk
-    coord = np.asarray(obj.coords[hybrid_dim].values)
-    if coord.size + 1 != expected_half_levels:
-        return ak, bk
-    try:
-        levels = coord.astype(np.int64)
-    except (TypeError, ValueError):
-        return ak, bk
-    if not np.allclose(coord, levels):
-        return ak, bk
-    if levels.size == 0 or not np.array_equal(np.diff(levels), np.ones(levels.size - 1, dtype=np.int64)):
-        return ak, bk
-
-    candidates = []
-    lvl_min = int(np.min(levels))
-    lvl_max = int(np.max(levels))
-    if lvl_min >= 1:
-        candidates.append((lvl_min - 1, lvl_max + 1))
-    if lvl_min >= 0:
-        candidates.append((lvl_min, lvl_max + 2))
-    for start, stop in candidates:
-        if start >= 0 and stop <= ak.size and stop - start == expected_half_levels:
-            return ak[start:stop].copy(), bk[start:stop].copy()
-    return ak, bk
-
-
 def _midlevel_coefficients_from_half_levels(
     ak: np.ndarray,
     bk: np.ndarray,
@@ -1198,32 +1156,6 @@ def _infer_reference_pressure_from_ak(ak: np.ndarray, *, units: str | None = Non
     return 100000.0
 
 
-def _coefficients_from_source(source) -> tuple[np.ndarray, np.ndarray]:
-    """Load hybrid A/B coefficient arrays from a tuple, Dataset, or file path."""
-    if isinstance(source, tuple) and len(source) == 2:
-        return (
-            np.asarray(source[0], dtype=np.float64).reshape(-1),
-            np.asarray(source[1], dtype=np.float64).reshape(-1),
-        )
-    if is_dataset(source):
-        ds = source
-    else:
-        xr = import_xarray()
-        path = Path(source)
-        ds = xr.open_dataset(path)
-    if "hyai" in ds and "hybi" in ds:
-        return (
-            np.asarray(ds["hyai"].values, dtype=np.float64).reshape(-1),
-            np.asarray(ds["hybi"].values, dtype=np.float64).reshape(-1),
-        )
-    if "a" in ds and "b" in ds:
-        return (
-            np.asarray(ds["a"].values, dtype=np.float64).reshape(-1),
-            np.asarray(ds["b"].values, dtype=np.float64).reshape(-1),
-        )
-    raise ValueError("hybrid_coefficients must provide hyai/hybi or a/b variables")
-
-
 def _resolve_surface_pressure(
     reference: xr.DataArray,
     *,
@@ -1237,22 +1169,6 @@ def _resolve_surface_pressure(
         )
     ps = _normalize_surface_pressure(ps)
     return _align_surface_pressure(reference, ps)
-
-
-def _normalize_surface_pressure(ps: xr.DataArray) -> xr.DataArray:
-    """Convert lnsp to sp before handing the field to native FULLPOS."""
-    name = str(ps.name or "").lower()
-    short_name = str(ps.attrs.get("GRIB_shortName", "")).lower()
-    if name == "lnsp" or short_name == "lnsp":
-        xr = import_xarray()
-        out = xr.apply_ufunc(np.exp, ps)
-        out.name = "sp"
-        out.attrs = dict(ps.attrs)
-        out.attrs["GRIB_shortName"] = "sp"
-        out.attrs["long_name"] = "surface pressure"
-        out.attrs["units"] = "Pa"
-        return out
-    return ps
 
 
 def _align_surface_pressure(
