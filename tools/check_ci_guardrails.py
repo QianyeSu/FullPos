@@ -210,7 +210,29 @@ class CloneMatch:
     file_b: str
     start_b: int
     end_b: int
+    tok_start_b: int
     token_count: int
+
+
+@dataclass(frozen=True)
+class LangCpdSummary:
+    """Per-language copy-paste duplication summary metrics."""
+
+    label: str
+    files: int
+    lines: int
+    tokens: int
+    clones: int
+    dup_lines: int
+    dup_tokens: int
+
+    @property
+    def lines_pct(self) -> float:
+        return 100.0 * self.dup_lines / max(self.lines, 1)
+
+    @property
+    def tokens_pct(self) -> float:
+        return 100.0 * self.dup_tokens / max(self.tokens, 1)
 
 
 def _collect_cpd_targets(root: pathlib.Path) -> list[tuple[pathlib.Path, str, str]]:
@@ -358,18 +380,109 @@ def _find_language_clones(
                         file_b=t_b.rel_path,
                         start_b=sb,
                         end_b=eb,
+                        tok_start_b=pb_i,
                         token_count=length,
                     )
                 )
     return matches
 
 
-def _count_duplicated_lines(matches: list[CloneMatch]) -> dict[str, set[int]]:
-    """Count duplicated lines by marking each N-1 duplicate span (keeping 1 canonical copy)."""
-    covered: dict[str, set[int]] = {}
+def _count_duplication_coverage(
+    matches: list[CloneMatch],
+) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
+    """Count duplicated lines and tokens by marking each N-1 duplicate span."""
+    covered_lines: dict[str, set[int]] = {}
+    covered_tokens: dict[str, set[int]] = {}
     for m in matches:
-        covered.setdefault(m.file_b, set()).update(range(m.start_b, m.end_b + 1))
-    return covered
+        covered_lines.setdefault(m.file_b, set()).update(range(m.start_b, m.end_b + 1))
+        covered_tokens.setdefault(m.file_b, set()).update(
+            range(m.tok_start_b, m.tok_start_b + m.token_count)
+        )
+    return covered_lines, covered_tokens
+
+
+def _format_cpd_console_table(
+    rows: list[LangCpdSummary],
+    total: LangCpdSummary,
+) -> list[str]:
+    """Render a compact jscpd-style ASCII/Unicode summary table."""
+    headers = (
+        "Format",
+        "Files",
+        "Lines",
+        "Clones",
+        "Duplicated lines",
+        "Duplicated tokens",
+    )
+    table_rows = [
+        (
+            r.label,
+            str(r.files),
+            str(r.lines),
+            str(r.clones),
+            f"{r.dup_lines} ({r.lines_pct:.2f}%)",
+            f"{r.dup_tokens} ({r.tokens_pct:.2f}%)",
+        )
+        for r in (*rows, total)
+    ]
+    widths = [max(len(headers[c]), *(len(row[c]) for row in table_rows)) for c in range(6)]
+
+    def _rule(left: str, mid: str, right: str) -> str:
+        return left + mid.join("─" * (w + 2) for w in widths) + right
+
+    def _fmt(row: tuple[str, ...]) -> str:
+        cells = [
+            f" {row[0].ljust(widths[0])} ",
+            *(f" {row[c].rjust(widths[c])} " for c in range(1, 6)),
+        ]
+        return "│" + "│".join(cells) + "│"
+
+    out = [
+        _rule("┌", "┬", "┐"),
+        _fmt(headers),
+        _rule("├", "┼", "┤"),
+    ]
+    for r in table_rows[:-1]:
+        out.append(_fmt(r))
+    out.append(_rule("├", "┼", "┤"))
+    out.append(_fmt(table_rows[-1]))
+    out.append(_rule("└", "┴", "┘"))
+    return out
+
+
+def _write_cpd_markdown_summary(
+    summary_path: str,
+    rows: list[LangCpdSummary],
+    total: LangCpdSummary,
+    top_matches: list[CloneMatch],
+    *,
+    threshold: float,
+    elapsed: float,
+) -> None:
+    """Append a Markdown summary table and top clones to GITHUB_STEP_SUMMARY."""
+    status = "PASS" if total.lines_pct <= threshold else "FAIL"
+    lines = [
+        f"### Copy-Paste Duplication Guard ({status}: {total.lines_pct:.2f}% <= {threshold:.2f}% in {elapsed:.2f}s)",
+        "",
+        "| Format | Files | Lines | Clones | Duplicated lines | Duplicated tokens |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in (*rows, total):
+        name = f"**{r.label}**" if r is total else r.label
+        lines.append(
+            f"| {name} | {r.files} | {r.lines} | {r.clones} "
+            f"| {r.dup_lines} ({r.lines_pct:.2f}%) | {r.dup_tokens} ({r.tokens_pct:.2f}%) |"
+        )
+    if top_matches:
+        lines.extend(["", "<details><summary>Top detected clones</summary>", "", "```text"])
+        for m in top_matches:
+            lines.append(
+                f"({m.lang}, {m.token_count} tokens) "
+                f"{m.file_a}:{m.start_a}-{m.end_a} <-> {m.file_b}:{m.start_b}-{m.end_b}"
+            )
+        lines.extend(["```", "</details>", ""])
+    with pathlib.Path(summary_path).open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
 def run_cpd(
@@ -389,7 +502,7 @@ def run_cpd(
     n_workers = workers if workers and workers > 0 else min(os.cpu_count() or 2, 8)
     print(
         f"[cpd] Stage 1/3: tokenizing {len(targets)} files "
-        f"({py_count} Python, {rs_count} Rust) with {n_workers} worker(s)...",
+        f"({py_count} python, {rs_count} rust) with {n_workers} worker(s)...",
         flush=True,
     )
 
@@ -405,49 +518,63 @@ def run_cpd(
         by_lang.setdefault(tf.lang, []).append(tf)
 
     all_matches: list[CloneMatch] = []
-    lang_stats: list[str] = []
-    total_lines = 0
-    total_dup = 0
-    for lang, label in (("python", "Python"), ("rust", "Rust")):
+    rows: list[LangCpdSummary] = []
+    for lang in ("python", "rust"):
         group = by_lang.get(lang, [])
         matches = _find_language_clones(group, min_lines=min_lines, min_tokens=min_tokens)
-        covered = _count_duplicated_lines(matches)
-        lines = sum(tf.line_count for tf in group)
-        dup = sum(len(s) for s in covered.values())
-        pct = 100.0 * dup / max(lines, 1)
-        total_lines += lines
-        total_dup += dup
+        cov_lines, cov_tokens = _count_duplication_coverage(matches)
+        rows.append(
+            LangCpdSummary(
+                label=lang,
+                files=len(group),
+                lines=sum(tf.line_count for tf in group),
+                tokens=sum(len(tf.tokens) for tf in group),
+                clones=len(matches),
+                dup_lines=sum(len(s) for s in cov_lines.values()),
+                dup_tokens=sum(len(s) for s in cov_tokens.values()),
+            )
+        )
         all_matches.extend(matches)
-        lang_stats.append(f"{label} {pct:.2f}% ({dup}/{lines} lines, {len(matches)} clones)")
 
-    overall_pct = 100.0 * total_dup / max(total_lines, 1)
+    total = LangCpdSummary(
+        label="Total:",
+        files=sum(r.files for r in rows),
+        lines=sum(r.lines for r in rows),
+        tokens=sum(r.tokens for r in rows),
+        clones=sum(r.clones for r in rows),
+        dup_lines=sum(r.dup_lines for r in rows),
+        dup_tokens=sum(r.dup_tokens for r in rows),
+    )
     elapsed = time.perf_counter() - t0
-    report_lines = [
-        f"[cpd] Stage 3/3: {' | '.join(lang_stats)} | Total {overall_pct:.2f}% "
-        f"({total_dup}/{total_lines} lines, threshold <= {threshold:.2f}%) in {elapsed:.2f}s"
-    ]
     top_matches = sorted(all_matches, key=lambda m: (-m.token_count, m.file_a, m.start_a))[:15]
+
+    print(
+        f"[cpd] Stage 3/3: completed in {elapsed:.2f}s (threshold <= {threshold:.2f}%)",
+        flush=True,
+    )
+    for table_line in _format_cpd_console_table(rows, total):
+        print(table_line, flush=True)
     for m in top_matches:
-        report_lines.append(
+        print(
             f"[cpd]   clone ({m.lang}, {m.token_count} tokens): "
-            f"{m.file_a}:{m.start_a}-{m.end_a} <-> {m.file_b}:{m.start_b}-{m.end_b}"
+            f"{m.file_a}:{m.start_a}-{m.end_a} <-> {m.file_b}:{m.start_b}-{m.end_b}",
+            flush=True,
         )
 
-    for line in report_lines:
-        print(line, flush=True)
-
     if summary_path:
-        with pathlib.Path(summary_path).open("a", encoding="utf-8") as fh:
-            fh.write(f"### Copy-Paste Duplication Guard (multiprocess CPD <= {threshold:.2f}%)\n")
-            fh.write("```text\n")
-            for line in report_lines:
-                fh.write(line + "\n")
-            fh.write("```\n")
+        _write_cpd_markdown_summary(
+            summary_path,
+            rows,
+            total,
+            top_matches,
+            threshold=threshold,
+            elapsed=elapsed,
+        )
 
-    if overall_pct > threshold:
+    if total.lines_pct > threshold:
         return False, [
-            f"CPD duplication {overall_pct:.2f}% exceeds threshold {threshold:.2f}% "
-            f"({total_dup}/{total_lines} lines across {len(all_matches)} clones)"
+            f"CPD duplication {total.lines_pct:.2f}% exceeds threshold {threshold:.2f}% "
+            f"({total.dup_lines}/{total.lines} lines across {total.clones} clones)"
         ]
     return True, []
 
