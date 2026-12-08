@@ -20,8 +20,7 @@
 //!   horizontal weight engine with coupled `(u, v)` wet-mask normalization -> geographic A-grid
 //!   or target `ArakawaCGrid` `(U, V)` face projection.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 
@@ -31,8 +30,11 @@ use crate::conservative::{clip_halfplane, ConservativeGrid, Poly2D, RingGridDesc
 use crate::fe::{FeMesh, FeMissingMode, FeOptions, FePlan, FeProjectionFail, FeQuadMode};
 use crate::knn::{KnnPick, KnnPlan};
 use crate::nonlinear::MissingValueMode;
-use crate::plan::{should_parallelize, Fingerprint, MAX_CACHED_PLANS};
-use crate::spatial::{chord2_to_arc_rad, dist2_xyz, latlon_to_unit_xyz, KdScratch, SphereKdTree};
+use crate::plan::{should_parallelize, BoundedLruCache, Fingerprint};
+use crate::spatial::{
+    chord2_to_arc_rad, cross3, dist2_xyz, dot3, latlon_to_unit_xyz, normalize3, sub3, KdScratch,
+    SphereKdTree,
+};
 use crate::vector::{apply_weights_csr_vector, curvilinear_rotation_angles, ZeroAllocFloat};
 use crate::voronoi::{VoronoiConfig, VoronoiPlan};
 use crate::weights::CsrWeights;
@@ -343,36 +345,6 @@ impl<'a> E3Slice<'a> {
 // ---------------------------------------------------------------------------
 // Geometry & metric validation / great-circle inference
 // ---------------------------------------------------------------------------
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
-    let n2 = dot3(a, a);
-    if n2 > 1.0e-30 && n2.is_finite() {
-        let inv = 1.0 / n2.sqrt();
-        Some([a[0] * inv, a[1] * inv, a[2] * inv])
-    } else {
-        None
-    }
-}
 
 #[inline]
 fn unit_midpoint(a: [f64; 3], b: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
@@ -3181,35 +3153,22 @@ fn source_grid_fingerprint(src: &CGridView<'_>, method: CGridRegridMethod) -> Fi
     Fingerprint(h1, h2)
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CGridCacheKey {
     src: Fingerprint,
     tgt: Fingerprint,
 }
 
-struct CGridCsrCacheState {
-    entries: HashMap<CGridCacheKey, Arc<CsrWeights>>,
-    lru: Vec<CGridCacheKey>,
-}
+static GLOBAL_CGRID_CACHE: OnceLock<BoundedLruCache<CGridCacheKey, CsrWeights>> = OnceLock::new();
 
-static GLOBAL_CGRID_CACHE: OnceLock<Mutex<CGridCsrCacheState>> = OnceLock::new();
-
-fn cgrid_cache() -> &'static Mutex<CGridCsrCacheState> {
-    GLOBAL_CGRID_CACHE.get_or_init(|| {
-        Mutex::new(CGridCsrCacheState {
-            entries: HashMap::new(),
-            lru: Vec::new(),
-        })
-    })
+fn cgrid_cache() -> &'static BoundedLruCache<CGridCacheKey, CsrWeights> {
+    GLOBAL_CGRID_CACHE.get_or_init(BoundedLruCache::default)
 }
 
 /// Clear the bounded global Arakawa-C CSR plan cache.
 pub fn clear_cgrid_caches() {
-    if let Some(m) = GLOBAL_CGRID_CACHE.get() {
-        if let Ok(mut guard) = m.lock() {
-            guard.entries.clear();
-            guard.lru.clear();
-        }
+    if let Some(cache) = GLOBAL_CGRID_CACHE.get() {
+        cache.clear();
     }
 }
 
@@ -3359,35 +3318,7 @@ fn get_or_build_cgrid_csr(
         src: source_grid_fingerprint(src, method),
         tgt: tgt.fingerprint(method),
     };
-    {
-        let mut guard = cgrid_cache()
-            .lock()
-            .map_err(|_| FullposError::NumericalError("cgrid cache lock poisoned".into()))?;
-        if let Some(hit) = guard.entries.get(&key).cloned() {
-            if let Some(pos) = guard.lru.iter().position(|k| k == &key) {
-                guard.lru.remove(pos);
-            }
-            guard.lru.push(key);
-            return Ok(hit);
-        }
-    }
-    let built = Arc::new(build_cgrid_target_csr(src, tgt, method)?);
-    {
-        let mut guard = cgrid_cache()
-            .lock()
-            .map_err(|_| FullposError::NumericalError("cgrid cache lock poisoned".into()))?;
-        if !guard.entries.contains_key(&key) {
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some(oldest) = guard.lru.first().cloned() {
-                    guard.lru.remove(0);
-                    guard.entries.remove(&oldest);
-                }
-            }
-            guard.lru.push(key.clone());
-            guard.entries.insert(key, Arc::clone(&built));
-        }
-    }
-    Ok(built)
+    cgrid_cache().get_or_build_with(key, || build_cgrid_target_csr(src, tgt, method))
 }
 
 /// Remap staggered Arakawa-C `(u_c, v_c)` fields to either any FullPos A-grid or a target

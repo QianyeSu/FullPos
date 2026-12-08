@@ -16,13 +16,14 @@
 //!   the fly inside each tile (`GPHPRE` + `GPGEO` using [`fast_ln_f64`]) when `geopotential`
 //!   is omitted.
 
-use fullpos_core::constants::{RHYDR0, TOPPRES};
+use fullpos_core::constants::TOPPRES;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
-use crate::fast_math::{fast_ln_f64, fast_ln_f64x4};
+use crate::fast_math::fast_ln_f64x4;
 use crate::pp_chain::should_parallelize;
+use crate::stream_state::eval_gphpre_layer_fast;
 use crate::targets::VERTICAL_TILE_COLS;
 
 /// Tile width along `n_inner` for strided `(n_outer, nlev, n_inner)` column accumulation
@@ -344,19 +345,6 @@ fn validate_surface_pressures(ps: &[f64], ncol: usize) -> Result<(f64, f64)> {
     Ok((ps_min, ps_max))
 }
 
-#[inline(always)]
-fn eval_gphpre_layer(p_top: f64, p_bot: f64, is_top_layer: bool, has_zero_top: bool) -> (f64, f64) {
-    if is_top_layer && has_zero_top && p_top <= TOPPRES {
-        let lnpr = fast_ln_f64(p_bot / TOPPRES);
-        (lnpr, RHYDR0)
-    } else {
-        let dp = p_bot - p_top;
-        let lnpr = fast_ln_f64(p_bot / p_top);
-        let alph = 1.0 - (p_top / dp) * lnpr;
-        (lnpr, alph)
-    }
-}
-
 /// Precomputed `O(nlev)` hybrid layer thickness coefficients `(da_k, db_k)` and optional
 /// pure-pressure top prefix for on-the-fly `GPHPRE` + `GPGEO`.
 struct HybridPrecomp<'a> {
@@ -471,7 +459,7 @@ impl<'a> HybridPrecomp<'a> {
                     let p_t = ak[k];
                     let p_b = ak[k + 1];
                     prefix_dp.push(p_b - p_t);
-                    let (lnpr, alph) = eval_gphpre_layer(p_t, p_b, k == 0, has_zero_top);
+                    let (lnpr, alph) = eval_gphpre_layer_fast(p_t, p_b, k == 0, has_zero_top);
                     prefix_lnpr.push(lnpr);
                     prefix_alph.push(alph);
                 }
@@ -3678,7 +3666,7 @@ fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: Th
                                         let pb = a1 + b1 * ps4[m];
                                         let dp = pb - pt;
                                         let (_lnpr, alph) =
-                                            eval_gphpre_layer(pt, pb, true, hyb.has_zero_top);
+                                            eval_gphpre_layer_fast(pt, pb, true, hyb.has_zero_top);
                                         let tkm = match m {
                                             0 => t0[0].to_f64(),
                                             1 => t1[0].to_f64(),
@@ -4153,7 +4141,7 @@ fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat, C: ThermoConstSource>(
             (hyb.prefix_dp[k], hyb.prefix_lnpr[k], hyb.prefix_alph[k])
         } else {
             let is_top = if !hyb.reversed { k == 0 } else { k == nlev - 1 };
-            let (lp, al) = eval_gphpre_layer(p_t, p_b, is_top, hyb.has_zero_top);
+            let (lp, al) = eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top);
             (p_b - p_t, lp, al)
         };
         let tk = t_col[k].to_f64();
@@ -4720,7 +4708,8 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource
                         let p1 = a1 + b1 * ps_j;
                         let (p_t, p_b) = if !hyb.reversed { (p0, p1) } else { (p1, p0) };
                         let dp = p_b - p_t;
-                        let (lnpr, alph) = eval_gphpre_layer(p_t, p_b, is_top, hyb.has_zero_top);
+                        let (lnpr, alph) =
+                            eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top);
                         let tk = tr[lj].to_f64();
                         let qk = qr.map_or(0.0, |r| r[lj].to_f64());
                         let r_moist = if qr.is_some() {
@@ -4788,7 +4777,8 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource
                         let idx = (o * nlev + k) * n_inner + col_start + lj;
                         let (p_t, p_b) = hyb.layer_bounds(k, ps_j);
                         let is_top = if !hyb.reversed { k == 0 } else { k == nlev - 1 };
-                        let (lnpr, alph) = eval_gphpre_layer(p_t, p_b, is_top, hyb.has_zero_top);
+                        let (lnpr, alph) =
+                            eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top);
                         let tk = t[idx].to_f64();
                         let qk = q.map_or(0.0, |qs| qs[idx].to_f64());
                         let r_moist = if q.is_some() && qk.is_finite() {
@@ -5304,7 +5294,7 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
     let mut lnpr = Vec::with_capacity(nlev);
     let mut alph = Vec::with_capacity(nlev);
     for k in 0..nlev {
-        let (lp, al) = eval_gphpre_layer(p1d.p_lo[k], p1d.p_hi[k], k == top_k, has_zero_top);
+        let (lp, al) = eval_gphpre_layer_fast(p1d.p_lo[k], p1d.p_hi[k], k == top_k, has_zero_top);
         lnpr.push(lp);
         alph.push(al);
     }
@@ -5918,7 +5908,7 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                         } else {
                             let is_top = (lo - col_top).abs() <= 1.0e-12;
                             let (lnpr, alph) =
-                                eval_gphpre_layer(lo, hydro_hi, is_top, has_zero_top);
+                                eval_gphpre_layer_fast(lo, hydro_hi, is_top, has_zero_top);
                             let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
                                 thermo.r_moist(qk)
                             } else {

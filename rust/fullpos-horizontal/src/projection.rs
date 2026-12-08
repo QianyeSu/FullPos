@@ -9,33 +9,14 @@
 //!
 //! Spherical Earth geometry uses ECMWF `YOMCST::RA = 6_371_229.0 m` by default.
 
-use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use fullpos_core::constants::{DEG2RAD, RA, RAD2DEG};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
-
-const TWO_PI: f64 = 2.0 * PI;
-
-#[inline]
-fn wrap_lon_rad_pm_pi(lon: f64) -> f64 {
-    let mut x = (lon + PI).rem_euclid(TWO_PI) - PI;
-    if x <= -PI {
-        x += TWO_PI;
-    }
-    x
-}
-
-#[inline]
-fn wrap_lon_deg_0_360(lon_deg: f64) -> f64 {
-    let mut x = lon_deg.rem_euclid(360.0);
-    if x >= 360.0 || x == -0.0 {
-        x = 0.0;
-    }
-    x
-}
+use crate::spatial::{wrap_lon_deg_0_360, wrap_lon_rad_pm_pi};
 
 // ---------------------------------------------------------------------------
 // 1. Vector & 2nd-Order Tensor Rotation + Map-Factor Scaling (FPTENSOR / FPGEO)

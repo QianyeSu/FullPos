@@ -197,7 +197,7 @@ impl InterpolationMethod {
 /// Polar row treatment policy for regular horizontal interpolation (`SLEXTPOL` opt-in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PolarMode {
-    /// Phase-2 backward-compatible polar guard rows (`~safe` rows fall back to nearest halo/row).
+    /// Backward-compatible polar guard rows (`~safe` rows fall back to nearest halo/row).
     #[default]
     Legacy,
     /// Authentic OpenIFS `SLEXTPOL` across-pole virtual mirror rows (+pi longitude shift)
@@ -1221,6 +1221,19 @@ pub(crate) fn fpnear_spiral_coords(kslwide: usize) -> Vec<(usize, usize)> {
     coords
 }
 
+#[inline]
+pub(crate) fn suhox1_ila_kla(plat: f64, source_lats: &[f64], p4jp: f64) -> (isize, isize) {
+    let nlat = source_lats.len() as isize;
+    let izlat_raw = (p4jp * (FRAC_PI_2 - plat) + 0.75) as isize;
+    let izlat = izlat_raw.clamp(1, nlat);
+    let diff = source_lats[(izlat - 1) as usize] - plat;
+    let sign_term = if diff >= 0.0 { 0.5_f64 } else { -0.5_f64 };
+    let nint_term = (sign_term - 1.5_f64).round() as isize;
+    let ila = izlat + nint_term;
+    let kla = ila + 1;
+    (ila, kla)
+}
+
 /// Compute direct 0-based flat source halo indices for a single target point matching
 /// OpenIFS `SUHOX1` (`suhox1.F90`) + `_fpint_wrappers.F90` (`FPSCAX`).
 #[inline]
@@ -1240,13 +1253,7 @@ pub(crate) fn compute_halo_point_rows(
     let width = 2 * kslwide;
 
     // Exact OpenIFS SUHOX1 latitude index with safe clamping at the poles
-    let izlat_raw = (p4jp * (FRAC_PI_2 - plat) + 0.75) as isize;
-    let izlat = izlat_raw.clamp(1, nlat as isize);
-    let diff = source_lats[(izlat - 1) as usize] - plat;
-    let sign_term = if diff >= 0.0 { 0.5_f64 } else { -0.5_f64 };
-    let nint_term = (sign_term - 1.5_f64).round() as isize;
-    let ila = izlat + nint_term;
-    let kla = ila + 1;
+    let (ila, kla) = suhox1_ila_kla(plat, source_lats, p4jp);
 
     let zloo = normalize_lon_rad(plon);
 

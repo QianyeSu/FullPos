@@ -1835,12 +1835,12 @@ fn masked_separable_vs_unstructured_and_per_field_mask_missing_sentinel() {
 }
 
 // ===========================================================================
-// Phase 4C Tests: Physical Corrections, Vector/Tensor Rotation, CubicQM/WENO,
-// SLEXTPOL Opt-In, and Regional Projection Grids
+// Physical Corrections, Vector/Tensor Rotation, CubicQM/WENO,
+// SLEXTPOL Opt-In, and Regional Projection Grids Tests
 // ===========================================================================
 
 #[test]
-fn phase4c_correct_surface_orography_identity_lapse_hydrostatic_and_rh_preservation() {
+fn correct_surface_orography_identity_lapse_hydrostatic_and_rh_preservation() {
     use crate::{
         correct_surface_orography, relative_humidity_from_q, saturation_specific_humidity,
         OrographyCorrectionOptions,
@@ -1985,7 +1985,7 @@ fn phase4c_correct_surface_orography_identity_lapse_hydrostatic_and_rh_preservat
 }
 
 #[test]
-fn phase4c_clip_physical_fields_and_fphor12_modes() {
+fn clip_physical_fields_and_fphor12_modes() {
     use crate::{
         clip_physical_field, fphor12_clip, ClipFieldOptions, Fphor12Mode, PhysicalFieldKind,
     };
@@ -2073,7 +2073,7 @@ fn phase4c_clip_physical_fields_and_fphor12_modes() {
 }
 
 #[test]
-fn phase4c_diagnose_surface_achmt_neutral_stable_unstable_and_f32_parity() {
+fn diagnose_surface_achmt_neutral_stable_unstable_and_f32_parity() {
     use crate::{diagnose_surface_achmt, AchmtOptions};
 
     // Three regimes: [0]=neutral, [1]=stable (cold surface), [2]=unstable (warm surface)
@@ -2155,7 +2155,7 @@ fn phase4c_diagnose_surface_achmt_neutral_stable_unstable_and_f32_parity() {
 }
 
 #[test]
-fn phase4c_rotate_vector_and_tensor_orthogonality_inverse_and_fptensor_scaling() {
+fn rotate_vector_and_tensor_orthogonality_inverse_and_fptensor_scaling() {
     use crate::{rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor};
 
     let n = 64_usize;
@@ -2224,7 +2224,7 @@ fn phase4c_rotate_vector_and_tensor_orthogonality_inverse_and_fptensor_scaling()
 }
 
 #[test]
-fn phase4c_cubic_qm_and_weno_exact_cubic_reproduction_and_zero_step_overshoot() {
+fn cubic_qm_and_weno_exact_cubic_reproduction_and_zero_step_overshoot() {
     let _cache_guard = lock_global_cache_shared();
     use crate::{horizontal_regular_kernel_for_grid_with_polar_mode, PolarMode};
 
@@ -2371,7 +2371,7 @@ fn phase4c_cubic_qm_and_weno_exact_cubic_reproduction_and_zero_step_overshoot() 
 }
 
 #[test]
-fn phase4c_slextpol_opt_in_smooth_polar_cap_and_legacy_backward_compat() {
+fn slextpol_opt_in_smooth_polar_cap_and_legacy_backward_compat() {
     let _cache_guard = lock_global_cache_shared();
     use crate::{horizontal_regular_kernel_for_grid_with_polar_mode, PolarMode};
 
@@ -2439,7 +2439,7 @@ fn phase4c_slextpol_opt_in_smooth_polar_cap_and_legacy_backward_compat() {
 }
 
 #[test]
-fn phase4c_regional_projections_roundtrip_and_tangent_rotation_verification() {
+fn regional_projections_roundtrip_and_tangent_rotation_verification() {
     use crate::ProjectionSpec;
     use fullpos_core::constants::{DEG2RAD, RA};
 
@@ -2597,7 +2597,7 @@ fn phase4c_regional_projections_roundtrip_and_tangent_rotation_verification() {
 }
 
 #[test]
-fn phase5_tier1_tiny_ring_padded_halo_and_weno_factored_uniform_parity() {
+fn tiny_ring_padded_halo_and_weno_factored_uniform_parity() {
     use crate::suhow::{cubic_lagrange_uniform_weights, eval_weno_1d_uniform};
 
     // 1. Verify factored `eval_weno_1d_uniform` matches unfactored reference to <= 1e-15
@@ -2783,7 +2783,7 @@ fn phase5_tier1_tiny_ring_padded_halo_and_weno_factored_uniform_parity() {
 }
 
 #[test]
-fn phase5_tier1_rolling_cache_separable_vs_unstructured_parity_f64_f32_parallel_and_polar() {
+fn rolling_cache_separable_vs_unstructured_parity_f64_f32_parallel_and_polar() {
     // Reduced octahedral O32 source grid (64 rings, varying nloen 20..144) exercises
     // periodic ring padding, deduplicated ring tables, SLEXTPOL across-pole virtual rows,
     // and Legacy PolarNearest rows without disturbing the rolling cache.
@@ -3002,7 +3002,7 @@ fn phase5_tier1_rolling_cache_separable_vs_unstructured_parity_f64_f32_parallel_
 }
 
 #[test]
-fn phase6_fpmodprec_exact_sign_zero_and_reduced_grid_neighbors() {
+fn fpmodprec_exact_sign_zero_and_reduced_grid_neighbors() {
     // 1. Regular 6 x 8 grid testing strict `Z0` (> 0 vs == 0.0 vs -0.0 vs < 0),
     // periodic west/east wraparound (c=0, c=7), and polar row clamping (r=0, r=5).
     let reg_grid = SourceRowGrid::from_nloen(vec![8; 6]).unwrap();
@@ -3108,7 +3108,7 @@ fn phase6_fpmodprec_exact_sign_zero_and_reduced_grid_neighbors() {
 }
 
 #[test]
-fn phase6_conservative_separable_rings_conservation_constant_and_mask_nan() {
+fn conservative_separable_rings_conservation_constant_and_mask_nan() {
     let _cache_guard = lock_global_cache_shared();
     let four_pi = 4.0 * PI;
 
@@ -3330,7 +3330,7 @@ fn phase6_conservative_separable_rings_conservation_constant_and_mask_nan() {
 }
 
 #[test]
-fn phase6_conservative_healpix_quadtree_exact_average_and_injection() {
+fn conservative_healpix_quadtree_exact_average_and_injection() {
     let _cache_guard = lock_global_cache_shared();
     let h16_r = HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap();
     let h16_n = HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap();
@@ -3455,7 +3455,7 @@ fn phase6_conservative_healpix_quadtree_exact_average_and_injection() {
 }
 
 #[test]
-fn phase6_conservative_healpix_latlon_and_gaussian_conservation_and_mask() {
+fn conservative_healpix_latlon_and_gaussian_conservation_and_mask() {
     let _cache_guard = lock_global_cache_shared();
     let spec_n32 = GaussianGridSpec::octahedral(32).unwrap();
     let src_lats = nonuniform_desc_lats_rad(32);
@@ -3573,7 +3573,7 @@ fn phase6_conservative_healpix_latlon_and_gaussian_conservation_and_mask() {
 }
 
 #[test]
-fn phase6_healpix_horizontal_bilinear_nearest_roundtrip_and_ring_nest_parity() {
+fn healpix_horizontal_bilinear_nearest_roundtrip_and_ring_nest_parity() {
     let _cache_guard = lock_global_cache_shared();
     let h16_r = HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap();
     let h16_n = HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap();
@@ -3758,7 +3758,7 @@ fn phase6_healpix_horizontal_bilinear_nearest_roundtrip_and_ring_nest_parity() {
 }
 
 #[test]
-fn phase6_conservative_polar_narrow_ring_h1_h2_overlaps() {
+fn conservative_polar_narrow_ring_h1_h2_overlaps() {
     let _cache_guard = lock_global_cache_shared();
     let lats_4 = vec![
         65.0_f64.to_radians(),
@@ -3844,7 +3844,7 @@ fn phase6_conservative_polar_narrow_ring_h1_h2_overlaps() {
 }
 
 #[test]
-fn phase6_conservative_separable_twotap_identity_and_ring_quadtree_all_orders() {
+fn conservative_separable_twotap_identity_and_ring_quadtree_all_orders() {
     let _cache_guard = lock_global_cache_shared();
 
     // 1. SeparableRings Identity & TwoTap paths (single + multi-field batch + mask/NaN)
@@ -4022,7 +4022,7 @@ fn phase6_conservative_separable_twotap_identity_and_ring_quadtree_all_orders() 
 }
 
 #[test]
-fn phase6_healpix_nested_separable_plan_bit_exact_and_batch_parity() {
+fn healpix_nested_separable_plan_bit_exact_and_batch_parity() {
     let _cache_guard = lock_global_cache_shared();
     let h16_r = HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap();
     let h16_n = HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap();
@@ -4100,7 +4100,7 @@ fn phase6_healpix_nested_separable_plan_bit_exact_and_batch_parity() {
 }
 
 #[test]
-fn phase6_conservative_healpix_exact_polar_analytic_and_impulse_conservation() {
+fn conservative_healpix_exact_polar_analytic_and_impulse_conservation() {
     let _cache_guard = lock_global_cache_shared();
     use crate::conservative::{debug_check_ring_j_k_to_fij, debug_raw_healpix_ring_overlap_errors};
 

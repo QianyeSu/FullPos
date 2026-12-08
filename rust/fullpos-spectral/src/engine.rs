@@ -69,6 +69,96 @@ impl ScratchMat {
     }
 }
 
+/// Assemble per-wavenumber NH/SH Fourier buffer `fourier_m[f * slot_stride + ...]`
+/// from symmetric (`sym`) and antisymmetric (`asym`) Legendre output matrices.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_nh_sh_fourier_m(
+    m: usize,
+    nfld: usize,
+    n_pairs: usize,
+    sh_offset: usize,
+    slot_stride: usize,
+    has_eq: bool,
+    sym: Option<MatRef<'_, f64>>,
+    asym: Option<MatRef<'_, f64>>,
+) -> Vec<Complex64> {
+    let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); nfld * slot_stride];
+    for f in 0..nfld {
+        let nh_base = f * slot_stride;
+        let sh_base = nh_base + sh_offset;
+        if m == 0 {
+            match (sym, asym) {
+                (Some(cs), Some(ca)) => {
+                    for j in 0..n_pairs {
+                        let sv = cs[(j, f)];
+                        let av = ca[(j, f)];
+                        fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
+                        fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
+                    }
+                }
+                (Some(cs), None) => {
+                    for j in 0..n_pairs {
+                        let sv = cs[(j, f)];
+                        fourier_m[nh_base + j] = Complex64::new(sv, 0.0_f64);
+                        fourier_m[sh_base + j] = Complex64::new(sv, 0.0_f64);
+                    }
+                }
+                (None, Some(ca)) => {
+                    for j in 0..n_pairs {
+                        let av = ca[(j, f)];
+                        fourier_m[nh_base + j] = Complex64::new(av, 0.0_f64);
+                        fourier_m[sh_base + j] = Complex64::new(-av, 0.0_f64);
+                    }
+                }
+                (None, None) => {}
+            }
+            if has_eq {
+                if let Some(cs) = sym {
+                    fourier_m[nh_base + n_pairs] = Complex64::new(cs[(n_pairs, f)], 0.0_f64);
+                }
+            }
+        } else {
+            match (sym, asym) {
+                (Some(cs), Some(ca)) => {
+                    for j in 0..n_pairs {
+                        let sr = cs[(j, 2 * f)];
+                        let si = cs[(j, 2 * f + 1)];
+                        let ar = ca[(j, 2 * f)];
+                        let ai = ca[(j, 2 * f + 1)];
+                        fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
+                        fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
+                    }
+                }
+                (Some(cs), None) => {
+                    for j in 0..n_pairs {
+                        let sr = cs[(j, 2 * f)];
+                        let si = cs[(j, 2 * f + 1)];
+                        fourier_m[nh_base + j] = Complex64::new(sr, si);
+                        fourier_m[sh_base + j] = Complex64::new(sr, si);
+                    }
+                }
+                (None, Some(ca)) => {
+                    for j in 0..n_pairs {
+                        let ar = ca[(j, 2 * f)];
+                        let ai = ca[(j, 2 * f + 1)];
+                        fourier_m[nh_base + j] = Complex64::new(ar, ai);
+                        fourier_m[sh_base + j] = Complex64::new(-ar, -ai);
+                    }
+                }
+                (None, None) => {}
+            }
+            if has_eq {
+                if let Some(cs) = sym {
+                    fourier_m[nh_base + n_pairs] =
+                        Complex64::new(cs[(n_pairs, 2 * f)], cs[(n_pairs, 2 * f + 1)]);
+                }
+            }
+        }
+    }
+    fourier_m
+}
+
 /// Execute a per-wavenumber kernel `f(&mut scratch, m) -> R` over `0..=trunc` with exact
 /// symmetric pair scheduling `(k, trunc - k)` when `use_par` is true.
 ///
@@ -678,44 +768,16 @@ impl SpectralPlan {
             } else {
                 None
             };
-            let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
-            for f in 0..chunk_nfld {
-                let nh_base = f * 2 * idglu;
-                let sh_base = nh_base + idglu;
-                if m == 0 {
-                    if let Some(ca) = c_asym {
-                        for j in 0..idglu {
-                            let sv = c_sym[(j, f)];
-                            let av = ca[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                        }
-                    } else {
-                        for j in 0..idglu {
-                            let sv = c_sym[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv, 0.0_f64);
-                        }
-                    }
-                } else if let Some(ca) = c_asym {
-                    for j in 0..idglu {
-                        let sr = c_sym[(j, 2 * f)];
-                        let si = c_sym[(j, 2 * f + 1)];
-                        let ar = ca[(j, 2 * f)];
-                        let ai = ca[(j, 2 * f + 1)];
-                        fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                        fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                    }
-                } else {
-                    for j in 0..idglu {
-                        let sr = c_sym[(j, 2 * f)];
-                        let si = c_sym[(j, 2 * f + 1)];
-                        fourier_m[nh_base + j] = Complex64::new(sr, si);
-                        fourier_m[sh_base + j] = Complex64::new(sr, si);
-                    }
-                }
-            }
-            fourier_m
+            assemble_nh_sh_fourier_m(
+                m,
+                chunk_nfld,
+                idglu,
+                idglu,
+                2 * idglu,
+                false,
+                Some(c_sym),
+                c_asym,
+            )
         };
 
         map_wavenumbers_balanced::<LeinvScalarScratch, _, _>(trunc, use_par, compute_m)
@@ -1566,44 +1628,16 @@ impl SpectralPlan {
             } else {
                 None
             };
-            let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
-            for f in 0..chunk_nfld {
-                let nh_base = f * 2 * idglu;
-                let sh_base = nh_base + idglu;
-                if m == 0 {
-                    if let Some(oa) = out_asym {
-                        for j in 0..idglu {
-                            let sv = out_sym[(j, f)];
-                            let av = oa[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                        }
-                    } else {
-                        for j in 0..idglu {
-                            let sv = out_sym[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv, 0.0_f64);
-                        }
-                    }
-                } else if let Some(oa) = out_asym {
-                    for j in 0..idglu {
-                        let sr = out_sym[(j, 2 * f)];
-                        let si = out_sym[(j, 2 * f + 1)];
-                        let ar = oa[(j, 2 * f)];
-                        let ai = oa[(j, 2 * f + 1)];
-                        fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                        fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                    }
-                } else {
-                    for j in 0..idglu {
-                        let sr = out_sym[(j, 2 * f)];
-                        let si = out_sym[(j, 2 * f + 1)];
-                        fourier_m[nh_base + j] = Complex64::new(sr, si);
-                        fourier_m[sh_base + j] = Complex64::new(sr, si);
-                    }
-                }
-            }
-            fourier_m
+            assemble_nh_sh_fourier_m(
+                m,
+                chunk_nfld,
+                idglu,
+                idglu,
+                2 * idglu,
+                false,
+                Some(out_sym),
+                out_asym,
+            )
         };
 
         map_wavenumbers_balanced::<LeFilterDiagScratch, _, _>(trunc, use_par, compute_m)
@@ -1848,69 +1882,16 @@ impl SpectralPlan {
                 None
             };
 
-            let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
-            for f in 0..chunk_nfld {
-                let nh_base = f * 2 * idglu;
-                let sh_base = nh_base + idglu;
-                if m == 0 {
-                    match (out_sym, out_asym) {
-                        (Some(os), Some(oa)) => {
-                            for j in 0..idglu {
-                                let sv = os[(j, f)];
-                                let av = oa[(j, f)];
-                                fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                                fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                            }
-                        }
-                        (Some(os), None) => {
-                            for j in 0..idglu {
-                                let sv = os[(j, f)];
-                                fourier_m[nh_base + j] = Complex64::new(sv, 0.0_f64);
-                                fourier_m[sh_base + j] = Complex64::new(sv, 0.0_f64);
-                            }
-                        }
-                        (None, Some(oa)) => {
-                            for j in 0..idglu {
-                                let av = oa[(j, f)];
-                                fourier_m[nh_base + j] = Complex64::new(av, 0.0_f64);
-                                fourier_m[sh_base + j] = Complex64::new(-av, 0.0_f64);
-                            }
-                        }
-                        (None, None) => {}
-                    }
-                } else {
-                    match (out_sym, out_asym) {
-                        (Some(os), Some(oa)) => {
-                            for j in 0..idglu {
-                                let sr = os[(j, 2 * f)];
-                                let si = os[(j, 2 * f + 1)];
-                                let ar = oa[(j, 2 * f)];
-                                let ai = oa[(j, 2 * f + 1)];
-                                fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                                fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                            }
-                        }
-                        (Some(os), None) => {
-                            for j in 0..idglu {
-                                let sr = os[(j, 2 * f)];
-                                let si = os[(j, 2 * f + 1)];
-                                fourier_m[nh_base + j] = Complex64::new(sr, si);
-                                fourier_m[sh_base + j] = Complex64::new(sr, si);
-                            }
-                        }
-                        (None, Some(oa)) => {
-                            for j in 0..idglu {
-                                let ar = oa[(j, 2 * f)];
-                                let ai = oa[(j, 2 * f + 1)];
-                                fourier_m[nh_base + j] = Complex64::new(ar, ai);
-                                fourier_m[sh_base + j] = Complex64::new(-ar, -ai);
-                            }
-                        }
-                        (None, None) => {}
-                    }
-                }
-            }
-            fourier_m
+            assemble_nh_sh_fourier_m(
+                m,
+                chunk_nfld,
+                idglu,
+                idglu,
+                2 * idglu,
+                false,
+                out_sym,
+                out_asym,
+            )
         };
 
         map_wavenumbers_balanced::<LeFilterDiagScratch, _, _>(n_active_m - 1, use_par, compute_m)
@@ -2322,44 +2303,16 @@ impl SpectralPlan {
             } else {
                 None
             };
-            let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
-            for f in 0..chunk_nfld {
-                let nh_base = f * 2 * idglu;
-                let sh_base = nh_base + idglu;
-                if m == 0 {
-                    if let Some(oa) = out_asym {
-                        for j in 0..idglu {
-                            let sv = out_sym[(j, f)];
-                            let av = oa[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                        }
-                    } else {
-                        for j in 0..idglu {
-                            let sv = out_sym[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv, 0.0_f64);
-                        }
-                    }
-                } else if let Some(oa) = out_asym {
-                    for j in 0..idglu {
-                        let sr = out_sym[(j, 2 * f)];
-                        let si = out_sym[(j, 2 * f + 1)];
-                        let ar = oa[(j, 2 * f)];
-                        let ai = oa[(j, 2 * f + 1)];
-                        fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                        fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                    }
-                } else {
-                    for j in 0..idglu {
-                        let sr = out_sym[(j, 2 * f)];
-                        let si = out_sym[(j, 2 * f + 1)];
-                        fourier_m[nh_base + j] = Complex64::new(sr, si);
-                        fourier_m[sh_base + j] = Complex64::new(sr, si);
-                    }
-                }
-            }
-            fourier_m
+            assemble_nh_sh_fourier_m(
+                m,
+                chunk_nfld,
+                idglu,
+                idglu,
+                2 * idglu,
+                false,
+                Some(out_sym),
+                out_asym,
+            )
         };
 
         map_wavenumbers_balanced::<LeFilterStretchedScratch, _, _>(trunc, use_par, compute_m)
@@ -2565,29 +2518,16 @@ impl SpectralPlan {
 
                 let c_sym = s.c_sym.as_ref_sub(idglu, kifc);
                 let c_asym = s.c_asym.as_ref_sub(idglu, kifc);
-                let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); nfld_uv * 2 * idglu];
-                for f in 0..nfld_uv {
-                    let nh_base = f * 2 * idglu;
-                    let sh_base = nh_base + idglu;
-                    if m == 0 {
-                        for j in 0..idglu {
-                            let sv = c_sym[(j, f)];
-                            let av = c_asym[(j, f)];
-                            fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                            fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                        }
-                    } else {
-                        for j in 0..idglu {
-                            let sr = c_sym[(j, 2 * f)];
-                            let si = c_sym[(j, 2 * f + 1)];
-                            let ar = c_asym[(j, 2 * f)];
-                            let ai = c_asym[(j, 2 * f + 1)];
-                            fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                            fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                        }
-                    }
-                }
-                fourier_m
+                assemble_nh_sh_fourier_m(
+                    m,
+                    nfld_uv,
+                    idglu,
+                    idglu,
+                    2 * idglu,
+                    false,
+                    Some(c_sym),
+                    Some(c_asym),
+                )
             };
 
             let fourier_by_m: Vec<Vec<Complex64>> =
@@ -2904,44 +2844,16 @@ impl SpectralPlan {
                     } else {
                         None
                     };
-                    let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); nfld_uv * 2 * idglu];
-                    for f in 0..nfld_uv {
-                        let nh_base = f * 2 * idglu;
-                        let sh_base = nh_base + idglu;
-                        if m == 0 {
-                            if let Some(ca) = c_asym {
-                                for j in 0..idglu {
-                                    let sv = c_sym[(j, f)];
-                                    let av = ca[(j, f)];
-                                    fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                                    fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                                }
-                            } else {
-                                for j in 0..idglu {
-                                    let sv = c_sym[(j, f)];
-                                    fourier_m[nh_base + j] = Complex64::new(sv, 0.0_f64);
-                                    fourier_m[sh_base + j] = Complex64::new(sv, 0.0_f64);
-                                }
-                            }
-                        } else if let Some(ca) = c_asym {
-                            for j in 0..idglu {
-                                let sr = c_sym[(j, 2 * f)];
-                                let si = c_sym[(j, 2 * f + 1)];
-                                let ar = ca[(j, 2 * f)];
-                                let ai = ca[(j, 2 * f + 1)];
-                                fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                                fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                            }
-                        } else {
-                            for j in 0..idglu {
-                                let sr = c_sym[(j, 2 * f)];
-                                let si = c_sym[(j, 2 * f + 1)];
-                                fourier_m[nh_base + j] = Complex64::new(sr, si);
-                                fourier_m[sh_base + j] = Complex64::new(sr, si);
-                            }
-                        }
-                    }
-                    fourier_m
+                    assemble_nh_sh_fourier_m(
+                        m,
+                        nfld_uv,
+                        idglu,
+                        idglu,
+                        2 * idglu,
+                        false,
+                        Some(c_sym),
+                        c_asym,
+                    )
                 };
 
                 let fourier_vd: Vec<Vec<Complex64>> =
@@ -3183,30 +3095,16 @@ impl SpectralPlan {
 
                     let c_sym = s.c_sym.as_ref_sub(idglu, kifc_out);
                     let c_asym = s.c_asym.as_ref_sub(idglu, kifc_out);
-                    let mut fourier_m =
-                        vec![Complex64::new(0.0_f64, 0.0_f64); nfld_both * 2 * idglu];
-                    for f in 0..nfld_both {
-                        let nh_base = f * 2 * idglu;
-                        let sh_base = nh_base + idglu;
-                        if m == 0 {
-                            for j in 0..idglu {
-                                let sv = c_sym[(j, f)];
-                                let av = c_asym[(j, f)];
-                                fourier_m[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                                fourier_m[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                            }
-                        } else {
-                            for j in 0..idglu {
-                                let sr = c_sym[(j, 2 * f)];
-                                let si = c_sym[(j, 2 * f + 1)];
-                                let ar = c_asym[(j, 2 * f)];
-                                let ai = c_asym[(j, 2 * f + 1)];
-                                fourier_m[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                                fourier_m[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                            }
-                        }
-                    }
-                    fourier_m
+                    assemble_nh_sh_fourier_m(
+                        m,
+                        nfld_both,
+                        idglu,
+                        idglu,
+                        2 * idglu,
+                        false,
+                        Some(c_sym),
+                        Some(c_asym),
+                    )
                 };
 
                 let fourier_sc: Vec<Vec<Complex64>> =
@@ -4271,7 +4169,7 @@ mod tests {
     }
 
     #[test]
-    fn phase5_tier1_large_batch_matches_single_field_across_all_kernels() {
+    fn large_batch_matches_single_field_across_all_kernels() {
         use crate::filter::{build_filter_profile, FilterKind, StretchedFilterMatrix};
         use crate::helmholtz::{stretched_map_factor_per_lat, HelmholtzOutputs, MapFactor};
 
@@ -4497,7 +4395,7 @@ mod tests {
     }
 
     #[test]
-    fn phase5_tier1_odd_tile_and_odd_trunc_and_per_point_gm_exact() {
+    fn odd_tile_and_odd_trunc_and_per_point_gm_exact() {
         use crate::helmholtz::{stretched_map_factor_grid, HelmholtzOutputs, MapFactor};
 
         // nlat = 30 -> ndgnh = 15 (tiles 4 + 4 + 4 + 3 in both NH and SH, testing k < 4 tail tiles);

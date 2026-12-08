@@ -21,7 +21,7 @@ pub enum FullposError {
     #[error("numerical error: {0}")]
     NumericalError(String),
 
-    /// Phase 1 scaffold placeholder returned before Phase 2 numerical kernels land.
+    /// Placeholder returned when a kernel or feature is not yet implemented.
     #[error("{component} is not yet implemented ({detail})")]
     NotImplemented {
         component: &'static str,

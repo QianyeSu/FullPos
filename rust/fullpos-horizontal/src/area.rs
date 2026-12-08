@@ -23,7 +23,7 @@ use rayon::prelude::*;
 
 use fullpos_core::{FullposError, HealpixGridSpec, HealpixOrder, Result};
 
-use crate::plan::should_parallelize;
+use crate::plan::{should_parallelize, validate_batch_and_mask};
 pub use crate::vector::ZeroAllocFloat;
 
 const LAT_TOL: f64 = 1.0e-11;
@@ -188,16 +188,7 @@ impl AreaBox {
 
 #[inline]
 fn validate_outer_batch<T>(values: &[T], n_outer: usize, n_pts: usize, label: &str) -> Result<()> {
-    let expected = n_outer.checked_mul(n_pts).ok_or_else(|| {
-        FullposError::InvalidArgument(format!("{label} element count overflows usize"))
-    })?;
-    if values.len() != expected {
-        return Err(FullposError::dim_mismatch(
-            format!("{n_outer} x {n_pts} ({expected} elements)"),
-            format!("{} elements", values.len()),
-        ));
-    }
-    Ok(())
+    validate_batch_and_mask(label, values.len(), n_pts, n_pts, n_outer, None, true).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------

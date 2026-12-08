@@ -20,7 +20,8 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use crate::engine::{
-    map_wavenumbers_balanced, should_parallelize, FscMode, FtinvTarget, ScratchMat, SpectralPlan,
+    assemble_nh_sh_fourier_m, map_wavenumbers_balanced, should_parallelize, FscMode, FtinvTarget,
+    ScratchMat, SpectralPlan,
 };
 use crate::filter::is_unit_stretch;
 use crate::gauss::GaussianQuadrature;
@@ -1388,44 +1389,16 @@ impl SpectralPlan {
                     } else {
                         None
                     };
-                    let mut fm = vec![Complex64::new(0.0_f64, 0.0_f64); nfld_sc_out * 2 * idglu];
-                    for f in 0..nfld_sc_out {
-                        let nh_base = f * 2 * idglu;
-                        let sh_base = nh_base + idglu;
-                        if m == 0 {
-                            if let Some(ca) = c_asym {
-                                for j in 0..idglu {
-                                    let sv = c_sym[(j, f)];
-                                    let av = ca[(j, f)];
-                                    fm[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                                    fm[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                                }
-                            } else {
-                                for j in 0..idglu {
-                                    let sv = c_sym[(j, f)];
-                                    fm[nh_base + j] = Complex64::new(sv, 0.0_f64);
-                                    fm[sh_base + j] = Complex64::new(sv, 0.0_f64);
-                                }
-                            }
-                        } else if let Some(ca) = c_asym {
-                            for j in 0..idglu {
-                                let sr = c_sym[(j, 2 * f)];
-                                let si = c_sym[(j, 2 * f + 1)];
-                                let ar = ca[(j, 2 * f)];
-                                let ai = ca[(j, 2 * f + 1)];
-                                fm[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                                fm[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                            }
-                        } else {
-                            for j in 0..idglu {
-                                let sr = c_sym[(j, 2 * f)];
-                                let si = c_sym[(j, 2 * f + 1)];
-                                fm[nh_base + j] = Complex64::new(sr, si);
-                                fm[sh_base + j] = Complex64::new(sr, si);
-                            }
-                        }
-                    }
-                    fm
+                    assemble_nh_sh_fourier_m(
+                        m,
+                        nfld_sc_out,
+                        idglu,
+                        idglu,
+                        2 * idglu,
+                        false,
+                        Some(c_sym),
+                        c_asym,
+                    )
                 } else {
                     Vec::new()
                 };
@@ -1449,29 +1422,16 @@ impl SpectralPlan {
                     );
                     let c_sym = s.c_sym.as_ref_sub(idglu, kifc_uv);
                     let c_asym = s.c_asym.as_ref_sub(idglu, kifc_uv);
-                    let mut fm = vec![Complex64::new(0.0_f64, 0.0_f64); nfld_uv_out * 2 * idglu];
-                    for f in 0..nfld_uv_out {
-                        let nh_base = f * 2 * idglu;
-                        let sh_base = nh_base + idglu;
-                        if m == 0 {
-                            for j in 0..idglu {
-                                let sv = c_sym[(j, f)];
-                                let av = c_asym[(j, f)];
-                                fm[nh_base + j] = Complex64::new(sv + av, 0.0_f64);
-                                fm[sh_base + j] = Complex64::new(sv - av, 0.0_f64);
-                            }
-                        } else {
-                            for j in 0..idglu {
-                                let sr = c_sym[(j, 2 * f)];
-                                let si = c_sym[(j, 2 * f + 1)];
-                                let ar = c_asym[(j, 2 * f)];
-                                let ai = c_asym[(j, 2 * f + 1)];
-                                fm[nh_base + j] = Complex64::new(sr + ar, si + ai);
-                                fm[sh_base + j] = Complex64::new(sr - ar, si - ai);
-                            }
-                        }
-                    }
-                    fm
+                    assemble_nh_sh_fourier_m(
+                        m,
+                        nfld_uv_out,
+                        idglu,
+                        idglu,
+                        2 * idglu,
+                        false,
+                        Some(c_sym),
+                        Some(c_asym),
+                    )
                 } else {
                     Vec::new()
                 };

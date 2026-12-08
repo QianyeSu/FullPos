@@ -25,16 +25,19 @@
 //! - Strictly bounded LRU [`VoronoiPlanCache`] (`MAX_CACHED_PLANS = 8`) with compact 256-bit
 //!   fingerprints (`~96 B` key RAM, zero full-coordinate copies), cleared by [`clear_voronoi_caches`].
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
-use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
-use crate::plan::{should_parallelize, MAX_CACHED_PLANS};
+use crate::nonlinear::MissingValueMode;
+use crate::plan::{mix64, should_parallelize, validate_batch_and_mask, BoundedLruCache};
 use crate::spatial::{
     approx_eq_d2, arc_m_to_unit_chord2, chord_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch,
     SphereKdTree, EARTH_RADIUS_M,
+};
+use crate::stats_kernels::{
+    eval_stats_range_with_mode, resolve_field_validity, StatKind, StatScratch,
 };
 
 /// Target-cell tile size for single/few-field parallel execution.
@@ -42,9 +45,6 @@ const VORONOI_TARGET_TILE: usize = 4_096;
 
 /// Source-point chunk size for parallel Pass 1 k-d tree queries.
 const VORONOI_BUILD_CHUNK: usize = 4_096;
-
-/// Small-cell cutoff below which sorting in L1 cache beats quickselect for `Median`.
-const MEDIAN_SORT_CUTOFF: usize = 32;
 
 /// Statistical reduction supported by [`VoronoiPlan::apply_stats_single`] and
 /// [`VoronoiPlan::apply_stats_batch`], matching ECMWF `MIR 1.30.2` `VoronoiStatistics` &
@@ -134,14 +134,23 @@ impl VoronoiStat {
         }
     }
 
-    #[inline]
-    const fn needs_f64_scratch(self) -> bool {
-        matches!(self, Self::Median | Self::Mode)
-    }
-
-    #[inline]
-    const fn needs_i64_scratch(self) -> bool {
-        matches!(self, Self::MedianIntegral | Self::ModeIntegral)
+    #[inline(always)]
+    const fn to_stat_kind(self) -> StatKind {
+        match self {
+            Self::Mean => StatKind::Mean,
+            Self::WeightedMean => StatKind::WeightedMean,
+            Self::Sum => StatKind::Sum,
+            Self::Min => StatKind::Min,
+            Self::Max => StatKind::Max,
+            Self::Count => StatKind::Count,
+            Self::Variance => StatKind::Variance,
+            Self::StdDev => StatKind::StdDev,
+            Self::Median => StatKind::Median,
+            Self::MedianIntegral => StatKind::MedianIntegral,
+            Self::Mode => StatKind::Mode,
+            Self::ModeIntegral => StatKind::ModeIntegral,
+            Self::ModeBoolean => StatKind::ModeBoolean,
+        }
     }
 }
 
@@ -1087,47 +1096,26 @@ impl VoronoiPlan {
         stat: VoronoiStat,
         missing_mode: MissingValueMode,
     ) -> Result<Vec<T>> {
-        if nfields == 0 {
-            return Err(FullposError::InvalidArgument(
-                "voronoi apply_stats_batch requires nfields >= 1".to_string(),
-            ));
-        }
-        let expected = self.n_src.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("voronoi batch input size overflows usize".to_string())
-        })?;
-        if values.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!(
-                    "{expected} elements ({nfields} fields x {} src)",
-                    self.n_src
-                ),
-                values.len().to_string(),
-            ));
-        }
-        let out_len = self.n_tgt.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("voronoi batch output size overflows usize".to_string())
-        })?;
+        let (out_len, _) = validate_batch_and_mask(
+            "voronoi apply_stats_batch",
+            values.len(),
+            self.n_src,
+            self.n_tgt,
+            nfields,
+            None,
+            false,
+        )?;
         let mut out = vec![T::ZERO; out_len];
         let eff_stat = if stat == VoronoiStat::WeightedMean && self.weights.is_empty() {
             VoronoiStat::Mean
         } else {
             stat
         };
+        let stat_kind = eff_stat.to_stat_kind();
 
         let n_threads = rayon::current_num_threads();
         let field_work = self.n_tgt.max(self.src_idx.len());
         let total_work = field_work.saturating_mul(nfields);
-
-        let eff_mode_for_field = |src_f: &[T]| -> MissingValueMode {
-            if !missing_mode.is_renormalize()
-                && missing_mode != MissingValueMode::Heaviest
-                && src_f.iter().all(|v| v.is_finite())
-            {
-                MissingValueMode::Renormalize
-            } else {
-                missing_mode
-            }
-        };
 
         if nfields > 1 && should_parallelize(total_work) {
             let par_inner = nfields < n_threads && field_work >= PAR_WORK_THRESHOLD;
@@ -1142,21 +1130,54 @@ impl VoronoiPlan {
                 out.par_chunks_exact_mut(self.n_tgt)
                     .zip(values.par_chunks_exact(self.n_src))
                     .for_each_init(
-                        || StatScratch::for_stat(eff_stat),
+                        || StatScratch::for_stat(stat_kind, false),
                         |scratch, (out_f, src_f)| {
-                            let mode = eff_mode_for_field(src_f);
-                            self.eval_range_with_mode(src_f, out_f, 0, eff_stat, mode, scratch);
+                            let (mode, all_valid) =
+                                resolve_field_validity(src_f, None, missing_mode);
+                            eval_stats_range_with_mode(
+                                &self.row_ptr,
+                                &self.src_idx,
+                                &self.weights,
+                                self.has_zero_weight_row,
+                                src_f,
+                                None,
+                                out_f,
+                                0,
+                                stat_kind,
+                                0.5,
+                                self.disambiguate_max,
+                                false,
+                                mode,
+                                all_valid,
+                                scratch,
+                            );
                         },
                     );
             }
         } else if nfields > 1 {
-            let mut scratch = StatScratch::for_stat(eff_stat);
+            let mut scratch = StatScratch::for_stat(stat_kind, false);
             for (out_f, src_f) in out
                 .chunks_exact_mut(self.n_tgt)
                 .zip(values.chunks_exact(self.n_src))
             {
-                let mode = eff_mode_for_field(src_f);
-                self.eval_range_with_mode(src_f, out_f, 0, eff_stat, mode, &mut scratch);
+                let (mode, all_valid) = resolve_field_validity(src_f, None, missing_mode);
+                eval_stats_range_with_mode(
+                    &self.row_ptr,
+                    &self.src_idx,
+                    &self.weights,
+                    self.has_zero_weight_row,
+                    src_f,
+                    None,
+                    out_f,
+                    0,
+                    stat_kind,
+                    0.5,
+                    self.disambiguate_max,
+                    false,
+                    mode,
+                    all_valid,
+                    &mut scratch,
+                );
             }
         } else {
             self.apply_field_into(
@@ -1179,14 +1200,8 @@ impl VoronoiPlan {
         missing_mode: MissingValueMode,
         par_tiles: bool,
     ) {
-        let eff_mode = if !missing_mode.is_renormalize()
-            && missing_mode != MissingValueMode::Heaviest
-            && src.iter().all(|v| v.is_finite())
-        {
-            MissingValueMode::Renormalize
-        } else {
-            missing_mode
-        };
+        let stat_kind = stat.to_stat_kind();
+        let (eff_mode, all_valid) = resolve_field_validity(src, None, missing_mode);
         if par_tiles && self.n_tgt > 1 {
             // Adaptive tile size so coarse target grids with high source degree (e.g. ORCA025 -> 5 deg)
             // still fan out cleanly across all Rayon threads with zero extra memory.
@@ -1196,643 +1211,54 @@ impl VoronoiPlan {
                 .clamp(min_tile, VORONOI_TARGET_TILE);
             if self.n_tgt > tile {
                 out.par_chunks_mut(tile).enumerate().for_each_init(
-                    || StatScratch::for_stat(stat),
+                    || StatScratch::for_stat(stat_kind, false),
                     |scratch, (ti, chunk)| {
-                        self.eval_range_with_mode(src, chunk, ti * tile, stat, eff_mode, scratch);
+                        eval_stats_range_with_mode(
+                            &self.row_ptr,
+                            &self.src_idx,
+                            &self.weights,
+                            self.has_zero_weight_row,
+                            src,
+                            None,
+                            chunk,
+                            ti * tile,
+                            stat_kind,
+                            0.5,
+                            self.disambiguate_max,
+                            false,
+                            eff_mode,
+                            all_valid,
+                            scratch,
+                        );
                     },
                 );
                 return;
             }
         }
-        let mut scratch = StatScratch::for_stat(stat);
-        self.eval_range_with_mode(src, out, 0, stat, eff_mode, &mut scratch);
-    }
-
-    #[inline]
-    fn eval_range_with_mode<T: FullposFloat>(
-        &self,
-        src: &[T],
-        dst: &mut [T],
-        row_start: usize,
-        stat: VoronoiStat,
-        missing_mode: MissingValueMode,
-        scratch: &mut StatScratch,
-    ) {
-        if missing_mode.is_renormalize() {
-            self.eval_range_with_scratch(src, dst, row_start, stat, scratch);
-            return;
-        }
-        if missing_mode == MissingValueMode::Heaviest {
-            let row_ptr = &self.row_ptr;
-            let src_idx = &self.src_idx;
-            let weights = &self.weights;
-            let nan = T::from_f64(f64::NAN);
-            for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                let i = row_start + local_i;
-                let s = row_ptr[i] as usize;
-                let e = row_ptr[i + 1] as usize;
-                if s == e {
-                    *out_cell = if stat == VoronoiStat::Count {
-                        T::ZERO
-                    } else {
-                        nan
-                    };
-                    continue;
-                }
-                let best_off = if weights.is_empty() {
-                    0
-                } else {
-                    heaviest_weight_index(&weights[s..e]).unwrap_or(0)
-                };
-                let v = src[src_idx[s + best_off] as usize];
-                let vf = v.to_f64();
-                *out_cell = if !vf.is_finite() {
-                    if stat == VoronoiStat::Count {
-                        T::ZERO
-                    } else {
-                        nan
-                    }
-                } else {
-                    match stat {
-                        VoronoiStat::Count => T::from_f64(1.0),
-                        VoronoiStat::Variance | VoronoiStat::StdDev => T::ZERO,
-                        VoronoiStat::MedianIntegral | VoronoiStat::ModeIntegral => {
-                            T::from_f64((vf.round() as i64) as f64)
-                        }
-                        VoronoiStat::Mode => T::from_f64(if vf == 0.0 { 0.0 } else { vf }),
-                        VoronoiStat::ModeBoolean => T::from_f64(if vf >= 0.5 { 1.0 } else { 0.0 }),
-                        _ => v,
-                    }
-                };
-            }
-            return;
-        }
-
-        self.eval_range_with_scratch(src, dst, row_start, stat, scratch);
-        let row_ptr = &self.row_ptr;
-        let src_idx = &self.src_idx;
-        let weights = &self.weights;
-        let nan = T::from_f64(f64::NAN);
-        match missing_mode {
-            MissingValueMode::MissingIfAny => {
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let any_missing = if weights.is_empty() {
-                        src_idx[s..e]
-                            .iter()
-                            .any(|&j| !src[j as usize].to_f64().is_finite())
-                    } else {
-                        src_idx[s..e]
-                            .iter()
-                            .zip(&weights[s..e])
-                            .any(|(&j, &w)| w > 0.0 && !src[j as usize].to_f64().is_finite())
-                    };
-                    if any_missing {
-                        *out_cell = nan;
-                    }
-                }
-            }
-            MissingValueMode::MissingIfHeaviest => {
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    if s == e {
-                        continue;
-                    }
-                    let best_off = if weights.is_empty() {
-                        0
-                    } else {
-                        heaviest_weight_index(&weights[s..e]).unwrap_or(0)
-                    };
-                    if !src[src_idx[s + best_off] as usize].to_f64().is_finite() {
-                        *out_cell = nan;
-                    }
-                }
-            }
-            MissingValueMode::Renormalize
-            | MissingValueMode::MissingIfAll
-            | MissingValueMode::Heaviest => unreachable!(),
-        }
-    }
-
-    #[inline]
-    fn eval_range_with_scratch<T: FullposFloat>(
-        &self,
-        src: &[T],
-        dst: &mut [T],
-        row_start: usize,
-        stat: VoronoiStat,
-        scratch: &mut StatScratch,
-    ) {
-        let row_ptr = &self.row_ptr;
-        let src_idx = &self.src_idx;
-        let weights = &self.weights;
-        let disambiguate_max = self.disambiguate_max;
-
-        match stat {
-            VoronoiStat::Mean => {
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let len = e - s;
-                    if len == 0 {
-                        *out_cell = T::from_f64(f64::NAN);
-                        continue;
-                    }
-                    let cols = &src_idx[s..e];
-                    if len == 1 {
-                        let v = src[cols[0] as usize].to_f64();
-                        *out_cell = T::from_f64(if v.is_finite() { v } else { f64::NAN });
-                        continue;
-                    }
-                    // Branch-free fast path on NaN-free cells; exact NaN-skipping fallback
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    if sum.is_finite() {
-                        *out_cell = T::from_f64(sum / (len as f64));
-                    } else {
-                        let mut fsum = 0.0_f64;
-                        let mut cnt = 0_usize;
-                        for &j in cols {
-                            let v = src[j as usize].to_f64();
-                            if v.is_finite() {
-                                fsum += v;
-                                cnt += 1;
-                            }
-                        }
-                        *out_cell = T::from_f64(if cnt > 0 {
-                            fsum / (cnt as f64)
-                        } else {
-                            f64::NAN
-                        });
-                    }
-                }
-            }
-            VoronoiStat::WeightedMean => {
-                let check_zero_row = self.has_zero_weight_row;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let len = e - s;
-                    if len == 0 {
-                        *out_cell = T::from_f64(f64::NAN);
-                        continue;
-                    }
-                    let cols = &src_idx[s..e];
-                    let ws = &weights[s..e];
-                    if len == 1 && !check_zero_row {
-                        let v = src[cols[0] as usize].to_f64();
-                        *out_cell = T::from_f64(if v.is_finite() { v } else { f64::NAN });
-                        continue;
-                    }
-                    if !check_zero_row {
-                        // Zero-branch fast dot product (weights pre-normalized to sum == 1.0)
-                        let mut sum_wv = 0.0_f64;
-                        for (&j, &w) in cols.iter().zip(ws.iter()) {
-                            sum_wv += w * src[j as usize].to_f64();
-                        }
-                        if sum_wv.is_finite() {
-                            *out_cell = T::from_f64(sum_wv);
-                            continue;
-                        }
-                    } else {
-                        let mut sum_wv = 0.0_f64;
-                        let mut sum_w = 0.0_f64;
-                        for (&j, &w) in cols.iter().zip(ws.iter()) {
-                            sum_wv += w * src[j as usize].to_f64();
-                            sum_w += w;
-                        }
-                        if sum_wv.is_finite() && sum_w > 0.0 {
-                            *out_cell = T::from_f64(sum_wv);
-                            continue;
-                        }
-                    }
-                    let mut fsum_wv = 0.0_f64;
-                    let mut fsum_w = 0.0_f64;
-                    for (&j, &w) in cols.iter().zip(ws.iter()) {
-                        let v = src[j as usize].to_f64();
-                        if v.is_finite() && w > 0.0 {
-                            fsum_wv += w * v;
-                            fsum_w += w;
-                        }
-                    }
-                    *out_cell = T::from_f64(if fsum_w > 0.0 {
-                        fsum_wv / fsum_w
-                    } else {
-                        f64::NAN
-                    });
-                }
-            }
-            VoronoiStat::Sum => {
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    if s == e {
-                        *out_cell = T::from_f64(f64::NAN);
-                        continue;
-                    }
-                    let cols = &src_idx[s..e];
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    if sum.is_finite() {
-                        *out_cell = T::from_f64(sum);
-                    } else {
-                        let mut fsum = 0.0_f64;
-                        let mut cnt = 0_usize;
-                        for &j in cols {
-                            let v = src[j as usize].to_f64();
-                            if v.is_finite() {
-                                fsum += v;
-                                cnt += 1;
-                            }
-                        }
-                        *out_cell = T::from_f64(if cnt > 0 { fsum } else { f64::NAN });
-                    }
-                }
-            }
-            VoronoiStat::Min => {
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let mut best = f64::INFINITY;
-                    for &j in &src_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v.is_finite() && v < best {
-                            best = v;
-                        }
-                    }
-                    *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
-                }
-            }
-            VoronoiStat::Max => {
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let mut best = f64::NEG_INFINITY;
-                    for &j in &src_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v.is_finite() && v > best {
-                            best = v;
-                        }
-                    }
-                    *out_cell = T::from_f64(if best.is_finite() { best } else { f64::NAN });
-                }
-            }
-            VoronoiStat::Count => {
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let mut cnt = 0_usize;
-                    for &j in &src_idx[s..e] {
-                        cnt += usize::from(src[j as usize].to_f64().is_finite());
-                    }
-                    *out_cell = T::from_f64(cnt as f64);
-                }
-            }
-            VoronoiStat::Variance | VoronoiStat::StdDev => {
-                let take_sqrt = stat == VoronoiStat::StdDev;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let len = e - s;
-                    if len == 0 {
-                        *out_cell = T::from_f64(f64::NAN);
-                        continue;
-                    }
-                    let cols = &src_idx[s..e];
-                    if len == 1 {
-                        let v = src[cols[0] as usize].to_f64();
-                        *out_cell = T::from_f64(if v.is_finite() { 0.0 } else { f64::NAN });
-                        continue;
-                    }
-                    if len == 2 {
-                        let v0 = src[cols[0] as usize].to_f64();
-                        let v1 = src[cols[1] as usize].to_f64();
-                        let d = v0 - v1;
-                        let val = if d.is_finite() {
-                            let var = 0.5 * d * d;
-                            if take_sqrt {
-                                var.sqrt()
-                            } else {
-                                var
-                            }
-                        } else if v0.is_finite() || v1.is_finite() {
-                            0.0
-                        } else {
-                            f64::NAN
-                        };
-                        *out_cell = T::from_f64(val);
-                        continue;
-                    }
-
-                    // Branch-free Chan compensated two-pass unbiased sample variance (`M2 / (n - 1)`,
-                    // O(eps * var) <= 1e-14 rel vs `MIR CentralMomentsT::variance()` with 1 div/cell).
-                    let mut sum = 0.0_f64;
-                    for &j in cols {
-                        sum += src[j as usize].to_f64();
-                    }
-                    if sum.is_finite() {
-                        let inv_n = 1.0 / (len as f64);
-                        let mean = sum * inv_n;
-                        let mut s2 = 0.0_f64;
-                        let mut s1 = 0.0_f64;
-                        for &j in cols {
-                            let d = src[j as usize].to_f64() - mean;
-                            s2 += d * d;
-                            s1 += d;
-                        }
-                        let m2 = (s2 - (s1 * s1) * inv_n).max(0.0);
-                        let var = m2 / ((len - 1) as f64);
-                        *out_cell = T::from_f64(if take_sqrt { var.sqrt() } else { var });
-                    } else {
-                        // NaN-skipping compensated two-pass fallback
-                        let mut fsum = 0.0_f64;
-                        let mut cnt = 0_usize;
-                        for &j in cols {
-                            let v = src[j as usize].to_f64();
-                            if v.is_finite() {
-                                fsum += v;
-                                cnt += 1;
-                            }
-                        }
-                        let val = if cnt == 0 {
-                            f64::NAN
-                        } else if cnt == 1 {
-                            0.0
-                        } else {
-                            let inv_n = 1.0 / (cnt as f64);
-                            let mean = fsum * inv_n;
-                            let mut s2 = 0.0_f64;
-                            let mut s1 = 0.0_f64;
-                            for &j in cols {
-                                let v = src[j as usize].to_f64();
-                                if v.is_finite() {
-                                    let d = v - mean;
-                                    s2 += d * d;
-                                    s1 += d;
-                                }
-                            }
-                            let m2 = (s2 - (s1 * s1) * inv_n).max(0.0);
-                            let var = m2 / ((cnt - 1) as f64);
-                            if take_sqrt {
-                                var.sqrt()
-                            } else {
-                                var
-                            }
-                        };
-                        *out_cell = T::from_f64(val);
-                    }
-                }
-            }
-            VoronoiStat::Median => {
-                let buf = &mut scratch.f64_buf;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    buf.clear();
-                    for &j in &src_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v.is_finite() {
-                            buf.push(v);
-                        }
-                    }
-                    let n = buf.len();
-                    let val = if n == 0 {
-                        f64::NAN
-                    } else if n == 1 {
-                        buf[0]
-                    } else if n <= MEDIAN_SORT_CUTOFF {
-                        buf.sort_unstable_by(f64::total_cmp);
-                        let mid = n / 2;
-                        if n % 2 == 1 {
-                            buf[mid]
-                        } else {
-                            0.5 * (buf[mid - 1] + buf[mid])
-                        }
-                    } else {
-                        let mid = n / 2;
-                        let (_, &mut hi, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
-                        if n % 2 == 1 {
-                            hi
-                        } else {
-                            let lo = buf[..mid].iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                            0.5 * (lo + hi)
-                        }
-                    };
-                    *out_cell = T::from_f64(val);
-                }
-            }
-            VoronoiStat::MedianIntegral => {
-                let buf = &mut scratch.i64_buf;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    buf.clear();
-                    for &j in &src_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v.is_finite() {
-                            // `f64::round()` rounds halfway away from zero, matching C++ `std::lround`.
-                            buf.push(v.round() as i64);
-                        }
-                    }
-                    let n = buf.len();
-                    let val = if n == 0 {
-                        f64::NAN
-                    } else if n == 1 {
-                        buf[0] as f64
-                    } else {
-                        // Exact match to `MIR MedianIntegral::median()` (`ModeT.cc:149-180`):
-                        // odd n -> sorted[n/2]; even n -> upper middle (n/2) if disambiguate_max
-                        // else lower middle (n/2 - 1).
-                        let target_pos = if n % 2 == 1 || disambiguate_max {
-                            n / 2
-                        } else {
-                            n / 2 - 1
-                        };
-                        if n <= MEDIAN_SORT_CUTOFF {
-                            buf.sort_unstable();
-                            buf[target_pos] as f64
-                        } else {
-                            let (_, &mut med, _) = buf.select_nth_unstable(target_pos);
-                            med as f64
-                        }
-                    };
-                    *out_cell = T::from_f64(val);
-                }
-            }
-            VoronoiStat::Mode => {
-                let buf = &mut scratch.f64_buf;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    buf.clear();
-                    for &j in &src_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v.is_finite() {
-                            // Normalize -0.0 -> +0.0 so both merge into a single run.
-                            buf.push(if v == 0.0 { 0.0 } else { v });
-                        }
-                    }
-                    let val = if buf.is_empty() {
-                        f64::NAN
-                    } else if buf.len() == 1 {
-                        buf[0]
-                    } else {
-                        buf.sort_unstable_by(f64::total_cmp);
-                        let mut best_val = buf[0];
-                        let mut best_cnt = 1_usize;
-                        let mut cur_val = buf[0];
-                        let mut cur_cnt = 1_usize;
-                        for &v in &buf[1..] {
-                            if v == cur_val {
-                                cur_cnt += 1;
-                            } else {
-                                if cur_cnt > best_cnt || (cur_cnt == best_cnt && disambiguate_max) {
-                                    best_cnt = cur_cnt;
-                                    best_val = cur_val;
-                                }
-                                cur_val = v;
-                                cur_cnt = 1;
-                            }
-                        }
-                        if cur_cnt > best_cnt || (cur_cnt == best_cnt && disambiguate_max) {
-                            best_val = cur_val;
-                        }
-                        best_val
-                    };
-                    *out_cell = T::from_f64(val);
-                }
-            }
-            VoronoiStat::ModeIntegral => {
-                let buf = &mut scratch.i64_buf;
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    buf.clear();
-                    for &j in &src_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v.is_finite() {
-                            buf.push(v.round() as i64);
-                        }
-                    }
-                    let val = if buf.is_empty() {
-                        f64::NAN
-                    } else if buf.len() == 1 {
-                        buf[0] as f64
-                    } else {
-                        buf.sort_unstable();
-                        let mut best_val = buf[0];
-                        let mut best_cnt = 1_usize;
-                        let mut cur_val = buf[0];
-                        let mut cur_cnt = 1_usize;
-                        for &v in &buf[1..] {
-                            if v == cur_val {
-                                cur_cnt += 1;
-                            } else {
-                                if cur_cnt > best_cnt || (cur_cnt == best_cnt && disambiguate_max) {
-                                    best_cnt = cur_cnt;
-                                    best_val = cur_val;
-                                }
-                                cur_val = v;
-                                cur_cnt = 1;
-                            }
-                        }
-                        if cur_cnt > best_cnt || (cur_cnt == best_cnt && disambiguate_max) {
-                            best_val = cur_val;
-                        }
-                        best_val as f64
-                    };
-                    *out_cell = T::from_f64(val);
-                }
-            }
-            VoronoiStat::ModeBoolean => {
-                // Verbatim `MIR ModeBoolean` (`ModeT.h:135` `min_ <= value`, `ModeT.cc:139-145`):
-                // threshold = 0.5 (`v >= 0.5 => true/1`, `v < 0.5 => false/0`).
-                for (local_i, out_cell) in dst.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let s = row_ptr[i] as usize;
-                    let e = row_ptr[i + 1] as usize;
-                    let mut majority = 0_i64;
-                    let mut any = false;
-                    for &j in &src_idx[s..e] {
-                        let v = src[j as usize].to_f64();
-                        if v.is_finite() {
-                            any = true;
-                            if v >= 0.5 {
-                                majority += 1;
-                            } else {
-                                majority -= 1;
-                            }
-                        }
-                    }
-                    let val = if !any {
-                        f64::NAN
-                    } else if majority > 0 || (majority == 0 && disambiguate_max) {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    *out_cell = T::from_f64(val);
-                }
-            }
-        }
-    }
-}
-
-/// Thread-local reusable buffer for order/mode statistics (`0` per-cell or per-field allocs).
-struct StatScratch {
-    f64_buf: Vec<f64>,
-    i64_buf: Vec<i64>,
-}
-
-impl StatScratch {
-    #[inline]
-    fn for_stat(stat: VoronoiStat) -> Self {
-        Self {
-            f64_buf: if stat.needs_f64_scratch() {
-                Vec::with_capacity(64)
-            } else {
-                Vec::new()
-            },
-            i64_buf: if stat.needs_i64_scratch() {
-                Vec::with_capacity(64)
-            } else {
-                Vec::new()
-            },
-        }
+        let mut scratch = StatScratch::for_stat(stat_kind, false);
+        eval_stats_range_with_mode(
+            &self.row_ptr,
+            &self.src_idx,
+            &self.weights,
+            self.has_zero_weight_row,
+            src,
+            None,
+            out,
+            0,
+            stat_kind,
+            0.5,
+            self.disambiguate_max,
+            false,
+            eff_mode,
+            all_valid,
+            &mut scratch,
+        );
     }
 }
 
 // ===========================================================================
 // Bounded LRU Plan Cache (`VoronoiPlanCache`) with Compact 256-bit Keys
 // ===========================================================================
-
-#[inline]
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct VoronoiKey {
@@ -1931,23 +1357,10 @@ fn compute_voronoi_key(
     }
 }
 
-#[derive(Debug)]
-struct CachedVoronoiEntry {
-    key: VoronoiKey,
-    last_used: u64,
-    plan: Arc<VoronoiPlan>,
-}
-
-#[derive(Debug, Default)]
-struct VoronoiCacheInner {
-    clock: u64,
-    entries: Vec<CachedVoronoiEntry>,
-}
-
 /// Strictly bounded LRU cache (`MAX_CACHED_PLANS = 8`) for [`VoronoiPlan`].
 #[derive(Debug, Default)]
 pub struct VoronoiPlanCache {
-    inner: Mutex<VoronoiCacheInner>,
+    cache: BoundedLruCache<VoronoiKey, VoronoiPlan>,
 }
 
 impl VoronoiPlanCache {
@@ -1958,7 +1371,7 @@ impl VoronoiPlanCache {
 
     /// Number of currently cached plans.
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.cache.len()
     }
 
     /// Return `true` when the cache is empty.
@@ -1989,59 +1402,23 @@ impl VoronoiPlanCache {
             tgt_lsm,
             config,
         );
-
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(pos) = guard.entries.iter().position(|e| e.key == key) {
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
-        }
-
-        let plan = Arc::new(VoronoiPlan::build(
-            src_lats_rad,
-            src_lons_rad,
-            tgt_lats_rad,
-            tgt_lons_rad,
-            src_weights,
-            src_lsm,
-            tgt_lsm,
-            config,
-        )?);
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if let Some(existing) = guard.entries.iter_mut().find(|e| e.key == key) {
-                existing.last_used = tick;
-                return Ok(Arc::clone(&existing.plan));
-            }
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            guard.entries.push(CachedVoronoiEntry {
-                key,
-                last_used: tick,
-                plan: Arc::clone(&plan),
-            });
-        }
-
-        Ok(plan)
+        self.cache.get_or_build_with(key, || {
+            VoronoiPlan::build(
+                src_lats_rad,
+                src_lons_rad,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                src_weights,
+                src_lsm,
+                tgt_lsm,
+                config,
+            )
+        })
     }
 
     /// Evict all cached [`VoronoiPlan`] entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 
@@ -2989,7 +2366,7 @@ mod tests {
     }
 
     #[test]
-    fn test_voronoi_audit_regressions_mode_bool_05_ulp_ties_chan_var_and_zero_mismatch_lsm() {
+    fn test_voronoi_mode_bool_05_ulp_ties_chan_var_and_zero_mismatch_lsm() {
         // 1. ModeBoolean exact `v >= 0.5` boundary (`ModeT.h:135`, `min_ <= value`)
         let tlat = vec![deg2rad(0.0)];
         let tlon = vec![deg2rad(0.0)];

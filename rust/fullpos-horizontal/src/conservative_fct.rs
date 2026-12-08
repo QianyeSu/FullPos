@@ -30,11 +30,14 @@ use crate::conservative::{
     SepLatTargetRow,
 };
 use crate::conservative_2nd::{
-    allow_outer_batch_parallel, remap_field_with_scratch, slice_mask_for_field, MassWeightDpInput,
-    MassWeightPlan, MassWeightRemapScratch, SlopeLimiter,
+    allow_outer_batch_parallel, remap_field_with_scratch, MassWeightDpInput, MassWeightPlan,
+    MassWeightRemapScratch, SlopeLimiter,
 };
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
-use crate::plan::{should_parallelize, Fingerprint, MAX_CACHED_PLANS};
+use crate::plan::{
+    should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache,
+    Fingerprint, MAX_CACHED_PLANS,
+};
 use crate::vector::ZeroAllocFloat;
 
 const CONSERVATIVE_STRIP_ROWS: usize = 16;
@@ -1914,26 +1917,18 @@ impl ConservativeFctPlan {
 }
 
 #[derive(Debug)]
-struct CachedFctEntry {
+struct FctCacheKey {
     src_fp: Fingerprint,
     tgt_fp: Fingerprint,
     order: u8,
     src_grid: ConservativeGrid,
     tgt_grid: ConservativeGrid,
-    last_used: u64,
-    plan: Arc<ConservativeFctPlan>,
-}
-
-#[derive(Debug, Default)]
-struct FctCacheInner {
-    clock: u64,
-    entries: Vec<CachedFctEntry>,
 }
 
 /// Thread-safe bounded-LRU cache for [`ConservativeFctPlan`] instances (`MAX_CACHED_PLANS = 8`).
 #[derive(Debug, Default)]
 pub struct ConservativeFctPlanCache {
-    inner: Mutex<FctCacheInner>,
+    cache: BoundedLruCache<FctCacheKey, ConservativeFctPlan>,
 }
 
 impl ConservativeFctPlanCache {
@@ -1951,55 +1946,35 @@ impl ConservativeFctPlanCache {
     ) -> Result<Arc<ConservativeFctPlan>> {
         let src_fp = src.fingerprint();
         let tgt_fp = tgt.fingerprint();
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.order == order
-                    && e.src_fp == src_fp
-                    && e.tgt_fp == tgt_fp
-                    && e.src_grid.exact_eq(src)
-                    && e.tgt_grid.exact_eq(tgt)
-            }) {
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
+        if let Some(hit) = self.cache.get_by(|k| {
+            k.order == order
+                && k.src_fp == src_fp
+                && k.tgt_fp == tgt_fp
+                && k.src_grid.exact_eq(src)
+                && k.tgt_grid.exact_eq(tgt)
+        }) {
+            return Ok(hit);
         }
         let plan = Arc::new(ConservativeFctPlan::build(src, tgt, order)?);
-        let entry = CachedFctEntry {
+        let key = FctCacheKey {
             src_fp,
             tgt_fp,
             order,
             src_grid: src.clone(),
             tgt_grid: tgt.clone(),
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.entries.push(entry);
-        }
-        Ok(plan)
+        Ok(self.cache.insert_or_get(key, plan, |a, b| {
+            a.order == b.order
+                && a.src_fp == b.src_fp
+                && a.tgt_fp == b.tgt_fp
+                && a.src_grid.exact_eq(&b.src_grid)
+                && a.tgt_grid.exact_eq(&b.tgt_grid)
+        }))
     }
 
     /// Evict all cached FCT/CAAS plans.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 
@@ -2060,24 +2035,24 @@ fn cached_target_areas(tgt: &ConservativeGrid) -> Result<Arc<Vec<f64>>> {
 }
 
 #[derive(Clone, Copy)]
-enum FloatSliceIn<'a> {
+pub(crate) enum FloatSliceIn<'a> {
     F32(&'a [f32]),
     F64(&'a [f64]),
 }
 
-enum FloatSliceOut<'a> {
+pub(crate) enum FloatSliceOut<'a> {
     F32(&'a mut [f32]),
     F64(&'a mut [f64]),
 }
 
-enum OwnedFloatVec {
+pub(crate) enum OwnedFloatVec {
     F32(Vec<f32>),
     F64(Vec<f64>),
 }
 
 impl<'a> FloatSliceIn<'a> {
     #[inline]
-    fn from_slice<T: ZeroAllocFloat>(slice: &'a [T]) -> Self {
+    pub(crate) fn from_slice<T: ZeroAllocFloat>(slice: &'a [T]) -> Self {
         if let Some(s) = T::as_f32_slice(slice) {
             Self::F32(s)
         } else {
@@ -2086,12 +2061,12 @@ impl<'a> FloatSliceIn<'a> {
     }
 
     #[inline]
-    fn is_f64(self) -> bool {
+    pub(crate) fn is_f64(self) -> bool {
         matches!(self, Self::F64(_))
     }
 
     #[inline]
-    fn len(self) -> usize {
+    pub(crate) fn len(self) -> usize {
         match self {
             Self::F32(s) => s.len(),
             Self::F64(s) => s.len(),
@@ -2222,7 +2197,7 @@ impl<'a> FloatSliceOut<'a> {
 
 impl OwnedFloatVec {
     #[inline]
-    fn zeroed(is_f64: bool, len: usize) -> Self {
+    pub(crate) fn zeroed(is_f64: bool, len: usize) -> Self {
         if is_f64 {
             Self::F64(f64::vec_zeroed(len))
         } else {
@@ -2231,7 +2206,7 @@ impl OwnedFloatVec {
     }
 
     #[inline]
-    fn as_out_mut(&mut self) -> FloatSliceOut<'_> {
+    pub(crate) fn as_out_mut(&mut self) -> FloatSliceOut<'_> {
         match self {
             Self::F32(v) => FloatSliceOut::F32(v.as_mut_slice()),
             Self::F64(v) => FloatSliceOut::F64(v.as_mut_slice()),
@@ -2239,7 +2214,7 @@ impl OwnedFloatVec {
     }
 
     #[inline]
-    fn into_typed<T: ZeroAllocFloat>(self) -> Vec<T> {
+    pub(crate) fn into_typed<T: ZeroAllocFloat>(self) -> Vec<T> {
         match self {
             Self::F32(v) => T::select_typed_vec(v, Vec::new()),
             Self::F64(v) => T::select_typed_vec(Vec::new(), v),
@@ -2493,33 +2468,19 @@ fn apply_conservative_fct_impl(
     let n_src = plan.n_src();
     let n_tgt = plan.n_tgt();
 
-    let expected = n_src.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument("conservative_fct batch size overflows usize".to_string())
-    })?;
-    if values.len() != expected {
-        return Err(FullposError::dim_mismatch(
-            format!("{expected} elements ({nfields} fields x {n_src} cells)"),
-            format!("{} elements", values.len()),
-        ));
-    }
-    let per_field_mask = match src_mask {
-        None => false,
-        Some(m) if m.len() == n_src => false,
-        Some(m) if m.len() == expected => true,
-        Some(m) => {
-            return Err(FullposError::dim_mismatch(
-                format!("{n_src} or {expected} mask entries"),
-                format!("{} mask entries", m.len()),
-            ));
-        }
-    };
+    let (out_len, per_field_mask) = validate_batch_and_mask(
+        "conservative_fct",
+        values.len(),
+        n_src,
+        n_tgt,
+        nfields,
+        src_mask,
+        true,
+    )?;
     if nfields == 0 {
         return Ok(OwnedFloatVec::zeroed(is_f64, 0));
     }
 
-    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument("conservative_fct output size overflows usize".to_string())
-    })?;
     let mut out = OwnedFloatVec::zeroed(is_f64, out_len);
     if n_tgt == 0 {
         return Ok(out);
@@ -2874,7 +2835,22 @@ fn run_mass_weighted_fct_core(
     }
 }
 
-enum MwDpErased<'a> {
+pub(crate) enum MwDpMeta<'a> {
+    Explicit {
+        dp_len: usize,
+        shared: bool,
+    },
+    HybridSp {
+        sp_len: usize,
+        n_sp_fields: usize,
+        da: &'a [f64],
+        db: &'a [f64],
+        nlev: usize,
+        inner_stride: usize,
+    },
+}
+
+pub(crate) enum MwDpErased<'a> {
     Explicit {
         dp: FloatSliceIn<'a>,
         shared: bool,
@@ -2887,6 +2863,132 @@ enum MwDpErased<'a> {
         nlev: usize,
         inner_stride: usize,
     },
+}
+
+impl<'a> MwDpErased<'a> {
+    #[inline]
+    pub(crate) fn from_dp_input<T: ZeroAllocFloat>(dp_input: MassWeightDpInput<'a, T>) -> Self {
+        match dp_input {
+            MassWeightDpInput::Explicit { dp, shared } => Self::Explicit {
+                dp: FloatSliceIn::from_slice(dp),
+                shared,
+            },
+            MassWeightDpInput::HybridSp {
+                sp,
+                n_sp_fields,
+                da,
+                db,
+                nlev,
+                inner_stride,
+            } => Self::HybridSp {
+                sp: FloatSliceIn::from_slice(sp),
+                n_sp_fields,
+                da,
+                db,
+                nlev,
+                inner_stride,
+            },
+        }
+    }
+
+    #[inline]
+    fn meta(&self) -> MwDpMeta<'a> {
+        match self {
+            Self::Explicit { dp, shared } => MwDpMeta::Explicit {
+                dp_len: dp.len(),
+                shared: *shared,
+            },
+            Self::HybridSp {
+                sp,
+                n_sp_fields,
+                da,
+                db,
+                nlev,
+                inner_stride,
+            } => MwDpMeta::HybridSp {
+                sp_len: sp.len(),
+                n_sp_fields: *n_sp_fields,
+                da,
+                db,
+                nlev: *nlev,
+                inner_stride: *inner_stride,
+            },
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_mw_inputs(
+    ctx: &str,
+    q_len: usize,
+    dp_meta: &MwDpMeta<'_>,
+    n_src: usize,
+    n_tgt: usize,
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    allow_empty_batch: bool,
+) -> Result<(usize, bool)> {
+    let (out_len, per_field_mask) = validate_batch_and_mask(
+        ctx,
+        q_len,
+        n_src,
+        n_tgt,
+        nfields,
+        src_mask,
+        allow_empty_batch,
+    )?;
+    let expected = n_src * nfields;
+    match dp_meta {
+        MwDpMeta::Explicit { dp_len, shared } => {
+            let need = if *shared { n_src } else { expected };
+            if *dp_len != need {
+                return Err(FullposError::dim_mismatch(
+                    format!("{need} dp elements"),
+                    format!("{dp_len} dp elements"),
+                ));
+            }
+        }
+        MwDpMeta::HybridSp {
+            sp_len,
+            n_sp_fields,
+            da,
+            db,
+            nlev,
+            inner_stride,
+        } => {
+            if *nlev == 0 || *inner_stride == 0 || *n_sp_fields == 0 {
+                return Err(FullposError::InvalidArgument(
+                    "hybrid mass-weighted dimensions must be positive".to_string(),
+                ));
+            }
+            if da.len() != *nlev || db.len() != *nlev {
+                return Err(FullposError::dim_mismatch(
+                    format!("{nlev} hybrid deltas"),
+                    format!("({}, {})", da.len(), db.len()),
+                ));
+            }
+            let sp_need = n_src.checked_mul(*n_sp_fields).ok_or_else(|| {
+                FullposError::InvalidArgument("surface pressure size overflows usize".to_string())
+            })?;
+            if *sp_len != sp_need {
+                return Err(FullposError::dim_mismatch(
+                    format!("{sp_need} surface_pressure elements"),
+                    format!("{sp_len} elements"),
+                ));
+            }
+            let lev_group = nlev.checked_mul(*inner_stride).ok_or_else(|| {
+                FullposError::InvalidArgument("level stride overflows usize".to_string())
+            })?;
+            if !nfields.is_multiple_of(lev_group) {
+                return Err(FullposError::dim_mismatch(
+                    format!("multiple of {lev_group} fields"),
+                    format!("{nfields} fields"),
+                ));
+            }
+        }
+    }
+    Ok((out_len, per_field_mask))
 }
 
 fn fill_mw_pair_chunk(
@@ -3107,89 +3209,23 @@ fn apply_mass_weighted_conservative_fct_impl(
     let hi_mw_plan = MassWeightPlan::build(order, src, tgt)?;
     let n_src = plan_1st.n_src;
     let n_tgt = plan_1st.n_tgt;
-    let expected = n_src.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument(
-            "mass-weighted conservative_fct batch size overflows usize".to_string(),
-        )
-    })?;
-    if q.len() != expected {
-        return Err(FullposError::dim_mismatch(
-            format!("{expected} elements ({nfields} fields x {n_src} cells)"),
-            format!("{} elements", q.len()),
-        ));
-    }
-    match &dp_input {
-        MwDpErased::Explicit { dp, shared } => {
-            let need = if *shared { n_src } else { expected };
-            if dp.len() != need {
-                return Err(FullposError::dim_mismatch(
-                    format!("{need} dp elements"),
-                    format!("{} dp elements", dp.len()),
-                ));
-            }
-        }
-        MwDpErased::HybridSp {
-            sp,
-            n_sp_fields,
-            da,
-            db,
-            nlev,
-            inner_stride,
-        } => {
-            if *nlev == 0 || *inner_stride == 0 || *n_sp_fields == 0 {
-                return Err(FullposError::InvalidArgument(
-                    "hybrid mass-weighted dimensions must be positive".to_string(),
-                ));
-            }
-            if da.len() != *nlev || db.len() != *nlev {
-                return Err(FullposError::dim_mismatch(
-                    format!("{nlev} hybrid deltas"),
-                    format!("({}, {})", da.len(), db.len()),
-                ));
-            }
-            let sp_need = n_src.checked_mul(*n_sp_fields).ok_or_else(|| {
-                FullposError::InvalidArgument("surface pressure size overflows usize".to_string())
-            })?;
-            if sp.len() != sp_need {
-                return Err(FullposError::dim_mismatch(
-                    format!("{sp_need} surface_pressure elements"),
-                    format!("{} elements", sp.len()),
-                ));
-            }
-            let lev_group = nlev.checked_mul(*inner_stride).ok_or_else(|| {
-                FullposError::InvalidArgument("level stride overflows usize".to_string())
-            })?;
-            if !nfields.is_multiple_of(lev_group) {
-                return Err(FullposError::dim_mismatch(
-                    format!("multiple of {lev_group} fields"),
-                    format!("{nfields} fields"),
-                ));
-            }
-        }
-    }
-    let per_field_mask = match src_mask {
-        None => false,
-        Some(m) if m.len() == n_src => false,
-        Some(m) if m.len() == expected => true,
-        Some(m) => {
-            return Err(FullposError::dim_mismatch(
-                format!("{n_src} or {expected} mask entries"),
-                format!("{} mask entries", m.len()),
-            ));
-        }
-    };
+    let dp_meta = dp_input.meta();
+    let (out_len, per_field_mask) = validate_mw_inputs(
+        "mass-weighted conservative_fct",
+        q.len(),
+        &dp_meta,
+        n_src,
+        n_tgt,
+        nfields,
+        src_mask,
+        true,
+    )?;
     if nfields == 0 {
         return Ok((
             OwnedFloatVec::zeroed(is_f64, 0),
             return_dp.then(|| OwnedFloatVec::zeroed(is_f64, 0)),
         ));
     }
-
-    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
-        FullposError::InvalidArgument(
-            "mass-weighted conservative_fct output size overflows usize".to_string(),
-        )
-    })?;
     let mut q_out = OwnedFloatVec::zeroed(is_f64, out_len);
     let mut dp_out = return_dp.then(|| OwnedFloatVec::zeroed(is_f64, out_len));
     if n_tgt == 0 {
@@ -3357,27 +3393,7 @@ pub fn apply_mass_weighted_conservative_fct_batch<T: ZeroAllocFloat>(
             return_dp,
         );
     }
-    let dp_erased = match dp_input {
-        MassWeightDpInput::Explicit { dp, shared } => MwDpErased::Explicit {
-            dp: FloatSliceIn::from_slice(dp),
-            shared,
-        },
-        MassWeightDpInput::HybridSp {
-            sp,
-            n_sp_fields,
-            da,
-            db,
-            nlev,
-            inner_stride,
-        } => MwDpErased::HybridSp {
-            sp: FloatSliceIn::from_slice(sp),
-            n_sp_fields,
-            da,
-            db,
-            nlev,
-            inner_stride,
-        },
-    };
+    let dp_erased = MwDpErased::from_dp_input(dp_input);
     let (q_out, dp_out) = apply_mass_weighted_conservative_fct_impl(
         FloatSliceIn::from_slice(q),
         dp_erased,

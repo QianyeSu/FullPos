@@ -9,20 +9,17 @@
 //! - `extern/fullpos/upstream/arpifs/adiab/gppvo.F90`
 
 use fullpos_core::constants::{RATM, RHYDR0, RTT, TOPPRES};
-use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
-use crate::fast_math::fast_exp_f64;
+use crate::fast_math::saturation_vapor_pressure_scaled;
+pub(crate) use crate::pp_chain::should_parallelize;
 
 /// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
 ///
 /// Note `(RETV + 1.0) * R2ES == (RV / RD) * (611.21 * RD / RV) == 611.21 Pa`.
 const ES_TRIPLE_POINT: f64 = 611.21;
-const R3LES: f64 = 17.502;
-const R4LES: f64 = 32.19;
-const R3IES: f64 = 22.587;
-const R4IES: f64 = -0.7;
 const RTWAT: f64 = RTT;
 const RTICE: f64 = RTT - 23.0;
 const RTWAT_RTICE_R: f64 = 1.0 / (RTWAT - RTICE);
@@ -353,11 +350,6 @@ pub struct PotentialVorticityDiagnostics<T: FullposFloat> {
     pub theta_l: Option<Vec<T>>,
     /// Optional meridional gradient of potential temperature `PTETAM` `(ncol, nlev)` [K m-1].
     pub theta_m: Option<Vec<T>>,
-}
-
-#[inline]
-pub(crate) fn should_parallelize(work_items: usize) -> bool {
-    work_items >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1
 }
 
 /// Validate hybrid half-level coefficient slices `(ak, bk)` and return `nlev = ak.len() - 1`.
@@ -1732,21 +1724,7 @@ fn saturation_vapor_pressure_impl<C: ThermoConstSource>(
     water_only: bool,
     tc: C,
 ) -> f64 {
-    let t_ref = tc.t_ref();
-    let t = temperature.max(R4LES + 1.0);
-    if water_only {
-        return ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
-    }
-    let alpha = foealfa_impl(t, tc);
-    if alpha >= 1.0 {
-        ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES))
-    } else if alpha <= 0.0 {
-        ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - t_ref) / (t - R4IES))
-    } else {
-        let ew = ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
-        let ei = ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - t_ref) / (t - R4IES));
-        alpha * ew + (1.0 - alpha) * ei
-    }
+    saturation_vapor_pressure_scaled(temperature, tc.t_ref(), ES_TRIPLE_POINT, water_only)
 }
 
 /// ECMWF saturation vapor pressure `e_s(T)` [Pa] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).
@@ -1765,23 +1743,7 @@ pub fn saturation_vapor_pressure_with_constants(
     water_only: bool,
     constants: &ThermodynamicConstants,
 ) -> f64 {
-    let rtwat = constants.t_ref;
-    let rtice = rtwat - 23.0;
-    let t = temperature.max(R4LES + 1.0);
-    if water_only {
-        return ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - rtwat) / (t - R4LES));
-    }
-    let x = (t.clamp(rtice, rtwat) - rtice) * RTWAT_RTICE_R;
-    let alpha = (x * x).min(1.0);
-    if alpha >= 1.0 {
-        ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - rtwat) / (t - R4LES))
-    } else if alpha <= 0.0 {
-        ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - rtwat) / (t - R4IES))
-    } else {
-        let ew = ES_TRIPLE_POINT * fast_exp_f64(R3LES * (t - rtwat) / (t - R4LES));
-        let ei = ES_TRIPLE_POINT * fast_exp_f64(R3IES * (t - rtwat) / (t - R4IES));
-        alpha * ew + (1.0 - alpha) * ei
-    }
+    saturation_vapor_pressure_scaled(temperature, constants.t_ref, ES_TRIPLE_POINT, water_only)
 }
 
 /// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure [Pa].

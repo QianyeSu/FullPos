@@ -27,15 +27,18 @@
 //!   [`FePlanCache`] cleared by [`clear_fe_caches`] / [`crate::clear_caches`], and single-branch
 //!   IEEE-754 fast-path native `f32`/`f64` Rayon batch execution.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
-use crate::plan::{should_parallelize, Fingerprint};
+use crate::plan::{
+    mix64, should_parallelize, validate_batch_and_mask, BoundedLruCache, Fingerprint,
+};
 use crate::spatial::{
-    dist2_xyz, latlon_to_unit_xyz, unit_chord2_to_arc_m, KdScratch, SphereKdTree, EARTH_RADIUS_M,
+    cross3, dist2_xyz, dot3, latlon_to_unit_xyz, norm3, normalize3, unit_chord2_to_arc_m,
+    KdScratch, SphereKdTree, EARTH_RADIUS_M,
 };
 
 /// Default maximum cached [`FePlan`] entries in [`FePlanCache`].
@@ -86,36 +89,6 @@ fn neg3(a: [f64; 3]) -> [f64; 3] {
     [-a[0], -a[1], -a[2]]
 }
 
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
-
-#[inline]
-fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
-    let n = norm3(a);
-    if n > 1.0e-15 && n.is_finite() {
-        let inv = 1.0 / n;
-        Some([a[0] * inv, a[1] * inv, a[2] * inv])
-    } else {
-        None
-    }
-}
-
 /// Construct a deterministic orthonormal tangent basis `(e1, e2)` perpendicular to unit vector `c`.
 #[inline]
 fn tangent_basis(c: [f64; 3]) -> ([f64; 3], [f64; 3]) {
@@ -129,15 +102,6 @@ fn tangent_basis(c: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let e1 = [e1_raw[0] * inv, e1_raw[1] * inv, e1_raw[2] * inv];
     let e2 = cross3(c, e1);
     (e1, e2)
-}
-
-#[inline]
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,18 +2123,15 @@ impl FePlan {
         out: &mut [T],
         mode: FeMissingMode,
     ) -> Result<()> {
-        let exp_in = nfields
-            .checked_mul(self.n_src)
-            .ok_or_else(|| FullposError::InvalidArgument("FE input batch size overflow".into()))?;
-        let exp_out = nfields
-            .checked_mul(self.n_tgt)
-            .ok_or_else(|| FullposError::InvalidArgument("FE output batch size overflow".into()))?;
-        if values.len() != exp_in {
-            return Err(FullposError::dim_mismatch(
-                format!("{exp_in} source values ({nfields} x {})", self.n_src),
-                format!("{} source values", values.len()),
-            ));
-        }
+        let (exp_out, _) = validate_batch_and_mask(
+            "FE",
+            values.len(),
+            self.n_src,
+            self.n_tgt,
+            nfields,
+            None,
+            true,
+        )?;
         if out.len() != exp_out {
             return Err(FullposError::dim_mismatch(
                 format!("{exp_out} target values ({nfields} x {})", self.n_tgt),
@@ -2384,8 +2345,7 @@ impl FeCacheKey {
 /// Uses compact 256-bit fingerprints as cache keys without duplicating large source meshes.
 #[derive(Debug)]
 pub struct FePlanCache {
-    max_entries: usize,
-    entries: Mutex<Vec<(FeCacheKey, Arc<FePlan>)>>,
+    cache: BoundedLruCache<FeCacheKey, FePlan>,
 }
 
 impl Default for FePlanCache {
@@ -2403,14 +2363,13 @@ impl FePlanCache {
     /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
-            max_entries: max_entries.max(1),
-            entries: Mutex::new(Vec::with_capacity(max_entries.max(1))),
+            cache: BoundedLruCache::new(max_entries),
         }
     }
 
     /// Current number of cached plans.
     pub fn len(&self) -> usize {
-        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+        self.cache.len()
     }
 
     /// Return `true` when no plans are cached.
@@ -2436,42 +2395,21 @@ impl FePlanCache {
             tgt_lsm,
             options,
         );
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                let entry = guard.remove(pos);
-                let plan = Arc::clone(&entry.1);
-                guard.push(entry);
-                return Ok(plan);
-            }
-        }
-        let plan = Arc::new(FePlan::build(
-            mesh,
-            target_lats_rad,
-            target_lons_rad,
-            src_lsm,
-            tgt_lsm,
-            options,
-        )?);
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                let entry = guard.remove(pos);
-                let existing = Arc::clone(&entry.1);
-                guard.push(entry);
-                return Ok(existing);
-            }
-            if guard.len() >= self.max_entries {
-                guard.remove(0);
-            }
-            guard.push((key, Arc::clone(&plan)));
-        }
-        Ok(plan)
+        self.cache.get_or_build_with(key, || {
+            FePlan::build(
+                mesh,
+                target_lats_rad,
+                target_lons_rad,
+                src_lsm,
+                tgt_lsm,
+                options,
+            )
+        })
     }
 
     /// Evict all cached [`FePlan`] instances immediately.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.clear();
-        }
+        self.cache.clear();
     }
 }
 
@@ -3290,7 +3228,7 @@ mod tests {
     }
 
     #[test]
-    fn fe_audit_regressions_stretched_quad_inf_1tap_compaction_and_overflow() {
+    fn fe_stretched_quad_inf_1tap_compaction_and_overflow() {
         // 1. 1000:1 stretched & 37°-rotated distorted trapezoid: verify `< 1e-13` linear
         //    reproduction along BOTH the long axis (`L ~ 0.1 rad`) and narrow axis (`W ~ 1e-4 rad`).
         let seed_c = latlon_to_unit_xyz(0.45, 0.80);

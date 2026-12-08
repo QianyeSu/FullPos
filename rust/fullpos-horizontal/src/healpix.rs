@@ -13,7 +13,7 @@
 //! - Streams natively in `f32` and `f64` with Rayon parallelism across fields or tiles.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{
     healpix_reorder_batch, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
@@ -23,7 +23,7 @@ use rayon::prelude::*;
 
 use crate::plan::{
     detect_separable_mesh, fingerprint_inputs, global_horizontal_cache, should_parallelize,
-    CompactTargetKey, Fingerprint, MAX_CACHED_PLANS,
+    validate_batch_and_mask, BoundedLruCache, CompactTargetKey, Fingerprint,
 };
 use crate::suhow::{InterpolationMethod, MonotonicMode, PolarMode, SourceRowGrid};
 
@@ -679,24 +679,16 @@ impl HealpixPlan {
 
     /// Interpolate a C-contiguous field-major batch `(nfields, source.npoints) -> (nfields, n_targets)`.
     pub fn apply_batch<T: FullposFloat>(&self, values: &[T], nfields: usize) -> Result<Vec<T>> {
-        if nfields == 0 {
-            return Err(FullposError::InvalidArgument(
-                "nfields must be positive".to_string(),
-            ));
-        }
         let nsrc = self.source.npoints;
-        let expected = nsrc.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("HEALPix batch input size overflows usize".to_string())
-        })?;
-        if values.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!("{expected} elements ({nfields} fields x {nsrc} pixels)"),
-                format!("{} elements", values.len()),
-            ));
-        }
-        let out_len = self.n_targets.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("HEALPix batch output size overflows usize".to_string())
-        })?;
+        let (out_len, _) = validate_batch_and_mask(
+            "HEALPix",
+            values.len(),
+            nsrc,
+            self.n_targets,
+            nfields,
+            None,
+            false,
+        )?;
         let mut out = vec![T::ZERO; out_len];
         if self.n_targets == 0 {
             return Ok(out);
@@ -777,25 +769,17 @@ impl HealpixPlan {
 }
 
 #[derive(Debug)]
-struct CachedHealpixEntry {
+struct HealpixCacheKey {
     fingerprint: Fingerprint,
     source: HealpixGridSpec,
     target_key: CompactTargetKey,
     method: HealpixInterpMethod,
-    last_used: u64,
-    plan: Arc<HealpixPlan>,
-}
-
-#[derive(Debug, Default)]
-struct HealpixCacheInner {
-    clock: u64,
-    entries: Vec<CachedHealpixEntry>,
 }
 
 /// Thread-safe bounded-LRU cache for [`HealpixPlan`] instances (`MAX_CACHED_PLANS = 8`).
 #[derive(Debug, Default)]
 pub struct HealpixPlanCache {
-    inner: Mutex<HealpixCacheInner>,
+    cache: BoundedLruCache<HealpixCacheKey, HealpixPlan>,
 }
 
 impl HealpixPlanCache {
@@ -806,7 +790,7 @@ impl HealpixPlanCache {
 
     /// Current number of cached [`HealpixPlan`] entries.
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.cache.len()
     }
 
     /// Return `true` when no plans are cached.
@@ -836,18 +820,13 @@ impl HealpixPlanCache {
             source.nside as u64,
         );
 
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.fingerprint == fp
-                    && e.source == source
-                    && e.method == method
-                    && e.target_key.matches(target_lats_rad, target_lons_rad)
-            }) {
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
+        if let Some(hit) = self.cache.get_by(|k| {
+            k.fingerprint == fp
+                && k.source == source
+                && k.method == method
+                && k.target_key.matches(target_lats_rad, target_lons_rad)
+        }) {
+            return Ok(hit);
         }
 
         let separable = detect_separable_mesh(target_lats_rad, target_lons_rad);
@@ -858,82 +837,37 @@ impl HealpixPlanCache {
             method,
             separable,
         )?);
-        let entry = CachedHealpixEntry {
+        let key = HealpixCacheKey {
             fingerprint: fp,
             source,
             target_key: CompactTargetKey::from_slices(target_lats_rad, target_lons_rad, separable),
             method,
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.entries.push(entry);
-        }
-
-        Ok(plan)
+        Ok(self.cache.insert_or_get(key, plan, |a, b| {
+            a.fingerprint == b.fingerprint
+                && a.source == b.source
+                && a.method == b.method
+                && a.target_key.matches(target_lats_rad, target_lons_rad)
+        }))
     }
 
     /// Evict all cached [`HealpixPlan`] entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 
 type CachedCoords = Arc<(Vec<f64>, Vec<f64>)>;
 
-#[derive(Debug, Default)]
-struct HealpixCoordCacheInner {
-    clock: u64,
-    entries: Vec<(HealpixGridSpec, u64, CachedCoords)>,
-}
-
-static GLOBAL_HEALPIX_COORD_CACHE: OnceLock<Mutex<HealpixCoordCacheInner>> = OnceLock::new();
+static GLOBAL_HEALPIX_COORD_CACHE: OnceLock<
+    BoundedLruCache<HealpixGridSpec, (Vec<f64>, Vec<f64>)>,
+> = OnceLock::new();
 
 fn healpix_pixel_latlon_rad_cached(spec: HealpixGridSpec) -> CachedCoords {
-    let lock =
-        GLOBAL_HEALPIX_COORD_CACHE.get_or_init(|| Mutex::new(HealpixCoordCacheInner::default()));
-    if let Ok(mut guard) = lock.lock() {
-        if let Some(pos) = guard.entries.iter().position(|(s, _, _)| *s == spec) {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            guard.entries[pos].1 = tick;
-            return Arc::clone(&guard.entries[pos].2);
-        }
-    }
-    let coords = Arc::new(healpix_pixel_latlon_rad(spec));
-    if let Ok(mut guard) = lock.lock() {
-        guard.clock = guard.clock.wrapping_add(1);
-        let tick = guard.clock;
-        if guard.entries.len() >= MAX_COORD_CACHE {
-            if let Some((evict_idx, _)) = guard
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (_, ts, _))| *ts)
-            {
-                guard.entries.swap_remove(evict_idx);
-            }
-        }
-        guard.entries.push((spec, tick, Arc::clone(&coords)));
-    }
-    coords
+    let cache = GLOBAL_HEALPIX_COORD_CACHE.get_or_init(|| BoundedLruCache::new(MAX_COORD_CACHE));
+    cache
+        .get_or_build_with(spec, || Ok(healpix_pixel_latlon_rad(spec)))
+        .expect("healpix_pixel_latlon_rad cannot fail")
 }
 
 static GLOBAL_HEALPIX_CACHE: OnceLock<HealpixPlanCache> = OnceLock::new();
@@ -950,9 +884,7 @@ pub fn clear_healpix_caches() {
         cache.clear();
     }
     if let Some(coord_cache) = GLOBAL_HEALPIX_COORD_CACHE.get() {
-        if let Ok(mut guard) = coord_cache.lock() {
-            guard.entries.clear();
-        }
+        coord_cache.clear();
     }
 }
 

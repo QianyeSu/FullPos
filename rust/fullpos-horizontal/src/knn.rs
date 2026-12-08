@@ -40,19 +40,24 @@
 //!   (`MAX_CACHED_PLANS = 8`) wired into [`crate::clear_caches`].
 
 use core::f64::consts::FRAC_PI_2;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::nonlinear::heaviest_weight_index;
-use crate::plan::{should_parallelize, MAX_CACHED_PLANS};
+#[cfg(test)]
+use crate::plan::MAX_CACHED_PLANS;
+use crate::plan::{
+    should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache,
+};
 
 pub use crate::nonlinear::MissingValueMode;
 use crate::spatial::{
     approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch, SphereKdTree,
     EARTH_RADIUS_M,
 };
+use crate::weights::eval_csr_row_missing;
 
 /// Earth radius squared [m^2] for exact MIR `Point3::distance2` scaling.
 const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
@@ -173,68 +178,7 @@ fn eval_uniform_row_missing_cold<T: FullposFloat>(
     eval_uniform_row_checked(src, None, row_cols, missing_mode, nan)
 }
 
-#[cold]
-#[inline(never)]
-fn eval_sparse_row_missing_cold<T: FullposFloat>(
-    src: &[T],
-    row_cols: &[u32],
-    row_weights: &[f64],
-    missing_mode: MissingValueMode,
-    nan: T,
-) -> T {
-    if missing_mode == MissingValueMode::Heaviest {
-        return heaviest_weight_index(row_weights).map_or(nan, |idx| {
-            let v = src[row_cols[idx] as usize];
-            if v.to_f64().is_finite() {
-                v
-            } else {
-                nan
-            }
-        });
-    }
-    if missing_mode == MissingValueMode::MissingIfAny {
-        let mut acc = 0.0_f64;
-        for (&c_u32, &w) in row_cols.iter().zip(row_weights.iter()) {
-            let v = src[c_u32 as usize].to_f64();
-            if !v.is_finite() {
-                return nan;
-            }
-            acc = w.mul_add(v, acc);
-        }
-        return T::from_f64(acc);
-    }
-    let check_heaviest = missing_mode == MissingValueMode::MissingIfHeaviest;
-    let mut acc = 0.0_f64;
-    let mut wsum = 0.0_f64;
-    let mut n_missing = 0_usize;
-    let mut heaviest = f64::NEG_INFINITY;
-    let mut heaviest_missing = false;
-    for (&c_u32, &w) in row_cols.iter().zip(row_weights.iter()) {
-        let v = src[c_u32 as usize].to_f64();
-        let miss = !v.is_finite();
-        if miss {
-            n_missing += 1;
-        } else {
-            acc = w.mul_add(v, acc);
-            wsum += w;
-        }
-        if check_heaviest && heaviest < w {
-            heaviest = w;
-            heaviest_missing = miss;
-        }
-    }
-    if n_missing == 0 {
-        return T::from_f64(acc);
-    }
-    let force_nan = n_missing == row_cols.len()
-        || (check_heaviest && heaviest_missing)
-        || wsum.abs() <= 1.0e-15;
-    if force_nan {
-        nan
-    } else {
-        T::from_f64(acc / wsum)
-    }
-}
+/// Uniform-weight row helper checking missing/non-finite entries under [`MissingValueMode`].
 
 /// Authentic ECMWF `MIR 1.30.2` KNN neighbor picker (`src/mir/method/knn/pick/*`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1837,12 +1781,15 @@ impl KnnPlan {
                             if acc.is_finite() {
                                 *dst = T::from_f64(acc);
                             } else {
-                                *dst = eval_sparse_row_missing_cold(
+                                *dst = eval_csr_row_missing(
                                     src,
+                                    None,
                                     &col_idx[start..end],
                                     &weights[start..end],
                                     missing_mode,
                                     nan,
+                                    None,
+                                    false,
                                 );
                             }
                         }
@@ -1898,37 +1845,15 @@ impl KnnPlan {
         src_mask: Option<&[bool]>,
         missing_mode: MissingValueMode,
     ) -> Result<Vec<T>> {
-        if nfields == 0 {
-            return Err(FullposError::InvalidArgument(
-                "nfields must be positive".to_string(),
-            ));
-        }
-        let expected = self.n_src.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("KNN batch input size overflows usize".to_string())
-        })?;
-        if values.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!(
-                    "{expected} elements ({nfields} fields x {} points)",
-                    self.n_src
-                ),
-                format!("{} elements", values.len()),
-            ));
-        }
-        let per_field_mask = match src_mask {
-            None => false,
-            Some(m) if m.len() == self.n_src => false,
-            Some(m) if m.len() == expected => true,
-            Some(m) => {
-                return Err(FullposError::dim_mismatch(
-                    format!("{} or {expected} mask entries", self.n_src),
-                    format!("{} mask entries", m.len()),
-                ));
-            }
-        };
-        let out_len = self.n_tgt.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument("KNN batch output size overflows usize".to_string())
-        })?;
+        let (out_len, per_field_mask) = validate_batch_and_mask(
+            "KNN",
+            values.len(),
+            self.n_src,
+            self.n_tgt,
+            nfields,
+            src_mask,
+            false,
+        )?;
         let mut out = vec![T::ZERO; out_len];
         if self.n_tgt == 0 {
             return Ok(out);
@@ -1943,13 +1868,7 @@ impl KnnPlan {
                 .zip(values.par_chunks_exact(self.n_src))
                 .enumerate()
                 .for_each(|(f, (out_f, src_f))| {
-                    let mask_f = src_mask.map(|m| {
-                        if per_field_mask {
-                            &m[f * self.n_src..(f + 1) * self.n_src]
-                        } else {
-                            m
-                        }
-                    });
+                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
                     self.apply_field_into(src_f, mask_f, missing_mode, out_f, par_inner);
                 });
         } else if nfields > 1 {
@@ -1958,13 +1877,7 @@ impl KnnPlan {
                 .zip(values.chunks_exact(self.n_src))
                 .enumerate()
             {
-                let mask_f = src_mask.map(|m| {
-                    if per_field_mask {
-                        &m[f * self.n_src..(f + 1) * self.n_src]
-                    } else {
-                        m
-                    }
-                });
+                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
                 self.apply_field_into(src_f, mask_f, missing_mode, out_f, false);
             }
         } else {
@@ -2234,41 +2147,15 @@ impl RestructurePlan {
         src_mask: Option<&[bool]>,
         fill_value: f64,
     ) -> Result<Vec<T>> {
-        if nfields == 0 {
-            return Err(FullposError::InvalidArgument(
-                "nfields must be positive".to_string(),
-            ));
-        }
-        let expected = self.n_src.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument(
-                "Restructure batch input size overflows usize".to_string(),
-            )
-        })?;
-        if values.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!(
-                    "{expected} elements ({nfields} fields x {} points)",
-                    self.n_src
-                ),
-                format!("{} elements", values.len()),
-            ));
-        }
-        let per_field_mask = match src_mask {
-            None => false,
-            Some(m) if m.len() == self.n_src => false,
-            Some(m) if m.len() == expected => true,
-            Some(m) => {
-                return Err(FullposError::dim_mismatch(
-                    format!("{} or {expected} mask entries", self.n_src),
-                    format!("{} mask entries", m.len()),
-                ));
-            }
-        };
-        let out_len = self.n_tgt.checked_mul(nfields).ok_or_else(|| {
-            FullposError::InvalidArgument(
-                "Restructure batch output size overflows usize".to_string(),
-            )
-        })?;
+        let (out_len, per_field_mask) = validate_batch_and_mask(
+            "Restructure",
+            values.len(),
+            self.n_src,
+            self.n_tgt,
+            nfields,
+            src_mask,
+            false,
+        )?;
         if self.n_tgt == 0 {
             return Ok(Vec::new());
         }
@@ -2284,13 +2171,7 @@ impl RestructurePlan {
                 .zip(values.par_chunks_exact(self.n_src))
                 .enumerate()
                 .for_each(|(f, (out_f, src_f))| {
-                    let mask_f = src_mask.map(|m| {
-                        if per_field_mask {
-                            &m[f * self.n_src..(f + 1) * self.n_src]
-                        } else {
-                            m
-                        }
-                    });
+                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
                     self.apply_field_into(src_f, mask_f, fill, out_f);
                 });
         } else {
@@ -2299,13 +2180,7 @@ impl RestructurePlan {
                 .zip(values.chunks_exact(self.n_src))
                 .enumerate()
             {
-                let mask_f = src_mask.map(|m| {
-                    if per_field_mask {
-                        &m[f * self.n_src..(f + 1) * self.n_src]
-                    } else {
-                        m
-                    }
-                });
+                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
                 self.apply_field_into(src_f, mask_f, fill, out_f);
             }
         }
@@ -2439,27 +2314,30 @@ impl Digest256 {
 }
 
 #[derive(Debug)]
-struct CachedKnnEntry {
+struct KnnCacheKey {
     digest: Digest256,
     n_src: usize,
     n_tgt: usize,
     pick: KnnPick,
     weighting: DistanceWeighting,
     lsm_adj_bits: Option<u64>,
-    last_used: u64,
-    plan: Arc<KnnPlan>,
 }
 
-#[derive(Debug, Default)]
-struct KnnCacheInner {
-    clock: u64,
-    entries: Vec<CachedKnnEntry>,
+impl PartialEq for KnnCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+            && self.n_src == other.n_src
+            && self.n_tgt == other.n_tgt
+            && self.lsm_adj_bits == other.lsm_adj_bits
+            && self.pick.exact_eq(other.pick)
+            && self.weighting.exact_eq(other.weighting)
+    }
 }
 
 /// Thread-safe bounded-LRU cache for [`KnnPlan`] instances (`MAX_CACHED_PLANS = 8`, compact ~128 B keys).
 #[derive(Debug, Default)]
 pub struct KnnPlanCache {
-    inner: Mutex<KnnCacheInner>,
+    cache: BoundedLruCache<KnnCacheKey, KnnPlan>,
 }
 
 impl KnnPlanCache {
@@ -2470,7 +2348,7 @@ impl KnnPlanCache {
 
     /// Return current count of cached KNN plans.
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.cache.len()
     }
 
     /// Return `true` when no plans are cached.
@@ -2503,82 +2381,30 @@ impl KnnPlanCache {
             digest.mix_u64(0);
             None
         };
-        let n_src = src_lats_rad.len();
-        let n_tgt = tgt_lats_rad.len();
-
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.digest == digest
-                    && e.n_src == n_src
-                    && e.n_tgt == n_tgt
-                    && e.lsm_adj_bits == lsm_adj_bits
-                    && e.pick.exact_eq(pick)
-                    && e.weighting.exact_eq(weighting)
-            }) {
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
-        }
-
-        let plan = Arc::new(KnnPlan::build(
-            src_lats_rad,
-            src_lons_rad,
-            tgt_lats_rad,
-            tgt_lons_rad,
-            pick,
-            weighting,
-            lsm_weight,
-        )?);
-        let entry = CachedKnnEntry {
+        let key = KnnCacheKey {
             digest,
-            n_src,
-            n_tgt,
+            n_src: src_lats_rad.len(),
+            n_tgt: tgt_lats_rad.len(),
             pick,
             weighting,
             lsm_adj_bits,
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.digest == digest
-                    && e.n_src == n_src
-                    && e.n_tgt == n_tgt
-                    && e.lsm_adj_bits == lsm_adj_bits
-                    && e.pick.exact_eq(pick)
-                    && e.weighting.exact_eq(weighting)
-            }) {
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.entries.push(entry);
-        }
-
-        Ok(plan)
+        self.cache.get_or_build_with(key, || {
+            KnnPlan::build(
+                src_lats_rad,
+                src_lons_rad,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                pick,
+                weighting,
+                lsm_weight,
+            )
+        })
     }
 
     /// Evict all cached [`KnnPlan`] entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 
@@ -2596,26 +2422,18 @@ pub fn clear_knn_caches() {
     }
 }
 
-#[derive(Debug)]
-struct CachedRestructureEntry {
+#[derive(Debug, PartialEq, Eq)]
+struct RestructureCacheKey {
     digest: Digest256,
     n_src: usize,
     n_tgt: usize,
     max_distance_bits: Option<u64>,
-    last_used: u64,
-    plan: Arc<RestructurePlan>,
-}
-
-#[derive(Debug, Default)]
-struct RestructureCacheInner {
-    clock: u64,
-    entries: Vec<CachedRestructureEntry>,
 }
 
 /// Thread-safe bounded-LRU cache for [`RestructurePlan`] instances (`MAX_CACHED_PLANS = 8`, compact ~80 B keys).
 #[derive(Debug, Default)]
 pub struct RestructurePlanCache {
-    inner: Mutex<RestructureCacheInner>,
+    cache: BoundedLruCache<RestructureCacheKey, RestructurePlan>,
 }
 
 impl RestructurePlanCache {
@@ -2626,7 +2444,7 @@ impl RestructurePlanCache {
 
     /// Return current count of cached Restructure plans.
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.cache.len()
     }
 
     /// Return `true` when no plans are cached.
@@ -2654,74 +2472,26 @@ impl RestructurePlanCache {
             }
             None => digest.mix_u64(0),
         }
-        let n_src = src_lats_rad.len();
-        let n_tgt = tgt_lats_rad.len();
-
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.digest == digest
-                    && e.n_src == n_src
-                    && e.n_tgt == n_tgt
-                    && e.max_distance_bits == max_distance_bits
-            }) {
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
-        }
-
-        let plan = Arc::new(RestructurePlan::build(
-            src_lats_rad,
-            src_lons_rad,
-            tgt_lats_rad,
-            tgt_lons_rad,
-            max_distance_m,
-        )?);
-        let entry = CachedRestructureEntry {
+        let key = RestructureCacheKey {
             digest,
-            n_src,
-            n_tgt,
+            n_src: src_lats_rad.len(),
+            n_tgt: tgt_lats_rad.len(),
             max_distance_bits,
-            last_used: 0,
-            plan: Arc::clone(&plan),
         };
-
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clock = guard.clock.wrapping_add(1);
-            let tick = guard.clock;
-            if let Some(pos) = guard.entries.iter().position(|e| {
-                e.digest == digest
-                    && e.n_src == n_src
-                    && e.n_tgt == n_tgt
-                    && e.max_distance_bits == max_distance_bits
-            }) {
-                guard.entries[pos].last_used = tick;
-                return Ok(Arc::clone(&guard.entries[pos].plan));
-            }
-            if guard.entries.len() >= MAX_CACHED_PLANS {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                }
-            }
-            let mut entry = entry;
-            entry.last_used = tick;
-            guard.entries.push(entry);
-        }
-
-        Ok(plan)
+        self.cache.get_or_build_with(key, || {
+            RestructurePlan::build(
+                src_lats_rad,
+                src_lons_rad,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                max_distance_m,
+            )
+        })
     }
 
     /// Evict all cached [`RestructurePlan`] entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.clear();
-        }
+        self.cache.clear();
     }
 }
 

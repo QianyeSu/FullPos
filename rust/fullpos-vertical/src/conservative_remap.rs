@@ -19,45 +19,13 @@
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::column_integral::ZeroAllocFloat;
 use crate::pp_chain::should_parallelize;
 use crate::targets::VERTICAL_TILE_COLS;
 
 /// Tile width along `n_inner` for strided `(n_outer, nlev, n_inner)` gather/scatter
 /// (128 f64 columns = 1 KiB contiguous read/write bursts; L2-cache resident per thread).
 const STRIDED_TILE_COLS: usize = 128;
-
-/// Concrete zero-initialized allocation and zero-copy `f64` view helper so generic
-/// `T: FullposFloat` buffers hit Rust's `alloc_zeroed` (`calloc`) fast path instead of a
-/// single-threaded `memset` pass, and contiguous `f64` columns avoid a scratch copy.
-trait ZeroAllocFloat: FullposFloat {
-    fn alloc_zeroed(len: usize) -> Vec<Self>;
-
-    fn as_f64_slice(slice: &[Self]) -> Option<&[f64]>;
-}
-
-impl ZeroAllocFloat for f32 {
-    #[inline]
-    fn alloc_zeroed(len: usize) -> Vec<Self> {
-        vec![0.0_f32; len]
-    }
-
-    #[inline(always)]
-    fn as_f64_slice(_slice: &[Self]) -> Option<&[f64]> {
-        None
-    }
-}
-
-impl ZeroAllocFloat for f64 {
-    #[inline]
-    fn alloc_zeroed(len: usize) -> Vec<Self> {
-        vec![0.0_f64; len]
-    }
-
-    #[inline(always)]
-    fn as_f64_slice(slice: &[Self]) -> Option<&[f64]> {
-        Some(slice)
-    }
-}
 
 /// Conservative vertical remapping reconstruction scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,7 +516,7 @@ fn fill_hybrid_half_levels_fast(ak: &[f64], bk: &[f64], ps: f64, dst: &mut [f64]
 /// Branchless single-instruction `minsd`/`minpd` for guaranteed-finite `f64` operands
 /// (avoids Rust's IEEE `minNum` NaN branches and `clamp` panic checks in hot finite loops).
 #[inline(always)]
-fn fmin_fast(a: f64, b: f64) -> f64 {
+pub(crate) fn fmin_fast(a: f64, b: f64) -> f64 {
     if a < b {
         a
     } else {
@@ -558,7 +526,7 @@ fn fmin_fast(a: f64, b: f64) -> f64 {
 
 /// Branchless single-instruction `maxsd`/`maxpd` for guaranteed-finite `f64` operands.
 #[inline(always)]
-fn fmax_fast(a: f64, b: f64) -> f64 {
+pub(crate) fn fmax_fast(a: f64, b: f64) -> f64 {
     if a > b {
         a
     } else {
@@ -568,8 +536,71 @@ fn fmax_fast(a: f64, b: f64) -> f64 {
 
 /// Branchless clamp for guaranteed-finite `f64` operands with `lo <= hi`.
 #[inline(always)]
-fn fclamp_fast(v: f64, lo: f64, hi: f64) -> f64 {
+pub(crate) fn fclamp_fast(v: f64, lo: f64, hi: f64) -> f64 {
     fmin_fast(fmax_fast(v, lo), hi)
+}
+
+/// Colella–Woodward (1984 Eqs. 1.7–1.8) monotone slope on non-uniform cell thicknesses
+/// `(hm, hc, hp)` and values `(qm, qc, qp)`.
+#[inline(always)]
+pub(crate) fn cw_monotone_slope(hm: f64, hc: f64, hp: f64, qm: f64, qc: f64, qp: f64) -> f64 {
+    let dq_p = qp - qc;
+    let dq_m = qc - qm;
+    let same_sign = (dq_p > 0.0 && dq_m > 0.0) || (dq_p < 0.0 && dq_m < 0.0);
+    if !same_sign {
+        return 0.0;
+    }
+    let dq = (hc / (hm + hc + hp))
+        * (((2.0 * hm + hc) / (hc + hp)) * dq_p + ((hc + 2.0 * hp) / (hm + hc)) * dq_m);
+    let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
+    fmin_fast(dq.abs(), limit).copysign(dq)
+}
+
+/// Colella–Woodward (1984) bounded near-top 3-cell interface `edge[1]`.
+#[inline(always)]
+pub(crate) fn cw_near_top_edge(h0: f64, h1: f64, q0: f64, q1: f64, dm1: f64) -> f64 {
+    let h01 = h0 + h1;
+    let lin01 = (h1 / h01) * q0 + (h0 / h01) * q1;
+    let e1_raw = (h1 / (2.0 * h0 + h1)) * lin01 + ((2.0 * h0) / (2.0 * h0 + h1)) * (q1 - 0.5 * dm1);
+    fclamp_fast(e1_raw, fmin_fast(q0, q1), fmax_fast(q0, q1))
+}
+
+/// Colella–Woodward (1984) bounded near-bottom 3-cell interface `edge[n - 1]`.
+#[inline(always)]
+pub(crate) fn cw_near_bottom_edge(hm2: f64, hm1: f64, qm2: f64, qm1: f64, dm_m2: f64) -> f64 {
+    let h_last = hm2 + hm1;
+    let lin_last = (hm1 / h_last) * qm2 + (hm2 / h_last) * qm1;
+    let e_last_raw = (hm2 / (hm2 + 2.0 * hm1)) * lin_last
+        + ((2.0 * hm1) / (hm2 + 2.0 * hm1)) * (qm2 + 0.5 * dm_m2);
+    fclamp_fast(e_last_raw, fmin_fast(qm2, qm1), fmax_fast(qm2, qm1))
+}
+
+/// Colella–Woodward (1984 Eq. 1.6) bounded 4-cell cubic interior interface `edge[k + 1]`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cw_interior_edge(
+    h_km1: f64,
+    h_k: f64,
+    h_kp1: f64,
+    h_kp2: f64,
+    qk: f64,
+    qkp1: f64,
+    dm_k: f64,
+    dm_kp1: f64,
+) -> f64 {
+    let h_left = h_km1 + h_k;
+    let h_mid = h_k + h_kp1;
+    let h_right = h_kp1 + h_kp2;
+    let h4 = h_left + h_right;
+    let ratio_k = h_k / h_mid;
+    let a_l = h_left / (2.0 * h_k + h_kp1);
+    let a_r = h_right / (2.0 * h_kp1 + h_k);
+    let u_l = a_l * (h_kp1 / h4);
+    let u_r = a_r * (h_kp1 / h4);
+    let v_l = a_l * (h_k / h4);
+    let dq = qkp1 - qk;
+    let val = qk + (ratio_k + 2.0 * ratio_k * (u_l - u_r)) * dq - v_l * dm_kp1 + u_r * dm_k;
+    fclamp_fast(val, fmin_fast(qk, qkp1), fmax_fast(qk, qkp1))
 }
 
 /// Reconstruct non-uniform-grid PPM monotone slopes and 4th-order cubic interface edges
@@ -627,30 +658,12 @@ fn reconstruct_ppm_segment(dp: &[f64], q: &[f64], delta_m: &mut [f64], edge: &mu
         }
     } else {
         for k in 1..n - 1 {
-            let hm = dp[k - 1];
-            let hc = dp[k];
-            let hp = dp[k + 1];
-            let dq_p = q[k + 1] - q[k];
-            let dq_m = q[k] - q[k - 1];
-            let same_sign = (dq_p > 0.0 && dq_m > 0.0) || (dq_p < 0.0 && dq_m < 0.0);
-            let dq = (hc / (hm + hc + hp))
-                * (((2.0 * hm + hc) / (hc + hp)) * dq_p + ((hc + 2.0 * hp) / (hm + hc)) * dq_m);
-            let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
-            let limited = fmin_fast(dq.abs(), limit).copysign(dq);
-            delta_m[k] = if same_sign { limited } else { 0.0 };
+            delta_m[k] = cw_monotone_slope(dp[k - 1], dp[k], dp[k + 1], q[k - 1], q[k], q[k + 1]);
         }
     }
 
     // Near-top interface edge[1] (exact 3-cell non-uniform parabola, bounded).
-    {
-        let h0 = dp[0];
-        let h1 = dp[1];
-        let h01 = h0 + h1;
-        let lin01 = (h1 / h01) * q[0] + (h0 / h01) * q[1];
-        let e1_raw = (h1 / (2.0 * h0 + h1)) * lin01
-            + ((2.0 * h0) / (2.0 * h0 + h1)) * (q[1] - 0.5 * delta_m[1]);
-        edge[1] = fclamp_fast(e1_raw, fmin_fast(q[0], q[1]), fmax_fast(q[0], q[1]));
-    }
+    edge[1] = cw_near_top_edge(dp[0], dp[1], q[0], q[1], delta_m[1]);
 
     // Pass 2: interior 4-cell cubic interfaces edge[k + 1] (CW 1984 Eq. 1.6) — 1 SIMD division/level.
     if safe_quad {
@@ -681,41 +694,21 @@ fn reconstruct_ppm_segment(dp: &[f64], q: &[f64], delta_m: &mut [f64], edge: &mu
         }
     } else {
         for k in 1..n - 2 {
-            let h_k = dp[k];
-            let h_kp1 = dp[k + 1];
-            let h_left = dp[k - 1] + h_k;
-            let h_mid = h_k + h_kp1;
-            let h_right = h_kp1 + dp[k + 2];
-            let h4 = h_left + h_right;
-            let ratio_k = h_k / h_mid;
-            let a_l = h_left / (2.0 * h_k + h_kp1);
-            let a_r = h_right / (2.0 * h_kp1 + h_k);
-            let u_l = a_l * (h_kp1 / h4);
-            let u_r = a_r * (h_kp1 / h4);
-            let v_l = a_l * (h_k / h4);
-            let qk = q[k];
-            let qkp1 = q[k + 1];
-            let dq = qkp1 - qk;
-            let val = qk + (ratio_k + 2.0 * ratio_k * (u_l - u_r)) * dq - v_l * delta_m[k + 1]
-                + u_r * delta_m[k];
-            edge[k + 1] = fclamp_fast(val, fmin_fast(qk, qkp1), fmax_fast(qk, qkp1));
+            edge[k + 1] = cw_interior_edge(
+                dp[k - 1],
+                dp[k],
+                dp[k + 1],
+                dp[k + 2],
+                q[k],
+                q[k + 1],
+                delta_m[k],
+                delta_m[k + 1],
+            );
         }
     }
 
     // Near-bottom interface edge[n - 1] (exact 3-cell non-uniform parabola, bounded).
-    {
-        let hm2 = dp[n - 2];
-        let hm1 = dp[n - 1];
-        let h_last = hm2 + hm1;
-        let lin_last = (hm1 / h_last) * q[n - 2] + (hm2 / h_last) * q[n - 1];
-        let e_last_raw = (hm2 / (hm2 + 2.0 * hm1)) * lin_last
-            + ((2.0 * hm1) / (hm2 + 2.0 * hm1)) * (q[n - 2] + 0.5 * delta_m[n - 2]);
-        edge[n - 1] = fclamp_fast(
-            e_last_raw,
-            fmin_fast(q[n - 2], q[n - 1]),
-            fmax_fast(q[n - 2], q[n - 1]),
-        );
-    }
+    edge[n - 1] = cw_near_bottom_edge(dp[n - 2], dp[n - 1], q[n - 2], q[n - 1], delta_m[n - 2]);
 }
 
 /// Zero-division PPM slope and 4th-order cubic interface reconstruction using precomputed
@@ -1055,18 +1048,17 @@ fn is_slice_all_finite_fast(slice: &[f64]) -> bool {
 }
 
 /// Compute overflow/cancellation-safe Colella–Woodward monotone parabolic coefficients
-/// `(ql, dq, q6)` for cell `k` inside contiguous finite segment `[seg_start, seg_end)`.
-#[inline]
-fn ppm_cell_coeffs(
-    k: usize,
-    seg_start: usize,
-    seg_end: usize,
+/// `(ql, dq, q6)` given boundary flags `is_seg_start` / `is_seg_end`.
+#[inline(always)]
+pub(crate) fn ppm_cell_coeffs_flags(
+    is_seg_start: bool,
+    is_seg_end: bool,
     q_c: f64,
     edge_l: f64,
     edge_r: f64,
     positive_definite: bool,
 ) -> (f64, f64, f64) {
-    if k == seg_start || k + 1 == seg_end {
+    if is_seg_start || is_seg_end {
         return (q_c, 0.0, 0.0);
     }
     let mut ql = edge_l;
@@ -1095,9 +1087,31 @@ fn ppm_cell_coeffs(
     }
 }
 
+/// Compute overflow/cancellation-safe Colella–Woodward monotone parabolic coefficients
+/// `(ql, dq, q6)` for cell `k` inside contiguous finite segment `[seg_start, seg_end)`.
+#[inline(always)]
+fn ppm_cell_coeffs(
+    k: usize,
+    seg_start: usize,
+    seg_end: usize,
+    q_c: f64,
+    edge_l: f64,
+    edge_r: f64,
+    positive_definite: bool,
+) -> (f64, f64, f64) {
+    ppm_cell_coeffs_flags(
+        k == seg_start,
+        k + 1 == seg_end,
+        q_c,
+        edge_l,
+        edge_r,
+        positive_definite,
+    )
+}
+
 /// Factored analytic mean of the PPM parabola over normalized sub-interval `[xi0, xi1] <= [0, 1]`.
-#[inline]
-fn ppm_sub_mean(ql: f64, dq: f64, q6: f64, xi0: f64, xi1: f64) -> f64 {
+#[inline(always)]
+pub(crate) fn ppm_sub_mean(ql: f64, dq: f64, q6: f64, xi0: f64, xi1: f64) -> f64 {
     ql + 0.5 * (xi0 + xi1) * (dq + q6) - (1.0 / 3.0) * q6 * (xi0 * xi0 + xi0 * xi1 + xi1 * xi1)
 }
 
