@@ -16,7 +16,7 @@ from typing import Any, Generic, TypeVar
 
 import numpy as np
 
-from .._resource_budget import get_active_resource_budget, unwrap_memory_estimate
+from .._resource_budget import get_active_resource_budget, resolve_budget_value, unwrap_memory_estimate
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..native import add_native_runtime_dir
 from .constants import ThermodynamicConstantsLike, coerce_constants
@@ -1418,26 +1418,10 @@ class AdaptiveVerticalChunker:
     ) -> AdaptiveVerticalChunker:
         """Construct an :class:`AdaptiveVerticalChunker` directly from an accumulator."""
         budget = get_active_resource_budget()
-        eff_extra = (
-            int(extra_private_bytes)
-            if extra_private_bytes is not None
-            else (int(budget.extra_private_bytes) if budget is not None and budget.extra_private_bytes is not None else 0)
-        )
-        eff_shared = (
-            int(shared_mmap_bytes)
-            if shared_mmap_bytes is not None
-            else (int(budget.shared_mmap_bytes) if budget is not None and budget.shared_mmap_bytes is not None else 0)
-        )
-        eff_prefetch = (
-            int(prefetch_buffers)
-            if prefetch_buffers is not None
-            else (int(budget.prefetch_buffers) if budget is not None and budget.prefetch_buffers is not None else 1)
-        )
-        eff_sc = (
-            storage_chunk_levels
-            if storage_chunk_levels is not None
-            else (budget.storage_chunk_levels if budget is not None and budget.storage_chunk_levels is not None else None)
-        )
+        eff_extra = int(resolve_budget_value(extra_private_bytes, budget, "extra_private_bytes", 0))
+        eff_shared = int(resolve_budget_value(shared_mmap_bytes, budget, "shared_mmap_bytes", 0))
+        eff_prefetch = int(resolve_budget_value(prefetch_buffers, budget, "prefetch_buffers", 1))
+        eff_sc = resolve_budget_value(storage_chunk_levels, budget, "storage_chunk_levels")
         est = unwrap_memory_estimate(accumulator.estimate_memory_bytes(1))
         total_extra = eff_extra + est["state_bytes"] + est["tile_scratch_bytes"]
         plan = plan_vertical_chunk_levels(
@@ -1549,11 +1533,7 @@ def plan_vertical_chunk_levels(
     from ..interpolation.zarr_io import plan_worker_pool
 
     budget = get_active_resource_budget()
-    raw_extra = (
-        extra_private_bytes
-        if extra_private_bytes is not None
-        else (budget.extra_private_bytes if budget is not None and budget.extra_private_bytes is not None else 0)
-    )
+    raw_extra = resolve_budget_value(extra_private_bytes, budget, "extra_private_bytes", 0)
     est = (
         unwrap_memory_estimate(_memory_estimate)
         if _memory_estimate is not None

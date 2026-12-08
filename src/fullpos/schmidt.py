@@ -33,8 +33,13 @@ from ._grid_utils import (
     _move_horizontal_to_end,
     _native_pl,
 )
+from ._spectral_common import (
+    _ensure_grid as _ensure_spectral_grid,
+    _infer_ntrunc_from_nspec2,
+    _normalize_missing_policy,
+)
 from ._xarray_compat import import_xarray, is_dataarray
-from .grids import GaussianGrid, parse_grid
+from .grids import GaussianGrid
 from .metadata import append_history
 from .native import add_native_runtime_dir
 
@@ -74,12 +79,7 @@ def _load_native_fn(name: str):
 
 
 def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
-    if isinstance(grid, GaussianGrid):
-        return grid
-    parsed = parse_grid(grid)
-    if not isinstance(parsed, GaussianGrid):
-        raise ValueError(f"Schmidt transforms require a Gaussian grid, got {parsed!r}")
-    return parsed
+    return _ensure_spectral_grid(grid, context="Schmidt transforms")
 
 
 def _validate_schmidt_params(rstret: float, lon_p: float, lat_p: float) -> tuple[float, float, float]:
@@ -131,9 +131,7 @@ def _resolve_schmidt_from_attrs(
 
 
 def _check_missing(arr: np.ndarray, missing_policy: str) -> None:
-    policy = str(missing_policy).lower()
-    if policy not in {"error", "ignore"}:
-        raise ValueError("missing_policy must be 'error' or 'ignore'")
+    policy = _normalize_missing_policy(missing_policy)
     if policy == "error" and not np.isfinite(arr).all():
         missing_count = int(arr.size - np.isfinite(arr).sum())
         raise ValueError(
@@ -141,16 +139,6 @@ def _check_missing(arr: np.ndarray, missing_policy: str) -> None:
             f"found {missing_count} non-finite value(s) out of {arr.size}. "
             "Pass missing_policy='ignore' only to propagate non-finite values."
         )
-
-
-def _infer_ntrunc_from_nspec2(coeff_count: int) -> int:
-    count = int(coeff_count)
-    if count <= 0:
-        raise ValueError("coefficient count must be positive")
-    root = (math.isqrt(1 + 4 * count) - 3) // 2
-    if (root + 1) * (root + 2) != count:
-        raise ValueError("ntrunc is required when coefficient count is not triangular")
-    return root
 
 
 def _detect_da_horizontal_axes(da: Any, grid: GaussianGrid) -> tuple[int, ...]:

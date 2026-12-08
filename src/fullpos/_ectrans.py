@@ -1,10 +1,10 @@
 """Thin compatibility shim forwarding ``fullpos._ectrans`` to ``fullpos._fullpos_rs``.
 
-Re-exports all 74 horizontal and spectral symbols (including Phase 3A masked
-``SUHOWLSM``/``FPINT4X``, Phase 3C fused/stretched ``FPFILTER``, Phase 4B
-Helmholtz/``FPUV2KP``/``SPECNORM``/stretched map-factor, Phase 4C physical
-orography/clipping/``FPACHMT``/rotation/projection, Phase 6 ``FPMODPREC``/
-``MIR gridbox`` conservative/``HEALPix``/``LAM etrans``, Phase 7 ``MIR 1.30.2``
+Re-exports all 74 horizontal and spectral symbols (including masked
+``SUHOWLSM``/``FPINT4X``, fused/stretched ``FPFILTER``,
+Helmholtz/``FPUV2KP``/``SPECNORM``/stretched map-factor, physical
+orography/clipping/``FPACHMT``/rotation/projection, ``FPMODPREC``/
+``MIR gridbox`` conservative/``HEALPix``/``LAM etrans``, ``MIR 1.30.2``
 ``KNN``/``Restructure``/``Voronoi``/``FiniteElement``, and MIR spectral
 ``CesaroSummationFilter``/``Bandpass``/``kinetic_energy_spectrum`` entry points) plus
 ``gaussian_latitudes_ecmwf``, ``clear_caches``, and ``backend_info`` from the

@@ -45,6 +45,10 @@ from ..metadata import (
     infer_source_grid,
     update_target_grid_attrs,
 )
+from ._grid_utils import (
+    _move_source_to_end,
+    _normalize_axis,
+)
 from ._policy import resolve_optional_nonlinear_policy
 from .conservative import conservative_interpolate, healpix_interpolate
 from .unstructured import dispatch_unstructured_method, is_unstructured_method
@@ -204,7 +208,7 @@ def horizontal_interpolate(
     Supports all OpenIFS/FULLPOS horizontal routines (``FPINT4``, ``FPINT12``,
     ``FPINT4X``/``SUHOWLSM``, ``LAQMLIMITER`` ``"cubic_qm"``, ``LAITRI_WENO`` ``"weno"``,
     ``FPNEAR``, ``FPAVG``, ``SLEXTPOL``), ECMWF MIR conservative (``"conservative"``)
-    and HEALPix routines, as well as Phase 7 MIR 1.30.2 unstructured/curvilinear methods
+    and HEALPix routines, as well as MIR 1.30.2 unstructured/curvilinear methods
     (``"knn"``, ``"nearest_lsm"``, ``"voronoi"``, ``"fe"``/``"finite_element"``, and
     ``"restructure"``) across:
 
@@ -219,7 +223,7 @@ def horizontal_interpolate(
 
     ``polar_mode="slextpol"`` enables smooth across-pole ``SLEXTPOL`` virtual rows for
     ``"bilinear"`` and ``"quadratic12"`` (while default ``polar_mode="legacy"`` keeps
-    100% backward compatibility with Phase 2/3). ``"cubic_qm"`` and ``"weno"`` always use
+    100% backward compatibility with default legacy polar guards). ``"cubic_qm"`` and ``"weno"`` always use
     full across-pole ``SLEXTPOL`` virtual rows.
     """
     norm_method_early = str(method).strip().lower().replace("-", "_")
@@ -2245,48 +2249,6 @@ def _native_source_field(values: np.ndarray, source_pl: np.ndarray | None) -> np
     if source_pl is None:
         return arr
     return arr.reshape(int(source_pl.sum()))
-
-
-def _normalize_axis(axis, ndim: int, horizontal_ndim: int) -> tuple[int, ...]:
-    if axis is None:
-        return tuple(range(ndim - horizontal_ndim, ndim))
-    if horizontal_ndim == 1:
-        if isinstance(axis, tuple):
-            axes = tuple(int(v) for v in axis)
-        else:
-            axes = (int(axis),)
-    else:
-        if not isinstance(axis, tuple):
-            if int(axis) != -1:
-                raise ValueError("regular horizontal interpolation requires axis=(lat_axis, lon_axis)")
-            axes = tuple(range(ndim - horizontal_ndim, ndim))
-        else:
-            axes = tuple(int(v) for v in axis)
-    axes = tuple(a + ndim if a < 0 else a for a in axes)
-    if len(axes) != horizontal_ndim or len(set(axes)) != horizontal_ndim:
-        raise ValueError(f"axis must identify {horizontal_ndim} horizontal dimension(s)")
-    if any(a < 0 or a >= ndim for a in axes):
-        raise ValueError("axis is out of bounds")
-    return axes
-
-
-def _move_source_to_end(
-    arr: np.ndarray,
-    expected_shape: tuple[int, ...],
-    axis,
-) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
-    axes = _normalize_axis(axis, arr.ndim, len(expected_shape))
-    actual_shape = tuple(arr.shape[a] for a in axes)
-    if actual_shape != expected_shape:
-        raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
-    leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-    perm = leading_axes + axes
-    if perm == tuple(range(arr.ndim)):
-        leading_shape = arr.shape[: arr.ndim - len(expected_shape)]
-        return arr, leading_shape, None
-    moved = np.transpose(arr, perm)
-    leading_shape = moved.shape[: arr.ndim - len(expected_shape)]
-    return moved, leading_shape, axes
 
 
 def rotate_vector_field(u, v, cos_alpha, sin_alpha, *, inverse: bool = False):

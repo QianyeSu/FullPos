@@ -1518,7 +1518,7 @@ def diagnose_srh(
 
 
 # ---------------------------------------------------------------------------
-# Phase 6 CY49R1 Vertical Edge Kernels: FPSATURCAP, PP2DINT, GPEPT, GPIET, CTVTOT
+# OpenIFS CY49R1 Vertical Edge Kernels: FPSATURCAP, PP2DINT, GPEPT, GPIET, CTVTOT
 # ---------------------------------------------------------------------------
 
 

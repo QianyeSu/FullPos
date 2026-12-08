@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
+from .._spectral_common import _infer_ntrunc_from_nspec2
 from ..errors import FullposBackendError
 from ..native import add_native_runtime_dir
 
@@ -129,13 +128,10 @@ def expand_profile_to_coefficients(profile: np.ndarray) -> np.ndarray:
 
 def infer_ntrunc_from_nspec2(nspec2: int) -> int:
     """Infer triangular truncation from an ECTRANS real-valued coefficient count."""
-    nspec2 = int(nspec2)
-    if nspec2 <= 0:
-        raise ValueError("coefficient count must be positive")
-    ntrunc = (math.isqrt(1 + 4 * nspec2) - 3) // 2
-    if (ntrunc + 1) * (ntrunc + 2) != nspec2:
-        raise ValueError("coefficient count is not a triangular spectral layout")
-    return ntrunc
+    return _infer_ntrunc_from_nspec2(
+        nspec2,
+        error_message="coefficient count is not a triangular spectral layout",
+    )
 
 
 def _normalize_kind(kind: str) -> str:

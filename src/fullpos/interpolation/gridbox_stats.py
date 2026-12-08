@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
@@ -13,33 +12,25 @@ from .._grid_utils import (
     is_grid_mapping_coord,
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
-from ..grids import (
-    GaussianGrid,
-    HealpixGrid,
-    _packed_latitudes_ro,
-    _packed_longitudes_ro,
-    grid_latitudes,
-    grid_longitudes,
-    parse_grid,
-)
-from ..metadata import (
-    append_history,
-    clear_grid_grib_attrs,
-    format_regrid_history,
-    preserve_source_grid_attrs,
-    update_target_grid_attrs,
+from ..grids import parse_grid
+from ..metadata import update_target_grid_attrs
+from ._grid_utils import (
+    _apply_var_attrs_patch,
+    _build_grid_attr_patch,
+    _extract_da_horiz_dims,
+    _finalize_dataset_coords_and_attrs,
+    _grid_horiz_shape,
+    _grid_size,
+    _move_horiz_to_end,
+    _prepare_horiz_batch_mask as _prepare_conservative_mask,
+    _restore_horiz_axes,
+    _target_horiz_vars,
 )
 from ._policy import normalize_nonlinear_policy
 from .conservative import (
     _ensure_contiguous_typed,
-    _extract_da_horiz_dims,
-    _grid_horiz_shape,
-    _grid_size,
     _load_native_fn,
-    _move_horiz_to_end,
-    _prepare_conservative_mask,
     _resolve_source_for_obj,
-    _restore_horiz_axes,
     _wrap_da_target,
     grid_to_conservative_spec,
 )
@@ -108,73 +99,6 @@ def _normalize_gridbox_stat_and_quantile(
     if quantile is not None:
         raise ValueError(f"quantile is only valid with stat='quantile', got stat={stat!r}")
     return eff_stat, None, f"gridbox:{eff_stat}"
-
-
-def _target_horiz_vars(xr, target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
-    if isinstance(target_grid, HealpixGrid):
-        dims: tuple[str, ...] = ("values",)
-        coord_vars: dict[str, Any] = {
-            "values": xr.Variable(("values",), np.arange(target_grid.npoints)),
-            "latitude": xr.Variable(("values",), target_grid.lat_values()),
-            "longitude": xr.Variable(("values",), target_grid.lon_values()),
-        }
-        return dims, coord_vars
-    if isinstance(target_grid, GaussianGrid) and target_grid.is_reduced:
-        dims = ("values",)
-        coord_vars = {
-            "values": xr.Variable(("values",), np.arange(target_grid.size)),
-            "latitude": xr.Variable(("values",), _packed_latitudes_ro(target_grid).copy()),
-            "longitude": xr.Variable(("values",), _packed_longitudes_ro(target_grid).copy()),
-        }
-        return dims, coord_vars
-    dims = ("latitude", "longitude")
-    coord_vars = {
-        "latitude": xr.Variable(("latitude",), grid_latitudes(target_grid)),
-        "longitude": xr.Variable(("longitude",), grid_longitudes(target_grid)),
-    }
-    return dims, coord_vars
-
-
-def _build_grid_attr_patch(
-    src_parsed,
-    tgt_parsed,
-    *,
-    tgt_patch: dict[str, Any],
-    method_label: str,
-) -> tuple[dict[str, Any], str]:
-    patch: dict[str, Any] = {}
-    if isinstance(src_parsed, GaussianGrid):
-        patch.update(preserve_source_grid_attrs({}, src_parsed))
-    patch.update(tgt_patch)
-    patch["fullpos_regrid_method"] = method_label
-    history_line = append_history(
-        {},
-        format_regrid_history(
-            source_grid=src_parsed,
-            target_grid=tgt_parsed,
-            method=method_label,
-            chunk_size=None,
-        ),
-    )["history"]
-    return patch, history_line
-
-
-def _apply_var_attrs_patch(
-    source_attrs: Mapping[str, Any],
-    *,
-    grid_patch: dict[str, Any],
-    history_line: str,
-    keep_attrs: bool,
-) -> dict[str, Any]:
-    if not keep_attrs or not source_attrs:
-        out = dict(grid_patch)
-        out["history"] = history_line
-        return out
-    out = clear_grid_grib_attrs(source_attrs)
-    out.update(grid_patch)
-    prev = out.get("history")
-    out["history"] = f"{history_line}\n{prev}" if prev else history_line
-    return out
 
 
 @overload
@@ -399,31 +323,17 @@ def gridbox_statistics(
         if any_transformed:
             ds_coords.update(tgt_horiz_vars)
 
-        for cname, coord in values.coords.items():
-            cname_str = str(cname)
-            if cname_str in ds_coords:
-                continue
-            c_dims = {str(d) for d in coord.dims}
-            if c_dims & replaced_hdims:
-                continue
-            if not c_dims.issubset(used_dims):
-                continue
-            if coord.ndim == 0 and is_grid_mapping_coord(
-                cname_str, coord, referenced_names=ds_refs
-            ):
-                continue
-            ds_coords[cname_str] = coord.variable
-
-        ds_attrs = clear_grid_grib_attrs(values.attrs) if keep_attrs else {}
-        ds_attrs = append_history(
-            ds_attrs,
-            format_regrid_history(
-                source_grid=source_grid or "inferred",
-                target_grid=tgt_parsed,
-                method=method_label,
-                chunk_size=None,
-                variables=list(data_vars),
-            ),
+        ds_attrs = _finalize_dataset_coords_and_attrs(
+            values,
+            data_vars=data_vars,
+            used_dims=used_dims,
+            replaced_hdims=replaced_hdims,
+            ds_coords=ds_coords,
+            ds_refs=ds_refs,
+            source_grid=source_grid,
+            tgt_parsed=tgt_parsed,
+            method_label=method_label,
+            keep_attrs=keep_attrs,
         )
         return xr.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
 

@@ -34,6 +34,12 @@ from ..metadata import (
     update_target_grid_attrs,
 )
 from ..native import add_native_runtime_dir
+from ._hybrid import (
+    _coefficients_from_grib_pv,
+    _coefficients_from_source,
+    _is_lnsp_dataarray,
+    _select_hybrid_coefficients_for_levels,
+)
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -120,28 +126,9 @@ def _extract_hybrid_ab(
     nlev: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     if hybrid_coefficients is not None:
-        if isinstance(hybrid_coefficients, tuple) and len(hybrid_coefficients) == 2:
-            ak = np.asarray(hybrid_coefficients[0], dtype=np.float64).reshape(-1)
-            bk = np.asarray(hybrid_coefficients[1], dtype=np.float64).reshape(-1)
-        elif is_dataset(hybrid_coefficients):
-            if "hyai" in hybrid_coefficients and "hybi" in hybrid_coefficients:
-                ak = np.asarray(hybrid_coefficients["hyai"].values, dtype=np.float64).reshape(-1)
-                bk = np.asarray(hybrid_coefficients["hybi"].values, dtype=np.float64).reshape(-1)
-            elif "a" in hybrid_coefficients and "b" in hybrid_coefficients:
-                ak = np.asarray(hybrid_coefficients["a"].values, dtype=np.float64).reshape(-1)
-                bk = np.asarray(hybrid_coefficients["b"].values, dtype=np.float64).reshape(-1)
-            else:
-                raise ValueError("hybrid_coefficients Dataset must define hyai/hybi or a/b")
-        else:
-            from .pressure import _coefficients_from_source
-
-            ak, bk = _coefficients_from_source(hybrid_coefficients)
+        ak, bk = _coefficients_from_source(hybrid_coefficients)
     elif reference is not None and "GRIB_pv" in getattr(reference, "attrs", {}):
-        pv = np.asarray(reference.attrs["GRIB_pv"], dtype=np.float64).reshape(-1)
-        if pv.size == 0 or pv.size % 2 != 0:
-            raise ValueError("GRIB_pv must contain an even number of A/B half-level coefficients")
-        half = pv.size // 2
-        ak, bk = pv[:half].copy(), pv[half:].copy()
+        ak, bk = _coefficients_from_grib_pv(reference.attrs["GRIB_pv"])
     else:
         raise ValueError(
             "hybrid_coefficients are required; pass hybrid_coefficients=(ak, bk) or provide GRIB_pv metadata"
@@ -149,8 +136,6 @@ def _extract_hybrid_ab(
 
     expected = nlev + 1
     if ak.size != expected and reference is not None:
-        from .pressure import _select_hybrid_coefficients_for_levels
-
         hdim = _find_hybrid_dim_name(reference.dims)
         if hdim is not None:
             ak, bk = _select_hybrid_coefficients_for_levels(
@@ -421,10 +406,7 @@ def _surface_array_for_columns(
 
     if is_dataarray(field):
         da = field
-        is_lnsp = allow_lnsp and (
-            str(da.name or "").lower() == "lnsp"
-            or str(da.attrs.get("GRIB_shortName", "")).lower() == "lnsp"
-        )
+        is_lnsp = allow_lnsp and _is_lnsp_dataarray(da)
         raw_vals = np.asarray(da.values)
         if is_lnsp:
             orig_dtype = np.dtype(np.float64 if raw_vals.dtype != np.float32 else np.float32)
@@ -979,11 +961,7 @@ def remap_model_levels_3d(
             if target_hybrid_coefficients is None:
                 ak_tgt, bk_tgt = ak_src, bk_src
             else:
-                from .pressure import _coefficients_from_source
-
                 ak_tgt, bk_tgt = _coefficients_from_source(target_hybrid_coefficients)
-                ak_tgt = np.ascontiguousarray(ak_tgt, dtype=np.float64).reshape(-1)
-                bk_tgt = np.ascontiguousarray(bk_tgt, dtype=np.float64).reshape(-1)
             if ak_tgt.size != bk_tgt.size or ak_tgt.size < 2:
                 raise ValueError("target_hybrid_coefficients must contain matching A/B arrays of length >= 2")
             tgt_p_levels = None

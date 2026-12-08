@@ -70,6 +70,24 @@ def get_active_resource_budget() -> ResourceBudget | None:
     return _ACTIVE_RESOURCE_BUDGET.get()
 
 
+def resolve_budget_value(
+    explicit: Any,
+    budget: ResourceBudget | None,
+    attr: str,
+    default: Any = None,
+    *,
+    is_default: bool = False,
+) -> Any:
+    """Resolve an option with ``explicit > active ResourceBudget > default`` precedence."""
+    if not is_default and explicit is not None:
+        return explicit
+    if budget is not None:
+        bval = getattr(budget, attr, None)
+        if bval is not None:
+            return bval
+    return explicit if (is_default and explicit is not None) else default
+
+
 def unwrap_memory_estimate(est: Any) -> dict[str, int]:
     """Normalize a native ``StreamingMemoryEstimate`` or mapping into plain integer byte fields."""
     if isinstance(est, Mapping):
@@ -333,6 +351,7 @@ __all__ = [
     "active_num_threads",
     "active_rayon_threads",
     "get_active_resource_budget",
+    "resolve_budget_value",
     "resource_budget",
     "scoped_threads",
     "unwrap_memory_estimate",

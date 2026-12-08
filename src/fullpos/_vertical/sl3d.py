@@ -21,6 +21,11 @@ from ..grids import (
 )
 from ..metadata import append_history, clear_grid_grib_attrs
 from ..native import add_native_runtime_dir
+from ._hybrid import (
+    _coefficients_from_grib_pv,
+    _is_lnsp_dataarray,
+    _parse_hybrid_coeffs,
+)
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -148,26 +153,6 @@ def _find_first_dim(dims: tuple[str, ...], candidates: tuple[str, ...]) -> str |
         if c in dims:
             return c
     return None
-
-
-def _parse_hybrid_coeffs(source) -> tuple[np.ndarray, np.ndarray]:
-    if isinstance(source, tuple) and len(source) == 2:
-        ak = np.asarray(source[0], dtype=np.float64).reshape(-1)
-        bk = np.asarray(source[1], dtype=np.float64).reshape(-1)
-    elif is_dataset(source):
-        if "hyai" in source and "hybi" in source:
-            ak = np.asarray(source["hyai"].values, dtype=np.float64).reshape(-1)
-            bk = np.asarray(source["hybi"].values, dtype=np.float64).reshape(-1)
-        elif "a" in source and "b" in source:
-            ak = np.asarray(source["a"].values, dtype=np.float64).reshape(-1)
-            bk = np.asarray(source["b"].values, dtype=np.float64).reshape(-1)
-        else:
-            raise ValueError("hybrid_coefficients Dataset must contain hyai/hybi or a/b")
-    else:
-        raise TypeError("hybrid_coefficients must be a (ak, bk) tuple or xarray.Dataset")
-    if ak.shape != bk.shape or ak.size < 1:
-        raise ValueError("hybrid coefficients ak and bk must have matching non-empty 1D shapes")
-    return ak, bk
 
 
 def _prepare_regular_axis_meta(
@@ -471,30 +456,18 @@ def _resolve_vertical_spec(
     if hybrid_coefficients is not None:
         if ak is not None or bk is not None:
             raise ValueError("pass either (ak, bk) or hybrid_coefficients, not both")
-        ak_arr, bk_arr = _parse_hybrid_coeffs(hybrid_coefficients)
+        ak_arr, bk_arr = _parse_hybrid_coeffs(hybrid_coefficients, min_len=1, allow_path=False)
     elif ak is not None or bk is not None:
         if ak is None or bk is None:
             raise ValueError("both ak and bk must be provided for hybrid coordinates")
         ak_arr = np.asarray(ak, dtype=np.float64).reshape(-1)
         bk_arr = np.asarray(bk, dtype=np.float64).reshape(-1)
     elif reference_da is not None and "GRIB_pv" in reference_da.attrs:
-        pv = np.asarray(reference_da.attrs["GRIB_pv"], dtype=np.float64).reshape(-1)
-        if pv.size == 0 or pv.size % 2 != 0:
-            raise ValueError("GRIB_pv must contain an even number of A/B coefficients")
-        half = pv.size // 2
-        ak_arr, bk_arr = pv[:half].copy(), pv[half:].copy()
+        ak_arr, bk_arr = _coefficients_from_grib_pv(reference_da.attrs["GRIB_pv"])
     elif dataset is not None and "GRIB_pv" in dataset.attrs:
-        pv = np.asarray(dataset.attrs["GRIB_pv"], dtype=np.float64).reshape(-1)
-        if pv.size == 0 or pv.size % 2 != 0:
-            raise ValueError("GRIB_pv must contain an even number of A/B coefficients")
-        half = pv.size // 2
-        ak_arr, bk_arr = pv[:half].copy(), pv[half:].copy()
-    elif dataset is not None and "hyai" in dataset and "hybi" in dataset:
-        ak_arr = np.asarray(dataset["hyai"].values, dtype=np.float64).reshape(-1)
-        bk_arr = np.asarray(dataset["hybi"].values, dtype=np.float64).reshape(-1)
-    elif dataset is not None and "a" in dataset and "b" in dataset:
-        ak_arr = np.asarray(dataset["a"].values, dtype=np.float64).reshape(-1)
-        bk_arr = np.asarray(dataset["b"].values, dtype=np.float64).reshape(-1)
+        ak_arr, bk_arr = _coefficients_from_grib_pv(dataset.attrs["GRIB_pv"])
+    elif dataset is not None and ("hyai" in dataset and "hybi" in dataset or "a" in dataset and "b" in dataset):
+        ak_arr, bk_arr = _parse_hybrid_coeffs(dataset, min_len=0, allow_path=False)
     else:
         raise ValueError("hybrid vertical coordinate requires ak and bk (or hybrid_coefficients / GRIB_pv)")
 
@@ -508,7 +481,7 @@ def _resolve_vertical_spec(
         raise ValueError("hybrid vertical coordinate requires surface pressure `sp`")
 
     if is_dataarray(sp_obj):
-        is_lnsp = (sp_obj.name == "lnsp") or (sp_obj.attrs.get("GRIB_shortName") == "lnsp")
+        is_lnsp = _is_lnsp_dataarray(sp_obj)
         sp_vals = np.exp(sp_obj.values) if is_lnsp else sp_obj.values
         sp_dims = sp_obj.dims
     else:

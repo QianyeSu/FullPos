@@ -37,6 +37,7 @@ from .._grid_utils import (
 )
 from .._resource_budget import (
     get_active_resource_budget,
+    resolve_budget_value,
     scoped_threads,
     unwrap_memory_estimate,
 )
@@ -237,6 +238,57 @@ def _extract_source_outer_chunks(
     ]
 
 
+def _fmt_bytes(val: int) -> str:
+    if val >= 1024**3:
+        return f"{val / (1024**3):.2f} GiB ({val:,} B)"
+    if val >= 1024**2:
+        return f"{val / (1024**2):.2f} MiB ({val:,} B)"
+    if val >= 1024:
+        return f"{val / 1024:.1f} KiB ({val:,} B)"
+    return f"{val} B"
+
+
+def _render_plan_html_card(title: str, rows: list[tuple[str, str]]) -> str:
+    tr_html = "".join(
+        f"<tr><th style='text-align:left;padding:4px 8px;'>{html.escape(k)}</th>"
+        f"<td style='padding:4px 8px;'>{v}</td></tr>"
+        for k, v in rows
+    )
+    return (
+        "<div style='font-family:sans-serif;border:1px solid #d0d7de;"
+        "border-radius:6px;padding:8px;display:inline-block;'>"
+        f"<strong>{html.escape(title)}</strong>"
+        f"<table style='border-collapse:collapse;margin-top:6px;'>{tr_html}</table>"
+        "</div>"
+    )
+
+
+def _coerce_dim_chunk_val(raw: Any, dim_size: int, *, dim_name: str | None = None) -> int:
+    if raw in (-1, None):
+        return max(1, int(dim_size))
+    if isinstance(raw, bool) or int(raw) <= 0:
+        label = f" for dim {dim_name!r}" if dim_name is not None else ""
+        raise ValueError(f"chunk size{label} must be positive or -1, got {raw!r}")
+    val = int(raw)
+    return max(1, min(val, int(dim_size)) if dim_size > 0 else val)
+
+
+def _resolve_chunk_tuple(
+    raw_chunks: tuple[Any, ...],
+    shape: tuple[int, ...],
+    *,
+    check_split: bool = False,
+) -> tuple[list[int], bool]:
+    out: list[int] = []
+    has_split = False
+    for raw, sz in zip(raw_chunks, shape):
+        c = _coerce_dim_chunk_val(raw, sz)
+        if check_split and sz > 0 and c < int(sz):
+            has_split = True
+        out.append(c)
+    return out, has_split
+
+
 def _resolve_target_chunk_spec(
     chunks: Any,
     stream_dims: tuple[str, ...],
@@ -263,15 +315,7 @@ def _resolve_target_chunk_spec(
             outer_out = []
             for idx, (d, sz) in enumerate(zip(stream_dims, stream_shape)):
                 if d in chunks:
-                    raw = chunks[d]
-                    if raw in (-1, None):
-                        c = max(1, int(sz))
-                    else:
-                        if isinstance(raw, bool) or int(raw) <= 0:
-                            raise ValueError(
-                                f"chunk size for dim {d!r} must be positive or -1, got {raw!r}"
-                            )
-                        c = min(int(raw), int(sz)) if sz > 0 else int(raw)
+                    c = _coerce_dim_chunk_val(chunks[d], sz, dim_name=d)
                 elif idx == 0 and explicit_batch_size is not None:
                     c = min(explicit_batch_size, int(sz)) if sz > 0 else explicit_batch_size
                     dim0_inherited = True
@@ -286,18 +330,7 @@ def _resolve_target_chunk_spec(
             cand_horiz: list[int] = []
             has_split = False
             for d, sz in zip(target_dims, target_shape):
-                if d in chunks:
-                    raw = chunks[d]
-                    if raw in (-1, None):
-                        c = max(1, int(sz))
-                    else:
-                        if isinstance(raw, bool) or int(raw) <= 0:
-                            raise ValueError(
-                                f"chunk size for dim {d!r} must be positive or -1, got {raw!r}"
-                            )
-                        c = min(int(raw), int(sz)) if sz > 0 else int(raw)
-                else:
-                    c = max(1, int(sz))
+                c = _coerce_dim_chunk_val(chunks[d], sz, dim_name=d) if d in chunks else max(1, int(sz))
                 if sz > 0 and c < int(sz):
                     has_split = True
                 cand_horiz.append(max(1, c))
@@ -306,36 +339,13 @@ def _resolve_target_chunk_spec(
         return outer_out, horiz_out, None, dim0_inherited
     if isinstance(chunks, tuple):
         if len(chunks) == len(stream_dims):
-            outer_t = []
-            for raw, sz in zip(chunks, stream_shape):
-                if raw in (-1, None):
-                    outer_t.append(max(1, int(sz)))
-                else:
-                    if isinstance(raw, bool) or int(raw) <= 0:
-                        raise ValueError(f"chunk size must be positive or -1, got {raw!r}")
-                    outer_t.append(max(1, min(int(raw), int(sz)) if sz > 0 else int(raw)))
+            outer_t, _ = _resolve_chunk_tuple(chunks, stream_shape)
             return outer_t, None, None, False
         if len(chunks) == len(stream_dims) + len(target_dims):
-            outer_t = []
-            for raw, sz in zip(chunks[: len(stream_dims)], stream_shape):
-                if raw in (-1, None):
-                    outer_t.append(max(1, int(sz)))
-                else:
-                    if isinstance(raw, bool) or int(raw) <= 0:
-                        raise ValueError(f"chunk size must be positive or -1, got {raw!r}")
-                    outer_t.append(max(1, min(int(raw), int(sz)) if sz > 0 else int(raw)))
-            horiz_t = []
-            has_split = False
-            for raw, sz in zip(chunks[len(stream_dims) :], target_shape):
-                if raw in (-1, None):
-                    c = max(1, int(sz))
-                else:
-                    if isinstance(raw, bool) or int(raw) <= 0:
-                        raise ValueError(f"chunk size must be positive or -1, got {raw!r}")
-                    c = max(1, min(int(raw), int(sz)) if sz > 0 else int(raw))
-                if sz > 0 and c < int(sz):
-                    has_split = True
-                horiz_t.append(c)
+            outer_t, _ = _resolve_chunk_tuple(chunks[: len(stream_dims)], stream_shape)
+            horiz_t, has_split = _resolve_chunk_tuple(
+                chunks[len(stream_dims) :], target_shape, check_split=True
+            )
             return outer_t, (horiz_t if has_split else None), None, False
         raise ValueError(
             f"chunks tuple length {len(chunks)} does not match outer dims {stream_dims}"
@@ -407,15 +417,6 @@ class StreamRegridPlan:
         )
 
     def _repr_html_(self) -> str:
-        def _fmt_bytes(val: int) -> str:
-            if val >= 1024**3:
-                return f"{val / (1024**3):.2f} GiB ({val:,} B)"
-            if val >= 1024**2:
-                return f"{val / (1024**2):.2f} MiB ({val:,} B)"
-            if val >= 1024:
-                return f"{val / 1024:.1f} KiB ({val:,} B)"
-            return f"{val} B"
-
         rows = [
             ("Strategy", f"<code>{html.escape(self.strategy)}</code>"),
             ("Memory Probe", f"<code>{html.escape(self.probe_source)}</code>"),
@@ -431,18 +432,7 @@ class StreamRegridPlan:
             ("Temp Stages", str(len(self.temp_stages))),
             ("Estimated I/O Ops", f"{self.total_io_ops:,}"),
         ]
-        tr_html = "".join(
-            f"<tr><th style='text-align:left;padding:4px 8px;'>{html.escape(k)}</th>"
-            f"<td style='padding:4px 8px;'>{v}</td></tr>"
-            for k, v in rows
-        )
-        return (
-            "<div style='font-family:sans-serif;border:1px solid #d0d7de;"
-            "border-radius:6px;padding:8px;display:inline-block;'>"
-            "<strong>FullPos StreamRegridPlan</strong>"
-            f"<table style='border-collapse:collapse;margin-top:6px;'>{tr_html}</table>"
-            "</div>"
-        )
+        return _render_plan_html_card("FullPos StreamRegridPlan", rows)
 
 
 def configure_worker_env(env_map: Mapping[str, str]) -> None:
@@ -765,15 +755,6 @@ class WorkerPoolPlan:
         )
 
     def _repr_html_(self) -> str:
-        def _fmt_bytes(val: int) -> str:
-            if val >= 1024**3:
-                return f"{val / (1024**3):.2f} GiB ({val:,} B)"
-            if val >= 1024**2:
-                return f"{val / (1024**2):.2f} MiB ({val:,} B)"
-            if val >= 1024:
-                return f"{val / 1024:.1f} KiB ({val:,} B)"
-            return f"{val} B"
-
         rows = [
             ("Memory Probe", f"<code>{html.escape(self.probe_source)}</code>"),
             ("Workers x Rayon Threads", f"{self.num_workers} x {self.rayon_threads_per_worker}"),
@@ -785,18 +766,7 @@ class WorkerPoolPlan:
             ("Oversubscribed", str(self.oversubscribed)),
             ("Env Recommendations", f"<code>{html.escape(repr(self.env_recommendations))}</code>"),
         ]
-        tr_html = "".join(
-            f"<tr><th style='text-align:left;padding:4px 8px;'>{html.escape(k)}</th>"
-            f"<td style='padding:4px 8px;'>{v}</td></tr>"
-            for k, v in rows
-        )
-        return (
-            "<div style='font-family:sans-serif;border:1px solid #d0d7de;"
-            "border-radius:6px;padding:8px;display:inline-block;'>"
-            "<strong>FullPos WorkerPoolPlan</strong>"
-            f"<table style='border-collapse:collapse;margin-top:6px;'>{tr_html}</table>"
-            "</div>"
-        )
+        return _render_plan_html_card("FullPos WorkerPoolPlan", rows)
 
 
 def _resolve_cooperative_ledger_arg(
@@ -866,31 +836,15 @@ def plan_worker_pool(
     budget = get_active_resource_budget()
     eff_task_count = None if task_count is None else _parse_positive_int_opt(task_count, "task_count")
     eff_base = 0 if per_worker_base_bytes == 0 else _parse_nonneg_int(per_worker_base_bytes, "per_worker_base_bytes")
-    if extra_private_bytes is not None:
-        eff_extra = 0 if extra_private_bytes == 0 else _parse_nonneg_int(extra_private_bytes, "extra_private_bytes")
-    elif budget is not None and budget.extra_private_bytes is not None:
-        eff_extra = _parse_nonneg_int(budget.extra_private_bytes, "extra_private_bytes")
-    else:
-        eff_extra = 0
-    if shared_mmap_bytes is not None:
-        eff_shared_mmap = 0 if shared_mmap_bytes == 0 else _parse_nonneg_int(shared_mmap_bytes, "shared_mmap_bytes")
-    elif budget is not None and budget.shared_mmap_bytes is not None:
-        eff_shared_mmap = _parse_nonneg_int(budget.shared_mmap_bytes, "shared_mmap_bytes")
-    else:
-        eff_shared_mmap = 0
+    raw_extra = resolve_budget_value(extra_private_bytes, budget, "extra_private_bytes", 0)
+    eff_extra = 0 if raw_extra == 0 else _parse_nonneg_int(raw_extra, "extra_private_bytes")
+    raw_shared = resolve_budget_value(shared_mmap_bytes, budget, "shared_mmap_bytes", 0)
+    eff_shared_mmap = 0 if raw_shared == 0 else _parse_nonneg_int(raw_shared, "shared_mmap_bytes")
     eff_per_task = 0 if per_task_bytes == 0 else _parse_nonneg_int(per_task_bytes, "per_task_bytes")
     eff_min_budget = None if min_worker_budget_bytes is None else _parse_positive_int_opt(min_worker_budget_bytes, "min_worker_budget_bytes")
-    raw_mw = (
-        max_workers
-        if max_workers is not None
-        else (budget.num_workers if budget is not None else None)
-    )
+    raw_mw = resolve_budget_value(max_workers, budget, "num_workers")
     eff_max_workers = None if raw_mw is None else _parse_positive_int_opt(raw_mw, "max_workers")
-    raw_threads = (
-        threads_per_worker
-        if threads_per_worker is not None
-        else (budget.threads_per_worker if budget is not None else None)
-    )
+    raw_threads = resolve_budget_value(threads_per_worker, budget, "threads_per_worker")
     eff_threads = None if raw_threads is None else _parse_positive_int_opt(raw_threads, "threads_per_worker")
     eff_total_levels = None if total_levels is None else _parse_positive_int_opt(total_levels, "total_levels")
     eff_per_level = None if per_level_bytes is None else _parse_positive_int_opt(per_level_bytes, "per_level_bytes")
@@ -913,28 +867,12 @@ def plan_worker_pool(
             eff_total_levels = est["nlev"]
     if eff_per_level is None and eff_per_level_input is not None and eff_per_level_input > 0:
         eff_per_level = eff_per_level_input
-    raw_sc = (
-        storage_chunk_levels
-        if storage_chunk_levels is not None
-        else (budget.storage_chunk_levels if budget is not None else None)
-    )
+    raw_sc = resolve_budget_value(storage_chunk_levels, budget, "storage_chunk_levels")
     eff_storage_chunk = None if raw_sc is None else _parse_positive_int_opt(raw_sc, "storage_chunk_levels")
-    raw_prefetch = (
-        prefetch_buffers
-        if prefetch_buffers is not None
-        else (budget.prefetch_buffers if budget is not None else None)
-    )
+    raw_prefetch = resolve_budget_value(prefetch_buffers, budget, "prefetch_buffers")
     eff_prefetch = 1 if raw_prefetch is None else (_parse_positive_int_opt(raw_prefetch, "prefetch_buffers") or 1)
-    eff_prefer_phys = (
-        bool(prefer_physical_cores)
-        if prefer_physical_cores is not None
-        else (bool(budget.prefer_physical_cores) if budget is not None and budget.prefer_physical_cores is not None else False)
-    )
-    eff_clamp_low_ram = (
-        bool(clamp_low_ram)
-        if clamp_low_ram is not None
-        else (bool(budget.clamp_low_ram) if budget is not None and budget.clamp_low_ram is not None else True)
-    )
+    eff_prefer_phys = bool(resolve_budget_value(prefer_physical_cores, budget, "prefer_physical_cores", False))
+    eff_clamp_low_ram = bool(resolve_budget_value(clamp_low_ram, budget, "clamp_low_ram", True))
     eff_ledger = _resolve_cooperative_ledger_arg(cooperative_ledger, budget)
 
     ledger_dir_str: str | None = None
@@ -1212,13 +1150,7 @@ def _resolve_outer_chunk_sizes(
         resolved: list[int] = []
         for idx, (dim, size) in enumerate(zip(dims, shape)):
             if dim in chunks:
-                raw = chunks[dim]
-                if raw in (-1, None):
-                    c = max(1, int(size))
-                else:
-                    if isinstance(raw, bool) or int(raw) <= 0:
-                        raise ValueError(f"chunk size for dim {dim!r} must be positive or -1, got {raw!r}")
-                    c = min(int(raw), int(size)) if size > 0 else int(raw)
+                c = _coerce_dim_chunk_val(chunks[dim], size, dim_name=dim)
             elif batch_size is not None and idx == 0:
                 eff = _resolve_batch_size(batch_size, fallback=default_batch)
                 c = min(eff, int(size)) if size > 0 else eff
@@ -1238,14 +1170,7 @@ def _resolve_outer_chunk_sizes(
             raise ValueError(
                 f"chunks tuple length {len(chunks)} does not match outer dims {dims}"
             )
-        out_t: list[int] = []
-        for raw, size in zip(chunks, shape):
-            if raw in (-1, None):
-                out_t.append(max(1, int(size)))
-            else:
-                if isinstance(raw, bool) or int(raw) <= 0:
-                    raise ValueError(f"chunk size must be positive or -1, got {raw!r}")
-                out_t.append(max(1, min(int(raw), int(size)) if size > 0 else int(raw)))
+        out_t, _ = _resolve_chunk_tuple(chunks, shape)
         return tuple(out_t)
 
     # Walk inner-to-outer so total planes per chunk box stays <= eff_batch.
@@ -1676,6 +1601,54 @@ def _regrid_one_dataset_chunk(
     return out
 
 
+def _compute_var_shards(
+    out_dims: tuple[str, ...],
+    out_shape: tuple[int, ...],
+    var_chunks: tuple[int, ...],
+    shard_chunk_map: Mapping[str, int] | None,
+) -> tuple[int, ...] | None:
+    if shard_chunk_map is None:
+        return None
+    shards_out: list[int] = []
+    for dim, sz, c in zip(out_dims, out_shape, var_chunks):
+        raw_s = shard_chunk_map.get(dim, sz)
+        s_target = max(c, int(raw_s))
+        mult = max(1, (s_target + c - 1) // c)
+        shards_out.append(mult * c)
+    return tuple(shards_out)
+
+
+def _attach_stream_template_var(
+    tpl: xr.Dataset,
+    clean_encoding: dict[str, dict[str, Any]],
+    streamed_vars: list[str],
+    *,
+    name: str,
+    dims: tuple[str, ...],
+    shape: tuple[int, ...],
+    chunks: tuple[int, ...],
+    dtype: np.dtype,
+    attrs: dict[str, Any],
+    user_encoding: Mapping[str, Any] | None,
+    da_mod: Any,
+    shards: tuple[int, ...] | None = None,
+) -> None:
+    streamed_vars.append(name)
+    var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
+    var_enc["chunks"] = chunks
+    if shards is not None:
+        var_enc["shards"] = shards
+    clean_encoding[name] = var_enc
+    if da_mod is not None:
+        dask_chunks = shards if shards is not None else chunks
+        tpl[name] = (dims, da_mod.empty(shape, chunks=dask_chunks, dtype=dtype), attrs)
+    else:
+        clean_encoding[name]["_fullpos_shape"] = shape
+        clean_encoding[name]["_fullpos_dtype"] = dtype
+        clean_encoding[name]["_fullpos_dims"] = dims
+        clean_encoding[name]["_fullpos_attrs"] = attrs
+
+
 def _build_template_dataset(
     src_ds: xr.Dataset,
     regridder: Regridder,
@@ -1769,21 +1742,6 @@ def _build_template_dataset(
                 chunks_out.append(max(1, int(sz)))
         return tuple(chunks_out)
 
-    def _var_shards(
-        out_dims: tuple[str, ...],
-        out_shape: tuple[int, ...],
-        var_chunks: tuple[int, ...],
-    ) -> tuple[int, ...] | None:
-        if shard_chunk_map is None:
-            return None
-        shards_out: list[int] = []
-        for dim, sz, c in zip(out_dims, out_shape, var_chunks):
-            raw_s = shard_chunk_map.get(dim, sz)
-            s_target = max(c, int(raw_s))
-            mult = max(1, (s_target + c - 1) // c)
-            shards_out.append(mult * c)
-        return tuple(shards_out)
-
     for name in selected_all:
         src_da = src_ds[name]
         _, leading_dims = horiz_specs[name]
@@ -1832,24 +1790,21 @@ def _build_template_dataset(
                 clean_encoding[name] = var_enc
             continue
 
-        streamed_vars.append(name)
-        var_shards = _var_shards(out_dims, out_shape, var_chunks)
-        var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
-        var_enc["chunks"] = var_chunks
-        if var_shards is not None:
-            var_enc["shards"] = var_shards
-        clean_encoding[name] = var_enc
-
-        if has_dask and da_mod is not None:
-            dask_chunks = var_shards if var_shards is not None else var_chunks
-            placeholder = da_mod.empty(out_shape, chunks=dask_chunks, dtype=out_dtype)
-            tpl[name] = (out_dims, placeholder, attrs)
-        else:
-            # Store shape/dtype/chunks on attrs-only metadata; created explicitly via zarr if dask absent.
-            clean_encoding[name]["_fullpos_shape"] = out_shape
-            clean_encoding[name]["_fullpos_dtype"] = out_dtype
-            clean_encoding[name]["_fullpos_dims"] = out_dims
-            clean_encoding[name]["_fullpos_attrs"] = attrs
+        var_shards = _compute_var_shards(out_dims, out_shape, var_chunks, shard_chunk_map)
+        _attach_stream_template_var(
+            tpl,
+            clean_encoding,
+            streamed_vars,
+            name=name,
+            dims=out_dims,
+            shape=out_shape,
+            chunks=var_chunks,
+            dtype=out_dtype,
+            attrs=attrs,
+            user_encoding=user_encoding,
+            da_mod=da_mod if has_dask else None,
+            shards=var_shards,
+        )
 
     for name in non_horiz_vars:
         da_nh = _strip_grid_mapping_coords(src_ds[name], referenced_names=referenced)
@@ -1858,18 +1813,19 @@ def _build_template_dataset(
         nh_dtype = np.dtype(da_nh.dtype)
         nh_attrs = dict(da_nh.attrs) if keep_attrs else {}
         if stream_set.intersection(nh_dims):
-            streamed_vars.append(name)
-            nh_chunks = _var_chunks(nh_dims, nh_shape)
-            var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
-            var_enc["chunks"] = nh_chunks
-            clean_encoding[name] = var_enc
-            if has_dask and da_mod is not None:
-                tpl[name] = (nh_dims, da_mod.empty(nh_shape, chunks=nh_chunks, dtype=nh_dtype), nh_attrs)
-            else:
-                clean_encoding[name]["_fullpos_shape"] = nh_shape
-                clean_encoding[name]["_fullpos_dtype"] = nh_dtype
-                clean_encoding[name]["_fullpos_dims"] = nh_dims
-                clean_encoding[name]["_fullpos_attrs"] = nh_attrs
+            _attach_stream_template_var(
+                tpl,
+                clean_encoding,
+                streamed_vars,
+                name=name,
+                dims=nh_dims,
+                shape=nh_shape,
+                chunks=_var_chunks(nh_dims, nh_shape),
+                dtype=nh_dtype,
+                attrs=nh_attrs,
+                user_encoding=user_encoding,
+                da_mod=da_mod if has_dask else None,
+            )
         else:
             tpl[name] = (nh_dims, np.asarray(da_nh.values), nh_attrs)
             var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
@@ -1937,30 +1893,21 @@ def _build_template_from_sample(
             else (max(1, int(stream_chunk_map[d])) if d in stream_chunk_map else max(1, int(sz)))
             for d, sz in zip(dims, full_shape)
         )
-        shards_out: tuple[int, ...] | None = None
-        if shard_chunk_map is not None:
-            shards_list: list[int] = []
-            for d, sz, c in zip(dims, full_shape, chunks_out):
-                raw_s = shard_chunk_map.get(d, sz)
-                s_target = max(c, int(raw_s))
-                mult = max(1, (s_target + c - 1) // c)
-                shards_list.append(mult * c)
-            shards_out = tuple(shards_list)
-        streamed_vars.append(name_s)
-        var_enc = _strip_stale_zarr_encoding(user_encoding.get(name_s) if user_encoding else None)
-        var_enc["chunks"] = chunks_out
-        if shards_out is not None:
-            var_enc["shards"] = shards_out
-        clean_encoding[name_s] = var_enc
-
-        if has_dask and da_mod is not None:
-            dask_chunks = shards_out if shards_out is not None else chunks_out
-            tpl[name_s] = (dims, da_mod.empty(full_shape, chunks=dask_chunks, dtype=dtype), attrs)
-        else:
-            clean_encoding[name_s]["_fullpos_shape"] = full_shape
-            clean_encoding[name_s]["_fullpos_dtype"] = dtype
-            clean_encoding[name_s]["_fullpos_dims"] = dims
-            clean_encoding[name_s]["_fullpos_attrs"] = attrs
+        shards_out = _compute_var_shards(dims, full_shape, chunks_out, shard_chunk_map)
+        _attach_stream_template_var(
+            tpl,
+            clean_encoding,
+            streamed_vars,
+            name=name_s,
+            dims=dims,
+            shape=full_shape,
+            chunks=chunks_out,
+            dtype=dtype,
+            attrs=attrs,
+            user_encoding=user_encoding,
+            da_mod=da_mod if has_dask else None,
+            shards=shards_out,
+        )
 
     return tpl, clean_encoding, streamed_vars
 
@@ -2441,44 +2388,33 @@ def _compute_stream_plan(
     horiz_src_elements = max(1, int(np.prod(rg.source_shape)))
     horiz_tgt_shape = [max(1, int(s)) for s in rg.target_shape]
 
-    raw_nw = (
-        num_workers
-        if num_workers is not None
-        else (budget.num_workers if budget is not None and budget.num_workers is not None else None)
-    )
+    raw_nw = resolve_budget_value(num_workers, budget, "num_workers")
     eff_num_workers = _parse_positive_int_opt(raw_nw, "num_workers")
-    raw_extra_p = (
-        extra_private_bytes
-        if extra_private_bytes
-        else (budget.extra_private_bytes if budget is not None and budget.extra_private_bytes is not None else 0)
+    raw_extra_p = resolve_budget_value(
+        extra_private_bytes,
+        budget,
+        "extra_private_bytes",
+        0,
+        is_default=(not extra_private_bytes),
     )
     eff_extra_private = _parse_nonneg_int(raw_extra_p, "extra_private_bytes")
-    if shared_mmap_bytes is not None:
-        eff_shared_mmap = _parse_nonneg_int(shared_mmap_bytes, "shared_mmap_bytes")
-    elif budget is not None and budget.shared_mmap_bytes is not None:
-        eff_shared_mmap = _parse_nonneg_int(budget.shared_mmap_bytes, "shared_mmap_bytes")
-    else:
-        fpw = getattr(rg, "_fpw", None)
-        eff_shared_mmap = int(fpw.mmap_nbytes) if (fpw is not None and fpw.mmap_enabled) else 0
+    fpw = getattr(rg, "_fpw", None)
+    default_mmap = int(fpw.mmap_nbytes) if (fpw is not None and fpw.mmap_enabled) else 0
+    raw_shared = resolve_budget_value(shared_mmap_bytes, budget, "shared_mmap_bytes", default_mmap)
+    eff_shared_mmap = _parse_nonneg_int(raw_shared, "shared_mmap_bytes")
     eff_total_levels = _parse_positive_int_opt(total_levels, "total_levels")
     eff_per_level_bytes = _parse_positive_int_opt(per_level_bytes, "per_level_bytes")
-    raw_sc = (
-        storage_chunk_levels
-        if storage_chunk_levels is not None
-        else (budget.storage_chunk_levels if budget is not None and budget.storage_chunk_levels is not None else None)
-    )
+    raw_sc = resolve_budget_value(storage_chunk_levels, budget, "storage_chunk_levels")
     eff_storage_chunk = _parse_positive_int_opt(raw_sc, "storage_chunk_levels")
-    raw_pf = (
-        prefetch_buffers
-        if prefetch_buffers != 1
-        else (budget.prefetch_buffers if budget is not None and budget.prefetch_buffers is not None else 1)
+    raw_pf = resolve_budget_value(
+        prefetch_buffers,
+        budget,
+        "prefetch_buffers",
+        1,
+        is_default=(prefetch_buffers == 1),
     )
     eff_prefetch = _parse_positive_int_opt(raw_pf, "prefetch_buffers") or 1
-    eff_clamp_low_ram = (
-        bool(clamp_low_ram)
-        if clamp_low_ram is not None
-        else (bool(budget.clamp_low_ram) if budget is not None and budget.clamp_low_ram is not None else True)
-    )
+    eff_clamp_low_ram = bool(resolve_budget_value(clamp_low_ram, budget, "clamp_low_ram", True))
     if accumulator is not None:
         memory_estimate = accumulator.estimate_memory_bytes(1)
     if memory_estimate is not None:
@@ -3028,17 +2964,19 @@ def _execute_two_stage_rechunk(
                     else 1
                     for d, sz in zip(dims, shape)
                 )
-                streamed_vars.append(name_s)
-                var_enc = _strip_stale_zarr_encoding(cur_encoding.get(name_s) if cur_encoding else None)
-                var_enc["chunks"] = var_chunks
-                clean_encoding[name_s] = var_enc
-                if has_dask and da_mod is not None:
-                    tpl[name_s] = (dims, da_mod.empty(shape, chunks=var_chunks, dtype=dtype), attrs)
-                else:
-                    clean_encoding[name_s]["_fullpos_shape"] = shape
-                    clean_encoding[name_s]["_fullpos_dtype"] = dtype
-                    clean_encoding[name_s]["_fullpos_dims"] = dims
-                    clean_encoding[name_s]["_fullpos_attrs"] = attrs
+                _attach_stream_template_var(
+                    tpl,
+                    clean_encoding,
+                    streamed_vars,
+                    name=name_s,
+                    dims=dims,
+                    shape=shape,
+                    chunks=var_chunks,
+                    dtype=dtype,
+                    attrs=attrs,
+                    user_encoding=cur_encoding,
+                    da_mod=da_mod if has_dask else None,
+                )
 
             _initialize_zarr_store(tpl, clean_encoding, streamed_vars, cur_dst_info)
             del tpl

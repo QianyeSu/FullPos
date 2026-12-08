@@ -29,8 +29,11 @@ import weakref
 
 import numpy as np
 
-from ._grid_utils import _extract_cubed_sphere_da_dims
 from ._xarray_compat import import_xarray, is_dataarray
+from .interpolation._grid_utils import (
+    _extract_da_horiz_dims as _extract_da_horiz_dims,
+    _grid_horiz_shape as _grid_horiz_shape,
+)
 from .grids import (
     EARTH_RADIUS_ECMWF,
     CubedSphereGrid,
@@ -78,20 +81,6 @@ def _load_native_fn(name: str):
         fn = getattr(_fullpos_rs, name)
     _NATIVE_FN_CACHE[name] = fn
     return fn
-
-
-def _grid_horiz_shape(grid) -> tuple[int, ...]:
-    if isinstance(grid, CubedSphereGrid):
-        return (6, grid.n, grid.n)
-    if isinstance(grid, (HealpixGrid, UnstructuredGrid)):
-        return (grid.npoints,)
-    if isinstance(grid, (CurvilinearGrid, ProjectedGrid)):
-        return (grid.ny, grid.nx)
-    if isinstance(grid, GaussianGrid):
-        return (grid.size,) if grid.is_reduced else (grid.nlat, grid.work_nlon)
-    if isinstance(grid, RegularLatLonGrid):
-        return (grid.nlat, grid.nlon)
-    raise ValueError(f"unsupported grid type for nabla operator: {type(grid).__name__}")
 
 
 def _grid_label(grid) -> str:
@@ -294,56 +283,6 @@ def _resolve_grid(obj, *, grid, source_grid):
         if inferred is not None:
             return inferred
     raise ValueError("grid or source_grid is required when it cannot be inferred from metadata")
-
-
-def _extract_da_horiz_dims(
-    da: xr.DataArray,
-    *,
-    grid,
-    expected_shape: tuple[int, ...],
-) -> tuple[tuple[str, ...], list[str]]:
-    if isinstance(grid, CubedSphereGrid):
-        return _extract_cubed_sphere_da_dims(da, grid)
-    if len(expected_shape) == 1:
-        size = expected_shape[0]
-        candidates = (
-            "values",
-            "points",
-            "cell",
-            "cells",
-            "node",
-            "nodes",
-            "pixel",
-            "pixels",
-            "rgrid",
-            *da.dims,
-        )
-        for dim in candidates:
-            if dim in da.dims and da.sizes[dim] == size:
-                dim_s = str(dim)
-                return (dim_s,), [str(d) for d in da.dims if d != dim]
-        raise ValueError(f"could not find 1D horizontal dimension of size {size} in {da.dims}")
-
-    if len(expected_shape) == 2:
-        for pair in (
-            ("latitude", "longitude"),
-            ("lat", "lon"),
-            ("y", "x"),
-            ("j", "i"),
-        ):
-            if (
-                pair[0] in da.dims
-                and pair[1] in da.dims
-                and (da.sizes[pair[0]], da.sizes[pair[1]]) == expected_shape
-            ):
-                return pair, [str(d) for d in da.dims if d not in pair]
-        if da.ndim >= 2 and da.shape[-2:] == expected_shape:
-            hdims = (str(da.dims[-2]), str(da.dims[-1]))
-            return hdims, [str(d) for d in da.dims if d not in hdims]
-        raise ValueError(
-            f"could not identify 2D horizontal dims of shape {expected_shape} in {da.dims}"
-        )
-    raise ValueError(f"unexpected horizontal shape {expected_shape}")
 
 
 def _resolve_numpy_axes(

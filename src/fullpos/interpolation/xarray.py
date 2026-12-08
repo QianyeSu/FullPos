@@ -6,17 +6,8 @@ import numpy as np
 
 from .._xarray_compat import import_xarray
 
-from .._grid_utils import (
-    _find_packed_dim,
-    _leading_coords,
-    _packed_latitudes,
-    _packed_longitudes,
-)
-from ..grids import (
-    GaussianGrid,
-    gaussian_latitudes,
-    regular_longitudes,
-)
+from .._grid_utils import _leading_coords
+from ..grids import GaussianGrid
 from ..metadata import (
     append_history,
     format_regrid_history,
@@ -24,6 +15,7 @@ from ..metadata import (
     update_target_grid_attrs,
 )
 from ..spectral import spectral_regrid_chunks
+from ._grid_utils import _extract_da_horiz_dims, _target_horiz_coords
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -40,14 +32,7 @@ def regrid_data_array(
     keep_attrs: bool = True,
 ) -> xr.DataArray:
     """Regrid an ``xarray.DataArray`` between supported Gaussian grids."""
-    if source_grid.is_reduced:
-        horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, source_grid),)
-        leading_dims = [str(dim) for dim in obj.dims if dim != horizontal_dims[0]]
-    else:
-        leading_dims = [str(dim) for dim in obj.dims if dim not in {"latitude", "longitude"}]
-        if "latitude" not in obj.dims or "longitude" not in obj.dims:
-            raise ValueError("regular Gaussian input must have latitude and longitude dims")
-        horizontal_dims = ("latitude", "longitude")
+    horizontal_dims, leading_dims = _extract_da_horiz_dims(obj, source_grid)
 
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
@@ -71,17 +56,10 @@ def regrid_data_array(
     else:
         stacked = batched.reshape(leading_shape + (target_grid.nlat, target_grid.work_nlon))
 
-    if target_grid.is_reduced:
-        out_dims = tuple(leading_dims) + ("values",)
-        coords = _leading_coords(obj, leading_dims)
-        coords["values"] = np.arange(target_grid.size)
-        coords["latitude"] = ("values", _packed_latitudes(target_grid))
-        coords["longitude"] = ("values", _packed_longitudes(target_grid))
-    else:
-        out_dims = tuple(leading_dims) + ("latitude", "longitude")
-        coords = _leading_coords(obj, leading_dims)
-        coords["latitude"] = gaussian_latitudes(target_grid.nlat)
-        coords["longitude"] = regular_longitudes(target_grid.work_nlon)
+    tgt_hdims, tgt_hcoords = _target_horiz_coords(target_grid)
+    out_dims = tuple(leading_dims) + tgt_hdims
+    coords = _leading_coords(obj, leading_dims)
+    coords.update(tgt_hcoords)
 
     xr = import_xarray()
     return xr.DataArray(
@@ -98,12 +76,6 @@ def regrid_data_array(
             chunk_size=chunk_size,
         ),
     )
-
-
-def _horizontal_dims(obj: xr.DataArray, grid: GaussianGrid) -> tuple[str, ...]:
-    if grid.is_reduced:
-        return (_find_packed_dim(obj, grid),)
-    return ("latitude", "longitude")
 
 
 def _output_attrs(
