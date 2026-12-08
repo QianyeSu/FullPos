@@ -327,6 +327,20 @@ macro_rules! dispatch_float_vec {
     };
 }
 
+macro_rules! dispatch_float_2vec {
+    ($py:expr, $s1:expr, $s2:expr, |$a:ident, $b:ident| $kernel:expr) => {
+        match ($s1, $s2) {
+            (FloatSlice::F32($a), FloatSlice::F32($b)) => {
+                OwnedFloatVec::F32(detach_scoped($py, || $kernel).map_err(error_to_py)?)
+            }
+            (FloatSlice::F64($a), FloatSlice::F64($b)) => {
+                OwnedFloatVec::F64(detach_scoped($py, || $kernel).map_err(error_to_py)?)
+            }
+            _ => unreachable!("mismatched float buffer precision"),
+        }
+    };
+}
+
 macro_rules! dispatch_float_2pair {
     ($py:expr, $s1:expr, $s2:expr, |$a:ident, $b:ident| $kernel:expr) => {
         match ($s1, $s2) {
@@ -1538,7 +1552,7 @@ fn diagnose_msl_pressure<'py>(
 
 /// Diagnose relative humidity via OpenIFS CY49R1 `GPRH` (using explicit `pressure` OR hybrid `(ak, bk, ps)`).
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, water_only=false, clip=false, rh_min=0.0, rh_max=1.0, constants=None))]
+#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, water_only=false, clip=true, rh_min=0.0, rh_max=1.0, constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_relative_humidity<'py>(
     py: Python<'py>,
@@ -1571,20 +1585,16 @@ fn diagnose_relative_humidity<'py>(
             (ncol, nlev),
             use_f32,
         )?;
-        let out = dispatch_float_2pair!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
-            // Note: wrap single Vec in (vec, vec) avoided below by dispatch_float_vec_pair!
+        let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
             match tc_opt.as_ref() {
                 Some(tc) => fullpos_vertical::gprh_hybrid_with_constants(
                     t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max, tc,
-                )
-                .map(|v| (v, Vec::new())),
+                ),
                 None => fullpos_vertical::gprh_hybrid(
                     t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max,
-                )
-                .map(|v| (v, Vec::new())),
+                ),
             }
-        })
-        .0;
+        });
         into_pyarray_float_2d(py, out, ncol, nlev)
     } else {
         let (p_is_1d, d0, d1, p_buf) = extract_pressure_1d_or_2d(py, pressure.unwrap())?;
@@ -1599,19 +1609,16 @@ fn diagnose_relative_humidity<'py>(
             use_f32,
         )?;
         check_pressure_1d_or_2d(p_is_1d, d0, d1, ncol, nlev)?;
-        let out = dispatch_float_2pair!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
+        let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
             match tc_opt.as_ref() {
                 Some(tc) => fullpos_vertical::gprh_with_constants(
                     t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max, tc,
-                )
-                .map(|v| (v, Vec::new())),
+                ),
                 None => fullpos_vertical::gprh(
                     t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max,
-                )
-                .map(|v| (v, Vec::new())),
+                ),
             }
-        })
-        .0;
+        });
         into_pyarray_float_2d(py, out, ncol, nlev)
     }
 }
@@ -2706,17 +2713,14 @@ fn cap_saturation_humidity<'py>(
     )?;
     let (p_1d, p_b) = extract_validated_pressure_1d_or_2d(py, pressure, ncol, nlev)?;
     let p_s = p_b.as_slice();
-    let out = dispatch_float_2pair!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
+    let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
         match tc_opt.as_ref() {
             Some(tc) => fullpos_vertical::cap_saturation_humidity_with_constants(
                 t_s, q_s, p_s, ncol, nlev, p_1d, tc,
-            )
-            .map(|v| (v, Vec::new())),
-            None => fullpos_vertical::cap_saturation_humidity(t_s, q_s, p_s, ncol, nlev, p_1d)
-                .map(|v| (v, Vec::new())),
+            ),
+            None => fullpos_vertical::cap_saturation_humidity(t_s, q_s, p_s, ncol, nlev, p_1d),
         }
-    })
-    .0;
+    });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
 
@@ -2749,19 +2753,16 @@ fn cap_saturation_humidity_hybrid<'py>(
         (ncol, nlev),
         use_f32,
     )?;
-    let out = dispatch_float_2pair!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
+    let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
         match tc_opt.as_ref() {
             Some(tc) => fullpos_vertical::cap_saturation_humidity_hybrid_with_constants(
                 t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, tc,
-            )
-            .map(|v| (v, Vec::new())),
+            ),
             None => fullpos_vertical::cap_saturation_humidity_hybrid(
                 t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s,
-            )
-            .map(|v| (v, Vec::new())),
+            ),
         }
-    })
-    .0;
+    });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
 
@@ -3018,14 +3019,12 @@ fn ctvtot<'py>(
             "specific_humidity shape {q_shape:?} must match temperature shape {t_shape:?}"
         )));
     }
-    let out = dispatch_float_2pair!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
+    let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
         match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::ctvtot_with_constants(t_s, q_s, to_virtual, tc)
-                .map(|v| (v, Vec::new())),
-            None => fullpos_vertical::ctvtot(t_s, q_s, to_virtual).map(|v| (v, Vec::new())),
+            Some(tc) => fullpos_vertical::ctvtot_with_constants(t_s, q_s, to_virtual, tc),
+            None => fullpos_vertical::ctvtot(t_s, q_s, to_virtual),
         }
-    })
-    .0;
+    });
     into_pyarray_float_dyn(py, out, t_shape)
 }
 

@@ -812,26 +812,36 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
     spec: HealpixGridSpec,
     to_order: HealpixOrder,
 ) -> Result<Vec<T>> {
+    #[repr(C, align(4))]
+    #[derive(Clone, Copy)]
+    struct Raw4([std::mem::MaybeUninit<u8>; 4]);
+
+    #[repr(C, align(8))]
+    #[derive(Clone, Copy)]
+    struct Raw8([std::mem::MaybeUninit<u8>; 8]);
+
     let Some(plan) = prepare_healpix_reorder(values.len(), nfields, spec, to_order)? else {
         return Ok(values.to_vec());
     };
     let size = std::mem::size_of::<T>();
     let align = std::mem::align_of::<T>();
-    if size == 4 && align == 4 && !std::mem::needs_drop::<T>() {
-        // SAFETY: `T` is `Copy` with identical 4-byte size/alignment to `u32`, and `reorder_width`
-        // performs pure bitwise element permutation without inspecting bits.
+    if size == 4 && align == std::mem::align_of::<Raw4>() && !std::mem::needs_drop::<T>() {
+        // SAFETY: `T` is `Copy` with identical 4-byte size/alignment to `Raw4`, `MaybeUninit<u8>`
+        // preserves uninitialized padding bytes and pointer provenance without inspecting bits, and
+        // `reorder_width` returns a `Vec<Raw4>` matching `Vec<T>`'s allocator layout.
         let src =
-            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) };
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Raw4>(), values.len()) };
         let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
         return Ok(unsafe {
             Vec::from_raw_parts(out.as_mut_ptr().cast::<T>(), out.len(), out.capacity())
         });
     }
-    if size == 8 && align == 8 && !std::mem::needs_drop::<T>() {
-        // SAFETY: `T` is `Copy` with identical 8-byte size/alignment to `u64`, and `reorder_width`
-        // performs pure bitwise element permutation without inspecting bits.
+    if size == 8 && align == std::mem::align_of::<Raw8>() && !std::mem::needs_drop::<T>() {
+        // SAFETY: `T` is `Copy` with identical 8-byte size/alignment to `Raw8`, `MaybeUninit<u8>`
+        // preserves uninitialized padding bytes and pointer provenance without inspecting bits, and
+        // `reorder_width` returns a `Vec<Raw8>` matching `Vec<T>`'s allocator layout.
         let src =
-            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u64>(), values.len()) };
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Raw8>(), values.len()) };
         let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
         return Ok(unsafe {
             Vec::from_raw_parts(out.as_mut_ptr().cast::<T>(), out.len(), out.capacity())
@@ -1139,5 +1149,44 @@ mod tests {
         let f2_n = healpix_reorder_batch(&f2, 2, ring64, HealpixOrder::Nested).unwrap();
         let f2_r = healpix_reorder_batch(&f2_n, 2, nest64, HealpixOrder::Ring).unwrap();
         assert_eq!(f2_r, f2);
+    }
+
+    #[test]
+    fn healpix_reorder_batch_padded_types_preserve_roundtrip() {
+        #[repr(C, align(4))]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Padded4(u8);
+
+        #[repr(C, align(8))]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Padded8(u8, u32);
+
+        assert_eq!(std::mem::size_of::<Padded4>(), 4);
+        assert_eq!(std::mem::align_of::<Padded4>(), 4);
+        assert_eq!(std::mem::size_of::<Padded8>(), 8);
+        assert_eq!(std::mem::align_of::<Padded8>(), 8);
+
+        let ring = HealpixGridSpec::new(4, HealpixOrder::Ring).unwrap();
+        let nest = HealpixGridSpec::new(4, HealpixOrder::Nested).unwrap();
+
+        let p4: Vec<Padded4> = (0..ring.npoints)
+            .map(|i| Padded4((i % 251) as u8))
+            .collect();
+        let p4_n = healpix_reorder_batch(&p4, 1, ring, HealpixOrder::Nested).unwrap();
+        for i in 0..ring.npoints {
+            assert_eq!(p4_n[i], p4[nest.nest_to_ring(i)]);
+        }
+        let p4_r = healpix_reorder_batch(&p4_n, 1, nest, HealpixOrder::Ring).unwrap();
+        assert_eq!(p4_r, p4);
+
+        let p8: Vec<Padded8> = (0..ring.npoints)
+            .map(|i| Padded8((i % 251) as u8, (i * 17) as u32))
+            .collect();
+        let p8_n = healpix_reorder_batch(&p8, 1, ring, HealpixOrder::Nested).unwrap();
+        for i in 0..ring.npoints {
+            assert_eq!(p8_n[i], p8[nest.nest_to_ring(i)]);
+        }
+        let p8_r = healpix_reorder_batch(&p8_n, 1, nest, HealpixOrder::Ring).unwrap();
+        assert_eq!(p8_r, p8);
     }
 }
