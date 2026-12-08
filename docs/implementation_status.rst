@@ -2,8 +2,8 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.3.0`` and
-subsequent ``v0.4`` vertical/planner upgrades ``#65–#69``).
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.4.0``,
+including vertical/planner/runtime upgrades ``#65–#89``).
 
 Current Architecture
 --------------------
@@ -307,19 +307,27 @@ Phase 7 Completed (``MIR 1.30.2`` Unstructured / Curvilinear Regridding & PEP 56
   pure-NumPy paths (``76.28 ms``, ``32.02 MiB`` — ``10.7×`` faster &
   ``-46.68 MiB``).
 
-v0.4 Vertical, Circulation & Planner Upgrades (``#65–#69``)
-------------------------------------------------------------
+v0.4.0 Vertical, Circulation, Planner & Runtime Upgrades (``#65–#89``)
+-----------------------------------------------------------------------
 
-* **Multi-process concurrency protection & ``WorkerPoolPlan`` (``#65``)**:
+* **Multi-process concurrency protection & ``WorkerPoolPlan`` (``#65``, ``#70``)**:
   added :func:`~fullpos.plan_worker_pool`, :class:`~fullpos.WorkerPoolPlan`,
   :func:`~fullpos.configure_worker_env`, ``FULLPOS_NUM_WORKERS`` support,
   low-RAM (``<= 32 GiB``) single-worker clamping to avoid RSS duplication and
-  swap, ``env_guard()`` / ``executor_kwargs()`` (``spawn`` + thread caps), and
+  swap, cross-platform topology/NUMA/storage-aware sizing,
+  :class:`~fullpos.CooperativeHostLease`,
+  :class:`~fullpos.AdaptiveVerticalChunker`, ``env_guard()`` /
+  ``executor_kwargs()`` (``spawn`` + thread caps), and
   ``.fp.plan_worker_pool()`` alongside ``plan_stream_regrid`` / ``stream_regrid``
   co-sizing.
-* **Stateful cross-chunk vertical streaming accumulators (``#66``)**:
+* **Scoped Rayon thread control & outer ``resource_budget`` (``#71``, ``#80``)**:
+  added :func:`~fullpos.scoped_threads` and :class:`~fullpos.ResourceBudget`
+  with explicit ``num_threads`` forwarding and unified
+  ``crate::detach_scoped(...)`` across all Rayon-backed bindings.
+* **Stateful cross-chunk vertical streaming accumulators (``#66``, ``#74``)**:
   added column/budget accumulators (:class:`~fullpos.StreamingColumnIntegralAccumulator`,
-  :class:`~fullpos.StreamingBudgetAccumulator`, :func:`~fullpos.finalize_budget`),
+  :class:`~fullpos.StreamingBudgetAccumulator`, :func:`~fullpos.finalize_budget`
+  with zero-copy ``consume=True`` and ultra-low-RAM ``chunk_levels=1``),
   vertical remapping/interpolation/ocean accumulators (:class:`~fullpos.StreamingConservativeRemapAccumulator`,
   :class:`~fullpos.StreamingVerticalInterpAccumulator`,
   :class:`~fullpos.StreamingOceanVerticalAccumulator`), and bottom-up early-exit
@@ -333,11 +341,11 @@ v0.4 Vertical, Circulation & Planner Upgrades (``#65–#69``)
   :class:`~fullpos.HydrostaticStreamState` / :class:`~fullpos.ChunkSeamState` /
   :class:`~fullpos.StreamingMemoryEstimate`, and
   :func:`~fullpos.plan_vertical_chunk_levels`.
-* **Open ``ThermodynamicConstants`` (``#67``)**:
+* **Open ``ThermodynamicConstants`` (``#67``, ``#80``)**:
   added validated, immutable :class:`~fullpos.ThermodynamicConstants`
   defaulting bit-for-bit to OpenIFS CY49R1 ``YOMCST`` with field-level
   overrides, ``from_mapping``, ``.replace()``, and CF ``history`` provenance
-  across vertical kernels and streaming accumulators.
+  across vertical kernels, legacy ``pp_chain``, ``seapre``, and streaming accumulators.
 * **Explicit Gaussian ``ntrunc`` up to transform limit (``#68``)**:
   extended spectral transforms and spectral diagnostics to accept explicit
   ``ntrunc`` up to ``min(nlat - 1, max_nlon // 2 - 1)`` (e.g., ``T639`` on
@@ -351,3 +359,8 @@ v0.4 Vertical, Circulation & Planner Upgrades (``#65–#69``)
   :class:`~fullpos.StreamingMassStreamfunctionAccumulator`,
   :class:`~fullpos.StreamingVerticalVelocityAccumulator`), plus ``.fp``
   accessor bindings.
+* **FFI unification, workspace deduplication & CI guardrails (``#81``, ``#82``, ``#89``, ``#90``)**:
+  consolidated PyO3 marshaling into ``crate::ffi``, deduplicated Rust & Python
+  helpers, enforced ``clippy::disallowed_methods`` on bare ``Python::detach``,
+  and enabled ``ruff``, AST lazy-import checks, PR-diff guards, and multiprocess
+  rolling-hash token CPD (``<= 2%``).

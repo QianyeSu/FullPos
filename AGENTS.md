@@ -171,7 +171,7 @@ Every cross-chunk vertical accumulator runs in cache-resident Rust tiles, preser
 
 ## 4. Prefix-Free Vertical Calculus & Circulation Guide
 
-All new v0.4 vertical calculus APIs are prefix-free and exported at `fullpos`, `fullpos.api`, `fullpos.vertical`, and on `.fp` accessors:
+All v0.4.0 vertical calculus APIs are prefix-free and exported at `fullpos`, `fullpos.api`, `fullpos.vertical`, and on `.fp` accessors:
 
 - **`column_integral(values, ...)`**: Total pressure-weighted column integral `(1/g) * integral X dp` (or unscaled if `divide_by_g=False`), supporting partial-column `[p_top, p_bottom]` clipping and `skipna`.
 - **`column_cumsum(values, ..., direction="top_down" | "bottom_up", level_location="full" | "half")`**: Cumulative pressure-weighted vertical integral along the column (`level_location="full"` returns `nlev` inclusive levels; `level_location="half"` returns `nlev + 1` interface levels starting at `0.0`). Zero 3D pressure allocation on `(ak, bk, sp)`.

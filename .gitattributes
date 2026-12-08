@@ -1,4 +1,4 @@
-# Exclude test suites and archived legacy/extern reference trees from GitHub Linguist language statistics
+# Exclude test suites, developer tools, and extern reference trees from GitHub Linguist language statistics
 tests/** linguist-vendored
-tools/archive/** linguist-vendored
+tools/** linguist-vendored
 extern/** linguist-vendored
