@@ -257,7 +257,6 @@ def _tokenize_and_hash_worker(
     text = pathlib.Path(abs_path).read_text(encoding="utf-8", errors="ignore")
     line_count = len(text.splitlines())
     pattern = PYTHON_TOKEN_RE if lang == "python" else RUST_TOKEN_RE
-    comment_prefix = "#" if lang == "python" else ("//", "/*")
 
     from bisect import bisect_right
 
@@ -267,8 +266,6 @@ def _tokenize_and_hash_worker(
     digests: list[int] = []
     for match in pattern.finditer(text):
         lexeme = match.group(0)
-        if lexeme.startswith(comment_prefix):
-            continue
         toks.append(lexeme)
         tok_lines.append(bisect_right(newlines, match.start()) + 1)
         raw = lexeme.encode("utf-8")
@@ -405,12 +402,13 @@ def _format_cpd_console_table(
     rows: list[LangCpdSummary],
     total: LangCpdSummary,
 ) -> list[str]:
-    """Render a compact jscpd-style ASCII/Unicode summary table."""
+    """Render jscpd's exact 7-column Unicode summary table."""
     headers = (
         "Format",
-        "Files",
-        "Lines",
-        "Clones",
+        "Files analyzed",
+        "Total lines",
+        "Total tokens",
+        "Clones found",
         "Duplicated lines",
         "Duplicated tokens",
     )
@@ -419,33 +417,26 @@ def _format_cpd_console_table(
             r.label,
             str(r.files),
             str(r.lines),
+            str(r.tokens),
             str(r.clones),
             f"{r.dup_lines} ({r.lines_pct:.2f}%)",
             f"{r.dup_tokens} ({r.tokens_pct:.2f}%)",
         )
         for r in (*rows, total)
     ]
-    widths = [max(len(headers[c]), *(len(row[c]) for row in table_rows)) for c in range(6)]
+    widths = [max(len(headers[c]), *(len(row[c]) for row in table_rows)) for c in range(7)]
 
     def _rule(left: str, mid: str, right: str) -> str:
         return left + mid.join("─" * (w + 2) for w in widths) + right
 
     def _fmt(row: tuple[str, ...]) -> str:
-        cells = [
-            f" {row[0].ljust(widths[0])} ",
-            *(f" {row[c].rjust(widths[c])} " for c in range(1, 6)),
-        ]
-        return "│" + "│".join(cells) + "│"
+        return "│" + "│".join(f" {row[c].ljust(widths[c])} " for c in range(7)) + "│"
 
-    out = [
-        _rule("┌", "┬", "┐"),
-        _fmt(headers),
-        _rule("├", "┼", "┤"),
-    ]
-    for r in table_rows[:-1]:
+    sep = _rule("├", "┼", "┤")
+    out = [_rule("┌", "┬", "┐"), _fmt(headers)]
+    for r in table_rows:
+        out.append(sep)
         out.append(_fmt(r))
-    out.append(_rule("├", "┼", "┤"))
-    out.append(_fmt(table_rows[-1]))
     out.append(_rule("└", "┴", "┘"))
     return out
 
@@ -463,15 +454,15 @@ def _write_cpd_markdown_summary(
     """Append a Markdown summary table and structured duplicate report to GITHUB_STEP_SUMMARY."""
     status = "PASS" if total.lines_pct <= threshold else "FAIL"
     lines = [
-        f"### Copy-Paste Duplication Guard ({status}: {total.lines_pct:.2f}% <= {threshold:.2f}% in {elapsed:.2f}s)",
+        f"### Copy-Paste Duplication Guard ({status}: {total.lines_pct:.2f}% <= {threshold:.2f}% in {elapsed:.3f}s)",
         "",
-        "| Format | Files | Lines | Clones | Duplicated lines | Duplicated tokens |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Format | Files analyzed | Total lines | Total tokens | Clones found | Duplicated lines | Duplicated tokens |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in (*rows, total):
         name = f"**{r.label}**" if r is total else r.label
         lines.append(
-            f"| {name} | {r.files} | {r.lines} | {r.clones} "
+            f"| {name} | {r.files} | {r.lines} | {r.tokens} | {r.clones} "
             f"| {r.dup_lines} ({r.lines_pct:.2f}%) | {r.dup_tokens} ({r.tokens_pct:.2f}%) |"
         )
     if top_matches:
@@ -574,9 +565,9 @@ def run_cpd(
 
     for table_line in _format_cpd_console_table(rows, total):
         print(table_line, flush=True)
+    print(f"Found {total.clones} clones.", flush=True)
     print(
-        f"Found {total.clones} clones ({total.lines_pct:.2f}% duplicated lines, "
-        f"threshold <= {threshold:.2f}%) in {elapsed:.2f}s.",
+        f"Detection time:: {elapsed:.3f}s (threshold <= {threshold:.2f}%)",
         flush=True,
     )
 
