@@ -77,7 +77,7 @@ jobs:
     name: Build Linux wheels (manylinux2014 x86_64)
     needs: preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -183,7 +183,7 @@ jobs:
     name: Build Linux wheels (manylinux2014 aarch64)
     needs: preflight
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -296,7 +296,7 @@ jobs:
     name: Build macOS wheels (${{ matrix.target }})
     needs: preflight
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -443,7 +443,7 @@ jobs:
     name: Build Windows wheels (win_amd64)
     needs: preflight
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
