@@ -15,6 +15,15 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "ProjectedGrid": (".grids", "ProjectedGrid"),
     "RegularLatLonGrid": (".grids", "RegularLatLonGrid"),
     "StreamRegridPlan": (".interpolation.zarr_io", "StreamRegridPlan"),
+    "StreamingColumnCumsumAccumulator": (".vertical", "StreamingColumnCumsumAccumulator"),
+    "StreamingMassStreamfunctionAccumulator": (
+        ".vertical",
+        "StreamingMassStreamfunctionAccumulator",
+    ),
+    "StreamingVerticalVelocityAccumulator": (
+        ".vertical",
+        "StreamingVerticalVelocityAccumulator",
+    ),
     "StretchedSpectralFilter": (".filters", "StretchedSpectralFilter"),
     "UnstructuredGrid": (".grids", "UnstructuredGrid"),
     "WorkerPoolPlan": (".interpolation.zarr_io", "WorkerPoolPlan"),
@@ -24,6 +33,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "caas_filter": (".interpolation.conservative", "caas_filter"),
     "cap_saturation_humidity": (".vertical", "cap_saturation_humidity"),
     "clip_physical_fields": (".surface", "clip_physical_fields"),
+    "column_cumsum": (".vertical", "column_cumsum"),
     "column_integral": (".vertical", "column_integral"),
     "conservative_interpolate": (".interpolation.conservative", "conservative_interpolate"),
     "correct_surface_orography": (".surface", "correct_surface_orography"),
@@ -99,6 +109,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "lam_vordiv_to_uv": (".spectral", "lam_vordiv_to_uv"),
     "lambert_conformal_grid": (".grids", "lambert_conformal_grid"),
     "level_specific_spectral_filter": (".filters", "level_specific_spectral_filter"),
+    "mass_streamfunction": (".vertical", "mass_streamfunction"),
     "mass_weighted_conservative_interpolate": (
         ".interpolation.conservative",
         "mass_weighted_conservative_interpolate",
@@ -145,6 +156,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "stream_regrid": (".interpolation.zarr_io", "stream_regrid"),
     "stretched_map_factor": (".spectral", "stretched_map_factor"),
     "unstructured_grid": (".grids", "unstructured_grid"),
+    "vertical_velocity": (".vertical", "vertical_velocity"),
     "voronoi_interpolate": (".interpolation.unstructured", "voronoi_interpolate"),
 }
 
@@ -283,8 +295,12 @@ if TYPE_CHECKING:
         modify_precipitation_field as modify_precipitation_field,
     )
     from .vertical import (
+        StreamingColumnCumsumAccumulator as StreamingColumnCumsumAccumulator,
+        StreamingMassStreamfunctionAccumulator as StreamingMassStreamfunctionAccumulator,
+        StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
         apache_pressure_interpolate as apache_pressure_interpolate,
         cap_saturation_humidity as cap_saturation_humidity,
+        column_cumsum as column_cumsum,
         column_integral as column_integral,
         ctvtot as ctvtot,
         diagnose_cape_cin as diagnose_cape_cin,
@@ -302,9 +318,11 @@ if TYPE_CHECKING:
         gpept as gpept,
         gpiet as gpiet,
         interpolate_3d_points as interpolate_3d_points,
+        mass_streamfunction as mass_streamfunction,
         pressure_pp2dint as pressure_pp2dint,
         remap_model_levels_3d as remap_model_levels_3d,
         sample_trajectories as sample_trajectories,
+        vertical_velocity as vertical_velocity,
     )
     from .xarray_accessor import (
         FullposDataArrayAccessor as FullposDataArrayAccessor,

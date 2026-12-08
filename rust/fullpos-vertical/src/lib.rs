@@ -9,14 +9,17 @@
 //! - [`apache`]: `APACHE` coupled `(T, U, V, Q)` interpolation and `LESCALE` PBL scaling.
 
 pub mod apache;
+pub mod column_cumsum;
 pub mod column_integral;
 pub mod conservative_remap;
 pub mod constants;
 pub mod diagnostics;
 pub(crate) mod fast_math;
 pub mod hydrostatic;
+pub mod mass_streamfunction;
 pub mod pp_chain;
 pub mod targets;
+pub mod vertical_velocity;
 
 pub use constants::ThermodynamicConstants;
 
@@ -26,6 +29,11 @@ pub use apache::{
     apache_remap_927_with_constants, apache_with_constants, fpps_terrain_ps_strided,
     fpps_terrain_ps_strided_with_constants, lescale, Apache927Result, ApacheConfig, ApacheResult,
     ApacheTarget,
+};
+pub use column_cumsum::{
+    column_cumsum, column_cumsum_strided, column_cumsum_strided_with_constants,
+    column_cumsum_with_constants, ColumnCumsumConfig, CumsumDirection, LevelLocation,
+    StreamingColumnCumsumState,
 };
 pub use column_integral::ZeroAllocFloat;
 pub use column_integral::{
@@ -114,9 +122,17 @@ pub use sl3d::{
     sl3d_interpolate_pressure_many, Sl3dBounds, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan,
     Sl3dStencil,
 };
+pub use mass_streamfunction::{
+    mass_streamfunction_hybrid, mass_streamfunction_pressure_1d, BelowSurfacePolicy, MsfAxis,
+    MsfHorizontalMap, StreamingMassStreamfunctionState, DEFAULT_EARTH_RADIUS,
+};
 pub use stream_state::{
     ChunkSeamState, HydrostaticStreamState, MergeableAccumulator, StreamDirection,
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+};
+pub use vertical_velocity::{
+    vertical_velocity_strided, StreamingVerticalVelocityState, VerticalVelocityConfig,
+    VerticalVelocityOutput,
 };
 pub use weather::{
     diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,

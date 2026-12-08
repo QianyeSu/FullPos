@@ -28,6 +28,18 @@ _OBJECT_EXPORTS = {
     "RegularLatLonGrid": ("fullpos.grids", "RegularLatLonGrid"),
     "SpectralFilter": ("fullpos.filters", "SpectralFilter"),
     "StreamRegridPlan": ("fullpos.interpolation.zarr_io", "StreamRegridPlan"),
+    "StreamingColumnCumsumAccumulator": (
+        "fullpos.vertical",
+        "StreamingColumnCumsumAccumulator",
+    ),
+    "StreamingMassStreamfunctionAccumulator": (
+        "fullpos.vertical",
+        "StreamingMassStreamfunctionAccumulator",
+    ),
+    "StreamingVerticalVelocityAccumulator": (
+        "fullpos.vertical",
+        "StreamingVerticalVelocityAccumulator",
+    ),
     "StretchedSpectralFilter": ("fullpos.filters", "StretchedSpectralFilter"),
     "ThermodynamicConstants": ("fullpos.vertical", "ThermodynamicConstants"),
     "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
@@ -50,6 +62,7 @@ _OBJECT_EXPORTS = {
     "cgrid_to_agrid": ("fullpos.ocean_cgrid", "cgrid_to_agrid"),
     "cgrid_vorticity": ("fullpos.ocean_cgrid", "cgrid_vorticity"),
     "clip_physical_fields": ("fullpos.surface", "clip_physical_fields"),
+    "column_cumsum": ("fullpos.vertical", "column_cumsum"),
     "column_integral": ("fullpos.vertical", "column_integral"),
     "conservative_interpolate": ("fullpos.interpolation", "conservative_interpolate"),
     "correct_surface_orography": ("fullpos.surface", "correct_surface_orography"),
@@ -145,6 +158,7 @@ _OBJECT_EXPORTS = {
     "load_weights": ("fullpos.regridder", "load_weights"),
     "low_pass_filter_profile": ("fullpos.filters", "low_pass_filter_profile"),
     "masked_surface_interpolate": ("fullpos.masks", "masked_surface_interpolate"),
+    "mass_streamfunction": ("fullpos.vertical", "mass_streamfunction"),
     "mass_weighted_conservative_interpolate": (
         "fullpos.interpolation",
         "mass_weighted_conservative_interpolate",
@@ -217,6 +231,7 @@ _OBJECT_EXPORTS = {
     "vertical_capabilities": ("fullpos.vertical", "vertical_capabilities"),
     "vertical_conservative_remap": ("fullpos.vertical", "vertical_conservative_remap"),
     "vertical_interpolate": ("fullpos.vertical", "vertical_interpolate"),
+    "vertical_velocity": ("fullpos.vertical", "vertical_velocity"),
     "voronoi_interpolate": ("fullpos.interpolation", "voronoi_interpolate"),
 }
 
@@ -461,9 +476,13 @@ if TYPE_CHECKING:
         modify_precipitation_field as modify_precipitation_field,
     )
     from .vertical import (
+        StreamingColumnCumsumAccumulator as StreamingColumnCumsumAccumulator,
+        StreamingMassStreamfunctionAccumulator as StreamingMassStreamfunctionAccumulator,
+        StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
         ThermodynamicConstants as ThermodynamicConstants,
         apache_pressure_interpolate as apache_pressure_interpolate,
         cap_saturation_humidity as cap_saturation_humidity,
+        column_cumsum as column_cumsum,
         column_integral as column_integral,
         ctvtot as ctvtot,
         diagnose_cape_cin as diagnose_cape_cin,
@@ -486,12 +505,14 @@ if TYPE_CHECKING:
         gpept as gpept,
         gpiet as gpiet,
         interpolate_3d_points as interpolate_3d_points,
+        mass_streamfunction as mass_streamfunction,
         pressure_pp2dint as pressure_pp2dint,
         remap_model_levels_3d as remap_model_levels_3d,
         sample_trajectories as sample_trajectories,
         vertical_capabilities as vertical_capabilities,
         vertical_conservative_remap as vertical_conservative_remap,
         vertical_interpolate as vertical_interpolate,
+        vertical_velocity as vertical_velocity,
     )
     from .xarray_accessor import (
         FullposDataArrayAccessor as FullposDataArrayAccessor,

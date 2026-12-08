@@ -8,6 +8,7 @@
 //! - [`vertical`]: 18 OpenIFS vertical interpolation & diagnostic entry points (`_vertical_native` shim).
 
 mod area;
+mod circulation;
 mod column_integral;
 mod conservative_fct;
 mod constants;
@@ -88,6 +89,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
     area::register(m)?;
+    circulation::register(m)?;
     conservative_fct::register(m)?;
     cubed_sphere::register(m)?;
     frame::register(m)?;
