@@ -125,6 +125,47 @@ pub trait StreamingAccumulator {
 
     /// Finalize accumulated state into final outputs without retaining input chunks.
     fn finalize(&self) -> Result<Self::Output>;
+
+    /// Finalize accumulated state, optionally consuming internal buffers (`consume = true`)
+    /// for zero-copy ownership transfer.
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        let _ = consume;
+        self.finalize()
+    }
+}
+
+/// Shared post-consume lifecycle guard across all `Streaming*Accumulator` structs.
+#[inline]
+pub(crate) fn ensure_not_consumed(consumed: bool) -> Result<()> {
+    if consumed {
+        Err(FullposError::NumericalError(
+            "accumulator buffers were consumed; call reset() before reuse".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Take ownership of `buf` via `std::mem::take` (`O(1)`, zero alloc, zero copy) when
+/// `consume == true`, or clone it when `consume == false`.
+#[inline]
+pub(crate) fn take_or_clone_vec<T: Clone>(buf: &mut Vec<T>, consume: bool) -> Vec<T> {
+    if consume {
+        std::mem::take(buf)
+    } else {
+        buf.clone()
+    }
+}
+
+/// Reset `buf` to `len` elements of `val` in-place when length matches, or reallocate
+/// after a consuming `finalize(consume=True)`.
+#[inline]
+pub(crate) fn reset_vec_with<T: Clone>(buf: &mut Vec<T>, len: usize, val: T) {
+    if buf.len() == len {
+        buf.fill(val);
+    } else {
+        *buf = vec![val; len];
+    }
 }
 
 /// Associative state merge across disjoint spatial or vertical shards (`#65` worker pools).
@@ -556,8 +597,17 @@ impl HydrostaticStreamState {
 
     /// Reset `phi_half` to `phis` and rewind `cursor_k` to the surface in-place.
     pub fn reset(&mut self) {
-        self.phi_half.copy_from_slice(&self.phis);
+        if self.phi_half.len() != self.phis.len() {
+            self.phi_half = self.phis.clone();
+        } else {
+            self.phi_half.copy_from_slice(&self.phis);
+        }
         self.cursor_k = if self.reversed { 0 } else { self.nlev };
+    }
+
+    /// Release transient `phi_half` working buffer after consuming finalization.
+    pub fn release_working_buffers(&mut self) {
+        self.phi_half = Vec::new();
     }
 
     /// Validate that `[k_start, k_stop)` is the next contiguous surface-to-top chunk.

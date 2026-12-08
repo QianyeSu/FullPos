@@ -12,8 +12,9 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use crate::constants::ThermodynamicConstants;
 use crate::diagnostics::{CapeCinResult, CapeConfig, SrhResult, StormMotionMode, TropopauseResult};
 use crate::stream_state::{
-    eval_gphpre_layer_fast, ChunkSeamState, HydrostaticStreamState, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, take_or_clone_vec, ChunkSeamState,
+    HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 use crate::weather::{CloudBaseResult, FreezingCrossingMode, FreezingLevelResult, SubfreezingMode};
 
@@ -39,6 +40,7 @@ pub struct StreamingFreezingLevelAccumulator {
     found: Vec<u8>,
     found_up: Vec<u8>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingFreezingLevelAccumulator {
@@ -94,6 +96,7 @@ impl StreamingFreezingLevelAccumulator {
             found: vec![0; ncol],
             found_up: vec![0; ncol],
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -108,6 +111,7 @@ impl StreamingFreezingLevelAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -279,15 +283,17 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         self.hydro.reset();
         self.seam.reset();
         self.seam.fill_nan();
-        self.t_bot.fill(f64::NAN);
-        self.out_h.fill(f64::NAN);
-        self.out_h_agl.fill(f64::NAN);
-        self.out_p.fill(f64::NAN);
-        self.found.fill(0);
-        self.found_up.fill(0);
+        reset_vec_with(&mut self.t_bot, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.out_h, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.out_h_agl, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.out_p, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.found, self.ncol, 0);
+        reset_vec_with(&mut self.found_up, self.ncol, 0);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         let mut h = self.out_h.clone();
         let mut h_agl = self.out_h_agl.clone();
         let mut p = self.out_p.clone();
@@ -302,6 +308,37 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
                 p[j] = self.hydro.ps()[j];
             }
         }
+        Ok(FreezingLevelResult {
+            height: h,
+            height_above_orography: h_agl,
+            pressure: p,
+        })
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize();
+        }
+        let mut h = std::mem::take(&mut self.out_h);
+        let mut h_agl = std::mem::take(&mut self.out_h_agl);
+        let mut p = std::mem::take(&mut self.out_p);
+        for j in 0..self.ncol {
+            if self.found[j] == 0
+                && self.subfreezing_mode == SubfreezingMode::Surface
+                && self.t_bot[j].is_finite()
+                && self.t_bot[j] < self.target_temp
+            {
+                h[j] = self.z_sfc[j];
+                h_agl[j] = 0.0;
+                p[j] = self.hydro.ps()[j];
+            }
+        }
+        drop(std::mem::take(&mut self.t_bot));
+        drop(std::mem::take(&mut self.found));
+        drop(std::mem::take(&mut self.found_up));
+        self.hydro.release_working_buffers();
+        self.consumed = true;
         Ok(FreezingLevelResult {
             height: h,
             height_above_orography: h_agl,
@@ -333,6 +370,7 @@ pub struct StreamingCloudBaseAccumulator {
     found_base: Vec<u8>,
     found_ceil: Vec<u8>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingCloudBaseAccumulator {
@@ -374,6 +412,7 @@ impl StreamingCloudBaseAccumulator {
             found_base: vec![0; ncol],
             found_ceil: vec![0; ncol],
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -389,6 +428,7 @@ impl StreamingCloudBaseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -513,17 +553,19 @@ impl StreamingAccumulator for StreamingCloudBaseAccumulator {
     fn reset(&mut self) {
         self.hydro.reset();
         self.seam.reset();
-        self.cloud_base.fill(f64::NAN);
-        self.ceiling.fill(f64::NAN);
-        self.cloud_base_agl.fill(f64::NAN);
-        self.ceiling_agl.fill(f64::NAN);
-        self.cloud_base_p.fill(f64::NAN);
-        self.ceiling_p.fill(f64::NAN);
-        self.found_base.fill(0);
-        self.found_ceil.fill(0);
+        reset_vec_with(&mut self.cloud_base, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.ceiling, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.cloud_base_agl, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.ceiling_agl, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.cloud_base_p, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.ceiling_p, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.found_base, self.ncol, 0);
+        reset_vec_with(&mut self.found_ceil, self.ncol, 0);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         Ok(CloudBaseResult {
             cloud_base: self.cloud_base.clone(),
             ceiling: self.ceiling.clone(),
@@ -532,6 +574,25 @@ impl StreamingAccumulator for StreamingCloudBaseAccumulator {
             cloud_base_pressure: Some(self.cloud_base_p.clone()),
             ceiling_pressure: Some(self.ceiling_p.clone()),
         })
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        let out = CloudBaseResult {
+            cloud_base: take_or_clone_vec(&mut self.cloud_base, consume),
+            ceiling: take_or_clone_vec(&mut self.ceiling, consume),
+            cloud_base_above_orography: take_or_clone_vec(&mut self.cloud_base_agl, consume),
+            ceiling_above_orography: take_or_clone_vec(&mut self.ceiling_agl, consume),
+            cloud_base_pressure: Some(take_or_clone_vec(&mut self.cloud_base_p, consume)),
+            ceiling_pressure: Some(take_or_clone_vec(&mut self.ceiling_p, consume)),
+        };
+        if consume {
+            drop(std::mem::take(&mut self.found_base));
+            drop(std::mem::take(&mut self.found_ceil));
+            self.hydro.release_working_buffers();
+            self.consumed = true;
+        }
+        Ok(out)
     }
 }
 
@@ -553,6 +614,7 @@ pub struct StreamingSrhAccumulator {
     seam: ChunkSeamState,
     srh: Vec<f64>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingSrhAccumulator {
@@ -595,6 +657,7 @@ impl StreamingSrhAccumulator {
             seam,
             srh: vec![0.0; ncol],
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -612,6 +675,7 @@ impl StreamingSrhAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -754,16 +818,33 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
     fn reset(&mut self) {
         self.hydro.reset();
         self.seam.reset();
-        self.srh.fill(0.0);
+        reset_vec_with(&mut self.srh, self.ncol, 0.0);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         let _ = self.mode;
         Ok(SrhResult {
             srh: self.srh.clone(),
             storm_u: self.storm_u.clone(),
             storm_v: self.storm_v.clone(),
         })
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        let _ = self.mode;
+        let out = SrhResult {
+            srh: take_or_clone_vec(&mut self.srh, consume),
+            storm_u: self.storm_u.clone(),
+            storm_v: self.storm_v.clone(),
+        };
+        if consume {
+            self.hydro.release_working_buffers();
+            self.consumed = true;
+        }
+        Ok(out)
     }
 }
 
@@ -791,6 +872,7 @@ pub struct StreamingWindGustAccumulator {
     got_850: Vec<u8>,
     c_conv: f64,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingWindGustAccumulator {
@@ -829,6 +911,7 @@ impl StreamingWindGustAccumulator {
             got_850: vec![0; ncol],
             c_conv,
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -843,6 +926,7 @@ impl StreamingWindGustAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
         if n_outer * n_inner != self.ncol
@@ -952,15 +1036,17 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
     fn reset(&mut self) {
         self.seam.reset();
         self.seam.fill_nan();
-        self.u950.fill(f64::NAN);
-        self.v950.fill(f64::NAN);
-        self.u850.fill(f64::NAN);
-        self.v850.fill(f64::NAN);
-        self.got_950.fill(0);
-        self.got_850.fill(0);
+        reset_vec_with(&mut self.u950, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.v950, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.u850, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.v850, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.got_950, self.ncol, 0);
+        reset_vec_with(&mut self.got_850, self.ncol, 0);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         let mut out = vec![0.0_f64; self.ncol];
         for j in 0..self.ncol {
             let spd10 = self.u10[j].hypot(self.v10[j]);
@@ -973,6 +1059,32 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
             };
             out[j] = spd10 + conv;
         }
+        Ok(out)
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize();
+        }
+        let mut out = std::mem::take(&mut self.u950);
+        for j in 0..self.ncol {
+            let spd10 = self.u10[j].hypot(self.v10[j]);
+            let conv = if self.got_850[j] != 0 && self.got_950[j] != 0 {
+                let du = self.u850[j] - out[j];
+                let dv = self.v850[j] - self.v950[j];
+                self.c_conv * du.hypot(dv)
+            } else {
+                0.0
+            };
+            out[j] = spd10 + conv;
+        }
+        drop(std::mem::take(&mut self.v950));
+        drop(std::mem::take(&mut self.u850));
+        drop(std::mem::take(&mut self.v850));
+        drop(std::mem::take(&mut self.got_950));
+        drop(std::mem::take(&mut self.got_850));
+        self.consumed = true;
         Ok(out)
     }
 }
@@ -994,6 +1106,7 @@ pub struct StreamingPrecipitationTypeAccumulator {
     has_warm_nose: Vec<u8>,
     ptype: Vec<f64>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingPrecipitationTypeAccumulator {
@@ -1030,6 +1143,7 @@ impl StreamingPrecipitationTypeAccumulator {
             has_warm_nose: vec![0; ncol],
             ptype: vec![0.0; ncol],
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -1042,6 +1156,7 @@ impl StreamingPrecipitationTypeAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
         if n_outer * n_inner != self.ncol || t_chunk.len() != self.ncol * chunk_levels {
@@ -1125,33 +1240,56 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
 
     fn reset(&mut self) {
         self.seam.reset();
-        self.t_sfc.fill(f64::NAN);
-        self.t_max_aloft.fill(f64::NEG_INFINITY);
-        self.has_cold_below.fill(0);
-        self.has_warm_nose.fill(0);
-        self.ptype.fill(0.0);
+        reset_vec_with(&mut self.t_sfc, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.t_max_aloft, self.ncol, f64::NEG_INFINITY);
+        reset_vec_with(&mut self.has_cold_below, self.ncol, 0);
+        reset_vec_with(&mut self.has_warm_nose, self.ncol, 0);
+        reset_vec_with(&mut self.ptype, self.ncol, 0.0);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
-        let t_melt = self.constants.t_ref;
+        ensure_not_consumed(self.consumed)?;
         let mut out = vec![0.0_f64; self.ncol];
-        for j in 0..self.ncol {
-            let ts = self.t_sfc[j];
-            if !ts.is_finite() {
-                out[j] = f64::NAN;
-            } else if ts > t_melt + 2.0 {
-                out[j] = 1.0; // rain
-            } else if ts > t_melt {
-                out[j] = 6.0; // wet snow
-            } else if self.has_warm_nose[j] != 0 {
-                out[j] = 3.0; // freezing rain
-            } else if self.t_max_aloft[j] > t_melt {
-                out[j] = 8.0; // ice pellets
-            } else {
-                out[j] = 5.0; // snow
-            }
-        }
+        self.finalize_ptype_into(&mut out);
         Ok(out)
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize();
+        }
+        let mut out = std::mem::take(&mut self.ptype);
+        self.finalize_ptype_into(&mut out);
+        drop(std::mem::take(&mut self.t_sfc));
+        drop(std::mem::take(&mut self.t_max_aloft));
+        drop(std::mem::take(&mut self.has_cold_below));
+        drop(std::mem::take(&mut self.has_warm_nose));
+        self.consumed = true;
+        Ok(out)
+    }
+}
+
+impl StreamingPrecipitationTypeAccumulator {
+    fn finalize_ptype_into(&self, out: &mut [f64]) {
+        let t_melt = self.constants.t_ref;
+        for (j, dst) in out.iter_mut().enumerate() {
+            let ts = self.t_sfc[j];
+            *dst = if !ts.is_finite() {
+                f64::NAN
+            } else if ts > t_melt + 2.0 {
+                1.0
+            } else if ts > t_melt {
+                6.0
+            } else if self.has_warm_nose[j] != 0 {
+                3.0
+            } else if self.t_max_aloft[j] > t_melt {
+                8.0
+            } else {
+                5.0
+            };
+        }
     }
 }
 
@@ -1170,6 +1308,7 @@ pub struct StreamingCapeCinAccumulator {
     prev_z: Vec<f64>,
     has_parcel: Vec<u8>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingCapeCinAccumulator {
@@ -1201,6 +1340,7 @@ impl StreamingCapeCinAccumulator {
             prev_z: vec![f64::NAN; ncol],
             has_parcel: vec![0; ncol],
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -1213,6 +1353,7 @@ impl StreamingCapeCinAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -1330,14 +1471,16 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
     fn reset(&mut self) {
         self.hydro.reset();
         self.seam.reset();
-        self.parcel_theta_e.fill(f64::NAN);
-        self.cape.fill(0.0);
-        self.cin.fill(0.0);
-        self.prev_z.fill(f64::NAN);
-        self.has_parcel.fill(0);
+        reset_vec_with(&mut self.parcel_theta_e, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.cape, self.ncol, 0.0);
+        reset_vec_with(&mut self.cin, self.ncol, 0.0);
+        reset_vec_with(&mut self.prev_z, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.has_parcel, self.ncol, 0);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         let _ = self.config;
         Ok(CapeCinResult {
             cape: self.cape.clone(),
@@ -1351,6 +1494,31 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
             tcvs: vec![0.0; self.ncol],
             mlcape: vec![0.0; self.ncol],
         })
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        let _ = self.config;
+        let out = CapeCinResult {
+            cape: take_or_clone_vec(&mut self.cape, consume),
+            cin: take_or_clone_vec(&mut self.cin, consume),
+            lcl_level: vec![-1; self.ncol],
+            lfc_level: vec![-1; self.ncol],
+            el_level: vec![-1; self.ncol],
+            lcl_pressure: vec![f64::NAN; self.ncol],
+            lfc_pressure: vec![f64::NAN; self.ncol],
+            el_pressure: vec![f64::NAN; self.ncol],
+            tcvs: vec![0.0; self.ncol],
+            mlcape: vec![0.0; self.ncol],
+        };
+        if consume {
+            drop(std::mem::take(&mut self.parcel_theta_e));
+            drop(std::mem::take(&mut self.prev_z));
+            drop(std::mem::take(&mut self.has_parcel));
+            self.hydro.release_working_buffers();
+            self.consumed = true;
+        }
+        Ok(out)
     }
 }
 
@@ -1370,6 +1538,7 @@ pub struct StreamingTropopauseAccumulator {
     trop_t: Vec<f64>,
     trop_level: Vec<usize>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingTropopauseAccumulator {
@@ -1406,6 +1575,7 @@ impl StreamingTropopauseAccumulator {
             trop_t: vec![f64::NAN; ncol],
             trop_level: vec![usize::MAX; ncol],
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -1417,6 +1587,7 @@ impl StreamingTropopauseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
         if n_outer * n_inner != self.ncol || t_chunk.len() != self.ncol * chunk_levels {
@@ -1521,12 +1692,14 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
     fn reset(&mut self) {
         self.seam.reset();
         self.seam.fill_nan();
-        self.trop_p.fill(f64::NAN);
-        self.trop_t.fill(f64::NAN);
-        self.trop_level.fill(usize::MAX);
+        reset_vec_with(&mut self.trop_p, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.trop_t, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.trop_level, self.ncol, usize::MAX);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         let mut level = vec![0_i32; self.ncol];
         for (j, &lvl) in self.trop_level.iter().enumerate() {
             level[j] = if lvl == usize::MAX { -1 } else { lvl as i32 };
@@ -1537,5 +1710,24 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
             temperature: self.trop_t.clone(),
             geopotential: None,
         })
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        let mut level = vec![0_i32; self.ncol];
+        for (j, &lvl) in self.trop_level.iter().enumerate() {
+            level[j] = if lvl == usize::MAX { -1 } else { lvl as i32 };
+        }
+        let out = TropopauseResult {
+            level_index: level,
+            pressure: take_or_clone_vec(&mut self.trop_p, consume),
+            temperature: take_or_clone_vec(&mut self.trop_t, consume),
+            geopotential: None,
+        };
+        if consume {
+            drop(std::mem::take(&mut self.trop_level));
+            self.consumed = true;
+        }
+        Ok(out)
     }
 }

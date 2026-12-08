@@ -493,6 +493,17 @@ fn vec_to_py1d<'py>(py: Python<'py>, v: Vec<f64>) -> Bound<'py, PyArray1<f64>> {
     Array1::from_vec(v).into_pyarray(py)
 }
 
+fn vec_to_py2d<'py>(
+    py: Python<'py>,
+    v: Vec<f64>,
+    rows: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    numpy::ndarray::Array2::from_shape_vec((rows, cols), v)
+        .map(|arr| arr.into_pyarray(py))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 fn validate_k_range(k_start: isize, k_stop: isize, nlev: usize) -> PyResult<(usize, usize)> {
     if k_start < 0 || k_stop <= k_start || (k_stop as usize) > nlev {
         return Err(PyValueError::new_err(format!(
@@ -1488,8 +1499,12 @@ impl StreamingColumnIntegralAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        let out = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Py<PyAny>> {
+        let out = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         match out {
             StreamingColumnIntegralOutput::Generic(v) | StreamingColumnIntegralOutput::Tcwv(v) => {
                 Ok(vec_to_py1d(py, v).into_any().unbind())
@@ -1923,22 +1938,28 @@ impl StreamingBudgetAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let m = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+        let m = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         budget_moments_to_py(py, m)
     }
 
+    #[pyo3(signature = (du, dv, consume=false))]
     fn finalize_budget<'py>(
-        &self,
+        &mut self,
         py: Python<'py>,
         du: &Bound<'_, PyAny>,
         dv: &Bound<'_, PyAny>,
+        consume: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let du_v = extract_flat_f64(du, "du")?;
         let dv_v = extract_flat_f64(dv, "dv")?;
         let f = self
             .inner
-            .finalize_budget(&du_v, &dv_v)
+            .finalize_budget_with_consume(&du_v, &dv_v, consume)
             .map_err(error_to_py)?;
         finalized_budget_to_py(py, f)
     }
@@ -2224,13 +2245,17 @@ impl StreamingConservativeRemapAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let flat = self.inner.finalize().map_err(error_to_py)?;
-        let ncol = self.inner.ncol();
-        let nout = self.inner.nout();
-        let arr = numpy::ndarray::Array2::from_shape_vec((ncol, nout), flat)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(arr.into_pyarray(py))
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(
+        &mut self,
+        py: Python<'py>,
+        consume: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let flat = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
+        vec_to_py2d(py, flat, self.inner.ncol(), self.inner.nout())
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
@@ -2370,19 +2395,19 @@ impl StreamingVerticalInterpAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
-        let (v0, v1_opt) = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Py<PyAny>> {
+        let (v0, v1_opt) = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         let ncol = self.inner.ncol();
         let nout = self.inner.nout();
-        let a0 = numpy::ndarray::Array2::from_shape_vec((ncol, nout), v0)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-            .into_pyarray(py);
+        let a0 = vec_to_py2d(py, v0, ncol, nout)?;
         match v1_opt {
             None => Ok(a0.into_any().unbind()),
             Some(v1) => {
-                let a1 = numpy::ndarray::Array2::from_shape_vec((ncol, nout), v1)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
-                    .into_pyarray(py);
+                let a1 = vec_to_py2d(py, v1, ncol, nout)?;
                 Ok((a0, a1).into_pyobject(py)?.into_any().unbind())
             }
         }
@@ -2635,12 +2660,17 @@ impl StreamingOceanVerticalAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let flat = self.inner.finalize().map_err(error_to_py)?;
-        let arr =
-            numpy::ndarray::Array2::from_shape_vec((self.inner.ncol(), self.inner.nout()), flat)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(arr.into_pyarray(py))
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(
+        &mut self,
+        py: Python<'py>,
+        consume: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let flat = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
+        vec_to_py2d(py, flat, self.inner.ncol(), self.inner.nout())
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
@@ -2757,8 +2787,12 @@ impl StreamingFreezingLevelAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let res = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+        let res = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         let d = PyDict::new(py);
         d.set_item("height", vec_to_py1d(py, res.height))?;
         d.set_item(
@@ -2868,8 +2902,12 @@ impl StreamingCloudBaseAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let res = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+        let res = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         let d = PyDict::new(py);
         d.set_item("cloud_base", vec_to_py1d(py, res.cloud_base))?;
         d.set_item("ceiling", vec_to_py1d(py, res.ceiling))?;
@@ -2999,8 +3037,12 @@ impl StreamingSrhAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let res = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+        let res = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         let d = PyDict::new(py);
         d.set_item("srh", vec_to_py1d(py, res.srh))?;
         d.set_item("storm_u", vec_to_py1d(py, res.storm_u))?;
@@ -3087,8 +3129,16 @@ impl StreamingWindGustAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let out = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(
+        &mut self,
+        py: Python<'py>,
+        consume: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let out = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         Ok(vec_to_py1d(py, out))
     }
 
@@ -3170,8 +3220,16 @@ impl StreamingPrecipitationTypeAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let out = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(
+        &mut self,
+        py: Python<'py>,
+        consume: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let out = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         Ok(vec_to_py1d(py, out))
     }
 
@@ -3256,8 +3314,12 @@ impl StreamingCapeCinAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let res = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+        let res = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         let d = PyDict::new(py);
         d.set_item("cape", vec_to_py1d(py, res.cape))?;
         d.set_item("cin", vec_to_py1d(py, res.cin))?;
@@ -3342,8 +3404,12 @@ impl StreamingTropopauseAccumulator {
         .map_err(error_to_py)
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let res = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+        let res = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         let d = PyDict::new(py);
         d.set_item(
             "level_index",

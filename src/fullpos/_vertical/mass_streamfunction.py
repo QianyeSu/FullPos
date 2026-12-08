@@ -945,12 +945,12 @@ class StreamingMassStreamfunctionAccumulator:
             )
         self._native.update(w_in, k_start=k_start, k_stop=k_stop)
 
-    def finalize(self, *, barotropic_wind=None) -> tuple[np.ndarray, np.ndarray]:
+    def finalize(self, consume: bool = False, *, barotropic_wind=None) -> tuple[np.ndarray, np.ndarray]:
         """Finalize streamfunction ``(psi, axis_coords_deg)``, optionally with 2D ``(du/dv)``."""
         bw_flat = _flatten_surface_for_msf(
             barotropic_wind, self._lead_shape, self._horiz_shape, "barotropic_wind"
         )
-        psi_raw, ax_coords = self._native.finalize(barotropic_wind=bw_flat)
+        psi_raw, ax_coords = self._native.finalize(consume=bool(consume), barotropic_wind=bw_flat)
         psi_arr = np.asarray(psi_raw)
         if self._is_3d:
             psi_arr = psi_arr.reshape(self._lead_shape + psi_arr.shape[-2:])

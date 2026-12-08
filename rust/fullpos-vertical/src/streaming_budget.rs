@@ -13,8 +13,8 @@ use rayon::prelude::*;
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    eval_gphpre_layer_fast, HydrostaticStreamState, MergeableAccumulator, StreamingAccumulator,
-    StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, HydrostaticStreamState,
+    MergeableAccumulator, StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 
 const NUM_BUDGET_MOMENTS: usize = 17;
@@ -114,6 +114,7 @@ pub struct StreamingBudgetAccumulator {
     any_finite: Vec<u8>,
     /// Tracks explicit `NaN` hit when `!skipna`.
     nan_hit: Vec<u8>,
+    consumed: bool,
 }
 
 impl StreamingBudgetAccumulator {
@@ -187,6 +188,7 @@ impl StreamingBudgetAccumulator {
             f_kv: vec![0.0; ncol],
             any_finite: vec![0; ncol],
             nan_hit: vec![0; ncol],
+            consumed: false,
         })
     }
 
@@ -241,6 +243,7 @@ impl StreamingBudgetAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         if !self.hydrostatic.is_hybrid() {
             return Err(FullposError::InvalidArgument(
                 "update_hybrid_chunk called on pressure-mode StreamingBudgetAccumulator"
@@ -323,6 +326,7 @@ impl StreamingBudgetAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         if self.hydrostatic.is_hybrid() {
             return Err(FullposError::InvalidArgument(
                 "update_pressure_chunk called on hybrid-mode StreamingBudgetAccumulator"
@@ -1059,8 +1063,28 @@ impl StreamingBudgetAccumulator {
 
     /// Reconstruct closed-form barotropic adjusted budgets from accumulated moments and `(du, dv)`.
     pub fn finalize_budget(&self, du: &[f64], dv: &[f64]) -> Result<FinalizedBudgetResult> {
+        ensure_not_consumed(self.consumed)?;
         let moments = self.finalize()?;
         finalize_budget(&moments, du, dv)
+    }
+
+    /// Reconstruct closed-form barotropic adjusted budgets, optionally consuming internal
+    /// buffers in-place (`consume = true`) for zero-copy ownership transfer.
+    pub fn finalize_budget_with_consume(
+        &mut self,
+        du: &[f64],
+        dv: &[f64],
+        consume: bool,
+    ) -> Result<FinalizedBudgetResult> {
+        ensure_not_consumed(self.consumed)?;
+        if du.len() != self.ncol || dv.len() != self.ncol {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("du/dv len {}", self.ncol),
+                actual: format!("du={}, dv={}", du.len(), dv.len()),
+            });
+        }
+        let moments = self.finalize_with_consume(consume)?;
+        finalize_budget_owned(moments, du, dv)
     }
 }
 
@@ -1096,68 +1120,227 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
     }
 
     fn reset(&mut self) {
-        self.m_dry.fill(0.0);
-        self.m_q.fill(0.0);
-        self.m_lq.fill(0.0);
-        self.m_h.fill(0.0);
-        self.f_dry_u.fill(0.0);
-        self.f_dry_v.fill(0.0);
-        self.f_q_u.fill(0.0);
-        self.f_q_v.fill(0.0);
-        self.f_lq_u.fill(0.0);
-        self.f_lq_v.fill(0.0);
-        self.f_h_u.fill(0.0);
-        self.f_h_v.fill(0.0);
-        self.m_uu.fill(0.0);
-        self.m_uv.fill(0.0);
-        self.m_vv.fill(0.0);
-        self.f_ku.fill(0.0);
-        self.f_kv.fill(0.0);
-        self.any_finite.fill(0);
-        self.nan_hit.fill(0);
+        let n = self.ncol;
+        reset_vec_with(&mut self.m_dry, n, 0.0);
+        reset_vec_with(&mut self.m_q, n, 0.0);
+        reset_vec_with(&mut self.m_lq, n, 0.0);
+        reset_vec_with(&mut self.m_h, n, 0.0);
+        reset_vec_with(&mut self.f_dry_u, n, 0.0);
+        reset_vec_with(&mut self.f_dry_v, n, 0.0);
+        reset_vec_with(&mut self.f_q_u, n, 0.0);
+        reset_vec_with(&mut self.f_q_v, n, 0.0);
+        reset_vec_with(&mut self.f_lq_u, n, 0.0);
+        reset_vec_with(&mut self.f_lq_v, n, 0.0);
+        reset_vec_with(&mut self.f_h_u, n, 0.0);
+        reset_vec_with(&mut self.f_h_v, n, 0.0);
+        reset_vec_with(&mut self.m_uu, n, 0.0);
+        reset_vec_with(&mut self.m_uv, n, 0.0);
+        reset_vec_with(&mut self.m_vv, n, 0.0);
+        reset_vec_with(&mut self.f_ku, n, 0.0);
+        reset_vec_with(&mut self.f_kv, n, 0.0);
+        reset_vec_with(&mut self.any_finite, n, 0);
+        reset_vec_with(&mut self.nan_hit, n, 0);
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
+        self.consumed = false;
         self.hydrostatic.reset();
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         let inv_g = if self.config.divide_by_g {
             1.0 / self.hydrostatic.constants().g
         } else {
             1.0
         };
-        let scale = |src: &[f64]| -> Vec<f64> {
-            let mut out = vec![0.0_f64; self.ncol];
-            for j in 0..self.ncol {
-                let bad = self.nan_hit[j] != 0 || (self.config.skipna && self.any_finite[j] == 0);
-                out[j] = if bad { f64::NAN } else { src[j] * inv_g };
-            }
-            out
+        let mut res = BudgetMomentResult {
+            m_dry: self.m_dry.clone(),
+            m_q: self.m_q.clone(),
+            m_lq: self.m_lq.clone(),
+            m_h: self.m_h.clone(),
+            f_dry_u: self.f_dry_u.clone(),
+            f_dry_v: self.f_dry_v.clone(),
+            f_q_u: self.f_q_u.clone(),
+            f_q_v: self.f_q_v.clone(),
+            f_lq_u: self.f_lq_u.clone(),
+            f_lq_v: self.f_lq_v.clone(),
+            f_h_u: self.f_h_u.clone(),
+            f_h_v: self.f_h_v.clone(),
+            m_uu: self.m_uu.clone(),
+            m_uv: self.m_uv.clone(),
+            m_vv: self.m_vv.clone(),
+            f_ku: self.f_ku.clone(),
+            f_kv: self.f_kv.clone(),
         };
-        Ok(BudgetMomentResult {
-            m_dry: scale(&self.m_dry),
-            m_q: scale(&self.m_q),
-            m_lq: scale(&self.m_lq),
-            m_h: scale(&self.m_h),
-            f_dry_u: scale(&self.f_dry_u),
-            f_dry_v: scale(&self.f_dry_v),
-            f_q_u: scale(&self.f_q_u),
-            f_q_v: scale(&self.f_q_v),
-            f_lq_u: scale(&self.f_lq_u),
-            f_lq_v: scale(&self.f_lq_v),
-            f_h_u: scale(&self.f_h_u),
-            f_h_v: scale(&self.f_h_v),
-            m_uu: scale(&self.m_uu),
-            m_uv: scale(&self.m_uv),
-            m_vv: scale(&self.m_vv),
-            f_ku: scale(&self.f_ku),
-            f_kv: scale(&self.f_kv),
-        })
+        scale_budget_moments_in_place(
+            &mut res,
+            &self.any_finite,
+            &self.nan_hit,
+            inv_g,
+            self.config.skipna,
+        );
+        Ok(res)
     }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize();
+        }
+        let inv_g = if self.config.divide_by_g {
+            1.0 / self.hydrostatic.constants().g
+        } else {
+            1.0
+        };
+        let mut res = BudgetMomentResult {
+            m_dry: std::mem::take(&mut self.m_dry),
+            m_q: std::mem::take(&mut self.m_q),
+            m_lq: std::mem::take(&mut self.m_lq),
+            m_h: std::mem::take(&mut self.m_h),
+            f_dry_u: std::mem::take(&mut self.f_dry_u),
+            f_dry_v: std::mem::take(&mut self.f_dry_v),
+            f_q_u: std::mem::take(&mut self.f_q_u),
+            f_q_v: std::mem::take(&mut self.f_q_v),
+            f_lq_u: std::mem::take(&mut self.f_lq_u),
+            f_lq_v: std::mem::take(&mut self.f_lq_v),
+            f_h_u: std::mem::take(&mut self.f_h_u),
+            f_h_v: std::mem::take(&mut self.f_h_v),
+            m_uu: std::mem::take(&mut self.m_uu),
+            m_uv: std::mem::take(&mut self.m_uv),
+            m_vv: std::mem::take(&mut self.m_vv),
+            f_ku: std::mem::take(&mut self.f_ku),
+            f_kv: std::mem::take(&mut self.f_kv),
+        };
+        let any_finite = std::mem::take(&mut self.any_finite);
+        let nan_hit = std::mem::take(&mut self.nan_hit);
+        scale_budget_moments_in_place(&mut res, &any_finite, &nan_hit, inv_g, self.config.skipna);
+        self.hydrostatic.release_working_buffers();
+        self.consumed = true;
+        Ok(res)
+    }
+}
+
+fn scale_budget_moments_in_place(
+    m: &mut BudgetMomentResult,
+    any_finite: &[u8],
+    nan_hit: &[u8],
+    inv_g: f64,
+    skipna: bool,
+) {
+    let slices: [&mut [f64]; 17] = [
+        &mut m.m_dry,
+        &mut m.m_q,
+        &mut m.m_lq,
+        &mut m.m_h,
+        &mut m.f_dry_u,
+        &mut m.f_dry_v,
+        &mut m.f_q_u,
+        &mut m.f_q_v,
+        &mut m.f_lq_u,
+        &mut m.f_lq_v,
+        &mut m.f_h_u,
+        &mut m.f_h_v,
+        &mut m.m_uu,
+        &mut m.m_uv,
+        &mut m.m_vv,
+        &mut m.f_ku,
+        &mut m.f_kv,
+    ];
+    for s in slices {
+        for (j, v) in s.iter_mut().enumerate() {
+            let bad = nan_hit[j] != 0 || (skipna && any_finite[j] == 0);
+            *v = if bad { f64::NAN } else { *v * inv_g };
+        }
+    }
+}
+
+fn finalize_budget_owned(
+    mut moments: BudgetMomentResult,
+    du: &[f64],
+    dv: &[f64],
+) -> Result<FinalizedBudgetResult> {
+    let ncol = moments.m_dry.len();
+    if du.len() != ncol || dv.len() != ncol {
+        return Err(FullposError::DimensionMismatch {
+            expected: format!("du/dv len {ncol}"),
+            actual: format!("du={}, dv={}", du.len(), dv.len()),
+        });
+    }
+    for j in 0..ncol {
+        let du_j = du[j];
+        let dv_j = dv[j];
+        let m_dry = moments.m_dry[j];
+        let m_q = moments.m_q[j];
+        let m_lq = moments.m_lq[j];
+        let m_h = moments.m_h[j];
+        let m_air = m_dry + m_q;
+        let f_air_u0 = moments.f_dry_u[j] + moments.f_q_u[j];
+        let f_air_v0 = moments.f_dry_v[j] + moments.f_q_v[j];
+
+        moments.f_dry_u[j] += m_dry * du_j;
+        moments.f_dry_v[j] += m_dry * dv_j;
+        moments.f_q_u[j] += m_q * du_j;
+        moments.f_q_v[j] += m_q * dv_j;
+        let flqu = moments.f_lq_u[j] + m_lq * du_j;
+        let flqv = moments.f_lq_v[j] + m_lq * dv_j;
+        moments.f_lq_u[j] = flqu;
+        moments.f_lq_v[j] = flqv;
+        let fhu = moments.f_h_u[j] + m_h * du_j;
+        let fhv = moments.f_h_v[j] + m_h * dv_j;
+        moments.f_h_u[j] = fhu;
+        moments.f_h_v[j] = fhv;
+
+        let du2 = du_j * du_j;
+        let dv2 = dv_j * dv_j;
+        let duv = du_j * dv_j;
+        let d2 = du2 + dv2;
+        let m_uu = moments.m_uu[j];
+        let m_uv = moments.m_uv[j];
+        let m_vv = moments.m_vv[j];
+
+        let mk = 0.5 * (m_uu + m_vv) + f_air_u0 * du_j + f_air_v0 * dv_j + 0.5 * m_air * d2;
+        let fku = moments.f_ku[j]
+            + (1.5 * m_uu + 0.5 * m_vv) * du_j
+            + m_uv * dv_j
+            + 1.5 * f_air_u0 * du2
+            + f_air_v0 * duv
+            + 0.5 * f_air_u0 * dv2
+            + 0.5 * m_air * d2 * du_j;
+        let fkv = moments.f_kv[j]
+            + m_uv * du_j
+            + (0.5 * m_uu + 1.5 * m_vv) * dv_j
+            + 0.5 * f_air_v0 * du2
+            + f_air_u0 * duv
+            + 1.5 * f_air_v0 * dv2
+            + 0.5 * m_air * d2 * dv_j;
+
+        moments.m_uu[j] = mk;
+        moments.f_ku[j] = fku;
+        moments.f_kv[j] = fkv;
+        moments.m_dry[j] = fhu + flqu + fku;
+        moments.m_q[j] = fhv + flqv + fkv;
+    }
+    Ok(FinalizedBudgetResult {
+        f_dry_u: moments.f_dry_u,
+        f_dry_v: moments.f_dry_v,
+        f_q_u: moments.f_q_u,
+        f_q_v: moments.f_q_v,
+        f_lq_u: moments.f_lq_u,
+        f_lq_v: moments.f_lq_v,
+        f_h_u: moments.f_h_u,
+        f_h_v: moments.f_h_v,
+        m_k: moments.m_uu,
+        f_ku: moments.f_ku,
+        f_kv: moments.f_kv,
+        f_total_u: moments.m_dry,
+        f_total_v: moments.m_q,
+    })
 }
 
 impl MergeableAccumulator for StreamingBudgetAccumulator {
     fn merge(&mut self, other: &Self) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
+        ensure_not_consumed(other.consumed)?;
         if self.ncol != other.ncol || self.nlev != other.nlev {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("({}, {})", self.ncol, self.nlev),

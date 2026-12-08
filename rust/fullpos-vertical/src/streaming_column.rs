@@ -6,8 +6,9 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use crate::column_integral::{BoundSpec, ColumnEnergyResult, ColumnIntegralConfig};
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::stream_state::{
-    eval_gphpre_layer_fast, ChunkSeamState, HydrostaticStreamState, MergeableAccumulator,
-    StreamDirection, StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
+    HydrostaticStreamState, MergeableAccumulator, StreamDirection, StreamingAccumulator,
+    StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 
 #[inline(always)]
@@ -213,6 +214,7 @@ pub struct StreamingColumnIntegralAccumulator {
     nan0: Vec<u8>,
     nan1: Vec<u8>,
     nan2: Vec<u8>,
+    consumed: bool,
 }
 
 impl StreamingColumnIntegralAccumulator {
@@ -597,6 +599,7 @@ impl StreamingColumnIntegralAccumulator {
             nan0: vec![0; ncol],
             nan1: if need_1 { vec![0; ncol] } else { Vec::new() },
             nan2: if need_2 { vec![0; ncol] } else { Vec::new() },
+            consumed: false,
         })
     }
 
@@ -669,6 +672,7 @@ impl StreamingColumnIntegralAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         if !matches!(
             self.mode,
             StreamingColumnIntegralMode::Generic { .. } | StreamingColumnIntegralMode::Tcwv { .. }
@@ -710,6 +714,7 @@ impl StreamingColumnIntegralAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         if !matches!(self.mode, StreamingColumnIntegralMode::Ivt { .. }) {
             return Err(FullposError::InvalidArgument(
                 "update_ivt_chunk requires Ivt mode".to_string(),
@@ -756,6 +761,7 @@ impl StreamingColumnIntegralAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         let (has_q, has_ke) = match self.mode {
             StreamingColumnIntegralMode::ColumnEnergy { has_q, has_ke, .. } => (has_q, has_ke),
             _ => {
@@ -1835,17 +1841,35 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
     }
 
     fn reset(&mut self) {
-        self.acc0.fill(0.0);
-        self.acc1.fill(0.0);
-        self.acc2.fill(0.0);
-        self.any0.fill(0);
-        self.any1.fill(0);
-        self.any2.fill(0);
-        self.nan0.fill(0);
-        self.nan1.fill(0);
-        self.nan2.fill(0);
+        let len1 = if matches!(
+            self.mode,
+            StreamingColumnIntegralMode::Ivt { .. }
+                | StreamingColumnIntegralMode::ColumnEnergy { has_q: true, .. }
+        ) {
+            self.ncol
+        } else {
+            0
+        };
+        let len2 = if matches!(
+            self.mode,
+            StreamingColumnIntegralMode::ColumnEnergy { has_ke: true, .. }
+        ) {
+            self.ncol
+        } else {
+            0
+        };
+        reset_vec_with(&mut self.acc0, self.ncol, 0.0);
+        reset_vec_with(&mut self.acc1, len1, 0.0);
+        reset_vec_with(&mut self.acc2, len2, 0.0);
+        reset_vec_with(&mut self.any0, self.ncol, 0);
+        reset_vec_with(&mut self.any1, len1, 0);
+        reset_vec_with(&mut self.any2, len2, 0);
+        reset_vec_with(&mut self.nan0, self.ncol, 0);
+        reset_vec_with(&mut self.nan1, len1, 0);
+        reset_vec_with(&mut self.nan2, len2, 0);
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
+        self.consumed = false;
         match &mut self.coord {
             ColCoordKind::Hybrid { hydro } => hydro.reset(),
             ColCoordKind::HalfPressures1D { hydro, .. }
@@ -1872,6 +1896,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         let mut a0 = self.acc0.clone();
         let mut any0 = self.any0.clone();
         let mut nan0 = self.nan0.clone();
@@ -1886,25 +1911,24 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         };
         let skipna = self.mode.skipna();
 
-        let finish_vec = |raw: &[f64], any: &[u8], nan: &[u8]| -> Vec<f64> {
-            let mut out = vec![0.0_f64; self.ncol];
-            for j in 0..self.ncol {
-                let bad = nan[j] != 0 || (skipna && any[j] == 0);
-                out[j] = if bad { f64::NAN } else { raw[j] * inv_g };
-            }
-            out
-        };
-
         match self.mode {
-            StreamingColumnIntegralMode::Generic { .. } => Ok(
-                StreamingColumnIntegralOutput::Generic(finish_vec(&a0, &any0, &nan0)),
-            ),
+            StreamingColumnIntegralMode::Generic { .. } => {
+                Ok(StreamingColumnIntegralOutput::Generic(
+                    finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna),
+                ))
+            }
             StreamingColumnIntegralMode::Tcwv { .. } => Ok(StreamingColumnIntegralOutput::Tcwv(
-                finish_vec(&a0, &any0, &nan0),
+                finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna),
             )),
             StreamingColumnIntegralMode::Ivt { .. } => {
-                let u = finish_vec(&a0, &any0, &nan0);
-                let v = finish_vec(&self.acc1, &self.any1, &self.nan1);
+                let u = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
+                let v = finish_col_vec_in_place(
+                    self.acc1.clone(),
+                    &self.any1,
+                    &self.nan1,
+                    inv_g,
+                    skipna,
+                );
                 let mut mag = vec![0.0_f64; self.ncol];
                 for j in 0..self.ncol {
                     mag[j] = u[j].hypot(v[j]);
@@ -1916,14 +1940,26 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                 })
             }
             StreamingColumnIntegralMode::ColumnEnergy { has_q, has_ke, .. } => {
-                let dse = finish_vec(&a0, &any0, &nan0);
+                let dse = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
                 let mse = if has_q {
-                    Some(finish_vec(&self.acc1, &self.any1, &self.nan1))
+                    Some(finish_col_vec_in_place(
+                        self.acc1.clone(),
+                        &self.any1,
+                        &self.nan1,
+                        inv_g,
+                        skipna,
+                    ))
                 } else {
                     None
                 };
                 let ke = if has_ke {
-                    Some(finish_vec(&self.acc2, &self.any2, &self.nan2))
+                    Some(finish_col_vec_in_place(
+                        self.acc2.clone(),
+                        &self.any2,
+                        &self.nan2,
+                        inv_g,
+                        skipna,
+                    ))
                 } else {
                     None
                 };
@@ -1933,10 +1969,114 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
             }
         }
     }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize();
+        }
+        let mut a0 = std::mem::take(&mut self.acc0);
+        let mut any0 = std::mem::take(&mut self.any0);
+        let mut nan0 = std::mem::take(&mut self.nan0);
+        if matches!(self.coord, ColCoordKind::FullPressuresChunked { .. }) {
+            self.finalize_full_pressure_tail(&mut a0, &mut any0, &mut nan0)?;
+        }
+        let inv_g = if self.mode.divide_by_g() {
+            1.0 / self.constants.g
+        } else {
+            1.0
+        };
+        let skipna = self.mode.skipna();
+
+        let out = match self.mode {
+            StreamingColumnIntegralMode::Generic { .. } => {
+                Ok(StreamingColumnIntegralOutput::Generic(
+                    finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna),
+                ))
+            }
+            StreamingColumnIntegralMode::Tcwv { .. } => Ok(StreamingColumnIntegralOutput::Tcwv(
+                finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna),
+            )),
+            StreamingColumnIntegralMode::Ivt { .. } => {
+                let a1 = std::mem::take(&mut self.acc1);
+                let any1 = std::mem::take(&mut self.any1);
+                let nan1 = std::mem::take(&mut self.nan1);
+                let u = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
+                let v = finish_col_vec_in_place(a1, &any1, &nan1, inv_g, skipna);
+                let mut mag = vec![0.0_f64; self.ncol];
+                for j in 0..self.ncol {
+                    mag[j] = u[j].hypot(v[j]);
+                }
+                Ok(StreamingColumnIntegralOutput::Ivt {
+                    u,
+                    v,
+                    magnitude: mag,
+                })
+            }
+            StreamingColumnIntegralMode::ColumnEnergy { has_q, has_ke, .. } => {
+                let dse = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
+                let a1 = std::mem::take(&mut self.acc1);
+                let any1 = std::mem::take(&mut self.any1);
+                let nan1 = std::mem::take(&mut self.nan1);
+                let a2 = std::mem::take(&mut self.acc2);
+                let any2 = std::mem::take(&mut self.any2);
+                let nan2 = std::mem::take(&mut self.nan2);
+                let mse = if has_q {
+                    Some(finish_col_vec_in_place(a1, &any1, &nan1, inv_g, skipna))
+                } else {
+                    None
+                };
+                let ke = if has_ke {
+                    Some(finish_col_vec_in_place(a2, &any2, &nan2, inv_g, skipna))
+                } else {
+                    None
+                };
+                Ok(StreamingColumnIntegralOutput::ColumnEnergy(
+                    ColumnEnergyResult { dse, mse, ke },
+                ))
+            }
+        }?;
+        drop(std::mem::take(&mut self.acc1));
+        drop(std::mem::take(&mut self.acc2));
+        drop(std::mem::take(&mut self.any1));
+        drop(std::mem::take(&mut self.any2));
+        drop(std::mem::take(&mut self.nan1));
+        drop(std::mem::take(&mut self.nan2));
+        match &mut self.coord {
+            ColCoordKind::Hybrid { hydro } => hydro.release_working_buffers(),
+            ColCoordKind::HalfPressures1D { hydro, .. }
+            | ColCoordKind::HalfPressuresChunked { hydro }
+            | ColCoordKind::FullPressures1D { hydro, .. }
+            | ColCoordKind::FullPressuresChunked { hydro, .. } => {
+                if let Some(h) = hydro {
+                    h.release_working_buffers();
+                }
+            }
+        }
+        self.consumed = true;
+        Ok(out)
+    }
+}
+
+#[inline]
+fn finish_col_vec_in_place(
+    mut raw: Vec<f64>,
+    any: &[u8],
+    nan: &[u8],
+    inv_g: f64,
+    skipna: bool,
+) -> Vec<f64> {
+    for j in 0..raw.len() {
+        let bad = nan[j] != 0 || (skipna && any[j] == 0);
+        raw[j] = if bad { f64::NAN } else { raw[j] * inv_g };
+    }
+    raw
 }
 
 impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
     fn merge(&mut self, other: &Self) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
+        ensure_not_consumed(other.consumed)?;
         if self.ncol != other.ncol || self.nlev != other.nlev {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("({}, {})", self.ncol, self.nlev),

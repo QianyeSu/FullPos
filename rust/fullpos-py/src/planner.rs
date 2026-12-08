@@ -9,10 +9,11 @@ use fullpos_core::planner::{
     multistage_rechunking_plan as rs_multistage_rechunking_plan,
     parse_max_mem_env as rs_parse_max_mem_env,
     plan_streaming_rechunk_with_topology_env as rs_plan_streaming_rechunk_with_topology_env,
-    plan_worker_pool_with_topology_env as rs_plan_worker_pool_with_topology_env,
+    plan_worker_pool_with_streaming_env as rs_plan_worker_pool_with_streaming_env,
     probe_allocation_parallelism as rs_probe_allocation_parallelism,
     probe_system_memory as rs_probe_system_memory,
-    repack_contiguous_tiles as rs_repack_contiguous_tiles, RechunkStage, SystemMemoryInfo,
+    repack_contiguous_tiles as rs_repack_contiguous_tiles, RechunkStage, StreamingSizing,
+    SystemMemoryInfo,
 };
 
 fn py_workers_env() -> Option<String> {
@@ -450,6 +451,9 @@ fn adjust_vertical_chunk_levels(
     prefetch_buffers=1,
     prefer_physical_cores=false,
     clamp_low_ram=true,
+    state_bytes=None,
+    per_level_input_bytes=None,
+    tile_scratch_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_worker_pool<'py>(
@@ -470,13 +474,27 @@ fn plan_worker_pool<'py>(
     prefetch_buffers: usize,
     prefer_physical_cores: bool,
     clamp_low_ram: bool,
+    state_bytes: Option<u64>,
+    per_level_input_bytes: Option<u64>,
+    tile_scratch_bytes: Option<u64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (mem_override, alloc_cpus_override) = resolve_mem_override(mem_info_override)?;
     let fullpos_workers_env = py_workers_env();
     let eff_max_mem = explicit_max_mem_bytes.or_else(py_max_mem_env);
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
+    let streaming_sizing =
+        if state_bytes.is_some() || per_level_input_bytes.is_some() || tile_scratch_bytes.is_some()
+        {
+            Some(StreamingSizing {
+                state_bytes: state_bytes.unwrap_or(0),
+                per_level_input_bytes: per_level_input_bytes.unwrap_or(0),
+                tile_scratch_bytes: tile_scratch_bytes.unwrap_or(0),
+            })
+        } else {
+            None
+        };
     let run = || {
-        rs_plan_worker_pool_with_topology_env(
+        rs_plan_worker_pool_with_streaming_env(
             task_count,
             per_worker_base_bytes,
             extra_private_bytes,
@@ -496,6 +514,7 @@ fn plan_worker_pool<'py>(
             fullpos_workers_env.as_deref(),
             rayon_threads_env.as_deref(),
             alloc_cpus_override,
+            streaming_sizing,
         )
     };
     let plan = if mem_override.is_some() {

@@ -1518,9 +1518,13 @@ impl PyStreamingColumnCumsumAccumulator {
         }
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyAny>> {
         if self.is_f32 {
-            let out = self.inner.finalize::<f32>();
+            let out = self
+                .inner
+                .finalize_with_consume::<f32>(consume)
+                .map_err(error_to_py)?;
             vec_to_collapsed_pyarray(
                 py,
                 out,
@@ -1529,7 +1533,10 @@ impl PyStreamingColumnCumsumAccumulator {
                 self.inner.n_inner(),
             )
         } else {
-            let out = self.inner.finalize::<f64>();
+            let out = self
+                .inner
+                .finalize_f64_with_consume(consume)
+                .map_err(error_to_py)?;
             vec_to_collapsed_pyarray(
                 py,
                 out,
@@ -1752,10 +1759,11 @@ impl PyStreamingMassStreamfunctionAccumulator {
         }
     }
 
-    #[pyo3(signature = (*, barotropic_wind=None))]
+    #[pyo3(signature = (consume=false, *, barotropic_wind=None))]
     fn finalize<'py>(
-        &self,
+        &mut self,
         py: Python<'py>,
+        consume: bool,
         barotropic_wind: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let bw_opt = match barotropic_wind.filter(|v| !v.is_none()) {
@@ -1764,7 +1772,7 @@ impl PyStreamingMassStreamfunctionAccumulator {
         };
         let bw_s = bw_opt.as_ref().map(Buf1D::as_slice);
         let out_vec = py
-            .detach(|| self.inner.finalize_with_barotropic(bw_s))
+            .detach(|| self.inner.finalize_with_barotropic_consume(bw_s, consume))
             .map_err(error_to_py)?;
         let psi_arr = if self.is_3d {
             vec_to_vertical_pyarray(
@@ -2052,8 +2060,12 @@ impl PyStreamingVerticalVelocityAccumulator {
         }
     }
 
-    fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = self.inner.finalize().map_err(error_to_py)?;
+    #[pyo3(signature = (consume=false))]
+    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyAny>> {
+        let out = self
+            .inner
+            .finalize_with_consume(consume)
+            .map_err(error_to_py)?;
         vec_to_collapsed_pyarray(
             py,
             out,

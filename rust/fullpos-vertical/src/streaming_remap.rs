@@ -19,8 +19,9 @@ use crate::ocean::{
 };
 use crate::pp_chain::{ppsta_icao_point_with_tc, ppsta_point_with_tc};
 use crate::stream_state::{
-    eval_gphpre_layer_fast, ChunkSeamState, HydrostaticStreamState, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
+    HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 
 #[inline(always)]
@@ -123,6 +124,7 @@ pub struct StreamingConservativeRemapAccumulator {
     num: Vec<f64>,
     den: Vec<f64>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingConservativeRemapAccumulator {
@@ -299,6 +301,7 @@ impl StreamingConservativeRemapAccumulator {
             num: vec![0.0; out_elems],
             den: vec![0.0; out_elems],
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -329,6 +332,7 @@ impl StreamingConservativeRemapAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
         if n_outer * n_inner != self.ncol {
@@ -557,43 +561,79 @@ impl StreamingAccumulator for StreamingConservativeRemapAccumulator {
     }
 
     fn reset(&mut self) {
+        let out_elems = self.ncol * self.nout;
         self.seam.reset();
-        self.ring_p_lo.fill(0.0);
-        self.ring_p_hi.fill(0.0);
-        self.ring_q.fill(0.0);
-        self.ring_len.fill(0);
-        self.q_top.fill(f64::NAN);
-        self.q_bot.fill(f64::NAN);
-        self.p_top_col.fill(f64::INFINITY);
-        self.p_bot_col.fill(0.0);
-        self.has_nan.fill(0);
-        self.num.fill(0.0);
-        self.den.fill(0.0);
+        reset_vec_with(&mut self.ring_p_lo, self.ncol * 5, 0.0);
+        reset_vec_with(&mut self.ring_p_hi, self.ncol * 5, 0.0);
+        reset_vec_with(&mut self.ring_q, self.ncol * 5, 0.0);
+        reset_vec_with(&mut self.ring_len, self.ncol, 0);
+        reset_vec_with(&mut self.q_top, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.q_bot, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.p_top_col, self.ncol, f64::INFINITY);
+        reset_vec_with(&mut self.p_bot_col, self.ncol, 0.0);
+        reset_vec_with(&mut self.has_nan, self.ncol, 0);
+        reset_vec_with(&mut self.num, out_elems, 0.0);
+        reset_vec_with(&mut self.den, out_elems, 0.0);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         if !self.seam.is_complete() {
             return Err(FullposError::InvalidArgument(
                 "finalize called before all vertical levels were ingested".to_string(),
             ));
         }
+        let mut num = self.num.clone();
+        let mut den = self.den.clone();
+        self.finalize_remap_in_place(&mut num, &mut den);
+        Ok(num)
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize();
+        }
+        if !self.seam.is_complete() {
+            return Err(FullposError::InvalidArgument(
+                "finalize called before all vertical levels were ingested".to_string(),
+            ));
+        }
+        let mut num = std::mem::take(&mut self.num);
+        let mut den = std::mem::take(&mut self.den);
+        self.finalize_remap_in_place(&mut num, &mut den);
+        drop(den);
+        drop(std::mem::take(&mut self.ring_p_lo));
+        drop(std::mem::take(&mut self.ring_p_hi));
+        drop(std::mem::take(&mut self.ring_q));
+        drop(std::mem::take(&mut self.ring_len));
+        drop(std::mem::take(&mut self.q_top));
+        drop(std::mem::take(&mut self.q_bot));
+        drop(std::mem::take(&mut self.p_top_col));
+        drop(std::mem::take(&mut self.p_bot_col));
+        drop(std::mem::take(&mut self.has_nan));
+        self.consumed = true;
+        Ok(num)
+    }
+}
+
+impl StreamingConservativeRemapAccumulator {
+    fn finalize_remap_in_place(&self, num: &mut [f64], den: &mut [f64]) {
         let nout = self.nout;
         let nlev = self.nlev;
         let is_ppm = self.config.method == ConservativeRemapMethod::Ppm;
         let pos_def = self.config.positive_definite;
 
-        let mut num = self.num.clone();
-        let mut den = self.den.clone();
-        let mut out = vec![f64::NAN; self.ncol * nout];
-
         for j in 0..self.ncol {
+            let out_base = j * nout;
             if self.has_nan[j] != 0 {
+                num[out_base..out_base + nout].fill(f64::NAN);
                 continue;
             }
             let tgt_off = if self.tgt_is_1d { 0 } else { j * nout };
             let t_lo = &self.tgt_p_lo[tgt_off..tgt_off + nout];
             let t_hi = &self.tgt_p_hi[tgt_off..tgt_off + nout];
-            let out_base = j * nout;
 
             if is_ppm {
                 let rbase = j * 5;
@@ -711,15 +751,16 @@ impl StreamingAccumulator for StreamingConservativeRemapAccumulator {
                         (num[out_base + m] + top_part + bot_part) / tdp
                     }
                 };
-                let dst_m = if !self.tgt_reversed { m } else { nout - 1 - m };
-                out[out_base + dst_m] = if pos_def && val.is_finite() {
+                num[out_base + m] = if pos_def && val.is_finite() {
                     fmax_fast(val, 0.0)
                 } else {
                     val
                 };
             }
+            if self.tgt_reversed {
+                num[out_base..out_base + nout].reverse();
+            }
         }
-        Ok(out)
     }
 }
 
@@ -896,6 +937,7 @@ pub struct StreamingVerticalInterpAccumulator {
     out1: Vec<f64>,
     assigned: Vec<u8>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingVerticalInterpAccumulator {
@@ -997,6 +1039,7 @@ impl StreamingVerticalInterpAccumulator {
             },
             assigned: vec![0; out_len],
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -1023,6 +1066,7 @@ impl StreamingVerticalInterpAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
         if n_outer * n_inner != self.ncol {
@@ -1466,16 +1510,24 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
     }
 
     fn reset(&mut self) {
+        let out_len = self.ncol * self.nout;
+        let need_out1 = matches!(self.mode, VerticalStreamInterpMode::Ppuv);
         self.seam.reset();
         if let Some(ref mut h) = self.hydro {
             h.reset();
         }
-        self.out0.fill(f64::NAN);
-        self.out1.fill(f64::NAN);
-        self.assigned.fill(0);
+        reset_vec_with(&mut self.out0, out_len, f64::NAN);
+        reset_vec_with(
+            &mut self.out1,
+            if need_out1 { out_len } else { 0 },
+            f64::NAN,
+        );
+        reset_vec_with(&mut self.assigned, out_len, 0);
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         if !self.seam.is_complete() {
             return Err(FullposError::InvalidArgument(
                 "finalize called before all vertical levels were ingested".to_string(),
@@ -1487,6 +1539,30 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
             Some(self.out1.clone())
         };
         Ok((self.out0.clone(), opt1))
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize();
+        }
+        if !self.seam.is_complete() {
+            return Err(FullposError::InvalidArgument(
+                "finalize called before all vertical levels were ingested".to_string(),
+            ));
+        }
+        let out0 = std::mem::take(&mut self.out0);
+        let opt1 = if self.out1.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.out1))
+        };
+        drop(std::mem::take(&mut self.assigned));
+        if let Some(ref mut h) = self.hydro {
+            h.release_working_buffers();
+        }
+        self.consumed = true;
+        Ok((out0, opt1))
     }
 }
 
@@ -1538,6 +1614,7 @@ pub struct StreamingOceanVerticalAccumulator {
     pchip_len: Vec<u8>,
     pchip_d_prev: Vec<f64>,
     input_itemsize: usize,
+    consumed: bool,
 }
 
 impl StreamingOceanVerticalAccumulator {
@@ -1687,6 +1764,7 @@ impl StreamingOceanVerticalAccumulator {
                 Vec::new()
             },
             input_itemsize,
+            consumed: false,
         })
     }
 
@@ -1720,6 +1798,7 @@ impl StreamingOceanVerticalAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
         if n_outer * n_inner != self.ncol {
@@ -2116,31 +2195,114 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
     }
 
     fn reset(&mut self) {
+        let out_elems = self.ncol * self.nout;
+        let is_cons = matches!(self.mode, OceanStreamMode::ConservativeDepth);
+        let is_pchip = matches!(
+            self.mode,
+            OceanStreamMode::Depth {
+                method: OceanDepthMethod::Pchip,
+                ..
+            }
+        );
         self.seam.reset();
         self.seam.fill_nan();
-        self.num.fill(0.0);
-        self.den.fill(0.0);
-        self.out.fill(f64::NAN);
-        self.assigned.fill(0);
-        self.sigma_env.fill(f64::NEG_INFINITY);
-        self.first_val.fill(f64::NAN);
-        self.last_val.fill(f64::NAN);
-        self.has_wet.fill(0);
-        self.pchip_z.fill(0.0);
-        self.pchip_v.fill(0.0);
-        self.pchip_len.fill(0);
-        self.pchip_d_prev.fill(0.0);
+        reset_vec_with(&mut self.num, if is_cons { out_elems } else { 0 }, 0.0);
+        reset_vec_with(&mut self.den, if is_cons { out_elems } else { 0 }, 0.0);
+        reset_vec_with(&mut self.out, out_elems, f64::NAN);
+        reset_vec_with(&mut self.assigned, out_elems, 0);
+        reset_vec_with(&mut self.sigma_env, self.ncol, f64::NEG_INFINITY);
+        reset_vec_with(&mut self.first_val, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.last_val, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.has_wet, self.ncol, 0);
+        reset_vec_with(
+            &mut self.pchip_z,
+            if is_pchip { self.ncol * 4 } else { 0 },
+            0.0,
+        );
+        reset_vec_with(
+            &mut self.pchip_v,
+            if is_pchip { self.ncol * 4 } else { 0 },
+            0.0,
+        );
+        reset_vec_with(&mut self.pchip_len, if is_pchip { self.ncol } else { 0 }, 0);
+        reset_vec_with(
+            &mut self.pchip_d_prev,
+            if is_pchip { self.ncol } else { 0 },
+            0.0,
+        );
+        self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         if !self.seam.is_complete() {
             return Err(FullposError::InvalidArgument(
                 "finalize called before all ocean depth levels were ingested".to_string(),
             ));
         }
+        let mut out = if matches!(self.mode, OceanStreamMode::ConservativeDepth) {
+            self.num.clone()
+        } else {
+            self.out.clone()
+        };
+        let mut assigned = if matches!(self.mode, OceanStreamMode::ConservativeDepth) {
+            Vec::new()
+        } else {
+            self.assigned.clone()
+        };
+        self.finalize_ocean_in_place(&mut out, &mut assigned, &self.den)?;
+        Ok(out)
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
+        if !consume {
+            return self.finalize();
+        }
+        if !self.seam.is_complete() {
+            return Err(FullposError::InvalidArgument(
+                "finalize called before all ocean depth levels were ingested".to_string(),
+            ));
+        }
+        let is_cons = matches!(self.mode, OceanStreamMode::ConservativeDepth);
+        let mut out = if is_cons {
+            std::mem::take(&mut self.num)
+        } else {
+            std::mem::take(&mut self.out)
+        };
+        let mut assigned = if is_cons {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.assigned)
+        };
+        let den = std::mem::take(&mut self.den);
+        self.finalize_ocean_in_place(&mut out, &mut assigned, &den)?;
+        drop(den);
+        drop(assigned);
+        drop(std::mem::take(&mut self.num));
+        drop(std::mem::take(&mut self.out));
+        drop(std::mem::take(&mut self.assigned));
+        drop(std::mem::take(&mut self.sigma_env));
+        drop(std::mem::take(&mut self.first_val));
+        drop(std::mem::take(&mut self.last_val));
+        drop(std::mem::take(&mut self.has_wet));
+        drop(std::mem::take(&mut self.pchip_z));
+        drop(std::mem::take(&mut self.pchip_v));
+        drop(std::mem::take(&mut self.pchip_len));
+        drop(std::mem::take(&mut self.pchip_d_prev));
+        self.consumed = true;
+        Ok(out)
+    }
+}
+
+impl StreamingOceanVerticalAccumulator {
+    fn finalize_ocean_in_place(
+        &self,
+        out: &mut [f64],
+        assigned: &mut [u8],
+        den: &[f64],
+    ) -> Result<()> {
         let nout = self.nout;
-        let mut out = self.out.clone();
-        let mut assigned = self.assigned.clone();
         if let OceanStreamMode::Depth {
             method: OceanDepthMethod::Pchip,
             ..
@@ -2199,12 +2361,8 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
                 for j in 0..self.ncol {
                     let base = j * nout;
                     for m in 0..nout {
-                        let d = self.den[base + m];
-                        out[base + m] = if d > 0.0 {
-                            self.num[base + m] / d
-                        } else {
-                            f64::NAN
-                        };
+                        let d = den[base + m];
+                        out[base + m] = if d > 0.0 { out[base + m] / d } else { f64::NAN };
                     }
                 }
             }
@@ -2232,7 +2390,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 

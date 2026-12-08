@@ -19,7 +19,10 @@ use crate::column_integral::{BoundSpec, VerticalCoord, ZeroAllocFloat};
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::fast_ln_f64;
 use crate::pp_chain::should_parallelize;
-use crate::stream_state::{StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS};
+use crate::stream_state::{
+    ensure_not_consumed, reset_vec_with, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
+};
 
 /// Physical output quantity for continuity [`vertical_velocity`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -625,6 +628,7 @@ pub struct StreamingVerticalVelocityState {
     has_zero_top: bool,
     vc: Vec<f64>,
     prev_s: Vec<f64>,
+    consumed: bool,
 }
 
 impl StreamingVerticalVelocityState {
@@ -693,6 +697,7 @@ impl StreamingVerticalVelocityState {
             has_zero_top,
             vc,
             prev_s: vec![0.0_f64; ncol],
+            consumed: false,
         })
     }
 
@@ -766,6 +771,7 @@ impl StreamingVerticalVelocityState {
             has_zero_top: false,
             vc: Vec::new(),
             prev_s: vec![0.0_f64; ncol],
+            consumed: false,
         })
     }
 
@@ -816,7 +822,8 @@ impl StreamingVerticalVelocityState {
 
     pub fn reset(&mut self) {
         self.cumsum.reset();
-        self.prev_s.fill(0.0);
+        reset_vec_with(&mut self.prev_s, self.cumsum.ncol(), 0.0);
+        self.consumed = false;
     }
 
     /// Process a contiguous top-down vertical chunk `[k_start, k_stop)` and return the emitted
@@ -832,6 +839,7 @@ impl StreamingVerticalVelocityState {
         k_start: Option<usize>,
         k_stop: Option<usize>,
     ) -> Result<Vec<T>> {
+        ensure_not_consumed(self.consumed)?;
         let ncol = self.cumsum.ncol();
         let n_outer = self.cumsum.n_outer();
         let n_inner = self.cumsum.n_inner();
@@ -1224,6 +1232,23 @@ impl StreamingVerticalVelocityState {
         let tot = self.cumsum.finalize::<f64>();
         tot.into_iter().map(|s| -s).collect()
     }
+
+    /// Return finalized 2D surface pressure tendency, optionally consuming internal buffers.
+    pub fn finalize_surface_pressure_tendency_with_consume(
+        &mut self,
+        consume: bool,
+    ) -> Result<Vec<f64>> {
+        ensure_not_consumed(self.consumed)?;
+        let mut tot = self.cumsum.finalize_f64_with_consume(consume)?;
+        for v in &mut tot {
+            *v = -*v;
+        }
+        if consume {
+            drop(std::mem::take(&mut self.prev_s));
+            self.consumed = true;
+        }
+        Ok(tot)
+    }
 }
 
 impl StreamingAccumulator for StreamingVerticalVelocityState {
@@ -1238,6 +1263,11 @@ impl StreamingAccumulator for StreamingVerticalVelocityState {
     }
 
     fn finalize(&self) -> Result<Self::Output> {
+        ensure_not_consumed(self.consumed)?;
         Ok(self.finalize_surface_pressure_tendency())
+    }
+
+    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
+        self.finalize_surface_pressure_tendency_with_consume(consume)
     }
 }
