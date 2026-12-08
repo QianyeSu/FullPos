@@ -83,8 +83,14 @@ jobs:
               "docs/**",
               "README.md",
               "*.md",
+              "llms.txt",
+              "llms-full.txt",
               "LICENSE*",
               "NOTICE",
+              "CITATION.cff",
+              ".readthedocs.yaml",
+              ".github/ISSUE_TEMPLATE/*",
+              ".github/ISSUE_TEMPLATE/**",
               ".github/PULL_REQUEST_TEMPLATE.md",
           ]
           if not files:
