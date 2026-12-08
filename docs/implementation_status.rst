@@ -2,7 +2,8 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (``v0.3.0``).
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.3.0`` and
+subsequent ``v0.4`` vertical/planner upgrades ``#65–#69``).
 
 Current Architecture
 --------------------
@@ -305,3 +306,48 @@ Phase 7 Completed (``MIR 1.30.2`` Unstructured / Curvilinear Regridding & PEP 56
   ``-61.79 MiB`` vs ``xarray``) and keep ``xarray``/``pandas`` unloaded across
   pure-NumPy paths (``76.28 ms``, ``32.02 MiB`` — ``10.7×`` faster &
   ``-46.68 MiB``).
+
+v0.4 Vertical, Circulation & Planner Upgrades (``#65–#69``)
+------------------------------------------------------------
+
+* **Multi-process concurrency protection & ``WorkerPoolPlan`` (``#65``)**:
+  added :func:`~fullpos.plan_worker_pool`, :class:`~fullpos.WorkerPoolPlan`,
+  :func:`~fullpos.configure_worker_env`, ``FULLPOS_NUM_WORKERS`` support,
+  low-RAM (``<= 32 GiB``) single-worker clamping to avoid RSS duplication and
+  swap, ``env_guard()`` / ``executor_kwargs()`` (``spawn`` + thread caps), and
+  ``.fp.plan_worker_pool()`` alongside ``plan_stream_regrid`` / ``stream_regrid``
+  co-sizing.
+* **Stateful cross-chunk vertical streaming accumulators (``#66``)**:
+  added column/budget accumulators (:class:`~fullpos.StreamingColumnIntegralAccumulator`,
+  :class:`~fullpos.StreamingBudgetAccumulator`, :func:`~fullpos.finalize_budget`),
+  vertical remapping/interpolation/ocean accumulators (:class:`~fullpos.StreamingConservativeRemapAccumulator`,
+  :class:`~fullpos.StreamingVerticalInterpAccumulator`,
+  :class:`~fullpos.StreamingOceanVerticalAccumulator`), and bottom-up early-exit
+  weather/PBL accumulators (:class:`~fullpos.StreamingFreezingLevelAccumulator`,
+  :class:`~fullpos.StreamingCloudBaseAccumulator`,
+  :class:`~fullpos.StreamingSrhAccumulator`,
+  :class:`~fullpos.StreamingWindGustAccumulator`,
+  :class:`~fullpos.StreamingPrecipitationTypeAccumulator`,
+  :class:`~fullpos.StreamingCapeCinAccumulator`,
+  :class:`~fullpos.StreamingTropopauseAccumulator`), low-level
+  :class:`~fullpos.HydrostaticStreamState` / :class:`~fullpos.ChunkSeamState` /
+  :class:`~fullpos.StreamingMemoryEstimate`, and
+  :func:`~fullpos.plan_vertical_chunk_levels`.
+* **Open ``ThermodynamicConstants`` (``#67``)**:
+  added validated, immutable :class:`~fullpos.ThermodynamicConstants`
+  defaulting bit-for-bit to OpenIFS CY49R1 ``YOMCST`` with field-level
+  overrides, ``from_mapping``, ``.replace()``, and CF ``history`` provenance
+  across vertical kernels and streaming accumulators.
+* **Explicit Gaussian ``ntrunc`` up to transform limit (``#68``)**:
+  extended spectral transforms and spectral diagnostics to accept explicit
+  ``ntrunc`` up to ``min(nlat - 1, max_nlon // 2 - 1)`` (e.g., ``T639`` on
+  ``F480``) while preserving ``ntrunc=None`` backward-compatible defaults.
+* **Prefix-free vertical calculus & circulation (``#69``)**:
+  added :func:`~fullpos.column_cumsum`, native 7-grid
+  :func:`~fullpos.mass_streamfunction`, continuity
+  :func:`~fullpos.vertical_velocity` (distinguished from legacy ``PPVVEL``
+  :func:`~fullpos.diagnose_vertical_velocity`), and zero-3D streaming
+  accumulators (:class:`~fullpos.StreamingColumnCumsumAccumulator`,
+  :class:`~fullpos.StreamingMassStreamfunctionAccumulator`,
+  :class:`~fullpos.StreamingVerticalVelocityAccumulator`), plus ``.fp``
+  accessor bindings.

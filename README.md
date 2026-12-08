@@ -64,14 +64,14 @@ flowchart LR
 
 ```text
 rust/
-  fullpos-core/        OpenIFS CY49R1 YOMCST/YOMSTA constants, FullposFloat (f32/f64), grids, adaptive Zarr RAM planner
+  fullpos-core/        OpenIFS CY49R1 YOMCST/YOMSTA constants, FullposFloat (f32/f64), grids, adaptive RAM & worker-pool planner
   fullpos-horizontal/  SUHOW/FPINT/WENO/LSM, 1st/2nd/FCT conservative, GridBoxStats, KNN/Voronoi/FE, Nabla, Arakawa-C, 3D vector, Cubed-Sphere, area/frame, .fpw mmap, ESMF/SCRIP
-  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched
-  fullpos-vertical/    GPHPRE/GPGEO/GPRCP, APACHE/LESCALE (incl. 927 PORO1!=PORO2), PPM conservative, SL3D trajectories, ocean z/sigma/isopycnal, CAPE/SRH/weather/column integrals
-  fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (222 domain-grouped exports)
+  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched, explicit ntrunc
+  fullpos-vertical/    GPHPRE/GPGEO/GPRCP, APACHE/LESCALE (incl. 927 PORO1!=PORO2), PPM conservative, SL3D trajectories, ocean z/sigma/isopycnal, CAPE/SRH/weather, column calculus/MSF/vvel, cross-chunk streaming accumulators, open ThermodynamicConstants
+  fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (GIL-free native exports)
 src/fullpos/
-  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor & Zarr streaming)
-  _fullpos_rs.pyi      PEP 561 static type stubs (py.typed + 222/222 PyO3 parity)
+  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor, Zarr streaming & worker-pool planner)
+  _fullpos_rs.pyi      PEP 561 static type stubs (py.typed)
   _ectrans.py          Thin shim forwarding spectral & horizontal kernels to fullpos._fullpos_rs
   _vertical_native.py  Thin shim forwarding vertical kernels to fullpos._fullpos_rs
 tools/archive/         Archived Meson/C/Fortran glue (differential oracle only; excluded from wheels)
@@ -131,7 +131,7 @@ pip install "fullpos[io]"     # netCDF4 + h5netcdf
 pip install "gribx>=0.5.0"    # pure-Rust GRIB1/GRIB2 reader & writer (optional companion)
 ```
 
-Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores).
+Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores). For multi-process pools and low-RAM (`<= 32 GiB`) personal machines, use `plan_worker_pool(...)` / `plan_vertical_chunk_levels(...)` to prevent RSS duplication, swap, and thread oversubscription.
 
 ### 1. Spectral Regridding &amp; Wind Synthesis
 
@@ -205,7 +205,73 @@ trop = diagnose_tropopause(t_ml, pressure=p_ml)
 cape = diagnose_cape_cin(t_ml, q_ml, pressure=p_ml, parcel="most_unstable")
 ```
 
-### 4. Spectral Filtering &amp; Helmholtz Decomposition
+### 4. Vertical Calculus, Multi-Grid Mass Streamfunction &amp; Continuity Vertical Velocity
+
+```python
+from fullpos import (
+    ThermodynamicConstants,
+    column_cumsum,
+    mass_streamfunction,
+    vertical_velocity,
+)
+
+# Prefix-free cumulative pressure-weighted integral (top-down or bottom-up)
+cumsum_q = column_cumsum(
+    ds["q"],
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=surface_ds["sp"],
+    direction="top_down",
+    level_location="full",
+)
+
+# Native 7-grid overturning mass streamfunction (Hadley / Walker) without 3D horizontal regridding
+psi_hadley = mass_streamfunction(
+    ds["v"],
+    grid="O320",
+    axis="meridional",
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=surface_ds["sp"],
+    target_pressures=[100000.0, 85000.0, 50000.0, 20000.0],
+)
+
+# Continuity-equation vertical velocity (omega / w / sigma_dot) from (u, v) or divergence
+omega = vertical_velocity(
+    u=ds["u"],
+    v=ds["v"],
+    grid="F480",
+    ntrunc=639,  # explicit Gaussian ntrunc up to transform limit (None defaults to grid.n - 1)
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=surface_ds["sp"],
+    output="omega",
+    constants=ThermodynamicConstants(g=9.81),  # optional YOMCST field override
+)
+```
+
+### 5. Out-of-Core Streaming, Bounded-Memory Accumulators &amp; Worker-Pool Planning
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+from fullpos import (
+    StreamingBudgetAccumulator,
+    plan_stream_regrid,
+    plan_vertical_chunk_levels,
+    plan_worker_pool,
+)
+
+# Cross-chunk vertical streaming (zero 3D temp buffers) + co-sized zero-swap worker pool
+acc = StreamingBudgetAccumulator.hybrid(ak, bk, surface_ds["sp"])
+pool_plan = plan_vertical_chunk_levels(acc, task_count=16, max_mem="auto")
+
+with pool_plan.env_guard():
+    with ProcessPoolExecutor(**pool_plan.executor_kwargs()) as pool:
+        ...
+
+# Inspect and execute adaptive Zarr v3 / Icechunk streaming regridding
+plan = plan_stream_regrid("era5_o320.zarr", target_grid="LL0.25", max_mem="auto", output_store="out.zarr")
+ds_out = plan.execute()
+```
+
+### 6. Spectral Filtering &amp; Helmholtz Decomposition
 
 ```python
 from fullpos import helmholtz_decomposition, spectral_filter, spectral_filter_fused
@@ -220,10 +286,10 @@ smooth = spectral_filter(
 # Zero-intermediate fused NumPy kernel: FTDIR -> LEDIR -> weight -> LEINV -> FTINV
 smooth_np = spectral_filter_fused(t_np, grid="O320", ntrunc=159, chunk_size=64)
 
-helm = helmholtz_decomposition(u_gg, v_gg, grid="F480", ntrunc=319)
+helm = helmholtz_decomposition(u_gg, v_gg, grid="F480", ntrunc=639)
 ```
 
-### 5. Diagnostics &amp; GRIB Export (`gribx>=0.5.0`)
+### 7. Diagnostics &amp; GRIB Export (`gribx>=0.5.0`)
 
 ```python
 import gribx
@@ -270,7 +336,7 @@ PYTHONDONTWRITEBYTECODE=1 python -B -m pytest --noconftest -p no:cacheprovider -
 
 ### Documentation &amp; Validation Reports
 
-- **Changelog &amp; Architecture Atlas**: [`CHANGELOG.md`](CHANGELOG.md) · [`docs/atlas.html`](docs/atlas.html)
+- **AI Agent &amp; Architecture Guides**: [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/atlas.html`](docs/atlas.html)
 - **Validation &amp; Parity Audit**: [`VALIDATION.md`](VALIDATION.md)
 - **Domain Guides**: [`docs/horizontal.rst`](docs/horizontal.rst) · [`docs/spectral.rst`](docs/spectral.rst) · [`docs/filtering.rst`](docs/filtering.rst) · [`docs/vertical.rst`](docs/vertical.rst) · [`docs/xarray.rst`](docs/xarray.rst) · [`docs/grib.rst`](docs/grib.rst) · [`docs/implementation_status.rst`](docs/implementation_status.rst)
 
