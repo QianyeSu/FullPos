@@ -42,6 +42,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict};
 
 #[inline(never)]
+#[allow(clippy::disallowed_methods)]
 fn detach_scoped_dyn(py: Python<'_>, f: &mut (dyn FnMut() + Send)) {
     let scoped = fullpos_core::current_scoped_threads();
     py.detach(|| fullpos_core::run_with_resolved_dyn(scoped, f));
