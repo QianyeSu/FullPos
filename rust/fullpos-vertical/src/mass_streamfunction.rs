@@ -1232,17 +1232,17 @@ impl StreamingMassStreamfunctionState {
             let (s_acc_buf, s_prev_buf) = seam.field_seams.split_at_mut(ncol);
             let s_prev_buf = &mut s_prev_buf[..ncol];
 
-            let tile_count = ncol.div_ceil(STREAM_TILE_COLS);
-            let process_tile = |(t_idx, (p_prev_t, (s_acc_t, (s_prev_t, poison_t)))): (
-                usize,
-                (&mut [f64], (&mut [f64], (&mut [f64], &mut [u8]))),
-            )|
-             -> (Vec<f64>, Vec<u64>) {
+            let process_tile = |t_idx: usize,
+                                p_prev_t: &mut [f64],
+                                s_acc_t: &mut [f64],
+                                s_prev_t: &mut [f64],
+                                poison_t: &mut [u8],
+                                local_psi: &mut [f64],
+                                local_cnt: &mut [u64],
+                                pt_cursor: &mut [usize]| {
                 let col_start = t_idx * STREAM_TILE_COLS;
                 let tile_cols = p_prev_t.len();
-                let mut local_psi = vec![0.0_f64; plane_out_len];
-                let mut local_cnt = vec![0_u64; plane_out_len];
-                let mut pt_cursor = vec![0_usize; tile_cols];
+                pt_cursor[..tile_cols].fill(0);
 
                 if top_down {
                     // For top_down, target pressures advance monotonically forward!
@@ -1290,8 +1290,8 @@ impl StreamingMassStreamfunctionState {
                                         targets,
                                         col_j,
                                         hmap,
-                                        &mut local_psi,
-                                        &mut local_cnt,
+                                        local_psi,
+                                        local_cnt,
                                     );
                                 } else {
                                     pt_cursor[lj] = project_bracket_into_bin::<false>(
@@ -1303,8 +1303,8 @@ impl StreamingMassStreamfunctionState {
                                         targets,
                                         col_j,
                                         hmap,
-                                        &mut local_psi,
-                                        &mut local_cnt,
+                                        local_psi,
+                                        local_cnt,
                                     );
                                 }
                                 p_prev_t[lj] = p_f;
@@ -1320,8 +1320,8 @@ impl StreamingMassStreamfunctionState {
                                         targets,
                                         col_j,
                                         hmap,
-                                        &mut local_psi,
-                                        &mut local_cnt,
+                                        local_psi,
+                                        local_cnt,
                                     );
                                     handle_below_surface_trailing(
                                         below_surface,
@@ -1331,8 +1331,8 @@ impl StreamingMassStreamfunctionState {
                                         targets,
                                         col_j,
                                         hmap,
-                                        &mut local_psi,
-                                        &mut local_cnt,
+                                        local_psi,
+                                        local_cnt,
                                     );
                                 }
                             }
@@ -1376,8 +1376,8 @@ impl StreamingMassStreamfunctionState {
                                         targets,
                                         col_j,
                                         hmap,
-                                        &mut local_psi,
-                                        &mut local_cnt,
+                                        local_psi,
+                                        local_cnt,
                                     );
                                 } else {
                                     pt_cursor[lj] = project_bracket_into_bin::<false>(
@@ -1389,8 +1389,8 @@ impl StreamingMassStreamfunctionState {
                                         targets,
                                         col_j,
                                         hmap,
-                                        &mut local_psi,
-                                        &mut local_cnt,
+                                        local_psi,
+                                        local_cnt,
                                     );
                                 }
                                 p_prev_t[lj] = p_f;
@@ -1406,8 +1406,8 @@ impl StreamingMassStreamfunctionState {
                                         targets,
                                         col_j,
                                         hmap,
-                                        &mut local_psi,
-                                        &mut local_cnt,
+                                        local_psi,
+                                        local_cnt,
                                     );
                                     handle_below_surface_trailing(
                                         below_surface,
@@ -1417,8 +1417,8 @@ impl StreamingMassStreamfunctionState {
                                         targets,
                                         col_j,
                                         hmap,
-                                        &mut local_psi,
-                                        &mut local_cnt,
+                                        local_psi,
+                                        local_cnt,
                                     );
                                 }
                             }
@@ -1474,8 +1474,8 @@ impl StreamingMassStreamfunctionState {
                                 targets,
                                 col_j,
                                 hmap,
-                                &mut local_psi,
-                                &mut local_cnt,
+                                local_psi,
+                                local_cnt,
                             );
                             if is_bottom_level {
                                 handle_below_surface_trailing(
@@ -1486,8 +1486,8 @@ impl StreamingMassStreamfunctionState {
                                     targets,
                                     col_j,
                                     hmap,
-                                    &mut local_psi,
-                                    &mut local_cnt,
+                                    local_psi,
+                                    local_cnt,
                                 );
                             }
                             p_prev_t[lj] = p_f;
@@ -1503,40 +1503,67 @@ impl StreamingMassStreamfunctionState {
                                     targets,
                                     col_j,
                                     hmap,
-                                    &mut local_psi,
-                                    &mut local_cnt,
+                                    local_psi,
+                                    local_cnt,
                                 );
                             }
                         }
                     }
                 }
                 let _ = is_first_chunk;
-                (local_psi, local_cnt)
             };
 
-            let reduced = if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
-                p_prev_buf
+            let tile_count = ncol.div_ceil(STREAM_TILE_COLS);
+            if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
+                let min_tiles = (tile_count / (rayon::current_num_threads().max(1) * 2)).max(1);
+                if let Some((acc_psi, acc_cnt, _)) = p_prev_buf
                     .par_chunks_mut(STREAM_TILE_COLS)
                     .zip(s_acc_buf.par_chunks_mut(STREAM_TILE_COLS))
                     .zip(s_prev_buf.par_chunks_mut(STREAM_TILE_COLS))
                     .zip(poison_plane.par_chunks_mut(STREAM_TILE_COLS))
                     .enumerate()
-                    .map(|(t, (((a, b), c), d))| process_tile((t, (a, (b, (c, d))))))
-                    .reduce(
-                        || (vec![0.0_f64; plane_out_len], vec![0_u64; plane_out_len]),
-                        |(mut p0, mut c0), (p1, c1)| {
-                            for (a, b) in p0.iter_mut().zip(p1.iter()) {
-                                *a += *b;
-                            }
-                            for (a, b) in c0.iter_mut().zip(c1.iter()) {
-                                *a += *b;
-                            }
-                            (p0, c0)
+                    .with_min_len(min_tiles)
+                    .fold(
+                        || {
+                            (
+                                vec![0.0_f64; plane_out_len],
+                                vec![0_u64; plane_out_len],
+                                [0_usize; STREAM_TILE_COLS],
+                            )
+                        },
+                        |(mut acc_psi, mut acc_cnt, mut pt_cursor), (t, (((a, b), c), d))| {
+                            process_tile(
+                                t,
+                                a,
+                                b,
+                                c,
+                                d,
+                                &mut acc_psi,
+                                &mut acc_cnt,
+                                &mut pt_cursor,
+                            );
+                            (acc_psi, acc_cnt, pt_cursor)
                         },
                     )
+                    .reduce_with(|(mut p0, mut c0, cur), (p1, c1, _)| {
+                        for (a, b) in p0.iter_mut().zip(p1.iter()) {
+                            *a += *b;
+                        }
+                        for (a, b) in c0.iter_mut().zip(c1.iter()) {
+                            *a += *b;
+                        }
+                        (p0, c0, cur)
+                    })
+                {
+                    for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
+                        *dst += *src;
+                    }
+                    for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
+                        *dst += *src;
+                    }
+                }
             } else {
-                let mut acc_psi = vec![0.0_f64; plane_out_len];
-                let mut acc_cnt = vec![0_u64; plane_out_len];
+                let mut pt_cursor = [0_usize; STREAM_TILE_COLS];
                 for (t, (((a, b), c), d)) in p_prev_buf
                     .chunks_mut(STREAM_TILE_COLS)
                     .zip(s_acc_buf.chunks_mut(STREAM_TILE_COLS))
@@ -1544,22 +1571,8 @@ impl StreamingMassStreamfunctionState {
                     .zip(poison_plane.chunks_mut(STREAM_TILE_COLS))
                     .enumerate()
                 {
-                    let (p1, c1) = process_tile((t, (a, (b, (c, d)))));
-                    for (dst, src) in acc_psi.iter_mut().zip(p1.iter()) {
-                        *dst += *src;
-                    }
-                    for (dst, src) in acc_cnt.iter_mut().zip(c1.iter()) {
-                        *dst += *src;
-                    }
+                    process_tile(t, a, b, c, d, psi_plane, cnt_plane, &mut pt_cursor);
                 }
-                (acc_psi, acc_cnt)
-            };
-
-            for (dst, src) in psi_plane.iter_mut().zip(reduced.0.iter()) {
-                *dst += *src;
-            }
-            for (dst, src) in cnt_plane.iter_mut().zip(reduced.1.iter()) {
-                *dst += *src;
             }
         }
         Ok(())
@@ -1604,15 +1617,15 @@ impl StreamingMassStreamfunctionState {
             let s_prev_buf = &mut s_prev_buf[..ncol];
 
             let tile_count = ncol.div_ceil(STREAM_TILE_COLS);
-            let process_tile = |(t_idx, (p_prev_t, (s_acc_t, (s_prev_t, poison_t)))): (
-                usize,
-                (&mut [f64], (&mut [f64], (&mut [f64], &mut [u8]))),
-            )|
-             -> (Vec<f64>, Vec<u64>) {
+            let process_tile = |t_idx: usize,
+                                p_prev_t: &mut [f64],
+                                s_acc_t: &mut [f64],
+                                s_prev_t: &mut [f64],
+                                poison_t: &mut [u8],
+                                local_psi: &mut [f64],
+                                local_cnt: &mut [u64]| {
                 let col_start = t_idx * STREAM_TILE_COLS;
                 let tile_cols = p_prev_t.len();
-                let mut local_psi = vec![0.0_f64; plane_out_len];
-                let mut local_cnt = vec![0_u64; plane_out_len];
 
                 if top_down {
                     for lk in 0..chunk_levels {
@@ -1668,8 +1681,8 @@ impl StreamingMassStreamfunctionState {
                                     targets,
                                     col_j,
                                     hmap,
-                                    &mut local_psi,
-                                    &mut local_cnt,
+                                    local_psi,
+                                    local_cnt,
                                 );
                             } else {
                                 project_bracket_into_bin::<false>(
@@ -1681,8 +1694,8 @@ impl StreamingMassStreamfunctionState {
                                     targets,
                                     col_j,
                                     hmap,
-                                    &mut local_psi,
-                                    &mut local_cnt,
+                                    local_psi,
+                                    local_cnt,
                                 );
                             }
                             p_prev_t[lj] = p_f;
@@ -1698,8 +1711,8 @@ impl StreamingMassStreamfunctionState {
                                     targets,
                                     col_j,
                                     hmap,
-                                    &mut local_psi,
-                                    &mut local_cnt,
+                                    local_psi,
+                                    local_cnt,
                                 );
                                 handle_below_surface_trailing(
                                     below_surface,
@@ -1709,8 +1722,8 @@ impl StreamingMassStreamfunctionState {
                                     targets,
                                     col_j,
                                     hmap,
-                                    &mut local_psi,
-                                    &mut local_cnt,
+                                    local_psi,
+                                    local_cnt,
                                 );
                             }
                         }
@@ -1764,8 +1777,8 @@ impl StreamingMassStreamfunctionState {
                                 targets,
                                 col_j,
                                 hmap,
-                                &mut local_psi,
-                                &mut local_cnt,
+                                local_psi,
+                                local_cnt,
                             );
                             if is_bottom {
                                 handle_below_surface_trailing(
@@ -1776,8 +1789,8 @@ impl StreamingMassStreamfunctionState {
                                     targets,
                                     col_j,
                                     hmap,
-                                    &mut local_psi,
-                                    &mut local_cnt,
+                                    local_psi,
+                                    local_cnt,
                                 );
                             }
                             p_prev_t[lj] = p_f;
@@ -1793,39 +1806,49 @@ impl StreamingMassStreamfunctionState {
                                     targets,
                                     col_j,
                                     hmap,
-                                    &mut local_psi,
-                                    &mut local_cnt,
+                                    local_psi,
+                                    local_cnt,
                                 );
                             }
                         }
                     }
                 }
-                (local_psi, local_cnt)
             };
 
-            let reduced = if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
-                p_prev_buf
+            if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
+                let min_tiles = (tile_count / (rayon::current_num_threads().max(1) * 2)).max(1);
+                if let Some((acc_psi, acc_cnt)) = p_prev_buf
                     .par_chunks_mut(STREAM_TILE_COLS)
                     .zip(s_acc_buf.par_chunks_mut(STREAM_TILE_COLS))
                     .zip(s_prev_buf.par_chunks_mut(STREAM_TILE_COLS))
                     .zip(poison_plane.par_chunks_mut(STREAM_TILE_COLS))
                     .enumerate()
-                    .map(|(t, (((a, b), c), d))| process_tile((t, (a, (b, (c, d))))))
-                    .reduce(
+                    .with_min_len(min_tiles)
+                    .fold(
                         || (vec![0.0_f64; plane_out_len], vec![0_u64; plane_out_len]),
-                        |(mut p0, mut c0), (p1, c1)| {
-                            for (a, b) in p0.iter_mut().zip(p1.iter()) {
-                                *a += *b;
-                            }
-                            for (a, b) in c0.iter_mut().zip(c1.iter()) {
-                                *a += *b;
-                            }
-                            (p0, c0)
+                        |(mut acc_psi, mut acc_cnt), (t, (((a, b), c), d))| {
+                            process_tile(t, a, b, c, d, &mut acc_psi, &mut acc_cnt);
+                            (acc_psi, acc_cnt)
                         },
                     )
+                    .reduce_with(|(mut p0, mut c0), (p1, c1)| {
+                        for (a, b) in p0.iter_mut().zip(p1.iter()) {
+                            *a += *b;
+                        }
+                        for (a, b) in c0.iter_mut().zip(c1.iter()) {
+                            *a += *b;
+                        }
+                        (p0, c0)
+                    })
+                {
+                    for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
+                        *dst += *src;
+                    }
+                    for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
+                        *dst += *src;
+                    }
+                }
             } else {
-                let mut acc_psi = vec![0.0_f64; plane_out_len];
-                let mut acc_cnt = vec![0_u64; plane_out_len];
                 for (t, (((a, b), c), d)) in p_prev_buf
                     .chunks_mut(STREAM_TILE_COLS)
                     .zip(s_acc_buf.chunks_mut(STREAM_TILE_COLS))
@@ -1833,22 +1856,8 @@ impl StreamingMassStreamfunctionState {
                     .zip(poison_plane.chunks_mut(STREAM_TILE_COLS))
                     .enumerate()
                 {
-                    let (p1, c1) = process_tile((t, (a, (b, (c, d)))));
-                    for (dst, src) in acc_psi.iter_mut().zip(p1.iter()) {
-                        *dst += *src;
-                    }
-                    for (dst, src) in acc_cnt.iter_mut().zip(c1.iter()) {
-                        *dst += *src;
-                    }
+                    process_tile(t, a, b, c, d, psi_plane, cnt_plane);
                 }
-                (acc_psi, acc_cnt)
-            };
-
-            for (dst, src) in psi_plane.iter_mut().zip(reduced.0.iter()) {
-                *dst += *src;
-            }
-            for (dst, src) in cnt_plane.iter_mut().zip(reduced.1.iter()) {
-                *dst += *src;
             }
         }
         Ok(())

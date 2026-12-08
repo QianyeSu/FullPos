@@ -235,10 +235,17 @@ def _compute_u_grad_lnps_numpy(
 ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
     horiz_shape = _grid_horiz_shape(grid_obj)
     hndim = len(h_axes)
+    u_view = np.asarray(u_arr)
+    v_view = np.asarray(v_arr)
+    work_dtype = (
+        np.dtype(np.float32)
+        if (u_view.dtype == np.float32 and v_view.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
     if grad_lnps_cached is None:
         ps_arr = np.asarray(ps_field, dtype=np.float64)
         if ps_arr.ndim == 0 or float(np.nanmax(ps_arr) - np.nanmin(ps_arr)) == 0.0:
-            zeros = np.zeros(ps_arr.shape if ps_arr.ndim > 0 else horiz_shape, dtype=np.float64)
+            zeros = np.zeros(ps_arr.shape if ps_arr.ndim > 0 else horiz_shape, dtype=work_dtype)
             gx, gy = zeros, zeros
         else:
             ps_h_axes = (
@@ -247,15 +254,20 @@ def _compute_u_grad_lnps_numpy(
                 else (ps_arr.ndim - 1,)
             )
             axis_arg: int | tuple[int, ...] = ps_h_axes[0] if len(ps_h_axes) == 1 else ps_h_axes
-            gx, gy = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
+            gx_64, gy_64 = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
+            gx = np.asarray(gx_64, dtype=work_dtype)
+            gy = np.asarray(gy_64, dtype=work_dtype)
     else:
         gx, gy = grad_lnps_cached
+        if gx.dtype != work_dtype or gy.dtype != work_dtype:
+            gx = np.asarray(gx, dtype=work_dtype)
+            gy = np.asarray(gy, dtype=work_dtype)
 
-    if gx.ndim == u_arr.ndim - 1:
+    if gx.ndim == u_view.ndim - 1:
         gx_b = np.expand_dims(gx, axis=v_axis)
         gy_b = np.expand_dims(gy, axis=v_axis)
     elif gx.ndim == hndim:
-        bshape = [1] * u_arr.ndim
+        bshape = [1] * u_view.ndim
         for i, ax in enumerate(h_axes):
             bshape[ax] = gx.shape[i]
         gx_b = gx.reshape(bshape)
@@ -264,10 +276,20 @@ def _compute_u_grad_lnps_numpy(
         gx_b = gx
         gy_b = gy
 
-    work_dtype = u_arr.dtype if u_arr.dtype == np.float32 else np.dtype(np.float64)
-    u_grad = (np.asarray(u_arr, dtype=np.float64) * gx_b + np.asarray(v_arr, dtype=np.float64) * gy_b).astype(
-        work_dtype, copy=False
-    )
+    if u_view.dtype != work_dtype:
+        u_view = np.asarray(u_view, dtype=work_dtype)
+    if v_view.dtype != work_dtype:
+        v_view = np.asarray(v_view, dtype=work_dtype)
+    u_grad = np.multiply(u_view, gx_b)
+    other_shape = u_view.shape[:v_axis] + u_view.shape[v_axis + 1 :]
+    if v_view.ndim >= 2 and v_view.shape[v_axis] > 1 and gy.shape == other_shape:
+        buf = np.empty(gy.shape, dtype=work_dtype)
+        for lk in range(v_view.shape[v_axis]):
+            v_sl = tuple(lk if d == v_axis else slice(None) for d in range(v_view.ndim))
+            np.multiply(v_view[v_sl], gy, out=buf)
+            u_grad[v_sl] += buf
+    else:
+        u_grad += np.multiply(v_view, gy_b)
     return u_grad, (gx, gy)
 
 
@@ -407,6 +429,14 @@ def vertical_velocity(
             ps_haxes = tuple(lnps_da.dims.index(d) for d in ps_hdims)
             axis_arg: int | tuple[int, ...] = ps_haxes[0] if len(ps_haxes) == 1 else ps_haxes
             gx_da, gy_da = nabla_gradient(lnps_da, grid=grid_obj, axis=axis_arg, keep_attrs=False)
+            ug_dtype = (
+                np.dtype(np.float32)
+                if (div_da.dtype == np.float32 and u.dtype == np.float32 and v.dtype == np.float32)
+                else np.dtype(np.float64)
+            )
+            if ug_dtype == np.float32:
+                gx_da = gx_da.astype(np.float32, copy=False)
+                gy_da = gy_da.astype(np.float32, copy=False)
             u_grad_lnps = u * gx_da + v * gy_da
 
         ug_da = _align_xr_matching_da(u_grad_lnps, div_da, vdim, "u_grad_lnps", xr_mod) if u_grad_lnps is not None else None

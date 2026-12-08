@@ -273,6 +273,34 @@ def test_vertical_velocity_from_uv_spectral_and_nabla() -> None:
     chunks = [acc.update(u_chunk=u_ll[k : k + 2], v_chunk=v_ll[k : k + 2], k_start=k, k_stop=k + 2) for k in range(0, nlev, 2)]
     np.testing.assert_allclose(np.concatenate(chunks, axis=0), omega_ll, rtol=1e-12, atol=1e-12)
 
+    # 3. Float32 (u, v) hybrid path preserves float32 dtype without f64 upcast
+    u_f32 = u_ll.astype(np.float32)
+    v_f32 = v_ll.astype(np.float32)
+    omega_f32 = vertical_velocity(
+        u=u_f32,
+        v=v_f32,
+        grid=g_ll,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_ll,
+        axis=0,
+    )
+    assert omega_f32.dtype == np.float32
+    acc_f32 = StreamingVerticalVelocityAccumulator(
+        u_f32.shape,
+        axis=0,
+        grid=g_ll,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_ll,
+        dtype=np.float32,
+    )
+    chunks_f32 = [
+        acc_f32.update(u_chunk=u_f32[k : k + 2], v_chunk=v_f32[k : k + 2], k_start=k, k_stop=k + 2)
+        for k in range(0, nlev, 2)
+    ]
+    out_f32 = np.concatenate(chunks_f32, axis=0)
+    assert out_f32.dtype == np.float32
+    np.testing.assert_allclose(out_f32, omega_f32, rtol=1e-6, atol=1e-6)
+
 
 def test_vertical_velocity_xarray_accessor_and_legacy_diagnose_intact() -> None:
     if not (_HAS_NATIVE and _HAS_XARRAY):
