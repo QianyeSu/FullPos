@@ -1085,6 +1085,22 @@ def csr_extract_fe(
     lsm_weight_adjustment: float = 0.0,
     validate_mesh: bool = False,
 ) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def stencil_extract_quadratic12_monotonic(
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    monotonic: bool | None = None,
+    polar_mode: str = "legacy",
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
+def stencil_apply_quadratic12_monotonic_batch(
+    values: Any,
+    col_idx: Any,
+    weights: Any,
+    n_src: int,
+    src_mask: Any | None = None,
+    missing_mode: str = "missing_if_heaviest",
+) -> NDArray[Any]: ...
 
 # --- lam_ezone.rs ---
 def lam_extend_ezone(
@@ -2404,6 +2420,9 @@ def plan_streaming_rechunk(
     extra_private_bytes: int = 0,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    shared_mmap_bytes: int = 0,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
 ) -> dict[str, Any]: ...
 def adjust_batch_window(
     current_batch: Sequence[int],
@@ -2418,6 +2437,22 @@ def adjust_batch_window(
     pareto_cap_bytes: int | None = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int = 0,
+) -> dict[str, Any]: ...
+def adjust_vertical_chunk_levels(
+    current_chunk_levels: int,
+    total_levels: int,
+    storage_chunk_levels: int | None = None,
+    baseline_rss_bytes: int = 0,
+    current_rss_bytes: int = 0,
+    available_bytes: int = 0,
+    budget_bytes: int = 1,
+    per_level_bytes: int = 1,
+    prefetch_buffers: int = 1,
+    allow_grow: bool = False,
+    num_workers: int | None = None,
+    extra_private_bytes: int = 0,
+    shared_mmap_bytes: int = 0,
 ) -> dict[str, Any]: ...
 def plan_worker_pool(
     task_count: int | None = None,
@@ -2431,6 +2466,11 @@ def plan_worker_pool(
     per_level_bytes: int | None = None,
     explicit_max_mem_bytes: int | None = None,
     mem_info_override: dict[str, Any] | None = None,
+    shared_mmap_bytes: int = 0,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
+    prefer_physical_cores: bool = False,
+    clamp_low_ram: bool = True,
 ) -> dict[str, Any]: ...
 def repack_contiguous_tiles(
     arr: Any,

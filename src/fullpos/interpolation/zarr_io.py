@@ -19,7 +19,9 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
+import uuid
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -33,6 +35,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._resource_budget import get_active_resource_budget
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import parse_grid
 from ..metadata import (
@@ -64,10 +67,17 @@ _STALE_ZARR_ENCODING_KEYS: frozenset[str] = frozenset(
 )
 
 
+_CACHED_RS_PLANNER = None
+
+
 def _import_rs_planner():
     """Import ``fullpos._fullpos_rs`` lazily so PEP 562 module imports stay light."""
+    global _CACHED_RS_PLANNER
+    if _CACHED_RS_PLANNER is not None:
+        return _CACHED_RS_PLANNER
     from .. import _fullpos_rs
 
+    _CACHED_RS_PLANNER = _fullpos_rs
     return _fullpos_rs
 
 
@@ -353,6 +363,7 @@ class StreamRegridPlan:
     num_workers: int = 1
     rayon_threads_per_worker: int = 1
     extra_private_bytes: int = 0
+    shared_mmap_bytes: int = 0
     vertical_chunk_levels: int | None = None
     oversubscribed: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -436,6 +447,224 @@ def configure_worker_env(env_map: Mapping[str, str]) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class CooperativeLedgerSnapshot:
+    """Snapshot of active cooperative reservations on the current host."""
+
+    ledger_dir: Path
+    active_leases: int
+    reserved_bytes: int
+    reserved_cpus: int
+    cleaned_stale: int = 0
+
+
+def default_cooperative_ledger_dir(ledger_dir: str | os.PathLike[str] | None = None) -> Path:
+    """Resolve the cross-platform cooperative lease directory."""
+    if ledger_dir is not None:
+        return Path(ledger_dir)
+    env_dir = os.environ.get("FULLPOS_HOST_LEDGER_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if sys.platform.startswith("linux") and Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK):
+        return Path("/dev/shm/fullpos_host_ledger")
+    return Path(tempfile.gettempdir()) / "fullpos_host_ledger"
+
+
+def _try_lock_fd_nb(fd: int) -> bool:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_fd(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        return
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+_LEASE_NAME_RE = re.compile(r"^lease\.(\d+)\.(\d+)\.(\d+)\.[0-9a-f]+\.lock$")
+
+
+class CooperativeHostLease:
+    """Cross-platform OS file-lock lease for multi-process host RAM/CPU accounting.
+
+    Uses ``fcntl.flock`` on POSIX and ``msvcrt.locking`` on Windows so the kernel
+    automatically releases the lease even if the owning process terminates abnormally.
+    """
+
+    def __init__(
+        self,
+        *,
+        reserved_bytes: int = 0,
+        workers: int = 1,
+        threads_per_worker: int = 1,
+        ledger_dir: str | os.PathLike[str] | None = None,
+    ) -> None:
+        self.reserved_bytes = _parse_nonneg_int(reserved_bytes, "reserved_bytes")
+        self.workers = _parse_positive_int_opt(workers, "workers") or 1
+        self.threads_per_worker = _parse_positive_int_opt(threads_per_worker, "threads_per_worker") or 1
+        self.reserved_cpus = self.workers * self.threads_per_worker
+        self.pid = os.getpid()
+        self.ledger_dir = default_cooperative_ledger_dir(ledger_dir)
+        token = uuid.uuid4().hex[:12]
+        self.path = self.ledger_dir / (
+            f"lease.{self.pid}.{self.reserved_bytes}.{self.reserved_cpus}.{token}.lock"
+        )
+        self._fd: int | None = None
+        self.acquire()
+
+    def acquire(self) -> CooperativeHostLease:
+        """Acquire the OS-backed non-blocking exclusive lease file."""
+        if self._fd is not None:
+            return self
+        self.ledger_dir.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR
+        fd = os.open(self.path, flags, 0o600)
+        try:
+            payload = (
+                f"pid={self.pid}\n"
+                f"reserved_bytes={self.reserved_bytes}\n"
+                f"reserved_cpus={self.reserved_cpus}\n"
+            ).encode("ascii")
+            if sys.platform == "win32":
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, payload)
+                os.lseek(fd, 0, os.SEEK_SET)
+            if not _try_lock_fd_nb(fd):
+                raise RuntimeError(f"failed to lock cooperative lease file {self.path}")
+            if sys.platform != "win32":
+                os.write(fd, payload)
+            self._fd = fd
+        except BaseException:
+            os.close(fd)
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return self
+
+    def release(self) -> None:
+        """Release the OS lock and remove the lease file."""
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            try:
+                _unlock_fd(fd)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @property
+    def active(self) -> bool:
+        return self._fd is not None
+
+    def __enter__(self) -> CooperativeHostLease:
+        return self.acquire()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+    def __del__(self) -> None:
+        self.release()
+
+
+def read_cooperative_ledger(
+    ledger_dir: str | os.PathLike[str] | None = None,
+    *,
+    exclude_path: Path | None = None,
+) -> CooperativeLedgerSnapshot:
+    """Inspect active leases in ``ledger_dir`` and prune dead/crashed lease files."""
+    resolved = default_cooperative_ledger_dir(ledger_dir)
+    if not resolved.is_dir():
+        return CooperativeLedgerSnapshot(
+            ledger_dir=resolved,
+            active_leases=0,
+            reserved_bytes=0,
+            reserved_cpus=0,
+            cleaned_stale=0,
+        )
+    active = 0
+    total_bytes = 0
+    total_cpus = 0
+    cleaned = 0
+    for entry in resolved.iterdir():
+        m = _LEASE_NAME_RE.match(entry.name)
+        if m is None:
+            continue
+        if exclude_path is not None and entry == exclude_path:
+            continue
+        res_bytes = int(m.group(2))
+        res_cpus = int(m.group(3))
+        try:
+            fd = os.open(entry, os.O_RDWR)
+        except OSError:
+            # Cannot open for write lock test (e.g., peer owned by another user or Windows open conflict)
+            if sys.platform == "win32":
+                active += 1
+                total_bytes += res_bytes
+                total_cpus += res_cpus
+            continue
+        try:
+            if _try_lock_fd_nb(fd):
+                _unlock_fd(fd)
+                os.close(fd)
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                cleaned += 1
+            else:
+                os.close(fd)
+                active += 1
+                total_bytes += res_bytes
+                total_cpus += res_cpus
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    return CooperativeLedgerSnapshot(
+        ledger_dir=resolved,
+        active_leases=active,
+        reserved_bytes=total_bytes,
+        reserved_cpus=total_cpus,
+        cleaned_stale=cleaned,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerPoolPlan:
     """Inspectable multi-worker process and Rayon thread pool sizing plan."""
 
@@ -454,6 +683,29 @@ class WorkerPoolPlan:
     low_ram_clamped: bool
     env_recommendations: dict[str, str]
     warnings: tuple[str, ...] = ()
+    physical_cpus: int = 1
+    numa_nodes: int = 1
+    numa_aligned: bool = True
+    shared_mmap_bytes: int = 0
+    prefetch_buffers: int = 1
+    storage_chunk_levels: int | None = None
+    cooperative_ledger_dir: str | None = None
+    ledger_reserved_bytes: int = 0
+    ledger_reserved_cpus: int = 0
+    clamp_low_ram: bool = True
+
+    def acquire_lease(
+        self,
+        ledger_dir: str | os.PathLike[str] | None = None,
+    ) -> CooperativeHostLease:
+        """Acquire a :class:`CooperativeHostLease` reflecting this plan's resource footprint."""
+        target_dir = ledger_dir if ledger_dir is not None else self.cooperative_ledger_dir
+        return CooperativeHostLease(
+            reserved_bytes=self.estimated_total_rss_bytes,
+            workers=self.num_workers,
+            threads_per_worker=self.rayon_threads_per_worker,
+            ledger_dir=target_dir,
+        )
 
     def worker_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
         """Return an environment mapping with recommended worker/thread caps applied."""
@@ -542,10 +794,45 @@ class WorkerPoolPlan:
         )
 
 
+def _resolve_cooperative_ledger_arg(
+    cooperative_ledger: bool | str | os.PathLike[str] | CooperativeHostLease | None,
+    budget: Any = None,
+) -> bool | str | os.PathLike[str] | CooperativeHostLease | None:
+    if cooperative_ledger is False:
+        return None
+    if cooperative_ledger is not None:
+        return cooperative_ledger
+    if budget is not None and budget.cooperative_ledger is not None:
+        if budget.cooperative_ledger is False:
+            return None
+        return budget.cooperative_ledger
+    for env_name in ("FULLPOS_COOPERATIVE_LEASES", "SKYBORN_COOPERATIVE_LEASES"):
+        raw = os.environ.get(env_name, "").strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            return True
+    return None
+
+
+def _resolve_max_mem_with_budget(
+    max_mem: int | float | str | None,
+    *,
+    available_bytes: int,
+    budget: Any = None,
+) -> int | None:
+    if max_mem is not None and not (isinstance(max_mem, str) and max_mem.strip().lower() == "auto"):
+        return _parse_max_mem_bytes(max_mem, available_bytes=available_bytes)
+    if budget is not None and budget.max_mem is not None:
+        return _parse_max_mem_bytes(budget.max_mem, available_bytes=available_bytes)
+    env_raw = os.environ.get("FULLPOS_MAX_MEM_BYTES", "").strip()
+    if env_raw:
+        return _parse_max_mem_bytes(env_raw, available_bytes=available_bytes)
+    return None
+
+
 def plan_worker_pool(
     task_count: int | None = None,
     per_worker_base_bytes: int = 0,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     per_task_bytes: int = 0,
     min_worker_budget_bytes: int | None = None,
     max_workers: int | None = None,
@@ -554,31 +841,133 @@ def plan_worker_pool(
     per_level_bytes: int | None = None,
     max_mem: int | float | str | None = "auto",
     mem_info_override: Mapping[str, Any] | None = None,
+    *,
+    shared_mmap_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int | None = None,
+    prefer_physical_cores: bool | None = None,
+    clamp_low_ram: bool | None = None,
+    cooperative_ledger: bool | str | os.PathLike[str] | CooperativeHostLease | None = None,
 ) -> WorkerPoolPlan:
     """Compute a safe multi-process worker pool and Rayon thread-cap plan.
 
-    Probes live OS/cgroup/Slurm/PBS memory and logical CPUs, clamps low-RAM
-    (<= 32 GiB) laptops/allocations to ``num_workers=1``, balances worker count
-    against ``task_count`` to avoid tail imbalance, optionally co-sizes
-    ``vertical_chunk_levels``, and returns explicit thread environment
-    recommendations (``RAYON_NUM_THREADS``, ``OMP_NUM_THREADS``,
-    ``OPENBLAS_NUM_THREADS``, ``FULLPOS_NUM_WORKERS``).
+    Precedence for overrides is:
+    ``explicit per-call param > active resource_budget > env vars > auto-planner``.
     """
-    eff_task_count = _parse_positive_int_opt(task_count, "task_count")
-    eff_base = _parse_nonneg_int(per_worker_base_bytes, "per_worker_base_bytes")
-    eff_extra = _parse_nonneg_int(extra_private_bytes, "extra_private_bytes")
-    eff_per_task = _parse_nonneg_int(per_task_bytes, "per_task_bytes")
-    eff_min_budget = _parse_positive_int_opt(min_worker_budget_bytes, "min_worker_budget_bytes")
-    eff_max_workers = _parse_positive_int_opt(max_workers, "max_workers")
-    eff_threads = _parse_positive_int_opt(threads_per_worker, "threads_per_worker")
-    eff_total_levels = _parse_positive_int_opt(total_levels, "total_levels")
-    eff_per_level = _parse_positive_int_opt(per_level_bytes, "per_level_bytes")
-
-    live_mem = dict(mem_info_override) if mem_info_override is not None else _probe_live_memory()
-    explicit_max_mem = _parse_max_mem_bytes(
-        max_mem,
-        available_bytes=int(live_mem["available_bytes"]),
+    budget = get_active_resource_budget()
+    eff_task_count = None if task_count is None else _parse_positive_int_opt(task_count, "task_count")
+    eff_base = 0 if per_worker_base_bytes == 0 else _parse_nonneg_int(per_worker_base_bytes, "per_worker_base_bytes")
+    if extra_private_bytes is not None:
+        eff_extra = 0 if extra_private_bytes == 0 else _parse_nonneg_int(extra_private_bytes, "extra_private_bytes")
+    elif budget is not None and budget.extra_private_bytes is not None:
+        eff_extra = _parse_nonneg_int(budget.extra_private_bytes, "extra_private_bytes")
+    else:
+        eff_extra = 0
+    if shared_mmap_bytes is not None:
+        eff_shared_mmap = 0 if shared_mmap_bytes == 0 else _parse_nonneg_int(shared_mmap_bytes, "shared_mmap_bytes")
+    elif budget is not None and budget.shared_mmap_bytes is not None:
+        eff_shared_mmap = _parse_nonneg_int(budget.shared_mmap_bytes, "shared_mmap_bytes")
+    else:
+        eff_shared_mmap = 0
+    eff_per_task = 0 if per_task_bytes == 0 else _parse_nonneg_int(per_task_bytes, "per_task_bytes")
+    eff_min_budget = None if min_worker_budget_bytes is None else _parse_positive_int_opt(min_worker_budget_bytes, "min_worker_budget_bytes")
+    raw_mw = (
+        max_workers
+        if max_workers is not None
+        else (budget.num_workers if budget is not None else None)
     )
+    eff_max_workers = None if raw_mw is None else _parse_positive_int_opt(raw_mw, "max_workers")
+    raw_threads = (
+        threads_per_worker
+        if threads_per_worker is not None
+        else (budget.threads_per_worker if budget is not None else None)
+    )
+    eff_threads = None if raw_threads is None else _parse_positive_int_opt(raw_threads, "threads_per_worker")
+    eff_total_levels = None if total_levels is None else _parse_positive_int_opt(total_levels, "total_levels")
+    eff_per_level = None if per_level_bytes is None else _parse_positive_int_opt(per_level_bytes, "per_level_bytes")
+    raw_sc = (
+        storage_chunk_levels
+        if storage_chunk_levels is not None
+        else (budget.storage_chunk_levels if budget is not None else None)
+    )
+    eff_storage_chunk = None if raw_sc is None else _parse_positive_int_opt(raw_sc, "storage_chunk_levels")
+    raw_prefetch = (
+        prefetch_buffers
+        if prefetch_buffers is not None
+        else (budget.prefetch_buffers if budget is not None else None)
+    )
+    eff_prefetch = 1 if raw_prefetch is None else (_parse_positive_int_opt(raw_prefetch, "prefetch_buffers") or 1)
+    eff_prefer_phys = (
+        bool(prefer_physical_cores)
+        if prefer_physical_cores is not None
+        else (bool(budget.prefer_physical_cores) if budget is not None and budget.prefer_physical_cores is not None else False)
+    )
+    eff_clamp_low_ram = (
+        bool(clamp_low_ram)
+        if clamp_low_ram is not None
+        else (bool(budget.clamp_low_ram) if budget is not None and budget.clamp_low_ram is not None else True)
+    )
+    eff_ledger = _resolve_cooperative_ledger_arg(cooperative_ledger, budget)
+
+    ledger_dir_str: str | None = None
+    ledger_res_bytes = 0
+    ledger_res_cpus = 0
+    extra_ledger_warnings: list[str] = []
+    if eff_ledger not in (None, False):
+        live_mem: Any = dict(mem_info_override) if mem_info_override is not None else _probe_live_memory()
+        if isinstance(eff_ledger, CooperativeHostLease):
+            snap = read_cooperative_ledger(
+                eff_ledger.ledger_dir,
+                exclude_path=eff_ledger.path,
+            )
+        elif eff_ledger is True:
+            snap = read_cooperative_ledger(None)
+        elif isinstance(eff_ledger, (str, os.PathLike)):
+            snap = read_cooperative_ledger(eff_ledger)
+        else:
+            raise TypeError(
+                f"cooperative_ledger must be bool, path, or CooperativeHostLease, got {type(eff_ledger).__name__}"
+            )
+        ledger_dir_str = str(snap.ledger_dir)
+        ledger_res_bytes = snap.reserved_bytes
+        ledger_res_cpus = snap.reserved_cpus
+        if ledger_res_bytes > 0:
+            orig_avail = int(live_mem["available_bytes"])
+            if ledger_res_bytes >= orig_avail:
+                extra_ledger_warnings.append(
+                    f"Cooperative host ledger reservations ({ledger_res_bytes} B) meet or exceed available RAM ({orig_avail} B)."
+                )
+            live_mem["available_bytes"] = max(1, orig_avail - ledger_res_bytes)
+        if ledger_res_cpus > 0:
+            orig_lcpu = int(live_mem.get("logical_cpus", 1))
+            orig_pcpu = int(live_mem.get("physical_cpus", orig_lcpu))
+            live_mem["logical_cpus"] = max(1, orig_lcpu - ledger_res_cpus)
+            live_mem["physical_cpus"] = max(1, min(live_mem["logical_cpus"], orig_pcpu - min(max(0, orig_pcpu - 1), ledger_res_cpus)))
+            if "allocation_cpus" in live_mem and live_mem["allocation_cpus"] is not None:
+                live_mem["allocation_cpus"] = max(1, int(live_mem["allocation_cpus"]) - ledger_res_cpus)
+    elif mem_info_override is not None:
+        live_mem = mem_info_override if isinstance(mem_info_override, dict) else dict(mem_info_override)
+    else:
+        live_mem = None
+
+    need_max_mem = (
+        (max_mem is not None and not (isinstance(max_mem, str) and max_mem.strip().lower() == "auto"))
+        or (budget is not None and budget.max_mem is not None)
+        or bool(os.environ.get("FULLPOS_MAX_MEM_BYTES", "").strip())
+    )
+    if need_max_mem:
+        avail_for_parse = (
+            int(live_mem["available_bytes"])
+            if live_mem is not None
+            else int(_probe_live_memory()["available_bytes"])
+        )
+        explicit_max_mem = _resolve_max_mem_with_budget(
+            max_mem,
+            available_bytes=avail_for_parse,
+            budget=budget,
+        )
+    else:
+        explicit_max_mem = None
 
     rs_planner = _import_rs_planner()
     raw = rs_planner.plan_worker_pool(
@@ -593,8 +982,17 @@ def plan_worker_pool(
         eff_per_level,
         explicit_max_mem,
         live_mem,
+        eff_shared_mmap,
+        eff_storage_chunk,
+        eff_prefetch,
+        eff_prefer_phys,
+        eff_clamp_low_ram,
     )
-    warn_list = tuple(str(w) for w in raw["warnings"])
+    raw_warns = raw["warnings"]
+    if extra_ledger_warnings or raw_warns:
+        warn_list: tuple[str, ...] = tuple([*extra_ledger_warnings, *(str(w) for w in raw_warns)])
+    else:
+        warn_list = ()
     oversub = bool(raw["oversubscribed"])
     if oversub:
         for w in warn_list:
@@ -610,17 +1008,23 @@ def plan_worker_pool(
         rayon_threads_per_worker=int(raw["rayon_threads_per_worker"]),
         per_worker_budget_bytes=int(raw["per_worker_budget_bytes"]),
         estimated_total_rss_bytes=int(raw["estimated_total_rss_bytes"]),
-        vertical_chunk_levels=(
-            int(raw["vertical_chunk_levels"])
-            if raw["vertical_chunk_levels"] is not None
-            else None
-        ),
-        task_count=int(raw["task_count"]) if raw["task_count"] is not None else None,
-        waves=int(raw["waves"]) if raw["waves"] is not None else None,
+        vertical_chunk_levels=raw["vertical_chunk_levels"],
+        task_count=raw["task_count"],
+        waves=raw["waves"],
         oversubscribed=oversub,
         low_ram_clamped=bool(raw["low_ram_clamped"]),
-        env_recommendations={str(k): str(v) for k, v in raw["env_recommendations"].items()},
+        env_recommendations=raw["env_recommendations"],
         warnings=warn_list,
+        physical_cpus=int(raw["physical_cpus"]),
+        numa_nodes=int(raw["numa_nodes"]),
+        numa_aligned=bool(raw["numa_aligned"]),
+        shared_mmap_bytes=int(raw["shared_mmap_bytes"]),
+        prefetch_buffers=int(raw["prefetch_buffers"]),
+        storage_chunk_levels=raw["storage_chunk_levels"],
+        cooperative_ledger_dir=ledger_dir_str,
+        ledger_reserved_bytes=ledger_res_bytes,
+        ledger_reserved_cpus=ledger_res_cpus,
+        clamp_low_ram=eff_clamp_low_ram,
     )
 
 
@@ -1914,6 +2318,7 @@ def _stream_in_memory(
                 pareto_cap,
                 int(plan.num_workers),
                 int(plan.extra_private_bytes),
+                int(plan.shared_mmap_bytes),
             )
             if adj["action"] != "hold":
                 plan.governor_history.append({"step_start": start, **adj})
@@ -1942,8 +2347,11 @@ def _compute_stream_plan(
     zarr_v3_sharding_available: bool,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
     memory_estimate: Any = None,
     accumulator: Any = None,
     exec_source: Any = None,
@@ -1981,10 +2389,12 @@ def _compute_stream_plan(
 
     source_outer_chunks = _extract_source_outer_chunks(src_ds, stream_dims, candidate_vars)
     rs_planner = _import_rs_planner()
+    budget = get_active_resource_budget()
     live_mem = _probe_live_memory()
-    explicit_max_mem = _parse_max_mem_bytes(
+    explicit_max_mem = _resolve_max_mem_with_budget(
         max_mem,
         available_bytes=int(live_mem["available_bytes"]),
+        budget=budget,
     )
 
     selected_all = list(scalar_vars) + [n for pair in vector_pairs for n in pair]
@@ -1993,20 +2403,57 @@ def _compute_stream_plan(
     horiz_src_elements = max(1, int(np.prod(rg.source_shape)))
     horiz_tgt_shape = [max(1, int(s)) for s in rg.target_shape]
 
-    eff_num_workers = _parse_positive_int_opt(num_workers, "num_workers")
-    eff_extra_private = _parse_nonneg_int(extra_private_bytes, "extra_private_bytes")
+    raw_nw = (
+        num_workers
+        if num_workers is not None
+        else (budget.num_workers if budget is not None and budget.num_workers is not None else None)
+    )
+    eff_num_workers = _parse_positive_int_opt(raw_nw, "num_workers")
+    raw_extra_p = (
+        extra_private_bytes
+        if extra_private_bytes
+        else (budget.extra_private_bytes if budget is not None and budget.extra_private_bytes is not None else 0)
+    )
+    eff_extra_private = _parse_nonneg_int(raw_extra_p, "extra_private_bytes")
+    if shared_mmap_bytes is not None:
+        eff_shared_mmap = _parse_nonneg_int(shared_mmap_bytes, "shared_mmap_bytes")
+    elif budget is not None and budget.shared_mmap_bytes is not None:
+        eff_shared_mmap = _parse_nonneg_int(budget.shared_mmap_bytes, "shared_mmap_bytes")
+    else:
+        fpw = getattr(rg, "_fpw", None)
+        eff_shared_mmap = int(fpw.mmap_nbytes) if (fpw is not None and fpw.mmap_enabled) else 0
     eff_total_levels = _parse_positive_int_opt(total_levels, "total_levels")
     eff_per_level_bytes = _parse_positive_int_opt(per_level_bytes, "per_level_bytes")
+    raw_sc = (
+        storage_chunk_levels
+        if storage_chunk_levels is not None
+        else (budget.storage_chunk_levels if budget is not None and budget.storage_chunk_levels is not None else None)
+    )
+    eff_storage_chunk = _parse_positive_int_opt(raw_sc, "storage_chunk_levels")
+    raw_pf = (
+        prefetch_buffers
+        if prefetch_buffers != 1
+        else (budget.prefetch_buffers if budget is not None and budget.prefetch_buffers is not None else 1)
+    )
+    eff_prefetch = _parse_positive_int_opt(raw_pf, "prefetch_buffers") or 1
     if accumulator is not None:
         memory_estimate = accumulator.estimate_memory_bytes(1)
     if memory_estimate is not None:
-        eff_extra_private += int(memory_estimate.state_bytes) + int(
-            memory_estimate.tile_scratch_bytes
-        )
+        if isinstance(memory_estimate, Mapping):
+            est_state = int(memory_estimate["state_bytes"])
+            est_scratch = int(memory_estimate["tile_scratch_bytes"])
+            est_nlev = int(memory_estimate["nlev"])
+            est_per_lvl = int(memory_estimate["per_level_input_bytes"])
+        else:
+            est_state = int(memory_estimate.state_bytes)
+            est_scratch = int(memory_estimate.tile_scratch_bytes)
+            est_nlev = int(memory_estimate.nlev)
+            est_per_lvl = int(memory_estimate.per_level_input_bytes)
+        eff_extra_private += est_state + est_scratch
         if eff_total_levels is None:
-            eff_total_levels = max(1, int(memory_estimate.nlev))
+            eff_total_levels = max(1, est_nlev)
         if eff_per_level_bytes is None:
-            eff_per_level_bytes = max(1, int(memory_estimate.per_level_input_bytes))
+            eff_per_level_bytes = max(1, est_per_lvl)
 
     raw_plan = rs_planner.plan_streaming_rechunk(
         list(stream_shape),
@@ -2027,6 +2474,9 @@ def _compute_stream_plan(
         eff_extra_private,
         eff_total_levels,
         eff_per_level_bytes,
+        eff_shared_mmap,
+        eff_storage_chunk,
+        eff_prefetch,
     )
 
     full_dims = (*stream_dims, *rg.target_dims)
@@ -2063,6 +2513,7 @@ def _compute_stream_plan(
         num_workers=int(raw_plan["num_workers"]),
         rayon_threads_per_worker=int(raw_plan["rayon_threads_per_worker"]),
         extra_private_bytes=int(raw_plan["extra_private_bytes"]),
+        shared_mmap_bytes=int(raw_plan.get("shared_mmap_bytes", eff_shared_mmap)),
         vertical_chunk_levels=(
             int(raw_plan["vertical_chunk_levels"])
             if raw_plan.get("vertical_chunk_levels") is not None
@@ -2185,6 +2636,7 @@ def _stream_to_zarr_direct(
                     pareto_cap,
                     int(plan.num_workers),
                     int(plan.extra_private_bytes),
+                    int(plan.shared_mmap_bytes),
                 )
                 if adj["action"] != "hold":
                     plan.governor_history.append({"step_start": start0, **adj})
@@ -2690,8 +3142,11 @@ def plan_stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -2792,6 +3247,11 @@ def plan_stream_regrid(
             "temp_store": temp_store,
             "num_workers": num_workers,
             "extra_private_bytes": extra_private_bytes,
+            "shared_mmap_bytes": shared_mmap_bytes,
+            "total_levels": total_levels,
+            "per_level_bytes": per_level_bytes,
+            "storage_chunk_levels": storage_chunk_levels,
+            "prefetch_buffers": prefetch_buffers,
             **method_kwargs,
         }
         plan, _, _, _, _ = _compute_stream_plan(
@@ -2810,8 +3270,11 @@ def plan_stream_regrid(
             zarr_v3_sharding_available=sharding_ok,
             num_workers=num_workers,
             extra_private_bytes=extra_private_bytes,
+            shared_mmap_bytes=shared_mmap_bytes,
             total_levels=total_levels,
             per_level_bytes=per_level_bytes,
+            storage_chunk_levels=storage_chunk_levels,
+            prefetch_buffers=prefetch_buffers,
             memory_estimate=memory_estimate,
             accumulator=accumulator,
             exec_source=source,
@@ -2864,8 +3327,11 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -2910,8 +3376,11 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -2956,8 +3425,11 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3002,8 +3474,11 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3047,8 +3522,11 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3141,6 +3619,13 @@ def stream_regrid(
             zarr_v3_sharding_available=sharding_ok,
             num_workers=num_workers,
             extra_private_bytes=extra_private_bytes,
+            shared_mmap_bytes=shared_mmap_bytes,
+            total_levels=total_levels,
+            per_level_bytes=per_level_bytes,
+            storage_chunk_levels=storage_chunk_levels,
+            prefetch_buffers=prefetch_buffers,
+            memory_estimate=memory_estimate,
+            accumulator=accumulator,
         )
 
         if target_info is None:
@@ -3273,8 +3758,11 @@ def regrid_zarr(
     temp_store: Any = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3320,17 +3808,27 @@ def regrid_zarr(
         temp_store=temp_store,
         num_workers=num_workers,
         extra_private_bytes=extra_private_bytes,
+        shared_mmap_bytes=shared_mmap_bytes,
+        total_levels=total_levels,
+        per_level_bytes=per_level_bytes,
+        storage_chunk_levels=storage_chunk_levels,
+        prefetch_buffers=prefetch_buffers,
+        memory_estimate=memory_estimate,
+        accumulator=accumulator,
         **method_kwargs,
     )
 
 
 __all__ = [
+    "CooperativeHostLease",
+    "CooperativeLedgerSnapshot",
     "StreamRegridPlan",
     "WorkerPoolPlan",
     "configure_worker_env",
     "plan_stream_regrid",
     "plan_worker_pool",
     "probe_system_memory",
+    "read_cooperative_ledger",
     "regrid_zarr",
     "stream_regrid",
 ]

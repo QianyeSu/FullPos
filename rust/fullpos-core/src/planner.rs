@@ -41,10 +41,16 @@ pub struct SystemMemoryInfo {
     pub cgroup_limit_bytes: Option<u64>,
     /// Current cgroup memory usage in bytes, if available.
     pub cgroup_usage_bytes: Option<u64>,
-    /// Effective HPC scheduler memory ceiling (`SLURM_*` / `PBS_VMEM`) in bytes.
+    /// Effective HPC scheduler memory ceiling (`SLURM_*` / `PBS_VMEM` / `LSB_*` / `SGE_*` / Job Object) in bytes.
     pub scheduler_limit_bytes: Option<u64>,
-    /// Effective logical CPU concurrency (`RAYON_NUM_THREADS`, `SLURM_CPUS_PER_TASK`, or hardware).
+    /// Effective logical CPU concurrency (`RAYON_NUM_THREADS`, scheduler allocation, or hardware).
     pub logical_cpus: usize,
+    /// Compressed memory footprint in bytes when reported by OS VM statistics (e.g. macOS compressor).
+    pub compressed_bytes: Option<u64>,
+    /// Physical CPU core count (excluding SMT siblings), bounded by `logical_cpus`.
+    pub physical_cpus: usize,
+    /// Host NUMA node count (`>= 1`).
+    pub numa_nodes: usize,
     /// Identifier of the primary binding memory probe source.
     pub probe_source: String,
 }
@@ -96,6 +102,7 @@ pub struct StreamingRechunkPlan {
     pub num_workers: usize,
     pub rayon_threads_per_worker: usize,
     pub extra_private_bytes: u64,
+    pub shared_mmap_bytes: u64,
     pub vertical_chunk_levels: Option<usize>,
     pub oversubscribed: bool,
     pub warnings: Vec<String>,
@@ -108,10 +115,16 @@ pub struct WorkerPoolPlan {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub logical_cpus: usize,
+    pub physical_cpus: usize,
+    pub numa_nodes: usize,
+    pub numa_aligned: bool,
     pub num_workers: usize,
     pub rayon_threads_per_worker: usize,
     pub per_worker_budget_bytes: u128,
     pub estimated_total_rss_bytes: u128,
+    pub shared_mmap_bytes: u64,
+    pub prefetch_buffers: usize,
+    pub storage_chunk_levels: Option<usize>,
     pub vertical_chunk_levels: Option<usize>,
     pub task_count: Option<usize>,
     pub waves: Option<usize>,
@@ -130,6 +143,81 @@ pub struct AdjustedBatchWindow {
     pub effective_budget_bytes: u128,
 }
 
+/// Result of closed-loop vertical chunk level adjustment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdjustedVerticalChunkLevels {
+    pub next_chunk_levels: usize,
+    pub action: String,
+    pub rss_delta_bytes: u64,
+    pub effective_budget_bytes: u128,
+}
+
+/// Parse Slurm CPU allocation string (e.g. `"16"`, `"16(x2)"`, `"16(x2),8"`, `"4,4"`)
+/// for a given `node_id` (from `SLURM_NODEID`, defaulting to `0`).
+pub fn parse_slurm_cpu_count(raw: &str, node_id: usize) -> Option<usize> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut expanded: Vec<usize> = Vec::new();
+    for tok in s.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(open_idx) = t.find("(x") {
+            let count_str = t[..open_idx].trim();
+            let rest = t[open_idx + 2..].trim();
+            let repeat_str = rest.strip_suffix(')')?;
+            let count = count_str.parse::<usize>().ok()?;
+            let repeat = repeat_str.trim().parse::<usize>().ok()?;
+            if count == 0 || repeat == 0 {
+                return None;
+            }
+            for _ in 0..repeat.min(1024) {
+                expanded.push(count);
+            }
+        } else {
+            let count = t.parse::<usize>().ok()?;
+            if count == 0 {
+                return None;
+            }
+            expanded.push(count);
+        }
+    }
+    if expanded.is_empty() {
+        None
+    } else {
+        expanded
+            .get(node_id)
+            .copied()
+            .or_else(|| expanded.first().copied())
+    }
+}
+
+/// Parse LSF `LSB_MCPU_HOSTS` (`"hostA 8 hostB 16"`) returning local-host CPU slots.
+pub fn parse_lsf_mcpu_hosts(raw: &str, local_hostname: Option<&str>) -> Option<usize> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() < 2 || !tokens.len().is_multiple_of(2) {
+        return None;
+    }
+    let short_local = local_hostname.map(|h| h.split('.').next().unwrap_or(h));
+    let mut first_val: Option<usize> = None;
+    for &[host, raw_slots] in tokens.as_chunks::<2>().0 {
+        let slots = raw_slots.parse::<usize>().ok().filter(|&n| n > 0)?;
+        if first_val.is_none() {
+            first_val = Some(slots);
+        }
+        if let Some(local) = local_hostname {
+            let host_short = host.split('.').next().unwrap_or(host);
+            if host == local || short_local == Some(host_short) {
+                return Some(slots);
+            }
+        }
+    }
+    first_val
+}
+
 /// Parse effective CPU concurrency from environment strings and hardware count.
 pub fn parse_parallelism(
     rayon_threads: Option<&str>,
@@ -137,12 +225,16 @@ pub fn parse_parallelism(
     pbs_ncpus: Option<&str>,
     hw_cpus: usize,
 ) -> usize {
-    for raw in [rayon_threads, slurm_cpus, pbs_ncpus].into_iter().flatten() {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            if n > 0 {
-                return n;
-            }
+    if let Some(n) = parse_positive_usize_opt(rayon_threads) {
+        return n;
+    }
+    if let Some(raw) = slurm_cpus {
+        if let Some(n) = parse_slurm_cpu_count(raw, 0) {
+            return n;
         }
+    }
+    if let Some(n) = parse_positive_usize_opt(pbs_ncpus) {
+        return n;
     }
     hw_cpus.max(1)
 }
@@ -154,15 +246,56 @@ pub fn allocation_parallelism(
     pbs_ncpus: Option<&str>,
     hw_cpus: usize,
 ) -> usize {
-    for raw in [slurm_cpus_per_task, slurm_cpus_on_node, pbs_ncpus]
+    allocation_parallelism_full(
+        slurm_cpus_per_task,
+        slurm_cpus_on_node,
+        None,
+        pbs_ncpus,
+        None,
+        None,
+        None,
+        None,
+        hw_cpus,
+    )
+}
+
+/// Determine host/scheduler CPU allocation across Slurm, PBS, LSF, and SGE/UGE.
+#[allow(clippy::too_many_arguments)]
+pub fn allocation_parallelism_full(
+    slurm_cpus_per_task: Option<&str>,
+    slurm_cpus_on_node: Option<&str>,
+    slurm_node_id: Option<&str>,
+    pbs_ncpus: Option<&str>,
+    lsf_djob_numproc: Option<&str>,
+    lsf_mcpu_hosts: Option<&str>,
+    local_hostname: Option<&str>,
+    sge_nslots: Option<&str>,
+    hw_cpus: usize,
+) -> usize {
+    let node_id = slurm_node_id
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    for raw in [slurm_cpus_per_task, slurm_cpus_on_node]
         .into_iter()
         .flatten()
     {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            if n > 0 {
-                return n;
-            }
+        if let Some(n) = parse_slurm_cpu_count(raw, node_id) {
+            return n;
         }
+    }
+    if let Some(n) = parse_positive_usize_opt(pbs_ncpus) {
+        return n;
+    }
+    if let Some(raw) = lsf_mcpu_hosts {
+        if let Some(n) = parse_lsf_mcpu_hosts(raw, local_hostname) {
+            return n;
+        }
+    }
+    if let Some(n) = parse_positive_usize_opt(lsf_djob_numproc) {
+        return n;
+    }
+    if let Some(n) = parse_positive_usize_opt(sge_nslots) {
+        return n;
     }
     hw_cpus.max(1)
 }
@@ -173,19 +306,35 @@ pub fn probe_allocation_parallelism() -> usize {
         .unwrap_or(1);
     let slurm_task = std::env::var("SLURM_CPUS_PER_TASK").ok();
     let slurm_node = std::env::var("SLURM_CPUS_ON_NODE").ok();
+    let slurm_nodeid = std::env::var("SLURM_NODEID").ok();
     let pbs_env = std::env::var("PBS_NCPUS").ok();
-    allocation_parallelism(
+    let lsf_djob = std::env::var("LSB_DJOB_NUMPROC").ok();
+    let lsf_hosts = std::env::var("LSB_MCPU_HOSTS").ok();
+    let hostname = if lsf_hosts.is_some() {
+        std::env::var("HOSTNAME").ok()
+    } else {
+        None
+    };
+    let nslots = std::env::var("NSLOTS").ok();
+    allocation_parallelism_full(
         slurm_task.as_deref(),
         slurm_node.as_deref(),
+        slurm_nodeid.as_deref(),
         pbs_env.as_deref(),
+        lsf_djob.as_deref(),
+        lsf_hosts.as_deref(),
+        hostname.as_deref(),
+        nslots.as_deref(),
         hw,
     )
 }
 
-/// Resolve effective worker count from explicit `num_workers` or `FULLPOS_NUM_WORKERS` value.
-pub fn resolve_num_workers_from_env(
+/// Resolve effective worker count from explicit `num_workers`, `FULLPOS_NUM_WORKERS`,
+/// or `SKYBORN_NUM_WORKERS` fallback.
+pub fn resolve_num_workers_from_env_pair(
     explicit: Option<usize>,
-    env_val: Option<&str>,
+    fullpos_env: Option<&str>,
+    skyborn_env: Option<&str>,
 ) -> Result<usize> {
     if let Some(w) = explicit {
         if w == 0 {
@@ -195,25 +344,67 @@ pub fn resolve_num_workers_from_env(
         }
         return Ok(w);
     }
-    if let Some(raw) = env_val {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            if let Ok(w) = trimmed.parse::<usize>() {
-                if w > 0 {
-                    return Ok(w);
+    for (name, raw_opt) in [
+        ("FULLPOS_NUM_WORKERS", fullpos_env),
+        ("SKYBORN_NUM_WORKERS", skyborn_env),
+    ] {
+        if let Some(raw) = raw_opt {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if let Ok(w) = trimmed.parse::<usize>() {
+                    if w > 0 {
+                        return Ok(w);
+                    }
                 }
+                return Err(FullposError::InvalidArgument(format!(
+                    "{name} must be a positive integer, got {trimmed:?}"
+                )));
             }
-            return Err(FullposError::InvalidArgument(format!(
-                "FULLPOS_NUM_WORKERS must be a positive integer, got {trimmed:?}"
-            )));
         }
     }
     Ok(1)
 }
 
-/// Resolve effective worker count from explicit `num_workers` or `FULLPOS_NUM_WORKERS`.
+/// Resolve effective worker count from explicit `num_workers` or `FULLPOS_NUM_WORKERS` value.
+pub fn resolve_num_workers_from_env(
+    explicit: Option<usize>,
+    env_val: Option<&str>,
+) -> Result<usize> {
+    resolve_num_workers_from_env_pair(explicit, env_val, None)
+}
+
+fn read_workers_env() -> Option<String> {
+    std::env::var("FULLPOS_NUM_WORKERS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SKYBORN_NUM_WORKERS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
+/// Parse `FULLPOS_MAX_MEM_BYTES` into bytes (accepting raw integer bytes or size suffixes).
+pub fn parse_max_mem_env(raw: Option<&str>) -> Option<u128> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v) = s.parse::<u128>() {
+        return (v > 0).then_some(v);
+    }
+    parse_memory_size_string(s, false).map(|v| v as u128)
+}
+
+fn read_max_mem_env() -> Option<u128> {
+    let raw = std::env::var("FULLPOS_MAX_MEM_BYTES").ok();
+    parse_max_mem_env(raw.as_deref())
+}
+
+/// Resolve effective worker count from explicit `num_workers`, `FULLPOS_NUM_WORKERS`,
+/// or `SKYBORN_NUM_WORKERS`.
 pub fn resolve_num_workers(explicit: Option<usize>) -> Result<usize> {
-    let env_val = std::env::var("FULLPOS_NUM_WORKERS").ok();
+    let env_val = read_workers_env();
     resolve_num_workers_from_env(explicit, env_val.as_deref())
 }
 
@@ -223,18 +414,36 @@ fn parse_positive_usize_opt(raw: Option<&str>) -> Option<usize> {
 }
 
 /// Determine effective CPU concurrency from `RAYON_NUM_THREADS`,
-/// `SLURM_CPUS_PER_TASK`, `PBS_NCPUS`, and `std::thread::available_parallelism`.
+/// `SLURM_CPUS_PER_TASK` / `SLURM_CPUS_ON_NODE`, `PBS_NCPUS`, `LSB_*`, `NSLOTS`, and hardware.
 pub fn effective_parallelism() -> usize {
     let hw = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     let rayon_env = std::env::var("RAYON_NUM_THREADS").ok();
-    let slurm_env = std::env::var("SLURM_CPUS_PER_TASK").ok();
+    if let Some(n) = parse_positive_usize_opt(rayon_env.as_deref()) {
+        return n;
+    }
+    let slurm_task = std::env::var("SLURM_CPUS_PER_TASK").ok();
+    let slurm_node = std::env::var("SLURM_CPUS_ON_NODE").ok();
+    let slurm_nodeid = std::env::var("SLURM_NODEID").ok();
     let pbs_env = std::env::var("PBS_NCPUS").ok();
-    parse_parallelism(
-        rayon_env.as_deref(),
-        slurm_env.as_deref(),
+    let lsf_djob = std::env::var("LSB_DJOB_NUMPROC").ok();
+    let lsf_hosts = std::env::var("LSB_MCPU_HOSTS").ok();
+    let hostname = if lsf_hosts.is_some() {
+        std::env::var("HOSTNAME").ok()
+    } else {
+        None
+    };
+    let nslots = std::env::var("NSLOTS").ok();
+    allocation_parallelism_full(
+        slurm_task.as_deref(),
+        slurm_node.as_deref(),
+        slurm_nodeid.as_deref(),
         pbs_env.as_deref(),
+        lsf_djob.as_deref(),
+        lsf_hosts.as_deref(),
+        hostname.as_deref(),
+        nslots.as_deref(),
         hw,
     )
 }
@@ -445,7 +654,46 @@ pub fn parse_memory_size_string(raw: &str, default_mib: bool) -> Option<u64> {
     Some(bytes_f.min(u64::MAX as f64) as u64)
 }
 
-/// Resolve HPC batch scheduler memory limits (`SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU`, `PBS_VMEM`).
+/// Parse LSF memory limit (`LSB_MAX_MEM_RUSAGE`) honoring `LSF_UNIT_FOR_LIMITS`
+/// (`KB`/`MB`/`GB`/`TB`; LSF defaults to KiB when bare integer is given).
+pub fn parse_lsf_memory_limit(raw: &str, unit_for_limits: Option<&str>) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let has_alpha = s.chars().any(|c| c.is_ascii_alphabetic());
+    if has_alpha {
+        return parse_memory_size_string(s, false);
+    }
+    let mult_str = match unit_for_limits
+        .map(|u| u.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("b") => "b",
+        Some("m") | Some("mb") | Some("mib") => "m",
+        Some("g") | Some("gb") | Some("gib") => "g",
+        Some("t") | Some("tb") | Some("tib") => "t",
+        _ => "k",
+    };
+    parse_memory_size_string(&format!("{s}{mult_str}"), false)
+}
+
+/// Parse SGE/UGE `SGE_HGR_h_vmem` (or `h_vmem`) string into bytes.
+pub fn parse_sge_h_vmem(raw: &str) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for tok in raw.split([',', ';', ' ']) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(b) = parse_memory_size_string(t, true) {
+            best = Some(best.map_or(b, |p| p.min(b)));
+        }
+    }
+    best
+}
+
+/// Resolve HPC batch scheduler memory limits (`SLURM_*`, `PBS_VMEM`, `LSB_MAX_MEM_RUSAGE`, `SGE_HGR_h_vmem`).
 pub fn parse_hpc_memory_limit(
     slurm_mem_per_node: Option<&str>,
     slurm_mem_per_cpu: Option<&str>,
@@ -453,7 +701,36 @@ pub fn parse_hpc_memory_limit(
     pbs_vmem: Option<&str>,
     logical_cpus: usize,
 ) -> Option<(u64, &'static str)> {
+    parse_hpc_memory_limit_full(
+        slurm_mem_per_node,
+        slurm_mem_per_cpu,
+        slurm_cpus,
+        None,
+        pbs_vmem,
+        None,
+        None,
+        None,
+        logical_cpus,
+    )
+}
+
+/// Resolve HPC batch scheduler memory limits across Slurm, PBS, LSF, and SGE/UGE.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_hpc_memory_limit_full(
+    slurm_mem_per_node: Option<&str>,
+    slurm_mem_per_cpu: Option<&str>,
+    slurm_cpus: Option<&str>,
+    slurm_node_id: Option<&str>,
+    pbs_vmem: Option<&str>,
+    lsf_max_mem_rusage: Option<&str>,
+    lsf_unit_for_limits: Option<&str>,
+    sge_h_vmem: Option<&str>,
+    logical_cpus: usize,
+) -> Option<(u64, &'static str)> {
     let mut best: Option<(u64, &'static str)> = None;
+    let node_id = slurm_node_id
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
 
     if let Some(raw) = slurm_mem_per_node {
         if let Some(bytes) = parse_memory_size_string(raw, true) {
@@ -464,9 +741,9 @@ pub fn parse_hpc_memory_limit(
     if let Some(raw) = slurm_mem_per_cpu {
         if let Some(per_cpu) = parse_memory_size_string(raw, true) {
             let cpus = slurm_cpus
-                .and_then(|s| s.trim().parse::<u64>().ok())
+                .and_then(|s| parse_slurm_cpu_count(s, node_id))
                 .filter(|&c| c > 0)
-                .unwrap_or(logical_cpus.max(1) as u64);
+                .unwrap_or(logical_cpus.max(1)) as u64;
             let total = per_cpu.saturating_mul(cpus);
             best = Some(match best {
                 Some((prev, prev_src)) if prev <= total => (prev, prev_src),
@@ -484,7 +761,203 @@ pub fn parse_hpc_memory_limit(
         }
     }
 
+    if let Some(raw) = lsf_max_mem_rusage {
+        if let Some(bytes) = parse_lsf_memory_limit(raw, lsf_unit_for_limits) {
+            best = Some(match best {
+                Some((prev, prev_src)) if prev <= bytes => (prev, prev_src),
+                _ => (bytes, "linux_lsf"),
+            });
+        }
+    }
+
+    if let Some(raw) = sge_h_vmem {
+        if let Some(bytes) = parse_sge_h_vmem(raw) {
+            best = Some(match best {
+                Some((prev, prev_src)) if prev <= bytes => (prev, prev_src),
+                _ => (bytes, "linux_sge"),
+            });
+        }
+    }
+
     best
+}
+
+/// Parse Linux `/sys/devices/system/node/online` range list (e.g. `"0"`, `"0-1"`, `"0,2-3"`).
+pub fn parse_linux_numa_online(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut count = 0usize;
+    for part in s.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            let lo = a.trim().parse::<usize>().ok()?;
+            let hi = b.trim().parse::<usize>().ok()?;
+            if hi < lo {
+                return None;
+            }
+            count = count.saturating_add(hi - lo + 1);
+        } else {
+            let _ = p.parse::<usize>().ok()?;
+            count = count.saturating_add(1);
+        }
+    }
+    (count > 0).then_some(count)
+}
+
+/// Parse Linux `/proc/cpuinfo` text to estimate physical core count (excluding SMT siblings).
+pub fn parse_linux_cpuinfo_physical_cores(content: &str) -> Option<usize> {
+    let mut pairs: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+    let mut phys_cores_by_socket: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut cur_phys: Option<usize> = None;
+    let mut cur_core: Option<usize> = None;
+    let mut cur_cpu_cores: Option<usize> = None;
+
+    let flush_block = |cur_phys: &mut Option<usize>,
+                       cur_core: &mut Option<usize>,
+                       cur_cpu_cores: &mut Option<usize>,
+                       pairs: &mut std::collections::BTreeSet<(usize, usize)>,
+                       phys_cores_by_socket: &mut BTreeMap<usize, usize>| {
+        if let (Some(p), Some(c)) = (*cur_phys, *cur_core) {
+            pairs.insert((p, c));
+        }
+        if let (Some(p), Some(cc)) = (*cur_phys, *cur_cpu_cores) {
+            if cc > 0 {
+                phys_cores_by_socket
+                    .entry(p)
+                    .and_modify(|v| *v = (*v).max(cc))
+                    .or_insert(cc);
+            }
+        }
+        *cur_phys = None;
+        *cur_core = None;
+        *cur_cpu_cores = None;
+    };
+
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            flush_block(
+                &mut cur_phys,
+                &mut cur_core,
+                &mut cur_cpu_cores,
+                &mut pairs,
+                &mut phys_cores_by_socket,
+            );
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "physical id" => cur_phys = val.parse::<usize>().ok(),
+                "core id" => cur_core = val.parse::<usize>().ok(),
+                "cpu cores" => cur_cpu_cores = val.parse::<usize>().ok(),
+                _ => {}
+            }
+        }
+    }
+    flush_block(
+        &mut cur_phys,
+        &mut cur_core,
+        &mut cur_cpu_cores,
+        &mut pairs,
+        &mut phys_cores_by_socket,
+    );
+
+    if !pairs.is_empty() {
+        return Some(pairs.len());
+    }
+    if !phys_cores_by_socket.is_empty() {
+        let sum: usize = phys_cores_by_socket.values().copied().sum();
+        if sum > 0 {
+            return Some(sum);
+        }
+    }
+    None
+}
+
+/// Compute effective macOS available bytes after accounting for compressed memory pressure.
+pub fn macos_effective_available_bytes(
+    total_bytes: u64,
+    page_size: u64,
+    free_count: u64,
+    inactive_count: u64,
+    purgeable_count: u64,
+    wire_count: u64,
+    compressor_page_count: u64,
+) -> (u64, u64) {
+    let ps = page_size.max(4096);
+    let free_inactive_purgeable = free_count
+        .saturating_add(inactive_count)
+        .saturating_add(purgeable_count);
+    let compressed_bytes = compressor_page_count.saturating_mul(ps);
+    let wired_and_compressed = wire_count
+        .saturating_mul(ps)
+        .saturating_add(compressed_bytes);
+    let swap_safe_ceiling = total_bytes.saturating_sub(wired_and_compressed);
+    let raw_avail = free_inactive_purgeable
+        .saturating_mul(ps)
+        .min(swap_safe_ceiling)
+        .min(total_bytes);
+    let effective = if compressed_bytes == 0 || raw_avail == 0 {
+        raw_avail
+    } else {
+        let discount = if compressed_bytes >= total_bytes / 4 {
+            compressed_bytes
+        } else {
+            compressed_bytes / 2
+        };
+        raw_avail.saturating_sub(discount)
+    };
+    (effective.min(total_bytes), compressed_bytes)
+}
+
+/// Apply optional Windows Job Object memory limits onto GlobalMemoryStatusEx snapshot.
+pub fn apply_windows_job_limit(
+    total_bytes: u64,
+    available_bytes: u64,
+    process_rss_bytes: u64,
+    job_memory_limit: Option<u64>,
+    process_memory_limit: Option<u64>,
+) -> (u64, u64, Option<u64>, &'static str) {
+    let bound = match (
+        job_memory_limit.filter(|&v| v > 0),
+        process_memory_limit.filter(|&v| v > 0),
+    ) {
+        (Some(j), Some(p)) => Some(j.min(p)),
+        (Some(j), None) => Some(j),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+    if let Some(lim) = bound {
+        let new_total = total_bytes.min(lim);
+        let job_avail = lim.saturating_sub(process_rss_bytes);
+        if job_avail < available_bytes || lim < total_bytes {
+            return (
+                new_total,
+                available_bytes.min(job_avail).min(new_total),
+                Some(lim),
+                "windows_job_object",
+            );
+        }
+        return (
+            new_total,
+            available_bytes.min(new_total),
+            Some(lim),
+            "windows_global_memory_status",
+        );
+    }
+    (
+        total_bytes,
+        available_bytes.min(total_bytes),
+        None,
+        "windows_global_memory_status",
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -598,14 +1071,22 @@ fn probe_system_memory_impl() -> SystemMemoryInfo {
     let slurm_cpus = std::env::var("SLURM_CPUS_PER_TASK")
         .ok()
         .or_else(|| std::env::var("SLURM_CPUS_ON_NODE").ok());
+    let slurm_nodeid = std::env::var("SLURM_NODEID").ok();
     let pbs_vmem = std::env::var("PBS_VMEM")
         .ok()
         .or_else(|| std::env::var("PBS_RESC_MEM").ok());
-    let sched = parse_hpc_memory_limit(
+    let lsf_mem = std::env::var("LSB_MAX_MEM_RUSAGE").ok();
+    let lsf_unit = std::env::var("LSF_UNIT_FOR_LIMITS").ok();
+    let sge_vmem = std::env::var("SGE_HGR_h_vmem").ok();
+    let sched = parse_hpc_memory_limit_full(
         slurm_node.as_deref(),
         slurm_cpu.as_deref(),
         slurm_cpus.as_deref(),
+        slurm_nodeid.as_deref(),
         pbs_vmem.as_deref(),
+        lsf_mem.as_deref(),
+        lsf_unit.as_deref(),
+        sge_vmem.as_deref(),
         logical_cpus,
     );
 
@@ -641,6 +1122,38 @@ fn probe_system_memory_impl() -> SystemMemoryInfo {
 
     available_bytes = available_bytes.min(total_bytes);
 
+    static LINUX_TOPOLOGY: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let &(raw_phys, numa_nodes) = LINUX_TOPOLOGY.get_or_init(|| {
+        let phys = std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|s| parse_linux_cpuinfo_physical_cores(&s))
+            .unwrap_or(0);
+        let numa = std::fs::read_to_string("/sys/devices/system/node/online")
+            .ok()
+            .and_then(|s| parse_linux_numa_online(&s))
+            .or_else(|| {
+                std::fs::read_dir("/sys/devices/system/node")
+                    .ok()
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .filter(|e| {
+                                let name = e.file_name();
+                                let s = name.to_string_lossy();
+                                s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit())
+                            })
+                            .count()
+                    })
+                    .filter(|&c| c > 0)
+            })
+            .unwrap_or(1);
+        (phys, numa)
+    });
+    let physical_cpus = if raw_phys > 0 {
+        raw_phys.clamp(1, logical_cpus.max(1))
+    } else {
+        logical_cpus.max(1)
+    };
+
     SystemMemoryInfo {
         total_bytes,
         available_bytes,
@@ -649,6 +1162,9 @@ fn probe_system_memory_impl() -> SystemMemoryInfo {
         cgroup_usage_bytes,
         scheduler_limit_bytes,
         logical_cpus,
+        compressed_bytes: None,
+        physical_cpus,
+        numa_nodes,
         probe_source,
     }
 }
@@ -774,21 +1290,43 @@ mod macos_probe {
             ) == 0
         };
 
-        let available_bytes = if vm_ok {
-            let ps = page_size as u64;
-            let free_inactive_purgeable = (vm_stat.free_count as u64)
-                .saturating_add(vm_stat.inactive_count as u64)
-                .saturating_add(vm_stat.purgeable_count as u64);
-            let wired_and_compressed = (vm_stat.wire_count as u64)
-                .saturating_add(vm_stat.compressor_page_count as u64)
-                .saturating_mul(ps);
-            let swap_safe_ceiling = total_bytes.saturating_sub(wired_and_compressed);
-            free_inactive_purgeable
-                .saturating_mul(ps)
-                .min(swap_safe_ceiling)
-                .min(total_bytes)
+        let (available_bytes, compressed_bytes) = if vm_ok {
+            super::macos_effective_available_bytes(
+                total_bytes,
+                page_size as u64,
+                vm_stat.free_count as u64,
+                vm_stat.inactive_count as u64,
+                vm_stat.purgeable_count as u64,
+                vm_stat.wire_count as u64,
+                vm_stat.compressor_page_count as u64,
+            )
         } else {
             return fallback_memory_info(logical_cpus);
+        };
+
+        static MACOS_PHYS_CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let raw_phys = *MACOS_PHYS_CPUS.get_or_init(|| {
+            let mut phys_u32: u32 = 0;
+            let mut phys_size = core::mem::size_of::<u32>();
+            let phys_ok = unsafe {
+                sysctlbyname(
+                    b"hw.physicalcpu\0".as_ptr().cast::<c_char>(),
+                    (&mut phys_u32 as *mut u32).cast::<c_void>(),
+                    &mut phys_size,
+                    core::ptr::null(),
+                    0,
+                ) == 0
+            };
+            if phys_ok {
+                phys_u32 as usize
+            } else {
+                0
+            }
+        });
+        let physical_cpus = if raw_phys > 0 {
+            raw_phys.clamp(1, logical_cpus.max(1))
+        } else {
+            logical_cpus.max(1)
         };
 
         let mut tinfo = MachTaskBasicInfo::default();
@@ -812,6 +1350,9 @@ mod macos_probe {
             cgroup_usage_bytes: None,
             scheduler_limit_bytes: None,
             logical_cpus,
+            compressed_bytes: Some(compressed_bytes),
+            physical_cpus,
+            numa_nodes: 1,
             probe_source: "macos_mach_vm".to_string(),
         }
     }
@@ -850,9 +1391,58 @@ mod windows_probe {
         peak_pagefile_usage: usize,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+    const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+
     const _: () = assert!(core::mem::size_of::<MemoryStatusEx>() == 64);
     const _: () = assert!(
         core::mem::size_of::<ProcessMemoryCounters>() == 8 + 8 * core::mem::size_of::<usize>()
+    );
+    const _: () = assert!(
+        core::mem::size_of::<JobObjectExtendedLimitInformation>()
+            == if core::mem::size_of::<usize>() == 8 {
+                144
+            } else {
+                112
+            }
     );
 
     #[link(name = "kernel32")]
@@ -863,6 +1453,19 @@ mod windows_probe {
             process: *mut c_void,
             ppsmem_counters: *mut ProcessMemoryCounters,
             cb: u32,
+        ) -> i32;
+        fn QueryInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *mut c_void,
+            cb_job_object_information_length: u32,
+            lp_return_length: *mut u32,
+        ) -> i32;
+        fn GetNumaHighestNodeNumber(highest_node_number: *mut u32) -> i32;
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
         ) -> i32;
     }
 
@@ -884,8 +1487,8 @@ mod windows_probe {
             return fallback_memory_info(logical_cpus);
         }
 
-        let total_bytes = status.ull_total_phys;
-        let available_bytes = status.ull_avail_phys.min(total_bytes);
+        let raw_total = status.ull_total_phys;
+        let raw_avail = status.ull_avail_phys.min(raw_total);
 
         let mut pmc = ProcessMemoryCounters {
             cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
@@ -899,20 +1502,106 @@ mod windows_probe {
             0
         };
 
+        let mut job_ext = JobObjectExtendedLimitInformation::default();
+        let mut ret_len: u32 = 0;
+        let job_ok = unsafe {
+            QueryInformationJobObject(
+                core::ptr::null_mut(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&mut job_ext as *mut JobObjectExtendedLimitInformation).cast::<c_void>(),
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                &mut ret_len,
+            ) != 0
+        };
+        let (job_lim, proc_lim) = if job_ok {
+            let flags = job_ext.basic_limit_information.limit_flags;
+            let jl = (flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 && job_ext.job_memory_limit > 0)
+                .then_some(job_ext.job_memory_limit as u64);
+            let pl = (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0
+                && job_ext.process_memory_limit > 0)
+                .then_some(job_ext.process_memory_limit as u64);
+            (jl, pl)
+        } else {
+            (None, None)
+        };
+        let (total_bytes, available_bytes, scheduler_limit_bytes, probe_source) =
+            super::apply_windows_job_limit(
+                raw_total,
+                raw_avail,
+                process_rss_bytes,
+                job_lim,
+                proc_lim,
+            );
+
+        let mut highest_node: u32 = 0;
+        let numa_nodes = if unsafe { GetNumaHighestNodeNumber(&mut highest_node) != 0 } {
+            (highest_node as usize).saturating_add(1).max(1)
+        } else {
+            1
+        };
+
+        let mut proc_len: u32 = 0;
+        unsafe {
+            GetLogicalProcessorInformationEx(
+                RELATION_PROCESSOR_CORE,
+                core::ptr::null_mut(),
+                &mut proc_len,
+            );
+        }
+        let mut physical_cpus = logical_cpus.max(1);
+        if proc_len > 0 {
+            let mut buf = vec![0u8; proc_len as usize];
+            if unsafe {
+                GetLogicalProcessorInformationEx(
+                    RELATION_PROCESSOR_CORE,
+                    buf.as_mut_ptr(),
+                    &mut proc_len,
+                ) != 0
+            } {
+                let mut count = 0usize;
+                let mut off = 0usize;
+                let limit = (proc_len as usize).min(buf.len());
+                while off + 8 <= limit {
+                    let rel =
+                        u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                    let sz = u32::from_ne_bytes([
+                        buf[off + 4],
+                        buf[off + 5],
+                        buf[off + 6],
+                        buf[off + 7],
+                    ]) as usize;
+                    if sz < 8 || off + sz > limit {
+                        break;
+                    }
+                    if rel == RELATION_PROCESSOR_CORE {
+                        count += 1;
+                    }
+                    off += sz;
+                }
+                if count > 0 {
+                    physical_cpus = count.clamp(1, logical_cpus.max(1));
+                }
+            }
+        }
+
         SystemMemoryInfo {
             total_bytes,
             available_bytes,
             process_rss_bytes,
             cgroup_limit_bytes: None,
             cgroup_usage_bytes: None,
-            scheduler_limit_bytes: None,
+            scheduler_limit_bytes,
             logical_cpus,
-            probe_source: "windows_global_memory_status".to_string(),
+            compressed_bytes: None,
+            physical_cpus,
+            numa_nodes,
+            probe_source: probe_source.to_string(),
         }
     }
 }
 
 fn fallback_memory_info(logical_cpus: usize) -> SystemMemoryInfo {
+    let cpus = logical_cpus.max(1);
     SystemMemoryInfo {
         total_bytes: FALLBACK_TOTAL_BYTES,
         available_bytes: FALLBACK_AVAILABLE_BYTES,
@@ -920,7 +1609,10 @@ fn fallback_memory_info(logical_cpus: usize) -> SystemMemoryInfo {
         cgroup_limit_bytes: None,
         cgroup_usage_bytes: None,
         scheduler_limit_bytes: None,
-        logical_cpus: logical_cpus.max(1),
+        logical_cpus: cpus,
+        compressed_bytes: None,
+        physical_cpus: cpus,
+        numa_nodes: 1,
         probe_source: "fallback_conservative".to_string(),
     }
 }
@@ -1614,7 +2306,8 @@ pub fn plan_streaming_rechunk_multiprocess(
     num_workers: Option<usize>,
     extra_private_bytes: u64,
 ) -> Result<StreamingRechunkPlan> {
-    let fullpos_workers_env = std::env::var("FULLPOS_NUM_WORKERS").ok();
+    let fullpos_workers_env = read_workers_env();
+    let eff_max_mem = explicit_max_mem_bytes.or_else(read_max_mem_env);
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
     let alloc_cpus_override = if mem_info_override.is_none() {
         Some(probe_allocation_parallelism())
@@ -1631,7 +2324,7 @@ pub fn plan_streaming_rechunk_multiprocess(
         target_outer_chunks,
         target_horiz_chunks,
         explicit_batch_size,
-        explicit_max_mem_bytes,
+        eff_max_mem,
         zarr_v3_sharding_available,
         has_vertical_fn,
         dim0_inherited_batch,
@@ -1692,6 +2385,77 @@ pub fn plan_streaming_rechunk_with_env(
     )
 }
 
+/// Align raw budget-derived vertical chunk levels to `storage_chunk_levels`
+/// (selecting the largest multiple of `sc` when `raw_max >= sc`, or the largest
+/// divisor of `sc` `<= raw_max` when `raw_max < sc` to avoid straddling chunks).
+pub fn align_vertical_chunk_levels(
+    raw_max: usize,
+    total_levels: usize,
+    storage_chunk_levels: Option<usize>,
+) -> usize {
+    let n_lev = total_levels.max(1);
+    let raw = raw_max.clamp(1, n_lev);
+    let Some(sc_raw) = storage_chunk_levels else {
+        return raw;
+    };
+    let sc = sc_raw.clamp(1, n_lev);
+    if sc <= 1 || raw >= n_lev {
+        return raw;
+    }
+    if raw >= sc {
+        ((raw / sc) * sc).clamp(1, n_lev)
+    } else {
+        (1..=raw).rev().find(|&d| sc % d == 0).unwrap_or(1)
+    }
+}
+
+fn validate_vertical_chunk_args(
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+) -> Result<()> {
+    if total_levels == Some(0) {
+        return Err(FullposError::InvalidArgument(
+            "total_levels must be positive".to_string(),
+        ));
+    }
+    if per_level_bytes == Some(0) {
+        return Err(FullposError::InvalidArgument(
+            "per_level_bytes must be positive".to_string(),
+        ));
+    }
+    if storage_chunk_levels == Some(0) {
+        return Err(FullposError::InvalidArgument(
+            "storage_chunk_levels must be positive".to_string(),
+        ));
+    }
+    if prefetch_buffers == 0 {
+        return Err(FullposError::InvalidArgument(
+            "prefetch_buffers must be positive".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn compute_vertical_chunk_levels(
+    total_levels: Option<usize>,
+    unit_bytes: u128,
+    prefetch_buffers: usize,
+    budget_bytes: u128,
+    is_low_ram: bool,
+    storage_chunk_levels: Option<usize>,
+) -> Option<usize> {
+    total_levels.map(|n_lev| {
+        let eff_unit = unit_bytes.saturating_mul(prefetch_buffers.max(1) as u128);
+        let max_cap = if is_low_ram { n_lev.min(4) } else { n_lev }.max(1);
+        let raw_max = budget_bytes
+            .checked_div(eff_unit)
+            .map_or(max_cap, |q| (q as usize).clamp(1, max_cap));
+        align_vertical_chunk_levels(raw_max, max_cap, storage_chunk_levels)
+    })
+}
+
 /// Deterministic environment-injected multi-process streaming planner with vertical chunk co-sizing.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_streaming_rechunk_with_vertical_env(
@@ -1717,21 +2481,74 @@ pub fn plan_streaming_rechunk_with_vertical_env(
     rayon_threads_env: Option<&str>,
     alloc_cpus_override: Option<usize>,
 ) -> Result<StreamingRechunkPlan> {
+    plan_streaming_rechunk_with_topology_env(
+        outer_shape,
+        horiz_src_elements,
+        horiz_tgt_shape,
+        itemsize,
+        num_concurrent_vars,
+        source_outer_chunks,
+        target_outer_chunks,
+        target_horiz_chunks,
+        explicit_batch_size,
+        explicit_max_mem_bytes,
+        zarr_v3_sharding_available,
+        has_vertical_fn,
+        dim0_inherited_batch,
+        mem_info_override,
+        num_workers,
+        extra_private_bytes,
+        0,
+        total_levels,
+        per_level_bytes,
+        None,
+        1,
+        fullpos_workers_env,
+        rayon_threads_env,
+        alloc_cpus_override,
+    )
+}
+
+/// Topology- and shared-mmap-aware deterministic streaming planner with host-wide
+/// `shared_mmap_bytes`, `storage_chunk_levels` alignment, and `prefetch_buffers` accounting.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_streaming_rechunk_with_topology_env(
+    outer_shape: &[u64],
+    horiz_src_elements: u64,
+    horiz_tgt_shape: &[u64],
+    itemsize: u64,
+    num_concurrent_vars: u64,
+    source_outer_chunks: Option<&[u64]>,
+    target_outer_chunks: Option<&[u64]>,
+    target_horiz_chunks: Option<&[u64]>,
+    explicit_batch_size: Option<u64>,
+    explicit_max_mem_bytes: Option<u128>,
+    zarr_v3_sharding_available: bool,
+    has_vertical_fn: bool,
+    dim0_inherited_batch: bool,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+    fullpos_workers_env: Option<&str>,
+    rayon_threads_env: Option<&str>,
+    alloc_cpus_override: Option<usize>,
+) -> Result<StreamingRechunkPlan> {
     if itemsize == 0 {
         return Err(FullposError::InvalidArgument(
             "itemsize must be positive".to_string(),
         ));
     }
-    if total_levels == Some(0) {
-        return Err(FullposError::InvalidArgument(
-            "total_levels must be positive".to_string(),
-        ));
-    }
-    if per_level_bytes == Some(0) {
-        return Err(FullposError::InvalidArgument(
-            "per_level_bytes must be positive".to_string(),
-        ));
-    }
+    validate_vertical_chunk_args(
+        total_levels,
+        per_level_bytes,
+        storage_chunk_levels,
+        prefetch_buffers,
+    )?;
     let eff_workers = resolve_num_workers_from_env(num_workers, fullpos_workers_env)?;
     if let Some(sc) = source_outer_chunks {
         if sc.len() != outer_shape.len() {
@@ -1769,13 +2586,17 @@ pub fn plan_streaming_rechunk_with_vertical_env(
 
     let w_128 = eff_workers as u128;
     let extra_128 = extra_private_bytes as u128;
+    let shared_128 = shared_mmap_bytes as u128;
     let avail = mem.available_bytes as u128;
-    let per_worker_avail = (avail / w_128).max(1);
+    let avail_after_shared = avail.saturating_sub(shared_128);
+    let per_worker_avail = (avail_after_shared / w_128).max(1);
 
     let budget_bytes: u128 = match explicit_max_mem_bytes {
-        Some(b) => (b.max(1) / w_128).saturating_sub(extra_128).max(1),
+        Some(b) => (b.max(1).saturating_sub(shared_128) / w_128)
+            .saturating_sub(extra_128)
+            .max(1),
         None => {
-            let safe = (avail.saturating_mul(50) / 100) / w_128;
+            let safe = (avail_after_shared.saturating_mul(50) / 100) / w_128;
             let floor = per_worker_avail.min((16 * MIB_128) / w_128).max(1);
             safe.max(floor)
                 .saturating_sub(extra_128)
@@ -1823,19 +2644,20 @@ pub fn plan_streaming_rechunk_with_vertical_env(
 
     let pareto_budget = pareto_knee_cap(rayon_threads_per_worker, budget_bytes);
     let max_planes_budget = (budget_bytes / per_plane_bytes).max(1);
-    let eff_total = match explicit_max_mem_bytes {
-        Some(b) => (mem.total_bytes as u128).min(b.max(1)),
-        None => mem.total_bytes as u128,
-    };
+    let eff_total = mem.total_bytes as u128;
     let is_low_ram = eff_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
-    let vertical_chunk_levels = total_levels.map(|n_lev| {
-        let unit = per_level_bytes
-            .map(|b| b as u128)
-            .unwrap_or(per_plane_bytes)
-            .max(1);
-        let max_cap = if is_low_ram { n_lev.min(4) } else { n_lev }.max(1);
-        ((budget_bytes / unit) as usize).clamp(1, max_cap)
-    });
+    let level_unit = per_level_bytes
+        .map(|b| b as u128)
+        .unwrap_or(per_plane_bytes)
+        .max(1);
+    let vertical_chunk_levels = compute_vertical_chunk_levels(
+        total_levels,
+        level_unit,
+        prefetch_buffers,
+        budget_bytes,
+        is_low_ram,
+        storage_chunk_levels,
+    );
 
     let clamped_tgt_horiz: Vec<u64> = match target_horiz_chunks {
         Some(th) => th
@@ -1910,6 +2732,7 @@ pub fn plan_streaming_rechunk_with_vertical_env(
             num_workers: eff_workers,
             rayon_threads_per_worker,
             extra_private_bytes,
+            shared_mmap_bytes,
             vertical_chunk_levels,
             oversubscribed,
             warnings,
@@ -2011,6 +2834,7 @@ pub fn plan_streaming_rechunk_with_vertical_env(
             num_workers: eff_workers,
             rayon_threads_per_worker,
             extra_private_bytes,
+            shared_mmap_bytes,
             vertical_chunk_levels,
             oversubscribed,
             warnings,
@@ -2056,6 +2880,7 @@ pub fn plan_streaming_rechunk_with_vertical_env(
             num_workers: eff_workers,
             rayon_threads_per_worker,
             extra_private_bytes,
+            shared_mmap_bytes,
             vertical_chunk_levels,
             oversubscribed,
             warnings,
@@ -2146,6 +2971,7 @@ pub fn plan_streaming_rechunk_with_vertical_env(
         num_workers: eff_workers,
         rayon_threads_per_worker,
         extra_private_bytes,
+        shared_mmap_bytes,
         vertical_chunk_levels,
         oversubscribed,
         warnings,
@@ -2226,7 +3052,7 @@ pub fn adjust_batch_window_multiprocess(
     num_workers: Option<usize>,
     extra_private_bytes: u64,
 ) -> Result<AdjustedBatchWindow> {
-    let env_val = std::env::var("FULLPOS_NUM_WORKERS").ok();
+    let env_val = read_workers_env();
     adjust_batch_window_with_env(
         current_batch,
         align_chunks,
@@ -2261,6 +3087,42 @@ pub fn adjust_batch_window_with_env(
     extra_private_bytes: u64,
     fullpos_workers_env: Option<&str>,
 ) -> Result<AdjustedBatchWindow> {
+    adjust_batch_window_with_shared_env(
+        current_batch,
+        align_chunks,
+        outer_shape,
+        baseline_rss_bytes,
+        current_rss_bytes,
+        available_bytes,
+        budget_bytes,
+        estimated_working_set_bytes,
+        allow_coalesce,
+        pareto_cap_bytes,
+        num_workers,
+        extra_private_bytes,
+        0,
+        fullpos_workers_env,
+    )
+}
+
+/// Multi-process closed-loop runtime RSS governor accounting for host-wide `shared_mmap_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn adjust_batch_window_with_shared_env(
+    current_batch: &[u64],
+    align_chunks: &[u64],
+    outer_shape: &[u64],
+    baseline_rss_bytes: u64,
+    current_rss_bytes: u64,
+    available_bytes: u64,
+    budget_bytes: u128,
+    estimated_working_set_bytes: u128,
+    allow_coalesce: bool,
+    pareto_cap_bytes: Option<u128>,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    fullpos_workers_env: Option<&str>,
+) -> Result<AdjustedBatchWindow> {
     let eff_workers = resolve_num_workers_from_env(num_workers, fullpos_workers_env)?;
     let n = current_batch.len();
     if align_chunks.len() != n || outer_shape.len() != n {
@@ -2280,7 +3142,8 @@ pub fn adjust_batch_window_with_env(
 
     let rss_delta = current_rss_bytes.saturating_sub(baseline_rss_bytes);
     let rss_delta_128 = rss_delta as u128;
-    let raw_headroom = (available_bytes as u128).saturating_mul(70) / 100;
+    let raw_headroom = ((available_bytes as u128).saturating_mul(70) / 100)
+        .saturating_sub(shared_mmap_bytes as u128);
     let headroom =
         (raw_headroom / (eff_workers as u128)).saturating_sub(extra_private_bytes as u128);
     let effective_budget = budget_bytes.min(headroom.max(1));
@@ -2383,6 +3246,138 @@ pub fn adjust_batch_window_with_env(
     })
 }
 
+/// Closed-loop vertical chunk governor adjusting `chunk_levels` between vertical chunks
+/// while honoring `storage_chunk_levels` alignment and `chunk_levels >= 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn adjust_vertical_chunk_levels(
+    current_chunk_levels: usize,
+    total_levels: usize,
+    storage_chunk_levels: Option<usize>,
+    baseline_rss_bytes: u64,
+    current_rss_bytes: u64,
+    available_bytes: u64,
+    budget_bytes: u128,
+    per_level_bytes: u64,
+    prefetch_buffers: usize,
+    allow_grow: bool,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+) -> Result<AdjustedVerticalChunkLevels> {
+    let env_val = read_workers_env();
+    adjust_vertical_chunk_levels_with_env(
+        current_chunk_levels,
+        total_levels,
+        storage_chunk_levels,
+        baseline_rss_bytes,
+        current_rss_bytes,
+        available_bytes,
+        budget_bytes,
+        per_level_bytes,
+        prefetch_buffers,
+        allow_grow,
+        num_workers,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        env_val.as_deref(),
+    )
+}
+
+/// Deterministic environment-injected closed-loop vertical chunk governor.
+#[allow(clippy::too_many_arguments)]
+pub fn adjust_vertical_chunk_levels_with_env(
+    current_chunk_levels: usize,
+    total_levels: usize,
+    storage_chunk_levels: Option<usize>,
+    baseline_rss_bytes: u64,
+    current_rss_bytes: u64,
+    available_bytes: u64,
+    budget_bytes: u128,
+    per_level_bytes: u64,
+    prefetch_buffers: usize,
+    allow_grow: bool,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    fullpos_workers_env: Option<&str>,
+) -> Result<AdjustedVerticalChunkLevels> {
+    if current_chunk_levels == 0 {
+        return Err(FullposError::InvalidArgument(
+            "current_chunk_levels must be positive".to_string(),
+        ));
+    }
+    validate_vertical_chunk_args(
+        Some(total_levels),
+        Some(per_level_bytes),
+        storage_chunk_levels,
+        prefetch_buffers,
+    )?;
+    let eff_workers = resolve_num_workers_from_env(num_workers, fullpos_workers_env)?;
+    let cur = current_chunk_levels.min(total_levels);
+    let rss_delta = current_rss_bytes.saturating_sub(baseline_rss_bytes);
+    let rss_delta_128 = rss_delta as u128;
+    let raw_headroom = ((available_bytes as u128).saturating_mul(70) / 100)
+        .saturating_sub(shared_mmap_bytes as u128);
+    let headroom =
+        (raw_headroom / (eff_workers as u128)).saturating_sub(extra_private_bytes as u128);
+    let effective_budget = budget_bytes.max(1).min(headroom.max(1));
+
+    let unit_bytes = (per_level_bytes as u128)
+        .saturating_mul(prefetch_buffers.max(1) as u128)
+        .max(1);
+    let cur_ws = (cur as u128).saturating_mul(unit_bytes);
+    let high_watermark = (budget_bytes.saturating_mul(80)) / 100;
+    let unexpected_growth = rss_delta_128 > cur_ws.saturating_mul(2)
+        && rss_delta_128 > (budget_bytes.saturating_mul(45)) / 100;
+    let node_pressure = headroom < cur_ws && available_bytes > 0;
+
+    if rss_delta_128 > high_watermark || unexpected_growth || node_pressure {
+        let half = (cur / 2).max(1);
+        let max_afford = ((effective_budget / unit_bytes) as usize).clamp(1, total_levels);
+        let raw_target = half.min(max_afford).max(1);
+        let mut next = align_vertical_chunk_levels(raw_target, total_levels, storage_chunk_levels);
+        if cur > 1 && next >= cur {
+            next = (cur / 2).max(1);
+        }
+        let action = if next < cur { "shrink" } else { "hold" };
+        return Ok(AdjustedVerticalChunkLevels {
+            next_chunk_levels: next.max(1),
+            action: action.to_string(),
+            rss_delta_bytes: rss_delta,
+            effective_budget_bytes: effective_budget,
+        });
+    }
+
+    if allow_grow
+        && cur < total_levels
+        && rss_delta_128 < (effective_budget.saturating_mul(35)) / 100
+    {
+        let raw_grow = cur.saturating_mul(2).min(total_levels);
+        let cand = align_vertical_chunk_levels(raw_grow, total_levels, storage_chunk_levels);
+        if cand > cur {
+            let cand_ws = (cand as u128).saturating_mul(unit_bytes);
+            let extra_ws = ((cand - cur) as u128).saturating_mul(unit_bytes);
+            if cand_ws <= effective_budget
+                && rss_delta_128.saturating_add(extra_ws) <= effective_budget
+            {
+                return Ok(AdjustedVerticalChunkLevels {
+                    next_chunk_levels: cand,
+                    action: "grow".to_string(),
+                    rss_delta_bytes: rss_delta,
+                    effective_budget_bytes: effective_budget,
+                });
+            }
+        }
+    }
+
+    Ok(AdjustedVerticalChunkLevels {
+        next_chunk_levels: cur,
+        action: "hold".to_string(),
+        rss_delta_bytes: rss_delta,
+        effective_budget_bytes: effective_budget,
+    })
+}
+
 /// Plan a safe multi-worker process and Rayon thread pool configuration from live
 /// OS/cgroup/scheduler memory and CPU limits.
 #[allow(clippy::too_many_arguments)]
@@ -2399,7 +3394,8 @@ pub fn plan_worker_pool(
     explicit_max_mem_bytes: Option<u128>,
     mem_info_override: Option<&SystemMemoryInfo>,
 ) -> Result<WorkerPoolPlan> {
-    let fullpos_workers_env = std::env::var("FULLPOS_NUM_WORKERS").ok();
+    let fullpos_workers_env = read_workers_env();
+    let eff_max_mem = explicit_max_mem_bytes.or_else(read_max_mem_env);
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
     let alloc_cpus_override = if mem_info_override.is_none() {
         Some(probe_allocation_parallelism())
@@ -2416,7 +3412,7 @@ pub fn plan_worker_pool(
         threads_per_worker,
         total_levels,
         per_level_bytes,
-        explicit_max_mem_bytes,
+        eff_max_mem,
         mem_info_override,
         fullpos_workers_env.as_deref(),
         rayon_threads_env.as_deref(),
@@ -2477,6 +3473,105 @@ pub fn plan_worker_pool_with_full_env(
     rayon_threads_env: Option<&str>,
     alloc_cpus_override: Option<usize>,
 ) -> Result<WorkerPoolPlan> {
+    plan_worker_pool_with_topology_env(
+        task_count,
+        per_worker_base_bytes,
+        extra_private_bytes,
+        0,
+        per_task_bytes,
+        min_worker_budget_bytes,
+        max_workers,
+        threads_per_worker,
+        total_levels,
+        per_level_bytes,
+        None,
+        1,
+        false,
+        true,
+        explicit_max_mem_bytes,
+        mem_info_override,
+        fullpos_workers_env,
+        rayon_threads_env,
+        alloc_cpus_override,
+    )
+}
+
+/// Topology- and shared-mmap-aware live worker-pool planner supporting host-wide
+/// `shared_mmap_bytes`, `storage_chunk_levels`, `prefetch_buffers`, `prefer_physical_cores`,
+/// and `clamp_low_ram`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_worker_pool_with_topology(
+    task_count: Option<usize>,
+    per_worker_base_bytes: u64,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    per_task_bytes: u64,
+    min_worker_budget_bytes: Option<u64>,
+    max_workers: Option<usize>,
+    threads_per_worker: Option<usize>,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+    prefer_physical_cores: bool,
+    clamp_low_ram: bool,
+    explicit_max_mem_bytes: Option<u128>,
+    mem_info_override: Option<&SystemMemoryInfo>,
+) -> Result<WorkerPoolPlan> {
+    let fullpos_workers_env = read_workers_env();
+    let eff_max_mem = explicit_max_mem_bytes.or_else(read_max_mem_env);
+    let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
+    let alloc_cpus_override = if mem_info_override.is_none() {
+        Some(probe_allocation_parallelism())
+    } else {
+        None
+    };
+    plan_worker_pool_with_topology_env(
+        task_count,
+        per_worker_base_bytes,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        per_task_bytes,
+        min_worker_budget_bytes,
+        max_workers,
+        threads_per_worker,
+        total_levels,
+        per_level_bytes,
+        storage_chunk_levels,
+        prefetch_buffers,
+        prefer_physical_cores,
+        clamp_low_ram,
+        eff_max_mem,
+        mem_info_override,
+        fullpos_workers_env.as_deref(),
+        rayon_threads_env.as_deref(),
+        alloc_cpus_override,
+    )
+}
+
+/// Topology-aware deterministic worker-pool sizing helper.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_worker_pool_with_topology_env(
+    task_count: Option<usize>,
+    per_worker_base_bytes: u64,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    per_task_bytes: u64,
+    min_worker_budget_bytes: Option<u64>,
+    max_workers: Option<usize>,
+    threads_per_worker: Option<usize>,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+    prefer_physical_cores: bool,
+    clamp_low_ram: bool,
+    explicit_max_mem_bytes: Option<u128>,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    fullpos_workers_env: Option<&str>,
+    rayon_threads_env: Option<&str>,
+    alloc_cpus_override: Option<usize>,
+) -> Result<WorkerPoolPlan> {
     if task_count == Some(0) {
         return Err(FullposError::InvalidArgument(
             "task_count must be positive".to_string(),
@@ -2497,16 +3592,12 @@ pub fn plan_worker_pool_with_full_env(
             "min_worker_budget_bytes must be positive".to_string(),
         ));
     }
-    if total_levels == Some(0) {
-        return Err(FullposError::InvalidArgument(
-            "total_levels must be positive".to_string(),
-        ));
-    }
-    if per_level_bytes == Some(0) {
-        return Err(FullposError::InvalidArgument(
-            "per_level_bytes must be positive".to_string(),
-        ));
-    }
+    validate_vertical_chunk_args(
+        total_levels,
+        per_level_bytes,
+        storage_chunk_levels,
+        prefetch_buffers,
+    )?;
     let env_workers: Option<usize> = match fullpos_workers_env {
         Some(s) if !s.trim().is_empty() => Some(resolve_num_workers_from_env(None, Some(s))?),
         _ => None,
@@ -2525,6 +3616,13 @@ pub fn plan_worker_pool_with_full_env(
         .unwrap_or(mem.logical_cpus)
         .max(mem.logical_cpus)
         .max(1);
+    let physical_cpus = mem.physical_cpus.clamp(1, alloc_cpus);
+    let numa_nodes = mem.numa_nodes.max(1);
+    let eff_cpus = if prefer_physical_cores {
+        physical_cpus
+    } else {
+        alloc_cpus
+    };
 
     let avail = mem.available_bytes as u128;
     let mut warnings = Vec::new();
@@ -2546,6 +3644,15 @@ pub fn plan_worker_pool_with_full_env(
             safe.max(floor).max(1)
         }
     };
+    let shared_128 = shared_mmap_bytes as u128;
+    if shared_128 >= safe_pool && shared_mmap_bytes > 0 {
+        warnings.push(format!(
+            "shared_mmap_bytes ({:.1} MiB) meets or exceeds safe host pool ({:.1} MiB); clamping worker budget.",
+            (shared_128 as f64) / (MIB_128 as f64),
+            (safe_pool as f64) / (MIB_128 as f64),
+        ));
+    }
+    let eff_safe_pool = safe_pool.saturating_sub(shared_128).max(1);
 
     let eff_base: u128 = if per_worker_base_bytes > 0 {
         per_worker_base_bytes as u128
@@ -2553,15 +3660,18 @@ pub fn plan_worker_pool_with_full_env(
         mem.process_rss_bytes as u128
     };
     let extra_128 = extra_private_bytes as u128;
+    let prefetch_mult = prefetch_buffers.max(1) as u128;
     let level_bytes_128 = per_level_bytes.unwrap_or(0) as u128;
     let min_budget_128: u128 = min_worker_budget_bytes
         .map(|v| (v as u128).max(1))
         .unwrap_or_else(|| {
-            let derived = level_bytes_128.max(per_task_bytes as u128);
+            let derived = level_bytes_128
+                .saturating_mul(prefetch_mult)
+                .max(per_task_bytes as u128);
             if derived > 0 {
                 derived
             } else {
-                DEFAULT_WORKER_MIN_BUDGET.min(safe_pool)
+                DEFAULT_WORKER_MIN_BUDGET.min(eff_safe_pool)
             }
         });
 
@@ -2569,22 +3679,19 @@ pub fn plan_worker_pool_with_full_env(
         .saturating_add(extra_128)
         .saturating_add(min_budget_128)
         .max(1);
-    let mem_max_workers: usize = if per_worker_base_bytes > 0 {
-        (safe_pool / footprint_per_worker).max(1) as usize
+    let mem_max_workers: usize = if per_worker_base_bytes > 0 || explicit_max_mem_bytes.is_some() {
+        (eff_safe_pool / footprint_per_worker).max(1) as usize
     } else {
-        (safe_pool.saturating_add(eff_base) / footprint_per_worker).max(1) as usize
+        (eff_safe_pool.saturating_add(eff_base) / footprint_per_worker).max(1) as usize
     };
 
-    let effective_total = match explicit_max_mem_bytes {
-        Some(b) => (mem.total_bytes as u128).min(b.max(1)),
-        None => mem.total_bytes as u128,
-    };
-    let is_low_ram = effective_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
+    let effective_total = mem.total_bytes as u128;
+    let is_low_ram = clamp_low_ram && effective_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
     let mut low_ram_clamped = false;
 
     let cpu_cap = match threads_per_worker {
-        Some(t) => (alloc_cpus / t.max(1)).max(1),
-        None => alloc_cpus.max(1),
+        Some(t) => (eff_cpus / t.max(1)).max(1),
+        None => eff_cpus.max(1),
     };
     let mut cap = cpu_cap.min(mem_max_workers);
     if let Some(mw) = max_workers {
@@ -2610,19 +3717,39 @@ pub fn plan_worker_pool_with_full_env(
         }
         1usize
     } else if threads_per_worker.is_some() || max_workers.is_some() || env_workers.is_some() {
-        cap
+        if numa_nodes > 1
+            && env_workers.is_none()
+            && threads_per_worker.is_none()
+            && task_count.is_none()
+            && cap > numa_nodes
+            && cap % numa_nodes != 0
+        {
+            ((cap / numa_nodes) * numa_nodes).max(numa_nodes)
+        } else {
+            cap
+        }
     } else {
-        let target_threads = if alloc_cpus >= 16 {
+        let target_threads = if eff_cpus >= 16 {
             4
-        } else if alloc_cpus >= 8 {
+        } else if eff_cpus >= 8 {
             2
         } else {
             1
         };
-        (alloc_cpus / target_threads).max(1).min(cap)
+        let raw_auto = (eff_cpus / target_threads).max(1).min(cap);
+        if numa_nodes > 1 && cap >= numa_nodes {
+            let aligned = ((raw_auto / numa_nodes) * numa_nodes).max(numa_nodes);
+            if aligned <= cap {
+                aligned
+            } else {
+                ((cap / numa_nodes) * numa_nodes).max(1)
+            }
+        } else {
+            raw_auto
+        }
     };
 
-    let waves = if let Some(tc) = task_count {
+    let mut waves = if let Some(tc) = task_count {
         if num_workers > 1 {
             let target_waves = ceil_div_u128(tc as u128, num_workers as u128) as usize;
             let balanced = ceil_div_u128(tc as u128, target_waves.max(1) as u128) as usize;
@@ -2640,15 +3767,40 @@ pub fn plan_worker_pool_with_full_env(
         None
     };
 
-    let max_threads_per_worker = (alloc_cpus / num_workers).max(1);
+    if numa_nodes > 1
+        && !is_low_ram
+        && env_workers.is_none()
+        && threads_per_worker.is_none()
+        && max_workers.is_none()
+        && num_workers > numa_nodes
+        && num_workers % numa_nodes != 0
+    {
+        let snapped = ((num_workers / numa_nodes) * numa_nodes).max(numa_nodes);
+        if snapped < num_workers {
+            num_workers = snapped;
+            if let Some(tc) = task_count {
+                waves = Some(ceil_div_u128(tc as u128, num_workers as u128) as usize);
+            }
+        }
+    }
+
+    let cpus_per_numa = (eff_cpus / numa_nodes).max(1);
+    let max_threads_per_worker =
+        if numa_nodes > 1 && num_workers >= numa_nodes && num_workers % numa_nodes == 0 {
+            (eff_cpus / num_workers).min(cpus_per_numa).max(1)
+        } else {
+            (eff_cpus / num_workers).max(1)
+        };
     let mut oversubscribed = false;
     let rayon_threads_per_worker = match threads_per_worker {
         Some(req) => {
-            if num_workers.saturating_mul(req) > alloc_cpus {
+            if num_workers.saturating_mul(req) > eff_cpus {
                 oversubscribed = true;
                 warnings.push(format!(
-                    "Oversubscription detected: {num_workers} workers x {req} threads ({}) exceeds {alloc_cpus} logical CPUs; clamping rayon_threads_per_worker={max_threads_per_worker}.",
-                    num_workers.saturating_mul(req)
+                    "Oversubscription detected: {num_workers} workers x {req} threads ({}) exceeds {} {}; clamping rayon_threads_per_worker={max_threads_per_worker}.",
+                    num_workers.saturating_mul(req),
+                    eff_cpus,
+                    if prefer_physical_cores { "physical CPUs" } else { "logical CPUs" },
                 ));
                 max_threads_per_worker
             } else {
@@ -2658,12 +3810,22 @@ pub fn plan_worker_pool_with_full_env(
         None => max_threads_per_worker,
     };
 
+    let numa_aligned = if numa_nodes <= 1 {
+        true
+    } else {
+        (num_workers >= numa_nodes
+            && num_workers % numa_nodes == 0
+            && rayon_threads_per_worker <= cpus_per_numa)
+            || (num_workers == 1 && rayon_threads_per_worker <= cpus_per_numa)
+    };
+
     if let Some(env_r) = parse_positive_usize_opt(rayon_threads_env) {
         let env_total = num_workers.saturating_mul(env_r);
-        if env_total > alloc_cpus {
+        if env_total > eff_cpus {
             oversubscribed = true;
             warnings.push(format!(
-                "Active RAYON_NUM_THREADS={env_r} across {num_workers} workers ({env_total} threads) exceeds {alloc_cpus} logical CPUs; apply env_recommendations['RAYON_NUM_THREADS']='{rayon_threads_per_worker}' before spawning."
+                "Active RAYON_NUM_THREADS={env_r} across {num_workers} workers ({env_total} threads) exceeds {} CPUs; apply env_recommendations['RAYON_NUM_THREADS']='{rayon_threads_per_worker}' before spawning.",
+                eff_cpus
             ));
         }
     }
@@ -2671,28 +3833,30 @@ pub fn plan_worker_pool_with_full_env(
     let w_128 = num_workers as u128;
     let base_deduct: u128 = if per_worker_base_bytes > 0 {
         per_worker_base_bytes as u128
+    } else if explicit_max_mem_bytes.is_some() {
+        eff_base
     } else if num_workers > 1 {
         eff_base.saturating_mul((num_workers - 1) as u128) / w_128
     } else {
         0
     };
-    let per_worker_budget_bytes = (safe_pool / w_128)
+    let per_worker_budget_bytes = (eff_safe_pool / w_128)
         .saturating_sub(base_deduct.saturating_add(extra_128))
         .max(1);
     let per_worker_total_rss = eff_base
         .saturating_add(extra_128)
         .saturating_add(per_worker_budget_bytes);
-    let estimated_total_rss_bytes = w_128.saturating_mul(per_worker_total_rss);
+    let estimated_total_rss_bytes =
+        shared_128.saturating_add(w_128.saturating_mul(per_worker_total_rss));
 
-    let vertical_chunk_levels = total_levels.map(|n_lev| {
-        let unit_bytes = level_bytes_128.max(per_task_bytes as u128);
-        let max_cap = if is_low_ram { n_lev.min(4) } else { n_lev }.max(1);
-        if unit_bytes > 0 {
-            ((per_worker_budget_bytes / unit_bytes) as usize).clamp(1, max_cap)
-        } else {
-            max_cap
-        }
-    });
+    let vertical_chunk_levels = compute_vertical_chunk_levels(
+        total_levels,
+        level_bytes_128.max(per_task_bytes as u128),
+        prefetch_buffers,
+        per_worker_budget_bytes,
+        is_low_ram,
+        storage_chunk_levels,
+    );
 
     let mut env_recommendations = BTreeMap::new();
     env_recommendations.insert("FULLPOS_NUM_WORKERS".to_string(), num_workers.to_string());
@@ -2708,10 +3872,16 @@ pub fn plan_worker_pool_with_full_env(
         total_bytes: mem.total_bytes,
         available_bytes: mem.available_bytes,
         logical_cpus: alloc_cpus,
+        physical_cpus,
+        numa_nodes,
+        numa_aligned,
         num_workers,
         rayon_threads_per_worker,
         per_worker_budget_bytes,
         estimated_total_rss_bytes,
+        shared_mmap_bytes,
+        prefetch_buffers,
+        storage_chunk_levels,
         vertical_chunk_levels,
         task_count,
         waves,
@@ -2994,6 +4164,9 @@ VmRSS:\t  262144 kB
             cgroup_usage_bytes: None,
             scheduler_limit_bytes: None,
             logical_cpus: 8,
+            compressed_bytes: None,
+            physical_cpus: 8,
+            numa_nodes: 1,
             probe_source: "mock".to_string(),
         };
 
@@ -3118,6 +4291,9 @@ VmRSS:\t  262144 kB
             cgroup_usage_bytes: None,
             scheduler_limit_bytes: Some(16 * GIB),
             logical_cpus: 16,
+            compressed_bytes: None,
+            physical_cpus: 16,
+            numa_nodes: 1,
             probe_source: "linux_slurm".to_string(),
         };
 
@@ -3232,6 +4408,9 @@ VmRSS:\t  262144 kB
             cgroup_usage_bytes: None,
             scheduler_limit_bytes: None,
             logical_cpus: 12,
+            compressed_bytes: None,
+            physical_cpus: 12,
+            numa_nodes: 1,
             probe_source: "macos_mach_vm".to_string(),
         };
         let laptop_plan = plan_worker_pool_with_env(
@@ -3266,6 +4445,9 @@ VmRSS:\t  262144 kB
             cgroup_usage_bytes: None,
             scheduler_limit_bytes: None,
             logical_cpus: 8,
+            compressed_bytes: None,
+            physical_cpus: 8,
+            numa_nodes: 1,
             probe_source: "macos_mach_vm".to_string(),
         };
         let tight_lvl = plan_worker_pool_with_env(
@@ -3296,6 +4478,9 @@ VmRSS:\t  262144 kB
             cgroup_usage_bytes: None,
             scheduler_limit_bytes: None,
             logical_cpus: 64,
+            compressed_bytes: None,
+            physical_cpus: 64,
+            numa_nodes: 1,
             probe_source: "linux_proc_meminfo".to_string(),
         };
         let balanced = plan_worker_pool_with_env(
@@ -3370,5 +4555,239 @@ VmRSS:\t  262144 kB
         assert!(over.oversubscribed);
         assert_eq!(over.rayon_threads_per_worker, 64);
         assert!(!over.warnings.is_empty());
+    }
+
+    #[test]
+    fn planner_probes_schedulers_macos_windows_and_topology() {
+        // Complex Slurm CPU strings
+        assert_eq!(parse_slurm_cpu_count("16(x2)", 0), Some(16));
+        assert_eq!(parse_slurm_cpu_count("16(x2)", 1), Some(16));
+        assert_eq!(parse_slurm_cpu_count("16(x2),8", 2), Some(8));
+        assert_eq!(parse_slurm_cpu_count("4,12", 1), Some(12));
+        assert_eq!(
+            allocation_parallelism_full(
+                None,
+                Some("16(x2),8"),
+                Some("2"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                64
+            ),
+            8
+        );
+
+        // LSF and SGE/UGE CPU and memory probes
+        assert_eq!(
+            parse_lsf_mcpu_hosts("node01.cluster 8 node02.cluster 16", Some("node02")),
+            Some(16)
+        );
+        assert_eq!(
+            allocation_parallelism_full(
+                None,
+                None,
+                None,
+                None,
+                Some("12"),
+                Some("node01 8 node02 16"),
+                Some("node01"),
+                None,
+                64
+            ),
+            8
+        );
+        assert_eq!(
+            allocation_parallelism_full(None, None, None, None, None, None, None, Some("24"), 64),
+            24
+        );
+        assert_eq!(parse_lsf_memory_limit("4096", None), Some(4096 * 1024));
+        assert_eq!(parse_lsf_memory_limit("4096", Some("MB")), Some(4096 * MIB));
+        assert_eq!(parse_sge_h_vmem("16G,32G"), Some(16 * GIB));
+
+        let lsf_mem = parse_hpc_memory_limit_full(
+            None,
+            Some("1G"),
+            Some("8(x2)"),
+            Some("0"),
+            None,
+            Some("4096"),
+            Some("MB"),
+            None,
+            64,
+        );
+        assert_eq!(lsf_mem, Some((4096 * MIB, "linux_lsf")));
+
+        let sge_mem =
+            parse_hpc_memory_limit_full(None, None, None, None, None, None, None, Some("6G"), 64);
+        assert_eq!(sge_mem, Some((6 * GIB, "linux_sge")));
+
+        // macOS compressed memory pressure discount
+        let (eff_low_comp, comp_lo) = macos_effective_available_bytes(
+            16 * GIB,
+            16384,
+            (4 * GIB) / 16384,
+            (2 * GIB) / 16384,
+            0,
+            (2 * GIB) / 16384,
+            GIB / 16384,
+        );
+        assert_eq!(comp_lo, GIB);
+        assert_eq!(eff_low_comp, 6 * GIB - 512 * MIB);
+
+        let (eff_hi_comp, comp_hi) = macos_effective_available_bytes(
+            16 * GIB,
+            16384,
+            (4 * GIB) / 16384,
+            (2 * GIB) / 16384,
+            0,
+            (4 * GIB) / 16384,
+            (5 * GIB) / 16384,
+        );
+        assert_eq!(comp_hi, 5 * GIB);
+        assert_eq!(eff_hi_comp, GIB);
+
+        // Windows Job Object limit clamping
+        let (tot, av, lim, src) =
+            apply_windows_job_limit(64 * GIB, 48 * GIB, GIB, Some(8 * GIB), None);
+        assert_eq!(tot, 8 * GIB);
+        assert_eq!(av, 7 * GIB);
+        assert_eq!(lim, Some(8 * GIB));
+        assert_eq!(src, "windows_job_object");
+
+        // Linux /proc/cpuinfo physical cores + NUMA node parser
+        assert_eq!(parse_linux_numa_online("0-1"), Some(2));
+        assert_eq!(parse_linux_numa_online("0,2-3"), Some(3));
+        let cpuinfo = "\
+processor\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n\n\
+processor\t: 1\nphysical id\t: 0\ncore id\t\t: 0\n\n\
+processor\t: 2\nphysical id\t: 1\ncore id\t\t: 0\n\n\
+processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
+        assert_eq!(parse_linux_cpuinfo_physical_cores(cpuinfo), Some(2));
+    }
+
+    #[test]
+    fn planner_shared_mmap_storage_align_prefetch_numa_and_vertical_governor() {
+        let dual_socket = SystemMemoryInfo {
+            total_bytes: 256 * GIB,
+            available_bytes: 128 * GIB,
+            process_rss_bytes: 256 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 64,
+            compressed_bytes: None,
+            physical_cpus: 32,
+            numa_nodes: 2,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+
+        // 1. shared_mmap_bytes deducted ONCE host-wide (not * W), plus storage alignment & prefetch=2
+        let p_shared = plan_worker_pool_with_topology_env(
+            Some(16),
+            0,
+            0,
+            4 * GIB,
+            0,
+            None,
+            Some(4),
+            None,
+            Some(137),
+            Some(512 * MIB),
+            Some(16),
+            2,
+            true,
+            true,
+            None,
+            Some(&dual_socket),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_shared.num_workers, 4);
+        assert_eq!(p_shared.physical_cpus, 32);
+        assert_eq!(p_shared.numa_nodes, 2);
+        assert!(p_shared.numa_aligned);
+        // prefer_physical_cores=True uses 32 physical cores across 4 workers -> 8 threads/worker
+        assert_eq!(p_shared.rayon_threads_per_worker, 8);
+        // safe_pool = 64 GiB - 4 GiB shared_mmap = 60 GiB -> 15 GiB/worker (- ~192 MiB base)
+        assert!(p_shared.per_worker_budget_bytes > 14 * (GIB as u128));
+        assert_eq!(p_shared.shared_mmap_bytes, 4 * GIB);
+        // unit_bytes = 512 MiB * 2 prefetch = 1 GiB -> raw ~14 -> aligned to divisor of 16 => 8
+        assert_eq!(p_shared.vertical_chunk_levels, Some(8));
+
+        // 2. Streaming rechunk plan deducts shared_mmap_bytes once & aligns vertical_chunk_levels
+        let sr = plan_streaming_rechunk_with_topology_env(
+            &[12, 137],
+            1024,
+            &[32, 64],
+            4,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+            false,
+            Some(&dual_socket),
+            Some(4),
+            512 * MIB,
+            4 * GIB,
+            Some(137),
+            Some(1024 * MIB),
+            Some(16),
+            2,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sr.shared_mmap_bytes, 4 * GIB);
+        // avail_after_shared = 124 GiB -> 50% / 4 = 15.5 GiB - 512 MiB = 15 GiB; unit = 2 GiB -> raw 7 -> aligned to divisor of 16 => 4
+        assert_eq!(sr.vertical_chunk_levels, Some(4));
+
+        // 3. Runtime closed-loop vertical chunk governor shrinks cleanly on pressure and respects storage alignment
+        let shrink = adjust_vertical_chunk_levels_with_env(
+            16,
+            137,
+            Some(16),
+            256 * MIB,
+            4 * GIB + 512 * MIB,
+            16 * GIB,
+            4 * (GIB as u128),
+            256 * MIB,
+            2,
+            false,
+            Some(1),
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(shrink.action, "shrink");
+        assert_eq!(shrink.next_chunk_levels, 8);
+
+        let min_clamp = adjust_vertical_chunk_levels_with_env(
+            1,
+            137,
+            Some(16),
+            256 * MIB,
+            8 * GIB,
+            512 * MIB,
+            512 * (MIB_128),
+            256 * MIB,
+            2,
+            false,
+            Some(1),
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(min_clamp.next_chunk_levels, 1);
     }
 }

@@ -38,6 +38,8 @@ from ..grids import (
 FPW_MAGIC = b"FPWGHT01"
 FPW_VERSION = 1
 FPW_HEADER_SIZE = 192
+FPW_FLAG_CSR = 0
+FPW_FLAG_STENCIL_QUAD12_MONOTONIC = 1
 _ALIGN = 64
 
 # <8s (magic) + 2*I (version, flags) + 9*Q (n_src, n_tgt, nnz, meta_off, meta_len,
@@ -398,9 +400,20 @@ class LoadedFpwWeights:
     col_idx: np.ndarray
     weights: np.ndarray
     mmap_enabled: bool
+    flags: int = FPW_FLAG_CSR
     weight_metadata: dict[str, Any] = field(default_factory=dict)
     _mmap_file: Any = None
     _mmap_buf: Any = None
+
+    @property
+    def is_stencil_monotonic(self) -> bool:
+        """Return ``True`` if backed by a fixed 12-point monotonic stencil."""
+        return self.flags == FPW_FLAG_STENCIL_QUAD12_MONOTONIC
+
+    @property
+    def mmap_nbytes(self) -> int:
+        """Total byte size of the weight buffers (`row_ptr + col_idx + weights`)."""
+        return int(self.row_ptr.nbytes + self.col_idx.nbytes + self.weights.nbytes)
 
     def close(self) -> None:
         """Release the underlying ``mmap`` buffer and file handle if open."""
@@ -438,10 +451,14 @@ def write_fpw(
     n_tgt: int,
     fullpos_version: str,
     weight_metadata: dict[str, Any] | None = None,
+    flags: int = FPW_FLAG_CSR,
 ) -> Path:
-    """Atomically write CSR weights and metadata to a 64-byte-aligned ``.fpw`` file."""
+    """Atomically write CSR or stencil weights and metadata to a 64-byte-aligned ``.fpw`` file."""
     if sys.byteorder != "little":
         raise NotImplementedError(".fpw weight persistence requires a little-endian host")
+    flags_int = int(flags)
+    if flags_int not in (FPW_FLAG_CSR, FPW_FLAG_STENCIL_QUAD12_MONOTONIC):
+        raise ValueError(f"unsupported .fpw flags: {flags_int}")
 
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -494,7 +511,7 @@ def write_fpw(
         "<8sIIQQQQQQQQQ",
         FPW_MAGIC,
         FPW_VERSION,
-        0,
+        flags_int,
         int(n_src),
         int(n_tgt),
         nnz,
@@ -526,7 +543,7 @@ def write_fpw(
     header = _HEADER_STRUCT.pack(
         FPW_MAGIC,
         FPW_VERSION,
-        0,
+        flags_int,
         int(n_src),
         int(n_tgt),
         nnz,
@@ -622,8 +639,12 @@ def read_fpw(
             raise ValueError(
                 f"unsupported .fpw format version {version} in {src_path} (expected {FPW_VERSION})"
             )
-        if flags != 0:
+        if flags not in (FPW_FLAG_CSR, FPW_FLAG_STENCIL_QUAD12_MONOTONIC):
             raise ValueError(f"unsupported .fpw flags {flags} in {src_path}")
+        if flags == FPW_FLAG_STENCIL_QUAD12_MONOTONIC and nnz != 12 * n_tgt:
+            raise ValueError(
+                f"corrupt monotonic stencil nnz={nnz} in {src_path} (expected 12 * {n_tgt})"
+            )
         if total_file_size != file_size:
             raise ValueError(
                 f"corrupt or truncated .fpw file {src_path}: expected {total_file_size} bytes, got {file_size}"
@@ -725,6 +746,7 @@ def read_fpw(
             col_idx=col_idx,
             weights=weights,
             mmap_enabled=bool(mmap_mode),
+            flags=int(flags),
             weight_metadata=_restore_json_value(meta.get("weight_metadata", {})),
             _mmap_file=f,
             _mmap_buf=mm,

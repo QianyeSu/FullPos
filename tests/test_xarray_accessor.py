@@ -794,3 +794,32 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     assert ds_pool.task_count == 4
     assert ds_pool.vertical_chunk_levels is not None
     assert 1 <= ds_pool.vertical_chunk_levels <= ds.sizes["hybrid"]
+
+    # Extended planner and lazy vertical auto_stream accessor forwarding
+    da_pool_p2 = ds["t"].fp.plan_worker_pool(
+        task_count=4,
+        level_dim="hybrid",
+        max_mem="64MiB",
+        shared_mmap_bytes=1024 * 1024,
+        storage_chunk_levels=2,
+        prefetch_buffers=2,
+        prefer_physical_cores=True,
+    )
+    assert da_pool_p2.shared_mmap_bytes == 1024 * 1024
+    assert da_pool_p2.storage_chunk_levels == 2
+    assert da_pool_p2.prefetch_buffers == 2
+
+    ak = np.linspace(0.0, 0.0, ds.sizes["hybrid"] + 1)
+    bk = np.linspace(0.0, 1.0, ds.sizes["hybrid"] + 1)
+    ci_eager = ds["t"].fp.column_integral(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False)
+    ci_stream = ds["t"].fp.column_integral(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], chunks={"hybrid": 2}, auto_stream=True)
+    assert ci_stream.dims == ci_eager.dims and ci_stream.shape == ci_eager.shape
+    np.testing.assert_allclose(ci_stream.values, ci_eager.values, rtol=1e-13, atol=1e-12)
+    cs_eager = ds["t"].fp.column_cumsum(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False)
+    cs_stream = ds["t"].fp.column_cumsum(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], chunks={"hybrid": 2}, auto_stream=True)
+    assert cs_stream.dims == cs_eager.dims and cs_stream.shape == cs_eager.shape
+    np.testing.assert_allclose(cs_stream.values, cs_eager.values, rtol=1e-13, atol=1e-12)
+    vv_eager = ds["t"].fp.vertical_velocity(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False)
+    vv_stream = ds["t"].fp.vertical_velocity(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], chunks=2, auto_stream=True)
+    assert vv_stream.dims == vv_eager.dims and vv_stream.shape == vv_eager.shape
+    np.testing.assert_allclose(vv_stream.values, vv_eager.values, rtol=1e-13, atol=1e-12)

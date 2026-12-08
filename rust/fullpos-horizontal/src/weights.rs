@@ -24,7 +24,7 @@ use crate::knn::{KnnKernel, KnnPlan, RestructurePlan};
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
     should_parallelize, HaloHorizontalPlan, HaloPlanKernel, RegularHorizontalPlan,
-    RegularPlanKernel, SeparableRowKind,
+    RegularPlanKernel, RingLonTable, SeparableLatRow, SeparableRowKind,
 };
 use crate::suhow::{InterpolationMethod, MonotonicMode};
 use crate::voronoi::VoronoiPlan;
@@ -75,6 +75,56 @@ fn push_dedup_nonzero_row(entries: &[(u32, f64)], out_col: &mut Vec<u32>, out_w:
     }
     out_col.truncate(write_pos);
     out_w.truncate(write_pos);
+}
+
+#[inline]
+fn cubic_4pt_weights(d: f64) -> [f64; 4] {
+    let w3 = ((1.0 + d) * d * (d - 1.0)) / 6.0;
+    let w2 = -((1.0 + d) * d * (d - 2.0)) * 0.5;
+    let w1 = ((1.0 + d) * (d - 1.0) * (d - 2.0)) * 0.5;
+    let w0 = 1.0 - w1 - w2 - w3;
+    [w0, w1, w2, w3]
+}
+
+/// Build the 12 `(col_idx, weight)` stencil pairs for one separable `Quadratic12` interior
+/// target point in exact OpenIFS `FPINT12` slot order `[core0..3, outer0..7]`.
+#[inline]
+fn eval_quad12_stencil_row(
+    row: &SeparableLatRow,
+    ring_tables: &[RingLonTable],
+    tx: usize,
+) -> [(u32, f64); 12] {
+    let t0 = &ring_tables[row.ring_idx[0] as usize];
+    let t1 = &ring_tables[row.ring_idx[1] as usize];
+    let t2 = &ring_tables[row.ring_idx[2] as usize];
+    let t3 = &ring_tables[row.ring_idx[3] as usize];
+    let [o0, o1, o2, o3] = row.src_off;
+    let [n0, n1, n2, n3] = row.src_n;
+    let [wy0, wy1, wy2, wy3] = row.zwy;
+
+    let c0 = t0.col_base[tx] as usize;
+    let d0 = t0.zdlo[tx];
+    let c1 = t1.col_base[tx] as usize;
+    let wx1 = cubic_4pt_weights(t1.zdlo[tx]);
+    let c2 = t2.col_base[tx] as usize;
+    let wx2 = cubic_4pt_weights(t2.zdlo[tx]);
+    let c3 = t3.col_base[tx] as usize;
+    let d3 = t3.zdlo[tx];
+
+    [
+        ((o1 + c1) as u32, wx1[1] * wy1),
+        ((o1 + ((c1 + 1) % n1)) as u32, wx1[2] * wy1),
+        ((o2 + c2) as u32, wx2[1] * wy2),
+        ((o2 + ((c2 + 1) % n2)) as u32, wx2[2] * wy2),
+        ((o0 + c0) as u32, (1.0 - d0) * wy0),
+        ((o0 + ((c0 + 1) % n0)) as u32, d0 * wy0),
+        ((o1 + ((c1 + n1 - 1) % n1)) as u32, wx1[0] * wy1),
+        ((o1 + ((c1 + 2) % n1)) as u32, wx1[3] * wy1),
+        ((o2 + ((c2 + n2 - 1) % n2)) as u32, wx2[0] * wy2),
+        ((o2 + ((c2 + 2) % n2)) as u32, wx2[3] * wy2),
+        ((o3 + c3) as u32, (1.0 - d3) * wy3),
+        ((o3 + ((c3 + 1) % n3)) as u32, d3 * wy3),
+    ]
 }
 
 impl RegularHorizontalPlan {
@@ -161,51 +211,9 @@ impl RegularHorizontalPlan {
                                 }
                             } else {
                                 // Unclamped Quadratic12 (12-point stencil)
-                                let t0 = &ring_tables[row.ring_idx[0] as usize];
-                                let t1 = &ring_tables[row.ring_idx[1] as usize];
-                                let t2 = &ring_tables[row.ring_idx[2] as usize];
-                                let t3 = &ring_tables[row.ring_idx[3] as usize];
-                                let [o0, o1, o2, o3] = row.src_off;
-                                let [n0, n1, n2, n3] = row.src_n;
-                                let [wy0, wy1, wy2, wy3] = row.zwy;
                                 for tx in 0..*n_tlon {
-                                    let c0 = t0.col_base[tx] as usize;
-                                    let d0 = t0.zdlo[tx];
-                                    let c1 = t1.col_base[tx] as usize;
-                                    let d1 = t1.zdlo[tx];
-                                    let c2 = t2.col_base[tx] as usize;
-                                    let d2 = t2.zdlo[tx];
-                                    let c3 = t3.col_base[tx] as usize;
-                                    let d3 = t3.zdlo[tx];
-
-                                    let wx1_3 = ((1.0 + d1) * d1 * (d1 - 1.0)) / 6.0;
-                                    let wx1_2 = -((1.0 + d1) * d1 * (d1 - 2.0)) * 0.5;
-                                    let wx1_1 = ((1.0 + d1) * (d1 - 1.0) * (d1 - 2.0)) * 0.5;
-                                    let wx1_0 = 1.0 - wx1_1 - wx1_2 - wx1_3;
-
-                                    let wx2_3 = ((1.0 + d2) * d2 * (d2 - 1.0)) / 6.0;
-                                    let wx2_2 = -((1.0 + d2) * d2 * (d2 - 2.0)) * 0.5;
-                                    let wx2_1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) * 0.5;
-                                    let wx2_0 = 1.0 - wx2_1 - wx2_2 - wx2_3;
-
-                                    // Core 4 entries first, then outer 8 entries (matching FPINT12 order)
-                                    scratch[0] = ((o1 + c1) as u32, wx1_1 * wy1);
-                                    scratch[1] = ((o1 + ((c1 + 1) % n1)) as u32, wx1_2 * wy1);
-                                    scratch[2] = ((o2 + c2) as u32, wx2_1 * wy2);
-                                    scratch[3] = ((o2 + ((c2 + 1) % n2)) as u32, wx2_2 * wy2);
-                                    scratch[4] = ((o0 + c0) as u32, (1.0 - d0) * wy0);
-                                    scratch[5] = ((o0 + ((c0 + 1) % n0)) as u32, d0 * wy0);
-                                    scratch[6] = ((o1 + ((c1 + n1 - 1) % n1)) as u32, wx1_0 * wy1);
-                                    scratch[7] = ((o1 + ((c1 + 2) % n1)) as u32, wx1_3 * wy1);
-                                    scratch[8] = ((o2 + ((c2 + n2 - 1) % n2)) as u32, wx2_0 * wy2);
-                                    scratch[9] = ((o2 + ((c2 + 2) % n2)) as u32, wx2_3 * wy2);
-                                    scratch[10] = ((o3 + c3) as u32, (1.0 - d3) * wy3);
-                                    scratch[11] = ((o3 + ((c3 + 1) % n3)) as u32, d3 * wy3);
-                                    push_dedup_nonzero_row(
-                                        &scratch[..12],
-                                        &mut col_idx,
-                                        &mut weights,
-                                    );
+                                    let pairs = eval_quad12_stencil_row(row, ring_tables, tx);
+                                    push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
                                     row_ptr.push(col_idx.len() as u64);
                                 }
                             }
@@ -270,6 +278,77 @@ impl RegularHorizontalPlan {
             | RegularPlanKernel::UnstructuredCubicQm { .. }
             | RegularPlanKernel::UnstructuredWeno { .. } => unreachable!(),
         }
+    }
+
+    /// Extract fixed 12-point stencil buffers `(n_tgt, n_src, col_idx, weights)`
+    /// for `quadratic12` (including `monotonic=True`), preserving exact FPINT12
+    /// slot order `[core0..3, outer0..7]` so runtime clamping can share a
+    /// read-only `mmap` table across workers.
+    pub fn extract_quadratic12_stencil(&self) -> Result<(usize, usize, Vec<u32>, Vec<f64>)> {
+        if self.method != InterpolationMethod::Quadratic12 {
+            return Err(FullposError::InvalidArgument(format!(
+                "extract_quadratic12_stencil requires method='quadratic12', got {:?}",
+                self.method
+            )));
+        }
+        let n_src = self.source_grid.npoints;
+        let n_tgt = self.n_targets;
+        let total = n_tgt.checked_mul(12).ok_or_else(|| {
+            FullposError::InvalidArgument("quadratic12 stencil size overflows usize".to_string())
+        })?;
+        let mut col_idx = Vec::with_capacity(total);
+        let mut weights = Vec::with_capacity(total);
+
+        match &self.kernel {
+            RegularPlanKernel::Separable {
+                n_tlon,
+                rows,
+                ring_tables,
+                polar_lon_tables,
+            } => {
+                for row_kind in rows {
+                    match row_kind {
+                        SeparableRowKind::PolarNearest {
+                            src_off,
+                            polar_lon_table_idx,
+                        } => {
+                            let cols = &polar_lon_tables[*polar_lon_table_idx as usize][..*n_tlon];
+                            for &c in cols {
+                                col_idx.push((*src_off + c as usize) as u32);
+                                weights.push(1.0);
+                                col_idx.extend([0_u32; 11]);
+                                weights.extend([0.0_f64; 11]);
+                            }
+                        }
+                        SeparableRowKind::Interior(row) => {
+                            for tx in 0..*n_tlon {
+                                let pairs = eval_quad12_stencil_row(row, ring_tables, tx);
+                                for &(c, w) in &pairs {
+                                    col_idx.push(c);
+                                    weights.push(w);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RegularPlanKernel::UnstructuredQuadratic12 {
+                indices,
+                weights: ws,
+            } => {
+                for (idx, w) in indices.iter().zip(ws.iter()) {
+                    col_idx.extend_from_slice(idx);
+                    weights.extend_from_slice(w);
+                }
+            }
+            _ => {
+                return Err(FullposError::InvalidArgument(
+                    "extract_quadratic12_stencil cannot extract a non-quadratic12 kernel"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok((n_tgt, n_src, col_idx, weights))
     }
 }
 
@@ -1588,6 +1667,253 @@ pub fn apply_csr_batch<T: FullposFloat>(
     Ok(out)
 }
 
+#[inline]
+fn eval_quad12_renormalized_clamped<T: FullposFloat>(
+    idx_s: &[u32],
+    w_s: &[f64],
+    src: &[T],
+    mask_row: Option<&[bool]>,
+    nan: T,
+    ze: f64,
+) -> T {
+    let mut sum_wv = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    let mut init = false;
+    let mut zmn = nan;
+    let mut zmx = nan;
+    for k in 0..12 {
+        let w = w_s[k];
+        if w == 0.0 {
+            continue;
+        }
+        let c = idx_s[k] as usize;
+        if !mask_row.is_some_and(|m| m[c]) && src[c].is_finite() {
+            let v = src[c];
+            sum_wv += w * v.to_f64();
+            sum_w += w;
+            if k < 4 && w >= ze {
+                if !init {
+                    zmn = v;
+                    zmx = v;
+                    init = true;
+                } else {
+                    zmn = zmn.min_val(v);
+                    zmx = zmx.max_val(v);
+                }
+            }
+        }
+    }
+    if sum_w == 0.0 {
+        return nan;
+    }
+    let mut val = T::from_f64(sum_wv / sum_w);
+    if init {
+        val = val.max_val(zmn).min_val(zmx);
+    }
+    val
+}
+
+#[inline(never)]
+fn validate_quad12_stencil_inputs(
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    values_len: usize,
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+) -> Result<(usize, usize, bool)> {
+    if col_idx.len() != weights.len() || !col_idx.len().is_multiple_of(12) {
+        return Err(FullposError::InvalidArgument(format!(
+            "quadratic12 stencil col_idx ({}) and weights ({}) must have equal lengths divisible by 12",
+            col_idx.len(),
+            weights.len()
+        )));
+    }
+    if nfields == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nfields must be positive".to_string(),
+        ));
+    }
+    let n_tgt = col_idx.len() / 12;
+    let expected_in = n_src.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("stencil batch input size overflows usize".to_string())
+    })?;
+    if values_len != expected_in {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_in} elements ({nfields} fields x {n_src} source points)"),
+            format!("{values_len} elements"),
+        ));
+    }
+    let per_field_mask = match src_mask {
+        None => false,
+        Some(m) if m.len() == n_src => false,
+        Some(m) if m.len() == expected_in => true,
+        Some(m) => {
+            return Err(FullposError::dim_mismatch(
+                format!("{n_src} or {expected_in} mask entries"),
+                format!("{} mask entries", m.len()),
+            ));
+        }
+    };
+    let out_len = n_tgt.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("stencil batch output size overflows usize".to_string())
+    })?;
+    Ok((n_tgt, out_len, per_field_mask))
+}
+
+/// Apply a pre-extracted 12-point `quadratic12` stencil `(col_idx, weights)` with
+/// runtime OpenIFS `FPINT12` 4-point monotonic clamping across `nfields` fields.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+) -> Result<Vec<T>> {
+    let (n_tgt, out_len, per_field_mask) =
+        validate_quad12_stencil_inputs(col_idx, weights, n_src, values.len(), nfields, src_mask)?;
+    let mut out = vec![T::ZERO; out_len];
+    if n_tgt == 0 {
+        return Ok(out);
+    }
+
+    let oob = AtomicBool::new(false);
+    let nan = T::from_f64(f64::NAN);
+    const ZE: f64 = f64::EPSILON * 10.0;
+
+    let eval_row = |src: &[T], mask_row: Option<&[bool]>, row: usize| -> T {
+        let base = row * 12;
+        let idx_s = &col_idx[base..base + 12];
+        let w_s = &weights[base..base + 12];
+
+        let mut all_valid = true;
+        let mut max_abs_w = 0.0_f64;
+        let mut heaviest_k = 0_usize;
+
+        for k in 0..12 {
+            let c = idx_s[k] as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                return nan;
+            }
+            let w = w_s[k];
+            let aw = w.abs();
+            if aw > max_abs_w {
+                max_abs_w = aw;
+                heaviest_k = k;
+            }
+            if w != 0.0 && (mask_row.is_some_and(|m| m[c]) || !src[c].is_finite()) {
+                all_valid = false;
+            }
+        }
+
+        if max_abs_w == 0.0 {
+            return nan;
+        }
+        if all_valid {
+            let mut sum = 0.0_f64;
+            for k in 0..12 {
+                let w = w_s[k];
+                if w != 0.0 {
+                    sum += w * src[idx_s[k] as usize].to_f64();
+                }
+            }
+            let mut val = T::from_f64(sum);
+            let mut init = false;
+            let mut zmn = val;
+            let mut zmx = val;
+            for k in 0..4 {
+                if w_s[k] >= ZE {
+                    let v = src[idx_s[k] as usize];
+                    if !init {
+                        zmn = v;
+                        zmx = v;
+                        init = true;
+                    } else {
+                        zmn = zmn.min_val(v);
+                        zmx = zmx.max_val(v);
+                    }
+                }
+            }
+            if init {
+                val = val.max_val(zmn).min_val(zmx);
+            }
+            return val;
+        }
+
+        match missing_mode {
+            MissingValueMode::MissingIfAny => nan,
+            MissingValueMode::Heaviest | MissingValueMode::MissingIfHeaviest => {
+                let hc = idx_s[heaviest_k] as usize;
+                let h_valid = !mask_row.is_some_and(|m| m[hc]) && src[hc].is_finite();
+                if !h_valid {
+                    nan
+                } else if missing_mode == MissingValueMode::Heaviest {
+                    src[hc]
+                } else {
+                    eval_quad12_renormalized_clamped(idx_s, w_s, src, mask_row, nan, ZE)
+                }
+            }
+            MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {
+                eval_quad12_renormalized_clamped(idx_s, w_s, src, mask_row, nan, ZE)
+            }
+        }
+    };
+
+    if nfields == 1 {
+        if should_parallelize(n_tgt) {
+            out.par_iter_mut().enumerate().for_each(|(row, dst)| {
+                *dst = eval_row(values, src_mask, row);
+            });
+        } else {
+            for (row, dst) in out.iter_mut().enumerate() {
+                *dst = eval_row(values, src_mask, row);
+            }
+        }
+    } else if should_parallelize(out_len) {
+        out.par_chunks_mut(n_tgt)
+            .enumerate()
+            .for_each(|(f, out_f)| {
+                let src_f = &values[f * n_src..(f + 1) * n_src];
+                let mask_row = src_mask.map(|m| {
+                    if per_field_mask {
+                        &m[f * n_src..(f + 1) * n_src]
+                    } else {
+                        m
+                    }
+                });
+                for (row, dst) in out_f.iter_mut().enumerate() {
+                    *dst = eval_row(src_f, mask_row, row);
+                }
+            });
+    } else {
+        for f in 0..nfields {
+            let src_f = &values[f * n_src..(f + 1) * n_src];
+            let mask_row = src_mask.map(|m| {
+                if per_field_mask {
+                    &m[f * n_src..(f + 1) * n_src]
+                } else {
+                    m
+                }
+            });
+            let out_f = &mut out[f * n_tgt..(f + 1) * n_tgt];
+            for (row, dst) in out_f.iter_mut().enumerate() {
+                *dst = eval_row(src_f, mask_row, row);
+            }
+        }
+    }
+
+    if oob.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(format!(
+            "quadratic12 stencil column index out of bounds for n_src={n_src}"
+        )));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1955,5 +2281,94 @@ mod tests {
             MissingValueMode::Renormalize,
         )
         .is_err());
+    }
+
+    #[test]
+    fn quadratic12_monotonic_stencil_matches_regular_plan_and_handles_missing() {
+        let grid = GaussianGridSpec::regular(8, 16).unwrap();
+        let src_lats = synth_lats_rad(8);
+        let n_tlat = 10;
+        let n_tlon = 20;
+        let mut flat_lats = Vec::with_capacity(n_tlat * n_tlon);
+        let mut flat_lons = Vec::with_capacity(n_tlat * n_tlon);
+        for iy in 0..n_tlat {
+            let lat = (85.0 - 170.0 * (iy as f64) / ((n_tlat - 1) as f64)).to_radians();
+            for ix in 0..n_tlon {
+                flat_lats.push(lat);
+                flat_lons.push((ix as f64 * (360.0 / n_tlon as f64)).to_radians());
+            }
+        }
+        let plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            SourceRowGrid::from(&grid),
+            &src_lats,
+            &flat_lats,
+            &flat_lons,
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Clamp4Point,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+        assert!(plan.to_csr().is_err());
+
+        let (n_tgt, n_src, col_idx, weights) = plan.extract_quadratic12_stencil().unwrap();
+        assert_eq!(n_tgt, 200);
+        assert_eq!(n_src, 128);
+        assert_eq!(col_idx.len(), 200 * 12);
+        assert_eq!(weights.len(), 200 * 12);
+
+        let nfields = 3;
+        let mut values = vec![0.0_f64; nfields * n_src];
+        for f in 0..nfields {
+            for i in 0..n_src {
+                let x = i as f64 * 0.13 + (f as f64) * 1.7;
+                values[f * n_src + i] = x.sin() + 0.5 * (2.3 * x).cos();
+            }
+        }
+        let expected = plan.apply_batch(&values, nfields).unwrap();
+        let got = apply_quadratic12_monotonic_stencil_batch(
+            &col_idx,
+            &weights,
+            n_src,
+            &values,
+            nfields,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+        )
+        .unwrap();
+        for (a, b) in expected.iter().zip(got.iter()) {
+            assert!((a - b).abs() <= 1.0e-13, "expected {a}, got {b}");
+        }
+
+        // Verify f32 parity too
+        let values_f32: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+        let expected_f32 = plan.apply_batch(&values_f32, nfields).unwrap();
+        let got_f32 = apply_quadratic12_monotonic_stencil_batch(
+            &col_idx,
+            &weights,
+            n_src,
+            &values_f32,
+            nfields,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+        )
+        .unwrap();
+        for (a, b) in expected_f32.iter().zip(got_f32.iter()) {
+            assert!((a - b).abs() <= 1.0e-5, "f32 expected {a}, got {b}");
+        }
+
+        // Verify masked source points do not panic and respect MissingIfAny
+        let mut mask = vec![false; n_src];
+        mask[col_idx[0] as usize] = true;
+        let masked = apply_quadratic12_monotonic_stencil_batch(
+            &col_idx,
+            &weights,
+            n_src,
+            &values[..n_src],
+            1,
+            Some(&mask),
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        assert!(masked[0].is_nan());
     }
 }

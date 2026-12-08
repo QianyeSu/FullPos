@@ -6,6 +6,9 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
+    "AdaptiveVerticalChunker": (".vertical", "AdaptiveVerticalChunker"),
+    "CooperativeHostLease": (".interpolation.zarr_io", "CooperativeHostLease"),
+    "CooperativeLedgerSnapshot": (".interpolation.zarr_io", "CooperativeLedgerSnapshot"),
     "CubedSphereGrid": (".grids", "CubedSphereGrid"),
     "CurvilinearGrid": (".grids", "CurvilinearGrid"),
     "FullposDataArrayAccessor": (".xarray_accessor", "FullposDataArrayAccessor"),
@@ -14,6 +17,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "LamSpectralTransform": (".spectral", "LamSpectralTransform"),
     "ProjectedGrid": (".grids", "ProjectedGrid"),
     "RegularLatLonGrid": (".grids", "RegularLatLonGrid"),
+    "ResourceBudget": ("._resource_budget", "ResourceBudget"),
     "StreamRegridPlan": (".interpolation.zarr_io", "StreamRegridPlan"),
     "StreamingColumnCumsumAccumulator": (".vertical", "StreamingColumnCumsumAccumulator"),
     "StreamingMassStreamfunctionAccumulator": (
@@ -28,6 +32,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "UnstructuredGrid": (".grids", "UnstructuredGrid"),
     "WorkerPoolPlan": (".interpolation.zarr_io", "WorkerPoolPlan"),
     "apache_pressure_interpolate": (".vertical", "apache_pressure_interpolate"),
+    "adjust_vertical_chunk_levels": (".vertical", "adjust_vertical_chunk_levels"),
     "apply_stretched_filter": (".filters", "apply_stretched_filter"),
     "build_stretched_filter_matrix": (".filters", "build_stretched_filter_matrix"),
     "caas_filter": (".interpolation.conservative", "caas_filter"),
@@ -119,13 +124,16 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "parse_healpix_grid": (".grids", "parse_healpix_grid"),
     "parse_regular_latlon_grid": (".grids", "parse_regular_latlon_grid"),
     "plan_stream_regrid": (".interpolation.zarr_io", "plan_stream_regrid"),
+    "plan_vertical_chunk_levels": (".vertical", "plan_vertical_chunk_levels"),
     "plan_worker_pool": (".interpolation.zarr_io", "plan_worker_pool"),
     "polar_stereographic_grid": (".grids", "polar_stereographic_grid"),
     "pressure_pp2dint": (".vertical", "pressure_pp2dint"),
     "probe_system_memory": (".interpolation.zarr_io", "probe_system_memory"),
+    "read_cooperative_ledger": (".interpolation.zarr_io", "read_cooperative_ledger"),
     "regrid": (".interpolation.api", "regrid"),
     "regrid_values": (".interpolation.api", "regrid_values"),
     "regrid_zarr": (".interpolation.zarr_io", "regrid_zarr"),
+    "resource_budget": ("._resource_budget", "resource_budget"),
     "register_xarray_accessor": ("._xarray_compat", "register_xarray_accessor"),
     "regular_latlon_grid": (".grids", "regular_latlon_grid"),
     "remap_model_levels_3d": (".vertical", "remap_model_levels_3d"),
@@ -244,13 +252,20 @@ if TYPE_CHECKING:
         voronoi_interpolate as voronoi_interpolate,
     )
     from .interpolation.zarr_io import (
+        CooperativeHostLease as CooperativeHostLease,
+        CooperativeLedgerSnapshot as CooperativeLedgerSnapshot,
         StreamRegridPlan as StreamRegridPlan,
         WorkerPoolPlan as WorkerPoolPlan,
         plan_stream_regrid as plan_stream_regrid,
         plan_worker_pool as plan_worker_pool,
         probe_system_memory as probe_system_memory,
+        read_cooperative_ledger as read_cooperative_ledger,
         regrid_zarr as regrid_zarr,
         stream_regrid as stream_regrid,
+    )
+    from ._resource_budget import (
+        ResourceBudget as ResourceBudget,
+        resource_budget as resource_budget,
     )
     from .lam_ezone import (
         lam_crop_ci_domain as lam_crop_ci_domain,
@@ -319,10 +334,13 @@ if TYPE_CHECKING:
         gpiet as gpiet,
         interpolate_3d_points as interpolate_3d_points,
         mass_streamfunction as mass_streamfunction,
+        plan_vertical_chunk_levels as plan_vertical_chunk_levels,
         pressure_pp2dint as pressure_pp2dint,
         remap_model_levels_3d as remap_model_levels_3d,
         sample_trajectories as sample_trajectories,
         vertical_velocity as vertical_velocity,
+        AdaptiveVerticalChunker as AdaptiveVerticalChunker,
+        adjust_vertical_chunk_levels as adjust_vertical_chunk_levels,
     )
     from .xarray_accessor import (
         FullposDataArrayAccessor as FullposDataArrayAccessor,

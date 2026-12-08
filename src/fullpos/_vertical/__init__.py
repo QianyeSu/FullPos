@@ -6,6 +6,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
+    "AdaptiveVerticalChunker": (".streaming", "AdaptiveVerticalChunker"),
     "ChunkSeamState": (".streaming", "ChunkSeamState"),
     "HydrostaticStreamState": (".streaming", "HydrostaticStreamState"),
     "PotentialVorticityDiagnostic": (".diagnostics", "PotentialVorticityDiagnostic"),
@@ -36,6 +37,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "StreamingWindGustAccumulator": (".streaming", "StreamingWindGustAccumulator"),
     "ThermodynamicConstants": (".constants", "ThermodynamicConstants"),
+    "adjust_vertical_chunk_levels": (".streaming", "adjust_vertical_chunk_levels"),
     "apache_pressure_interpolate": (".remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": (".thermodynamics", "cap_saturation_humidity"),
     "column_cumsum": (".column_cumsum", "column_cumsum"),
@@ -188,6 +190,7 @@ if TYPE_CHECKING:
         sample_trajectories as sample_trajectories,
     )
     from .streaming import (
+        AdaptiveVerticalChunker as AdaptiveVerticalChunker,
         ChunkSeamState as ChunkSeamState,
         HydrostaticStreamState as HydrostaticStreamState,
         StreamingBudgetAccumulator as StreamingBudgetAccumulator,
@@ -203,6 +206,7 @@ if TYPE_CHECKING:
         StreamingTropopauseAccumulator as StreamingTropopauseAccumulator,
         StreamingVerticalInterpAccumulator as StreamingVerticalInterpAccumulator,
         StreamingWindGustAccumulator as StreamingWindGustAccumulator,
+        adjust_vertical_chunk_levels as adjust_vertical_chunk_levels,
         finalize_budget as finalize_budget,
         plan_vertical_chunk_levels as plan_vertical_chunk_levels,
     )

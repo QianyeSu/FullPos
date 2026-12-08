@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -766,6 +767,71 @@ def _build_coord_kwargs_for_selection(
     return {key: p_in, "ps": ps_flat}
 
 
+def _resolve_vertical_streaming_plan(
+    da: Any,
+    *,
+    vdim: str,
+    chunks: Any,
+    auto_stream: bool | None,
+) -> tuple[bool, int | None, dict[str, int] | None, int | None]:
+    """Decide whether to stream ``da`` level-by-level via a vertical accumulator."""
+    da_chunks = getattr(da, "chunks", None)
+    var_obj = getattr(da, "variable", None)
+    is_lazy = (da_chunks is not None) or (
+        var_obj is not None and getattr(var_obj, "_in_memory", True) is False
+    )
+
+    v_chunk_explicit: int | None = None
+    lead_chunks: dict[str, int] | None = None
+    if isinstance(chunks, int) and not isinstance(chunks, bool):
+        if int(chunks) <= 0:
+            raise ValueError("chunks must be positive")
+        v_chunk_explicit = int(chunks)
+    elif isinstance(chunks, Mapping):
+        if vdim in chunks and chunks[vdim] not in (None, -1):
+            v_val = int(chunks[vdim])
+            if v_val <= 0:
+                raise ValueError(f"chunks[{vdim!r}] must be positive")
+            v_chunk_explicit = v_val
+        rem = {str(k): int(v) for k, v in chunks.items() if str(k) != vdim and v not in (None, -1)}
+        lead_chunks = rem or None
+
+    storage_chunk_levels: int | None = None
+    if da_chunks is not None and vdim in da.dims:
+        v_chunks = da_chunks[da.dims.index(vdim)]
+        if v_chunks:
+            storage_chunk_levels = max(1, int(v_chunks[0]))
+
+    if auto_stream is False:
+        return False, None, lead_chunks, storage_chunk_levels
+    if auto_stream is True:
+        return True, v_chunk_explicit, lead_chunks, storage_chunk_levels
+    nlev = int(da.sizes[vdim]) if vdim in da.dims else 0
+    should = bool(is_lazy or (v_chunk_explicit is not None and v_chunk_explicit < nlev))
+    return should, v_chunk_explicit, lead_chunks, storage_chunk_levels
+
+
+def _iter_adaptive_vertical_ranges(
+    accumulator: Any,
+    *,
+    nlev: int,
+    direction: str = "top_down",
+    explicit_chunk_levels: int | None = None,
+    storage_chunk_levels: int | None = None,
+):
+    """Yield ``(k_start, k_stop)`` slices planned via ``plan_vertical_chunk_levels``."""
+    from .streaming import AdaptiveVerticalChunker
+
+    chunker = AdaptiveVerticalChunker.from_accumulator(
+        accumulator,
+        direction=direction,
+        storage_chunk_levels=storage_chunk_levels,
+    )
+    if explicit_chunk_levels is not None:
+        chunker.chunk_levels = min(nlev, max(1, int(explicit_chunk_levels)))
+    yield from chunker
+
+
 def _run_column_integral_da_values(
     da: xr.DataArray,
     *,
@@ -781,38 +847,145 @@ def _run_column_integral_da_values(
     pb_da,
     divide_by_g: bool,
     skipna: bool,
-    chunks: dict[str, int] | None,
+    chunks: Any,
+    auto_stream: bool | None = None,
     keep_attrs: bool,
     extra_attrs: dict[str, Any] | None = None,
     history_entry: str,
     constants=None,
 ) -> tuple[tuple[str, ...], np.ndarray, dict[str, Any]]:
+    from .streaming import StreamingColumnIntegralAccumulator
+
     out_dtype = np.dtype(np.float32) if da.dtype == np.float32 else np.dtype(np.float64)
     out_dims = tuple(str(d) for d in da.dims if d != vertical_dim)
     out_shape = tuple(da.sizes[d] for d in out_dims)
-    selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=chunks))
+    should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+        _resolve_vertical_streaming_plan(
+            da,
+            vdim=vertical_dim,
+            chunks=chunks,
+            auto_stream=auto_stream,
+        )
+    )
+    selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
 
     fn = _native_col_fn("column_integral")
     for selection in selections:
         block = da.isel(selection) if selection else da
-        vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
-        coord_kw = _build_coord_kwargs_for_selection(
-            coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
-        )
-        pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
-        pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
-        native = fn(
-            vals_3d,
-            **coord_kw,
-            p_top=pt_arg,
-            p_bottom=pb_arg,
-            divide_by_g=bool(divide_by_g),
-            skipna=bool(skipna),
-            constants=constants,
-        )
-        unflat = _reshape_collapsed(native, outer_shape, inner_shape)
+        if should_stream:
+            v_pos = block.dims.index(vertical_dim)
+            outer_shape = tuple(int(block.sizes[d]) for d in block.dims[:v_pos])
+            inner_shape = tuple(int(block.sizes[d]) for d in block.dims[v_pos + 1 :])
+            nlev = int(block.sizes[vertical_dim])
+            ncol = _prod(outer_shape) * _prod(inner_shape)
+            ps_sel = _slice_aligned(ps, selection)
+            ps_arg = _flatten_surface(ps_sel) if ps_sel is not None else None
+            pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
+            pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+            if coord_mode == "hybrid":
+                acc = StreamingColumnIntegralAccumulator.hybrid(
+                    "generic",
+                    ak,
+                    bk,
+                    ps_arg,
+                    p_top=pt_arg,
+                    p_bottom=pb_arg,
+                    constants=constants,
+                    input_itemsize=out_dtype.itemsize,
+                    divide_by_g=bool(divide_by_g),
+                    skipna=bool(skipna),
+                )
+            elif coord_mode == "p_half" and p_1d:
+                acc = StreamingColumnIntegralAccumulator.half_pressure_1d(
+                    "generic",
+                    ncol,
+                    np.asarray(p_obj, dtype=np.float64),
+                    ps=ps_arg,
+                    p_top=pt_arg,
+                    p_bottom=pb_arg,
+                    constants=constants,
+                    input_itemsize=out_dtype.itemsize,
+                    divide_by_g=bool(divide_by_g),
+                    skipna=bool(skipna),
+                )
+            elif coord_mode == "p_full" and p_1d:
+                acc = StreamingColumnIntegralAccumulator.full_pressure_1d(
+                    "generic",
+                    ncol,
+                    np.asarray(p_obj, dtype=np.float64),
+                    ps=ps_arg,
+                    p_top=pt_arg,
+                    p_bottom=pb_arg,
+                    constants=constants,
+                    input_itemsize=out_dtype.itemsize,
+                    divide_by_g=bool(divide_by_g),
+                    skipna=bool(skipna),
+                )
+            elif coord_mode == "p_half":
+                acc = StreamingColumnIntegralAccumulator.half_pressure_chunked(
+                    "generic",
+                    ncol,
+                    nlev,
+                    ps=ps_arg,
+                    p_top=pt_arg,
+                    p_bottom=pb_arg,
+                    constants=constants,
+                    input_itemsize=out_dtype.itemsize,
+                    divide_by_g=bool(divide_by_g),
+                    skipna=bool(skipna),
+                )
+            else:
+                acc = StreamingColumnIntegralAccumulator.full_pressure_chunked(
+                    "generic",
+                    ncol,
+                    nlev,
+                    ps=ps_arg,
+                    p_top=pt_arg,
+                    p_bottom=pb_arg,
+                    constants=constants,
+                    input_itemsize=out_dtype.itemsize,
+                    divide_by_g=bool(divide_by_g),
+                    skipna=bool(skipna),
+                )
+            p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
+            for k_start, k_stop in _iter_adaptive_vertical_ranges(
+                acc,
+                nlev=nlev,
+                direction="top_down",
+                explicit_chunk_levels=v_chunk_explicit,
+                storage_chunk_levels=storage_chunk_levels,
+            ):
+                sub_block = block.isel({vertical_dim: slice(k_start, k_stop)})
+                vals_3d, _, _ = _view_da_strided_3d(sub_block, vertical_dim, out_dtype)
+                p_chunk = None
+                if p_blk_base is not None:
+                    assert p_vdim is not None
+                    p_end = k_stop + (1 if coord_mode == "p_half" else 0)
+                    p_sub = p_blk_base.isel({p_vdim: slice(k_start, p_end)})
+                    p_dt = np.dtype(np.float32) if p_sub.dtype == np.float32 else np.dtype(np.float64)
+                    p_chunk, _, _ = _view_da_strided_3d(p_sub, p_vdim, p_dt)
+                acc.update_scalar(k_start, k_stop, vals_3d, p_chunk=p_chunk)
+            native = acc.finalize(as_xarray=False)
+            unflat = _reshape_collapsed(native, outer_shape, inner_shape)
+        else:
+            vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
+            coord_kw = _build_coord_kwargs_for_selection(
+                coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
+            )
+            pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
+            pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+            native = fn(
+                vals_3d,
+                **coord_kw,
+                p_top=pt_arg,
+                p_bottom=pb_arg,
+                divide_by_g=bool(divide_by_g),
+                skipna=bool(skipna),
+                constants=constants,
+            )
+            unflat = _reshape_collapsed(native, outer_shape, inner_shape)
         if single_chunk:
             out_values = unflat
         else:
@@ -845,7 +1018,8 @@ def _run_column_integral_da(
     pb_da,
     divide_by_g: bool,
     skipna: bool,
-    chunks: dict[str, int] | None,
+    chunks: Any = None,
+    auto_stream: bool | None = None,
     keep_attrs: bool,
     xr_mod,
     out_name: str | None = None,
@@ -869,6 +1043,7 @@ def _run_column_integral_da(
         divide_by_g=divide_by_g,
         skipna=skipna,
         chunks=chunks,
+        auto_stream=auto_stream,
         keep_attrs=keep_attrs,
         extra_attrs=extra_attrs,
         history_entry=history_entry,
@@ -909,7 +1084,8 @@ def column_integral(
     axis: int = -1,
     vertical_dim: str | None = None,
     variables=None,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ):
@@ -1038,6 +1214,7 @@ def column_integral(
                 divide_by_g=divide_by_g,
                 skipna=skipna,
                 chunks=chunks,
+                auto_stream=auto_stream,
                 keep_attrs=keep_attrs,
                 xr_mod=xr_mod,
                 extra_attrs=extra,
@@ -1098,6 +1275,7 @@ def column_integral(
                 divide_by_g=divide_by_g,
                 skipna=skipna,
                 chunks=chunks,
+                auto_stream=auto_stream,
                 keep_attrs=keep_attrs,
                 extra_attrs=extra,
                 history_entry=hist,

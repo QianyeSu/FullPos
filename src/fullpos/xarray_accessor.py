@@ -926,7 +926,8 @@ class FullposDataArrayAccessor:
         skipna: bool = False,
         axis: int = -1,
         vertical_dim: str | None = None,
-        chunks: dict[str, int] | None = None,
+        chunks: dict[str, int] | int | None = None,
+        auto_stream: bool | None = None,
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
@@ -944,6 +945,7 @@ class FullposDataArrayAccessor:
             axis=axis,
             vertical_dim=vertical_dim,
             chunks=chunks,
+            auto_stream=auto_stream,
             keep_attrs=keep_attrs,
             constants=constants,
         )
@@ -1033,7 +1035,8 @@ class FullposDataArrayAccessor:
         skipna: bool = False,
         axis: int = -1,
         vertical_dim: str | None = None,
-        chunks: dict[str, int] | None = None,
+        chunks: dict[str, int] | int | None = None,
+        auto_stream: bool | None = None,
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
@@ -1053,6 +1056,7 @@ class FullposDataArrayAccessor:
             axis=axis,
             vertical_dim=vertical_dim,
             chunks=chunks,
+            auto_stream=auto_stream,
             keep_attrs=keep_attrs,
             constants=constants,
         )
@@ -1080,6 +1084,8 @@ class FullposDataArrayAccessor:
         barotropic_wind: Any = None,
         vertical_axis: int = -1,
         vertical_dim: str | None = None,
+        chunks: dict[str, int] | int | None = None,
+        auto_stream: bool | None = None,
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
@@ -1106,6 +1112,8 @@ class FullposDataArrayAccessor:
             barotropic_wind=barotropic_wind,
             vertical_axis=vertical_axis,
             vertical_dim=vertical_dim,
+            chunks=chunks,
+            auto_stream=auto_stream,
             keep_attrs=keep_attrs,
             constants=constants,
         )
@@ -1126,7 +1134,8 @@ class FullposDataArrayAccessor:
         skipna: bool = False,
         axis: int = -1,
         vertical_dim: str | None = None,
-        chunks: dict[str, int] | None = None,
+        chunks: dict[str, int] | int | None = None,
+        auto_stream: bool | None = None,
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
@@ -1147,6 +1156,7 @@ class FullposDataArrayAccessor:
             axis=axis,
             vertical_dim=vertical_dim,
             chunks=chunks,
+            auto_stream=auto_stream,
             keep_attrs=keep_attrs,
             constants=constants,
         )
@@ -1346,6 +1356,12 @@ class FullposDataArrayAccessor:
         total_levels: int | None = None,
         per_level_bytes: int | None = None,
         max_mem: int | float | str | None = "auto",
+        shared_mmap_bytes: int | None = None,
+        storage_chunk_levels: int | None = None,
+        prefetch_buffers: int | None = None,
+        prefer_physical_cores: bool | None = None,
+        clamp_low_ram: bool | None = None,
+        cooperative_ledger: Any = None,
     ) -> WorkerPoolPlan:
         """Plan a multi-worker pool for this ``DataArray`` via :func:`fullpos.plan_worker_pool`."""
         eff_levels = total_levels
@@ -1373,6 +1389,12 @@ class FullposDataArrayAccessor:
             total_levels=eff_levels,
             per_level_bytes=eff_level_bytes,
             max_mem=max_mem,
+            shared_mmap_bytes=shared_mmap_bytes,
+            storage_chunk_levels=storage_chunk_levels,
+            prefetch_buffers=prefetch_buffers,
+            prefer_physical_cores=prefer_physical_cores,
+            clamp_low_ram=clamp_low_ram,
+            cooperative_ledger=cooperative_ledger,
         )
 
     def streaming_column_integral(
@@ -2389,7 +2411,8 @@ class FullposDatasetAccessor:
         axis: int = -1,
         vertical_dim: str | None = None,
         variables: Sequence[str] | None = None,
-        chunks: dict[str, int] | None = None,
+        chunks: dict[str, int] | int | None = None,
+        auto_stream: bool | None = None,
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
@@ -2408,6 +2431,7 @@ class FullposDatasetAccessor:
             vertical_dim=vertical_dim,
             variables=variables,
             chunks=chunks,
+            auto_stream=auto_stream,
             keep_attrs=keep_attrs,
             constants=constants,
         )
@@ -2498,7 +2522,8 @@ class FullposDatasetAccessor:
         axis: int = -1,
         vertical_dim: str | None = None,
         variables: Sequence[str] | None = None,
-        chunks: dict[str, int] | None = None,
+        chunks: dict[str, int] | int | None = None,
+        auto_stream: bool | None = None,
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.Dataset:
@@ -2519,6 +2544,7 @@ class FullposDatasetAccessor:
             vertical_dim=vertical_dim,
             variables=variables,
             chunks=chunks,
+            auto_stream=auto_stream,
             keep_attrs=keep_attrs,
             constants=constants,
         )
@@ -2546,6 +2572,8 @@ class FullposDatasetAccessor:
         barotropic_wind: Any = None,
         vertical_axis: int = -1,
         vertical_dim: str | None = None,
+        chunks: dict[str, int] | int | None = None,
+        auto_stream: bool | None = None,
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
@@ -2572,6 +2600,8 @@ class FullposDatasetAccessor:
             barotropic_wind=barotropic_wind,
             vertical_axis=vertical_axis,
             vertical_dim=vertical_dim,
+            chunks=chunks,
+            auto_stream=auto_stream,
             keep_attrs=keep_attrs,
             constants=constants,
         )
@@ -2594,7 +2624,8 @@ class FullposDatasetAccessor:
         skipna: bool = False,
         axis: int = -1,
         vertical_dim: str | None = None,
-        chunks: dict[str, int] | None = None,
+        chunks: dict[str, int] | int | None = None,
+        auto_stream: bool | None = None,
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
     ) -> xr.DataArray:
@@ -2617,6 +2648,7 @@ class FullposDatasetAccessor:
             axis=axis,
             vertical_dim=vertical_dim,
             chunks=chunks,
+            auto_stream=auto_stream,
             keep_attrs=keep_attrs,
             constants=constants,
         )
@@ -2826,6 +2858,12 @@ class FullposDatasetAccessor:
         total_levels: int | None = None,
         per_level_bytes: int | None = None,
         max_mem: int | float | str | None = "auto",
+        shared_mmap_bytes: int | None = None,
+        storage_chunk_levels: int | None = None,
+        prefetch_buffers: int | None = None,
+        prefer_physical_cores: bool | None = None,
+        clamp_low_ram: bool | None = None,
+        cooperative_ledger: Any = None,
     ) -> WorkerPoolPlan:
         """Plan a multi-worker pool for this ``Dataset`` via :func:`fullpos.plan_worker_pool`."""
         eff_levels = total_levels
@@ -2858,6 +2896,12 @@ class FullposDatasetAccessor:
             total_levels=eff_levels,
             per_level_bytes=eff_level_bytes,
             max_mem=max_mem,
+            shared_mmap_bytes=shared_mmap_bytes,
+            storage_chunk_levels=storage_chunk_levels,
+            prefetch_buffers=prefetch_buffers,
+            prefer_physical_cores=prefer_physical_cores,
+            clamp_low_ram=clamp_low_ram,
+            cooperative_ledger=cooperative_ledger,
         )
 
     def streaming_budget(

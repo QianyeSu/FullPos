@@ -533,3 +533,127 @@ def test_xarray_accessor_streaming_and_flat_rss() -> None:
         assert rss_after >= rss_before
         # Zero scratch explosion across small chunks
         assert (rss_after - rss_before) < 64 * 1024  # KiB on Linux / bytes on macOS (<64 MiB)
+
+
+def test_adaptive_vertical_chunker_contracts_and_honors_storage_alignment() -> None:
+    mib = 1024**2
+    gib = 1024**3
+    samples = iter(
+        [
+            {"process_rss_bytes": 4 * gib + 512 * mib, "available_bytes": 16 * gib},
+            {"process_rss_bytes": 4 * gib + 512 * mib, "available_bytes": 16 * gib},
+            {"process_rss_bytes": 8 * gib, "available_bytes": 512 * mib},
+        ]
+    )
+    chunker = fp.AdaptiveVerticalChunker(
+        total_levels=32,
+        per_level_bytes=256 * mib,
+        initial_chunk_levels=16,
+        budget_bytes=4 * gib,
+        storage_chunk_levels=16,
+        prefetch_buffers=2,
+        baseline_rss_bytes=256 * mib,
+        probe_fn=lambda: next(samples, {"process_rss_bytes": 8 * gib, "available_bytes": 512 * mib}),
+    )
+    ranges = list(chunker)
+    assert ranges[0] == (0, 16)
+    assert ranges[1] == (16, 24)  # contracted 16 -> 8 honoring storage_chunk_levels=16
+    assert ranges[-1][1] == 32
+    assert len(chunker.history) >= 1
+    assert all(b - a >= 1 for a, b in ranges)
+
+
+def test_lazy_chunked_dataarray_vertical_streaming_bridge() -> None:
+    xr = pytest.importorskip("xarray")
+
+    d = _synthetic_atmosphere(ncol=64, nlev=24)
+    ak, bk, ps_2d = d["ak"], d["bk"], d["ps"]
+    # Reshape horizontal to (8, 8) regular grid so vertical_velocity/mass_streamfunction work cleanly
+    coords = {
+        "level": np.arange(24),
+        "latitude": np.linspace(70.0, -70.0, 8),
+        "longitude": np.linspace(0.0, 315.0, 8),
+    }
+    grid = fp.regular_latlon_grid(latitudes=coords["latitude"], longitudes=coords["longitude"])
+    ps = ps_2d.reshape(8, 8)
+    q = d["q"].T.reshape(24, 8, 8).astype(np.float64)
+    v = d["v"].T.reshape(24, 8, 8).astype(np.float64)
+    div = (d["u"].T.reshape(24, 8, 8) * 1e-6).astype(np.float64)
+    q_eager = xr.DataArray(q, dims=("level", "latitude", "longitude"), coords=coords)
+    v_eager = xr.DataArray(v, dims=("level", "latitude", "longitude"), coords=coords)
+    div_eager = xr.DataArray(div, dims=("level", "latitude", "longitude"), coords=coords)
+    p_full = np.linspace(5_000.0, 95_000.0, 24)
+    p_tgt = np.linspace(10_000.0, 90_000.0, 6)
+
+    # Simulate chunked/lazy DataArrays (with dask if available, and explicit chunks={"level": 4} + non-in-memory var)
+    try:
+        import dask  # noqa: F401
+
+        q_src = q_eager.chunk({"level": 6})
+        v_src = v_eager.chunk({"level": 6})
+        div_src = div_eager.chunk({"level": 6})
+    except ImportError:
+        q_src = q_eager
+        v_src = v_eager
+        div_src = div_eager
+
+    # 1. column_integral parity
+    ref_ci = fp.column_integral(q_eager, hybrid_coefficients=(ak, bk), surface_pressure=ps)
+    str_ci = fp.column_integral(
+        q_src, hybrid_coefficients=(ak, bk), surface_pressure=ps, chunks={"level": 6}
+    )
+    np.testing.assert_allclose(str_ci.values, ref_ci.values, rtol=1e-12, atol=1e-12)
+    # Integer chunks=5 shorthand + auto_stream=True
+    str_ci2 = fp.column_integral(
+        q_eager, hybrid_coefficients=(ak, bk), surface_pressure=ps, chunks=5, auto_stream=True
+    )
+    np.testing.assert_allclose(str_ci2.values, ref_ci.values, rtol=1e-12, atol=1e-12)
+
+    # 2. column_cumsum parity (top_down & bottom_up, full & half)
+    for direction in ("top_down", "bottom_up"):
+        for loc in ("full", "half"):
+            ref_cs = fp.column_cumsum(
+                q_eager,
+                hybrid_coefficients=(ak, bk),
+                surface_pressure=ps,
+                direction=direction,
+                level_location=loc,
+            )
+            str_cs = fp.column_cumsum(
+                q_src,
+                hybrid_coefficients=(ak, bk),
+                surface_pressure=ps,
+                direction=direction,
+                level_location=loc,
+                chunks={"level": 6},
+                auto_stream=True,
+            )
+            np.testing.assert_allclose(str_cs.values, ref_cs.values, rtol=1e-12, atol=1e-12)
+
+    # 3. mass_streamfunction parity (both pressure and hybrid)
+    ref_msf = fp.mass_streamfunction(
+        v_eager, grid=grid, pressure=p_full, surface_pressure=ps, target_pressures=p_tgt
+    )
+    str_msf = fp.mass_streamfunction(
+        v_src,
+        grid=grid,
+        pressure=p_full,
+        surface_pressure=ps,
+        target_pressures=p_tgt,
+        chunks={"level": 6},
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(str_msf.values, ref_msf.values, rtol=1e-12, atol=1e-12)
+
+    # 4. vertical_velocity parity
+    ref_vv = fp.vertical_velocity(
+        div_eager, hybrid_coefficients=(ak, bk), surface_pressure=ps
+    )
+    str_vv = fp.vertical_velocity(
+        div_src,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        chunks={"level": 6},
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(str_vv.values, ref_vv.values, rtol=1e-12, atol=1e-12)

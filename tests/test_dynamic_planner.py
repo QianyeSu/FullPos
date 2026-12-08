@@ -12,13 +12,17 @@ import pytest
 import xarray as xr
 
 from fullpos import (
+    CooperativeHostLease,
     Regridder,
     StreamRegridPlan,
     WorkerPoolPlan,
+    load_weights,
     plan_stream_regrid,
     plan_worker_pool,
     probe_system_memory,
+    read_cooperative_ledger,
     regrid_zarr,
+    resource_budget,
     stream_regrid,
 )
 from fullpos.grids import gaussian_latitudes, regular_longitudes
@@ -747,3 +751,294 @@ def test_plan_worker_pool_clamping_tail_balance_and_spawn_enforcement(
         assert seen_workers == 2
         assert seen_budget == 4 * mib
         np.testing.assert_array_equal(arr, ref_out.values)
+
+
+def test_planner_shared_mmap_storage_align_prefetch_numa_and_physical_cores() -> None:
+    if not _has_native_backend():
+        pytest.skip("native extension unavailable")
+
+    mem = probe_system_memory()
+    assert mem["physical_cpus"] >= 1
+    assert mem["numa_nodes"] >= 1
+    assert "compressed_bytes" in mem
+
+    gib = 1024**3
+    mib = 1024**2
+    dual_socket = {
+        "total_bytes": 256 * gib,
+        "available_bytes": 128 * gib,
+        "process_rss_bytes": 256 * mib,
+        "cgroup_limit_bytes": None,
+        "cgroup_usage_bytes": None,
+        "scheduler_limit_bytes": None,
+        "logical_cpus": 64,
+        "physical_cpus": 32,
+        "numa_nodes": 2,
+        "probe_source": "linux_proc_meminfo",
+    }
+
+    # shared_mmap_bytes deducted ONCE host-wide (never multiplied by W), plus SMT suppression & NUMA align
+    p_shared = plan_worker_pool(
+        task_count=16,
+        max_workers=4,
+        total_levels=137,
+        per_level_bytes=512 * mib,
+        shared_mmap_bytes=4 * gib,
+        storage_chunk_levels=16,
+        prefetch_buffers=2,
+        prefer_physical_cores=True,
+        mem_info_override=dual_socket,
+    )
+    assert p_shared.num_workers == 4
+    assert p_shared.physical_cpus == 32
+    assert p_shared.numa_nodes == 2
+    assert p_shared.numa_aligned is True
+    assert p_shared.rayon_threads_per_worker == 8
+    assert p_shared.shared_mmap_bytes == 4 * gib
+    assert p_shared.prefetch_buffers == 2
+    assert p_shared.storage_chunk_levels == 16
+    assert p_shared.per_worker_budget_bytes > 14 * gib
+    assert p_shared.vertical_chunk_levels == 8
+
+    # Compare against extra_private_bytes=4 GiB (multiplied by W): shared_mmap leaves far more budget!
+    p_priv = plan_worker_pool(
+        task_count=16,
+        max_workers=4,
+        extra_private_bytes=4 * gib,
+        total_levels=137,
+        per_level_bytes=512 * mib,
+        mem_info_override=dual_socket,
+    )
+    assert p_shared.per_worker_budget_bytes > p_priv.per_worker_budget_bytes
+
+
+def test_cooperative_host_ledger_and_crash_cleanup(tmp_path: Path) -> None:
+    if not _has_native_backend():
+        pytest.skip("native extension unavailable")
+
+    gib = 1024**3
+    mib = 1024**2
+    host_mem = {
+        "total_bytes": 128 * gib,
+        "available_bytes": 64 * gib,
+        "process_rss_bytes": 256 * mib,
+        "cgroup_limit_bytes": None,
+        "cgroup_usage_bytes": None,
+        "scheduler_limit_bytes": None,
+        "logical_cpus": 32,
+        "physical_cpus": 16,
+        "numa_nodes": 2,
+        "probe_source": "linux_proc_meminfo",
+    }
+
+    with CooperativeHostLease(
+        reserved_bytes=48 * gib,
+        workers=4,
+        threads_per_worker=4,
+        ledger_dir=tmp_path,
+    ) as lease:
+        assert lease.active
+        snap = read_cooperative_ledger(tmp_path)
+        assert snap.active_leases == 1
+        assert snap.reserved_bytes == 48 * gib
+        assert snap.reserved_cpus == 16
+
+        constrained = plan_worker_pool(
+            max_workers=16,
+            mem_info_override=host_mem,
+            cooperative_ledger=tmp_path,
+        )
+        assert constrained.ledger_reserved_bytes == 48 * gib
+        assert constrained.ledger_reserved_cpus == 16
+        assert constrained.available_bytes == 16 * gib
+        assert constrained.logical_cpus == 16
+
+    # Clean release removes lock file automatically
+    assert read_cooperative_ledger(tmp_path).active_leases == 0
+
+    # Spawn a subprocess that acquires a lease and is terminated abnormally (SIGKILL / kill)
+    code = (
+        "import time, sys; "
+        "from fullpos import CooperativeHostLease; "
+        "lease = CooperativeHostLease(reserved_bytes=8*(1024**3), workers=2, threads_per_worker=2, ledger_dir=sys.argv[1]); "
+        "print('READY', flush=True); "
+        "time.sleep(60)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-c", code, str(tmp_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready = proc.stdout.readline().strip()
+        assert ready == "READY"
+        live_snap = read_cooperative_ledger(tmp_path)
+        assert live_snap.active_leases == 1
+        assert live_snap.reserved_bytes == 8 * gib
+        proc.kill()
+        proc.wait(timeout=5)
+        after_snap = read_cooperative_ledger(tmp_path)
+        assert after_snap.active_leases == 0
+        assert after_snap.cleaned_stale == 1
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_quadratic12_monotonic_fpw_mmap_persistence(tmp_path: Path) -> None:
+    if not _has_native_backend():
+        pytest.skip("native extension unavailable")
+
+    rg_ref = Regridder("O8", "LL10.0", method="quadratic12", shape_preserving=True)
+    with pytest.raises(ValueError, match="static CSR"):
+        rg_ref.to_csr_buffers()
+
+    fpw_path = tmp_path / "quad12_mono.fpw"
+    rg_ref.save_weights(fpw_path)
+    rg_fpw = load_weights(fpw_path, mmap=True)
+    try:
+        assert rg_fpw._fpw is not None
+        assert rg_fpw._fpw.is_stencil_monotonic is True
+        assert rg_fpw._fpw.flags == 1
+        assert rg_fpw._fpw.mmap_nbytes > 0
+
+        with pytest.raises(ValueError, match="static CSR"):
+            rg_fpw.to_csr_buffers()
+
+        npts = rg_ref.source_grid.size
+        rng = np.random.default_rng(70)
+        field_64 = np.sin(np.linspace(0.0, 12.0, npts)) + 0.1 * rng.standard_normal(npts)
+        field_32 = np.stack([field_64.astype(np.float32), (2.0 * field_64 + 1.0).astype(np.float32)], axis=0)
+
+        np.testing.assert_allclose(
+            rg_fpw.regrid_values(field_64),
+            rg_ref.regrid_values(field_64),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            rg_fpw.regrid_values(field_32),
+            rg_ref.regrid_values(field_32),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # Vector regridding works cleanly via 3D Cartesian scalar stencil path
+        u = np.cos(np.linspace(0.0, 6.0, npts))
+        v = np.sin(np.linspace(0.0, 6.0, npts))
+        ru_ref, rv_ref = rg_ref.apply_vector(u, v)
+        ru_fpw, rv_fpw = rg_fpw.apply_vector(u, v)
+        np.testing.assert_allclose(ru_fpw, ru_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(rv_fpw, rv_ref, rtol=1e-12, atol=1e-12)
+
+        # plan_stream_regrid automatically counts mmap_nbytes into shared_mmap_bytes
+        da = xr.DataArray(
+            np.broadcast_to(field_32, (2, 2, npts)).copy(),
+            dims=("time", "member", "values"),
+        )
+        sp = plan_stream_regrid(da, regridder=rg_fpw, max_mem="64MiB")
+        assert sp.shared_mmap_bytes == rg_fpw._fpw.mmap_nbytes
+    finally:
+        rg_fpw.close()
+
+
+def test_resource_budget_env_precedence_and_clamp_escape_hatch(tmp_path: Path, monkeypatch) -> None:
+    if not _has_native_backend():
+        pytest.skip("native extension unavailable")
+
+    gib = 1024**3
+    mib = 1024**2
+    laptop_16g = {
+        "total_bytes": 16 * gib,
+        "available_bytes": 12 * gib,
+        "process_rss_bytes": 128 * mib,
+        "cgroup_limit_bytes": None,
+        "cgroup_usage_bytes": None,
+        "scheduler_limit_bytes": None,
+        "logical_cpus": 12,
+        "physical_cpus": 8,
+        "numa_nodes": 1,
+        "probe_source": "macos_mach_vm",
+    }
+
+    # 1. clamp_low_ram=True clamps to 1 worker & <=4 levels; clamp_low_ram=False honors max_workers=4
+    clamped = plan_worker_pool(
+        max_workers=4,
+        total_levels=32,
+        per_level_bytes=64 * mib,
+        mem_info_override=laptop_16g,
+    )
+    assert clamped.low_ram_clamped is True
+    assert clamped.num_workers == 1
+    assert clamped.vertical_chunk_levels == 4
+
+    unclamped = plan_worker_pool(
+        max_workers=4,
+        total_levels=32,
+        per_level_bytes=64 * mib,
+        clamp_low_ram=False,
+        mem_info_override=laptop_16g,
+    )
+    assert unclamped.low_ram_clamped is False
+    assert unclamped.num_workers == 4
+    assert unclamped.vertical_chunk_levels is not None and unclamped.vertical_chunk_levels > 4
+
+    # 2. Cross-package env fallback SKYBORN_NUM_WORKERS + FULLPOS_MAX_MEM_BYTES + strict opt-in ledger
+    ledger_dir = tmp_path / "optin_ledger"
+    with CooperativeHostLease(reserved_bytes=8 * gib, workers=2, ledger_dir=ledger_dir):
+        monkeypatch.setenv("FULLPOS_HOST_LEDGER_DIR", str(ledger_dir))
+        monkeypatch.delenv("FULLPOS_COOPERATIVE_LEASES", raising=False)
+        monkeypatch.delenv("SKYBORN_COOPERATIVE_LEASES", raising=False)
+        # Default OFF: zero ledger reads unless env or cooperative_ledger=True
+        off_plan = plan_worker_pool(max_workers=4, mem_info_override=laptop_16g)
+        assert off_plan.ledger_reserved_bytes == 0
+        assert off_plan.available_bytes == 12 * gib
+
+        # Opt-in via SKYBORN_COOPERATIVE_LEASES=1
+        monkeypatch.setenv("SKYBORN_COOPERATIVE_LEASES", "1")
+        on_plan = plan_worker_pool(max_workers=4, mem_info_override=laptop_16g)
+        assert on_plan.ledger_reserved_bytes == 8 * gib
+        assert on_plan.available_bytes == 4 * gib
+        # Explicit False still disables even when env var is set
+        force_off = plan_worker_pool(max_workers=4, cooperative_ledger=False, mem_info_override=laptop_16g)
+        assert force_off.ledger_reserved_bytes == 0
+
+    # Clean env vars
+    monkeypatch.delenv("SKYBORN_COOPERATIVE_LEASES", raising=False)
+    monkeypatch.delenv("FULLPOS_HOST_LEDGER_DIR", raising=False)
+
+    hpc_64g = {**laptop_16g, "total_bytes": 128 * gib, "available_bytes": 64 * gib, "logical_cpus": 32}
+    monkeypatch.setenv("SKYBORN_NUM_WORKERS", "6")
+    monkeypatch.setenv("FULLPOS_MAX_MEM_BYTES", str(8 * gib))
+    env_plan = plan_worker_pool(mem_info_override=hpc_64g)
+    assert env_plan.num_workers == 6
+    assert env_plan.estimated_total_rss_bytes <= 8 * gib
+
+    # 3. Nestable resource_budget precedence: explicit > active resource_budget > env vars
+    with resource_budget(num_workers=4, max_mem="16GiB", clamp_low_ram=False) as outer_b:
+        assert outer_b.num_workers == 4
+        b_plan = plan_worker_pool(mem_info_override=hpc_64g)
+        assert b_plan.num_workers == 4
+        assert b_plan.estimated_total_rss_bytes <= 16 * gib
+
+        with resource_budget(num_workers=2):
+            nested_plan = plan_worker_pool(mem_info_override=hpc_64g)
+            assert nested_plan.num_workers == 2
+            assert nested_plan.estimated_total_rss_bytes <= 16 * gib
+
+            # Explicit per-call override beats active resource_budget
+            explicit_plan = plan_worker_pool(max_workers=3, max_mem="4GiB", mem_info_override=hpc_64g)
+            assert explicit_plan.num_workers == 3
+            assert explicit_plan.estimated_total_rss_bytes <= 4 * gib
+
+        # Restored back to outer_b cleanly
+        assert plan_worker_pool(mem_info_override=hpc_64g).num_workers == 4
+
+    # Duck-typed plan reuse inside resource_budget
+    with resource_budget(unclamped):
+        reused = plan_worker_pool(total_levels=32, per_level_bytes=64 * mib, mem_info_override=laptop_16g)
+        assert reused.num_workers == 4
+        assert reused.low_ram_clamped is False
