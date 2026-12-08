@@ -8,181 +8,32 @@ use fullpos_horizontal::{
     ExtremaBounds, MassWeightDpInput, MissingValueMode, PropertyPreservation,
     PropertyPreservationOptions, SlopeLimiter,
 };
-use numpy::ndarray::{ArrayD, IxDyn};
-use numpy::{
-    dtype, Element, IntoPyArray, PyArrayDescrMethods, PyReadonlyArrayDyn, PyUntypedArray,
-    PyUntypedArrayMethods,
-};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::error_to_py;
+use crate::ffi::{
+    borrow_float_nd_c, borrow_nd_c_min_ndim, borrow_optional_bool_mask_nd,
+    check_optional_matching_shape, into_pyarray_float_dyn, is_f32_ndarray, leading_count, BufND,
+    FloatBufND, FloatSlice, OwnedFloatVec,
+};
 use crate::horizontal::parse_conservative_grid;
-
-enum BorrowedNdC<'py, T: Element> {
-    ZeroCopy {
-        arr: PyReadonlyArrayDyn<'py, T>,
-        shape: Vec<usize>,
-    },
-    Owned {
-        data: Vec<T>,
-        shape: Vec<usize>,
-    },
-}
-
-impl<'py, T: Element> BorrowedNdC<'py, T> {
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => shape,
-        }
-    }
-
-    fn as_slice(&self) -> PyResult<&[T]> {
-        match self {
-            Self::ZeroCopy { arr, .. } => arr
-                .as_slice()
-                .map_err(|e| PyValueError::new_err(format!("input buffer error: {e}"))),
-            Self::Owned { data, .. } => Ok(data.as_slice()),
-        }
-    }
-}
-
-fn is_f32_ndarray<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> bool {
-    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
-        return arr.dtype().is_equiv_to(&dtype::<f32>(py));
-    }
-    false
-}
-
-fn borrow_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-    fn_name: &str,
-) -> PyResult<BorrowedNdC<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, T>>() {
-        let shape = arr.shape().to_vec();
-        if shape.is_empty() {
-            return Err(PyValueError::new_err(format!(
-                "{fn_name} expects at least a 1D array, got 0D"
-            )));
-        }
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-        }
-        return Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        });
-    }
-
-    let np = py.import("numpy")?;
-    let dt = np.getattr(dtype_name)?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-    let arr = coerced
-        .extract::<PyReadonlyArrayDyn<'py, T>>()
-        .map_err(|_| {
-            PyValueError::new_err(format!(
-                "{fn_name} values must be convertible to a {dtype_name} array"
-            ))
-        })?;
-    let shape = arr.shape().to_vec();
-    if shape.is_empty() {
-        return Err(PyValueError::new_err(format!(
-            "{fn_name} expects at least a 1D array, got 0D"
-        )));
-    }
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-    }
-    Ok(BorrowedNdC::Owned {
-        data: arr.as_array().iter().copied().collect(),
-        shape,
-    })
-}
-
-enum PyFloatNd<'py> {
-    F32(BorrowedNdC<'py, f32>),
-    F64(BorrowedNdC<'py, f64>),
-}
-
-#[derive(Clone, Copy)]
-enum FloatSlice<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-}
-
-enum OwnedFloatVec {
-    F32(Vec<f32>),
-    F64(Vec<f64>),
-}
-
-impl<'py> PyFloatNd<'py> {
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::F32(b) => b.shape(),
-            Self::F64(b) => b.shape(),
-        }
-    }
-
-    fn as_slice(&self) -> PyResult<FloatSlice<'_>> {
-        match self {
-            Self::F32(b) => b.as_slice().map(FloatSlice::F32),
-            Self::F64(b) => b.as_slice().map(FloatSlice::F64),
-        }
-    }
-}
 
 fn borrow_float_nd<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     use_f32: bool,
     fn_name: &str,
-) -> PyResult<PyFloatNd<'py>> {
-    if use_f32 {
-        borrow_nd_c::<f32>(py, obj, "float32", fn_name).map(PyFloatNd::F32)
-    } else {
-        borrow_nd_c::<f64>(py, obj, "float64", fn_name).map(PyFloatNd::F64)
+) -> PyResult<FloatBufND<'py>> {
+    crate::ffi::check_untyped_ndim_min(obj, 1, fn_name)?;
+    let buf = borrow_float_nd_c(py, obj, fn_name, use_f32)?;
+    if buf.shape().is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "{fn_name} expects at least a 1D array, got 0D"
+        )));
     }
-}
-
-fn check_optional_matching_shape(
-    s: &[usize],
-    leading: &[usize],
-    nfields: usize,
-    n_pts: usize,
-    arg_name: &str,
-) -> PyResult<()> {
-    if s == [n_pts] {
-        return Ok(());
-    }
-    if !leading.is_empty()
-        && (s == [nfields, n_pts]
-            || (s.len() == leading.len() + 1
-                && &s[..leading.len()] == leading
-                && s[leading.len()] == n_pts))
-    {
-        return Ok(());
-    }
-    Err(PyValueError::new_err(format!(
-        "{arg_name} shape {s:?} does not match ({n_pts},) or ({nfields}, {n_pts})"
-    )))
-}
-
-fn borrow_optional_bool_mask<'py>(
-    py: Python<'py>,
-    mask_obj: Option<&Bound<'py, PyAny>>,
-    leading: &[usize],
-    nfields: usize,
-    n_src: usize,
-) -> PyResult<Option<BorrowedNdC<'py, bool>>> {
-    let Some(obj) = mask_obj.filter(|o| !o.is_none()) else {
-        return Ok(None);
-    };
-    let borrowed = borrow_nd_c::<bool>(py, obj, "bool_", "src_mask")?;
-    check_optional_matching_shape(borrowed.shape(), leading, nfields, n_src, "src_mask")?;
-    Ok(Some(borrowed))
+    Ok(buf)
 }
 
 fn borrow_optional_f64_matching<'py>(
@@ -192,34 +43,13 @@ fn borrow_optional_f64_matching<'py>(
     nfields: usize,
     n_pts: usize,
     arg_name: &str,
-) -> PyResult<Option<BorrowedNdC<'py, f64>>> {
+) -> PyResult<Option<BufND<'py, f64>>> {
     let Some(obj) = obj_opt.filter(|o| !o.is_none()) else {
         return Ok(None);
     };
-    let borrowed = borrow_nd_c::<f64>(py, obj, "float64", arg_name)?;
+    let borrowed = borrow_nd_c_min_ndim::<f64>(py, obj, "float64", 1, arg_name)?;
     check_optional_matching_shape(borrowed.shape(), leading, nfields, n_pts, arg_name)?;
     Ok(Some(borrowed))
-}
-
-fn into_pyarray_dyn<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
-        .map_err(|err| PyValueError::new_err(format!("output shape {shape:?} error: {err}")))?;
-    Ok(arr.into_pyarray(py).into_any())
-}
-
-fn into_pyarray_float_dyn<'py>(
-    py: Python<'py>,
-    data: OwnedFloatVec,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    match data {
-        OwnedFloatVec::F32(v) => into_pyarray_dyn(py, v, shape),
-        OwnedFloatVec::F64(v) => into_pyarray_dyn(py, v, shape),
-    }
 }
 
 fn parse_missing_mode(mode: &str) -> PyResult<MissingValueMode> {
@@ -258,16 +88,6 @@ fn parse_pp_options(
     };
     opts.validate().map_err(error_to_py)?;
     Ok(opts)
-}
-
-fn leading_count(leading: &[usize], fn_name: &str) -> PyResult<usize> {
-    let mut nfields = 1_usize;
-    for &d in leading {
-        nfields = nfields.checked_mul(d).ok_or_else(|| {
-            PyValueError::new_err(format!("{fn_name} leading dimensions overflow usize"))
-        })?;
-    }
-    Ok(nfields)
 }
 
 /// Conservative area-weighted remapping with CAAS or FCT property preservation.
@@ -323,11 +143,11 @@ fn apply_conservative_fct_batch<'py>(
             "values trailing dimension {np} does not match source grid npoints {n_src}"
         )));
     }
-    let val_s = val_b.as_slice()?;
+    let val_s = val_b.as_slice();
     let leading = &shape[..ndim - 1];
     let nfields = leading_count(leading, "apply_conservative_fct_batch")?;
-    let mask_b = borrow_optional_bool_mask(py, src_mask, leading, nfields, n_src)?;
-    let mask_s = mask_b.as_ref().map(|m| m.as_slice()).transpose()?;
+    let mask_b = borrow_optional_bool_mask_nd(py, src_mask, leading, nfields, n_src, "src_mask")?;
+    let mask_s = mask_b.as_ref().map(BufND::as_slice);
     let mut out_shape = leading.to_vec();
     out_shape.push(n_tgt);
 
@@ -430,9 +250,9 @@ fn conservative_mass_weighted_fct_batch<'py>(
         }
     };
     let leading: &[usize] = if is_1d { &[] } else { &[nfields] };
-    let mask_b = borrow_optional_bool_mask(py, src_mask, leading, nfields, n_src)?;
-    let mask_s = mask_b.as_ref().map(|m| m.as_slice()).transpose()?;
-    let val_s = val_b.as_slice()?;
+    let mask_b = borrow_optional_bool_mask_nd(py, src_mask, leading, nfields, n_src, "src_mask")?;
+    let mask_s = mask_b.as_ref().map(BufND::as_slice);
+    let val_s = val_b.as_slice();
 
     let (q_out, dp_out) = if let Some(dp_obj) = dp {
         let dp_b = borrow_float_nd(py, dp_obj, use_f32, "dp")?;
@@ -446,7 +266,7 @@ fn conservative_mass_weighted_fct_batch<'py>(
                 )));
             }
         };
-        let dp_s = dp_b.as_slice()?;
+        let dp_s = dp_b.as_slice();
         py.detach(|| match (val_s, dp_s) {
             (FloatSlice::F32(qs), FloatSlice::F32(ds)) => {
                 rs_apply_mass_weighted_conservative_fct_batch(
@@ -499,17 +319,17 @@ fn conservative_mass_weighted_fct_batch<'py>(
                 )));
             }
         };
-        let da_b = borrow_nd_c::<f64>(py, da_obj, "float64", "da")?;
+        let da_b = borrow_nd_c_min_ndim::<f64>(py, da_obj, "float64", 1, "da")?;
         if da_b.shape().len() != 1 {
             return Err(PyValueError::new_err("da must be 1D float64"));
         }
-        let db_b = borrow_nd_c::<f64>(py, db_obj, "float64", "db")?;
+        let db_b = borrow_nd_c_min_ndim::<f64>(py, db_obj, "float64", 1, "db")?;
         if db_b.shape().len() != 1 {
             return Err(PyValueError::new_err("db must be 1D float64"));
         }
-        let sp_s = sp_b.as_slice()?;
-        let da_s = da_b.as_slice()?;
-        let db_s = db_b.as_slice()?;
+        let sp_s = sp_b.as_slice();
+        let da_s = da_b.as_slice();
+        let db_s = db_b.as_slice();
         py.detach(|| match (val_s, sp_s) {
             (FloatSlice::F32(qs), FloatSlice::F32(sps)) => {
                 rs_apply_mass_weighted_conservative_fct_batch(
@@ -634,15 +454,15 @@ fn caas_filter_batch<'py>(
     let n_pts = shape[ndim - 1];
     let leading = &shape[..ndim - 1];
     let nfields = leading_count(leading, "caas_filter_batch")?;
-    let val_s = val_b.as_slice()?;
+    let val_s = val_b.as_slice();
 
     let w_b = borrow_optional_f64_matching(py, weights, leading, nfields, n_pts, "weights")?;
     let lo_b = borrow_optional_f64_matching(py, lo, leading, nfields, n_pts, "lo")?;
     let hi_b = borrow_optional_f64_matching(py, hi, leading, nfields, n_pts, "hi")?;
 
-    let w_s = w_b.as_ref().map(|x| x.as_slice()).transpose()?;
-    let lo_s = lo_b.as_ref().map(|x| x.as_slice()).transpose()?;
-    let hi_s = hi_b.as_ref().map(|x| x.as_slice()).transpose()?;
+    let w_s = w_b.as_ref().map(BufND::as_slice);
+    let lo_s = lo_b.as_ref().map(BufND::as_slice);
+    let hi_s = hi_b.as_ref().map(BufND::as_slice);
 
     let out = py
         .detach(|| match val_s {

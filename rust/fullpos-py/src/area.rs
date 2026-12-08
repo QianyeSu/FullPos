@@ -9,193 +9,38 @@ use fullpos_horizontal::area::{
     plan_regular_2d_crop, roll_regular_longitude_batch, shift_reduced_gaussian_longitude_batch,
     wrap_longitudes_into, AreaBox, Bbox2DCropPlan, ZeroAllocFloat,
 };
-use numpy::ndarray::{ArrayD, IxDyn};
-use numpy::{
-    Element, IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods,
-};
+use numpy::{Element, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::error_to_py;
+use crate::ffi::{
+    borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, borrow_nonneg_usize_1d,
+    into_pyarray_dyn as into_c_pyarray_nd, is_f32_array, split_outer_tail_2d,
+};
 
-enum Borrowed1D<'py, T: Element> {
-    ZeroCopy(PyReadonlyArray1<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<'py, T: Element + Copy> Borrowed1D<'py, T> {
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy(arr) => arr
-                .as_slice()
-                .expect("ZeroCopy 1D borrow verified C-contiguous"),
-            Self::Owned(vec) => vec.as_slice(),
-        }
-    }
-}
-
+#[inline]
 fn borrow_1d<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
-) -> PyResult<Borrowed1D<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, T>>() {
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Borrowed1D::ZeroCopy(arr));
-        }
-        return Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()));
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let ndim: usize = coerced.getattr("ndim")?.extract()?;
-    if ndim != 1 {
-        return Err(PyValueError::new_err(format!(
-            "expected 1D array, got {ndim}D"
-        )));
-    }
-    let arr = coerced.extract::<PyReadonlyArray1<'py, T>>()?;
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(Borrowed1D::ZeroCopy(arr))
-    } else {
-        Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()))
-    }
+) -> PyResult<crate::ffi::Buf1D<'py, T>> {
+    ffi_borrow_1d(py, obj, "array", dtype_name)
 }
 
-enum BorrowedNdC<'py, T: Element> {
-    ZeroCopy {
-        arr: PyReadonlyArrayDyn<'py, T>,
-        shape: Vec<usize>,
-    },
-    Owned {
-        data: Vec<T>,
-        shape: Vec<usize>,
-    },
-}
-
-impl<'py, T: Element + Copy> BorrowedNdC<'py, T> {
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => shape.as_slice(),
-        }
-    }
-
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy { arr, .. } => arr
-                .as_slice()
-                .expect("ZeroCopy ND borrow verified C-contiguous"),
-            Self::Owned { data, .. } => data.as_slice(),
-        }
-    }
-}
-
+#[inline]
 fn borrow_nd_c<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
-) -> PyResult<BorrowedNdC<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, T>>() {
-        let shape = arr.shape().to_vec();
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-        }
-        return Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        });
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let arr = coerced.extract::<PyReadonlyArrayDyn<'py, T>>()?;
-    let shape = arr.shape().to_vec();
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(BorrowedNdC::ZeroCopy { arr, shape })
-    } else {
-        Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        })
-    }
+) -> PyResult<crate::ffi::BufND<'py, T>> {
+    ffi_borrow_nd_c(py, obj, "values", dtype_name)
 }
 
+#[inline]
 fn borrow_usize_1d(py: Python<'_>, obj: &Bound<'_, PyAny>, label: &str) -> PyResult<Vec<usize>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
-        let mut out = Vec::with_capacity(arr.shape()[0]);
-        for (idx, &v) in arr.as_array().iter().enumerate() {
-            if v < 0 {
-                return Err(PyValueError::new_err(format!(
-                    "{label}[{idx}] must be non-negative, got {v}"
-                )));
-            }
-            out.push(v as usize);
-        }
-        return Ok(out);
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>() {
-        let mut out = Vec::with_capacity(arr.shape()[0]);
-        for (idx, &v) in arr.as_array().iter().enumerate() {
-            if v < 0 {
-                return Err(PyValueError::new_err(format!(
-                    "{label}[{idx}] must be non-negative, got {v}"
-                )));
-            }
-            out.push(v as usize);
-        }
-        return Ok(out);
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, "int64"))?;
-    let arr = coerced.extract::<PyReadonlyArray1<'_, i64>>()?;
-    let mut out = Vec::with_capacity(arr.shape()[0]);
-    for (idx, &v) in arr.as_array().iter().enumerate() {
-        if v < 0 {
-            return Err(PyValueError::new_err(format!(
-                "{label}[{idx}] must be non-negative, got {v}"
-            )));
-        }
-        out.push(v as usize);
-    }
-    Ok(out)
-}
-
-fn is_f32_array(obj: &Bound<'_, PyAny>) -> bool {
-    if obj.extract::<PyReadonlyArrayDyn<'_, f32>>().is_ok() {
-        return true;
-    }
-    if let Ok(dt) = obj.getattr("dtype") {
-        if let Ok(name) = dt.getattr("name").and_then(|n| n.extract::<String>()) {
-            return name == "float32";
-        }
-    }
-    false
-}
-
-fn into_c_pyarray_nd<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
-        .map_err(|e| PyValueError::new_err(format!("failed to reshape output array: {e}")))?;
-    Ok(arr.into_pyarray(py).into_any())
-}
-
-fn split_outer_tail_2d(shape: &[usize], nlat: usize, nlon: usize) -> PyResult<(Vec<usize>, usize)> {
-    if shape.len() < 2 {
-        return Err(PyValueError::new_err(format!(
-            "expected at least 2D array ending in ({nlat}, {nlon}), got shape {shape:?}"
-        )));
-    }
-    let nd = shape.len();
-    if shape[nd - 2] != nlat || shape[nd - 1] != nlon {
-        return Err(PyValueError::new_err(format!(
-            "expected trailing horizontal shape ({nlat}, {nlon}), got {shape:?}"
-        )));
-    }
-    let leading = shape[..nd - 2].to_vec();
-    let n_outer: usize = leading.iter().copied().product::<usize>();
-    Ok((leading, n_outer))
+    borrow_nonneg_usize_1d(py, obj, label, true)
 }
 
 fn split_outer_tail_1d(shape: &[usize], npts: usize) -> PyResult<(Vec<usize>, usize)> {
@@ -275,7 +120,7 @@ fn crop_regular_2d<'py>(
     let area = AreaBox::new(north, west, south, east).map_err(error_to_py)?;
     let lats_b = borrow_1d::<f64>(py, lats, "float64")?;
     let lons_b = borrow_1d::<f64>(py, lons, "float64")?;
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         crop_regular_2d_typed::<f32>(
             py,
             values,
@@ -343,7 +188,7 @@ fn roll_regular_longitude<'py>(
     return_coords: bool,
 ) -> PyResult<Py<PyAny>> {
     let lons_b = borrow_1d::<f64>(py, lons, "float64")?;
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         roll_regular_lon_typed::<f32>(
             py,
             values,
@@ -454,7 +299,7 @@ fn crop_reduced_gaussian<'py>(
     let fl_slice = fl_b.as_ref().map(|b| b.as_slice());
     let dl_slice = dl_b.as_ref().map(|b| b.as_slice());
 
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         crop_reduced_gaussian_typed::<f32>(
             py,
             values,
@@ -538,7 +383,7 @@ fn shift_reduced_gaussian_longitude<'py>(
     };
     let fl_slice = fl_b.as_ref().map(|b| b.as_slice());
 
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         shift_reduced_gaussian_typed::<f32>(
             py,
             values,
@@ -626,7 +471,7 @@ fn crop_healpix<'py>(
 ) -> PyResult<Py<PyAny>> {
     let area = AreaBox::new(north, west, south, east).map_err(error_to_py)?;
     let hp_order = HealpixOrder::parse(order).map_err(error_to_py)?;
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         crop_healpix_typed::<f32>(py, values, "float32", nside, hp_order, area, return_coords)
     } else {
         crop_healpix_typed::<f64>(py, values, "float64", nside, hp_order, area, return_coords)
@@ -698,7 +543,7 @@ fn crop_indexed_1d<'py>(
     let area = AreaBox::new(north, west, south, east).map_err(error_to_py)?;
     let lats_b = borrow_1d::<f64>(py, lats, "float64")?;
     let lons_b = borrow_1d::<f64>(py, lons, "float64")?;
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         crop_indexed_1d_typed::<f32>(
             py,
             values,
@@ -747,7 +592,7 @@ fn gather_indexed_1d<'py>(
     indices: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let idx_vec = borrow_usize_1d(py, indices, "indices")?;
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         gather_indexed_1d_typed::<f32>(py, values, "float32", npts_in, &idx_vec)
     } else {
         gather_indexed_1d_typed::<f64>(py, values, "float64", npts_in, &idx_vec)
@@ -852,7 +697,7 @@ fn crop_2d_bbox<'py>(
         )));
     }
     let (ny, nx) = (lshape[0], lshape[1]);
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         crop_2d_bbox_typed::<f32>(
             py,
             values,
@@ -934,7 +779,7 @@ fn gather_2d_bbox<'py>(
         out_nx,
         inside_mask: mask_vec,
     };
-    if is_f32_array(values) {
+    if is_f32_array(py, values) {
         gather_2d_bbox_typed::<f32>(py, values, "float32", ny, nx, &plan, mask_outside)
     } else {
         gather_2d_bbox_typed::<f64>(py, values, "float64", ny, nx, &plan, mask_outside)

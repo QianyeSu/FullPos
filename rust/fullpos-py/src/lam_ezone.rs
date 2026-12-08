@@ -6,61 +6,17 @@ use fullpos_spectral::{
     auto_ezone_total_dim, lam_crop_ci_domain_into as rs_lam_crop_ci_domain_into, next_fft_smooth,
     EzoneMethod, LamEzonePlan, DEFAULT_MIN_EZONE_WIDTH,
 };
-use numpy::{
-    dtype, Element, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn,
-    PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::error_to_py;
+use crate::ffi::{
+    borrow_nd_c_min_ndim, is_f32_ndarray, leading_count, parse_nonneg_usize as parse_nonneg,
+    parse_opt_nonneg_usize as parse_opt_nonneg, BufND,
+};
 
-/// Return `true` when `obj` is a NumPy array whose element dtype is `float32`.
-fn is_f32_ndarray<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> bool {
-    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
-        return arr.dtype().is_equiv_to(&dtype::<f32>(py));
-    }
-    false
-}
-
-/// Validate and convert a signed integer argument into `usize`.
-fn parse_nonneg(val: i64, name: &str) -> PyResult<usize> {
-    if val < 0 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be non-negative, got {val}"
-        )));
-    }
-    usize::try_from(val).map_err(|_| PyValueError::new_err(format!("{name} {val} overflows usize")))
-}
-
-/// Validate and convert an optional signed integer argument into `Option<usize>`.
-fn parse_opt_nonneg(val: Option<i64>, name: &str) -> PyResult<Option<usize>> {
-    match val {
-        None => Ok(None),
-        Some(v) => Ok(Some(parse_nonneg(v, name)?)),
-    }
-}
-
-/// Borrow a C-contiguous slice from a `PyArrayDyn<T>`.
-fn borrow_c_slice<'a, T: Element>(
-    arr: &Bound<'_, PyArrayDyn<T>>,
-    ro: &'a PyReadonlyArrayDyn<'_, T>,
-    name: &str,
-) -> PyResult<&'a [T]> {
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be C-contiguous"
-        )));
-    }
-    ro.as_slice()
-        .map_err(|e| PyValueError::new_err(format!("{name} must be C-contiguous: {e}")))
-}
-
-/// Borrow (zero-copy when already C-contiguous with matching dtype) or coerce an ND (`>= 2D`)
-/// array `(..., ny, nx)` of `T`.
-///
-/// Returns `(contiguous_array, leading_shape, nfields, ny, nx)`.
-type NdLamExtract<'py, T> = (Bound<'py, PyArrayDyn<T>>, Vec<usize>, usize, usize, usize);
+type NdLamExtract<'py, T> = (BufND<'py, T>, Vec<usize>, usize, usize, usize);
 
 fn extract_nd_lam<'py, T: Element + FullposFloat>(
     py: Python<'py>,
@@ -68,67 +24,14 @@ fn extract_nd_lam<'py, T: Element + FullposFloat>(
     dtype_name: &str,
     fn_name: &str,
 ) -> PyResult<NdLamExtract<'py, T>> {
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() < 2 {
-            return Err(PyValueError::new_err(format!(
-                "{fn_name} expects at least a 2D array (..., ny, nx), got {}D",
-                untyped.ndim()
-            )));
-        }
-    }
-
-    let arr: Bound<'py, PyArrayDyn<T>> = if let Ok(existing) = obj.cast::<PyArrayDyn<T>>() {
-        if existing.is_c_contiguous() {
-            existing.clone()
-        } else {
-            let np = py.import("numpy")?;
-            let dt = np.getattr(dtype_name)?;
-            let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-            coerced
-                .cast::<PyArrayDyn<T>>()
-                .map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "{fn_name} values must be convertible to a {dtype_name} array"
-                    ))
-                })?
-                .clone()
-        }
-    } else {
-        let np = py.import("numpy")?;
-        let dt = np.getattr(dtype_name)?;
-        let coerced = np.call_method1("ascontiguousarray", (obj, dt))?;
-        coerced
-            .cast::<PyArrayDyn<T>>()
-            .map_err(|_| {
-                PyValueError::new_err(format!(
-                    "{fn_name} values must be convertible to a {dtype_name} array"
-                ))
-            })?
-            .clone()
-    };
-
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{fn_name} values must be C-contiguous"
-        )));
-    }
-    let shape = arr.shape();
+    let buf = borrow_nd_c_min_ndim::<T>(py, obj, dtype_name, 2, fn_name)?;
+    let shape = buf.shape();
     let ndim = shape.len();
-    if ndim < 2 {
-        return Err(PyValueError::new_err(format!(
-            "{fn_name} expects at least a 2D array (..., ny, nx), got {ndim}D"
-        )));
-    }
     let ny = shape[ndim - 2];
     let nx = shape[ndim - 1];
     let leading = shape[..ndim - 2].to_vec();
-    let mut nfields = 1_usize;
-    for &d in &leading {
-        nfields = nfields.checked_mul(d).ok_or_else(|| {
-            PyValueError::new_err(format!("{fn_name} leading batch dimensions overflow usize"))
-        })?;
-    }
-    Ok((arr, leading, nfields, ny, nx))
+    let nfields = leading_count(&leading, fn_name)?;
+    Ok((buf, leading, nfields, ny, nx))
 }
 
 fn resolve_axis_ezone(n_ci: usize, e_opt: Option<usize>, fft_friendly: bool) -> PyResult<usize> {
@@ -180,8 +83,7 @@ fn lam_extend_ezone_typed<'py, T: Element + FullposFloat>(
         return Err(PyValueError::new_err("output buffer must be C-contiguous"));
     }
     if nfields > 0 {
-        let ro = arr.readonly();
-        let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+        let in_slice = arr.as_slice();
         let mut rw = out.readwrite();
         let out_slice = rw
             .as_slice_mut()
@@ -237,8 +139,7 @@ fn lam_crop_ci_domain_typed<'py, T: Element + FullposFloat>(
     if !out.is_c_contiguous() {
         return Err(PyValueError::new_err("output buffer must be C-contiguous"));
     }
-    let ro = arr.readonly();
-    let in_slice = borrow_c_slice(&arr, &ro, "values")?;
+    let in_slice = arr.as_slice();
     let mut rw = out.readwrite();
     let out_slice = rw
         .as_slice_mut()

@@ -13,382 +13,24 @@ use fullpos_vertical::{
     conservative_remap_pressures_strided, conservative_remap_pressures_to_hybrid_strided,
     ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy,
 };
-use numpy::ndarray::{Array2, Array3};
-use numpy::{
-    Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArray2, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
-};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::ffi::{
+    borrow_1_2_3d as extract_pressures_1_2_3d, borrow_1d as extract_1d,
+    borrow_2d_or_3d as extract_values_2d_or_3d, into_pyarray_2d_or_3d as vec_to_pyarray_out,
+    is_f32_ndim_range, Buf1D,
+};
 use crate::{error_to_py, extract_truthy};
 
-enum Buf1D<'py, T: Element> {
-    Borrowed(PyReadonlyArray1<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element> Buf1D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Borrowed(ro) => ro
-                .as_slice()
-                .expect("Buf1D::Borrowed is guaranteed contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-enum Buf2Or3D<'py, T: Element> {
-    Borrowed2(PyReadonlyArray2<'py, T>),
-    Borrowed3(PyReadonlyArray3<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element> Buf2Or3D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Borrowed2(ro) => ro
-                .as_slice()
-                .expect("Buf2Or3D::Borrowed2 is guaranteed C-contiguous"),
-            Self::Borrowed3(ro) => ro
-                .as_slice()
-                .expect("Buf2Or3D::Borrowed3 is guaranteed C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-enum Buf1Or2Or3D<'py, T: Element> {
-    Borrowed1(PyReadonlyArray1<'py, T>),
-    Borrowed2(PyReadonlyArray2<'py, T>),
-    Borrowed3(PyReadonlyArray3<'py, T>),
-    Owned(Vec<T>),
-}
-
-impl<T: Element> Buf1Or2Or3D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Borrowed1(ro) => ro
-                .as_slice()
-                .expect("Buf1Or2Or3D::Borrowed1 is guaranteed contiguous"),
-            Self::Borrowed2(ro) => ro
-                .as_slice()
-                .expect("Buf1Or2Or3D::Borrowed2 is guaranteed C-contiguous"),
-            Self::Borrowed3(ro) => ro
-                .as_slice()
-                .expect("Buf1Or2Or3D::Borrowed3 is guaranteed C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
+#[inline]
+fn is_f32_values(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
+    is_f32_ndim_range(py, obj, 2, 3)
 }
 
 #[inline]
-fn is_f32_values(obj: &Bound<'_, PyAny>) -> bool {
-    obj.cast::<PyArray2<f32>>().is_ok() || obj.cast::<PyArray3<f32>>().is_ok()
-}
-
-#[inline]
-fn is_f32_pressures(obj: &Bound<'_, PyAny>) -> bool {
-    obj.cast::<PyArray1<f32>>().is_ok()
-        || obj.cast::<PyArray2<f32>>().is_ok()
-        || obj.cast::<PyArray3<f32>>().is_ok()
-}
-
-fn copy_2d_row_major<T: Element + Copy>(
-    ro: &PyReadonlyArray2<'_, T>,
-    rows: usize,
-    cols: usize,
-) -> Vec<T> {
-    let view = ro.as_array();
-    let mut v = Vec::with_capacity(rows * cols);
-    for r in 0..rows {
-        for c in 0..cols {
-            v.push(view[[r, c]]);
-        }
-    }
-    v
-}
-
-fn copy_3d_row_major<T: Element + Copy>(
-    ro: &PyReadonlyArray3<'_, T>,
-    d0: usize,
-    d1: usize,
-    d2: usize,
-) -> Vec<T> {
-    let view = ro.as_array();
-    let mut v = Vec::with_capacity(d0 * d1 * d2);
-    for i0 in 0..d0 {
-        for i1 in 0..d1 {
-            for i2 in 0..d2 {
-                v.push(view[[i0, i1, i2]]);
-            }
-        }
-    }
-    v
-}
-
-fn extract_1d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    dtype_name: &str,
-) -> PyResult<Buf1D<'py, T>> {
-    if let Ok(arr) = obj.cast::<PyArray1<T>>() {
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(Buf1D::Borrowed(ro));
-        }
-        return Ok(Buf1D::Owned(ro.as_array().iter().copied().collect()));
-    }
-    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
-        if untyped.ndim() != 1 {
-            return Err(PyValueError::new_err(format!(
-                "{name} must be a 1D array, got {}D",
-                untyped.ndim()
-            )));
-        }
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} could not be converted to a 1D {dtype_name} array"
-        ))
-    })?;
-    if untyped.ndim() != 1 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a 1D array, got {}D",
-            untyped.ndim()
-        )));
-    }
-    let arr = conv.cast::<PyArray1<T>>()?;
-    let ro = arr.readonly();
-    if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-        Ok(Buf1D::Borrowed(ro))
-    } else {
-        Ok(Buf1D::Owned(ro.as_array().iter().copied().collect()))
-    }
-}
-
-/// Extract 2D `(ncol, nlev)` (returned as `is_3d=false, n_outer=ncol, nlev, n_inner=1`)
-/// or 3D `(n_outer, nlev, n_inner)` (`is_3d=true`).
-fn extract_values_2d_or_3d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    dtype_name: &str,
-) -> PyResult<(bool, usize, usize, usize, Buf2Or3D<'py, T>)> {
-    if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((false, s[0], s[1], 1, Buf2Or3D::Borrowed2(ro)));
-        }
-        return Ok((
-            false,
-            s[0],
-            s[1],
-            1,
-            Buf2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1])),
-        ));
-    }
-    if let Ok(arr) = obj.cast::<PyArray3<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((true, s[0], s[1], s[2], Buf2Or3D::Borrowed3(ro)));
-        }
-        return Ok((
-            true,
-            s[0],
-            s[1],
-            s[2],
-            Buf2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2])),
-        ));
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} could not be converted to a 2D or 3D {dtype_name} array"
-        ))
-    })?;
-    match untyped.ndim() {
-        2 => {
-            let arr = conv.cast::<PyArray2<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((false, s[0], s[1], 1, Buf2Or3D::Borrowed2(ro)))
-            } else {
-                Ok((
-                    false,
-                    s[0],
-                    s[1],
-                    1,
-                    Buf2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1])),
-                ))
-            }
-        }
-        3 => {
-            let arr = conv.cast::<PyArray3<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((true, s[0], s[1], s[2], Buf2Or3D::Borrowed3(ro)))
-            } else {
-                Ok((
-                    true,
-                    s[0],
-                    s[1],
-                    s[2],
-                    Buf2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2])),
-                ))
-            }
-        }
-        ndim => Err(PyValueError::new_err(format!(
-            "{name} must be a 2D (ncol, nlev) or 3D (n_outer, nlev, n_inner) array, got {ndim}D"
-        ))),
-    }
-}
-
-/// Extract 1D `(n+1,)`, 2D `(ncol, n+1)`, or 3D `(n_outer, n+1, n_inner)` half-level pressures.
-/// Returns `(ndim, d_outer, n_if, d_inner, buf)`.
-fn extract_pressures_1_2_3d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    dtype_name: &str,
-) -> PyResult<(usize, usize, usize, usize, Buf1Or2Or3D<'py, T>)> {
-    if let Ok(arr) = obj.cast::<PyArray1<T>>() {
-        let n_if = arr.shape()[0];
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((1, 1, n_if, 1, Buf1Or2Or3D::Borrowed1(ro)));
-        }
-        return Ok((
-            1,
-            1,
-            n_if,
-            1,
-            Buf1Or2Or3D::Owned(ro.as_array().iter().copied().collect()),
-        ));
-    }
-    if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((2, s[0], s[1], 1, Buf1Or2Or3D::Borrowed2(ro)));
-        }
-        return Ok((
-            2,
-            s[0],
-            s[1],
-            1,
-            Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1])),
-        ));
-    }
-    if let Ok(arr) = obj.cast::<PyArray3<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok((3, s[0], s[1], s[2], Buf1Or2Or3D::Borrowed3(ro)));
-        }
-        return Ok((
-            3,
-            s[0],
-            s[1],
-            s[2],
-            Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2])),
-        ));
-    }
-    let np = py.import("numpy")?;
-    let conv = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let untyped = conv.cast::<PyUntypedArray>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} could not be converted to a 1D/2D/3D {dtype_name} array"
-        ))
-    })?;
-    match untyped.ndim() {
-        1 => {
-            let arr = conv.cast::<PyArray1<T>>()?;
-            let n_if = arr.shape()[0];
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((1, 1, n_if, 1, Buf1Or2Or3D::Borrowed1(ro)))
-            } else {
-                Ok((
-                    1,
-                    1,
-                    n_if,
-                    1,
-                    Buf1Or2Or3D::Owned(ro.as_array().iter().copied().collect()),
-                ))
-            }
-        }
-        2 => {
-            let arr = conv.cast::<PyArray2<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((2, s[0], s[1], 1, Buf1Or2Or3D::Borrowed2(ro)))
-            } else {
-                Ok((
-                    2,
-                    s[0],
-                    s[1],
-                    1,
-                    Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1])),
-                ))
-            }
-        }
-        3 => {
-            let arr = conv.cast::<PyArray3<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok((3, s[0], s[1], s[2], Buf1Or2Or3D::Borrowed3(ro)))
-            } else {
-                Ok((
-                    3,
-                    s[0],
-                    s[1],
-                    s[2],
-                    Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2])),
-                ))
-            }
-        }
-        ndim => Err(PyValueError::new_err(format!(
-            "{name} must be a 1D, 2D, or 3D half-level pressure array, got {ndim}D"
-        ))),
-    }
-}
-
-fn vec_to_pyarray_out<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    is_3d: bool,
-    n_outer: usize,
-    nout: usize,
-    n_inner: usize,
-) -> PyResult<Bound<'py, PyAny>> {
-    if is_3d {
-        let arr = Array3::from_shape_vec((n_outer, nout, n_inner), data).map_err(|e| {
-            PyValueError::new_err(format!(
-                "failed to shape ({n_outer}, {nout}, {n_inner}) array: {e}"
-            ))
-        })?;
-        Ok(arr.into_pyarray(py).into_any())
-    } else {
-        let arr = Array2::from_shape_vec((n_outer, nout), data).map_err(|e| {
-            PyValueError::new_err(format!("failed to shape ({n_outer}, {nout}) array: {e}"))
-        })?;
-        Ok(arr.into_pyarray(py).into_any())
-    }
+fn is_f32_pressures(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
+    is_f32_ndim_range(py, obj, 1, 3)
 }
 
 fn parse_config(
@@ -491,8 +133,8 @@ fn vertical_conservative_remap_pressures<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let pos_def = extract_truthy(positive_definite, false)?;
     let cfg = parse_config(method, out_of_bounds, pos_def)?;
-    let val_is_f32 = is_f32_values(values);
-    let pres_both_f32 = is_f32_pressures(p_half_src) && is_f32_pressures(p_half_tgt);
+    let val_is_f32 = is_f32_values(py, values);
+    let pres_both_f32 = is_f32_pressures(py, p_half_src) && is_f32_pressures(py, p_half_tgt);
 
     macro_rules! dispatch {
         ($vt:ty, $vname:expr, $pt:ty, $pname:expr) => {{
@@ -594,7 +236,7 @@ fn vertical_conservative_remap_hybrid<'py>(
     }
     let nout = ak_t.len() - 1;
 
-    if is_f32_values(values) {
+    if is_f32_values(py, values) {
         let (is_3d, n_outer, nlev, n_inner, v_b) =
             extract_values_2d_or_3d::<f32>(py, values, "values", "float32")?;
         let v_s = v_b.as_slice();
@@ -652,8 +294,8 @@ fn vertical_conservative_remap_hybrid_to_pressures<'py>(
     let ps_s_b = extract_1d::<f64>(py, ps_src, "ps_src", "float64")?;
     let (ak_s, bk_s, ps_s) = (ak_s_b.as_slice(), bk_s_b.as_slice(), ps_s_b.as_slice());
 
-    let val_is_f32 = is_f32_values(values);
-    let tgt_is_f32 = is_f32_pressures(p_half_tgt);
+    let val_is_f32 = is_f32_values(py, values);
+    let tgt_is_f32 = is_f32_pressures(py, p_half_tgt);
 
     macro_rules! dispatch {
         ($vt:ty, $vname:expr, $pt:ty, $pname:expr) => {{
@@ -730,8 +372,8 @@ fn vertical_conservative_remap_pressures_to_hybrid<'py>(
     }
     let nout = ak_t.len() - 1;
 
-    let val_is_f32 = is_f32_values(values);
-    let src_is_f32 = is_f32_pressures(p_half_src);
+    let val_is_f32 = is_f32_values(py, values);
+    let src_is_f32 = is_f32_pressures(py, p_half_src);
 
     macro_rules! dispatch {
         ($vt:ty, $vname:expr, $pt:ty, $pname:expr) => {{

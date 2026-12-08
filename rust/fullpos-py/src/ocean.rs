@@ -16,145 +16,41 @@ use fullpos_vertical::ocean::{
     IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode, StridedLayout,
     SurfaceLayout,
 };
-use numpy::ndarray::{ArrayD, IxDyn};
-use numpy::{Element, IntoPyArray, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
+use numpy::Element;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::error_to_py;
+use crate::ffi::{
+    borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, into_pyarray_dyn, is_f32_ndarray,
+    normalize_axis as ffi_normalize_axis, Buf1D, BufND,
+};
 
-enum Borrowed1D<'py, T: Element> {
-    ZeroCopy(PyReadonlyArray1<'py, T>),
-    Owned(Vec<T>),
-}
+type Borrowed1D<'py, T> = Buf1D<'py, T>;
+type BorrowedNdC<'py, T> = BufND<'py, T>;
 
-impl<T: Element + Copy> Borrowed1D<'_, T> {
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy(arr) => arr
-                .as_slice()
-                .expect("ZeroCopy 1D borrow verified C-contiguous"),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-enum BorrowedNdC<'py, T: Element> {
-    ZeroCopy {
-        arr: PyReadonlyArrayDyn<'py, T>,
-        shape: Vec<usize>,
-    },
-    Owned {
-        data: Vec<T>,
-        shape: Vec<usize>,
-    },
-}
-
-impl<T: Element + Copy> BorrowedNdC<'_, T> {
-    #[inline]
-    fn shape(&self) -> &[usize] {
-        match self {
-            Self::ZeroCopy { shape, .. } | Self::Owned { shape, .. } => shape.as_slice(),
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::ZeroCopy { arr, .. } => arr
-                .as_slice()
-                .expect("ZeroCopy ND borrow verified C-contiguous"),
-            Self::Owned { data, .. } => data.as_slice(),
-        }
-    }
-}
-
-fn is_f32_array(obj: &Bound<'_, PyAny>) -> bool {
-    obj.extract::<PyReadonlyArrayDyn<'_, f32>>().is_ok()
-}
-
+#[inline]
 fn borrow_1d<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
     name: &str,
 ) -> PyResult<Borrowed1D<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, T>>() {
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(Borrowed1D::ZeroCopy(arr));
-        }
-        return Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()));
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let ndim: usize = coerced.getattr("ndim")?.extract()?;
-    if ndim != 1 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a 1D array, got {ndim}D"
-        )));
-    }
-    let arr = coerced.extract::<PyReadonlyArray1<'py, T>>()?;
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(Borrowed1D::ZeroCopy(arr))
-    } else {
-        Ok(Borrowed1D::Owned(arr.as_array().iter().copied().collect()))
-    }
+    ffi_borrow_1d(py, obj, name, dtype_name)
 }
 
+#[inline]
 fn borrow_nd_c<'py, T: Element + Copy>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
 ) -> PyResult<BorrowedNdC<'py, T>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, T>>() {
-        let shape = arr.shape().to_vec();
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-            return Ok(BorrowedNdC::ZeroCopy { arr, shape });
-        }
-        return Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        });
-    }
-    let np = py.import("numpy")?;
-    let coerced = np.call_method1("ascontiguousarray", (obj, dtype_name))?;
-    let arr = coerced.extract::<PyReadonlyArrayDyn<'py, T>>()?;
-    let shape = arr.shape().to_vec();
-    if arr.is_c_contiguous() && arr.as_slice().is_ok() {
-        Ok(BorrowedNdC::ZeroCopy { arr, shape })
-    } else {
-        Ok(BorrowedNdC::Owned {
-            data: arr.as_array().iter().copied().collect(),
-            shape,
-        })
-    }
+    ffi_borrow_nd_c(py, obj, "array", dtype_name)
 }
 
-fn into_pyarray_dyn<'py, T: Element>(
-    py: Python<'py>,
-    data: Vec<T>,
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
-        .map_err(|err| PyValueError::new_err(format!("output shape {shape:?} error: {err}")))?;
-    Ok(arr.into_pyarray(py).into_any())
-}
-
+#[inline]
 fn normalize_axis(axis: isize, ndim: usize) -> PyResult<usize> {
-    if ndim == 0 {
-        return Err(PyValueError::new_err(
-            "vertical interpolation requires at least a 1D array",
-        ));
-    }
-    let nd = ndim as isize;
-    let resolved = if axis < 0 { axis + nd } else { axis };
-    if resolved < 0 || resolved >= nd {
-        return Err(PyValueError::new_err(format!(
-            "axis {axis} is out of bounds for array of dimension {ndim}"
-        )));
-    }
-    Ok(resolved as usize)
+    ffi_normalize_axis(axis, ndim, "vertical interpolation")
 }
 
 fn parse_eos(eos: &str) -> PyResult<OceanEos> {
@@ -312,8 +208,9 @@ fn ocean_potential_density<'py>(
     anomaly: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let eos_kind = parse_eos(eos)?;
-    let use_f32 =
-        is_f32_array(temperature) && is_f32_array(salinity) && pressure.map_or(true, is_f32_array);
+    let use_f32 = is_f32_ndarray(py, temperature)
+        && is_f32_ndarray(py, salinity)
+        && pressure.is_none_or(|o| is_f32_ndarray(py, o));
 
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
         py: Python<'py>,
@@ -402,7 +299,7 @@ fn ocean_vertical_interp_depth<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let depth_method = parse_depth_method(method)?;
     let extrap_mode = parse_extrapolate(extrapolate)?;
-    let use_f32 = is_f32_array(values);
+    let use_f32 = is_f32_ndarray(py, values);
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
@@ -511,7 +408,7 @@ fn ocean_conservative_remap_depth<'py>(
     bottom_depth: Option<&Bound<'py, PyAny>>,
     positive_down: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let use_f32 = is_f32_array(values);
+    let use_f32 = is_f32_ndarray(py, values);
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
@@ -633,7 +530,7 @@ fn ocean_vertical_interp_sigma<'py>(
         other => (parse_depth_method(other)?, false),
     };
     let extrap_mode = parse_extrapolate(extrapolate)?;
-    let use_f32 = is_f32_array(values);
+    let use_f32 = is_f32_ndarray(py, values);
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
@@ -782,7 +679,7 @@ fn ocean_vertical_interp_isopycnal<'py>(
     let depth_method = parse_depth_method(method)?;
     let inv_mode = parse_inversion_mode(inversion_mode)?;
     let extrap_mode = parse_extrapolate(extrapolate)?;
-    let use_f32 = is_f32_array(values) && is_f32_array(density);
+    let use_f32 = is_f32_ndarray(py, values) && is_f32_ndarray(py, density);
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
@@ -885,7 +782,7 @@ fn ocean_sigma_to_depth<'py>(
     positive_down: bool,
     axis: isize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let use_f32 = is_f32_array(bathymetry) && ssh.map_or(true, is_f32_array);
+    let use_f32 = is_f32_ndarray(py, bathymetry) && ssh.is_none_or(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: Element + Copy + FullposFloat>(
