@@ -1,21 +1,22 @@
+use fullpos_core::FullposError;
 use fullpos_vertical::{
     column_integral_strided_with_constants, conservative_remap_hybrid_to_pressures,
     diagnose_cloud_base_hybrid, diagnose_column_energy_strided_with_constants,
     diagnose_freezing_level_hybrid, diagnose_ivt_strided_with_constants, diagnose_srh_hybrid,
-    diagnose_tcwv_strided_with_constants, finalize_budget, ocean_conservative_remap_depth_strided,
-    ocean_potential_density, ocean_vertical_interp_depth_strided,
-    ocean_vertical_interp_isopycnal_strided, ppflev, ppgeop, ppinit, ppq, ppt, ppuv, BoundSpec,
-    BudgetConfig, CapeConfig, ColumnIntegralConfig, ConservativeRemapConfig,
-    ConservativeRemapMethod, FreezingCrossingMode, IsopycnalInversionMode, MergeableAccumulator,
-    OceanDepthMethod, OceanEos, OceanExtrapolateMode, OceanStreamMode, OutOfBoundsPolicy,
-    StormMotionMode, StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
-    StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
-    StreamingColumnIntegralOutput, StreamingConservativeRemapAccumulator,
-    StreamingFreezingLevelAccumulator, StreamingOceanVerticalAccumulator,
-    StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
-    StreamingVerticalInterpAccumulator, StreamingWindGustAccumulator, StridedLayout,
-    SubfreezingMode, SurfaceLayout, ThermodynamicConstants, VerticalCoord,
-    VerticalStreamInterpMode,
+    diagnose_tcwv_strided_with_constants, finalize_budget, folh_with_constants,
+    ocean_conservative_remap_depth_strided, ocean_potential_density,
+    ocean_vertical_interp_depth_strided, ocean_vertical_interp_isopycnal_strided, ppflev, ppgeop,
+    ppinit, ppq, ppt, ppuv, BoundSpec, BudgetConfig, BudgetFormulation, CapeConfig,
+    ColumnIntegralConfig, ConservativeRemapConfig, ConservativeRemapMethod, FreezingCrossingMode,
+    IsopycnalInversionMode, MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
+    OceanStreamMode, OutOfBoundsPolicy, StormMotionMode, StreamingAccumulator,
+    StreamingBudgetAccumulator, StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator,
+    StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
+    StreamingConservativeRemapAccumulator, StreamingFreezingLevelAccumulator,
+    StreamingOceanVerticalAccumulator, StreamingPrecipitationTypeAccumulator,
+    StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingVerticalInterpAccumulator,
+    StreamingWindGustAccumulator, StridedLayout, SubfreezingMode, SurfaceLayout,
+    ThermodynamicConstants, VerticalCoord, VerticalStreamInterpMode,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -1151,6 +1152,369 @@ fn test_weather_early_exit_and_chunk_invariance() {
             );
         } else {
             trop_cl1 = Some(g_trop.pressure);
+        }
+    }
+}
+
+#[test]
+fn test_budget_formulation_parse_and_merge_rejection() {
+    assert_eq!(BudgetFormulation::default(), BudgetFormulation::Coupled);
+    assert_eq!(BudgetFormulation::Coupled.as_str(), "coupled");
+    assert_eq!(BudgetFormulation::Atmospheric.as_str(), "atmospheric");
+    assert_eq!(BudgetFormulation::Classic.as_str(), "classic");
+
+    for (raw, expected) in [
+        ("coupled", BudgetFormulation::Coupled),
+        ("COUPLED", BudgetFormulation::Coupled),
+        ("  Coupled\t", BudgetFormulation::Coupled),
+        ("atmospheric", BudgetFormulation::Atmospheric),
+        ("Atmospheric", BudgetFormulation::Atmospheric),
+        (" ATMOSPHERIC ", BudgetFormulation::Atmospheric),
+        ("classic", BudgetFormulation::Classic),
+        ("CLASSIC", BudgetFormulation::Classic),
+        ("\nClassic ", BudgetFormulation::Classic),
+    ] {
+        assert_eq!(
+            BudgetFormulation::parse(raw).unwrap(),
+            expected,
+            "parse({raw:?})"
+        );
+    }
+
+    for bad in ["", "   ", "dry", "moist", "coupled_ocean"] {
+        match BudgetFormulation::parse(bad) {
+            Err(FullposError::InvalidArgument(msg)) => {
+                assert!(
+                    msg.contains("coupled")
+                        && msg.contains("atmospheric")
+                        && msg.contains("classic"),
+                    "unexpected error message for {bad:?}: {msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument for {bad:?}, got {other:?}"),
+        }
+    }
+
+    // Verify reset preserves formulation and merge rejects mismatched formulations.
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let ncol = 4usize;
+    let (ps, orog, t, q, u, v) = synthetic_profiles(ncol, nlev, 1, &ak, &bk);
+    let tc = ThermodynamicConstants::default();
+    let phi_exp = vec![5_000.0_f64; ncol * nlev];
+
+    let cfg_coupled = BudgetConfig {
+        formulation: BudgetFormulation::Coupled,
+        ..BudgetConfig::default()
+    };
+    let cfg_atmo = BudgetConfig {
+        formulation: BudgetFormulation::Atmospheric,
+        ..BudgetConfig::default()
+    };
+    let cfg_classic = BudgetConfig {
+        formulation: BudgetFormulation::Classic,
+        ..BudgetConfig::default()
+    };
+
+    let mut acc_c =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg_coupled)
+            .unwrap();
+    let mut acc_a =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg_atmo).unwrap();
+    let acc_k =
+        StreamingBudgetAccumulator::new_pressure(ncol, nlev, false, None, tc, cfg_classic).unwrap();
+
+    assert_eq!(acc_c.formulation(), BudgetFormulation::Coupled);
+    assert_eq!(acc_a.formulation(), BudgetFormulation::Atmospheric);
+    assert_eq!(acc_k.formulation(), BudgetFormulation::Classic);
+
+    let mid = nlev / 2;
+    let uc1 = slice_chunk(&u, ncol, nlev, 1, 0, mid);
+    let vc1 = slice_chunk(&v, ncol, nlev, 1, 0, mid);
+    let qc1 = slice_chunk(&q, ncol, nlev, 1, 0, mid);
+    let tc1 = slice_chunk(&t, ncol, nlev, 1, 0, mid);
+    let pc1 = slice_chunk(&phi_exp, ncol, nlev, 1, 0, mid);
+    acc_c
+        .update_hybrid_chunk::<f64, f64>(0, mid, &uc1, &vc1, &qc1, &tc1, Some(&pc1), ncol, 1)
+        .unwrap();
+    let uc2 = slice_chunk(&u, ncol, nlev, 1, mid, nlev);
+    let vc2 = slice_chunk(&v, ncol, nlev, 1, mid, nlev);
+    let qc2 = slice_chunk(&q, ncol, nlev, 1, mid, nlev);
+    let tc2 = slice_chunk(&t, ncol, nlev, 1, mid, nlev);
+    let pc2 = slice_chunk(&phi_exp, ncol, nlev, 1, mid, nlev);
+    acc_a
+        .update_hybrid_chunk::<f64, f64>(mid, nlev, &uc2, &vc2, &qc2, &tc2, Some(&pc2), ncol, 1)
+        .unwrap();
+
+    assert!(matches!(
+        acc_c.merge(&acc_a),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    acc_a.reset();
+    assert_eq!(acc_a.formulation(), BudgetFormulation::Atmospheric);
+}
+
+#[test]
+fn test_budget_formulations_hybrid_and_pressure_parity() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let custom_tc = ThermodynamicConstants {
+        rd: 287.058,
+        rv: 461.5,
+        retv: 461.5 / 287.058 - 1.0,
+        g: 9.81,
+        cp_dry: 1004.7,
+        cp_vapor: 1846.0,
+        c_liquid: 4218.0,
+        lv: 2.501e6,
+        t_ref: 273.15,
+    };
+    let t_ref_h = 273.15_f64;
+
+    for &(n_outer, n_inner) in &[(6usize, 1usize), (2usize, 4usize)] {
+        let ncol = n_outer * n_inner;
+        let (ps, orog, t, q, u, v) = synthetic_profiles(n_outer, nlev, n_inner, &ak, &bk);
+        let du: Vec<f64> = (0..ncol).map(|j| 0.35 - 0.08 * (j as f64)).collect();
+        let dv: Vec<f64> = (0..ncol).map(|j| -0.2 + 0.04 * (j as f64)).collect();
+
+        // Build matching explicit half-pressure field in `(n_outer, nlev + 1, n_inner)` C-order.
+        let mut p_half_full = vec![0.0_f64; ncol * (nlev + 1)];
+        for o in 0..n_outer {
+            for ci in 0..n_inner {
+                let j = o * n_inner + ci;
+                for k in 0..=nlev {
+                    let p_idx = if n_inner == 1 {
+                        j * (nlev + 1) + k
+                    } else {
+                        (o * (nlev + 1) + k) * n_inner + ci
+                    };
+                    p_half_full[p_idx] = ak[k] + bk[k] * ps[j];
+                }
+            }
+        }
+
+        // Closed-form analytical column integrals for all 3 formulations.
+        let mut ref_m_h_coupled = vec![0.0_f64; ncol];
+        let mut ref_f_hu_coupled = vec![0.0_f64; ncol];
+        let mut ref_f_hv_coupled = vec![0.0_f64; ncol];
+        let mut ref_m_h_atmo = vec![0.0_f64; ncol];
+        let mut ref_f_hu_atmo = vec![0.0_f64; ncol];
+        let mut ref_f_hv_atmo = vec![0.0_f64; ncol];
+        let mut ref_m_h_classic = vec![0.0_f64; ncol];
+        let mut ref_f_hu_classic = vec![0.0_f64; ncol];
+        let mut ref_f_hv_classic = vec![0.0_f64; ncol];
+        let mut ref_m_lq_folh = vec![0.0_f64; ncol];
+        let mut ref_f_lqu_folh = vec![0.0_f64; ncol];
+        let mut ref_f_lqv_folh = vec![0.0_f64; ncol];
+        let mut ref_m_lq_const = vec![0.0_f64; ncol];
+        let mut ref_f_lqu_const = vec![0.0_f64; ncol];
+        let mut ref_f_lqv_const = vec![0.0_f64; ncol];
+        let mut ref_delta_m_h = vec![0.0_f64; ncol];
+        let mut ref_delta_f_hu = vec![0.0_f64; ncol];
+        let mut ref_delta_f_hv = vec![0.0_f64; ncol];
+
+        for o in 0..n_outer {
+            for ci in 0..n_inner {
+                let j = o * n_inner + ci;
+                let mut phi_b = orog[j];
+                for k in (0..nlev).rev() {
+                    let p_top = ak[k] + bk[k] * ps[j];
+                    let p_bot = ak[k + 1] + bk[k + 1] * ps[j];
+                    let dp = p_bot - p_top;
+                    let (lnpr, alph) = if k == 0 && p_top <= 0.1 {
+                        ((p_bot / 0.1).ln(), core::f64::consts::LN_2)
+                    } else {
+                        let lr = (p_bot / p_top).ln();
+                        (lr, 1.0 - (p_top / dp) * lr)
+                    };
+                    let idx = if n_inner == 1 {
+                        j * nlev + k
+                    } else {
+                        (o * nlev + k) * n_inner + ci
+                    };
+                    let t0 = t[idx];
+                    let q0 = q[idx];
+                    let u0 = u[idx];
+                    let v0 = v[idx];
+                    let r_moist = custom_tc.rd + (custom_tc.rv - custom_tc.rd) * q0;
+                    let rt = r_moist * t0;
+                    let phi_k = phi_b + alph * rt;
+                    phi_b += rt * lnpr;
+
+                    let dry = 1.0 - q0;
+                    let dt = t0 - t_ref_h;
+                    let h_c = (dry * custom_tc.cp_dry + q0 * custom_tc.c_liquid) * dt + phi_k;
+                    let h_a = (dry * custom_tc.cp_dry) * dt + phi_k;
+                    let h_k = custom_tc.cp_dry * dt + phi_k;
+                    let dh = q0 * custom_tc.c_liquid * dt;
+
+                    let lv_t = folh_with_constants(t0, 0.0, &custom_tc).unwrap();
+                    let lq_f = lv_t * q0;
+                    let lq_c = custom_tc.lv * q0;
+
+                    let inv_g = 1.0 / custom_tc.g;
+                    let w = dp * inv_g;
+                    ref_m_h_coupled[j] += h_c * w;
+                    ref_f_hu_coupled[j] += h_c * u0 * w;
+                    ref_f_hv_coupled[j] += h_c * v0 * w;
+                    ref_m_h_atmo[j] += h_a * w;
+                    ref_f_hu_atmo[j] += h_a * u0 * w;
+                    ref_f_hv_atmo[j] += h_a * v0 * w;
+                    ref_m_h_classic[j] += h_k * w;
+                    ref_f_hu_classic[j] += h_k * u0 * w;
+                    ref_f_hv_classic[j] += h_k * v0 * w;
+                    ref_m_lq_folh[j] += lq_f * w;
+                    ref_f_lqu_folh[j] += lq_f * u0 * w;
+                    ref_f_lqv_folh[j] += lq_f * v0 * w;
+                    ref_m_lq_const[j] += lq_c * w;
+                    ref_f_lqu_const[j] += lq_c * u0 * w;
+                    ref_f_lqv_const[j] += lq_c * v0 * w;
+                    ref_delta_m_h[j] += dh * w;
+                    ref_delta_f_hu[j] += dh * u0 * w;
+                    ref_delta_f_hv[j] += dh * v0 * w;
+                }
+            }
+        }
+
+        let cl = 5usize;
+        for is_pressure in [false, true] {
+            let run_formulation = |formulation: BudgetFormulation| {
+                let cfg = BudgetConfig {
+                    divide_by_g: true,
+                    skipna: false,
+                    enthalpy_reference_temp: Some(t_ref_h),
+                    input_itemsize: 8,
+                    formulation,
+                };
+                let mut acc = if is_pressure {
+                    StreamingBudgetAccumulator::new_pressure(
+                        ncol,
+                        nlev,
+                        false,
+                        Some(&orog),
+                        custom_tc,
+                        cfg,
+                    )
+                    .unwrap()
+                } else {
+                    StreamingBudgetAccumulator::new_hybrid(
+                        &ak,
+                        &bk,
+                        &ps,
+                        Some(&orog),
+                        custom_tc,
+                        cfg,
+                    )
+                    .unwrap()
+                };
+                for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                    let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+                    let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+                    let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                    let tc = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+                    if is_pressure {
+                        let pc = slice_chunk(&p_half_full, n_outer, nlev + 1, n_inner, ks, ke + 1);
+                        acc.update_pressure_chunk::<f64, f64, f64>(
+                            ks, ke, &uc, &vc, &qc, &tc, &pc, false, None, n_outer, n_inner,
+                        )
+                        .unwrap();
+                    } else {
+                        acc.update_hybrid_chunk::<f64, f64>(
+                            ks, ke, &uc, &vc, &qc, &tc, None, n_outer, n_inner,
+                        )
+                        .unwrap();
+                    }
+                }
+                let mom = acc.finalize().unwrap();
+                let fin = acc.finalize_budget(&du, &dv).unwrap();
+                (mom, fin)
+            };
+
+            let (mom_c, fin_c) = run_formulation(BudgetFormulation::Coupled);
+            let (mom_a, fin_a) = run_formulation(BudgetFormulation::Atmospheric);
+            let (mom_k, fin_k) = run_formulation(BudgetFormulation::Classic);
+
+            let tag = if is_pressure { "pressure" } else { "hybrid" };
+
+            // Coupled parity
+            assert_close_slice(&mom_c.m_h, &ref_m_h_coupled, 1e-12, 1e-6, tag);
+            assert_close_slice(&mom_c.f_h_u, &ref_f_hu_coupled, 1e-12, 1e-5, tag);
+            assert_close_slice(&mom_c.f_h_v, &ref_f_hv_coupled, 1e-12, 1e-5, tag);
+            assert_close_slice(&mom_c.m_lq, &ref_m_lq_folh, 1e-12, 1e-6, tag);
+            assert_close_slice(&mom_c.f_lq_u, &ref_f_lqu_folh, 1e-12, 1e-5, tag);
+            assert_close_slice(&mom_c.f_lq_v, &ref_f_lqv_folh, 1e-12, 1e-5, tag);
+
+            // Atmospheric parity + unchanged latent heat + exact integral(q*c_liquid*(T-T0)) delta
+            assert_close_slice(&mom_a.m_h, &ref_m_h_atmo, 1e-12, 1e-6, tag);
+            assert_close_slice(&mom_a.f_h_u, &ref_f_hu_atmo, 1e-12, 1e-5, tag);
+            assert_close_slice(&mom_a.f_h_v, &ref_f_hv_atmo, 1e-12, 1e-5, tag);
+            assert_close_slice(&mom_a.m_lq, &mom_c.m_lq, 1e-14, 1e-10, tag);
+            assert_close_slice(&mom_a.f_lq_u, &mom_c.f_lq_u, 1e-14, 1e-10, tag);
+            assert_close_slice(&mom_a.f_lq_v, &mom_c.f_lq_v, 1e-14, 1e-10, tag);
+
+            let diff_mh: Vec<f64> = mom_c
+                .m_h
+                .iter()
+                .zip(&mom_a.m_h)
+                .map(|(c, a)| c - a)
+                .collect();
+            let diff_fhu: Vec<f64> = mom_c
+                .f_h_u
+                .iter()
+                .zip(&mom_a.f_h_u)
+                .map(|(c, a)| c - a)
+                .collect();
+            let diff_fhv: Vec<f64> = mom_c
+                .f_h_v
+                .iter()
+                .zip(&mom_a.f_h_v)
+                .map(|(c, a)| c - a)
+                .collect();
+            assert_close_slice(&diff_mh, &ref_delta_m_h, 1e-12, 1e-6, "coupled-atmo m_h");
+            assert_close_slice(&diff_fhu, &ref_delta_f_hu, 1e-12, 1e-5, "coupled-atmo f_hu");
+            assert_close_slice(&diff_fhv, &ref_delta_f_hv, 1e-12, 1e-5, "coupled-atmo f_hv");
+
+            // Classic parity (cp_dry*(T-T0)+Phi and constant lv*q)
+            assert_close_slice(&mom_k.m_h, &ref_m_h_classic, 1e-12, 1e-6, tag);
+            assert_close_slice(&mom_k.f_h_u, &ref_f_hu_classic, 1e-12, 1e-5, tag);
+            assert_close_slice(&mom_k.f_h_v, &ref_f_hv_classic, 1e-12, 1e-5, tag);
+            assert_close_slice(&mom_k.m_lq, &ref_m_lq_const, 1e-12, 1e-6, tag);
+            assert_close_slice(&mom_k.f_lq_u, &ref_f_lqu_const, 1e-12, 1e-5, tag);
+            assert_close_slice(&mom_k.f_lq_v, &ref_f_lqv_const, 1e-12, 1e-5, tag);
+
+            // Finalized total energy fluxes f_total_{u,v} = f_h + f_lq + f_k
+            for j in 0..ncol {
+                assert_close_slice(
+                    &[fin_c.f_total_u[j], fin_c.f_total_v[j]],
+                    &[
+                        fin_c.f_h_u[j] + fin_c.f_lq_u[j] + fin_c.f_ku[j],
+                        fin_c.f_h_v[j] + fin_c.f_lq_v[j] + fin_c.f_kv[j],
+                    ],
+                    1e-14,
+                    1e-9,
+                    "coupled f_total",
+                );
+                assert_close_slice(
+                    &[fin_a.f_total_u[j], fin_a.f_total_v[j]],
+                    &[
+                        fin_a.f_h_u[j] + fin_a.f_lq_u[j] + fin_a.f_ku[j],
+                        fin_a.f_h_v[j] + fin_a.f_lq_v[j] + fin_a.f_kv[j],
+                    ],
+                    1e-14,
+                    1e-9,
+                    "atmo f_total",
+                );
+                assert_close_slice(
+                    &[fin_k.f_total_u[j], fin_k.f_total_v[j]],
+                    &[
+                        fin_k.f_h_u[j] + fin_k.f_lq_u[j] + fin_k.f_ku[j],
+                        fin_k.f_h_v[j] + fin_k.f_lq_v[j] + fin_k.f_kv[j],
+                    ],
+                    1e-14,
+                    1e-9,
+                    "classic f_total",
+                );
+            }
         }
     }
 }

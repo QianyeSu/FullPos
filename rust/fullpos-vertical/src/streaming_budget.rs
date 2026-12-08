@@ -19,6 +19,64 @@ use crate::stream_state::{
 
 const NUM_BUDGET_MOMENTS: usize = 17;
 
+/// Energy and latent-heat thermodynamic formulation for [`StreamingBudgetAccumulator`].
+///
+/// Controls how sensible enthalpy `h` and specific latent heat `L_v` are evaluated
+/// in the column energy and moisture budget integrals:
+///
+/// - [`BudgetFormulation::Coupled`] (default; Mayer et al. 2017 Eq. 20 / OpenIFS):
+///   `h = ((1 - q) * c_pd + q * c_w) * (T - T_0) + Phi`
+///   with temperature-dependent latent heat
+///   `L_v(T) = L_v0 + (c_pv - c_w) * (T - T_ref)` (`folh(T, 0)`).
+///   Appropriate for coupled atmosphere-ocean budgets when surface water enthalpy
+///   fluxes `F_p, F_e` are accounted for consistently.
+/// - [`BudgetFormulation::Atmospheric`] (Mayer et al. 2017 Eq. 24; Mayer et al. 2021 Eq. 3):
+///   `h = (1 - q) * c_pd * (T - T_0) + Phi`
+///   with `L_v(T) = L_v0 + (c_pv - c_w) * (T - T_ref)` (`folh(T, 0)`).
+///   Self-consistent, `T_0`-independent formulation for pure-atmosphere horizontal
+///   energy flux divergence when surface water enthalpy fluxes `F_p, F_e` are omitted.
+/// - [`BudgetFormulation::Classic`] (Peixoto & Oort 1992; Trenberth 1997):
+///   `h = c_pd * (T - T_0) + Phi`
+///   with constant latent heat `L_v = L_v0` (`constants.lv` at `T_ref`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BudgetFormulation {
+    /// Coupled atmosphere-ocean OpenIFS formulation (Mayer et al. 2017 Eq. 20).
+    #[default]
+    Coupled,
+    /// Pure-atmosphere reference-temperature-independent formulation (Mayer et al. 2017 Eq. 24; Mayer et al. 2021 Eq. 3).
+    Atmospheric,
+    /// Classic dry-air `c_pd` and constant `L_v` formulation (Peixoto & Oort 1992; Trenberth 1997).
+    Classic,
+}
+
+impl BudgetFormulation {
+    /// Parse a formulation name (`"coupled"`, `"atmospheric"`, or `"classic"`, case-insensitive).
+    pub fn parse(name: &str) -> Result<Self> {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("coupled") {
+            Ok(Self::Coupled)
+        } else if trimmed.eq_ignore_ascii_case("atmospheric") {
+            Ok(Self::Atmospheric)
+        } else if trimmed.eq_ignore_ascii_case("classic") {
+            Ok(Self::Classic)
+        } else {
+            Err(FullposError::InvalidArgument(format!(
+                "budget formulation must be 'coupled', 'atmospheric', or 'classic', got {name:?}"
+            )))
+        }
+    }
+
+    /// Return the canonical lowercase name of this formulation.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coupled => "coupled",
+            Self::Atmospheric => "atmospheric",
+            Self::Classic => "classic",
+        }
+    }
+}
+
 /// Configuration for [`StreamingBudgetAccumulator`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudgetConfig {
@@ -26,11 +84,13 @@ pub struct BudgetConfig {
     pub divide_by_g: bool,
     /// Skip non-finite layer samples instead of propagating `NaN` (`false` by default).
     pub skipna: bool,
-    /// Optional reference temperature `T_0` [K] subtracted in sensible enthalpy
-    /// `((1 - q) * cp_dry + q * c_liquid) * (T - T_0) + Phi` (`None` -> `0.0 K`).
+    /// Optional reference temperature `T_0` [K] subtracted from `T` in sensible enthalpy
+    /// according to [`BudgetFormulation`] (`None` -> `0.0 K`).
     pub enthalpy_reference_temp: Option<f64>,
     /// Input element size in bytes (`4` for `f32`, `8` for `f64`) for pre-flight estimation.
     pub input_itemsize: usize,
+    /// Energy and latent-heat formulation (`BudgetFormulation::Coupled` by default).
+    pub formulation: BudgetFormulation,
 }
 
 impl Default for BudgetConfig {
@@ -40,6 +100,7 @@ impl Default for BudgetConfig {
             skipna: false,
             enthalpy_reference_temp: None,
             input_itemsize: std::mem::size_of::<f32>(),
+            formulation: BudgetFormulation::Coupled,
         }
     }
 }
@@ -220,6 +281,11 @@ impl StreamingBudgetAccumulator {
     #[inline]
     pub fn config(&self) -> BudgetConfig {
         self.config
+    }
+
+    #[inline]
+    pub fn formulation(&self) -> BudgetFormulation {
+        self.config.formulation
     }
 
     #[inline]
@@ -479,6 +545,7 @@ impl StreamingBudgetAccumulator {
         let nlev = self.nlev;
         let skipna = self.config.skipna;
         let t_ref_h = self.config.enthalpy_reference_temp.unwrap_or(0.0);
+        let formulation = self.config.formulation;
 
         let hydro = self.hydrostatic.update_parts_mut();
         let reversed = hydro.reversed;
@@ -588,7 +655,17 @@ impl StreamingBudgetAccumulator {
                             return true;
                         }
                         accumulate_layer_moments(
-                            &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
+                            &mut tile,
+                            lj,
+                            u0,
+                            v0,
+                            q0,
+                            t0,
+                            phi_k,
+                            dp,
+                            t_ref_h,
+                            thermo,
+                            formulation,
                         );
                         true
                     };
@@ -698,7 +775,17 @@ impl StreamingBudgetAccumulator {
                             continue;
                         }
                         accumulate_layer_moments(
-                            &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
+                            &mut tile,
+                            lj,
+                            u0,
+                            v0,
+                            q0,
+                            t0,
+                            phi_k,
+                            dp,
+                            t_ref_h,
+                            thermo,
+                            formulation,
                         );
                     }
                 } else {
@@ -752,7 +839,17 @@ impl StreamingBudgetAccumulator {
                             continue;
                         }
                         accumulate_layer_moments(
-                            &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
+                            &mut tile,
+                            lj,
+                            u0,
+                            v0,
+                            q0,
+                            t0,
+                            phi_k,
+                            dp,
+                            t_ref_h,
+                            thermo,
+                            formulation,
                         );
                     }
                 }
@@ -802,6 +899,7 @@ impl StreamingBudgetAccumulator {
         let nlev = self.nlev;
         let skipna = self.config.skipna;
         let t_ref_h = self.config.enthalpy_reference_temp.unwrap_or(0.0);
+        let formulation = self.config.formulation;
 
         if n_inner == 1 {
             let num_tiles = self.ncol.div_ceil(STREAM_TILE_COLS);
@@ -906,7 +1004,17 @@ impl StreamingBudgetAccumulator {
                             return true;
                         }
                         accumulate_layer_moments(
-                            &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
+                            &mut tile,
+                            lj,
+                            u0,
+                            v0,
+                            q0,
+                            t0,
+                            phi_k,
+                            dp,
+                            t_ref_h,
+                            thermo,
+                            formulation,
                         );
                         true
                     };
@@ -1038,7 +1146,17 @@ impl StreamingBudgetAccumulator {
                         continue;
                     }
                     accumulate_layer_moments(
-                        &mut tile, lj, u0, v0, q0, t0, phi_k, dp, t_ref_h, thermo,
+                        &mut tile,
+                        lj,
+                        u0,
+                        v0,
+                        q0,
+                        t0,
+                        phi_k,
+                        dp,
+                        t_ref_h,
+                        thermo,
+                        formulation,
                     );
                 }
             };
@@ -1519,6 +1637,29 @@ pub fn finalize_budget(
 }
 
 #[inline(always)]
+fn eval_enthalpy_and_lq<C: ThermoConstSource>(
+    q0: f64,
+    dry: f64,
+    t0: f64,
+    phi_k: f64,
+    t_ref_h: f64,
+    thermo: C,
+    formulation: BudgetFormulation,
+) -> (f64, f64) {
+    let (lv_t, cp_eff) = match formulation {
+        BudgetFormulation::Coupled => (
+            thermo.folh(t0, 0.0),
+            dry * thermo.cp_dry() + q0 * thermo.c_liquid(),
+        ),
+        BudgetFormulation::Atmospheric => (thermo.folh(t0, 0.0), dry * thermo.cp_dry()),
+        BudgetFormulation::Classic => (thermo.lv(), thermo.cp_dry()),
+    };
+    let lq = lv_t * q0;
+    let h = cp_eff * (t0 - t_ref_h) + phi_k;
+    (h, lq)
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn accumulate_layer_moments<C: ThermoConstSource>(
     tile: &mut BudgetTile<'_>,
@@ -1531,12 +1672,10 @@ fn accumulate_layer_moments<C: ThermoConstSource>(
     dp: f64,
     t_ref_h: f64,
     thermo: C,
+    formulation: BudgetFormulation,
 ) {
     let dry = 1.0 - q0;
-    let lv_t = thermo.folh(t0, 0.0);
-    let lq = lv_t * q0;
-    let cp_eff = dry * thermo.cp_dry() + q0 * thermo.c_liquid();
-    let h = cp_eff * (t0 - t_ref_h) + phi_k;
+    let (h, lq) = eval_enthalpy_and_lq(q0, dry, t0, phi_k, t_ref_h, thermo, formulation);
     let ke0 = 0.5 * (u0 * u0 + v0 * v0);
 
     let dry_dp = dry * dp;

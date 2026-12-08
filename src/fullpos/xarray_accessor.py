@@ -2952,12 +2952,86 @@ class FullposDatasetAccessor:
         clamp_low_ram: bool | None = None,
         du: Any = None,
         dv: Any = None,
+        skipna: bool = False,
+        enthalpy_reference_temp: float = 0.0,
+        formulation: str = "coupled",
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,
         thermodynamic_constants: Any = None,
         num_threads: int | None = None,
     ) -> "xr.Dataset":
-        """Compute single-pass cache-tiled vertical budget moments (and closed-form flux corrections) via adaptive level-chunk streaming."""
+        """Compute single-pass cache-tiled vertical budget moments (and closed-form flux corrections) via adaptive level-chunk streaming.
+
+        Parameters
+        ----------
+        ak, bk : array_like or None, optional
+            Hybrid A [Pa] and B [1] interface coefficients (length ``nlev + 1``).
+        hybrid_coefficients : tuple[array_like, array_like] | None, optional
+            Alternative ``(ak, bk)`` tuple when not passed via ``ak``/``bk`` or
+            inferred from ``GRIB_pv`` metadata.
+        surface_pressure : array_like or xarray.DataArray or None, optional
+            Surface pressure [Pa] (or ``lnsp`` log surface pressure).
+        pressure : array_like or xarray.DataArray or None, optional
+            Full-level pressures [Pa] for pressure-coordinate datasets.
+        half_pressures : array_like or xarray.DataArray or None, optional
+            Half-level interface pressures [Pa] for pressure-coordinate datasets.
+        u_var, v_var, q_var, t_var : str, optional
+            Variable names in the Dataset for zonal wind, meridional wind,
+            specific humidity, and temperature (defaults ``"u"``, ``"v"``, ``"q"``, ``"t"``).
+        phi_var : str or None, optional
+            Optional geopotential variable name. When omitted, hydrostatic
+            geopotential is integrated on the fly inside each tile.
+        level_dim, vertical_dim : str or None, optional
+            Explicit vertical dimension name.
+        axis : int or None, optional
+            Explicit vertical axis index when ``vertical_dim`` is omitted.
+        chunk_levels : int or None, optional
+            Explicit vertical slab size in levels.
+        chunks : dict or int or None, optional
+            Leading and vertical chunking specification.
+        max_mem : float or str or None, optional
+            Memory budget limit for adaptive vertical chunking.
+        clamp_low_ram : bool or None, optional
+            Whether to clamp worker parallelism on low-RAM hosts.
+        du, dv : array_like or xarray.DataArray or None, optional
+            Optional 2D barotropic wind corrections [m s-1]. When both are supplied,
+            returns closed-form adjusted budgets via :func:`~fullpos.finalize_budget`.
+        skipna : bool, default False
+            If ``True``, skip non-finite layer samples instead of propagating ``NaN``.
+        enthalpy_reference_temp : float, default 0.0
+            Reference temperature ``T_0`` [K] subtracted in sensible enthalpy
+            ``(T - T_0)``.
+        formulation : {"coupled", "atmospheric", "classic"}, default "coupled"
+            Thermodynamic enthalpy and latent-heat formulation passed to
+            :class:`~fullpos.StreamingBudgetAccumulator` (case-insensitive):
+
+            * ``"coupled"`` (OpenIFS / Mayer et al. 2017 Eq. 20):
+              ``h = ((1 - q) * cp_dry + q * c_liquid) * (T - T_0) + Phi``,
+              ``L_v(T) = L_v0 + (cp_vapor - c_liquid) * (T - T_ref)``. Use for
+              coupled atmosphere-ocean budgets paired with surface water enthalpy
+              fluxes ``F_p, F_e``.
+            * ``"atmospheric"`` (Mayer et al. 2017 Eq. 24; Mayer et al. 2021 Eq. 3):
+              ``h = (1 - q) * cp_dry * (T - T_0) + Phi``,
+              ``L_v(T) = L_v0 + (cp_vapor - c_liquid) * (T - T_ref)``. Self-consistent,
+              reference-temperature-independent formulation for pure-atmosphere
+              horizontal energy flux divergence when ``F_p, F_e`` are not subtracted.
+            * ``"classic"`` (Peixoto & Oort 1992; Trenberth 1997):
+              ``h = cp_dry * (T - T_0) + Phi``, ``L_v = lv`` (constant at ``t_ref``).
+        keep_attrs : bool, default True
+            Preserve Dataset/Variable attributes and append CF ``history`` metadata.
+        constants, thermodynamic_constants : ThermodynamicConstants or Mapping[str, float] or None, optional
+            Custom thermodynamic and gravitational constants overriding OpenIFS
+            CY49R1 ``YOMCST`` defaults (``cp_dry``, ``cp_vapor``, ``c_liquid``,
+            ``lv``, ``t_ref``, ``g``, ``rd``, ``rv``, ``retv``). Specify at most one.
+        num_threads : int or None, optional
+            Optional Rayon thread-pool override for this call.
+
+        Returns
+        -------
+        xarray.Dataset
+            Dataset of 17 accumulated column moments (or 13 closed-form adjusted
+            budget variables when ``du`` and ``dv`` are supplied).
+        """
         from contextlib import nullcontext
 
         import numpy as np
@@ -3069,9 +3143,24 @@ class FullposDatasetAccessor:
                 ps_sel = col_mod._slice_aligned(ps_da, selection)
                 ps_arg = col_mod._flatten_surface(ps_sel) if ps_sel is not None else None
                 if coord_mode == "hybrid":
-                    acc = BudCls.hybrid(ak_r, bk_r, ps_arg, constants=tc)
+                    acc = BudCls.hybrid(
+                        ak_r,
+                        bk_r,
+                        ps_arg,
+                        constants=tc,
+                        skipna=skipna,
+                        enthalpy_reference_temp=enthalpy_reference_temp,
+                        formulation=formulation,
+                    )
                 else:
-                    acc = BudCls.pressure(ncol, nlev, constants=tc)
+                    acc = BudCls.pressure(
+                        ncol,
+                        nlev,
+                        constants=tc,
+                        skipna=skipna,
+                        enthalpy_reference_temp=enthalpy_reference_temp,
+                        formulation=formulation,
+                    )
 
                 p_blk_base = None if p_1d else col_mod._slice_aligned(p_obj, selection)
                 for ks, ke in col_mod._iter_adaptive_vertical_ranges(

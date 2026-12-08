@@ -135,7 +135,7 @@ pub use stream_state::{
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 pub use streaming_budget::{
-    finalize_budget, BudgetConfig, BudgetMomentResult, FinalizedBudgetResult,
+    finalize_budget, BudgetConfig, BudgetFormulation, BudgetMomentResult, FinalizedBudgetResult,
     StreamingBudgetAccumulator,
 };
 pub use streaming_column::{

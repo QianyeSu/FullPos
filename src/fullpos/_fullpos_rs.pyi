@@ -2697,6 +2697,7 @@ class StreamingBudgetAccumulator:
         enthalpy_reference_temp: float = 0.0,
         divide_by_g: bool = True,
         input_itemsize: int = 4,
+        formulation: str = "coupled",
     ) -> StreamingBudgetAccumulator: ...
     @staticmethod
     def pressure(
@@ -2709,6 +2710,7 @@ class StreamingBudgetAccumulator:
         enthalpy_reference_temp: float = 0.0,
         divide_by_g: bool = True,
         input_itemsize: int = 4,
+        formulation: str = "coupled",
     ) -> StreamingBudgetAccumulator: ...
     @property
     def ncol(self) -> int: ...
@@ -2718,6 +2720,8 @@ class StreamingBudgetAccumulator:
     def levels_accumulated(self) -> int: ...
     @property
     def is_complete(self) -> bool: ...
+    @property
+    def formulation(self) -> str: ...
     def update(
         self,
         k_start: int,

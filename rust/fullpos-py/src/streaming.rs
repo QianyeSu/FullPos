@@ -2,9 +2,9 @@
 
 use fullpos_core::FullposError;
 use fullpos_vertical::{
-    finalize_budget as rs_finalize_budget, BoundSpec, BudgetConfig, BudgetMomentResult, CapeConfig,
-    ChunkSeamState as RsChunkSeamState, ConservativeRemapConfig, ConservativeRemapMethod,
-    FinalizedBudgetResult, FreezingCrossingMode,
+    finalize_budget as rs_finalize_budget, BoundSpec, BudgetConfig, BudgetFormulation,
+    BudgetMomentResult, CapeConfig, ChunkSeamState as RsChunkSeamState, ConservativeRemapConfig,
+    ConservativeRemapMethod, FinalizedBudgetResult, FreezingCrossingMode,
     HydrostaticStreamState as RsHydrostaticStreamState, IsopycnalInversionMode,
     MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode, OceanStreamMode,
     OutOfBoundsPolicy, StreamDirection, StreamingAccumulator,
@@ -1488,6 +1488,24 @@ fn finalized_budget_to_py<'py>(
     )
 }
 
+#[inline(never)]
+fn parse_budget_config(
+    divide_by_g: bool,
+    skipna: bool,
+    enthalpy_reference_temp: f64,
+    input_itemsize: usize,
+    formulation: &str,
+) -> PyResult<BudgetConfig> {
+    let formulation = BudgetFormulation::parse(formulation).map_err(error_to_py)?;
+    Ok(BudgetConfig {
+        divide_by_g,
+        skipna,
+        enthalpy_reference_temp: Some(enthalpy_reference_temp),
+        input_itemsize: input_itemsize.max(4),
+        formulation,
+    })
+}
+
 #[pyclass(name = "StreamingBudgetAccumulator")]
 #[derive(Clone)]
 pub struct StreamingBudgetAccumulator {
@@ -1497,7 +1515,7 @@ pub struct StreamingBudgetAccumulator {
 #[pymethods]
 impl StreamingBudgetAccumulator {
     #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4))]
+    #[pyo3(signature = (ak, bk, ps, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
     #[allow(clippy::too_many_arguments)]
     fn hybrid(
         py: Python<'_>,
@@ -1510,15 +1528,17 @@ impl StreamingBudgetAccumulator {
         enthalpy_reference_temp: f64,
         divide_by_g: bool,
         input_itemsize: usize,
+        formulation: &str,
     ) -> PyResult<Self> {
         let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let cfg = BudgetConfig {
+        let cfg = parse_budget_config(
             divide_by_g,
             skipna,
-            enthalpy_reference_temp: Some(enthalpy_reference_temp),
-            input_itemsize: input_itemsize.max(4),
-        };
+            enthalpy_reference_temp,
+            input_itemsize,
+            formulation,
+        )?;
         let inner = RsStreamingBudgetAccumulator::new_hybrid(
             &ak_v,
             &bk_v,
@@ -1532,7 +1552,7 @@ impl StreamingBudgetAccumulator {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4))]
+    #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
     #[allow(clippy::too_many_arguments)]
     fn pressure(
         py: Python<'_>,
@@ -1545,15 +1565,17 @@ impl StreamingBudgetAccumulator {
         enthalpy_reference_temp: f64,
         divide_by_g: bool,
         input_itemsize: usize,
+        formulation: &str,
     ) -> PyResult<Self> {
         let phis_v = extract_opt_flat_f64(phis, "phis")?;
         let tc = parse_constants(py, constants)?;
-        let cfg = BudgetConfig {
+        let cfg = parse_budget_config(
             divide_by_g,
             skipna,
-            enthalpy_reference_temp: Some(enthalpy_reference_temp),
-            input_itemsize: input_itemsize.max(4),
-        };
+            enthalpy_reference_temp,
+            input_itemsize,
+            formulation,
+        )?;
         let inner = RsStreamingBudgetAccumulator::new_pressure(
             ncol,
             nlev,
@@ -1584,6 +1606,11 @@ impl StreamingBudgetAccumulator {
     #[getter]
     fn is_complete(&self) -> bool {
         self.inner.is_complete()
+    }
+
+    #[getter]
+    fn formulation(&self) -> &'static str {
+        self.inner.formulation().as_str()
     }
 
     #[pyo3(signature = (k_start, k_stop, u, v, q, t, phi=None, p_half=None))]
