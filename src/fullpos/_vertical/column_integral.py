@@ -902,26 +902,19 @@ def _run_column_integral_da_values(
                     **common_kw,
                 )
             else:
-                pressure_factories: dict[tuple[str, bool], tuple[Any, tuple[Any, ...]]] = {
-                    ("p_half", True): (
-                        StreamingColumnIntegralAccumulator.half_pressure_1d,
-                        (np.asarray(p_obj, dtype=np.float64),),
-                    ),
-                    ("p_full", True): (
-                        StreamingColumnIntegralAccumulator.full_pressure_1d,
-                        (np.asarray(p_obj, dtype=np.float64),),
-                    ),
-                    ("p_half", False): (
-                        StreamingColumnIntegralAccumulator.half_pressure_chunked,
-                        (nlev,),
-                    ),
-                    ("p_full", False): (
-                        StreamingColumnIntegralAccumulator.full_pressure_chunked,
-                        (nlev,),
-                    ),
-                }
-                factory, extra_args = pressure_factories[(coord_mode, bool(p_1d))]
-                acc = factory("generic", ncol, *extra_args, ps=ps_arg, **common_kw)
+                factory = {
+                    ("p_half", True): StreamingColumnIntegralAccumulator.half_pressure_1d,
+                    ("p_full", True): StreamingColumnIntegralAccumulator.full_pressure_1d,
+                    ("p_half", False): StreamingColumnIntegralAccumulator.half_pressure_chunked,
+                    ("p_full", False): StreamingColumnIntegralAccumulator.full_pressure_chunked,
+                }[(coord_mode, bool(p_1d))]
+                coord_arg = np.asarray(p_obj, dtype=np.float64) if p_1d else nlev
+                extra_kw: dict[str, Any] = (
+                    {"direction": "top_down"}
+                    if (coord_mode == "p_full" and not p_1d)
+                    else {}
+                )
+                acc = factory("generic", ncol, coord_arg, ps=ps_arg, **extra_kw, **common_kw)
             p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
             for k_start, k_stop in _iter_adaptive_vertical_ranges(
                 acc,

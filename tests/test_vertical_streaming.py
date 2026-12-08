@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from typing import Any
 
 try:
     import resource
@@ -657,3 +658,124 @@ def test_lazy_chunked_dataarray_vertical_streaming_bridge() -> None:
         auto_stream=True,
     )
     np.testing.assert_allclose(str_vv.values, ref_vv.values, rtol=1e-12, atol=1e-12)
+
+
+def test_column_integral_3d_pressure_streaming_lazy_and_chunked_accumulators(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    xr = pytest.importorskip("xarray")
+    d = _synthetic_atmosphere(ncol=16, nlev=12)
+    ak, bk, ps_flat = d["ak"], d["bk"], d["ps"]
+    ph_col_lev = ak[None, :] + bk[None, :] * ps_flat[:, None]
+    # Use evenly spaced column-varying full-level pressures whose extrapolated bottom
+    # edge exceeds ps_pf so surface_pressure actively clips the bottom layer identically
+    # in both eager and FullPressuresChunked modes.
+    col_off = 150.0 * np.arange(16, dtype=np.float64)[:, None]
+    pf_col_lev = np.linspace(5_000.0, 95_000.0, 12, dtype=np.float64)[None, :] + col_off
+    ps_pf_flat = 96_000.0 + col_off[:, 0]
+    ps_ph_flat = 0.96 * ps_flat
+
+    nlev = 12
+    q_3d = d["q"].T.reshape(nlev, 4, 4).astype(np.float64)
+    pf_3d_arr = pf_col_lev.T.reshape(nlev, 4, 4).astype(np.float64)
+    ph_3d_arr = ph_col_lev.T.reshape(nlev + 1, 4, 4).astype(np.float64)
+    ps_pf_2d = ps_pf_flat.reshape(4, 4).astype(np.float64)
+    ps_ph_2d = ps_ph_flat.reshape(4, 4).astype(np.float64)
+
+    lat = np.linspace(45.0, -45.0, 4)
+    lon = np.linspace(0.0, 270.0, 4)
+    q_da = xr.DataArray(
+        q_3d,
+        dims=("level", "latitude", "longitude"),
+        coords={"level": np.arange(nlev), "latitude": lat, "longitude": lon},
+    )
+    p_3d = xr.DataArray(
+        pf_3d_arr,
+        dims=("level", "latitude", "longitude"),
+        coords={"level": np.arange(nlev), "latitude": lat, "longitude": lon},
+    )
+    ph_3d = xr.DataArray(
+        ph_3d_arr,
+        dims=("half_level", "latitude", "longitude"),
+        coords={"half_level": np.arange(nlev + 1), "latitude": lat, "longitude": lon},
+    )
+    ps_pf_da = xr.DataArray(
+        ps_pf_2d,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lat, "longitude": lon},
+    )
+    ps_ph_da = xr.DataArray(
+        ps_ph_2d,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lat, "longitude": lon},
+    )
+
+    ref_pf_nops = fp.column_integral(q_da, pressure=p_3d, auto_stream=False)
+    ref_pf_ps = fp.column_integral(
+        q_da, pressure=p_3d, surface_pressure=ps_pf_da, auto_stream=False
+    )
+    assert not np.allclose(ref_pf_ps.values, ref_pf_nops.values)
+    ref_ph_nops = fp.column_integral(q_da, half_pressures=ph_3d, auto_stream=False)
+    ref_ph_ps = fp.column_integral(
+        q_da, half_pressures=ph_3d, surface_pressure=ps_ph_da, auto_stream=False
+    )
+    assert not np.allclose(ref_ph_ps.values, ref_ph_nops.values)
+
+    orig_asarray = np.asarray
+    full_3d_calls: list[tuple[Any, ...]] = []
+
+    def spy_asarray(a: Any, *args: Any, **kwargs: Any) -> np.ndarray:
+        if a is p_3d or a is ph_3d or a is pf_3d_arr or a is ph_3d_arr:
+            full_3d_calls.append((type(a).__name__, getattr(a, "shape", None)))
+        return orig_asarray(a, *args, **kwargs)
+
+    monkeypatch.setattr(np, "asarray", spy_asarray)
+
+    got_pf_nops = fp.column_integral(
+        q_da, pressure=p_3d, chunks={"level": 4}, auto_stream=True
+    )
+    assert full_3d_calls == []
+    got_pf_ps = fp.column_integral(
+        q_da, pressure=p_3d, surface_pressure=ps_pf_da, chunks={"level": 4}, auto_stream=True
+    )
+    assert full_3d_calls == []
+    got_ph_nops = fp.column_integral(
+        q_da, half_pressures=ph_3d, chunks={"level": 4}, auto_stream=True
+    )
+    assert full_3d_calls == []
+    got_ph_ps = fp.column_integral(
+        q_da, half_pressures=ph_3d, surface_pressure=ps_ph_da, chunks={"level": 4}, auto_stream=True
+    )
+    assert full_3d_calls == []
+
+    monkeypatch.undo()
+
+    np.testing.assert_allclose(got_pf_nops.values, ref_pf_nops.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_pf_ps.values, ref_pf_ps.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_ph_nops.values, ref_ph_nops.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_ph_ps.values, ref_ph_ps.values, rtol=1e-12, atol=1e-12)
+
+    q_col_lev = d["q"]
+    for ps_pf_arg, ps_ph_arg, ref_pf, ref_ph in (
+        (None, None, ref_pf_nops.values.reshape(16), ref_ph_nops.values.reshape(16)),
+        (ps_pf_flat, ps_ph_flat, ref_pf_ps.values.reshape(16), ref_ph_ps.values.reshape(16)),
+    ):
+        acc_pf = fp.StreamingColumnIntegralAccumulator.full_pressure_chunked(
+            "generic",
+            16,
+            nlev,
+            direction="top_down",
+            ps=ps_pf_arg,
+        )
+        acc_ph = fp.StreamingColumnIntegralAccumulator.half_pressure_chunked(
+            "generic",
+            16,
+            nlev,
+            reversed=False,
+            ps=ps_ph_arg,
+        )
+        for ks, ke in ((0, 4), (4, 8), (8, 12)):
+            acc_pf.update_scalar(ks, ke, q_col_lev[:, ks:ke], p_chunk=pf_col_lev[:, ks:ke])
+            acc_ph.update_scalar(ks, ke, q_col_lev[:, ks:ke], p_chunk=ph_col_lev[:, ks : ke + 1])
+        np.testing.assert_allclose(acc_pf.finalize(), ref_pf, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(acc_ph.finalize(), ref_ph, rtol=1e-12, atol=1e-12)
