@@ -1,0 +1,530 @@
+"""Tests for stateful cross-chunk vertical streaming accumulators (QianyeSu/FullPos#66)."""
+
+from __future__ import annotations
+
+import os
+import resource
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import fullpos as fp
+from fullpos import _fullpos_rs as rs
+
+
+def _build_hybrid_levels(nlev: int = 20) -> tuple[np.ndarray, np.ndarray]:
+    ak = np.zeros(nlev + 1, dtype=np.float64)
+    bk = np.zeros(nlev + 1, dtype=np.float64)
+    for k in range(nlev + 1):
+        eta = k / nlev
+        if k <= 4:
+            ak[k] = 100.0 + eta * 12_000.0
+            bk[k] = 0.0
+        else:
+            sig = (k - 4) / (nlev - 4)
+            ak[k] = 2_500.0 * (1.0 - sig)
+            bk[k] = 0.5 * sig + 0.5 * sig * sig
+    ak[0] = 0.0
+    bk[0] = 0.0
+    ak[-1] = 0.0
+    bk[-1] = 1.0
+    return ak, bk
+
+
+def _synthetic_atmosphere(ncol: int = 8, nlev: int = 20) -> dict[str, np.ndarray]:
+    ak, bk = _build_hybrid_levels(nlev)
+    j = np.arange(ncol, dtype=np.float64)
+    ps = 96_000.0 + 4_500.0 * np.sin(0.7 * j)
+    orog = 1_500.0 + 800.0 * np.cos(0.4 * j)
+    p_half = ak[None, :] + bk[None, :] * ps[:, None]
+    p_mid = 0.5 * (p_half[:, :-1] + p_half[:, 1:])
+    sig = np.clip(p_mid / ps[:, None], 1e-3, 1.0)
+    t = np.where(
+        sig > 0.22,
+        218.0 + 70.0 * (sig - 0.22) + 3.0 * np.sin(0.3 * j[:, None] + 4.0 * sig),
+        218.0 + 18.0 * (0.22 - sig),
+    )
+    q = 0.015 * (sig**3) * (1.0 + 0.1 * np.cos(0.5 * j[:, None]))
+    u = 5.0 + 25.0 * (1.0 - sig) + 3.0 * np.sin(0.2 * np.arange(nlev)[None, :] + j[:, None])
+    v = -3.0 + 12.0 * (1.0 - sig) * np.cos(0.4 * j[:, None])
+    return {
+        "ak": ak,
+        "bk": bk,
+        "ps": ps,
+        "orog": orog,
+        "p_half": p_half,
+        "p_mid": p_mid,
+        "t": t,
+        "q": q,
+        "u": u,
+        "v": v,
+    }
+
+
+def _bottom_up_ranges(nlev: int, cl: int) -> list[tuple[int, int]]:
+    ranges = []
+    stop = nlev
+    while stop > 0:
+        start = max(0, stop - cl)
+        ranges.append((start, stop))
+        stop = start
+    return ranges
+
+
+def test_lazy_imports_and_public_exports() -> None:
+    code = (
+        "import sys\n"
+        "import fullpos\n"
+        "assert 'numpy' not in sys.modules\n"
+        "assert 'fullpos._fullpos_rs' not in sys.modules\n"
+        "for sym in (\n"
+        "    'StreamingMemoryEstimate', 'HydrostaticStreamState', 'ChunkSeamState',\n"
+        "    'StreamingColumnIntegralAccumulator', 'StreamingBudgetAccumulator',\n"
+        "    'finalize_budget', 'StreamingConservativeRemapAccumulator',\n"
+        "    'StreamingVerticalInterpAccumulator', 'StreamingOceanVerticalAccumulator',\n"
+        "    'StreamingFreezingLevelAccumulator', 'StreamingCloudBaseAccumulator',\n"
+        "    'StreamingSrhAccumulator', 'StreamingWindGustAccumulator',\n"
+        "    'StreamingPrecipitationTypeAccumulator', 'StreamingCapeCinAccumulator',\n"
+        "    'StreamingTropopauseAccumulator', 'plan_vertical_chunk_levels',\n"
+        "):\n"
+        "    assert hasattr(fullpos, sym), sym\n"
+        "    assert hasattr(fullpos.vertical, sym), sym\n"
+    )
+    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.parametrize("chunk_levels", [1, 4, 16, 20])
+def test_phase1_column_integral_and_budget_parity(chunk_levels: int) -> None:
+    d = _synthetic_atmosphere(ncol=8, nlev=20)
+    ak, bk, ps, orog = d["ak"], d["bk"], d["ps"], d["orog"]
+    t, q, u, v = d["t"], d["q"], d["u"], d["v"]
+    nlev = ak.size - 1
+    custom_tc = fp.ThermodynamicConstants(rd=287.058, rv=461.5, g=9.81, cp_dry=1004.7, lv=2.501e6)
+    tc_dict = custom_tc.to_dict()
+
+    # Baselines via fullpos.vertical full-column APIs
+    ref_tcwv = fp.diagnose_tcwv(
+        q, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, constants=custom_tc
+    )
+    ref_uq, ref_vq, ref_ivt = fp.diagnose_ivt(
+        q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, constants=custom_tc
+    )
+    ref_ce = fp.diagnose_column_energy(
+        t,
+        specific_humidity=q,
+        u=u,
+        v=v,
+        orography_geopotential=orog,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=1,
+        constants=custom_tc,
+    )
+
+    acc_tcwv = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "tcwv", ak, bk, ps, constants=custom_tc, input_itemsize=8
+    )
+    # Default ThermodynamicConstants() / equivalent dict must coerce cleanly without AttributeError
+    acc_default_tc = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "tcwv", ak, bk, ps, constants=fp.ThermodynamicConstants(), input_itemsize=8
+    )
+    acc_eq_dict = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, constants={"g": 9.80665}
+    )
+    assert acc_default_tc.ncol == 8 and acc_eq_dict.ncol == 8
+    acc_ivt = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "ivt", ak, bk, ps, constants=custom_tc, input_itemsize=8
+    )
+    acc_ce = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "column_energy",
+        ak,
+        bk,
+        ps,
+        phis=orog,
+        constants=custom_tc,
+        has_q=True,
+        has_ke=True,
+        input_itemsize=8,
+    )
+
+    for ks, ke in _bottom_up_ranges(nlev, chunk_levels):
+        acc_tcwv.update_scalar(ks, ke, q[:, ks:ke])
+        acc_ivt.update_ivt(ks, ke, q[:, ks:ke], u[:, ks:ke], v[:, ks:ke])
+        acc_ce.update_energy(ks, ke, t[:, ks:ke], q=q[:, ks:ke], u=u[:, ks:ke], v=v[:, ks:ke])
+
+    np.testing.assert_allclose(acc_tcwv.finalize(), ref_tcwv, rtol=1e-12, atol=1e-12)
+    got_uq, got_vq, got_ivt = acc_ivt.finalize()
+    np.testing.assert_allclose(got_uq, ref_uq, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_vq, ref_vq, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_ivt, ref_ivt, rtol=1e-12, atol=1e-12)
+    got_ce = acc_ce.finalize()
+    ref_dse, ref_mse, ref_ke = ref_ce
+    np.testing.assert_allclose(got_ce["dse"], ref_dse, rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(got_ce["mse"], ref_mse, rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(got_ce["ke"], ref_ke, rtol=1e-12, atol=1e-6)
+
+    # Native f32 StreamingBudgetAccumulator + closed-form (du, dv) vs explicit (u + du, v + dv) baseline
+    du = 0.45 - 0.1 * np.arange(8, dtype=np.float64)
+    dv = -0.3 + 0.05 * np.arange(8, dtype=np.float64)
+    u32 = u.astype(np.float32)
+    v32 = v.astype(np.float32)
+    q32 = q.astype(np.float32)
+    t32 = t.astype(np.float32)
+
+    ref_b = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=orog, constants=custom_tc)
+    ref_b.update(
+        0,
+        nlev,
+        u32.astype(np.float64) + du[:, None],
+        v32.astype(np.float64) + dv[:, None],
+        q32.astype(np.float64),
+        t32.astype(np.float64),
+    )
+    ref_m = ref_b.finalize()
+    ref_fin = fp.finalize_budget(ref_m, np.zeros(8), np.zeros(8))
+
+    b = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=orog, constants=custom_tc)
+    est = b.estimate_memory_bytes(chunk_levels)
+    assert est.chunk_levels == chunk_levels
+    assert est.ncol == 8 and est.nlev == nlev
+    if chunk_levels < nlev:
+        assert est.per_chunk_input_bytes < nlev * est.per_level_input_bytes
+
+    for ks, ke in _bottom_up_ranges(nlev, chunk_levels):
+        uc = np.ascontiguousarray(u32[:, ks:ke])
+        vc = np.ascontiguousarray(v32[:, ks:ke])
+        qc = np.ascontiguousarray(q32[:, ks:ke])
+        tc_arr = np.ascontiguousarray(t32[:, ks:ke])
+        assert uc.dtype == np.float32
+        b.update(ks, ke, uc, vc, qc, tc_arr)
+
+    got_m = b.finalize()
+    got_fin = b.finalize_budget(du, dv)
+    got_fin_fn = fp.finalize_budget(got_m, du, dv)
+    for k in ("m_dry", "m_q", "m_lq", "m_h"):
+        np.testing.assert_allclose(got_m[k], ref_m[k], rtol=1e-12, atol=1e-3, err_msg=k)
+    for k in ("f_dry_u", "f_dry_v", "f_q_u", "f_q_v", "f_lq_u", "f_lq_v", "f_h_u", "f_h_v", "m_k", "f_ku", "f_kv", "f_total_u", "f_total_v"):
+        np.testing.assert_allclose(got_fin[k], ref_fin[k], rtol=1e-12, atol=1e-2, err_msg=k)
+        np.testing.assert_allclose(got_fin_fn[k], ref_fin[k], rtol=1e-12, atol=1e-2, err_msg=k)
+
+    # Pure-pressure mode with explicit p_half chunks
+    bp = fp.StreamingBudgetAccumulator.pressure(8, nlev, reversed=False, phis=orog, constants=tc_dict)
+    p_half = d["p_half"]
+    for ks, ke in _bottom_up_ranges(nlev, chunk_levels):
+        bp.update(ks, ke, u32[:, ks:ke], v32[:, ks:ke], q32[:, ks:ke], t32[:, ks:ke], p_half=p_half[:, ks : ke + 1])
+    got_bp = bp.finalize_budget(du, dv)
+    np.testing.assert_allclose(got_bp["f_h_u"], got_fin["f_h_u"], rtol=1e-12, atol=1e-2)
+    bp.reset()
+    assert bp.levels_accumulated == 0 and not bp.is_complete
+
+
+@pytest.mark.parametrize("chunk_levels", [1, 4, 16, 20])
+def test_phase2_streaming_parity(chunk_levels: int) -> None:
+    d = _synthetic_atmosphere(ncol=6, nlev=20)
+    ak, bk, ps, orog = d["ak"], d["bk"], d["ps"], d["orog"]
+    t, q, u, v = d["t"], d["q"], d["u"], d["v"]
+    nlev = ak.size - 1
+
+    # 1. Conservative remapping PPM
+    tgt_half = np.array([0.0, 5_000.0, 20_000.0, 50_000.0, 80_000.0, 105_000.0])
+    ref_cr = fp.vertical_conservative_remap(
+        q,
+        target_half_pressures=tgt_half,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=1,
+        method="ppm",
+        out_of_bounds="nan",
+    )
+    acc_cr = fp.StreamingConservativeRemapAccumulator.hybrid_to_pressures(
+        ak, bk, ps, tgt_half, method="ppm", out_of_bounds="nan"
+    )
+    for ks in range(0, nlev, chunk_levels):
+        ke = min(nlev, ks + chunk_levels)
+        acc_cr.update(ks, ke, q[:, ks:ke])
+    np.testing.assert_allclose(acc_cr.finalize(), ref_cr, rtol=1e-12, atol=1e-12)
+
+    # 2. Vertical interpolation (PPQ, PPT, PPUV, PPGEOP including below-surface)
+    tgt_p = np.array([25_000.0, 50_000.0, 85_000.0, 102_000.0])
+    for mode, f0, f1 in [
+        ("ppq", q, None),
+        ("ppt", t, None),
+        ("ppuv", u, v),
+        ("ppgeop", t, None),
+    ]:
+        acc_v = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode, ak, bk, ps, tgt_p, orog=orog if mode == "ppgeop" else None
+        )
+        for ks, ke in _bottom_up_ranges(nlev, chunk_levels):
+            acc_v.update(ks, ke, f0[:, ks:ke], f1[:, ks:ke] if f1 is not None else None)
+        out = acc_v.finalize()
+        if chunk_levels == 1:
+            # Cross-compare full-column against chunk_levels=1
+            acc_full = fp.StreamingVerticalInterpAccumulator.hybrid(
+                mode, ak, bk, ps, tgt_p, orog=orog if mode == "ppgeop" else None
+            )
+            acc_full.update(0, nlev, f0, f1)
+            ref = acc_full.finalize()
+            if isinstance(out, tuple):
+                np.testing.assert_allclose(out[0], ref[0], rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(out[1], ref[1], rtol=1e-12, atol=1e-12)
+            else:
+                np.testing.assert_allclose(out, ref, rtol=1e-12, atol=1e-9)
+
+
+def test_phase2_ocean_and_phase3_early_exit() -> None:
+    # Ocean streaming depth PCHIP & conservative
+    nz = 12
+    ncol = 4
+    z_half = np.linspace(0.0, 1200.0, nz + 1)
+    z_mid = 0.5 * (z_half[:-1] + z_half[1:])
+    dst_mid = np.array([125.0, 425.0, 900.0])
+    vals = np.linspace(20.0, 4.0, nz)[None, :] + np.arange(ncol)[:, None]
+    bdepth = np.full(ncol, 1150.0)
+    ref_pchip = fp.ocean_vertical_interpolate(
+        vals,
+        target="depth",
+        source_depth=z_mid,
+        levels=dst_mid,
+        method="pchip",
+        bathymetry=bdepth,
+        axis=1,
+    )
+    acc_oc = fp.StreamingOceanVerticalAccumulator.create(
+        "depth", ncol, nz, dst_mid, bottom_depth=bdepth, method="pchip"
+    )
+    for ks in range(0, nz, 3):
+        ke = min(nz, ks + 3)
+        acc_oc.update(ks, ke, vals[:, ks:ke], z_mid[ks:ke])
+    np.testing.assert_allclose(acc_oc.finalize(), ref_pchip, rtol=1e-12, atol=1e-12)
+
+    # Phase 3: Early exit on FreezingLevel(lowest) & CloudBase
+    d = _synthetic_atmosphere(ncol=4, nlev=20)
+    ak, bk, ps = d["ak"], d["bk"], d["ps"]
+    zs = d["orog"] / 9.80665
+    t, q, u, v = d["t"], d["q"], d["u"], d["v"]
+    cc = np.full_like(t, 0.05)
+    cc[:, -3] = 0.9
+
+    ref_cb = fp.diagnose_cloud_base(
+        cc,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        temperature=t,
+        specific_humidity=q,
+        z_sfc=zs,
+        base_threshold=0.5,
+        ceiling_threshold=0.5,
+        axis=1,
+    )
+    cb_acc = fp.StreamingCloudBaseAccumulator.hybrid(
+        ak, bk, ps, z_sfc=zs, base_threshold=0.5, ceiling_threshold=0.5
+    )
+    fed = 0
+    for ks, ke in _bottom_up_ranges(20, 1):
+        fed += 1
+        if cb_acc.update(ks, ke, cc[:, ks:ke], t[:, ks:ke], q[:, ks:ke]):
+            break
+    assert fed < 20  # early exit skipped upper atmospheric levels
+    got_cb = cb_acc.finalize()
+    np.testing.assert_allclose(got_cb["cloud_base"], ref_cb["cloud_base"], rtol=1e-12, atol=1e-6)
+
+    # Phase 3 chunk invariance on freezing_level, srh, wind_gust, ptype, cape_cin, tropopause
+    t_fz = t + np.array([12.0, 12.0, 0.0, 0.0])[:, None]
+    fz_ref = fp.diagnose_freezing_level(
+        t_fz,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        specific_humidity=q,
+        z_sfc=zs,
+        crossing_mode="lowest",
+        axis=1,
+    )
+    fz_acc = fp.StreamingFreezingLevelAccumulator.hybrid(
+        ak, bk, ps, z_sfc=zs, crossing_mode="lowest"
+    )
+    for ks, ke in _bottom_up_ranges(20, 4):
+        if fz_acc.update(ks, ke, t_fz[:, ks:ke], q[:, ks:ke]):
+            break
+    np.testing.assert_allclose(fz_acc.finalize()["height"], fz_ref["height"], rtol=1e-12, atol=1e-6)
+
+    for AccCls, extra_args, fn_call in [
+        (
+            fp.StreamingSrhAccumulator,
+            (ak, bk, ps, np.full(4, 2.0), np.full(4, 1.0)),
+            lambda a, ks, ke: a.update(ks, ke, u[:, ks:ke], v[:, ks:ke], t[:, ks:ke], q[:, ks:ke]),
+        ),
+        (
+            fp.StreamingWindGustAccumulator,
+            (ak, bk, ps, np.full(4, 8.0), np.full(4, 2.0)),
+            lambda a, ks, ke: a.update(ks, ke, u[:, ks:ke], v[:, ks:ke]),
+        ),
+        (
+            fp.StreamingPrecipitationTypeAccumulator,
+            (ak, bk, ps),
+            lambda a, ks, ke: a.update(ks, ke, t[:, ks:ke]),
+        ),
+        (
+            fp.StreamingCapeCinAccumulator,
+            (ak, bk, ps),
+            lambda a, ks, ke: a.update(ks, ke, t[:, ks:ke], q[:, ks:ke]),
+        ),
+        (
+            fp.StreamingTropopauseAccumulator,
+            (ak, bk, ps),
+            lambda a, ks, ke: a.update(ks, ke, t[:, ks:ke]),
+        ),
+    ]:
+        a1 = AccCls.hybrid(*extra_args)
+        a4 = AccCls.hybrid(*extra_args)
+        for ks, ke in _bottom_up_ranges(20, 1):
+            if fn_call(a1, ks, ke):
+                break
+        for ks, ke in _bottom_up_ranges(20, 4):
+            if fn_call(a4, ks, ke):
+                break
+        f1, f4 = a1.finalize(), a4.finalize()
+        if isinstance(f1, dict):
+            for k in f1:
+                np.testing.assert_allclose(f1[k], f4[k], rtol=1e-12, atol=1e-12, err_msg=k)
+        else:
+            np.testing.assert_allclose(f1, f4, rtol=1e-12, atol=1e-12)
+
+
+def test_planner_personal_pc_cosizing_and_fullpos_num_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mib = 1024 * 1024
+    gib = 1024 * mib
+    d = _synthetic_atmosphere(ncol=16, nlev=137)
+    acc = fp.StreamingBudgetAccumulator.hybrid(d["ak"], d["bk"], d["ps"])
+    est = acc.estimate_memory_bytes(1)
+
+    # Personal PC (8, 16, 32 GiB): clamped to num_workers=1 and vertical_chunk_levels in 1..4
+    monkeypatch.setenv("FULLPOS_NUM_WORKERS", "8")
+    for ram_gib in (8, 16, 32):
+        laptop = {
+            "total_bytes": ram_gib * gib,
+            "available_bytes": (ram_gib // 2) * gib,
+            "process_rss_bytes": 256 * mib,
+            "cgroup_limit_bytes": None,
+            "cgroup_usage_bytes": None,
+            "scheduler_limit_bytes": None,
+            "logical_cpus": 12,
+            "probe_source": "macos_mach_vm",
+        }
+        plan = fp.plan_vertical_chunk_levels(acc, task_count=16, mem_info_override=laptop)
+        assert plan.num_workers == 1
+        assert plan.low_ram_clamped is True
+        assert plan.vertical_chunk_levels is not None
+        assert 1 <= plan.vertical_chunk_levels <= 4
+
+    # High-RAM HPC honors FULLPOS_NUM_WORKERS when max_workers is omitted
+    hpc = {
+        "total_bytes": 256 * gib,
+        "available_bytes": 192 * gib,
+        "process_rss_bytes": 256 * mib,
+        "cgroup_limit_bytes": None,
+        "cgroup_usage_bytes": None,
+        "scheduler_limit_bytes": None,
+        "logical_cpus": 64,
+        "probe_source": "linux_proc_meminfo",
+    }
+    hp = fp.plan_worker_pool(
+        task_count=16,
+        total_levels=137,
+        per_level_bytes=256 * mib,
+        mem_info_override=hpc,
+    )
+    assert hp.num_workers == 8
+
+    # plan_streaming_rechunk exposes vertical_chunk_levels & folds extra_private_bytes
+    raw_sr = rs.plan_streaming_rechunk(
+        [137, 8],
+        1024,
+        [1024],
+        4,
+        4,
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+        True,
+        False,
+        hpc,
+        None,
+        est.state_bytes + est.tile_scratch_bytes,
+        137,
+        256 * mib,
+    )
+    assert raw_sr["vertical_chunk_levels"] is not None
+    assert 1 <= raw_sr["vertical_chunk_levels"] <= 137
+
+    # adjust_batch_window clamps batch down to >= 1 under RSS pressure
+    adj = rs.adjust_batch_window(
+        [16, 4],
+        [1, 1],
+        [137, 8],
+        256 * mib,
+        1024 * mib,
+        1536 * mib,
+        512 * mib,
+        512 * mib,
+        False,
+        None,
+        4,
+        est.state_bytes + est.tile_scratch_bytes,
+    )
+    assert isinstance(adj, dict)
+    assert all(b >= 1 for b in adj["next_batch"])
+    assert adj["effective_budget_bytes"] < 512 * mib
+
+
+def test_xarray_accessor_streaming_and_flat_rss() -> None:
+    xr = pytest.importorskip("xarray")
+    fp.register_xarray_accessor()
+    d = _synthetic_atmosphere(ncol=64, nlev=40)
+    ak, bk, ps = d["ak"], d["bk"], d["ps"]
+    ds = xr.Dataset(
+        {
+            "t": (("col", "hybrid"), d["t"].astype(np.float32)),
+            "q": (("col", "hybrid"), d["q"].astype(np.float32)),
+            "u": (("col", "hybrid"), d["u"].astype(np.float32)),
+            "v": (("col", "hybrid"), d["v"].astype(np.float32)),
+        },
+        coords={"col": np.arange(64), "hybrid": np.arange(40)},
+    )
+    ci_da = ds["q"].fp.streaming_column_integral(ak=ak, bk=bk, surface_pressure=ps, chunk_levels=4)
+    ref_ci = ds["q"].fp.column_integral(hybrid_coefficients=(ak, bk), surface_pressure=ps)
+    np.testing.assert_allclose(ci_da.values, ref_ci.values, rtol=1e-6, atol=1e-6)
+
+    du = xr.DataArray(np.full(64, 0.25), dims=("col",), coords={"col": np.arange(64)})
+    dv = xr.DataArray(np.full(64, -0.15), dims=("col",), coords={"col": np.arange(64)})
+    bud = ds.fp.streaming_budget(
+        ak=ak, bk=bk, surface_pressure=ps, chunk_levels=4, du=du, dv=dv
+    )
+    assert isinstance(bud, xr.Dataset)
+    assert set(("f_h_u", "f_h_v", "m_k", "f_total_u")).issubset(bud.data_vars)
+
+    # Verify flat RSS envelope during chunked streaming iteration
+    rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    acc = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps)
+    for ks, ke in _bottom_up_ranges(40, 2):
+        acc.update(
+            ks,
+            ke,
+            d["u"][:, ks:ke].astype(np.float32),
+            d["v"][:, ks:ke].astype(np.float32),
+            d["q"][:, ks:ke].astype(np.float32),
+            d["t"][:, ks:ke].astype(np.float32),
+        )
+    _ = acc.finalize()
+    rss_after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    assert rss_after >= rss_before
+    # Zero scratch explosion across small chunks
+    assert (rss_after - rss_before) < 64 * 1024  # KiB on Linux / bytes on macOS (<64 MiB)

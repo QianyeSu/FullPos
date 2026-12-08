@@ -21,8 +21,8 @@ pub use planner::{
     adjust_batch_window_with_env, allocation_parallelism, consolidate_chunks,
     effective_parallelism, multistage_rechunking_plan, plan_streaming_rechunk,
     plan_streaming_rechunk_multiprocess, plan_streaming_rechunk_with_env,
-    plan_streaming_rechunk_with_opts, plan_worker_pool, plan_worker_pool_with_env,
-    probe_allocation_parallelism, probe_system_memory, repack_contiguous_tiles,
+    plan_streaming_rechunk_with_opts, plan_streaming_rechunk_with_vertical_env, plan_worker_pool,
+    plan_worker_pool_with_env, plan_worker_pool_with_full_env, probe_allocation_parallelism, probe_system_memory, repack_contiguous_tiles,
     resolve_num_workers, resolve_num_workers_from_env, AdjustedBatchWindow, CgroupLevelSample,
     MultiStageRechunkPlan, RechunkStage, StreamingRechunkPlan, SystemMemoryInfo, WorkerPoolPlan,
 };

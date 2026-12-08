@@ -1,0 +1,1654 @@
+//! Single-pass, cache-tiled, Rayon-parallel fused column budget moment accumulator.
+//!
+//! Accumulates the 17 exact `float64` column moments required for closed-form
+//! barotropic wind-correction `(du, dv)` energy and moisture budget reconstruction
+//! without allocating any 3D intermediate buffers or whole-chunk `f32 -> f64` copies:
+//! - Mass & moisture moments: `m_dry`, `m_q`, `m_lq`, `m_h`
+//! - Unadjusted flux moments: `f_dry_{u,v}`, `f_q_{u,v}`, `f_lq_{u,v}`, `f_h_{u,v}`
+//! - Kinetic moments: `m_uu`, `m_uv`, `m_vv`, `f_ku`, `f_kv`
+
+use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
+
+use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::pp_chain::should_parallelize;
+use crate::stream_state::{
+    eval_gphpre_layer_fast, HydrostaticStreamState, MergeableAccumulator, StreamingAccumulator,
+    StreamingMemoryEstimate, STREAM_TILE_COLS,
+};
+
+const NUM_BUDGET_MOMENTS: usize = 17;
+
+/// Configuration for [`StreamingBudgetAccumulator`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BudgetConfig {
+    /// Divide pressure-thickness integrals by `constants.g` (`true` by default).
+    pub divide_by_g: bool,
+    /// Skip non-finite layer samples instead of propagating `NaN` (`false` by default).
+    pub skipna: bool,
+    /// Optional reference temperature `T_0` [K] subtracted in sensible enthalpy
+    /// `((1 - q) * cp_dry + q * c_liquid) * (T - T_0) + Phi` (`None` -> `0.0 K`).
+    pub enthalpy_reference_temp: Option<f64>,
+    /// Input element size in bytes (`4` for `f32`, `8` for `f64`) for pre-flight estimation.
+    pub input_itemsize: usize,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            divide_by_g: true,
+            skipna: false,
+            enthalpy_reference_temp: None,
+            input_itemsize: std::mem::size_of::<f32>(),
+        }
+    }
+}
+
+/// The 17 exact `float64` column moments produced by [`StreamingBudgetAccumulator::finalize`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BudgetMomentResult {
+    pub m_dry: Vec<f64>,
+    pub m_q: Vec<f64>,
+    pub m_lq: Vec<f64>,
+    pub m_h: Vec<f64>,
+    pub f_dry_u: Vec<f64>,
+    pub f_dry_v: Vec<f64>,
+    pub f_q_u: Vec<f64>,
+    pub f_q_v: Vec<f64>,
+    pub f_lq_u: Vec<f64>,
+    pub f_lq_v: Vec<f64>,
+    pub f_h_u: Vec<f64>,
+    pub f_h_v: Vec<f64>,
+    pub m_uu: Vec<f64>,
+    pub m_uv: Vec<f64>,
+    pub m_vv: Vec<f64>,
+    pub f_ku: Vec<f64>,
+    pub f_kv: Vec<f64>,
+}
+
+/// Closed-form barotropically adjusted 2D column budgets from [`finalize_budget`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinalizedBudgetResult {
+    pub f_dry_u: Vec<f64>,
+    pub f_dry_v: Vec<f64>,
+    pub f_q_u: Vec<f64>,
+    pub f_q_v: Vec<f64>,
+    pub f_lq_u: Vec<f64>,
+    pub f_lq_v: Vec<f64>,
+    pub f_h_u: Vec<f64>,
+    pub f_h_v: Vec<f64>,
+    pub m_k: Vec<f64>,
+    pub f_ku: Vec<f64>,
+    pub f_kv: Vec<f64>,
+    pub f_total_u: Vec<f64>,
+    pub f_total_v: Vec<f64>,
+}
+
+/// Single-pass cache-tiled streaming accumulator for the 17 column energy/moisture moments.
+#[derive(Debug, Clone)]
+pub struct StreamingBudgetAccumulator {
+    ncol: usize,
+    nlev: usize,
+    hydrostatic: HydrostaticStreamState,
+    config: BudgetConfig,
+    has_explicit_phi: bool,
+    levels_accumulated: usize,
+    m_dry: Vec<f64>,
+    m_q: Vec<f64>,
+    m_lq: Vec<f64>,
+    m_h: Vec<f64>,
+    f_dry_u: Vec<f64>,
+    f_dry_v: Vec<f64>,
+    f_q_u: Vec<f64>,
+    f_q_v: Vec<f64>,
+    f_lq_u: Vec<f64>,
+    f_lq_v: Vec<f64>,
+    f_h_u: Vec<f64>,
+    f_h_v: Vec<f64>,
+    m_uu: Vec<f64>,
+    m_uv: Vec<f64>,
+    m_vv: Vec<f64>,
+    f_ku: Vec<f64>,
+    f_kv: Vec<f64>,
+    /// Tracks whether at least one finite layer contributed per column (for `skipna`).
+    any_finite: Vec<u8>,
+    /// Tracks explicit `NaN` hit when `!skipna`.
+    nan_hit: Vec<u8>,
+}
+
+impl StreamingBudgetAccumulator {
+    /// Create a hybrid-coordinate [`StreamingBudgetAccumulator`] with on-the-fly hydrostatic
+    /// geopotential reconstruction (or explicit `phi` when passed per chunk).
+    pub fn new_hybrid(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        phis: Option<&[f64]>,
+        constants: ThermodynamicConstants,
+        config: BudgetConfig,
+    ) -> Result<Self> {
+        let hydrostatic = HydrostaticStreamState::new_hybrid(ak, bk, ps, phis, constants)?;
+        Self::from_hydrostatic(hydrostatic, config)
+    }
+
+    /// Create a pressure-coordinate [`StreamingBudgetAccumulator`] (for explicit `p_half` chunks).
+    pub fn new_pressure(
+        ncol: usize,
+        nlev: usize,
+        reversed: bool,
+        phis: Option<&[f64]>,
+        constants: ThermodynamicConstants,
+        config: BudgetConfig,
+    ) -> Result<Self> {
+        let hydrostatic =
+            HydrostaticStreamState::new_pressure(ncol, nlev, reversed, phis, constants)?;
+        Self::from_hydrostatic(hydrostatic, config)
+    }
+
+    fn from_hydrostatic(
+        hydrostatic: HydrostaticStreamState,
+        config: BudgetConfig,
+    ) -> Result<Self> {
+        if config.input_itemsize != 4 && config.input_itemsize != 8 {
+            return Err(FullposError::InvalidArgument(format!(
+                "input_itemsize must be 4 or 8 bytes, got {}",
+                config.input_itemsize
+            )));
+        }
+        if let Some(t0) = config.enthalpy_reference_temp {
+            if !t0.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "enthalpy_reference_temp must be finite, got {t0}"
+                )));
+            }
+        }
+        let ncol = hydrostatic.ncol();
+        let nlev = hydrostatic.nlev();
+        Ok(Self {
+            ncol,
+            nlev,
+            hydrostatic,
+            config,
+            has_explicit_phi: false,
+            levels_accumulated: 0,
+            m_dry: vec![0.0; ncol],
+            m_q: vec![0.0; ncol],
+            m_lq: vec![0.0; ncol],
+            m_h: vec![0.0; ncol],
+            f_dry_u: vec![0.0; ncol],
+            f_dry_v: vec![0.0; ncol],
+            f_q_u: vec![0.0; ncol],
+            f_q_v: vec![0.0; ncol],
+            f_lq_u: vec![0.0; ncol],
+            f_lq_v: vec![0.0; ncol],
+            f_h_u: vec![0.0; ncol],
+            f_h_v: vec![0.0; ncol],
+            m_uu: vec![0.0; ncol],
+            m_uv: vec![0.0; ncol],
+            m_vv: vec![0.0; ncol],
+            f_ku: vec![0.0; ncol],
+            f_kv: vec![0.0; ncol],
+            any_finite: vec![0; ncol],
+            nan_hit: vec![0; ncol],
+        })
+    }
+
+    #[inline]
+    pub fn ncol(&self) -> usize {
+        self.ncol
+    }
+
+    #[inline]
+    pub fn nlev(&self) -> usize {
+        self.nlev
+    }
+
+    #[inline]
+    pub fn levels_accumulated(&self) -> usize {
+        self.levels_accumulated
+    }
+
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        self.levels_accumulated == self.nlev
+    }
+
+    #[inline]
+    pub fn constants(&self) -> &ThermodynamicConstants {
+        self.hydrostatic.constants()
+    }
+
+    #[inline]
+    pub fn config(&self) -> BudgetConfig {
+        self.config
+    }
+
+    #[inline]
+    pub fn hydrostatic(&self) -> &HydrostaticStreamState {
+        &self.hydrostatic
+    }
+
+    /// Update the 17 moments across a contiguous hybrid chunk `[k_start, k_stop)` in
+    /// `(n_outer, chunk_levels, n_inner)` strided C-order, reading `f32` or `f64` inputs
+    /// directly without whole-chunk conversion copies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_hybrid_chunk<T: FullposFloat, P: FullposFloat>(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: &[T],
+        v_chunk: &[T],
+        q_chunk: &[T],
+        t_chunk: &[T],
+        phi_chunk: Option<&[P]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        if !self.hydrostatic.is_hybrid() {
+            return Err(FullposError::InvalidArgument(
+                "update_hybrid_chunk called on pressure-mode StreamingBudgetAccumulator".to_string(),
+            ));
+        }
+        if phi_chunk.is_none() {
+            self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
+        } else if k_start >= k_stop || k_stop > self.nlev {
+            return Err(FullposError::InvalidArgument(format!(
+                "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
+                self.nlev
+            )));
+        } else {
+            self.has_explicit_phi = true;
+        }
+        let chunk_levels = k_stop - k_start;
+        self.validate_chunk_inputs(
+            chunk_levels,
+            u_chunk.len(),
+            v_chunk.len(),
+            q_chunk.len(),
+            t_chunk.len(),
+            phi_chunk.map(|p| p.len()),
+            n_outer,
+            n_inner,
+        )?;
+        if self.ncol == 0 {
+            if phi_chunk.is_none() {
+                self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
+            }
+            self.levels_accumulated += chunk_levels;
+            return Ok(());
+        }
+
+        let constants = *self.hydrostatic.constants();
+        if constants.is_default() {
+            self.update_hybrid_chunk_impl(
+                k_start,
+                k_stop,
+                u_chunk,
+                v_chunk,
+                q_chunk,
+                t_chunk,
+                phi_chunk,
+                n_outer,
+                n_inner,
+                DefaultThermo,
+            );
+        } else {
+            let custom = constants.into_custom()?;
+            self.update_hybrid_chunk_impl(
+                k_start,
+                k_stop,
+                u_chunk,
+                v_chunk,
+                q_chunk,
+                t_chunk,
+                phi_chunk,
+                n_outer,
+                n_inner,
+                custom,
+            );
+        }
+        if phi_chunk.is_none() {
+            self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
+        }
+        self.levels_accumulated += chunk_levels;
+        Ok(())
+    }
+
+    /// Update the 17 moments across a contiguous explicit half-pressure chunk `[k_start, k_stop)`.
+    ///
+    /// `p_half_chunk` has `chunk_levels + 1` levels when `p_is_1d == true` or
+    /// `(n_outer, chunk_levels + 1, n_inner)` when `p_is_1d == false`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pressure_chunk<T: FullposFloat, P: FullposFloat, Q: FullposFloat>(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: &[T],
+        v_chunk: &[T],
+        q_chunk: &[T],
+        t_chunk: &[T],
+        p_half_chunk: &[P],
+        p_is_1d: bool,
+        phi_chunk: Option<&[Q]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        if self.hydrostatic.is_hybrid() {
+            return Err(FullposError::InvalidArgument(
+                "update_pressure_chunk called on hybrid-mode StreamingBudgetAccumulator"
+                    .to_string(),
+            ));
+        }
+        if phi_chunk.is_none() {
+            self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
+        } else if k_start >= k_stop || k_stop > self.nlev {
+            return Err(FullposError::InvalidArgument(format!(
+                "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
+                self.nlev
+            )));
+        } else {
+            self.has_explicit_phi = true;
+        }
+        let chunk_levels = k_stop - k_start;
+        self.validate_chunk_inputs(
+            chunk_levels,
+            u_chunk.len(),
+            v_chunk.len(),
+            q_chunk.len(),
+            t_chunk.len(),
+            phi_chunk.map(|p| p.len()),
+            n_outer,
+            n_inner,
+        )?;
+        let expected_p = if p_is_1d {
+            chunk_levels + 1
+        } else {
+            self.ncol * (chunk_levels + 1)
+        };
+        if p_half_chunk.len() != expected_p {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("p_half_chunk len {expected_p}"),
+                actual: p_half_chunk.len().to_string(),
+            });
+        }
+        if self.ncol == 0 {
+            if phi_chunk.is_none() {
+                self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
+            }
+            self.levels_accumulated += chunk_levels;
+            return Ok(());
+        }
+
+        let constants = *self.hydrostatic.constants();
+        if constants.is_default() {
+            self.update_pressure_chunk_impl(
+                k_start,
+                k_stop,
+                u_chunk,
+                v_chunk,
+                q_chunk,
+                t_chunk,
+                p_half_chunk,
+                p_is_1d,
+                phi_chunk,
+                n_outer,
+                n_inner,
+                DefaultThermo,
+            );
+        } else {
+            let custom = constants.into_custom()?;
+            self.update_pressure_chunk_impl(
+                k_start,
+                k_stop,
+                u_chunk,
+                v_chunk,
+                q_chunk,
+                t_chunk,
+                p_half_chunk,
+                p_is_1d,
+                phi_chunk,
+                n_outer,
+                n_inner,
+                custom,
+            );
+        }
+        if phi_chunk.is_none() {
+            self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
+        }
+        self.levels_accumulated += chunk_levels;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_chunk_inputs(
+        &self,
+        chunk_levels: usize,
+        u_len: usize,
+        v_len: usize,
+        q_len: usize,
+        t_len: usize,
+        phi_len: Option<usize>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let expected_ncol = n_outer.checked_mul(n_inner).ok_or_else(|| {
+            FullposError::InvalidArgument("StreamingBudgetAccumulator column overflow".to_string())
+        })?;
+        if expected_ncol != self.ncol {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("ncol {}", self.ncol),
+                actual: expected_ncol.to_string(),
+            });
+        }
+        let expected_len = expected_ncol.checked_mul(chunk_levels).ok_or_else(|| {
+            FullposError::InvalidArgument("StreamingBudgetAccumulator chunk overflow".to_string())
+        })?;
+        for (name, len) in [
+            ("u_chunk", u_len),
+            ("v_chunk", v_len),
+            ("q_chunk", q_len),
+            ("t_chunk", t_len),
+        ] {
+            if len != expected_len {
+                return Err(FullposError::DimensionMismatch {
+                    expected: format!("{name} len {expected_len}"),
+                    actual: len.to_string(),
+                });
+            }
+        }
+        if let Some(pl) = phi_len {
+            if pl != expected_len {
+                return Err(FullposError::DimensionMismatch {
+                    expected: format!("phi_chunk len {expected_len}"),
+                    actual: pl.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_hybrid_chunk_impl<T: FullposFloat, P: FullposFloat, C: ThermoConstSource>(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: &[T],
+        v_chunk: &[T],
+        q_chunk: &[T],
+        t_chunk: &[T],
+        phi_chunk: Option<&[P]>,
+        n_outer: usize,
+        n_inner: usize,
+        thermo: C,
+    ) {
+        let chunk_levels = k_stop - k_start;
+        let nlev = self.nlev;
+        let skipna = self.config.skipna;
+        let t_ref_h = self.config.enthalpy_reference_temp.unwrap_or(0.0);
+
+        let hydro = self.hydrostatic.update_parts_mut();
+        let reversed = hydro.reversed;
+        let has_zero_top = hydro.has_zero_top;
+        let n_pure_p = hydro.n_pure_p;
+        let ak = hydro.ak;
+        let bk = hydro.bk;
+        let da = hydro.da;
+        let db = hydro.db;
+        let ps = hydro.ps;
+        let prefix_dp = hydro.prefix_dp;
+        let prefix_lnpr = hydro.prefix_lnpr;
+        let prefix_alph = hydro.prefix_alph;
+
+        if n_inner == 1 {
+            let num_tiles = self.ncol.div_ceil(STREAM_TILE_COLS);
+            let tile_refs = collect_budget_tiles_1d(
+                &mut self.m_dry,
+                &mut self.m_q,
+                &mut self.m_lq,
+                &mut self.m_h,
+                &mut self.f_dry_u,
+                &mut self.f_dry_v,
+                &mut self.f_q_u,
+                &mut self.f_q_v,
+                &mut self.f_lq_u,
+                &mut self.f_lq_v,
+                &mut self.f_h_u,
+                &mut self.f_h_v,
+                &mut self.m_uu,
+                &mut self.m_uv,
+                &mut self.m_vv,
+                &mut self.f_ku,
+                &mut self.f_kv,
+                hydro.phi_half,
+                &mut self.any_finite,
+                &mut self.nan_hit,
+                STREAM_TILE_COLS,
+                num_tiles,
+            );
+
+            let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
+                let col_start = t_idx * STREAM_TILE_COLS;
+                let tile_cols = tile.m_dry.len();
+                for lj in 0..tile_cols {
+                    if !skipna && tile.nan_hit[lj] != 0 {
+                        continue;
+                    }
+                    let j = col_start + lj;
+                    let ps_j = ps[j];
+                    let off = j * chunk_levels;
+                    let u_col = &u_chunk[off..off + chunk_levels];
+                    let v_col = &v_chunk[off..off + chunk_levels];
+                    let q_col = &q_chunk[off..off + chunk_levels];
+                    let t_col = &t_chunk[off..off + chunk_levels];
+                    let phi_col = phi_chunk.map(|s| &s[off..off + chunk_levels]);
+
+                    let mut phi_b = tile.phi_half[lj];
+                    let mut step_k = |lk: usize| -> bool {
+                        let k_glob = k_start + lk;
+                        let u0 = u_col[lk].to_f64();
+                        let v0 = v_col[lk].to_f64();
+                        let q0 = q_col[lk].to_f64();
+                        let t0 = t_col[lk].to_f64();
+
+                        let (dp, lnpr, alph) = if !reversed && k_glob < n_pure_p {
+                            (prefix_dp[k_glob], prefix_lnpr[k_glob], prefix_alph[k_glob])
+                        } else if phi_col.is_some() {
+                            (da[k_glob] + db[k_glob] * ps_j, 0.0, 0.0)
+                        } else {
+                            let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                            let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                            let is_top = if !reversed {
+                                k_glob == 0
+                            } else {
+                                k_glob == nlev - 1
+                            };
+                            let (lp, al) = eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top);
+                            (pb - pt, lp, al)
+                        };
+
+                        let phi_k = match phi_col {
+                            Some(pc) => pc[lk].to_f64(),
+                            None => {
+                                if !t0.is_finite() || !q0.is_finite() {
+                                    f64::NAN
+                                } else {
+                                    let rt = thermo.r_moist(q0) * t0;
+                                    let pk = phi_b + alph * rt;
+                                    phi_b += rt * lnpr;
+                                    pk
+                                }
+                            }
+                        };
+
+                        if !(u0.is_finite()
+                            && v0.is_finite()
+                            && q0.is_finite()
+                            && t0.is_finite()
+                            && phi_k.is_finite())
+                        {
+                            if !skipna {
+                                tile.nan_hit[lj] = 1;
+                                return false;
+                            }
+                            return true;
+                        }
+                        accumulate_layer_moments(
+                            &mut tile,
+                            lj,
+                            u0,
+                            v0,
+                            q0,
+                            t0,
+                            phi_k,
+                            dp,
+                            t_ref_h,
+                            thermo,
+                        );
+                        true
+                    };
+
+                    if !reversed {
+                        for lk in (0..chunk_levels).rev() {
+                            if !step_k(lk) {
+                                break;
+                            }
+                        }
+                    } else {
+                        for lk in 0..chunk_levels {
+                            if !step_k(lk) {
+                                break;
+                            }
+                        }
+                    }
+                    if phi_col.is_none() {
+                        tile.phi_half[lj] = phi_b;
+                    }
+                }
+            };
+
+            if should_parallelize(self.ncol * chunk_levels) {
+                tile_refs.into_par_iter().enumerate().for_each(run_tile);
+            } else {
+                tile_refs.into_iter().enumerate().for_each(run_tile);
+            }
+            return;
+        }
+
+        // Strided `(n_outer, chunk_levels, n_inner)` with unit-stride inner tiles
+        let tile_refs = collect_budget_tiles_strided(
+            &mut self.m_dry,
+            &mut self.m_q,
+            &mut self.m_lq,
+            &mut self.m_h,
+            &mut self.f_dry_u,
+            &mut self.f_dry_v,
+            &mut self.f_q_u,
+            &mut self.f_q_v,
+            &mut self.f_lq_u,
+            &mut self.f_lq_v,
+            &mut self.f_h_u,
+            &mut self.f_h_v,
+            &mut self.m_uu,
+            &mut self.m_uv,
+            &mut self.m_vv,
+            &mut self.f_ku,
+            &mut self.f_kv,
+            hydro.phi_half,
+            &mut self.any_finite,
+            &mut self.nan_hit,
+            n_outer,
+            n_inner,
+            STREAM_TILE_COLS,
+        );
+
+        let run_strided_tile = |(o, col_start, mut tile): (usize, usize, BudgetTile<'_>)| {
+            let tile_cols = tile.m_dry.len();
+            let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+            let base = o * chunk_levels * n_inner + col_start;
+
+            let mut step_lk = |lk: usize| {
+                let k_glob = k_start + lk;
+                let row_off = base + lk * n_inner;
+                let u_row = &u_chunk[row_off..row_off + tile_cols];
+                let v_row = &v_chunk[row_off..row_off + tile_cols];
+                let q_row = &q_chunk[row_off..row_off + tile_cols];
+                let t_row = &t_chunk[row_off..row_off + tile_cols];
+                let phi_row = phi_chunk.map(|s| &s[row_off..row_off + tile_cols]);
+
+                if !reversed && k_glob < n_pure_p {
+                    let dp = prefix_dp[k_glob];
+                    let lnpr = prefix_lnpr[k_glob];
+                    let alph = prefix_alph[k_glob];
+                    for lj in 0..tile_cols {
+                        if !skipna && tile.nan_hit[lj] != 0 {
+                            continue;
+                        }
+                        let u0 = u_row[lj].to_f64();
+                        let v0 = v_row[lj].to_f64();
+                        let q0 = q_row[lj].to_f64();
+                        let t0 = t_row[lj].to_f64();
+                        let phi_k = match phi_row {
+                            Some(pr) => pr[lj].to_f64(),
+                            None => {
+                                if !t0.is_finite() || !q0.is_finite() {
+                                    f64::NAN
+                                } else {
+                                    let rt = thermo.r_moist(q0) * t0;
+                                    let pk = tile.phi_half[lj] + alph * rt;
+                                    tile.phi_half[lj] += rt * lnpr;
+                                    pk
+                                }
+                            }
+                        };
+                        if !(u0.is_finite()
+                            && v0.is_finite()
+                            && q0.is_finite()
+                            && t0.is_finite()
+                            && phi_k.is_finite())
+                        {
+                            if !skipna {
+                                tile.nan_hit[lj] = 1;
+                            }
+                            continue;
+                        }
+                        accumulate_layer_moments(
+                            &mut tile,
+                            lj,
+                            u0,
+                            v0,
+                            q0,
+                            t0,
+                            phi_k,
+                            dp,
+                            t_ref_h,
+                            thermo,
+                        );
+                    }
+                } else {
+                    let a0 = ak[k_glob];
+                    let b0 = bk[k_glob];
+                    let a1 = ak[k_glob + 1];
+                    let b1 = bk[k_glob + 1];
+                    let da_k = da[k_glob];
+                    let db_k = db[k_glob];
+                    let is_top = if !reversed {
+                        k_glob == 0
+                    } else {
+                        k_glob == nlev - 1
+                    };
+                    for lj in 0..tile_cols {
+                        if !skipna && tile.nan_hit[lj] != 0 {
+                            continue;
+                        }
+                        let ps_j = ps_row[lj];
+                        let u0 = u_row[lj].to_f64();
+                        let v0 = v_row[lj].to_f64();
+                        let q0 = q_row[lj].to_f64();
+                        let t0 = t_row[lj].to_f64();
+                        let (dp, phi_k) = match phi_row {
+                            Some(pr) => (da_k + db_k * ps_j, pr[lj].to_f64()),
+                            None => {
+                                if !t0.is_finite() || !q0.is_finite() {
+                                    (0.0, f64::NAN)
+                                } else {
+                                    let p0 = a0 + b0 * ps_j;
+                                    let p1 = a1 + b1 * ps_j;
+                                    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                                    let (lnpr, alph) =
+                                        eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top);
+                                    let rt = thermo.r_moist(q0) * t0;
+                                    let pk = tile.phi_half[lj] + alph * rt;
+                                    tile.phi_half[lj] += rt * lnpr;
+                                    (pb - pt, pk)
+                                }
+                            }
+                        };
+                        if !(u0.is_finite()
+                            && v0.is_finite()
+                            && q0.is_finite()
+                            && t0.is_finite()
+                            && phi_k.is_finite())
+                        {
+                            if !skipna {
+                                tile.nan_hit[lj] = 1;
+                            }
+                            continue;
+                        }
+                        accumulate_layer_moments(
+                            &mut tile,
+                            lj,
+                            u0,
+                            v0,
+                            q0,
+                            t0,
+                            phi_k,
+                            dp,
+                            t_ref_h,
+                            thermo,
+                        );
+                    }
+                }
+            };
+
+            if !reversed {
+                for lk in (0..chunk_levels).rev() {
+                    step_lk(lk);
+                }
+            } else {
+                for lk in 0..chunk_levels {
+                    step_lk(lk);
+                }
+            }
+        };
+
+        if should_parallelize(self.ncol * chunk_levels) {
+            tile_refs.into_par_iter().for_each(run_strided_tile);
+        } else {
+            tile_refs.into_iter().for_each(run_strided_tile);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_pressure_chunk_impl<
+        T: FullposFloat,
+        P: FullposFloat,
+        Q: FullposFloat,
+        C: ThermoConstSource,
+    >(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: &[T],
+        v_chunk: &[T],
+        q_chunk: &[T],
+        t_chunk: &[T],
+        p_half_chunk: &[P],
+        p_is_1d: bool,
+        phi_chunk: Option<&[Q]>,
+        n_outer: usize,
+        n_inner: usize,
+        thermo: C,
+    ) {
+        let chunk_levels = k_stop - k_start;
+        let reversed = self.hydrostatic.is_reversed();
+        let nlev = self.nlev;
+        let skipna = self.config.skipna;
+        let t_ref_h = self.config.enthalpy_reference_temp.unwrap_or(0.0);
+
+        if n_inner == 1 {
+            let num_tiles = self.ncol.div_ceil(STREAM_TILE_COLS);
+            let tile_refs = collect_budget_tiles_1d(
+                &mut self.m_dry,
+                &mut self.m_q,
+                &mut self.m_lq,
+                &mut self.m_h,
+                &mut self.f_dry_u,
+                &mut self.f_dry_v,
+                &mut self.f_q_u,
+                &mut self.f_q_v,
+                &mut self.f_lq_u,
+                &mut self.f_lq_v,
+                &mut self.f_h_u,
+                &mut self.f_h_v,
+                &mut self.m_uu,
+                &mut self.m_uv,
+                &mut self.m_vv,
+                &mut self.f_ku,
+                &mut self.f_kv,
+                self.hydrostatic.phi_half_mut(),
+                &mut self.any_finite,
+                &mut self.nan_hit,
+                STREAM_TILE_COLS,
+                num_tiles,
+            );
+
+            let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
+                let col_start = t_idx * STREAM_TILE_COLS;
+                let tile_cols = tile.m_dry.len();
+                for lj in 0..tile_cols {
+                    if !skipna && tile.nan_hit[lj] != 0 {
+                        continue;
+                    }
+                    let j = col_start + lj;
+                    let off = j * chunk_levels;
+                    let p_off = j * (chunk_levels + 1);
+                    let u_col = &u_chunk[off..off + chunk_levels];
+                    let v_col = &v_chunk[off..off + chunk_levels];
+                    let q_col = &q_chunk[off..off + chunk_levels];
+                    let t_col = &t_chunk[off..off + chunk_levels];
+                    let phi_col = phi_chunk.map(|s| &s[off..off + chunk_levels]);
+                    let mut phi_b = tile.phi_half[lj];
+
+                    let mut step_k = |lk: usize| -> bool {
+                        let (p0, p1) = if p_is_1d {
+                            (p_half_chunk[lk].to_f64(), p_half_chunk[lk + 1].to_f64())
+                        } else {
+                            (
+                                p_half_chunk[p_off + lk].to_f64(),
+                                p_half_chunk[p_off + lk + 1].to_f64(),
+                            )
+                        };
+                        let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                        let dp = pb - pt;
+                        let u0 = u_col[lk].to_f64();
+                        let v0 = v_col[lk].to_f64();
+                        let q0 = q_col[lk].to_f64();
+                        let t0 = t_col[lk].to_f64();
+                        let phi_k = match phi_col {
+                            Some(pc) => pc[lk].to_f64(),
+                            None => {
+                                if !pt.is_finite() || !pb.is_finite() || !t0.is_finite() || !q0.is_finite() {
+                                    f64::NAN
+                                } else {
+                                    let k_glob = k_start + lk;
+                                    let is_top = if !reversed {
+                                        k_glob == 0
+                                    } else {
+                                        k_glob == nlev - 1
+                                    };
+                                    let (lnpr, alph) = eval_gphpre_layer_fast(
+                                        pt,
+                                        pb,
+                                        is_top,
+                                        pt <= fullpos_core::constants::TOPPRES,
+                                    );
+                                    let rt = thermo.r_moist(q0) * t0;
+                                    let pk = phi_b + alph * rt;
+                                    phi_b += rt * lnpr;
+                                    pk
+                                }
+                            }
+                        };
+                        if !(dp.is_finite()
+                            && dp >= 0.0
+                            && u0.is_finite()
+                            && v0.is_finite()
+                            && q0.is_finite()
+                            && t0.is_finite()
+                            && phi_k.is_finite())
+                        {
+                            if !skipna {
+                                tile.nan_hit[lj] = 1;
+                                return false;
+                            }
+                            return true;
+                        }
+                        accumulate_layer_moments(
+                            &mut tile,
+                            lj,
+                            u0,
+                            v0,
+                            q0,
+                            t0,
+                            phi_k,
+                            dp,
+                            t_ref_h,
+                            thermo,
+                        );
+                        true
+                    };
+
+                    if !reversed {
+                        for lk in (0..chunk_levels).rev() {
+                            if !step_k(lk) {
+                                break;
+                            }
+                        }
+                    } else {
+                        for lk in 0..chunk_levels {
+                            if !step_k(lk) {
+                                break;
+                            }
+                        }
+                    }
+                    if phi_col.is_none() {
+                        tile.phi_half[lj] = phi_b;
+                    }
+                }
+            };
+
+            if should_parallelize(self.ncol * chunk_levels) {
+                tile_refs.into_par_iter().enumerate().for_each(run_tile);
+            } else {
+                tile_refs.into_iter().enumerate().for_each(run_tile);
+            }
+            return;
+        }
+
+        let tile_refs = collect_budget_tiles_strided(
+            &mut self.m_dry,
+            &mut self.m_q,
+            &mut self.m_lq,
+            &mut self.m_h,
+            &mut self.f_dry_u,
+            &mut self.f_dry_v,
+            &mut self.f_q_u,
+            &mut self.f_q_v,
+            &mut self.f_lq_u,
+            &mut self.f_lq_v,
+            &mut self.f_h_u,
+            &mut self.f_h_v,
+            &mut self.m_uu,
+            &mut self.m_uv,
+            &mut self.m_vv,
+            &mut self.f_ku,
+            &mut self.f_kv,
+            self.hydrostatic.phi_half_mut(),
+            &mut self.any_finite,
+            &mut self.nan_hit,
+            n_outer,
+            n_inner,
+            STREAM_TILE_COLS,
+        );
+
+        let run_strided_tile = |(o, col_start, mut tile): (usize, usize, BudgetTile<'_>)| {
+            let tile_cols = tile.m_dry.len();
+            let base = o * chunk_levels * n_inner + col_start;
+            let p_base = o * (chunk_levels + 1) * n_inner + col_start;
+
+            let mut step_lk = |lk: usize| {
+                let k_glob = k_start + lk;
+                let row_off = base + lk * n_inner;
+                let u_row = &u_chunk[row_off..row_off + tile_cols];
+                let v_row = &v_chunk[row_off..row_off + tile_cols];
+                let q_row = &q_chunk[row_off..row_off + tile_cols];
+                let t_row = &t_chunk[row_off..row_off + tile_cols];
+                let phi_row = phi_chunk.map(|s| &s[row_off..row_off + tile_cols]);
+                let is_top = if !reversed {
+                    k_glob == 0
+                } else {
+                    k_glob == nlev - 1
+                };
+
+                for lj in 0..tile_cols {
+                    if !skipna && tile.nan_hit[lj] != 0 {
+                        continue;
+                    }
+                    let (p0, p1) = if p_is_1d {
+                        (p_half_chunk[lk].to_f64(), p_half_chunk[lk + 1].to_f64())
+                    } else {
+                        (
+                            p_half_chunk[p_base + lk * n_inner + lj].to_f64(),
+                            p_half_chunk[p_base + (lk + 1) * n_inner + lj].to_f64(),
+                        )
+                    };
+                    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                    let dp = pb - pt;
+                    let u0 = u_row[lj].to_f64();
+                    let v0 = v_row[lj].to_f64();
+                    let q0 = q_row[lj].to_f64();
+                    let t0 = t_row[lj].to_f64();
+                    let phi_k = match phi_row {
+                        Some(pr) => pr[lj].to_f64(),
+                        None => {
+                            if !pt.is_finite() || !pb.is_finite() || !t0.is_finite() || !q0.is_finite() {
+                                f64::NAN
+                            } else {
+                                let (lnpr, alph) = eval_gphpre_layer_fast(
+                                    pt,
+                                    pb,
+                                    is_top,
+                                    pt <= fullpos_core::constants::TOPPRES,
+                                );
+                                let rt = thermo.r_moist(q0) * t0;
+                                let pk = tile.phi_half[lj] + alph * rt;
+                                tile.phi_half[lj] += rt * lnpr;
+                                pk
+                            }
+                        }
+                    };
+                    if !(dp.is_finite()
+                        && dp >= 0.0
+                        && u0.is_finite()
+                        && v0.is_finite()
+                        && q0.is_finite()
+                        && t0.is_finite()
+                        && phi_k.is_finite())
+                    {
+                        if !skipna {
+                            tile.nan_hit[lj] = 1;
+                        }
+                        continue;
+                    }
+                    accumulate_layer_moments(
+                        &mut tile,
+                        lj,
+                        u0,
+                        v0,
+                        q0,
+                        t0,
+                        phi_k,
+                        dp,
+                        t_ref_h,
+                        thermo,
+                    );
+                }
+            };
+
+            if !reversed {
+                for lk in (0..chunk_levels).rev() {
+                    step_lk(lk);
+                }
+            } else {
+                for lk in 0..chunk_levels {
+                    step_lk(lk);
+                }
+            }
+        };
+
+        if should_parallelize(self.ncol * chunk_levels) {
+            tile_refs.into_par_iter().for_each(run_strided_tile);
+        } else {
+            tile_refs.into_iter().for_each(run_strided_tile);
+        }
+    }
+
+    /// Reconstruct closed-form barotropic adjusted budgets from accumulated moments and `(du, dv)`.
+    pub fn finalize_budget(&self, du: &[f64], dv: &[f64]) -> Result<FinalizedBudgetResult> {
+        let moments = self.finalize()?;
+        finalize_budget(&moments, du, dv)
+    }
+}
+
+impl StreamingAccumulator for StreamingBudgetAccumulator {
+    type Output = BudgetMomentResult;
+
+    fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
+        let moments_bytes = (NUM_BUDGET_MOMENTS as u64)
+            .saturating_mul(self.ncol as u64)
+            .saturating_mul(std::mem::size_of::<f64>() as u64);
+        let flags_bytes = (self.any_finite.len() + self.nan_hit.len()) as u64;
+        let state_bytes = moments_bytes
+            .saturating_add(self.hydrostatic.memory_bytes())
+            .saturating_add(flags_bytes);
+
+        let n_inputs = if self.has_explicit_phi { 5_u64 } else { 4_u64 };
+        let per_level_input_bytes = n_inputs
+            .saturating_mul(self.ncol as u64)
+            .saturating_mul(self.config.input_itemsize as u64);
+        let threads = rayon::current_num_threads().max(1) as u64;
+        let tile_scratch_bytes = threads
+            .saturating_mul(STREAM_TILE_COLS as u64)
+            .saturating_mul(32)
+            .saturating_mul(8);
+        StreamingMemoryEstimate::new(
+            self.ncol,
+            self.nlev,
+            chunk_levels,
+            state_bytes,
+            per_level_input_bytes,
+            tile_scratch_bytes,
+        )
+    }
+
+    fn reset(&mut self) {
+        self.m_dry.fill(0.0);
+        self.m_q.fill(0.0);
+        self.m_lq.fill(0.0);
+        self.m_h.fill(0.0);
+        self.f_dry_u.fill(0.0);
+        self.f_dry_v.fill(0.0);
+        self.f_q_u.fill(0.0);
+        self.f_q_v.fill(0.0);
+        self.f_lq_u.fill(0.0);
+        self.f_lq_v.fill(0.0);
+        self.f_h_u.fill(0.0);
+        self.f_h_v.fill(0.0);
+        self.m_uu.fill(0.0);
+        self.m_uv.fill(0.0);
+        self.m_vv.fill(0.0);
+        self.f_ku.fill(0.0);
+        self.f_kv.fill(0.0);
+        self.any_finite.fill(0);
+        self.nan_hit.fill(0);
+        self.levels_accumulated = 0;
+        self.has_explicit_phi = false;
+        self.hydrostatic.reset();
+    }
+
+    fn finalize(&self) -> Result<Self::Output> {
+        let inv_g = if self.config.divide_by_g {
+            1.0 / self.hydrostatic.constants().g
+        } else {
+            1.0
+        };
+        let scale = |src: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0_f64; self.ncol];
+            for j in 0..self.ncol {
+                let bad = self.nan_hit[j] != 0 || (self.config.skipna && self.any_finite[j] == 0);
+                out[j] = if bad { f64::NAN } else { src[j] * inv_g };
+            }
+            out
+        };
+        Ok(BudgetMomentResult {
+            m_dry: scale(&self.m_dry),
+            m_q: scale(&self.m_q),
+            m_lq: scale(&self.m_lq),
+            m_h: scale(&self.m_h),
+            f_dry_u: scale(&self.f_dry_u),
+            f_dry_v: scale(&self.f_dry_v),
+            f_q_u: scale(&self.f_q_u),
+            f_q_v: scale(&self.f_q_v),
+            f_lq_u: scale(&self.f_lq_u),
+            f_lq_v: scale(&self.f_lq_v),
+            f_h_u: scale(&self.f_h_u),
+            f_h_v: scale(&self.f_h_v),
+            m_uu: scale(&self.m_uu),
+            m_uv: scale(&self.m_uv),
+            m_vv: scale(&self.m_vv),
+            f_ku: scale(&self.f_ku),
+            f_kv: scale(&self.f_kv),
+        })
+    }
+}
+
+impl MergeableAccumulator for StreamingBudgetAccumulator {
+    fn merge(&mut self, other: &Self) -> Result<()> {
+        if self.ncol != other.ncol || self.nlev != other.nlev {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("({}, {})", self.ncol, self.nlev),
+                actual: format!("({}, {})", other.ncol, other.nlev),
+            });
+        }
+        if self.hydrostatic.constants() != other.hydrostatic.constants()
+            || self.config != other.config
+        {
+            return Err(FullposError::InvalidArgument(
+                "cannot merge StreamingBudgetAccumulator with mismatched constants or config"
+                    .to_string(),
+            ));
+        }
+        if !self.has_explicit_phi || !other.has_explicit_phi {
+            return Err(FullposError::InvalidArgument(
+                "merge across vertical chunks requires explicit geopotential (phi) chunks"
+                    .to_string(),
+            ));
+        }
+        if self.levels_accumulated + other.levels_accumulated > self.nlev {
+            return Err(FullposError::InvalidArgument(format!(
+                "merged levels ({}) exceed nlev ({})",
+                self.levels_accumulated + other.levels_accumulated,
+                self.nlev
+            )));
+        }
+        let add_slice = |dst: &mut [f64], src: &[f64]| {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s;
+            }
+        };
+        add_slice(&mut self.m_dry, &other.m_dry);
+        add_slice(&mut self.m_q, &other.m_q);
+        add_slice(&mut self.m_lq, &other.m_lq);
+        add_slice(&mut self.m_h, &other.m_h);
+        add_slice(&mut self.f_dry_u, &other.f_dry_u);
+        add_slice(&mut self.f_dry_v, &other.f_dry_v);
+        add_slice(&mut self.f_q_u, &other.f_q_u);
+        add_slice(&mut self.f_q_v, &other.f_q_v);
+        add_slice(&mut self.f_lq_u, &other.f_lq_u);
+        add_slice(&mut self.f_lq_v, &other.f_lq_v);
+        add_slice(&mut self.f_h_u, &other.f_h_u);
+        add_slice(&mut self.f_h_v, &other.f_h_v);
+        add_slice(&mut self.m_uu, &other.m_uu);
+        add_slice(&mut self.m_uv, &other.m_uv);
+        add_slice(&mut self.m_vv, &other.m_vv);
+        add_slice(&mut self.f_ku, &other.f_ku);
+        add_slice(&mut self.f_kv, &other.f_kv);
+        for j in 0..self.ncol {
+            self.any_finite[j] |= other.any_finite[j];
+            self.nan_hit[j] |= other.nan_hit[j];
+        }
+        self.levels_accumulated += other.levels_accumulated;
+        Ok(())
+    }
+}
+
+/// Closed-form reconstruction of barotropically adjusted atmospheric energy and moisture
+/// fluxes from the 17 column moments and 2D wind corrections `(du, dv)`.
+pub fn finalize_budget(
+    moments: &BudgetMomentResult,
+    du: &[f64],
+    dv: &[f64],
+) -> Result<FinalizedBudgetResult> {
+    let ncol = moments.m_dry.len();
+    if du.len() != ncol || dv.len() != ncol {
+        return Err(FullposError::DimensionMismatch {
+            expected: format!("du/dv len {ncol}"),
+            actual: format!("du={}, dv={}", du.len(), dv.len()),
+        });
+    }
+    for (name, len) in [
+        ("m_q", moments.m_q.len()),
+        ("m_lq", moments.m_lq.len()),
+        ("m_h", moments.m_h.len()),
+        ("f_dry_u", moments.f_dry_u.len()),
+        ("f_dry_v", moments.f_dry_v.len()),
+        ("f_q_u", moments.f_q_u.len()),
+        ("f_q_v", moments.f_q_v.len()),
+        ("f_lq_u", moments.f_lq_u.len()),
+        ("f_lq_v", moments.f_lq_v.len()),
+        ("f_h_u", moments.f_h_u.len()),
+        ("f_h_v", moments.f_h_v.len()),
+        ("m_uu", moments.m_uu.len()),
+        ("m_uv", moments.m_uv.len()),
+        ("m_vv", moments.m_vv.len()),
+        ("f_ku", moments.f_ku.len()),
+        ("f_kv", moments.f_kv.len()),
+    ] {
+        if len != ncol {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("{name} len {ncol}"),
+                actual: len.to_string(),
+            });
+        }
+    }
+
+    let mut out = FinalizedBudgetResult {
+        f_dry_u: vec![0.0; ncol],
+        f_dry_v: vec![0.0; ncol],
+        f_q_u: vec![0.0; ncol],
+        f_q_v: vec![0.0; ncol],
+        f_lq_u: vec![0.0; ncol],
+        f_lq_v: vec![0.0; ncol],
+        f_h_u: vec![0.0; ncol],
+        f_h_v: vec![0.0; ncol],
+        m_k: vec![0.0; ncol],
+        f_ku: vec![0.0; ncol],
+        f_kv: vec![0.0; ncol],
+        f_total_u: vec![0.0; ncol],
+        f_total_v: vec![0.0; ncol],
+    };
+
+    for j in 0..ncol {
+        let du_j = du[j];
+        let dv_j = dv[j];
+        let m_dry = moments.m_dry[j];
+        let m_q = moments.m_q[j];
+        let m_lq = moments.m_lq[j];
+        let m_h = moments.m_h[j];
+        let m_air = m_dry + m_q;
+        let f_air_u0 = moments.f_dry_u[j] + moments.f_q_u[j];
+        let f_air_v0 = moments.f_dry_v[j] + moments.f_q_v[j];
+
+        let fdu = moments.f_dry_u[j] + m_dry * du_j;
+        let fdv = moments.f_dry_v[j] + m_dry * dv_j;
+        let fqu = moments.f_q_u[j] + m_q * du_j;
+        let fqv = moments.f_q_v[j] + m_q * dv_j;
+        let flqu = moments.f_lq_u[j] + m_lq * du_j;
+        let flqv = moments.f_lq_v[j] + m_lq * dv_j;
+        let fhu = moments.f_h_u[j] + m_h * du_j;
+        let fhv = moments.f_h_v[j] + m_h * dv_j;
+
+        let du2 = du_j * du_j;
+        let dv2 = dv_j * dv_j;
+        let duv = du_j * dv_j;
+        let d2 = du2 + dv2;
+
+        let m_uu = moments.m_uu[j];
+        let m_uv = moments.m_uv[j];
+        let m_vv = moments.m_vv[j];
+
+        let mk = 0.5 * (m_uu + m_vv) + f_air_u0 * du_j + f_air_v0 * dv_j + 0.5 * m_air * d2;
+        let fku = moments.f_ku[j]
+            + (1.5 * m_uu + 0.5 * m_vv) * du_j
+            + m_uv * dv_j
+            + 1.5 * f_air_u0 * du2
+            + f_air_v0 * duv
+            + 0.5 * f_air_u0 * dv2
+            + 0.5 * m_air * d2 * du_j;
+        let fkv = moments.f_kv[j]
+            + m_uv * du_j
+            + (0.5 * m_uu + 1.5 * m_vv) * dv_j
+            + 0.5 * f_air_v0 * du2
+            + f_air_u0 * duv
+            + 1.5 * f_air_v0 * dv2
+            + 0.5 * m_air * d2 * dv_j;
+
+        out.f_dry_u[j] = fdu;
+        out.f_dry_v[j] = fdv;
+        out.f_q_u[j] = fqu;
+        out.f_q_v[j] = fqv;
+        out.f_lq_u[j] = flqu;
+        out.f_lq_v[j] = flqv;
+        out.f_h_u[j] = fhu;
+        out.f_h_v[j] = fhv;
+        out.m_k[j] = mk;
+        out.f_ku[j] = fku;
+        out.f_kv[j] = fkv;
+        out.f_total_u[j] = fhu + flqu + fku;
+        out.f_total_v[j] = fhv + flqv + fkv;
+    }
+
+    Ok(out)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_layer_moments<C: ThermoConstSource>(
+    tile: &mut BudgetTile<'_>,
+    lj: usize,
+    u0: f64,
+    v0: f64,
+    q0: f64,
+    t0: f64,
+    phi_k: f64,
+    dp: f64,
+    t_ref_h: f64,
+    thermo: C,
+) {
+    let dry = 1.0 - q0;
+    let lv_t = thermo.folh(t0, 0.0);
+    let lq = lv_t * q0;
+    let cp_eff = dry * thermo.cp_dry() + q0 * thermo.c_liquid();
+    let h = cp_eff * (t0 - t_ref_h) + phi_k;
+    let ke0 = 0.5 * (u0 * u0 + v0 * v0);
+
+    let dry_dp = dry * dp;
+    let q_dp = q0 * dp;
+    let lq_dp = lq * dp;
+    let h_dp = h * dp;
+    let ke_dp = ke0 * dp;
+
+    tile.m_dry[lj] += dry_dp;
+    tile.m_q[lj] += q_dp;
+    tile.m_lq[lj] += lq_dp;
+    tile.m_h[lj] += h_dp;
+
+    tile.f_dry_u[lj] += dry_dp * u0;
+    tile.f_dry_v[lj] += dry_dp * v0;
+    tile.f_q_u[lj] += q_dp * u0;
+    tile.f_q_v[lj] += q_dp * v0;
+    tile.f_lq_u[lj] += lq_dp * u0;
+    tile.f_lq_v[lj] += lq_dp * v0;
+    tile.f_h_u[lj] += h_dp * u0;
+    tile.f_h_v[lj] += h_dp * v0;
+
+    let u_dp = u0 * dp;
+    let v_dp = v0 * dp;
+    tile.m_uu[lj] += u_dp * u0;
+    tile.m_uv[lj] += u_dp * v0;
+    tile.m_vv[lj] += v_dp * v0;
+    tile.f_ku[lj] += ke_dp * u0;
+    tile.f_kv[lj] += ke_dp * v0;
+    tile.any_finite[lj] = 1;
+}
+
+struct BudgetTile<'a> {
+    m_dry: &'a mut [f64],
+    m_q: &'a mut [f64],
+    m_lq: &'a mut [f64],
+    m_h: &'a mut [f64],
+    f_dry_u: &'a mut [f64],
+    f_dry_v: &'a mut [f64],
+    f_q_u: &'a mut [f64],
+    f_q_v: &'a mut [f64],
+    f_lq_u: &'a mut [f64],
+    f_lq_v: &'a mut [f64],
+    f_h_u: &'a mut [f64],
+    f_h_v: &'a mut [f64],
+    m_uu: &'a mut [f64],
+    m_uv: &'a mut [f64],
+    m_vv: &'a mut [f64],
+    f_ku: &'a mut [f64],
+    f_kv: &'a mut [f64],
+    phi_half: &'a mut [f64],
+    any_finite: &'a mut [u8],
+    nan_hit: &'a mut [u8],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_budget_tiles_1d<'a>(
+    m_dry: &'a mut [f64],
+    m_q: &'a mut [f64],
+    m_lq: &'a mut [f64],
+    m_h: &'a mut [f64],
+    f_dry_u: &'a mut [f64],
+    f_dry_v: &'a mut [f64],
+    f_q_u: &'a mut [f64],
+    f_q_v: &'a mut [f64],
+    f_lq_u: &'a mut [f64],
+    f_lq_v: &'a mut [f64],
+    f_h_u: &'a mut [f64],
+    f_h_v: &'a mut [f64],
+    m_uu: &'a mut [f64],
+    m_uv: &'a mut [f64],
+    m_vv: &'a mut [f64],
+    f_ku: &'a mut [f64],
+    f_kv: &'a mut [f64],
+    phi_half: &'a mut [f64],
+    any_finite: &'a mut [u8],
+    nan_hit: &'a mut [u8],
+    tile_w: usize,
+    cap: usize,
+) -> Vec<BudgetTile<'a>> {
+    let mut out = Vec::with_capacity(cap);
+    let mut it_md = m_dry.chunks_mut(tile_w);
+    let mut it_mq = m_q.chunks_mut(tile_w);
+    let mut it_ml = m_lq.chunks_mut(tile_w);
+    let mut it_mh = m_h.chunks_mut(tile_w);
+    let mut it_fdu = f_dry_u.chunks_mut(tile_w);
+    let mut it_fdv = f_dry_v.chunks_mut(tile_w);
+    let mut it_fqu = f_q_u.chunks_mut(tile_w);
+    let mut it_fqv = f_q_v.chunks_mut(tile_w);
+    let mut it_flu = f_lq_u.chunks_mut(tile_w);
+    let mut it_flv = f_lq_v.chunks_mut(tile_w);
+    let mut it_fhu = f_h_u.chunks_mut(tile_w);
+    let mut it_fhv = f_h_v.chunks_mut(tile_w);
+    let mut it_muu = m_uu.chunks_mut(tile_w);
+    let mut it_muv = m_uv.chunks_mut(tile_w);
+    let mut it_mvv = m_vv.chunks_mut(tile_w);
+    let mut it_fku = f_ku.chunks_mut(tile_w);
+    let mut it_fkv = f_kv.chunks_mut(tile_w);
+    let mut it_phi = phi_half.chunks_mut(tile_w);
+    let mut it_any = any_finite.chunks_mut(tile_w);
+    let mut it_nan = nan_hit.chunks_mut(tile_w);
+
+    while let (
+        Some(md),
+        Some(mq),
+        Some(ml),
+        Some(mh),
+        Some(fdu),
+        Some(fdv),
+        Some(fqu),
+        Some(fqv),
+        Some(flu),
+        Some(flv),
+        Some(fhu),
+        Some(fhv),
+        Some(muu),
+        Some(muv),
+        Some(mvv),
+        Some(fku),
+        Some(fkv),
+        Some(phi),
+        Some(any),
+        Some(nan),
+    ) = (
+        it_md.next(),
+        it_mq.next(),
+        it_ml.next(),
+        it_mh.next(),
+        it_fdu.next(),
+        it_fdv.next(),
+        it_fqu.next(),
+        it_fqv.next(),
+        it_flu.next(),
+        it_flv.next(),
+        it_fhu.next(),
+        it_fhv.next(),
+        it_muu.next(),
+        it_muv.next(),
+        it_mvv.next(),
+        it_fku.next(),
+        it_fkv.next(),
+        it_phi.next(),
+        it_any.next(),
+        it_nan.next(),
+    ) {
+        out.push(BudgetTile {
+            m_dry: md,
+            m_q: mq,
+            m_lq: ml,
+            m_h: mh,
+            f_dry_u: fdu,
+            f_dry_v: fdv,
+            f_q_u: fqu,
+            f_q_v: fqv,
+            f_lq_u: flu,
+            f_lq_v: flv,
+            f_h_u: fhu,
+            f_h_v: fhv,
+            m_uu: muu,
+            m_uv: muv,
+            m_vv: mvv,
+            f_ku: fku,
+            f_kv: fkv,
+            phi_half: phi,
+            any_finite: any,
+            nan_hit: nan,
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_budget_tiles_strided<'a>(
+    m_dry: &'a mut [f64],
+    m_q: &'a mut [f64],
+    m_lq: &'a mut [f64],
+    m_h: &'a mut [f64],
+    f_dry_u: &'a mut [f64],
+    f_dry_v: &'a mut [f64],
+    f_q_u: &'a mut [f64],
+    f_q_v: &'a mut [f64],
+    f_lq_u: &'a mut [f64],
+    f_lq_v: &'a mut [f64],
+    f_h_u: &'a mut [f64],
+    f_h_v: &'a mut [f64],
+    m_uu: &'a mut [f64],
+    m_uv: &'a mut [f64],
+    m_vv: &'a mut [f64],
+    f_ku: &'a mut [f64],
+    f_kv: &'a mut [f64],
+    phi_half: &'a mut [f64],
+    any_finite: &'a mut [u8],
+    nan_hit: &'a mut [u8],
+    n_outer: usize,
+    n_inner: usize,
+    tile_w: usize,
+) -> Vec<(usize, usize, BudgetTile<'a>)> {
+    let tiles_per_row = n_inner.div_ceil(tile_w);
+    let mut out = Vec::with_capacity(n_outer * tiles_per_row);
+    let mut r_md = m_dry.chunks_exact_mut(n_inner);
+    let mut r_mq = m_q.chunks_exact_mut(n_inner);
+    let mut r_ml = m_lq.chunks_exact_mut(n_inner);
+    let mut r_mh = m_h.chunks_exact_mut(n_inner);
+    let mut r_fdu = f_dry_u.chunks_exact_mut(n_inner);
+    let mut r_fdv = f_dry_v.chunks_exact_mut(n_inner);
+    let mut r_fqu = f_q_u.chunks_exact_mut(n_inner);
+    let mut r_fqv = f_q_v.chunks_exact_mut(n_inner);
+    let mut r_flu = f_lq_u.chunks_exact_mut(n_inner);
+    let mut r_flv = f_lq_v.chunks_exact_mut(n_inner);
+    let mut r_fhu = f_h_u.chunks_exact_mut(n_inner);
+    let mut r_fhv = f_h_v.chunks_exact_mut(n_inner);
+    let mut r_muu = m_uu.chunks_exact_mut(n_inner);
+    let mut r_muv = m_uv.chunks_exact_mut(n_inner);
+    let mut r_mvv = m_vv.chunks_exact_mut(n_inner);
+    let mut r_fku = f_ku.chunks_exact_mut(n_inner);
+    let mut r_fkv = f_kv.chunks_exact_mut(n_inner);
+    let mut r_phi = phi_half.chunks_exact_mut(n_inner);
+    let mut r_any = any_finite.chunks_exact_mut(n_inner);
+    let mut r_nan = nan_hit.chunks_exact_mut(n_inner);
+
+    for o in 0..n_outer {
+        let row_tiles = collect_budget_tiles_1d(
+            r_md.next().unwrap(),
+            r_mq.next().unwrap(),
+            r_ml.next().unwrap(),
+            r_mh.next().unwrap(),
+            r_fdu.next().unwrap(),
+            r_fdv.next().unwrap(),
+            r_fqu.next().unwrap(),
+            r_fqv.next().unwrap(),
+            r_flu.next().unwrap(),
+            r_flv.next().unwrap(),
+            r_fhu.next().unwrap(),
+            r_fhv.next().unwrap(),
+            r_muu.next().unwrap(),
+            r_muv.next().unwrap(),
+            r_mvv.next().unwrap(),
+            r_fku.next().unwrap(),
+            r_fkv.next().unwrap(),
+            r_phi.next().unwrap(),
+            r_any.next().unwrap(),
+            r_nan.next().unwrap(),
+            tile_w,
+            tiles_per_row,
+        );
+        for (t_idx, tile) in row_tiles.into_iter().enumerate() {
+            out.push((o, t_idx * tile_w, tile));
+        }
+    }
+    out
+}

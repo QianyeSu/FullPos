@@ -129,7 +129,7 @@ impl Default for ColumnIntegralConfig {
 }
 
 /// Output arrays from [`diagnose_column_energy_strided`] and [`diagnose_column_energy`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnEnergyResult<T: FullposFloat> {
     /// Column-integrated Dry Static Energy `(1/g) * integral (c_p T + Phi) dp` [J m-2].
     pub dse: Vec<T>,

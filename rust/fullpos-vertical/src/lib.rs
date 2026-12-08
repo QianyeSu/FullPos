@@ -98,6 +98,11 @@ pub use targets::{
 
 pub mod ocean;
 pub mod sl3d;
+pub mod stream_state;
+pub mod streaming_budget;
+pub mod streaming_column;
+pub mod streaming_phase2;
+pub mod streaming_phase3;
 pub use ocean::{
     ocean_conservative_remap_depth, ocean_conservative_remap_depth_strided,
     ocean_potential_density, ocean_potential_density_point, ocean_potential_density_typed,
@@ -112,6 +117,27 @@ pub use sl3d::{
     sl3d_interpolate_hybrid, sl3d_interpolate_hybrid_many, sl3d_interpolate_pressure,
     sl3d_interpolate_pressure_many, Sl3dBounds, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan,
     Sl3dStencil,
+};
+pub use stream_state::{
+    ChunkSeamState, HydrostaticStreamState, MergeableAccumulator, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+};
+pub use streaming_budget::{
+    finalize_budget, BudgetConfig, BudgetMomentResult, FinalizedBudgetResult,
+    StreamingBudgetAccumulator,
+};
+pub use streaming_column::{
+    StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
+    StreamingColumnIntegralOutput,
+};
+pub use streaming_phase2::{
+    OceanStreamMode, StreamingConservativeRemapAccumulator, StreamingOceanVerticalAccumulator,
+    StreamingVerticalInterpAccumulator, VerticalStreamInterpMode,
+};
+pub use streaming_phase3::{
+    StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator, StreamingFreezingLevelAccumulator,
+    StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
+    StreamingWindGustAccumulator,
 };
 pub use weather::{
     diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,

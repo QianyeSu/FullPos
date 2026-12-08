@@ -24,6 +24,7 @@ mod remap_927;
 mod schmidt;
 mod sl3d;
 mod spectral;
+mod streaming;
 mod vector;
 mod vertical;
 mod vertical_remap;
@@ -104,6 +105,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     schmidt::register(m)?;
     sl3d::register(m)?;
     spectral::register(m)?;
+    streaming::register(m)?;
     vector::register(m)?;
     vertical::register(m)?;
     vertical_remap::register(m)?;

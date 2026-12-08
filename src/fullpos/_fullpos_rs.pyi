@@ -2402,6 +2402,8 @@ def plan_streaming_rechunk(
     mem_info_override: dict[str, Any] | None = None,
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
 ) -> dict[str, Any]: ...
 def adjust_batch_window(
     current_batch: Sequence[int],
@@ -2434,3 +2436,528 @@ def repack_contiguous_tiles(
     arr: Any,
     tile_shape: Sequence[int],
 ) -> list[tuple[list[int], list[int], bytes]]: ...
+
+class StreamingMemoryEstimate:
+    @property
+    def state_bytes(self) -> int: ...
+    @property
+    def per_level_input_bytes(self) -> int: ...
+    @property
+    def per_chunk_input_bytes(self) -> int: ...
+    @property
+    def tile_scratch_bytes(self) -> int: ...
+    @property
+    def peak_bytes(self) -> int: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def chunk_levels(self) -> int: ...
+    def as_tuple(self) -> tuple[int, int, int, int]: ...
+    def to_dict(self) -> dict[str, int]: ...
+
+class HydrostaticStreamState:
+    @staticmethod
+    def new_hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        phis: Any = None,
+        constants: Any = None,
+    ) -> HydrostaticStreamState: ...
+    @staticmethod
+    def new_pressure(
+        ncol: int,
+        nlev: int,
+        reversed: bool = False,
+        phis: Any = None,
+        constants: Any = None,
+    ) -> HydrostaticStreamState: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def cursor_k(self) -> int: ...
+    @property
+    def is_hybrid(self) -> bool: ...
+    @property
+    def is_reversed(self) -> bool: ...
+    @property
+    def n_pure_pressure(self) -> int: ...
+    def memory_bytes(self) -> int: ...
+    def reset(self) -> None: ...
+    def validate_chunk_range(self, k_start: int, k_stop: int) -> None: ...
+
+class ChunkSeamState:
+    def __init__(
+        self,
+        ncol: int,
+        nlev: int,
+        overlap_levels: int = 1,
+        n_fields: int = 1,
+        direction: str = "bottom_up",
+        track_done: bool = False,
+        half_seam: bool = False,
+    ) -> None: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def overlap_levels(self) -> int: ...
+    @property
+    def n_fields(self) -> int: ...
+    @property
+    def populated_levels(self) -> int: ...
+    @property
+    def cursor_k(self) -> int: ...
+    def is_all_done(self) -> bool: ...
+    def memory_bytes(self) -> int: ...
+    def reset(self) -> None: ...
+    def validate_chunk_range(self, k_start: int, k_stop: int) -> None: ...
+
+class StreamingColumnIntegralAccumulator:
+    @staticmethod
+    def hybrid(
+        mode: str,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: Any = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator: ...
+    @staticmethod
+    def half_pressure_1d(
+        mode: str,
+        ncol: int,
+        p_half_1d: Any,
+        ps: Any = None,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: Any = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator: ...
+    @staticmethod
+    def half_pressure_chunked(
+        mode: str,
+        ncol: int,
+        nlev: int,
+        reversed: bool = False,
+        ps: Any = None,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: Any = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator: ...
+    @staticmethod
+    def full_pressure_1d(
+        mode: str,
+        ncol: int,
+        p_full_1d: Any,
+        ps: Any = None,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: Any = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator: ...
+    @staticmethod
+    def full_pressure_chunked(
+        mode: str,
+        ncol: int,
+        nlev: int,
+        direction: str = "bottom_up",
+        ps: Any = None,
+        phis: Any = None,
+        p_top: Any = None,
+        p_bottom: Any = None,
+        constants: Any = None,
+        input_itemsize: int = 8,
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        has_q: bool = True,
+        has_ke: bool = False,
+    ) -> StreamingColumnIntegralAccumulator: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def levels_accumulated(self) -> int: ...
+    @property
+    def is_complete(self) -> bool: ...
+    def update_scalar(
+        self,
+        k_start: int,
+        k_stop: int,
+        values: Any,
+        p_chunk: Any = None,
+    ) -> None: ...
+    def update_ivt(
+        self,
+        k_start: int,
+        k_stop: int,
+        q: Any,
+        u: Any,
+        v: Any,
+        p_chunk: Any = None,
+    ) -> None: ...
+    def update_energy(
+        self,
+        k_start: int,
+        k_stop: int,
+        t: Any,
+        q: Any = None,
+        phi: Any = None,
+        u: Any = None,
+        v: Any = None,
+        p_chunk: Any = None,
+    ) -> None: ...
+    def finalize(self) -> Any: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+    def merge(self, other: StreamingColumnIntegralAccumulator) -> None: ...
+
+class StreamingBudgetAccumulator:
+    @staticmethod
+    def hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        phis: Any = None,
+        constants: Any = None,
+        skipna: bool = False,
+        enthalpy_reference_temp: float = 0.0,
+        divide_by_g: bool = True,
+        input_itemsize: int = 4,
+    ) -> StreamingBudgetAccumulator: ...
+    @staticmethod
+    def pressure(
+        ncol: int,
+        nlev: int,
+        reversed: bool = False,
+        phis: Any = None,
+        constants: Any = None,
+        skipna: bool = False,
+        enthalpy_reference_temp: float = 0.0,
+        divide_by_g: bool = True,
+        input_itemsize: int = 4,
+    ) -> StreamingBudgetAccumulator: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def levels_accumulated(self) -> int: ...
+    @property
+    def is_complete(self) -> bool: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        u: Any,
+        v: Any,
+        q: Any,
+        t: Any,
+        phi: Any = None,
+        p_half: Any = None,
+    ) -> None: ...
+    def finalize(self) -> dict[str, npt.NDArray[np.float64]]: ...
+    def finalize_budget(self, du: Any, dv: Any) -> dict[str, npt.NDArray[np.float64]]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+    def merge(self, other: StreamingBudgetAccumulator) -> None: ...
+
+class StreamingConservativeRemapAccumulator:
+    @staticmethod
+    def hybrid_to_pressures(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        tgt_p_half: Any,
+        method: str = "ppm",
+        out_of_bounds: str = "nan",
+        positive_definite: bool = False,
+        input_itemsize: int = 8,
+    ) -> StreamingConservativeRemapAccumulator: ...
+    @staticmethod
+    def pressures(
+        ncol: int,
+        nlev: int,
+        tgt_p_half: Any,
+        src_p_half_1d: Any = None,
+        method: str = "ppm",
+        out_of_bounds: str = "nan",
+        positive_definite: bool = False,
+        input_itemsize: int = 8,
+    ) -> StreamingConservativeRemapAccumulator: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def nout(self) -> int: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        values: Any,
+        src_p_half: Any = None,
+    ) -> None: ...
+    def finalize(self) -> npt.NDArray[np.float64]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingVerticalInterpAccumulator:
+    @staticmethod
+    def hybrid(
+        mode: str,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        target_pressures: Any,
+        orog: Any = None,
+        extrapolate: bool = True,
+        constants: Any = None,
+        input_itemsize: int = 8,
+    ) -> StreamingVerticalInterpAccumulator: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def nout(self) -> int: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        f0: Any,
+        f1: Any = None,
+    ) -> None: ...
+    def finalize(self) -> Any: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingOceanVerticalAccumulator:
+    @staticmethod
+    def create(
+        mode: str,
+        ncol: int,
+        nlev: int,
+        dst_coords: Any,
+        bottom_depth: Any = None,
+        positive_down: bool = True,
+        method: str = "linear",
+        extrapolate: str = "nan",
+        eos: str = "teos10",
+        p_ref: float = 0.0,
+        inversion_mode: str = "monotone_envelope",
+        input_itemsize: int = 8,
+    ) -> StreamingOceanVerticalAccumulator: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def nout(self) -> int: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        values: Any,
+        coord: Any,
+        temp: Any = None,
+        sal: Any = None,
+    ) -> None: ...
+    def finalize(self) -> npt.NDArray[np.float64]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingFreezingLevelAccumulator:
+    @staticmethod
+    def hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        z_sfc: Any = None,
+        target_temp: float = 273.15,
+        crossing_mode: str = "highest",
+        subfreezing_mode: str = "surface",
+        constants: Any = None,
+        input_itemsize: int = 8,
+    ) -> StreamingFreezingLevelAccumulator: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        t: Any,
+        q: Any = None,
+    ) -> bool: ...
+    def finalize(self) -> dict[str, npt.NDArray[np.float64]]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingCloudBaseAccumulator:
+    @staticmethod
+    def hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        z_sfc: Any = None,
+        base_threshold: float = 0.01,
+        ceiling_threshold: float = 0.5,
+        constants: Any = None,
+        input_itemsize: int = 8,
+    ) -> StreamingCloudBaseAccumulator: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        cc: Any,
+        t: Any,
+        q: Any = None,
+    ) -> bool: ...
+    def finalize(self) -> dict[str, npt.NDArray[np.float64] | None]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingSrhAccumulator:
+    @staticmethod
+    def hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        storm_u: Any,
+        storm_v: Any,
+        orog: Any = None,
+        top_height_m: float = 3000.0,
+        constants: Any = None,
+        input_itemsize: int = 8,
+    ) -> StreamingSrhAccumulator: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        u: Any,
+        v: Any,
+        t: Any,
+        q: Any = None,
+    ) -> bool: ...
+    def finalize(self) -> dict[str, npt.NDArray[np.float64]]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingWindGustAccumulator:
+    @staticmethod
+    def hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        u10: Any,
+        v10: Any,
+        c_conv: float = 0.6,
+        input_itemsize: int = 8,
+    ) -> StreamingWindGustAccumulator: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        u: Any,
+        v: Any,
+    ) -> bool: ...
+    def finalize(self) -> npt.NDArray[np.float64]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingPrecipitationTypeAccumulator:
+    @staticmethod
+    def hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        top_pressure_pa: float = 30000.0,
+        constants: Any = None,
+        input_itemsize: int = 8,
+    ) -> StreamingPrecipitationTypeAccumulator: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        t: Any,
+        precip: Any = None,
+    ) -> bool: ...
+    def finalize(self) -> npt.NDArray[np.float64]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingCapeCinAccumulator:
+    @staticmethod
+    def hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        orog: Any = None,
+        top_pressure_pa: float = 10000.0,
+        constants: Any = None,
+        input_itemsize: int = 8,
+    ) -> StreamingCapeCinAccumulator: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        t: Any,
+        q: Any,
+    ) -> bool: ...
+    def finalize(self) -> dict[str, npt.NDArray[np.float64]]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+class StreamingTropopauseAccumulator:
+    @staticmethod
+    def hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        p_min_pa: float = 5000.0,
+        p_max_pa: float = 50000.0,
+        constants: Any = None,
+        input_itemsize: int = 8,
+    ) -> StreamingTropopauseAccumulator: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        t: Any,
+    ) -> bool: ...
+    def finalize(self) -> dict[str, Any]: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
+    def reset(self) -> None: ...
+
+def finalize_budget(
+    moments: dict[str, Any],
+    du: Any,
+    dv: Any,
+) -> dict[str, npt.NDArray[np.float64]]: ...
