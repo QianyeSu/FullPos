@@ -359,7 +359,11 @@ fn interpolate_freezing_bracket(
     (z_iso, z_iso - z_sfc, p_iso)
 }
 
-/// Diagnose OpenIFS `FPZ0` 0°C isotherm height (`m`) and pressure (`Pa`) on hybrid model levels.
+/// Diagnose OpenIFS `FPZ0` 0°C (or `target_temp`) isotherm height (`m`) and pressure (`Pa`) on hybrid model levels.
+///
+/// Reconstructs half/full pressures and bottom-up `GPGEO` geopotential per 256-column tile
+/// (sub-tiled to 64 columns for L2 residency) with zero 3D intermediate arrays, handling
+/// multi-inversion profiles via `crossing_mode` and sub-freezing columns via `subfreezing_mode`.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_freezing_level_hybrid<T: FullposFloat>(
     temperature: StridedLayout<'_, T>,

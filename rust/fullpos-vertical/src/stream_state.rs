@@ -223,6 +223,9 @@ pub struct HydrostaticStreamState {
 
 impl HydrostaticStreamState {
     /// Create a hybrid-coordinate [`HydrostaticStreamState`] initialized at the surface.
+    ///
+    /// Stores `phi_half` starting at `phis` (`0.0` if omitted) and precomputes the shared
+    /// pure-pressure top-level prefix (`bk[k] == bk[k + 1] == 0`) once for all columns.
     pub fn new_hybrid(
         ak: &[f64],
         bk: &[f64],
@@ -414,6 +417,8 @@ impl HydrostaticStreamState {
     }
 
     /// Create a pressure-coordinate [`HydrostaticStreamState`] initialized at the surface.
+    ///
+    /// Set `reversed = true` when incoming chunks are ordered bottom-to-top (`k = 0` at surface).
     pub fn new_pressure(
         ncol: usize,
         nlev: usize,

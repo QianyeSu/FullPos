@@ -84,6 +84,10 @@ pub enum ConservativeGrid {
 
 impl ConservativeGrid {
     /// Construct a `GaussianRings` grid with exact Gaussian-quadrature-weight cumulative `z` edges.
+    ///
+    /// Integrates normalized quadrature weights cumulatively in `z = sin(lat)` from
+    /// `±1` to `∓1` (clamping the final boundary at `±pi/2`), matching `SUGAW` cell
+    /// solid angles bit-for-bit rather than falling back to mid-latitude averages.
     pub fn from_gaussian_with_weights(
         lats_rad: Vec<f64>,
         nloen: Vec<usize>,
@@ -3733,6 +3737,11 @@ pub(crate) enum ConservativeKernel {
 }
 
 /// Reusable first-order area-weighted conservative regridding plan (ECMWF `MIR` `gridbox` / `HEALPixMethod`).
+///
+/// Selects the lowest-memory exact engine for each `(src, tgt)` pair: `SeparableRings`
+/// for ring-to-ring (`F`/`O`/`N`/`LL`), `HealpixQuadtree` for power-of-2 HEALPix, or
+/// `SparseCsr` with analytical Górski / Sutherland–Hodgman overlaps and Sinkhorn–Knopp
+/// marginal balancing on global grids.
 #[derive(Debug, Clone)]
 pub struct ConservativePlan {
     /// Number of source grid cells.
@@ -3743,7 +3752,7 @@ pub struct ConservativePlan {
 }
 
 impl ConservativePlan {
-    /// Build a [`ConservativePlan`] between any pair of [`ConservativeGrid`]s.
+    /// Build a [`ConservativePlan`] between any pair of [`ConservativeGrid`]s; see [`ConservativePlanCache`] for cached reuse.
     pub fn build(src: &ConservativeGrid, tgt: &ConservativeGrid) -> Result<Self> {
         let n_src = src.npoints();
         let n_tgt = tgt.npoints();

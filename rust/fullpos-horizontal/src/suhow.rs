@@ -875,6 +875,14 @@ pub fn suhow1_raw(
 }
 
 /// Low-level verbatim port of OpenIFS `SUHOW2` (`suhow2.F90`), including multi-linear (`LDML`) weights.
+///
+/// For `kbinl == 4` computes bilinear weights; for `kbinl == 12` computes cubic
+/// Lagrange weights on the central two rows (1-based Fortran `PWXX` slots `1..=4`
+/// and `7..=10`, i.e., 0-based `0..4` and `6..10`) paired with linear zonal weights
+/// on the outer two rows (1-based `5..=6` and `11..=12`, i.e., 0-based `4..6` and
+/// `10..12`) across non-uniform Gaussian latitude spacings. When `ldml == true`,
+/// blends `PWXX` with coarse multi-linear weights `PWXY` scaled by target/source
+/// mesh ratio (`pcr`, `prgmsd`, `pgmsf`).
 #[allow(clippy::too_many_arguments)]
 pub fn suhow2_raw(
     source_grid: &SourceRowGrid,
@@ -1048,6 +1056,10 @@ pub fn suhow1(
 }
 
 /// Compute OpenIFS `SUHOW1` + `SUHOW2` stencil addresses and weights for any [`SourceRowGrid`].
+///
+/// Builds `PolarExtendedRows` so 4-row stencils near the poles mirror across `±pi/2`
+/// cleanly, and delegates per-target 4-point (`Bilinear`) or 12-point (`Quadratic12`)
+/// weight evaluation in parallel via Rayon when `n_targets >= PAR_WORK_THRESHOLD`.
 pub fn suhow1_for_grid(
     source_grid: &SourceRowGrid,
     source_lats: &[f64],
@@ -1142,6 +1154,10 @@ pub fn suhow1_for_grid(
 
 /// Compute mask-adjusted interpolation weights from [`Suhow1Weights`] and a source validity mask
 /// (`source_mask[idx] > 0.0` indicates a valid source point).
+///
+/// Renormalizes remaining unmasked stencil weights to sum to `1.0`; when all
+/// stencil weights are masked (or sum near zero), zeroes the row so downstream
+/// kernels emit `PUNDEF` / `NaN`.
 pub fn suhow2(base: &Suhow1Weights, source_mask: &[f64]) -> Result<Suhow2Weights> {
     let n_targets = base.n_targets;
     let kbinl = base.kbinl;
@@ -1289,6 +1305,11 @@ pub fn suhox1(
 }
 
 /// Compute OpenIFS `SUHOX1` halo stencil addresses for any [`SourceRowGrid`].
+///
+/// Clamps polar halo latitude rows to `1..=nlat` (matching `SLEXTPOL` boundary
+/// extension) rather than reading out-of-bounds `ZLSDEPI` indices, and stores both
+/// row-major (`ks0`, for `FPAVG`) and concentric clockwise spiral (`near_order`, for
+/// `FPNEAR`) source indices.
 pub fn suhox1_for_grid(
     source_grid: &SourceRowGrid,
     source_lats: &[f64],
@@ -1460,6 +1481,9 @@ pub fn suhowlsm_bilinear_weights(
 
 /// Build the 16 validity-pattern weight sets for OpenIFS `FPINT4X` (`PWXX(4, 16)`)
 /// indexed by `pattern = i1 + 2*i2 + 4*i3 + 8*i4` (`0..16`).
+///
+/// Slot `0` (all four corners invalid) stays zeroed; slots `1..16` store
+/// renormalized bilinear weights for that 4-bit corner validity mask.
 #[inline]
 pub fn suhowlsm_bilinear_16_patterns(pdlat: f64, pdlo1: f64, pdlo2: f64) -> [[f64; 4]; 16] {
     let mut table = [[0.0_f64; 4]; 16];

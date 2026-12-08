@@ -1,4 +1,11 @@
-"""Reusable ``Regridder`` across all supported grids, CSR weight persistence, and Dask."""
+"""Reusable ``Regridder`` across all supported grids, CSR/stencil ``.fpw`` persistence, and Dask.
+
+Coordinates spectral Gaussian transforms, OpenIFS ``SUHOW``/``SUHOX`` horizontal
+stencils, MIR 1st/2nd-order conservative & ``FCT``/``CAAS`` remapping, unstructured
+(``knn``, ``voronoi``, ``fe``, ``restructure``) interpolation, 3D Cartesian vector
+regridding, sparse CSR weight export/import (``.fpw``, ESMF, SCRIP), and lazy
+``dask.array.map_blocks`` execution.
+"""
 
 from __future__ import annotations
 
@@ -162,7 +169,15 @@ class Regridder:
         missing_value=None,
         **method_kwargs,
     ) -> None:
-        """Create a regridder for a fixed source and target grid."""
+        """Create a regridder for a fixed source and target grid pair.
+
+        ``method="linear"`` selects exact spherical-harmonic spectral regridding when
+        both grids are :class:`GaussianGrid` (accepting only ``missing_policy="error"``
+        or ``"ignore"`` with no ``nonlinear`` policy), and otherwise routes to bilinear
+        horizontal interpolation. ``"quadratic12_monotonic"`` (or ``monotonic=True``)
+        enables local 4-point min/max clamping; ``method="conservative", order=2``
+        promotes to 2nd-order piecewise-linear conservative remapping.
+        """
         self.source_grid = _ensure_grid(source_grid)
         self.target_grid = _ensure_grid(target_grid)
         self.ntrunc = ntrunc
@@ -260,7 +275,11 @@ class Regridder:
         missing_value=None,
         **method_kwargs,
     ) -> Regridder:
-        """Build a regridder by inferring the source grid from a DataArray."""
+        """Build a :class:`Regridder` by inferring ``source_grid`` from a ``DataArray``.
+
+        Delegates grid inference and classic reduced ``N*`` ``GRIB_pl`` recovery to
+        :func:`resolve_source_grid` and :func:`resolve_target_grid`.
+        """
         return cls(
             resolve_source_grid(obj, source_grid),
             resolve_target_grid(obj, target_grid),
@@ -290,7 +309,7 @@ class Regridder:
         missing_value=None,
         **method_kwargs,
     ) -> Regridder:
-        """Build a regridder by inferring the source grid from a Dataset."""
+        """Build a :class:`Regridder` by inferring ``source_grid`` from a ``Dataset``'s first variable; see :meth:`from_dataarray`."""
         return cls(
             resolve_source_grid(obj, source_grid),
             resolve_target_grid(obj, target_grid),
@@ -315,7 +334,13 @@ class Regridder:
         nonlinear: str | None = None,
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
     ) -> Regridder:
-        """Load a precomputed CSR ``Regridder`` from a ``.fpw`` weight file."""
+        """Load a precomputed CSR or 12-point monotonic stencil :class:`Regridder` from ``.fpw``.
+
+        By default opens ``path`` via zero-copy read-only ``mmap`` and verifies SHA-256
+        header, metadata, geometry, and payload checksums. Pickled ``mmap``-backed
+        instances serialize only ``_fpw_path`` and re-open with ``verify_checksum=False``
+        in workers.
+        """
         loaded = read_fpw(path, mmap_mode=mmap, verify_checksum=verify_checksum)
         obj = cls.__new__(cls)
         obj.source_grid = loaded.source_grid
@@ -362,7 +387,7 @@ class Regridder:
         chunk_size: int | None = DEFAULT_CHUNK_SIZE,
         method: str | None = None,
     ) -> Regridder:
-        """Load a precomputed CSR ``Regridder`` from an ESMF (or SCRIP/CDO) NetCDF file or Dataset."""
+        """Load a precomputed CSR :class:`Regridder` from an ESMF (or SCRIP/CDO) NetCDF file or Dataset, preserving auxiliary ``area_*``/``frac_*``/``mask_*`` metadata."""
         from .weights_io import load_esmf_weights
 
         return load_esmf_weights(
@@ -387,7 +412,7 @@ class Regridder:
         chunk_size: int | None = DEFAULT_CHUNK_SIZE,
         method: str | None = None,
     ) -> Regridder:
-        """Load a precomputed CSR ``Regridder`` from a SCRIP/CDO (or ESMF) NetCDF file or Dataset."""
+        """Load a precomputed CSR :class:`Regridder` from a SCRIP/CDO (or ESMF) NetCDF file or Dataset, preserving auxiliary ``area_*``/``frac_*``/``mask_*`` metadata."""
         from .weights_io import load_scrip_weights
 
         return load_scrip_weights(
@@ -401,7 +426,7 @@ class Regridder:
         )
 
     def close(self) -> None:
-        """Close any open ``mmap`` handle backing this regridder."""
+        """Release any open ``mmap`` handle and clear cached vector/rotation geometry buffers."""
         self._vec_coord_cache = None
         rot_cache = getattr(self, "_vec_rot_cache", None)
         if rot_cache is not None:
@@ -573,7 +598,13 @@ class Regridder:
         )
 
     def save_weights(self, path: str | os.PathLike[str]) -> Path:
-        """Persist this regridder's CSR or fixed-stencil weights to a 64-byte-aligned ``.fpw`` file."""
+        """Persist this regridder's CSR or 12-point stencil weights to a 64-byte-aligned ``.fpw`` file.
+
+        Linear methods write static CSR buffers (``FPW_FLAG_CSR``). For
+        ``method="quadratic12"`` with ``shape_preserving=True`` on unmasked regular/Gaussian
+        sources, writes a fixed 12-point ``SUHOW`` stencil (``FPW_FLAG_STENCIL_QUAD12_MONOTONIC``)
+        so reloaded ``mmap`` regridders still perform data-dependent monotonic clamping.
+        """
         from .. import __version__
         from ._weights import FPW_FLAG_CSR, FPW_FLAG_STENCIL_QUAD12_MONOTONIC
 
@@ -795,7 +826,12 @@ class Regridder:
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ):
-        """Regrid NumPy or lazy Dask array values using this object's configured grid pair."""
+        """Regrid NumPy or lazy Dask array values along ``axis`` using the configured plan.
+
+        Preserves native ``float32``/``float64`` dtype, dispatches preloaded ``.fpw``
+        weights directly to Rust CSR/stencil kernels, and executes Dask arrays lazily
+        via ``dask.array.map_blocks`` without forcing computation.
+        """
         with scoped_threads(num_threads):
             resolved_chunk_size = self._resolve_chunk_size(chunk_size)
             if _is_dask_array(values):
@@ -894,7 +930,12 @@ class Regridder:
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> xr.DataArray:
-        """Regrid an ``xarray.DataArray`` (eager or Dask-backed) lazily if Dask-backed."""
+        """Regrid an ``xarray.DataArray`` while preserving Dask laziness, non-horizontal coords, and GRIB/CF attrs.
+
+        Stashes classic reduced ``N*`` source ``pl`` context via
+        :func:`preserve_source_grid_attrs`, strips stale Section 3 / CF-1.8 CRS attrs,
+        and prepends a CDO-style ``history`` provenance line when ``keep_attrs=True``.
+        """
         with scoped_threads(num_threads):
             resolved_chunk_size = self._resolve_chunk_size(chunk_size)
             is_dask = _is_dask_xarray(obj)
@@ -1030,7 +1071,12 @@ class Regridder:
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> xr.Dataset:
-        """Regrid an ``xarray.Dataset`` (eager or Dask-backed) using this regridder."""
+        """Regrid an ``xarray.Dataset`` across gridded variables, preserving non-horizontal coords and attrs.
+
+        Variables lacking source horizontal dimensions are skipped and copied untouched
+        when ``variables is None and skip_non_horizontal=True``; CF-1.8 ``grid_mapping``
+        coordinate variables referencing the old grid are stripped cleanly.
+        """
         with scoped_threads(num_threads):
             xr = import_xarray()
             selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
@@ -1130,7 +1176,7 @@ class Regridder:
         chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> Any:
-        """Apply this regridder to an ``xarray.DataArray``, ``xarray.Dataset``, NumPy array, or Dask array."""
+        """Regrid an ``xarray.DataArray``, ``xarray.Dataset``, NumPy array, or Dask array (alias target for :meth:`__call__`)."""
         with scoped_threads(num_threads):
             if is_xarray(obj):
                 if is_dataset(obj):
@@ -2249,7 +2295,7 @@ class Regridder:
 
 
 def save_weights(regridder: Regridder, path: str | os.PathLike[str]) -> Path:
-    """Save a :class:`Regridder`'s sparse CSR weight matrix to a binary ``.fpw`` file."""
+    """Save a :class:`Regridder`'s CSR or 12-point monotonic stencil weights to ``.fpw``; see :meth:`Regridder.save_weights`."""
     if not isinstance(regridder, Regridder):
         raise TypeError(f"save_weights expects a Regridder instance, got {type(regridder).__name__}")
     return regridder.save_weights(path)
@@ -2264,7 +2310,7 @@ def load_weights(
     nonlinear: str | None = None,
     chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
 ) -> Regridder:
-    """Load a :class:`Regridder` from a binary ``.fpw`` weight file (read-only ``mmap`` by default)."""
+    """Load a :class:`Regridder` from a binary ``.fpw`` file (read-only ``mmap`` by default); see :meth:`Regridder.from_weights`."""
     return Regridder.from_weights(
         path,
         mmap=mmap,

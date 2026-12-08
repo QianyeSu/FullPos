@@ -92,6 +92,10 @@ fn max_n_for_m(m: usize, nmsmax: usize, nsmax: usize) -> usize {
 /// Precomputed geometry, angular wavenumbers, elliptic truncation mask, and indexing tables
 /// for a biperiodic 2D LAM domain `(ny, nx)` with grid spacing `(dx, dy)` and elliptic
 /// truncation `(nmsmax, nsmax)`.
+///
+/// Stores only the non-redundant half-plane modes inside `(m / nmsmax)^2 + (n / nsmax)^2 <= 1`
+/// (`nspec2 = 2 * n_modes` real `(re, im)` entries), ensuring real-valued synthesis and
+/// exact Parseval energy conservation.
 #[derive(Debug, Clone)]
 pub struct LamSpectralGeometry {
     /// Number of zonal (`x`) grid points (`>= 1`).
@@ -137,7 +141,9 @@ pub struct LamSpectralGeometry {
 }
 
 impl LamSpectralGeometry {
-    /// Validate domain dimensions, grid spacings, and elliptic truncations, and build the geometry.
+    /// Validate domain dimensions (`nx, ny >= 1`), positive finite grid spacings `(dx, dy)`,
+    /// and Nyquist-bounded elliptic truncations (`nmsmax <= nx / 2`, `nsmax <= ny / 2`),
+    /// then build all mode lookup and Parseval weight tables.
     pub fn new(
         nx: usize,
         ny: usize,
@@ -541,7 +547,8 @@ impl LamFieldScratch {
     }
 }
 
-/// Cache key identifying a [`LamSpectralPlan`].
+/// Cache key identifying a [`LamSpectralPlan`] by `(nx, ny, dx, dy, nmsmax, nsmax)`
+/// with IEEE-754 canonicalized `-0.0 -> +0.0` grid spacings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LamSpectralPlanKey {
     pub nx: usize,
@@ -553,6 +560,7 @@ pub struct LamSpectralPlanKey {
 }
 
 impl LamSpectralPlanKey {
+    /// Build a hashable cache key from LAM domain parameters, canonicalizing `-0.0` grid spacings to `+0.0`.
     #[inline]
     pub fn from_params(
         nx: usize,
@@ -583,6 +591,9 @@ impl LamSpectralPlanKey {
 
 /// Precomputed 2D biperiodic LAM spectral plan holding [`LamSpectralGeometry`] and cached
 /// 1D `realfft` (X) + `rustfft` (Y) plans.
+///
+/// Reuses per-worker compact `(nmsmax + 1, ny)` column-major scratch across multi-field
+/// batches to eliminate per-level heap allocations.
 pub struct LamSpectralPlan {
     /// Elliptic geometry and mode tables.
     pub geometry: LamSpectralGeometry,
@@ -606,7 +617,8 @@ impl fmt::Debug for LamSpectralPlan {
 }
 
 impl LamSpectralPlan {
-    /// Build a [`LamSpectralPlan`] from validated domain parameters.
+    /// Build a [`LamSpectralPlan`] from validated domain parameters, pre-planning 1D `realfft`
+    /// along `X` and complex `rustfft` along `Y` and sizing shared FFT scratch.
     pub fn build(
         nx: usize,
         ny: usize,
@@ -1199,7 +1211,13 @@ impl LamSpectralPlan {
         self.inverse_cols_single_parallel(&mut col_buf, out_grid)
     }
 
-    /// Direct 2D LAM spectral transform (`EDIR_TRANS`: `(nfields, ny, nx) -> (nfields, nspec2)`).
+    /// Direct 2D LAM spectral transform (`EDIR_TRANS`: `(nfields, ny, nx) -> (nfields, nspec2)`),
+    /// writing compact half-plane elliptic spectra into `out_spec`.
+    ///
+    /// Expects C-contiguous row-major grid inputs (`nx` fastest) of length
+    /// `nfields * nx * ny` and `out_spec` of length `nfields * nspec2`. Computes
+    /// FFTs in `f64` and converts output to `T`, parallelizing either across fields
+    /// (`nfields > 1`) or across rows/columns (`nfields == 1`).
     pub fn fit_into<T: FullposFloat>(
         &self,
         values: &[T],
@@ -1252,14 +1270,19 @@ impl LamSpectralPlan {
         }
     }
 
-    /// Direct 2D LAM spectral transform returning a newly allocated spectral buffer `(nfields, nspec2)`.
+    /// Allocating wrapper around [`Self::fit_into`] returning `(nfields, nspec2)` spectra.
     pub fn fit<T: FullposFloat>(&self, values: &[T], nfields: usize) -> Result<Vec<T>> {
         let mut out = vec![T::ZERO; nfields * self.geometry.nspec2];
         self.fit_into(values, nfields, &mut out)?;
         Ok(out)
     }
 
-    /// Inverse 2D LAM spectral transform (`EINV_TRANS`: `(nfields, nspec2) -> (nfields, ny, nx)`).
+    /// Inverse 2D LAM spectral transform (`EINV_TRANS`: `(nfields, nspec2) -> (nfields, ny, nx)`),
+    /// reconstructing real grid fields into `out_grid`.
+    ///
+    /// Expects `coeffs` of length `nfields * nspec2` produced by [`Self::fit_into`] and
+    /// `out_grid` of length `nfields * nx * ny`, preserving exact Parseval L2 energy on
+    /// elliptic-band-limited fields.
     pub fn synthesis_into<T: FullposFloat>(
         &self,
         coeffs: &[T],
@@ -1309,14 +1332,18 @@ impl LamSpectralPlan {
         }
     }
 
-    /// Inverse 2D LAM spectral transform returning a newly allocated grid buffer `(nfields, ny * nx)`.
+    /// Allocating wrapper around [`Self::synthesis_into`] returning `(nfields, ny * nx)`.
     pub fn synthesis<T: FullposFloat>(&self, coeffs: &[T], nfields: usize) -> Result<Vec<T>> {
         let mut out = vec![T::ZERO; nfields * self.geometry.npoints()];
         self.synthesis_into(coeffs, nfields, &mut out)?;
         Ok(out)
     }
 
-    /// Compute spectral horizontal derivatives `(d/dx, d/dy)` via `i k_x` and `i k_y` (`ESPNSDE` + E-W).
+    /// Compute spectral horizontal derivatives `(d/dx, d/dy)` via `i * k_x` and `i * k_y`
+    /// (`ESPNSDE` + E-W) on `(nfields, nspec2)` spectra, writing into `out_dx` and `out_dy`.
+    ///
+    /// Even-dimension Nyquist modes carry `k_x = 0` or `k_y = 0` so differentiated fields
+    /// remain real-valued and self-adjoint.
     pub fn derivatives_spectral_into<T: FullposFloat>(
         &self,
         coeffs: &[T],
@@ -1386,8 +1413,8 @@ impl LamSpectralPlan {
         Ok(())
     }
 
-    /// Fused grid-space derivative synthesis: `grid -> (df/dx, df/dy)` in one per-worker pass
-    /// with zero full-3D intermediate spectral array allocation.
+    /// Fused grid-space derivative synthesis `(nfields, ny, nx) -> (df/dx, df/dy)` in one
+    /// per-worker pass without allocating full-3D intermediate spectral arrays.
     pub fn derivatives_grid_into<T: FullposFloat>(
         &self,
         values: &[T],
@@ -1550,9 +1577,13 @@ impl LamSpectralPlan {
         }
     }
 
-    /// Convert spectral winds `(u_spec, v_spec)` to spectral `(vorticity, divergence)` plus
-    /// preserved domain-mean winds `(mean_u, mean_v)` (`EUVTVD`):
-    /// `\hat{\zeta} = i k_x \hat{v} - i k_y \hat{u}`, `\hat{D} = i k_x \hat{u} + i k_y \hat{v}`.
+    /// Convert spectral winds `(u_spec, v_spec)` `(nfields, nspec2)` to spectral
+    /// `(vorticity, divergence)` plus preserved domain-mean winds `(mean_u, mean_v)` (`EUVTVD`).
+    ///
+    /// Uses positive-cyclonic Cartesian vorticity
+    /// `\hat{\zeta} = i k_x \hat{v} - i k_y \hat{u}` and divergence
+    /// `\hat{D} = i k_x \hat{u} + i k_y \hat{v}`, extracting mode `(0, 0)` into
+    /// `out_mean_u` and `out_mean_v` (length `nfields`).
     #[allow(clippy::too_many_arguments)]
     pub fn uv_to_vordiv_spectral_into<T: FullposFloat>(
         &self,
@@ -1660,11 +1691,12 @@ impl LamSpectralPlan {
         Ok(())
     }
 
-    /// Convert spectral `(vorticity, divergence)` plus optional domain-mean wind `(mean_u, mean_v)`
-    /// to spectral winds `(u_spec, v_spec)` (`EVDTUV`):
-    /// `\hat{u} = (-i k_x \hat{D} + i k_y \hat{\zeta}) / (k_x^2 + k_y^2)`,
-    /// `\hat{v} = (-i k_y \hat{D} - i k_x \hat{\zeta}) / (k_x^2 + k_y^2)`,
-    /// with mode `(0, 0) = (mean_u, mean_v)`.
+    /// Invert spectral `(vor_spec, div_spec)` `(nfields, nspec2)` plus optional domain-mean
+    /// winds `(mean_u, mean_v)` (defaulting to `0.0`) to spectral `(u_spec, v_spec)` (`EVDTUV`).
+    ///
+    /// Evaluates `\hat{u} = (-i k_x \hat{D} + i k_y \hat{\zeta}) / (k_x^2 + k_y^2)` and
+    /// `\hat{v} = (-i k_y \hat{D} - i k_x \hat{\zeta}) / (k_x^2 + k_y^2)` for nonzero modes
+    /// and sets mode `(0, 0)` from `mean_u`/`mean_v`.
     #[allow(clippy::too_many_arguments)]
     pub fn vordiv_to_uv_spectral_into<T: FullposFloat>(
         &self,
@@ -1798,7 +1830,8 @@ impl LamSpectralPlan {
         Ok(())
     }
 
-    /// Apply a LAM spectral filter directly to spectral coefficients `(nfields, nspec2)`.
+    /// Apply [`LamFilterKind`] weights directly to `(nfields, nspec2)` spectral coefficients,
+    /// forcing imaginary parts of self-conjugate real modes to zero.
     pub fn filter_spectral_into<T: FullposFloat>(
         &self,
         coeffs: &[T],
@@ -1844,8 +1877,9 @@ impl LamSpectralPlan {
         Ok(())
     }
 
-    /// Fused grid-space LAM spectral filter (`grid -> FFT -> elliptic filter -> IFFT -> grid`)
-    /// with zero full-3D intermediate spectral allocation.
+    /// Fused grid-space LAM spectral filter (`grid -> FFT -> filter -> IFFT -> grid`)
+    /// applying [`LamFilterKind`] directly in-place on `col_buf` per column without
+    /// allocating full-3D intermediate spectral buffers.
     pub fn filter_grid_into<T: FullposFloat>(
         &self,
         values: &[T],
@@ -1960,7 +1994,8 @@ impl LamSpectralPlanCache {
         self.len() == 0
     }
 
-    /// Retrieve a cached [`LamSpectralPlan`] or build and insert a new one.
+    /// Retrieve a cached [`LamSpectralPlan`] (promoting it to MRU) or build it outside the
+    /// cache lock on miss, evicting the least-recently-used entry at `max_entries`.
     pub fn get_or_build(
         &self,
         nx: usize,
@@ -2010,7 +2045,7 @@ pub fn global_lam_spectral_cache() -> &'static LamSpectralPlanCache {
     GLOBAL_LAM_CACHE.get_or_init(LamSpectralPlanCache::new)
 }
 
-/// Direct 2D LAM transform (`EDIR_TRANS`): `(nfields, ny, nx) -> (nfields, nspec2)`.
+/// Direct 2D LAM transform (`EDIR_TRANS`) via [`global_lam_spectral_cache`] and [`LamSpectralPlan::fit`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_fit<T: FullposFloat>(
     values: &[T],
@@ -2026,7 +2061,7 @@ pub fn lam_fit<T: FullposFloat>(
     plan.fit(values, nfields)
 }
 
-/// Inverse 2D LAM transform (`EINV_TRANS`): `(nfields, nspec2) -> (nfields, ny, nx)`.
+/// Inverse 2D LAM transform (`EINV_TRANS`) via [`global_lam_spectral_cache`] and [`LamSpectralPlan::synthesis`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_synthesis<T: FullposFloat>(
     coeffs: &[T],
@@ -2042,7 +2077,7 @@ pub fn lam_synthesis<T: FullposFloat>(
     plan.synthesis(coeffs, nfields)
 }
 
-/// Spectral 2D LAM derivatives `(d/dx, d/dy)` via `i k_x`, `i k_y` (`ESPNSDE` + E-W).
+/// Spectral 2D LAM derivatives `(d/dx, d/dy)` via [`global_lam_spectral_cache`] and [`LamSpectralPlan::derivatives_spectral_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_derivatives_spectral<T: FullposFloat>(
     coeffs: &[T],
@@ -2062,7 +2097,7 @@ pub fn lam_derivatives_spectral<T: FullposFloat>(
     Ok((out_dx, out_dy))
 }
 
-/// Fused grid-space 2D LAM derivatives `(df/dx, df/dy)` from grid `(nfields, ny, nx)`.
+/// Fused grid-space 2D LAM derivatives `(df/dx, df/dy)` via [`global_lam_spectral_cache`] and [`LamSpectralPlan::derivatives_grid_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_derivatives<T: FullposFloat>(
     values: &[T],
@@ -2082,7 +2117,7 @@ pub fn lam_derivatives<T: FullposFloat>(
     Ok((out_dx, out_dy))
 }
 
-/// Convert spectral `(u, v)` to spectral `(vorticity, divergence)` + `(mean_u, mean_v)` (`EUVTVD`).
+/// Convert spectral `(u, v)` to [`LamVorDivSpectral`] via [`global_lam_spectral_cache`] and [`LamSpectralPlan::uv_to_vordiv_spectral_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_uv_to_vordiv<T: FullposFloat>(
     u_spec: &[T],
@@ -2118,7 +2153,7 @@ pub fn lam_uv_to_vordiv<T: FullposFloat>(
     })
 }
 
-/// Convert spectral `(vorticity, divergence)` + optional `(mean_u, mean_v)` to spectral `(u, v)` (`EVDTUV`).
+/// Convert spectral `(vor_spec, div_spec)` to `(u_spec, v_spec)` via [`global_lam_spectral_cache`] and [`LamSpectralPlan::vordiv_to_uv_spectral_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_vordiv_to_uv<T: FullposFloat>(
     vor_spec: &[T],
@@ -2143,7 +2178,7 @@ pub fn lam_vordiv_to_uv<T: FullposFloat>(
     Ok((out_u, out_v))
 }
 
-/// Apply a LAM spectral filter directly on grid fields `(nfields, ny, nx)` in a fused pass.
+/// Apply a fused grid-space LAM spectral filter via [`global_lam_spectral_cache`] and [`LamSpectralPlan::filter_grid_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_spectral_filter<T: FullposFloat>(
     values: &[T],
@@ -2162,7 +2197,7 @@ pub fn lam_spectral_filter<T: FullposFloat>(
     Ok(out)
 }
 
-/// Apply a LAM spectral filter directly to spectral coefficients `(nfields, nspec2)`.
+/// Apply a spectral-space LAM filter via [`global_lam_spectral_cache`] and [`LamSpectralPlan::filter_spectral_into`].
 #[allow(clippy::too_many_arguments)]
 pub fn lam_spectral_filter_coeffs<T: FullposFloat>(
     coeffs: &[T],

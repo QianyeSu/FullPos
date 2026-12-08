@@ -214,8 +214,7 @@ pub fn apply_cesaro_spectral_into<T: FullposFloat>(
     Ok(())
 }
 
-/// Apply ECMWF MIR `CesaroSummationFilter` (`filter.sh-cesaro-summation-filter`) directly to
-/// spectral coefficients `(nfld, nspec2)`, returning a newly allocated vector without pre-zero-fill.
+/// Allocating wrapper around [`apply_cesaro_spectral_into`] avoiding pre-zero-fill.
 pub fn apply_cesaro_spectral<T: FullposFloat>(
     coeffs: &[T],
     nfld: usize,
@@ -388,9 +387,7 @@ pub fn apply_bandpass_spectral_into<T: FullposFloat>(
     Ok(())
 }
 
-/// Apply ECMWF MIR `Bandpass` (`filter.sh-bandpass`, `src/mir/action/filter/Bandpass.cc`)
-/// directly to spectral coefficients `(nfld, nspec2)`, returning a newly allocated vector
-/// without single-threaded pre-zero-fill.
+/// Allocating wrapper around [`apply_bandpass_spectral_into`] avoiding pre-zero-fill.
 pub fn apply_bandpass_spectral<T: FullposFloat>(
     coeffs: &[T],
     nfld: usize,
@@ -481,6 +478,9 @@ pub fn apply_bandpass_spectral<T: FullposFloat>(
 }
 
 /// Build a 1D diagonal filter profile of length `max_trunc + 1` from [`FilterKind`].
+///
+/// Used directly on unstretched spheres (`RSTRET = 1.0`) and as the homogeneous-sphere
+/// target profile `0..=icmax` inside [`StretchedFilterMatrix::build`].
 pub fn build_filter_profile(max_trunc: usize, kind: &FilterKind) -> Result<Vec<f64>> {
     match kind {
         FilterKind::Truncation { cutoff } => truncation_filter_profile(max_trunc, *cutoff),
@@ -650,6 +650,7 @@ pub struct StretchedFilterKey {
 }
 
 impl StretchedFilterKey {
+    /// Construct a hashable cache key using canonicalized IEEE-754 bit representations for `rstret` and `profile` (normalizing `-0.0` to `+0.0`).
     pub fn new(nsmax: usize, icmax: usize, rstret: f64, profile: &[f64]) -> Self {
         Self {
             nsmax,
@@ -1185,8 +1186,7 @@ impl StretchedFilterMatrix {
         Ok(())
     }
 
-    /// Apply this stretched filter matrix to spectral coefficients `(nfld, nspec2)`, returning a
-    /// newly allocated output vector.
+    /// Allocating wrapper around [`Self::apply_spectral_into`].
     pub fn apply_spectral<T: FullposFloat>(&self, coeffs: &[T], nfld: usize) -> Result<Vec<T>> {
         let nspec2 = nspec2_for_truncation(self.nsmax)?;
         let mut out = vec![T::ZERO; nfld * nspec2];
@@ -1211,7 +1211,11 @@ impl StretchedFilterCache {
         }
     }
 
-    /// Fetch a cached [`StretchedFilterMatrix`] or build and insert it on cache miss.
+    /// Fetch a cached [`StretchedFilterMatrix`] (promoting it to MRU) or build it outside
+    /// the mutex on cache miss so parallel callers never serialize on Legendre/DGEMM setup.
+    ///
+    /// Evicts the least-recently-used entry once `max_entries` is reached and checks
+    /// `max_deviation_limit` on both cache hits and fresh builds.
     pub fn get_or_build(
         &self,
         nsmax: usize,

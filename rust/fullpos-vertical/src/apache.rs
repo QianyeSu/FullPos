@@ -1851,7 +1851,10 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
     })
 }
 
-/// Convenience 2D `(ncol, nlev)` wrapper around [`apache_remap_927_strided`].
+/// Convenience 2D `(ncol, nlev)` wrapper around [`apache_remap_927_strided`] (`n_outer = 1`, `n_inner = ncol`).
+///
+/// Preserves top-down level order (`k = 0` TOA -> `nlev - 1` surface) and supports `Constant`,
+/// `PerColumn`, or zero-3D `Hybrid` target specifications without copying 3D arrays.
 #[allow(clippy::too_many_arguments, private_bounds)]
 pub fn apache_remap_927<T: ZeroAllocFloat>(
     ncol: usize,
@@ -1896,7 +1899,7 @@ pub fn apache_remap_927<T: ZeroAllocFloat>(
     )
 }
 
-/// 2D convenience wrapper for [`apache_remap_927_strided_with_constants`].
+/// Custom-constants variant of [`apache_remap_927`] using caller-supplied [`ThermodynamicConstants`].
 #[allow(clippy::too_many_arguments, private_bounds)]
 pub fn apache_remap_927_with_constants<T: ZeroAllocFloat>(
     ncol: usize,
@@ -1984,7 +1987,9 @@ pub fn apache<T: ZeroAllocFloat>(
     )
 }
 
-/// Coupled OpenIFS CY49R1 `APACHE` vertical interpolation with custom [`ThermodynamicConstants`].
+/// Coupled OpenIFS CY49R1 `APACHE` vertical interpolation (`(T, U, V, Q)`) with [`ThermodynamicConstants`].
+///
+/// Delegates to [`apache_remap_927_with_constants`] (`pdpblc = 0.0`, `use_ctstar = false`).
 #[allow(clippy::too_many_arguments, private_bounds)]
 pub fn apache_with_constants<T: ZeroAllocFloat>(
     ncol: usize,

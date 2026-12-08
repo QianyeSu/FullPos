@@ -1,3 +1,25 @@
+"""Global Gaussian, biperiodic LAM (``etrans``), and HEALPix spherical harmonic transforms.
+
+Implements Pure-Rust accelerated ECMWF ``ecTrans`` / OpenIFS CY49R1 spectral
+transforms, Helmholtz wind decomposition (``FPUV2KP``), spectral norms
+(``SPECNORM``), 2D kinetic energy spectra, biperiodic LAM transforms with E-zone
+extension, and HEALPix synthesis/fit.
+
+Conventions & contracts:
+- **Spectral layout**: ECTRANS triangular storage of length
+  ``nspec2 = (ntrunc + 1) * (ntrunc + 2)``, packed outer ``m = 0..ntrunc`` and
+  inner ``n = m..ntrunc`` with interleaved ``(re, im)`` pairs (``im == 0`` for
+  zonal wavenumber ``m = 0``), under IFS normalization
+  ``0.5 * integral_{-1}^{1} [P_n^m(mu)]^2 dmu = 1`` without Condon-Shortley phase.
+- **Truncation rules**: When ``ntrunc=None``, global Gaussian transforms default to
+  the linear grid truncation ``grid.n - 1`` (e.g., ``T479`` on ``F480``).
+  Explicit ``ntrunc`` may exceed ``grid.n - 1`` up to the Gaussian transform limit
+  ``min(nlat - 1, max_nlon // 2 - 1)`` (e.g., ``T639`` on ``F480``).
+- **Vorticity/divergence sign conventions**: Relative vorticity ``zeta`` is positive
+  cyclonic in the Northern Hemisphere (``zeta = k_hat . (nabla x u)``) and
+  horizontal divergence is ``D = nabla . u``.
+"""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -41,7 +63,35 @@ def spectral_regrid_batch(
     ntrunc: int | None = None,
     missing_policy: str = "error",
 ) -> np.ndarray:
-    """Regrid a ``(nfield, npoints)`` batch using the native ECTRANS backend."""
+    """Regrid a ``(nfield, npoints)`` batch via global spectral fit and synthesis.
+
+    Parameters
+    ----------
+    values:
+        C-contiguous or strided 2D batch of shape ``(nfield, source_grid.size)``.
+        ``float32`` inputs execute in native ``float32``; all other dtypes promote
+        to ``float64``. Note that the returned array is ``float32`` for this
+        legacy batch helper (use :func:`fullpos.spectral_regrid` for dtype
+        preservation and arbitrary leading dimensions).
+    source_grid, target_grid:
+        Source and target Gaussian grids (regular ``F*`` or reduced ``O*``/``N*``).
+    ntrunc:
+        Triangular spectral truncation. Defaults to ``min(source_grid.n - 1,
+        target_grid.n - 1)``; explicit values may range up to
+        ``min(max_gauss(source_grid), max_gauss(target_grid))`` where
+        ``max_gauss(g) = min(g.nlat - 1, max_nlon // 2 - 1)`` (e.g., ``T639`` on
+        ``F480``).
+    missing_policy:
+        ``"error"`` rejects NaN/Inf inputs (spectral transforms require global
+        finite fields); ``"ignore"`` bypasses the pre-check.
+
+    Returns
+    -------
+    numpy.ndarray
+        Regridded fields of shape ``(nfield, target_grid.size)`` for reduced
+        target grids or ``(nfield, target_grid.nlat, target_grid.work_nlon)`` for
+        regular Gaussian target grids.
+    """
     source_grid = _ensure_grid(source_grid)
     target_grid = _ensure_grid(target_grid)
     ntrunc = _default_ntrunc(source_grid, target_grid, ntrunc)
@@ -83,7 +133,12 @@ def spectral_regrid_chunks(
     chunk_size: int | None = 64,
     missing_policy: str = "error",
 ) -> np.ndarray:
-    """Chunk a flattened field batch and concatenate native spectral regridding results."""
+    """Chunk a ``(nfield, npoints)`` batch along axis 0 for bounded-memory spectral regridding.
+
+    Flattens each chunk of at most ``chunk_size`` fields through the same native
+    fit/synthesis path as :func:`spectral_regrid_batch`, always returning a 2D
+    ``float32`` array of shape ``(nfield, target_grid.size)``.
+    """
     arr = np.asarray(values)
     if arr.ndim != 2:
         raise ValueError("chunked values must have shape (nfield, npoints)")
@@ -161,9 +216,15 @@ def spectral_fit(
 ) -> np.ndarray:
     """Fit grid-point field(s) to native ECTRANS spectral coefficients.
 
-    The returned last dimension is the ECTRANS global real/imag coefficient
-    layout with length ``(ntrunc + 1) * (ntrunc + 2)``. Leading dimensions are
-    preserved.
+    Moves the horizontal dimension(s) identified by ``axis`` to the end, chunks
+    flattened fields by ``chunk_size`` to bound intermediate Fourier scratch, and
+    returns spectral coefficients of shape ``leading_shape + (nspec2,)`` where
+    ``nspec2 = (ntrunc + 1) * (ntrunc + 2)``.
+
+    ``ntrunc=None`` defaults to ``grid.n - 1``; explicit ``ntrunc`` may be set up
+    to the Gaussian transform limit ``min(grid.nlat - 1, max_nlon // 2 - 1)``
+    (e.g., ``T639`` on ``F480``). Native ``float32``/``float64`` precision is
+    preserved and Rayon concurrency may be scoped via ``num_threads``.
     """
     with scoped_threads(num_threads):
         source_grid = _ensure_grid(grid)
@@ -196,8 +257,12 @@ def spectral_synthesis(
 ) -> np.ndarray:
     """Synthesize grid-point field(s) from native ECTRANS spectral coefficients.
 
-    ``coefficients`` must use the same global real/imag layout returned by
-    :func:`spectral_fit`.
+    Inverse of :func:`spectral_fit`. Expects ``coefficients`` along ``axis`` to
+    use the ECTRANS global real/imag triangle layout of length ``nspec2``. When
+    ``ntrunc=None``, ``ntrunc`` is inferred from ``nspec2`` and validated against
+    ``grid``'s Gaussian transform limit. Output replaces the spectral axis with
+    ``(nlat, nlon)`` for regular Gaussian grids or ``(npoints,)`` for reduced
+    grids, preserving native ``float32``/``float64`` precision.
     """
     with scoped_threads(num_threads):
         target_grid = _ensure_grid(grid)
@@ -234,7 +299,12 @@ def spectral_fit_values(
     ntrunc: int | None = None,
     missing_policy: str = "error",
 ) -> np.ndarray:
-    """Fit one native-layout field and return a 1D coefficient vector."""
+    """Fit a single native-layout field to a 1D ``(nspec2,)`` ECTRANS coefficient vector.
+
+    Convenience single-field wrapper around :func:`spectral_fit_batch` (always
+    promotes input to ``float64``). See :func:`spectral_fit` for coefficient layout
+    and ``ntrunc`` rules.
+    """
     source_grid = _ensure_grid(grid)
     arr = _to_native_global(values, source_grid)
     out = spectral_fit_batch(
@@ -252,7 +322,12 @@ def spectral_synthesis_values(
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
 ) -> np.ndarray:
-    """Synthesize one coefficient vector to native-layout grid-point values."""
+    """Synthesize a 1D ``(nspec2,)`` coefficient vector to a single native-layout field.
+
+    Returns a 1D ``(npoints,)`` array for reduced grids or 2D ``(nlat, nlon)`` for
+    regular Gaussian grids; see :func:`spectral_synthesis` for layout and
+    truncation contracts.
+    """
     target_grid = _ensure_grid(grid)
     arr = np.asarray(coefficients)
     if arr.ndim != 1:
@@ -270,7 +345,11 @@ def spectral_fit_batch(
     ntrunc: int | None = None,
     missing_policy: str = "error",
 ) -> np.ndarray:
-    """Fit a flattened ``(nfield, npoints)`` batch to spectral coefficients."""
+    """Fit a flattened ``(nfield, npoints)`` batch to ``(nfield, nspec2)`` ECTRANS coefficients.
+
+    Preserves native ``float32``/``float64`` precision in-memory without chunking;
+    see :func:`spectral_fit` for coefficient packing and ``ntrunc`` limits.
+    """
     source_grid = _ensure_grid(grid)
     ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
     _validate_batch(values, source_grid, missing_policy=missing_policy)
@@ -304,7 +383,12 @@ def spectral_synthesis_batch(
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
 ) -> np.ndarray:
-    """Synthesize a flattened coefficient batch to grid-point values."""
+    """Synthesize a flattened ``(nfield, nspec2)`` coefficient batch to grid space.
+
+    Returns ``(nfield, npoints)`` for reduced grids or ``(nfield, nlat, nlon)``
+    for regular Gaussian grids, preserving native ``float32``/``float64`` dtype;
+    see :func:`spectral_synthesis` for truncation inference.
+    """
     target_grid = _ensure_grid(grid)
     arr = np.asarray(coefficients)
     if arr.ndim != 2:
@@ -345,14 +429,15 @@ def spectral_wind_synthesis(
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Synthesize U/V wind from vorticity/divergence spectral coefficients.
+    """Synthesize horizontal winds ``(u, v)`` from spectral vorticity and divergence.
 
-    This is a native ECTRANS ``nvordiv`` inverse-transform path. Inputs must be
-    flattened coefficient batches with shape ``(nfield, nspec2)`` using the
-    ECMWF/FULLPOS global real/imaginary coefficient layout accepted by
-    :func:`spectral_synthesis_batch`. The returned arrays are ``(nfield,
-    npoints)`` for reduced grids and ``(nfield, nlat, nlon)`` for regular
-    Gaussian grids.
+    Executes the native ECTRANS ``VDTUV -> LEINV -> FTINV`` inverse wind
+    transform, coupling meridional degrees ``n`` and ``n +/- 1`` internally.
+    Both ``vorticity`` and ``divergence`` must be 2D arrays of identical shape
+    ``(nfield, nspec2)`` in ECTRANS global real/imag layout; ``ntrunc=None``
+    infers truncation from ``nspec2`` up to the Gaussian transform limit. Returns
+    ``(u, v)`` shaped ``(nfield, npoints)`` on reduced grids or
+    ``(nfield, nlat, nlon)`` on regular Gaussian grids.
     """
     target_grid = _ensure_grid(grid)
     vor = np.asarray(vorticity)
@@ -407,7 +492,12 @@ def spectral_fit_chunks(
     chunk_size: int | None = 64,
     missing_policy: str = "error",
 ) -> np.ndarray:
-    """Chunk a flattened field batch and fit each chunk to coefficients."""
+    """Fit a flattened ``(nfield, npoints)`` batch in bounded ``chunk_size`` slices.
+
+    Returns ``(nfield, nspec2)`` matching input ``float32``/``float64`` precision
+    while bounding intermediate Fourier scratch to ``chunk_size`` fields per
+    sweep; see :func:`spectral_fit` for ``ntrunc`` and ``missing_policy``.
+    """
     source_grid = _ensure_grid(grid)
     arr = np.asarray(values)
     if arr.ndim != 2:
@@ -472,7 +562,12 @@ def spectral_synthesis_chunks(
     ntrunc: int | None = None,
     chunk_size: int | None = 64,
 ) -> np.ndarray:
-    """Chunk a coefficient batch and synthesize each chunk to grid-point values."""
+    """Synthesize a flattened ``(nfield, nspec2)`` batch in bounded ``chunk_size`` slices.
+
+    Always returns a 2D flattened array of shape ``(nfield, grid.size)``
+    matching ``coefficients`` ``float32``/``float64`` precision; see
+    :func:`spectral_synthesis` for coefficient layout and truncation rules.
+    """
     target_grid = _ensure_grid(grid)
     arr = np.asarray(coefficients)
     if arr.ndim != 2:
@@ -536,7 +631,12 @@ def spectral_synthesis_chunks(
 
 
 def native_backend_status() -> dict:
-    """Return import/runtime status for the required native ECTRANS backend."""
+    """Return diagnostic metadata for the native Pure-Rust ECTRANS/FULLPOS backend.
+
+    Reports module availability, supported precisions (``float32``,
+    ``float64``), OpenIFS cycle tag, runtime library discovery, and the last
+    native call status/exception for troubleshooting.
+    """
     runtime = native_runtime_info()
     importable = False
     import_error = None
@@ -803,9 +903,17 @@ def spectral_vordiv(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Transform grid-point horizontal wind ``(u, v)`` to spectral ``(vorticity, divergence)``.
 
-    Supports arbitrary leading dimensions, regular (``F*``) and reduced (``O*``/``N*``)
-    Gaussian grids, native ``float32``/``float64`` I/O, and optional conformal map-factor
-    scaling (``gm`` or ``rstret >= 1.0``).
+    Executes the OpenIFS ``FTDIR -> LEDIR -> UVTVD`` forward wind transform in
+    bounded chunks of ``chunk_size`` fields. Relative vorticity ``zeta`` follows
+    the meteorological positive-cyclonic NH convention
+    (``zeta = k_hat . (nabla x u)``) and ``div = nabla . u``.
+
+    On Schmidt-stretched grids, pass ``gm`` (shape ``(nlat,)``, ``(npoints,)``,
+    or regular ``(nlat, nlon)``) or ``rstret >= 1.0`` so physical winds are
+    divided by conformal map factor ``M`` before spectral analysis (matching
+    OpenIFS ``HPOS_DYN``). Supports arbitrary leading dimensions, regular
+    (``F*``) and reduced (``O*``/``N*``) Gaussian grids, and native
+    ``float32``/``float64`` precision.
     """
     with scoped_threads(num_threads):
         source_grid = _ensure_grid(grid)
@@ -890,10 +998,17 @@ def spectral_streamfunction_velocity_potential(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute streamfunction ``psi`` and velocity potential ``chi`` via OpenIFS ``FPUV2KP``.
 
+    Satisfies ``nabla^2 psi = zeta`` and ``nabla^2 chi = D`` using the exact
+    OpenIFS inverse Laplacian eigenvalue ``RLAPIN[n] = -RA^2 / (n * (n + 1))``
+    for ``n >= 1`` (with global mean ``n = 0`` set to ``0.0``) and
+    ``RA = 6,371,229.0 m``.
+
     - When ``grid`` is provided and ``spectral_input=False``: transforms grid-point
-      ``(u, v)`` directly to grid-point ``(psi, chi)`` in a single bounded-chunk Rust pass.
+      ``(u, v)`` directly to grid-point ``(psi, chi)`` in a single bounded-chunk
+      Rust pass (with optional ``gm``/``rstret`` map-factor scaling), avoiding
+      intermediate full-3D spectral allocations.
     - When ``grid is None`` or ``spectral_input=True``: transforms spectral
-      ``(vorticity, divergence)`` to spectral ``(psi, chi)`` using ``RLAPIN[n] = -RA^2/(n(n+1))``.
+      ``(vorticity, divergence)`` to spectral ``(psi, chi)`` along ``axis``.
     """
     backend = _import_helmholtz_backend()
     if spectral_input or grid is None:
@@ -1046,11 +1161,18 @@ def helmholtz_decomposition(
 ) -> dict[str, np.ndarray]:
     """Decompose horizontal wind ``(u, v)`` into rotational and divergent components.
 
-    Executes ``UVTVD -> RLAPIN / VDTUV -> LEINV -> FTINV`` in a single bounded-chunk
-    Pure-Rust pass returning a dict with keys ``"u_rot"``, ``"v_rot"``, ``"u_div"``,
-    ``"v_div"``, and optionally ``"psi"``, ``"chi"``, ``"vo"``, ``"div"``, ``"ke"``.
-    Satisfies ``u_rot + u_div == u`` and ``v_rot + v_div == v`` to ``< 1e-13`` on
-    band-limited fields.
+    Executes ``UVTVD -> RLAPIN / VDTUV -> LEINV -> FTINV`` in a single
+    bounded-chunk Pure-Rust pass returning a dict with ``"u_rot"``, ``"v_rot"``,
+    ``"u_div"``, ``"v_div"``, and optionally ``"psi"``, ``"chi"`` (via
+    ``include_potentials``), ``"vo"``, ``"div"`` (via ``include_vordiv``), and
+    kinetic energy ``"ke" = 0.5 * (u^2 + v^2)`` (via ``include_ke``).
+
+    Conventions match :func:`spectral_streamfunction_velocity_potential`:
+    ``u_rot = -d(psi)/dy``, ``v_rot = d(psi)/dx`` and
+    ``u_div = d(chi)/dx``, ``v_div = d(chi)/dy``, satisfying
+    ``u_rot + u_div == u`` and ``v_rot + v_div == v`` to ``< 1e-13`` on
+    band-limited fields. Optional ``gm`` / ``rstret`` applies Schmidt map-factor
+    scaling on stretched spheres.
     """
     source_grid = _ensure_grid(grid)
     resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
@@ -1127,13 +1249,14 @@ def fpuv2kp(
     rstret: float | None = None,
     num_threads: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """OpenIFS ``FPUV2KP`` conversion between ``(u, v)`` and ``(psi, chi, vo, div, ke)``.
+    """OpenIFS ``FPUV2KP`` conversion from ``(u, v)`` or ``(vo, div)`` to ``(psi, chi, vo, div, ke)``.
 
     - When ``grid is None``: transforms spectral ``(vorticity, divergence)`` into
-      ``{"psi": psi_spec, "chi": chi_spec}`` via ``RLAPIN[n] = -RA^2 / (n*(n+1))``.
+      ``{"psi": psi_spec, "chi": chi_spec}`` via :func:`spectral_streamfunction_velocity_potential`.
     - When ``grid`` is provided: transforms grid-point ``(u, v)`` into grid-point
-      ``{"psi", "chi", "vo", "div", "ke"}`` (with optional ``vo``/``div``/``ke`` toggles
-      and stretched map-factor ``gm``/``rstret`` scaling) in a single fused Rust pass.
+      ``{"psi", "chi"}`` plus optional ``"vo"``, ``"div"``, and ``"ke"`` in a
+      single fused bounded-chunk Rust pass (with optional ``gm``/``rstret``
+      map-factor scaling).
     """
     if grid is None:
         psi_s, chi_s = spectral_streamfunction_velocity_potential(
@@ -1217,10 +1340,13 @@ def spectral_norms(
 ) -> dict[str, np.ndarray | float]:
     """Compute exact OpenIFS ``SPECNORM`` / ``FPSPNORMS`` total and per-wavenumber norms.
 
-    Returns a dictionary containing ``"rms"``, ``"total_energy"``, ``"energy_by_n"``,
-    ``"rms_by_n"``, and ``"energy_by_m"`` in ``float64``. Under IFS normalization with
+    Returns ``"rms"``, ``"total_energy"``, ``"energy_by_n"`` (shape
+    ``leading_shape + (ntrunc + 1,)``), ``"rms_by_n"``, and ``"energy_by_m"``
+    in ``float64`` (scalar floats for 1D input). Under IFS normalization with
     default unit metric, ``rms`` equals the exact global area-weighted RMS of the
-    synthesized grid-point field (Parseval's theorem).
+    synthesized grid-point field (Parseval's theorem). Optional ``metric`` of
+    length ``ntrunc + 1`` weights total-wavenumber energy terms (e.g., ``-RLAPIN``
+    for wind KE), and ``zero_below_eps=True`` clamps sub-``1e-14`` noise.
     """
     arr = np.asarray(coefficients)
     if arr.ndim == 0:
@@ -1488,7 +1614,13 @@ def lam_geometry_info(
     nmsmax: int,
     nsmax: int,
 ) -> dict[str, Any]:
-    """Return LAM elliptic spectral geometry metadata (``exwn``, ``eywn``, ``nspec2``, wavenumbers)."""
+    """Return LAM elliptic spectral geometry metadata for a ``(ny, nx)`` biperiodic domain.
+
+    Returns a dictionary containing fundamental angular wavenumbers ``exwn = 2*pi/(nx*dx)``
+    and ``eywn = 2*pi/(ny*dy)``, active mode counts ``n_modes`` and ``nspec2 = 2*n_modes``,
+    per-wavenumber ``m_offsets``/``m_counts``, and mode coordinate vectors for the
+    elliptic truncation ``(m / nmsmax)^2 + (n / nsmax)^2 <= 1``.
+    """
     backend = _import_helmholtz_backend()
     return dict(backend.lam_geometry_info(int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)))
 
@@ -1502,7 +1634,14 @@ def lam_fit(
     nsmax: int,
     num_threads: int | None = None,
 ) -> np.ndarray:
-    """Direct 2D biperiodic LAM spectral transform (``EDIR_TRANS``): ``(..., ny, nx) -> (..., nspec2)``."""
+    """Forward 2D biperiodic LAM spectral transform (``EDIR_TRANS``): ``(..., ny, nx) -> (..., nspec2)``.
+
+    Transforms real grid-point fields (2D ``(ny, nx)`` or arbitrary leading batch
+    dims ``(..., ny, nx)``) onto the compact non-redundant elliptic half-plane
+    spectrum of length ``nspec2 = 2 * n_modes`` satisfying
+    ``(m / nmsmax)^2 + (n / nsmax)^2 <= 1`` with ``nmsmax <= nx // 2`` and
+    ``nsmax <= ny // 2``. Preserves native ``float32``/``float64`` precision.
+    """
     arr = np.asarray(values)
     if arr.ndim < 2:
         raise ValueError("lam_fit expects at least 2D array (..., ny, nx)")
@@ -1530,7 +1669,13 @@ def lam_synthesis(
     nsmax: int,
     num_threads: int | None = None,
 ) -> np.ndarray:
-    """Inverse 2D biperiodic LAM spectral transform (``EINV_TRANS``): ``(..., nspec2) -> (..., ny, nx)``."""
+    """Inverse 2D biperiodic LAM spectral transform (``EINV_TRANS``): ``(..., nspec2) -> (..., ny, nx)``.
+
+    Reconstructs real grid-point fields of shape ``(..., ny, nx)`` from compact
+    elliptic spectra ``(..., nspec2)`` produced by :func:`lam_fit`, preserving
+    native ``float32``/``float64`` precision and exact Parseval round-trip on
+    elliptic-band-limited fields.
+    """
     arr = np.asarray(coefficients)
     if arr.ndim < 1:
         raise ValueError("lam_synthesis expects at least 1D array (..., nspec2)")
@@ -1555,7 +1700,14 @@ def lam_derivatives(
     nsmax: int,
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute fused grid-space 2D LAM spectral derivatives ``(df/dx, df/dy)`` (``ESPNSDE`` + E-W)."""
+    """Compute grid-space 2D LAM spectral derivatives ``(df/dx, df/dy)`` (``ESPNSDE`` + E-W).
+
+    Fuses forward 2D FFT, spectral multiplication by ``i * k_x`` and
+    ``i * k_y`` (zeroing even-grid Nyquist derivatives for real-valued
+    self-adjointness), and inverse 2D FFT without allocating full-3D intermediate
+    spectral arrays. Accepts ``(..., ny, nx)`` and returns ``(df/dx, df/dy)``
+    with identical shape and ``float32``/``float64`` precision.
+    """
     arr = np.asarray(values)
     if arr.ndim < 2:
         raise ValueError("lam_derivatives expects at least 2D array (..., ny, nx)")
@@ -1585,7 +1737,12 @@ def lam_derivatives_spectral(
     nsmax: int,
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute spectral-space 2D LAM derivatives ``(d/dx, d/dy)`` via ``i k_x``, ``i k_y``."""
+    """Compute spectral-space 2D LAM derivatives ``(d/dx, d/dy)`` on ``(..., nspec2)`` spectra.
+
+    Multiplies active elliptic modes by ``i * k_x`` and ``i * k_y`` directly in
+    spectral space (setting even-dimension Nyquist derivatives to zero); see
+    :func:`lam_fit` for ``nspec2`` layout.
+    """
     arr = np.asarray(coefficients)
     if arr.ndim < 1:
         raise ValueError("lam_derivatives_spectral expects at least 1D array (..., nspec2)")
@@ -1617,7 +1774,14 @@ def lam_uv_to_vordiv(
     nsmax: int,
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, float | np.ndarray]:
-    """Convert spectral LAM ``(u, v)`` to ``(vorticity, divergence, mean_u, mean_v)`` (``EUVTVD``)."""
+    """Convert spectral LAM winds ``(u_spec, v_spec)`` to ``(vor, div, mean_u, mean_v)`` (``EUVTVD``).
+
+    Evaluates ``zeta_hat = i*k_x*v_hat - i*k_y*u_hat`` (positive cyclonic
+    vorticity) and ``D_hat = i*k_x*u_hat + i*k_y*v_hat`` on ``(..., nspec2)``
+    inputs, extracting the domain-mean ``(0, 0)`` mode into ``(mean_u, mean_v)``
+    (scalar floats for 1D inputs, ``float64`` arrays of shape ``lead_shape`` for
+    batched inputs).
+    """
     u_arr = np.asarray(u_spec)
     v_arr = np.asarray(v_spec)
     if u_arr.shape != v_arr.shape or u_arr.ndim < 1:
@@ -1659,7 +1823,13 @@ def lam_vordiv_to_uv(
     mean_v=None,
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Convert spectral LAM ``(vorticity, divergence)`` + optional ``(mean_u, mean_v)`` to ``(u, v)`` (``EVDTUV``)."""
+    """Invert spectral LAM ``(vor_spec, div_spec)`` to ``(u_spec, v_spec)`` (``EVDTUV``).
+
+    Recovers ``u_hat = (-i*k_x*D_hat + i*k_y*zeta_hat) / k^2`` and
+    ``v_hat = (-i*k_y*D_hat - i*k_x*zeta_hat) / k^2`` for ``k^2 = k_x^2 + k_y^2 > 0``
+    and injects optional ``(mean_u, mean_v)`` into mode ``(0, 0)`` (defaulting to
+    ``0.0``). Accepts 1D ``(nspec2,)`` or batched ``(..., nspec2)`` spectra.
+    """
     vor_arr = np.asarray(vor_spec)
     div_arr = np.asarray(div_spec)
     if vor_arr.shape != div_arr.shape or vor_arr.ndim < 1:
@@ -1709,7 +1879,15 @@ def lam_spectral_filter(
     weights: np.ndarray | None = None,
     num_threads: int | None = None,
 ) -> np.ndarray:
-    """Apply fused grid-space 2D LAM elliptic/Gaussian/exponential/custom spectral filter."""
+    """Apply a fused grid-space 2D LAM spectral filter to ``(..., ny, nx)`` fields.
+
+    Filters over normalized elliptic wavenumber radius
+    ``r = sqrt((m / nmsmax)^2 + (n / nsmax)^2)`` without materializing
+    intermediate spectral buffers. Supported ``kind`` values: ``"elliptic"``
+    (sharp truncation at ``r <= 1``), ``"gaussian"`` (``exp(-(r / cutoff)^(2 * exponent))``),
+    ``"exponential"`` (``1`` for ``r <= cutoff``, else ``exp(-strength * ((r - cutoff) / (1 - cutoff))^order)``),
+    and ``"custom"`` (explicit real weights of length ``n_modes``).
+    """
     arr = np.asarray(values)
     if arr.ndim < 2:
         raise ValueError("lam_spectral_filter expects at least 2D array (..., ny, nx)")
@@ -1755,7 +1933,11 @@ def lam_spectral_filter_coeffs(
     weights: np.ndarray | None = None,
     num_threads: int | None = None,
 ) -> np.ndarray:
-    """Apply spectral-space 2D LAM filter to elliptic spectral coefficients."""
+    """Apply a 2D LAM filter directly to ``(..., nspec2)`` elliptic spectral coefficients.
+
+    Uses the same ``kind`` profiles and ``weights`` contract as
+    :func:`lam_spectral_filter` without an FFT round-trip.
+    """
     arr = np.asarray(coefficients)
     if arr.ndim < 1:
         raise ValueError("lam_spectral_filter_coeffs expects at least 1D array (..., nspec2)")
@@ -1796,7 +1978,13 @@ def lam_spectral_norms(
     nsmax: int,
     num_threads: int | None = None,
 ) -> dict[str, float | np.ndarray]:
-    """Compute exact Parseval L2 RMS, total energy, domain mean, and max amplitude for LAM spectra."""
+    """Compute exact Parseval L2 norms for ``(..., nspec2)`` biperiodic LAM spectra.
+
+    Returns ``{"rms", "total_energy", "mean", "max_amp"}`` as scalar floats for
+    1D ``(nspec2,)`` input or ``float64`` arrays of shape ``leading_shape`` for
+    batched inputs. Under Parseval's theorem, ``rms`` equals the exact grid-space
+    L2 RMS of the synthesized biperiodic field.
+    """
     arr = np.asarray(coefficients)
     if arr.ndim < 1:
         raise ValueError("lam_spectral_norms expects at least 1D array (..., nspec2)")
@@ -1812,7 +2000,14 @@ def lam_spectral_norms(
 
 
 class LamSpectralTransform:
-    """Reusable biperiodic 2D LAM spectral transform handle (ECMWF ``ecTrans`` / ALADIN)."""
+    """Reusable biperiodic 2D LAM spectral transform handle (ECMWF ``ecTrans`` / ALADIN).
+
+    Encapsulates elliptic truncation ``(nmsmax, nsmax)`` (defaulting to Nyquist
+    ``(nx // 2, ny // 2)``) on a ``(ny, nx)`` grid with spacing ``(dx, dy)`` in
+    meters, and optionally tracks a physical ``C+I`` sub-domain paired with a
+    bi-periodic ``E-zone`` via :meth:`with_ezone` for non-periodic regional
+    fields.
+    """
 
     def __init__(
         self,
@@ -1853,7 +2048,15 @@ class LamSpectralTransform:
         nmsmax: int | None = None,
         nsmax: int | None = None,
     ) -> LamSpectralTransform:
-        """Construct a :class:`LamSpectralTransform` on the bi-periodic ``C+I+E`` domain for a ``C+I`` grid."""
+        """Construct a :class:`LamSpectralTransform` on a bi-periodic ``C+I+E`` domain.
+
+        Resolves extended shape ``(ny, nx)`` from ``e_width``, ``target_shape``, or
+        automatic FFT-smooth sizing (``2^a * 3^b * 5^c >= 11`` / ``10%`` of
+        ``C+I``), and stores ``ci_shape`` and ``ezone_method`` (``"boyd"``,
+        ``"boyd_tanh"``, ``"spline"``/``"fpgelz0"``, or ``"cosine"``/``"davies"``)
+        for seamless :meth:`filter_ci`, :meth:`derivatives_ci`, and
+        :meth:`vordiv_ci` workflows.
+        """
         from .lam_ezone import _canonical_method, _resolve_ezone_dims
 
         canon = _canonical_method(method)
@@ -1900,6 +2103,11 @@ class LamSpectralTransform:
         return int(self.geometry["n_modes"])
 
     def fit(self, values: np.ndarray, *, num_threads: int | None = None) -> np.ndarray:
+        """Forward 2D biperiodic LAM transform (``EDIR_TRANS``): ``(..., ny, nx) -> (..., nspec2)``.
+
+        Supports 2D ``(ny, nx)`` or batched ``(nfield, ny, nx)`` arrays while preserving
+        native ``float32``/``float64`` precision; delegates to :func:`lam_fit`.
+        """
         return lam_fit(
             values,
             dx=self.dx,
@@ -1910,6 +2118,10 @@ class LamSpectralTransform:
         )
 
     def synthesis(self, coefficients: np.ndarray, *, num_threads: int | None = None) -> np.ndarray:
+        """Inverse 2D biperiodic LAM transform (``EINV_TRANS``): ``(..., nspec2) -> (..., ny, nx)``.
+
+        Accepts 1D ``(nspec2,)`` or batched 2D ``(nfield, nspec2)`` spectra; see :func:`lam_synthesis`.
+        """
         return lam_synthesis(
             coefficients,
             nx=self.nx,
@@ -1922,6 +2134,11 @@ class LamSpectralTransform:
         )
 
     def derivatives(self, values: np.ndarray, *, num_threads: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Compute grid-space horizontal derivatives ``(df/dx, df/dy)`` of shape ``(..., ny, nx)``.
+
+        Fuses forward FFT, spectral ``i*k_x`` / ``i*k_y`` differentiation, and inverse FFT
+        for ``(ny, nx)`` or batched ``(nfield, ny, nx)`` inputs; see :func:`lam_derivatives`.
+        """
         return lam_derivatives(
             values,
             dx=self.dx,
@@ -1934,6 +2151,11 @@ class LamSpectralTransform:
     def derivatives_spectral(
         self, coefficients: np.ndarray, *, num_threads: int | None = None
     ) -> tuple[np.ndarray, np.ndarray]:
+        """Differentiate ``(..., nspec2)`` spectra in-place via ``i*k_x`` and ``i*k_y``.
+
+        Returns ``(df_dx_spec, df_dy_spec)`` matching input shape ``(nspec2,)`` or
+        ``(nfield, nspec2)``; see :func:`lam_derivatives_spectral`.
+        """
         return lam_derivatives_spectral(
             coefficients,
             nx=self.nx,
@@ -1948,6 +2170,14 @@ class LamSpectralTransform:
     def uv_to_vordiv(
         self, u_spec: np.ndarray, v_spec: np.ndarray, *, num_threads: int | None = None
     ) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, float | np.ndarray]:
+        """Convert spectral winds ``(u_spec, v_spec)`` to ``(vor_spec, div_spec, mean_u, mean_v)`` (``EUVTVD``).
+
+        Uses standard Cartesian sign conventions
+        ``zeta_hat = i*k_x*v_hat - i*k_y*u_hat`` (positive cyclonic vorticity) and
+        ``D_hat = i*k_x*u_hat + i*k_y*v_hat`` (divergence), extracting mode ``(0, 0)``
+        into ``(mean_u, mean_v)``. Inputs of shape ``(nfield, nspec2)`` yield
+        ``(nfield, nspec2)`` spectra and ``(nfield,)`` mean-wind vectors.
+        """
         return lam_uv_to_vordiv(
             u_spec,
             v_spec,
@@ -1969,6 +2199,13 @@ class LamSpectralTransform:
         mean_v=None,
         num_threads: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
+        """Invert spectral ``(vor_spec, div_spec)`` plus optional ``(mean_u, mean_v)`` to ``(u_spec, v_spec)`` (``EVDTUV``).
+
+        Evaluates ``u_hat = (-i*k_x*D_hat + i*k_y*zeta_hat) / k^2`` and
+        ``v_hat = (-i*k_y*D_hat - i*k_x*zeta_hat) / k^2`` for ``k^2 = k_x^2 + k_y^2 > 0``,
+        and sets mode ``(0, 0)`` from ``mean_u``/``mean_v`` (``0`` when omitted).
+        Accepts 1D ``(nspec2,)`` or batched 2D ``(nfield, nspec2)`` inputs.
+        """
         return lam_vordiv_to_uv(
             vor_spec,
             div_spec,
@@ -1995,6 +2232,11 @@ class LamSpectralTransform:
         weights: np.ndarray | None = None,
         num_threads: int | None = None,
     ) -> np.ndarray:
+        """Apply fused grid-space elliptic spectral filtering on ``(..., ny, nx)`` fields.
+
+        Supports ``kind`` in ``{"elliptic", "gaussian", "exponential", "custom"}``
+        over normalized elliptic wavenumber radius ``cutoff``; see :func:`lam_spectral_filter`.
+        """
         return lam_spectral_filter(
             values,
             dx=self.dx,
@@ -2022,6 +2264,11 @@ class LamSpectralTransform:
         weights: np.ndarray | None = None,
         num_threads: int | None = None,
     ) -> np.ndarray:
+        """Filter ``(..., nspec2)`` spectral coefficients directly without FFT round-trip.
+
+        Accepts 1D ``(nspec2,)`` or batched 2D ``(nfield, nspec2)`` spectra; see
+        :func:`lam_spectral_filter_coeffs`.
+        """
         return lam_spectral_filter_coeffs(
             coefficients,
             nx=self.nx,
@@ -2042,6 +2289,11 @@ class LamSpectralTransform:
     def norms(
         self, coefficients: np.ndarray, *, num_threads: int | None = None
     ) -> dict[str, float | np.ndarray]:
+        """Compute Parseval L2 RMS, total energy, domain mean, and max amplitude on ``(..., nspec2)`` spectra.
+
+        Returns scalar floats for 1D ``(nspec2,)`` input or ``(nfield,)`` arrays for
+        batched 2D ``(nfield, nspec2)`` spectra; see :func:`lam_spectral_norms`.
+        """
         return lam_spectral_norms(
             coefficients,
             nx=self.nx,
@@ -2061,7 +2313,12 @@ class LamSpectralTransform:
         boyd_scale: float | None = None,
         dims: tuple[str, str] | None = None,
     ):
-        """Extend a ``C+I`` field to this transform's bi-periodic ``C+I+E`` shape ``(ny, nx)``."""
+        """Extend a ``C+I`` NumPy/Dask/xarray field to ``self.ext_shape`` ``(ny, nx)``.
+
+        Preserves interior ``C+I`` values and constant fields bit-for-bit; delegates
+        to :func:`fullpos.lam_ezone.lam_extend_ezone` with this handle's configured
+        ``ezone_method`` and ``boyd_scale`` unless overridden.
+        """
         from .lam_ezone import lam_extend_ezone
 
         return lam_extend_ezone(
@@ -2081,7 +2338,10 @@ class LamSpectralTransform:
         offset: tuple[int, int] = (0, 0),
         dims: tuple[str, str] | None = None,
     ):
-        """Crop a ``C+I+E`` field back to ``ci_shape`` (defaulting to ``self.ci_shape``)."""
+        """Crop a ``C+I+E`` field back to ``ci_shape`` (defaulting to ``self.ci_shape``).
+
+        Delegates to :func:`fullpos.lam_ezone.lam_crop_ci_domain`.
+        """
         from .lam_ezone import lam_crop_ci_domain
 
         return lam_crop_ci_domain(
@@ -2106,7 +2366,12 @@ class LamSpectralTransform:
         dims: tuple[str, str] | None = None,
         num_threads: int | None = None,
     ):
-        """End-to-end non-periodic regional filtering: ``extend_ezone -> filter -> crop_ci``."""
+        """Filter a non-periodic regional ``C+I`` field via ``extend_ezone -> filter -> crop_ci``.
+
+        Supports NumPy arrays ``(..., ny_ci, nx_ci)``, lazy Dask arrays (rechunking
+        only the final two spatial axes), and ``xarray.DataArray`` (preserving
+        dimension order, coordinates, and appending CF ``history``).
+        """
         from ._xarray_compat import import_xarray, is_dataarray
         from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
@@ -2209,7 +2474,11 @@ class LamSpectralTransform:
         dims: tuple[str, str] | None = None,
         num_threads: int | None = None,
     ):
-        """End-to-end non-periodic regional spectral derivatives: ``extend_ezone -> derivatives -> crop_ci``."""
+        """Compute regional ``C+I`` spectral derivatives via ``extend_ezone -> derivatives -> crop_ci``.
+
+        Supports NumPy, lazy Dask, and ``xarray.DataArray`` inputs using the same
+        E-zone and coordinate-preservation contract as :meth:`filter_ci`.
+        """
         from ._xarray_compat import import_xarray, is_dataarray
         from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
@@ -2308,7 +2577,12 @@ class LamSpectralTransform:
         dims: tuple[str, str] | None = None,
         num_threads: int | None = None,
     ):
-        """End-to-end non-periodic regional wind vorticity/divergence: ``extend_ezone -> EUVTVD -> synthesis -> crop_ci``."""
+        """Compute regional ``C+I`` vorticity and divergence via ``extend_ezone -> EUVTVD -> synthesis -> crop_ci``.
+
+        Returns ``(vorticity, divergence)`` on the physical ``C+I`` domain using
+        positive-cyclonic Cartesian vorticity; for ``xarray.DataArray`` inputs,
+        sets CF ``units="s-1"`` and ``standard_name`` attributes alongside ``history``.
+        """
         from ._xarray_compat import import_xarray, is_dataarray
         from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
@@ -2439,7 +2713,14 @@ def healpix_synthesis(
     axis: int = -1,
     num_threads: int | None = None,
 ) -> np.ndarray:
-    """Synthesize scalar spherical harmonic coefficients onto a HEALPix grid (``H<N>`` / ``HN<N>``)."""
+    """Synthesize scalar spherical harmonic coefficients onto a HEALPix grid (``H<N>`` / ``HN<N>``).
+
+    Expects ECTRANS global real/imag coefficients of length
+    ``nspec2 = (ntrunc + 1) * (ntrunc + 2)`` along ``axis`` (default ``-1``) and
+    replaces that axis with ``npix = 12 * nside^2`` in ``RING`` (``H<N>``) or
+    ``NESTED`` (``HN<N>``) pixel order, preserving leading/trailing axes and native
+    ``float32``/``float64`` precision.
+    """
     hp = _resolve_healpix_grid(target_grid)
     arr = np.asarray(coefficients)
     if arr.ndim == 0:
@@ -2471,7 +2752,12 @@ def healpix_vordiv_synthesis(
     axis: int = -1,
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Synthesize horizontal wind ``(u, v)`` on a HEALPix grid from spectral ``(vorticity, divergence)``."""
+    """Synthesize horizontal winds ``(u, v)`` on a HEALPix grid from spectral ``(vorticity, divergence)``.
+
+    Executes ``VDTUV`` and iso-latitude HEALPix Legendre/FFT synthesis in a single
+    pass; both inputs must share identical shapes with ECTRANS length ``nspec2``
+    along ``axis``. Returns ``(u, v)`` with ``npix = 12 * nside^2`` along ``axis``.
+    """
     hp = _resolve_healpix_grid(target_grid)
     vor_arr = np.asarray(vorticity)
     div_arr = np.asarray(divergence)
@@ -2517,7 +2803,13 @@ def healpix_fit(
     axis: int = -1,
     num_threads: int | None = None,
 ) -> np.ndarray:
-    """Direct spherical harmonic analysis from a HEALPix grid (``H<N>`` / ``HN<N>`` -> ``SH(T_max)``)."""
+    """Analyze a HEALPix scalar field (``H<N>`` / ``HN<N>``) to ECTRANS spectral coefficients.
+
+    Uses equal-area ring weights ``4*pi / npix`` plus optional Richardson iterative
+    refinement (``niter``, default ``3``, max ``10``) in Fourier space to drive
+    band-limited round-trip residuals below ``1e-12``. ``ntrunc`` defaults to
+    ``2 * nside`` when omitted; output replaces the ``npix`` axis with ``nspec2``.
+    """
     hp = _resolve_healpix_grid(source_grid)
     arr = np.asarray(values)
     if arr.ndim == 0:

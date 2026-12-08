@@ -3352,6 +3352,11 @@ enum Conservative2ndKernel {
 }
 
 /// Reusable second-order monotone area-weighted conservative regridding plan.
+///
+/// Pairs piecewise-linear unit-sphere cell reconstructions (inverse-distance weighted
+/// least-squares gradients with optional [`SlopeLimiter::BarthJespersen`]) with exact
+/// first-moment overlap integrals across `SeparableRings`, `HealpixQuadtree`, and
+/// `SparseCsr` engines.
 #[derive(Debug, Clone)]
 pub struct Conservative2ndPlan {
     /// Number of source grid cells.
@@ -3362,7 +3367,7 @@ pub struct Conservative2ndPlan {
 }
 
 impl Conservative2ndPlan {
-    /// Build a [`Conservative2ndPlan`] between any pair of [`ConservativeGrid`]s.
+    /// Build a [`Conservative2ndPlan`] between any pair of [`ConservativeGrid`]s; see [`Conservative2ndPlanCache`] for cached reuse.
     pub fn build(src: &ConservativeGrid, tgt: &ConservativeGrid) -> Result<Self> {
         let n_src = src.npoints();
         let n_tgt = tgt.npoints();

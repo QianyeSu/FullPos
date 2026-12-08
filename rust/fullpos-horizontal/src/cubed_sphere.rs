@@ -572,6 +572,10 @@ impl CubedSphereSpec {
     }
 
     /// Build a validated watertight [`FeMesh`] over the `6 * n * n` cell centers.
+    ///
+    /// Dual-mesh polygons connect adjacent panel-interior and cross-edge centers (yielding
+    /// triangles at the 8 cube corners and quads elsewhere) so finite-element and `Nabla`
+    /// operators traverse panel seams without boundary artifacts.
     pub fn to_fe_mesh(&self) -> Result<FeMesh> {
         let (lats_rad, lons_rad) = self.center_latlon_rad();
         let (offsets, vertices) = self.dual_connectivity()?;
@@ -602,7 +606,7 @@ fn cube_edges() -> Vec<(usize, usize, [f64; 3], [f64; 3])> {
 // Exact Spherical Conservative Remapping (CubedSphere <-> CS / Gaussian / LL / HP)
 // ============================================================================
 
-/// Grid descriptor accepted by [`cubed_sphere_conservative_csr`].
+/// Grid descriptor accepted by [`build_cubed_sphere_conservative_csr`].
 #[derive(Debug, Clone)]
 pub enum CubedSphereOrConservative {
     CubedSphere(CubedSphereSpec),
@@ -610,6 +614,7 @@ pub enum CubedSphereOrConservative {
 }
 
 impl CubedSphereOrConservative {
+    /// Total number of grid cells in either the cubed-sphere or general conservative grid.
     pub fn npoints(&self) -> usize {
         match self {
             Self::CubedSphere(cs) => cs.npoints(),
@@ -1545,6 +1550,10 @@ fn build_cubed_vs_cubed_triplets(
 
 /// Build an exact area-weighted conservative [`CsrWeights`] matrix between any pair
 /// involving a [`CubedSphereSpec`] (`CubedSphere <-> CubedSphere / Gaussian / RegularLatLon / Healpix`).
+///
+/// Computes exact spherical polygon intersections on the unit sphere (paired with
+/// analytical Górski / ring bounds) and applies Sinkhorn–Knopp / area normalization so
+/// both global conservation and constant-field preservation hold on closed spheres.
 pub fn build_cubed_sphere_conservative_csr(
     src: &CubedSphereOrConservative,
     tgt: &CubedSphereOrConservative,
@@ -1689,12 +1698,14 @@ pub struct CubedSphereConservativeCache {
 }
 
 impl CubedSphereConservativeCache {
+    /// Create a bounded LRU cache holding at most `capacity` conservative CSR plans.
     pub fn new(capacity: usize) -> Self {
         Self {
             cache: BoundedLruCache::new(capacity),
         }
     }
 
+    /// Return a cached conservative CSR plan for `(src, tgt)`, building and inserting it on miss.
     pub fn get_or_build(
         &self,
         src: &CubedSphereOrConservative,
@@ -1705,6 +1716,7 @@ impl CubedSphereConservativeCache {
             .get_or_build_with(key, || build_cubed_sphere_conservative_csr(src, tgt))
     }
 
+    /// Evict all cached cubed-sphere conservative CSR plans.
     pub fn clear(&self) {
         self.cache.clear();
     }

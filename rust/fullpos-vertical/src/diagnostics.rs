@@ -52,6 +52,9 @@ pub(crate) fn fortran_step(x: f64) -> f64 {
 
 /// Latent heat of vaporisation (`delta = 0`) or sublimation (`delta = 1`) at temperature `t` [J kg-1]
 /// (`fcttrm.func.h::FOLH`).
+///
+/// Uses `lv + (cp_vapor - c_liquid) * (t - t_ref) + delta * (RLMLT + (c_liquid - RCS) * (t - t_ref))`
+/// with `c_liquid` (`RCW` by default) coupled across `streaming_budget` and `constants`.
 #[inline]
 pub fn folh(t: f64, delta: f64) -> f64 {
     DefaultThermo.folh(t, delta)
@@ -1583,6 +1586,9 @@ fn convert_vertical_velocity_impl<T: FullposFloat, C: ThermoConstSource>(
 
 /// Convert `omega <-> w` directly on hybrid model levels `(ak, bk, ps)` in 256-col tiles
 /// (zero 3D pressure allocation).
+///
+/// Note: this converts an *already-diagnosed* vertical motion field (companion to legacy
+/// `PPVVEL`); to compute `omega`/`w`/`sigma_dot` from continuity divergence, use `vertical_velocity`.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_vertical_velocity_hybrid<T: FullposFloat>(
     vvel: &[T],

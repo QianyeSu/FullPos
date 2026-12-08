@@ -2503,7 +2503,11 @@ fn build_horiz_vq<T: FullposFloat>(
 }
 
 impl Sl3dPlan {
-    /// Precompute a reusable 3D Semi-Lagrangian stencil plan for pressure levels.
+    /// Precompute a reusable 3D Semi-Lagrangian stencil plan for fixed pressure levels.
+    ///
+    /// Builds `SLEXTPOL` across-pole virtual rows (if regular/reduced Gaussian) and vertical
+    /// `SUVSPLIP` tridiagonal spline weights once when `method == Sl3dMethod::Vspcqm`,
+    /// amortizing setup across repeated [`Sl3dPlan::apply_batch`] calls.
     #[allow(clippy::too_many_arguments)]
     pub fn from_pressure(
         grid: &Sl3dHorizontalGrid,
@@ -2541,6 +2545,9 @@ impl Sl3dPlan {
     }
 
     /// Precompute a reusable 3D Semi-Lagrangian stencil plan for hybrid `(ak, bk, sp)` levels.
+    ///
+    /// Evaluates column half/full pressures from `sp` via `GPHPRE` and constructs `SLEXTPOL`
+    /// polar extensions + optional vertical B-spline preconditioning for [`Sl3dPlan::apply_batch`].
     #[allow(clippy::too_many_arguments)]
     pub fn from_hybrid<T: FullposFloat>(
         grid: &Sl3dHorizontalGrid,
@@ -2598,7 +2605,10 @@ impl Sl3dPlan {
         self.npts_horiz
     }
 
-    /// Apply this precomputed 3D stencil plan to `nbatch` 3D fields (`(nbatch, nlev, npts_horiz)`).
+    /// Apply this precomputed 3D stencil plan to `nbatch` 3D fields of layout `(nbatch, nlev, npts_horiz)`.
+    ///
+    /// Gathers across the `SLEXTPOL` virtual polar halo in native `T` (`f32`/`f64`) with
+    /// `f64` accumulation where required by OpenIFS parity.
     pub fn apply_batch<T: FullposFloat>(&self, data: &[T], nbatch: usize) -> Result<Vec<T>> {
         let field_len = self.nlev * self.npts_horiz;
         let expected = nbatch * field_len;
@@ -3411,7 +3421,10 @@ pub fn sl3d_interpolate_pressure<T: FullposFloat>(
     Ok(out)
 }
 
-/// Zero-plan fused multi-variable 3D interpolation on pressure levels (`fields`: separate 3D slices).
+/// Zero-plan fused multi-variable 3D interpolation on fixed pressure levels.
+///
+/// Shares one `SLEXTPOL` horizontal/vertical coordinate lookup across all `fields`
+/// (`(nlev, npts_horiz)` each) so multi-tracer trajectory sampling avoids recomputing stencils.
 #[allow(clippy::too_many_arguments)]
 pub fn sl3d_interpolate_pressure_many<T: FullposFloat>(
     fields: &[&[T]],
@@ -3557,6 +3570,9 @@ pub fn sl3d_interpolate_hybrid<T: FullposFloat>(
 }
 
 /// Zero-plan fused multi-variable 3D interpolation on hybrid `(ak, bk, sp)` model levels.
+///
+/// Shares the `sp`-derived hybrid vertical bracket and `SLEXTPOL` polar stencil across all
+/// `fields` without storing an intermediate [`Sl3dPlan`].
 #[allow(clippy::too_many_arguments)]
 pub fn sl3d_interpolate_hybrid_many<T: FullposFloat>(
     fields: &[&[T]],

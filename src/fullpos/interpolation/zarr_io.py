@@ -355,7 +355,14 @@ def _resolve_target_chunk_spec(
 
 @dataclass
 class StreamRegridPlan:
-    """Inspectable Rust-core streaming and rechunking execution plan."""
+    """Inspectable Rust-core out-of-core streaming and rechunking execution plan.
+
+    Produced by :func:`plan_stream_regrid` with zero output store writes; captures
+    the OS/cgroup memory probe, swap-safe ``budget_bytes``, selected execution
+    ``strategy`` (``"direct_single_pass"``, ``"zarr_v3_sharded"``, or
+    ``"two_stage_temp_store"``), aligned batch/read/write/shard chunk geometry, and
+    recommended ``num_workers`` x ``rayon_threads_per_worker`` concurrency.
+    """
 
     probe_source: str
     total_bytes: int
@@ -390,7 +397,7 @@ class StreamRegridPlan:
         output_store: Any = _UNSET,
         **overrides: Any,
     ) -> xr.DataArray | xr.Dataset:
-        """Execute this streaming plan (optionally overriding ``output_store`` or options)."""
+        """Execute this bound plan via :func:`stream_regrid`, optionally overriding ``output_store`` or options."""
         if self._exec_source is None:
             raise RuntimeError("StreamRegridPlan is not bound to a source object")
         kw = dict(self._exec_kwargs)
@@ -436,7 +443,7 @@ class StreamRegridPlan:
 
 
 def configure_worker_env(env_map: Mapping[str, str]) -> None:
-    """Apply recommended worker/thread environment variables inside a spawned worker."""
+    """Apply ``env_map`` (``RAYON_NUM_THREADS``, ``OMP_NUM_THREADS``, etc.) inside a spawned worker."""
     for key, val in env_map.items():
         os.environ[str(key)] = str(val)
 
@@ -453,7 +460,7 @@ class CooperativeLedgerSnapshot:
 
 
 def default_cooperative_ledger_dir(ledger_dir: str | os.PathLike[str] | None = None) -> Path:
-    """Resolve the cross-platform cooperative lease directory."""
+    """Resolve the cooperative host-lease directory (``FULLPOS_HOST_LEDGER_DIR``, ``/dev/shm`` on Linux, or ``tempdir``)."""
     if ledger_dir is not None:
         return Path(ledger_dir)
     env_dir = os.environ.get("FULLPOS_HOST_LEDGER_DIR", "").strip()
@@ -599,7 +606,12 @@ def read_cooperative_ledger(
     *,
     exclude_path: Path | None = None,
 ) -> CooperativeLedgerSnapshot:
-    """Inspect active leases in ``ledger_dir`` and prune dead/crashed lease files."""
+    """Inspect active host leases and unlink stale lockfiles from crashed processes.
+
+    Attempts a non-blocking exclusive lock on each ``lease.<pid>.*.lock`` file: if
+    the lock succeeds, the owning process is dead and the file is pruned; otherwise
+    its reserved bytes and CPUs are tallied into :class:`CooperativeLedgerSnapshot`.
+    """
     resolved = default_cooperative_ledger_dir(ledger_dir)
     if not resolved.is_dir():
         return CooperativeLedgerSnapshot(
@@ -661,7 +673,14 @@ def read_cooperative_ledger(
 
 @dataclass(frozen=True, slots=True)
 class WorkerPoolPlan:
-    """Inspectable multi-worker process and Rayon thread pool sizing plan."""
+    """Inspectable multi-worker process and Rayon thread-pool sizing plan.
+
+    Guards against RSS duplication and OS swap on personal machines (``<= 32 GiB``
+    RAM clamps ``num_workers = 1`` and caps ``vertical_chunk_levels`` when
+    ``clamp_low_ram=True``), prevents ``num_workers * RAYON_NUM_THREADS`` CPU
+    oversubscription, and supplies :meth:`env_guard` / :meth:`executor_kwargs` to
+    apply thread caps safely before spawning workers.
+    """
 
     probe_source: str
     total_bytes: int
@@ -718,7 +737,12 @@ class WorkerPoolPlan:
 
     @contextlib.contextmanager
     def env_guard(self) -> Iterator[WorkerPoolPlan]:
-        """Temporarily apply ``env_recommendations`` around worker pool creation."""
+        """Temporarily apply ``env_recommendations`` to ``os.environ`` around worker spawning.
+
+        Ensures spawned ``ProcessPoolExecutor`` children inherit ``RAYON_NUM_THREADS``,
+        ``OMP_NUM_THREADS="1"``, and ``OPENBLAS_NUM_THREADS="1"`` before initializing
+        native thread pools, then restores prior parent environment values on exit.
+        """
         previous = self.apply_env()
         try:
             yield self
@@ -730,7 +754,11 @@ class WorkerPoolPlan:
                     os.environ[key] = old_val
 
     def executor_kwargs(self, *, mp_context: Any = None) -> dict[str, Any]:
-        """Return ``ProcessPoolExecutor`` kwargs enforcing ``spawn`` and thread caps."""
+        """Return ``ProcessPoolExecutor`` kwargs enforcing ``spawn`` and thread-cap initialization.
+
+        Defaults to ``multiprocessing.get_context("spawn")`` (never ``fork``, which
+        corrupts initialized Rayon pools) with ``initializer=configure_worker_env``.
+        """
         if mp_context is None:
             import multiprocessing as mp
 
@@ -828,10 +856,12 @@ def plan_worker_pool(
     per_level_input_bytes: int | None = None,
     tile_scratch_bytes: int | None = None,
 ) -> WorkerPoolPlan:
-    """Compute a safe multi-process worker pool and Rayon thread-cap plan.
+    """Compute a swap-safe multi-process worker pool and Rayon thread-cap plan.
 
-    Precedence for overrides is:
-    ``explicit per-call param > active resource_budget > env vars > auto-planner``.
+    Probes host/cgroup/HPC scheduler memory and CPU limits, deducts active peer
+    reservations when ``cooperative_ledger`` is enabled, extracts per-worker memory
+    footprints automatically when ``accumulator`` is passed, and resolves overrides
+    with precedence ``explicit param > active resource_budget > env vars > auto-planner``.
     """
     budget = get_active_resource_budget()
     eff_task_count = None if task_count is None else _parse_positive_int_opt(task_count, "task_count")
@@ -3130,10 +3160,10 @@ def plan_stream_regrid(
 ) -> StreamRegridPlan:
     """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
 
-    Returns an inspectable :class:`StreamRegridPlan` containing the live OS/cgroup
-    memory probe, swap-safe working-set budget, chosen strategy
-    (``"direct_single_pass"``, ``"zarr_v3_sharded"``, or ``"two_stage_temp_store"``),
-    aligned batch/chunk/shard geometry, and an ``.execute()`` runner.
+    Inspects input store chunk geometry and live OS/cgroup/scheduler RAM via the
+    Rust planner, chooses ``"direct_single_pass"``, ``"zarr_v3_sharded"``, or
+    ``"two_stage_temp_store"`` within ``max_mem``, and returns a runnable
+    :class:`StreamRegridPlan` (see :meth:`StreamRegridPlan.execute`).
     """
     eff_source_group = source_group if source_group is not None else group
     src_obj, opened_from_store, opened_session = _resolve_input_source(
@@ -3526,11 +3556,12 @@ def stream_regrid(
     accumulator: Any = None,
     **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset:
-    """Stream out-of-core horizontal regridding across xarray, Zarr v3, and Icechunk stores.
+    """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
 
-    Uses the Rust-core dynamic planner to probe OS/cgroup/scheduler memory and
-    process RSS, choose an aligned batch/shard/two-stage execution plan, and
-    adapt subsequent batch windows via a closed-loop RSS governor.
+    Plans swap-safe outer batch windows via :func:`plan_stream_regrid`, adapts batch
+    sizes online via a closed-loop RSS governor, streams scalar and coupled
+    ``vector_pairs`` directly into memory, Zarr v3 sharded stores, or two-stage
+    temporary rechunking stores, and commits Icechunk sessions atomically.
     """
     eff_source_group = source_group if source_group is not None else group
     eff_target_group = target_group if target_group is not None else group

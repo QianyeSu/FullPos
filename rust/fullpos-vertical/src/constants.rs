@@ -2,6 +2,13 @@
 //!
 //! Defaults bit-for-bit to ECMWF OpenIFS CY49R1 `YOMCST` constants while
 //! allowing callers to override any subset of scalar parameters cleanly.
+//!
+//! # Cross-Kernel Coupling & Zero-Overhead Dispatch
+//! - `c_liquid` (`RCW` by default) is shared between latent heat `folh()`,
+//!   moist-enthalpy streaming budgets (`streaming_budget`), and saturation/moist-thermodynamic
+//!   kernels in `diagnostics`; positive-finiteness is enforced by [`ThermodynamicConstants::validate`].
+//! - Vertical kernels monomorphize over `ThermoConstSource` (`DefaultThermo` vs `CustomThermo`)
+//!   so default runs compile to compile-time `YOMCST` constants with zero branching or register pressure.
 
 use fullpos_core::constants::{
     RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RCS, RCW, RD, RESTT, RETV, RG, RGAMD, RGAMW, RKAPPA,
@@ -100,7 +107,10 @@ impl ThermodynamicConstants {
         Ok(out)
     }
 
-    /// Validate that every constant is finite and strictly positive.
+    /// Validate that every thermodynamic constant is finite and strictly positive (`> 0.0`).
+    ///
+    /// Called automatically by [`ThermodynamicConstants::from_overrides`] and before kernel
+    /// entry so invalid overrides fail early with `FullposError::InvalidArgument`.
     pub fn validate(&self) -> Result<()> {
         for (name, val) in [
             ("rd", self.rd),

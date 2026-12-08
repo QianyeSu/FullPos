@@ -44,6 +44,11 @@ pub struct StreamingFreezingLevelAccumulator {
 }
 
 impl StreamingFreezingLevelAccumulator {
+    /// Initialize a bottom-up hybrid freezing-level (`FPZ0`) accumulator.
+    ///
+    /// `target_temp` is the isotherm threshold in Kelvin (e.g. `273.15`); `z_sfc` defaults to `0.0` m.
+    /// When `crossing_mode` is `Lowest` or `SurfaceZero`, `update_chunk` can short-circuit
+    /// remaining upper chunks once all columns resolve.
     #[allow(clippy::too_many_arguments)]
     pub fn new_hybrid(
         ak: &[f64],
@@ -374,6 +379,10 @@ pub struct StreamingCloudBaseAccumulator {
 }
 
 impl StreamingCloudBaseAccumulator {
+    /// Initialize a bottom-up hybrid cloud-base and BKN-ceiling accumulator.
+    ///
+    /// Tracks first levels where cloud fraction reaches `base_threshold` and `ceiling_threshold`;
+    /// `z_sfc` defaults to `0.0` m when omitted.
     #[allow(clippy::too_many_arguments)]
     pub fn new_hybrid(
         ak: &[f64],
@@ -618,6 +627,9 @@ pub struct StreamingSrhAccumulator {
 }
 
 impl StreamingSrhAccumulator {
+    /// Initialize a bottom-up Storm-Relative Helicity (`FPSRH`) accumulator up to `top_height_m` AGL.
+    ///
+    /// Requires per-column storm-motion vectors `(storm_u, storm_v)` of length `ps.len()`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_hybrid(
         ak: &[f64],
@@ -876,6 +888,7 @@ pub struct StreamingWindGustAccumulator {
 }
 
 impl StreamingWindGustAccumulator {
+    /// Initialize a bottom-up 10 m + convective-mixing wind-gust accumulator (`|V10| + c_conv * |V850 - V950|`).
     pub fn new_hybrid(
         ak: &[f64],
         bk: &[f64],
@@ -1106,6 +1119,7 @@ pub struct StreamingPrecipitationTypeAccumulator {
 }
 
 impl StreamingPrecipitationTypeAccumulator {
+    /// Initialize a bottom-up WMO 4.201 precipitation-type accumulator bounded aloft at `top_pressure_pa`.
     pub fn new_hybrid(
         ak: &[f64],
         bk: &[f64],
@@ -1143,6 +1157,10 @@ impl StreamingPrecipitationTypeAccumulator {
         })
     }
 
+    /// Ingest bottom-up temperature chunk `[k_start, k_stop)` of layout `(n_outer, chunk_levels, n_inner)`.
+    ///
+    /// Dry columns (`precip_rate <= 0`) and columns rising past `top_pressure_pa` are marked done early;
+    /// returns `Ok(true)` once every column has finished so callers can skip upper chunks.
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -1308,6 +1326,7 @@ pub struct StreamingCapeCinAccumulator {
 }
 
 impl StreamingCapeCinAccumulator {
+    /// Initialize a bottom-up surface-parcel CAPE/CIN accumulator integrated from surface to `top_pressure_pa`.
     pub fn new_hybrid(
         ak: &[f64],
         bk: &[f64],
@@ -1340,6 +1359,9 @@ impl StreamingCapeCinAccumulator {
         })
     }
 
+    /// Ingest bottom-up `(t_chunk, q_chunk)` for `[k_start, k_stop)` in `(n_outer, chunk_levels, n_inner)` order.
+    ///
+    /// Returns `Ok(true)` once all columns ascend above `top_pressure_pa` (early exit).
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -1541,6 +1563,7 @@ pub struct StreamingTropopauseAccumulator {
 }
 
 impl StreamingTropopauseAccumulator {
+    /// Initialize a bottom-up WMO lapse-rate tropopause (`TROPLEV`) accumulator bounded to `[p_min_pa, p_max_pa]`.
     pub fn new_hybrid(
         ak: &[f64],
         bk: &[f64],
@@ -1578,6 +1601,10 @@ impl StreamingTropopauseAccumulator {
         })
     }
 
+    /// Ingest bottom-up temperature chunk `[k_start, k_stop)` of layout `(n_outer, chunk_levels, n_inner)`.
+    ///
+    /// Marks columns done on first WMO lapse-rate crossing (`-dT/dz <= 2e-3 K m-1`) inside
+    /// `[p_min_pa, p_max_pa]` or once `p < p_min_pa`; returns `Ok(true)` when all columns complete.
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,

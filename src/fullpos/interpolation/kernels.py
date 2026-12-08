@@ -1,3 +1,12 @@
+"""Low-level OpenIFS CY49R1 horizontal interpolation and surface-postprocessing kernels.
+
+Handles coordinate normalization (north-to-south latitudes, ascending uniform
+longitudes with cyclic seam stripping and ``lon0`` target shifting), native
+``float32``/``float64`` dtype preservation, and Fortran/C memory-layout marshaling
+for ``SUHOW1``/``SUHOW2``/``SUHOX1``, ``FPINT4``/``FPINT12``/``FPINT4X``,
+``FPNEAR``/``FPAVG``, ``FPHOR12``, ``FPACHMT``, and ``FPGEO``/``FPTENSOR``.
+"""
+
 from __future__ import annotations
 
 from importlib import import_module
@@ -113,7 +122,12 @@ def fpint12_kernel(
     ldml: bool = False,
     pundef: float = 1.0e20,
 ) -> np.ndarray:
-    """Call the native OpenIFS/FULLPOS ``FPINT12`` kernel."""
+    """Call the native OpenIFS/FULLPOS ``FPINT12`` 12-point quadratic kernel.
+
+    Expects pre-built Fortran-ordered buffers matching :func:`fpint4_kernel` plus
+    ``ldmono`` per-field monotonicity flags (clamping interpolated values to the
+    4-point surrounding min/max envelope).
+    """
     add_native_runtime_dir()
     _ectrans = _load_ectrans()
 
@@ -147,7 +161,11 @@ def fpavg_kernel(
     ldmask=None,
     pundef: float = 1.0e20,
 ) -> np.ndarray:
-    """Call the native OpenIFS/FULLPOS ``FPAVG`` kernel."""
+    """Call the native OpenIFS/FULLPOS ``FPAVG`` halo-averaging kernel over ``SUHOX1`` indices.
+
+    Masked or missing (``pundef``) neighbors are excluded via ``pmask``/``kmask``; see
+    :func:`fpint4_kernel` for buffer layout conventions.
+    """
     add_native_runtime_dir()
     _ectrans = _load_ectrans()
 
@@ -172,7 +190,11 @@ def fpnear_kernel(
     ldmask=None,
     pundef: float = 1.0e20,
 ) -> np.ndarray:
-    """Call the native OpenIFS/FULLPOS ``FPNEAR`` kernel."""
+    """Call the native OpenIFS/FULLPOS ``FPNEAR`` nearest-neighbor halo kernel.
+
+    Selects the closest valid neighbor in ``ks0`` subject to ``pmask``/``kmask``; see
+    :func:`fpint4_kernel` for buffer layout conventions.
+    """
     add_native_runtime_dir()
     _ectrans = _load_ectrans()
 
@@ -197,7 +219,11 @@ def fpint4x_kernel(
     ldmask=None,
     pundef: float = 1.0e20,
 ) -> np.ndarray:
-    """Call the native OpenIFS/FULLPOS ``FPINT4X`` missing-value-aware 4-point kernel."""
+    """Call the native OpenIFS/FULLPOS ``FPINT4X`` missing-value-aware 4-point kernel.
+
+    Uses precomputed 16-pattern land/sea/missing bitmasks ``kpsl`` (from ``SUHOWLSM``)
+    to renormalize valid bilinear corners or fall back to ``pundef``.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("fpint4x_kernel")
 
@@ -313,7 +339,11 @@ def horizontal_masked_regular_kernel_batch(
     fill_value: float = float("nan"),
     missing_mode: str = "renormalize",
 ) -> np.ndarray:
-    """Call native OpenIFS CY49R1 mask-aware horizontal interpolation for a field-major batch."""
+    """Batched variant of :func:`horizontal_masked_regular_kernel` over ``(nfields, ...)`` fields.
+
+    Expects field-major ``values`` (accepting 2D/3D regular or 1D/2D packed inputs)
+    and reuses one ``SUHOW``/``SUHOX`` plan across all fields in a single native call.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("horizontal_masked_regular_kernel_batch")
 
@@ -441,7 +471,11 @@ def horizontal_regular_kernel_batch(
     monotonic: bool = False,
     polar_mode: str = "legacy",
 ) -> np.ndarray:
-    """Call native FULLPOS regular/high-order interpolation for multiple fields in a single zero-copy pass."""
+    """Batched variant of :func:`horizontal_regular_kernel` in a single C-contiguous pass.
+
+    Reuses a single ``SUHOW1``/``SUHOW2`` plan (with ``polar_mode`` and ``monotonic``
+    support) across all fields; outputs have shape ``(nfields, *target_lats.shape)``.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("horizontal_regular_kernel_batch_field_major")
 
@@ -522,10 +556,11 @@ def horizontal_halo_kernel(
     method: str = "nearest",
     kslwide: int = 1,
 ) -> np.ndarray:
-    """Call native FULLPOS ``SUHOX1`` plus ``FPNEAR``/``FPAVG``.
+    """Call native FULLPOS ``SUHOX1`` plus ``FPNEAR``/``FPAVG`` on unmasked fields.
 
-    This is the unmasked halo interpolation path. ``kslwide`` is the FULLPOS
-    halo half-width; the default ``1`` uses a 2x2 halo.
+    ``kslwide`` sets the halo half-width (default ``1`` yields a 2x2 cell halo).
+    Applies ``np.nextafter(..., np.inf)`` to target longitudes so boundary ties match
+    ECMWF Fortran ``SUHOX1`` floor-index rounding deterministically.
     """
     add_native_runtime_dir()
     _ectrans = _load_ectrans()
@@ -568,7 +603,11 @@ def horizontal_halo_kernel_batch(
     method: str = "nearest",
     kslwide: int = 1,
 ) -> np.ndarray:
-    """Call native FULLPOS halo interpolation for multiple fields at once."""
+    """Batched variant of :func:`horizontal_halo_kernel` reusing one ``SUHOX1`` halo plan.
+
+    Zero-copy transposes C-contiguous ``(nfields, nsrc)`` into Fortran layout for the
+    native ``horizontal_halo_kernel_batch`` entry point.
+    """
     add_native_runtime_dir()
     _ectrans = _load_ectrans()
 
@@ -1203,7 +1242,13 @@ def correct_surface_orography_kernel(
     clip_humidity: bool = True,
     rh_percent: bool = False,
 ) -> dict[str, np.ndarray]:
-    """Call native Pure-Rust OpenIFS CY49R1 surface orography-difference corrections."""
+    """Call native OpenIFS CY49R1 surface orography-difference corrections (lapse-rate/hydrostatic).
+
+    Adjusts ``sp``, ``t2m``, ``ts``, ``q2m``, and/or ``rh2m`` for elevation mismatch
+    between ``source_orography`` and ``target_orography`` (in ``m^2/s^2`` when
+    ``orography_is_geopotential=True``, else meters), optionally restricting to
+    ``water_only`` points and clipping supersaturated humidity.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("correct_surface_orography")
     return fn(
@@ -1233,7 +1278,12 @@ def clip_physical_field_kernel(
     sea_val: float | None = None,
     threshold: float | None = None,
 ) -> np.ndarray:
-    """Call native Pure-Rust OpenIFS CY49R1 physical bounds & land/sea clipping."""
+    """Call native OpenIFS CY49R1 physical bounds and land/sea clipping on postprocessed fields.
+
+    Enforces domain-specific bounds for ``field_kind`` (e.g. non-negative humidity/precip,
+    ``[0, 1]`` cloud fraction, sea-surface freezing clamping via ``surface_temperature``
+    and ``lsm``) without Python loops.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("clip_physical_field")
     return fn(
@@ -1265,7 +1315,12 @@ def fphor12_clip_kernel(
     default_scale: float = 1.0,
     default_threshold: float = 0.0,
 ) -> np.ndarray:
-    """Call native Pure-Rust OpenIFS CY49R1 ``FPHOR12`` corrector (``KORR=1..7``)."""
+    """Call native OpenIFS CY49R1 ``FPHOR12`` post-interpolation corrector (``KORR=1..7``).
+
+    Applies exact Fortran ``FPHOR12`` clipping/masking modes selected by integer ``korr``
+    using optional ``lsm`` mask, ``psea`` fill, ``pmin``/``pmax`` envelopes, ``pscal``,
+    and ``ptt`` threshold fields.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("fphor12_clip")
     return fn(
@@ -1304,7 +1359,11 @@ def diagnose_surface_achmt_kernel(
     default_p_surf: float = 101325.0,
     water_only: bool = False,
 ) -> dict[str, np.ndarray]:
-    """Call native Pure-Rust OpenIFS ``FPACHMT`` screen-level 2 m / 10 m diagnostics."""
+    """Call native OpenIFS ``FPACHMT`` Monin–Obukhov screen-level 2 m / 10 m diagnostics.
+
+    Computes ``t2m``, ``q2m``, ``rh2m``, ``u10m``, and ``v10m`` from lowest model-level
+    state ``(t_low, q_low, u_low, v_low)`` and surface boundary ``(ts, qs, z0m, z0h)``.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("diagnose_surface_achmt")
     return fn(
@@ -1334,7 +1393,13 @@ def rotate_vector_field_kernel(
     *,
     inverse: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Call native Pure-Rust OpenIFS ``FPGEO``/``FPTENSOR`` vector field rotation."""
+    """Call native OpenIFS ``FPGEO``/``FPTENSOR`` 2D vector rotation by local meridian angles.
+
+    Forward (``inverse=False``) transforms geographic ``(u, v)`` into target
+    grid-relative ``(u_rot, v_rot)`` (``u_rot = u * cos_alpha + v * sin_alpha``,
+    ``v_rot = -u * sin_alpha + v * cos_alpha``); ``inverse=True`` transforms
+    grid-relative components back to geographic ``(u_geo, v_geo)``.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("rotate_vector_field")
     return fn(u, v, cos_alpha, sin_alpha, inverse=bool(inverse))
@@ -1349,7 +1414,11 @@ def rotate_tensor_field_kernel(
     *,
     inverse: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Call native Pure-Rust OpenIFS ``FPTENSOR`` 2nd-order symmetric tensor rotation."""
+    """Call native OpenIFS ``FPTENSOR`` 2nd-order symmetric tensor ``(t11, t12, t22)`` rotation.
+
+    Rotates symmetric stress/flux tensors (e.g. momentum flux or strain rate) by
+    ``2 * alpha`` using ``(cos_alpha, sin_alpha)``; see :func:`rotate_vector_field_kernel`.
+    """
     add_native_runtime_dir()
     fn = _load_native_fn("rotate_tensor_field")
     return fn(t11, t12, t22, cos_alpha, sin_alpha, inverse=bool(inverse))

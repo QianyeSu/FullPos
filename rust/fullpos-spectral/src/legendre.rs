@@ -601,8 +601,13 @@ pub(crate) fn eval_legendre_split_nh(
     (sym_blocks, asym_blocks)
 }
 
-/// Inverse Legendre transform from spectral coefficients `(nfld, nspec2)` to global Fourier space
-/// `(nfld, nlat, 2 * (trunc + 1))` using `faer` DGEMM and N/S hemispheric recombination (`LEINV` + `ASRE1B`).
+/// Inverse Legendre transform from spectral coefficients `(nfld, nspec2)` to global Fourier
+/// space `(nfld, nlat, 2 * (trunc + 1))` using `faer` DGEMM and N/S hemispheric recombination
+/// (`LEINV` + `ASRE1B`).
+///
+/// Expects `spectral` in standard ECTRANS triangular order (`outer m = 0..=trunc`,
+/// `inner n = m..=trunc`, interleaved `(re, im)` with `im == 0` at `m = 0`), and writes
+/// real/imag Fourier pairs per ring north-to-south, respecting `table.lat_starts[m]`.
 pub fn leinv(
     table: &LegendreTable,
     spectral: &[f64],

@@ -597,6 +597,9 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
 
 /// Zero-3D cross-chunk continuity vertical velocity accumulator built atop
 /// [`StreamingColumnCumsumState`].
+/// Note: hybrid and 1D-pressure constructors enforce top-to-bottom level ordering (`p[0] < p[nlev-1]`)
+/// because continuity integrates downward from the TOA boundary condition `omega = 0` (see
+/// `StreamingVerticalVelocityState` and `vertical_velocity_strided`).
 #[derive(Debug, Clone)]
 pub struct StreamingVerticalVelocityState {
     cumsum: StreamingColumnCumsumState,
@@ -757,27 +760,33 @@ impl StreamingVerticalVelocityState {
         })
     }
 
+    /// Record input precision (`f32` vs `f64`) used by `StreamingAccumulator::estimate_memory_bytes`.
     pub fn with_input_is_f32(mut self, input_is_f32: bool) -> Self {
         self.input_is_f32 = input_is_f32;
         self
     }
 
+    /// Number of vertical levels accumulated so far along the top-down pass.
     pub fn steps_done(&self) -> usize {
         self.cumsum.steps_done()
     }
 
+    /// Total number of model/pressure levels expected across all chunks.
     pub fn nlev(&self) -> usize {
         self.cumsum.nlev()
     }
 
+    /// Outer leading dimension size (`n_outer` planes before the vertical axis).
     pub fn n_outer(&self) -> usize {
         self.cumsum.n_outer()
     }
 
+    /// Inner trailing dimension size (`n_inner` columns after the vertical axis).
     pub fn n_inner(&self) -> usize {
         self.cumsum.n_inner()
     }
 
+    /// Estimate resident state, per-level input, and tile scratch bytes for `chunk_levels`.
     pub fn estimate_memory_bytes_typed(
         &self,
         chunk_levels: usize,
@@ -802,6 +811,7 @@ impl StreamingVerticalVelocityState {
         )
     }
 
+    /// Clear accumulated column-cumsum state and `prev_s` seam buffers for reuse.
     pub fn reset(&mut self) {
         self.cumsum.reset();
         reset_vec_with(&mut self.prev_s, self.cumsum.ncol(), 0.0);

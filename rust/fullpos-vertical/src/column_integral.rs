@@ -31,9 +31,14 @@ use crate::targets::VERTICAL_TILE_COLS;
 const STRIDED_TILE_COLS: usize = 128;
 
 /// Concrete zero-initialized allocation and zero-copy `f64` slice view helper.
+///
+/// Rationale: `f32` outputs allocate directly in `f32` and accumulate in-register in `f64`,
+/// while `f64` inputs expose `&[f64]` without copying via `as_f64_slice`.
 pub trait ZeroAllocFloat: FullposFloat {
+    /// Allocate a zeroed `Vec<Self>` of `len` elements.
     fn alloc_zeroed(len: usize) -> Vec<Self>;
 
+    /// Borrow `slice` as `&[f64]` without copying when `Self` is `f64`, else `None`.
     fn as_f64_slice(slice: &[Self]) -> Option<&[f64]>;
 }
 

@@ -57,7 +57,10 @@ const MAX_HEALPIX_FIELDS_PER_CHUNK: usize = 32;
 /// Exact-underflow threshold for polar Legendre row trimming (`0.0` precision impact).
 const POLAR_ZERO_TRIM_EPS: f64 = 1.0e-300;
 
-/// Cache key identifying a [`HealpixSpectralPlan`] (`nside`, `order`, `trunc`).
+/// Cache key identifying a [`HealpixSpectralPlan`] by `(nside, order, trunc)`.
+///
+/// Note that [`HealpixSpectralPlanCache::get_or_build`] still shares the heavy
+/// Legendre/FFT/twiddle core across `Ring` and `Nested` entries with matching `(nside, trunc)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HealpixSpectralPlanKey {
     pub nside: usize,
@@ -378,6 +381,10 @@ impl HealpixSpectralCore {
 
 /// Precomputed spherical harmonic transform plan for a HEALPix grid `H<N>` / `HN<N>` and
 /// triangular truncation `T`.
+///
+/// Stores exact equatorial symmetry tables (`2 * nside` NH + equator rings), polar
+/// zero-trimmed Legendre rows (`POLAR_ZERO_TRIM_EPS = 1e-300`), cached `realfft` plans,
+/// and (for `Nested` grids) a compact `u32` `ring_to_nest` LUT fused into gather/scatter.
 pub struct HealpixSpectralPlan {
     /// Target/source HEALPix grid descriptor (`nside`, `order`, `nrings`, `npoints`).
     pub spec: HealpixGridSpec,
@@ -413,7 +420,9 @@ impl fmt::Debug for HealpixSpectralPlan {
 }
 
 impl HealpixSpectralPlan {
-    /// Build a [`HealpixSpectralPlan`] for HEALPix grid `spec` and triangular truncation `trunc`.
+    /// Build a [`HealpixSpectralPlan`] for HEALPix grid `spec` and triangular truncation `trunc`,
+    /// precomputing `SULEG` Legendre tables up to `n = trunc + 1`, `realfft` plans, and
+    /// modulo-`nlon` phase-shift twiddles `exp(±i * m * lon0)`.
     pub fn build(spec: HealpixGridSpec, trunc: usize) -> Result<Self> {
         Self::build_with_core(spec, trunc, None)
     }
@@ -1574,8 +1583,12 @@ impl HealpixSpectralPlan {
         }
     }
 
-    /// Synthesize scalar spherical harmonic coefficients `(nfld, nspec2)` onto this HEALPix grid
-    /// `(nfld, npix)`, writing directly into `out`.
+    /// Synthesize scalar ECTRANS spectral coefficients `(nfld, nspec2)` onto this HEALPix grid
+    /// `(nfld, npix)` (`npix = 12 * nside^2`), writing directly into `out`.
+    ///
+    /// Executes bounded-chunk `LEINV -> FTINV` with exact modulo-`nlon` phase-shifted aliasing
+    /// folding on narrow polar rings (`m >= nlon / 2`) and fuses `Nested` permutation directly
+    /// on writeback.
     pub fn synthesis_into<T: FullposFloat>(
         &self,
         coefficients: &[T],
@@ -1620,7 +1633,7 @@ impl HealpixSpectralPlan {
         Ok(())
     }
 
-    /// Synthesize scalar spherical harmonic coefficients `(nfld, nspec2)` onto this HEALPix grid.
+    /// Allocating wrapper around [`Self::synthesis_into`] returning `(nfld, npix)`.
     pub fn synthesis<T: FullposFloat>(&self, coefficients: &[T], nfld: usize) -> Result<Vec<T>> {
         let mut out = vec![T::ZERO; nfld * self.spec.npoints];
         self.synthesis_into(coefficients, nfld, &mut out)?;
@@ -1628,7 +1641,10 @@ impl HealpixSpectralPlan {
     }
 
     /// Synthesize horizontal wind `(u, v)` stacked `(2 * nvordiv, npix)` on this HEALPix grid
-    /// from spectral `(vorticity, divergence)` `(nvordiv, nspec2)`, matching `ecTrans` `VDTUV`.
+    /// from spectral `(vorticity, divergence)` `(nvordiv, nspec2)` (`VDTUV -> LEINV -> FTINV`).
+    ///
+    /// First `nvordiv * npix` elements hold zonal wind `u` (positive east) and the second
+    /// hold meridional wind `v` (positive north).
     pub fn vordiv_synthesis_into<T: FullposFloat>(
         &self,
         vorticity: &[T],
@@ -1806,7 +1822,7 @@ impl HealpixSpectralPlan {
         Ok(())
     }
 
-    /// Synthesize horizontal wind `(u, v)` stacked `(2 * nvordiv, npix)` on this HEALPix grid.
+    /// Allocating wrapper around [`Self::vordiv_synthesis_into`] returning `(2 * nvordiv, npix)`.
     pub fn vordiv_synthesis<T: FullposFloat>(
         &self,
         vorticity: &[T],
@@ -1818,9 +1834,14 @@ impl HealpixSpectralPlan {
         Ok(out)
     }
 
-    /// Direct spherical harmonic analysis (`H<N> -> SH(T_max)`) using equal-area pixel weights
-    /// `w = 4π / npix` (`w_ring = nlon / npix`) and `niter` (`0..=10`) chunk-local Richardson
-    /// iterative refinement sweeps (`a_{k+1} = a_k + A(f - S(a_k))`).
+    /// Direct spherical harmonic analysis (`H<N> -> SH(T_max)`) writing `(nfld, nspec2)` into
+    /// `out_spec`.
+    ///
+    /// Applies equal-area IFS ring quadrature weights `w_ring = nlon / npix` (`sum == 1.0`,
+    /// equatorial ring weighted once) plus `niter` (`0..=10`) chunk-local Richardson
+    /// sweeps `a_{k+1} = a_k + LEDIR(orig_bins - fold_twiddle(LEINV(a_k)))` directly in
+    /// Fourier space, eliminating redundant FFT passes while driving band-limited residuals
+    /// below `1e-12`.
     pub fn fit_into<T: FullposFloat>(
         &self,
         values: &[T],
@@ -1915,8 +1936,7 @@ impl HealpixSpectralPlan {
         Ok(())
     }
 
-    /// Direct spherical harmonic analysis (`H<N> -> SH(T_max)`) returning a newly allocated
-    /// spectral buffer `(nfld, nspec2)`.
+    /// Allocating wrapper around [`Self::fit_into`] returning `(nfld, nspec2)`.
     pub fn fit<T: FullposFloat>(&self, values: &[T], nfld: usize, niter: usize) -> Result<Vec<T>> {
         let mut out = vec![T::ZERO; nfld * self.nspec2];
         self.fit_into(values, nfld, niter, &mut out)?;
@@ -2024,8 +2044,8 @@ pub fn global_healpix_spectral_cache() -> &'static HealpixSpectralPlanCache {
     GLOBAL_HEALPIX_CACHE.get_or_init(HealpixSpectralPlanCache::new)
 }
 
-/// Synthesize scalar spherical harmonic coefficients `(nfld, nspec2)` onto a HEALPix grid
-/// `(nfld, npix)`, writing directly into `out`.
+/// Synthesize scalar coefficients via [`global_healpix_spectral_cache`] and
+/// [`HealpixSpectralPlan::synthesis_into`].
 pub fn healpix_synthesis_into<T: FullposFloat>(
     coefficients: &[T],
     nfld: usize,
@@ -2037,7 +2057,7 @@ pub fn healpix_synthesis_into<T: FullposFloat>(
     plan.synthesis_into(coefficients, nfld, out)
 }
 
-/// Synthesize scalar spherical harmonic coefficients `(nfld, nspec2)` onto a HEALPix grid.
+/// Allocating wrapper around [`healpix_synthesis_into`].
 pub fn healpix_synthesis<T: FullposFloat>(
     coefficients: &[T],
     nfld: usize,
@@ -2048,8 +2068,8 @@ pub fn healpix_synthesis<T: FullposFloat>(
     plan.synthesis(coefficients, nfld)
 }
 
-/// Synthesize horizontal wind `(u, v)` stacked `(2 * nvordiv, npix)` on a HEALPix grid
-/// from spectral `(vorticity, divergence)` `(nvordiv, nspec2)`, writing directly into `out_uv`.
+/// Synthesize stacked `(u, v)` winds via [`global_healpix_spectral_cache`] and
+/// [`HealpixSpectralPlan::vordiv_synthesis_into`].
 pub fn healpix_vordiv_synthesis_into<T: FullposFloat>(
     vorticity: &[T],
     divergence: &[T],
@@ -2062,8 +2082,7 @@ pub fn healpix_vordiv_synthesis_into<T: FullposFloat>(
     plan.vordiv_synthesis_into(vorticity, divergence, nvordiv, out_uv)
 }
 
-/// Synthesize horizontal wind `(u, v)` stacked `(2 * nvordiv, npix)` on a HEALPix grid
-/// from spectral `(vorticity, divergence)` `(nvordiv, nspec2)`.
+/// Allocating wrapper around [`healpix_vordiv_synthesis_into`].
 pub fn healpix_vordiv_synthesis<T: FullposFloat>(
     vorticity: &[T],
     divergence: &[T],
@@ -2075,8 +2094,8 @@ pub fn healpix_vordiv_synthesis<T: FullposFloat>(
     plan.vordiv_synthesis(vorticity, divergence, nvordiv)
 }
 
-/// Direct spherical harmonic analysis (`H<N> -> SH(T_max)`) with optional Richardson iterative
-/// refinement (`niter.unwrap_or(DEFAULT_HEALPIX_FIT_ITERATIONS)`, `0..=10`), writing into `out`.
+/// Analyze HEALPix scalar fields via [`global_healpix_spectral_cache`] and
+/// [`HealpixSpectralPlan::fit_into`] (`niter` defaults to [`DEFAULT_HEALPIX_FIT_ITERATIONS`]).
 pub fn healpix_fit_into<T: FullposFloat>(
     values: &[T],
     nfld: usize,
@@ -2094,8 +2113,7 @@ pub fn healpix_fit_into<T: FullposFloat>(
     )
 }
 
-/// Direct spherical harmonic analysis (`H<N> -> SH(T_max)`) with optional Richardson iterative
-/// refinement (`niter.unwrap_or(DEFAULT_HEALPIX_FIT_ITERATIONS)`, `0..=10`).
+/// Allocating wrapper around [`healpix_fit_into`].
 pub fn healpix_fit<T: FullposFloat>(
     values: &[T],
     nfld: usize,

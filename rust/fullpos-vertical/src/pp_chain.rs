@@ -3342,11 +3342,16 @@ pub(crate) fn ctstar_point_with_tc<C: ThermoConstSource>(
     (ptstar, pt0)
 }
 
+/// Compute `(ptstar, pt0)` at one column using default CY49R1 thermodynamic constants.
+///
+/// `ptstar` extrapolates `t_bot` adiabatically along `RDTDZ1` from `pres_bot` to `pres_surf`,
+/// and `pt0 = ptstar - (RDTDZ1 / g) * orog` reduces it to mean sea level.
 #[inline]
 pub fn ctstar_point(t_bot: f64, pres_surf: f64, pres_bot: f64, orog: f64) -> (f64, f64) {
     ctstar_point_with_tc(t_bot, pres_surf, pres_bot, orog, DefaultThermo)
 }
 
+/// Compute `(ptstar, pt0)` at one column with caller-supplied [`ThermodynamicConstants`].
 #[inline]
 pub fn ctstar_point_with_constants(
     t_bot: f64,

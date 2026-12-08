@@ -1861,7 +1861,7 @@ fn compute_global_extrema(
 // ============================================================================
 
 /// Reusable FCT/CAAS conservative remapping plan bundling cached 1st/2nd-order plans and
-/// target cell solid angles.
+/// lazily computed target cell solid angles ([`grid_cell_areas`]).
 #[derive(Debug)]
 pub struct ConservativeFctPlan {
     plan_1st: Arc<ConservativePlan>,
@@ -3360,6 +3360,11 @@ fn apply_mass_weighted_conservative_fct_impl(
 
 /// Fused mass-weighted conservative remapping `(nfields, n_src) -> (nfields, n_tgt)` with
 /// CAAS or FCT property preservation over target cell weights `w_j = A_j * dp_tgt_j`.
+///
+/// Remaps tracer mass `q * dp` conservatively using `order` (`1` or `2` with `limiter`),
+/// normalizes by conservatively remapped target pressure thickness `dp_tgt`, and enforces
+/// local/global bounds and optional `[min_val, max_val]` without sacrificing `< 1e-14`
+/// global tracer mass conservation.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_mass_weighted_conservative_fct_batch<T: ZeroAllocFloat>(
     q: &[T],

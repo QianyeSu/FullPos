@@ -85,7 +85,11 @@ pub fn active_rayon_threads() -> usize {
 }
 
 /// Execute a type-erased closure once inside `target` scoped Rayon threads
-/// (or directly on the current pool when `None`).
+/// (or directly on the current pool when `None` or `eff == rayon::current_num_threads()`).
+///
+/// Thread pools of distinct sizes are retained in a bounded LRU cache
+/// (`MAX_CACHED_POOLS = 8`) and constructed outside the cache mutex so concurrent
+/// callers requesting different sizes do not serialize.
 #[inline(never)]
 pub fn run_with_resolved_dyn(target: Option<usize>, f: &mut (dyn FnMut() + Send)) {
     let Some(n) = target else {
@@ -105,6 +109,11 @@ pub fn run_with_resolved_dyn(target: Option<usize>, f: &mut (dyn FnMut() + Send)
 
 /// Execute `f` with an already-resolved optional scoped thread count `target`,
 /// avoiding redundant thread-local lookups when the caller already captured it.
+///
+/// Uses [`ManuallyDrop`] + [`MaybeUninit`] so `FnOnce() -> R` moves across the
+/// dynamic [`run_with_resolved_dyn`] boundary without heap boxing; panics propagate
+/// cleanly without leaving uninitialized state or mutating the caller's thread-local
+/// override.
 #[inline]
 pub fn run_with_resolved<R: Send>(target: Option<usize>, f: impl FnOnce() -> R + Send) -> R {
     let mut func = ManuallyDrop::new(f);

@@ -1,3 +1,27 @@
+"""Horizontal grid descriptors, coordinate generators, and GRIB2/CF metadata adapters.
+
+Covers all seven FullPos horizontal grid families:
+
+1. :class:`GaussianGrid` — regular (``F<n>``), octahedral reduced (``O<n>``), and
+   classic reduced (``N<n>`` with explicit ``pl``). North-to-south ``SUGAW`` latitudes
+   with ``nlat = 2 * n`` rings and ``[0, 360)`` longitudes.
+2. :class:`RegularLatLonGrid` — rectangular ``LL`` grids (default cell-centered
+   north-to-south, or pole-inclusive when ``include_poles=True``).
+3. :class:`HealpixGrid` — ECMWF equal-area ``H<nside>`` (ring) and ``HN<nside>``
+   (power-of-2 nested) meshes with ``12 * nside^2`` pixels.
+4. :class:`CubedSphereGrid` — 6-panel gnomonic ``C<n>`` meshes of shape ``(6, n, n)``
+   with ``equiangular`` or ``equidistant`` panel spacing.
+5. :class:`CurvilinearGrid` — 2D ``(ny, nx)`` spherical meshes (e.g. NEMO/ORCA) with
+   optional zonal periodicity (``periodic_x``) and Arctic tripolar fold (``tripolar_north``).
+6. :class:`ProjectedGrid` — regional map projections (LCC, Mercator, Polar Stereographic,
+   Rotated Lat-Lon, LAEA) and geostationary ``space_view``.
+7. :class:`UnstructuredGrid` — 1D point clouds or finite-element meshes with ``uint32``
+   triangle, quad, or mixed CSR cell connectivity.
+
+Internal coordinate tables are cached read-only via ``lru_cache``; public coordinate
+methods always return writable copies.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -22,7 +46,13 @@ def _normalize_grib_lon(lon: float) -> float:
 
 @dataclass(frozen=True)
 class GaussianGrid:
-    """Description of a supported ECMWF Gaussian grid."""
+    """ECMWF global Gaussian grid descriptor (regular ``F<n>``, octahedral ``O<n>``, or classic ``N<n>``).
+
+    Latitude rings are ordered north-to-south (``nlat = 2 * n``) at exact ``SUGAW``
+    Gaussian quadrature nodes excluding the poles. For reduced grids (``is_reduced``),
+    ``pl`` stores the symmetric north-to-south per-ring longitude counts (length ``2 * n``),
+    and ``work_nlon = max(pl)``; for regular grids, ``pl is None`` and ``work_nlon = 4 * n``.
+    """
 
     name: str
     n: int
@@ -56,7 +86,7 @@ class GaussianGrid:
         return int(sum(self.pl))
 
     def to_grib_attrs(self) -> dict[str, object]:
-        """Return WMO GRIB2 Gaussian grid metadata attributes."""
+        """Return WMO GRIB2 Section 3 metadata (``regular_gg`` or ``reduced_gg`` with ``GRIB_pl``)."""
         if self.is_reduced:
             assert self.pl is not None
             return {
@@ -74,7 +104,13 @@ class GaussianGrid:
 
 @dataclass(frozen=True, slots=True)
 class RegularLatLonGrid:
-    """Description of a regular latitude/longitude (``LL``) grid."""
+    """Rectangular latitude/longitude (``LL``) grid descriptor of shape ``(nlat, nlon)``.
+
+    By default, grids built via :func:`regular_latlon_grid` are cell-centered
+    north-to-south (``90 - (k + 0.5) * lat_step``) with longitudes starting at
+    ``lon_start = 0.0`` degrees east; custom explicit 1D coordinate axes may run in
+    either orientation.
+    """
 
     name: str
     nlat: int
@@ -119,7 +155,7 @@ class RegularLatLonGrid:
         return _regular_latlon_axes_ro(self)[1].copy()
 
     def to_grib_attrs(self) -> dict[str, object]:
-        """Return WMO GRIB2 regular latitude/longitude metadata attributes."""
+        """Return WMO GRIB2 ``regular_ll`` metadata with scanning flags inferred from axis order."""
         lats, lons = _regular_latlon_axes_ro(self)
         return {
             "GRIB_gridType": "regular_ll",
@@ -154,7 +190,18 @@ def regular_latlon_grid(
     lon_start: float = 0.0,
     name: str | None = None,
 ) -> RegularLatLonGrid:
-    """Build a :class:`RegularLatLonGrid` from resolution steps or explicit 1D coordinates."""
+    """Build a :class:`RegularLatLonGrid` from uniform angular steps or explicit 1D axes.
+
+    When uniform steps are given, ``lat_step`` and ``lon_step`` must divide ``180`` and
+    ``360`` degrees exactly (within ``1e-10``):
+
+    - ``include_poles=False`` (default): produces ``180 / lat_step`` cell-centered rows
+      from ``90 - 0.5 * lat_step`` down to ``-90 + 0.5 * lat_step``.
+    - ``include_poles=True``: produces ``180 / lat_step + 1`` node-centered rows from
+      ``+90.0`` down to ``-90.0`` (clamping the final ring exactly to ``-90.0``).
+
+    Longitudes span ``lon_start + k * lon_step`` for ``k = 0 .. nlon - 1``.
+    """
     if latitudes is not None or longitudes is not None:
         if latitudes is None or longitudes is None:
             raise ValueError("pass both latitudes and longitudes for custom RegularLatLonGrid")
@@ -269,7 +316,12 @@ def _parse_regular_latlon_str(spec: str) -> RegularLatLonGrid:
 
 
 def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
-    """Parse a regular latitude/longitude grid spec such as ``'LL1.0'`` or ``'LL0.25'``."""
+    """Parse an ``LL`` grid string (e.g. ``'LL1.0'``, ``'LL0.25x0.5'``) or mapping descriptor.
+
+    Mapping inputs accept either explicit ``latitudes``/``longitudes`` arrays or
+    ``resolution`` / ``lat_step`` / ``lon_step`` with optional ``include_poles`` and
+    ``lon_start``.
+    """
     if isinstance(spec, RegularLatLonGrid):
         return spec
     if isinstance(spec, str):
@@ -312,7 +364,12 @@ def grid_latitudes(
     | CubedSphereGrid
     | Mapping,
 ) -> np.ndarray:
-    """Return latitude coordinates in degrees for any supported Gaussian, LL, HEALPix, projected, unstructured, curvilinear, or cubed-sphere grid."""
+    """Return latitude coordinates in degrees across all seven supported grid families.
+
+    Returns 1D ``(nlat,)`` for Gaussian and ``RegularLatLonGrid``, 1D ``(npoints,)``
+    for ``HealpixGrid`` and ``UnstructuredGrid``, 2D ``(ny, nx)`` for ``ProjectedGrid``
+    and ``CurvilinearGrid``, and 3D ``(6, n, n)`` cell centers for ``CubedSphereGrid``.
+    """
     parsed = (
         grid
         if isinstance(
@@ -355,7 +412,12 @@ def grid_longitudes(
     | CubedSphereGrid
     | Mapping,
 ) -> np.ndarray:
-    """Return longitude coordinates in degrees for any regular Gaussian, LL, HEALPix, projected, unstructured, curvilinear, or cubed-sphere grid."""
+    """Return longitude coordinates in degrees across non-reduced grid families.
+
+    Shapes match :func:`grid_latitudes` (with 1D ``(nlon,)`` on regular Gaussian and
+    ``RegularLatLonGrid``). Raises ``ValueError`` for reduced Gaussian grids (``O*`` or
+    classic ``N*``), whose longitude counts vary per latitude ring.
+    """
     parsed = (
         grid
         if isinstance(
@@ -392,7 +454,11 @@ def grid_longitudes(
 
 
 def octahedral_pl(n: int) -> np.ndarray:
-    """Return ECMWF octahedral reduced Gaussian row lengths for ``O<n>``."""
+    """Return ECMWF octahedral reduced Gaussian row lengths ``pl`` (length ``2 * n``) for ``O<n>``.
+
+    Follows the IFS octahedral progression ``pl[k] = 20 + 4 * k`` for northern rings
+    ``k = 0 .. n - 1`` mirrored across the equator (total points ``4 * n * (n + 9)``).
+    """
     if n <= 0:
         raise ValueError("octahedral resolution must be positive")
     north = 20 + 4 * np.arange(2 * n // 2, dtype=np.int64)
@@ -400,7 +466,11 @@ def octahedral_pl(n: int) -> np.ndarray:
 
 
 def classic_reduced_grid_from_pl(n: int, pl) -> GaussianGrid:
-    """Build a classic reduced Gaussian grid from GRIB row lengths."""
+    """Build a ``classic_reduced`` ``N<n>`` :class:`GaussianGrid` from explicit GRIB ``pl`` counts.
+
+    Enforces ``len(pl) == 2 * n``, strictly positive counts, and exact north-south
+    mirror symmetry (``pl == pl[::-1]``), setting ``work_nlon = max(pl)``.
+    """
     if n <= 0:
         raise ValueError("grid resolution must be positive")
     arr = np.asarray(pl, dtype=np.int64)
@@ -448,7 +518,11 @@ def _gaussian_latitudes_ecmwf_ro(nlat: int) -> np.ndarray:
 
 
 def gaussian_latitudes(nlat: int) -> np.ndarray:
-    """Return ECMWF ``SUGAW`` Gaussian latitudes in degrees (north-to-south)."""
+    """Return north-to-south ECMWF ``SUGAW`` Gaussian quadrature latitudes in degrees.
+
+    Delegates to the native OpenIFS ``SUGAW`` solver when available (falling back to
+    ``numpy.polynomial.legendre.leggauss``) and returns a writable 1D ``float64`` copy.
+    """
     return _gaussian_latitudes_ecmwf_ro(int(nlat)).copy()
 
 
@@ -616,9 +690,16 @@ def parse_grid(
     | CurvilinearGrid
     | CubedSphereGrid
 ):
-    """Parse a grid name such as ``O320``, ``F320``, ``LL1.0``, ``H32``, ``HN64``, ``C96``,
-    or pass through a parsed grid object (including ``ProjectedGrid``, ``UnstructuredGrid``,
-    ``CurvilinearGrid``, and ``CubedSphereGrid``)."""
+    """Parse a canonical grid string, descriptor mapping, or pass through a grid object.
+
+    String conventions:
+    - ``O<n>``: ECMWF octahedral reduced Gaussian (e.g. ``O320``, ``O1280``).
+    - ``F<n>`` / ``N<n>``: regular ``2*n x 4*n`` Gaussian (for classic reduced ``N*`` with
+      varying ``pl``, pass a ``GaussianGrid`` or use :func:`infer_grid_from_attrs`).
+    - ``LL<deg>`` / ``LL<dlat>x<dlon>``: cell-centered regular lat/lon.
+    - ``H<n>`` / ``HR<n>`` (ring) and ``HN<n>`` (nested): ECMWF HEALPix.
+    - ``C<n>`` / ``C<n>_equidistant``: 6-panel gnomonic cubed-sphere.
+    """
     if isinstance(
         name,
         (
@@ -646,7 +727,14 @@ def parse_grid(
 def infer_grid_from_attrs(
     attrs: Mapping[str, Any] | None,
 ) -> str | GaussianGrid | HealpixGrid | RegularLatLonGrid:
-    """Infer a supported grid from GRIB-style xarray attributes."""
+    """Infer a grid specifier or descriptor from WMO GRIB2-style xarray attributes.
+
+    Precedence handles ``healpix`` (via ``GRIB_Nside`` or ``12 * nside^2`` point count),
+    ``reduced_gg`` (matching ``GRIB_pl`` against :func:`octahedral_pl` before falling back
+    to :func:`classic_reduced_grid_from_pl`), ``regular_gg`` (validating ``8 * N^2``
+    points), standalone ``GRIB_pl``, bare ``GRIB_N``, and ``regular_ll`` (inferring
+    ``include_poles`` from ``GRIB_numberOfPoints``).
+    """
     if not attrs:
         raise ValueError("source_grid is required when it cannot be inferred from metadata")
 
@@ -730,7 +818,7 @@ def infer_grid_name_from_attrs(attrs: Mapping | None) -> str:
 
 
 def infer_grid_name_from_shape(sizes: Mapping[str, int], dims: tuple[str, ...]) -> str:
-    """Infer a regular Gaussian ``F`` grid from latitude/longitude dimensions."""
+    """Infer ``F<n>`` from rectangular ``('latitude', 'longitude')`` sizes when ``nlon == 2 * nlat``."""
     if "latitude" not in dims or "longitude" not in dims:
         raise ValueError("source_grid is required when it cannot be inferred from metadata")
     nlat = int(sizes["latitude"])
@@ -920,7 +1008,12 @@ class ProjectedGrid:
         semi_minor_axis: float | None = None,
         name: str | None = None,
     ) -> ProjectedGrid:
-        """Construct a Lambert Azimuthal Equal Area (GDT 3.140) :class:`ProjectedGrid`."""
+        """Construct a Lambert Azimuthal Equal Area (WMO GDT 3.140) :class:`ProjectedGrid`.
+
+        Supports spherical (``earth_radius``) and ellipsoidal (``semi_major_axis`` /
+        ``semi_minor_axis``) Snyder forward/inverse equations; ``x0``/``y0`` default to
+        centering the grid around ``(lat0, lon0)``.
+        """
         eff_dy = float(dx) if dy is None else float(dy)
         eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
         eff_y0 = -0.5 * (int(ny) - 1) * eff_dy if y0 is None else float(y0)
@@ -961,7 +1054,10 @@ class ProjectedGrid:
     ) -> ProjectedGrid:
         """Construct a Geostationary Satellite View (WMO GDT 3.90) :class:`ProjectedGrid`.
 
-        ``dx``, ``dy``, ``x0``, ``y0`` specify satellite scanning angles in radians.
+        ``dx``, ``dy``, ``x0``, and ``y0`` specify satellite scanning angles in radians,
+        ``sweep_axis`` selects ``"x"`` (GOES-R) or ``"y"`` (Meteosat SEVIRI/MTG) gimbal
+        sweep order, and ``altitude`` is height above the sub-satellite surface in meters.
+        Off-disk pixels yield ``NaN`` coordinates (query via :meth:`earth_disk_mask`).
         """
         eff_dy = float(dx) if dy is None else float(dy)
         eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
@@ -1010,18 +1106,19 @@ class ProjectedGrid:
 
     @property
     def display_name(self) -> str:
+        """Human-readable label (explicit ``name`` or ``{projection}({ny}x{nx})``)."""
         if self.name:
             return self.name
         return f"{self.projection}({self.ny}x{self.nx})"
 
     def x_values(self) -> np.ndarray:
-        """Return 1D grid x-coordinates (meters, or rotated longitude degrees for ``rotated_latlon``)."""
+        """Return 1D x-coordinates (meters; radians for ``space_view``; rotated lon deg for ``rotated_latlon``)."""
         if self.projection == "rotated_latlon":
             return self.rlon_start + np.arange(self.nx, dtype=np.float64) * self.dlon
         return self.x0 + np.arange(self.nx, dtype=np.float64) * self.dx
 
     def y_values(self) -> np.ndarray:
-        """Return 1D grid y-coordinates (meters, or rotated latitude degrees for ``rotated_latlon``)."""
+        """Return 1D y-coordinates (meters; radians for ``space_view``; rotated lat deg for ``rotated_latlon``)."""
         if self.projection == "rotated_latlon":
             return self.rlat_start + np.arange(self.ny, dtype=np.float64) * self.dlat
         return self.y0 + np.arange(self.ny, dtype=np.float64) * self.dy
@@ -1041,7 +1138,11 @@ class ProjectedGrid:
         return self.latlon_and_rotation()[1].copy()
 
     def rotation_angles(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return 2D ``(cos_alpha, sin_alpha)`` wind-rotation cosines of shape ``(ny, nx)``."""
+        """Return 2D ``(cos_alpha, sin_alpha)`` local meridian wind-rotation cosines ``(ny, nx)``.
+
+        Satisfies ``u_geo = cos_alpha * u_grid - sin_alpha * v_grid``,
+        ``v_geo = sin_alpha * u_grid + cos_alpha * v_grid`` via :func:`rotate_vector_field_kernel`.
+        """
         _, _, ca, sa, _ = self.latlon_and_rotation()
         return ca.copy(), sa.copy()
 
@@ -1082,7 +1183,7 @@ class ProjectedGrid:
         return np.asarray(h, dtype=np.float64), np.asarray(k, dtype=np.float64)
 
     def earth_disk_mask(self) -> np.ndarray:
-        """Return 2D boolean mask ``(ny, nx)`` of points visible on the Earth disk."""
+        """Return 2D boolean mask ``(ny, nx)`` of points visible on the Earth disk (all ``True`` unless ``space_view``)."""
         if self.projection != "space_view":
             return np.ones(self.shape, dtype=bool)
         lats, lons, _, _, _ = self.latlon_and_rotation()
@@ -1155,7 +1256,12 @@ class ProjectedGrid:
         )
 
     def to_cf_grid_mapping(self) -> dict[str, object]:
-        """Return a CF-1.8 compliant ``grid_mapping`` attribute dictionary."""
+        """Return a CF-1.8 compliant ``grid_mapping`` attribute dictionary.
+
+        Translates GRIB2 south-pole coordinates on ``rotated_latlon`` into CF-1.8
+        ``grid_north_pole_latitude`` / ``grid_north_pole_longitude`` and exposes
+        ``semi_major_axis`` / ``semi_minor_axis`` whenever an ellipsoid is configured.
+        """
         ellipsoid: dict[str, object]
         if self.semi_major_axis is not None or self.semi_minor_axis is not None:
             eff_a = (
@@ -1410,7 +1516,11 @@ def lambert_conformal_grid(
     earth_radius: float = EARTH_RADIUS_ECMWF,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a regional spherical Lambert Conformal Conic :class:`ProjectedGrid`."""
+    """Construct a spherical Lambert Conformal Conic :class:`ProjectedGrid` (tangent if ``lat2 is None``, else secant).
+
+    ``lat0`` defaults to ``0.5 * (lat1 + lat2)`` and ``x0``/``y0`` default to centering
+    around ``(lat0, lon0)``.
+    """
     eff_lat2 = float(lat1) if lat2 is None else float(lat2)
     eff_lat0 = 0.5 * (float(lat1) + eff_lat2) if lat0 is None else float(lat0)
     eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
@@ -1446,7 +1556,7 @@ def mercator_grid(
     earth_radius: float = EARTH_RADIUS_ECMWF,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a regional spherical Mercator :class:`ProjectedGrid`."""
+    """Construct a spherical Mercator :class:`ProjectedGrid` with true-scale latitude ``lat_ts`` and centered defaults."""
     eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
     eff_y0 = -0.5 * (int(ny) - 1) * float(dy) if y0 is None else float(y0)
     return ProjectedGrid(
@@ -1479,7 +1589,7 @@ def polar_stereographic_grid(
     earth_radius: float = EARTH_RADIUS_ECMWF,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a regional spherical Polar Stereographic :class:`ProjectedGrid`."""
+    """Construct a spherical Polar Stereographic :class:`ProjectedGrid` (default ``lat_ts = +-60`` deg)."""
     eff_lat_ts = (60.0 if north_pole else -60.0) if lat_ts is None else float(lat_ts)
     eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
     eff_y0 = -0.5 * (int(ny) - 1) * float(dy) if y0 is None else float(y0)
@@ -1512,7 +1622,7 @@ def rotated_latlon_grid(
     rlon_start: float | None = None,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a regional WMO GRIB2 / COSMO / HARMONIE Rotated Lat-Lon :class:`ProjectedGrid`."""
+    """Construct a WMO GRIB2 / COSMO / HARMONIE Rotated Lat-Lon :class:`ProjectedGrid` in rotated degrees."""
     eff_rlat_start = -0.5 * (int(ny) - 1) * float(dlat) if rlat_start is None else float(rlat_start)
     eff_rlon_start = -0.5 * (int(nx) - 1) * float(dlon) if rlon_start is None else float(rlon_start)
     return ProjectedGrid(
@@ -1545,7 +1655,7 @@ def laea_grid(
     semi_minor_axis: float | None = None,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a Lambert Azimuthal Equal Area (GDT 3.140) :class:`ProjectedGrid`."""
+    """Convenience wrapper for :meth:`ProjectedGrid.laea`."""
     return ProjectedGrid.laea(
         nx=nx,
         ny=ny,
@@ -1579,7 +1689,7 @@ def space_view_grid(
     semi_minor_axis: float | None = None,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a Geostationary Satellite View (WMO GDT 3.90) :class:`ProjectedGrid`."""
+    """Convenience wrapper for :meth:`ProjectedGrid.space_view`."""
     return ProjectedGrid.space_view(
         nx=nx,
         ny=ny,
@@ -1611,8 +1721,10 @@ def _normalize_healpix_order(order: str) -> str:
 class HealpixGrid:
     """ECMWF / ERA6 / Anemoi HEALPix global equal-area spherical grid (``H<N>`` / ``HN<N>``).
 
-    Supports both iso-latitude ``"ring"`` ordering (any positive integer ``nside``) and
-    hierarchical Morton Z-order ``"nested"`` ordering (power-of-2 ``nside``).
+    Contains ``npoints = 12 * nside^2`` equal-area pixels of solid angle
+    ``4 * pi / npoints`` steradians distributed over ``4 * nside - 1`` iso-latitude
+    rings. Supports ``"ring"`` ordering (any ``nside >= 1``) and hierarchical Morton
+    Z-order ``"nested"`` ordering (power-of-2 ``nside`` only).
     """
 
     nside: int
@@ -1999,12 +2111,15 @@ class UnstructuredGrid:
         return (self.npoints,)
 
     def lat_values(self) -> np.ndarray:
+        """Return a writable 1D copy of point latitudes in degrees, shape ``(npoints,)``."""
         return self.lats.copy()
 
     def lon_values(self) -> np.ndarray:
+        """Return a writable 1D copy of point longitudes in degrees, shape ``(npoints,)``."""
         return self.lons.copy()
 
     def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return 1D ``(lats_rad, lons_rad)`` coordinate arrays in radians, shape ``(npoints,)``."""
         return np.deg2rad(self.lats), np.deg2rad(self.lons)
 
 
@@ -2118,12 +2233,15 @@ class CurvilinearGrid:
         return (self.ny, self.nx)
 
     def lat_values(self) -> np.ndarray:
+        """Return a writable 2D copy of geographic latitudes in degrees, shape ``(ny, nx)``."""
         return self.lats_2d.copy()
 
     def lon_values(self) -> np.ndarray:
+        """Return a writable 2D copy of geographic longitudes in degrees, shape ``(ny, nx)``."""
         return self.lons_2d.copy()
 
     def latlon_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return 2D ``(lats_rad, lons_rad)`` arrays in radians, shape ``(ny, nx)``."""
         return np.deg2rad(self.lats_2d), np.deg2rad(self.lons_2d)
 
 
@@ -2223,7 +2341,13 @@ def _cached_cubed_sphere_connectivity(
 
 @dataclass(frozen=True, slots=True)
 class CubedSphereGrid:
-    """6-panel gnomonic cubed-sphere atmospheric/Earth-system grid (FV3 / GEOS / CAM-SE)."""
+    """6-panel gnomonic cubed-sphere atmospheric/Earth-system grid (FV3 / GEOS / CAM-SE).
+
+    Arranges ``6 * n * n`` cells in panel-major ``(6, n, n)`` order with ``(6, n + 1, n + 1)``
+    vertices. Supports ``"equiangular"`` (Rancic/FV3 default, canonical ``C<n>``) and
+    ``"equidistant"`` gnomonic projections; exact spherical areas and watertight dual
+    mesh connectivity are cached in Rust geometry tables.
+    """
 
     n: int
     layout: str = "equiangular"
@@ -2282,6 +2406,7 @@ class CubedSphereGrid:
 
     @property
     def display_name(self) -> str:
+        """Human-readable cubed-sphere identifier (explicit ``name`` or ``C{n}``)."""
         if self.name:
             return self.name
         return f"C{self.n}"

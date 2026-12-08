@@ -1,5 +1,24 @@
 //! High-level ECMWF `ecTrans` spectral transform plans, bounded LRU caching,
 //! chunked streaming execution, and `f32`/`f64` entry points.
+//!
+//! ## Layout & Truncation Contracts
+//! - **Grid space**: row-major `(nfld, npoints)` packed north-to-south across Gaussian
+//!   latitude rings (constant `nlon` on regular `F*` grids, variable `nloen[jgl]` on
+//!   reduced `O*`/`N*` grids).
+//! - **Spectral space**: row-major `(nfld, nspec2)` with
+//!   `nspec2 = (trunc + 1) * (trunc + 2)`, ordered outer `m = 0..=trunc`, inner
+//!   `n = m..=trunc`, interleaved `(re, im)` (`im == 0` for `m == 0`), using IFS
+//!   normalization `0.5 * integral_{-1}^{1} [P_n^m(mu)]^2 dmu = 1`.
+//! - **Explicit `trunc`**: [`SpectralPlan::build`] accepts any truncation permitted by
+//!   `GaussianGridSpec::validate_spectral_truncation` (`trunc <= max_nloen`), enabling
+//!   quadratic-grid spectra such as `T639` on `F480`.
+//!
+//! ## Performance & Memory Invariants
+//! - Plans cache [`GaussianQuadrature`], active-row-trimmed [`LegendreTable`], and
+//!   per-ring [`RingFftTable`] instances in [`SpectralPlanCache`] (default capacity `4`).
+//! - Streaming batch loops chunk fields to keep intermediate Fourier scratch within
+//!   ~384 MiB (`MAX_FIELDS_PER_CHUNK = 32`) while balanced `(k, trunc - k)` scheduling
+//!   eliminates triangular Rayon load skew.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -289,7 +308,11 @@ struct ScalarDerivScratch {
     ns_m: Vec<f64>,
 }
 
-/// Cache key identifying a [`SpectralPlan`] (`nloen` + truncation `trunc`).
+/// Cache key identifying a [`SpectralPlan`] by per-latitude longitude counts `nloen`
+/// and triangular spectral truncation `trunc`.
+///
+/// Keying on the full `nloen` vector distinguishes regular (`F*`) and reduced
+/// (`O*`/`N*`) Gaussian grids with identical `nlat` but distinct ring layouts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SpectralPlanKey {
     /// Per-latitude longitude counts (`NLOEN` / `pl`).
@@ -298,7 +321,13 @@ pub struct SpectralPlanKey {
     pub trunc: usize,
 }
 
-/// Precomputed transform plan combining `SUGAW`, `SETUP_GEOM`, `SULEG`, and `RingFftTable`.
+/// Precomputed global Gaussian spectral transform plan (`SUGAW`, `SETUP_GEOM`,
+/// `SULEG`, and [`RingFftTable`]).
+///
+/// Holds all read-only tables needed for scalar/vector `fit`, `synthesis`, `regrid`,
+/// Helmholtz decomposition, and spectral filtering across `f32` and `f64` fields,
+/// sharing one setup cost across repeated multi-level invocations via
+/// [`SpectralPlanCache`].
 #[derive(Debug)]
 pub struct SpectralPlan {
     /// Validated grid & spectral wavenumber geometry.
@@ -313,6 +342,11 @@ pub struct SpectralPlan {
 
 impl SpectralPlan {
     /// Build a [`SpectralPlan`] for `grid` and triangular truncation `trunc`.
+    ///
+    /// Validates `grid` N/S symmetry and `trunc <= max_nloen` (supporting explicit
+    /// quadratic-grid truncations such as `T639` on `F480`), then precomputes
+    /// [`GaussianQuadrature`], geometry-trimmed [`LegendreTable`] (storing only
+    /// active `ndglu[m]` rows up to `n = trunc + 1`), and per-ring `realfft` plans.
     pub fn build(grid: GaussianGridSpec, trunc: usize) -> Result<Self> {
         grid.validate_spectral_truncation(trunc)?;
         let quadrature = sugaw(grid.nlat)?;
@@ -1289,7 +1323,12 @@ impl SpectralPlan {
         self.ftinv_multi_from_m_chunk(&mut target, chunk_nfld, MapFactor::Uniform)
     }
 
-    /// Direct scalar transform (`grid -> spectral`, shape `(nfld, nspec2)`) writing directly into `out`.
+    /// Direct scalar transform (`grid -> spectral`) writing `(nfld, nspec2)` into `out`.
+    ///
+    /// Expects `values` of length `nfld * grid.npoints` and `out` of length
+    /// `nfld * nspec2`, executing `FTDIR -> PRFI2B -> LEDIR` in bounded field chunks
+    /// (`<= 384 MiB` intermediate Fourier scratch) with internal `f64` accumulation
+    /// regardless of whether `T` is `f32` or `f64`.
     pub fn fit_into<T: FullposFloat>(
         &self,
         values: &[T],
@@ -1326,14 +1365,19 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Direct scalar transform (`grid -> spectral`, shape `(nfld, nspec2)`).
+    /// Allocating wrapper around [`Self::fit_into`] returning `(nfld, nspec2)` coefficients.
     pub fn fit<T: FullposFloat>(&self, values: &[T], nfld: usize) -> Result<Vec<T>> {
         let mut out = vec![T::ZERO; nfld * self.geometry.nspec2];
         self.fit_into(values, nfld, &mut out)?;
         Ok(out)
     }
 
-    /// Inverse scalar transform (`spectral -> grid`, shape `(nfld, npoints)`) writing directly into `out`.
+    /// Inverse scalar transform (`spectral -> grid`) writing `(nfld, npoints)` into `out`.
+    ///
+    /// Expects `coefficients` of length `nfld * nspec2` in ECTRANS triangular
+    /// layout and `out` of length `nfld * grid.npoints`, executing
+    /// `LEINV -> ASRE1B -> FTINV` in bounded field chunks with internal `f64`
+    /// precision before converting to `T`.
     pub fn synthesis_into<T: FullposFloat>(
         &self,
         coefficients: &[T],
@@ -1377,15 +1421,19 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Inverse scalar transform (`spectral -> grid`, shape `(nfld, npoints)`).
+    /// Allocating wrapper around [`Self::synthesis_into`] returning `(nfld, npoints)` values.
     pub fn synthesis<T: FullposFloat>(&self, coefficients: &[T], nfld: usize) -> Result<Vec<T>> {
         let mut out = vec![T::ZERO; nfld * self.geometry.grid.npoints];
         self.synthesis_into(coefficients, nfld, &mut out)?;
         Ok(out)
     }
 
-    /// Regrid scalar fields from `self` (source grid) to `target` (target grid) in bounded chunks,
-    /// writing directly into `out` `(nfld, target.npoints)`.
+    /// Regrid scalar fields from `self` (source grid) to `target` (target grid) in
+    /// bounded chunks, writing `(nfld, target.npoints)` into `out`.
+    ///
+    /// Both plans must share the same triangular truncation `trunc`; each chunk fits
+    /// source grid values to `(chunk, nspec2)` and immediately synthesizes onto
+    /// `target` to avoid full-batch spectral allocations.
     pub fn regrid_into<T: FullposFloat>(
         &self,
         target: &SpectralPlan,
@@ -1712,7 +1760,7 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Execute a fused single-pass diagonal spectral filter returning a newly allocated grid buffer.
+    /// Allocating wrapper around [`Self::filter_diagonal_into`].
     pub fn filter_diagonal<T: FullposFloat>(
         &self,
         values: &[T],
@@ -2033,8 +2081,12 @@ impl SpectralPlan {
     }
 
     /// Execute a fused single-pass ECMWF MIR `Bandpass` spectral filter
-    /// (`min_m <= m <= max_m && min_n <= n <= max_n`) directly on grid values `(nfld, npoints)`,
-    /// writing into `out` with bounded Fourier scratch and zero full-3D spectral allocation.
+    /// (`min_m <= m <= max_m && min_n <= n <= max_n`) directly on grid values
+    /// `(nfld, npoints)`, writing into `out`.
+    ///
+    /// Skips zonal wavenumbers outside `[min_m, min(max_m, max_n)]` and inactive
+    /// Legendre columns outside `[min_n, max_n]`, bounding Fourier scratch without
+    /// allocating full-3D spectral buffers. Returns zeroed output when `min_m > max_n`.
     #[allow(clippy::too_many_arguments)]
     pub fn filter_bandpass_into<T: FullposFloat>(
         &self,
@@ -2101,7 +2153,7 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Execute a fused single-pass ECMWF MIR `Bandpass` spectral filter returning a new grid buffer.
+    /// Allocating wrapper around [`Self::filter_bandpass_into`].
     pub fn filter_bandpass<T: FullposFloat>(
         &self,
         values: &[T],
@@ -2319,7 +2371,11 @@ impl SpectralPlan {
     }
 
     /// Execute a fused single-pass stretched-geometry spectral filter (`grid -> F^(m) -> grid`)
-    /// writing directly into `out` `(nfld, npoints)` with zero full-3D spectral allocation.
+    /// writing `(nfld, npoints)` into `out`.
+    ///
+    /// Applies each per-wavenumber block matrix `filter.blocks[m]` (`SPOS`) directly
+    /// between `LEDIR` and `LEINV` while Legendre blocks remain cache-hot, requiring
+    /// `filter.nsmax == self.geometry.trunc`.
     pub fn filter_stretched_into<T: FullposFloat>(
         &self,
         values: &[T],
@@ -2370,7 +2426,7 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Execute a fused single-pass stretched-geometry spectral filter returning a new grid buffer.
+    /// Allocating wrapper around [`Self::filter_stretched_into`].
     pub fn filter_stretched<T: FullposFloat>(
         &self,
         values: &[T],
@@ -2382,8 +2438,14 @@ impl SpectralPlan {
         Ok(out)
     }
 
-    /// Inverse wind synthesis from spectral `(vorticity, divergence)` to grid `(u, v)` stacked
-    /// `(2 * nvordiv, npoints)` writing directly into `out_uv`.
+    /// Inverse wind synthesis from spectral `(vorticity, divergence)` `(nvordiv, nspec2)`
+    /// to stacked grid winds `(u, v)` of layout `(2 * nvordiv, npoints)` in `out_uv`.
+    ///
+    /// Executes `VDTUV` up to degree `trunc + 1` (coupling `n` and `n +/- 1`),
+    /// hemispheric `LEINV`, and fused `FSC` (`1 / (RA * cos(lat))`) + `FTINV` in
+    /// bounded field chunks. The first `nvordiv * npoints` slice receives zonal
+    /// wind `u` (positive eastward) and the second receives meridional wind `v`
+    /// (positive northward).
     pub fn vordiv_synthesis_into<T: FullposFloat>(
         &self,
         vorticity: &[T],
@@ -2558,8 +2620,7 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Inverse wind synthesis from spectral `(vorticity, divergence)` to grid `(u, v)` stacked
-    /// `(2 * nvordiv, npoints)`.
+    /// Allocating wrapper around [`Self::vordiv_synthesis_into`].
     pub fn vordiv_synthesis<T: FullposFloat>(
         &self,
         vorticity: &[T],
@@ -2571,8 +2632,13 @@ impl SpectralPlan {
         Ok(out)
     }
 
-    /// Diagnose grid-point `(vorticity, divergence, scalar_ns, scalar_ew)` from grid `(u, v, scalars)`,
-    /// writing directly into caller-provided output slices.
+    /// Diagnose grid-point `(vorticity, divergence, scalar_ns, scalar_ew)` from grid
+    /// `(u, v, scalars)` in a single bounded-chunk `FTDIR -> LEDIR -> UVTVD/SPNSDE ->
+    /// LEINV -> FSC/FTINV` sweep.
+    ///
+    /// Outputs follow positive-cyclonic NH vorticity (`zeta = k_hat . (nabla x u)`),
+    /// `div = nabla . u`, northward scalar gradient `scalar_ns = (1 / RA) dS/d(lat)`,
+    /// and eastward scalar gradient `scalar_ew = (1 / (RA * cos(lat))) dS/d(lon)`.
     #[allow(clippy::too_many_arguments)]
     pub fn vector_scalar_diagnostics_into<T: FullposFloat>(
         &self,
@@ -3136,7 +3202,7 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Diagnose grid-point vorticity, divergence, and scalar N-S / E-W derivatives from grid `(u, v, scalars)`.
+    /// Allocating wrapper around [`Self::vector_scalar_diagnostics_into`] returning [`VectorScalarDiagnostics`].
     pub fn vector_scalar_diagnostics<T: FullposFloat>(
         &self,
         u: &[T],
@@ -3183,7 +3249,8 @@ pub(crate) enum FscMode {
     EwDerivative,
 }
 
-/// Output bundle for [`vector_scalar_diagnostics`].
+/// Output bundle for [`vector_scalar_diagnostics`] and
+/// [`SpectralPlan::vector_scalar_diagnostics`].
 #[derive(Debug, Clone)]
 pub struct VectorScalarDiagnostics<T: FullposFloat> {
     /// Grid-point relative vorticity, shape `(nvordiv, npoints)`.
@@ -3236,7 +3303,9 @@ impl SpectralPlanCache {
         self.len() == 0
     }
 
-    /// Retrieve a cached [`SpectralPlan`] (promoting it to MRU) or build and store a new one.
+    /// Retrieve a cached [`SpectralPlan`] (promoting it to MRU) or build one outside the
+    /// cache lock on miss so concurrent callers never serialize on Legendre/FFT setup.
+    /// Evicts the least-recently-used entry once `max_entries` is reached.
     pub fn get_or_build(&self, grid: GaussianGridSpec, trunc: usize) -> Result<Arc<SpectralPlan>> {
         let key = SpectralPlanKey {
             nloen: grid.nloen.clone(),
@@ -3294,7 +3363,8 @@ pub fn clear_caches() {
     global_healpix_spectral_cache().clear();
 }
 
-/// Transform global Gaussian scalar field(s) `(nfld, npoints)` to ECMWF spectral coefficients `(nfld, nspec2)`.
+/// Transform global Gaussian scalar field(s) `(nfld, npoints)` to ECTRANS spectral
+/// coefficients `(nfld, nspec2)` via [`global_spectral_cache`] and [`SpectralPlan::fit`].
 pub fn fit<T: FullposFloat>(
     values: &[T],
     nfld: usize,
@@ -3305,7 +3375,8 @@ pub fn fit<T: FullposFloat>(
     plan.fit(values, nfld)
 }
 
-/// Synthesize global Gaussian scalar field(s) `(nfld, npoints)` from spectral coefficients `(nfld, nspec2)`.
+/// Synthesize global Gaussian scalar field(s) `(nfld, npoints)` from ECTRANS spectral
+/// coefficients `(nfld, nspec2)` via [`global_spectral_cache`] and [`SpectralPlan::synthesis`].
 pub fn synthesis<T: FullposFloat>(
     coefficients: &[T],
     nfld: usize,
@@ -3316,7 +3387,8 @@ pub fn synthesis<T: FullposFloat>(
     plan.synthesis(coefficients, nfld)
 }
 
-/// Regrid global Gaussian scalar field(s) from `source_spec` to `target_spec` via spectral truncation `trunc`.
+/// Regrid global Gaussian scalar field(s) `(nfld, src.npoints) -> (nfld, dst.npoints)`
+/// at spectral truncation `trunc` via [`global_spectral_cache`] and [`SpectralPlan::regrid_into`].
 pub fn regrid<T: FullposFloat>(
     values: &[T],
     nfld: usize,
@@ -3332,7 +3404,8 @@ pub fn regrid<T: FullposFloat>(
     Ok(out)
 }
 
-/// Synthesize grid-point `(u, v)` winds stacked `(2 * nvordiv, npoints)` from spectral `(vorticity, divergence)`.
+/// Synthesize stacked grid winds `(2 * nvordiv, npoints)` from spectral `(vorticity,
+/// divergence)` `(nvordiv, nspec2)` via [`global_spectral_cache`] and [`SpectralPlan::vordiv_synthesis`].
 pub fn vordiv_synthesis<T: FullposFloat>(
     vorticity: &[T],
     divergence: &[T],
@@ -3344,7 +3417,8 @@ pub fn vordiv_synthesis<T: FullposFloat>(
     plan.vordiv_synthesis(vorticity, divergence, nvordiv)
 }
 
-/// Diagnose grid-point `(vorticity, divergence, scalar_ns, scalar_ew)` from grid `(u, v, scalars)`.
+/// Diagnose grid-point `(vorticity, divergence, scalar_ns, scalar_ew)` from grid
+/// `(u, v, scalars)` via [`global_spectral_cache`] and [`SpectralPlan::vector_scalar_diagnostics`].
 pub fn vector_scalar_diagnostics<T: FullposFloat>(
     u: &[T],
     v: &[T],

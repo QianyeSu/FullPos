@@ -244,6 +244,8 @@ pub fn sugaw(nlat: usize) -> Result<GaussianQuadrature> {
 }
 
 /// Return ECMWF `SUGAW` Gaussian latitudes in degrees (north-to-south) for `nlat` latitude rings.
+///
+/// Convenience wrapper around [`sugaw`]; rejects `nlat == 0`.
 pub fn gaussian_latitudes_ecmwf(nlat: usize) -> Result<Vec<f64>> {
     Ok(sugaw(nlat)?.latitudes_deg)
 }

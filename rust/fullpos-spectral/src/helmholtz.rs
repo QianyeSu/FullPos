@@ -2,6 +2,19 @@
 //! (`FPUV2KP`), stretched-geometry map-factor scaling (`HPOS_DYN` / `FPTENSOR`), and
 //! spectral energy/RMS norms (`ecTrans` `SPECNORM` / `FPSPNORMS`).
 //!
+//! ## Conventions
+//! - **Vorticity / divergence**: positive cyclonic NH vorticity
+//!   `\zeta = \hat{k} \cdot (\nabla \times \mathbf{u})` and horizontal divergence
+//!   `D = \nabla \cdot \mathbf{u}`.
+//! - **Helmholtz potentials (`FPUV2KP`)**: `\nabla^2 \psi = \zeta` and `\nabla^2 \chi = D`
+//!   solved in spectral space via `RLAPIN[n] = -RA^2 / (n * (n + 1))` (`0` at `n = 0`),
+//!   with rotational wind `u_rot = -\partial_\phi \psi / RA`,
+//!   `v_rot = \partial_\lambda \psi / (RA \cos\phi)` and divergent wind
+//!   `u_div = \partial_\lambda \chi / (RA \cos\phi)`, `v_div = \partial_\phi \chi / RA`.
+//! - **Stretched geometry**: when [`MapFactor`] is non-uniform, input physical winds
+//!   are divided by `GM` on-the-fly (`u_red = u / GM`) before `UVTVD`, and physical
+//!   output vorticity/divergence are rescaled by `GM^2` upon writeback.
+//!
 //! Reference upstream routines:
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpuv2kp.F90` (`PSI/KHI = VOR/DIV * RLAPIN`)
 //! - `extern/fullpos/upstream/arpifs/fullpos/fptsa_dir.F90` (wind -> vorticity/divergence -> `FPUV2KP`)
@@ -40,6 +53,9 @@ pub enum MapFactor<'a> {
 
 impl<'a> MapFactor<'a> {
     /// Validate a caller-supplied map factor slice of length `nlat` or `npoints`.
+    ///
+    /// Rejects empty or non-positive/non-finite entries so division by `GM` in
+    /// `FTDIR` wind reduction cannot produce NaNs or Inf.
     pub fn from_slice(gm: &'a [f64], nlat: usize, npoints: usize) -> Result<Self> {
         if gm.iter().any(|&v| !v.is_finite() || v <= 0.0_f64) {
             return Err(FullposError::InvalidArgument(
@@ -83,7 +99,8 @@ pub fn stretched_map_factor_per_lat(quad: &GaussianQuadrature, rstret: f64) -> R
     Ok(gm)
 }
 
-/// Expand the computational-sphere Schmidt conformal map factor across all `grid.npoints`.
+/// Expand [`stretched_map_factor_per_lat`] across every grid point `(grid.npoints,)`
+/// by repeating each ring's conformal factor `M(mu')` `nloen[jgl]` times.
 pub fn stretched_map_factor_grid(
     quad: &GaussianQuadrature,
     grid: &GaussianGridSpec,
@@ -105,7 +122,7 @@ pub fn stretched_map_factor_grid(
 }
 
 /// Apply the exact OpenIFS inverse Laplacian eigenvalue `RLAPIN[n] = -RA^2 / (n * (n + 1))`
-/// (`0.0` at `n = 0`) to spectral coefficients `(nfld, nspec2)` (`fpuv2kp.F90:113`).
+/// (`0.0` at `n = 0`) to `(nfld, nspec2)` spectral coefficients, zeroing `im` at `m = 0`.
 pub fn apply_inverse_laplacian_into<T: FullposFloat>(
     coeffs: &[T],
     nfld: usize,
@@ -160,7 +177,8 @@ pub fn apply_inverse_laplacian_into<T: FullposFloat>(
 }
 
 /// Apply the exact OpenIFS forward Laplacian eigenvalue `RLAPDI[n] = -n * (n + 1) / RA^2`
-/// (`0.0` at `n = 0`) to spectral coefficients `(nfld, nspec2)`.
+/// (`0.0` at `n = 0`) to `(nfld, nspec2)` spectral coefficients (exact inverse of
+/// [`apply_inverse_laplacian_into`] for all `n >= 1`).
 pub fn apply_laplacian_into<T: FullposFloat>(
     coeffs: &[T],
     nfld: usize,
@@ -230,8 +248,7 @@ pub fn fpuv2kp_spectral_into<T: FullposFloat>(
     Ok(())
 }
 
-/// Convert spectral `(vorticity, divergence)` to newly allocated spectral `(psi, chi)` in a
-/// single fused pass without redundant pre-zero-fill.
+/// Allocating fused wrapper around [`fpuv2kp_spectral_into`] avoiding pre-zero-fill.
 pub fn fpuv2kp_spectral<T: FullposFloat>(
     vorticity: &[T],
     divergence: &[T],
@@ -1531,6 +1548,9 @@ impl SpectralPlan {
     }
 
     /// Single-pass grid-point streamfunction and velocity potential `(psi, chi)` from `(u, v)`.
+    ///
+    /// Thin wrapper over [`Self::helmholtz_decompose_into`] requesting only `psi` and `chi`
+    /// (both shaped `(nfld, npoints)`).
     pub fn streamfunction_velocity_potential_into<T: FullposFloat>(
         &self,
         u: &[T],
@@ -1850,8 +1870,7 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Single-pass bounded-chunk fused grid-point kinetic energy spectrum `(total, rotational, divergent)`
-    /// returning newly allocated `(nfld, trunc + 1)` `f64` vectors.
+    /// Allocating wrapper around [`Self::kinetic_energy_spectrum_grid_into`].
     pub fn kinetic_energy_spectrum_grid<T: FullposFloat>(
         &self,
         u: &[T],

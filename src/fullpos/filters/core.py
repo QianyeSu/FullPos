@@ -1,3 +1,5 @@
+"""Reusable diagonal spectral filter object for global ECTRANS coefficient space."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,7 +13,14 @@ from .profiles import expand_profile_to_coefficients, fpfilter_profile, infer_nt
 
 @dataclass(frozen=True)
 class SpectralFilter:
-    """Reusable diagonal spectral filter in ECTRANS coefficient space."""
+    """Immutable diagonal spectral filter in global ECTRANS coefficient space.
+
+    Stores a 1D per-total-wavenumber weight profile ``w[0..=ntrunc]`` and
+    lazily caches its read-only expansion onto the ECTRANS triangular real/imag
+    layout of length ``nspec2 = (ntrunc + 1) * (ntrunc + 2)``. Intended for
+    unstretched global spheres (``rstret == 1.0``); for Schmidt-stretched
+    filtering (``CPFPFILTER``/``SPOS``), use :func:`fullpos.spectral_filter`.
+    """
 
     profile: np.ndarray
     kind: str = "custom"
@@ -35,7 +44,11 @@ class SpectralFilter:
         cutoff: int | None = None,
         exponent: float = 1.0,
     ) -> SpectralFilter:
-        """Create a reusable FULLPOS-style Gaussian spectral filter."""
+        """Build an OpenIFS ``FPFILTER`` Gaussian profile (``LDBED = .FALSE.``).
+
+        Weights follow ``w[n] = exp(-0.5 * exponent * n^2 / scale^2)`` with
+        ``scale = min(ntrunc, cutoff)`` (defaulting ``cutoff`` to ``ntrunc``).
+        """
         return cls(
             fpfilter_profile(
                 ntrunc,
@@ -57,7 +70,11 @@ class SpectralFilter:
         selectivity: float = 1.0,
         exponent: float = 1.0,
     ) -> SpectralFilter:
-        """Create a reusable FULLPOS-style low-pass/THX spectral filter."""
+        """Build an OpenIFS ``FPFILTER`` low-pass / THX profile (``LDBED = .TRUE.``).
+
+        Weights follow ``w[n] = 0.5 * (1.0 - tanh(exp(-exponent * selectivity) * (n - cutoff)))``
+        with ``0 <= cutoff <= ntrunc``.
+        """
         return cls(
             fpfilter_profile(
                 ntrunc,
@@ -74,7 +91,7 @@ class SpectralFilter:
 
     @classmethod
     def from_profile(cls, profile, *, kind: str = "custom") -> SpectralFilter:
-        """Create a filter from explicit total-wave-number weights."""
+        """Construct a custom filter from explicit total-wavenumber weights ``w[0..=ntrunc]``."""
         return cls(np.asarray(profile, dtype=np.float64), kind=str(kind))
 
     @property
@@ -97,11 +114,15 @@ class SpectralFilter:
 
     @property
     def coefficient_weights(self) -> np.ndarray:
-        """Profile expanded to the ECTRANS real/imag coefficient layout."""
+        """Return a writable copy of weights expanded to length ``nspec2`` in ECTRANS order."""
         return self._coefficient_weights_ro().copy()
 
     def apply_coefficients(self, coefficients, *, axis: int = -1) -> np.ndarray:
-        """Apply this diagonal filter to spectral coefficients."""
+        """Multiply spectral coefficients along ``axis`` by this diagonal filter.
+
+        Validates that ``coefficients.shape[axis] == self.nspec2`` and broadcasts
+        the cached read-only weight vector without mutating the input array.
+        """
         arr = np.asarray(coefficients)
         if arr.ndim == 0:
             raise ValueError("coefficients must have at least one dimension")
@@ -126,7 +147,12 @@ class SpectralFilter:
         chunk_size=DEFAULT_CHUNK_SIZE,
         missing_policy="error",
     ) -> np.ndarray:
-        """Fit grid values, apply this filter in spectral space, and synthesize back."""
+        """Filter a grid-point field via ``spectral_fit -> apply_coefficients -> spectral_synthesis``.
+
+        Truncates at ``self.ntrunc`` and preserves leading non-horizontal
+        dimensions; see :func:`fullpos.spectral.spectral_fit` for ``axis``,
+        ``chunk_size``, and ``missing_policy`` semantics.
+        """
         coeffs = spectral_fit(
             values,
             grid=grid,
@@ -144,7 +170,7 @@ class SpectralFilter:
         )
 
     def to_metadata(self) -> dict:
-        """Return serializable metadata describing this filter."""
+        """Return a JSON-serializable metadata dictionary recording filter parameters and layout."""
         return {
             "version": 1,
             "kind": self.kind,
