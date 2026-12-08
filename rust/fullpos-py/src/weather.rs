@@ -8,7 +8,7 @@
 //! Performance & memory invariants:
 //! - Zero-copy C-contiguous NumPy borrows across arbitrary `(n_outer, nlev, n_inner)` layouts.
 //! - Native `float32` / `float64` execution without promoting full-grid `f32` buffers.
-//! - Python GIL released (`py.detach(...)`) across all Rayon-tiled kernels.
+//! - Python GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled kernels.
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
 use fullpos_core::FullposFloat;

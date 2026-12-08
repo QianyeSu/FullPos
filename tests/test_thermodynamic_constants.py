@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import pickle
 import sys
 from types import MappingProxyType
@@ -208,7 +207,6 @@ def test_column_integrals_constants_parity_and_scaling(dtype) -> None:
         column_integral,
         diagnose_column_energy,
         diagnose_ivt,
-        diagnose_tcwv,
     )
 
     ds = _make_hybrid_dataset(dtype=dtype)

@@ -6,7 +6,7 @@
 //! - Native `f32`/`f64` precision preservation via `ZeroAllocFloat` (`calloc`).
 //! - On-the-fly target hybrid `(ak_tgt, bk_tgt, target_ps)` and 1D constant `target_levels`
 //!   (zero 3D `target_pressures` allocation).
-//! - GIL released (`py.detach(...)`) across all Rayon-tiled kernels.
+//! - GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled kernels.
 //! - Zero-copy output transfer (`Array2`/`Array3::from_shape_vec(...).into_pyarray(py)`).
 
 use fullpos_vertical::{

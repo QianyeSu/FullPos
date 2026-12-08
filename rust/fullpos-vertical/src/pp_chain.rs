@@ -787,7 +787,7 @@ pub(crate) fn ppsta_point_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, tc: C)
 }
 
 #[inline]
-fn ppsta_icao_zp_with_tc<C: ThermoConstSource>(tc: C) -> [f64; 9] {
+pub(crate) fn ppsta_icao_zp_with_tc<C: ThermoConstSource>(tc: C) -> [f64; 9] {
     let rd = tc.rd();
     let rg = tc.g();
     if rd == RD && rg == RG {
@@ -811,19 +811,13 @@ fn ppsta_icao_zp_with_tc<C: ThermoConstSource>(tc: C) -> [f64; 9] {
 /// Evaluate hydrostatically continuous ICAO standard atmosphere (`susta.F90`, `P0 = 101325 Pa`)
 /// for `PPGEOP` departure integration (zero tropopause height discontinuity).
 #[inline]
-#[allow(dead_code)]
-pub(crate) fn ppsta_icao_point(p: f64, lnp: f64) -> (f64, f64) {
-    ppsta_icao_point_with_tc(p, lnp, DefaultThermo)
-}
-
-#[inline]
 pub(crate) fn ppsta_icao_point_with_tc<C: ThermoConstSource>(
     p: f64,
     lnp: f64,
+    zp: &[f64; 9],
     tc: C,
 ) -> (f64, f64) {
-    let zp = ppsta_icao_zp_with_tc(tc);
-    ppsta_eval_table_with_tc(p, lnp, &zp, tc)
+    ppsta_eval_table_with_tc(p, lnp, zp, tc)
 }
 
 /// Standard-atmosphere temperature profile helper (`PPSTA`, returning `PSTT` [K]).
@@ -1417,35 +1411,6 @@ pub(crate) fn ppt_old_col_with_tc<C: ThermoConstSource>(
             out[lev] = ptf[nlev - 1];
         }
     }
-}
-
-/// Single-column `PPT_OLD` (`ppt_old.F90`).
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn ppt_old_col(
-    tables: &PpColTables,
-    brackets: &[PpBracketPoint],
-    target_p: &[f64],
-    ldextr: bool,
-    porog: f64,
-    ptstar: f64,
-    pt0: f64,
-    ptf: &[f64],
-    out: &mut [f64],
-    zptf_buf: &mut [f64],
-) {
-    ppt_old_col_with_tc(
-        tables,
-        brackets,
-        target_p,
-        ldextr,
-        porog,
-        ptstar,
-        pt0,
-        ptf,
-        out,
-        zptf_buf,
-        DefaultThermo,
-    );
 }
 
 /// Single-point OpenIFS `PPPMER` mean sea-level pressure reduction (`pppmer.F90`).
@@ -2255,6 +2220,7 @@ fn ppgeop_impl<C: ThermoConstSource>(
     let mut lnp_col = vec![0.0_f64; nout];
     let mut b_col = Vec::with_capacity(nout);
     let r0 = vec![rd; nlev];
+    let icao_zp = ppsta_icao_zp_with_tc(tc);
 
     for j in 0..ncol {
         let tables = col_tables_from_state(state, j);
@@ -2315,6 +2281,7 @@ fn ppgeop_impl<C: ThermoConstSource>(
             &mut zfldh,
             &mut zfldf,
             &mut zsttf,
+            &icao_zp,
             tc,
         );
     }
@@ -3425,6 +3392,7 @@ fn ppgeop_col_with_tc<C: ThermoConstSource>(
     zfldh: &mut [f64],
     zfldf: &mut [f64],
     zsttf: &mut [f64],
+    icao_zp: &[f64; 9],
     tc: C,
 ) {
     let rd = tc.rd();
@@ -3433,7 +3401,7 @@ fn ppgeop_col_with_tc<C: ThermoConstSource>(
     // 1.1 Moist temperature departures from continuous ICAO standard atmosphere (ppgeop.F90:179-184)
     for k in 0..nlev {
         let (st_t, _) =
-            ppsta_icao_point_with_tc(tables.presf_ext[k + 1], tables.ln_presf[k + 1], tc);
+            ppsta_icao_point_with_tc(tables.presf_ext[k + 1], tables.ln_presf[k + 1], icao_zp, tc);
         zt_dep[k] = ptf[k] - st_t * rd / pr0[k];
     }
     // Hydrostatic integration of geopotential departure from surface ZFLDH(KFLEV) = 0 (ppgeop.F90:186-191)
@@ -3444,7 +3412,8 @@ fn ppgeop_col_with_tc<C: ThermoConstSource>(
     zsttf[0] = zsttf[1];
 
     // 1.5 ICAO surface geopotential (ppgeop.F90:292-293)
-    let (_, zstzh) = ppsta_icao_point_with_tc(tables.presh[nlev], tables.ln_presh[nlev], tc);
+    let (_, zstzh) =
+        ppsta_icao_point_with_tc(tables.presh[nlev], tables.ln_presh[nlev], icao_zp, tc);
 
     // 1.6 Downward extrapolation coefficients (ppgeop.F90:306-327)
     let ztx = 290.5;
@@ -3502,7 +3471,7 @@ fn ppgeop_col_with_tc<C: ThermoConstSource>(
                 let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
                 zxx * zfldf[nlev - 1]
             };
-            let (_, zstzp) = ppsta_icao_point_with_tc(p, lnp, tc);
+            let (_, zstzp) = ppsta_icao_point_with_tc(p, lnp, icao_zp, tc);
             out[lev] = orog - zstzh + zstzp + dep;
         }
     }
@@ -3589,6 +3558,7 @@ fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
     };
     let rd = tc.rd();
     let inv_rg = if return_height { 1.0 / tc.g() } else { 1.0 };
+    let icao_zp = ppsta_icao_zp_with_tc(tc);
 
     let mut out = vec![T::ZERO; ncol * nout];
     let run_tile = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
@@ -3685,6 +3655,7 @@ fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
                 &mut zfldh,
                 &mut zfldf,
                 &mut zsttf,
+                &icao_zp,
                 tc,
             );
 
@@ -4446,9 +4417,9 @@ mod tier1_parity_tests {
             let p_iface = zp_cust[i];
             let lnp = p_iface.ln();
             let (t_above, phi_above) =
-                ppsta_icao_point_with_tc(p_iface * (1.0 - 1e-11), lnp - 1e-11, custom_tc);
+                ppsta_icao_point_with_tc(p_iface * (1.0 - 1e-11), lnp - 1e-11, &zp_cust, custom_tc);
             let (t_below, phi_below) =
-                ppsta_icao_point_with_tc(p_iface * (1.0 + 1e-11), lnp + 1e-11, custom_tc);
+                ppsta_icao_point_with_tc(p_iface * (1.0 + 1e-11), lnp + 1e-11, &zp_cust, custom_tc);
             assert!(
                 (t_above - t_below).abs() < 1e-7,
                 "ICAO interface {i} temperature jump: {t_above} vs {t_below}"

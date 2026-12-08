@@ -5,7 +5,7 @@
 //! - Zero-copy C-contiguous NumPy borrows (`BorrowedNdC` / `Borrowed1D`) across arbitrary
 //!   `(leading, nlev, trailing)` axis layouts — zero full-grid transpose copies!
 //! - Native `float32` / `float64` execution without promoting full-grid `f32` buffers.
-//! - Python GIL released (`py.detach(...)`) across all Rayon-tiled ocean kernels.
+//! - Python GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled ocean kernels.
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
 use fullpos_core::FullposFloat;

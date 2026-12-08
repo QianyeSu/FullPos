@@ -2,7 +2,7 @@
 //!
 //! Signatures, shapes, validation, and semantics match the legacy C extension
 //! and `src/fullpos/spectral.py` 1:1 while supporting both `float32` and `float64`
-//! zero-copy input borrowing, direct output streaming, and GIL release via `py.detach(...)`.
+//! zero-copy input borrowing, direct output streaming, and GIL release via `crate::detach_scoped(...)`.
 
 use fullpos_core::{
     nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec, HealpixGridSpec,
