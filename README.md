@@ -43,7 +43,7 @@
 
 - **Standalone ~4.6–6.5 MiB Binary Wheel**: Prebuilt for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI dependencies.
 - **Authentic OpenIFS CY49R1 Numerics**: Direct Pure-Rust port verified across **375** golden and unmodified `gfortran` oracle checks (`0` outliers, `0.0` bit-exact to `<= 2.7e-13` rel in `float64`), resolving 5 legacy C/Fortran wrapper bugs (`RA = 6,371,229 m`, `RKAPPA = 2/7`, `APACHE` moist `GPRCP`, `SLEXTPOL` North Pole clamping, zero-initialized masked columns).
-- **Up to 95.7× Faster &amp; −94.8% Peak Memory**: Zero-copy NumPy borrowing, GIL release (`py.detach`), adaptive `rayon` multithreading, `faer` DGEMM Legendre transforms, `realfft` per-ring FFTs, rolling L2 zonal caches, and cache-resident column tiling.
+- **Up to 95.7× Faster &amp; −94.8% Peak Memory**: Zero-copy NumPy borrowing, GIL release (`detach_scoped` + `scoped_threads`), adaptive `rayon` multithreading, `faer` DGEMM Legendre transforms, `realfft` per-ring FFTs, rolling L2 zonal caches, and cache-resident column tiling.
 - **Native `float32` &amp; `float64` End-to-End**: Full `f64` internal Legendre quadrature and thermodynamic recurrences with native `f32` I/O buffers (`~1e-8` relative accuracy at ~50% peak RSS).
 
 ---

@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+### Added
+- **Multi-process concurrency safety & worker-pool planner (#65, #70, #77)**: added `plan_worker_pool()`, `WorkerPoolPlan`, `configure_worker_env()`, `FULLPOS_NUM_WORKERS`, low-RAM (`<= 32 GiB`) single-worker clamping, cross-platform topology/NUMA/storage-aware memory sizing, `CooperativeHostLease`, `CooperativeLedgerSnapshot`, `AdaptiveVerticalChunker`, shared mmap accounting, and `.fp.plan_worker_pool()`.
+- **Scoped Rayon thread control & outer `resource_budget` (#71, #79, #80)**: added `scoped_threads()`, `ResourceBudget`, `num_threads` forwarding across Python/xarray/Zarr entrypoints, and unified `crate::detach_scoped(...)` across all Rayon-backed `fullpos-py` modules.
+- **Stateful cross-chunk vertical streaming & fused 17-moment budget accumulator (#66, #74, #78)**: added `StreamingColumnIntegralAccumulator`, `StreamingBudgetAccumulator` (`finalize_budget(..., consume=True)`), `StreamingConservativeRemapAccumulator`, `StreamingVerticalInterpAccumulator`, `StreamingOceanVerticalAccumulator`, bottom-up early-exit weather accumulators (`FreezingLevel`, `CloudBase`, `Srh`, `WindGust`, `PrecipitationType`, `CapeCin`, `Tropopause`), `HydrostaticStreamState`, `ChunkSeamState`, `StreamingMemoryEstimate`, `plan_vertical_chunk_levels()`, and ultra-low-RAM `chunk_levels=1` adaptation.
+- **Open `ThermodynamicConstants` parameter interface (#67, #80)**: added validated immutable `ThermodynamicConstants` (defaulting bit-exact to OpenIFS CY49R1 `YOMCST` with field-level overrides, `from_mapping`, `.replace()`, and CF `history` provenance) across vertical diagnostics, legacy `pp_chain` (`ppt_old`, `ppgeop`, `pppmer`), `seapre`, and streaming accumulators.
+- **Prefix-free vertical calculus & multi-grid overturning circulation (#69)**: added `column_cumsum()`, native 7-grid `mass_streamfunction()` (`StreamingMassStreamfunctionAccumulator`), and continuity `vertical_velocity()` (`StreamingVerticalVelocityAccumulator`) with `.fp` accessor bindings.
+- **Explicit Gaussian `ntrunc` up to transform limit (#68)**: enabled explicit `ntrunc` up to `min(nlat - 1, max_nlon // 2 - 1)` (e.g., `T639` on `F480`) in public `spectral_fit`, `spectral_vordiv`, `spectral_synthesis`, and `regrid` APIs while preserving backward-compatible defaults.
+- **CI quality & architectural guardrails (#76, #89)**: added doc-only CI change filtering, workspace `clippy.toml` (`-D clippy::disallowed_methods` on bare `Python::detach`), `ruff` static lint, `tools/check_ci_guardrails.py` (privacy, AST lazy-import boundary, and PR-diff `dead_code`/milestone checks), and full-coverage `jscpd` (`<= 2%`) guard.
+
+### Performance
+- **Unified PyO3 FFI & workspace deduplication (#81, #82, #83, #85, #86, #87)**: consolidated NumPy marshaling into `crate::ffi`, deduplicated horizontal/vertical/spectral/Python helpers (`stats_kernels.rs`, `grid_bounds.rs`, tiled `pp_chain.rs`, `_grid_utils.py`, `_vertical/_hybrid.py`, `_spectral_common.py`), hoisted `ppsta_icao_zp_with_tc` and `Poly2D<N>` stack clipping, accelerating `streaming_remap_ppm` `-16.98%`, `gridbox_median_f80` `-17.65%`, `pp_hybrid_ppt` `-9.25%`, cold import `62.36 → 53.09 ms`, and shrinking combined Windows `.whl` size to **`8,123,091 B` (`7.75 MiB`)**.
+- **Cross-chunk zero-copy streaming & MSF polish (#66, #69, #74)**: reduced vertical streaming overhead via borrowed homogeneous `Cow` slices, tiled MSF scratch reuse, `consume=True` zero-copy `finalize`, and zero eager Dask `.compute()` triggers (`#80`/`#84`).
+
+### Fixed & Changed
+- **API exports, lazy `xarray` imports, and CI/platform stability (#72, #73, #75, #80, #84, #88)**: fixed top-level `_OBJECT_EXPORTS`, `spectral_regrid(nonlinear=...)`, `Diagnose`/legacy constant validation parity, lazy `_xarray_compat` boundaries on pure-NumPy vertical paths, ARM64/Windows CI compatibility, domain-based streaming module naming, and documentation (`AGENTS.md`, `llms.txt`, `docs/implementation_status.rst`).
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
@@ -49,7 +67,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial standalone pure-Rust OpenIFS CY49R1 `FULLPOS` & `ecTrans` release**: shipped zero-dependency binary wheels (`fullpos-core`, `fullpos-horizontal`, `fullpos-spectral`, `fullpos-vertical`, `fullpos-py`) eliminating `gfortran`, `libopenblas`, `libfftw`, `FIAT`, `ecTrans`, and MPI runtime linkage while delivering 10×–62× speedups and up to 94.8% peak `VmHWM` reduction against legacy Fortran baselines.
 
-[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/QianyeSu/FullPos/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/QianyeSu/FullPos/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/QianyeSu/FullPos/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/QianyeSu/FullPos/compare/v0.1.0...v0.2.0

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = version("fullpos")
 except PackageNotFoundError:  # pragma: no cover - local source tree fallback
-    __version__ = "0.3.0"
+    __version__ = "0.4.0"
 
 _OBJECT_EXPORTS = {
     "AdaptiveVerticalChunker": ("fullpos.vertical", "AdaptiveVerticalChunker"),
