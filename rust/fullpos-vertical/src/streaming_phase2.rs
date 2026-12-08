@@ -1048,72 +1048,68 @@ impl StreamingVerticalInterpAccumulator {
         n_inner: usize,
         thermo: C,
     ) -> Result<()> {
+        self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
+        let ncol = self.ncol;
         let nlev = self.nlev;
         let nout = self.nout;
         let has_prev = self.seam.populated_levels > 0;
+        let has_hydro = self.hydro.is_some();
 
-        let mut prev_pf = if has_prev {
-            self.seam.coord_seam_slice(0)?.to_vec()
-        } else {
-            vec![0.0_f64; self.ncol]
-        };
-        let mut prev_v0 = if has_prev {
-            self.seam.field_seam_slice(0, 0)?.to_vec()
-        } else {
-            vec![0.0_f64; self.ncol]
-        };
-        let mut prev_v1 = if has_prev && self.seam.n_fields >= 2 {
-            self.seam.field_seam_slice(1, 0)?.to_vec()
-        } else {
-            vec![0.0_f64; self.ncol]
-        };
-        let mut prev_ph = if has_prev {
-            self.seam.half_seam_slice(0)?.to_vec()
-        } else {
-            vec![0.0_f64; self.ncol]
-        };
-        let mut prev_zfldf = if has_prev && matches!(self.mode, VerticalStreamInterpMode::Ppgeop { .. })
-        {
-            self.seam.half_seam_slice(1)?.to_vec()
-        } else {
-            vec![0.0_f64; self.ncol]
-        };
-        let mut zfldh = if has_prev && matches!(self.mode, VerticalStreamInterpMode::Ppgeop { .. })
-        {
-            self.seam.half_seam_slice(2)?.to_vec()
-        } else {
-            vec![0.0_f64; self.ncol]
-        };
+        let Self {
+            mode,
+            ak,
+            bk,
+            ps,
+            orog,
+            target_p,
+            target_lnp,
+            target_is_1d,
+            hydro,
+            seam,
+            out0,
+            out1,
+            assigned,
+            ..
+        } = self;
 
-        // Also capture levels 0, 1, 2 for PPITPQ top-3 quadratic when chunk reaches k=0..2.
-        let mut top_pf = [vec![0.0_f64; self.ncol], vec![0.0_f64; self.ncol], vec![0.0_f64; self.ncol]];
-        let mut top_v0 = [vec![0.0_f64; self.ncol], vec![0.0_f64; self.ncol], vec![0.0_f64; self.ncol]];
-        let mut top_v1 = [vec![0.0_f64; self.ncol], vec![0.0_f64; self.ncol], vec![0.0_f64; self.ncol]];
-        if has_prev {
-            for s in 1..=2.min(self.seam.populated_levels) {
-                top_pf[s] = self.seam.coord_seam_slice(s)?.to_vec();
-                top_v0[s] = self.seam.field_seam_slice(0, s)?.to_vec();
-                if self.seam.n_fields >= 2 {
-                    top_v1[s] = self.seam.field_seam_slice(1, s)?.to_vec();
-                }
-            }
+        if let Some(ref mut h) = hydro {
+            h.validate_chunk_range(k_start, k_stop)?;
         }
-
-        let mut phi_half_buf: Vec<f64> = match &mut self.hydro {
-            Some(h) => {
-                h.validate_chunk_range(k_start, k_stop)?;
-                h.phi_half().to_vec()
-            }
-            None => Vec::new(),
+        let mut empty_phi: [f64; 0] = [];
+        let phi_half_slice: &mut [f64] = match hydro {
+            Some(ref mut h) => h.update_parts_mut().phi_half,
+            None => &mut empty_phi,
         };
+
+        let sm = seam.split_mut();
+        let (prev_pf, rest_c) = sm.coord_seam.split_at_mut(ncol);
+        let (top_pf_1, top_pf_2) = rest_c.split_at_mut(ncol);
+        let (prev_ph, rest_h) = sm.half_seam.split_at_mut(ncol);
+        let (prev_zfldf, zfldh) = rest_h.split_at_mut(ncol);
+        let mut empty_f1: [f64; 0] = [];
+        let (f0_all, f1_all) = if sm.n_fields >= 2 {
+            sm.field_seams.split_at_mut(3 * ncol)
+        } else {
+            (&mut sm.field_seams[..], &mut empty_f1[..])
+        };
+        let (prev_v0, rest_f0) = f0_all.split_at_mut(ncol);
+        let (top_v0_1, top_v0_2) = rest_f0.split_at_mut(ncol);
+        let (mut prev_v1, mut top_v1_1, mut top_v1_2): (&mut [f64], &mut [f64], &mut [f64]) =
+            if sm.n_fields >= 2 {
+                let (p1, r1) = f1_all.split_at_mut(ncol);
+                let (t1, t2) = r1.split_at_mut(ncol);
+                (p1, t1, t2)
+            } else {
+                (&mut [], &mut [], &mut [])
+            };
 
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
-                let ps_j = self.ps[j];
-                let orog_j = self.orog[j];
-                let tgt_base = if self.target_is_1d { 0 } else { j * nout };
+                let ps_j = ps[j];
+                let orog_j = orog[j];
+                let tgt_base = if *target_is_1d { 0 } else { j * nout };
                 let out_base = j * nout;
 
                 // Bottom-up lk = chunk_levels - 1 down to 0
@@ -1124,18 +1120,18 @@ impl StreamingVerticalInterpAccumulator {
                     } else {
                         (o * chunk_levels + lk) * n_inner + ci
                     };
-                    let p_t = self.ak[k_glob] + self.bk[k_glob] * ps_j;
-                    let p_b = self.ak[k_glob + 1] + self.bk[k_glob + 1] * ps_j;
+                    let p_t = ak[k_glob] + bk[k_glob] * ps_j;
+                    let p_b = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                     let pf_k = 0.5 * (p_t + p_b);
                     let v0_k = f0_chunk[idx].to_f64();
                     let v1_k = f1_chunk.map_or(0.0, |s| s[idx].to_f64());
 
-                    let (phi_k, dev_k, zfldf_k) = if self.hydro.is_some() {
+                    let (phi_k, dev_k, zfldf_k) = if has_hydro {
                         let (lnpr, alph) = eval_gphpre_layer_fast(
                             p_t,
                             p_b,
                             k_glob == 0,
-                            self.ak[0] + self.bk[0] * ps_j <= TOPPRES,
+                            ak[0] + bk[0] * ps_j <= TOPPRES,
                         );
                         let r_moist = if f1_chunk.is_some() {
                             thermo.r_moist(v1_k)
@@ -1143,8 +1139,8 @@ impl StreamingVerticalInterpAccumulator {
                             thermo.rd()
                         };
                         let rt = r_moist * v0_k;
-                        let pk = phi_half_buf[j] + alph * rt;
-                        phi_half_buf[j] += rt * lnpr;
+                        let pk = phi_half_slice[j] + alph * rt;
+                        phi_half_slice[j] += rt * lnpr;
                         let lnp_k = pf_k.max(0.1).ln();
                         let (st_t_k, _) = ppsta_icao_point_with_tc(pf_k.max(0.1), lnp_k, thermo);
                         let dk = v0_k - st_t_k;
@@ -1156,10 +1152,18 @@ impl StreamingVerticalInterpAccumulator {
                         (0.0, 0.0, 0.0)
                     };
 
-                    if k_glob < 3 {
-                        top_pf[k_glob][j] = pf_k;
-                        top_v0[k_glob][j] = v0_k;
-                        top_v1[k_glob][j] = v1_k;
+                    if k_glob == 1 {
+                        top_pf_1[j] = pf_k;
+                        top_v0_1[j] = v0_k;
+                        if !top_v1_1.is_empty() {
+                            top_v1_1[j] = v1_k;
+                        }
+                    } else if k_glob == 2 {
+                        top_pf_2[j] = pf_k;
+                        top_v0_2[j] = v0_k;
+                        if !top_v1_2.is_empty() {
+                            top_v1_2[j] = v1_k;
+                        }
                     }
 
                     // Bottom boundary (below lowest model full level k = nlev - 1)
@@ -1169,10 +1173,10 @@ impl StreamingVerticalInterpAccumulator {
                         let ln_psurf = psurf.ln();
                         let ln_pbot = pf_bot.ln();
                         for lev in 0..nout {
-                            let pt = self.target_p[tgt_base + lev];
-                            let lnp = self.target_lnp[tgt_base + lev];
+                            let pt = target_p[tgt_base + lev];
+                            let lnp = target_lnp[tgt_base + lev];
                             if pt > pf_bot {
-                                let (val0, val1) = match self.mode {
+                                let (val0, val1) = match *mode {
                                     VerticalStreamInterpMode::Ppq => (v0_k, 0.0),
                                     VerticalStreamInterpMode::Ppuv => (v0_k, v1_k),
                                     VerticalStreamInterpMode::Ppt { extrapolate } => {
@@ -1233,11 +1237,11 @@ impl StreamingVerticalInterpAccumulator {
                                         (v, 0.0)
                                     }
                                 };
-                                self.out0[out_base + lev] = val0;
-                                if !self.out1.is_empty() {
-                                    self.out1[out_base + lev] = val1;
+                                out0[out_base + lev] = val0;
+                                if !out1.is_empty() {
+                                    out1[out_base + lev] = val1;
                                 }
-                                self.assigned[out_base + lev] = 1;
+                                assigned[out_base + lev] = 1;
                             }
                         }
                     }
@@ -1249,13 +1253,13 @@ impl StreamingVerticalInterpAccumulator {
                         let lnp_lo = p_lo.ln();
                         let lnp_hi = p_hi.ln();
                         for lev in 0..nout {
-                            if self.assigned[out_base + lev] != 0 {
+                            if assigned[out_base + lev] != 0 {
                                 continue;
                             }
-                            let pt = self.target_p[tgt_base + lev];
-                            let lnp = self.target_lnp[tgt_base + lev];
+                            let pt = target_p[tgt_base + lev];
+                            let lnp = target_lnp[tgt_base + lev];
                             if pt >= p_lo && pt <= p_hi {
-                                let (val0, val1) = match self.mode {
+                                let (val0, val1) = match *mode {
                                     VerticalStreamInterpMode::Ppq => {
                                         let w = (pt - p_hi) / (p_lo - p_hi);
                                         (prev_v0[j] + w * (v0_k - prev_v0[j]), 0.0)
@@ -1308,11 +1312,11 @@ impl StreamingVerticalInterpAccumulator {
                                         (orog_j - zstzh + zstzp + dep, 0.0)
                                     }
                                 };
-                                self.out0[out_base + lev] = val0;
-                                if !self.out1.is_empty() {
-                                    self.out1[out_base + lev] = val1;
+                                out0[out_base + lev] = val0;
+                                if !out1.is_empty() {
+                                    out1[out_base + lev] = val1;
                                 }
-                                self.assigned[out_base + lev] = 1;
+                                assigned[out_base + lev] = 1;
                             }
                         }
                     }
@@ -1322,10 +1326,10 @@ impl StreamingVerticalInterpAccumulator {
                         let p_top0 = pf_k.max(0.1);
                         let lnp0 = p_top0.ln();
                         for lev in 0..nout {
-                            let pt = self.target_p[tgt_base + lev];
-                            let lnp = self.target_lnp[tgt_base + lev];
+                            let pt = target_p[tgt_base + lev];
+                            let lnp = target_lnp[tgt_base + lev];
                             if pt < p_top0 {
-                                let (val0, val1) = match self.mode {
+                                let (val0, val1) = match *mode {
                                     VerticalStreamInterpMode::Ppq => (v0_k, 0.0),
                                     VerticalStreamInterpMode::Ppuv => (v0_k, v1_k),
                                     VerticalStreamInterpMode::Ppt { .. } => {
@@ -1342,34 +1346,34 @@ impl StreamingVerticalInterpAccumulator {
                                         (orog_j - zstzh + zstzp + dep, 0.0)
                                     }
                                 };
-                                self.out0[out_base + lev] = val0;
-                                if !self.out1.is_empty() {
-                                    self.out1[out_base + lev] = val1;
+                                out0[out_base + lev] = val0;
+                                if !out1.is_empty() {
+                                    out1[out_base + lev] = val1;
                                 }
-                                self.assigned[out_base + lev] = 1;
+                                assigned[out_base + lev] = 1;
                             }
-                            if matches!(self.mode, VerticalStreamInterpMode::Ppuv)
+                            if matches!(*mode, VerticalStreamInterpMode::Ppuv)
                                 && nlev >= 2
-                                && pt < top_pf[1][j].max(0.1)
+                                && pt < top_pf_1[j].max(0.1)
                             {
-                                let x1 = top_pf[0][j].max(0.1).ln();
-                                let x2 = top_pf[1][j].max(0.1).ln();
+                                let x1 = pf_k.max(0.1).ln();
+                                let x2 = top_pf_1[j].max(0.1).ln();
                                 let x3 = if nlev >= 3 {
-                                    top_pf[2][j].max(0.1).ln()
+                                    top_pf_2[j].max(0.1).ln()
                                 } else {
                                     x2
                                 };
                                 if nlev >= 3 && x2 > x1 && x3 > x2 {
                                     let zden1 = (x2 - x1) * (x1 - x3);
                                     let zden2 = (x2 - x3) * (x1 - x3);
-                                    let u2 = top_v0[1][j];
-                                    let v2 = top_v1[1][j];
-                                    self.out0[out_base + lev] = u2
-                                        + (u2 - top_v0[0][j]) * (lnp - x2) * (lnp - x3) / zden1
-                                        - (u2 - top_v0[2][j]) * (lnp - x1) * (lnp - x2) / zden2;
-                                    self.out1[out_base + lev] = v2
-                                        + (v2 - top_v1[0][j]) * (lnp - x2) * (lnp - x3) / zden1
-                                        - (v2 - top_v1[2][j]) * (lnp - x1) * (lnp - x2) / zden2;
+                                    let u2 = top_v0_1[j];
+                                    let v2 = top_v1_1[j];
+                                    out0[out_base + lev] = u2
+                                        + (u2 - v0_k) * (lnp - x2) * (lnp - x3) / zden1
+                                        - (u2 - top_v0_2[j]) * (lnp - x1) * (lnp - x2) / zden2;
+                                    out1[out_base + lev] = v2
+                                        + (v2 - v1_k) * (lnp - x2) * (lnp - x3) / zden1
+                                        - (v2 - top_v1_2[j]) * (lnp - x1) * (lnp - x2) / zden2;
                                 }
                             }
                         }
@@ -1377,41 +1381,23 @@ impl StreamingVerticalInterpAccumulator {
 
                     prev_pf[j] = pf_k;
                     prev_v0[j] = v0_k;
-                    prev_v1[j] = if matches!(self.mode, VerticalStreamInterpMode::Ppgeop { .. }) {
-                        dev_k
-                    } else {
-                        v1_k
-                    };
+                    if !prev_v1.is_empty() {
+                        prev_v1[j] = if matches!(*mode, VerticalStreamInterpMode::Ppgeop { .. }) {
+                            dev_k
+                        } else {
+                            v1_k
+                        };
+                    }
                     prev_ph[j] = p_t;
                     prev_zfldf[j] = zfldf_k;
                 }
             }
         }
 
-        if let Some(ref mut h) = self.hydro {
-            h.phi_half_mut().copy_from_slice(&phi_half_buf);
+        if let Some(ref mut h) = hydro {
             h.commit_chunk_range(k_start, k_stop)?;
         }
-        self.seam.coord_seam_slice_mut(0)?.copy_from_slice(&prev_pf);
-        self.seam.field_seam_slice_mut(0, 0)?.copy_from_slice(&prev_v0);
-        if self.seam.n_fields >= 2 {
-            self.seam.field_seam_slice_mut(1, 0)?.copy_from_slice(&prev_v1);
-        }
-        self.seam.half_seam_slice_mut(0)?.copy_from_slice(&prev_ph);
-        if matches!(self.mode, VerticalStreamInterpMode::Ppgeop { .. }) {
-            self.seam.half_seam_slice_mut(1)?.copy_from_slice(&prev_zfldf);
-            self.seam.half_seam_slice_mut(2)?.copy_from_slice(&zfldh);
-        }
-        if k_start <= 2 {
-            for s in 1..=2 {
-                self.seam.coord_seam_slice_mut(s)?.copy_from_slice(&top_pf[s]);
-                self.seam.field_seam_slice_mut(0, s)?.copy_from_slice(&top_v0[s]);
-                if self.seam.n_fields >= 2 {
-                    self.seam.field_seam_slice_mut(1, s)?.copy_from_slice(&top_v1[s]);
-                }
-            }
-        }
-        self.seam.commit_chunk_range(k_start, k_stop, 3)?;
+        seam.commit_chunk_range(k_start, k_stop, 3)?;
         Ok(())
     }
 }
@@ -1593,7 +1579,8 @@ impl StreamingOceanVerticalAccumulator {
                 ..
             }
         );
-        let seam = ChunkSeamState::new(ncol, nlev, overlap, n_fields, StreamDirection::TopDown, track_done)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, overlap, n_fields, StreamDirection::TopDown, track_done)?;
+        seam.fill_nan();
         let out_elems = ncol * nout;
         Ok(Self {
             ncol,
@@ -1730,35 +1717,57 @@ impl StreamingOceanVerticalAccumulator {
             });
         }
 
+        let ncol = self.ncol;
         let nout = self.nout;
-        let has_prev = self.seam.populated_levels > 0;
-        let mut prev_z = if has_prev {
-            self.seam.coord_seam_slice(0)?.to_vec()
+        let Self {
+            mode,
+            positive_down,
+            bottom_depth,
+            dst_coords,
+            dst_is_1d,
+            seam,
+            num,
+            den,
+            out,
+            assigned,
+            sigma_env,
+            first_val,
+            last_val,
+            has_wet,
+            pchip_z,
+            pchip_v,
+            pchip_len,
+            pchip_d_prev,
+            ..
+        } = self;
+
+        let sm = seam.split_mut();
+        let prev_z = &mut sm.coord_seam[..ncol];
+        let mut empty_f1: [f64; 0] = [];
+        let f_stride = sm.overlap_levels * ncol;
+        let (f0_all, f1_all) = if sm.n_fields >= 2 {
+            sm.field_seams.split_at_mut(f_stride)
         } else {
-            vec![f64::NAN; self.ncol]
+            (&mut sm.field_seams[..], &mut empty_f1[..])
         };
-        let mut prev_v = if has_prev {
-            self.seam.field_seam_slice(0, 0)?.to_vec()
+        let prev_v = &mut f0_all[..ncol];
+        let prev_s: &mut [f64] = if sm.n_fields >= 2 {
+            &mut f1_all[..ncol]
         } else {
-            vec![f64::NAN; self.ncol]
-        };
-        let mut prev_s = if has_prev && self.seam.n_fields >= 2 {
-            self.seam.field_seam_slice(1, 0)?.to_vec()
-        } else {
-            vec![f64::NAN; self.ncol]
+            &mut []
         };
 
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
-                let b_depth = self.bottom_depth.as_ref().map(|b| b[j]);
+                let b_depth = bottom_depth.as_ref().map(|b| b[j]);
                 if let Some(h) = b_depth {
-                    if !h.is_finite() || (self.positive_down && h <= 0.0) {
+                    if !h.is_finite() || (*positive_down && h <= 0.0) {
                         continue;
                     }
                 }
                 let out_base = j * nout;
-                let dst_off = if self.dst_is_1d { 0 } else { j * nout };
+                let dst_off = if *dst_is_1d { 0 } else { j * nout };
 
                 for lk in 0..chunk_levels {
                     let idx = if n_inner == 1 {
@@ -1768,7 +1777,7 @@ impl StreamingOceanVerticalAccumulator {
                     };
                     let val = values_chunk[idx].to_f64();
 
-                    match self.mode {
+                    match *mode {
                         OceanStreamMode::ConservativeDepth => {
                             let (e0, e1) = if coord_is_1d {
                                 (coord_chunk[lk].to_f64(), coord_chunk[lk + 1].to_f64())
@@ -1784,7 +1793,7 @@ impl StreamingOceanVerticalAccumulator {
                             }
                             let (mut a, mut b) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
                             if let Some(h) = b_depth {
-                                if self.positive_down {
+                                if *positive_down {
                                     b = fmin_fast(b, h);
                                 } else {
                                     let floor_z = if h > 0.0 { -h } else { h };
@@ -1794,13 +1803,13 @@ impl StreamingOceanVerticalAccumulator {
                             if b <= a {
                                 continue;
                             }
-                            let d_base = if self.dst_is_1d { 0 } else { j * (nout + 1) };
+                            let d_base = if *dst_is_1d { 0 } else { j * (nout + 1) };
                             for m in 0..nout {
-                                let d0 = self.dst_coords[d_base + m];
-                                let d1 = self.dst_coords[d_base + m + 1];
+                                let d0 = dst_coords[d_base + m];
+                                let d1 = dst_coords[d_base + m + 1];
                                 let (mut da, mut db) = if d0 <= d1 { (d0, d1) } else { (d1, d0) };
                                 if let Some(h) = b_depth {
-                                    if self.positive_down {
+                                    if *positive_down {
                                         db = fmin_fast(db, h);
                                     } else {
                                         let floor_z = if h > 0.0 { -h } else { h };
@@ -1809,8 +1818,8 @@ impl StreamingOceanVerticalAccumulator {
                                 }
                                 let ov = fmin_fast(b, db) - fmax_fast(a, da);
                                 if ov > 0.0 {
-                                    self.num[out_base + m] += val * ov;
-                                    self.den[out_base + m] += ov;
+                                    num[out_base + m] += val * ov;
+                                    den[out_base + m] += ov;
                                 }
                             }
                         }
@@ -1825,7 +1834,7 @@ impl StreamingOceanVerticalAccumulator {
                             let wet = zk.is_finite()
                                 && val.is_finite()
                                 && b_depth.map_or(true, |h| {
-                                    if self.positive_down {
+                                    if *positive_down {
                                         zk <= h
                                     } else {
                                         zk >= if h > 0.0 { -h } else { h }
@@ -1834,11 +1843,11 @@ impl StreamingOceanVerticalAccumulator {
                             if !wet {
                                 continue;
                             }
-                            if self.has_wet[j] == 0 {
-                                self.first_val[j] = val;
-                                self.has_wet[j] = 1;
+                            if has_wet[j] == 0 {
+                                first_val[j] = val;
+                                has_wet[j] = 1;
                             }
-                            self.last_val[j] = val;
+                            last_val[j] = val;
 
                             if method == OceanDepthMethod::Linear {
                                 let pz = prev_z[j];
@@ -1846,9 +1855,9 @@ impl StreamingOceanVerticalAccumulator {
                                 if pz.is_finite() && pv.is_finite() {
                                     let (z_lo, z_hi) = if pz <= zk { (pz, zk) } else { (zk, pz) };
                                     for m in 0..nout {
-                                        let zq = self.dst_coords[dst_off + m];
+                                        let zq = dst_coords[dst_off + m];
                                         if let Some(h) = b_depth {
-                                            let below = if self.positive_down {
+                                            let below = if *positive_down {
                                                 zq > h
                                             } else {
                                                 zq < if h > 0.0 { -h } else { h }
@@ -1859,37 +1868,37 @@ impl StreamingOceanVerticalAccumulator {
                                         }
                                         if zq >= z_lo
                                             && zq <= z_hi
-                                            && self.assigned[out_base + m] == 0
+                                            && assigned[out_base + m] == 0
                                         {
                                             let w = (zq - pz) / (zk - pz);
-                                            self.out[out_base + m] = (1.0 - w) * pv + w * val;
-                                            self.assigned[out_base + m] = 1;
+                                            out[out_base + m] = (1.0 - w) * pv + w * val;
+                                            assigned[out_base + m] = 1;
                                         }
                                     }
                                 }
                             } else {
                                 // PCHIP: 4-point rolling window `[0, 1, 2, 3]` emitting interior/edge Hermite segments
                                 let pbase = j * 4;
-                                let mut plen = self.pchip_len[j] as usize;
+                                let mut plen = pchip_len[j] as usize;
                                 if plen == 4 {
                                     for s in 0..3 {
-                                        self.pchip_z[pbase + s] = self.pchip_z[pbase + s + 1];
-                                        self.pchip_v[pbase + s] = self.pchip_v[pbase + s + 1];
+                                        pchip_z[pbase + s] = pchip_z[pbase + s + 1];
+                                        pchip_v[pbase + s] = pchip_v[pbase + s + 1];
                                     }
                                     plen = 3;
                                 }
-                                self.pchip_z[pbase + plen] = zk;
-                                self.pchip_v[pbase + plen] = val;
+                                pchip_z[pbase + plen] = zk;
+                                pchip_v[pbase + plen] = val;
                                 plen += 1;
-                                self.pchip_len[j] = plen as u8;
+                                pchip_len[j] = plen as u8;
 
-                                if plen == 3 && self.assigned[out_base..out_base + nout].iter().all(|&a| a == 0)
-                                    || (plen == 3 && self.pchip_z[pbase] == self.pchip_z[pbase])
+                                if plen == 3 && assigned[out_base..out_base + nout].iter().all(|&a| a == 0)
+                                    || (plen == 3 && pchip_z[pbase] == pchip_z[pbase])
                                 {
                                     // When 3rd point arrives (first segment [0, 1] ready with d0 and d1)
-                                    let x = &self.pchip_z[pbase..pbase + 3];
-                                    let y = &self.pchip_v[pbase..pbase + 3];
-                                    if !self.pchip_d_prev[j].is_finite() || self.pchip_d_prev[j] == 0.0 && k_start + lk <= 2 {
+                                    let x = &pchip_z[pbase..pbase + 3];
+                                    let y = &pchip_v[pbase..pbase + 3];
+                                    if !pchip_d_prev[j].is_finite() || pchip_d_prev[j] == 0.0 && k_start + lk <= 2 {
                                         let h0 = x[1] - x[0];
                                         let h1 = x[2] - x[1];
                                         let m0 = (y[1] - y[0]) / h0;
@@ -1903,18 +1912,18 @@ impl StreamingOceanVerticalAccumulator {
                                             y[1],
                                             d0,
                                             d1,
-                                            &self.dst_coords[dst_off..dst_off + nout],
+                                            &dst_coords[dst_off..dst_off + nout],
                                             b_depth,
-                                            self.positive_down,
-                                            &mut self.out[out_base..out_base + nout],
-                                            &mut self.assigned[out_base..out_base + nout],
+                                            *positive_down,
+                                            &mut out[out_base..out_base + nout],
+                                            &mut assigned[out_base..out_base + nout],
                                         );
-                                        self.pchip_d_prev[j] = d1;
+                                        pchip_d_prev[j] = d1;
                                     }
                                 } else if plen == 4 {
                                     // Emit segment [1, 2] using d1 (cached or computed) and d2
-                                    let x = &self.pchip_z[pbase..pbase + 4];
-                                    let y = &self.pchip_v[pbase..pbase + 4];
+                                    let x = &pchip_z[pbase..pbase + 4];
+                                    let y = &pchip_v[pbase..pbase + 4];
                                     let h0 = x[1] - x[0];
                                     let h1 = x[2] - x[1];
                                     let h2 = x[3] - x[2];
@@ -1930,13 +1939,13 @@ impl StreamingOceanVerticalAccumulator {
                                         y[2],
                                         d1,
                                         d2,
-                                        &self.dst_coords[dst_off..dst_off + nout],
+                                        &dst_coords[dst_off..dst_off + nout],
                                         b_depth,
-                                        self.positive_down,
-                                        &mut self.out[out_base..out_base + nout],
-                                        &mut self.assigned[out_base..out_base + nout],
+                                        *positive_down,
+                                        &mut out[out_base..out_base + nout],
+                                        &mut assigned[out_base..out_base + nout],
                                     );
-                                    self.pchip_d_prev[j] = d2;
+                                    pchip_d_prev[j] = d2;
                                 }
                             }
                             prev_z[j] = zk;
@@ -1968,7 +1977,7 @@ impl StreamingOceanVerticalAccumulator {
                                 && tk.is_finite()
                                 && sk.is_finite()
                                 && b_depth.map_or(true, |h| {
-                                    if self.positive_down {
+                                    if *positive_down {
                                         zk <= h
                                     } else {
                                         zk >= if h > 0.0 { -h } else { h }
@@ -1980,29 +1989,29 @@ impl StreamingOceanVerticalAccumulator {
                             let sig_raw = ocean_potential_density_point(tk, sk, p_ref, eos, true);
                             let sig_k = if inversion_mode == IsopycnalInversionMode::MonotoneEnvelope
                             {
-                                let env = fmax_fast(self.sigma_env[j], sig_raw);
-                                self.sigma_env[j] = env;
+                                let env = fmax_fast(sigma_env[j], sig_raw);
+                                sigma_env[j] = env;
                                 env
                             } else {
                                 sig_raw
                             };
-                            if self.has_wet[j] == 0 {
-                                self.first_val[j] = val;
-                                self.has_wet[j] = 1;
+                            if has_wet[j] == 0 {
+                                first_val[j] = val;
+                                has_wet[j] = 1;
                             }
-                            self.last_val[j] = val;
+                            last_val[j] = val;
 
                             let ps = prev_s[j];
                             let pv = prev_v[j];
                             if ps.is_finite() && pv.is_finite() {
                                 let (s_lo, s_hi) = if ps <= sig_k { (ps, sig_k) } else { (sig_k, ps) };
                                 for m in 0..nout {
-                                    let sq = self.dst_coords[dst_off + m];
+                                    let sq = dst_coords[dst_off + m];
                                     if sq >= s_lo && sq <= s_hi {
                                         let write = match inversion_mode {
                                             IsopycnalInversionMode::FirstCrossing
                                             | IsopycnalInversionMode::MonotoneEnvelope => {
-                                                self.assigned[out_base + m] == 0
+                                                assigned[out_base + m] == 0
                                             }
                                             IsopycnalInversionMode::DeepestCrossing => true,
                                         };
@@ -2012,8 +2021,8 @@ impl StreamingOceanVerticalAccumulator {
                                             } else {
                                                 0.0
                                             };
-                                            self.out[out_base + m] = (1.0 - w) * pv + w * val;
-                                            self.assigned[out_base + m] = 1;
+                                            out[out_base + m] = (1.0 - w) * pv + w * val;
+                                            assigned[out_base + m] = 1;
                                         }
                                     }
                                 }
@@ -2027,12 +2036,7 @@ impl StreamingOceanVerticalAccumulator {
             }
         }
 
-        self.seam.coord_seam_slice_mut(0)?.copy_from_slice(&prev_z);
-        self.seam.field_seam_slice_mut(0, 0)?.copy_from_slice(&prev_v);
-        if self.seam.n_fields >= 2 {
-            self.seam.field_seam_slice_mut(1, 0)?.copy_from_slice(&prev_s);
-        }
-        self.seam.commit_chunk_range(k_start, k_stop, 1)?;
+        seam.commit_chunk_range(k_start, k_stop, 1)?;
         Ok(())
     }
 }
@@ -2072,6 +2076,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
 
     fn reset(&mut self) {
         self.seam.reset();
+        self.seam.fill_nan();
         self.num.fill(0.0);
         self.den.fill(0.0);
         self.out.fill(f64::NAN);

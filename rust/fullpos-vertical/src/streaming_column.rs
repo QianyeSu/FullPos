@@ -1074,123 +1074,119 @@ impl StreamingColumnIntegralAccumulator {
         let skipna = self.mode.skipna();
         let has_bounds = self.has_bounds();
 
-        // Read boundary fields from seam
-        let mut p_prev_buf = vec![0.0_f64; self.ncol];
-        let mut p_curr_buf = vec![0.0_f64; self.ncol];
-        let mut v_curr_buf = vec![0.0_f64; self.ncol];
-        let mut has_prev = false;
-        let mut has_curr = false;
-        let mut is_first_deferred = false;
-
-        if let ColCoordKind::FullPressuresChunked {
-            ref mut seam,
-            deferred_is_first,
+        let Self {
+            coord,
+            p_top,
+            p_bottom,
+            ps_optional,
+            acc0,
+            any0,
+            nan0,
+            ncol,
             ..
-        } = self.coord
-        {
-            seam.validate_chunk_range(k_start, k_stop)?;
-            if seam.populated_levels >= 1 {
-                has_curr = true;
-                p_curr_buf.copy_from_slice(seam.coord_seam_slice(1)?);
-                v_curr_buf.copy_from_slice(seam.field_seam_slice(0, 1)?);
-            }
-            if seam.populated_levels >= 2 {
-                has_prev = true;
-                p_prev_buf.copy_from_slice(seam.coord_seam_slice(0)?);
-            }
-            is_first_deferred = deferred_is_first;
-        }
-
-        let order: Vec<usize> = match self.coord {
-            ColCoordKind::FullPressuresChunked { ref seam, .. } => match seam.direction {
-                StreamDirection::TopDown => (0..chunk_levels).collect(),
-                StreamDirection::BottomUp => (0..chunk_levels).rev().collect(),
-            },
-            _ => unreachable!(),
-        };
-
-        for &lk in &order {
-            for o in 0..n_outer {
-                for ci in 0..n_inner {
-                    let j = o * n_inner + ci;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let p_next = if p_is_1d {
-                        p_f64[lk]
-                    } else if n_inner == 1 {
-                        p_f64[j * chunk_levels + lk]
-                    } else {
-                        p_f64[(o * chunk_levels + lk) * n_inner + ci]
-                    };
-                    let v_next = values_chunk[idx].to_f64();
-
-                    if has_curr {
-                        let p_c = p_curr_buf[j];
-                        let (e0, e1) = if is_first_deferred {
-                            let step_half = 0.5 * (p_next - p_c);
-                            let e_outer = if p_next > p_c {
-                                fmax_fast(0.0, p_c - step_half)
-                            } else {
-                                p_c - step_half
-                            };
-                            (e_outer, 0.5 * (p_c + p_next))
-                        } else {
-                            let p_p = p_prev_buf[j];
-                            (0.5 * (p_p + p_c), 0.5 * (p_c + p_next))
-                        };
-                        let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
-                        if skipna || self.nan0[j] == 0 {
-                            let w = if !has_bounds {
-                                hi - lo
-                            } else if let Some((et, eb)) =
-                                self.resolve_bounds(j, 0.0, f64::INFINITY)
-                            {
-                                layer_overlap(lo, hi, et, eb)
-                            } else {
-                                self.nan0[j] = 1;
-                                0.0
-                            };
-                            if w > 0.0 && (skipna || self.nan0[j] == 0) {
-                                let vc = v_curr_buf[j];
-                                if vc.is_finite() {
-                                    self.acc0[j] += vc * w;
-                                    self.any0[j] = 1;
-                                } else if !skipna {
-                                    self.nan0[j] = 1;
-                                }
-                            }
-                        }
-                    }
-
-                    if has_curr {
-                        p_prev_buf[j] = p_curr_buf[j];
-                    }
-                    p_curr_buf[j] = p_next;
-                    v_curr_buf[j] = v_next;
-                }
-            }
-            if has_curr {
-                has_prev = true;
-                is_first_deferred = false;
-            }
-            has_curr = true;
-        }
+        } = self;
+        let ncol = *ncol;
 
         if let ColCoordKind::FullPressuresChunked {
             ref mut seam,
             ref mut deferred_is_first,
             ..
-        } = self.coord
+        } = coord
         {
-            seam.coord_seam_slice_mut(0)?.copy_from_slice(&p_prev_buf);
-            seam.coord_seam_slice_mut(1)?.copy_from_slice(&p_curr_buf);
-            seam.field_seam_slice_mut(0, 1)?.copy_from_slice(&v_curr_buf);
+            seam.validate_chunk_range(k_start, k_stop)?;
+            let mut has_prev = seam.populated_levels >= 2;
+            let mut has_curr = seam.populated_levels >= 1;
+            let mut is_first_deferred = *deferred_is_first;
+            let direction = seam.direction;
+            let sm = seam.split_mut();
+            let (p_prev_buf, rest_coord) = sm.coord_seam.split_at_mut(ncol);
+            let (p_curr_buf, _) = rest_coord.split_at_mut(ncol);
+            let v_curr_buf = &mut sm.field_seams[ncol..2 * ncol];
+
+            for step_i in 0..chunk_levels {
+                let lk = match direction {
+                    StreamDirection::TopDown => step_i,
+                    StreamDirection::BottomUp => chunk_levels - 1 - step_i,
+                };
+                for o in 0..n_outer {
+                    for ci in 0..n_inner {
+                        let j = o * n_inner + ci;
+                        let idx = if n_inner == 1 {
+                            j * chunk_levels + lk
+                        } else {
+                            (o * chunk_levels + lk) * n_inner + ci
+                        };
+                        let p_next = if p_is_1d {
+                            p_f64[lk]
+                        } else if n_inner == 1 {
+                            p_f64[j * chunk_levels + lk]
+                        } else {
+                            p_f64[(o * chunk_levels + lk) * n_inner + ci]
+                        };
+                        let v_next = values_chunk[idx].to_f64();
+
+                        if has_curr {
+                            let p_c = p_curr_buf[j];
+                            let (e0, e1) = if is_first_deferred {
+                                let step_half = 0.5 * (p_next - p_c);
+                                let e_outer = if p_next > p_c {
+                                    fmax_fast(0.0, p_c - step_half)
+                                } else {
+                                    p_c - step_half
+                                };
+                                (e_outer, 0.5 * (p_c + p_next))
+                            } else {
+                                let p_p = p_prev_buf[j];
+                                (0.5 * (p_p + p_c), 0.5 * (p_c + p_next))
+                            };
+                            let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
+                            if skipna || nan0[j] == 0 {
+                                let w = if !has_bounds {
+                                    hi - lo
+                                } else if let Some((et, eb)) = Self::resolve_bounds_parts(
+                                    p_top,
+                                    p_bottom,
+                                    ps_optional.as_deref(),
+                                    j,
+                                    0.0,
+                                    f64::INFINITY,
+                                ) {
+                                    layer_overlap(lo, hi, et, eb)
+                                } else {
+                                    nan0[j] = 1;
+                                    0.0
+                                };
+                                if w > 0.0 && (skipna || nan0[j] == 0) {
+                                    let vc = v_curr_buf[j];
+                                    if vc.is_finite() {
+                                        acc0[j] += vc * w;
+                                        any0[j] = 1;
+                                    } else if !skipna {
+                                        nan0[j] = 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        if has_curr {
+                            p_prev_buf[j] = p_curr_buf[j];
+                        }
+                        p_curr_buf[j] = p_next;
+                        v_curr_buf[j] = v_next;
+                    }
+                }
+                if has_curr {
+                    has_prev = true;
+                    is_first_deferred = false;
+                }
+                has_curr = true;
+            }
+
             let pop = usize::from(has_curr) + usize::from(has_prev);
             seam.commit_chunk_range(k_start, k_stop, pop)?;
             *deferred_is_first = is_first_deferred;
+        } else {
+            unreachable!();
         }
         Ok(())
     }
@@ -1397,88 +1393,61 @@ impl StreamingColumnIntegralAccumulator {
             },
         }
 
-        // Snapshot tiny O(nlev) or borrow cleanly
-        let (ak_v, bk_v, ps_v, has_zero_top, n_pure_p, pref_lnpr, pref_alph, plo_v, phi_v) =
-            match &self.coord {
-                ColCoordKind::Hybrid { hydro } => {
-                    let (_, pln, pal) = hydro.prefix_tables();
-                    (
-                        hydro.ak().to_vec(),
-                        hydro.bk().to_vec(),
-                        hydro.ps().to_vec(),
-                        hydro.has_zero_top(),
-                        hydro.n_pure_pressure(),
-                        pln.to_vec(),
-                        pal.to_vec(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                }
-                ColCoordKind::HalfPressures1D { p_lo, p_hi, .. }
-                | ColCoordKind::FullPressures1D { p_lo, p_hi, .. } => (
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    false,
-                    0,
-                    Vec::new(),
-                    Vec::new(),
-                    p_lo.clone(),
-                    p_hi.clone(),
-                ),
-                ColCoordKind::HalfPressuresChunked { .. } => (
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    false,
-                    0,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
-            };
+        let mut dummy_phi_half: [f64; 0] = [];
+        let nlev = self.nlev;
+        let has_bounds = self.has_bounds();
+        let Self {
+            coord,
+            p_top,
+            p_bottom,
+            ps_optional,
+            acc0,
+            acc1,
+            acc2,
+            any0,
+            any1,
+            any2,
+            nan0,
+            nan1,
+            nan2,
+            ..
+        } = self;
 
-        let cview = match &self.coord {
-            ColCoordKind::Hybrid { .. } => CoordView::Hybrid {
-                ak: &ak_v,
-                bk: &bk_v,
-                ps: &ps_v,
-                has_zero_top,
-                n_pure_p,
-                prefix_lnpr: &pref_lnpr,
-                prefix_alph: &pref_alph,
-            },
-            ColCoordKind::HalfPressures1D { .. } | ColCoordKind::FullPressures1D { .. } => {
-                CoordView::Fixed1D {
-                    p_lo: &plo_v,
-                    p_hi: &phi_v,
-                }
+        let (cview, phi_half_slice): (CoordView<'_>, &mut [f64]) = match coord {
+            ColCoordKind::Hybrid { hydro } => {
+                let hp = hydro.update_parts_mut();
+                (
+                    CoordView::Hybrid {
+                        ak: hp.ak,
+                        bk: hp.bk,
+                        ps: hp.ps,
+                        has_zero_top: hp.has_zero_top,
+                        n_pure_p: hp.n_pure_p,
+                        prefix_lnpr: hp.prefix_lnpr,
+                        prefix_alph: hp.prefix_alph,
+                    },
+                    hp.phi_half,
+                )
             }
-            ColCoordKind::HalfPressuresChunked { .. } => CoordView::ChunkedHalf {
-                p_s: p_f64_opt.as_deref().unwrap(),
-                p_is_1d,
-            },
+            ColCoordKind::HalfPressures1D { p_lo, p_hi, hydro, .. }
+            | ColCoordKind::FullPressures1D { p_lo, p_hi, hydro, .. } => (
+                CoordView::Fixed1D { p_lo, p_hi },
+                match hydro {
+                    Some(ref mut h) => h.update_parts_mut().phi_half,
+                    None => &mut dummy_phi_half,
+                },
+            ),
+            ColCoordKind::HalfPressuresChunked { hydro } => (
+                CoordView::ChunkedHalf {
+                    p_s: p_f64_opt.as_deref().unwrap(),
+                    p_is_1d,
+                },
+                match hydro {
+                    Some(ref mut h) => h.update_parts_mut().phi_half,
+                    None => &mut dummy_phi_half,
+                },
+            ),
             ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
-        };
-
-        let mut dummy_phi_half: Vec<f64> = Vec::new();
-        let phi_half_slice: &mut [f64] = match &mut self.coord {
-            ColCoordKind::Hybrid { hydro } => hydro.phi_half_mut(),
-            ColCoordKind::HalfPressures1D { hydro, .. }
-            | ColCoordKind::HalfPressuresChunked { hydro }
-            | ColCoordKind::FullPressures1D { hydro, .. } => match hydro {
-                Some(ref mut h) => h.phi_half_mut(),
-                None => &mut dummy_phi_half,
-            },
-            ColCoordKind::FullPressuresChunked { .. } => &mut dummy_phi_half,
-        };
-
-        let lk_order: Vec<usize> = if !reversed {
-            (0..chunk_levels).rev().collect()
-        } else {
-            (0..chunk_levels).collect()
         };
 
         for o in 0..n_outer {
@@ -1489,7 +1458,12 @@ impl StreamingColumnIntegralAccumulator {
                 } else {
                     0.0
                 };
-                for &lk in &lk_order {
+                for step_i in 0..chunk_levels {
+                    let lk = if !reversed {
+                        chunk_levels - 1 - step_i
+                    } else {
+                        step_i
+                    };
                     let k_glob = k_start + lk;
                     let idx = if n_inner == 1 {
                         j * chunk_levels + lk
@@ -1513,10 +1487,10 @@ impl StreamingColumnIntegralAccumulator {
                             let top = if !reversed {
                                 ak[0] + bk[0] * ps_j
                             } else {
-                                ak[self.nlev] + bk[self.nlev] * ps_j
+                                ak[nlev] + bk[nlev] * ps_j
                             };
                             let bot = if !reversed {
-                                ak[self.nlev] + bk[self.nlev] * ps_j
+                                ak[nlev] + bk[nlev] * ps_j
                             } else {
                                 ak[0] + bk[0] * ps_j
                             };
@@ -1528,7 +1502,7 @@ impl StreamingColumnIntegralAccumulator {
                                 let is_top = if !reversed {
                                     k_glob == 0
                                 } else {
-                                    k_glob == self.nlev - 1
+                                    k_glob == nlev - 1
                                 };
                                 eval_gphpre_layer_fast(lo, hi, is_top, has_zero_top)
                             };
@@ -1540,10 +1514,10 @@ impl StreamingColumnIntegralAccumulator {
                             let top = if !reversed {
                                 p_lo[0]
                             } else {
-                                p_lo[self.nlev - 1]
+                                p_lo[nlev - 1]
                             };
                             let bot = if !reversed {
-                                p_hi[self.nlev - 1]
+                                p_hi[nlev - 1]
                             } else {
                                 p_hi[0]
                             };
@@ -1553,7 +1527,7 @@ impl StreamingColumnIntegralAccumulator {
                                 let is_top = if !reversed {
                                     k_glob == 0
                                 } else {
-                                    k_glob == self.nlev - 1
+                                    k_glob == nlev - 1
                                 };
                                 eval_gphpre_layer_fast(
                                     lo,
@@ -1581,7 +1555,7 @@ impl StreamingColumnIntegralAccumulator {
                                 let is_top = if !reversed {
                                     k_glob == 0
                                 } else {
-                                    k_glob == self.nlev - 1
+                                    k_glob == nlev - 1
                                 };
                                 eval_gphpre_layer_fast(
                                     lo,
@@ -1618,21 +1592,21 @@ impl StreamingColumnIntegralAccumulator {
                     let w = if !has_bounds {
                         hi - lo
                     } else if let Some((et, eb)) = Self::resolve_bounds_parts(
-                        &self.p_top,
-                        &self.p_bottom,
-                        self.ps_optional.as_deref(),
+                        p_top,
+                        p_bottom,
+                        ps_optional.as_deref(),
                         j,
                         col_top,
                         col_bot,
                     ) {
                         layer_overlap(lo, hi, et, eb)
                     } else {
-                        self.nan0[j] = 1;
-                        if !self.nan1.is_empty() {
-                            self.nan1[j] = 1;
+                        nan0[j] = 1;
+                        if !nan1.is_empty() {
+                            nan1[j] = 1;
                         }
-                        if !self.nan2.is_empty() {
-                            self.nan2[j] = 1;
+                        if !nan2.is_empty() {
+                            nan2[j] = 1;
                         }
                         continue;
                     };
@@ -1640,20 +1614,20 @@ impl StreamingColumnIntegralAccumulator {
                     if w > 0.0 {
                         if tk.is_finite() && phi_k.is_finite() {
                             let dse_k = thermo.cp_dry() * tk + phi_k;
-                            self.acc0[j] += dse_k * w;
-                            self.any0[j] = 1;
+                            acc0[j] += dse_k * w;
+                            any0[j] = 1;
                             if q_chunk.is_some() {
                                 if qk.is_finite() {
-                                    self.acc1[j] += (dse_k + thermo.lv() * qk) * w;
-                                    self.any1[j] = 1;
+                                    acc1[j] += (dse_k + thermo.lv() * qk) * w;
+                                    any1[j] = 1;
                                 } else if !skipna {
-                                    self.nan1[j] = 1;
+                                    nan1[j] = 1;
                                 }
                             }
                         } else if !skipna {
-                            self.nan0[j] = 1;
-                            if !self.nan1.is_empty() {
-                                self.nan1[j] = 1;
+                            nan0[j] = 1;
+                            if !nan1.is_empty() {
+                                nan1[j] = 1;
                             }
                         }
                         if let (Some(us), Some(vs)) = (u_chunk, v_chunk) {
@@ -1661,10 +1635,10 @@ impl StreamingColumnIntegralAccumulator {
                             let vk = vs[idx].to_f64();
                             let ke_k = 0.5 * (uk * uk + vk * vk);
                             if ke_k.is_finite() {
-                                self.acc2[j] += ke_k * w;
-                                self.any2[j] = 1;
+                                acc2[j] += ke_k * w;
+                                any2[j] = 1;
                             } else if !skipna {
-                                self.nan2[j] = 1;
+                                nan2[j] = 1;
                             }
                         }
                     }

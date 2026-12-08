@@ -127,6 +127,14 @@ def test_phase1_column_integral_and_budget_parity(chunk_levels: int) -> None:
     acc_tcwv = fp.StreamingColumnIntegralAccumulator.hybrid(
         "tcwv", ak, bk, ps, constants=custom_tc, input_itemsize=8
     )
+    # Default ThermodynamicConstants() / equivalent dict must coerce cleanly without AttributeError
+    acc_default_tc = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "tcwv", ak, bk, ps, constants=fp.ThermodynamicConstants(), input_itemsize=8
+    )
+    acc_eq_dict = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, constants={"g": 9.80665}
+    )
+    assert acc_default_tc.ncol == 8 and acc_eq_dict.ncol == 8
     acc_ivt = fp.StreamingColumnIntegralAccumulator.hybrid(
         "ivt", ak, bk, ps, constants=custom_tc, input_itemsize=8
     )

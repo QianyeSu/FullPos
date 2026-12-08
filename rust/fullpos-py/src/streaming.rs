@@ -511,7 +511,7 @@ fn parse_constants(
 // Core State & Memory Estimate Classes
 // ============================================================================
 
-#[pyclass(name = "StreamingMemoryEstimate", skip_from_py_object)]
+#[pyclass(name = "StreamingMemoryEstimate")]
 #[derive(Clone)]
 pub struct StreamingMemoryEstimate {
     inner: RsStreamingMemoryEstimate,
@@ -597,7 +597,7 @@ impl StreamingMemoryEstimate {
     }
 }
 
-#[pyclass(name = "HydrostaticStreamState", skip_from_py_object)]
+#[pyclass(name = "HydrostaticStreamState")]
 #[derive(Clone)]
 pub struct HydrostaticStreamState {
     inner: RsHydrostaticStreamState,
@@ -689,7 +689,7 @@ impl HydrostaticStreamState {
     }
 }
 
-#[pyclass(name = "ChunkSeamState", skip_from_py_object)]
+#[pyclass(name = "ChunkSeamState")]
 #[derive(Clone)]
 pub struct ChunkSeamState {
     inner: RsChunkSeamState,
@@ -806,7 +806,7 @@ fn parse_col_mode(
     }
 }
 
-#[pyclass(name = "StreamingColumnIntegralAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingColumnIntegralAccumulator")]
 #[derive(Clone)]
 pub struct StreamingColumnIntegralAccumulator {
     inner: RsStreamingColumnIntegralAccumulator,
@@ -1574,7 +1574,7 @@ fn finalized_budget_to_py<'py>(
     Ok(d)
 }
 
-#[pyclass(name = "StreamingBudgetAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingBudgetAccumulator")]
 #[derive(Clone)]
 pub struct StreamingBudgetAccumulator {
     inner: RsStreamingBudgetAccumulator,
@@ -2015,7 +2015,7 @@ fn parse_remap_cfg(
     })
 }
 
-#[pyclass(name = "StreamingConservativeRemapAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingConservativeRemapAccumulator")]
 #[derive(Clone)]
 pub struct StreamingConservativeRemapAccumulator {
     inner: RsStreamingConservativeRemapAccumulator,
@@ -2226,7 +2226,7 @@ impl StreamingConservativeRemapAccumulator {
     }
 }
 
-#[pyclass(name = "StreamingVerticalInterpAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingVerticalInterpAccumulator")]
 #[derive(Clone)]
 pub struct StreamingVerticalInterpAccumulator {
     inner: RsStreamingVerticalInterpAccumulator,
@@ -2381,7 +2381,7 @@ impl StreamingVerticalInterpAccumulator {
     }
 }
 
-#[pyclass(name = "StreamingOceanVerticalAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingOceanVerticalAccumulator")]
 #[derive(Clone)]
 pub struct StreamingOceanVerticalAccumulator {
     inner: RsStreamingOceanVerticalAccumulator,
@@ -2628,7 +2628,7 @@ impl StreamingOceanVerticalAccumulator {
 // Phase 3: Early-Exit Bottom-Up Weather & Severe-Weather Accumulators
 // ============================================================================
 
-#[pyclass(name = "StreamingFreezingLevelAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingFreezingLevelAccumulator")]
 #[derive(Clone)]
 pub struct StreamingFreezingLevelAccumulator {
     inner: RsStreamingFreezingLevelAccumulator,
@@ -2752,7 +2752,7 @@ impl StreamingFreezingLevelAccumulator {
     }
 }
 
-#[pyclass(name = "StreamingCloudBaseAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingCloudBaseAccumulator")]
 #[derive(Clone)]
 pub struct StreamingCloudBaseAccumulator {
     inner: RsStreamingCloudBaseAccumulator,
@@ -2875,7 +2875,7 @@ impl StreamingCloudBaseAccumulator {
     }
 }
 
-#[pyclass(name = "StreamingSrhAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingSrhAccumulator")]
 #[derive(Clone)]
 pub struct StreamingSrhAccumulator {
     inner: RsStreamingSrhAccumulator,
@@ -2991,7 +2991,7 @@ impl StreamingSrhAccumulator {
     }
 }
 
-#[pyclass(name = "StreamingWindGustAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingWindGustAccumulator")]
 #[derive(Clone)]
 pub struct StreamingWindGustAccumulator {
     inner: RsStreamingWindGustAccumulator,
@@ -3075,7 +3075,7 @@ impl StreamingWindGustAccumulator {
     }
 }
 
-#[pyclass(name = "StreamingPrecipitationTypeAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingPrecipitationTypeAccumulator")]
 #[derive(Clone)]
 pub struct StreamingPrecipitationTypeAccumulator {
     inner: RsStreamingPrecipitationTypeAccumulator,
@@ -3158,7 +3158,7 @@ impl StreamingPrecipitationTypeAccumulator {
     }
 }
 
-#[pyclass(name = "StreamingCapeCinAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingCapeCinAccumulator")]
 #[derive(Clone)]
 pub struct StreamingCapeCinAccumulator {
     inner: RsStreamingCapeCinAccumulator,
@@ -3250,7 +3250,7 @@ impl StreamingCapeCinAccumulator {
     }
 }
 
-#[pyclass(name = "StreamingTropopauseAccumulator", skip_from_py_object)]
+#[pyclass(name = "StreamingTropopauseAccumulator")]
 #[derive(Clone)]
 pub struct StreamingTropopauseAccumulator {
     inner: RsStreamingTropopauseAccumulator,

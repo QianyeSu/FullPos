@@ -511,6 +511,29 @@ impl HydrostaticStreamState {
         (&self.prefix_dp, &self.prefix_lnpr, &self.prefix_alph)
     }
 
+    /// Split-borrow read-only coordinate/prefix tables alongside mutable `phi_half` without copying.
+    #[inline]
+    pub fn update_parts_mut(&mut self) -> HydrostaticUpdateParts<'_> {
+        HydrostaticUpdateParts {
+            ncol: self.ncol,
+            nlev: self.nlev,
+            reversed: self.reversed,
+            has_zero_top: self.has_zero_top,
+            n_pure_p: self.n_pure_p,
+            ak: &self.ak,
+            bk: &self.bk,
+            da: &self.da,
+            db: &self.db,
+            ps: &self.ps,
+            phis: &self.phis,
+            phi_half: &mut self.phi_half,
+            prefix_dp: &self.prefix_dp,
+            prefix_lnpr: &self.prefix_lnpr,
+            prefix_alph: &self.prefix_alph,
+            constants: self.constants,
+        }
+    }
+
     #[inline]
     pub fn constants(&self) -> &ThermodynamicConstants {
         &self.constants
@@ -1421,5 +1444,81 @@ impl ChunkSeamState {
             StreamDirection::TopDown => 0,
             StreamDirection::BottomUp => self.nlev,
         };
+    }
+
+    /// Fill seam buffers with `f64::NAN` in-place (for accumulators using `NaN` boundary sentinels).
+    pub fn fill_nan(&mut self) {
+        self.coord_seam.fill(f64::NAN);
+        self.half_seam.fill(f64::NAN);
+        self.field_seams.fill(f64::NAN);
+    }
+
+    /// Split-borrow all seam buffers and done state simultaneously without `O(ncol)` clones.
+    #[inline]
+    pub fn split_mut(&mut self) -> ChunkSeamMut<'_> {
+        ChunkSeamMut {
+            ncol: self.ncol,
+            overlap_levels: self.overlap_levels,
+            populated_levels: self.populated_levels,
+            coord_seam: &mut self.coord_seam,
+            half_seam: &mut self.half_seam,
+            field_seams: &mut self.field_seams,
+            n_fields: self.n_fields,
+            done: &mut self.done,
+            done_count: &mut self.done_count,
+        }
+    }
+
+    /// Mark column `col` complete given split `done` / `done_count` references.
+    #[inline]
+    pub fn mark_done_in(done: &mut [u8], done_count: &mut usize, col: usize) {
+        if col < done.len() && done[col] == 0 {
+            done[col] = 1;
+            *done_count += 1;
+        }
+    }
+}
+
+/// Disjoint mutable split-borrow view of [`HydrostaticStreamState`] for zero-copy chunk updates.
+pub struct HydrostaticUpdateParts<'a> {
+    pub ncol: usize,
+    pub nlev: usize,
+    pub reversed: bool,
+    pub has_zero_top: bool,
+    pub n_pure_p: usize,
+    pub ak: &'a [f64],
+    pub bk: &'a [f64],
+    pub da: &'a [f64],
+    pub db: &'a [f64],
+    pub ps: &'a [f64],
+    pub phis: &'a [f64],
+    pub phi_half: &'a mut [f64],
+    pub prefix_dp: &'a [f64],
+    pub prefix_lnpr: &'a [f64],
+    pub prefix_alph: &'a [f64],
+    pub constants: ThermodynamicConstants,
+}
+
+/// Disjoint mutable split-borrow view of [`ChunkSeamState`] buffers and done flags.
+pub struct ChunkSeamMut<'a> {
+    pub ncol: usize,
+    pub overlap_levels: usize,
+    pub populated_levels: usize,
+    pub coord_seam: &'a mut [f64],
+    pub half_seam: &'a mut [f64],
+    pub field_seams: &'a mut [f64],
+    pub n_fields: usize,
+    pub done: &'a mut [u8],
+    pub done_count: &'a mut usize,
+}
+
+impl ChunkSeamMut<'_> {
+    /// Mark column `col` complete in-place without borrowing the enclosing accumulator.
+    #[inline]
+    pub fn mark_done(&mut self, col: usize) {
+        if col < self.done.len() && self.done[col] == 0 {
+            self.done[col] = 1;
+            *self.done_count += 1;
+        }
     }
 }

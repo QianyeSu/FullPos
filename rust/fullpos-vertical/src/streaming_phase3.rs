@@ -77,8 +77,9 @@ impl StreamingFreezingLevelAccumulator {
         let phis: Vec<f64> = zs.iter().map(|&z| z * constants.g).collect();
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, Some(&phis), constants)?;
         let nlev = hydro.nlev();
-        let seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?
             .with_half_seam();
+        seam.fill_nan();
         Ok(Self {
             ncol,
             nlev,
@@ -118,43 +119,51 @@ impl StreamingFreezingLevelAccumulator {
                 actual: t_chunk.len().to_string(),
             });
         }
-        let inv_g = 1.0 / self.hydro.constants().g;
-        let constants = *self.hydro.constants();
-        let has_prev = self.seam.populated_levels > 0;
-        let mut prev_t = if has_prev {
-            self.seam.field_seam_slice(0, 0)?.to_vec()
-        } else {
-            vec![f64::NAN; self.ncol]
-        };
-        let mut prev_p = if has_prev {
-            self.seam.coord_seam_slice(0)?.to_vec()
-        } else {
-            vec![f64::NAN; self.ncol]
-        };
-        let mut prev_z = if has_prev {
-            self.seam.half_seam_slice(0)?.to_vec()
-        } else {
-            vec![f64::NAN; self.ncol]
-        };
+        let ncol = self.ncol;
+        let nlev = self.nlev;
+        let target_temp = self.target_temp;
+        let crossing_mode = self.crossing_mode;
+        let Self {
+            z_sfc,
+            hydro,
+            seam,
+            t_bot,
+            out_h,
+            out_h_agl,
+            out_p,
+            found,
+            found_up,
+            ..
+        } = self;
 
-        let ak = self.hydro.ak().to_vec();
-        let bk = self.hydro.bk().to_vec();
-        let ps = self.hydro.ps().to_vec();
-        let has_zero_top = self.hydro.has_zero_top();
-        let phi_half = self.hydro.phi_half_mut();
+        let hparts = hydro.update_parts_mut();
+        let constants = hparts.constants;
+        let inv_g = 1.0 / constants.g;
+        let ak = hparts.ak;
+        let bk = hparts.bk;
+        let ps = hparts.ps;
+        let has_zero_top = hparts.has_zero_top;
+        let phi_half = hparts.phi_half;
+
+        let sm = seam.split_mut();
+        let prev_t = &mut sm.field_seams[..ncol];
+        let prev_p = &mut sm.coord_seam[..ncol];
+        let prev_z = &mut sm.half_seam[..ncol];
+        let done = sm.done;
+        let done_count = sm.done_count;
         let can_early_exit = matches!(
-            self.crossing_mode,
+            crossing_mode,
             FreezingCrossingMode::Lowest | FreezingCrossingMode::SurfaceZero
         );
 
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
-                if can_early_exit && self.seam.done[j] != 0 {
+                if can_early_exit && done[j] != 0 {
                     continue;
                 }
                 let ps_j = ps[j];
-                let zs_j = self.z_sfc[j];
+                let zs_j = z_sfc[j];
                 let mut phi_b = phi_half[j];
                 for lk in (0..chunk_levels).rev() {
                     let k_glob = k_start + lk;
@@ -178,51 +187,51 @@ impl StreamingFreezingLevelAccumulator {
                     let z_k = (phi_b + alph * rt) * inv_g;
                     phi_b += rt * lnpr;
 
-                    if k_glob == self.nlev - 1 {
-                        self.t_bot[j] = t_k;
-                        if self.crossing_mode == FreezingCrossingMode::SurfaceZero
+                    if k_glob == nlev - 1 {
+                        t_bot[j] = t_k;
+                        if crossing_mode == FreezingCrossingMode::SurfaceZero
                             && t_k.is_finite()
-                            && t_k <= self.target_temp
+                            && t_k <= target_temp
                         {
-                            self.out_h[j] = zs_j;
-                            self.out_h_agl[j] = 0.0;
-                            self.out_p[j] = ps_j;
-                            self.found[j] = 1;
-                            self.seam.mark_done(j);
+                            out_h[j] = zs_j;
+                            out_h_agl[j] = 0.0;
+                            out_p[j] = ps_j;
+                            found[j] = 1;
+                            ChunkSeamState::mark_done_in(done, done_count, j);
                             break;
                         }
                     }
 
                     if t_k.is_finite() && prev_t[j].is_finite() {
                         let lo_t = prev_t[j];
-                        if (lo_t - self.target_temp) * (t_k - self.target_temp) <= 0.0 {
+                        if (lo_t - target_temp) * (t_k - target_temp) <= 0.0 {
                             let w = if (t_k - lo_t).abs() > 0.0 {
-                                (self.target_temp - lo_t) / (t_k - lo_t)
+                                (target_temp - lo_t) / (t_k - lo_t)
                             } else {
                                 0.0
                             };
                             let z_iso = prev_z[j] + w * (z_k - prev_z[j]);
                             let p_iso = prev_p[j] + w * (pf_k - prev_p[j]);
-                            let is_up_cooling = lo_t >= self.target_temp && t_k <= self.target_temp;
-                            let accept = match self.crossing_mode {
+                            let is_up_cooling = lo_t >= target_temp && t_k <= target_temp;
+                            let accept = match crossing_mode {
                                 FreezingCrossingMode::Lowest
-                                | FreezingCrossingMode::SurfaceZero => self.found[j] == 0,
+                                | FreezingCrossingMode::SurfaceZero => found[j] == 0,
                                 FreezingCrossingMode::Highest => {
                                     if is_up_cooling {
-                                        self.found_up[j] = 1;
+                                        found_up[j] = 1;
                                         true
                                     } else {
-                                        self.found_up[j] == 0
+                                        found_up[j] == 0
                                     }
                                 }
                             };
                             if accept {
-                                self.out_h[j] = z_iso;
-                                self.out_h_agl[j] = (z_iso - zs_j).max(0.0);
-                                self.out_p[j] = p_iso;
-                                self.found[j] = 1;
+                                out_h[j] = z_iso;
+                                out_h_agl[j] = (z_iso - zs_j).max(0.0);
+                                out_p[j] = p_iso;
+                                found[j] = 1;
                                 if can_early_exit {
-                                    self.seam.mark_done(j);
+                                    ChunkSeamState::mark_done_in(done, done_count, j);
                                     break;
                                 }
                             }
@@ -236,12 +245,9 @@ impl StreamingFreezingLevelAccumulator {
             }
         }
 
-        self.hydro.commit_chunk_range(k_start, k_stop)?;
-        self.seam.field_seam_slice_mut(0, 0)?.copy_from_slice(&prev_t);
-        self.seam.coord_seam_slice_mut(0)?.copy_from_slice(&prev_p);
-        self.seam.half_seam_slice_mut(0)?.copy_from_slice(&prev_z);
-        self.seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(self.seam.is_all_done())
+        hydro.commit_chunk_range(k_start, k_stop)?;
+        seam.commit_chunk_range(k_start, k_stop, 1)?;
+        Ok(seam.is_all_done())
     }
 }
 
@@ -274,6 +280,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
     fn reset(&mut self) {
         self.hydro.reset();
         self.seam.reset();
+        self.seam.fill_nan();
         self.t_bot.fill(f64::NAN);
         self.out_h.fill(f64::NAN);
         self.out_h_agl.fill(f64::NAN);
@@ -350,7 +357,8 @@ impl StreamingCloudBaseAccumulator {
         let phis: Vec<f64> = zs.iter().map(|&z| z * constants.g).collect();
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, Some(&phis), constants)?;
         let nlev = hydro.nlev();
-        let seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        seam.fill_nan();
         Ok(Self {
             ncol,
             nlev,
@@ -393,22 +401,43 @@ impl StreamingCloudBaseAccumulator {
                 actual: format!("cc={}, t={}", cc_chunk.len(), t_chunk.len()),
             });
         }
-        let inv_g = 1.0 / self.hydro.constants().g;
-        let constants = *self.hydro.constants();
-        let ak = self.hydro.ak().to_vec();
-        let bk = self.hydro.bk().to_vec();
-        let ps = self.hydro.ps().to_vec();
-        let has_zero_top = self.hydro.has_zero_top();
-        let phi_half = self.hydro.phi_half_mut();
+        let base_threshold = self.base_threshold;
+        let ceiling_threshold = self.ceiling_threshold;
+        let Self {
+            z_sfc,
+            hydro,
+            seam,
+            cloud_base,
+            ceiling,
+            cloud_base_agl,
+            ceiling_agl,
+            cloud_base_p,
+            ceiling_p,
+            found_base,
+            found_ceil,
+            ..
+        } = self;
+
+        let hparts = hydro.update_parts_mut();
+        let constants = hparts.constants;
+        let inv_g = 1.0 / constants.g;
+        let ak = hparts.ak;
+        let bk = hparts.bk;
+        let ps = hparts.ps;
+        let has_zero_top = hparts.has_zero_top;
+        let phi_half = hparts.phi_half;
+        let sm = seam.split_mut();
+        let done = sm.done;
+        let done_count = sm.done_count;
 
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
-                if self.seam.done[j] != 0 {
+                if done[j] != 0 {
                     continue;
                 }
                 let ps_j = ps[j];
-                let zs_j = self.z_sfc[j];
+                let zs_j = z_sfc[j];
                 let mut phi_b = phi_half[j];
                 for lk in (0..chunk_levels).rev() {
                     let k_glob = k_start + lk;
@@ -434,20 +463,20 @@ impl StreamingCloudBaseAccumulator {
                     phi_b += rt * lnpr;
 
                     if cc.is_finite() {
-                        if self.found_base[j] == 0 && cc >= self.base_threshold {
-                            self.cloud_base[j] = z_k;
-                            self.cloud_base_agl[j] = (z_k - zs_j).max(0.0);
-                            self.cloud_base_p[j] = pf_k;
-                            self.found_base[j] = 1;
+                        if found_base[j] == 0 && cc >= base_threshold {
+                            cloud_base[j] = z_k;
+                            cloud_base_agl[j] = (z_k - zs_j).max(0.0);
+                            cloud_base_p[j] = pf_k;
+                            found_base[j] = 1;
                         }
-                        if self.found_ceil[j] == 0 && cc > self.ceiling_threshold {
-                            self.ceiling[j] = z_k;
-                            self.ceiling_agl[j] = (z_k - zs_j).max(0.0);
-                            self.ceiling_p[j] = pf_k;
-                            self.found_ceil[j] = 1;
+                        if found_ceil[j] == 0 && cc > ceiling_threshold {
+                            ceiling[j] = z_k;
+                            ceiling_agl[j] = (z_k - zs_j).max(0.0);
+                            ceiling_p[j] = pf_k;
+                            found_ceil[j] = 1;
                         }
-                        if self.found_base[j] != 0 && self.found_ceil[j] != 0 {
-                            self.seam.mark_done(j);
+                        if found_base[j] != 0 && found_ceil[j] != 0 {
+                            ChunkSeamState::mark_done_in(done, done_count, j);
                             break;
                         }
                     }
@@ -455,9 +484,9 @@ impl StreamingCloudBaseAccumulator {
                 phi_half[j] = phi_b;
             }
         }
-        self.hydro.commit_chunk_range(k_start, k_stop)?;
-        self.seam.commit_chunk_range(k_start, k_stop, 0)?;
-        Ok(self.seam.is_all_done())
+        hydro.commit_chunk_range(k_start, k_stop)?;
+        seam.commit_chunk_range(k_start, k_stop, 0)?;
+        Ok(seam.is_all_done())
     }
 }
 
@@ -600,41 +629,46 @@ impl StreamingSrhAccumulator {
             });
         }
 
-        let constants = *self.hydro.constants();
-        let rg = constants.g;
+        let ncol = self.ncol;
+        let nlev = self.nlev;
+        let top_height_m = self.top_height_m;
         let has_prev = self.seam.populated_levels > 0;
-        let mut prev_u = if has_prev {
-            self.seam.field_seam_slice(0, 0)?.to_vec()
-        } else {
-            vec![0.0; self.ncol]
-        };
-        let mut prev_v = if has_prev {
-            self.seam.field_seam_slice(1, 0)?.to_vec()
-        } else {
-            vec![0.0; self.ncol]
-        };
-        let mut prev_phi = if has_prev {
-            self.seam.half_seam_slice(0)?.to_vec()
-        } else {
-            vec![0.0; self.ncol]
-        };
+        let Self {
+            storm_u,
+            storm_v,
+            orog,
+            hydro,
+            seam,
+            srh,
+            ..
+        } = self;
 
-        let ak = self.hydro.ak().to_vec();
-        let bk = self.hydro.bk().to_vec();
-        let ps = self.hydro.ps().to_vec();
-        let has_zero_top = self.hydro.has_zero_top();
-        let phi_half = self.hydro.phi_half_mut();
+        let hparts = hydro.update_parts_mut();
+        let constants = hparts.constants;
+        let rg = constants.g;
+        let ak = hparts.ak;
+        let bk = hparts.bk;
+        let ps = hparts.ps;
+        let has_zero_top = hparts.has_zero_top;
+        let phi_half = hparts.phi_half;
+
+        let sm = seam.split_mut();
+        let (prev_u, prev_v) = sm.field_seams.split_at_mut(ncol);
+        let prev_v = &mut prev_v[..ncol];
+        let prev_phi = &mut sm.half_seam[..ncol];
+        let done = sm.done;
+        let done_count = sm.done_count;
 
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
-                if self.seam.done[j] != 0 {
+                if done[j] != 0 {
                     continue;
                 }
                 let ps_j = ps[j];
-                let z_thresh = self.top_height_m * rg + self.orog[j];
-                let cu = self.storm_u[j];
-                let cv = self.storm_v[j];
+                let z_thresh = top_height_m * rg + orog[j];
+                let cu = storm_u[j];
+                let cv = storm_v[j];
                 let mut phi_b = phi_half[j];
 
                 for lk in (0..chunk_levels).rev() {
@@ -660,18 +694,18 @@ impl StreamingSrhAccumulator {
                     let phi_f = phi_b + alph * rt;
                     phi_b += rt * lnpr;
 
-                    if k_glob < self.nlev - 1 && (has_prev || lk < chunk_levels - 1) {
+                    if k_glob < nlev - 1 && (has_prev || lk < chunk_levels - 1) {
                         // Exact match to `fpsrh_col_with_tc`: `mask = 1 if prev_phi <= z_thresh else 0`
                         if prev_phi[j] <= z_thresh {
                             let dz = (phi_f - prev_phi[j]) / rg;
                             if dz.abs() > 0.0 {
                                 let dudz = (uk - prev_u[j]) / dz;
                                 let dvdz = (vk - prev_v[j]) / dz;
-                                self.srh[j] +=
+                                srh[j] +=
                                     ((prev_v[j] - cv) * dudz - (prev_u[j] - cu) * dvdz) * dz;
                             }
                         } else {
-                            self.seam.mark_done(j);
+                            ChunkSeamState::mark_done_in(done, done_count, j);
                             break;
                         }
                     }
@@ -682,12 +716,9 @@ impl StreamingSrhAccumulator {
                 phi_half[j] = phi_b;
             }
         }
-        self.hydro.commit_chunk_range(k_start, k_stop)?;
-        self.seam.field_seam_slice_mut(0, 0)?.copy_from_slice(&prev_u);
-        self.seam.field_seam_slice_mut(1, 0)?.copy_from_slice(&prev_v);
-        self.seam.half_seam_slice_mut(0)?.copy_from_slice(&prev_phi);
-        self.seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(self.seam.is_all_done())
+        hydro.commit_chunk_range(k_start, k_stop)?;
+        seam.commit_chunk_range(k_start, k_stop, 1)?;
+        Ok(seam.is_all_done())
     }
 }
 
@@ -781,7 +812,8 @@ impl StreamingWindGustAccumulator {
                 "invalid dimensions for StreamingWindGustAccumulator".to_string(),
             ));
         }
-        let seam = ChunkSeamState::new(ncol, nlev, 1, 2, StreamDirection::BottomUp, true)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 2, StreamDirection::BottomUp, true)?;
+        seam.fill_nan();
         Ok(Self {
             ncol,
             nlev,
@@ -824,30 +856,34 @@ impl StreamingWindGustAccumulator {
                 actual: u_chunk.len().to_string(),
             });
         }
-        let has_prev = self.seam.populated_levels > 0;
-        let mut prev_p = if has_prev {
-            self.seam.coord_seam_slice(0)?.to_vec()
-        } else {
-            vec![f64::NAN; self.ncol]
-        };
-        let mut prev_u = if has_prev {
-            self.seam.field_seam_slice(0, 0)?.to_vec()
-        } else {
-            vec![0.0; self.ncol]
-        };
-        let mut prev_v = if has_prev {
-            self.seam.field_seam_slice(1, 0)?.to_vec()
-        } else {
-            vec![0.0; self.ncol]
-        };
+        let ncol = self.ncol;
+        let Self {
+            ak,
+            bk,
+            ps,
+            seam,
+            u950,
+            v950,
+            u850,
+            v850,
+            got_950,
+            got_850,
+            ..
+        } = self;
+        let sm = seam.split_mut();
+        let prev_p = &mut sm.coord_seam[..ncol];
+        let (prev_u, prev_v) = sm.field_seams.split_at_mut(ncol);
+        let prev_v = &mut prev_v[..ncol];
+        let done = sm.done;
+        let done_count = sm.done_count;
 
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
-                if self.seam.done[j] != 0 {
+                if done[j] != 0 {
                     continue;
                 }
-                let ps_j = self.ps[j];
+                let ps_j = ps[j];
                 for lk in (0..chunk_levels).rev() {
                     let k_glob = k_start + lk;
                     let idx = if n_inner == 1 {
@@ -855,31 +891,31 @@ impl StreamingWindGustAccumulator {
                     } else {
                         (o * chunk_levels + lk) * n_inner + ci
                     };
-                    let pf = 0.5 * (self.ak[k_glob] + self.bk[k_glob] * ps_j + self.ak[k_glob + 1] + self.bk[k_glob + 1] * ps_j);
+                    let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + ak[k_glob + 1] + bk[k_glob + 1] * ps_j);
                     let uk = u_chunk[idx].to_f64();
                     let vk = v_chunk[idx].to_f64();
 
                     if prev_p[j].is_finite() {
-                        if self.got_950[j] == 0 && prev_p[j] >= 95_000.0 && pf <= 95_000.0 {
+                        if got_950[j] == 0 && prev_p[j] >= 95_000.0 && pf <= 95_000.0 {
                             let w = (95_000.0 - prev_p[j]) / (pf - prev_p[j]);
-                            self.u950[j] = prev_u[j] + w * (uk - prev_u[j]);
-                            self.v950[j] = prev_v[j] + w * (vk - prev_v[j]);
-                            self.got_950[j] = 1;
+                            u950[j] = prev_u[j] + w * (uk - prev_u[j]);
+                            v950[j] = prev_v[j] + w * (vk - prev_v[j]);
+                            got_950[j] = 1;
                         }
-                        if self.got_850[j] == 0 && prev_p[j] >= 85_000.0 && pf <= 85_000.0 {
+                        if got_850[j] == 0 && prev_p[j] >= 85_000.0 && pf <= 85_000.0 {
                             let w = (85_000.0 - prev_p[j]) / (pf - prev_p[j]);
-                            self.u850[j] = prev_u[j] + w * (uk - prev_u[j]);
-                            self.v850[j] = prev_v[j] + w * (vk - prev_v[j]);
-                            self.got_850[j] = 1;
-                            self.seam.mark_done(j);
+                            u850[j] = prev_u[j] + w * (uk - prev_u[j]);
+                            v850[j] = prev_v[j] + w * (vk - prev_v[j]);
+                            got_850[j] = 1;
+                            ChunkSeamState::mark_done_in(done, done_count, j);
                             break;
                         }
                     }
-                    if pf < 85_000.0 && self.got_850[j] == 0 {
-                        self.u850[j] = uk;
-                        self.v850[j] = vk;
-                        self.got_850[j] = 1;
-                        self.seam.mark_done(j);
+                    if pf < 85_000.0 && got_850[j] == 0 {
+                        u850[j] = uk;
+                        v850[j] = vk;
+                        got_850[j] = 1;
+                        ChunkSeamState::mark_done_in(done, done_count, j);
                         break;
                     }
                     prev_p[j] = pf;
@@ -888,11 +924,8 @@ impl StreamingWindGustAccumulator {
                 }
             }
         }
-        self.seam.coord_seam_slice_mut(0)?.copy_from_slice(&prev_p);
-        self.seam.field_seam_slice_mut(0, 0)?.copy_from_slice(&prev_u);
-        self.seam.field_seam_slice_mut(1, 0)?.copy_from_slice(&prev_v);
-        self.seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(self.seam.is_all_done())
+        seam.commit_chunk_range(k_start, k_stop, 1)?;
+        Ok(seam.is_all_done())
     }
 }
 
@@ -919,6 +952,7 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
 
     fn reset(&mut self) {
         self.seam.reset();
+        self.seam.fill_nan();
         self.u950.fill(f64::NAN);
         self.v950.fill(f64::NAN);
         self.u850.fill(f64::NAN);
@@ -980,7 +1014,8 @@ impl StreamingPrecipitationTypeAccumulator {
                 "invalid ak/bk for StreamingPrecipitationTypeAccumulator".to_string(),
             ));
         }
-        let seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        seam.fill_nan();
         Ok(Self {
             ncol,
             nlev,
@@ -1148,7 +1183,8 @@ impl StreamingCapeCinAccumulator {
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, orog, constants)?;
         let ncol = hydro.ncol();
         let nlev = hydro.nlev();
-        let seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        seam.fill_nan();
         Ok(Self {
             ncol,
             nlev,
@@ -1184,18 +1220,34 @@ impl StreamingCapeCinAccumulator {
                 actual: t_chunk.len().to_string(),
             });
         }
-        let constants = *self.hydro.constants();
+        let top_pressure_pa = self.top_pressure_pa;
+        let Self {
+            hydro,
+            seam,
+            parcel_theta_e,
+            cape,
+            cin,
+            prev_z,
+            has_parcel,
+            ..
+        } = self;
+
+        let hparts = hydro.update_parts_mut();
+        let constants = hparts.constants;
         let inv_g = 1.0 / constants.g;
-        let ak = self.hydro.ak().to_vec();
-        let bk = self.hydro.bk().to_vec();
-        let ps = self.hydro.ps().to_vec();
-        let has_zero_top = self.hydro.has_zero_top();
-        let phi_half = self.hydro.phi_half_mut();
+        let ak = hparts.ak;
+        let bk = hparts.bk;
+        let ps = hparts.ps;
+        let has_zero_top = hparts.has_zero_top;
+        let phi_half = hparts.phi_half;
+        let sm = seam.split_mut();
+        let done = sm.done;
+        let done_count = sm.done_count;
 
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
-                if self.seam.done[j] != 0 {
+                if done[j] != 0 {
                     continue;
                 }
                 let ps_j = ps[j];
@@ -1217,36 +1269,36 @@ impl StreamingCapeCinAccumulator {
                     let z_k = (phi_b + alph * rt) * inv_g;
                     phi_b += rt * lnpr;
 
-                    if self.has_parcel[j] == 0 {
+                    if has_parcel[j] == 0 {
                         let theta_e =
                             tk * (100_000.0 / pf).powf(constants.rd / constants.cp_dry)
                                 * (constants.lv * qk / (constants.cp_dry * tk.max(150.0))).exp();
-                        self.parcel_theta_e[j] = theta_e;
-                        self.has_parcel[j] = 1;
-                    } else if self.prev_z[j].is_finite() {
-                        let dz = (z_k - self.prev_z[j]).max(0.0);
+                        parcel_theta_e[j] = theta_e;
+                        has_parcel[j] = 1;
+                    } else if prev_z[j].is_finite() {
+                        let dz = (z_k - prev_z[j]).max(0.0);
                         let t_env_v = tk * (1.0 + constants.retv * qk);
-                        let t_par_approx = self.parcel_theta_e[j]
+                        let t_par_approx = parcel_theta_e[j]
                             * (pf / 100_000.0).powf(constants.rd / constants.cp_dry);
                         let buoy = constants.g * (t_par_approx - t_env_v) / t_env_v.max(100.0);
                         if buoy > 0.0 {
-                            self.cape[j] += buoy * dz;
-                        } else if self.cape[j] == 0.0 {
-                            self.cin[j] += buoy * dz;
+                            cape[j] += buoy * dz;
+                        } else if cape[j] == 0.0 {
+                            cin[j] += buoy * dz;
                         }
                     }
-                    self.prev_z[j] = z_k;
-                    if pf < self.top_pressure_pa {
-                        self.seam.mark_done(j);
+                    prev_z[j] = z_k;
+                    if pf < top_pressure_pa {
+                        ChunkSeamState::mark_done_in(done, done_count, j);
                         break;
                     }
                 }
                 phi_half[j] = phi_b;
             }
         }
-        self.hydro.commit_chunk_range(k_start, k_stop)?;
-        self.seam.commit_chunk_range(k_start, k_stop, 0)?;
-        Ok(self.seam.is_all_done())
+        hydro.commit_chunk_range(k_start, k_stop)?;
+        seam.commit_chunk_range(k_start, k_stop, 0)?;
+        Ok(seam.is_all_done())
     }
 }
 
@@ -1335,7 +1387,8 @@ impl StreamingTropopauseAccumulator {
                 "invalid ak/bk for StreamingTropopauseAccumulator".to_string(),
             ));
         }
-        let seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        seam.fill_nan();
         Ok(Self {
             ncol,
             nlev,
@@ -1369,26 +1422,33 @@ impl StreamingTropopauseAccumulator {
                 actual: t_chunk.len().to_string(),
             });
         }
-        let has_prev = self.seam.populated_levels > 0;
-        let mut prev_p = if has_prev {
-            self.seam.coord_seam_slice(0)?.to_vec()
-        } else {
-            vec![f64::NAN; self.ncol]
-        };
-        let mut prev_t = if has_prev {
-            self.seam.field_seam_slice(0, 0)?.to_vec()
-        } else {
-            vec![f64::NAN; self.ncol]
-        };
+        let ncol = self.ncol;
+        let p_min_pa = self.p_min_pa;
+        let p_max_pa = self.p_max_pa;
         let g_over_rd = self.constants.g / self.constants.rd;
+        let Self {
+            ak,
+            bk,
+            ps,
+            seam,
+            trop_p,
+            trop_t,
+            trop_level,
+            ..
+        } = self;
+        let sm = seam.split_mut();
+        let prev_p = &mut sm.coord_seam[..ncol];
+        let prev_t = &mut sm.field_seams[..ncol];
+        let done = sm.done;
+        let done_count = sm.done_count;
 
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
-                if self.seam.done[j] != 0 {
+                if done[j] != 0 {
                     continue;
                 }
-                let ps_j = self.ps[j];
+                let ps_j = ps[j];
                 for lk in (0..chunk_levels).rev() {
                     let k_glob = k_start + lk;
                     let idx = if n_inner == 1 {
@@ -1396,30 +1456,30 @@ impl StreamingTropopauseAccumulator {
                     } else {
                         (o * chunk_levels + lk) * n_inner + ci
                     };
-                    let pf = 0.5 * (self.ak[k_glob] + self.bk[k_glob] * ps_j + self.ak[k_glob + 1] + self.bk[k_glob + 1] * ps_j);
+                    let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + ak[k_glob + 1] + bk[k_glob + 1] * ps_j);
                     let tk = t_chunk[idx].to_f64();
 
                     if prev_p[j].is_finite()
                         && prev_t[j].is_finite()
                         && tk.is_finite()
-                        && pf <= self.p_max_pa
-                        && pf >= self.p_min_pa
+                        && pf <= p_max_pa
+                        && pf >= p_min_pa
                     {
                         // WMO lapse rate: -dT/dz = (g / R_d) * (p / T) * (dT / dp) <= 2e-3 K m-1
                         let dp = prev_p[j] - pf;
                         if dp > 0.0 {
                             let dtdz = -g_over_rd * (0.5 * (prev_p[j] + pf) / (0.5 * (prev_t[j] + tk))) * ((prev_t[j] - tk) / dp);
-                            if dtdz <= 2.0e-3 && self.trop_level[j] == usize::MAX {
-                                self.trop_p[j] = pf;
-                                self.trop_t[j] = tk;
-                                self.trop_level[j] = k_glob;
-                                self.seam.mark_done(j);
+                            if dtdz <= 2.0e-3 && trop_level[j] == usize::MAX {
+                                trop_p[j] = pf;
+                                trop_t[j] = tk;
+                                trop_level[j] = k_glob;
+                                ChunkSeamState::mark_done_in(done, done_count, j);
                                 break;
                             }
                         }
                     }
-                    if pf < self.p_min_pa {
-                        self.seam.mark_done(j);
+                    if pf < p_min_pa {
+                        ChunkSeamState::mark_done_in(done, done_count, j);
                         break;
                     }
                     prev_p[j] = pf;
@@ -1427,10 +1487,8 @@ impl StreamingTropopauseAccumulator {
                 }
             }
         }
-        self.seam.coord_seam_slice_mut(0)?.copy_from_slice(&prev_p);
-        self.seam.field_seam_slice_mut(0, 0)?.copy_from_slice(&prev_t);
-        self.seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(self.seam.is_all_done())
+        seam.commit_chunk_range(k_start, k_stop, 1)?;
+        Ok(seam.is_all_done())
     }
 }
 
@@ -1456,6 +1514,7 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
 
     fn reset(&mut self) {
         self.seam.reset();
+        self.seam.fill_nan();
         self.trop_p.fill(f64::NAN);
         self.trop_t.fill(f64::NAN);
         self.trop_level.fill(usize::MAX);

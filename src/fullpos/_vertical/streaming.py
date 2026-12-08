@@ -111,7 +111,8 @@ def _reshape_chunk_Preserve_dtype(
 def _coerce_const_dict(constants: ThermodynamicConstantsLike | None) -> dict[str, float] | None:
     if constants is None:
         return None
-    return coerce_constants(constants).to_dict()
+    coerced = coerce_constants(constants)
+    return None if coerced is None else coerced.to_dict()
 
 
 def _wrap_output(

@@ -482,24 +482,22 @@ impl StreamingBudgetAccumulator {
         thermo: C,
     ) {
         let chunk_levels = k_stop - k_start;
-        let reversed = self.hydrostatic.is_reversed();
-        let has_zero_top = self.hydrostatic.has_zero_top();
-        let n_pure_p = self.hydrostatic.n_pure_pressure();
         let nlev = self.nlev;
         let skipna = self.config.skipna;
         let t_ref_h = self.config.enthalpy_reference_temp.unwrap_or(0.0);
 
-        // Copy only tiny O(nlev) slices locally to avoid borrowing `self.hydrostatic` alongside
-        // `self.hydrostatic.phi_half_mut()`.
-        let ak = self.hydrostatic.ak().to_vec();
-        let bk = self.hydrostatic.bk().to_vec();
-        let da = self.hydrostatic.da().to_vec();
-        let db = self.hydrostatic.db().to_vec();
-        let ps = self.hydrostatic.ps().to_vec();
-        let (p_dp, p_lnpr, p_alph) = self.hydrostatic.prefix_tables();
-        let prefix_dp = p_dp.to_vec();
-        let prefix_lnpr = p_lnpr.to_vec();
-        let prefix_alph = p_alph.to_vec();
+        let hydro = self.hydrostatic.update_parts_mut();
+        let reversed = hydro.reversed;
+        let has_zero_top = hydro.has_zero_top;
+        let n_pure_p = hydro.n_pure_p;
+        let ak = hydro.ak;
+        let bk = hydro.bk;
+        let da = hydro.da;
+        let db = hydro.db;
+        let ps = hydro.ps;
+        let prefix_dp = hydro.prefix_dp;
+        let prefix_lnpr = hydro.prefix_lnpr;
+        let prefix_alph = hydro.prefix_alph;
 
         if n_inner == 1 {
             let num_tiles = self.ncol.div_ceil(STREAM_TILE_COLS);
@@ -521,7 +519,7 @@ impl StreamingBudgetAccumulator {
                 &mut self.m_vv,
                 &mut self.f_ku,
                 &mut self.f_kv,
-                self.hydrostatic.phi_half_mut(),
+                hydro.phi_half,
                 &mut self.any_finite,
                 &mut self.nan_hit,
                 STREAM_TILE_COLS,
@@ -656,7 +654,7 @@ impl StreamingBudgetAccumulator {
             &mut self.m_vv,
             &mut self.f_ku,
             &mut self.f_kv,
-            self.hydrostatic.phi_half_mut(),
+            hydro.phi_half,
             &mut self.any_finite,
             &mut self.nan_hit,
             n_outer,
