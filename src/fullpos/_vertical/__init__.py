@@ -13,19 +13,32 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "StreamingBudgetAccumulator": (".streaming", "StreamingBudgetAccumulator"),
     "StreamingCapeCinAccumulator": (".streaming", "StreamingCapeCinAccumulator"),
     "StreamingCloudBaseAccumulator": (".streaming", "StreamingCloudBaseAccumulator"),
+    "StreamingColumnCumsumAccumulator": (
+        ".column_cumsum",
+        "StreamingColumnCumsumAccumulator",
+    ),
     "StreamingColumnIntegralAccumulator": (".streaming", "StreamingColumnIntegralAccumulator"),
     "StreamingConservativeRemapAccumulator": (".streaming", "StreamingConservativeRemapAccumulator"),
     "StreamingFreezingLevelAccumulator": (".streaming", "StreamingFreezingLevelAccumulator"),
+    "StreamingMassStreamfunctionAccumulator": (
+        ".mass_streamfunction",
+        "StreamingMassStreamfunctionAccumulator",
+    ),
     "StreamingMemoryEstimate": (".streaming", "StreamingMemoryEstimate"),
     "StreamingOceanVerticalAccumulator": (".streaming", "StreamingOceanVerticalAccumulator"),
     "StreamingPrecipitationTypeAccumulator": (".streaming", "StreamingPrecipitationTypeAccumulator"),
     "StreamingSrhAccumulator": (".streaming", "StreamingSrhAccumulator"),
     "StreamingTropopauseAccumulator": (".streaming", "StreamingTropopauseAccumulator"),
     "StreamingVerticalInterpAccumulator": (".streaming", "StreamingVerticalInterpAccumulator"),
+    "StreamingVerticalVelocityAccumulator": (
+        ".vertical_velocity",
+        "StreamingVerticalVelocityAccumulator",
+    ),
     "StreamingWindGustAccumulator": (".streaming", "StreamingWindGustAccumulator"),
     "ThermodynamicConstants": (".constants", "ThermodynamicConstants"),
     "apache_pressure_interpolate": (".remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": (".thermodynamics", "cap_saturation_humidity"),
+    "column_cumsum": (".column_cumsum", "column_cumsum"),
     "column_integral": (".column_integral", "column_integral"),
     "ctvtot": (".thermodynamics", "ctvtot"),
     "diagnose_cape_cin": (".thermodynamics", "diagnose_cape_cin"),
@@ -55,6 +68,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "gpiet": (".thermodynamics", "gpiet"),
     "interpolate_3d_points": (".sl3d", "interpolate_3d_points"),
     "iter_vertical_target_plans": (".pos", "iter_vertical_target_plans"),
+    "mass_streamfunction": (".mass_streamfunction", "mass_streamfunction"),
     "plan_vertical_chunk_levels": (".streaming", "plan_vertical_chunk_levels"),
     "pressure_half_levels_from_centers": (".conservative", "pressure_half_levels_from_centers"),
     "pressure_pp2dint": (".thermodynamics", "pressure_pp2dint"),
@@ -63,11 +77,13 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "vertical_capabilities": (".api", "vertical_capabilities"),
     "vertical_conservative_remap": (".conservative", "vertical_conservative_remap"),
     "vertical_interpolate": (".api", "vertical_interpolate"),
+    "vertical_velocity": (".vertical_velocity", "vertical_velocity"),
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
     {
         "api",
+        "column_cumsum",
         "column_integral",
         "common",
         "conservative",
@@ -75,6 +91,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "diagnostics",
         "eta",
         "height",
+        "mass_streamfunction",
         "model_level",
         "pos",
         "potential_temperature",
@@ -86,6 +103,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "temperature",
         "thermodynamics",
         "validation",
+        "vertical_velocity",
         "weather",
     }
 )
@@ -95,12 +113,14 @@ __all__ = sorted(_OBJECT_EXPORTS)
 if TYPE_CHECKING:
     from . import (
         api as api,
+        column_cumsum as column_cumsum_mod,
         common as common,
         conservative as conservative,
         constants as constants,
         diagnostics as diagnostics,
         eta as eta,
         height as height,
+        mass_streamfunction as mass_streamfunction_mod,
         model_level as model_level,
         pos as pos,
         potential_temperature as potential_temperature,
@@ -112,17 +132,30 @@ if TYPE_CHECKING:
         temperature as temperature,
         thermodynamics as thermodynamics,
         validation as validation,
+        vertical_velocity as vertical_velocity_mod,
         weather as weather,
     )
     from .api import (
         vertical_capabilities as vertical_capabilities,
         vertical_interpolate as vertical_interpolate,
     )
+    from .column_cumsum import (
+        StreamingColumnCumsumAccumulator as StreamingColumnCumsumAccumulator,
+        column_cumsum as column_cumsum,
+    )
     from .column_integral import (
         column_integral as column_integral,
         diagnose_column_energy as diagnose_column_energy,
         diagnose_ivt as diagnose_ivt,
         diagnose_tcwv as diagnose_tcwv,
+    )
+    from .mass_streamfunction import (
+        StreamingMassStreamfunctionAccumulator as StreamingMassStreamfunctionAccumulator,
+        mass_streamfunction as mass_streamfunction,
+    )
+    from .vertical_velocity import (
+        StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
+        vertical_velocity as vertical_velocity,
     )
     from .common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,

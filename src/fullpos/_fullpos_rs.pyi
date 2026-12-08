@@ -2961,3 +2961,180 @@ def finalize_budget(
     du: Any,
     dv: Any,
 ) -> dict[str, npt.NDArray[np.float64]]: ...
+
+# --- circulation.rs ---
+def column_cumsum(
+    values: Any,
+    *,
+    p_half: Any | None = None,
+    p_full: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    p_top: Any | None = None,
+    p_bottom: Any | None = None,
+    direction: str = "top_down",
+    level_location: str = "full",
+    divide_by_g: Any | None = None,
+    skipna: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def mass_streamfunction_native(
+    wind: Any,
+    *,
+    grid_spec: Mapping[str, Any],
+    ak: Any | None = None,
+    bk: Any | None = None,
+    p_half: Any | None = None,
+    p_full: Any | None = None,
+    ps: Any | None = None,
+    target_pressures: Any | None = None,
+    axis: str = "meridional",
+    lat_min: float = -5.0,
+    lat_max: float = 5.0,
+    n_bins: int | None = None,
+    bin_edges: Any | None = None,
+    radius: float = ...,
+    below_surface: str = "mask",
+    skipna: Any | None = None,
+    barotropic_wind: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+def vertical_velocity_continuity(
+    div: Any,
+    *,
+    u_grad_lnps: Any | None = None,
+    dlnps_dt: Any | None = None,
+    temperature: Any | None = None,
+    specific_humidity: Any | None = None,
+    p_half: Any | None = None,
+    p_full: Any | None = None,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    output: str = "omega",
+    level_location: str = "full",
+    skipna: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def mesh_cell_areas_sr(
+    grid_spec: Mapping[str, Any],
+) -> NDArray[np.float64]: ...
+
+class StreamingColumnCumsumAccumulator:
+    def __init__(
+        self,
+        n_outer: int,
+        nlev: int,
+        n_inner: int = 1,
+        *,
+        p_half: Any | None = None,
+        p_full: Any | None = None,
+        ak: Any | None = None,
+        bk: Any | None = None,
+        ps: Any | None = None,
+        p_top: Any | None = None,
+        p_bottom: Any | None = None,
+        direction: str = "top_down",
+        level_location: str = "full",
+        divide_by_g: bool = True,
+        skipna: bool = False,
+        dtype: str = "float64",
+        is_3d: bool = True,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    ) -> None: ...
+    def estimate_memory_bytes(self, chunk_levels: int = 1) -> dict[str, int]: ...
+    def update(
+        self,
+        chunk: Any,
+        *,
+        k_start: int | None = None,
+        k_stop: int | None = None,
+    ) -> NDArray[Any]: ...
+    def finalize(self) -> NDArray[Any]: ...
+    def reset(self) -> None: ...
+    @property
+    def steps_done(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+
+class StreamingMassStreamfunctionAccumulator:
+    def __init__(
+        self,
+        n_outer: int,
+        nlev: int,
+        grid_spec: Mapping[str, Any],
+        target_pressures: Any,
+        *,
+        ak: Any | None = None,
+        bk: Any | None = None,
+        p_half: Any | None = None,
+        p_full: Any | None = None,
+        ps: Any | None = None,
+        axis: str = "meridional",
+        lat_min: float = -5.0,
+        lat_max: float = 5.0,
+        n_bins: int | None = None,
+        bin_edges: Any | None = None,
+        radius: float = ...,
+        direction: str = "top_down",
+        below_surface: str = "mask",
+        skipna: bool = False,
+        dtype: str = "float64",
+        is_3d: bool = True,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    ) -> None: ...
+    def estimate_memory_bytes(self, chunk_levels: int = 1) -> dict[str, int]: ...
+    def update(
+        self,
+        wind_chunk: Any,
+        *,
+        k_start: int | None = None,
+        k_stop: int | None = None,
+    ) -> None: ...
+    def finalize(
+        self,
+        *,
+        barotropic_wind: Any | None = None,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    def reset(self) -> None: ...
+    @property
+    def axis_coords_deg(self) -> NDArray[np.float64]: ...
+
+class StreamingVerticalVelocityAccumulator:
+    def __init__(
+        self,
+        n_outer: int,
+        nlev: int,
+        n_inner: int = 1,
+        *,
+        p_half: Any | None = None,
+        p_full: Any | None = None,
+        ak: Any | None = None,
+        bk: Any | None = None,
+        ps: Any | None = None,
+        dlnps_dt: Any | None = None,
+        output: str = "omega",
+        level_location: str = "full",
+        skipna: bool = False,
+        dtype: str = "float64",
+        is_3d: bool = True,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    ) -> None: ...
+    def estimate_memory_bytes(self, chunk_levels: int = 1) -> dict[str, int]: ...
+    def update(
+        self,
+        div_chunk: Any,
+        *,
+        u_grad_lnps_chunk: Any | None = None,
+        temperature_chunk: Any | None = None,
+        specific_humidity_chunk: Any | None = None,
+        k_start: int | None = None,
+        k_stop: int | None = None,
+    ) -> NDArray[Any]: ...
+    def finalize(self) -> NDArray[Any]: ...
+    def reset(self) -> None: ...
+    @property
+    def steps_done(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...

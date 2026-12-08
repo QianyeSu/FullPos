@@ -12,19 +12,32 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "StreamingBudgetAccumulator": ("._vertical.streaming", "StreamingBudgetAccumulator"),
     "StreamingCapeCinAccumulator": ("._vertical.streaming", "StreamingCapeCinAccumulator"),
     "StreamingCloudBaseAccumulator": ("._vertical.streaming", "StreamingCloudBaseAccumulator"),
+    "StreamingColumnCumsumAccumulator": (
+        "._vertical.column_cumsum",
+        "StreamingColumnCumsumAccumulator",
+    ),
     "StreamingColumnIntegralAccumulator": ("._vertical.streaming", "StreamingColumnIntegralAccumulator"),
     "StreamingConservativeRemapAccumulator": ("._vertical.streaming", "StreamingConservativeRemapAccumulator"),
     "StreamingFreezingLevelAccumulator": ("._vertical.streaming", "StreamingFreezingLevelAccumulator"),
+    "StreamingMassStreamfunctionAccumulator": (
+        "._vertical.mass_streamfunction",
+        "StreamingMassStreamfunctionAccumulator",
+    ),
     "StreamingMemoryEstimate": ("._vertical.streaming", "StreamingMemoryEstimate"),
     "StreamingOceanVerticalAccumulator": ("._vertical.streaming", "StreamingOceanVerticalAccumulator"),
     "StreamingPrecipitationTypeAccumulator": ("._vertical.streaming", "StreamingPrecipitationTypeAccumulator"),
     "StreamingSrhAccumulator": ("._vertical.streaming", "StreamingSrhAccumulator"),
     "StreamingTropopauseAccumulator": ("._vertical.streaming", "StreamingTropopauseAccumulator"),
     "StreamingVerticalInterpAccumulator": ("._vertical.streaming", "StreamingVerticalInterpAccumulator"),
+    "StreamingVerticalVelocityAccumulator": (
+        "._vertical.vertical_velocity",
+        "StreamingVerticalVelocityAccumulator",
+    ),
     "StreamingWindGustAccumulator": ("._vertical.streaming", "StreamingWindGustAccumulator"),
     "ThermodynamicConstants": ("._vertical.constants", "ThermodynamicConstants"),
     "apache_pressure_interpolate": ("._vertical.remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": ("._vertical.thermodynamics", "cap_saturation_humidity"),
+    "column_cumsum": ("._vertical.column_cumsum", "column_cumsum"),
     "column_integral": ("._vertical.column_integral", "column_integral"),
     "ctvtot": ("._vertical.thermodynamics", "ctvtot"),
     "diagnose_cape_cin": ("._vertical.thermodynamics", "diagnose_cape_cin"),
@@ -51,6 +64,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "gpept": ("._vertical.thermodynamics", "gpept"),
     "gpiet": ("._vertical.thermodynamics", "gpiet"),
     "interpolate_3d_points": ("._vertical.sl3d", "interpolate_3d_points"),
+    "mass_streamfunction": ("._vertical.mass_streamfunction", "mass_streamfunction"),
     "ocean_potential_density": (".ocean", "ocean_potential_density"),
     "ocean_vertical_interpolate": (".ocean", "ocean_vertical_interpolate"),
     "plan_vertical_chunk_levels": ("._vertical.streaming", "plan_vertical_chunk_levels"),
@@ -61,6 +75,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "vertical_capabilities": ("._vertical.api", "vertical_capabilities"),
     "vertical_conservative_remap": ("._vertical.conservative", "vertical_conservative_remap"),
     "vertical_interpolate": ("._vertical.api", "vertical_interpolate"),
+    "vertical_velocity": ("._vertical.vertical_velocity", "vertical_velocity"),
 }
 
 __all__ = sorted(_OBJECT_EXPORTS)
@@ -70,11 +85,23 @@ if TYPE_CHECKING:
         vertical_capabilities as vertical_capabilities,
         vertical_interpolate as vertical_interpolate,
     )
+    from ._vertical.column_cumsum import (
+        StreamingColumnCumsumAccumulator as StreamingColumnCumsumAccumulator,
+        column_cumsum as column_cumsum,
+    )
     from ._vertical.column_integral import (
         column_integral as column_integral,
         diagnose_column_energy as diagnose_column_energy,
         diagnose_ivt as diagnose_ivt,
         diagnose_tcwv as diagnose_tcwv,
+    )
+    from ._vertical.mass_streamfunction import (
+        StreamingMassStreamfunctionAccumulator as StreamingMassStreamfunctionAccumulator,
+        mass_streamfunction as mass_streamfunction,
+    )
+    from ._vertical.vertical_velocity import (
+        StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
+        vertical_velocity as vertical_velocity,
     )
     from ._vertical.common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
