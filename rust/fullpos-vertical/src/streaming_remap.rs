@@ -19,7 +19,7 @@ use crate::ocean::{
     eval_hermite, ocean_potential_density_point, pchip_edge_slope, pchip_interior_slope,
     IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
 };
-use crate::pp_chain::{ppsta_icao_point_with_tc, ppsta_point_with_tc};
+use crate::pp_chain::{ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, ppsta_point_with_tc};
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
     HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
@@ -1026,6 +1026,7 @@ impl StreamingVerticalInterpAccumulator {
         let nout = self.nout;
         let has_prev = self.seam.populated_levels > 0;
         let has_hydro = self.hydro.is_some();
+        let icao_zp = ppsta_icao_zp_with_tc(thermo);
 
         let Self {
             mode,
@@ -1113,7 +1114,8 @@ impl StreamingVerticalInterpAccumulator {
                         let pk = phi_half_slice[j] + alph * rt;
                         phi_half_slice[j] += rt * lnpr;
                         let lnp_k = pf_k.max(0.1).ln();
-                        let (st_t_k, _) = ppsta_icao_point_with_tc(pf_k.max(0.1), lnp_k, thermo);
+                        let (st_t_k, _) =
+                            ppsta_icao_point_with_tc(pf_k.max(0.1), lnp_k, &icao_zp, thermo);
                         let dk = v0_k - st_t_k;
                         let rt_dep = thermo.rd() * dk;
                         let zfk = zfldh[j] + alph * rt_dep;
@@ -1165,12 +1167,13 @@ impl StreamingVerticalInterpAccumulator {
                                         (v, 0.0)
                                     }
                                     VerticalStreamInterpMode::Ppgeop { extrapolate } => {
-                                        let (_, zstzh) =
-                                            ppsta_icao_point_with_tc(psurf, ln_psurf, thermo);
+                                        let (_, zstzh) = ppsta_icao_point_with_tc(
+                                            psurf, ln_psurf, &icao_zp, thermo,
+                                        );
                                         let v = if pt <= psurf {
                                             let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
                                             let (_, zstzp) =
-                                                ppsta_icao_point_with_tc(pt, lnp, thermo);
+                                                ppsta_icao_point_with_tc(pt, lnp, &icao_zp, thermo);
                                             orog_j - zstzh + zstzp + zxx * zfldf_k
                                         } else if extrapolate {
                                             let ztx = 290.5;
@@ -1260,8 +1263,12 @@ impl StreamingVerticalInterpAccumulator {
                                     }
                                     VerticalStreamInterpMode::Ppgeop { .. } => {
                                         let psurf = ps_j.max(0.1);
-                                        let (_, zstzh) =
-                                            ppsta_icao_point_with_tc(psurf, psurf.ln(), thermo);
+                                        let (_, zstzh) = ppsta_icao_point_with_tc(
+                                            psurf,
+                                            psurf.ln(),
+                                            &icao_zp,
+                                            thermo,
+                                        );
                                         let lnh = p_b.max(0.1).ln();
                                         let denom = lnp_hi - lnp_lo;
                                         let zxx = if denom == 0.0 {
@@ -1280,7 +1287,8 @@ impl StreamingVerticalInterpAccumulator {
                                         let dep = prev_zfldf[j]
                                             + (lnp_hi - lnp)
                                                 * (sttf_hi + (sttf_lo - sttf_hi) * zval);
-                                        let (_, zstzp) = ppsta_icao_point_with_tc(pt, lnp, thermo);
+                                        let (_, zstzp) =
+                                            ppsta_icao_point_with_tc(pt, lnp, &icao_zp, thermo);
                                         (orog_j - zstzh + zstzp + dep, 0.0)
                                     }
                                 };
@@ -1311,9 +1319,14 @@ impl StreamingVerticalInterpAccumulator {
                                     }
                                     VerticalStreamInterpMode::Ppgeop { .. } => {
                                         let psurf = ps_j.max(0.1);
-                                        let (_, zstzh) =
-                                            ppsta_icao_point_with_tc(psurf, psurf.ln(), thermo);
-                                        let (_, zstzp) = ppsta_icao_point_with_tc(pt, lnp, thermo);
+                                        let (_, zstzh) = ppsta_icao_point_with_tc(
+                                            psurf,
+                                            psurf.ln(),
+                                            &icao_zp,
+                                            thermo,
+                                        );
+                                        let (_, zstzp) =
+                                            ppsta_icao_point_with_tc(pt, lnp, &icao_zp, thermo);
                                         let dep = zfldf_k + (lnp0 - lnp) * thermo.rd() * dev_k;
                                         (orog_j - zstzh + zstzp + dep, 0.0)
                                     }

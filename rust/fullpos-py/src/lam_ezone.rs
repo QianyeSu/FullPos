@@ -10,11 +10,11 @@ use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::error_to_py;
 use crate::ffi::{
     borrow_nd_c_min_ndim, is_f32_ndarray, leading_count, parse_nonneg_usize as parse_nonneg,
     parse_opt_nonneg_usize as parse_opt_nonneg, BufND,
 };
+use crate::{detach_scoped, error_to_py};
 
 type NdLamExtract<'py, T> = (BufND<'py, T>, Vec<usize>, usize, usize, usize);
 
@@ -88,7 +88,7 @@ fn lam_extend_ezone_typed<'py, T: Element + FullposFloat>(
         let out_slice = rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        py.detach(|| plan.extend_into(in_slice, nfields, out_slice))
+        detach_scoped(py, || plan.extend_into(in_slice, nfields, out_slice))
             .map_err(error_to_py)?;
     }
     Ok(out.into_any())
@@ -144,7 +144,7 @@ fn lam_crop_ci_domain_typed<'py, T: Element + FullposFloat>(
     let out_slice = rw
         .as_slice_mut()
         .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-    py.detach(|| {
+    detach_scoped(py, || {
         rs_lam_crop_ci_domain_into(
             in_slice, nfields, ny_ext, nx_ext, ny_ci, nx_ci, offset_y, offset_x, out_slice,
         )

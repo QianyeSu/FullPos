@@ -8,7 +8,7 @@
 //! Performance & memory invariants:
 //! - Zero-copy C-contiguous NumPy borrows across arbitrary `(n_outer, nlev, n_inner)` layouts.
 //! - Native `float32` / `float64` execution without promoting full-grid `f32` buffers.
-//! - Python GIL released (`py.detach(...)`) across all Rayon-tiled kernels.
+//! - Python GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled kernels.
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
 use fullpos_core::FullposFloat;
@@ -30,11 +30,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
-use crate::error_to_py;
 use crate::ffi::{
     borrow_1d, borrow_nd_c as ffi_borrow_nd_c, into_pyarray_dyn, is_f32_ndarray,
     normalize_axis as ffi_normalize_axis, Buf1D, BufND,
 };
+use crate::{detach_scoped, error_to_py};
 
 type BorrowedNdC<'py, T> = BufND<'py, T>;
 
@@ -243,7 +243,7 @@ fn diagnose_freezing_level<'py>(
             let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
             let ak_s = ak_b.as_slice();
             let bk_s = bk_b.as_slice();
-            py.detach(|| match tc_opt.as_ref() {
+            detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_freezing_level_hybrid_with_constants(
                     t_layout,
                     q_layout,
@@ -285,7 +285,7 @@ fn diagnose_freezing_level<'py>(
                 .as_ref()
                 .map(|b| classify_strided(b, leading, nlev, trailing, "geopotential_height"))
                 .transpose()?;
-            py.detach(|| match tc_opt.as_ref() {
+            detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_freezing_level_pressure_with_constants(
                     t_layout,
                     p_layout,
@@ -485,51 +485,50 @@ fn diagnose_wind_gust<'py>(
         let v9_s = v9_b.as_ref().map(|b| b.as_slice());
         let cp_s = cp_b.as_ref().map(|b| b.as_slice());
 
-        let out = py
-            .detach(|| match tc_opt.as_ref() {
-                Some(tc) => rust_diagnose_wind_gust_with_constants(
-                    u_s,
-                    v10_s,
-                    ust_s,
-                    z0_s,
-                    ob_s,
-                    t2_s,
-                    ts_s,
-                    u8_s,
-                    v8_s,
-                    u9_s,
-                    v9_s,
-                    cp_s,
-                    c_ugn,
-                    c_conv,
-                    pbl_height,
-                    default_roughness,
-                    conv_precip_threshold,
-                    conv_precip_scale,
-                    tc,
-                ),
-                None => rust_diagnose_wind_gust(
-                    u_s,
-                    v10_s,
-                    ust_s,
-                    z0_s,
-                    ob_s,
-                    t2_s,
-                    ts_s,
-                    u8_s,
-                    v8_s,
-                    u9_s,
-                    v9_s,
-                    cp_s,
-                    c_ugn,
-                    c_conv,
-                    pbl_height,
-                    default_roughness,
-                    conv_precip_threshold,
-                    conv_precip_scale,
-                ),
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || match tc_opt.as_ref() {
+            Some(tc) => rust_diagnose_wind_gust_with_constants(
+                u_s,
+                v10_s,
+                ust_s,
+                z0_s,
+                ob_s,
+                t2_s,
+                ts_s,
+                u8_s,
+                v8_s,
+                u9_s,
+                v9_s,
+                cp_s,
+                c_ugn,
+                c_conv,
+                pbl_height,
+                default_roughness,
+                conv_precip_threshold,
+                conv_precip_scale,
+                tc,
+            ),
+            None => rust_diagnose_wind_gust(
+                u_s,
+                v10_s,
+                ust_s,
+                z0_s,
+                ob_s,
+                t2_s,
+                ts_s,
+                u8_s,
+                v8_s,
+                u9_s,
+                v9_s,
+                cp_s,
+                c_ugn,
+                c_conv,
+                pbl_height,
+                default_roughness,
+                conv_precip_threshold,
+                conv_precip_scale,
+            ),
+        })
+        .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &shape)
     }
 
@@ -681,7 +680,7 @@ fn diagnose_precipitation_type<'py>(
             let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
             let ak_s = ak_b.as_slice();
             let bk_s = bk_b.as_slice();
-            py.detach(|| match tc_opt.as_ref() {
+            detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_precipitation_type_hybrid_with_constants(
                     t_layout,
                     q_layout,
@@ -716,7 +715,7 @@ fn diagnose_precipitation_type<'py>(
         } else if let Some(p_obj) = pressure {
             let p_b = borrow_nd_c::<T>(py, p_obj, dtype_name)?;
             let p_layout = classify_strided(&p_b, leading, nlev, trailing, "pressure")?;
-            py.detach(|| match tc_opt.as_ref() {
+            detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_precipitation_type_pressure_with_constants(
                     t_layout,
                     p_layout,
@@ -910,7 +909,7 @@ fn diagnose_cloud_base<'py>(
             let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
             let ak_s = ak_b.as_slice();
             let bk_s = bk_b.as_slice();
-            py.detach(|| match tc_opt.as_ref() {
+            detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_cloud_base_hybrid_with_constants(
                     cc_layout,
                     ak_s,
@@ -961,7 +960,7 @@ fn diagnose_cloud_base<'py>(
                 .as_ref()
                 .map(|b| classify_strided(b, leading, nlev, trailing, "height"))
                 .transpose()?;
-            py.detach(|| match tc_opt.as_ref() {
+            detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_cloud_base_pressure_with_constants(
                     cc_layout,
                     p_layout,

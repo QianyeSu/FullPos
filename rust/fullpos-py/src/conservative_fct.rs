@@ -12,13 +12,13 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::error_to_py;
 use crate::ffi::{
     borrow_float_nd_c, borrow_nd_c_min_ndim, borrow_optional_bool_mask_nd,
     check_optional_matching_shape, into_pyarray_float_dyn, is_f32_ndarray, leading_count, BufND,
     FloatBufND, FloatSlice, OwnedFloatVec,
 };
 use crate::horizontal::parse_conservative_grid;
+use crate::{detach_scoped, error_to_py};
 
 fn borrow_float_nd<'py>(
     py: Python<'py>,
@@ -151,18 +151,17 @@ fn apply_conservative_fct_batch<'py>(
     let mut out_shape = leading.to_vec();
     out_shape.push(n_tgt);
 
-    let out = py
-        .detach(|| match val_s {
-            FloatSlice::F32(s) => rs_apply_conservative_fct_batch(
-                s, nfields, &src, &tgt, order, lim_enum, mask_s, miss_enum, &opts,
-            )
-            .map(OwnedFloatVec::F32),
-            FloatSlice::F64(s) => rs_apply_conservative_fct_batch(
-                s, nfields, &src, &tgt, order, lim_enum, mask_s, miss_enum, &opts,
-            )
-            .map(OwnedFloatVec::F64),
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || match val_s {
+        FloatSlice::F32(s) => rs_apply_conservative_fct_batch(
+            s, nfields, &src, &tgt, order, lim_enum, mask_s, miss_enum, &opts,
+        )
+        .map(OwnedFloatVec::F32),
+        FloatSlice::F64(s) => rs_apply_conservative_fct_batch(
+            s, nfields, &src, &tgt, order, lim_enum, mask_s, miss_enum, &opts,
+        )
+        .map(OwnedFloatVec::F64),
+    })
+    .map_err(error_to_py)?;
     into_pyarray_float_dyn(py, out, &out_shape)
 }
 
@@ -267,7 +266,7 @@ fn conservative_mass_weighted_fct_batch<'py>(
             }
         };
         let dp_s = dp_b.as_slice();
-        py.detach(|| match (val_s, dp_s) {
+        detach_scoped(py, || match (val_s, dp_s) {
             (FloatSlice::F32(qs), FloatSlice::F32(ds)) => {
                 rs_apply_mass_weighted_conservative_fct_batch(
                     qs,
@@ -330,7 +329,7 @@ fn conservative_mass_weighted_fct_batch<'py>(
         let sp_s = sp_b.as_slice();
         let da_s = da_b.as_slice();
         let db_s = db_b.as_slice();
-        py.detach(|| match (val_s, sp_s) {
+        detach_scoped(py, || match (val_s, sp_s) {
             (FloatSlice::F32(qs), FloatSlice::F32(sps)) => {
                 rs_apply_mass_weighted_conservative_fct_batch(
                     qs,
@@ -464,18 +463,17 @@ fn caas_filter_batch<'py>(
     let lo_s = lo_b.as_ref().map(BufND::as_slice);
     let hi_s = hi_b.as_ref().map(BufND::as_slice);
 
-    let out = py
-        .detach(|| match val_s {
-            FloatSlice::F32(s) => rs_apply_caas_filter_batch(
-                s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
-            )
-            .map(OwnedFloatVec::F32),
-            FloatSlice::F64(s) => rs_apply_caas_filter_batch(
-                s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
-            )
-            .map(OwnedFloatVec::F64),
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || match val_s {
+        FloatSlice::F32(s) => rs_apply_caas_filter_batch(
+            s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
+        )
+        .map(OwnedFloatVec::F32),
+        FloatSlice::F64(s) => rs_apply_caas_filter_batch(
+            s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
+        )
+        .map(OwnedFloatVec::F64),
+    })
+    .map_err(error_to_py)?;
     into_pyarray_float_dyn(py, out, &shape)
 }
 

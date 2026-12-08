@@ -371,3 +371,150 @@ def test_public_exports() -> None:
     assert fullpos.scoped_threads is scoped_threads
     assert fullpos.api.active_rayon_threads is active_rayon_threads
     assert fullpos.api.scoped_threads is scoped_threads
+
+
+def test_newly_converted_rust_modules_respect_scoped_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fullpos._fullpos_rs as rs
+    from fullpos import (
+        ArakawaCGrid,
+        cgrid_divergence,
+        diagnose_wind_gust,
+        gridbox_statistics,
+        lam_extend_ezone,
+        nabla_gradient,
+        ocean_vertical_interpolate,
+        schmidt_spectral_fit,
+        vertical_conservative_remap,
+    )
+
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    default_threads = rs.active_rayon_threads()
+    rng = np.random.default_rng(123)
+
+    # Prepare compact toy inputs for all 14 newly converted fullpos-py modules.
+    # 1. area
+    lons_in = np.linspace(-180.0, 170.0, 36)
+    # 2. schmidt
+    f4 = parse_grid("F4")
+    assert isinstance(f4, GaussianGrid)
+    sch_in = rng.normal(size=(2, f4.nlat, f4.work_nlon))
+    # 3. sl3d
+    nloen = np.full(f4.nlat, f4.work_nlon, dtype=np.int32)
+    src_lats_rad = np.deg2rad(gaussian_latitudes(f4.nlat))
+    sl_lev = np.array([20000.0, 50000.0, 85000.0], dtype=np.float64)
+    sl_data = rng.normal(size=(3, f4.size))
+    sl_qlat = np.array([0.0, 0.2], dtype=np.float64)
+    sl_qlon = np.array([0.1, 1.0], dtype=np.float64)
+    sl_qlev = np.array([35000.0, 70000.0], dtype=np.float64)
+    # 4. ocean
+    ocean_t = rng.uniform(5.0, 20.0, size=(3, 4))
+    ocean_z_src = np.array([5.0, 50.0, 200.0], dtype=np.float64)
+    ocean_da = xr.DataArray(ocean_t, dims=("depth", "col"), coords={"depth": ocean_z_src})
+    # 5. ocean_cgrid
+    ny_c, nx_c = 6, 8
+    lat_1d = np.linspace(-20.0, 20.0, ny_c)
+    lon_1d = np.linspace(0.0, 35.0, nx_c)
+    lon2d, lat2d = np.meshgrid(lon_1d, lat_1d)
+    cg = ArakawaCGrid(t_lat=lat2d, t_lon=lon2d, periodic_x=True, north_fold="none")
+    u_c = rng.normal(size=(ny_c, nx_c))
+    v_c = rng.normal(size=(ny_c, nx_c))
+    # 6. weather
+    u10 = rng.normal(size=(4, 4))
+    v10 = rng.normal(size=(4, 4))
+    # 7. nabla
+    da_nabla = xr.DataArray(
+        rng.normal(size=(f4.nlat, f4.work_nlon)),
+        dims=("latitude", "longitude"),
+        coords={"latitude": gaussian_latitudes(f4.nlat), "longitude": regular_longitudes(f4.work_nlon)},
+    )
+    # 8. remap_927
+    ak = np.array([0.0, 20000.0, 25000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.4, 1.0], dtype=np.float64)
+    t_927 = np.broadcast_to(np.array([230.0, 260.0, 285.0]), (4, 3)).copy()
+    ps_927 = np.full(4, 100000.0, dtype=np.float64)
+    oro1 = np.zeros(4, dtype=np.float64)
+    oro2 = np.full(4, 1000.0, dtype=np.float64)
+    # 9. vertical_remap
+    ph_src = np.array([10000.0, 40000.0, 70000.0, 100000.0], dtype=np.float64)
+    ph_tgt = np.array([10000.0, 55000.0, 100000.0], dtype=np.float64)
+    q_vr = rng.uniform(0.0, 0.01, size=(4, 3))
+    # 10. conservative_fct
+    caas_in = rng.normal(size=(2, 16))
+    # 11. gridbox_stats
+    da_gb = da_nabla
+    # 12. lam_ezone
+    lam_in = rng.normal(size=(8, 8))
+    # 13. frame
+    frame_in = rng.normal(size=(2, 6, 6))
+    # 14. weights_interop
+    row_1 = np.array([1, 2, 2], dtype=np.int32)
+    col_1 = np.array([1, 1, 2], dtype=np.int32)
+    w_1 = np.array([1.0, 0.4, 0.6], dtype=np.float64)
+
+    # Reference outputs at default thread count
+    ref_area = rs.wrap_longitudes(lons_in, 0.0)
+    ref_schmidt = schmidt_spectral_fit(sch_in, grid=f4, ntrunc=4)
+    ref_sl3d = rs.sl3d_interpolate_pressure(
+        sl_data, nloen, src_lats_rad, 0.0, False, sl_lev, sl_qlat, sl_qlon, sl_qlev
+    )
+    ref_ocean = ocean_vertical_interpolate(ocean_da, levels=[25.0, 100.0], axis=0)
+    ref_cgrid = cgrid_divergence(u_c, v_c, cg)
+    ref_weather = diagnose_wind_gust(u10, v10)
+    ref_nabla_x, ref_nabla_y = nabla_gradient(da_nabla, source_grid=f4)
+    ref_927 = rs.fpps_terrain_ps(t_927, ak, bk, ps_927, oro1, oro2)
+    ref_vr = vertical_conservative_remap(q_vr, ph_src, ph_tgt, axis=-1)
+    ref_fct = rs.caas_filter_batch(caas_in)
+    ref_gb = gridbox_statistics(da_gb, source_grid=f4, target_grid="LL45.0", stat="mean")
+    ref_lam = lam_extend_ezone(lam_in, e_width=(4, 4))
+    ref_frame = rs.frame_mask_2d(frame_in, 1)
+    ref_csr = rs.coo_1based_to_csr(row_1, col_1, w_1, 2, 2)
+
+    with scoped_threads(2):
+        assert active_rayon_threads() == 2
+        assert rs.active_rayon_threads() == 2
+
+        np.testing.assert_allclose(rs.wrap_longitudes(lons_in, 0.0), ref_area)
+        np.testing.assert_allclose(schmidt_spectral_fit(sch_in, grid=f4, ntrunc=4), ref_schmidt)
+        np.testing.assert_allclose(
+            rs.sl3d_interpolate_pressure(
+                sl_data, nloen, src_lats_rad, 0.0, False, sl_lev, sl_qlat, sl_qlon, sl_qlev
+            ),
+            ref_sl3d,
+        )
+        np.testing.assert_allclose(
+            ocean_vertical_interpolate(ocean_da, levels=[25.0, 100.0], axis=0).values,
+            ref_ocean.values,
+        )
+        np.testing.assert_allclose(cgrid_divergence(u_c, v_c, cg, num_threads=2), ref_cgrid)
+        np.testing.assert_allclose(diagnose_wind_gust(u10, v10), ref_weather)
+        gx_2, gy_2 = nabla_gradient(da_nabla, source_grid=f4)
+        np.testing.assert_allclose(gx_2.values, ref_nabla_x.values)
+        np.testing.assert_allclose(gy_2.values, ref_nabla_y.values)
+        np.testing.assert_allclose(
+            rs.fpps_terrain_ps(t_927, ak, bk, ps_927, oro1, oro2), ref_927
+        )
+        np.testing.assert_allclose(
+            vertical_conservative_remap(q_vr, ph_src, ph_tgt, axis=-1, num_threads=2), ref_vr
+        )
+        np.testing.assert_allclose(rs.caas_filter_batch(caas_in), ref_fct)
+        np.testing.assert_allclose(
+            gridbox_statistics(da_gb, source_grid=f4, target_grid="LL45.0", stat="mean").values,
+            ref_gb.values,
+        )
+        np.testing.assert_allclose(lam_extend_ezone(lam_in, e_width=(4, 4)), ref_lam)
+        np.testing.assert_allclose(
+            rs.frame_mask_2d(frame_in, 1), ref_frame, equal_nan=True
+        )
+        csr_2 = rs.coo_1based_to_csr(row_1, col_1, w_1, 2, 2)
+        np.testing.assert_array_equal(csr_2[0], ref_csr[0])
+        np.testing.assert_array_equal(csr_2[1], ref_csr[1])
+        np.testing.assert_allclose(csr_2[2], ref_csr[2])
+
+        assert active_rayon_threads() == 2
+        assert rs.active_rayon_threads() == 2
+
+    assert active_rayon_threads() == default_threads
+    assert rs.active_rayon_threads() == default_threads

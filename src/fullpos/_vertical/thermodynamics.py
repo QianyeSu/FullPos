@@ -218,6 +218,7 @@ def diagnose_seapre(
     standard_pressures=None,
     hybrid_coefficients=None,
     reference_surface_pressure: float | None = None,
+    constants: ThermodynamicConstantsLike = None,
 ) -> np.ndarray:
     """Search 1-based model level index(es) matching target pressure(s) via OpenIFS CY49R1 ``SEAPRE``.
 
@@ -229,19 +230,20 @@ def diagnose_seapre(
     (``(ak, bk)`` tuple, Dataset, or path; evaluated at ``reference_surface_pressure``,
     default ``VP00 = 100000 Pa``).
     """
+    tc = coerce_constants(constants)
     para = np.ascontiguousarray(np.atleast_1d(np.asarray(target_pressures, dtype=np.float64)).reshape(-1))
     fn = _native_vertical_fn("seapre_level_search")
     if standard_pressures is not None:
         if hybrid_coefficients is not None:
             raise ValueError("diagnose_seapre accepts either standard_pressures or hybrid_coefficients, not both")
         pstpre = np.ascontiguousarray(np.asarray(standard_pressures, dtype=np.float64).reshape(-1))
-        return np.asarray(fn(para, pstpre, None, None, None), dtype=np.int32)
+        return np.asarray(fn(para, pstpre, None, None, None, tc), dtype=np.int32)
     if hybrid_coefficients is None:
         raise ValueError("diagnose_seapre requires either standard_pressures=... or hybrid_coefficients=...")
     from .pressure import _coefficients_from_source
 
     ak, bk = _coefficients_from_source(hybrid_coefficients)
-    return np.asarray(fn(para, None, ak, bk, reference_surface_pressure), dtype=np.int32)
+    return np.asarray(fn(para, None, ak, bk, reference_surface_pressure, tc), dtype=np.int32)
 
 
 # ---------------------------------------------------------------------------

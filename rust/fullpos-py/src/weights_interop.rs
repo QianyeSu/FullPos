@@ -13,8 +13,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::error_to_py;
 use crate::ffi::{borrow_1d, is_f32_ndim, Buf1D};
+use crate::{detach_scoped, error_to_py};
 
 enum BorrowedIndex1D<'py> {
     I32(Buf1D<'py, i32>),
@@ -101,19 +101,27 @@ fn coo_to_csr_with_col_and_weight<'py, R: OneBasedIndex, W: Element + ZeroAllocF
     let res = match col_b {
         BorrowedIndex1D::I32(c) => {
             let col_slice = c.as_slice();
-            py.detach(|| rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src))
+            detach_scoped(py, || {
+                rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src)
+            })
         }
         BorrowedIndex1D::I64(c) => {
             let col_slice = c.as_slice();
-            py.detach(|| rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src))
+            detach_scoped(py, || {
+                rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src)
+            })
         }
         BorrowedIndex1D::U32(c) => {
             let col_slice = c.as_slice();
-            py.detach(|| rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src))
+            detach_scoped(py, || {
+                rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src)
+            })
         }
         BorrowedIndex1D::U64(c) => {
             let col_slice = c.as_slice();
-            py.detach(|| rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src))
+            detach_scoped(py, || {
+                rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src)
+            })
         }
     };
     res.map_err(error_to_py)
@@ -174,9 +182,8 @@ fn csr_to_coo_typed<'py, I: OneBasedIndex + Element>(
     ci: &[u32],
     n_src: usize,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let (row_1, col_1) = py
-        .detach(|| rs_csr_to_coo_1based::<I, I>(rp, ci, n_src))
-        .map_err(error_to_py)?;
+    let (row_1, col_1) =
+        detach_scoped(py, || rs_csr_to_coo_1based::<I, I>(rp, ci, n_src)).map_err(error_to_py)?;
     PyTuple::new(
         py,
         [

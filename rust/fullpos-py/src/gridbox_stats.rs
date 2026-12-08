@@ -10,12 +10,12 @@ use fullpos_horizontal::{ConservativeGrid, MissingValueMode};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::error_to_py;
 use crate::ffi::{
     borrow_nd_c_min_ndim, borrow_optional_bool_mask_nd, into_pyarray_dyn, is_f32_ndarray,
     leading_count, BufND,
 };
 use crate::horizontal::parse_conservative_grid;
+use crate::{detach_scoped, error_to_py};
 
 fn parse_missing_mode(mode: &str) -> PyResult<MissingValueMode> {
     let key = mode.trim().to_ascii_lowercase().replace('-', "_");
@@ -61,19 +61,18 @@ fn gridbox_statistics_typed<'py, T: numpy::Element + ZeroAllocFloat>(
     if ndim == 1 {
         let mask_b = borrow_optional_bool_mask_nd(py, src_mask, &[], 1, n_src, "src_mask")?;
         let mask_s = mask_b.as_ref().map(BufND::as_slice);
-        let out = py
-            .detach(|| {
-                apply_gridbox_stats_single_with_mode(
-                    val_s,
-                    src,
-                    tgt,
-                    mask_s,
-                    stat,
-                    options,
-                    missing_mode,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            apply_gridbox_stats_single_with_mode(
+                val_s,
+                src,
+                tgt,
+                mask_s,
+                stat,
+                options,
+                missing_mode,
+            )
+        })
+        .map_err(error_to_py)?;
         return into_pyarray_dyn(py, out, &[n_tgt]);
     }
 
@@ -84,20 +83,19 @@ fn gridbox_statistics_typed<'py, T: numpy::Element + ZeroAllocFloat>(
     let mut out_shape = leading.to_vec();
     out_shape.push(n_tgt);
 
-    let out = py
-        .detach(|| {
-            apply_gridbox_stats_batch_with_mode(
-                val_s,
-                nfields,
-                src,
-                tgt,
-                mask_s,
-                stat,
-                options,
-                missing_mode,
-            )
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        apply_gridbox_stats_batch_with_mode(
+            val_s,
+            nfields,
+            src,
+            tgt,
+            mask_s,
+            stat,
+            options,
+            missing_mode,
+        )
+    })
+    .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &out_shape)
 }
 

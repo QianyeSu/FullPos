@@ -20,7 +20,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::ffi::{borrow_1d as extract_1d, borrow_nd_c as ffi_extract_nd, is_f32_ndarray, BufND};
-use crate::{error_to_py, extract_truthy};
+use crate::{detach_scoped, error_to_py, extract_truthy};
 
 #[inline]
 fn is_f32_nd(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
@@ -241,13 +241,12 @@ impl PySl3dPlan {
             qlon_b.as_slice(),
             qlev_b.as_slice(),
         );
-        let inner = py
-            .detach(|| {
-                Sl3dPlan::from_pressure(
-                    &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p, bounds_e,
-                )
-            })
-            .map_err(error_to_py)?;
+        let inner = detach_scoped(py, || {
+            Sl3dPlan::from_pressure(
+                &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p, bounds_e,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(Self { inner })
     }
 
@@ -312,14 +311,13 @@ impl PySl3dPlan {
             qlon_b.as_slice(),
             qlev_b.as_slice(),
         );
-        let inner = py
-            .detach(|| {
-                Sl3dPlan::from_hybrid(
-                    &grid, ak_s, bk_s, sp_s, nlev, qlat_s, qlon_s, qlev_s, method_e, stencil_e,
-                    log_p, bounds_e,
-                )
-            })
-            .map_err(error_to_py)?;
+        let inner = detach_scoped(py, || {
+            Sl3dPlan::from_hybrid(
+                &grid, ak_s, bk_s, sp_s, nlev, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p,
+                bounds_e,
+            )
+        })
+        .map_err(error_to_py)?;
         Ok(Self { inner })
     }
 
@@ -343,9 +341,8 @@ impl PySl3dPlan {
                 )));
             }
             let s = buf.as_slice();
-            let out = py
-                .detach(|| self.inner.apply_batch(s, nbatch))
-                .map_err(error_to_py)?;
+            let out =
+                detach_scoped(py, || self.inner.apply_batch(s, nbatch)).map_err(error_to_py)?;
             out_to_py(py, out, batched, nbatch, n_pts)
         } else {
             let (shape, buf) = extract_nd::<f64>(py, data, "data", "float64")?;
@@ -357,9 +354,8 @@ impl PySl3dPlan {
                 )));
             }
             let s = buf.as_slice();
-            let out = py
-                .detach(|| self.inner.apply_batch(s, nbatch))
-                .map_err(error_to_py)?;
+            let out =
+                detach_scoped(py, || self.inner.apply_batch(s, nbatch)).map_err(error_to_py)?;
             out_to_py(py, out, batched, nbatch, n_pts)
         }
     }
@@ -443,14 +439,13 @@ fn sl3d_interpolate_pressure<'py>(
                 )));
             }
             let d_s = buf.as_slice();
-            let out = py
-                .detach(|| {
-                    rs_sl3d_interpolate_pressure(
-                        d_s, nbatch, &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e,
-                        log_p, bounds_e,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                rs_sl3d_interpolate_pressure(
+                    d_s, nbatch, &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p,
+                    bounds_e,
+                )
+            })
+            .map_err(error_to_py)?;
             out_to_py(py, out, batched, nbatch, n_pts)
         }};
     }
@@ -579,14 +574,13 @@ fn sl3d_interpolate_pressure_many<'py>(
                     slices.push(&s[bi * field_len..(bi + 1) * field_len]);
                 }
             }
-            let outs = py
-                .detach(|| {
-                    rs_sl3d_interpolate_pressure_many(
-                        &slices, &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p,
-                        bounds_e,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let outs = detach_scoped(py, || {
+                rs_sl3d_interpolate_pressure_many(
+                    &slices, &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p,
+                    bounds_e,
+                )
+            })
+            .map_err(error_to_py)?;
             many_outs_to_py(py, outs, n_fields, batched, nbatch, n_pts)
         }};
     }
@@ -706,14 +700,13 @@ fn sl3d_interpolate_hybrid_many<'py>(
                     slices.push(&s[bi * field_len..(bi + 1) * field_len]);
                 }
             }
-            let outs = py
-                .detach(|| {
-                    rs_sl3d_interpolate_hybrid_many(
-                        &slices, nlev, &grid, ak_s, bk_s, sp_s, qlat_s, qlon_s, qlev_s, method_e,
-                        stencil_e, log_p, bounds_e,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let outs = detach_scoped(py, || {
+                rs_sl3d_interpolate_hybrid_many(
+                    &slices, nlev, &grid, ak_s, bk_s, sp_s, qlat_s, qlon_s, qlev_s, method_e,
+                    stencil_e, log_p, bounds_e,
+                )
+            })
+            .map_err(error_to_py)?;
             many_outs_to_py(py, outs, n_fields, batched, nbatch, n_pts)
         }};
     }
@@ -790,14 +783,13 @@ fn sl3d_interpolate_hybrid<'py>(
             let (sp_shape, sp_b) = extract_nd::<$t>(py, sp, "sp", $dname)?;
             let sp_shared = parse_sp_shape(&sp_shape, nbatch, grid.npts_horiz)?;
             let (d_s, sp_s) = (buf.as_slice(), sp_b.as_slice());
-            let out = py
-                .detach(|| {
-                    rs_sl3d_interpolate_hybrid(
-                        d_s, nbatch, nlev, &grid, ak_s, bk_s, sp_s, sp_shared, qlat_s, qlon_s,
-                        qlev_s, method_e, stencil_e, log_p, bounds_e,
-                    )
-                })
-                .map_err(error_to_py)?;
+            let out = detach_scoped(py, || {
+                rs_sl3d_interpolate_hybrid(
+                    d_s, nbatch, nlev, &grid, ak_s, bk_s, sp_s, sp_shared, qlat_s, qlon_s, qlev_s,
+                    method_e, stencil_e, log_p, bounds_e,
+                )
+            })
+            .map_err(error_to_py)?;
             out_to_py(py, out, batched, nbatch, n_pts)
         }};
     }

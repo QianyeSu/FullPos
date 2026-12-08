@@ -12,11 +12,11 @@ use numpy::{Element, IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::error_to_py;
 use crate::ffi::{
     borrow_nd_c_min_ndim as borrow_nd_c, borrow_nonneg_usize_1d, into_pyarray_dyn, is_f32_ndarray,
     leading_count, parse_pos_usize,
 };
+use crate::{detach_scoped, error_to_py};
 
 fn parse_pl(py: Python<'_>, pl_obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     let out = borrow_nonneg_usize_1d(py, pl_obj, "pl", false)?;
@@ -52,9 +52,10 @@ fn frame_mask_2d_typed<'py, T: Element + ZeroAllocFloat>(
     let in_slice = borrowed.as_slice();
     let fill = T::from_f64(fill_value);
 
-    let out = py
-        .detach(|| frame_mask_2d_batch(in_slice, nfields, ny, nx, frame, fill))
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        frame_mask_2d_batch(in_slice, nfields, ny, nx, frame, fill)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
 }
 
@@ -76,9 +77,10 @@ fn frame_extract_2d_typed<'py, T: Element + ZeroAllocFloat>(
     let mut out_shape = shape[..ndim - 2].to_vec();
     out_shape.push(n_frame);
 
-    let out = py
-        .detach(|| frame_extract_2d_batch(in_slice, nfields, ny, nx, frame))
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        frame_extract_2d_batch(in_slice, nfields, ny, nx, frame)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &out_shape)
 }
 
@@ -109,9 +111,10 @@ fn frame_expand_2d_typed<'py, T: Element + ZeroAllocFloat>(
     out_shape.push(ny);
     out_shape.push(nx);
 
-    let out = py
-        .detach(|| frame_expand_2d_batch(in_slice, nfields, ny, nx, frame, fill))
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        frame_expand_2d_batch(in_slice, nfields, ny, nx, frame, fill)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &out_shape)
 }
 
@@ -130,9 +133,10 @@ fn frame_mask_reduced_typed<'py, T: Element + ZeroAllocFloat>(
     let in_slice = borrowed.as_slice();
     let fill = T::from_f64(fill_value);
 
-    let out = py
-        .detach(|| frame_mask_reduced_batch(in_slice, nfields, pl, frame, fill))
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        frame_mask_reduced_batch(in_slice, nfields, pl, frame, fill)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
 }
 
@@ -153,9 +157,10 @@ fn frame_extract_reduced_typed<'py, T: Element + ZeroAllocFloat>(
     let mut out_shape = shape[..ndim - 1].to_vec();
     out_shape.push(n_frame);
 
-    let out = py
-        .detach(|| frame_extract_reduced_batch(in_slice, nfields, pl, frame))
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        frame_extract_reduced_batch(in_slice, nfields, pl, frame)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &out_shape)
 }
 
@@ -178,9 +183,10 @@ fn frame_expand_reduced_typed<'py, T: Element + ZeroAllocFloat>(
     let mut out_shape = shape[..ndim - 1].to_vec();
     out_shape.push(npoints);
 
-    let out = py
-        .detach(|| frame_expand_reduced_batch(in_slice, nfields, pl, frame, fill))
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        frame_expand_reduced_batch(in_slice, nfields, pl, frame, fill)
+    })
+    .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &out_shape)
 }
 

@@ -5,7 +5,7 @@
 //! - Zero-copy C-contiguous NumPy borrows (`BorrowedNdC` / `Borrowed1D`) across arbitrary
 //!   `(leading, nlev, trailing)` axis layouts — zero full-grid transpose copies!
 //! - Native `float32` / `float64` execution without promoting full-grid `f32` buffers.
-//! - Python GIL released (`py.detach(...)`) across all Rayon-tiled ocean kernels.
+//! - Python GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled ocean kernels.
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
 use fullpos_core::FullposFloat;
@@ -20,11 +20,11 @@ use numpy::Element;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::error_to_py;
 use crate::ffi::{
     borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, into_pyarray_dyn, is_f32_ndarray,
     normalize_axis as ffi_normalize_axis, Buf1D, BufND,
 };
+use crate::{detach_scoped, error_to_py};
 
 type Borrowed1D<'py, T> = Buf1D<'py, T>;
 type BorrowedNdC<'py, T> = BufND<'py, T>;
@@ -250,9 +250,10 @@ fn ocean_potential_density<'py>(
         let s_sl = s_buf.as_slice();
         let p_sl = p_buf.as_ref().map(|b| b.as_slice());
 
-        let out = py
-            .detach(|| ocean_potential_density_typed(t_sl, s_sl, p_sl, p_ref, eos, anomaly))
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            ocean_potential_density_typed(t_sl, s_sl, p_sl, p_ref, eos, anomaly)
+        })
+        .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &out_shape)
     }
 
@@ -347,23 +348,22 @@ fn ocean_vertical_interp_depth<'py>(
         out_shape[ax] = nout;
         let v_sl = v_buf.as_slice();
 
-        let out = py
-            .detach(|| {
-                ocean_vertical_interp_depth_strided(
-                    v_sl,
-                    n_outer,
-                    nlev,
-                    n_inner,
-                    sz_layout,
-                    dz_layout,
-                    nout,
-                    method,
-                    extrapolate,
-                    bd_layout,
-                    positive_down,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            ocean_vertical_interp_depth_strided(
+                v_sl,
+                n_outer,
+                nlev,
+                n_inner,
+                sz_layout,
+                dz_layout,
+                nout,
+                method,
+                extrapolate,
+                bd_layout,
+                positive_down,
+            )
+        })
+        .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &out_shape)
     }
 
@@ -461,21 +461,20 @@ fn ocean_conservative_remap_depth<'py>(
         out_shape[ax] = nout;
         let v_sl = v_buf.as_slice();
 
-        let out = py
-            .detach(|| {
-                ocean_conservative_remap_depth_strided(
-                    v_sl,
-                    n_outer,
-                    nlev,
-                    n_inner,
-                    se_layout,
-                    de_layout,
-                    nout,
-                    bd_layout,
-                    positive_down,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            ocean_conservative_remap_depth_strided(
+                v_sl,
+                n_outer,
+                nlev,
+                n_inner,
+                se_layout,
+                de_layout,
+                nout,
+                bd_layout,
+                positive_down,
+            )
+        })
+        .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &out_shape)
     }
 
@@ -599,27 +598,26 @@ fn ocean_vertical_interp_sigma<'py>(
         out_shape[ax] = nout;
         let v_sl = v_buf.as_slice();
 
-        let out = py
-            .detach(|| {
-                ocean_vertical_interp_sigma_strided(
-                    v_sl,
-                    n_outer,
-                    nlev,
-                    n_inner,
-                    sz_layout,
-                    s_sl,
-                    bathy_layout,
-                    ssh_layout,
-                    cs_sl,
-                    hc,
-                    vtransform,
-                    method,
-                    conservative,
-                    extrapolate,
-                    positive_down,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            ocean_vertical_interp_sigma_strided(
+                v_sl,
+                n_outer,
+                nlev,
+                n_inner,
+                sz_layout,
+                s_sl,
+                bathy_layout,
+                ssh_layout,
+                cs_sl,
+                hc,
+                vtransform,
+                method,
+                conservative,
+                extrapolate,
+                positive_down,
+            )
+        })
+        .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &out_shape)
     }
 
@@ -721,22 +719,21 @@ fn ocean_vertical_interp_isopycnal<'py>(
         let mut out_shape = base_shape.to_vec();
         out_shape[ax] = nout;
 
-        let out = py
-            .detach(|| {
-                ocean_vertical_interp_isopycnal_strided(
-                    v_layout,
-                    d_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
-                    ts_layout,
-                    nout,
-                    method,
-                    inversion_mode,
-                    extrapolate,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            ocean_vertical_interp_isopycnal_strided(
+                v_layout,
+                d_layout,
+                n_outer,
+                nlev,
+                n_inner,
+                ts_layout,
+                nout,
+                method,
+                inversion_mode,
+                extrapolate,
+            )
+        })
+        .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &out_shape)
     }
 
@@ -833,21 +830,20 @@ fn ocean_sigma_to_depth<'py>(
         out_shape.push(s_sl.len());
         out_shape.extend_from_slice(trailing);
 
-        let out = py
-            .detach(|| {
-                ocean_sigma_to_depth_strided(
-                    s_sl,
-                    bathy_layout,
-                    ssh_layout,
-                    n_outer,
-                    n_inner,
-                    cs_sl,
-                    hc,
-                    vtransform,
-                    positive_down,
-                )
-            })
-            .map_err(error_to_py)?;
+        let out = detach_scoped(py, || {
+            ocean_sigma_to_depth_strided(
+                s_sl,
+                bathy_layout,
+                ssh_layout,
+                n_outer,
+                n_inner,
+                cs_sl,
+                hc,
+                vtransform,
+                positive_down,
+            )
+        })
+        .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &out_shape)
     }
 

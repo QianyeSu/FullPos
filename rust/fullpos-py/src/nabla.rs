@@ -13,11 +13,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::error_to_py;
 use crate::ffi::{
     borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, borrow_nonneg_usize_1d,
     coerce_contiguous, into_c_pyarray2, into_pyarray1, is_f32_ndarray, BufBoolMask,
 };
+use crate::{detach_scoped, error_to_py};
 
 #[inline]
 fn borrow_1d<'py, T: Element + Copy>(
@@ -60,9 +60,7 @@ fn get_gauss_weights(py: Python<'_>, nlat: usize) -> PyResult<Vec<f64>> {
             return Ok(w.clone());
         }
     }
-    let quad = py
-        .detach(|| fullpos_spectral::sugaw(nlat))
-        .map_err(error_to_py)?;
+    let quad = detach_scoped(py, || fullpos_spectral::sugaw(nlat)).map_err(error_to_py)?;
     let w = quad.weights;
     {
         let mut guard = gauss_weights_cache()
@@ -367,12 +365,11 @@ fn gradient_typed<'py, T: Element + FullposFloat>(
     let mask_b = borrow_optional_mask(py, src_mask, nfields, npoints)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let val_s = val_b.as_slice();
-    let (gx, gy) = py
-        .detach(|| {
-            let plan = global_nabla_cache().get_or_build(&grid)?;
-            plan.gradient_batch(val_s, nfields, mask_s, options)
-        })
-        .map_err(error_to_py)?;
+    let (gx, gy) = detach_scoped(py, || {
+        let plan = global_nabla_cache().get_or_build(&grid)?;
+        plan.gradient_batch(val_s, nfields, mask_s, options)
+    })
+    .map_err(error_to_py)?;
     if is_1d {
         Ok((into_pyarray1(py, gx), into_pyarray1(py, gy)))
     } else {
@@ -409,16 +406,15 @@ fn div_or_curl_typed<'py, T: Element + FullposFloat>(
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let u_s = u_b.as_slice();
     let v_s = v_b.as_slice();
-    let out = py
-        .detach(|| {
-            let plan = global_nabla_cache().get_or_build(&grid)?;
-            if curl_mode {
-                plan.curl_batch(u_s, v_s, nfields, mask_s, options)
-            } else {
-                plan.divergence_batch(u_s, v_s, nfields, mask_s, options)
-            }
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        let plan = global_nabla_cache().get_or_build(&grid)?;
+        if curl_mode {
+            plan.curl_batch(u_s, v_s, nfields, mask_s, options)
+        } else {
+            plan.divergence_batch(u_s, v_s, nfields, mask_s, options)
+        }
+    })
+    .map_err(error_to_py)?;
     if is_1d {
         Ok(into_pyarray1(py, out))
     } else {
@@ -440,12 +436,11 @@ fn laplacian_typed<'py, T: Element + FullposFloat>(
     let mask_b = borrow_optional_mask(py, src_mask, nfields, npoints)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let val_s = val_b.as_slice();
-    let out = py
-        .detach(|| {
-            let plan = global_nabla_cache().get_or_build(&grid)?;
-            plan.laplacian_batch(val_s, nfields, mask_s, options)
-        })
-        .map_err(error_to_py)?;
+    let out = detach_scoped(py, || {
+        let plan = global_nabla_cache().get_or_build(&grid)?;
+        plan.laplacian_batch(val_s, nfields, mask_s, options)
+    })
+    .map_err(error_to_py)?;
     if is_1d {
         Ok(into_pyarray1(py, out))
     } else {
