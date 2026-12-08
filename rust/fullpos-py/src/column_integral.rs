@@ -1003,12 +1003,11 @@ fn diagnose_ivt<'py>(
                         };
                         match tc_opt.as_ref() {
                             Some(tc) => diagnose_ivt_strided_with_constants::<$T, f64>(
-                                q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s,
-                                skipna_b, tc,
+                                q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
+                                tc,
                             ),
                             None => diagnose_ivt_strided::<$T, f64>(
-                                q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s,
-                                skipna_b,
+                                q_s, u_s, v_s, n_outer, nlev, n_inner, coord, pt_s, pb_s, skipna_b,
                             ),
                         }
                     })

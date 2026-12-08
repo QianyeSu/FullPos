@@ -2,20 +2,20 @@ use fullpos_vertical::{
     column_integral_strided_with_constants, conservative_remap_hybrid_to_pressures,
     diagnose_cloud_base_hybrid, diagnose_column_energy_strided_with_constants,
     diagnose_freezing_level_hybrid, diagnose_ivt_strided_with_constants, diagnose_srh_hybrid,
-    diagnose_tcwv_strided_with_constants, finalize_budget,
-    ocean_conservative_remap_depth_strided, ocean_potential_density,
-    ocean_vertical_interp_depth_strided, ocean_vertical_interp_isopycnal_strided, ppflev, ppgeop,
-    ppinit, ppq, ppt, ppuv, BoundSpec, BudgetConfig, CapeConfig, ColumnIntegralConfig, ConservativeRemapConfig,
+    diagnose_tcwv_strided_with_constants, finalize_budget, ocean_conservative_remap_depth_strided,
+    ocean_potential_density, ocean_vertical_interp_depth_strided,
+    ocean_vertical_interp_isopycnal_strided, ppflev, ppgeop, ppinit, ppq, ppt, ppuv, BoundSpec,
+    BudgetConfig, CapeConfig, ColumnIntegralConfig, ConservativeRemapConfig,
     ConservativeRemapMethod, FreezingCrossingMode, IsopycnalInversionMode, MergeableAccumulator,
     OceanDepthMethod, OceanEos, OceanExtrapolateMode, OceanStreamMode, OutOfBoundsPolicy,
     StormMotionMode, StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
-    StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator,
-    StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
-    StreamingConservativeRemapAccumulator, StreamingFreezingLevelAccumulator,
-    StreamingOceanVerticalAccumulator, StreamingPrecipitationTypeAccumulator,
-    StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingVerticalInterpAccumulator,
-    StreamingWindGustAccumulator, StridedLayout, SubfreezingMode, SurfaceLayout,
-    ThermodynamicConstants, VerticalCoord, VerticalStreamInterpMode,
+    StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
+    StreamingColumnIntegralOutput, StreamingConservativeRemapAccumulator,
+    StreamingFreezingLevelAccumulator, StreamingOceanVerticalAccumulator,
+    StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
+    StreamingVerticalInterpAccumulator, StreamingWindGustAccumulator, StridedLayout,
+    SubfreezingMode, SurfaceLayout, ThermodynamicConstants, VerticalCoord,
+    VerticalStreamInterpMode,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -387,15 +387,7 @@ fn test_phase1_column_integral_and_budget_parity_all_chunks() {
     .unwrap();
     ref_budget
         .update_hybrid_chunk::<f64, f64>(
-            0,
-            nlev,
-            &u_adj,
-            &v_adj,
-            &q_f64,
-            &t_f64,
-            None,
-            n_outer,
-            n_inner,
+            0, nlev, &u_adj, &v_adj, &q_f64, &t_f64, None, n_outer, n_inner,
         )
         .unwrap();
     let ref_mom = ref_budget.finalize().unwrap();
@@ -414,7 +406,9 @@ fn test_phase1_column_integral_and_budget_parity_all_chunks() {
         .unwrap();
         let mem = b.estimate_memory_bytes(cl).unwrap();
         assert_eq!(mem.chunk_levels, cl);
-        assert!(mem.per_chunk_input_bytes < mem.per_level_input_bytes * (nlev as u64) || cl == nlev);
+        assert!(
+            mem.per_chunk_input_bytes < mem.per_level_input_bytes * (nlev as u64) || cl == nlev
+        );
         for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
             let uc = slice_chunk(&u_f32, n_outer, nlev, n_inner, ks, ke);
             let vc = slice_chunk(&v_f32, n_outer, nlev, n_inner, ks, ke);
@@ -429,7 +423,13 @@ fn test_phase1_column_integral_and_budget_parity_all_chunks() {
         assert_close_slice(&mom.m_q, &ref_mom.m_q, 1e-12, 1e-8, "budget m_q");
         assert_close_slice(&mom.m_lq, &ref_mom.m_lq, 1e-12, 1e-3, "budget m_lq");
         assert_close_slice(&mom.m_h, &ref_mom.m_h, 1e-12, 1e-3, "budget m_h");
-        assert_close_slice(&fin.f_dry_u, &ref_fin.f_dry_u, 1e-12, 1e-6, "budget f_dry_u");
+        assert_close_slice(
+            &fin.f_dry_u,
+            &ref_fin.f_dry_u,
+            1e-12,
+            1e-6,
+            "budget f_dry_u",
+        );
         assert_close_slice(&fin.f_h_u, &ref_fin.f_h_u, 1e-12, 1e-2, "budget f_h_u");
         assert_close_slice(&fin.f_h_v, &ref_fin.f_h_v, 1e-12, 1e-2, "budget f_h_v");
         assert_close_slice(&fin.m_k, &ref_fin.m_k, 1e-12, 1e-4, "budget m_k");
@@ -476,7 +476,17 @@ fn test_phase1_column_integral_and_budget_parity_all_chunks() {
     let tc1 = slice_chunk(&t_f32, n_outer, nlev, n_inner, 0, mid);
     let pc1 = slice_chunk(&phi_exp, n_outer, nlev, n_inner, 0, mid);
     b_split1
-        .update_hybrid_chunk::<f32, f64>(0, mid, &uc1, &vc1, &qc1, &tc1, Some(&pc1), n_outer, n_inner)
+        .update_hybrid_chunk::<f32, f64>(
+            0,
+            mid,
+            &uc1,
+            &vc1,
+            &qc1,
+            &tc1,
+            Some(&pc1),
+            n_outer,
+            n_inner,
+        )
         .unwrap();
     let uc2 = slice_chunk(&u_f32, n_outer, nlev, n_inner, mid, nlev);
     let vc2 = slice_chunk(&v_f32, n_outer, nlev, n_inner, mid, nlev);
@@ -677,9 +687,12 @@ fn test_phase2_conservative_pp_and_ocean_streaming_parity() {
             let uc = slice_chunk(&u, ncol, nlev, 1, ks, ke);
             let vc = slice_chunk(&v, ncol, nlev, 1, ks, ke);
             a_q.update_chunk::<f64>(ks, ke, &qc, None, ncol, 1).unwrap();
-            a_t.update_chunk::<f64>(ks, ke, &t_c, None, ncol, 1).unwrap();
-            a_uv.update_chunk::<f64>(ks, ke, &uc, Some(&vc), ncol, 1).unwrap();
-            a_z.update_chunk::<f64>(ks, ke, &t_c, None, ncol, 1).unwrap();
+            a_t.update_chunk::<f64>(ks, ke, &t_c, None, ncol, 1)
+                .unwrap();
+            a_uv.update_chunk::<f64>(ks, ke, &uc, Some(&vc), ncol, 1)
+                .unwrap();
+            a_z.update_chunk::<f64>(ks, ke, &t_c, None, ncol, 1)
+                .unwrap();
         }
         assert_close_slice(&a_q.finalize().unwrap().0, &ref_ppq, 1e-12, 1e-12, "ppq");
         assert_close_slice(&a_t.finalize().unwrap().0, &ref_ppt, 1e-12, 1e-10, "ppt");
@@ -697,9 +710,7 @@ fn test_phase2_conservative_pp_and_ocean_streaming_parity() {
     let oz_dst_half = vec![0.0, 250.0, 600.0, 1200.0];
     let oz_dst_mid = vec![125.0, 425.0, 900.0];
     let oz_temp: Vec<f64> = (0..oz_cols)
-        .flat_map(|j| {
-            (0..oz_nlev).map(move |k| 20.0 - 1.2 * (k as f64) + 0.3 * (j as f64))
-        })
+        .flat_map(|j| (0..oz_nlev).map(move |k| 20.0 - 1.2 * (k as f64) + 0.3 * (j as f64)))
         .collect();
     let oz_sal: Vec<f64> = (0..oz_cols)
         .flat_map(|j| (0..oz_nlev).map(move |k| 34.5 + 0.08 * (k as f64) + 0.05 * (j as f64)))
@@ -749,7 +760,8 @@ fn test_phase2_conservative_pp_and_ocean_streaming_parity() {
         Some(true),
     )
     .unwrap();
-    let oz_sigma = ocean_potential_density(&oz_temp, &oz_sal, None, 0.0, OceanEos::Teos10, true).unwrap();
+    let oz_sigma =
+        ocean_potential_density(&oz_temp, &oz_sal, None, 0.0, OceanEos::Teos10, true).unwrap();
     let tgt_sig = vec![26.5, 27.0, 27.5];
     let ref_iso = ocean_vertical_interp_isopycnal_strided(
         StridedLayout::Full3D(&oz_vals),
@@ -843,10 +855,30 @@ fn test_phase2_conservative_pp_and_ocean_streaming_parity() {
             )
             .unwrap();
             a_lin
-                .update_chunk::<f64, f64>(ks, ke, &vc, &oz_mid[ks..ke], true, None, None, oz_cols, 1)
+                .update_chunk::<f64, f64>(
+                    ks,
+                    ke,
+                    &vc,
+                    &oz_mid[ks..ke],
+                    true,
+                    None,
+                    None,
+                    oz_cols,
+                    1,
+                )
                 .unwrap();
             a_pchip
-                .update_chunk::<f64, f64>(ks, ke, &vc, &oz_mid[ks..ke], true, None, None, oz_cols, 1)
+                .update_chunk::<f64, f64>(
+                    ks,
+                    ke,
+                    &vc,
+                    &oz_mid[ks..ke],
+                    true,
+                    None,
+                    None,
+                    oz_cols,
+                    1,
+                )
                 .unwrap();
             a_iso
                 .update_chunk::<f64, f64>(
@@ -862,8 +894,20 @@ fn test_phase2_conservative_pp_and_ocean_streaming_parity() {
                 )
                 .unwrap();
         }
-        assert_close_slice(&a_oc.finalize().unwrap(), &ref_oc, 1e-12, 1e-12, "ocean_cons");
-        assert_close_slice(&a_lin.finalize().unwrap(), &ref_od_lin, 1e-12, 1e-12, "ocean_lin");
+        assert_close_slice(
+            &a_oc.finalize().unwrap(),
+            &ref_oc,
+            1e-12,
+            1e-12,
+            "ocean_cons",
+        );
+        assert_close_slice(
+            &a_lin.finalize().unwrap(),
+            &ref_od_lin,
+            1e-12,
+            1e-12,
+            "ocean_lin",
+        );
         assert_close_slice(
             &a_pchip.finalize().unwrap(),
             &ref_od_pchip,
@@ -871,7 +915,13 @@ fn test_phase2_conservative_pp_and_ocean_streaming_parity() {
             1e-11,
             "ocean_pchip",
         );
-        assert_close_slice(&a_iso.finalize().unwrap(), &ref_iso, 1e-12, 1e-12, "ocean_iso");
+        assert_close_slice(
+            &a_iso.finalize().unwrap(),
+            &ref_iso,
+            1e-12,
+            1e-12,
+            "ocean_iso",
+        );
     }
 }
 
@@ -967,17 +1017,9 @@ fn test_phase3_early_exit_and_chunk_invariance() {
             8,
         )
         .unwrap();
-        let mut cb = StreamingCloudBaseAccumulator::new_hybrid(
-            &ak,
-            &bk,
-            &ps,
-            Some(&zs),
-            0.5,
-            0.5,
-            tc,
-            8,
-        )
-        .unwrap();
+        let mut cb =
+            StreamingCloudBaseAccumulator::new_hybrid(&ak, &bk, &ps, Some(&zs), 0.5, 0.5, tc, 8)
+                .unwrap();
         let mut srh = StreamingSrhAccumulator::new_hybrid(
             &ak,
             &bk,
@@ -1027,7 +1069,9 @@ fn test_phase3_early_exit_and_chunk_invariance() {
             let cc_b = slice_chunk(&cc, ncol, nlev, 1, ks, ke);
 
             if !fz_done {
-                fz_done = fz.update_chunk(ks, ke, &tc_b, Some(&qc_b), ncol, 1).unwrap();
+                fz_done = fz
+                    .update_chunk(ks, ke, &tc_b, Some(&qc_b), ncol, 1)
+                    .unwrap();
             }
             if !cb_done {
                 cb_chunks_fed += 1;
@@ -1067,13 +1111,7 @@ fn test_phase3_early_exit_and_chunk_invariance() {
         assert_close_slice(&got_fz.pressure, &ref_fz.pressure, 1e-12, 1e-4, "fz p");
 
         let got_cb = cb.finalize().unwrap();
-        assert_close_slice(
-            &got_cb.cloud_base,
-            &ref_cb.cloud_base,
-            1e-12,
-            1e-6,
-            "cb h",
-        );
+        assert_close_slice(&got_cb.cloud_base, &ref_cb.cloud_base, 1e-12, 1e-6, "cb h");
 
         let got_srh = srh.finalize().unwrap();
         assert_close_slice(&got_srh.srh, &ref_srh.srh, 1e-12, 1e-6, "srh");
@@ -1104,7 +1142,13 @@ fn test_phase3_early_exit_and_chunk_invariance() {
             cape_cl1 = Some(g_cape.cape);
         }
         if let Some(ref base) = trop_cl1 {
-            assert_close_slice(&g_trop.pressure, base, 1e-12, 1e-12, "trop chunk invariance");
+            assert_close_slice(
+                &g_trop.pressure,
+                base,
+                1e-12,
+                1e-12,
+                "trop chunk invariance",
+            );
         } else {
             trop_cl1 = Some(g_trop.pressure);
         }

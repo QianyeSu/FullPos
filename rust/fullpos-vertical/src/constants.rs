@@ -350,7 +350,14 @@ impl CustomThermo {
             };
             let ralps = RESTT.ln() + rbets / c.t_ref + rgams * c.t_ref.ln();
 
-            (ralpw, rbetw, rgamw, ralps - ralpw, rbets - rbetw, rgams - rgamw)
+            (
+                ralpw,
+                rbetw,
+                rgamw,
+                ralps - ralpw,
+                rbets - rbetw,
+                rgams - rgamw,
+            )
         };
 
         Self {

@@ -3745,9 +3745,9 @@ fn gpept_hybrid<'py>(
                 Some(tc) => fullpos_vertical::gpept_hybrid_with_constants(
                     t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
                 ),
-                None => fullpos_vertical::gpept_hybrid(
-                    t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige,
-                ),
+                None => {
+                    fullpos_vertical::gpept_hybrid(t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
+                }
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)
@@ -3767,9 +3767,9 @@ fn gpept_hybrid<'py>(
                 Some(tc) => fullpos_vertical::gpept_hybrid_with_constants(
                     t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
                 ),
-                None => fullpos_vertical::gpept_hybrid(
-                    t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige,
-                ),
+                None => {
+                    fullpos_vertical::gpept_hybrid(t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
+                }
             })
             .map_err(error_to_py)?;
         vec_to_pyarray2(py, out, ncol, nlev)

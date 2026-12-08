@@ -511,17 +511,6 @@ pub fn ppltp(
 /// - Up to 2 crossing detection (selecting the higher tropospheric crossing when 2 exist)
 /// - `PXGEO = MAX(PXGEO, 0.0)` non-negative geopotential clamp.
 #[inline]
-pub(crate) fn ppltw_col<T: FullposFloat>(
-    pgeo_col: &[T],
-    pt_col: &[T],
-    ilevtop: usize,
-    nlextrap: usize,
-    target_temp: T,
-) -> T {
-    ppltw_col_with_tc(pgeo_col, pt_col, ilevtop, nlextrap, target_temp, DefaultThermo)
-}
-
-#[inline]
 pub(crate) fn ppltw_col_with_tc<T: FullposFloat, C: ThermoConstSource>(
     pgeo_col: &[T],
     pt_col: &[T],
@@ -680,28 +669,6 @@ fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
 }
 
 /// Single-column OpenIFS `FPPS` pressure inversion (`fpps.F90` lines 113-164).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fpps_col(
-    pin_geoph: &[f64],
-    pout_geop: &[f64],
-    pt: &[f64],
-    pr: &[f64],
-    presh: &[f64],
-    pst: f64,
-    out_pres: &mut [f64],
-) {
-    fpps_col_with_tc(
-        pin_geoph,
-        pout_geop,
-        pt,
-        pr,
-        presh,
-        pst,
-        out_pres,
-        DefaultThermo,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fpps_col_with_tc<C: ThermoConstSource>(
     pin_geoph: &[f64],

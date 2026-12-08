@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import os
-import resource
 import subprocess
 import sys
+
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 
 import numpy as np
 import pytest
@@ -512,7 +516,7 @@ def test_xarray_accessor_streaming_and_flat_rss() -> None:
     assert set(("f_h_u", "f_h_v", "m_k", "f_total_u")).issubset(bud.data_vars)
 
     # Verify flat RSS envelope during chunked streaming iteration
-    rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource is not None else None
     acc = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps)
     for ks, ke in _bottom_up_ranges(40, 2):
         acc.update(
@@ -524,7 +528,8 @@ def test_xarray_accessor_streaming_and_flat_rss() -> None:
             d["t"][:, ks:ke].astype(np.float32),
         )
     _ = acc.finalize()
-    rss_after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    assert rss_after >= rss_before
-    # Zero scratch explosion across small chunks
-    assert (rss_after - rss_before) < 64 * 1024  # KiB on Linux / bytes on macOS (<64 MiB)
+    if resource is not None and rss_before is not None:
+        rss_after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        assert rss_after >= rss_before
+        # Zero scratch explosion across small chunks
+        assert (rss_after - rss_before) < 64 * 1024  # KiB on Linux / bytes on macOS (<64 MiB)

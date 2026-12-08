@@ -1187,17 +1187,19 @@ impl StreamingColumnIntegralAccumulator {
                         n_outer,
                         n_inner,
                     ),
-                    Some((p_raw, p1d)) if p_raw.is_f32() => self.inner.update_ivt_chunk::<f32, f32>(
-                        ks,
-                        ke,
-                        qr.as_f32(),
-                        ur.as_f32(),
-                        vr.as_f32(),
-                        Some(p_raw.as_f32()),
-                        p1d,
-                        n_outer,
-                        n_inner,
-                    ),
+                    Some((p_raw, p1d)) if p_raw.is_f32() => {
+                        self.inner.update_ivt_chunk::<f32, f32>(
+                            ks,
+                            ke,
+                            qr.as_f32(),
+                            ur.as_f32(),
+                            vr.as_f32(),
+                            Some(p_raw.as_f32()),
+                            p1d,
+                            n_outer,
+                            n_inner,
+                        )
+                    }
                     Some((p_raw, p1d)) => self.inner.update_ivt_chunk::<f32, f64>(
                         ks,
                         ke,
@@ -1218,17 +1220,19 @@ impl StreamingColumnIntegralAccumulator {
                     None => self.inner.update_ivt_chunk::<f64, f64>(
                         ks, ke, &q64, &u64, &v64, None, false, n_outer, n_inner,
                     ),
-                    Some((p_raw, p1d)) if p_raw.is_f32() => self.inner.update_ivt_chunk::<f64, f32>(
-                        ks,
-                        ke,
-                        &q64,
-                        &u64,
-                        &v64,
-                        Some(p_raw.as_f32()),
-                        p1d,
-                        n_outer,
-                        n_inner,
-                    ),
+                    Some((p_raw, p1d)) if p_raw.is_f32() => {
+                        self.inner.update_ivt_chunk::<f64, f32>(
+                            ks,
+                            ke,
+                            &q64,
+                            &u64,
+                            &v64,
+                            Some(p_raw.as_f32()),
+                            p1d,
+                            n_outer,
+                            n_inner,
+                        )
+                    }
                     Some((p_raw, p1d)) => self.inner.update_ivt_chunk::<f64, f64>(
                         ks,
                         ke,
@@ -1315,19 +1319,21 @@ impl StreamingColumnIntegralAccumulator {
                     (None, None) => self.inner.update_energy_chunk::<f32, f32, f64>(
                         ks, ke, ts, qs, None, us, vs, None, false, n_outer, n_inner,
                     ),
-                    (Some(pb), None) if pb.is_f32() => self.inner.update_energy_chunk::<f32, f32, f64>(
-                        ks,
-                        ke,
-                        ts,
-                        qs,
-                        Some(pb.as_f32()),
-                        us,
-                        vs,
-                        None,
-                        false,
-                        n_outer,
-                        n_inner,
-                    ),
+                    (Some(pb), None) if pb.is_f32() => {
+                        self.inner.update_energy_chunk::<f32, f32, f64>(
+                            ks,
+                            ke,
+                            ts,
+                            qs,
+                            Some(pb.as_f32()),
+                            us,
+                            vs,
+                            None,
+                            false,
+                            n_outer,
+                            n_inner,
+                        )
+                    }
                     (Some(pb), None) => self.inner.update_energy_chunk::<f32, f64, f64>(
                         ks,
                         ke,
@@ -1448,19 +1454,21 @@ impl StreamingColumnIntegralAccumulator {
                         n_outer,
                         n_inner,
                     ),
-                    Some((pc, p1d)) if pc.is_f32() => self.inner.update_energy_chunk::<f64, f64, f32>(
-                        ks,
-                        ke,
-                        &t64,
-                        q64.as_deref(),
-                        phi64.as_deref(),
-                        u64.as_deref(),
-                        v64.as_deref(),
-                        Some(pc.as_f32()),
-                        p1d,
-                        n_outer,
-                        n_inner,
-                    ),
+                    Some((pc, p1d)) if pc.is_f32() => {
+                        self.inner.update_energy_chunk::<f64, f64, f32>(
+                            ks,
+                            ke,
+                            &t64,
+                            q64.as_deref(),
+                            phi64.as_deref(),
+                            u64.as_deref(),
+                            v64.as_deref(),
+                            Some(pc.as_f32()),
+                            p1d,
+                            n_outer,
+                            n_inner,
+                        )
+                    }
                     Some((pc, p1d)) => self.inner.update_energy_chunk::<f64, f64, f64>(
                         ks,
                         ke,
@@ -1610,9 +1618,15 @@ impl StreamingBudgetAccumulator {
             enthalpy_reference_temp: Some(enthalpy_reference_temp),
             input_itemsize: input_itemsize.max(4),
         };
-        let inner =
-            RsStreamingBudgetAccumulator::new_hybrid(&ak_v, &bk_v, &ps_v, phis_v.as_deref(), tc, cfg)
-                .map_err(error_to_py)?;
+        let inner = RsStreamingBudgetAccumulator::new_hybrid(
+            &ak_v,
+            &bk_v,
+            &ps_v,
+            phis_v.as_deref(),
+            tc,
+            cfg,
+        )
+        .map_err(error_to_py)?;
         Ok(Self { inner })
     }
 
@@ -1922,7 +1936,10 @@ impl StreamingBudgetAccumulator {
     ) -> PyResult<Bound<'py, PyDict>> {
         let du_v = extract_flat_f64(du, "du")?;
         let dv_v = extract_flat_f64(dv, "dv")?;
-        let f = self.inner.finalize_budget(&du_v, &dv_v).map_err(error_to_py)?;
+        let f = self
+            .inner
+            .finalize_budget(&du_v, &dv_v)
+            .map_err(error_to_py)?;
         finalized_budget_to_py(py, f)
     }
 
@@ -2411,7 +2428,11 @@ impl StreamingOceanVerticalAccumulator {
         let dm = match method.to_ascii_lowercase().as_str() {
             "linear" => OceanDepthMethod::Linear,
             "pchip" => OceanDepthMethod::Pchip,
-            other => return Err(PyValueError::new_err(format!("unknown ocean method {other:?}"))),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown ocean method {other:?}"
+                )))
+            }
         };
         let ex = match extrapolate.to_ascii_lowercase().as_str() {
             "nan" => OceanExtrapolateMode::Nan,
@@ -2426,7 +2447,11 @@ impl StreamingOceanVerticalAccumulator {
             "teos10" | "gsw" => OceanEos::Teos10,
             "eos80" | "unesco" => OceanEos::Eos80,
             "jm95" | "jackett_mcdougall95" => OceanEos::JackettMcDougall95,
-            other => return Err(PyValueError::new_err(format!("unknown ocean eos {other:?}"))),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown ocean eos {other:?}"
+                )))
+            }
         };
         let im = match inversion_mode.to_ascii_lowercase().as_str() {
             "monotone_envelope" | "envelope" => IsopycnalInversionMode::MonotoneEnvelope,
@@ -2450,7 +2475,11 @@ impl StreamingOceanVerticalAccumulator {
                 inversion_mode: im,
                 extrapolate: ex,
             },
-            other => return Err(PyValueError::new_err(format!("unknown ocean mode {other:?}"))),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown ocean mode {other:?}"
+                )))
+            }
         };
         let (dst_v, dst_1d, nout) =
             if let Ok(r1) = dst_coords.extract::<PyReadonlyArray1<'_, f64>>() {
@@ -2663,7 +2692,11 @@ impl StreamingFreezingLevelAccumulator {
             "highest" => FreezingCrossingMode::Highest,
             "lowest" => FreezingCrossingMode::Lowest,
             "surface_zero" => FreezingCrossingMode::SurfaceZero,
-            other => return Err(PyValueError::new_err(format!("unknown crossing_mode {other:?}"))),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown crossing_mode {other:?}"
+                )))
+            }
         };
         let sm = match subfreezing_mode.to_ascii_lowercase().as_str() {
             "surface" => SubfreezingMode::Surface,
@@ -2712,14 +2745,8 @@ impl StreamingFreezingLevelAccumulator {
         let qr = qb.as_ref().map(|x| x.0.as_raw());
         py.detach(|| {
             if tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
-                self.inner.update_chunk::<f32>(
-                    ks,
-                    ke,
-                    tr.as_f32(),
-                    qr.map(|x| x.as_f32()),
-                    no,
-                    ni,
-                )
+                self.inner
+                    .update_chunk::<f32>(ks, ke, tr.as_f32(), qr.map(|x| x.as_f32()), no, ni)
             } else {
                 let t64 = tr.as_f64_cow();
                 let q64 = qr.map(|x| x.as_f64_cow());

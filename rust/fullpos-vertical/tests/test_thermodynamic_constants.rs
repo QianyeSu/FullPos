@@ -12,10 +12,10 @@ use fullpos_vertical::{
     diagnose_wind_gust, diagnose_wind_gust_with_constants, folh, folh_with_constants, gpept_point,
     gpept_point_with_constants, gpiet_point, gpiet_point_with_constants, gprcp_kappa,
     gprcp_kappa_with_constants, gprh, gprh_with_constants, ocean::StridedLayout, ppthpw_point,
-    ppthpw_point_with_constants, pressure_ppgeop, pressure_ppgeop_with_constants, temperature_pressures,
-    temperature_pressures_with_constants, theta_pressures, theta_pressures_with_constants,
-    BoundSpec, ColumnIntegralConfig, FreezingCrossingMode, SubfreezingMode, ThermodynamicConstants,
-    VerticalCoord,
+    ppthpw_point_with_constants, pressure_ppgeop, pressure_ppgeop_with_constants,
+    temperature_pressures, temperature_pressures_with_constants, theta_pressures,
+    theta_pressures_with_constants, BoundSpec, ColumnIntegralConfig, FreezingCrossingMode,
+    SubfreezingMode, ThermodynamicConstants, VerticalCoord,
 };
 
 fn ifs_like_ab(nlev: usize) -> (Vec<f64>, Vec<f64>) {
@@ -80,18 +80,128 @@ fn test_constants_defaults_validation_and_retv_derivation() {
 
     // Every field must reject non-finite or non-positive values.
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert!(ThermodynamicConstants::from_overrides(Some(bad), None, None, None, None, None, None, None, None).is_err());
-        assert!(ThermodynamicConstants::from_overrides(None, Some(bad), Some(0.6), None, None, None, None, None, None).is_err());
-        assert!(ThermodynamicConstants::from_overrides(None, None, Some(bad), None, None, None, None, None, None).is_err());
-        assert!(ThermodynamicConstants::from_overrides(None, None, None, Some(bad), None, None, None, None, None).is_err());
-        assert!(ThermodynamicConstants::from_overrides(None, None, None, None, Some(bad), None, None, None, None).is_err());
-        assert!(ThermodynamicConstants::from_overrides(None, None, None, None, None, Some(bad), None, None, None).is_err());
-        assert!(ThermodynamicConstants::from_overrides(None, None, None, None, None, None, Some(bad), None, None).is_err());
-        assert!(ThermodynamicConstants::from_overrides(None, None, None, None, None, None, None, Some(bad), None).is_err());
-        assert!(ThermodynamicConstants::from_overrides(None, None, None, None, None, None, None, None, Some(bad)).is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            Some(bad),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            None,
+            Some(bad),
+            Some(0.6),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            Some(bad),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            None,
+            Some(bad),
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            None,
+            None,
+            Some(bad),
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(bad),
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(bad),
+            None,
+            None
+        )
+        .is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(bad),
+            None
+        )
+        .is_err());
+        assert!(ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(bad)
+        )
+        .is_err());
     }
     // Derived retv <= 0 (when rv <= rd) is also rejected.
-    assert!(ThermodynamicConstants::from_overrides(Some(400.0), Some(300.0), None, None, None, None, None, None, None).is_err());
+    assert!(ThermodynamicConstants::from_overrides(
+        Some(400.0),
+        Some(300.0),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None
+    )
+    .is_err());
 }
 
 #[test]
@@ -116,12 +226,10 @@ fn test_default_bit_exact_and_custom_response_hydrostatic_and_pp_chain() {
     let ps: Vec<f64> = vec![101325.0, 96000.0];
     let orog: Vec<f64> = vec![0.0, 2500.0];
     let t_f64: Vec<f64> = vec![
-        220.0, 240.0, 260.0, 275.0, 290.0,
-        215.0, 235.0, 255.0, 270.0, 285.0,
+        220.0, 240.0, 260.0, 275.0, 290.0, 215.0, 235.0, 255.0, 270.0, 285.0,
     ];
     let q_f64: Vec<f64> = vec![
-        1e-5, 5e-4, 2e-3, 6e-3, 1.2e-2,
-        1e-5, 4e-4, 1.5e-3, 5e-3, 1.0e-2,
+        1e-5, 5e-4, 2e-3, 6e-3, 1.2e-2, 1e-5, 4e-4, 1.5e-3, 5e-3, 1.0e-2,
     ];
     let t_f32: Vec<f32> = t_f64.iter().map(|&v| v as f32).collect();
     let q_f32: Vec<f32> = q_f64.iter().map(|&v| v as f32).collect();
@@ -133,7 +241,10 @@ fn test_default_bit_exact_and_custom_response_hydrostatic_and_pp_chain() {
     for (a, b) in k0_64.iter().zip(kd_64.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
-    assert!(k0_64.iter().zip(kc_64.iter()).all(|(a, b)| (a - b).abs() > 1e-6));
+    assert!(k0_64
+        .iter()
+        .zip(kc_64.iter())
+        .all(|(a, b)| (a - b).abs() > 1e-6));
 
     let k0_32 = gprcp_kappa(&q_f32, ncol, nlev).unwrap();
     let kd_32 = gprcp_kappa_with_constants(&q_f32, ncol, nlev, &def).unwrap();
@@ -141,13 +252,54 @@ fn test_default_bit_exact_and_custom_response_hydrostatic_and_pp_chain() {
     for (a, b) in k0_32.iter().zip(kd_32.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
-    assert!(k0_32.iter().zip(kc_32.iter()).all(|(a, b)| (a - b).abs() > 1e-6));
+    assert!(k0_32
+        .iter()
+        .zip(kc_32.iter())
+        .all(|(a, b)| (a - b).abs() > 1e-6));
 
     // pressure_ppgeop (geopotential and geometric height depend on rd, retv, and g)
     let levels = vec![85000.0, 50000.0];
-    let geop0 = pressure_ppgeop(&t_f64, Some(&q_f64), ncol, nlev, &ak, &bk, &ps, &orog, &levels, true).unwrap();
-    let geopd = pressure_ppgeop_with_constants(&t_f64, Some(&q_f64), ncol, nlev, &ak, &bk, &ps, &orog, &levels, true, &def).unwrap();
-    let geopc = pressure_ppgeop_with_constants(&t_f64, Some(&q_f64), ncol, nlev, &ak, &bk, &ps, &orog, &levels, true, &custom).unwrap();
+    let geop0 = pressure_ppgeop(
+        &t_f64,
+        Some(&q_f64),
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &levels,
+        true,
+    )
+    .unwrap();
+    let geopd = pressure_ppgeop_with_constants(
+        &t_f64,
+        Some(&q_f64),
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &levels,
+        true,
+        &def,
+    )
+    .unwrap();
+    let geopc = pressure_ppgeop_with_constants(
+        &t_f64,
+        Some(&q_f64),
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &levels,
+        true,
+        &custom,
+    )
+    .unwrap();
     for (a, b) in geop0.iter().zip(geopd.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
@@ -155,21 +307,35 @@ fn test_default_bit_exact_and_custom_response_hydrostatic_and_pp_chain() {
 
     // gprh (f64 + f32)
     let p_1d = vec![20000.0, 40000.0, 60000.0, 80000.0, 95000.0];
-    let rh0 = gprh(&t_f32, &q_f32, &p_1d, ncol, nlev, true, false, true, 0.0, 1.0).unwrap();
-    let rhd = gprh_with_constants(&t_f32, &q_f32, &p_1d, ncol, nlev, true, false, true, 0.0, 1.0, &def).unwrap();
-    let rhc = gprh_with_constants(&t_f32, &q_f32, &p_1d, ncol, nlev, true, false, true, 0.0, 1.0, &custom).unwrap();
+    let rh0 = gprh(
+        &t_f32, &q_f32, &p_1d, ncol, nlev, true, false, true, 0.0, 1.0,
+    )
+    .unwrap();
+    let rhd = gprh_with_constants(
+        &t_f32, &q_f32, &p_1d, ncol, nlev, true, false, true, 0.0, 1.0, &def,
+    )
+    .unwrap();
+    let rhc = gprh_with_constants(
+        &t_f32, &q_f32, &p_1d, ncol, nlev, true, false, true, 0.0, 1.0, &custom,
+    )
+    .unwrap();
     for (a, b) in rh0.iter().zip(rhd.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
-    assert!(rh0.iter().zip(rhc.iter()).any(|(a, b)| (a - b).abs() > 1e-5));
+    assert!(rh0
+        .iter()
+        .zip(rhc.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-5));
 
     // diagnose_msl
     let ps_t: Vec<f64> = vec![98000.0, 94000.0];
     let orog_t: Vec<f64> = vec![2500.0, 6000.0];
     let t_star: Vec<f64> = vec![282.0, 275.0];
     let msl0 = diagnose_msl(&ps_t, &orog_t, &t_star, None, None, false).unwrap();
-    let msld = diagnose_msl_with_constants(&ps_t, &orog_t, &t_star, None, None, false, &def).unwrap();
-    let mslc = diagnose_msl_with_constants(&ps_t, &orog_t, &t_star, None, None, false, &custom).unwrap();
+    let msld =
+        diagnose_msl_with_constants(&ps_t, &orog_t, &t_star, None, None, false, &def).unwrap();
+    let mslc =
+        diagnose_msl_with_constants(&ps_t, &orog_t, &t_star, None, None, false, &custom).unwrap();
     for (a, b) in msl0.iter().zip(msld.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
@@ -177,29 +343,84 @@ fn test_default_bit_exact_and_custom_response_hydrostatic_and_pp_chain() {
 
     // theta_pressures & temperature_pressures
     let th0 = theta_pressures(&t_f64, ncol, nlev, &ak, &bk, &ps, &[300.0, 320.0]).unwrap();
-    let thd = theta_pressures_with_constants(&t_f64, ncol, nlev, &ak, &bk, &ps, &[300.0, 320.0], &def).unwrap();
-    let thc = theta_pressures_with_constants(&t_f64, ncol, nlev, &ak, &bk, &ps, &[300.0, 320.0], &custom).unwrap();
+    let thd =
+        theta_pressures_with_constants(&t_f64, ncol, nlev, &ak, &bk, &ps, &[300.0, 320.0], &def)
+            .unwrap();
+    let thc =
+        theta_pressures_with_constants(&t_f64, ncol, nlev, &ak, &bk, &ps, &[300.0, 320.0], &custom)
+            .unwrap();
     for (a, b) in th0.iter().zip(thd.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
-    assert!(th0.iter().zip(thc.iter()).any(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() > 1e-3));
+    assert!(th0
+        .iter()
+        .zip(thc.iter())
+        .any(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() > 1e-3));
 
     let tp0 = temperature_pressures(&t_f64, ncol, nlev, &ak, &bk, &ps, &[273.15, 295.0]).unwrap();
-    let tpd = temperature_pressures_with_constants(&t_f64, ncol, nlev, &ak, &bk, &ps, &[273.15, 295.0], &def).unwrap();
-    let tpc = temperature_pressures_with_constants(&t_f64, ncol, nlev, &ak, &bk, &ps, &[273.15, 295.0], &custom).unwrap();
+    let tpd = temperature_pressures_with_constants(
+        &t_f64,
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &[273.15, 295.0],
+        &def,
+    )
+    .unwrap();
+    let tpc = temperature_pressures_with_constants(
+        &t_f64,
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &[273.15, 295.0],
+        &custom,
+    )
+    .unwrap();
     for (a, b) in tp0.iter().zip(tpd.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
-    assert!(tp0.iter().zip(tpc.iter()).any(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() > 1e-4));
+    assert!(tp0
+        .iter()
+        .zip(tpc.iter())
+        .any(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() > 1e-4));
 
     // column_pressure_ppt (depends on rd via standard lapse rate extrapolation)
     let ppt0 = column_pressure_ppt(&t_f64, ncol, nlev, 1, &ak, &bk, &ps, &[105000.0; 2]).unwrap();
-    let pptd = column_pressure_ppt_with_constants(&t_f64, ncol, nlev, 1, &ak, &bk, &ps, &[105000.0; 2], &def).unwrap();
-    let pptc = column_pressure_ppt_with_constants(&t_f64, ncol, nlev, 1, &ak, &bk, &ps, &[105000.0; 2], &custom).unwrap();
+    let pptd = column_pressure_ppt_with_constants(
+        &t_f64,
+        ncol,
+        nlev,
+        1,
+        &ak,
+        &bk,
+        &ps,
+        &[105000.0; 2],
+        &def,
+    )
+    .unwrap();
+    let pptc = column_pressure_ppt_with_constants(
+        &t_f64,
+        ncol,
+        nlev,
+        1,
+        &ak,
+        &bk,
+        &ps,
+        &[105000.0; 2],
+        &custom,
+    )
+    .unwrap();
     for (a, b) in ppt0.iter().zip(pptd.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
-    assert!(ppt0.iter().zip(pptc.iter()).any(|(a, b)| (a - b).abs() > 1e-6));
+    assert!(ppt0
+        .iter()
+        .zip(pptc.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-6));
 
     // diagnose_potential_vorticity
     let zeros = vec![0.0_f64; ncol * nlev];
@@ -207,9 +428,21 @@ fn test_default_bit_exact_and_custom_response_hydrostatic_and_pp_chain() {
     let v = vec![2.0; ncol * nlev];
     let vort = vec![1e-5; ncol * nlev];
     let coriolis = vec![1e-4, 8e-5];
-    let pv0 = diagnose_potential_vorticity(ncol, nlev, &u, &v, &t_f64, &vort, &zeros, &zeros, &ps, &ps, &k0_64, &ak, &bk, &ps, &coriolis).unwrap();
-    let pvd = diagnose_potential_vorticity_with_constants(ncol, nlev, &u, &v, &t_f64, &vort, &zeros, &zeros, &ps, &ps, &kd_64, &ak, &bk, &ps, &coriolis, &def).unwrap();
-    let pvc = diagnose_potential_vorticity_with_constants(ncol, nlev, &u, &v, &t_f64, &vort, &zeros, &zeros, &ps, &ps, &kc_64, &ak, &bk, &ps, &coriolis, &custom).unwrap();
+    let pv0 = diagnose_potential_vorticity(
+        ncol, nlev, &u, &v, &t_f64, &vort, &zeros, &zeros, &ps, &ps, &k0_64, &ak, &bk, &ps,
+        &coriolis,
+    )
+    .unwrap();
+    let pvd = diagnose_potential_vorticity_with_constants(
+        ncol, nlev, &u, &v, &t_f64, &vort, &zeros, &zeros, &ps, &ps, &kd_64, &ak, &bk, &ps,
+        &coriolis, &def,
+    )
+    .unwrap();
+    let pvc = diagnose_potential_vorticity_with_constants(
+        ncol, nlev, &u, &v, &t_f64, &vort, &zeros, &zeros, &ps, &ps, &kc_64, &ak, &bk, &ps,
+        &coriolis, &custom,
+    )
+    .unwrap();
     for (a, b) in pv0.pv.iter().zip(pvd.pv.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
@@ -250,26 +483,119 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
 
     // column_integral & diagnose_tcwv (exact scaling RG / g)
     let cfg = ColumnIntegralConfig::default();
-    let ci0 = column_integral(&q_f64, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, cfg).unwrap();
-    let cid = column_integral_with_constants(&q_f64, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, cfg, &def).unwrap();
-    let cic = column_integral_with_constants(&q_f64, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, cfg, &custom).unwrap();
+    let ci0 = column_integral(
+        &q_f64,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        cfg,
+    )
+    .unwrap();
+    let cid = column_integral_with_constants(
+        &q_f64,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        cfg,
+        &def,
+    )
+    .unwrap();
+    let cic = column_integral_with_constants(
+        &q_f64,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        cfg,
+        &custom,
+    )
+    .unwrap();
     for (a, b) in ci0.iter().zip(cid.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
     assert!((cic[0] - ci0[0] * (RG / custom_g)).abs() < 1e-12);
 
-    let tcwv0 = diagnose_tcwv(&q_f32, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false).unwrap();
-    let tcwvd = diagnose_tcwv_with_constants(&q_f32, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false, &def).unwrap();
-    let tcwvc = diagnose_tcwv_with_constants(&q_f32, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false, &custom).unwrap();
+    let tcwv0 = diagnose_tcwv(
+        &q_f32,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+    )
+    .unwrap();
+    let tcwvd = diagnose_tcwv_with_constants(
+        &q_f32,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+        &def,
+    )
+    .unwrap();
+    let tcwvc = diagnose_tcwv_with_constants(
+        &q_f32,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+        &custom,
+    )
+    .unwrap();
     for (a, b) in tcwv0.iter().zip(tcwvd.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
     assert!((tcwvc[0] - tcwv0[0] * (RG / custom_g) as f32).abs() < 1e-5);
 
     // diagnose_ivt
-    let (uiv0, viv0, ivt0) = diagnose_ivt(&q_f64, &u_f64, &v_f64, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false).unwrap();
-    let (uivd, vivd, ivtd) = diagnose_ivt_with_constants(&q_f64, &u_f64, &v_f64, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false, &def).unwrap();
-    let (uivc, _, ivtc) = diagnose_ivt_with_constants(&q_f64, &u_f64, &v_f64, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false, &custom).unwrap();
+    let (uiv0, viv0, ivt0) = diagnose_ivt(
+        &q_f64,
+        &u_f64,
+        &v_f64,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+    )
+    .unwrap();
+    let (uivd, vivd, ivtd) = diagnose_ivt_with_constants(
+        &q_f64,
+        &u_f64,
+        &v_f64,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+        &def,
+    )
+    .unwrap();
+    let (uivc, _, ivtc) = diagnose_ivt_with_constants(
+        &q_f64,
+        &u_f64,
+        &v_f64,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+        &custom,
+    )
+    .unwrap();
     for (a, b) in ivt0.iter().zip(ivtd.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
@@ -278,9 +604,53 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
     assert!((uivc[0] - uiv0[0] * (RG / custom_g)).abs() < 1e-11);
 
     // diagnose_column_energy (depends on cp_dry, cp_vapor, lv, g, rd, retv)
-    let e0 = diagnose_column_energy(&t_f64, Some(&q_f64), None, Some(&u_f64), Some(&v_f64), BoundSpec::None, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false).unwrap();
-    let ed = diagnose_column_energy_with_constants(&t_f64, Some(&q_f64), None, Some(&u_f64), Some(&v_f64), BoundSpec::None, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false, &def).unwrap();
-    let ec = diagnose_column_energy_with_constants(&t_f64, Some(&q_f64), None, Some(&u_f64), Some(&v_f64), BoundSpec::None, ncol, nlev, coord, BoundSpec::None, BoundSpec::None, false, &custom).unwrap();
+    let e0 = diagnose_column_energy(
+        &t_f64,
+        Some(&q_f64),
+        None,
+        Some(&u_f64),
+        Some(&v_f64),
+        BoundSpec::None,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+    )
+    .unwrap();
+    let ed = diagnose_column_energy_with_constants(
+        &t_f64,
+        Some(&q_f64),
+        None,
+        Some(&u_f64),
+        Some(&v_f64),
+        BoundSpec::None,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+        &def,
+    )
+    .unwrap();
+    let ec = diagnose_column_energy_with_constants(
+        &t_f64,
+        Some(&q_f64),
+        None,
+        Some(&u_f64),
+        Some(&v_f64),
+        BoundSpec::None,
+        ncol,
+        nlev,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+        &custom,
+    )
+    .unwrap();
     for (a, b) in e0.dse.iter().zip(ed.dse.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
@@ -288,11 +658,16 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
     assert!((e0.mse.as_ref().unwrap()[0] - ec.mse.as_ref().unwrap()[0]).abs() > 1e5);
 
     // diagnostics point functions
-    assert_eq!(folh(280.0, 0.0).to_bits(), folh_with_constants(280.0, 0.0, &def).unwrap().to_bits());
+    assert_eq!(
+        folh(280.0, 0.0).to_bits(),
+        folh_with_constants(280.0, 0.0, &def).unwrap().to_bits()
+    );
     assert!((folh(280.0, 0.0) - folh_with_constants(280.0, 0.0, &custom).unwrap()).abs() > 10.0);
     assert_eq!(
         ctvtot_point(290.0, 0.01, true).to_bits(),
-        ctvtot_point_with_constants(290.0, 0.01, true, &def).unwrap().to_bits()
+        ctvtot_point_with_constants(290.0, 0.01, true, &def)
+            .unwrap()
+            .to_bits()
     );
     assert!(
         (ctvtot_point(290.0, 0.01, true)
@@ -302,7 +677,9 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
     );
     assert_eq!(
         gpept_point(290.0, 90000.0, None, true).to_bits(),
-        gpept_point_with_constants(290.0, 90000.0, None, true, &def).unwrap().to_bits()
+        gpept_point_with_constants(290.0, 90000.0, None, true, &def)
+            .unwrap()
+            .to_bits()
     );
     assert!(
         (gpept_point(290.0, 90000.0, None, true)
@@ -312,7 +689,9 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
     );
     assert_eq!(
         gpiet_point(290.0, 0.01, 90000.0, None, true).to_bits(),
-        gpiet_point_with_constants(290.0, 0.01, 90000.0, None, true, &def).unwrap().to_bits()
+        gpiet_point_with_constants(290.0, 0.01, 90000.0, None, true, &def)
+            .unwrap()
+            .to_bits()
     );
     assert!(
         (gpiet_point(290.0, 0.01, 90000.0, None, true)
@@ -322,11 +701,14 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
     );
     assert_eq!(
         ppthpw_point(85000.0, 285.0, 0.008, 0.0, 0.0, true, 5).to_bits(),
-        ppthpw_point_with_constants(85000.0, 285.0, 0.008, 0.0, 0.0, true, 5, &def).unwrap().to_bits()
+        ppthpw_point_with_constants(85000.0, 285.0, 0.008, 0.0, 0.0, true, 5, &def)
+            .unwrap()
+            .to_bits()
     );
     assert!(
         (ppthpw_point(85000.0, 285.0, 0.008, 0.0, 0.0, true, 5)
-            - ppthpw_point_with_constants(85000.0, 285.0, 0.008, 0.0, 0.0, true, 5, &custom).unwrap())
+            - ppthpw_point_with_constants(85000.0, 285.0, 0.008, 0.0, 0.0, true, 5, &custom)
+                .unwrap())
         .abs()
             > 1e-4
     );
@@ -336,9 +718,50 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
     let t_fl: Vec<f64> = vec![225.0, 255.0, 278.0, 290.0, 224.0, 254.0, 277.0, 289.0];
     let t_lay = StridedLayout::Full3D(&t_fl);
     let p_lay = StridedLayout::Uniform1D(&p_fl);
-    let fl0 = diagnose_freezing_level_pressure(t_lay, p_lay, None, None, None, ncol, nlev, 1, 273.15, FreezingCrossingMode::Highest, SubfreezingMode::Nan).unwrap();
-    let fld = diagnose_freezing_level_pressure_with_constants(t_lay, p_lay, None, None, None, ncol, nlev, 1, 273.15, FreezingCrossingMode::Highest, SubfreezingMode::Nan, &def).unwrap();
-    let flc = diagnose_freezing_level_pressure_with_constants(t_lay, p_lay, None, None, None, ncol, nlev, 1, 273.15, FreezingCrossingMode::Highest, SubfreezingMode::Nan, &custom).unwrap();
+    let fl0 = diagnose_freezing_level_pressure(
+        t_lay,
+        p_lay,
+        None,
+        None,
+        None,
+        ncol,
+        nlev,
+        1,
+        273.15,
+        FreezingCrossingMode::Highest,
+        SubfreezingMode::Nan,
+    )
+    .unwrap();
+    let fld = diagnose_freezing_level_pressure_with_constants(
+        t_lay,
+        p_lay,
+        None,
+        None,
+        None,
+        ncol,
+        nlev,
+        1,
+        273.15,
+        FreezingCrossingMode::Highest,
+        SubfreezingMode::Nan,
+        &def,
+    )
+    .unwrap();
+    let flc = diagnose_freezing_level_pressure_with_constants(
+        t_lay,
+        p_lay,
+        None,
+        None,
+        None,
+        ncol,
+        nlev,
+        1,
+        273.15,
+        FreezingCrossingMode::Highest,
+        SubfreezingMode::Nan,
+        &custom,
+    )
+    .unwrap();
     for (a, b) in fl0.height.iter().zip(fld.height.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
@@ -348,9 +771,71 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
     let v10: Vec<f64> = vec![2.0, -3.0];
     let t2m: Vec<f64> = vec![288.0, 295.0];
     let t_skin: Vec<f64> = vec![291.0, 294.0];
-    let wg0 = diagnose_wind_gust(&u10, Some(&v10), None, None, None, Some(&t2m), Some(&t_skin), None, None, None, None, None, 7.71, 0.6, 1000.0, 0.03, 0.0, 0.0).unwrap();
-    let wgd = diagnose_wind_gust_with_constants(&u10, Some(&v10), None, None, None, Some(&t2m), Some(&t_skin), None, None, None, None, None, 7.71, 0.6, 1000.0, 0.03, 0.0, 0.0, &def).unwrap();
-    let wgc = diagnose_wind_gust_with_constants(&u10, Some(&v10), None, None, None, Some(&t2m), Some(&t_skin), None, None, None, None, None, 7.71, 0.6, 1000.0, 0.03, 0.0, 0.0, &custom).unwrap();
+    let wg0 = diagnose_wind_gust(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        Some(&t2m),
+        Some(&t_skin),
+        None,
+        None,
+        None,
+        None,
+        None,
+        7.71,
+        0.6,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    let wgd = diagnose_wind_gust_with_constants(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        Some(&t2m),
+        Some(&t_skin),
+        None,
+        None,
+        None,
+        None,
+        None,
+        7.71,
+        0.6,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        &def,
+    )
+    .unwrap();
+    let wgc = diagnose_wind_gust_with_constants(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        Some(&t2m),
+        Some(&t_skin),
+        None,
+        None,
+        None,
+        None,
+        None,
+        7.71,
+        0.6,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        &custom,
+    )
+    .unwrap();
     for (a, b) in wg0.iter().zip(wgd.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
@@ -358,11 +843,25 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
 
     // apache_pressure_interpolate
     let targets: Vec<f64> = vec![30000.0, 50000.0, 70000.0, 30000.0, 50000.0, 70000.0];
-    let ap0 = apache_pressure_interpolate(ncol, nlev, 3, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false).unwrap();
-    let apd = apache_pressure_interpolate_with_constants(ncol, nlev, 3, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false, &def).unwrap();
-    let apc = apache_pressure_interpolate_with_constants(ncol, nlev, 3, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false, &custom).unwrap();
+    let ap0 = apache_pressure_interpolate(
+        ncol, nlev, 3, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false,
+    )
+    .unwrap();
+    let apd = apache_pressure_interpolate_with_constants(
+        ncol, nlev, 3, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false, &def,
+    )
+    .unwrap();
+    let apc = apache_pressure_interpolate_with_constants(
+        ncol, nlev, 3, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false,
+        &custom,
+    )
+    .unwrap();
     for (a, b) in ap0.temperature.iter().zip(apd.temperature.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
-    assert!(ap0.temperature.iter().zip(apc.temperature.iter()).any(|(a, b)| (a - b).abs() > 1e-6));
+    assert!(ap0
+        .temperature
+        .iter()
+        .zip(apc.temperature.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-6));
 }

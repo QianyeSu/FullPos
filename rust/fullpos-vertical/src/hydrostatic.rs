@@ -934,12 +934,6 @@ pub fn gpgeo(
     })
 }
 
-/// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` for one specific-humidity value (`GPRCP`).
-#[inline]
-pub(crate) fn gprcp_point(q: f64) -> (f64, f64, f64) {
-    DefaultThermo.gprcp_point(q)
-}
-
 #[inline]
 pub(crate) fn gprcp_point_with<C: ThermoConstSource>(q: f64, tc: C) -> (f64, f64, f64) {
     tc.gprcp_point(q)
@@ -1170,7 +1164,14 @@ pub fn gptet_with_constants(
     if constants.is_default() {
         gptet_impl(temperature, presf, kappa, ncol, nlev, DefaultThermo)
     } else {
-        gptet_impl(temperature, presf, kappa, ncol, nlev, constants.into_custom()?)
+        gptet_impl(
+            temperature,
+            presf,
+            kappa,
+            ncol,
+            nlev,
+            constants.into_custom()?,
+        )
     }
 }
 

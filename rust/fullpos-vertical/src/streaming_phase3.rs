@@ -15,9 +15,7 @@ use crate::stream_state::{
     eval_gphpre_layer_fast, ChunkSeamState, HydrostaticStreamState, StreamDirection,
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
-use crate::weather::{
-    CloudBaseResult, FreezingCrossingMode, FreezingLevelResult, SubfreezingMode,
-};
+use crate::weather::{CloudBaseResult, FreezingCrossingMode, FreezingLevelResult, SubfreezingMode};
 
 // ============================================================================
 // 1. StreamingFreezingLevelAccumulator (FPZ0 with early exit)
@@ -701,8 +699,7 @@ impl StreamingSrhAccumulator {
                             if dz.abs() > 0.0 {
                                 let dudz = (uk - prev_u[j]) / dz;
                                 let dvdz = (vk - prev_v[j]) / dz;
-                                srh[j] +=
-                                    ((prev_v[j] - cv) * dudz - (prev_u[j] - cu) * dvdz) * dz;
+                                srh[j] += ((prev_v[j] - cv) * dudz - (prev_u[j] - cu) * dvdz) * dz;
                             }
                         } else {
                             ChunkSeamState::mark_done_in(done, done_count, j);
@@ -735,10 +732,11 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
     type Output = SrhResult<f64>;
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
-        let state_bytes = ((self.srh.len() + self.storm_u.len() + self.storm_v.len() + self.orog.len()) as u64)
-            * 8
-            + self.hydro.memory_bytes()
-            + self.seam.memory_bytes();
+        let state_bytes =
+            ((self.srh.len() + self.storm_u.len() + self.storm_v.len() + self.orog.len()) as u64)
+                * 8
+                + self.hydro.memory_bytes()
+                + self.seam.memory_bytes();
         let per_level_input_bytes =
             (3 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
         let tile_scratch_bytes =
@@ -891,7 +889,8 @@ impl StreamingWindGustAccumulator {
                     } else {
                         (o * chunk_levels + lk) * n_inner + ci
                     };
-                    let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + ak[k_glob + 1] + bk[k_glob + 1] * ps_j);
+                    let pf = 0.5
+                        * (ak[k_glob] + bk[k_glob] * ps_j + ak[k_glob + 1] + bk[k_glob + 1] * ps_j);
                     let uk = u_chunk[idx].to_f64();
                     let vk = v_chunk[idx].to_f64();
 
@@ -1073,7 +1072,11 @@ impl StreamingPrecipitationTypeAccumulator {
                     } else {
                         (o * chunk_levels + lk) * n_inner + ci
                     };
-                    let pf = 0.5 * (self.ak[k_glob] + self.bk[k_glob] * ps_j + self.ak[k_glob + 1] + self.bk[k_glob + 1] * ps_j);
+                    let pf = 0.5
+                        * (self.ak[k_glob]
+                            + self.bk[k_glob] * ps_j
+                            + self.ak[k_glob + 1]
+                            + self.bk[k_glob + 1] * ps_j);
                     let tk = t_chunk[idx].to_f64();
                     if k_glob == self.nlev - 1 {
                         self.t_sfc[j] = tk;
@@ -1270,9 +1273,9 @@ impl StreamingCapeCinAccumulator {
                     phi_b += rt * lnpr;
 
                     if has_parcel[j] == 0 {
-                        let theta_e =
-                            tk * (100_000.0 / pf).powf(constants.rd / constants.cp_dry)
-                                * (constants.lv * qk / (constants.cp_dry * tk.max(150.0))).exp();
+                        let theta_e = tk
+                            * (100_000.0 / pf).powf(constants.rd / constants.cp_dry)
+                            * (constants.lv * qk / (constants.cp_dry * tk.max(150.0))).exp();
                         parcel_theta_e[j] = theta_e;
                         has_parcel[j] = 1;
                     } else if prev_z[j].is_finite() {
@@ -1456,7 +1459,8 @@ impl StreamingTropopauseAccumulator {
                     } else {
                         (o * chunk_levels + lk) * n_inner + ci
                     };
-                    let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + ak[k_glob + 1] + bk[k_glob + 1] * ps_j);
+                    let pf = 0.5
+                        * (ak[k_glob] + bk[k_glob] * ps_j + ak[k_glob + 1] + bk[k_glob + 1] * ps_j);
                     let tk = t_chunk[idx].to_f64();
 
                     if prev_p[j].is_finite()
@@ -1468,7 +1472,9 @@ impl StreamingTropopauseAccumulator {
                         // WMO lapse rate: -dT/dz = (g / R_d) * (p / T) * (dT / dp) <= 2e-3 K m-1
                         let dp = prev_p[j] - pf;
                         if dp > 0.0 {
-                            let dtdz = -g_over_rd * (0.5 * (prev_p[j] + pf) / (0.5 * (prev_t[j] + tk))) * ((prev_t[j] - tk) / dp);
+                            let dtdz = -g_over_rd
+                                * (0.5 * (prev_p[j] + pf) / (0.5 * (prev_t[j] + tk)))
+                                * ((prev_t[j] - tk) / dp);
                             if dtdz <= 2.0e-3 && trop_level[j] == usize::MAX {
                                 trop_p[j] = pf;
                                 trop_t[j] = tk;

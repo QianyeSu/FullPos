@@ -7,8 +7,8 @@ use fullpos_vertical::{
     mass_streamfunction_pressure_1d, vertical_velocity_strided, BelowSurfacePolicy, BoundSpec,
     ColumnCumsumConfig, CumsumDirection, LevelLocation, MsfAxis, MsfHorizontalMap,
     StreamingAccumulator, StreamingColumnCumsumState, StreamingMassStreamfunctionState,
-    StreamingMemoryEstimate, StreamingVerticalVelocityState, VerticalCoord,
-    VerticalVelocityConfig, VerticalVelocityOutput, DEFAULT_EARTH_RADIUS,
+    StreamingMemoryEstimate, StreamingVerticalVelocityState, VerticalCoord, VerticalVelocityConfig,
+    VerticalVelocityOutput, DEFAULT_EARTH_RADIUS,
 };
 use numpy::ndarray::{Array1, Array2, Array3};
 use numpy::{
@@ -657,7 +657,9 @@ fn vec_to_vertical_pyarray<'py, T: Element>(
         Ok(arr.into_pyarray(py).into_any())
     } else {
         let arr = Array2::from_shape_vec((n_outer, out_nlev), data).map_err(|e| {
-            PyValueError::new_err(format!("failed to shape ({n_outer}, {out_nlev}) array: {e}"))
+            PyValueError::new_err(format!(
+                "failed to shape ({n_outer}, {out_nlev}) array: {e}"
+            ))
         })?;
         Ok(arr.into_pyarray(py).into_any())
     }
@@ -909,7 +911,15 @@ fn column_cumsum<'py>(
                         let (pn, po, pl, pi, pb) =
                             extract_pressures_1_2_3d::<f32>(py, p_obj, pname, "float32")?;
                         let is_1d = validate_nd_pressure_layout(
-                            pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p_nlev, pname,
+                            pn,
+                            po,
+                            pl,
+                            pi,
+                            is_3d,
+                            n_outer,
+                            n_inner,
+                            expected_p_nlev,
+                            pname,
                         )?;
                         let p_s = pb.as_slice();
                         py.detach(|| {
@@ -935,7 +945,15 @@ fn column_cumsum<'py>(
                         let (pn, po, pl, pi, pb) =
                             extract_pressures_1_2_3d::<f64>(py, p_obj, pname, "float64")?;
                         let is_1d = validate_nd_pressure_layout(
-                            pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p_nlev, pname,
+                            pn,
+                            po,
+                            pl,
+                            pi,
+                            is_3d,
+                            n_outer,
+                            n_inner,
+                            expected_p_nlev,
+                            pname,
                         )?;
                         let p_s = pb.as_slice();
                         py.detach(|| {
@@ -1022,14 +1040,7 @@ fn mass_streamfunction_native<'py>(
     let skipna_b = extract_truthy(skipna, false)?;
     let tc = extract_constants(py, constants)?.unwrap_or_default();
     let hmap = parse_msf_horizontal_map(
-        py,
-        grid_spec,
-        msf_axis,
-        lat_min,
-        lat_max,
-        n_bins,
-        bin_edges,
-        radius,
+        py, grid_spec, msf_axis, lat_min, lat_max, n_bins, bin_edges, radius,
     )?;
 
     let targets_buf = match target_pressures.filter(|v| !v.is_none()) {
@@ -1084,8 +1095,7 @@ fn mass_streamfunction_native<'py>(
 
     macro_rules! run_msf {
         ($T:ty, $dt_name:expr) => {{
-            let (_, _, _, _, w_buf) =
-                extract_values_2d_or_3d::<$T>(py, wind, "wind", $dt_name)?;
+            let (_, _, _, _, w_buf) = extract_values_2d_or_3d::<$T>(py, wind, "wind", $dt_name)?;
             let w_s = w_buf.as_slice();
             let ps_s = ps_opt.as_ref().map(Buf1D::as_slice);
             let bw_s = bw_opt.as_ref().map(Buf1D::as_slice);
@@ -1095,10 +1105,14 @@ fn mass_streamfunction_native<'py>(
                     let ak_b = extract_1d::<f64>(py, ak.unwrap(), "ak", "float64")?;
                     let bk_b = extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?;
                     let ps_req = ps_s.ok_or_else(|| {
-                        PyValueError::new_err("surface_pressure (ps) is required for hybrid coordinates")
+                        PyValueError::new_err(
+                            "surface_pressure (ps) is required for hybrid coordinates",
+                        )
                     })?;
                     let targets = targets_buf.as_ref().ok_or_else(|| {
-                        PyValueError::new_err("target_pressures is required for hybrid mass_streamfunction")
+                        PyValueError::new_err(
+                            "target_pressures is required for hybrid mass_streamfunction",
+                        )
                     })?;
                     out_nlev = targets.as_slice().len();
                     let ak_s = ak_b.as_slice();
@@ -1106,43 +1120,27 @@ fn mass_streamfunction_native<'py>(
                     let tgt_s = targets.as_slice();
                     py.detach(|| {
                         mass_streamfunction_hybrid::<$T>(
-                            w_s,
-                            n_outer,
-                            nlev,
-                            &hmap,
-                            ak_s,
-                            bk_s,
-                            ps_req,
-                            tgt_s,
-                            bs_policy,
-                            skipna_b,
-                            bw_s,
-                            &tc,
+                            w_s, n_outer, nlev, &hmap, ak_s, bk_s, ps_req, tgt_s, bs_policy,
+                            skipna_b, bw_s, &tc,
                         )
                     })
                     .map_err(error_to_py)?
                 }
                 CoordKind::HalfPressures | CoordKind::FullPressures => {
                     let is_full = matches!(kind, CoordKind::FullPressures);
-                    let p_obj = if is_full { p_full.unwrap() } else { p_half.unwrap() };
+                    let p_obj = if is_full {
+                        p_full.unwrap()
+                    } else {
+                        p_half.unwrap()
+                    };
                     let p_b = extract_1d::<f64>(py, p_obj, "pressure", "float64")?;
                     let p_s = p_b.as_slice();
                     let tgt_s = targets_buf.as_ref().map(Buf1D::as_slice);
                     out_nlev = tgt_s.map_or(nlev, |t| t.len());
                     py.detach(|| {
                         mass_streamfunction_pressure_1d::<$T, f64>(
-                            w_s,
-                            n_outer,
-                            nlev,
-                            &hmap,
-                            p_s,
-                            is_full,
-                            ps_s,
-                            tgt_s,
-                            bs_policy,
-                            skipna_b,
-                            bw_s,
-                            &tc,
+                            w_s, n_outer, nlev, &hmap, p_s, is_full, ps_s, tgt_s, bs_policy,
+                            skipna_b, bw_s, &tc,
                         )
                     })
                     .map_err(error_to_py)?
@@ -1223,7 +1221,9 @@ fn vertical_velocity_continuity<'py>(
                 LevelLocation::Half => nlev + 1,
             };
             let ug_buf = match u_grad_lnps.filter(|v| !v.is_none()) {
-                Some(obj) => Some(extract_values_2d_or_3d::<$T>(py, obj, "u_grad_lnps", $dt_name)?.4),
+                Some(obj) => {
+                    Some(extract_values_2d_or_3d::<$T>(py, obj, "u_grad_lnps", $dt_name)?.4)
+                }
                 None => None,
             };
             let dt_buf = match dlnps_dt.filter(|v| !v.is_none()) {
@@ -1231,11 +1231,15 @@ fn vertical_velocity_continuity<'py>(
                 None => None,
             };
             let t_buf = match temperature.filter(|v| !v.is_none()) {
-                Some(obj) => Some(extract_values_2d_or_3d::<$T>(py, obj, "temperature", $dt_name)?.4),
+                Some(obj) => {
+                    Some(extract_values_2d_or_3d::<$T>(py, obj, "temperature", $dt_name)?.4)
+                }
                 None => None,
             };
             let q_buf = match specific_humidity.filter(|v| !v.is_none()) {
-                Some(obj) => Some(extract_values_2d_or_3d::<$T>(py, obj, "specific_humidity", $dt_name)?.4),
+                Some(obj) => {
+                    Some(extract_values_2d_or_3d::<$T>(py, obj, "specific_humidity", $dt_name)?.4)
+                }
                 None => None,
             };
             let div_s = div_buf.as_slice();
@@ -1264,7 +1268,11 @@ fn vertical_velocity_continuity<'py>(
                 }
                 CoordKind::HalfPressures | CoordKind::FullPressures => {
                     let is_full = matches!(kind, CoordKind::FullPressures);
-                    let p_obj = if is_full { p_full.unwrap() } else { p_half.unwrap() };
+                    let p_obj = if is_full {
+                        p_full.unwrap()
+                    } else {
+                        p_half.unwrap()
+                    };
                     let pname = if is_full { "p_full" } else { "p_half" };
                     let expected_p_nlev = nlev + usize::from(!is_full);
                     let ps_opt = extract_ps_optional(py, ps, ncol)?;
@@ -1272,7 +1280,15 @@ fn vertical_velocity_continuity<'py>(
                     let (pn, po, pl, pi, pb) =
                         extract_pressures_1_2_3d::<f64>(py, p_obj, pname, "float64")?;
                     let is_1d = validate_nd_pressure_layout(
-                        pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p_nlev, pname,
+                        pn,
+                        po,
+                        pl,
+                        pi,
+                        is_3d,
+                        n_outer,
+                        n_inner,
+                        expected_p_nlev,
+                        pname,
                     )?;
                     let p_s = pb.as_slice();
                     py.detach(|| {
@@ -1403,7 +1419,11 @@ impl PyStreamingColumnCumsumAccumulator {
             }
             CoordKind::HalfPressures | CoordKind::FullPressures => {
                 let is_full = matches!(kind, CoordKind::FullPressures);
-                let p_obj = if is_full { p_full.unwrap() } else { p_half.unwrap() };
+                let p_obj = if is_full {
+                    p_full.unwrap()
+                } else {
+                    p_half.unwrap()
+                };
                 let p_b = extract_1d::<f64>(py, p_obj, "pressure", "float64")?;
                 let ps_opt = extract_ps_optional(py, ps, ncol)?;
                 StreamingColumnCumsumState::new_pressure_1d(
@@ -1454,7 +1474,10 @@ impl PyStreamingColumnCumsumAccumulator {
         if self.is_f32 {
             let (in_3d, n_outer, chunk_levels, n_inner, buf) =
                 extract_values_2d_or_3d::<f32>(py, chunk, "chunk", "float32")?;
-            if in_3d != self.is_3d || n_outer != self.inner.n_outer() || n_inner != self.inner.n_inner() {
+            if in_3d != self.is_3d
+                || n_outer != self.inner.n_outer()
+                || n_inner != self.inner.n_inner()
+            {
                 return Err(PyValueError::new_err(format!(
                     "chunk shape ({n_outer}, {chunk_levels}, {n_inner}) does not match accumulator ({}, ..., {})",
                     self.inner.n_outer(),
@@ -1463,14 +1486,20 @@ impl PyStreamingColumnCumsumAccumulator {
             }
             let s = buf.as_slice();
             let out = py
-                .detach(|| self.inner.update_chunk::<f32>(s, chunk_levels, k_start, k_stop))
+                .detach(|| {
+                    self.inner
+                        .update_chunk::<f32>(s, chunk_levels, k_start, k_stop)
+                })
                 .map_err(error_to_py)?;
             let out_nlev = out.len() / self.inner.ncol().max(1);
             vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
         } else {
             let (in_3d, n_outer, chunk_levels, n_inner, buf) =
                 extract_values_2d_or_3d::<f64>(py, chunk, "chunk", "float64")?;
-            if in_3d != self.is_3d || n_outer != self.inner.n_outer() || n_inner != self.inner.n_inner() {
+            if in_3d != self.is_3d
+                || n_outer != self.inner.n_outer()
+                || n_inner != self.inner.n_inner()
+            {
                 return Err(PyValueError::new_err(format!(
                     "chunk shape ({n_outer}, {chunk_levels}, {n_inner}) does not match accumulator ({}, ..., {})",
                     self.inner.n_outer(),
@@ -1479,7 +1508,10 @@ impl PyStreamingColumnCumsumAccumulator {
             }
             let s = buf.as_slice();
             let out = py
-                .detach(|| self.inner.update_chunk::<f64>(s, chunk_levels, k_start, k_stop))
+                .detach(|| {
+                    self.inner
+                        .update_chunk::<f64>(s, chunk_levels, k_start, k_stop)
+                })
                 .map_err(error_to_py)?;
             let out_nlev = out.len() / self.inner.ncol().max(1);
             vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
@@ -1489,10 +1521,22 @@ impl PyStreamingColumnCumsumAccumulator {
     fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         if self.is_f32 {
             let out = self.inner.finalize::<f32>();
-            vec_to_collapsed_pyarray(py, out, self.is_3d, self.inner.n_outer(), self.inner.n_inner())
+            vec_to_collapsed_pyarray(
+                py,
+                out,
+                self.is_3d,
+                self.inner.n_outer(),
+                self.inner.n_inner(),
+            )
         } else {
             let out = self.inner.finalize::<f64>();
-            vec_to_collapsed_pyarray(py, out, self.is_3d, self.inner.n_outer(), self.inner.n_inner())
+            vec_to_collapsed_pyarray(
+                py,
+                out,
+                self.is_3d,
+                self.inner.n_outer(),
+                self.inner.n_inner(),
+            )
         }
     }
 
@@ -1586,14 +1630,7 @@ impl PyStreamingMassStreamfunctionAccumulator {
             }
         };
         let hmap = parse_msf_horizontal_map(
-            py,
-            grid_spec,
-            msf_axis,
-            lat_min,
-            lat_max,
-            n_bins,
-            bin_edges,
-            radius,
+            py, grid_spec, msf_axis, lat_min, lat_max, n_bins, bin_edges, radius,
         )?;
         let targets_b = extract_1d::<f64>(py, target_pressures, "target_pressures", "float64")?;
         let total_cols = n_outer * hmap.npoints();
@@ -1620,7 +1657,11 @@ impl PyStreamingMassStreamfunctionAccumulator {
             }
             CoordKind::HalfPressures | CoordKind::FullPressures => {
                 let is_full = matches!(kind, CoordKind::FullPressures);
-                let p_obj = if is_full { p_full.unwrap() } else { p_half.unwrap() };
+                let p_obj = if is_full {
+                    p_full.unwrap()
+                } else {
+                    p_half.unwrap()
+                };
                 let p_b = extract_1d::<f64>(py, p_obj, "pressure", "float64")?;
                 let ps_opt = extract_ps_optional(py, ps, total_cols)?;
                 StreamingMassStreamfunctionState::new_pressure_1d(
@@ -1850,7 +1891,11 @@ impl PyStreamingVerticalVelocityAccumulator {
             }
             CoordKind::HalfPressures | CoordKind::FullPressures => {
                 let is_full = matches!(kind, CoordKind::FullPressures);
-                let p_obj = if is_full { p_full.unwrap() } else { p_half.unwrap() };
+                let p_obj = if is_full {
+                    p_full.unwrap()
+                } else {
+                    p_half.unwrap()
+                };
                 let p_b = extract_1d::<f64>(py, p_obj, "pressure", "float64")?;
                 let ps_opt = extract_ps_optional(py, ps, ncol)?;
                 StreamingVerticalVelocityState::new_pressure_1d(
@@ -1911,21 +1956,30 @@ impl PyStreamingVerticalVelocityAccumulator {
         if self.is_f32 {
             let (in_3d, n_outer, chunk_levels, n_inner, div_buf) =
                 extract_values_2d_or_3d::<f32>(py, div_chunk, "div_chunk", "float32")?;
-            if in_3d != self.is_3d || n_outer != self.inner.n_outer() || n_inner != self.inner.n_inner() {
+            if in_3d != self.is_3d
+                || n_outer != self.inner.n_outer()
+                || n_inner != self.inner.n_inner()
+            {
                 return Err(PyValueError::new_err(
                     "div_chunk shape does not match StreamingVerticalVelocityAccumulator",
                 ));
             }
             let ug_buf = match u_grad_lnps_chunk.filter(|v| !v.is_none()) {
-                Some(o) => Some(extract_values_2d_or_3d::<f32>(py, o, "u_grad_lnps_chunk", "float32")?.4),
+                Some(o) => {
+                    Some(extract_values_2d_or_3d::<f32>(py, o, "u_grad_lnps_chunk", "float32")?.4)
+                }
                 None => None,
             };
             let t_buf = match temperature_chunk.filter(|v| !v.is_none()) {
-                Some(o) => Some(extract_values_2d_or_3d::<f32>(py, o, "temperature_chunk", "float32")?.4),
+                Some(o) => {
+                    Some(extract_values_2d_or_3d::<f32>(py, o, "temperature_chunk", "float32")?.4)
+                }
                 None => None,
             };
             let q_buf = match specific_humidity_chunk.filter(|v| !v.is_none()) {
-                Some(o) => Some(extract_values_2d_or_3d::<f32>(py, o, "specific_humidity_chunk", "float32")?.4),
+                Some(o) => Some(
+                    extract_values_2d_or_3d::<f32>(py, o, "specific_humidity_chunk", "float32")?.4,
+                ),
                 None => None,
             };
             let div_s = div_buf.as_slice();
@@ -1934,8 +1988,15 @@ impl PyStreamingVerticalVelocityAccumulator {
             let q_s = q_buf.as_ref().map(Buf2Or3D::as_slice);
             let out = py
                 .detach(|| {
-                    self.inner
-                        .update_chunk::<f32>(div_s, ug_s, t_s, q_s, chunk_levels, k_start, k_stop)
+                    self.inner.update_chunk::<f32>(
+                        div_s,
+                        ug_s,
+                        t_s,
+                        q_s,
+                        chunk_levels,
+                        k_start,
+                        k_stop,
+                    )
                 })
                 .map_err(error_to_py)?;
             let out_nlev = out.len() / (n_outer * n_inner).max(1);
@@ -1943,21 +2004,30 @@ impl PyStreamingVerticalVelocityAccumulator {
         } else {
             let (in_3d, n_outer, chunk_levels, n_inner, div_buf) =
                 extract_values_2d_or_3d::<f64>(py, div_chunk, "div_chunk", "float64")?;
-            if in_3d != self.is_3d || n_outer != self.inner.n_outer() || n_inner != self.inner.n_inner() {
+            if in_3d != self.is_3d
+                || n_outer != self.inner.n_outer()
+                || n_inner != self.inner.n_inner()
+            {
                 return Err(PyValueError::new_err(
                     "div_chunk shape does not match StreamingVerticalVelocityAccumulator",
                 ));
             }
             let ug_buf = match u_grad_lnps_chunk.filter(|v| !v.is_none()) {
-                Some(o) => Some(extract_values_2d_or_3d::<f64>(py, o, "u_grad_lnps_chunk", "float64")?.4),
+                Some(o) => {
+                    Some(extract_values_2d_or_3d::<f64>(py, o, "u_grad_lnps_chunk", "float64")?.4)
+                }
                 None => None,
             };
             let t_buf = match temperature_chunk.filter(|v| !v.is_none()) {
-                Some(o) => Some(extract_values_2d_or_3d::<f64>(py, o, "temperature_chunk", "float64")?.4),
+                Some(o) => {
+                    Some(extract_values_2d_or_3d::<f64>(py, o, "temperature_chunk", "float64")?.4)
+                }
                 None => None,
             };
             let q_buf = match specific_humidity_chunk.filter(|v| !v.is_none()) {
-                Some(o) => Some(extract_values_2d_or_3d::<f64>(py, o, "specific_humidity_chunk", "float64")?.4),
+                Some(o) => Some(
+                    extract_values_2d_or_3d::<f64>(py, o, "specific_humidity_chunk", "float64")?.4,
+                ),
                 None => None,
             };
             let div_s = div_buf.as_slice();
@@ -1966,8 +2036,15 @@ impl PyStreamingVerticalVelocityAccumulator {
             let q_s = q_buf.as_ref().map(Buf2Or3D::as_slice);
             let out = py
                 .detach(|| {
-                    self.inner
-                        .update_chunk::<f64>(div_s, ug_s, t_s, q_s, chunk_levels, k_start, k_stop)
+                    self.inner.update_chunk::<f64>(
+                        div_s,
+                        ug_s,
+                        t_s,
+                        q_s,
+                        chunk_levels,
+                        k_start,
+                        k_stop,
+                    )
                 })
                 .map_err(error_to_py)?;
             let out_nlev = out.len() / (n_outer * n_inner).max(1);
@@ -1977,7 +2054,13 @@ impl PyStreamingVerticalVelocityAccumulator {
 
     fn finalize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let out = self.inner.finalize().map_err(error_to_py)?;
-        vec_to_collapsed_pyarray(py, out, self.is_3d, self.inner.n_outer(), self.inner.n_inner())
+        vec_to_collapsed_pyarray(
+            py,
+            out,
+            self.is_3d,
+            self.inner.n_outer(),
+            self.inner.n_inner(),
+        )
     }
 
     fn reset(&mut self) {
@@ -2049,9 +2132,7 @@ fn mesh_cell_areas_sr<'py>(
             }
         }
         "unstructured" => {
-            let off_opt = grid_spec
-                .get_item("cell_offsets")?
-                .filter(|v| !v.is_none());
+            let off_opt = grid_spec.get_item("cell_offsets")?.filter(|v| !v.is_none());
             let vert_opt = grid_spec
                 .get_item("cell_vertices")?
                 .filter(|v| !v.is_none());
@@ -2079,8 +2160,7 @@ fn mesh_cell_areas_sr<'py>(
                 let tris: Vec<[u32; 3]> = (0..s[0])
                     .map(|i| [sl[3 * i], sl[3 * i + 1], sl[3 * i + 2]])
                     .collect();
-                let mesh =
-                    FeMesh::from_triangles(lats_rad, lons_rad, tris).map_err(error_to_py)?;
+                let mesh = FeMesh::from_triangles(lats_rad, lons_rad, tris).map_err(error_to_py)?;
                 NablaGrid::UnstructuredMesh(mesh)
             } else if let Some(q_obj) = quads_opt {
                 let np = py.import("numpy")?;

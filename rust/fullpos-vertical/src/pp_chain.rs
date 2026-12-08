@@ -20,8 +20,8 @@
 use fullpos_core::constants::{
     RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPABOV, RPMEPO,
     RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2,
-    RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP,
-    TOPPRES, VP00,
+    RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP, TOPPRES,
+    VP00,
 };
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
@@ -767,13 +767,6 @@ fn ppsta_eval_table_with_tc<C: ThermoConstSource>(
         (zstz, PPSTA_ZT[ipr])
     };
     (pstt, zstz * rg)
-}
-
-/// Evaluate OpenIFS standard atmosphere `(temperature [K], geopotential [m2 s-2])`
-/// at pressure `p` and `lnp = ln(p)` (`ppsta.F90` with legacy `VP00` table for `PPT` parity).
-#[inline]
-pub(crate) fn ppsta_point(p: f64, lnp: f64) -> (f64, f64) {
-    ppsta_eval_table_with_tc(p, lnp, &PPSTA_ZP, DefaultThermo)
 }
 
 #[inline]
@@ -1640,7 +1633,13 @@ pub fn ppt(
     temperature: &[f64],
     target_pressures: &[f64],
 ) -> Result<Vec<f64>> {
-    ppt_impl(state, brackets, temperature, target_pressures, DefaultThermo)
+    ppt_impl(
+        state,
+        brackets,
+        temperature,
+        target_pressures,
+        DefaultThermo,
+    )
 }
 
 /// Temperature vertical interpolation (`PPT`) with custom [`ThermodynamicConstants`].
@@ -1652,7 +1651,13 @@ pub fn ppt_with_constants(
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
     if constants.is_default() {
-        ppt_impl(state, brackets, temperature, target_pressures, DefaultThermo)
+        ppt_impl(
+            state,
+            brackets,
+            temperature,
+            target_pressures,
+            DefaultThermo,
+        )
     } else {
         ppt_impl(
             state,
@@ -3347,7 +3352,13 @@ pub fn ctstar_point_with_constants(
     constants: &ThermodynamicConstants,
 ) -> Result<(f64, f64)> {
     if constants.is_default() {
-        Ok(ctstar_point_with_tc(t_bot, pres_surf, pres_bot, orog, DefaultThermo))
+        Ok(ctstar_point_with_tc(
+            t_bot,
+            pres_surf,
+            pres_bot,
+            orog,
+            DefaultThermo,
+        ))
     } else {
         Ok(ctstar_point_with_tc(
             t_bot,
@@ -3384,7 +3395,8 @@ fn ppgeop_col_with_tc<C: ThermoConstSource>(
     let nlev = tables.nlev;
     // 1.1 Moist temperature departures from continuous ICAO standard atmosphere (ppgeop.F90:179-184)
     for k in 0..nlev {
-        let (st_t, _) = ppsta_icao_point_with_tc(tables.presf_ext[k + 1], tables.ln_presf[k + 1], tc);
+        let (st_t, _) =
+            ppsta_icao_point_with_tc(tables.presf_ext[k + 1], tables.ln_presf[k + 1], tc);
         zt_dep[k] = ptf[k] - st_t * rd / pr0[k];
     }
     // Hydrostatic integration of geopotential departure from surface ZFLDH(KFLEV) = 0 (ppgeop.F90:186-191)
@@ -3602,7 +3614,8 @@ fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
                 }
             }
 
-            let (ptstar, _) = ctstar_point_with_tc(t_col[nlev - 1], ps_j, presf[nlev - 1], orog_j, tc);
+            let (ptstar, _) =
+                ctstar_point_with_tc(t_col[nlev - 1], ps_j, presf[nlev - 1], orog_j, tc);
 
             let (tgt_p, tgt_lnp): (&[f64], &[f64]) = if targets_are_1d {
                 (targets, &lnp_1d)

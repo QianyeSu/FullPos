@@ -78,10 +78,10 @@ pub use hydrostatic::{
     diagnose_potential_vorticity, diagnose_potential_vorticity_with_constants, foealfa,
     foealfa_with_constants, gpgeo, gphpre, gphpre_with_laprxpk, gppvo, gppvo_with_constants,
     gppvo_with_gradients, gppvo_with_gradients_and_constants, gprcp, gprcp_kappa,
-    gprcp_kappa_with_constants, gprcp_with_constants, gprh, gprh_hybrid, gprh_hybrid_with_constants,
-    gprh_with_constants, gptet, gptet_with_constants, saturation_vapor_pressure,
-    saturation_vapor_pressure_with_constants, GeopotentialProfile, HalfFullPressures,
-    MoistThermoProfile, PotentialVorticityDiagnostics,
+    gprcp_kappa_with_constants, gprcp_with_constants, gprh, gprh_hybrid,
+    gprh_hybrid_with_constants, gprh_with_constants, gptet, gptet_with_constants,
+    saturation_vapor_pressure, saturation_vapor_pressure_with_constants, GeopotentialProfile,
+    HalfFullPressures, MoistThermoProfile, PotentialVorticityDiagnostics,
 };
 pub use pp_chain::{
     column_pressure_pp2dint, column_pressure_ppgeop, column_pressure_ppgeop_with_constants,
@@ -121,14 +121,14 @@ pub use ocean::{
 };
 
 pub mod weather;
+pub use mass_streamfunction::{
+    mass_streamfunction_hybrid, mass_streamfunction_pressure_1d, BelowSurfacePolicy, MsfAxis,
+    MsfHorizontalMap, StreamingMassStreamfunctionState, DEFAULT_EARTH_RADIUS,
+};
 pub use sl3d::{
     sl3d_interpolate_hybrid, sl3d_interpolate_hybrid_many, sl3d_interpolate_pressure,
     sl3d_interpolate_pressure_many, Sl3dBounds, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan,
     Sl3dStencil,
-};
-pub use mass_streamfunction::{
-    mass_streamfunction_hybrid, mass_streamfunction_pressure_1d, BelowSurfacePolicy, MsfAxis,
-    MsfHorizontalMap, StreamingMassStreamfunctionState, DEFAULT_EARTH_RADIUS,
 };
 pub use stream_state::{
     ChunkSeamState, HydrostaticStreamState, MergeableAccumulator, StreamDirection,
@@ -139,8 +139,7 @@ pub use streaming_budget::{
     StreamingBudgetAccumulator,
 };
 pub use streaming_column::{
-    StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
-    StreamingColumnIntegralOutput,
+    StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
 };
 pub use streaming_phase2::{
     OceanStreamMode, StreamingConservativeRemapAccumulator, StreamingOceanVerticalAccumulator,

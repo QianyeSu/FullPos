@@ -29,7 +29,8 @@ use crate::column_integral::{BoundSpec, ZeroAllocFloat};
 use crate::constants::ThermodynamicConstants;
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    ChunkSeamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ChunkSeamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
@@ -98,9 +99,12 @@ impl MsfHorizontalMap {
     /// Output axis coordinates in degrees.
     pub fn axis_coords_deg(&self) -> &[f64] {
         match self {
-            Self::OneToOne { axis_coords_deg, .. } | Self::Csr { axis_coords_deg, .. } => {
-                axis_coords_deg
+            Self::OneToOne {
+                axis_coords_deg, ..
             }
+            | Self::Csr {
+                axis_coords_deg, ..
+            } => axis_coords_deg,
         }
     }
 
@@ -178,8 +182,12 @@ impl MsfHorizontalMap {
                 })
             }
             MsfAxis::Zonal => {
-                let dphi_overlap =
-                    compute_lat_band_overlaps_rad(lats_deg, lat_bounds_deg, lat_min_deg, lat_max_deg)?;
+                let dphi_overlap = compute_lat_band_overlaps_rad(
+                    lats_deg,
+                    lat_bounds_deg,
+                    lat_min_deg,
+                    lat_max_deg,
+                )?;
                 let mut bin_of_point = Vec::with_capacity(npoints);
                 let mut weight_of_point = Vec::with_capacity(npoints);
                 for &dphi in &dphi_overlap {
@@ -266,8 +274,12 @@ impl MsfHorizontalMap {
                 })
             }
             MsfAxis::Zonal => {
-                let dphi_overlap =
-                    compute_lat_band_overlaps_rad(lats_deg, lat_bounds_deg, lat_min_deg, lat_max_deg)?;
+                let dphi_overlap = compute_lat_band_overlaps_rad(
+                    lats_deg,
+                    lat_bounds_deg,
+                    lat_min_deg,
+                    lat_max_deg,
+                )?;
                 let (edges_deg, centers_deg) = if let Some(edges) = lon_bin_edges_deg {
                     validate_bin_edges(edges, "lon_bin_edges")?
                 } else {
@@ -289,8 +301,7 @@ impl MsfHorizontalMap {
                     (edges, centers)
                 };
                 let n_axis = centers_deg.len();
-                let mut edges_rad: Vec<f64> =
-                    edges_deg.iter().map(|d| d.to_radians()).collect();
+                let mut edges_rad: Vec<f64> = edges_deg.iter().map(|d| d.to_radians()).collect();
                 // Normalize target bins to [0, 2*pi] relative to edges_rad[0]
                 let origin_rad = edges_rad[0];
                 for e in &mut edges_rad {
@@ -834,7 +845,13 @@ fn project_bracket_into_bin<const INCLUDE_LO: bool>(
         };
         let p_out = targets.orig_idx[idx];
         let row_off = p_out * n_axis;
-        accumulate_point_to_bins(col_j, val, hmap, &mut local_psi[row_off..row_off + n_axis], &mut local_cnt[row_off..row_off + n_axis]);
+        accumulate_point_to_bins(
+            col_j,
+            val,
+            hmap,
+            &mut local_psi[row_off..row_off + n_axis],
+            &mut local_cnt[row_off..row_off + n_axis],
+        );
         idx += 1;
     }
     idx
@@ -1030,9 +1047,21 @@ impl StreamingMassStreamfunctionState {
             }
         }
         let p1d = if is_full {
-            Pressure1DGeom::from_full(pressures, nlev, BoundSpec::None, BoundSpec::None, ps.is_some())?
+            Pressure1DGeom::from_full(
+                pressures,
+                nlev,
+                BoundSpec::None,
+                BoundSpec::None,
+                ps.is_some(),
+            )?
         } else {
-            Pressure1DGeom::from_half(pressures, nlev, BoundSpec::None, BoundSpec::None, ps.is_some())?
+            Pressure1DGeom::from_half(
+                pressures,
+                nlev,
+                BoundSpec::None,
+                BoundSpec::None,
+                ps.is_some(),
+            )?
         };
         let targets = TargetPressures::new(target_pressures_pa)?;
         let mut seams = Vec::with_capacity(n_outer);
@@ -1250,7 +1279,8 @@ impl StreamingMassStreamfunctionState {
                         let k_glob = ks + lk;
                         let is_first_level = k_glob == 0;
                         let is_last_level = k_glob + 1 == nlev;
-                        let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+                        let v_row =
+                            &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
 
                         if k_glob < n_pure_p {
                             // Scalar pure-pressure fast path!
@@ -1274,7 +1304,11 @@ impl StreamingMassStreamfunctionState {
                                         continue;
                                     }
                                 }
-                                let dv = if v_val.is_finite() { v_val * dp_k * inv_g } else { 0.0 };
+                                let dv = if v_val.is_finite() {
+                                    v_val * dp_k * inv_g
+                                } else {
+                                    0.0
+                                };
                                 let s_next = s_acc_t[lj] + dv;
                                 let s_full = 0.5 * (s_acc_t[lj] + s_next);
                                 let s_a = if is_first_level { 0.0 } else { s_prev_t[lj] };
@@ -1358,7 +1392,11 @@ impl StreamingMassStreamfunctionState {
                                 let p_h1 = a1 + b1 * ps_j;
                                 let p_f = 0.5 * (p_h0 + p_h1);
                                 let dp_k = da_k + db_k * ps_j;
-                                let dv = if v_val.is_finite() { v_val * dp_k * inv_g } else { 0.0 };
+                                let dv = if v_val.is_finite() {
+                                    v_val * dp_k * inv_g
+                                } else {
+                                    0.0
+                                };
                                 let s_next = s_acc_t[lj] + dv;
                                 let s_full = 0.5 * (s_acc_t[lj] + s_next);
                                 let (p_a, s_a) = if is_first_level {
@@ -1432,7 +1470,8 @@ impl StreamingMassStreamfunctionState {
                         let k_glob = ks + lk;
                         let is_bottom_level = k_glob + 1 == nlev;
                         let is_top_level = k_glob == 0;
-                        let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+                        let v_row =
+                            &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
                         let a0 = ak[k_glob];
                         let b0 = bk[k_glob];
                         let a1 = ak[k_glob + 1];
@@ -1455,7 +1494,11 @@ impl StreamingMassStreamfunctionState {
                             let p_h1 = a1 + b1 * ps_j;
                             let p_f = 0.5 * (p_h0 + p_h1);
                             let dp_k = da_k + db_k * ps_j;
-                            let dv = if v_val.is_finite() { v_val * dp_k * inv_g } else { 0.0 };
+                            let dv = if v_val.is_finite() {
+                                v_val * dp_k * inv_g
+                            } else {
+                                0.0
+                            };
                             let s_bot_next = s_acc_t[lj] + dv;
                             let s_bot_full = 0.5 * (s_acc_t[lj] + s_bot_next);
 
@@ -1532,16 +1575,7 @@ impl StreamingMassStreamfunctionState {
                             )
                         },
                         |(mut acc_psi, mut acc_cnt, mut pt_cursor), (t, (((a, b), c), d))| {
-                            process_tile(
-                                t,
-                                a,
-                                b,
-                                c,
-                                d,
-                                &mut acc_psi,
-                                &mut acc_cnt,
-                                &mut pt_cursor,
-                            );
+                            process_tile(t, a, b, c, d, &mut acc_psi, &mut acc_cnt, &mut pt_cursor);
                             (acc_psi, acc_cnt, pt_cursor)
                         },
                     )
@@ -1635,7 +1669,8 @@ impl StreamingMassStreamfunctionState {
                         let p_lo_k = p1d.p_lo[k_glob];
                         let p_hi_k = p1d.p_hi[k_glob];
                         let p_f = 0.5 * (p_lo_k + p_hi_k);
-                        let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+                        let v_row =
+                            &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
 
                         for lj in 0..tile_cols {
                             let col_j = col_start + lj;
@@ -1703,16 +1738,8 @@ impl StreamingMassStreamfunctionState {
                             s_acc_t[lj] = s_next;
                             if is_last {
                                 project_bracket_into_bin::<false>(
-                                    p_f,
-                                    col_bot,
-                                    s_full,
-                                    s_next,
-                                    0,
-                                    targets,
-                                    col_j,
-                                    hmap,
-                                    local_psi,
-                                    local_cnt,
+                                    p_f, col_bot, s_full, s_next, 0, targets, col_j, hmap,
+                                    local_psi, local_cnt,
                                 );
                                 handle_below_surface_trailing(
                                     below_surface,
@@ -1736,7 +1763,8 @@ impl StreamingMassStreamfunctionState {
                         let p_lo_k = p1d.p_lo[k_glob];
                         let p_hi_k = p1d.p_hi[k_glob];
                         let p_f = 0.5 * (p_lo_k + p_hi_k);
-                        let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+                        let v_row =
+                            &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
 
                         for lj in 0..tile_cols {
                             let col_j = col_start + lj;
@@ -1894,7 +1922,10 @@ impl StreamingMassStreamfunctionState {
                 let t0_plane = &seam.field_seams[..self.ncol];
                 let poison_plane = &self.poisoned[o * self.ncol..(o + 1) * self.ncol];
                 let bw_plane = barotropic_wind.map(|s| &s[o * self.ncol..(o + 1) * self.ncol]);
-                let ps_plane = self.ps.as_deref().map(|s| &s[o * self.ncol..(o + 1) * self.ncol]);
+                let ps_plane = self
+                    .ps
+                    .as_deref()
+                    .map(|s| &s[o * self.ncol..(o + 1) * self.ncol]);
 
                 for j in 0..self.ncol {
                     if poison_plane[j] != 0 {
@@ -1984,7 +2015,10 @@ impl StreamingMassStreamfunctionState {
             let psi_plane = &mut out[o * plane_out_len..(o + 1) * plane_out_len];
             let cnt_plane = &cnt[o * plane_out_len..(o + 1) * plane_out_len];
             let poison_plane = &self.poisoned[o * self.ncol..(o + 1) * self.ncol];
-            let ps_plane = self.ps.as_deref().map(|s| &s[o * self.ncol..(o + 1) * self.ncol]);
+            let ps_plane = self
+                .ps
+                .as_deref()
+                .map(|s| &s[o * self.ncol..(o + 1) * self.ncol]);
 
             for (dst, &c) in psi_plane.iter_mut().zip(cnt_plane.iter()) {
                 if c == 0 {
@@ -1998,7 +2032,9 @@ impl StreamingMassStreamfunctionState {
                 let (p_top_j, p_bot_j) = self.col_p_bounds(ps_plane, j);
                 for p_idx in 0..n_plev {
                     let pt = self.targets.sorted_pa[p_idx];
-                    if pt < p_top_j || (pt > p_bot_j && self.below_surface == BelowSurfacePolicy::Mask) {
+                    if pt < p_top_j
+                        || (pt > p_bot_j && self.below_surface == BelowSurfacePolicy::Mask)
+                    {
                         continue;
                     }
                     let row_off = self.targets.orig_idx[p_idx] * n_axis;
@@ -2009,7 +2045,9 @@ impl StreamingMassStreamfunctionState {
                                 psi_plane[row_off + b as usize] = f64::NAN;
                             }
                         }
-                        MsfHorizontalMap::Csr { row_ptr, bin_idx, .. } => {
+                        MsfHorizontalMap::Csr {
+                            row_ptr, bin_idx, ..
+                        } => {
                             let r0 = row_ptr[j] as usize;
                             let r1 = row_ptr[j + 1] as usize;
                             for p in r0..r1 {
@@ -2207,9 +2245,21 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
 
     // Native pressure levels directly: output shape (n_outer, nlev, n_axis)
     let p1d = if is_full {
-        Pressure1DGeom::from_full(pressures, nlev, BoundSpec::None, BoundSpec::None, ps.is_some())?
+        Pressure1DGeom::from_full(
+            pressures,
+            nlev,
+            BoundSpec::None,
+            BoundSpec::None,
+            ps.is_some(),
+        )?
     } else {
-        Pressure1DGeom::from_half(pressures, nlev, BoundSpec::None, BoundSpec::None, ps.is_some())?
+        Pressure1DGeom::from_half(
+            pressures,
+            nlev,
+            BoundSpec::None,
+            BoundSpec::None,
+            ps.is_some(),
+        )?
     };
     let n_axis = hmap.n_axis();
     let inv_g = 1.0 / constants.g;
