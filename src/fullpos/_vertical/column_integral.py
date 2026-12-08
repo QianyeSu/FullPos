@@ -1300,6 +1300,7 @@ def diagnose_tcwv(
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
 ):
     """Diagnose Total Column Water Vapor ``TCWV = (1/g) * integral q dp`` [``kg m-2``]."""
     tc = coerce_constants(constants)
@@ -1328,35 +1329,36 @@ def diagnose_tcwv(
         )
         pt_da = _normalize_xr_surface_field(p_top, q_da, vdim, "p_top", xr_mod)
         pb_da = _normalize_xr_surface_field(p_bottom, q_da, vdim, "p_bottom", xr_mod)
-        return _run_column_integral_da(
-            q_da,
-            vertical_dim=vdim,
-            coord_mode=coord_mode,
-            ak=ak,
-            bk=bk,
-            ps=ps,
-            p_1d=p_1d,
-            p_obj=p_obj,
-            p_vdim=p_vdim,
-            pt_da=pt_da,
-            pb_da=pb_da,
-            divide_by_g=True,
-            skipna=skipna,
-            chunks=chunks,
-            keep_attrs=keep_attrs,
-            xr_mod=xr_mod,
-            out_name="tcwv",
-            extra_attrs={
-                "units": "kg m-2",
-                "standard_name": "atmosphere_mass_content_of_water_vapor",
-                "long_name": "Total column water vapor",
-            },
-            history_entry=format_history_with_constants(
-                f"fullpos diagnose_tcwv skipna={bool(skipna)}",
-                tc,
-            ),
-            constants=tc,
-        )
+        with scoped_threads(num_threads):
+            return _run_column_integral_da(
+                q_da,
+                vertical_dim=vdim,
+                coord_mode=coord_mode,
+                ak=ak,
+                bk=bk,
+                ps=ps,
+                p_1d=p_1d,
+                p_obj=p_obj,
+                p_vdim=p_vdim,
+                pt_da=pt_da,
+                pb_da=pb_da,
+                divide_by_g=True,
+                skipna=skipna,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                xr_mod=xr_mod,
+                out_name="tcwv",
+                extra_attrs={
+                    "units": "kg m-2",
+                    "standard_name": "atmosphere_mass_content_of_water_vapor",
+                    "long_name": "Total column water vapor",
+                },
+                history_entry=format_history_with_constants(
+                    f"fullpos diagnose_tcwv skipna={bool(skipna)}",
+                    tc,
+                ),
+                constants=tc,
+            )
 
     arr = np.asarray(specific_humidity)
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
@@ -1374,14 +1376,15 @@ def diagnose_tcwv(
         norm_axis=norm_axis,
         nlev=nlev,
     )
-    out = _native_col_fn("diagnose_tcwv")(
-        q_3d,
-        **coord_kw,
-        p_top=pt_arg,
-        p_bottom=pb_arg,
-        skipna=bool(skipna),
-        constants=tc,
-    )
+    with scoped_threads(num_threads):
+        out = _native_col_fn("diagnose_tcwv")(
+            q_3d,
+            **coord_kw,
+            p_top=pt_arg,
+            p_bottom=pb_arg,
+            skipna=bool(skipna),
+            constants=tc,
+        )
     return _reshape_collapsed(out, outer_shape, inner_shape)
 
 
@@ -1402,6 +1405,7 @@ def diagnose_ivt(
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
 ):
     """Diagnose Integrated Vapor Transport ``(ivt_u, ivt_v, ivt)`` [``kg m-1 s-1``] in one fused pass."""
     tc = coerce_constants(constants)
@@ -1460,39 +1464,40 @@ def diagnose_ivt(
         im_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
 
         fn = _native_col_fn("diagnose_ivt")
-        for selection in selections:
-            qb = q_da.isel(selection) if selection else q_da
-            ub = u_da.isel(selection) if selection else u_da
-            vb = v_da.isel(selection) if selection else v_da
-            q_3d, outer_shape, inner_shape = _view_da_strided_3d(qb, vdim, out_dtype)
-            u_3d, _, _ = _view_da_strided_3d(ub, vdim, out_dtype)
-            v_3d, _, _ = _view_da_strided_3d(vb, vdim, out_dtype)
-            coord_kw = _build_coord_kwargs_for_selection(
-                coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
-            )
-            pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
-            pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
-            ru, rv, rm = fn(
-                q_3d,
-                u_3d,
-                v_3d,
-                **coord_kw,
-                p_top=pt_arg,
-                p_bottom=pb_arg,
-                skipna=bool(skipna),
-                constants=tc,
-            )
-            ru_c = _reshape_collapsed(ru, outer_shape, inner_shape)
-            rv_c = _reshape_collapsed(rv, outer_shape, inner_shape)
-            rm_c = _reshape_collapsed(rm, outer_shape, inner_shape)
-            if single_chunk:
-                iu_out, iv_out, im_out = ru_c, rv_c, rm_c
-            else:
-                assert iu_out is not None and iv_out is not None and im_out is not None
-                idx = tuple(selection.get(d, slice(None)) for d in out_dims)
-                iu_out[idx] = ru_c
-                iv_out[idx] = rv_c
-                im_out[idx] = rm_c
+        with scoped_threads(num_threads):
+            for selection in selections:
+                qb = q_da.isel(selection) if selection else q_da
+                ub = u_da.isel(selection) if selection else u_da
+                vb = v_da.isel(selection) if selection else v_da
+                q_3d, outer_shape, inner_shape = _view_da_strided_3d(qb, vdim, out_dtype)
+                u_3d, _, _ = _view_da_strided_3d(ub, vdim, out_dtype)
+                v_3d, _, _ = _view_da_strided_3d(vb, vdim, out_dtype)
+                coord_kw = _build_coord_kwargs_for_selection(
+                    coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
+                )
+                pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
+                pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+                ru, rv, rm = fn(
+                    q_3d,
+                    u_3d,
+                    v_3d,
+                    **coord_kw,
+                    p_top=pt_arg,
+                    p_bottom=pb_arg,
+                    skipna=bool(skipna),
+                    constants=tc,
+                )
+                ru_c = _reshape_collapsed(ru, outer_shape, inner_shape)
+                rv_c = _reshape_collapsed(rv, outer_shape, inner_shape)
+                rm_c = _reshape_collapsed(rm, outer_shape, inner_shape)
+                if single_chunk:
+                    iu_out, iv_out, im_out = ru_c, rv_c, rm_c
+                else:
+                    assert iu_out is not None and iv_out is not None and im_out is not None
+                    idx = tuple(selection.get(d, slice(None)) for d in out_dims)
+                    iu_out[idx] = ru_c
+                    iv_out[idx] = rv_c
+                    im_out[idx] = rm_c
 
         base_attrs = _clean_surface_attrs(q_da.attrs, keep_attrs=keep_attrs)
         base_attrs["vertical_backend"] = "FULLPOS"
@@ -1570,16 +1575,17 @@ def diagnose_ivt(
         norm_axis=norm_axis,
         nlev=nlev,
     )
-    ru, rv, rm = _native_col_fn("diagnose_ivt")(
-        q_3d,
-        u_3d,
-        v_3d,
-        **coord_kw,
-        p_top=pt_arg,
-        p_bottom=pb_arg,
-        skipna=bool(skipna),
-        constants=tc,
-    )
+    with scoped_threads(num_threads):
+        ru, rv, rm = _native_col_fn("diagnose_ivt")(
+            q_3d,
+            u_3d,
+            v_3d,
+            **coord_kw,
+            p_top=pt_arg,
+            p_bottom=pb_arg,
+            skipna=bool(skipna),
+            constants=tc,
+        )
     return (
         _reshape_collapsed(ru, outer_shape, inner_shape),
         _reshape_collapsed(rv, outer_shape, inner_shape),
@@ -1608,6 +1614,7 @@ def diagnose_column_energy(
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
 ):
     """Diagnose column-integrated Dry/Moist Static Energy and optional Kinetic Energy [``J m-2``].
 
@@ -1708,49 +1715,50 @@ def diagnose_column_energy(
         ke_out = None if (single_chunk or u_da is None) else np.empty(out_shape, dtype=out_dtype)
 
         fn = _native_col_fn("diagnose_column_energy")
-        for selection in selections:
-            tb = t_da.isel(selection) if selection else t_da
-            qb = None if q_da is None else (q_da.isel(selection) if selection else q_da)
-            pb = None if phi_da is None else (phi_da.isel(selection) if selection else phi_da)
-            ub = None if u_da is None else (u_da.isel(selection) if selection else u_da)
-            vb = None if v_da is None else (v_da.isel(selection) if selection else v_da)
-            t_3d, outer_shape, inner_shape = _view_da_strided_3d(tb, vdim, out_dtype)
-            q_3d = None if qb is None else _view_da_strided_3d(qb, vdim, out_dtype)[0]
-            phi_3d = None if pb is None else _view_da_strided_3d(pb, vdim, out_dtype)[0]
-            u_3d = None if ub is None else _view_da_strided_3d(ub, vdim, out_dtype)[0]
-            v_3d = None if vb is None else _view_da_strided_3d(vb, vdim, out_dtype)[0]
-            coord_kw = _build_coord_kwargs_for_selection(
-                coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
-            )
-            orog_arg = _flatten_surface(_slice_aligned(orog_da, selection))
-            pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
-            pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
-            rd, rm, rk = fn(
-                t_3d,
-                q_3d,
-                phi=phi_3d,
-                u=u_3d,
-                v=v_3d,
-                orog=orog_arg,
-                **coord_kw,
-                p_top=pt_arg,
-                p_bottom=pb_arg,
-                skipna=bool(skipna),
-                constants=tc,
-            )
-            rd_c = _reshape_collapsed(rd, outer_shape, inner_shape)
-            rm_c = None if rm is None else _reshape_collapsed(rm, outer_shape, inner_shape)
-            rk_c = None if rk is None else _reshape_collapsed(rk, outer_shape, inner_shape)
-            if single_chunk:
-                dse_out, mse_out, ke_out = rd_c, rm_c, rk_c
-            else:
-                assert dse_out is not None
-                idx = tuple(selection.get(d, slice(None)) for d in out_dims)
-                dse_out[idx] = rd_c
-                if mse_out is not None and rm_c is not None:
-                    mse_out[idx] = rm_c
-                if ke_out is not None and rk_c is not None:
-                    ke_out[idx] = rk_c
+        with scoped_threads(num_threads):
+            for selection in selections:
+                tb = t_da.isel(selection) if selection else t_da
+                qb = None if q_da is None else (q_da.isel(selection) if selection else q_da)
+                pb = None if phi_da is None else (phi_da.isel(selection) if selection else phi_da)
+                ub = None if u_da is None else (u_da.isel(selection) if selection else u_da)
+                vb = None if v_da is None else (v_da.isel(selection) if selection else v_da)
+                t_3d, outer_shape, inner_shape = _view_da_strided_3d(tb, vdim, out_dtype)
+                q_3d = None if qb is None else _view_da_strided_3d(qb, vdim, out_dtype)[0]
+                phi_3d = None if pb is None else _view_da_strided_3d(pb, vdim, out_dtype)[0]
+                u_3d = None if ub is None else _view_da_strided_3d(ub, vdim, out_dtype)[0]
+                v_3d = None if vb is None else _view_da_strided_3d(vb, vdim, out_dtype)[0]
+                coord_kw = _build_coord_kwargs_for_selection(
+                    coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
+                )
+                orog_arg = _flatten_surface(_slice_aligned(orog_da, selection))
+                pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
+                pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+                rd, rm, rk = fn(
+                    t_3d,
+                    q_3d,
+                    phi=phi_3d,
+                    u=u_3d,
+                    v=v_3d,
+                    orog=orog_arg,
+                    **coord_kw,
+                    p_top=pt_arg,
+                    p_bottom=pb_arg,
+                    skipna=bool(skipna),
+                    constants=tc,
+                )
+                rd_c = _reshape_collapsed(rd, outer_shape, inner_shape)
+                rm_c = None if rm is None else _reshape_collapsed(rm, outer_shape, inner_shape)
+                rk_c = None if rk is None else _reshape_collapsed(rk, outer_shape, inner_shape)
+                if single_chunk:
+                    dse_out, mse_out, ke_out = rd_c, rm_c, rk_c
+                else:
+                    assert dse_out is not None
+                    idx = tuple(selection.get(d, slice(None)) for d in out_dims)
+                    dse_out[idx] = rd_c
+                    if mse_out is not None and rm_c is not None:
+                        mse_out[idx] = rm_c
+                    if ke_out is not None and rk_c is not None:
+                        ke_out[idx] = rk_c
 
         base_attrs = _clean_surface_attrs(t_da.attrs, keep_attrs=keep_attrs)
         base_attrs["vertical_backend"] = "FULLPOS"
@@ -1853,19 +1861,20 @@ def diagnose_column_energy(
     orog_arg = _prepare_numpy_surface_field(
         orography_geopotential, other_shape, ncol, "orography_geopotential"
     )
-    rd, rm, rk = _native_col_fn("diagnose_column_energy")(
-        t_3d,
-        q_3d,
-        phi=phi_3d,
-        u=u_3d,
-        v=v_3d,
-        orog=orog_arg,
-        **coord_kw,
-        p_top=pt_arg,
-        p_bottom=pb_arg,
-        skipna=bool(skipna),
-        constants=tc,
-    )
+    with scoped_threads(num_threads):
+        rd, rm, rk = _native_col_fn("diagnose_column_energy")(
+            t_3d,
+            q_3d,
+            phi=phi_3d,
+            u=u_3d,
+            v=v_3d,
+            orog=orog_arg,
+            **coord_kw,
+            p_top=pt_arg,
+            p_bottom=pb_arg,
+            skipna=bool(skipna),
+            constants=tc,
+        )
     dse_c = _reshape_collapsed(rd, outer_shape, inner_shape)
     mse_c = None if rm is None else _reshape_collapsed(rm, outer_shape, inner_shape)
     ke_c = None if rk is None else _reshape_collapsed(rk, outer_shape, inner_shape)

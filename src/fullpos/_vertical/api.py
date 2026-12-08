@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, overload
 
+from .._resource_budget import scoped_threads
 from .common import SUPPORTED_VERTICAL_TARGETS, normalize_vertical_target
 from .pos import dispatch_vertical_interpolate, iter_vertical_target_plans
 
@@ -26,23 +27,29 @@ _POINTWISE_METHODS = frozenset({"pointwise", "apache", "pp_chain"})
 
 @overload
 def vertical_interpolate(
-    values: xr.DataArray, /, *args: Any, target: str, method: str | None = None, **kwargs: Any
+    values: xr.DataArray, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
 ) -> xr.DataArray: ...
 
 
 @overload
 def vertical_interpolate(
-    values: xr.Dataset, /, *args: Any, target: str, method: str | None = None, **kwargs: Any
+    values: xr.Dataset, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
 ) -> xr.Dataset: ...
 
 
 @overload
 def vertical_interpolate(
-    values: np.ndarray, /, *args: Any, target: str, method: str | None = None, **kwargs: Any
+    values: np.ndarray, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
 ) -> np.ndarray: ...
 
 
-def vertical_interpolate(*args: Any, target: str, method: str | None = None, **kwargs: Any) -> Any:
+def vertical_interpolate(
+    *args: Any,
+    target: str,
+    method: str | None = None,
+    num_threads: int | None = None,
+    **kwargs: Any,
+) -> Any:
     """Dispatch FULLPOS-style vertical interpolation targets.
 
     The public target names mirror the main FULLPOS post-processing level
@@ -68,10 +75,14 @@ def vertical_interpolate(*args: Any, target: str, method: str | None = None, **k
                         )
                     kwargs["target_levels"] = kwargs.pop("levels")
                 kwargs.setdefault("target_dim", "pressure")
-                return vertical_conservative_remap(*args, method=norm_method, **kwargs)
+                return vertical_conservative_remap(
+                    *args, method=norm_method, num_threads=num_threads, **kwargs
+                )
             if norm_target == "model_level":
                 kwargs.setdefault("target_dim", "model_level")
-                return vertical_conservative_remap(*args, method=norm_method, **kwargs)
+                return vertical_conservative_remap(
+                    *args, method=norm_method, num_threads=num_threads, **kwargs
+                )
             raise ValueError(
                 f"method={method!r} supports target='pressure' and target='model_level', "
                 f"got target={target!r}"
@@ -81,7 +92,8 @@ def vertical_interpolate(*args: Any, target: str, method: str | None = None, **k
                 "method must be None, 'pointwise', 'apache', 'pp_chain', 'conservative', "
                 f"or 'conservative_ppm'; got {method!r}"
             )
-    return dispatch_vertical_interpolate(*args, target=target, **kwargs)
+    with scoped_threads(num_threads):
+        return dispatch_vertical_interpolate(*args, target=target, **kwargs)
 
 
 def vertical_capabilities() -> dict[str, str]:

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
-import xarray as xr
 
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
+
+if TYPE_CHECKING:
+    import xarray as xr
 from .common import build_vertical_coords
 from .constants import (
     ThermodynamicConstantsLike,
@@ -194,7 +198,8 @@ def _interpolate_to_height(
         orography_geopotential=orography_geopotential,
         specific_humidity=specific_humidity,
     )
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr_mod = import_xarray()
         from .diagnostics import (
             _compute_derived_geopotential_column_target,
             _compute_derived_rh_model_levels,
@@ -306,7 +311,7 @@ def _interpolate_to_height(
                 tp_cache=tp_cache,
                 constants=tc,
             )
-        out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
@@ -495,7 +500,7 @@ def _validate_height_request(
     allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before height-target pressure lookup."""
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
         if variables is None:
             selected = [str(name) for name, obj in values.data_vars.items() if _find_hybrid_dim(obj) is not None]
             if not selected:
@@ -512,7 +517,7 @@ def _validate_height_request(
             allow_surface_z_override=allow_surface_z_override,
         )
         return reference, selected_tuple
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         _validate_pressure_data_array(values, chunks=chunks)
         return values, None
     raise TypeError("height-above-orography interpolation currently requires xarray DataArray or Dataset input")
@@ -551,7 +556,7 @@ def _resolve_orography_geopotential(
 ) -> xr.DataArray:
     """Resolve the surface geopotential needed by native height targets."""
     if orography_geopotential is None:
-        if isinstance(values, xr.Dataset):
+        if is_dataset(values):
             for name in ("orography_geopotential", "surface_geopotential", "z", "fis", "geopotential", "orog"):
                 if name in values and _find_hybrid_dim(values[name]) is None:
                     orography_geopotential = values[name]
@@ -561,7 +566,7 @@ def _resolve_orography_geopotential(
                 "orography_geopotential is required for height targets; "
                 "pass ECMWF surface geopotential 'z' in m2 s-2"
             )
-    if not isinstance(orography_geopotential, xr.DataArray):
+    if not is_dataarray(orography_geopotential):
         raise TypeError("orography_geopotential must be an xarray.DataArray")
     return _align_surface_like(
         reference,
@@ -580,13 +585,13 @@ def _resolve_specific_humidity(
 ) -> xr.DataArray | None:
     """Resolve optional specific humidity for moist native height lookup."""
     if specific_humidity is None:
-        if isinstance(values, xr.Dataset) and "q" in values and _find_hybrid_dim(values["q"]) is not None:
+        if is_dataset(values) and "q" in values and _find_hybrid_dim(values["q"]) is not None:
             specific_humidity = values["q"]
-        elif isinstance(values, xr.DataArray) and str(values.name or "").lower() in {"q", "specific_humidity"}:
+        elif is_dataarray(values) and str(values.name or "").lower() in {"q", "specific_humidity"}:
             specific_humidity = values
         else:
             return None
-    if not isinstance(specific_humidity, xr.DataArray):
+    if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
     _validate_pressure_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
     if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
@@ -880,4 +885,5 @@ def _wrap_height_output(
                 constants,
             ),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

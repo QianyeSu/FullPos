@@ -34,7 +34,13 @@ from ._grid_utils import (
     _referenced_grid_mapping_names,
     is_grid_mapping_coord,
 )
-from ._xarray_compat import import_xarray, is_dataarray, is_dataset
+from ._resource_budget import scoped_threads
+from ._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dataarray,
+    is_dataset,
+)
 from .grids import (
     EARTH_RADIUS_ECMWF,
     CurvilinearGrid,
@@ -632,6 +638,53 @@ def _extract_cgrid_da_dims(da: xr.DataArray, shape: tuple[int, int]) -> tuple[tu
     return hdims, leading
 
 
+def _resolve_axis_tuple(ndim: int, axis: int | tuple[int, ...], expected_len: int) -> tuple[int, ...]:
+    axes = (axis,) if isinstance(axis, int) else tuple(axis)
+    norm = tuple(a % ndim for a in axes)
+    if len(norm) != expected_len:
+        raise ValueError(f"expected {expected_len} horizontal axes, got {len(norm)}")
+    return norm
+
+
+def _prepare_uv_data(
+    u: Any,
+    v: Any,
+    shape: tuple[int, int],
+    axis: int | tuple[int, ...],
+) -> tuple[Any, Any, tuple[int, ...], tuple[int, ...] | None, np.dtype, bool]:
+    has_dask = is_dask_array(u) or is_dask_array(v)
+    if not has_dask:
+        u_m, v_m, leading_shape, moved_back, work_dtype = _prepare_uv_numpy(u, v, shape, axis)
+        return u_m, v_m, leading_shape, moved_back, work_dtype, False
+
+    import dask.array as dask_da
+
+    u_d = u if is_dask_array(u) else dask_da.from_array(np.asarray(u))
+    v_d = v if is_dask_array(v) else dask_da.from_array(np.asarray(v))
+    if u_d.shape != v_d.shape:
+        raise ValueError(f"u shape {u_d.shape} does not match v shape {v_d.shape}")
+    h_axes = _resolve_axis_tuple(u_d.ndim, axis, 2)
+    if tuple(u_d.shape[a] for a in h_axes) != tuple(shape):
+        raise ValueError(f"horizontal axes {h_axes} shape does not match grid shape {shape}")
+    if h_axes != (u_d.ndim - 2, u_d.ndim - 1):
+        u_m = dask_da.moveaxis(u_d, h_axes, (-2, -1))
+        v_m = dask_da.moveaxis(v_d, h_axes, (-2, -1))
+        moved_back = h_axes
+    else:
+        u_m, v_m, moved_back = u_d, v_d, None
+    leading_shape = tuple(int(s) for s in u_m.shape[:-2])
+    work_dtype = (
+        np.dtype(np.float32)
+        if (np.dtype(u_d.dtype) == np.float32 and np.dtype(v_d.dtype) == np.float32)
+        else np.dtype(np.float64)
+    )
+    if u_m.dtype != work_dtype:
+        u_m = u_m.astype(work_dtype)
+    if v_m.dtype != work_dtype:
+        v_m = v_m.astype(work_dtype)
+    return u_m, v_m, leading_shape, moved_back, work_dtype, True
+
+
 def _prepare_uv_numpy(
     u: Any,
     v: Any,
@@ -654,6 +707,190 @@ def _prepare_uv_numpy(
     if not v_m.flags.c_contiguous or v_m.dtype != work_dtype:
         v_m = np.ascontiguousarray(v_m, dtype=work_dtype)
     return u_m, v_m, leading_shape, moved_back, work_dtype
+
+
+def _prepare_e3_data(
+    e3: Any,
+    *,
+    shape: tuple[int, int],
+    leading_shape: tuple[int, ...],
+    axis: int | tuple[int, ...],
+    da_leading_dims: list[str] | None = None,
+    da_hdims: tuple[str, str] | None = None,
+    da_shape: tuple[int, ...] | None = None,
+    da_haxis: tuple[int, int] | None = None,
+    name: str = "e3",
+) -> Any | None:
+    if e3 is None:
+        return None
+    if is_dataarray(e3) and is_dask_array(e3.data):
+        if (
+            da_leading_dims is not None
+            and da_hdims is not None
+            and set(e3.dims) == set(da_leading_dims) | set(da_hdims)
+        ):
+            e3 = e3.transpose(*da_leading_dims, *da_hdims)
+        elif da_hdims is not None and set(e3.dims) == set(da_hdims):
+            e3 = e3.transpose(*da_hdims)
+        return e3.data.astype(np.float64)
+    if is_dask_array(e3):
+        arr_d = e3.astype(np.float64)
+        if arr_d.shape == shape or arr_d.shape == leading_shape + shape:
+            return arr_d
+        if (
+            da_shape is not None
+            and da_haxis is not None
+            and arr_d.shape == da_shape
+            and da_haxis != (arr_d.ndim - 2, arr_d.ndim - 1)
+        ):
+            import dask.array as dask_da
+
+            moved = dask_da.moveaxis(arr_d, da_haxis, (-2, -1))
+            if moved.shape == leading_shape + shape:
+                return moved
+        raise ValueError(f"{name} shape {arr_d.shape} must match {shape} or {leading_shape + shape}")
+    return _prepare_e3_numpy(
+        e3,
+        shape=shape,
+        leading_shape=leading_shape,
+        axis=axis,
+        da_leading_dims=da_leading_dims,
+        da_hdims=da_hdims,
+        da_shape=da_shape,
+        da_haxis=da_haxis,
+        name=name,
+    )
+
+
+def _align_cgrid_dask_inputs(
+    u_m: Any,
+    v_m: Any,
+    e3_items: dict[str, Any | None],
+    leading_shape: tuple[int, ...],
+) -> tuple[Any, Any, dict[str, tuple[str, Any]], list[tuple[str, Any, bool]]]:
+    """Rechunk horizontal axes to -1 and separate Dask vs NumPy ``e3`` arguments."""
+    ndim = u_m.ndim
+    h_rechunk = {ndim - 2: -1, ndim - 1: -1}
+    u_d = u_m.rechunk(h_rechunk)
+    v_d = v_m.rechunk(u_d.chunks)
+    lead_chunks = u_d.chunks[:-2]
+    dask_e3: list[tuple[str, Any, bool]] = []
+    np_e3: dict[str, tuple[str, Any]] = {}
+    for key, val in e3_items.items():
+        if val is None:
+            continue
+        if is_dask_array(val):
+            if val.ndim == 2:
+                val_exp = val[(None,) * len(leading_shape) + (slice(None), slice(None))].rechunk(
+                    {len(leading_shape): -1, len(leading_shape) + 1: -1}
+                )
+                dask_e3.append((key, val_exp, True))
+            else:
+                rechunk_spec = {i: lead_chunks[i] for i in range(len(leading_shape))}
+                rechunk_spec[ndim - 2] = -1
+                rechunk_spec[ndim - 1] = -1
+                val_exp = val.rechunk(rechunk_spec)
+                dask_e3.append((key, val_exp, False))
+        else:
+            arr_np = np.asarray(val, dtype=np.float64)
+            np_e3[key] = ("2d" if arr_np.ndim == 2 else "nd", arr_np)
+    return u_d, v_d, np_e3, dask_e3
+
+
+def _extract_e3_block(
+    np_e3: dict[str, tuple[str, Any]],
+    dask_e3_meta: list[tuple[str, bool]],
+    extra_blks: tuple[np.ndarray, ...],
+    loc: tuple[tuple[int, int], ...],
+    lead_ndim: int,
+) -> dict[str, np.ndarray]:
+    resolved: dict[str, np.ndarray] = {}
+    for key, (kind, arr_np) in np_e3.items():
+        if kind == "2d":
+            resolved[key] = arr_np
+        else:
+            sl = tuple(slice(loc[i][0], loc[i][1]) for i in range(lead_ndim)) + (slice(None), slice(None))
+            resolved[key] = np.ascontiguousarray(arr_np[sl], dtype=np.float64)
+    for (key, is_2d), blk in zip(dask_e3_meta, extra_blks):
+        arr_b = np.asarray(blk, dtype=np.float64)
+        if is_2d and lead_ndim > 0:
+            arr_b = np.squeeze(arr_b, axis=tuple(range(lead_ndim)))
+        resolved[key] = np.ascontiguousarray(arr_b, dtype=np.float64)
+    return resolved
+
+
+def _dask_map_cgrid_vector(
+    u_d: Any,
+    v_d: Any,
+    dask_e3: list[tuple[str, Any, bool]],
+    block_fn: Any,
+    *,
+    tgt_shape: tuple[int, ...],
+    out_dtype: np.dtype,
+) -> tuple[Any, Any]:
+    """Run a 2-output Arakawa-C kernel via ``dask.array.map_blocks`` preserving laziness."""
+    import dask.array as dask_da
+
+    lead_chunks = u_d.chunks[:-2]
+    src_ndim = u_d.ndim
+    if tgt_shape == tuple(u_d.shape[-2:]):
+        stacked = dask_da.map_blocks(
+            block_fn,
+            u_d,
+            v_d,
+            *(item[1] for item in dask_e3),
+            new_axis=0,
+            chunks=((2,), *u_d.chunks),
+            dtype=out_dtype,
+            meta=np.empty((), dtype=out_dtype),
+        )
+    else:
+        tgt_chunks = tuple((int(s),) for s in tgt_shape)
+        out_chunks = ((2,), *lead_chunks, *tgt_chunks)
+        drop_axis = (src_ndim - 2, src_ndim - 1)
+        new_axis = (0, *range(1 + len(lead_chunks), 1 + len(lead_chunks) + len(tgt_shape)))
+        stacked = dask_da.map_blocks(
+            block_fn,
+            u_d,
+            v_d,
+            *(item[1] for item in dask_e3),
+            drop_axis=drop_axis,
+            new_axis=new_axis,
+            chunks=out_chunks,
+            dtype=out_dtype,
+            meta=np.empty((), dtype=out_dtype),
+        )
+    return stacked[0], stacked[1]
+
+
+def _move_dask_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tuple[int, ...] | None, n_h: int) -> Any:
+    if moved_back is None:
+        return arr
+    if is_dask_array(arr):
+        import dask.array as dask_da
+
+        if len(tgt_shape) == n_h:
+            return dask_da.moveaxis(arr, (-2, -1), moved_back)
+        target_ndim = len(tgt_shape)
+        leading_count = arr.ndim - target_ndim
+        input_ndim = leading_count + n_h
+        source_axes = tuple(ax if ax >= 0 else ax + input_ndim for ax in moved_back)
+        leading_source_axes = [ax for ax in range(input_ndim) if ax not in source_axes]
+        leading_map = dict(zip(leading_source_axes, range(leading_count)))
+        target_axes = list(range(leading_count, arr.ndim))
+        insert_at = min(source_axes)
+        output_order: list[int] = []
+        inserted = False
+        for ax in range(input_ndim):
+            if ax == insert_at:
+                output_order.extend(target_axes)
+                inserted = True
+            if ax not in source_axes:
+                output_order.append(leading_map[ax])
+        if not inserted:
+            output_order.extend(target_axes)
+        return dask_da.transpose(arr, output_order)
+    return _move_horizontal_from_end(arr, tgt_shape, moved_back, n_h)
 
 
 def _prepare_e3_numpy(
@@ -762,6 +999,7 @@ def cgrid_divergence(
     v_name: str | None = None,
     axis: int | tuple[int, ...] = (-2, -1),
     keep_attrs: bool = True,
+    num_threads: int | None = None,
 ):
     """Compute exact finite-volume ``T``-cell horizontal divergence on an :class:`ArakawaCGrid`.
 
@@ -789,6 +1027,7 @@ def cgrid_divergence(
             e3v=e3v_in,
             e3t=e3t_in,
             keep_attrs=keep_attrs,
+            num_threads=num_threads,
         )
 
     if is_dataarray(u) or is_dataarray(v):
@@ -803,7 +1042,7 @@ def cgrid_divergence(
         lead_shape = u_t.shape[:-2]
         haxis_u = (u.dims.index(hdims_u[0]), u.dims.index(hdims_u[1]))
         haxis_v = (v.dims.index(hdims_v[0]), v.dims.index(hdims_v[1]))
-        e3u_arr = _prepare_e3_numpy(
+        e3u_arr = _prepare_e3_data(
             e3u,
             shape=cg.shape,
             leading_shape=lead_shape,
@@ -814,7 +1053,7 @@ def cgrid_divergence(
             da_haxis=haxis_u,
             name="e3u",
         )
-        e3v_arr = _prepare_e3_numpy(
+        e3v_arr = _prepare_e3_data(
             e3v,
             shape=cg.shape,
             leading_shape=lead_shape,
@@ -825,7 +1064,7 @@ def cgrid_divergence(
             da_haxis=haxis_v,
             name="e3v",
         )
-        e3t_arr = _prepare_e3_numpy(
+        e3t_arr = _prepare_e3_data(
             e3t,
             shape=cg.shape,
             leading_shape=lead_shape,
@@ -837,13 +1076,14 @@ def cgrid_divergence(
             name="e3t",
         )
         div_arr = cgrid_divergence(
-            np.asarray(u_t.values),
-            np.asarray(v_t.values),
+            u_t.data,
+            v_t.data,
             cg,
             e3u=e3u_arr,
             e3v=e3v_arr,
             e3t=e3t_arr,
             axis=(-2, -1),
+            num_threads=num_threads,
         )
         xr = import_xarray()
         coords, attrs, _ = _cgrid_coords_and_gm(u_t, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs)
@@ -864,29 +1104,75 @@ def cgrid_divergence(
 
     if v is None:
         raise ValueError("v is required when u is an array")
-    u_m, v_m, leading_shape, moved_back, _ = _prepare_uv_numpy(u, v, cg.shape, axis)
-    e3u_arr = _prepare_e3_numpy(e3u, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3u")
-    e3v_arr = _prepare_e3_numpy(e3v, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3v")
-    e3t_arr = _prepare_e3_numpy(e3t, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3t")
+    u_m, v_m, leading_shape, moved_back, work_dtype, is_dask = _prepare_uv_data(u, v, cg.shape, axis)
+    e3u_arr = _prepare_e3_data(e3u, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3u")
+    e3v_arr = _prepare_e3_data(e3v, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3v")
+    e3t_arr = _prepare_e3_data(e3t, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3t")
 
-    out = np.asarray(
-        _get_native().cgrid_divergence(
-            u_m,
-            v_m,
-            cg.e1t,
-            cg.e2t,
-            cg.e2u,
-            cg.e1v,
-            cg.tmask,
-            cg.umask,
-            cg.vmask,
-            periodic_x=cg.periodic_x,
-            north_fold=cg.north_fold,
-            e3u=e3u_arr,
-            e3v=e3v_arr,
-            e3t=e3t_arr,
+    if is_dask or is_dask_array(e3u_arr) or is_dask_array(e3v_arr) or is_dask_array(e3t_arr):
+        import dask.array as dask_da
+
+        u_d_in = u_m if is_dask_array(u_m) else dask_da.from_array(u_m)
+        v_d_in = v_m if is_dask_array(v_m) else dask_da.from_array(v_m)
+        u_d, v_d, np_e3, dask_e3 = _align_cgrid_dask_inputs(
+            u_d_in, v_d_in, {"e3u": e3u_arr, "e3v": e3v_arr, "e3t": e3t_arr}, leading_shape
         )
-    )
+        dask_e3_meta = [(k, is_2d) for k, _, is_2d in dask_e3]
+        lead_ndim = len(leading_shape)
+
+        def _div_block(ub: np.ndarray, vb: np.ndarray, *extra: np.ndarray, block_info: Any = None) -> np.ndarray:
+            loc = block_info[0]["array-location"]
+            e3_res = _extract_e3_block(np_e3, dask_e3_meta, extra, loc, lead_ndim)
+            with scoped_threads(num_threads):
+                return np.asarray(
+                    _get_native().cgrid_divergence(
+                        np.ascontiguousarray(ub, dtype=work_dtype),
+                        np.ascontiguousarray(vb, dtype=work_dtype),
+                        cg.e1t,
+                        cg.e2t,
+                        cg.e2u,
+                        cg.e1v,
+                        cg.tmask,
+                        cg.umask,
+                        cg.vmask,
+                        periodic_x=cg.periodic_x,
+                        north_fold=cg.north_fold,
+                        e3u=e3_res.get("e3u"),
+                        e3v=e3_res.get("e3v"),
+                        e3t=e3_res.get("e3t"),
+                    )
+                )
+
+        out = dask_da.map_blocks(
+            _div_block,
+            u_d,
+            v_d,
+            *(item[1] for item in dask_e3),
+            chunks=u_d.chunks,
+            dtype=work_dtype,
+            meta=np.empty((), dtype=work_dtype),
+        )
+        return _move_dask_h_from_end(out, cg.shape, moved_back, 2)
+
+    with scoped_threads(num_threads):
+        out = np.asarray(
+            _get_native().cgrid_divergence(
+                u_m,
+                v_m,
+                cg.e1t,
+                cg.e2t,
+                cg.e2u,
+                cg.e1v,
+                cg.tmask,
+                cg.umask,
+                cg.vmask,
+                periodic_x=cg.periodic_x,
+                north_fold=cg.north_fold,
+                e3u=e3u_arr,
+                e3v=e3v_arr,
+                e3t=e3t_arr,
+            )
+        )
     if moved_back is None:
         return out
     return _move_horizontal_from_end(out, cg.shape, moved_back, 2)
@@ -903,6 +1189,7 @@ def cgrid_vorticity(
     v_name: str | None = None,
     axis: int | tuple[int, ...] = (-2, -1),
     keep_attrs: bool = True,
+    num_threads: int | None = None,
 ):
     """Compute exact ``F``-point Kelvin–Stokes relative vorticity on an :class:`ArakawaCGrid`.
 
@@ -924,6 +1211,7 @@ def cgrid_vorticity(
             cg,
             coastline=eff_coastline,
             keep_attrs=keep_attrs,
+            num_threads=num_threads,
         )
 
     if is_dataarray(u) or is_dataarray(v):
@@ -936,11 +1224,12 @@ def cgrid_vorticity(
         u_t = u if tuple(u.dims) == (*lead_u, *hdims_u) else u.transpose(*lead_u, *hdims_u)
         v_t = v if tuple(v.dims) == (*lead_v, *hdims_v) else v.transpose(*lead_v, *hdims_v)
         vort_arr = cgrid_vorticity(
-            np.asarray(u_t.values),
-            np.asarray(v_t.values),
+            u_t.data,
+            v_t.data,
             cg,
             coastline=eff_coastline,
             axis=(-2, -1),
+            num_threads=num_threads,
         )
         xr = import_xarray()
         assert cg.f_lat is not None and cg.f_lon is not None
@@ -963,23 +1252,58 @@ def cgrid_vorticity(
 
     if v is None:
         raise ValueError("v is required when u is an array")
-    u_m, v_m, _, moved_back, _ = _prepare_uv_numpy(u, v, cg.shape, axis)
-    out = np.asarray(
-        _get_native().cgrid_vorticity(
-            u_m,
-            v_m,
-            cg.e1f,
-            cg.e2f,
-            cg.e1u,
-            cg.e2v,
-            cg.umask,
-            cg.vmask,
-            cg.fmask,
-            periodic_x=cg.periodic_x,
-            north_fold=cg.north_fold,
-            coastline=eff_coastline,
+    u_m, v_m, leading_shape, moved_back, work_dtype, is_dask = _prepare_uv_data(u, v, cg.shape, axis)
+    if is_dask:
+        import dask.array as dask_da
+
+        u_d, v_d, _, _ = _align_cgrid_dask_inputs(u_m, v_m, {}, leading_shape)
+
+        def _vort_block(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
+            with scoped_threads(num_threads):
+                return np.asarray(
+                    _get_native().cgrid_vorticity(
+                        np.ascontiguousarray(ub, dtype=work_dtype),
+                        np.ascontiguousarray(vb, dtype=work_dtype),
+                        cg.e1f,
+                        cg.e2f,
+                        cg.e1u,
+                        cg.e2v,
+                        cg.umask,
+                        cg.vmask,
+                        cg.fmask,
+                        periodic_x=cg.periodic_x,
+                        north_fold=cg.north_fold,
+                        coastline=eff_coastline,
+                    )
+                )
+
+        out = dask_da.map_blocks(
+            _vort_block,
+            u_d,
+            v_d,
+            chunks=u_d.chunks,
+            dtype=work_dtype,
+            meta=np.empty((), dtype=work_dtype),
         )
-    )
+        return _move_dask_h_from_end(out, cg.shape, moved_back, 2)
+
+    with scoped_threads(num_threads):
+        out = np.asarray(
+            _get_native().cgrid_vorticity(
+                u_m,
+                v_m,
+                cg.e1f,
+                cg.e2f,
+                cg.e1u,
+                cg.e2v,
+                cg.umask,
+                cg.vmask,
+                cg.fmask,
+                periodic_x=cg.periodic_x,
+                north_fold=cg.north_fold,
+                coastline=eff_coastline,
+            )
+        )
     if moved_back is None:
         return out
     return _move_horizontal_from_end(out, cg.shape, moved_back, 2)
@@ -999,6 +1323,7 @@ def cgrid_to_agrid(
     v_name: str | None = None,
     axis: int | tuple[int, ...] = (-2, -1),
     keep_attrs: bool = True,
+    num_threads: int | None = None,
 ):
     """Reconstruct collocated ``T``-point vectors ``(u_t, v_t)`` from staggered ``(u_c, v_c)``.
 
@@ -1027,6 +1352,7 @@ def cgrid_to_agrid(
             e3u=e3u_in,
             e3v=e3v_in,
             keep_attrs=keep_attrs,
+            num_threads=num_threads,
         )
         ds_attrs = dict(u.attrs) if keep_attrs else {}
         ds_attrs["fullpos_grid_kind"] = "arakawa_c_agrid"
@@ -1051,7 +1377,7 @@ def cgrid_to_agrid(
         lead_shape = u_t.shape[:-2]
         haxis_u = (u.dims.index(hdims_u[0]), u.dims.index(hdims_u[1]))
         haxis_v = (v.dims.index(hdims_v[0]), v.dims.index(hdims_v[1]))
-        e3u_arr = _prepare_e3_numpy(
+        e3u_arr = _prepare_e3_data(
             e3u,
             shape=cg.shape,
             leading_shape=lead_shape,
@@ -1062,7 +1388,7 @@ def cgrid_to_agrid(
             da_haxis=haxis_u,
             name="e3u",
         )
-        e3v_arr = _prepare_e3_numpy(
+        e3v_arr = _prepare_e3_data(
             e3v,
             shape=cg.shape,
             leading_shape=lead_shape,
@@ -1074,8 +1400,8 @@ def cgrid_to_agrid(
             name="e3v",
         )
         ua, va = cgrid_to_agrid(
-            np.asarray(u_t.values),
-            np.asarray(v_t.values),
+            u_t.data,
+            v_t.data,
             cg,
             weighting=weighting,
             coastline_mode=coastline_mode,
@@ -1083,11 +1409,12 @@ def cgrid_to_agrid(
             e3u=e3u_arr,
             e3v=e3v_arr,
             axis=(-2, -1),
+            num_threads=num_threads,
         )
         xr_mod = import_xarray()
         hist = f"fullpos cgrid_to_agrid grid={cg.name} weighting={weighting} rotate={rotate_to_geographic}"
 
-        def _make_da(src_da: xr.DataArray, arr: np.ndarray, default_name: str) -> xr.DataArray:
+        def _make_da(src_da: xr.DataArray, arr: Any, default_name: str) -> xr.DataArray:
             coords, attrs, _ = _cgrid_coords_and_gm(src_da, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs)
             attrs["GRIB_uvRelativeToGrid"] = 0 if rotate_to_geographic else 1
             attrs["fullpos_grid_kind"] = "arakawa_c_agrid"
@@ -1100,34 +1427,84 @@ def cgrid_to_agrid(
 
     if v is None:
         raise ValueError("v is required when u is an array")
-    u_m, v_m, leading_shape, moved_back, _ = _prepare_uv_numpy(u, v, cg.shape, axis)
-    e3u_arr = _prepare_e3_numpy(e3u, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3u")
-    e3v_arr = _prepare_e3_numpy(e3v, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3v")
+    u_m, v_m, leading_shape, moved_back, work_dtype, is_dask = _prepare_uv_data(u, v, cg.shape, axis)
+    e3u_arr = _prepare_e3_data(e3u, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3u")
+    e3v_arr = _prepare_e3_data(e3v, shape=cg.shape, leading_shape=leading_shape, axis=axis, name="e3v")
 
-    ua, va = _get_native().cgrid_to_agrid(
-        u_m,
-        v_m,
-        cg._t_lat_rad,
-        cg._t_lon_rad,
-        cg.e1u,
-        cg.e2u,
-        cg.e1v,
-        cg.e2v,
-        cg.tmask,
-        cg.umask,
-        cg.vmask,
-        periodic_x=cg.periodic_x,
-        north_fold=cg.north_fold,
-        weighting=weighting,
-        coastline_mode=coastline_mode,
-        rotate_to_geographic=bool(rotate_to_geographic),
-        e3u=e3u_arr,
-        e3v=e3v_arr,
-        u_lat_rad=cg._u_lat_rad,
-        u_lon_rad=cg._u_lon_rad,
-        v_lat_rad=cg._v_lat_rad,
-        v_lon_rad=cg._v_lon_rad,
-    )
+    if is_dask or is_dask_array(e3u_arr) or is_dask_array(e3v_arr):
+        import dask.array as dask_da
+
+        u_d_in = u_m if is_dask_array(u_m) else dask_da.from_array(u_m)
+        v_d_in = v_m if is_dask_array(v_m) else dask_da.from_array(v_m)
+        u_d, v_d, np_e3, dask_e3 = _align_cgrid_dask_inputs(
+            u_d_in, v_d_in, {"e3u": e3u_arr, "e3v": e3v_arr}, leading_shape
+        )
+        dask_e3_meta = [(k, is_2d) for k, _, is_2d in dask_e3]
+        lead_ndim = len(leading_shape)
+
+        def _c2a_block(ub: np.ndarray, vb: np.ndarray, *extra: np.ndarray, block_info: Any = None) -> np.ndarray:
+            loc = block_info[0]["array-location"]
+            e3_res = _extract_e3_block(np_e3, dask_e3_meta, extra, loc, lead_ndim)
+            with scoped_threads(num_threads):
+                uo_b, vo_b = _get_native().cgrid_to_agrid(
+                    np.ascontiguousarray(ub, dtype=work_dtype),
+                    np.ascontiguousarray(vb, dtype=work_dtype),
+                    cg._t_lat_rad,
+                    cg._t_lon_rad,
+                    cg.e1u,
+                    cg.e2u,
+                    cg.e1v,
+                    cg.e2v,
+                    cg.tmask,
+                    cg.umask,
+                    cg.vmask,
+                    periodic_x=cg.periodic_x,
+                    north_fold=cg.north_fold,
+                    weighting=weighting,
+                    coastline_mode=coastline_mode,
+                    rotate_to_geographic=bool(rotate_to_geographic),
+                    e3u=e3_res.get("e3u"),
+                    e3v=e3_res.get("e3v"),
+                    u_lat_rad=cg._u_lat_rad,
+                    u_lon_rad=cg._u_lon_rad,
+                    v_lat_rad=cg._v_lat_rad,
+                    v_lon_rad=cg._v_lon_rad,
+                )
+            return np.stack([np.asarray(uo_b), np.asarray(vo_b)], axis=0)
+
+        ua_d, va_d = _dask_map_cgrid_vector(
+            u_d, v_d, dask_e3, _c2a_block, tgt_shape=cg.shape, out_dtype=work_dtype
+        )
+        return (
+            _move_dask_h_from_end(ua_d, cg.shape, moved_back, 2),
+            _move_dask_h_from_end(va_d, cg.shape, moved_back, 2),
+        )
+
+    with scoped_threads(num_threads):
+        ua, va = _get_native().cgrid_to_agrid(
+            u_m,
+            v_m,
+            cg._t_lat_rad,
+            cg._t_lon_rad,
+            cg.e1u,
+            cg.e2u,
+            cg.e1v,
+            cg.e2v,
+            cg.tmask,
+            cg.umask,
+            cg.vmask,
+            periodic_x=cg.periodic_x,
+            north_fold=cg.north_fold,
+            weighting=weighting,
+            coastline_mode=coastline_mode,
+            rotate_to_geographic=bool(rotate_to_geographic),
+            e3u=e3u_arr,
+            e3v=e3v_arr,
+            u_lat_rad=cg._u_lat_rad,
+            u_lon_rad=cg._u_lon_rad,
+            v_lat_rad=cg._v_lat_rad,
+            v_lon_rad=cg._v_lon_rad,
+        )
     ua_arr = np.asarray(ua)
     va_arr = np.asarray(va)
     if moved_back is None:
@@ -1151,6 +1528,7 @@ def agrid_to_cgrid(
     axis: int | tuple[int, ...] = (-2, -1),
     keep_attrs: bool = True,
     _staggered_ds_coords: bool = False,
+    num_threads: int | None = None,
 ):
     """Project collocated ``T``-point vectors ``(u_t, v_t)`` onto staggered ``(U, V)`` faces.
 
@@ -1176,6 +1554,7 @@ def agrid_to_cgrid(
             dry_value=dry_value,
             keep_attrs=keep_attrs,
             _staggered_ds_coords=True,
+            num_threads=num_threads,
         )
         ds_attrs = dict(u.attrs) if keep_attrs else {}
         ds_attrs["fullpos_grid_kind"] = "arakawa_c"
@@ -1197,13 +1576,14 @@ def agrid_to_cgrid(
         u_t = u if tuple(u.dims) == (*lead_u, *hdims_u) else u.transpose(*lead_u, *hdims_u)
         v_t = v if tuple(v.dims) == (*lead_v, *hdims_v) else v.transpose(*lead_v, *hdims_v)
         uc, vc = agrid_to_cgrid(
-            np.asarray(u_t.values),
-            np.asarray(v_t.values),
+            u_t.data,
+            v_t.data,
             cg,
             geographic=geographic,
             weighting=weighting,
             dry_value=dry_value,
             axis=(-2, -1),
+            num_threads=num_threads,
         )
         xr = import_xarray()
         assert cg.u_lat is not None and cg.u_lon is not None
@@ -1232,27 +1612,63 @@ def agrid_to_cgrid(
 
     if v is None:
         raise ValueError("v is required when u is an array")
-    u_m, v_m, _, moved_back, _ = _prepare_uv_numpy(u, v, cg.shape, axis)
-    uc, vc = _get_native().agrid_to_cgrid(
-        u_m,
-        v_m,
-        cg._t_lat_rad,
-        cg._t_lon_rad,
-        cg._u_lat_rad,
-        cg._u_lon_rad,
-        cg._v_lat_rad,
-        cg._v_lon_rad,
-        cg.e1t,
-        cg.e2t,
-        cg.tmask,
-        cg.umask,
-        cg.vmask,
-        periodic_x=cg.periodic_x,
-        north_fold=cg.north_fold,
-        geographic=bool(geographic),
-        weighting=weighting,
-        dry_value=float(dry_value),
-    )
+    u_m, v_m, leading_shape, moved_back, work_dtype, is_dask = _prepare_uv_data(u, v, cg.shape, axis)
+    if is_dask:
+        u_d, v_d, _, _ = _align_cgrid_dask_inputs(u_m, v_m, {}, leading_shape)
+
+        def _a2c_block(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
+            with scoped_threads(num_threads):
+                uo_b, vo_b = _get_native().agrid_to_cgrid(
+                    np.ascontiguousarray(ub, dtype=work_dtype),
+                    np.ascontiguousarray(vb, dtype=work_dtype),
+                    cg._t_lat_rad,
+                    cg._t_lon_rad,
+                    cg._u_lat_rad,
+                    cg._u_lon_rad,
+                    cg._v_lat_rad,
+                    cg._v_lon_rad,
+                    cg.e1t,
+                    cg.e2t,
+                    cg.tmask,
+                    cg.umask,
+                    cg.vmask,
+                    periodic_x=cg.periodic_x,
+                    north_fold=cg.north_fold,
+                    geographic=bool(geographic),
+                    weighting=weighting,
+                    dry_value=float(dry_value),
+                )
+            return np.stack([np.asarray(uo_b), np.asarray(vo_b)], axis=0)
+
+        uc_d, vc_d = _dask_map_cgrid_vector(
+            u_d, v_d, [], _a2c_block, tgt_shape=cg.shape, out_dtype=work_dtype
+        )
+        return (
+            _move_dask_h_from_end(uc_d, cg.shape, moved_back, 2),
+            _move_dask_h_from_end(vc_d, cg.shape, moved_back, 2),
+        )
+
+    with scoped_threads(num_threads):
+        uc, vc = _get_native().agrid_to_cgrid(
+            u_m,
+            v_m,
+            cg._t_lat_rad,
+            cg._t_lon_rad,
+            cg._u_lat_rad,
+            cg._u_lon_rad,
+            cg._v_lat_rad,
+            cg._v_lon_rad,
+            cg.e1t,
+            cg.e2t,
+            cg.tmask,
+            cg.umask,
+            cg.vmask,
+            periodic_x=cg.periodic_x,
+            north_fold=cg.north_fold,
+            geographic=bool(geographic),
+            weighting=weighting,
+            dry_value=float(dry_value),
+        )
     uc_arr = np.asarray(uc)
     vc_arr = np.asarray(vc)
     if moved_back is None:
@@ -1402,6 +1818,7 @@ def regrid_staggered_vector(
     axis: int | tuple[int, ...] = (-2, -1),
     keep_attrs: bool = True,
     _staggered_ds_coords: bool = False,
+    num_threads: int | None = None,
 ):
     """Remap staggered Arakawa-C vectors ``(u_c, v_c)`` onto an A-grid or target ``ArakawaCGrid``.
 
@@ -1446,6 +1863,7 @@ def regrid_staggered_vector(
             target_mask=target_mask,
             keep_attrs=keep_attrs,
             _staggered_ds_coords=True,
+            num_threads=num_threads,
         )
         ds_attrs = clear_grid_grib_attrs(u.attrs) if keep_attrs else {}
         if isinstance(parsed_tgt, ArakawaCGrid):
@@ -1489,7 +1907,7 @@ def regrid_staggered_vector(
         lead_shape = u_t.shape[:-2]
         haxis_u = (u.dims.index(hdims_u[0]), u.dims.index(hdims_u[1]))
         haxis_v = (v.dims.index(hdims_v[0]), v.dims.index(hdims_v[1]))
-        e3u_arr = _prepare_e3_numpy(
+        e3u_arr = _prepare_e3_data(
             e3u,
             shape=src.shape,
             leading_shape=lead_shape,
@@ -1500,7 +1918,7 @@ def regrid_staggered_vector(
             da_haxis=haxis_u,
             name="e3u",
         )
-        e3v_arr = _prepare_e3_numpy(
+        e3v_arr = _prepare_e3_data(
             e3v,
             shape=src.shape,
             leading_shape=lead_shape,
@@ -1512,8 +1930,8 @@ def regrid_staggered_vector(
             name="e3v",
         )
         u_arr, v_arr = regrid_staggered_vector(
-            np.asarray(u_t.values),
-            np.asarray(v_t.values),
+            u_t.data,
+            v_t.data,
             source_grid=src,
             target_grid=target_grid,
             method=method,
@@ -1528,6 +1946,7 @@ def regrid_staggered_vector(
             e3v=e3v_arr,
             target_mask=target_mask,
             axis=(-2, -1),
+            num_threads=num_threads,
         )
         xr_mod = import_xarray()
         out_dims = (*lead_u, *tgt_info["dims"])
@@ -1580,9 +1999,9 @@ def regrid_staggered_vector(
 
     if v is None:
         raise ValueError("v is required when u is an array")
-    u_m, v_m, leading_shape, moved_back, _ = _prepare_uv_numpy(u, v, src.shape, axis)
-    e3u_arr = _prepare_e3_numpy(e3u, shape=src.shape, leading_shape=leading_shape, axis=axis, name="e3u")
-    e3v_arr = _prepare_e3_numpy(e3v, shape=src.shape, leading_shape=leading_shape, axis=axis, name="e3v")
+    u_m, v_m, leading_shape, moved_back, work_dtype, is_dask = _prepare_uv_data(u, v, src.shape, axis)
+    e3u_arr = _prepare_e3_data(e3u, shape=src.shape, leading_shape=leading_shape, axis=axis, name="e3u")
+    e3v_arr = _prepare_e3_data(e3v, shape=src.shape, leading_shape=leading_shape, axis=axis, name="e3v")
 
     tmask_arr = None
     if target_mask is not None:
@@ -1610,48 +2029,116 @@ def regrid_staggered_vector(
             "tgt_vmask": parsed_tgt.vmask,
         }
 
-    uo, vo = _get_native().regrid_cgrid_vector(
-        u_m,
-        v_m,
-        src._t_lat_rad,
-        src._t_lon_rad,
-        src._u_lat_rad,
-        src._u_lon_rad,
-        src._v_lat_rad,
-        src._v_lon_rad,
-        src._f_lat_rad,
-        src._f_lon_rad,
-        src.e1t,
-        src.e2t,
-        src.e1u,
-        src.e2u,
-        src.e1v,
-        src.e2v,
-        src.tmask,
-        src.umask,
-        src.vmask,
-        src.periodic_x,
-        src.north_fold,
-        tgt_info["kind"],
-        tgt_info["lats_rad"],
-        tgt_info["lons_rad"],
-        list(tgt_shape),
-        tgt_spec=tgt_info["spec"],
-        tgt_periodic_x=tgt_info["periodic_x"],
-        tgt_north_fold=tgt_info["north_fold"],
-        tgt_cos_alpha=tgt_info["cos_alpha"],
-        tgt_sin_alpha=tgt_info["sin_alpha"],
-        method=method,
-        missing_mode=eff_missing,
-        weighting=weighting,
-        coastline_mode=coastline_mode,
-        target_weighting=target_weighting,
-        dry_value=float(dry_value),
-        e3u=e3u_arr,
-        e3v=e3v_arr,
-        tgt_mask=tmask_arr,
-        **cgrid_kwargs,
-    )
+    if is_dask or is_dask_array(e3u_arr) or is_dask_array(e3v_arr):
+        import dask.array as dask_da
+
+        u_d_in = u_m if is_dask_array(u_m) else dask_da.from_array(u_m)
+        v_d_in = v_m if is_dask_array(v_m) else dask_da.from_array(v_m)
+        u_d, v_d, np_e3, dask_e3 = _align_cgrid_dask_inputs(
+            u_d_in, v_d_in, {"e3u": e3u_arr, "e3v": e3v_arr}, leading_shape
+        )
+        dask_e3_meta = [(k, is_2d) for k, _, is_2d in dask_e3]
+        lead_ndim = len(leading_shape)
+
+        def _staggered_block(ub: np.ndarray, vb: np.ndarray, *extra: np.ndarray, block_info: Any = None) -> np.ndarray:
+            loc = block_info[0]["array-location"]
+            e3_res = _extract_e3_block(np_e3, dask_e3_meta, extra, loc, lead_ndim)
+            with scoped_threads(num_threads):
+                uo_b, vo_b = _get_native().regrid_cgrid_vector(
+                    np.ascontiguousarray(ub, dtype=work_dtype),
+                    np.ascontiguousarray(vb, dtype=work_dtype),
+                    src._t_lat_rad,
+                    src._t_lon_rad,
+                    src._u_lat_rad,
+                    src._u_lon_rad,
+                    src._v_lat_rad,
+                    src._v_lon_rad,
+                    src._f_lat_rad,
+                    src._f_lon_rad,
+                    src.e1t,
+                    src.e2t,
+                    src.e1u,
+                    src.e2u,
+                    src.e1v,
+                    src.e2v,
+                    src.tmask,
+                    src.umask,
+                    src.vmask,
+                    src.periodic_x,
+                    src.north_fold,
+                    tgt_info["kind"],
+                    tgt_info["lats_rad"],
+                    tgt_info["lons_rad"],
+                    list(tgt_shape),
+                    tgt_spec=tgt_info["spec"],
+                    tgt_periodic_x=tgt_info["periodic_x"],
+                    tgt_north_fold=tgt_info["north_fold"],
+                    tgt_cos_alpha=tgt_info["cos_alpha"],
+                    tgt_sin_alpha=tgt_info["sin_alpha"],
+                    method=method,
+                    missing_mode=eff_missing,
+                    weighting=weighting,
+                    coastline_mode=coastline_mode,
+                    target_weighting=target_weighting,
+                    dry_value=float(dry_value),
+                    e3u=e3_res.get("e3u"),
+                    e3v=e3_res.get("e3v"),
+                    tgt_mask=tmask_arr,
+                    **cgrid_kwargs,
+                )
+            return np.stack([np.asarray(uo_b), np.asarray(vo_b)], axis=0)
+
+        uo_d, vo_d = _dask_map_cgrid_vector(
+            u_d, v_d, dask_e3, _staggered_block, tgt_shape=tgt_shape, out_dtype=work_dtype
+        )
+        return (
+            _move_dask_h_from_end(uo_d, tgt_shape, moved_back, 2),
+            _move_dask_h_from_end(vo_d, tgt_shape, moved_back, 2),
+        )
+
+    with scoped_threads(num_threads):
+        uo, vo = _get_native().regrid_cgrid_vector(
+            u_m,
+            v_m,
+            src._t_lat_rad,
+            src._t_lon_rad,
+            src._u_lat_rad,
+            src._u_lon_rad,
+            src._v_lat_rad,
+            src._v_lon_rad,
+            src._f_lat_rad,
+            src._f_lon_rad,
+            src.e1t,
+            src.e2t,
+            src.e1u,
+            src.e2u,
+            src.e1v,
+            src.e2v,
+            src.tmask,
+            src.umask,
+            src.vmask,
+            src.periodic_x,
+            src.north_fold,
+            tgt_info["kind"],
+            tgt_info["lats_rad"],
+            tgt_info["lons_rad"],
+            list(tgt_shape),
+            tgt_spec=tgt_info["spec"],
+            tgt_periodic_x=tgt_info["periodic_x"],
+            tgt_north_fold=tgt_info["north_fold"],
+            tgt_cos_alpha=tgt_info["cos_alpha"],
+            tgt_sin_alpha=tgt_info["sin_alpha"],
+            method=method,
+            missing_mode=eff_missing,
+            weighting=weighting,
+            coastline_mode=coastline_mode,
+            target_weighting=target_weighting,
+            dry_value=float(dry_value),
+            e3u=e3u_arr,
+            e3v=e3v_arr,
+            tgt_mask=tmask_arr,
+            **cgrid_kwargs,
+        )
     u_out = np.asarray(uo)
     v_out = np.asarray(vo)
     if moved_back is None:

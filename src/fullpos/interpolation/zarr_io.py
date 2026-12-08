@@ -369,6 +369,7 @@ class StreamRegridPlan:
     extra_private_bytes: int = 0
     shared_mmap_bytes: int = 0
     vertical_chunk_levels: int | None = None
+    clamp_low_ram: bool = True
     oversubscribed: bool = False
     warnings: list[str] = field(default_factory=list)
     _exec_source: Any = field(default=None, repr=False)
@@ -1386,12 +1387,18 @@ def _resolve_input_source(
             return xr.open_zarr(open_target, chunks=None, **bkw)
 
     try:
-        ds = _open_store(eff_consolidated)
+        try:
+            ds = _open_store(eff_consolidated)
+        except Exception:
+            if eff_consolidated is None:
+                ds = _open_store(False)
+            else:
+                raise
     except Exception:
-        if eff_consolidated is None:
-            ds = _open_store(False)
-        else:
-            raise
+        if opened_session is not None and hasattr(opened_session, "close"):
+            with contextlib.suppress(Exception):
+                opened_session.close()
+        raise
     return ds, True, opened_session
 
 
@@ -2382,6 +2389,7 @@ def _compute_stream_plan(
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
     exec_source: Any = None,
@@ -2466,6 +2474,11 @@ def _compute_stream_plan(
         else (budget.prefetch_buffers if budget is not None and budget.prefetch_buffers is not None else 1)
     )
     eff_prefetch = _parse_positive_int_opt(raw_pf, "prefetch_buffers") or 1
+    eff_clamp_low_ram = (
+        bool(clamp_low_ram)
+        if clamp_low_ram is not None
+        else (bool(budget.clamp_low_ram) if budget is not None and budget.clamp_low_ram is not None else True)
+    )
     if accumulator is not None:
         memory_estimate = accumulator.estimate_memory_bytes(1)
     if memory_estimate is not None:
@@ -2540,6 +2553,7 @@ def _compute_stream_plan(
             if raw_plan.get("vertical_chunk_levels") is not None
             else None
         ),
+        clamp_low_ram=eff_clamp_low_ram,
         oversubscribed=bool(raw_plan["oversubscribed"]),
         warnings=list(raw_plan["warnings"]),
         _exec_source=exec_source,
@@ -2977,8 +2991,10 @@ def _execute_two_stage_rechunk(
                 )
                 cur_encoding = None
 
-            cur_src_ds, _, _ = _resolve_input_source(cur_src_store, consolidated=False)
+            cur_src_ds, _, cur_session = _resolve_input_source(cur_src_store, consolidated=False)
             open_datasets_to_close.append(cur_src_ds)
+            if cur_session is not None:
+                open_datasets_to_close.append(cur_session)
             cur_src_grp = zarr_mod.open_group(cur_src_store, mode="r")
 
             tpl = xr_mod.Dataset(attrs=dict(cur_src_ds.attrs))
@@ -3162,12 +3178,14 @@ def plan_stream_regrid(
     encoding: Mapping[str, Any] | None = None,
     temp_store: Any = None,
     num_workers: int | None = None,
+    num_threads: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3180,22 +3198,23 @@ def plan_stream_regrid(
     aligned batch/chunk/shard geometry, and an ``.execute()`` runner.
     """
     eff_source_group = source_group if source_group is not None else group
-    src_obj, opened_from_store, _ = _resolve_input_source(
+    src_obj, opened_from_store, opened_session = _resolve_input_source(
         source,
         source_group=eff_source_group,
         consolidated=None,
     )
-    da_var_name: str | None = str(src_obj.name or "data") if is_dataarray(src_obj) else None
-    src_ds: xr.Dataset
-    if is_dataarray(src_obj):
-        assert da_var_name is not None
-        src_ds = src_obj.to_dataset(name=da_var_name)
-    elif is_dataset(src_obj):
-        src_ds = src_obj
-    else:
-        raise TypeError("source must be an xarray.DataArray or xarray.Dataset")
 
     try:
+        da_var_name: str | None = str(src_obj.name or "data") if is_dataarray(src_obj) else None
+        src_ds: xr.Dataset
+        if is_dataarray(src_obj):
+            assert da_var_name is not None
+            src_ds = src_obj.to_dataset(name=da_var_name)
+        elif is_dataset(src_obj):
+            src_ds = src_obj
+        else:
+            raise TypeError("source must be an xarray.DataArray or xarray.Dataset")
+
         candidate_vars = (
             [str(v) for v in src_ds.data_vars]
             if variables is None
@@ -3267,40 +3286,44 @@ def plan_stream_regrid(
             "encoding": encoding,
             "temp_store": temp_store,
             "num_workers": num_workers,
+            "num_threads": num_threads,
             "extra_private_bytes": extra_private_bytes,
             "shared_mmap_bytes": shared_mmap_bytes,
             "total_levels": total_levels,
             "per_level_bytes": per_level_bytes,
             "storage_chunk_levels": storage_chunk_levels,
             "prefetch_buffers": prefetch_buffers,
+            "clamp_low_ram": clamp_low_ram,
             **method_kwargs,
         }
-        plan, _, _, _, _ = _compute_stream_plan(
-            src_obj,
-            src_ds,
-            rg,
-            scalar_vars=scalar_vars,
-            vector_pairs=pairs,
-            horiz_specs=horiz_specs,
-            candidate_vars=candidate_vars,
-            chunks=chunks,
-            batch_size=batch_size,
-            max_mem=max_mem,
-            vertical_fn=vertical_fn,
-            zarr_format=zarr_format,
-            zarr_v3_sharding_available=sharding_ok,
-            num_workers=num_workers,
-            extra_private_bytes=extra_private_bytes,
-            shared_mmap_bytes=shared_mmap_bytes,
-            total_levels=total_levels,
-            per_level_bytes=per_level_bytes,
-            storage_chunk_levels=storage_chunk_levels,
-            prefetch_buffers=prefetch_buffers,
-            memory_estimate=memory_estimate,
-            accumulator=accumulator,
-            exec_source=source,
-            exec_kwargs=exec_kwargs,
-        )
+        with scoped_threads(num_threads):
+            plan, _, _, _, _ = _compute_stream_plan(
+                src_obj,
+                src_ds,
+                rg,
+                scalar_vars=scalar_vars,
+                vector_pairs=pairs,
+                horiz_specs=horiz_specs,
+                candidate_vars=candidate_vars,
+                chunks=chunks,
+                batch_size=batch_size,
+                max_mem=max_mem,
+                vertical_fn=vertical_fn,
+                zarr_format=zarr_format,
+                zarr_v3_sharding_available=sharding_ok,
+                num_workers=num_workers,
+                extra_private_bytes=extra_private_bytes,
+                shared_mmap_bytes=shared_mmap_bytes,
+                total_levels=total_levels,
+                per_level_bytes=per_level_bytes,
+                storage_chunk_levels=storage_chunk_levels,
+                prefetch_buffers=prefetch_buffers,
+                clamp_low_ram=clamp_low_ram,
+                memory_estimate=memory_estimate,
+                accumulator=accumulator,
+                exec_source=source,
+                exec_kwargs=exec_kwargs,
+            )
         return plan
     finally:
         if opened_from_store and hasattr(src_obj, "close"):
@@ -3308,6 +3331,9 @@ def plan_stream_regrid(
                 src_obj.close()
             except Exception:
                 pass
+        if opened_session is not None and hasattr(opened_session, "close"):
+            with contextlib.suppress(Exception):
+                opened_session.close()
 
 
 @overload
@@ -3354,6 +3380,7 @@ def stream_regrid(
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3404,6 +3431,7 @@ def stream_regrid(
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3454,6 +3482,7 @@ def stream_regrid(
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3504,6 +3533,7 @@ def stream_regrid(
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3553,6 +3583,7 @@ def stream_regrid(
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3566,36 +3597,36 @@ def stream_regrid(
     eff_source_group = source_group if source_group is not None else group
     eff_target_group = target_group if target_group is not None else group
 
-    src_obj, opened_from_store, _ = _resolve_input_source(
+    src_obj, opened_from_store, opened_session = _resolve_input_source(
         source,
         source_group=eff_source_group,
         consolidated=None,
     )
-    was_dataarray = is_dataarray(src_obj)
-    da_var_name: str | None = str(src_obj.name or "data") if is_dataarray(src_obj) else None
-    src_ds: xr.Dataset
-    if is_dataarray(src_obj):
-        assert da_var_name is not None
-        src_ds = src_obj.to_dataset(name=da_var_name)
-    elif is_dataset(src_obj):
-        src_ds = src_obj
-    else:
-        raise TypeError("source must be an xarray.DataArray or xarray.Dataset")
-
-    target_info = (
-        _resolve_output_target(
-            output_store,
-            target_group=eff_target_group,
-            zarr_format=zarr_format,
-            mode=mode,
-            overwrite=overwrite,
-            consolidated=consolidated,
-        )
-        if output_store is not None
-        else None
-    )
 
     try:
+        was_dataarray = is_dataarray(src_obj)
+        da_var_name: str | None = str(src_obj.name or "data") if is_dataarray(src_obj) else None
+        src_ds: xr.Dataset
+        if is_dataarray(src_obj):
+            assert da_var_name is not None
+            src_ds = src_obj.to_dataset(name=da_var_name)
+        elif is_dataset(src_obj):
+            src_ds = src_obj
+        else:
+            raise TypeError("source must be an xarray.DataArray or xarray.Dataset")
+
+        target_info = (
+            _resolve_output_target(
+                output_store,
+                target_group=eff_target_group,
+                zarr_format=zarr_format,
+                mode=mode,
+                overwrite=overwrite,
+                consolidated=consolidated,
+            )
+            if output_store is not None
+            else None
+        )
         candidate_vars = (
             [str(v) for v in src_ds.data_vars]
             if variables is None
@@ -3651,6 +3682,7 @@ def stream_regrid(
                 per_level_bytes=per_level_bytes,
                 storage_chunk_levels=storage_chunk_levels,
                 prefetch_buffers=prefetch_buffers,
+                clamp_low_ram=clamp_low_ram,
                 memory_estimate=memory_estimate,
                 accumulator=accumulator,
             )
@@ -3747,6 +3779,9 @@ def stream_regrid(
                 src_obj.close()
             except Exception:
                 pass
+        if opened_session is not None and hasattr(opened_session, "close"):
+            with contextlib.suppress(Exception):
+                opened_session.close()
 
 
 def regrid_zarr(
@@ -3791,6 +3826,7 @@ def regrid_zarr(
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
     **method_kwargs: Any,
@@ -3842,6 +3878,7 @@ def regrid_zarr(
         per_level_bytes=per_level_bytes,
         storage_chunk_levels=storage_chunk_levels,
         prefetch_buffers=prefetch_buffers,
+        clamp_low_ram=clamp_low_ram,
         memory_estimate=memory_estimate,
         accumulator=accumulator,
         **method_kwargs,

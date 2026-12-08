@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import xarray as xr
 
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..grids import GaussianGrid, _gaussian_latitudes_ecmwf_ro, parse_grid
 from ..metadata import append_history
+
+if TYPE_CHECKING:
+    import xarray as xr
 from .common import build_vertical_coords
 from .constants import (
     ThermodynamicConstantsLike,
@@ -93,7 +96,8 @@ def interpolate_to_potential_vorticity(
         constants=tc,
         keep_attrs=keep_attrs,
     )
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr_mod = import_xarray()
         from .diagnostics import (
             _compute_derived_geopotential_column_target,
             _compute_derived_rh_model_levels,
@@ -228,7 +232,7 @@ def interpolate_to_potential_vorticity(
                 tp_cache=tp_cache,
                 constants=tc,
             )
-        out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
@@ -326,7 +330,7 @@ def _validate_pv_request(
     allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before PV target lookup."""
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
         from .diagnostics import _split_dataset_variables
 
         reference, selected, _derived = _split_dataset_variables(
@@ -335,7 +339,7 @@ def _validate_pv_request(
             chunks=chunks,
             allow_surface_z_override=allow_surface_z_override,
         )
-    elif isinstance(values, xr.DataArray):
+    elif is_dataarray(values):
         _validate_pressure_data_array(values, chunks=chunks)
         selected = None
         reference = values
@@ -361,12 +365,12 @@ def _resolve_pv_field(
 ) -> xr.DataArray:
     """Resolve the PV field used by native FULLPOS iso-PV interpolation."""
     if potential_vorticity is None:
-        if isinstance(values, xr.Dataset):
+        if is_dataset(values):
             for name in ("potential_vorticity", "pv"):
                 if name in values:
                     potential_vorticity = values[name]
                     break
-        elif isinstance(values, xr.DataArray) and str(values.name or "").lower() in {"potential_vorticity", "pv"}:
+        elif is_dataarray(values) and str(values.name or "").lower() in {"potential_vorticity", "pv"}:
             potential_vorticity = values
     if potential_vorticity is None:
         potential_vorticity = _diagnose_pv_from_dataset(
@@ -388,7 +392,7 @@ def _resolve_pv_field(
             "provide a Dataset containing a 'pv' or 'potential_vorticity' variable, or provide a Dataset "
             "with native diagnostic inputs 'u', 'v', 't'/'temperature', and 'q'/'specific_humidity'"
         )
-    if not isinstance(potential_vorticity, xr.DataArray):
+    if not is_dataarray(potential_vorticity):
         raise TypeError("potential_vorticity must be an xarray.DataArray")
     _validate_pressure_data_array(potential_vorticity, chunks=chunks, variable_name="potential_vorticity")
     if potential_vorticity.dims != reference.dims or potential_vorticity.shape != reference.shape:
@@ -412,7 +416,7 @@ def _diagnose_pv_from_dataset(
     keep_attrs: bool,
 ) -> xr.DataArray | None:
     """Diagnose PV from Dataset inputs when an explicit PV field is absent."""
-    if not isinstance(values, xr.Dataset):
+    if not is_dataset(values):
         return None
     u = _find_dataset_field(values, ("u", "eastward_wind", "u_component_of_wind"))
     v = _find_dataset_field(values, ("v", "northward_wind", "v_component_of_wind"))
@@ -424,7 +428,7 @@ def _diagnose_pv_from_dataset(
         if obj.dims != reference.dims or obj.shape != reference.shape:
             raise ValueError(f"automatic PV diagnostic field {name!r} must match the interpolated field dimensions and shape")
         _validate_same_coords(reference, obj)
-    if not isinstance(humidity, xr.DataArray):
+    if not is_dataarray(humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
     if humidity.dims != reference.dims or humidity.shape != reference.shape:
         raise ValueError("automatic PV diagnostic field 'specific_humidity' must match the interpolated field dimensions and shape")
@@ -502,7 +506,7 @@ def _resolve_coriolis(
                 "coriolis is required when it cannot be inferred from latitude coordinates; "
                 "pass coriolis=..., source_grid=..., or provide lat/latitude coordinates"
             )
-    if not isinstance(coriolis, xr.DataArray):
+    if not is_dataarray(coriolis):
         raise TypeError("coriolis must be an xarray.DataArray")
     if hybrid_dim in coriolis.dims:
         raise ValueError("coriolis must not include the hybrid dimension")
@@ -523,6 +527,7 @@ def _infer_coriolis_from_coords(reference: xr.DataArray) -> xr.DataArray | None:
             break
     if lat is None:
         return None
+    xr = import_xarray()
     values = 2.0 * _EARTH_OMEGA * np.sin(np.deg2rad(np.asarray(lat.values, dtype=np.float64)))
     return xr.DataArray(values, dims=lat.dims, coords=lat.coords, name="coriolis")
 
@@ -537,6 +542,7 @@ def _infer_coriolis_from_grid(
     grid = source_grid if isinstance(source_grid, GaussianGrid) else parse_grid(str(source_grid))
     if not isinstance(grid, GaussianGrid):
         return None
+    xr = import_xarray()
     lats = _gaussian_latitudes_ecmwf_ro(grid.nlat)
     base = reference.isel({hybrid_dim: 0}, drop=True)
     if grid.is_reduced:
@@ -788,4 +794,5 @@ def _wrap_pv_output(
                 constants,
             ),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

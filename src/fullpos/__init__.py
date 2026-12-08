@@ -64,6 +64,7 @@ _OBJECT_EXPORTS = {
     "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
     "WorkerPoolPlan": ("fullpos.interpolation.zarr_io", "WorkerPoolPlan"),
     "active_rayon_threads": ("fullpos._resource_budget", "active_rayon_threads"),
+    "adjust_vertical_chunk_levels": ("fullpos.vertical", "adjust_vertical_chunk_levels"),
     "agrid_to_cgrid": ("fullpos.ocean_cgrid", "agrid_to_cgrid"),
     "apache_pressure_interpolate": ("fullpos.vertical", "apache_pressure_interpolate"),
     "apply_stretched_filter": ("fullpos.filters", "apply_stretched_filter"),

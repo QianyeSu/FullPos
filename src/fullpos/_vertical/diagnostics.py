@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
-import xarray as xr
 
 from .._grid_utils import _find_packed_dim, _native_pl
+from .._xarray_compat import import_xarray, is_dataarray
+
+if TYPE_CHECKING:
+    import xarray as xr
 from ..grids import (
     GaussianGrid,
     gaussian_latitudes,
@@ -271,7 +275,7 @@ def _validate_pv_core_inputs(
         "v": v,
         "temperature": temperature,
     }.items():
-        if not isinstance(obj, xr.DataArray):
+        if not is_dataarray(obj):
             raise TypeError(f"{name} must be an xarray.DataArray")
         _validate_pressure_data_array(obj, chunks=None, variable_name=name)
     for name, obj in {"v": v, "temperature": temperature}.items():
@@ -293,7 +297,7 @@ def _validate_pv_prepared_inputs(
         "temperature_meridional_gradient": temperature_meridional_gradient,
         "temperature_zonal_gradient": temperature_zonal_gradient,
     }.items():
-        if not isinstance(obj, xr.DataArray):
+        if not is_dataarray(obj):
             raise TypeError(f"{name} must be an xarray.DataArray")
         _validate_pressure_data_array(obj, chunks=None, variable_name=name)
         if obj.dims != u.dims or obj.shape != u.shape:
@@ -537,7 +541,7 @@ def _resolve_kappa(
 ) -> xr.DataArray:
     """Resolve kappa before handing moisture information to native GPRCP."""
     if kappa is not None:
-        if not isinstance(kappa, xr.DataArray):
+        if not is_dataarray(kappa):
             raise TypeError("kappa must be an xarray.DataArray")
         _validate_pressure_data_array(kappa, chunks=None, variable_name="kappa")
         if kappa.dims != reference.dims or kappa.shape != reference.shape:
@@ -546,7 +550,7 @@ def _resolve_kappa(
         return kappa
     if specific_humidity is None:
         raise ValueError("diagnose_potential_vorticity requires either kappa=... or specific_humidity=... for native FULLPOS GPRCP")
-    if not isinstance(specific_humidity, xr.DataArray):
+    if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
     _validate_pressure_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
     if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
@@ -644,6 +648,7 @@ def _auto_coriolis(
     hybrid_dim: str,
 ) -> xr.DataArray:
     """Build a Coriolis field from the grid before native PV diagnostics."""
+    xr = import_xarray()
     omega = 7.292115e-5
     lats = gaussian_latitudes(grid.nlat)
     if grid.is_reduced:
@@ -838,6 +843,7 @@ def _wrap_prepared_like(
                 constants,
             ),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=template.dims, coords=coords, attrs=attrs, name=name)
 
 
@@ -849,7 +855,7 @@ def _broadcast_surface_vector(
     name: str,
 ) -> xr.DataArray:
     """Broadcast a surface vector to the horizontal grid used by native PV."""
-    if not isinstance(obj, xr.DataArray):
+    if not is_dataarray(obj):
         raise TypeError(f"{name} must be an xarray.DataArray")
     if hybrid_dim in obj.dims:
         raise ValueError(f"{name} must not include the hybrid dimension")
@@ -883,6 +889,7 @@ def _wrap_diagnostic_output(
                 constants,
             ),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=template.dims, coords=coords, attrs=attrs, name=name)
 
 
@@ -936,7 +943,7 @@ def _align_orography_field(
     hybrid_dim: str | None,
 ) -> xr.DataArray:
     """Align surface orography geopotential [m2 s-2] to reference horizontal/time dimensions."""
-    if not isinstance(orography_geopotential, xr.DataArray):
+    if not is_dataarray(orography_geopotential):
         raise TypeError("orography_geopotential must be an xarray.DataArray")
     if hybrid_dim is not None and hybrid_dim in orography_geopotential.dims:
         raise ValueError("orography_geopotential must not include the hybrid dimension")
@@ -1006,7 +1013,7 @@ def diagnose_geopotential(
     including ECMWF below-surface lapse-rate extrapolation.
     """
     tc = coerce_constants(constants)
-    if not isinstance(temperature, xr.DataArray):
+    if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
     _validate_pressure_data_array(temperature, chunks=chunks, variable_name="temperature")
     hybrid_dim = _find_hybrid_dim(temperature)
@@ -1030,7 +1037,7 @@ def diagnose_geopotential(
     ps = _resolve_surface_pressure(temperature, surface_pressure=surface_pressure)
     orog = _align_orography_field(temperature, orography_geopotential, hybrid_dim=hybrid_dim)
     if specific_humidity is not None:
-        if not isinstance(specific_humidity, xr.DataArray):
+        if not is_dataarray(specific_humidity):
             raise TypeError("specific_humidity must be an xarray.DataArray")
         _validate_pressure_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
         if specific_humidity.dims != temperature.dims or specific_humidity.shape != temperature.shape:
@@ -1148,6 +1155,7 @@ def _wrap_geopotential_output(
             ),
         )
     out_name = name or ("gh" if height else "z")
+    xr = import_xarray()
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=out_name)
 
 
@@ -1171,11 +1179,12 @@ def diagnose_msl(
     ``PTSTAR`` via OpenIFS ``CTSTAR`` before ``PPPMER``).
     """
     tc = coerce_constants(constants)
-    if not isinstance(surface_pressure, xr.DataArray):
+    if not is_dataarray(surface_pressure):
         raise TypeError("surface_pressure must be an xarray.DataArray")
-    if not isinstance(temperature, xr.DataArray):
+    if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
 
+    xr_mod = import_xarray()
     ps = _normalize_surface_pressure(surface_pressure)
     hybrid_dim = _find_hybrid_dim(temperature)
     bottom_level_pressure: xr.DataArray | None = None
@@ -1200,7 +1209,7 @@ def diagnose_msl(
                 p_half_above = float(ak[-2]) + float(bk[-2]) * ps_arr
                 p_half_below = float(ak[-1]) + float(bk[-1]) * ps_arr
                 p_bot = 0.5 * (p_half_above + p_half_below)
-                bottom_level_pressure = xr.DataArray(p_bot, dims=ps.dims, coords=ps.coords)
+                bottom_level_pressure = xr_mod.DataArray(p_bot, dims=ps.dims, coords=ps.coords)
                 used_ctstar = True
         except ValueError:
             if hybrid_coefficients is not None:
@@ -1298,7 +1307,7 @@ def diagnose_msl(
                 tc,
             ),
         )
-    return xr.DataArray(out_values, dims=ps.dims, coords=coords, attrs=attrs, name="qnh" if qnh else "msl")
+    return xr_mod.DataArray(out_values, dims=ps.dims, coords=coords, attrs=attrs, name="qnh" if qnh else "msl")
 
 
 def _pressure_coord_in_pa(coord: xr.DataArray, dim_name: str) -> np.ndarray:
@@ -1335,14 +1344,15 @@ def diagnose_relative_humidity(
     - **Explicit ``pressure``** (1-D vertical pressure levels or full N-D pressure array matching ``temperature``).
     """
     tc = coerce_constants(constants)
-    if not isinstance(temperature, xr.DataArray):
+    if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
-    if not isinstance(specific_humidity, xr.DataArray):
+    if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
     if temperature.dims != specific_humidity.dims or temperature.shape != specific_humidity.shape:
         raise ValueError("temperature and specific_humidity must have matching dimensions and shapes")
     _validate_same_coords(temperature, specific_humidity)
 
+    xr = import_xarray()
     if chunks is not None:
         unknown = set(chunks) - set(temperature.dims)
         if unknown:
@@ -1360,7 +1370,7 @@ def diagnose_relative_humidity(
 
     # Mode 1: explicit pressure array (1-D or matching N-D)
     if pressure is not None:
-        if isinstance(pressure, xr.DataArray):
+        if is_dataarray(pressure):
             if pressure.dims == temperature.dims and pressure.shape == temperature.shape:
                 vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
                 selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
@@ -1746,7 +1756,7 @@ def _resolve_derived_temperature(
             "temperature is required to diagnose derived 'z'/'gh'/'r'/'rh'; "
             "pass temperature=... or include hybrid variable 't' in the Dataset"
         )
-    if not isinstance(temperature, xr.DataArray):
+    if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
     _validate_pressure_data_array(temperature, chunks=chunks, variable_name="temperature")
     if temperature.dims != reference.dims or temperature.shape != reference.shape:
@@ -1778,7 +1788,7 @@ def _resolve_derived_humidity(
                 "pass specific_humidity=... or include hybrid variable 'q' in the Dataset"
             )
         return None
-    if not isinstance(specific_humidity, xr.DataArray):
+    if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
     _validate_pressure_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
     if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:

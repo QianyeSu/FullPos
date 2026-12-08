@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import xarray as xr
 
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
+
+if TYPE_CHECKING:
+    import xarray as xr
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -71,7 +74,8 @@ def interpolate_to_eta(
         hybrid_coefficients=hybrid_coefficients,
         constants=tc,
     )
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr_mod = import_xarray()
         selected = request.variables or tuple(str(k) for k in values.data_vars)
         tp_cache = _TargetPressureCache()
         outputs: dict[str, xr.DataArray] = {}
@@ -101,7 +105,7 @@ def interpolate_to_eta(
                 tp_cache=tp_cache,
                 constants=tc,
             )
-        out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
@@ -174,7 +178,7 @@ def _validate_eta_request(
     chunks: dict[str, int] | None,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before native eta interpolation."""
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
         selected = [str(k) for k in values.data_vars] if variables is None else [str(v) for v in variables]
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
@@ -182,7 +186,7 @@ def _validate_eta_request(
         for name in selected:
             _validate_pressure_data_array(values[name], chunks=chunks, variable_name=name)
         return values[selected[0]], tuple(selected)
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         _validate_pressure_data_array(values, chunks=chunks)
         return values, None
     raise TypeError("eta interpolation currently requires xarray DataArray or Dataset input")
@@ -428,6 +432,7 @@ def _wrap_eta_output(
                 constants,
             ),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)
 
 

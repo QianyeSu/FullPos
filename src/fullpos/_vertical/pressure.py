@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-import xarray as xr
 
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
+
+if TYPE_CHECKING:
+    import xarray as xr
 from ..native import add_native_runtime_dir
 from .common import build_vertical_coords
 from .constants import (
@@ -114,7 +118,8 @@ def interpolate_to_pressure(
         hybrid_coefficients=hybrid_coefficients,
         orography_geopotential=orography_geopotential,
     )
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr_mod = import_xarray()
         from .diagnostics import (
             _compute_derived_rh_model_levels,
             _derived_var_names,
@@ -324,7 +329,7 @@ def interpolate_to_pressure(
                 keep_attrs=keep_attrs,
                 constants=tc,
             )
-        out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
@@ -586,9 +591,10 @@ def _resolve_optional_orography(
         return None
     hybrid_dim = _find_hybrid_dim(reference)
     target_dims = tuple(dim for dim in reference.dims if dim != hybrid_dim)
-    if isinstance(orography, xr.DataArray):
+    if is_dataarray(orography):
         da = orography
     else:
+        xr = import_xarray()
         arr = np.asarray(orography, dtype=np.float64)
         if arr.shape == tuple(reference.sizes[d] for d in target_dims):
             da = xr.DataArray(arr, dims=target_dims)
@@ -629,6 +635,7 @@ def _compute_fpps_target_ps_da(
     ps_out = _vertical_native.fpps_terrain_ps(
         t_flat, request_ak, request_bk, ps_flat, o1_flat, o2_flat, q=q_flat, constants=constants
     ).reshape(source_ps.shape)
+    xr = import_xarray()
     return xr.DataArray(ps_out, dims=source_ps.dims, coords=source_ps.coords, name="sp")
 
 
@@ -641,7 +648,7 @@ def _resolve_target_surface_pressure(
     """Choose the surface pressure passed to native APACHE/LESCALE."""
     if target_surface_pressure is None:
         return source_ps
-    if not isinstance(target_surface_pressure, xr.DataArray):
+    if not is_dataarray(target_surface_pressure):
         raise TypeError("target_surface_pressure must be an xarray.DataArray when using pressure interpolation")
     return _align_surface_pressure(reference, _normalize_surface_pressure(target_surface_pressure))
 
@@ -934,6 +941,7 @@ def _wrap_pressure_output(
                 constants,
             ),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)
 
 
@@ -1030,14 +1038,14 @@ def _validate_pressure_request(
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate Python-side inputs before the native pressure kernels run."""
     _ = levels
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
         reference, selected = _validate_pressure_dataset(
             values,
             variables=variables,
             chunks=chunks,
             allow_surface_z_override=allow_surface_z_override,
         )
-    elif isinstance(values, xr.DataArray):
+    elif is_dataarray(values):
         _validate_pressure_data_array(values, chunks=chunks)
         reference = values
         selected = None
@@ -1046,9 +1054,8 @@ def _validate_pressure_request(
             "pressure interpolation currently requires xarray DataArray or Dataset input"
         )
 
-    if surface_pressure is not None and isinstance(values, (xr.Dataset, xr.DataArray)):
-        if not isinstance(surface_pressure, xr.DataArray):
-            raise TypeError("surface_pressure must be an xarray.DataArray when values is xarray")
+    if surface_pressure is not None and is_xarray(values) and not is_dataarray(surface_pressure):
+        raise TypeError("surface_pressure must be an xarray.DataArray when values is xarray")
     return reference, selected
 
 
@@ -1198,9 +1205,10 @@ def _coefficients_from_source(source) -> tuple[np.ndarray, np.ndarray]:
             np.asarray(source[0], dtype=np.float64).reshape(-1),
             np.asarray(source[1], dtype=np.float64).reshape(-1),
         )
-    if isinstance(source, xr.Dataset):
+    if is_dataset(source):
         ds = source
     else:
+        xr = import_xarray()
         path = Path(source)
         ds = xr.open_dataset(path)
     if "hyai" in ds and "hybi" in ds:
@@ -1236,6 +1244,7 @@ def _normalize_surface_pressure(ps: xr.DataArray) -> xr.DataArray:
     name = str(ps.name or "").lower()
     short_name = str(ps.attrs.get("GRIB_shortName", "")).lower()
     if name == "lnsp" or short_name == "lnsp":
+        xr = import_xarray()
         out = xr.apply_ufunc(np.exp, ps)
         out.name = "sp"
         out.attrs = dict(ps.attrs)

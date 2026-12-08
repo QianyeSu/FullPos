@@ -1,9 +1,14 @@
 from __future__ import annotations
 
-import numpy as np
-import xarray as xr
+from typing import TYPE_CHECKING
 
+import numpy as np
+
+from .._xarray_compat import import_xarray, is_dataset
 from ..metadata import append_history
+
+if TYPE_CHECKING:
+    import xarray as xr
 from .common import build_vertical_coords
 from .constants import (
     ThermodynamicConstantsLike,
@@ -68,7 +73,8 @@ def interpolate_to_temperature(
         temperature=temperature,
         orography_geopotential=orography_geopotential,
     )
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr_mod = import_xarray()
         from .diagnostics import (
             _compute_derived_geopotential_column_target,
             _compute_derived_rh_model_levels,
@@ -194,7 +200,7 @@ def interpolate_to_temperature(
                 tp_cache=tp_cache,
                 constants=tc,
             )
-        out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
@@ -476,4 +482,5 @@ def _wrap_temperature_output(
                 constants,
             ),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

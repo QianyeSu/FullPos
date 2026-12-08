@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
-import xarray as xr
 
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
+
+if TYPE_CHECKING:
+    import xarray as xr
 from .common import build_vertical_coords
 from .constants import (
     ThermodynamicConstantsLike,
@@ -81,7 +85,8 @@ def interpolate_to_potential_temperature(
         specific_humidity=specific_humidity,
         orography_geopotential=orography_geopotential,
     )
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
+        xr_mod = import_xarray()
         from .diagnostics import (
             _compute_derived_geopotential_column_target,
             _compute_derived_rh_model_levels,
@@ -200,7 +205,7 @@ def interpolate_to_potential_temperature(
                 tp_cache=tp_cache,
                 constants=tc,
             )
-        out = xr.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
+        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
@@ -284,7 +289,7 @@ def _validate_theta_request(
     allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before theta-surface lookup."""
-    if isinstance(values, xr.Dataset):
+    if is_dataset(values):
         from .diagnostics import _split_dataset_variables
 
         reference, selected, _derived = _split_dataset_variables(
@@ -294,7 +299,7 @@ def _validate_theta_request(
             allow_surface_z_override=allow_surface_z_override,
         )
         return reference, selected
-    if isinstance(values, xr.DataArray):
+    if is_dataarray(values):
         _validate_pressure_data_array(values, chunks=chunks)
         return values, None
     raise TypeError("potential-temperature interpolation currently requires xarray DataArray or Dataset input")
@@ -309,16 +314,16 @@ def _resolve_temperature(
 ) -> xr.DataArray:
     """Resolve the temperature field required by native theta surfaces."""
     if temperature is None:
-        if isinstance(values, xr.Dataset) and "t" in values:
+        if is_dataset(values) and "t" in values:
             temperature = values["t"]
-        elif isinstance(values, xr.DataArray) and _is_temperature_name(str(values.name or ""), values):
+        elif is_dataarray(values) and _is_temperature_name(str(values.name or ""), values):
             temperature = values
         else:
             raise ValueError(
                 "temperature is required to locate potential-temperature surfaces; "
                 "pass temperature=... or provide a Dataset containing variable 't'"
             )
-    if not isinstance(temperature, xr.DataArray):
+    if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
     _validate_pressure_data_array(temperature, chunks=chunks, variable_name="temperature")
     if temperature.dims != reference.dims or temperature.shape != reference.shape:
@@ -336,13 +341,13 @@ def _resolve_specific_humidity(
 ) -> xr.DataArray | None:
     """Resolve optional specific humidity for CY49R1 moist-air GPTET/PPLTETA."""
     if specific_humidity is None:
-        if isinstance(values, xr.Dataset) and "q" in values:
+        if is_dataset(values) and "q" in values:
             candidate = values["q"]
             if candidate.dims == reference.dims and candidate.shape == reference.shape:
                 specific_humidity = candidate
         if specific_humidity is None:
             return None
-    if not isinstance(specific_humidity, xr.DataArray):
+    if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
     _validate_pressure_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
     if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
@@ -612,4 +617,5 @@ def _wrap_theta_output(
                 constants,
             ),
         )
+    xr = import_xarray()
     return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)
