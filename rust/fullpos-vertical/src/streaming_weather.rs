@@ -20,6 +20,108 @@ use crate::stream_state::{
 };
 use crate::weather::{CloudBaseResult, FreezingCrossingMode, FreezingLevelResult, SubfreezingMode};
 
+/// Type-erased read-only input slice (`f32` or `f64`) so Rayon tile kernels compile once
+/// instead of duplicating LLVM codegen across `T = f32 / f64`.
+#[derive(Clone, Copy)]
+enum WeatherSlice<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> WeatherSlice<'a> {
+    #[inline]
+    fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const f32, slice.len()) };
+            Self::F32(s)
+        } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const f64, slice.len()) };
+            Self::F64(s)
+        } else {
+            unreachable!("FullposFloat is only implemented for f32 and f64")
+        }
+    }
+
+    #[inline(always)]
+    fn len(self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn get_f64(self, idx: usize) -> f64 {
+        match self {
+            Self::F32(s) => f64::from(s[idx]),
+            Self::F64(s) => s[idx],
+        }
+    }
+}
+
+enum RowScratch {
+    Empty,
+    Stack([f64; 256]),
+    Heap(Vec<f64>),
+}
+
+impl RowScratch {
+    #[inline]
+    fn for_slice(src: WeatherSlice<'_>, len: usize) -> Self {
+        match src {
+            WeatherSlice::F64(_) => Self::Empty,
+            WeatherSlice::F32(_) if len <= 256 => Self::Stack([0.0; 256]),
+            WeatherSlice::F32(_) => Self::Heap(vec![0.0; len]),
+        }
+    }
+
+    #[inline]
+    fn for_opt_slice(src: Option<WeatherSlice<'_>>, len: usize) -> Self {
+        match src {
+            Some(s) => Self::for_slice(s, len),
+            None => Self::Empty,
+        }
+    }
+}
+
+#[inline]
+fn read_tile_row_f64<'a>(
+    src: WeatherSlice<'a>,
+    off: usize,
+    len: usize,
+    scratch: &'a mut RowScratch,
+) -> &'a [f64] {
+    match src {
+        WeatherSlice::F64(s) => &s[off..off + len],
+        WeatherSlice::F32(s) => {
+            let dst = match scratch {
+                RowScratch::Stack(arr) => &mut arr[..len],
+                RowScratch::Heap(v) => &mut v[..len],
+                RowScratch::Empty => unreachable!("RowScratch::Empty used for f32"),
+            };
+            for (d, &v) in dst.iter_mut().zip(&s[off..off + len]) {
+                *d = f64::from(v);
+            }
+            dst
+        }
+    }
+}
+
+#[inline(never)]
+fn weather_gphpre_layer(
+    p0: f64,
+    p1: f64,
+    is_top: bool,
+    has_zero_top: bool,
+    top_pressure: f64,
+) -> (f64, f64) {
+    eval_gphpre_layer_fast(p0, p1, is_top, has_zero_top, top_pressure)
+}
+
 /// Generate a disjoint horizontal tile struct + 1D / strided parallel dispatcher for a
 /// streaming weather accumulator. Every tile owns non-overlapping `&mut [...]` slices of width
 /// `stream_tile_cols()`, preventing locks and false sharing across Rayon workers.
@@ -30,6 +132,7 @@ macro_rules! define_weather_tile {
         }
 
         impl<'a> $tile_name<'a> {
+            #[inline(never)]
             fn collect_1d(self, tile_w: usize, cap: usize) -> Vec<Self> {
                 let mut out = Vec::with_capacity(cap);
                 $( let mut $field = self.$field.chunks_mut(tile_w); )+
@@ -39,6 +142,7 @@ macro_rules! define_weather_tile {
                 out
             }
 
+            #[inline(never)]
             fn collect_strided(
                 self,
                 n_outer: usize,
@@ -59,19 +163,16 @@ macro_rules! define_weather_tile {
                 out
             }
 
-            fn dispatch<F1, F2>(
+            #[inline(never)]
+            fn dispatch(
                 self,
                 ncol: usize,
                 chunk_levels: usize,
                 n_outer: usize,
                 n_inner: usize,
-                run_1d: F1,
-                run_strided: F2,
-            ) -> usize
-            where
-                F1: Fn(usize, Self) -> usize + Sync,
-                F2: Fn(usize, usize, Self) -> usize + Sync,
-            {
+                run_1d: &(dyn Fn(usize, Self) -> usize + Sync),
+                run_strided: &(dyn Fn(usize, usize, Self) -> usize + Sync),
+            ) -> usize {
                 if ncol == 0 || chunk_levels == 0 || n_outer == 0 || n_inner == 0 {
                     return 0;
                 }
@@ -87,27 +188,21 @@ macro_rules! define_weather_tile {
                             .map(|(t_idx, tile)| run_1d(t_idx * tile_w, tile))
                             .sum()
                     }
-                } else if !parallel {
-                    let mut total_done = 0usize;
-                    $( let mut $field = self.$field.chunks_exact_mut(n_inner); )+
-                    for o in 0..n_outer {
-                        $( let mut $field = $field.next().expect("row slice").chunks_mut(tile_w); )+
-                        let mut t_idx = 0usize;
-                        while let ( $( Some($field), )+ ) = ( $( $field.next(), )+ ) {
-                            total_done += run_strided(
-                                o,
-                                t_idx * tile_w,
-                                Self { $( $field, )+ },
-                            );
-                            t_idx += 1;
-                        }
-                    }
-                    total_done
+                } else if !parallel && n_outer == 1 && n_inner <= tile_w {
+                    run_strided(0, 0, self)
                 } else {
-                    self.collect_strided(n_outer, n_inner, tile_w)
-                        .into_par_iter()
-                        .map(|(o, col_start, tile)| run_strided(o, col_start, tile))
-                        .sum()
+                    let tiles = self.collect_strided(n_outer, n_inner, tile_w);
+                    if parallel {
+                        tiles
+                            .into_par_iter()
+                            .map(|(o, col_start, tile)| run_strided(o, col_start, tile))
+                            .sum()
+                    } else {
+                        tiles
+                            .into_iter()
+                            .map(|(o, col_start, tile)| run_strided(o, col_start, tile))
+                            .sum()
+                    }
                 }
             }
         }
@@ -212,6 +307,25 @@ impl StreamingFreezingLevelAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            q_chunk.map(WeatherSlice::from_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
@@ -290,7 +404,7 @@ impl StreamingFreezingLevelAccumulator {
             chunk_levels,
             n_outer,
             n_inner,
-            |col_start, mut tile| {
+            &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
@@ -301,14 +415,12 @@ impl StreamingFreezingLevelAccumulator {
                     let ps_j = ps[j];
                     let zs_j = z_sfc[j];
                     let off = j * chunk_levels;
-                    let t_col = &t_chunk[off..off + chunk_levels];
-                    let q_col = q_chunk.map(|q| &q[off..off + chunk_levels]);
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                        let t_k = t_col[lk].to_f64();
-                        let q_k = q_col.map_or(0.0, |q| q[lk].to_f64().max(0.0));
+                        let t_k = t_chunk.get_f64(off + lk);
+                        let q_k = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_j), (t_k, q_k)) {
                             tile_done += 1;
                             break;
@@ -317,7 +429,7 @@ impl StreamingFreezingLevelAccumulator {
                 }
                 tile_done
             },
-            |o, col_start, mut tile| {
+            &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut active_cols = if can_early_exit {
                     tile.done.iter().filter(|&&d| d == 0).count()
@@ -330,6 +442,8 @@ impl StreamingFreezingLevelAccumulator {
                 let global_col_start = o * n_inner + col_start;
                 let ps_row = &ps[global_col_start..global_col_start + tile_cols];
                 let zs_row = &z_sfc[global_col_start..global_col_start + tile_cols];
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_opt_slice(q_chunk, tile_cols);
                 let mut tile_done = 0usize;
                 for lk in (0..chunk_levels).rev() {
                     if can_early_exit && active_cols == 0 {
@@ -341,8 +455,9 @@ impl StreamingFreezingLevelAccumulator {
                     let a1 = ak[k_glob + 1];
                     let b1 = bk[k_glob + 1];
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
-                    let t_row = &t_chunk[row_off..row_off + tile_cols];
-                    let q_row = q_chunk.map(|q| &q[row_off..row_off + tile_cols]);
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row =
+                        q_chunk.map(|q| read_tile_row_f64(q, row_off, tile_cols, &mut q_scratch));
                     for lj in 0..tile_cols {
                         if can_early_exit && tile.done[lj] != 0 {
                             continue;
@@ -350,8 +465,8 @@ impl StreamingFreezingLevelAccumulator {
                         let ps_j = ps_row[lj];
                         let p0 = a0 + b0 * ps_j;
                         let p1 = a1 + b1 * ps_j;
-                        let t_k = t_row[lj].to_f64();
-                        let q_k = q_row.map_or(0.0, |q| q[lj].to_f64().max(0.0));
+                        let t_k = t_row[lj];
+                        let q_k = q_row.map_or(0.0, |q| q[lj].max(0.0));
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_row[lj]), (t_k, q_k))
                         {
                             tile_done += 1;
@@ -429,7 +544,7 @@ struct FreezingStepCtx {
 }
 
 impl FreezingTile<'_> {
-    #[inline(always)]
+    #[inline(never)]
     fn step_col(
         &mut self,
         lj: usize,
@@ -444,7 +559,7 @@ impl FreezingTile<'_> {
         let (t_k, q_k) = tq;
         let pf_k = 0.5 * (p0 + p1);
         let (lnpr, alph) =
-            eval_gphpre_layer_fast(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
         let r_moist = if ctx.has_q {
             ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k
         } else {
@@ -675,6 +790,28 @@ impl StreamingCloudBaseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(cc_chunk),
+            WeatherSlice::from_slice(t_chunk),
+            q_chunk.map(WeatherSlice::from_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        cc_chunk: WeatherSlice<'_>,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
@@ -744,7 +881,7 @@ impl StreamingCloudBaseAccumulator {
             chunk_levels,
             n_outer,
             n_inner,
-            |col_start, mut tile| {
+            &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
@@ -755,16 +892,13 @@ impl StreamingCloudBaseAccumulator {
                     let ps_j = ps[j];
                     let zs_j = z_sfc[j];
                     let off = j * chunk_levels;
-                    let cc_col = &cc_chunk[off..off + chunk_levels];
-                    let t_col = &t_chunk[off..off + chunk_levels];
-                    let q_col = q_chunk.map(|q| &q[off..off + chunk_levels]);
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                        let cc = cc_col[lk].to_f64();
-                        let t_k = t_col[lk].to_f64();
-                        let q_k = q_col.map_or(0.0, |q| q[lk].to_f64().max(0.0));
+                        let cc = cc_chunk.get_f64(off + lk);
+                        let t_k = t_chunk.get_f64(off + lk);
+                        let q_k = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), zs_j, (cc, t_k, q_k)) {
                             tile_done += 1;
                             break;
@@ -773,7 +907,7 @@ impl StreamingCloudBaseAccumulator {
                 }
                 tile_done
             },
-            |o, col_start, mut tile| {
+            &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
                 if active_cols == 0 {
@@ -782,6 +916,9 @@ impl StreamingCloudBaseAccumulator {
                 let global_col_start = o * n_inner + col_start;
                 let ps_row = &ps[global_col_start..global_col_start + tile_cols];
                 let zs_row = &z_sfc[global_col_start..global_col_start + tile_cols];
+                let mut cc_scratch = RowScratch::for_slice(cc_chunk, tile_cols);
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_opt_slice(q_chunk, tile_cols);
                 let mut tile_done = 0usize;
                 for lk in (0..chunk_levels).rev() {
                     if active_cols == 0 {
@@ -793,9 +930,10 @@ impl StreamingCloudBaseAccumulator {
                     let a1 = ak[k_glob + 1];
                     let b1 = bk[k_glob + 1];
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
-                    let cc_row = &cc_chunk[row_off..row_off + tile_cols];
-                    let t_row = &t_chunk[row_off..row_off + tile_cols];
-                    let q_row = q_chunk.map(|q| &q[row_off..row_off + tile_cols]);
+                    let cc_row = read_tile_row_f64(cc_chunk, row_off, tile_cols, &mut cc_scratch);
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row =
+                        q_chunk.map(|q| read_tile_row_f64(q, row_off, tile_cols, &mut q_scratch));
                     for lj in 0..tile_cols {
                         if tile.done[lj] != 0 {
                             continue;
@@ -803,9 +941,9 @@ impl StreamingCloudBaseAccumulator {
                         let ps_j = ps_row[lj];
                         let p0 = a0 + b0 * ps_j;
                         let p1 = a1 + b1 * ps_j;
-                        let cc = cc_row[lj].to_f64();
-                        let t_k = t_row[lj].to_f64();
-                        let q_k = q_row.map_or(0.0, |q| q[lj].to_f64().max(0.0));
+                        let cc = cc_row[lj];
+                        let t_k = t_row[lj];
+                        let q_k = q_row.map_or(0.0, |q| q[lj].max(0.0));
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), zs_row[lj], (cc, t_k, q_k)) {
                             tile_done += 1;
                             active_cols -= 1;
@@ -846,7 +984,7 @@ struct CloudBaseStepCtx {
 }
 
 impl CloudBaseTile<'_> {
-    #[inline(always)]
+    #[inline(never)]
     fn step_col(
         &mut self,
         lj: usize,
@@ -860,7 +998,7 @@ impl CloudBaseTile<'_> {
         let (cc, t_k, q_k) = cctq;
         let pf_k = 0.5 * (p0 + p1);
         let (lnpr, alph) =
-            eval_gphpre_layer_fast(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
         let r_moist = if ctx.has_q {
             ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k
         } else {
@@ -1043,6 +1181,30 @@ impl StreamingSrhAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(u_chunk),
+            WeatherSlice::from_slice(v_chunk),
+            WeatherSlice::from_slice(t_chunk),
+            q_chunk.map(WeatherSlice::from_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: WeatherSlice<'_>,
+        v_chunk: WeatherSlice<'_>,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
@@ -1108,7 +1270,7 @@ impl StreamingSrhAccumulator {
             chunk_levels,
             n_outer,
             n_inner,
-            |col_start, mut tile| {
+            &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
@@ -1121,19 +1283,15 @@ impl StreamingSrhAccumulator {
                     let cu = storm_u[j];
                     let cv = storm_v[j];
                     let off = j * chunk_levels;
-                    let u_col = &u_chunk[off..off + chunk_levels];
-                    let v_col = &v_chunk[off..off + chunk_levels];
-                    let t_col = &t_chunk[off..off + chunk_levels];
-                    let q_col = q_chunk.map(|q| &q[off..off + chunk_levels]);
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
                         let can_pair = k_glob < nlev - 1 && (has_prev || lk < chunk_levels - 1);
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                        let uk = u_col[lk].to_f64();
-                        let vk = v_col[lk].to_f64();
-                        let tk = t_col[lk].to_f64();
-                        let qk = q_col.map_or(0.0, |q| q[lk].to_f64().max(0.0));
+                        let uk = u_chunk.get_f64(off + lk);
+                        let vk = v_chunk.get_f64(off + lk);
+                        let tk = t_chunk.get_f64(off + lk);
+                        let qk = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
                         if tile.step_col(
                             lj,
                             &ctx,
@@ -1149,7 +1307,7 @@ impl StreamingSrhAccumulator {
                 }
                 tile_done
             },
-            |o, col_start, mut tile| {
+            &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
                 if active_cols == 0 {
@@ -1160,6 +1318,10 @@ impl StreamingSrhAccumulator {
                 let orog_row = &orog[global_col_start..global_col_start + tile_cols];
                 let cu_row = &storm_u[global_col_start..global_col_start + tile_cols];
                 let cv_row = &storm_v[global_col_start..global_col_start + tile_cols];
+                let mut u_scratch = RowScratch::for_slice(u_chunk, tile_cols);
+                let mut v_scratch = RowScratch::for_slice(v_chunk, tile_cols);
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_opt_slice(q_chunk, tile_cols);
                 let mut tile_done = 0usize;
                 for lk in (0..chunk_levels).rev() {
                     if active_cols == 0 {
@@ -1172,10 +1334,11 @@ impl StreamingSrhAccumulator {
                     let a1 = ak[k_glob + 1];
                     let b1 = bk[k_glob + 1];
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
-                    let u_row = &u_chunk[row_off..row_off + tile_cols];
-                    let v_row = &v_chunk[row_off..row_off + tile_cols];
-                    let t_row = &t_chunk[row_off..row_off + tile_cols];
-                    let q_row = q_chunk.map(|q| &q[row_off..row_off + tile_cols]);
+                    let u_row = read_tile_row_f64(u_chunk, row_off, tile_cols, &mut u_scratch);
+                    let v_row = read_tile_row_f64(v_chunk, row_off, tile_cols, &mut v_scratch);
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row =
+                        q_chunk.map(|q| read_tile_row_f64(q, row_off, tile_cols, &mut q_scratch));
                     for lj in 0..tile_cols {
                         if tile.done[lj] != 0 {
                             continue;
@@ -1184,10 +1347,10 @@ impl StreamingSrhAccumulator {
                         let p0 = a0 + b0 * ps_j;
                         let p1 = a1 + b1 * ps_j;
                         let z_thresh = top_height_m * rg + orog_row[lj];
-                        let uk = u_row[lj].to_f64();
-                        let vk = v_row[lj].to_f64();
-                        let tk = t_row[lj].to_f64();
-                        let qk = q_row.map_or(0.0, |q| q[lj].to_f64().max(0.0));
+                        let uk = u_row[lj];
+                        let vk = v_row[lj];
+                        let tk = t_row[lj];
+                        let qk = q_row.map_or(0.0, |q| q[lj].max(0.0));
                         if tile.step_col(
                             lj,
                             &ctx,
@@ -1229,7 +1392,7 @@ struct SrhStepCtx {
 }
 
 impl SrhTile<'_> {
-    #[inline(always)]
+    #[inline(never)]
     fn step_col(
         &mut self,
         lj: usize,
@@ -1244,7 +1407,7 @@ impl SrhTile<'_> {
         let (z_thresh, cu, cv) = storm;
         let (uk, vk, tk, qk) = uvtq;
         let (lnpr, alph) =
-            eval_gphpre_layer_fast(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
         let r_moist = if ctx.has_q {
             ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k_safe(qk)
         } else {
@@ -1421,6 +1584,25 @@ impl StreamingWindGustAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(u_chunk),
+            WeatherSlice::from_slice(v_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: WeatherSlice<'_>,
+        v_chunk: WeatherSlice<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -1469,7 +1651,7 @@ impl StreamingWindGustAccumulator {
             chunk_levels,
             n_outer,
             n_inner,
-            |col_start, mut tile| {
+            &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
@@ -1479,8 +1661,6 @@ impl StreamingWindGustAccumulator {
                     let j = col_start + lj;
                     let ps_j = ps[j];
                     let off = j * chunk_levels;
-                    let u_col = &u_chunk[off..off + chunk_levels];
-                    let v_col = &v_chunk[off..off + chunk_levels];
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
                         let pf = 0.5
@@ -1488,8 +1668,8 @@ impl StreamingWindGustAccumulator {
                                 + bk[k_glob] * ps_j
                                 + ak[k_glob + 1]
                                 + bk[k_glob + 1] * ps_j);
-                        let uk = u_col[lk].to_f64();
-                        let vk = v_col[lk].to_f64();
+                        let uk = u_chunk.get_f64(off + lk);
+                        let vk = v_chunk.get_f64(off + lk);
                         if tile.step_col(lj, pf, uk, vk) {
                             tile_done += 1;
                             break;
@@ -1498,7 +1678,7 @@ impl StreamingWindGustAccumulator {
                 }
                 tile_done
             },
-            |o, col_start, mut tile| {
+            &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
                 if active_cols == 0 {
@@ -1506,6 +1686,8 @@ impl StreamingWindGustAccumulator {
                 }
                 let global_col_start = o * n_inner + col_start;
                 let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let mut u_scratch = RowScratch::for_slice(u_chunk, tile_cols);
+                let mut v_scratch = RowScratch::for_slice(v_chunk, tile_cols);
                 let mut tile_done = 0usize;
                 for lk in (0..chunk_levels).rev() {
                     if active_cols == 0 {
@@ -1517,17 +1699,15 @@ impl StreamingWindGustAccumulator {
                     let a1 = ak[k_glob + 1];
                     let b1 = bk[k_glob + 1];
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
-                    let u_row = &u_chunk[row_off..row_off + tile_cols];
-                    let v_row = &v_chunk[row_off..row_off + tile_cols];
+                    let u_row = read_tile_row_f64(u_chunk, row_off, tile_cols, &mut u_scratch);
+                    let v_row = read_tile_row_f64(v_chunk, row_off, tile_cols, &mut v_scratch);
                     for lj in 0..tile_cols {
                         if tile.done[lj] != 0 {
                             continue;
                         }
                         let ps_j = ps_row[lj];
                         let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
-                        let uk = u_row[lj].to_f64();
-                        let vk = v_row[lj].to_f64();
-                        if tile.step_col(lj, pf, uk, vk) {
+                        if tile.step_col(lj, pf, u_row[lj], v_row[lj]) {
                             tile_done += 1;
                             active_cols -= 1;
                         }
@@ -1556,7 +1736,7 @@ define_weather_tile!(WindGustTile, {
 });
 
 impl WindGustTile<'_> {
-    #[inline(always)]
+    #[inline(never)]
     fn step_col(&mut self, lj: usize, pf: f64, uk: f64, vk: f64) -> bool {
         if self.prev_p[lj].is_finite() {
             if self.got_950[lj] == 0 && self.prev_p[lj] >= 95_000.0 && pf <= 95_000.0 {
@@ -1785,6 +1965,25 @@ impl StreamingPrecipitationTypeAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            precip_rate,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: WeatherSlice<'_>,
+        precip_rate: Option<&[f64]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -1835,7 +2034,7 @@ impl StreamingPrecipitationTypeAccumulator {
             chunk_levels,
             n_outer,
             n_inner,
-            |col_start, mut tile| {
+            &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
@@ -1853,7 +2052,6 @@ impl StreamingPrecipitationTypeAccumulator {
                     }
                     let ps_j = ps[j];
                     let off = j * chunk_levels;
-                    let t_col = &t_chunk[off..off + chunk_levels];
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
                         let pf = 0.5
@@ -1861,7 +2059,7 @@ impl StreamingPrecipitationTypeAccumulator {
                                 + bk[k_glob] * ps_j
                                 + ak[k_glob + 1]
                                 + bk[k_glob + 1] * ps_j);
-                        let tk = t_col[lk].to_f64();
+                        let tk = t_chunk.get_f64(off + lk);
                         if tile.step_col(lj, &ctx, k_glob, pf, tk) {
                             tile_done += 1;
                             break;
@@ -1870,7 +2068,7 @@ impl StreamingPrecipitationTypeAccumulator {
                 }
                 tile_done
             },
-            |o, col_start, mut tile| {
+            &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let global_col_start = o * n_inner + col_start;
                 let mut tile_done = 0usize;
@@ -1889,6 +2087,7 @@ impl StreamingPrecipitationTypeAccumulator {
                     return tile_done;
                 }
                 let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
                 for lk in (0..chunk_levels).rev() {
                     if active_cols == 0 {
                         break;
@@ -1899,15 +2098,14 @@ impl StreamingPrecipitationTypeAccumulator {
                     let a1 = ak[k_glob + 1];
                     let b1 = bk[k_glob + 1];
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
-                    let t_row = &t_chunk[row_off..row_off + tile_cols];
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
                     for lj in 0..tile_cols {
                         if tile.done[lj] != 0 {
                             continue;
                         }
                         let ps_j = ps_row[lj];
                         let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
-                        let tk = t_row[lj].to_f64();
-                        if tile.step_col(lj, &ctx, k_glob, pf, tk) {
+                        if tile.step_col(lj, &ctx, k_glob, pf, t_row[lj]) {
                             tile_done += 1;
                             active_cols -= 1;
                         }
@@ -1939,7 +2137,7 @@ struct PrecipTypeStepCtx {
 }
 
 impl PrecipTypeTile<'_> {
-    #[inline(always)]
+    #[inline(never)]
     fn step_col(
         &mut self,
         lj: usize,
@@ -2121,6 +2319,25 @@ impl StreamingCapeCinAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            WeatherSlice::from_slice(q_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: WeatherSlice<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
@@ -2176,7 +2393,7 @@ impl StreamingCapeCinAccumulator {
             chunk_levels,
             n_outer,
             n_inner,
-            |col_start, mut tile| {
+            &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
@@ -2186,14 +2403,12 @@ impl StreamingCapeCinAccumulator {
                     let j = col_start + lj;
                     let ps_j = ps[j];
                     let off = j * chunk_levels;
-                    let t_col = &t_chunk[off..off + chunk_levels];
-                    let q_col = &q_chunk[off..off + chunk_levels];
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                        let tk = t_col[lk].to_f64();
-                        let qk = q_col[lk].to_f64().max(0.0);
+                        let tk = t_chunk.get_f64(off + lk);
+                        let qk = q_chunk.get_f64(off + lk).max(0.0);
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), tk, qk) {
                             tile_done += 1;
                             break;
@@ -2202,7 +2417,7 @@ impl StreamingCapeCinAccumulator {
                 }
                 tile_done
             },
-            |o, col_start, mut tile| {
+            &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
                 if active_cols == 0 {
@@ -2210,6 +2425,8 @@ impl StreamingCapeCinAccumulator {
                 }
                 let global_col_start = o * n_inner + col_start;
                 let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_slice(q_chunk, tile_cols);
                 let mut tile_done = 0usize;
                 for lk in (0..chunk_levels).rev() {
                     if active_cols == 0 {
@@ -2221,8 +2438,8 @@ impl StreamingCapeCinAccumulator {
                     let a1 = ak[k_glob + 1];
                     let b1 = bk[k_glob + 1];
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
-                    let t_row = &t_chunk[row_off..row_off + tile_cols];
-                    let q_row = &q_chunk[row_off..row_off + tile_cols];
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row = read_tile_row_f64(q_chunk, row_off, tile_cols, &mut q_scratch);
                     for lj in 0..tile_cols {
                         if tile.done[lj] != 0 {
                             continue;
@@ -2230,8 +2447,8 @@ impl StreamingCapeCinAccumulator {
                         let ps_j = ps_row[lj];
                         let p0 = a0 + b0 * ps_j;
                         let p1 = a1 + b1 * ps_j;
-                        let tk = t_row[lj].to_f64();
-                        let qk = q_row[lj].to_f64().max(0.0);
+                        let tk = t_row[lj];
+                        let qk = q_row[lj].max(0.0);
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), tk, qk) {
                             tile_done += 1;
                             active_cols -= 1;
@@ -2267,7 +2484,7 @@ struct CapeCinStepCtx {
 }
 
 impl CapeCinTile<'_> {
-    #[inline(always)]
+    #[inline(never)]
     fn step_col(
         &mut self,
         lj: usize,
@@ -2280,7 +2497,7 @@ impl CapeCinTile<'_> {
         let (p0, p1) = p_pair;
         let pf = 0.5 * (p0 + p1);
         let (lnpr, alph) =
-            eval_gphpre_layer_fast(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
         let rt = (ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * qk) * tk;
         let z_k = (self.phi_half[lj] + alph * rt) * ctx.inv_g;
         self.phi_half[lj] += rt * lnpr;
@@ -2493,6 +2710,23 @@ impl StreamingTropopauseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: WeatherSlice<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -2540,7 +2774,7 @@ impl StreamingTropopauseAccumulator {
             chunk_levels,
             n_outer,
             n_inner,
-            |col_start, mut tile| {
+            &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
@@ -2550,7 +2784,6 @@ impl StreamingTropopauseAccumulator {
                     let j = col_start + lj;
                     let ps_j = ps[j];
                     let off = j * chunk_levels;
-                    let t_col = &t_chunk[off..off + chunk_levels];
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
                         let pf = 0.5
@@ -2558,7 +2791,7 @@ impl StreamingTropopauseAccumulator {
                                 + bk[k_glob] * ps_j
                                 + ak[k_glob + 1]
                                 + bk[k_glob + 1] * ps_j);
-                        let tk = t_col[lk].to_f64();
+                        let tk = t_chunk.get_f64(off + lk);
                         if tile.step_col(lj, &ctx, k_glob, pf, tk) {
                             tile_done += 1;
                             break;
@@ -2567,7 +2800,7 @@ impl StreamingTropopauseAccumulator {
                 }
                 tile_done
             },
-            |o, col_start, mut tile| {
+            &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
                 let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
                 if active_cols == 0 {
@@ -2575,6 +2808,7 @@ impl StreamingTropopauseAccumulator {
                 }
                 let global_col_start = o * n_inner + col_start;
                 let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
                 let mut tile_done = 0usize;
                 for lk in (0..chunk_levels).rev() {
                     if active_cols == 0 {
@@ -2586,15 +2820,14 @@ impl StreamingTropopauseAccumulator {
                     let a1 = ak[k_glob + 1];
                     let b1 = bk[k_glob + 1];
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
-                    let t_row = &t_chunk[row_off..row_off + tile_cols];
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
                     for lj in 0..tile_cols {
                         if tile.done[lj] != 0 {
                             continue;
                         }
                         let ps_j = ps_row[lj];
                         let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
-                        let tk = t_row[lj].to_f64();
-                        if tile.step_col(lj, &ctx, k_glob, pf, tk) {
+                        if tile.step_col(lj, &ctx, k_glob, pf, t_row[lj]) {
                             tile_done += 1;
                             active_cols -= 1;
                         }
@@ -2626,7 +2859,7 @@ struct TropopauseStepCtx {
 }
 
 impl TropopauseTile<'_> {
-    #[inline(always)]
+    #[inline(never)]
     fn step_col(
         &mut self,
         lj: usize,

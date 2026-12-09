@@ -16,9 +16,7 @@ use crate::conservative_remap::{
     fmax_fast, fmin_fast, ppm_cell_coeffs_flags, ppm_sub_mean, ConservativeRemapConfig,
     ConservativeRemapMethod, OutOfBoundsPolicy,
 };
-use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
-};
+use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::ocean::{
     eval_hermite, ocean_potential_density_point, pchip_edge_slope, pchip_interior_slope,
     IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
@@ -30,6 +28,54 @@ use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
     HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
+
+trait FloatReader: Sync {
+    fn fill_f64(&self, start: usize, dst: &mut [f64]);
+}
+
+impl<T: FullposFloat> FloatReader for &[T] {
+    #[inline(always)]
+    fn fill_f64(&self, start: usize, dst: &mut [f64]) {
+        let n = dst.len();
+        for (d, &s) in dst.iter_mut().zip(self[start..start + n].iter()) {
+            *d = s.to_f64();
+        }
+    }
+}
+
+struct TileF64Buf {
+    stack: [f64; 256],
+    heap: Vec<f64>,
+    len: usize,
+}
+
+impl TileF64Buf {
+    #[inline]
+    fn new(len: usize) -> Self {
+        if len <= 256 {
+            Self {
+                stack: [0.0; 256],
+                heap: Vec::new(),
+                len,
+            }
+        } else {
+            Self {
+                stack: [0.0; 256],
+                heap: vec![0.0; len],
+                len,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [f64] {
+        if self.heap.is_empty() {
+            &mut self.stack[..self.len]
+        } else {
+            &mut self.heap[..self.len]
+        }
+    }
+}
 
 #[inline]
 fn next_opt_chunk<'a, T>(it: &mut Option<std::slice::ChunksMut<'a, T>>) -> &'a mut [T] {
@@ -323,8 +369,40 @@ impl StreamingConservativeRemapAccumulator {
             return Ok(());
         }
 
+        self.update_chunk_inner(
+            k_start,
+            k_stop,
+            &q_chunk,
+            src_p_half_chunk.as_ref().map(|s| s as &dyn FloatReader),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_chunk_inner(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        q_chunk: &dyn FloatReader,
+        src_p_half_chunk: Option<&dyn FloatReader>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let chunk_levels = k_stop - k_start;
+        let is_hybrid = !self.src_ak.is_empty();
         let tile_w = stream_tile_cols().max(1);
         let use_par = should_parallelize(self.ncol * chunk_levels);
+        let p_1d_buf = if !is_hybrid && self.src_p_half_1d.is_empty() && p_is_1d {
+            let p_s = src_p_half_chunk.unwrap();
+            let mut v = vec![0.0_f64; chunk_levels + 1];
+            p_s.fill_f64(0, &mut v);
+            v
+        } else {
+            Vec::new()
+        };
         let ctx = RemapCtx {
             nlev: self.nlev,
             nout: self.nout,
@@ -358,63 +436,34 @@ impl StreamingConservativeRemapAccumulator {
                 self.nout,
                 tile_w,
             );
-            let run_tile = |(t_idx, mut tile): (usize, RemapTile<'_>)| {
-                let col_start = t_idx * tile_w;
-                let tile_cols = tile.has_nan.len();
-                for lj in 0..tile_cols {
-                    if tile.has_nan[lj] != 0 {
-                        continue;
-                    }
-                    let j = col_start + lj;
-                    let tgt_off = if ctx.tgt_is_1d { 0 } else { j * ctx.nout };
-                    let t_lo = &ctx.tgt_p_lo[tgt_off..tgt_off + ctx.nout];
-                    let t_hi = &ctx.tgt_p_hi[tgt_off..tgt_off + ctx.nout];
-                    let q_col = &q_chunk[j * chunk_levels..(j + 1) * chunk_levels];
-                    let ps_j = if ctx.is_hybrid { ctx.ps[j] } else { 0.0 };
-                    for lk in 0..chunk_levels {
-                        if tile.has_nan[lj] != 0 {
-                            break;
-                        }
-                        let k_glob = k_start + lk;
-                        let qv = q_col[lk].to_f64();
-                        let (a, b) = if ctx.is_hybrid {
-                            let p0 = ctx.src_ak[k_glob] + ctx.src_bk[k_glob] * ps_j;
-                            let p1 = ctx.src_ak[k_glob + 1] + ctx.src_bk[k_glob + 1] * ps_j;
-                            if p0 <= p1 {
-                                (p0, p1)
-                            } else {
-                                (p1, p0)
-                            }
-                        } else if ctx.has_src_1d {
-                            let p0 = ctx.src_p_half_1d[k_glob];
-                            let p1 = ctx.src_p_half_1d[k_glob + 1];
-                            if p0 <= p1 {
-                                (p0, p1)
-                            } else {
-                                (p1, p0)
-                            }
-                        } else {
-                            let p_s = src_p_half_chunk.unwrap();
-                            let (p0, p1) = if ctx.p_is_1d {
-                                (p_s[lk].to_f64(), p_s[lk + 1].to_f64())
-                            } else {
-                                let off = j * (chunk_levels + 1) + lk;
-                                (p_s[off].to_f64(), p_s[off + 1].to_f64())
-                            };
-                            if p0 <= p1 {
-                                (p0, p1)
-                            } else {
-                                (p1, p0)
-                            }
-                        };
-                        process_remap_cell(&mut tile, lj, k_glob, &ctx, qv, a, b, t_lo, t_hi);
-                    }
-                }
-            };
             if use_par {
-                tiles.into_par_iter().enumerate().for_each(run_tile);
+                tiles.into_par_iter().enumerate().for_each(|(t_idx, tile)| {
+                    process_remap_tile_1d(
+                        t_idx,
+                        tile,
+                        tile_w,
+                        k_start,
+                        chunk_levels,
+                        q_chunk,
+                        src_p_half_chunk,
+                        &p_1d_buf,
+                        &ctx,
+                    );
+                });
             } else {
-                tiles.into_iter().enumerate().for_each(run_tile);
+                for (t_idx, tile) in tiles.into_iter().enumerate() {
+                    process_remap_tile_1d(
+                        t_idx,
+                        tile,
+                        tile_w,
+                        k_start,
+                        chunk_levels,
+                        q_chunk,
+                        src_p_half_chunk,
+                        &p_1d_buf,
+                        &ctx,
+                    );
+                }
             }
         } else {
             let tiles = collect_remap_tiles_strided(
@@ -434,107 +483,36 @@ impl StreamingConservativeRemapAccumulator {
                 n_inner,
                 tile_w,
             );
-            let run_strided_tile = |(o, ci_start, mut tile): (usize, usize, RemapTile<'_>)| {
-                let tile_cols = tile.has_nan.len();
-                let row_col_start = o * n_inner + ci_start;
-                let ps_tile = if ctx.is_hybrid {
-                    &ctx.ps[row_col_start..row_col_start + tile_cols]
-                } else {
-                    &[]
-                };
-                for lk in 0..chunk_levels {
-                    let k_glob = k_start + lk;
-                    let q_off = (o * chunk_levels + lk) * n_inner + ci_start;
-                    let q_row = &q_chunk[q_off..q_off + tile_cols];
-                    let (a_1d, b_1d) = if !ctx.is_hybrid && ctx.has_src_1d {
-                        let p0 = ctx.src_p_half_1d[k_glob];
-                        let p1 = ctx.src_p_half_1d[k_glob + 1];
-                        if p0 <= p1 {
-                            (p0, p1)
-                        } else {
-                            (p1, p0)
-                        }
-                    } else if !ctx.is_hybrid && !ctx.has_src_1d && ctx.p_is_1d {
-                        let p_s = src_p_half_chunk.unwrap();
-                        let p0 = p_s[lk].to_f64();
-                        let p1 = p_s[lk + 1].to_f64();
-                        if p0 <= p1 {
-                            (p0, p1)
-                        } else {
-                            (p1, p0)
-                        }
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    let (p0_row, p1_row) = if !ctx.is_hybrid && !ctx.has_src_1d && !ctx.p_is_1d {
-                        let p_s = src_p_half_chunk.unwrap();
-                        let p0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
-                        let p1_off = p0_off + n_inner;
-                        (
-                            Some(&p_s[p0_off..p0_off + tile_cols]),
-                            Some(&p_s[p1_off..p1_off + tile_cols]),
-                        )
-                    } else {
-                        (None, None)
-                    };
-                    let a_k0 = if ctx.is_hybrid {
-                        ctx.src_ak[k_glob]
-                    } else {
-                        0.0
-                    };
-                    let b_k0 = if ctx.is_hybrid {
-                        ctx.src_bk[k_glob]
-                    } else {
-                        0.0
-                    };
-                    let a_k1 = if ctx.is_hybrid {
-                        ctx.src_ak[k_glob + 1]
-                    } else {
-                        0.0
-                    };
-                    let b_k1 = if ctx.is_hybrid {
-                        ctx.src_bk[k_glob + 1]
-                    } else {
-                        0.0
-                    };
-
-                    for lj in 0..tile_cols {
-                        if tile.has_nan[lj] != 0 {
-                            continue;
-                        }
-                        let j = row_col_start + lj;
-                        let tgt_off = if ctx.tgt_is_1d { 0 } else { j * ctx.nout };
-                        let t_lo = &ctx.tgt_p_lo[tgt_off..tgt_off + ctx.nout];
-                        let t_hi = &ctx.tgt_p_hi[tgt_off..tgt_off + ctx.nout];
-                        let qv = q_row[lj].to_f64();
-                        let (a, b) = if ctx.is_hybrid {
-                            let ps_j = ps_tile[lj];
-                            let p0 = a_k0 + b_k0 * ps_j;
-                            let p1 = a_k1 + b_k1 * ps_j;
-                            if p0 <= p1 {
-                                (p0, p1)
-                            } else {
-                                (p1, p0)
-                            }
-                        } else if let (Some(r0), Some(r1)) = (p0_row, p1_row) {
-                            let p0 = r0[lj].to_f64();
-                            let p1 = r1[lj].to_f64();
-                            if p0 <= p1 {
-                                (p0, p1)
-                            } else {
-                                (p1, p0)
-                            }
-                        } else {
-                            (a_1d, b_1d)
-                        };
-                        process_remap_cell(&mut tile, lj, k_glob, &ctx, qv, a, b, t_lo, t_hi);
-                    }
-                }
-            };
             if use_par {
-                tiles.into_par_iter().for_each(run_strided_tile);
+                tiles.into_par_iter().for_each(|(o, ci_start, tile)| {
+                    process_remap_tile_strided(
+                        o,
+                        ci_start,
+                        tile,
+                        k_start,
+                        chunk_levels,
+                        n_inner,
+                        q_chunk,
+                        src_p_half_chunk,
+                        &p_1d_buf,
+                        &ctx,
+                    );
+                });
             } else {
-                tiles.into_iter().for_each(run_strided_tile);
+                for (o, ci_start, tile) in tiles {
+                    process_remap_tile_strided(
+                        o,
+                        ci_start,
+                        tile,
+                        k_start,
+                        chunk_levels,
+                        n_inner,
+                        q_chunk,
+                        src_p_half_chunk,
+                        &p_1d_buf,
+                        &ctx,
+                    );
+                }
             }
         }
 
@@ -640,167 +618,368 @@ impl StreamingConservativeRemapAccumulator {
         if self.ncol == 0 || self.nout == 0 {
             return;
         }
+        let tile_w = stream_tile_cols().max(1);
+        let tile_out_elems = tile_w * self.nout;
+
+        if should_parallelize(self.ncol * self.nout) {
+            num.par_chunks_mut(tile_out_elems)
+                .zip(den.par_chunks_mut(tile_out_elems))
+                .enumerate()
+                .for_each(|(t_idx, (num_tile, den_tile))| {
+                    self.finalize_remap_tile(t_idx, tile_w, num_tile, den_tile);
+                });
+        } else {
+            for (t_idx, (num_tile, den_tile)) in num
+                .chunks_mut(tile_out_elems)
+                .zip(den.chunks_mut(tile_out_elems))
+                .enumerate()
+            {
+                self.finalize_remap_tile(t_idx, tile_w, num_tile, den_tile);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finalize_remap_tile(
+        &self,
+        t_idx: usize,
+        tile_w: usize,
+        num_tile: &mut [f64],
+        den_tile: &mut [f64],
+    ) {
         let nout = self.nout;
         let nlev = self.nlev;
         let is_ppm = self.config.method == ConservativeRemapMethod::Ppm;
         let pos_def = self.config.positive_definite;
-        let tile_w = stream_tile_cols().max(1);
-        let tile_out_elems = tile_w * nout;
+        let col_start = t_idx * tile_w;
+        let tile_cols = num_tile.len() / nout;
+        for lj in 0..tile_cols {
+            let j = col_start + lj;
+            let out_base = lj * nout;
+            if self.has_nan[j] != 0 {
+                num_tile[out_base..out_base + nout].fill(f64::NAN);
+                continue;
+            }
+            let tgt_off = if self.tgt_is_1d { 0 } else { j * nout };
+            let t_lo = &self.tgt_p_lo[tgt_off..tgt_off + nout];
+            let t_hi = &self.tgt_p_hi[tgt_off..tgt_off + nout];
 
-        let finalize_tile = |(t_idx, (num_tile, den_tile)): (usize, (&mut [f64], &mut [f64]))| {
-            let col_start = t_idx * tile_w;
-            let tile_cols = num_tile.len() / nout;
-            for lj in 0..tile_cols {
-                let j = col_start + lj;
-                let out_base = lj * nout;
-                if self.has_nan[j] != 0 {
-                    num_tile[out_base..out_base + nout].fill(f64::NAN);
-                    continue;
-                }
-                let tgt_off = if self.tgt_is_1d { 0 } else { j * nout };
-                let t_lo = &self.tgt_p_lo[tgt_off..tgt_off + nout];
-                let t_hi = &self.tgt_p_hi[tgt_off..tgt_off + nout];
-
-                if is_ppm {
-                    let rbase = j * 5;
-                    let rlen = self.ring_len[j] as usize;
-                    let plo = &self.ring_p_lo[rbase..rbase + rlen];
-                    let phi = &self.ring_p_hi[rbase..rbase + rlen];
-                    let rq = &self.ring_q[rbase..rbase + rlen];
-                    if nlev == 1 {
+            if is_ppm {
+                let rbase = j * 5;
+                let rlen = self.ring_len[j] as usize;
+                let plo = &self.ring_p_lo[rbase..rbase + rlen];
+                let phi = &self.ring_p_hi[rbase..rbase + rlen];
+                let rq = &self.ring_q[rbase..rbase + rlen];
+                if nlev == 1 {
+                    accumulate_pwc_cell(
+                        plo[0],
+                        phi[0],
+                        rq[0],
+                        t_lo,
+                        t_hi,
+                        &mut num_tile[out_base..out_base + nout],
+                        &mut den_tile[out_base..out_base + nout],
+                    );
+                } else if nlev == 2 {
+                    for idx in 0..2 {
                         accumulate_pwc_cell(
-                            plo[0],
-                            phi[0],
-                            rq[0],
-                            t_lo,
-                            t_hi,
-                            &mut num_tile[out_base..out_base + nout],
-                            &mut den_tile[out_base..out_base + nout],
-                        );
-                    } else if nlev == 2 {
-                        for idx in 0..2 {
-                            accumulate_pwc_cell(
-                                plo[idx],
-                                phi[idx],
-                                rq[idx],
-                                t_lo,
-                                t_hi,
-                                &mut num_tile[out_base..out_base + nout],
-                                &mut den_tile[out_base..out_base + nout],
-                            );
-                        }
-                    } else if nlev == 3 {
-                        // nlev=3: k=0 was emitted when k=2 arrived; emit k=1 and k=2
-                        emit_ppm_from_window(
-                            plo,
-                            phi,
-                            rq,
-                            1,
-                            false,
-                            false,
-                            pos_def,
-                            t_lo,
-                            t_hi,
-                            &mut num_tile[out_base..out_base + nout],
-                            &mut den_tile[out_base..out_base + nout],
-                        );
-                        emit_ppm_from_window(
-                            plo,
-                            phi,
-                            rq,
-                            2,
-                            false,
-                            true,
-                            pos_def,
-                            t_lo,
-                            t_hi,
-                            &mut num_tile[out_base..out_base + nout],
-                            &mut den_tile[out_base..out_base + nout],
-                        );
-                    } else {
-                        // Flush last 2 cells: `rlen - 2` (nlev-2) and `rlen - 1` (nlev-1)
-                        emit_ppm_from_window(
-                            plo,
-                            phi,
-                            rq,
-                            rlen - 2,
-                            false,
-                            false,
-                            pos_def,
-                            t_lo,
-                            t_hi,
-                            &mut num_tile[out_base..out_base + nout],
-                            &mut den_tile[out_base..out_base + nout],
-                        );
-                        emit_ppm_from_window(
-                            plo,
-                            phi,
-                            rq,
-                            rlen - 1,
-                            false,
-                            true,
-                            pos_def,
+                            plo[idx],
+                            phi[idx],
+                            rq[idx],
                             t_lo,
                             t_hi,
                             &mut num_tile[out_base..out_base + nout],
                             &mut den_tile[out_base..out_base + nout],
                         );
                     }
-                }
-
-                let p_top = self.p_top_col[j];
-                let p_bot = self.p_bot_col[j];
-                let tol = 1.0e-12 * (p_bot - p_top).max(1.0);
-                for m in 0..nout {
-                    let ta = t_lo[m];
-                    let tb = t_hi[m];
-                    let tdp = tb - ta;
-                    let ov_den = den_tile[out_base + m];
-                    let val = match self.config.out_of_bounds {
-                        OutOfBoundsPolicy::Nan => {
-                            if ta < p_top - tol || tb > p_bot + tol || ov_den <= 0.0 {
-                                f64::NAN
-                            } else {
-                                num_tile[out_base + m] / ov_den
-                            }
-                        }
-                        OutOfBoundsPolicy::Renormalize => {
-                            if ov_den > 0.0 {
-                                num_tile[out_base + m] / ov_den
-                            } else {
-                                f64::NAN
-                            }
-                        }
-                        OutOfBoundsPolicy::Clamp => {
-                            let top_part =
-                                fmax_fast(fmin_fast(tb, p_top) - ta, 0.0) * self.q_top[j];
-                            let bot_part =
-                                fmax_fast(tb - fmax_fast(ta, p_bot), 0.0) * self.q_bot[j];
-                            (num_tile[out_base + m] + top_part + bot_part) / tdp
-                        }
-                    };
-                    num_tile[out_base + m] = if pos_def && val.is_finite() {
-                        fmax_fast(val, 0.0)
-                    } else {
-                        val
-                    };
-                }
-                if self.tgt_reversed {
-                    num_tile[out_base..out_base + nout].reverse();
+                } else if nlev == 3 {
+                    // nlev=3: k=0 was emitted when k=2 arrived; emit k=1 and k=2
+                    emit_ppm_from_window(
+                        plo,
+                        phi,
+                        rq,
+                        1,
+                        false,
+                        false,
+                        pos_def,
+                        t_lo,
+                        t_hi,
+                        &mut num_tile[out_base..out_base + nout],
+                        &mut den_tile[out_base..out_base + nout],
+                    );
+                    emit_ppm_from_window(
+                        plo,
+                        phi,
+                        rq,
+                        2,
+                        false,
+                        true,
+                        pos_def,
+                        t_lo,
+                        t_hi,
+                        &mut num_tile[out_base..out_base + nout],
+                        &mut den_tile[out_base..out_base + nout],
+                    );
+                } else {
+                    // Flush last 2 cells: `rlen - 2` (nlev-2) and `rlen - 1` (nlev-1)
+                    emit_ppm_from_window(
+                        plo,
+                        phi,
+                        rq,
+                        rlen - 2,
+                        false,
+                        false,
+                        pos_def,
+                        t_lo,
+                        t_hi,
+                        &mut num_tile[out_base..out_base + nout],
+                        &mut den_tile[out_base..out_base + nout],
+                    );
+                    emit_ppm_from_window(
+                        plo,
+                        phi,
+                        rq,
+                        rlen - 1,
+                        false,
+                        true,
+                        pos_def,
+                        t_lo,
+                        t_hi,
+                        &mut num_tile[out_base..out_base + nout],
+                        &mut den_tile[out_base..out_base + nout],
+                    );
                 }
             }
+
+            let p_top = self.p_top_col[j];
+            let p_bot = self.p_bot_col[j];
+            let tol = 1.0e-12 * (p_bot - p_top).max(1.0);
+            for m in 0..nout {
+                let ta = t_lo[m];
+                let tb = t_hi[m];
+                let tdp = tb - ta;
+                let ov_den = den_tile[out_base + m];
+                let val = match self.config.out_of_bounds {
+                    OutOfBoundsPolicy::Nan => {
+                        if ta < p_top - tol || tb > p_bot + tol || ov_den <= 0.0 {
+                            f64::NAN
+                        } else {
+                            num_tile[out_base + m] / ov_den
+                        }
+                    }
+                    OutOfBoundsPolicy::Renormalize => {
+                        if ov_den > 0.0 {
+                            num_tile[out_base + m] / ov_den
+                        } else {
+                            f64::NAN
+                        }
+                    }
+                    OutOfBoundsPolicy::Clamp => {
+                        let top_part = fmax_fast(fmin_fast(tb, p_top) - ta, 0.0) * self.q_top[j];
+                        let bot_part = fmax_fast(tb - fmax_fast(ta, p_bot), 0.0) * self.q_bot[j];
+                        (num_tile[out_base + m] + top_part + bot_part) / tdp
+                    }
+                };
+                num_tile[out_base + m] = if pos_def && val.is_finite() {
+                    fmax_fast(val, 0.0)
+                } else {
+                    val
+                };
+            }
+            if self.tgt_reversed {
+                num_tile[out_base..out_base + nout].reverse();
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn process_remap_tile_1d(
+    t_idx: usize,
+    mut tile: RemapTile<'_>,
+    tile_w: usize,
+    k_start: usize,
+    chunk_levels: usize,
+    q_chunk: &dyn FloatReader,
+    src_p_half_chunk: Option<&dyn FloatReader>,
+    p_1d_buf: &[f64],
+    ctx: &RemapCtx<'_>,
+) {
+    let col_start = t_idx * tile_w;
+    let tile_cols = tile.has_nan.len();
+    let mut q_buf = TileF64Buf::new(chunk_levels);
+    let mut p_buf = TileF64Buf::new(if !ctx.is_hybrid && !ctx.has_src_1d && !ctx.p_is_1d {
+        chunk_levels + 1
+    } else {
+        0
+    });
+    for lj in 0..tile_cols {
+        if tile.has_nan[lj] != 0 {
+            continue;
+        }
+        let j = col_start + lj;
+        let tgt_off = if ctx.tgt_is_1d { 0 } else { j * ctx.nout };
+        let t_lo = &ctx.tgt_p_lo[tgt_off..tgt_off + ctx.nout];
+        let t_hi = &ctx.tgt_p_hi[tgt_off..tgt_off + ctx.nout];
+        let q_col = q_buf.as_mut_slice();
+        q_chunk.fill_f64(j * chunk_levels, q_col);
+        let p_col = p_buf.as_mut_slice();
+        if !p_col.is_empty() {
+            src_p_half_chunk
+                .unwrap()
+                .fill_f64(j * (chunk_levels + 1), p_col);
+        }
+        let ps_j = if ctx.is_hybrid { ctx.ps[j] } else { 0.0 };
+        for lk in 0..chunk_levels {
+            if tile.has_nan[lj] != 0 {
+                break;
+            }
+            let k_glob = k_start + lk;
+            let qv = q_col[lk];
+            let (a, b) = if ctx.is_hybrid {
+                let p0 = ctx.src_ak[k_glob] + ctx.src_bk[k_glob] * ps_j;
+                let p1 = ctx.src_ak[k_glob + 1] + ctx.src_bk[k_glob + 1] * ps_j;
+                if p0 <= p1 {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                }
+            } else if ctx.has_src_1d {
+                let p0 = ctx.src_p_half_1d[k_glob];
+                let p1 = ctx.src_p_half_1d[k_glob + 1];
+                if p0 <= p1 {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                }
+            } else {
+                let (p0, p1) = if ctx.p_is_1d {
+                    (p_1d_buf[lk], p_1d_buf[lk + 1])
+                } else {
+                    (p_col[lk], p_col[lk + 1])
+                };
+                if p0 <= p1 {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                }
+            };
+            process_remap_cell(&mut tile, lj, k_glob, ctx, qv, a, b, t_lo, t_hi);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn process_remap_tile_strided(
+    o: usize,
+    ci_start: usize,
+    mut tile: RemapTile<'_>,
+    k_start: usize,
+    chunk_levels: usize,
+    n_inner: usize,
+    q_chunk: &dyn FloatReader,
+    src_p_half_chunk: Option<&dyn FloatReader>,
+    p_1d_buf: &[f64],
+    ctx: &RemapCtx<'_>,
+) {
+    let tile_cols = tile.has_nan.len();
+    let row_col_start = o * n_inner + ci_start;
+    let ps_tile = if ctx.is_hybrid {
+        &ctx.ps[row_col_start..row_col_start + tile_cols]
+    } else {
+        &[]
+    };
+    let mut q_buf = TileF64Buf::new(tile_cols);
+    let need_p_rows = !ctx.is_hybrid && !ctx.has_src_1d && !ctx.p_is_1d;
+    let mut p0_buf = TileF64Buf::new(if need_p_rows { tile_cols } else { 0 });
+    let mut p1_buf = TileF64Buf::new(if need_p_rows { tile_cols } else { 0 });
+
+    for lk in 0..chunk_levels {
+        let k_glob = k_start + lk;
+        let q_off = (o * chunk_levels + lk) * n_inner + ci_start;
+        let q_row = q_buf.as_mut_slice();
+        q_chunk.fill_f64(q_off, q_row);
+        let (a_1d, b_1d) = if !ctx.is_hybrid && ctx.has_src_1d {
+            let p0 = ctx.src_p_half_1d[k_glob];
+            let p1 = ctx.src_p_half_1d[k_glob + 1];
+            if p0 <= p1 {
+                (p0, p1)
+            } else {
+                (p1, p0)
+            }
+        } else if !ctx.is_hybrid && !ctx.has_src_1d && ctx.p_is_1d {
+            let p0 = p_1d_buf[lk];
+            let p1 = p_1d_buf[lk + 1];
+            if p0 <= p1 {
+                (p0, p1)
+            } else {
+                (p1, p0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        let p0_row = p0_buf.as_mut_slice();
+        let p1_row = p1_buf.as_mut_slice();
+        if need_p_rows {
+            let p_s = src_p_half_chunk.unwrap();
+            let p0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
+            let p1_off = p0_off + n_inner;
+            p_s.fill_f64(p0_off, p0_row);
+            p_s.fill_f64(p1_off, p1_row);
+        }
+        let a_k0 = if ctx.is_hybrid {
+            ctx.src_ak[k_glob]
+        } else {
+            0.0
+        };
+        let b_k0 = if ctx.is_hybrid {
+            ctx.src_bk[k_glob]
+        } else {
+            0.0
+        };
+        let a_k1 = if ctx.is_hybrid {
+            ctx.src_ak[k_glob + 1]
+        } else {
+            0.0
+        };
+        let b_k1 = if ctx.is_hybrid {
+            ctx.src_bk[k_glob + 1]
+        } else {
+            0.0
         };
 
-        if should_parallelize(self.ncol * nout) {
-            num.par_chunks_mut(tile_out_elems)
-                .zip(den.par_chunks_mut(tile_out_elems))
-                .enumerate()
-                .for_each(finalize_tile);
-        } else {
-            num.chunks_mut(tile_out_elems)
-                .zip(den.chunks_mut(tile_out_elems))
-                .enumerate()
-                .for_each(finalize_tile);
+        for lj in 0..tile_cols {
+            if tile.has_nan[lj] != 0 {
+                continue;
+            }
+            let j = row_col_start + lj;
+            let tgt_off = if ctx.tgt_is_1d { 0 } else { j * ctx.nout };
+            let t_lo = &ctx.tgt_p_lo[tgt_off..tgt_off + ctx.nout];
+            let t_hi = &ctx.tgt_p_hi[tgt_off..tgt_off + ctx.nout];
+            let qv = q_row[lj];
+            let (a, b) = if ctx.is_hybrid {
+                let ps_j = ps_tile[lj];
+                let p0 = a_k0 + b_k0 * ps_j;
+                let p1 = a_k1 + b_k1 * ps_j;
+                if p0 <= p1 {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                }
+            } else if need_p_rows {
+                let p0 = p0_row[lj];
+                let p1 = p1_row[lj];
+                if p0 <= p1 {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                }
+            } else {
+                (a_1d, b_1d)
+            };
+            process_remap_cell(&mut tile, lj, k_glob, ctx, qv, a, b, t_lo, t_hi);
         }
     }
 }
@@ -962,7 +1141,6 @@ fn collect_remap_tiles_strided<'a>(
     out
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn process_remap_cell(
     tile: &mut RemapTile<'_>,
@@ -1087,7 +1265,6 @@ fn accumulate_pwc_cell(
     }
 }
 
-#[inline(always)]
 fn cw_slope_at(dp: &[f64], q: &[f64], k: usize) -> f64 {
     if k == 0 || k + 1 >= dp.len() {
         return 0.0;
@@ -1095,7 +1272,6 @@ fn cw_slope_at(dp: &[f64], q: &[f64], k: usize) -> f64 {
     cw_monotone_slope(dp[k - 1], dp[k], dp[k + 1], q[k - 1], q[k], q[k + 1])
 }
 
-#[inline(always)]
 fn cw_edge_right(
     dp: &[f64],
     q: &[f64],
@@ -1125,7 +1301,7 @@ fn cw_edge_right(
     )
 }
 
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn emit_ppm_from_window(
     plo: &[f64],
@@ -1525,34 +1701,28 @@ impl StreamingVerticalInterpAccumulator {
                 });
             }
         }
-        if use_default_thermo(Some(&self.constants)) {
-            self.update_chunk_impl(
-                k_start,
-                k_stop,
-                f0_chunk,
-                f1_chunk,
-                n_outer,
-                n_inner,
-                DefaultThermo,
-            )
-        } else {
-            let custom = self.constants.into_effective_custom()?;
-            self.update_chunk_impl(
-                k_start, k_stop, f0_chunk, f1_chunk, n_outer, n_inner, custom,
-            )
-        }
+        let thermo = self.constants.into_effective_custom()?;
+        self.update_chunk_impl(
+            k_start,
+            k_stop,
+            &f0_chunk,
+            f1_chunk.as_ref().map(|s| s as &dyn FloatReader),
+            n_outer,
+            n_inner,
+            thermo,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_chunk_impl<T: FullposFloat, C: ThermoConstSource>(
+    fn update_chunk_impl(
         &mut self,
         k_start: usize,
         k_stop: usize,
-        f0_chunk: &[T],
-        f1_chunk: Option<&[T]>,
+        f0_chunk: &dyn FloatReader,
+        f1_chunk: Option<&dyn FloatReader>,
         n_outer: usize,
         n_inner: usize,
-        thermo: C,
+        thermo: CustomThermo,
     ) -> Result<()> {
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -1675,31 +1845,30 @@ impl StreamingVerticalInterpAccumulator {
                 nout,
                 tile_w,
             );
-            let run_tile = |(t_idx, mut tile): (usize, InterpTile<'_>)| {
-                let col_start = t_idx * tile_w;
-                let tile_cols = tile.prev_pf.len();
-                for lj in 0..tile_cols {
-                    let j = col_start + lj;
-                    let ps_j = ctx.ps[j];
-                    let orog_j = if ctx.orog.is_empty() {
-                        0.0
-                    } else {
-                        ctx.orog[j]
-                    };
-                    let off = j * chunk_levels;
-                    let f0_col = &f0_chunk[off..off + chunk_levels];
-                    let f1_col = f1_chunk.map(|s| &s[off..off + chunk_levels]);
-                    for lk in (0..chunk_levels).rev() {
-                        let v0_k = f0_col[lk].to_f64();
-                        let v1_k = f1_col.map_or(0.0, |s| s[lk].to_f64());
-                        step_interp_level(&mut tile, lj, j, lk, ps_j, orog_j, v0_k, v1_k, &ctx);
-                    }
-                }
-            };
             if use_par {
-                tiles.into_par_iter().enumerate().for_each(run_tile);
+                tiles.into_par_iter().enumerate().for_each(|(t_idx, tile)| {
+                    process_interp_tile_1d(
+                        t_idx,
+                        tile,
+                        tile_w,
+                        chunk_levels,
+                        f0_chunk,
+                        f1_chunk,
+                        &ctx,
+                    );
+                });
             } else {
-                tiles.into_iter().enumerate().for_each(run_tile);
+                for (t_idx, tile) in tiles.into_iter().enumerate() {
+                    process_interp_tile_1d(
+                        t_idx,
+                        tile,
+                        tile_w,
+                        chunk_levels,
+                        f0_chunk,
+                        f1_chunk,
+                        &ctx,
+                    );
+                }
             }
         } else {
             let tiles = collect_interp_tiles_strided(
@@ -1724,37 +1893,32 @@ impl StreamingVerticalInterpAccumulator {
                 n_inner,
                 tile_w,
             );
-            let run_strided_tile = |(o, ci_start, mut tile): (usize, usize, InterpTile<'_>)| {
-                let tile_cols = tile.prev_pf.len();
-                let row_col_start = o * n_inner + ci_start;
-                let ps_row = &ctx.ps[row_col_start..row_col_start + tile_cols];
-                let orog_row = if ctx.orog.is_empty() {
-                    &[]
-                } else {
-                    &ctx.orog[row_col_start..row_col_start + tile_cols]
-                };
-                for lk in (0..chunk_levels).rev() {
-                    let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
-                    let f0_row = &f0_chunk[row_off..row_off + tile_cols];
-                    let f1_row = f1_chunk.map(|s| &s[row_off..row_off + tile_cols]);
-                    for lj in 0..tile_cols {
-                        let j = row_col_start + lj;
-                        let ps_j = ps_row[lj];
-                        let orog_j = if orog_row.is_empty() {
-                            0.0
-                        } else {
-                            orog_row[lj]
-                        };
-                        let v0_k = f0_row[lj].to_f64();
-                        let v1_k = f1_row.map_or(0.0, |s| s[lj].to_f64());
-                        step_interp_level(&mut tile, lj, j, lk, ps_j, orog_j, v0_k, v1_k, &ctx);
-                    }
-                }
-            };
             if use_par {
-                tiles.into_par_iter().for_each(run_strided_tile);
+                tiles.into_par_iter().for_each(|(o, ci_start, tile)| {
+                    process_interp_tile_strided(
+                        o,
+                        ci_start,
+                        tile,
+                        chunk_levels,
+                        n_inner,
+                        f0_chunk,
+                        f1_chunk,
+                        &ctx,
+                    );
+                });
             } else {
-                tiles.into_iter().for_each(run_strided_tile);
+                for (o, ci_start, tile) in tiles {
+                    process_interp_tile_strided(
+                        o,
+                        ci_start,
+                        tile,
+                        chunk_levels,
+                        n_inner,
+                        f0_chunk,
+                        f1_chunk,
+                        &ctx,
+                    );
+                }
             }
         }
 
@@ -1881,7 +2045,7 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
     }
 }
 
-struct InterpCtx<'a, C: ThermoConstSource> {
+struct InterpCtx<'a> {
     nlev: usize,
     nout: usize,
     chunk_levels: usize,
@@ -1901,7 +2065,7 @@ struct InterpCtx<'a, C: ThermoConstSource> {
     target_order: &'a [usize],
     target_is_1d: bool,
     icao_zp: &'a [f64; 9],
-    thermo: C,
+    thermo: CustomThermo,
 }
 
 struct InterpTile<'a> {
@@ -2097,7 +2261,89 @@ fn collect_interp_tiles_strided<'a>(
     out
 }
 
-#[inline(always)]
+#[inline(never)]
+fn process_interp_tile_1d(
+    t_idx: usize,
+    mut tile: InterpTile<'_>,
+    tile_w: usize,
+    chunk_levels: usize,
+    f0_chunk: &dyn FloatReader,
+    f1_chunk: Option<&dyn FloatReader>,
+    ctx: &InterpCtx<'_>,
+) {
+    let col_start = t_idx * tile_w;
+    let tile_cols = tile.prev_pf.len();
+    let mut f0_buf = TileF64Buf::new(chunk_levels);
+    let mut f1_buf = TileF64Buf::new(if f1_chunk.is_some() { chunk_levels } else { 0 });
+    for lj in 0..tile_cols {
+        let j = col_start + lj;
+        let ps_j = ctx.ps[j];
+        let orog_j = if ctx.orog.is_empty() {
+            0.0
+        } else {
+            ctx.orog[j]
+        };
+        let off = j * chunk_levels;
+        let f0_col = f0_buf.as_mut_slice();
+        f0_chunk.fill_f64(off, f0_col);
+        let f1_col = f1_buf.as_mut_slice();
+        if let Some(f1) = f1_chunk {
+            f1.fill_f64(off, f1_col);
+        }
+        for lk in (0..chunk_levels).rev() {
+            let v0_k = f0_col[lk];
+            let v1_k = if f1_col.is_empty() { 0.0 } else { f1_col[lk] };
+            step_interp_level(&mut tile, lj, j, lk, ps_j, orog_j, v0_k, v1_k, ctx);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn process_interp_tile_strided(
+    o: usize,
+    ci_start: usize,
+    mut tile: InterpTile<'_>,
+    chunk_levels: usize,
+    n_inner: usize,
+    f0_chunk: &dyn FloatReader,
+    f1_chunk: Option<&dyn FloatReader>,
+    ctx: &InterpCtx<'_>,
+) {
+    let tile_cols = tile.prev_pf.len();
+    let row_col_start = o * n_inner + ci_start;
+    let ps_row = &ctx.ps[row_col_start..row_col_start + tile_cols];
+    let orog_row = if ctx.orog.is_empty() {
+        &[]
+    } else {
+        &ctx.orog[row_col_start..row_col_start + tile_cols]
+    };
+    let mut f0_buf = TileF64Buf::new(tile_cols);
+    let mut f1_buf = TileF64Buf::new(if f1_chunk.is_some() { tile_cols } else { 0 });
+    for lk in (0..chunk_levels).rev() {
+        let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+        let f0_row = f0_buf.as_mut_slice();
+        f0_chunk.fill_f64(row_off, f0_row);
+        let f1_row = f1_buf.as_mut_slice();
+        if let Some(f1) = f1_chunk {
+            f1.fill_f64(row_off, f1_row);
+        }
+        for lj in 0..tile_cols {
+            let j = row_col_start + lj;
+            let ps_j = ps_row[lj];
+            let orog_j = if orog_row.is_empty() {
+                0.0
+            } else {
+                orog_row[lj]
+            };
+            let v0_k = f0_row[lj];
+            let v1_k = if f1_row.is_empty() { 0.0 } else { f1_row[lj] };
+            step_interp_level(&mut tile, lj, j, lk, ps_j, orog_j, v0_k, v1_k, ctx);
+        }
+    }
+}
+
+#[inline]
 fn write_interp_out(
     out0: &mut InterpOutTile<'_>,
     out1: &mut Option<InterpOutTile<'_>>,
@@ -2111,9 +2357,9 @@ fn write_interp_out(
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn eval_bottom_point<C: ThermoConstSource>(
+fn eval_bottom_point(
     mode: VerticalStreamInterpMode,
     pt: f64,
     lnp: f64,
@@ -2127,7 +2373,7 @@ fn eval_bottom_point<C: ThermoConstSource>(
     orog_j: f64,
     zstzh: f64,
     icao_zp: &[f64; 9],
-    thermo: C,
+    thermo: CustomThermo,
 ) -> (f64, f64) {
     match mode {
         VerticalStreamInterpMode::Ppq => (v0_k, 0.0),
@@ -2185,9 +2431,9 @@ fn eval_bottom_point<C: ThermoConstSource>(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_interior_point<C: ThermoConstSource>(
+fn eval_interior_point(
     mode: VerticalStreamInterpMode,
     pt: f64,
     lnp: f64,
@@ -2207,7 +2453,7 @@ fn eval_interior_point<C: ThermoConstSource>(
     prev_zfldf: f64,
     orog_j: f64,
     icao_zp: &[f64; 9],
-    thermo: C,
+    thermo: CustomThermo,
 ) -> (f64, f64) {
     match mode {
         VerticalStreamInterpMode::Ppq => {
@@ -2245,9 +2491,9 @@ fn eval_interior_point<C: ThermoConstSource>(
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn eval_top_point<C: ThermoConstSource>(
+fn eval_top_point(
     mode: VerticalStreamInterpMode,
     pt: f64,
     lnp: f64,
@@ -2260,7 +2506,7 @@ fn eval_top_point<C: ThermoConstSource>(
     zfldf_k: f64,
     orog_j: f64,
     icao_zp: &[f64; 9],
-    thermo: C,
+    thermo: CustomThermo,
 ) -> (f64, f64) {
     match mode {
         VerticalStreamInterpMode::Ppq => (v0_k, 0.0),
@@ -2277,9 +2523,99 @@ fn eval_top_point<C: ThermoConstSource>(
     }
 }
 
-#[inline(always)]
+struct InteriorPrep {
+    p_lo: f64,
+    p_hi: f64,
+    lnp_lo: f64,
+    lnp_hi: f64,
+    denom: f64,
+    zgam: f64,
+    st_hi: f64,
+    st_lo: f64,
+    prev_v0_j: f64,
+    prev_v1_j: f64,
+    prev_zfldf_j: f64,
+}
+
+impl InteriorPrep {
+    #[inline]
+    fn new(
+        tile: &InterpTile<'_>,
+        lj: usize,
+        p_lo: f64,
+        p_b: f64,
+        ps_j: f64,
+        ctx: &InterpCtx<'_>,
+    ) -> Self {
+        let p_hi = tile.prev_pf[lj].max(0.1);
+        let lnp_lo = p_lo.ln();
+        let lnp_hi = p_hi.ln();
+        let lnh = p_b.max(0.1).ln();
+        let denom = lnp_hi - lnp_lo;
+        let (st_hi, st_lo, zgam) = match ctx.mode {
+            VerticalStreamInterpMode::Ppt { .. } => (
+                ppsta_point_with_tc(p_hi, lnp_hi, ctx.thermo).0,
+                ppsta_point_with_tc(p_lo, lnp_lo, ctx.thermo).0,
+                (lnp_lo + lnp_hi - 2.0 * lnh) / denom,
+            ),
+            VerticalStreamInterpMode::Ppgeop { .. } => {
+                let psurf = ps_j.max(0.1);
+                let zstzh = ppsta_icao_point_with_tc(psurf, psurf.ln(), ctx.icao_zp, ctx.thermo).1;
+                let zg = if denom == 0.0 {
+                    0.0
+                } else {
+                    (lnp_lo + lnp_hi - 2.0 * lnh) / denom
+                };
+                (zstzh, 0.0, zg)
+            }
+            _ => (0.0, 0.0, 0.0),
+        };
+        Self {
+            p_lo,
+            p_hi,
+            lnp_lo,
+            lnp_hi,
+            denom,
+            zgam,
+            st_hi,
+            st_lo,
+            prev_v0_j: tile.prev_v0[lj],
+            prev_v1_j: if tile.prev_v1.is_empty() {
+                0.0
+            } else {
+                tile.prev_v1[lj]
+            },
+            prev_zfldf_j: if tile.prev_zfldf.is_empty() {
+                0.0
+            } else {
+                tile.prev_zfldf[lj]
+            },
+        }
+    }
+}
+
+#[inline]
+fn prep_top_extrap(p_top0: f64, ps_j: f64, ctx: &InterpCtx<'_>) -> (f64, f64, f64) {
+    let lnp0 = p_top0.ln();
+    let (st_0, zstzh) = match ctx.mode {
+        VerticalStreamInterpMode::Ppt { .. } => {
+            (ppsta_point_with_tc(p_top0, lnp0, ctx.thermo).0, 0.0)
+        }
+        VerticalStreamInterpMode::Ppgeop { .. } => {
+            let psurf = ps_j.max(0.1);
+            (
+                0.0,
+                ppsta_icao_point_with_tc(psurf, psurf.ln(), ctx.icao_zp, ctx.thermo).1,
+            )
+        }
+        _ => (0.0, 0.0),
+    };
+    (lnp0, st_0, zstzh)
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn step_interp_level<C: ThermoConstSource>(
+fn step_interp_level(
     tile: &mut InterpTile<'_>,
     lj: usize,
     j: usize,
@@ -2288,7 +2624,7 @@ fn step_interp_level<C: ThermoConstSource>(
     orog_j: f64,
     v0_k: f64,
     v1_k: f64,
-    ctx: &InterpCtx<'_, C>,
+    ctx: &InterpCtx<'_>,
 ) {
     let k_glob = ctx.k_start + lk;
     let p_t = ctx.ak[k_glob] + ctx.bk[k_glob] * ps_j;
@@ -2392,67 +2728,32 @@ fn step_interp_level<C: ThermoConstSource>(
         if k_glob < ctx.nlev - 1 && (ctx.has_prev || lk < ctx.chunk_levels - 1) {
             let p_lo = pf_k.max(0.1);
             if cur < nout && tp[cur] >= p_lo {
-                let p_hi = tile.prev_pf[lj].max(0.1);
-                let lnp_lo = p_lo.ln();
-                let lnp_hi = p_hi.ln();
-                let lnh = p_b.max(0.1).ln();
-                let denom = lnp_hi - lnp_lo;
-                let (st_hi, st_lo, zgam) = match ctx.mode {
-                    VerticalStreamInterpMode::Ppt { .. } => (
-                        ppsta_point_with_tc(p_hi, lnp_hi, ctx.thermo).0,
-                        ppsta_point_with_tc(p_lo, lnp_lo, ctx.thermo).0,
-                        (lnp_lo + lnp_hi - 2.0 * lnh) / denom,
-                    ),
-                    VerticalStreamInterpMode::Ppgeop { .. } => {
-                        let psurf = ps_j.max(0.1);
-                        let zstzh =
-                            ppsta_icao_point_with_tc(psurf, psurf.ln(), ctx.icao_zp, ctx.thermo).1;
-                        let zg = if denom == 0.0 {
-                            0.0
-                        } else {
-                            (lnp_lo + lnp_hi - 2.0 * lnh) / denom
-                        };
-                        (zstzh, 0.0, zg)
-                    }
-                    _ => (0.0, 0.0, 0.0),
-                };
-                let prev_v0_j = tile.prev_v0[lj];
-                let prev_v1_j = if tile.prev_v1.is_empty() {
-                    0.0
-                } else {
-                    tile.prev_v1[lj]
-                };
-                let prev_zfldf_j = if tile.prev_zfldf.is_empty() {
-                    0.0
-                } else {
-                    tile.prev_zfldf[lj]
-                };
-
+                let prep = InteriorPrep::new(tile, lj, p_lo, p_b, ps_j, ctx);
                 while cur < nout {
                     let pt = tp[cur];
                     if pt < p_lo {
                         break;
                     }
-                    if pt <= p_hi {
+                    if pt <= prep.p_hi {
                         let lnp = tlnp[cur];
                         let (val0, val1) = eval_interior_point(
                             ctx.mode,
                             pt,
                             lnp,
-                            p_lo,
-                            p_hi,
-                            lnp_lo,
-                            lnp_hi,
-                            denom,
-                            zgam,
-                            st_hi,
-                            st_lo,
+                            prep.p_lo,
+                            prep.p_hi,
+                            prep.lnp_lo,
+                            prep.lnp_hi,
+                            prep.denom,
+                            prep.zgam,
+                            prep.st_hi,
+                            prep.st_lo,
                             v0_k,
                             v1_k,
-                            prev_v0_j,
-                            prev_v1_j,
+                            prep.prev_v0_j,
+                            prep.prev_v1_j,
                             dev_k,
-                            prev_zfldf_j,
+                            prep.prev_zfldf_j,
                             orog_j,
                             ctx.icao_zp,
                             ctx.thermo,
@@ -2475,20 +2776,7 @@ fn step_interp_level<C: ThermoConstSource>(
         if k_glob == 0 {
             let p_top0 = pf_k.max(0.1);
             if cur < nout && tp[cur] < p_top0 {
-                let lnp0 = p_top0.ln();
-                let (st_0, zstzh) = match ctx.mode {
-                    VerticalStreamInterpMode::Ppt { .. } => {
-                        (ppsta_point_with_tc(p_top0, lnp0, ctx.thermo).0, 0.0)
-                    }
-                    VerticalStreamInterpMode::Ppgeop { .. } => {
-                        let psurf = ps_j.max(0.1);
-                        (
-                            0.0,
-                            ppsta_icao_point_with_tc(psurf, psurf.ln(), ctx.icao_zp, ctx.thermo).1,
-                        )
-                    }
-                    _ => (0.0, 0.0),
-                };
+                let (lnp0, st_0, zstzh) = prep_top_extrap(p_top0, ps_j, ctx);
                 while cur < nout {
                     let pt = tp[cur];
                     if pt < p_top0 {
@@ -2584,66 +2872,32 @@ fn step_interp_level<C: ThermoConstSource>(
         // Interior bracket [k_glob, k_glob + 1] (between current level and `prev` below)
         if k_glob < ctx.nlev - 1 && (ctx.has_prev || lk < ctx.chunk_levels - 1) {
             let p_lo = pf_k.max(0.1);
-            let p_hi = tile.prev_pf[lj].max(0.1);
-            let lnp_lo = p_lo.ln();
-            let lnp_hi = p_hi.ln();
-            let lnh = p_b.max(0.1).ln();
-            let denom = lnp_hi - lnp_lo;
-            let (st_hi, st_lo, zgam) = match ctx.mode {
-                VerticalStreamInterpMode::Ppt { .. } => (
-                    ppsta_point_with_tc(p_hi, lnp_hi, ctx.thermo).0,
-                    ppsta_point_with_tc(p_lo, lnp_lo, ctx.thermo).0,
-                    (lnp_lo + lnp_hi - 2.0 * lnh) / denom,
-                ),
-                VerticalStreamInterpMode::Ppgeop { .. } => {
-                    let psurf = ps_j.max(0.1);
-                    let zstzh =
-                        ppsta_icao_point_with_tc(psurf, psurf.ln(), ctx.icao_zp, ctx.thermo).1;
-                    let zg = if denom == 0.0 {
-                        0.0
-                    } else {
-                        (lnp_lo + lnp_hi - 2.0 * lnh) / denom
-                    };
-                    (zstzh, 0.0, zg)
-                }
-                _ => (0.0, 0.0, 0.0),
-            };
-            let prev_v0_j = tile.prev_v0[lj];
-            let prev_v1_j = if tile.prev_v1.is_empty() {
-                0.0
-            } else {
-                tile.prev_v1[lj]
-            };
-            let prev_zfldf_j = if tile.prev_zfldf.is_empty() {
-                0.0
-            } else {
-                tile.prev_zfldf[lj]
-            };
+            let prep = InteriorPrep::new(tile, lj, p_lo, p_b, ps_j, ctx);
             for lev in 0..nout {
                 if tile.assigned[out_base + lev] != 0 {
                     continue;
                 }
                 let pt = tp[lev];
-                if pt >= p_lo && pt <= p_hi {
+                if pt >= p_lo && pt <= prep.p_hi {
                     let lnp = tlnp[lev];
                     let (val0, val1) = eval_interior_point(
                         ctx.mode,
                         pt,
                         lnp,
-                        p_lo,
-                        p_hi,
-                        lnp_lo,
-                        lnp_hi,
-                        denom,
-                        zgam,
-                        st_hi,
-                        st_lo,
+                        prep.p_lo,
+                        prep.p_hi,
+                        prep.lnp_lo,
+                        prep.lnp_hi,
+                        prep.denom,
+                        prep.zgam,
+                        prep.st_hi,
+                        prep.st_lo,
                         v0_k,
                         v1_k,
-                        prev_v0_j,
-                        prev_v1_j,
+                        prep.prev_v0_j,
+                        prep.prev_v1_j,
                         dev_k,
-                        prev_zfldf_j,
+                        prep.prev_zfldf_j,
                         orog_j,
                         ctx.icao_zp,
                         ctx.thermo,
@@ -2657,20 +2911,7 @@ fn step_interp_level<C: ThermoConstSource>(
         // Top extrapolation / PPITPQ quadratic when reaching k = 0
         if k_glob == 0 {
             let p_top0 = pf_k.max(0.1);
-            let lnp0 = p_top0.ln();
-            let (st_0, zstzh) = match ctx.mode {
-                VerticalStreamInterpMode::Ppt { .. } => {
-                    (ppsta_point_with_tc(p_top0, lnp0, ctx.thermo).0, 0.0)
-                }
-                VerticalStreamInterpMode::Ppgeop { .. } => {
-                    let psurf = ps_j.max(0.1);
-                    (
-                        0.0,
-                        ppsta_icao_point_with_tc(psurf, psurf.ln(), ctx.icao_zp, ctx.thermo).1,
-                    )
-                }
-                _ => (0.0, 0.0),
-            };
+            let (lnp0, st_0, zstzh) = prep_top_extrap(p_top0, ps_j, ctx);
             let ppuv_itpq = if matches!(ctx.mode, VerticalStreamInterpMode::Ppuv) && ctx.nlev >= 3 {
                 PpuvItpqParams::from_tile(tile, lj, p_top0)
             } else {
@@ -2739,7 +2980,6 @@ struct PpuvItpqParams {
 }
 
 impl PpuvItpqParams {
-    #[inline(always)]
     fn from_tile(tile: &InterpTile<'_>, lj: usize, p_top0: f64) -> Option<Self> {
         let top_pf1 = tile.top_pf_1[lj].max(0.1);
         let x1 = p_top0.ln();
@@ -2763,7 +3003,6 @@ impl PpuvItpqParams {
         }
     }
 
-    #[inline(always)]
     fn eval(&self, lnp: f64, v0_k: f64, v1_k: f64) -> (f64, f64) {
         let f1 = (lnp - self.x2) * (lnp - self.x3) / self.zden1;
         let f2 = (lnp - self.x1) * (lnp - self.x2) / self.zden2;
@@ -3055,10 +3294,52 @@ impl StreamingOceanVerticalAccumulator {
             return Ok(());
         }
 
+        self.update_chunk_inner(
+            k_start,
+            k_stop,
+            &values_chunk,
+            &coord_chunk,
+            coord_is_1d,
+            temp_chunk.as_ref().map(|s| s as &dyn FloatReader),
+            sal_chunk.as_ref().map(|s| s as &dyn FloatReader),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_chunk_inner(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        values_chunk: &dyn FloatReader,
+        coord_chunk: &dyn FloatReader,
+        coord_is_1d: bool,
+        temp_chunk: Option<&dyn FloatReader>,
+        sal_chunk: Option<&dyn FloatReader>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let chunk_levels = k_stop - k_start;
         let ncol = self.ncol;
         let nout = self.nout;
         let tile_w = stream_tile_cols().max(1);
         let use_par = should_parallelize(ncol * chunk_levels);
+        let is_cons = matches!(self.mode, OceanStreamMode::ConservativeDepth);
+        let coord_1d_buf = if coord_is_1d {
+            let mut v = vec![
+                0.0_f64;
+                if is_cons {
+                    chunk_levels + 1
+                } else {
+                    chunk_levels
+                }
+            ];
+            coord_chunk.fill_f64(0, &mut v);
+            v
+        } else {
+            Vec::new()
+        };
 
         let Self {
             mode,
@@ -3128,54 +3409,40 @@ impl StreamingOceanVerticalAccumulator {
                 nout,
                 tile_w,
             );
-            let run_tile = |(t_idx, mut tile): (usize, OceanTile<'_>)| {
-                let col_start = t_idx * tile_w;
-                let tile_cols = tile.has_wet.len();
-                for lj in 0..tile_cols {
-                    let j = col_start + lj;
-                    let b_depth = ctx.bottom_depth.map(|b| b[j]);
-                    if let Some(h) = b_depth {
-                        if !h.is_finite() || (ctx.positive_down && h <= 0.0) {
-                            continue;
-                        }
-                    }
-                    let v_off = j * chunk_levels;
-                    let v_col = &values_chunk[v_off..v_off + chunk_levels];
-                    let t_col = temp_chunk.map(|s| &s[v_off..v_off + chunk_levels]);
-                    let s_col = sal_chunk.map(|s| &s[v_off..v_off + chunk_levels]);
-                    for lk in 0..chunk_levels {
-                        let val = v_col[lk].to_f64();
-                        let (e0, e1, zk) = match ctx.mode {
-                            OceanStreamMode::ConservativeDepth => {
-                                let (a, b) = if coord_is_1d {
-                                    (coord_chunk[lk].to_f64(), coord_chunk[lk + 1].to_f64())
-                                } else {
-                                    let off = j * (chunk_levels + 1) + lk;
-                                    (coord_chunk[off].to_f64(), coord_chunk[off + 1].to_f64())
-                                };
-                                (a, b, 0.0)
-                            }
-                            _ => {
-                                let z = if coord_is_1d {
-                                    coord_chunk[lk].to_f64()
-                                } else {
-                                    coord_chunk[v_off + lk].to_f64()
-                                };
-                                (0.0, 0.0, z)
-                            }
-                        };
-                        let tk = t_col.map_or(0.0, |s| s[lk].to_f64());
-                        let sk = s_col.map_or(0.0, |s| s[lk].to_f64());
-                        step_ocean_level(
-                            &mut tile, lj, j, lk, b_depth, val, e0, e1, zk, tk, sk, &ctx,
-                        );
-                    }
-                }
-            };
             if use_par {
-                tiles.into_par_iter().enumerate().for_each(run_tile);
+                tiles.into_par_iter().enumerate().for_each(|(t_idx, tile)| {
+                    process_ocean_tile_1d(
+                        t_idx,
+                        tile,
+                        tile_w,
+                        chunk_levels,
+                        is_cons,
+                        coord_is_1d,
+                        &coord_1d_buf,
+                        values_chunk,
+                        coord_chunk,
+                        temp_chunk,
+                        sal_chunk,
+                        &ctx,
+                    );
+                });
             } else {
-                tiles.into_iter().enumerate().for_each(run_tile);
+                for (t_idx, tile) in tiles.into_iter().enumerate() {
+                    process_ocean_tile_1d(
+                        t_idx,
+                        tile,
+                        tile_w,
+                        chunk_levels,
+                        is_cons,
+                        coord_is_1d,
+                        &coord_1d_buf,
+                        values_chunk,
+                        coord_chunk,
+                        temp_chunk,
+                        sal_chunk,
+                        &ctx,
+                    );
+                }
             }
         } else {
             let tiles = collect_ocean_tiles_strided(
@@ -3199,67 +3466,42 @@ impl StreamingOceanVerticalAccumulator {
                 n_inner,
                 tile_w,
             );
-            let run_strided_tile = |(o, ci_start, mut tile): (usize, usize, OceanTile<'_>)| {
-                let tile_cols = tile.has_wet.len();
-                let row_col_start = o * n_inner + ci_start;
-                for lk in 0..chunk_levels {
-                    let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
-                    let v_row = &values_chunk[row_off..row_off + tile_cols];
-                    let t_row = temp_chunk.map(|s| &s[row_off..row_off + tile_cols]);
-                    let s_row = sal_chunk.map(|s| &s[row_off..row_off + tile_cols]);
-                    let (e0_1d, e1_1d, z_1d) = if coord_is_1d {
-                        if matches!(ctx.mode, OceanStreamMode::ConservativeDepth) {
-                            (coord_chunk[lk].to_f64(), coord_chunk[lk + 1].to_f64(), 0.0)
-                        } else {
-                            (0.0, 0.0, coord_chunk[lk].to_f64())
-                        }
-                    } else {
-                        (0.0, 0.0, 0.0)
-                    };
-                    let (e0_row, e1_row, z_row) = if !coord_is_1d {
-                        if matches!(ctx.mode, OceanStreamMode::ConservativeDepth) {
-                            let c0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
-                            let c1_off = c0_off + n_inner;
-                            (
-                                Some(&coord_chunk[c0_off..c0_off + tile_cols]),
-                                Some(&coord_chunk[c1_off..c1_off + tile_cols]),
-                                None,
-                            )
-                        } else {
-                            (None, None, Some(&coord_chunk[row_off..row_off + tile_cols]))
-                        }
-                    } else {
-                        (None, None, None)
-                    };
-
-                    for lj in 0..tile_cols {
-                        let j = row_col_start + lj;
-                        let b_depth = ctx.bottom_depth.map(|b| b[j]);
-                        if let Some(h) = b_depth {
-                            if !h.is_finite() || (ctx.positive_down && h <= 0.0) {
-                                continue;
-                            }
-                        }
-                        let val = v_row[lj].to_f64();
-                        let (e0, e1, zk) = if coord_is_1d {
-                            (e0_1d, e1_1d, z_1d)
-                        } else if let (Some(r0), Some(r1)) = (e0_row, e1_row) {
-                            (r0[lj].to_f64(), r1[lj].to_f64(), 0.0)
-                        } else {
-                            (0.0, 0.0, z_row.unwrap()[lj].to_f64())
-                        };
-                        let tk = t_row.map_or(0.0, |s| s[lj].to_f64());
-                        let sk = s_row.map_or(0.0, |s| s[lj].to_f64());
-                        step_ocean_level(
-                            &mut tile, lj, j, lk, b_depth, val, e0, e1, zk, tk, sk, &ctx,
-                        );
-                    }
-                }
-            };
             if use_par {
-                tiles.into_par_iter().for_each(run_strided_tile);
+                tiles.into_par_iter().for_each(|(o, ci_start, tile)| {
+                    process_ocean_tile_strided(
+                        o,
+                        ci_start,
+                        tile,
+                        chunk_levels,
+                        n_inner,
+                        is_cons,
+                        coord_is_1d,
+                        &coord_1d_buf,
+                        values_chunk,
+                        coord_chunk,
+                        temp_chunk,
+                        sal_chunk,
+                        &ctx,
+                    );
+                });
             } else {
-                tiles.into_iter().for_each(run_strided_tile);
+                for (o, ci_start, tile) in tiles {
+                    process_ocean_tile_strided(
+                        o,
+                        ci_start,
+                        tile,
+                        chunk_levels,
+                        n_inner,
+                        is_cons,
+                        coord_is_1d,
+                        &coord_1d_buf,
+                        values_chunk,
+                        coord_chunk,
+                        temp_chunk,
+                        sal_chunk,
+                        &ctx,
+                    );
+                }
             }
         }
 
@@ -3426,133 +3668,352 @@ impl StreamingOceanVerticalAccumulator {
             ..
         } = self.mode
         {
-            let run_pchip_tile =
-                |(t_idx, (out_tile, ass_tile)): (usize, (&mut [f64], &mut [u8]))| {
-                    let col_start = t_idx * tile_w;
-                    let tile_cols = out_tile.len() / nout;
-                    for lj in 0..tile_cols {
-                        let j = col_start + lj;
-                        let plen = self.pchip_len[j] as usize;
-                        let pbase = j * 4;
-                        let out_base = lj * nout;
-                        let dst_off = if self.dst_is_1d { 0 } else { j * nout };
-                        let b_depth = self.bottom_depth.as_ref().map(|b| b[j]);
-                        if plen == 2 {
-                            let x = &self.pchip_z[pbase..pbase + 2];
-                            let y = &self.pchip_v[pbase..pbase + 2];
-                            let slope = (y[1] - y[0]) / (x[1] - x[0]);
-                            emit_hermite_segment(
-                                x[0],
-                                x[1],
-                                y[0],
-                                y[1],
-                                slope,
-                                slope,
-                                &self.dst_coords[dst_off..dst_off + nout],
-                                b_depth,
-                                self.positive_down,
-                                &mut out_tile[out_base..out_base + nout],
-                                &mut ass_tile[out_base..out_base + nout],
-                            );
-                        } else if plen >= 3 {
-                            let x = &self.pchip_z[pbase..pbase + plen];
-                            let y = &self.pchip_v[pbase..pbase + plen];
-                            let h_last = x[plen - 1] - x[plen - 2];
-                            let m_last = (y[plen - 1] - y[plen - 2]) / h_last;
-                            let h_pen = x[plen - 2] - x[plen - 3];
-                            let m_pen = (y[plen - 2] - y[plen - 3]) / h_pen;
-                            let d_pen = pchip_interior_slope(h_pen, h_last, m_pen, m_last);
-                            let d_last = pchip_edge_slope(h_last, h_pen, m_last, m_pen);
-                            emit_hermite_segment(
-                                x[plen - 2],
-                                x[plen - 1],
-                                y[plen - 2],
-                                y[plen - 1],
-                                d_pen,
-                                d_last,
-                                &self.dst_coords[dst_off..dst_off + nout],
-                                b_depth,
-                                self.positive_down,
-                                &mut out_tile[out_base..out_base + nout],
-                                &mut ass_tile[out_base..out_base + nout],
-                            );
-                        }
-                    }
-                };
             if use_par {
                 out.par_chunks_mut(tile_out_elems)
                     .zip(assigned.par_chunks_mut(tile_out_elems))
                     .enumerate()
-                    .for_each(run_pchip_tile);
+                    .for_each(|(t_idx, (out_tile, ass_tile))| {
+                        self.finalize_ocean_pchip_tile(t_idx, tile_w, out_tile, ass_tile);
+                    });
             } else {
-                out.chunks_mut(tile_out_elems)
+                for (t_idx, (out_tile, ass_tile)) in out
+                    .chunks_mut(tile_out_elems)
                     .zip(assigned.chunks_mut(tile_out_elems))
                     .enumerate()
-                    .for_each(run_pchip_tile);
+                {
+                    self.finalize_ocean_pchip_tile(t_idx, tile_w, out_tile, ass_tile);
+                }
             }
         }
         match self.mode {
             OceanStreamMode::ConservativeDepth => {
-                let run_cons = |(out_tile, den_tile): (&mut [f64], &[f64])| {
-                    for (o, &d) in out_tile.iter_mut().zip(den_tile.iter()) {
-                        *o = if d > 0.0 { *o / d } else { f64::NAN };
-                    }
-                };
                 if use_par {
                     out.par_chunks_mut(tile_out_elems)
                         .zip(den.par_chunks(tile_out_elems))
-                        .for_each(run_cons);
+                        .for_each(|(out_tile, den_tile)| {
+                            finalize_ocean_cons_tile(out_tile, den_tile);
+                        });
                 } else {
-                    out.chunks_mut(tile_out_elems)
+                    for (out_tile, den_tile) in out
+                        .chunks_mut(tile_out_elems)
                         .zip(den.chunks(tile_out_elems))
-                        .for_each(run_cons);
+                    {
+                        finalize_ocean_cons_tile(out_tile, den_tile);
+                    }
                 }
             }
             OceanStreamMode::Depth { extrapolate, .. }
             | OceanStreamMode::Isopycnal { extrapolate, .. } => {
                 if extrapolate == OceanExtrapolateMode::Clamp {
                     let first_z = self.seam.coord_seam_slice(0)?;
-                    let run_clamp =
-                        |(t_idx, (out_tile, ass_tile)): (usize, (&mut [f64], &[u8]))| {
-                            let col_start = t_idx * tile_w;
-                            let tile_cols = out_tile.len() / nout;
-                            for lj in 0..tile_cols {
-                                let j = col_start + lj;
-                                if self.has_wet[j] == 0 {
-                                    continue;
-                                }
-                                let local_base = lj * nout;
-                                let global_base = j * nout;
-                                let fz = first_z[j];
-                                for m in 0..nout {
-                                    if ass_tile[local_base + m] == 0 {
-                                        let target = self.dst_coords
-                                            [if self.dst_is_1d { m } else { global_base + m }];
-                                        out_tile[local_base + m] =
-                                            if self.positive_down && target <= fz {
-                                                self.first_val[j]
-                                            } else {
-                                                self.last_val[j]
-                                            };
-                                    }
-                                }
-                            }
-                        };
                     if use_par {
                         out.par_chunks_mut(tile_out_elems)
                             .zip(assigned.par_chunks(tile_out_elems))
                             .enumerate()
-                            .for_each(run_clamp);
+                            .for_each(|(t_idx, (out_tile, ass_tile))| {
+                                self.finalize_ocean_clamp_tile(
+                                    t_idx, tile_w, first_z, out_tile, ass_tile,
+                                );
+                            });
                     } else {
-                        out.chunks_mut(tile_out_elems)
+                        for (t_idx, (out_tile, ass_tile)) in out
+                            .chunks_mut(tile_out_elems)
                             .zip(assigned.chunks(tile_out_elems))
                             .enumerate()
-                            .for_each(run_clamp);
+                        {
+                            self.finalize_ocean_clamp_tile(
+                                t_idx, tile_w, first_z, out_tile, ass_tile,
+                            );
+                        }
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn finalize_ocean_pchip_tile(
+        &self,
+        t_idx: usize,
+        tile_w: usize,
+        out_tile: &mut [f64],
+        ass_tile: &mut [u8],
+    ) {
+        let nout = self.nout;
+        let col_start = t_idx * tile_w;
+        let tile_cols = out_tile.len() / nout;
+        for lj in 0..tile_cols {
+            let j = col_start + lj;
+            let plen = self.pchip_len[j] as usize;
+            let pbase = j * 4;
+            let out_base = lj * nout;
+            let dst_off = if self.dst_is_1d { 0 } else { j * nout };
+            let b_depth = self.bottom_depth.as_ref().map(|b| b[j]);
+            if plen == 2 {
+                let x = &self.pchip_z[pbase..pbase + 2];
+                let y = &self.pchip_v[pbase..pbase + 2];
+                let slope = (y[1] - y[0]) / (x[1] - x[0]);
+                emit_hermite_segment(
+                    x[0],
+                    x[1],
+                    y[0],
+                    y[1],
+                    slope,
+                    slope,
+                    &self.dst_coords[dst_off..dst_off + nout],
+                    b_depth,
+                    self.positive_down,
+                    &mut out_tile[out_base..out_base + nout],
+                    &mut ass_tile[out_base..out_base + nout],
+                );
+            } else if plen >= 3 {
+                let x = &self.pchip_z[pbase..pbase + plen];
+                let y = &self.pchip_v[pbase..pbase + plen];
+                let h_last = x[plen - 1] - x[plen - 2];
+                let m_last = (y[plen - 1] - y[plen - 2]) / h_last;
+                let h_pen = x[plen - 2] - x[plen - 3];
+                let m_pen = (y[plen - 2] - y[plen - 3]) / h_pen;
+                let d_pen = pchip_interior_slope(h_pen, h_last, m_pen, m_last);
+                let d_last = pchip_edge_slope(h_last, h_pen, m_last, m_pen);
+                emit_hermite_segment(
+                    x[plen - 2],
+                    x[plen - 1],
+                    y[plen - 2],
+                    y[plen - 1],
+                    d_pen,
+                    d_last,
+                    &self.dst_coords[dst_off..dst_off + nout],
+                    b_depth,
+                    self.positive_down,
+                    &mut out_tile[out_base..out_base + nout],
+                    &mut ass_tile[out_base..out_base + nout],
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finalize_ocean_clamp_tile(
+        &self,
+        t_idx: usize,
+        tile_w: usize,
+        first_z: &[f64],
+        out_tile: &mut [f64],
+        ass_tile: &[u8],
+    ) {
+        let nout = self.nout;
+        let col_start = t_idx * tile_w;
+        let tile_cols = out_tile.len() / nout;
+        for lj in 0..tile_cols {
+            let j = col_start + lj;
+            if self.has_wet[j] == 0 {
+                continue;
+            }
+            let local_base = lj * nout;
+            let global_base = j * nout;
+            let fz = first_z[j];
+            for m in 0..nout {
+                if ass_tile[local_base + m] == 0 {
+                    let target = self.dst_coords[if self.dst_is_1d { m } else { global_base + m }];
+                    out_tile[local_base + m] = if self.positive_down && target <= fz {
+                        self.first_val[j]
+                    } else {
+                        self.last_val[j]
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn finalize_ocean_cons_tile(out_tile: &mut [f64], den_tile: &[f64]) {
+    for (o, &d) in out_tile.iter_mut().zip(den_tile.iter()) {
+        *o = if d > 0.0 { *o / d } else { f64::NAN };
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn process_ocean_tile_1d(
+    t_idx: usize,
+    mut tile: OceanTile<'_>,
+    tile_w: usize,
+    chunk_levels: usize,
+    is_cons: bool,
+    coord_is_1d: bool,
+    coord_1d_buf: &[f64],
+    values_chunk: &dyn FloatReader,
+    coord_chunk: &dyn FloatReader,
+    temp_chunk: Option<&dyn FloatReader>,
+    sal_chunk: Option<&dyn FloatReader>,
+    ctx: &OceanCtx<'_>,
+) {
+    let col_start = t_idx * tile_w;
+    let tile_cols = tile.has_wet.len();
+    let mut v_buf = TileF64Buf::new(chunk_levels);
+    let mut c_buf = TileF64Buf::new(if !coord_is_1d {
+        if is_cons {
+            chunk_levels + 1
+        } else {
+            chunk_levels
+        }
+    } else {
+        0
+    });
+    let mut t_buf = TileF64Buf::new(if temp_chunk.is_some() {
+        chunk_levels
+    } else {
+        0
+    });
+    let mut s_buf = TileF64Buf::new(if sal_chunk.is_some() { chunk_levels } else { 0 });
+
+    for lj in 0..tile_cols {
+        let j = col_start + lj;
+        let b_depth = ctx.bottom_depth.map(|b| b[j]);
+        if let Some(h) = b_depth {
+            if !h.is_finite() || (ctx.positive_down && h <= 0.0) {
+                continue;
+            }
+        }
+        let v_off = j * chunk_levels;
+        let v_col = v_buf.as_mut_slice();
+        values_chunk.fill_f64(v_off, v_col);
+        let c_col = c_buf.as_mut_slice();
+        if !c_col.is_empty() {
+            let c_off = if is_cons {
+                j * (chunk_levels + 1)
+            } else {
+                v_off
+            };
+            coord_chunk.fill_f64(c_off, c_col);
+        }
+        let t_col = t_buf.as_mut_slice();
+        if let Some(tc) = temp_chunk {
+            tc.fill_f64(v_off, t_col);
+        }
+        let s_col = s_buf.as_mut_slice();
+        if let Some(sc) = sal_chunk {
+            sc.fill_f64(v_off, s_col);
+        }
+        for lk in 0..chunk_levels {
+            let val = v_col[lk];
+            let (e0, e1, zk) = if is_cons {
+                let c_src = if coord_is_1d {
+                    coord_1d_buf
+                } else {
+                    &c_col[..]
+                };
+                (c_src[lk], c_src[lk + 1], 0.0)
+            } else {
+                let c_src = if coord_is_1d {
+                    coord_1d_buf
+                } else {
+                    &c_col[..]
+                };
+                (0.0, 0.0, c_src[lk])
+            };
+            let tk = if t_col.is_empty() { 0.0 } else { t_col[lk] };
+            let sk = if s_col.is_empty() { 0.0 } else { s_col[lk] };
+            step_ocean_level(&mut tile, lj, j, lk, b_depth, val, e0, e1, zk, tk, sk, ctx);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn process_ocean_tile_strided(
+    o: usize,
+    ci_start: usize,
+    mut tile: OceanTile<'_>,
+    chunk_levels: usize,
+    n_inner: usize,
+    is_cons: bool,
+    coord_is_1d: bool,
+    coord_1d_buf: &[f64],
+    values_chunk: &dyn FloatReader,
+    coord_chunk: &dyn FloatReader,
+    temp_chunk: Option<&dyn FloatReader>,
+    sal_chunk: Option<&dyn FloatReader>,
+    ctx: &OceanCtx<'_>,
+) {
+    let tile_cols = tile.has_wet.len();
+    let row_col_start = o * n_inner + ci_start;
+    let mut v_buf = TileF64Buf::new(tile_cols);
+    let mut t_buf = TileF64Buf::new(if temp_chunk.is_some() { tile_cols } else { 0 });
+    let mut s_buf = TileF64Buf::new(if sal_chunk.is_some() { tile_cols } else { 0 });
+    let mut e0_buf = TileF64Buf::new(if !coord_is_1d && is_cons {
+        tile_cols
+    } else {
+        0
+    });
+    let mut e1_buf = TileF64Buf::new(if !coord_is_1d && is_cons {
+        tile_cols
+    } else {
+        0
+    });
+    let mut z_buf = TileF64Buf::new(if !coord_is_1d && !is_cons {
+        tile_cols
+    } else {
+        0
+    });
+
+    for lk in 0..chunk_levels {
+        let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+        let v_row = v_buf.as_mut_slice();
+        values_chunk.fill_f64(row_off, v_row);
+        let t_row = t_buf.as_mut_slice();
+        if let Some(tc) = temp_chunk {
+            tc.fill_f64(row_off, t_row);
+        }
+        let s_row = s_buf.as_mut_slice();
+        if let Some(sc) = sal_chunk {
+            sc.fill_f64(row_off, s_row);
+        }
+        let (e0_1d, e1_1d, z_1d) = if coord_is_1d {
+            if is_cons {
+                (coord_1d_buf[lk], coord_1d_buf[lk + 1], 0.0)
+            } else {
+                (0.0, 0.0, coord_1d_buf[lk])
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let e0_row = e0_buf.as_mut_slice();
+        let e1_row = e1_buf.as_mut_slice();
+        let z_row = z_buf.as_mut_slice();
+        if !coord_is_1d {
+            if is_cons {
+                let c0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
+                let c1_off = c0_off + n_inner;
+                coord_chunk.fill_f64(c0_off, e0_row);
+                coord_chunk.fill_f64(c1_off, e1_row);
+            } else {
+                coord_chunk.fill_f64(row_off, z_row);
+            }
+        }
+
+        for lj in 0..tile_cols {
+            let j = row_col_start + lj;
+            let b_depth = ctx.bottom_depth.map(|b| b[j]);
+            if let Some(h) = b_depth {
+                if !h.is_finite() || (ctx.positive_down && h <= 0.0) {
+                    continue;
+                }
+            }
+            let val = v_row[lj];
+            let (e0, e1, zk) = if coord_is_1d {
+                (e0_1d, e1_1d, z_1d)
+            } else if is_cons {
+                (e0_row[lj], e1_row[lj], 0.0)
+            } else {
+                (0.0, 0.0, z_row[lj])
+            };
+            let tk = if t_row.is_empty() { 0.0 } else { t_row[lj] };
+            let sk = if s_row.is_empty() { 0.0 } else { s_row[lj] };
+            step_ocean_level(&mut tile, lj, j, lk, b_depth, val, e0, e1, zk, tk, sk, ctx);
+        }
     }
 }
 
@@ -3719,7 +4180,7 @@ fn collect_ocean_tiles_strided<'a>(
     tiles
 }
 
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn step_ocean_level(
     tile: &mut OceanTile<'_>,
