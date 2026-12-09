@@ -249,8 +249,8 @@ temp_iso = ocean_vertical_interpolate(
 print(f&quot;TEOS-10 sigma0 range: [{np.nanmin(sigma0):.2f}, {np.nanmax(sigma0):.2f}] kg m-3 | sigma2 max: {np.nanmax(sigma2):.2f}&quot;)
 print(f&quot;Surface TEOS-10 vs EOS-80 RMS diff: {np.sqrt(np.nanmean((sigma0[0] - sigma0_eos80)**2)):.4f} kg m-3&quot;)
 print(f&quot;Pacific transect near {pac_lon:.1f}E -&gt; depth {temp_z.shape}, sigma {temp_sigma.shape}, isopycnal {temp_iso.shape}&quot;)</code></pre>
-  <pre class="nb-out"><code>TEOS-10 sigma0 range: [21.09, 27.96] kg m-3 | sigma2 max: 37.35
-Surface TEOS-10 vs EOS-80 RMS diff: 0.1267 kg m-3
+  <pre class="nb-out"><code>TEOS-10 sigma0 range: [22.23, 27.63] kg m-3 | sigma2 max: 37.03
+Surface TEOS-10 vs EOS-80 RMS diff: 0.1335 kg m-3
 Pacific transect near -171.8E -&gt; depth (60, 93), sigma (30, 93), isopycnal (45, 93)</code></pre>
 </div>
 <div class="nb-md" data-reveal>
@@ -344,12 +344,14 @@ sig0_tr = ocean_vertical_interpolate(
     bathymetry=bathy_tr, method=&quot;linear&quot;, axis=0
 )
 
+import matplotlib.ticker as mticker
+_fmt_minus = mticker.FuncFormatter(lambda x, _: &quot;0&quot; if abs(x) &lt; 1e-12 else f&quot;{x:g}&quot;.replace(&quot;-&quot;, &quot;\u2212&quot;))
+t_levs = np.linspace(-1.0, 29.0, 16)
+
 # a: Native z depth cross-section + TEOS-10 sigma_0 contours
 ax1 = fig.add_subplot(gs[0, 0])
-cf1 = ax1.contourf(
-    lat_tr, z_fine, tz_tr, levels=np.linspace(-1.0, 29.0, 16),
-    cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;
-)
+ax1.contourf(lat_tr, z_fine, tz_tr, levels=t_levs, cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;)
+cf1 = ax1.contourf(lat_tr, z_fine, tz_tr, levels=t_levs, cmap=cmaps.MPL_YlGnBu)
 cs1 = ax1.contour(
     lat_tr, z_fine, sig0_tr, levels=[23.0, 24.5, 26.0, 26.8, 27.4],
     colors=&quot;#1f2937&quot;, linewidths=0.75, alpha=0.85
@@ -362,18 +364,11 @@ ax1.set_ylabel(&quot;Depth $z$ (m)&quot;, fontsize=9.5, fontweight=&quot;normal&
 ax1.set_xlabel(&quot;Latitude (°)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 despine_axes(ax1)
 ax1.set_title(r&quot;a   ORAS5 Pacific transect: native $z$ &amp; $\sigma_0$ contours&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cax1 = sp_plot.add_equal_axes(ax1, loc=&quot;right&quot;, pad=0.015, width=0.016)
-cb1 = fig.colorbar(cf1, cax=cax1)
-cb1.set_label(&quot;°C&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
-cb1.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
-cb1.outline.set_linewidth(0.55)
 
 # b: Remapped onto isopycnal sigma_0 surfaces
 ax2 = fig.add_subplot(gs[0, 1])
-cf2 = ax2.contourf(
-    lat_tr, sig_targets, tiso_tr, levels=np.linspace(-1.0, 29.0, 16),
-    cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;
-)
+ax2.contourf(lat_tr, sig_targets, tiso_tr, levels=t_levs, cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;)
+cf2 = ax2.contourf(lat_tr, sig_targets, tiso_tr, levels=t_levs, cmap=cmaps.MPL_YlGnBu)
 ax2.set_facecolor(&quot;#e8e6e1&quot;)
 ax2.set_ylim(27.8, 22.0)
 ax2.set_xlim(-65.0, 60.0)
@@ -381,18 +376,11 @@ ax2.set_ylabel(r&quot;Potential density $\sigma_0$ (kg m$^{-3}$)&quot;, fontsize
 ax2.set_xlabel(&quot;Latitude (°)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 despine_axes(ax2)
 ax2.set_title(r&quot;b   Remapped to isopycnal $\sigma_0$ (outcrop masked)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.015, width=0.016)
-cb2 = fig.colorbar(cf2, cax=cax2)
-cb2.set_label(&quot;°C&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
-cb2.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
-cb2.outline.set_linewidth(0.55)
 
 # c: Remapped onto terrain-following sigma coordinates (Vtransform=2)
 ax3 = fig.add_subplot(gs[1, 0])
-cf3 = ax3.contourf(
-    lat_tr, s_levels, tsig_tr, levels=np.linspace(-1.0, 29.0, 16),
-    cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;
-)
+ax3.contourf(lat_tr, s_levels, tsig_tr, levels=t_levs, cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;)
+cf3 = ax3.contourf(lat_tr, s_levels, tsig_tr, levels=t_levs, cmap=cmaps.MPL_YlGnBu)
 ax3.set_facecolor(&quot;#e8e6e1&quot;)
 ax3.set_ylim(-1.0, 0.0)
 ax3.set_xlim(-65.0, 60.0)
@@ -400,11 +388,6 @@ ax3.set_ylabel(r&quot;Terrain-following $\sigma$ ($s$)&quot;, fontsize=9.5, font
 ax3.set_xlabel(&quot;Latitude (°)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 despine_axes(ax3)
 ax3.set_title(r&quot;c   Remapped to terrain-following $\sigma$ (Vtransform=2)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cax3 = sp_plot.add_equal_axes(ax3, loc=&quot;right&quot;, pad=0.015, width=0.016)
-cb3 = fig.colorbar(cf3, cax=cax3)
-cb3.set_label(&quot;°C&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
-cb3.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
-cb3.outline.set_linewidth(0.55)
 
 # d: Global Arakawa C-Grid Vorticity &amp; Regridded Staggered Currents
 proj = ccrs.Robinson(central_longitude=180.0)
@@ -434,10 +417,9 @@ vort_c = np.concatenate([vort_ll, vort_ll[:, :1]], axis=1)
 u_c_ll = np.concatenate([u_ll_p, u_ll_p[:, :1]], axis=1)
 v_c_ll = np.concatenate([v_ll_p, v_ll_p[:, :1]], axis=1)
 
-cf4 = ax4.contourf(
-    ll_lons_c, ll_lats, vort_c, levels=np.linspace(-1.5, 1.5, 13),
-    cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1
-)
+vort_levs = np.linspace(-1.5, 1.5, 13)
+ax4.contourf(ll_lons_c, ll_lats, vort_c, levels=vort_levs, cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1)
+cf4 = ax4.contourf(ll_lons_c, ll_lats, vort_c, levels=vort_levs, cmap=cmaps.BlueWhiteOrangeRed, transform=data_crs, zorder=1)
 cv4 = sp_plot.curly_vector(
     ax4, ll_lons_c, ll_lats, u_c_ll, v_c_ll,
     transform=data_crs, density=1.25, ref_magnitude=0.4, ref_length=0.055,
@@ -450,11 +432,26 @@ sp_plot.curly_vector_key(
     text_props={&quot;fontsize&quot;: 7.8},
 )
 ax4.set_title(&quot;d   Arakawa C-grid vorticity &amp; currents&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cax4 = sp_plot.add_equal_axes(ax4, loc=&quot;bottom&quot;, pad=0.04, width=0.026)
-cb4 = fig.colorbar(cf4, cax=cax4, orientation=&quot;horizontal&quot;)
+
+fig.canvas.draw()
+for ax_i, cf_i in [(ax1, cf1), (ax2, cf2), (ax3, cf3)]:
+    cax_i = sp_plot.add_centered_axes(ax_i, ax_i, loc=&quot;right&quot;, pad=0.015, width=0.016, length=ax_i.get_position().height * 0.86)
+    cb_i = fig.colorbar(cf_i, cax=cax_i, drawedges=True, ticks=[-1, 3, 7, 11, 15, 19, 23, 27])
+    cb_i.ax.yaxis.set_major_formatter(_fmt_minus)
+    cb_i.set_label(&quot;°C&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+    cb_i.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+    cb_i.outline.set_linewidth(0.5)
+    cb_i.dividers.set_visible(True)
+    cb_i.dividers.set_linewidth(0.5)
+
+cax4 = sp_plot.add_centered_axes(ax4, ax4, loc=&quot;bottom&quot;, pad=0.040, width=0.024, length=ax4.get_position().width * 0.72)
+cb4 = fig.colorbar(cf4, cax=cax4, orientation=&quot;horizontal&quot;, drawedges=True, ticks=[-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5])
+cb4.ax.xaxis.set_major_formatter(_fmt_minus)
 cb4.set_label(r&quot;Relative vorticity ($10^{-6}$ s$^{-1}$)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
-cb4.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
-cb4.outline.set_linewidth(0.55)
+cb4.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb4.outline.set_linewidth(0.5)
+cb4.dividers.set_visible(True)
+cb4.dividers.set_linewidth(0.5)
 
 save_figure(fig, &quot;tut12_hero.png&quot;, dpi=300)
 plt.show()

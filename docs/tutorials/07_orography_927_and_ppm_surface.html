@@ -88,7 +88,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
 from scipy.ndimage import gaussian_filter
-from skyborn.plot import add_equal_axes, createFigure
+from skyborn.plot import add_centered_axes, add_equal_axes, createFigure
 
 from fullpos import (
     cap_saturation_humidity,
@@ -258,7 +258,7 @@ rel_err_pwc = float(np.max(np.abs(mass_pwc - mass_src) / np.maximum(mass_src, 1e
 rel_err_ppm = float(np.max(np.abs(mass_ppm - mass_src) / np.maximum(mass_src, 1e-6)))
 print(f&quot;Column mass relative error — PWC: {rel_err_pwc:.2e} | PPM: {rel_err_ppm:.2e}&quot;)</code></pre>
   <pre class="nb-out"><code>927 remap output shape: (68, 120, 240)
-Column mass relative error — PWC: 1.20e-15 | PPM: 1.20e-15</code></pre>
+Column mass relative error — PWC: 1.15e-15 | PPM: 1.15e-15</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>2. Thermodynamic &amp; Surface Post-Processing Utilities</h2>
@@ -336,9 +336,9 @@ print(
     f&quot;FPMODPREC dry-&gt;neg boundary pts={(precip_mod &lt; 0.0).sum()}&quot;
 )</code></pre>
   <pre class="nb-out"><code>ctvtot round-trip max |dT|: 1.14e-13 K
-gpept mean=230803.03 K | gpiet mean=735.09 K | cap_saturation_humidity clipped pts=2647
-ACHMT mean wind10m=5.94 m/s | CORPHY max |dsp|=274.85 hPa
-clip_physical_fields min(q)=0.00e+00 | FPMODPREC dry-&gt;neg boundary pts=4856</code></pre>
+gpept mean=230803.06 K | gpiet mean=735.11 K | cap_saturation_humidity clipped pts=2266
+ACHMT mean wind10m=5.94 m/s | CORPHY max |dsp|=289.03 hPa
+clip_physical_fields min(q)=0.00e+00 | FPMODPREC dry-&gt;neg boundary pts=4361</code></pre>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
@@ -359,32 +359,47 @@ fig = createFigure(
     subplotAdj={&quot;hspace&quot;: 0.30, &quot;wspace&quot;: 0.42, &quot;left&quot;: 0.06, &quot;right&quot;: 0.93, &quot;top&quot;: 0.93, &quot;bottom&quot;: 0.08},
 )
 
+import matplotlib.ticker as mticker
+_fmt_minus = mticker.FuncFormatter(lambda x, _: &quot;0&quot; if abs(x) &lt; 1e-12 else f&quot;{x:g}&quot;.replace(&quot;-&quot;, &quot;\u2212&quot;))
+
 # a: Changed orography PORO2 - PORO1 &amp; delta_sp
-ax = fig.add_subplot(2, 2, 1)
-cf0 = ax.contourf(lons_ll[lon_m], lats_ll[lat_m], dz_m, levels=np.linspace(-1000, 1000, 21), cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
-cs0 = ax.contour(lons_ll[lon_m], lats_ll[lat_m], dsp_hpa, levels=[-60, 60], colors=&quot;#222222&quot;, linewidths=0.8)
-ax.clabel(cs0, fmt=&quot;%+d hPa&quot;, fontsize=7.5)
-ax.set_title(&quot;a   927 changed orography ($\\Delta z$, m) &amp; $\\Delta p_s$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-ax.set_ylabel(&quot;Latitude (°N)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-despine_axes(ax)
-cb0 = fig.colorbar(cf0, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.018))
-cb0.set_label(&quot;$\\Delta z$ (m)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+ax_a = fig.add_subplot(2, 2, 1)
+dz_levs = np.linspace(-1000, 1000, 21)
+ax_a.contourf(lons_ll[lon_m], lats_ll[lat_m], dz_m, levels=dz_levs, cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
+cf0 = ax_a.contourf(lons_ll[lon_m], lats_ll[lat_m], dz_m, levels=dz_levs, cmap=cmaps.BlueWhiteOrangeRed)
+cs0 = ax_a.contour(lons_ll[lon_m], lats_ll[lat_m], dsp_hpa, levels=[-60, 60], colors=&quot;#222222&quot;, linewidths=0.8)
+ax_a.clabel(cs0, fmt=&quot;%+d hPa&quot;, fontsize=7.5)
+ax_a.set_title(&quot;a   927 changed orography ($\\Delta z$, m) &amp; $\\Delta p_s$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax_a.set_ylabel(&quot;Latitude (°N)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+despine_axes(ax_a)
 
 # b: 927 LESCALE boundary-layer T adaptation along 30N
-ax = fig.add_subplot(2, 2, 2)
+ax_b = fig.add_subplot(2, 2, 2)
 lat_i_ll = int(np.argmin(np.abs(lats_ll - 30.0)))
 t_927_sl = out_927[&quot;t&quot;].isel(latitude=lat_i_ll).values[:, lon_m]
 t_927_nol = out_927_nolescale[&quot;t&quot;].isel(latitude=lat_i_ll).values[:, lon_m]
 dt_927 = t_927_sl - t_927_nol
-cf1 = ax.contourf(lons_ll[lon_m], np.arange(1, t_927_sl.shape[0] + 1), dt_927, levels=np.linspace(-2.5, 2.5, 21), cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
-ax.set_ylim(t_927_sl.shape[0], 1)
-ax.set_title(&quot;b   927 APACHE LESCALE ($T_{\\mathrm{LESCALE}} - T_{\\mathrm{raw}}$, 30°N)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-ax.set_ylabel(&quot;Target model level (68L)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-despine_axes(ax)
-cb1 = fig.colorbar(cf1, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.018))
-cb1.set_label(&quot;$\\Delta T$ (K)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+dt_levs = np.linspace(-2.5, 2.5, 21)
+ax_b.contourf(lons_ll[lon_m], np.arange(1, t_927_sl.shape[0] + 1), dt_927, levels=dt_levs, cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
+cf1 = ax_b.contourf(lons_ll[lon_m], np.arange(1, t_927_sl.shape[0] + 1), dt_927, levels=dt_levs, cmap=cmaps.BlueWhiteOrangeRed)
+ax_b.set_ylim(t_927_sl.shape[0], 1)
+ax_b.set_title(&quot;b   927 APACHE LESCALE ($T_{\\mathrm{LESCALE}} - T_{\\mathrm{raw}}$, 30°N)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax_b.set_ylabel(&quot;Target model level (68L)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+despine_axes(ax_b)
+
+fig.canvas.draw()
+for ax_i, cf_i, lbl_i, tks_i in [
+    (ax_a, cf0, &quot;$\\Delta z$ (m)&quot;, [-900, -600, -300, 0, 300, 600, 900]),
+    (ax_b, cf1, &quot;$\\Delta T$ (K)&quot;, [-2.25, -1.5, -0.75, 0.0, 0.75, 1.5, 2.25]),
+]:
+    cax_i = add_centered_axes(ax_i, ax_i, loc=&quot;right&quot;, pad=0.014, width=0.016, length=ax_i.get_position().height * 0.86)
+    cb_i = fig.colorbar(cf_i, cax=cax_i, drawedges=True, ticks=tks_i)
+    cb_i.ax.yaxis.set_major_formatter(_fmt_minus)
+    cb_i.set_label(lbl_i, fontsize=9.2, fontweight=&quot;normal&quot;)
+    cb_i.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+    cb_i.outline.set_linewidth(0.5)
+    cb_i.dividers.set_visible(True)
+    cb_i.dividers.set_linewidth(0.5)
 
 # c: Conservative PPM vs 1st-Order PWC profile over Plateau
 ax = fig.add_subplot(2, 2, 3)

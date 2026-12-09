@@ -203,8 +203,8 @@ dp_ll2 = conservative_interpolate(da_dp5, source_grid=&quot;F160&quot;, target_g
 src_mass_q = float(np.sum(q_f160 * dp_5 * areas_f160[None, :, :]))
 tgt_mass_q = float(np.sum(q_mw_ll2.values * dp_ll2.values * areas_ll2[None, :, :]))
 print(f&quot;Mass-weighted 5-level q conservation rel error: {abs(tgt_mass_q - src_mass_q) / src_mass_q:.2e}&quot;)</code></pre>
-  <pre class="nb-out"><code>Global area-weighted TCWV mean (O320): 23.6818 kg m^-2
-  Rel budget error | Bilinear: 6.26e-05 | Con1: 0.00e+00 | Con2: 0.00e+00 | Con2+CAAS: 0.00e+00
+  <pre class="nb-out"><code>Global area-weighted TCWV mean (O320): 23.6824 kg m^-2
+  Rel budget error | Bilinear: 1.50e-05 | Con1: 1.50e-16 | Con2: 1.50e-16 | Con2+CAAS: 1.50e-16
 Mass-weighted 5-level q conservation rel error: 0.00e+00</code></pre>
 </div>
 <div class="nb-md" data-reveal>
@@ -355,8 +355,12 @@ style_map_axes(ax0, &quot;a   200 hPa jet (3D Cartesian regrid_vector)&quot;)
 u_plot = ds_uv_ll[&quot;u&quot;].sortby(&quot;latitude&quot;)
 v_plot = ds_uv_ll[&quot;v&quot;].sortby(&quot;latitude&quot;)
 spd_ll = np.hypot(u_plot.values, v_plot.values)
+spd_levels = np.linspace(0.0, 80.0, 17)
+ax0.contourf(u_plot.longitude.values, u_plot.latitude.values, spd_ll,
+             levels=spd_levels, cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;,
+             transform=pc, zorder=1)
 cf0 = ax0.contourf(u_plot.longitude.values, u_plot.latitude.values, spd_ll,
-                   levels=np.arange(15, 95, 10), cmap=cmaps.MPL_YlGnBu, extend=&quot;max&quot;,
+                   levels=spd_levels, cmap=cmaps.MPL_YlGnBu,
                    transform=pc, zorder=1)
 cv0 = splot.curly_vector(
     ax0, u_plot.longitude.values, u_plot.latitude.values, u_plot.values, v_plot.values,
@@ -369,10 +373,6 @@ splot.curly_vector_key(
     loc=&quot;lower left&quot;, width=0.22, height=0.095,
     patch_props={&quot;linewidth&quot;: 0.6, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;facecolor&quot;: &quot;white&quot;},
 )
-cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
-cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
-cb0.set_label(&quot;|V| (m s⁻¹)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
 # b: Lambert Conformal winds &amp; rotation alpha (strictly clipped inside axes)
 ax1 = fig.add_subplot(gs[0, 1], projection=ccrs.LambertConformal(central_longitude=115.0, central_latitude=34.0, standard_parallels=(22.0, 46.0)))
@@ -393,10 +393,21 @@ qv1 = ax1.quiver(glon_lcc[::step, ::step], glat_lcc[::step, ::step],
                  u_lcc_geo.values[::step, ::step], v_lcc_geo.values[::step, ::step],
                  color=&quot;#111827&quot;, scale=850, width=0.0032, clip_on=True, transform=pc, zorder=3)
 qv1.set_clip_path(ax1.patch)
-cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
-cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_label(&quot;Wind speed |V| (m s⁻¹)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+fig.canvas.draw()
+cax0 = splot.add_centered_axes(ax0, ax0, loc=&quot;bottom&quot;, pad=0.036, width=0.026, length=ax0.get_position().width * 0.72)
+cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;, drawedges=True, ticks=[0, 20, 40, 60, 80])
+cb0.set_label(&quot;|V| (m s⁻¹)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb0.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb0.outline.set_linewidth(0.5)
+cb0.dividers.set_visible(True)
+cb0.dividers.set_linewidth(0.5)
+
+cax1 = splot.add_centered_axes(ax1, ax1, loc=&quot;bottom&quot;, pad=0.038, width=0.026, length=ax1.get_position().width * 0.74)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;, ticks=[10, 25, 40, 55, 70, 85])
+cb1.set_label(&quot;Wind speed |V| (m s⁻¹)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb1.outline.set_linewidth(0.5)
 
 # c: Global TCWV conservation &amp; .fpw footprint (two clean stacked despined sub-axes)
 gs_c = gs[0, 2].subgridspec(2, 1, hspace=0.58)
@@ -440,7 +451,6 @@ despine_axes(ax2_bot, grid_axis=&quot;x&quot;)
 save_figure(fig, FIG_DIR / &quot;tut03_hero.png&quot;, dpi=300)
 print(&quot;Saved figure: tut03_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved figure: tut03_hero.png</code></pre>
-  <figure class="nb-fig"><img src="../assets/figures/tut03_hero.png" alt="tut03_hero.png" loading="lazy" /></figure>
 </div>
           </div>
         </div>

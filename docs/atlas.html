@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FullPos × OpenIFS × MIR — 全景架构与特性迷宫图谱 | Architecture Atlas</title>
   <meta name="description" content="Interactive God's-Eye Architecture & Feature Maze Atlas for FullPos, ECMWF OpenIFS CY49R1 FULLPOS, ECMWF MIR 1.30.2, Ocean/ERA6, and Ecosystem." />
+  <link rel="icon" type="image/svg+xml" href="assets/fullpos-logo.svg?v=0.4.1" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -20,7 +21,6 @@
   <style>
     /* ==========================================================================
        FullPos Architecture Atlas — Architectural Grid & Liquid Glass
-       Aligned 1:1 with gribx / regionmaskx design language
        ========================================================================== */
     :root,
     [data-theme="light"] {
@@ -205,6 +205,8 @@
       width: 26px;
       height: 26px;
       flex-shrink: 0;
+      object-fit: contain;
+      display: block;
     }
 
     .brand-title {
@@ -1698,35 +1700,7 @@
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand-cell" id="brand-reset" title="Reset View">
-        <svg class="brand-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="FullPos logo">
-          <defs>
-            <linearGradient id="fp-bg" x1="24" y1="16" x2="488" y2="496" gradientUnits="userSpaceOnUse">
-              <stop offset="0" stop-color="#2277EC"/>
-              <stop offset="0.5" stop-color="#0E4D92"/>
-              <stop offset="1" stop-color="#051B3A"/>
-            </linearGradient>
-            <radialGradient id="fp-glow" cx="50%" cy="46%" r="54%">
-              <stop offset="0" stop-color="#38BDF8" stop-opacity="0.34"/>
-              <stop offset="0.58" stop-color="#0EA5E9" stop-opacity="0.10"/>
-              <stop offset="1" stop-color="#051B3A" stop-opacity="0"/>
-            </radialGradient>
-            <linearGradient id="fp-wave" x1="88" y1="256" x2="424" y2="232" gradientUnits="userSpaceOnUse">
-              <stop offset="0" stop-color="#2DD4BF"/>
-              <stop offset="0.48" stop-color="#F8FAFC"/>
-              <stop offset="1" stop-color="#7DD3FC"/>
-            </linearGradient>
-            <clipPath id="fp-clip"><rect x="8" y="8" width="496" height="496" rx="112"/></clipPath>
-          </defs>
-          <g clip-path="url(#fp-clip)">
-            <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#fp-bg)"/>
-            <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#fp-glow)"/>
-            <circle cx="256" cy="256" r="134" fill="none" stroke="#E0F2FE" stroke-opacity="0.82" stroke-width="6"/>
-            <ellipse cx="256" cy="256" rx="134" ry="40" fill="none" stroke="#BAE6FD" stroke-opacity="0.38" stroke-width="4"/>
-            <ellipse cx="256" cy="256" rx="68" ry="134" fill="none" stroke="#BAE6FD" stroke-opacity="0.38" stroke-width="4"/>
-            <path d="M 92 268 C 142 184, 198 184, 248 256 C 298 328, 356 322, 418 236" fill="none" stroke="url(#fp-wave)" stroke-width="22" stroke-linecap="round"/>
-            <circle cx="418" cy="236" r="13" fill="#7DD3FC" stroke="#FFFFFF" stroke-width="4"/>
-          </g>
-        </svg>
+        <img class="brand-logo" src="assets/fullpos-logo.svg?v=0.4.1" alt="FullPos logo" width="26" height="26" />
         <div class="brand-title">
           <span>Full<span class="accent">Pos</span></span>
           <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>

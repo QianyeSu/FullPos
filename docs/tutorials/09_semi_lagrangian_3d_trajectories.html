@@ -91,7 +91,7 @@ import cmaps
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
-from skyborn.plot import add_equal_axes, createFigure, curly_vector, curly_vector_key
+from skyborn.plot import add_centered_axes, add_equal_axes, createFigure, curly_vector, curly_vector_key
 
 from fullpos import sample_trajectories, vertical_interpolate
 
@@ -287,7 +287,7 @@ print(
     f&quot;4D trajectory sampling complete — forward mean dtheta: {float((fwd_theta[:, -1] - fwd_theta[:, 0]).mean()):+.2f} K | &quot;
     f&quot;backward jet mean dtheta: {float((bwd_theta[:, -1] - bwd_theta[:, 0]).mean()):+.2f} K&quot;
 )</code></pre>
-  <pre class="nb-out"><code>4D trajectory sampling complete — forward mean dtheta: -0.77 K | backward jet mean dtheta: +0.87 K</code></pre>
+  <pre class="nb-out"><code>4D trajectory sampling complete — forward mean dtheta: +1.28 K | backward jet mean dtheta: +5.19 K</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>2. SL3D Scheme Monotonicity &amp; Quasi-Monotone Check</h2>
@@ -324,11 +324,11 @@ w500 = vertical_interpolate(
     surface_pressure=sp_4d_da.isel(time=2),
     hybrid_coefficients=(ak, bk),
 ).isel(pressure=0)</code></pre>
-  <pre class="nb-out"><code>  scheme=linear  : min(q)=0.7046 g/kg, max(q)=12.7059 g/kg
-  scheme=cubic   : min(q)=0.4103 g/kg, max(q)=12.8031 g/kg
-  scheme=cubic_qm: min(q)=0.4103 g/kg, max(q)=12.8031 g/kg
-  scheme=vspcqm  : min(q)=0.4125 g/kg, max(q)=12.8010 g/kg
-  scheme=weno    : min(q)=0.4031 g/kg, max(q)=12.8034 g/kg</code></pre>
+  <pre class="nb-out"><code>  scheme=linear  : min(q)=0.9506 g/kg, max(q)=12.8446 g/kg
+  scheme=cubic   : min(q)=0.6848 g/kg, max(q)=12.8677 g/kg
+  scheme=cubic_qm: min(q)=0.6848 g/kg, max(q)=12.8677 g/kg
+  scheme=vspcqm  : min(q)=0.6787 g/kg, max(q)=12.8691 g/kg
+  scheme=weno    : min(q)=0.6815 g/kg, max(q)=12.8687 g/kg</code></pre>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
@@ -352,7 +352,7 @@ w500_sub = w500.sortby(&quot;latitude&quot;).sel(latitude=slice(10, 56), longitu
 spd500 = np.hypot(w500_sub[&quot;u&quot;].values, w500_sub[&quot;v&quot;].values)
 ax_map.contourf(
     w500_sub[&quot;longitude&quot;].values, w500_sub[&quot;latitude&quot;].values, spd500,
-    levels=np.linspace(5, 65, 13), cmap=cmaps.MPL_YlGnBu, extend=&quot;max&quot;,
+    levels=np.linspace(0.0, 60.0, 13), cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;,
     transform=ccrs.PlateCarree(), alpha=0.40, zorder=2,
 )
 cv = curly_vector(
@@ -398,10 +398,13 @@ for i in range(bwd_lat.shape[0]):
     )
 
 ax_map.set_title(&quot;a   3D semi-Lagrangian parcel ensembles (850 hPa forward, 300 hPa backward)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cb_p = fig.colorbar(sc_t, cax=add_equal_axes(ax_map, loc=&quot;right&quot;, pad=0.02, width=0.018))
-cb_p.set_label(&quot;Parcel pressure altitude (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+fig.canvas.draw()
+cax_p = add_centered_axes(ax_map, ax_map, loc=&quot;right&quot;, pad=0.018, width=0.016, length=ax_map.get_position().height * 0.86)
+cb_p = fig.colorbar(sc_t, cax=cax_p)
+cb_p.set_label(&quot;Parcel pressure altitude (hPa)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
 cb_p.ax.invert_yaxis()
-cb_p.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+cb_p.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb_p.outline.set_linewidth(0.5)
 
 # b: Lagrangian time evolution of p(t)
 hours = np.array([0, 6, 12, 18])

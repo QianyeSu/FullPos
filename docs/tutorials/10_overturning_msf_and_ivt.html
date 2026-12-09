@@ -244,8 +244,8 @@ psi_h_1e10 = psi_hadley / 1.0e10
 psi_w_1e10 = psi_walker / 1.0e10
 print(f&quot;Hadley MSF shape: {psi_hadley.shape}, range: [{np.nanmin(psi_h_1e10):.2f}, {np.nanmax(psi_h_1e10):.2f}] x 1e10 kg s-1&quot;)
 print(f&quot;Walker MSF shape: {psi_walker.shape}, range: [{np.nanmin(psi_w_1e10):.2f}, {np.nanmax(psi_w_1e10):.2f}] x 1e10 kg s-1&quot;)</code></pre>
-  <pre class="nb-out"><code>Hadley MSF shape: (23, 192), range: [-23.93, 35.34] x 1e10 kg s-1
-Walker MSF shape: (23, 384), range: [-13.39, 17.87] x 1e10 kg s-1</code></pre>
+  <pre class="nb-out"><code>Hadley MSF shape: (23, 192), range: [-24.57, 35.11] x 1e10 kg s-1
+Walker MSF shape: (23, 384), range: [-13.48, 17.87] x 1e10 kg s-1</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>3. Moisture Transport (<code>diagnose_tcwv</code>, <code>diagnose_ivt</code>), Column Energy &amp; Cumulative Integrals</h2>
@@ -291,7 +291,7 @@ max_err_cs = float(np.max(np.abs(tcwv_cs[-1] - tcwv)))
 print(f&quot;TCWV max: {np.nanmax(tcwv):.2f} kg m-2 | IVT max: {np.nanmax(ivt):.1f} kg m-1 s-1&quot;)
 print(f&quot;Column Energy means: DSE={np.nanmean(dse)/1e9:.3f} GJ m-2, MSE={np.nanmean(mse)/1e9:.3f} GJ m-2, KE={np.nanmean(ke)/1e6:.3f} MJ m-2&quot;)
 print(f&quot;Parity check: |column_integral - tcwv|={max_err_ci:.2e}, |column_cumsum[-1] - tcwv|={max_err_cs:.2e}&quot;)</code></pre>
-  <pre class="nb-out"><code>TCWV max: 71.69 kg m-2 | IVT max: 1666.8 kg m-1 s-1
+  <pre class="nb-out"><code>TCWV max: 71.07 kg m-2 | IVT max: 1654.0 kg m-1 s-1
 Column Energy means: DSE=3.188 GJ m-2, MSE=3.232 GJ m-2, KE=1.708 MJ m-2
 Parity check: |column_integral - tcwv|=0.00e+00, |column_cumsum[-1] - tcwv|=0.00e+00</code></pre>
 </div>
@@ -357,23 +357,25 @@ w_500 = diagnose_vertical_velocity(
 print(f&quot;Continuity omega RMS: {np.sqrt(np.nanmean(omega_cont**2)):.4f} Pa s-1 | w RMS: {np.sqrt(np.nanmean(w_cont**2)):.4f} m s-1&quot;)
 print(f&quot;PPVVEL 500 hPa omega range: [{float(om_500.sel(pressure=50000.0).min()):.3f}, {float(om_500.sel(pressure=50000.0).max()):.3f}] Pa s-1&quot;)
 print(f&quot;PPVVEL 500 hPa w range:     [{float(w_500.sel(pressure=50000.0).min()):.3f}, {float(w_500.sel(pressure=50000.0).max()):.3f}] m s-1&quot;)</code></pre>
-  <pre class="nb-out"><code>Continuity omega RMS: 0.1385 Pa s-1 | w RMS: 0.0383 m s-1
-PPVVEL 500 hPa omega range: [-2.320, 1.160] Pa s-1
-PPVVEL 500 hPa w range:     [-0.174, 0.357] m s-1</code></pre>
+  <pre class="nb-out"><code>Continuity omega RMS: 0.0870 Pa s-1 | w RMS: 0.0258 m s-1
+PPVVEL 500 hPa omega range: [-2.284, 1.106] Pa s-1
+PPVVEL 500 hPa w range:     [-0.165, 0.352] m s-1</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>5. Publication Figure: Global Atmospheric Rivers (<code>curly_vector</code>) &amp; Hadley Overturning (<code>arrow_contour</code>)</h2>
-<p>Using <code>skyborn.plot.curly_vector</code> + <code>curly_vector_key</code> + <code>add_equal_axes</code> for the global TCWV/IVT atmospheric-river map (<code>ccrs.Robinson(central_longitude=180)</code>) and <code>skyborn.plot.arrow_contour</code> to render true-clockwise overturning circulation sense directly on the <code>(lat, p)</code> Hadley cross-section.</p>
+<p>Using <code>skyborn.plot.curly_vector</code> + <code>curly_vector_key</code> + <code>add_centered_axes</code> for the global TCWV/IVT atmospheric-river map (<code>ccrs.Robinson(central_longitude=180)</code>) and <code>skyborn.plot.arrow_contour</code> to render true-clockwise overturning circulation sense directly on the <code>(lat, p)</code> Hadley cross-section.</p>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
     <span class="nb-cell__tag hud-label">IN [6] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code">from scipy.ndimage import gaussian_filter
+  <pre class="code-pre"><code class="nb-code">import matplotlib.ticker as mticker
+from scipy.ndimage import gaussian_filter
 
 fig = sp_plot.createFigure(figsize=(13.8, 4.9), dpi=300)
 gs = fig.add_gridspec(1, 2, width_ratios=[1.25, 1.0], wspace=0.20, left=0.03, right=0.91, top=0.88, bottom=0.18)
+_fmt_minus = mticker.FuncFormatter(lambda x, _: &quot;0&quot; if abs(x) &lt; 1e-12 else f&quot;{x:g}&quot;.replace(&quot;-&quot;, &quot;\u2212&quot;))
 
 # --- Panel a: Global TCWV &amp; IVT Atmospheric Rivers ---
 proj = ccrs.Robinson(central_longitude=180.0)
@@ -396,13 +398,23 @@ if lats[0] &gt; lats[-1]:
 else:
     lats_asc = lats
 
+tcwv_levels = np.linspace(0.0, 60.0, 13)
+ax1.contourf(
+    lons_cyc,
+    lats_asc,
+    tcwv_cyc,
+    levels=tcwv_levels,
+    cmap=cmaps.MPL_YlGnBu,
+    extend=&quot;both&quot;,
+    transform=data_crs,
+    zorder=1,
+)
 cf1 = ax1.contourf(
     lons_cyc,
     lats_asc,
     tcwv_cyc,
-    levels=np.linspace(5.0, 65.0, 13),
+    levels=tcwv_levels,
     cmap=cmaps.MPL_YlGnBu,
-    extend=&quot;max&quot;,
     transform=data_crs,
     zorder=1,
 )
@@ -436,13 +448,6 @@ sp_plot.curly_vector_key(
 )
 ax1.set_title(&quot;a   Global TCWV &amp; IVT atmospheric rivers&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
 
-cax1 = sp_plot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
-cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_ticks([5, 15, 25, 35, 45, 55, 65])
-cb1.set_label(r&quot;Total column water vapor (kg m$^{-2}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
-cb1.outline.set_linewidth(0.55)
-
 # --- Panel b: ERA5 137L Hadley &amp; Ferrel Overturning ---
 ax2 = fig.add_subplot(gs[0, 1])
 lat_mask = (lat_axis &gt;= -60.0) &amp; (lat_axis &lt;= 60.0)
@@ -454,13 +459,20 @@ if lat_sub[0] &gt; lat_sub[-1]:
 
 vmax_psi = 20.0
 clevs = np.linspace(-vmax_psi, vmax_psi, 17)
-cf2 = ax2.contourf(
+ax2.contourf(
     lat_sub,
     target_p_hpa,
     psi_sub,
     levels=clevs,
     cmap=cmaps.BlueWhiteOrangeRed,
     extend=&quot;both&quot;,
+)
+cf2 = ax2.contourf(
+    lat_sub,
+    target_p_hpa,
+    psi_sub,
+    levels=clevs,
+    cmap=cmaps.BlueWhiteOrangeRed,
 )
 psi_smooth = gaussian_filter(np.nan_to_num(psi_sub, nan=0.0), sigma=(0.9, 1.2))
 psi_smooth = np.where(np.isfinite(psi_sub), psi_smooth, np.nan)
@@ -495,12 +507,23 @@ ax2.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal
 despine_axes(ax2)
 ax2.set_title(&quot;b   ERA5 137L Hadley &amp; Ferrel overturning&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
 
-cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.03, width=0.025)
-cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;vertical&quot;)
-cb2.set_ticks([-20, -15, -10, -5, 0, 5, 10, 15, 20])
-cb2.set_label(r&quot;Mass streamfunction ($10^{10}$ kg s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb2.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
-cb2.outline.set_linewidth(0.55)
+fig.canvas.draw()
+cax1 = sp_plot.add_centered_axes(ax1, ax1, loc=&quot;bottom&quot;, pad=0.040, width=0.026, length=ax1.get_position().width * 0.72)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;, drawedges=True, ticks=[0, 10, 20, 30, 40, 50, 60])
+cb1.set_label(r&quot;Total column water vapor (kg m$^{-2}$)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb1.outline.set_linewidth(0.5)
+cb1.dividers.set_visible(True)
+cb1.dividers.set_linewidth(0.5)
+
+cax2 = sp_plot.add_centered_axes(ax2, ax2, loc=&quot;right&quot;, pad=0.024, width=0.020, length=ax2.get_position().height * 0.86)
+cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;vertical&quot;, drawedges=True, ticks=[-20, -10, 0, 10, 20])
+cb2.ax.yaxis.set_major_formatter(_fmt_minus)
+cb2.set_label(r&quot;Mass streamfunction ($10^{10}$ kg s$^{-1}$)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb2.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb2.outline.set_linewidth(0.5)
+cb2.dividers.set_visible(True)
+cb2.dividers.set_linewidth(0.5)
 
 save_figure(fig, &quot;tut10_hero.png&quot;, dpi=300)
 plt.show()

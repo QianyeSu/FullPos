@@ -398,6 +398,9 @@ for _ in range(5):
     sst_vals[fill] = acc[fill] / cnt[fill]
 
 # Figure 1: 1x3 Horizontal Interpolation &amp; Coastal Masking
+import matplotlib.ticker as mticker
+_fmt_minus = mticker.FuncFormatter(lambda x, _: &quot;0&quot; if abs(x) &lt; 1e-12 else f&quot;{x:g}&quot;.replace(&quot;-&quot;, &quot;\u2212&quot;))
+
 fig = splot.createFigure(figsize=(14.2, 4.7), dpi=300, facecolor=&quot;white&quot;)
 gs = fig.add_gridspec(1, 3, wspace=0.14, left=0.04, right=0.97, top=0.88, bottom=0.18)
 
@@ -406,20 +409,12 @@ ax0 = fig.add_subplot(gs[0, 0], projection=pc)
 _setup_ea_map(ax0, &quot;a   Near-surface temperature (O320 → F480)&quot;, show_left=True, add_land=False)
 cf0 = ax0.pcolormesh(t_ea_bil.longitude, t_ea_bil.latitude, t_ea_bil.values,
                      cmap=cmaps.MPL_YlOrRd, vmin=-20, vmax=32, shading=&quot;auto&quot;, clip_on=True, transform=pc, zorder=1)
-cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.05, width=0.032)
-cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
-cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
 # b: 2D WENO minus bilinear dT
 ax1 = fig.add_subplot(gs[0, 1], projection=pc)
 _setup_ea_map(ax1, &quot;b   2D WENO minus bilinear ΔT&quot;, show_left=False, add_land=False)
 cf1 = ax1.pcolormesh(diff_weno.longitude, diff_weno.latitude, diff_weno.values,
                      cmap=cmaps.BlueWhiteOrangeRed, vmin=-1.0, vmax=1.0, shading=&quot;auto&quot;, clip_on=True, transform=pc, zorder=1)
-cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.05, width=0.032)
-cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_label(&quot;ΔT (K)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
 # c: Coastal masked SST (FPINT4X, zero bleed)
 ax2 = fig.add_subplot(gs[0, 2], projection=pc)
@@ -427,20 +422,30 @@ _setup_ea_map(ax2, &quot;c   Coastal masked SST (FPINT4X, zero bleed)&quot;, sho
 ax2.add_feature(cfeature.LAND.with_scale(&quot;50m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=3)
 cf2 = ax2.pcolormesh(sst_ea.longitude, sst_ea.latitude, sst_vals,
                      cmap=cmaps.MPL_YlGnBu, vmin=0, vmax=31, shading=&quot;auto&quot;, clip_on=True, transform=pc, zorder=1)
-cax2 = splot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.05, width=0.032)
-cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;horizontal&quot;)
-cb2.set_label(&quot;SST (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb2.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+fig.canvas.draw()
+for ax_i, cf_i, lbl_i, tks_i in [
+    (ax0, cf0, &quot;Temperature (°C)&quot;, [-20, -10, 0, 10, 20, 30]),
+    (ax1, cf1, &quot;ΔT (K)&quot;, [-1.0, -0.5, 0.0, 0.5, 1.0]),
+    (ax2, cf2, &quot;SST (°C)&quot;, [0, 5, 10, 15, 20, 25, 30]),
+]:
+    cax_i = splot.add_centered_axes(ax_i, ax_i, loc=&quot;bottom&quot;, pad=0.048, width=0.030, length=ax_i.get_position().width * 0.78)
+    cb_i = fig.colorbar(cf_i, cax=cax_i, orientation=&quot;horizontal&quot;, ticks=tks_i)
+    cb_i.ax.xaxis.set_major_formatter(_fmt_minus)
+    cb_i.set_label(lbl_i, fontsize=9.2, fontweight=&quot;normal&quot;)
+    cb_i.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+    cb_i.outline.set_linewidth(0.5)
 
 save_figure(fig, FIG_DIR / &quot;tut02_hero.png&quot;, dpi=300)
 print(&quot;Saved figure: tut02_hero.png&quot;)
 
-# Figure 2: 1x2 Nested HEALPix H64 &amp; Unstructured Mesh RMSE
-fig2 = splot.createFigure(figsize=(13.0, 4.6), dpi=300, facecolor=&quot;white&quot;)
-gs2 = fig2.add_gridspec(1, 2, width_ratios=[1.12, 1.0], wspace=0.22, left=0.05, right=0.97, top=0.88, bottom=0.18)
+# Figure 2: Compact 1x2 Nested HEALPix H64 &amp; Unstructured Mesh RMSE
+fig2 = splot.createFigure(figsize=(9.4, 4.2), dpi=300, facecolor=&quot;white&quot;)
+gs2 = fig2.add_gridspec(1, 2, width_ratios=[1.02, 1.0], wspace=0.28, left=0.06, right=0.97, top=0.88, bottom=0.18)
 
 # a: Nested HEALPix H64 remap (smooth triangulation, zero dot moire)
 ax_u0 = fig2.add_subplot(gs2[0, 0], projection=pc)
+ax_u0.set_anchor(&quot;E&quot;)
 _setup_ea_map(ax_u0, &quot;a   Nested HEALPix H64 remap&quot;, show_left=True, add_land=False)
 lon_hp = grid_longitudes(hp_nest)
 lat_hp = grid_latitudes(hp_nest)
@@ -448,10 +453,6 @@ sel_hp = (lon_hp &gt;= 84.0) &amp; (lon_hp &lt;= 162.0) &amp; (lat_hp &gt;= -10.
 tri_hp = Triangulation(lon_hp[sel_hp], lat_hp[sel_hp])
 cf_u0 = ax_u0.tripcolor(tri_hp, t_hp_nest.values[sel_hp] - 273.15, shading=&quot;gouraud&quot;,
                         cmap=cmaps.MPL_YlOrRd, vmin=-20, vmax=32, clip_on=True, transform=pc, zorder=1)
-cax_u0 = splot.add_equal_axes(ax_u0, loc=&quot;bottom&quot;, pad=0.05, width=0.032)
-cb_u0 = fig2.colorbar(cf_u0, cax=cax_u0, orientation=&quot;horizontal&quot;)
-cb_u0.set_label(&quot;Temperature (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb_u0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
 # b: Unstructured mesh RMSE comparison (despined horizontal bars)
 ax_u1 = fig2.add_subplot(gs2[0, 1])
@@ -471,12 +472,18 @@ ax_u1.set_xlabel(&quot;RMSE vs ERA5 O320 (K)&quot;, fontsize=9.5, fontweight=&qu
 ax_u1.set_title(&quot;b   Unstructured mesh RMSE comparison&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
 despine_axes(ax_u1, grid_axis=&quot;x&quot;)
 
+fig2.canvas.draw()
+cax_u0 = splot.add_centered_axes(ax_u0, ax_u0, loc=&quot;bottom&quot;, pad=0.048, width=0.030, length=ax_u0.get_position().width * 0.78)
+cb_u0 = fig2.colorbar(cf_u0, cax=cax_u0, orientation=&quot;horizontal&quot;, ticks=[-20, -10, 0, 10, 20, 30])
+cb_u0.ax.xaxis.set_major_formatter(_fmt_minus)
+cb_u0.set_label(&quot;Temperature (°C)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb_u0.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb_u0.outline.set_linewidth(0.5)
+
 save_figure(fig2, FIG_DIR / &quot;tut02_unstructured.png&quot;, dpi=300)
 print(&quot;Saved figure: tut02_unstructured.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved figure: tut02_hero.png
 Saved figure: tut02_unstructured.png</code></pre>
-  <figure class="nb-fig"><img src="../assets/figures/tut02_hero.png" alt="tut02_hero.png" loading="lazy" /></figure>
-  <figure class="nb-fig"><img src="../assets/figures/tut02_unstructured.png" alt="tut02_unstructured.png" loading="lazy" /></figure>
 </div>
           </div>
         </div>

@@ -91,7 +91,7 @@ import cmaps
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
-from skyborn.plot import add_equal_axes, createFigure, curly_vector, curly_vector_key
+from skyborn.plot import add_centered_axes, add_equal_axes, createFigure, curly_vector, curly_vector_key
 
 from fullpos import interpolate_3d_points, vertical_interpolate
 
@@ -275,7 +275,7 @@ jet250 = vertical_interpolate(
     ds96_uv, target=&quot;pressure&quot;, levels=[25000.0], variables=[&quot;t&quot;, &quot;u&quot;, &quot;v&quot;],
     surface_pressure=sp96_da, hybrid_coefficients=(ak, bk),
 ).isel(pressure=0)</code></pre>
-  <pre class="nb-out"><code>Flight track interpolated (240 waypoints, total 8859 km): T=[205.6, 281.3] K, max wind=78.4 m/s</code></pre>
+  <pre class="nb-out"><code>Flight track interpolated (240 waypoints, total 8859 km): T=[205.6, 280.9] K, max wind=78.4 m/s</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>2. Virtual Radiosonde Soundings &amp; Multi-Scheme Comparison</h2>
@@ -336,7 +336,7 @@ print(
     f&quot;max |vspcqm - linear| = {float(np.nanmax(np.abs(lhasa_t_schemes[&#x27;vspcqm&#x27;] - lhasa_t_schemes[&#x27;linear&#x27;]))):.3f} K | &quot;
     f&quot;max |full64 - compact32| = {float(np.max(np.abs(lhasa_t_schemes[&#x27;cubic_qm&#x27;][valid] - lhasa_compact[valid]))):.3f} K&quot;
 )</code></pre>
-  <pre class="nb-out"><code>Lhasa sounding valid levels: 43/75 | max |vspcqm - linear| = 0.882 K | max |full64 - compact32| = 0.050 K</code></pre>
+  <pre class="nb-out"><code>Lhasa sounding valid levels: 37/75 | max |vspcqm - linear| = 0.487 K | max |full64 - compact32| = 0.053 K</code></pre>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
@@ -370,9 +370,15 @@ u_w = u_bg[:, order]
 v_w = v_bg[:, order]
 m_lon = (lon_w &gt;= -10) &amp; (lon_w &lt;= 155)
 
+spd_levs = np.linspace(0.0, 90.0, 19)
+ax_map.contourf(
+    lon_w[m_lon], lat_bg, spd_w[:, m_lon],
+    levels=spd_levs, cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;,
+    transform=ccrs.PlateCarree(), alpha=0.86, zorder=2,
+)
 cf_map = ax_map.contourf(
     lon_w[m_lon], lat_bg, spd_w[:, m_lon],
-    levels=np.linspace(15, 95, 17), cmap=cmaps.MPL_YlGnBu, extend=&quot;max&quot;,
+    levels=spd_levs, cmap=cmaps.MPL_YlGnBu,
     transform=ccrs.PlateCarree(), alpha=0.86, zorder=2,
 )
 cv = curly_vector(
@@ -412,15 +418,16 @@ for lbl, la, lo in [(&quot;Shanghai (PVG)&quot;, 31.14, 121.81), (&quot;Frankfur
     )
 
 ax_map.set_title(&quot;a   250 hPa jet stream &amp; commercial flight track (PVG → FRA)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cb_map = fig.colorbar(cf_map, cax=add_equal_axes(ax_map, loc=&quot;right&quot;, pad=0.02, width=0.018))
-cb_map.set_label(&quot;250 hPa wind speed (m s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb_map.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
 # b: Vertical flight curtain
+import matplotlib.ticker as mticker
+_fmt_minus = mticker.FuncFormatter(lambda x, _: &quot;0&quot; if abs(x) &lt; 1e-12 else f&quot;{x:g}&quot;.replace(&quot;-&quot;, &quot;\u2212&quot;))
 ax_cur = fig.add_subplot(gs[1, 0])
 u_cur = curtain_ds[&quot;u&quot;].values
 t_cur = curtain_ds[&quot;t&quot;].values
-cf_cur = ax_cur.contourf(flt_dist, curtain_p_pa / 100.0, u_cur, levels=np.linspace(-20, 80, 21), cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
+u_levs = np.linspace(-20, 80, 21)
+ax_cur.contourf(flt_dist, curtain_p_pa / 100.0, u_cur, levels=u_levs, cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
+cf_cur = ax_cur.contourf(flt_dist, curtain_p_pa / 100.0, u_cur, levels=u_levs, cmap=cmaps.BlueWhiteOrangeRed)
 cs_cur = ax_cur.contour(flt_dist, curtain_p_pa / 100.0, t_cur, levels=np.arange(200, 290, 10), colors=&quot;#222222&quot;, linewidths=0.7)
 ax_cur.clabel(cs_cur, fmt=&quot;%d K&quot;, fontsize=7.5)
 ax_cur.plot(flt_dist, flt_p_pa / 100.0, color=&quot;white&quot;, linewidth=3.2, clip_on=True, zorder=5)
@@ -436,9 +443,6 @@ ax_cur.set_xlabel(&quot;Great-circle distance from Shanghai (km)&quot;, fontsize
 ax_cur.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 ax_cur.legend(loc=&quot;lower right&quot;, bbox_to_anchor=(0.99, 0.09), frameon=False, fontsize=8.2)
 despine_axes(ax_cur)
-cb_cur = fig.colorbar(cf_cur, cax=add_equal_axes(ax_cur, loc=&quot;right&quot;, pad=0.014, width=0.018))
-cb_cur.set_label(&quot;$u$ (m s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb_cur.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
 # c: Virtual radiosonde soundings (Lhasa vs Tokyo)
 ax_snd = fig.add_subplot(gs[1, 1])
@@ -452,6 +456,24 @@ ax_snd.set_xlabel(&quot;Temperature $T$ (K)&quot;, fontsize=9.5, fontweight=&quo
 ax_snd.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 ax_snd.legend(loc=&quot;upper right&quot;, frameon=False, fontsize=8.2)
 despine_axes(ax_snd)
+
+fig.canvas.draw()
+cax_map = add_centered_axes(ax_map, ax_map, loc=&quot;right&quot;, pad=0.020, width=0.016, length=ax_map.get_position().height * 0.86)
+cb_map = fig.colorbar(cf_map, cax=cax_map, drawedges=True, ticks=[0, 15, 30, 45, 60, 75, 90])
+cb_map.set_label(&quot;250 hPa wind speed (m s$^{-1}$)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb_map.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb_map.outline.set_linewidth(0.5)
+cb_map.dividers.set_visible(True)
+cb_map.dividers.set_linewidth(0.5)
+
+cax_cur = add_centered_axes(ax_cur, ax_cur, loc=&quot;right&quot;, pad=0.014, width=0.016, length=ax_cur.get_position().height * 0.86)
+cb_cur = fig.colorbar(cf_cur, cax=cax_cur, drawedges=True, ticks=[-15, 0, 15, 30, 45, 60, 75])
+cb_cur.ax.yaxis.set_major_formatter(_fmt_minus)
+cb_cur.set_label(&quot;$u$ (m s$^{-1}$)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb_cur.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb_cur.outline.set_linewidth(0.5)
+cb_cur.dividers.set_visible(True)
+cb_cur.dividers.set_linewidth(0.5)
 
 save_figure(fig, &quot;tut08_hero.png&quot;, dpi=300)
 plt.show()</code></pre>

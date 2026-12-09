@@ -293,13 +293,15 @@ else:
     u_p = np.concatenate([u_jet, u_jet[:, :1]], axis=1)
     v_p = np.concatenate([v_jet, v_jet[:, :1]], axis=1)
 
+import matplotlib.ticker as mticker
+_fmt_minus = mticker.FuncFormatter(lambda x, _: &quot;0&quot; if abs(x) &lt; 1e-12 else f&quot;{x:g}&quot;.replace(&quot;-&quot;, &quot;\u2212&quot;))
+
 # b: 250 hPa FVM Relative Vorticity + Jet Curly Vectors
 ax2 = fig.add_subplot(gs[0, 1], projection=proj)
 style_map_axes(ax2)
-cf2 = ax2.contourf(
-    lons_c, lats_p, z250_p, levels=np.linspace(-14.0, 14.0, 15),
-    cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1
-)
+z250_levs = np.linspace(-14.0, 14.0, 15)
+ax2.contourf(lons_c, lats_p, z250_p, levels=z250_levs, cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1)
+cf2 = ax2.contourf(lons_c, lats_p, z250_p, levels=z250_levs, cmap=cmaps.BlueWhiteOrangeRed, transform=data_crs, zorder=1)
 cv2 = sp_plot.curly_vector(
     ax2, lons_c, lats_p, u_p, v_p,
     transform=data_crs, density=1.25, ref_magnitude=50.0, ref_length=0.055,
@@ -312,39 +314,37 @@ sp_plot.curly_vector_key(
     text_props={&quot;fontsize&quot;: 7.8},
 )
 ax2.set_title(&quot;b   ERA5 250 hPa FVM vorticity (nabla_curl) &amp; jet&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.025, width=0.022)
-cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;horizontal&quot;)
-cb2.set_label(r&quot;Relative vorticity ($10^{-5}$ s$^{-1}$)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
-cb2.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
-cb2.outline.set_linewidth(0.55)
 
 # c: 500 hPa Baroclinic Temperature Gradient Magnitude |grad T|
 ax3 = fig.add_subplot(gs[1, 0], projection=proj)
 style_map_axes(ax3)
-cf3 = ax3.contourf(
-    lons_c, lats_p, gt_p, levels=np.linspace(0.3, 3.6, 12),
-    cmap=cmaps.MPL_YlOrRd, extend=&quot;max&quot;, transform=data_crs, zorder=1
-)
+gt_levs = np.linspace(0.0, 3.6, 13)
+ax3.contourf(lons_c, lats_p, gt_p, levels=gt_levs, cmap=cmaps.MPL_YlOrRd, extend=&quot;both&quot;, transform=data_crs, zorder=1)
+cf3 = ax3.contourf(lons_c, lats_p, gt_p, levels=gt_levs, cmap=cmaps.MPL_YlOrRd, transform=data_crs, zorder=1)
 ax3.set_title(r&quot;c   ERA5 500 hPa baroclinic $|\nabla T|$ (nabla_gradient)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cax3 = sp_plot.add_equal_axes(ax3, loc=&quot;bottom&quot;, pad=0.025, width=0.022)
-cb3 = fig.colorbar(cf3, cax=cax3, orientation=&quot;horizontal&quot;)
-cb3.set_label(r&quot;$|\nabla T|$ (K / 100 km)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
-cb3.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
-cb3.outline.set_linewidth(0.55)
 
 # d: 500 hPa Thermal Laplacian nabla^2 T
 ax4 = fig.add_subplot(gs[1, 1], projection=proj)
 style_map_axes(ax4)
-cf4 = ax4.contourf(
-    lons_c, lats_p, lt_p, levels=np.linspace(-2.0, 2.0, 13),
-    cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1
-)
+lt_levs = np.linspace(-2.0, 2.0, 13)
+ax4.contourf(lons_c, lats_p, lt_p, levels=lt_levs, cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1)
+cf4 = ax4.contourf(lons_c, lats_p, lt_p, levels=lt_levs, cmap=cmaps.BlueWhiteOrangeRed, transform=data_crs, zorder=1)
 ax4.set_title(r&quot;d   ERA5 500 hPa thermal Laplacian (nabla_laplacian)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
-cax4 = sp_plot.add_equal_axes(ax4, loc=&quot;bottom&quot;, pad=0.025, width=0.022)
-cb4 = fig.colorbar(cf4, cax=cax4, orientation=&quot;horizontal&quot;)
-cb4.set_label(r&quot;$\nabla^2 T$ (K / (100 km)$^2$)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
-cb4.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
-cb4.outline.set_linewidth(0.55)
+
+fig.canvas.draw()
+for ax_i, cf_i, lbl_i, tks_i in [
+    (ax2, cf2, r&quot;Relative vorticity ($10^{-5}$ s$^{-1}$)&quot;, [-12, -8, -4, 0, 4, 8, 12]),
+    (ax3, cf3, r&quot;$|\nabla T|$ (K / 100 km)&quot;, [0.0, 0.6, 1.2, 1.8, 2.4, 3.0, 3.6]),
+    (ax4, cf4, r&quot;$\nabla^2 T$ (K / (100 km)$^2$)&quot;, [-2.0, -1.0, 0.0, 1.0, 2.0]),
+]:
+    cax_i = sp_plot.add_centered_axes(ax_i, ax_i, loc=&quot;bottom&quot;, pad=0.025, width=0.022, length=ax_i.get_position().width * 0.72)
+    cb_i = fig.colorbar(cf_i, cax=cax_i, orientation=&quot;horizontal&quot;, drawedges=True, ticks=tks_i)
+    cb_i.ax.xaxis.set_major_formatter(_fmt_minus)
+    cb_i.set_label(lbl_i, fontsize=9.0, fontweight=&quot;normal&quot;)
+    cb_i.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+    cb_i.outline.set_linewidth(0.5)
+    cb_i.dividers.set_visible(True)
+    cb_i.dividers.set_linewidth(0.5)
 
 save_figure(fig, &quot;tut13_hero.png&quot;, dpi=300)
 plt.show()

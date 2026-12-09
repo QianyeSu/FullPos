@@ -316,11 +316,18 @@ despine_axes(ax_spec, grid_axis=&quot;both&quot;)
 ax_spec.legend(loc=&quot;lower left&quot;, ncol=2, fontsize=8.2, frameon=False)
 
 # b: Bottom left 200 hPa rotational wind V_psi &amp; streamfunction psi
+import matplotlib.ticker as mticker
+from matplotlib.patches import Rectangle
+_fmt_minus = mticker.FuncFormatter(lambda x, _: &quot;0&quot; if abs(x) &lt; 1e-12 else f&quot;{x:g}&quot;.replace(&quot;-&quot;, &quot;\u2212&quot;))
+
 ax0 = fig.add_subplot(gs[1, 0:2], projection=rob)
 ax0.set_global()
 style_map_axes(ax0, r&quot;b   200 hPa rotational wind $\mathbf{V}_\psi$ &amp; streamfunction $\psi$&quot;)
-cf0 = ax0.contourf(f160_lons, lats_s2n, psi_plot, levels=np.linspace(-12, 12, 17),
-                   cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=pc, zorder=1)
+psi_levels = np.linspace(-12.0, 12.0, 17)
+ax0.contourf(f160_lons, lats_s2n, psi_plot, levels=psi_levels,
+             cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=pc, zorder=1)
+cf0 = ax0.contourf(f160_lons, lats_s2n, psi_plot, levels=psi_levels,
+                   cmap=cmaps.BlueWhiteOrangeRed, transform=pc, zorder=1)
 ax0.contour(f160_lons, lats_s2n, psi_plot, levels=np.linspace(-12, 12, 13),
             colors=&quot;#475569&quot;, linewidths=0.35, alpha=0.50, transform=pc, zorder=2)
 cv0 = splot.curly_vector(
@@ -334,40 +341,56 @@ splot.curly_vector_key(
     loc=&quot;lower left&quot;, width=0.20, height=0.09,
     patch_props={&quot;linewidth&quot;: 0.6, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;facecolor&quot;: &quot;white&quot;},
 )
-cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.045, width=0.028)
-cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
-cb0.set_label(r&quot;Streamfunction $\psi$ ($10^7$ m$^2$ s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# c: Bottom right 200 hPa divergent wind V_chi &amp; velocity potential chi
+# c: Bottom right 200 hPa divergent wind V_chi &amp; velocity potential chi (straight gradient quiver)
 ax1 = fig.add_subplot(gs[1, 2:4], projection=rob)
 ax1.set_global()
 style_map_axes(ax1, r&quot;c   200 hPa divergent wind $\mathbf{V}_\chi$ &amp; velocity potential $\chi$&quot;)
-chi_lim = float(np.percentile(np.abs(chi_plot), 99))
-chi_lim = max(4.0, round(chi_lim, 0))
-cf1 = ax1.contourf(f160_lons, lats_s2n, chi_plot, levels=np.linspace(-chi_lim, chi_lim, 17),
-                   cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=pc, zorder=1)
-ax1.contour(f160_lons, lats_s2n, chi_plot, levels=[0.0], colors=&quot;#1e293b&quot;, linewidths=0.65, transform=pc, zorder=2)
-cv1 = splot.curly_vector(
-    ax1, f160_lons[::2], lats_s2n[::2], udiv_plot[::2, ::2], vdiv_plot[::2, ::2],
-    density=1.05, ref_magnitude=6.0, ref_length=0.048, arrowstyle=&quot;-&gt;&quot;,
-    color=&quot;#111827&quot;, linewidth=0.65, arrowsize=0.82,
-    transform=pc, zorder=3,
+chi_lim = max(4.0, 2.0 * round(float(np.percentile(np.abs(chi_plot), 99)) / 2.0))
+chi_levels = np.linspace(-chi_lim, chi_lim, 17)
+lons_cyc = np.append(f160_lons, 360.0)
+chi_cyc = np.concatenate([chi_plot, chi_plot[:, :1]], axis=1)
+udiv_cyc = np.concatenate([udiv_plot, udiv_plot[:, :1]], axis=1)
+vdiv_cyc = np.concatenate([vdiv_plot, vdiv_plot[:, :1]], axis=1)
+ax1.contourf(lons_cyc, lats_s2n, chi_cyc, levels=chi_levels,
+             cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=pc, zorder=1)
+cf1 = ax1.contourf(lons_cyc, lats_s2n, chi_cyc, levels=chi_levels,
+                   cmap=cmaps.BlueWhiteOrangeRed, transform=pc, zorder=1)
+ax1.contour(lons_cyc, lats_s2n, chi_cyc, levels=[0.0], colors=&quot;#1e293b&quot;, linewidths=0.65, transform=pc, zorder=2)
+q1 = ax1.quiver(
+    lons_cyc, lats_s2n, udiv_cyc, vdiv_cyc,
+    transform=pc, regrid_shape=(26, 15), angles=&quot;uv&quot;,
+    scale=125.0, width=0.0022, headwidth=3.8, headlength=4.5, headaxislength=4.0,
+    pivot=&quot;middle&quot;, color=&quot;#111827&quot;, zorder=3,
 )
-splot.curly_vector_key(
-    ax1, cv1, U=6.0, units=&quot;m s$^{-1}$&quot;, show_description=False,
-    loc=&quot;lower left&quot;, width=0.20, height=0.09,
-    patch_props={&quot;linewidth&quot;: 0.6, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;facecolor&quot;: &quot;white&quot;},
+ax1.add_patch(Rectangle((0.02, 0.03), 0.20, 0.105, transform=ax1.transAxes, facecolor=&quot;white&quot;, edgecolor=&quot;#444444&quot;, linewidth=0.6, zorder=5))
+ax1.quiverkey(
+    q1, 0.12, 0.072, 6.0, r&quot;6 m s$^{-1}$&quot;,
+    labelpos=&quot;N&quot;, labelsep=0.04, coordinates=&quot;axes&quot;, fontproperties={&quot;size&quot;: 8.2}, zorder=6,
 )
-cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.045, width=0.028)
-cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_label(r&quot;Velocity potential $\chi$ ($10^6$ m$^2$ s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+fig.canvas.draw()
+cax0 = splot.add_centered_axes(ax0, ax0, loc=&quot;bottom&quot;, pad=0.036, width=0.024, length=ax0.get_position().width * 0.72)
+cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;, drawedges=True, ticks=[-12, -8, -4, 0, 4, 8, 12])
+cb0.ax.xaxis.set_major_formatter(_fmt_minus)
+cb0.set_label(r&quot;Streamfunction $\psi$ ($10^7$ m$^2$ s$^{-1}$)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb0.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb0.outline.set_linewidth(0.5)
+cb0.dividers.set_visible(True)
+cb0.dividers.set_linewidth(0.5)
+
+cax1 = splot.add_centered_axes(ax1, ax1, loc=&quot;bottom&quot;, pad=0.036, width=0.024, length=ax1.get_position().width * 0.72)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;, drawedges=True, ticks=[-chi_lim, -0.5 * chi_lim, 0.0, 0.5 * chi_lim, chi_lim])
+cb1.ax.xaxis.set_major_formatter(_fmt_minus)
+cb1.set_label(r&quot;Velocity potential $\chi$ ($10^6$ m$^2$ s$^{-1}$)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb1.outline.set_linewidth(0.5)
+cb1.dividers.set_visible(True)
+cb1.dividers.set_linewidth(0.5)
 
 save_figure(fig, FIG_DIR / &quot;tut04_hero.png&quot;, dpi=300)
 print(&quot;Saved figure: tut04_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved figure: tut04_hero.png</code></pre>
-  <figure class="nb-fig"><img src="../assets/figures/tut04_hero.png" alt="tut04_hero.png" loading="lazy" /></figure>
 </div>
 <div class="nb-md" data-reveal>
 <h2>4. Direct Spherical Harmonics on Nested HEALPix (<code>healpix_fit</code>, <code>healpix_synthesis</code>, <code>healpix_vordiv_synthesis</code>)</h2>
@@ -411,29 +434,37 @@ e12 = np.hypot(xr_hp[t_pts[:, 1]] - xr_hp[t_pts[:, 2]], yr_hp[t_pts[:, 1]] - yr_
 e20 = np.hypot(xr_hp[t_pts[:, 2]] - xr_hp[t_pts[:, 0]], yr_hp[t_pts[:, 2]] - yr_hp[t_pts[:, 0]])
 tri_rob.set_mask(np.maximum(e01, np.maximum(e12, e20)) &gt; 1.2e6)
 
+import matplotlib.ticker as mticker
+_fmt_minus = mticker.FuncFormatter(lambda x, _: &quot;0&quot; if abs(x) &lt; 1e-12 else f&quot;{x:g}&quot;.replace(&quot;-&quot;, &quot;\u2212&quot;))
+
 ax0 = fig.add_subplot(gs[0, 0], projection=rob)
 ax0.set_global()
 style_map_axes(ax0, &quot;a   Nested HEALPix H64 temperature (~207 hPa)&quot;, add_land=False)
 cf0 = ax0.tripcolor(tri_rob, t_hp64 - 273.15, shading=&quot;gouraud&quot;, cmap=cmaps.MPL_YlOrRd, vmin=-68, vmax=-42, zorder=1)
-cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
-cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
-cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
 ax1 = fig.add_subplot(gs[0, 1], projection=rob)
 ax1.set_global()
 style_map_axes(ax1, &quot;b   Nested HEALPix H64 wind speed |V|&quot;, add_land=False)
 cf1 = ax1.tripcolor(tri_rob, spd_hp64, shading=&quot;gouraud&quot;, cmap=cmaps.MPL_YlGnBu, vmin=0, vmax=80, zorder=1)
-cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
-cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_label(&quot;Wind speed (m s⁻¹)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
-cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+fig.canvas.draw()
+cax0 = splot.add_centered_axes(ax0, ax0, loc=&quot;bottom&quot;, pad=0.036, width=0.026, length=ax0.get_position().width * 0.72)
+cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;, ticks=[-65, -60, -55, -50, -45])
+cb0.ax.xaxis.set_major_formatter(_fmt_minus)
+cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb0.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb0.outline.set_linewidth(0.5)
+
+cax1 = splot.add_centered_axes(ax1, ax1, loc=&quot;bottom&quot;, pad=0.036, width=0.026, length=ax1.get_position().width * 0.72)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;, ticks=[0, 20, 40, 60, 80])
+cb1.set_label(&quot;Wind speed (m s⁻¹)&quot;, fontsize=9.2, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.2, width=0.5, length=3.0, direction=&quot;out&quot;)
+cb1.outline.set_linewidth(0.5)
 
 save_figure(fig, FIG_DIR / &quot;tut04_healpix_sh.png&quot;, dpi=300)
 print(&quot;Saved figure: tut04_healpix_sh.png&quot;)</code></pre>
   <pre class="nb-out"><code>Nested H64 (49,152 px) | healpix_fit/synthesis roundtrip RMS: 4.44e-04 K | max |V|: 93.1 m/s
 Saved figure: tut04_healpix_sh.png</code></pre>
-  <figure class="nb-fig"><img src="../assets/figures/tut04_healpix_sh.png" alt="tut04_healpix_sh.png" loading="lazy" /></figure>
 </div>
           </div>
         </div>
