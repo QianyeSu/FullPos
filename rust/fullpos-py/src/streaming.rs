@@ -2995,7 +2995,7 @@ impl StreamingCapeCinAccumulator {
             .inner
             .finalize_with_consume(consume)
             .map_err(error_to_py)?;
-        dict_from_f64_vecs(
+        let d = dict_from_f64_vecs(
             py,
             vec![
                 ("cape", res.cape),
@@ -3004,7 +3004,17 @@ impl StreamingCapeCinAccumulator {
                 ("lfc_pressure", res.lfc_pressure),
                 ("el_pressure", res.el_pressure),
             ],
-        )
+        )?;
+        d.set_item(
+            "lcl_level",
+            Array1::from_vec(res.lcl_level).into_pyarray(py),
+        )?;
+        d.set_item(
+            "lfc_level",
+            Array1::from_vec(res.lfc_level).into_pyarray(py),
+        )?;
+        d.set_item("el_level", Array1::from_vec(res.el_level).into_pyarray(py))?;
+        Ok(d)
     }
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {

@@ -556,7 +556,7 @@ def test_native_diagnose_geopotential_streaming_parity(dtype: Any, height: bool)
     )
     np.testing.assert_allclose(got_dry_stream.values, ref_dry.values, rtol=tol, atol=tol)
 
-    # 2. Moist & below-surface guarded slabbing preserves exact OpenIFS PPGEOP parity
+    # 2. Moist & below-surface StreamingVerticalInterpAccumulator("ppgeop") matches OpenIFS PPGEOP
     ref = fp.diagnose_geopotential(
         ds["t"],
         levels=levels_all,
@@ -567,6 +567,26 @@ def test_native_diagnose_geopotential_streaming_parity(dtype: Any, height: bool)
         height=height,
         auto_stream=False,
     )
+    t_np = np.ascontiguousarray(ds["t"].transpose("time", "latitude", "longitude", "hybrid").values, dtype=dtype).reshape(-1, 16)
+    q_np = np.ascontiguousarray(ds["q"].transpose("time", "latitude", "longitude", "hybrid").values, dtype=dtype).reshape(-1, 16)
+    ps_flat = np.ascontiguousarray(sp.values, dtype=np.float64).reshape(-1)
+    orog_flat = np.ascontiguousarray(orog.values, dtype=np.float64).reshape(-1)
+    acc_ppgeop = stream_mod.StreamingVerticalInterpAccumulator.hybrid(
+        "ppgeop",
+        ak,
+        bk,
+        ps_flat,
+        levels_all,
+        orog=orog_flat,
+        extrapolate=True,
+        input_itemsize=np.dtype(dtype).itemsize,
+    )
+    for ks, ke in ((11, 16), (6, 11), (0, 6)):
+        acc_ppgeop.update(ks, ke, t_np[:, ks:ke], q_np[:, ks:ke])
+    raw_ppgeop = np.asarray(acc_ppgeop.finalize(consume=True), dtype=dtype).reshape(2, 6, 12, len(levels_all)).transpose(0, 3, 1, 2)
+    ref_raw = ref.values if not height else ref.values * float(fp.ThermodynamicConstants().g)
+    np.testing.assert_allclose(raw_ppgeop, ref_raw, rtol=tol, atol=tol)
+
     got_stream = fp.diagnose_geopotential(
         ds["t"],
         levels=levels_all,

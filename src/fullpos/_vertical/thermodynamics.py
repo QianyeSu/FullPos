@@ -1244,7 +1244,7 @@ def diagnose_cape_cin(
     surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(temperature, vert_dim)
 
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        _, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+        should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
             _resolve_vertical_streaming_plan(
                 temperature,
                 vdim=vert_dim,
@@ -1260,7 +1260,12 @@ def diagnose_cape_cin(
             and not has_cls
             and float(entrainment) == 0.0
             and bounds_dict is None
-            and auto_stream is True
+            and int(ncapeiter) == 5
+            and int(ntcvim) == 1
+            and float(gcapemin) == 1.0
+            and float(gcinmax) == 0.0
+            and float(gmiscinv) == 0.0
+            and should_stream
         )
         if not use_streaming_acc:
             lead_chunks = _auto_lead_chunks_for_budget(
@@ -1302,7 +1307,7 @@ def diagnose_cape_cin(
                     ak,
                     bk,
                     _flatten_surface_columns(ps_block),
-                    top_pressure_pa=10000.0,
+                    top_pressure_pa=0.0,
                     constants=tc,
                     input_itemsize=out_dtype.itemsize,
                 )
@@ -1322,9 +1327,9 @@ def diagnose_cape_cin(
                 )
                 cape_b = np.asarray(s_res["cape"], dtype=out_dtype).reshape(block_surf_shape)
                 cin_b = np.asarray(s_res["cin"], dtype=out_dtype).reshape(block_surf_shape)
-                lcl_lvl_b = np.full(block_surf_shape, -1, dtype=np.int32)
-                lfc_lvl_b = np.full(block_surf_shape, -1, dtype=np.int32)
-                el_lvl_b = np.full(block_surf_shape, -1, dtype=np.int32)
+                lcl_lvl_b = np.asarray(s_res["lcl_level"], dtype=np.int32).reshape(block_surf_shape)
+                lfc_lvl_b = np.asarray(s_res["lfc_level"], dtype=np.int32).reshape(block_surf_shape)
+                el_lvl_b = np.asarray(s_res["el_level"], dtype=np.int32).reshape(block_surf_shape)
                 lcl_p_b = np.asarray(s_res["lcl_pressure"], dtype=out_dtype).reshape(block_surf_shape)
                 lfc_p_b = np.asarray(s_res["lfc_pressure"], dtype=out_dtype).reshape(block_surf_shape)
                 el_p_b = np.asarray(s_res["el_pressure"], dtype=out_dtype).reshape(block_surf_shape)
