@@ -22,7 +22,9 @@ Conventions & contracts:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator
+import math
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -32,7 +34,7 @@ from ._grid_utils import (
     _move_horizontal_to_end,
     _native_pl,
 )
-from ._resource_budget import scoped_threads
+from ._resource_budget import resolve_slab_chunk_size, scoped_threads
 from ._spectral_common import (
     _default_fit_ntrunc,
     _default_ntrunc,
@@ -53,6 +55,94 @@ _NATIVE_FAILURE = None
 _NATIVE_LAST_OK = False
 _NATIVE_BACKEND = None
 _HELMHOLTZ_BACKEND = None
+
+
+def _slab_ranges(nlev: int, chunk_size: int, *, bottom_up: bool = False) -> list[tuple[int, int]]:
+    """Return contiguous ``(k_start, k_stop)`` level slab ranges, optionally bottom-up."""
+    if nlev <= 0:
+        return []
+    if not bottom_up:
+        return [(start, min(start + chunk_size, nlev)) for start in range(0, nlev, chunk_size)]
+    ranges: list[tuple[int, int]] = []
+    stop = nlev
+    while stop > 0:
+        start = max(0, stop - chunk_size)
+        ranges.append((start, stop))
+        stop = start
+    return ranges
+
+
+def _normalize_spectral_axis(arr: np.ndarray, axis: int) -> tuple[np.ndarray, tuple[int, ...], int]:
+    """Move ``axis`` to the trailing dimension without copying contiguous data."""
+    if arr.ndim == 0:
+        raise ValueError("coefficients must have at least one dimension")
+    coeff_axis = int(axis)
+    if coeff_axis < 0:
+        coeff_axis += arr.ndim
+    if coeff_axis < 0 or coeff_axis >= arr.ndim:
+        raise ValueError("axis is out of bounds")
+    moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
+    return moved, moved.shape[:-1], moved.shape[-1]
+
+
+def _ensure_work_contiguous(arr: np.ndarray, work_dtype: np.dtype[Any]) -> np.ndarray:
+    """Return a C-contiguous view/copy in ``work_dtype``."""
+    if arr.dtype == work_dtype and arr.flags.c_contiguous:
+        return arr
+    return np.ascontiguousarray(arr, dtype=work_dtype)
+
+
+def _invoke_ectrans_synthesis(
+    _ectrans: Any,
+    chunk: np.ndarray,
+    pl: np.ndarray,
+    ntrunc: int,
+    work_dtype: np.dtype[Any],
+) -> np.ndarray:
+    """Run one native scalar synthesis chunk with unified error/state tracking."""
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    chunk_c = _ensure_work_contiguous(chunk, work_dtype)
+    try:
+        native = _ectrans.synthesis(chunk_c, pl, int(ntrunc))
+    except Exception as exc:
+        _NATIVE_FAILURE = exc
+        _NATIVE_LAST_OK = False
+        raise FullposBackendError(
+            "native FULLPOS/ECTRANS backend failed during spectral synthesis"
+        ) from exc
+    _NATIVE_FAILURE = None
+    _NATIVE_LAST_OK = True
+    out_arr = np.asarray(native, dtype=work_dtype)
+    if out_arr.ndim > 2:
+        out_arr = out_arr.reshape((out_arr.shape[0], -1))
+    return out_arr
+
+
+def _invoke_ectrans_vordiv(
+    _ectrans: Any,
+    vor_chunk: np.ndarray,
+    div_chunk: np.ndarray,
+    pl: np.ndarray,
+    ntrunc: int,
+    work_dtype: np.dtype[Any],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run one native vorticity/divergence wind synthesis chunk."""
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    vor_c = _ensure_work_contiguous(vor_chunk, work_dtype)
+    div_c = _ensure_work_contiguous(div_chunk, work_dtype)
+    try:
+        native = _ectrans.vordiv_synthesis(vor_c, div_c, pl, int(ntrunc))
+    except Exception as exc:
+        _NATIVE_FAILURE = exc
+        _NATIVE_LAST_OK = False
+        raise FullposBackendError(
+            "native FULLPOS/ECTRANS backend failed during wind synthesis"
+        ) from exc
+    _NATIVE_FAILURE = None
+    _NATIVE_LAST_OK = True
+    out = np.asarray(native, dtype=work_dtype)
+    n_chunk = vor_c.shape[0]
+    return out[:n_chunk], out[n_chunk:]
 
 
 def spectral_regrid_batch(
@@ -130,7 +220,7 @@ def spectral_regrid_chunks(
     source_grid: GaussianGrid,
     target_grid: GaussianGrid,
     ntrunc: int | None = None,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = 64,
     missing_policy: str = "error",
 ) -> np.ndarray:
     """Chunk a ``(nfield, npoints)`` batch along axis 0 for bounded-memory spectral regridding.
@@ -154,8 +244,16 @@ def spectral_regrid_chunks(
     tgt_pl = _native_pl(target_grid)
     work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
 
+    eff_chunk_size = resolve_slab_chunk_size(
+        arr.shape[0],
+        max(source_grid.size, target_grid.size),
+        np.dtype(work_dtype).itemsize,
+        n_active_fields=1,
+        chunk_size=chunk_size,
+    )
+
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
-    slices = list(_chunk_slices(arr.shape[0], chunk_size))
+    slices = list(_chunk_slices(arr.shape[0], eff_chunk_size))
     if len(slices) == 1:
         start, stop = slices[0]
         chunk = arr[start:stop]
@@ -252,7 +350,7 @@ def spectral_synthesis(
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
     axis: int = -1,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Synthesize grid-point field(s) from native ECTRANS spectral coefficients.
@@ -267,21 +365,11 @@ def spectral_synthesis(
     with scoped_threads(num_threads):
         target_grid = _ensure_grid(grid)
         arr = np.asarray(coefficients)
-        if arr.ndim == 0:
-            raise ValueError("coefficients must have at least one dimension")
-        coeff_axis = int(axis)
-        if coeff_axis < 0:
-            coeff_axis += arr.ndim
-        if coeff_axis < 0 or coeff_axis >= arr.ndim:
-            raise ValueError("axis is out of bounds")
-        moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
-        leading_shape = moved.shape[:-1]
-        coeff_count = moved.shape[-1]
+        moved, leading_shape, coeff_count = _normalize_spectral_axis(arr, axis)
         ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
-        if not moved.flags.c_contiguous:
-            work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
-            moved = np.ascontiguousarray(moved, dtype=work_dtype)
-        flat = moved.reshape((-1, coeff_count))
+        work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+        moved_c = _ensure_work_contiguous(moved, work_dtype)
+        flat = moved_c.reshape((-1, coeff_count))
         values = spectral_synthesis_chunks(
             flat,
             grid=target_grid,
@@ -428,6 +516,8 @@ def spectral_wind_synthesis(
     *,
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Synthesize horizontal winds ``(u, v)`` from spectral vorticity and divergence.
 
@@ -435,53 +525,65 @@ def spectral_wind_synthesis(
     transform, coupling meridional degrees ``n`` and ``n +/- 1`` internally.
     Both ``vorticity`` and ``divergence`` must be 2D arrays of identical shape
     ``(nfield, nspec2)`` in ECTRANS global real/imag layout; ``ntrunc=None``
-    infers truncation from ``nspec2`` up to the Gaussian transform limit. Returns
-    ``(u, v)`` shaped ``(nfield, npoints)`` on reduced grids or
-    ``(nfield, nlat, nlon)`` on regular Gaussian grids.
+    infers truncation from ``nspec2`` up to the Gaussian transform limit.
+    Chunks along axis 0 via ``chunk_size`` (default ``"auto"``) to bound
+    intermediate Fourier scratch RAM, returning ``(u, v)`` shaped
+    ``(nfield, npoints)`` on reduced grids or ``(nfield, nlat, nlon)`` on
+    regular Gaussian grids.
     """
-    target_grid = _ensure_grid(grid)
-    vor = np.asarray(vorticity)
-    div = np.asarray(divergence)
-    if vor.ndim != 2 or div.ndim != 2:
-        raise ValueError("vorticity and divergence must have shape (nfield, nspec2)")
-    if vor.shape != div.shape:
-        raise ValueError("vorticity and divergence must have the same shape")
-    if vor.shape[0] == 0:
-        raise ValueError("cannot synthesize an empty vorticity/divergence batch")
+    with scoped_threads(num_threads):
+        target_grid = _ensure_grid(grid)
+        vor = np.asarray(vorticity)
+        div = np.asarray(divergence)
+        if vor.ndim != 2 or div.ndim != 2:
+            raise ValueError("vorticity and divergence must have shape (nfield, nspec2)")
+        if vor.shape != div.shape:
+            raise ValueError("vorticity and divergence must have the same shape")
+        if vor.shape[0] == 0:
+            raise ValueError("cannot synthesize an empty vorticity/divergence batch")
 
-    ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, vor.shape[1])
-    _ectrans = _import_native_backend()
-
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
-    work_dtype = (
-        np.float32 if (vor.dtype == np.float32 and div.dtype == np.float32) else np.float64
-    )
-    vor_c = vor if (vor.dtype == work_dtype and vor.flags.c_contiguous) else np.ascontiguousarray(vor, dtype=work_dtype)
-    div_c = div if (div.dtype == work_dtype and div.flags.c_contiguous) else np.ascontiguousarray(div, dtype=work_dtype)
-    try:
-        out = _ectrans.vordiv_synthesis(
-            vor_c,
-            div_c,
-            _native_pl(target_grid),
-            int(ntrunc),
+        resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, vor.shape[1])
+        _ectrans = _import_native_backend()
+        pl = _native_pl(target_grid)
+        work_dtype = np.dtype(
+            np.float32 if (vor.dtype == np.float32 and div.dtype == np.float32) else np.float64
         )
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during wind synthesis"
-        ) from exc
-
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
-    out = np.asarray(out, dtype=work_dtype)
-    nfield = vor.shape[0]
-    u = out[:nfield]
-    v = out[nfield:]
-    if target_grid.is_reduced:
-        return u, v
-    shape = (nfield, target_grid.nlat, target_grid.work_nlon)
-    return u.reshape(shape), v.reshape(shape)
+        nfield = vor.shape[0]
+        eff_chunk_size = resolve_slab_chunk_size(
+            nfield,
+            target_grid.size,
+            work_dtype.itemsize,
+            n_active_fields=2,
+            chunk_size=chunk_size,
+        )
+        slices = list(_chunk_slices(nfield, eff_chunk_size))
+        if len(slices) == 1:
+            u_out, v_out = _invoke_ectrans_vordiv(
+                _ectrans,
+                vor,
+                div,
+                pl,
+                resolved_ntrunc,
+                work_dtype,
+            )
+        else:
+            u_out = np.empty((nfield, target_grid.size), dtype=work_dtype)
+            v_out = np.empty((nfield, target_grid.size), dtype=work_dtype)
+            for start, stop in slices:
+                u_chunk, v_chunk = _invoke_ectrans_vordiv(
+                    _ectrans,
+                    vor[start:stop],
+                    div[start:stop],
+                    pl,
+                    resolved_ntrunc,
+                    work_dtype,
+                )
+                u_out[start:stop] = u_chunk
+                v_out[start:stop] = v_chunk
+        if target_grid.is_reduced:
+            return u_out, v_out
+        shape = (nfield, target_grid.nlat, target_grid.work_nlon)
+        return u_out.reshape(shape), v_out.reshape(shape)
 
 
 def spectral_fit_chunks(
@@ -560,7 +662,7 @@ def spectral_synthesis_chunks(
     *,
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
 ) -> np.ndarray:
     """Synthesize a flattened ``(nfield, nspec2)`` batch in bounded ``chunk_size`` slices.
 
@@ -578,56 +680,166 @@ def spectral_synthesis_chunks(
     resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, arr.shape[1])
     _ectrans = _import_native_backend()
     pl = _native_pl(target_grid)
-    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    eff_chunk_size = resolve_slab_chunk_size(
+        arr.shape[0],
+        target_grid.size,
+        work_dtype.itemsize,
+        n_active_fields=1,
+        chunk_size=chunk_size,
+    )
 
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
-    slices = list(_chunk_slices(arr.shape[0], chunk_size))
+    slices = list(_chunk_slices(arr.shape[0], eff_chunk_size))
     if len(slices) == 1:
         start, stop = slices[0]
-        chunk = arr[start:stop]
-        chunk_c = (
-            chunk
-            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
-            else np.ascontiguousarray(chunk, dtype=work_dtype)
+        return _invoke_ectrans_synthesis(
+            _ectrans,
+            arr[start:stop],
+            pl,
+            resolved_ntrunc,
+            work_dtype,
         )
-        try:
-            native = _ectrans.synthesis(chunk_c, pl, int(resolved_ntrunc))
-        except Exception as exc:
-            _NATIVE_FAILURE = exc
-            _NATIVE_LAST_OK = False
-            raise FullposBackendError(
-                "native FULLPOS/ECTRANS backend failed during spectral synthesis"
-            ) from exc
-        _NATIVE_FAILURE = None
-        _NATIVE_LAST_OK = True
-        out_arr = np.asarray(native, dtype=work_dtype)
-        if out_arr.ndim > 2:
-            out_arr = out_arr.reshape((out_arr.shape[0], -1))
-        return out_arr
 
     out = np.empty((arr.shape[0], target_grid.size), dtype=work_dtype)
     for start, stop in slices:
-        chunk = arr[start:stop]
-        chunk_c = (
-            chunk
-            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
-            else np.ascontiguousarray(chunk, dtype=work_dtype)
+        out[start:stop] = _invoke_ectrans_synthesis(
+            _ectrans,
+            arr[start:stop],
+            pl,
+            resolved_ntrunc,
+            work_dtype,
         )
-        try:
-            native = _ectrans.synthesis(chunk_c, pl, int(resolved_ntrunc))
-        except Exception as exc:
-            _NATIVE_FAILURE = exc
-            _NATIVE_LAST_OK = False
-            raise FullposBackendError(
-                "native FULLPOS/ECTRANS backend failed during spectral synthesis"
-            ) from exc
-        _NATIVE_FAILURE = None
-        _NATIVE_LAST_OK = True
-        out_chunk = np.asarray(native, dtype=work_dtype)
-        if out_chunk.ndim > 2:
-            out_chunk = out_chunk.reshape((out_chunk.shape[0], -1))
-        out[start:stop] = out_chunk
     return out
+
+
+def iter_spectral_synthesis_slabs(
+    coefficients: np.ndarray,
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None = None,
+    axis: int = -1,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    bottom_up: bool = False,
+    num_threads: int | None = None,
+) -> Iterator[tuple[int, int, np.ndarray]]:
+    """Yield ``(k_start, k_stop, slab)`` grid-point slices without materializing full 3D grids.
+
+    Slabs are yielded along the leading outer dimension (after moving ``axis`` to
+    the end). When ``bottom_up=True``, ``k_stop`` descends from ``nlev`` down to
+    ``0`` for direct streaming into :class:`~fullpos.StreamingVerticalInterpAccumulator`.
+    """
+    target_grid = _ensure_grid(grid)
+    arr = np.asarray(coefficients)
+    moved, leading_shape, coeff_count = _normalize_spectral_axis(arr, axis)
+    if 0 in moved.shape:
+        raise ValueError("cannot synthesize an empty coefficient batch")
+
+    resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
+    _ectrans = _import_native_backend()
+    pl = _native_pl(target_grid)
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    target_shape = _horizontal_shape(target_grid)
+    nlev = leading_shape[0] if leading_shape else 1
+    inner_leading = leading_shape[1:]
+    ncol_per_slab_level = (math.prod(inner_leading) if inner_leading else 1) * target_grid.size
+    eff_chunk_size = resolve_slab_chunk_size(
+        nlev,
+        ncol_per_slab_level,
+        work_dtype.itemsize,
+        n_active_fields=1,
+        chunk_size=chunk_size,
+    )
+    ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
+
+    def _iter() -> Iterator[tuple[int, int, np.ndarray]]:
+        for k_start, k_stop in ranges:
+            chunk = moved[k_start:k_stop] if leading_shape else moved[None, :]
+            flat_chunk = chunk.reshape((-1, coeff_count))
+            with scoped_threads(num_threads):
+                out_chunk = _invoke_ectrans_synthesis(
+                    _ectrans,
+                    flat_chunk,
+                    pl,
+                    resolved_ntrunc,
+                    work_dtype,
+                )
+            slab_shape = (
+                (k_stop - k_start, *inner_leading, *target_shape)
+                if leading_shape
+                else target_shape
+            )
+            yield k_start, k_stop, out_chunk.reshape(slab_shape)
+
+    return _iter()
+
+
+def iter_spectral_wind_synthesis_slabs(
+    vorticity: np.ndarray,
+    divergence: np.ndarray,
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None = None,
+    axis: int = -1,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    bottom_up: bool = False,
+    num_threads: int | None = None,
+) -> Iterator[tuple[int, int, np.ndarray, np.ndarray]]:
+    """Yield ``(k_start, k_stop, u_slab, v_slab)`` wind slices without full 3D allocation.
+
+    Accepts ``vorticity`` and ``divergence`` of identical shape with spectral
+    coefficients along ``axis``. When ``bottom_up=True``, ``k_stop`` descends from
+    ``nlev`` down to ``0``.
+    """
+    target_grid = _ensure_grid(grid)
+    vor = np.asarray(vorticity)
+    div = np.asarray(divergence)
+    if vor.shape != div.shape:
+        raise ValueError("vorticity and divergence must have the same shape")
+    vor_moved, leading_shape, coeff_count = _normalize_spectral_axis(vor, axis)
+    div_moved, _, _ = _normalize_spectral_axis(div, axis)
+    if 0 in vor_moved.shape:
+        raise ValueError("cannot synthesize an empty vorticity/divergence batch")
+
+    resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
+    _ectrans = _import_native_backend()
+    pl = _native_pl(target_grid)
+    work_dtype = np.dtype(
+        np.float32 if (vor.dtype == np.float32 and div.dtype == np.float32) else np.float64
+    )
+    target_shape = _horizontal_shape(target_grid)
+    nlev = leading_shape[0] if leading_shape else 1
+    inner_leading = leading_shape[1:]
+    ncol_per_slab_level = (math.prod(inner_leading) if inner_leading else 1) * target_grid.size
+    eff_chunk_size = resolve_slab_chunk_size(
+        nlev,
+        ncol_per_slab_level,
+        work_dtype.itemsize,
+        n_active_fields=2,
+        chunk_size=chunk_size,
+    )
+    ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
+
+    def _iter() -> Iterator[tuple[int, int, np.ndarray, np.ndarray]]:
+        for k_start, k_stop in ranges:
+            vor_chunk = vor_moved[k_start:k_stop] if leading_shape else vor_moved[None, :]
+            div_chunk = div_moved[k_start:k_stop] if leading_shape else div_moved[None, :]
+            with scoped_threads(num_threads):
+                u_chunk, v_chunk = _invoke_ectrans_vordiv(
+                    _ectrans,
+                    vor_chunk.reshape((-1, coeff_count)),
+                    div_chunk.reshape((-1, coeff_count)),
+                    pl,
+                    resolved_ntrunc,
+                    work_dtype,
+                )
+            slab_shape = (
+                (k_stop - k_start, *inner_leading, *target_shape)
+                if leading_shape
+                else target_shape
+            )
+            yield k_start, k_stop, u_chunk.reshape(slab_shape), v_chunk.reshape(slab_shape)
+
+    return _iter()
 
 
 def native_backend_status() -> dict:
@@ -2890,3 +3102,55 @@ def __getattr__(name: str) -> Any:
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "LamSpectralTransform",
+    "bandpass_spectral_filter",
+    "cesaro_filter_profile",
+    "cesaro_summation_filter",
+    "fpuv2kp",
+    "healpix_fit",
+    "healpix_synthesis",
+    "healpix_vordiv_synthesis",
+    "helmholtz_decomposition",
+    "iter_spectral_synthesis_slabs",
+    "iter_spectral_wind_synthesis_slabs",
+    "kinetic_energy_spectrum",
+    "lam_crop_ci_domain",
+    "lam_derivatives",
+    "lam_derivatives_spectral",
+    "lam_extend_ezone",
+    "lam_fit",
+    "lam_geometry_info",
+    "lam_next_fft_size",
+    "lam_spectral_filter",
+    "lam_spectral_filter_coeffs",
+    "lam_spectral_norms",
+    "lam_synthesis",
+    "lam_uv_to_vordiv",
+    "lam_vordiv_to_uv",
+    "native_backend_status",
+    "schmidt_coordinates",
+    "schmidt_map_factor",
+    "schmidt_rotate_winds",
+    "schmidt_spectral_fit",
+    "schmidt_spectral_regrid",
+    "schmidt_spectral_regrid_vector",
+    "schmidt_spectral_synthesis",
+    "spectral_fit",
+    "spectral_fit_batch",
+    "spectral_fit_chunks",
+    "spectral_fit_values",
+    "spectral_norms",
+    "spectral_regrid_batch",
+    "spectral_regrid_chunks",
+    "spectral_streamfunction_velocity_potential",
+    "spectral_synthesis",
+    "spectral_synthesis_batch",
+    "spectral_synthesis_chunks",
+    "spectral_synthesis_values",
+    "spectral_vordiv",
+    "spectral_wind_synthesis",
+    "stretched_map_factor",
+]

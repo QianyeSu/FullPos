@@ -26,7 +26,7 @@ import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -40,6 +40,7 @@ from .._resource_budget import (
     get_active_resource_budget,
     resolve_budget_value,
     resolve_planner_policy_dict,
+    resolve_slab_chunk_size,
     scoped_threads,
     unwrap_memory_estimate,
 )
@@ -1462,14 +1463,14 @@ def _resolve_regridder_for_source(
     candidates: Sequence[str],
     method: str,
     ntrunc: int | None,
-    chunk_size: int | None,
+    chunk_size: int | Literal["auto"] | None,
     missing_policy: str,
     nonlinear: str | None,
     polar_mode: str,
     missing_value: Any,
     method_kwargs: dict[str, Any],
 ) -> Regridder:
-    from .regridder import DEFAULT_CHUNK_SIZE, Regridder
+    from .regridder import Regridder
 
     if regridder is not None:
         if not isinstance(regridder, Regridder):
@@ -1490,12 +1491,11 @@ def _resolve_regridder_for_source(
     else:
         src_grid = resolve_source_grid(source_obj, source_grid)
 
-    eff_chunk_size = DEFAULT_CHUNK_SIZE if chunk_size is None else chunk_size
     return Regridder(
         src_grid,
         target_grid,
         ntrunc=ntrunc,
-        chunk_size=eff_chunk_size,
+        chunk_size=chunk_size,
         missing_policy=missing_policy,
         nonlinear=nonlinear,
         method=method,
@@ -1601,7 +1601,7 @@ def _regrid_one_dataset_chunk(
     rotate_from_grid: bool,
     rotate_to_grid: bool,
     src_mask: Any,
-    chunk_size: int | None,
+    chunk_size: int | Literal["auto"] | None,
     include_non_horiz: bool = True,
 ) -> xr.Dataset:
     """Regrid scalar variables and vector pairs in one concrete ``xr.Dataset`` chunk."""
@@ -1699,7 +1699,7 @@ def _build_template_dataset(
     stream_chunk_map: Mapping[str, int],
     keep_attrs: bool,
     rotate_to_grid: bool,
-    chunk_size: int | None,
+    chunk_size: int | Literal["auto"] | None,
     user_encoding: Mapping[str, Any] | None,
     write_chunk_map: Mapping[str, int] | None = None,
     shard_chunk_map: Mapping[str, int] | None = None,
@@ -2225,7 +2225,7 @@ def _stream_in_memory(
     rotate_from_grid: bool,
     rotate_to_grid: bool,
     src_mask: Any,
-    chunk_size: int | None,
+    chunk_size: int | Literal["auto"] | None,
     plan: StreamRegridPlan | None = None,
     explicit_batch_size: int | None = None,
 ) -> xr.DataArray | xr.Dataset:
@@ -2249,7 +2249,7 @@ def _stream_in_memory(
             rotate_from_grid=rotate_from_grid,
             rotate_to_grid=rotate_to_grid,
             src_mask=src_mask,
-            chunk_size=regridder.chunk_size if chunk_size is None else chunk_size,
+            chunk_size=chunk_size,
         )
         if opened_from_store and not _is_dask_xarray(out):
             return out.load()
@@ -2263,7 +2263,7 @@ def _stream_in_memory(
     else:
         raise TypeError("source must be an xarray.DataArray or xarray.Dataset")
     outer_dims = _ordered_outer_dims(horiz_specs)
-    eff_cs = regridder.chunk_size if chunk_size is None else chunk_size
+    eff_cs = chunk_size
     if not outer_dims or any(int(src_ds.sizes[d]) == 0 for d in outer_dims):
         sub_in = src_ds.load() if opened_from_store else src_ds
         regridded = _regrid_one_dataset_chunk(
@@ -2380,6 +2380,7 @@ def _compute_stream_plan(
     memory_estimate: Any = None,
     accumulator: Any = None,
     policy: Any = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     exec_source: Any = None,
     exec_kwargs: dict[str, Any] | None = None,
 ) -> tuple[StreamRegridPlan, tuple[str, ...], tuple[int, ...], int | None, int | None]:
@@ -2506,6 +2507,33 @@ def _compute_stream_plan(
         for st in raw_plan["temp_stages"]
     ]
 
+    vertical_chunk_levels = (
+        int(raw_plan["vertical_chunk_levels"])
+        if raw_plan.get("vertical_chunk_levels") is not None
+        else None
+    )
+    if (
+        accumulator is not None
+        and isinstance(chunk_size, str)
+        and chunk_size.strip().lower() == "auto"
+    ):
+        nlev_slab = eff_total_levels if eff_total_levels is not None else (stream_shape[-1] if stream_shape else 1)
+        ncol_slab = max(horiz_src_elements, int(np.prod(horiz_tgt_shape)))
+        slab_k = resolve_slab_chunk_size(
+            nlev_slab,
+            ncol_slab,
+            int(max_itemsize),
+            n_active_fields=max(1, int(num_concurrent)),
+            chunk_size=chunk_size,
+            budget=budget,
+            policy=policy_obj,
+        )
+        effective_vert = min(slab_k, vertical_chunk_levels) if vertical_chunk_levels is not None else slab_k
+        vertical_chunk_levels = effective_vert
+        if explicit_batch_size is None and chunks is None and stream_dims:
+            vert_dim = stream_dims[-1]
+            batch_sizes_map[vert_dim] = max(1, min(batch_sizes_map[vert_dim], effective_vert))
+
     plan = StreamRegridPlan(
         probe_source=str(raw_plan["probe_source"]),
         total_bytes=int(raw_plan["total_bytes"]),
@@ -2527,11 +2555,7 @@ def _compute_stream_plan(
         rayon_threads_per_worker=int(raw_plan["rayon_threads_per_worker"]),
         extra_private_bytes=int(raw_plan["extra_private_bytes"]),
         shared_mmap_bytes=int(raw_plan.get("shared_mmap_bytes", eff_shared_mmap)),
-        vertical_chunk_levels=(
-            int(raw_plan["vertical_chunk_levels"])
-            if raw_plan.get("vertical_chunk_levels") is not None
-            else None
-        ),
+        vertical_chunk_levels=vertical_chunk_levels,
         clamp_low_ram=eff_clamp_low_ram,
         oversubscribed=bool(raw_plan["oversubscribed"]),
         warnings=list(raw_plan["warnings"]),
@@ -2572,7 +2596,7 @@ def _stream_to_zarr_direct(
     rotate_from_grid: bool,
     rotate_to_grid: bool,
     src_mask: Any,
-    eff_cs: int | None,
+    eff_cs: int | Literal["auto"] | None,
     encoding: Mapping[str, Any] | None,
     commit_message: str | None,
 ) -> xr.Dataset:
@@ -2850,7 +2874,7 @@ def _execute_two_stage_rechunk(
     rotate_from_grid: bool,
     rotate_to_grid: bool,
     src_mask: Any,
-    eff_cs: int | None,
+    eff_cs: int | Literal["auto"] | None,
     encoding: Mapping[str, Any] | None,
     commit_message: str | None,
     output_store: Any,
@@ -3134,7 +3158,7 @@ def plan_stream_regrid(
     source_grid: Any = None,
     method: str = "linear",
     ntrunc: int | None = None,
-    chunk_size: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     polar_mode: str = "legacy",
@@ -3308,6 +3332,7 @@ def plan_stream_regrid(
                 memory_estimate=memory_estimate,
                 accumulator=accumulator,
                 policy=policy,
+                chunk_size=chunk_size,
                 exec_source=source,
                 exec_kwargs=exec_kwargs,
             )
@@ -3332,7 +3357,7 @@ def stream_regrid(
     source_grid: Any = None,
     method: str = "linear",
     ntrunc: int | None = None,
-    chunk_size: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     polar_mode: str = "legacy",
@@ -3384,7 +3409,7 @@ def stream_regrid(
     source_grid: Any = None,
     method: str = "linear",
     ntrunc: int | None = None,
-    chunk_size: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     polar_mode: str = "legacy",
@@ -3436,7 +3461,7 @@ def stream_regrid(
     source_grid: Any = None,
     method: str = "linear",
     ntrunc: int | None = None,
-    chunk_size: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     polar_mode: str = "legacy",
@@ -3488,7 +3513,7 @@ def stream_regrid(
     source_grid: Any = None,
     method: str = "linear",
     ntrunc: int | None = None,
-    chunk_size: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     polar_mode: str = "legacy",
@@ -3539,7 +3564,7 @@ def stream_regrid(
     source_grid: Any = None,
     method: str = "linear",
     ntrunc: int | None = None,
-    chunk_size: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     polar_mode: str = "legacy",
@@ -3679,7 +3704,20 @@ def stream_regrid(
                 memory_estimate=memory_estimate,
                 accumulator=accumulator,
                 policy=policy,
+                chunk_size=chunk_size,
             )
+
+            is_auto_cs = isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"
+            eff_cs: int | Literal["auto"] | None = (
+                rg.chunk_size if (regridder is not None and is_auto_cs) else chunk_size
+            )
+            if (
+                accumulator is not None
+                and isinstance(eff_cs, str)
+                and eff_cs.strip().lower() == "auto"
+                and plan.vertical_chunk_levels is not None
+            ):
+                eff_cs = max(1, int(plan.vertical_chunk_levels))
 
             if target_info is None:
                 return _stream_in_memory(
@@ -3700,12 +3738,10 @@ def stream_regrid(
                     rotate_from_grid=rotate_from_grid,
                     rotate_to_grid=rotate_to_grid,
                     src_mask=src_mask,
-                    chunk_size=chunk_size,
+                    chunk_size=eff_cs,
                     plan=plan,
                     explicit_batch_size=explicit_batch_size,
                 )
-
-            eff_cs = rg.chunk_size if chunk_size is None else chunk_size
             if plan.strategy == "two_stage_temp_store":
                 return _execute_two_stage_rechunk(
                     src_obj,
@@ -3787,7 +3823,7 @@ def regrid_zarr(
     source_grid: Any = None,
     method: str = "linear",
     ntrunc: int | None = None,
-    chunk_size: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     polar_mode: str = "legacy",
