@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>03 · Conservative Remapping, Vector/Tensor Winds &amp; Reusable Weight I/O — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/03_conservative_vectors_and_weights.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="03 / CONSERVATIVE" data-anchor-label-zh="03 / CONSERVATIVE">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">03 / CONSERVATIVE</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>03 · Conservative Remapping, Vector/Tensor Winds &amp; Reusable Weight I/O</h1>
+<p>Accurate climate budgets and dynamical analyses demand more than scalar point interpolation:</p>
+<ol><li><strong>Area- and mass-weighted conservation</strong>: <code>conservative_interpolate</code> (1st- and 2nd-order with Barth–Jespersen slope limiters), <code>mass_weighted_conservative_interpolate</code> (coupling tracer mixing ratios with hybrid pressure thickness $\Delta p$), and <code>caas_filter</code> (Clip-And-Assured-Sum global integral &amp; local bound preservation).</li><li><strong>Pole-safe vector &amp; tensor transport</strong>: <code>regrid_vector</code> / <code>vector_interpolate</code> transform $(u, v)$ into 3D Earth-centered Cartesian vectors (<code>uv_to_cartesian_3d</code> / <code>cartesian_3d_to_uv</code>), eliminating the polar coordinate singularity, while <code>rotate_winds_to_grid</code>, <code>rotate_vector_field</code>, and <code>rotate_tensor_field</code> align winds and $2\times 2$ stress tensors to projected grids.</li><li><strong>Reusable <code>Regridder</code> &amp; sparse weight persistence</strong>: Native zero-copy <code>.fpw</code> (<code>save_weights</code> / <code>load_weights</code>) plus full ESMF (<code>save_esmf_weights</code> / <code>load_esmf_weights</code>) and SCRIP / CDO (<code>save_scrip_weights</code> / <code>load_scrip_weights</code>) NetCDF interoperability.</li></ol>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import tempfile
+from pathlib import Path
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import skyborn.plot as splot
+
+import fullpos as fp
+from fullpos import (
+    grid_latitudes,
+    grid_longitudes,
+    grid_cell_areas,
+    lambert_conformal_grid,
+    bilinear_interpolate,
+    conservative_interpolate,
+    mass_weighted_conservative_interpolate,
+    caas_filter,
+    regrid_vector,
+    vector_interpolate,
+    uv_to_cartesian_3d,
+    cartesian_3d_to_uv,
+    rotate_vector_field,
+    rotate_winds_to_grid,
+    rotate_tensor_field,
+    Regridder,
+    save_weights,
+    load_weights,
+    save_esmf_weights,
+    load_esmf_weights,
+    save_scrip_weights,
+    load_scrip_weights,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        tcwv_o320 = z[&quot;tcwv&quot;][0].astype(np.float64)
+        u200_o320 = z[&quot;u&quot;][0, 74].astype(np.float64)    # ~207 hPa jet stream u [m/s]
+        v200_o320 = z[&quot;v&quot;][0, 74].astype(np.float64)    # ~207 hPa jet stream v [m/s]
+        q_f160 = z[&quot;q_f160&quot;].astype(np.float64)         # (5, 320, 640)
+        sp_f160 = z[&quot;sp_f160&quot;].astype(np.float64)       # (320, 640)
+        f160_lats = z[&quot;f160_lats&quot;].astype(np.float64)
+        f160_lons = z[&quot;f160_lons&quot;].astype(np.float64)
+        ak = z[&quot;ak&quot;].astype(np.float64)
+        bk = z[&quot;bk&quot;].astype(np.float64)
+        lvl_idx = z[&quot;f160_level_indices&quot;].astype(int)
+    print(&quot;Loaded ERA5 O320/F160 sample for conservation, vector wind &amp; weight I/O demos&quot;)
+else:
+    ring_lats = grid_latitudes(&quot;O320&quot;)
+    pl_nh = 20 + 4 * np.arange(320, dtype=np.int32)
+    pl_o320 = np.concatenate([pl_nh, pl_nh[::-1]])
+    lats_o = np.repeat(ring_lats, pl_o320)
+    lons_o = np.concatenate([np.linspace(0.0, 360.0, int(k), endpoint=False) for k in pl_o320])
+    tcwv_o320 = np.clip(48.0 * np.exp(-((lats_o / 24.0) ** 2)) * (1.0 + 0.25 * np.cos(np.deg2rad(2 * lons_o))), 1.0, 70.0)
+    u200_o320 = 38.0 * np.exp(-((np.abs(lats_o) - 32.0) / 11.0) ** 2) + 8.0 * np.sin(np.deg2rad(3 * lons_o))
+    v200_o320 = 10.0 * np.cos(np.deg2rad(3 * lons_o)) * np.exp(-((np.abs(lats_o) - 35.0) / 14.0) ** 2)
+    f160_lats = grid_latitudes(&quot;F160&quot;)
+    f160_lons = grid_longitudes(&quot;F160&quot;)
+    lon2, lat2 = np.meshgrid(f160_lons, f160_lats)
+    q_f160 = np.stack([0.004 * (k + 1) * np.exp(-((lat2 / 30.0) ** 2)) for k in range(5)], axis=0)
+    sp_f160 = 101325.0 - 15000.0 * np.exp(-(((lat2 - 33.0) / 8.0) ** 2 + ((lon2 - 90.0) / 12.0) ** 2))
+    ak = np.linspace(0.0, 0.0, 138)
+    bk = np.linspace(0.0, 1.0, 138)
+    lvl_idx = np.array([55, 79, 98, 118, 136])
+    print(&quot;Generated synthetic O320/F160 fields for offline fallback&quot;)</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 O320/F160 sample for conservation, vector wind &amp; weight I/O demos</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Area- &amp; Mass-Weighted Conservative Remapping + CAAS Filter</h2>
+<p>We remap total column water vapor (<code>tcwv</code>) from <code>O320 -&gt; LL1.0</code> using bilinear vs 1st/2nd-order <code>conservative_interpolate</code> and <code>caas_filter</code>, then remap a 3D moisture column (<code>F160 -&gt; LL2.0</code>) weighted by air-mass thickness $\Delta p_k$ via <code>mass_weighted_conservative_interpolate</code>.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">da_tcwv = xr.DataArray(tcwv_o320, dims=(&quot;values&quot;,), name=&quot;tcwv&quot;)
+areas_o320 = grid_cell_areas(&quot;O320&quot;)
+areas_ll1 = grid_cell_areas(&quot;LL1.0&quot;)
+
+# Compare Bilinear vs 1st-order &amp; 2nd-order Conservative + CAAS
+tcwv_bil = bilinear_interpolate(da_tcwv, source_grid=&quot;O320&quot;, target_grid=&quot;LL1.0&quot;)
+tcwv_con1 = conservative_interpolate(da_tcwv, source_grid=&quot;O320&quot;, target_grid=&quot;LL1.0&quot;, order=1)
+tcwv_con2 = conservative_interpolate(da_tcwv, source_grid=&quot;O320&quot;, target_grid=&quot;LL1.0&quot;, order=2, limiter=&quot;barth_jespersen&quot;)
+tcwv_caas = caas_filter(tcwv_con2, grid=&quot;LL1.0&quot;, bounds=&quot;global&quot;, min_val=float(da_tcwv.min()), max_val=float(da_tcwv.max()))
+
+src_mean = float(np.sum(tcwv_o320 * areas_o320) / np.sum(areas_o320))
+def _rel_budget_err(da_target):
+    tgt_mean = float(np.sum(da_target.values.ravel() * areas_ll1.ravel()) / np.sum(areas_ll1))
+    return abs(tgt_mean - src_mean) / src_mean
+
+err_bil = _rel_budget_err(tcwv_bil)
+err_con1 = _rel_budget_err(tcwv_con1)
+err_con2 = _rel_budget_err(tcwv_con2)
+err_caas = _rel_budget_err(tcwv_caas)
+
+print(f&quot;Global area-weighted TCWV mean (O320): {src_mean:.4f} kg m^-2&quot;)
+print(f&quot;  Rel budget error | Bilinear: {err_bil:.2e} | Con1: {err_con1:.2e} | Con2: {err_con2:.2e} | Con2+CAAS: {err_caas:.2e}&quot;)
+
+# Mass-weighted conservative remapping on 5-level F160 moisture column using exact pressure thickness dp
+dp_5 = np.stack([
+    (ak[k + 1] - ak[k]) + (bk[k + 1] - bk[k]) * sp_f160
+    for k in lvl_idx
+], axis=0)
+da_q5 = xr.DataArray(
+    q_f160, dims=(&quot;level&quot;, &quot;latitude&quot;, &quot;longitude&quot;),
+    coords={&quot;level&quot;: lvl_idx, &quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons},
+    name=&quot;q&quot;,
+)
+da_dp5 = xr.DataArray(dp_5, dims=(&quot;level&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords=da_q5.coords)
+q_mw_ll2 = mass_weighted_conservative_interpolate(
+    da_q5, source_grid=&quot;F160&quot;, target_grid=&quot;LL2.0&quot;, dp=da_dp5, order=1,
+)
+areas_f160 = grid_cell_areas(&quot;F160&quot;).reshape(q_f160.shape[1:])
+areas_ll2 = grid_cell_areas(&quot;LL2.0&quot;).reshape(q_mw_ll2.shape[1:])
+dp_ll2 = conservative_interpolate(da_dp5, source_grid=&quot;F160&quot;, target_grid=&quot;LL2.0&quot;, order=1)
+src_mass_q = float(np.sum(q_f160 * dp_5 * areas_f160[None, :, :]))
+tgt_mass_q = float(np.sum(q_mw_ll2.values * dp_ll2.values * areas_ll2[None, :, :]))
+print(f&quot;Mass-weighted 5-level q conservation rel error: {abs(tgt_mass_q - src_mass_q) / src_mass_q:.2e}&quot;)</code></pre>
+  <pre class="nb-out"><code>Global area-weighted TCWV mean (O320): 23.6824 kg m^-2
+  Rel budget error | Bilinear: 1.50e-05 | Con1: 1.50e-16 | Con2: 1.50e-16 | Con2+CAAS: 1.50e-16
+Mass-weighted 5-level q conservation rel error: 0.00e+00</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Pole-Safe 3D Cartesian Vector Regridding &amp; Projected Wind/Tensor Rotation</h2>
+<p>Regridding $(u, v)$ independently as scalars breaks down near the poles where the unit vectors $(\hat{\mathbf{e}}_\lambda, \hat{\mathbf{e}}_\phi)$ spin rapidly. <code>regrid_vector</code> and <code>vector_interpolate</code> convert winds into continuous 3D Cartesian vectors (<code>uv_to_cartesian_3d</code> $\to$ scalar interpolation $\to$ <code>cartesian_3d_to_uv</code>), and <code>rotate_winds_to_grid</code> / <code>rotate_vector_field</code> / <code>rotate_tensor_field</code> align vectors and symmetric $2\times 2$ momentum-flux tensors onto a Lambert Conformal map projection.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">da_u200 = xr.DataArray(u200_o320, dims=(&quot;values&quot;,), name=&quot;u&quot;)
+da_v200 = xr.DataArray(v200_o320, dims=(&quot;values&quot;,), name=&quot;v&quot;)
+
+# Verify exact round-trip of 3D Cartesian wind conversion on O320
+vx, vy, vz = uv_to_cartesian_3d(da_u200, da_v200, grid=&quot;O320&quot;)
+u_rt, v_rt = cartesian_3d_to_uv(vx, vy, vz, grid=&quot;O320&quot;)
+cart_err = float(max(np.max(np.abs(u_rt.values - u200_o320)), np.max(np.abs(v_rt.values - v200_o320))))
+
+# Vector regridding O320 -&gt; LL1.5 (Dataset form via regrid_vector + tuple form via vector_interpolate)
+ds_uv = xr.Dataset({&quot;u&quot;: da_u200, &quot;v&quot;: da_v200})
+ds_uv_ll = regrid_vector(ds_uv, source_grid=&quot;O320&quot;, target_grid=&quot;LL1.5&quot;, method=&quot;bilinear&quot;)
+u_ll_vi, v_ll_vi = vector_interpolate(da_u200, da_v200, source_grid=&quot;O320&quot;, target_grid=&quot;LL1.5&quot;, method=&quot;bilinear&quot;)
+vec_parity = float(np.max(np.abs(ds_uv_ll[&quot;u&quot;].values - u_ll_vi.values)))
+
+# Project 200 hPa winds onto an East Asia Lambert Conformal grid and rotate to grid-relative axes
+g_lcc = lambert_conformal_grid(
+    nx=72, ny=56, dx=85_000.0, dy=85_000.0,
+    lat1=22.0, lat2=46.0, lat0=34.0, lon0=115.0,
+)
+u_lcc_geo, v_lcc_geo = vector_interpolate(da_u200, da_v200, source_grid=&quot;O320&quot;, target_grid=g_lcc, method=&quot;bilinear&quot;)
+u_lcc_rot, v_lcc_rot = rotate_winds_to_grid(u_lcc_geo, v_lcc_geo, g_lcc, inverse=False)
+
+# Direct angle rotation via rotate_vector_field &amp; symmetric 2x2 Reynolds-stress tensor via rotate_tensor_field
+cos_a, sin_a = g_lcc.rotation_angles()
+u_rot2, v_rot2 = rotate_vector_field(u_lcc_geo.values, v_lcc_geo.values, cos_a, sin_a, inverse=False)
+t11, t12, t22 = u_lcc_geo.values**2, u_lcc_geo.values * v_lcc_geo.values, v_lcc_geo.values**2
+rt11, rt12, rt22 = rotate_tensor_field(t11, t12, t22, cos_a, sin_a, inverse=False)
+trace_err = float(np.max(np.abs((rt11 + rt22) - (t11 + t22))))
+speed_err = float(np.max(np.abs(np.hypot(u_lcc_rot.values, v_lcc_rot.values) - np.hypot(u_lcc_geo.values, v_lcc_geo.values))))
+
+print(f&quot;uv_to_cartesian_3d &lt;-&gt; cartesian_3d_to_uv max_abs: {cart_err:.2e} m/s&quot;)
+print(f&quot;regrid_vector vs vector_interpolate max_abs:       {vec_parity:.2e} m/s&quot;)
+print(f&quot;rotate_winds_to_grid wind speed invariance:        {speed_err:.2e} m/s&quot;)
+print(f&quot;rotate_tensor_field trace (T11+T22) invariance:    {trace_err:.2e} m^2/s^2&quot;)</code></pre>
+  <pre class="nb-out"><code>uv_to_cartesian_3d &lt;-&gt; cartesian_3d_to_uv max_abs: 2.84e-14 m/s
+regrid_vector vs vector_interpolate max_abs:       0.00e+00 m/s
+rotate_winds_to_grid wind speed invariance:        2.84e-14 m/s
+rotate_tensor_field trace (T11+T22) invariance:    1.82e-12 m^2/s^2</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. Reusable <code>Regridder</code>, Zero-Copy <code>.fpw</code> Weights &amp; ESMF/SCRIP Interoperability</h2>
+<p>For multi-timestep or multi-variable pipelines, building a <code>Regridder</code> once and persisting its sparse CSR matrix eliminates repeated geometric setup. FullPos supports native 64-byte aligned <code>.fpw</code> (<code>save_weights</code> / <code>load_weights</code>) plus standard ESMF (<code>save_esmf_weights</code> / <code>load_esmf_weights</code>) and SCRIP / CDO (<code>save_scrip_weights</code> / <code>load_scrip_weights</code>) NetCDF weight files.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">reg = Regridder(&quot;O320&quot;, &quot;LL2.0&quot;, method=&quot;conservative&quot;)
+ref_out = reg(da_tcwv).values
+
+with tempfile.TemporaryDirectory() as tmpdir:
+    tmp = Path(tmpdir)
+    fpw_path = tmp / &quot;o320_to_ll2_con.fpw&quot;
+    esmf_path = tmp / &quot;o320_to_ll2_esmf.nc&quot;
+    scrip_path = tmp / &quot;o320_to_ll2_scrip.nc&quot;
+
+    save_weights(reg, fpw_path)
+    reg_fpw = load_weights(fpw_path, mmap=True, verify_checksum=True)
+    out_fpw = reg_fpw(da_tcwv).values
+    del reg_fpw
+
+    save_esmf_weights(reg, esmf_path)
+    reg_esmf = load_esmf_weights(esmf_path, source_grid=&quot;O320&quot;, target_grid=&quot;LL2.0&quot;)
+    out_esmf = reg_esmf(da_tcwv).values
+    del reg_esmf
+
+    save_scrip_weights(reg, scrip_path)
+    reg_scrip = load_scrip_weights(scrip_path, source_grid=&quot;O320&quot;, target_grid=&quot;LL2.0&quot;)
+    out_scrip = reg_scrip(da_tcwv).values
+    del reg_scrip
+
+    sizes_kb = {
+        &quot;.fpw (native mmap)&quot;: fpw_path.stat().st_size / 1024.0,
+        &quot;ESMF NetCDF&quot;: esmf_path.stat().st_size / 1024.0,
+        &quot;SCRIP NetCDF&quot;: scrip_path.stat().st_size / 1024.0,
+    }
+
+errs_io = {
+    &quot;.fpw (native mmap)&quot;: float(np.max(np.abs(out_fpw - ref_out))),
+    &quot;ESMF NetCDF&quot;: float(np.max(np.abs(out_esmf - ref_out))),
+    &quot;SCRIP NetCDF&quot;: float(np.max(np.abs(out_scrip - ref_out))),
+}
+for name in sizes_kb:
+    print(f&quot;{name:20s} | size = {sizes_kb[name]:7.1f} KiB | roundtrip max_abs = {errs_io[name]:.2e} kg m^-2&quot;)</code></pre>
+  <pre class="nb-out"><code>.fpw (native mmap)   | size =  7203.1 KiB | roundtrip max_abs = 4.26e-14 kg m^-2
+ESMF NetCDF          | size = 16278.9 KiB | roundtrip max_abs = 4.26e-14 kg m^-2
+SCRIP NetCDF         | size = 16281.2 KiB | roundtrip max_abs = 4.26e-14 kg m^-2</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>4. Conservation, 200 hPa Jet Curly Vectors &amp; Projected Rotation Plate</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">fig = plt.figure(figsize=(14.0, 9.2), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 2, wspace=0.34, hspace=0.36)
+pc = ccrs.PlateCarree()
+
+# (a) Global TCWV Budget Conservation Error (log scale, despined)
+ax0 = fig.add_subplot(gs[0, 0])
+lbls_c = [&quot;Bilinear&quot;, &quot;Conservative\n(1st-order)&quot;, &quot;Conservative\n(2nd-order)&quot;, &quot;Con2 +\nCAAS Filter&quot;]
+vals_c = [max(err_bil, 1e-16), max(err_con1, 1e-16), max(err_con2, 1e-16), max(err_caas, 1e-16)]
+cols_c = [&quot;#94a3b8&quot;, &quot;#0284c7&quot;, &quot;#0f766e&quot;, &quot;#15803d&quot;]
+bars_c = ax0.bar(lbls_c, vals_c, color=cols_c, width=0.52, edgecolor=&quot;#333333&quot;, linewidth=0.6)
+ax0.set_yscale(&quot;log&quot;)
+ax0.set_ylim(1e-17, 1e-1)
+ax0.axhline(1e-14, color=&quot;#dc2626&quot;, linestyle=&quot;--&quot;, linewidth=0.8, alpha=0.75)
+ax0.text(3.38, 2.2e-14, &quot;Machine precision (~10⁻¹⁴)&quot;, ha=&quot;right&quot;, va=&quot;bottom&quot;, fontsize=7.5, color=&quot;#dc2626&quot;)
+for b, val in zip(bars_c, vals_c):
+    ax0.text(b.get_x() + b.get_width() / 2.0, val * 1.9, f&quot;{val:.1e}&quot;,
+             ha=&quot;center&quot;, va=&quot;bottom&quot;, fontsize=7.6, fontweight=&quot;bold&quot;)
+ax0.set_ylabel(&quot;Relative Global Integral Error&quot;, fontsize=8.5)
+ax0.set_title(&quot;(a) ERA5 O320 → LL1.0 TCWV Budget Conservation&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
+ax0.spines[&quot;top&quot;].set_visible(False)
+ax0.spines[&quot;right&quot;].set_visible(False)
+ax0.grid(axis=&quot;y&quot;, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
+
+# (b) 200 hPa Jet Stream Regridded via 3D Cartesian Transport + skyborn.plot.curly_vector
+ax1 = fig.add_subplot(gs[0, 1], projection=ccrs.PlateCarree(central_longitude=180.0))
+ax1.set_extent([60.0, 220.0, 0.0, 72.0], crs=pc)
+ax1.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+u_plot = ds_uv_ll[&quot;u&quot;].sortby(&quot;latitude&quot;)
+v_plot = ds_uv_ll[&quot;v&quot;].sortby(&quot;latitude&quot;)
+spd_ll = np.hypot(u_plot.values, v_plot.values)
+cf1 = ax1.contourf(u_plot.longitude.values, u_plot.latitude.values, spd_ll,
+                   levels=np.arange(15, 95, 10), cmap=cmaps.WhiteBlueGreenYellowRed, extend=&quot;max&quot;,
+                   transform=pc, zorder=1)
+cv1 = splot.curly_vector(
+    ax1, u_plot.longitude.values, u_plot.latitude.values, u_plot.values, v_plot.values,
+    density=1.15, ref_magnitude=50.0, ref_length=0.06, arrowstyle=&quot;-&gt;&quot;,
+    color=&quot;#111827&quot;, linewidth=0.80, arrowsize=0.95,
+    transform=pc, zorder=3,
+)
+splot.curly_vector_key(ax1, cv1, U=50.0, units=&quot;m/s&quot;, description=&quot;&quot;, loc=&quot;lower right&quot;, width=0.17, height=0.09)
+ax1.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+ax1.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+ax1.spines[&quot;geo&quot;].set_linewidth(0.65)
+ax1.set_title(&quot;(b) 200 hPa Jet via 3D Cartesian regrid_vector (O320 → LL1.5)&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
+cax1 = splot.add_equal_axes(ax1, loc=&quot;right&quot;, pad=0.02, width=0.025)
+cb1 = fig.colorbar(cf1, cax=cax1)
+cb1.set_label(&quot;|V| (m s⁻¹)&quot;, fontsize=7.8)
+cb1.ax.tick_params(labelsize=7.2)
+
+# (c) Lambert Conformal Grid-Relative Wind &amp; Compass Rotation Angle
+ax2 = fig.add_subplot(gs[1, 0], projection=ccrs.LambertConformal(central_longitude=115.0, central_latitude=34.0, standard_parallels=(22.0, 46.0)))
+ax2.set_extent([82.0, 148.0, 14.0, 56.0], crs=pc)
+ax2.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+glon_lcc = np.asarray(grid_longitudes(g_lcc))
+glat_lcc = np.asarray(grid_latitudes(g_lcc))
+spd_lcc = np.hypot(u_lcc_rot.values, v_lcc_rot.values)
+alpha_deg = np.rad2deg(np.arctan2(sin_a, cos_a))
+cf2 = ax2.pcolormesh(glon_lcc, glat_lcc, spd_lcc, cmap=cmaps.cmocean_haline, vmin=5, vmax=85,
+                     shading=&quot;auto&quot;, transform=pc, zorder=1)
+cs2 = ax2.contour(glon_lcc, glat_lcc, alpha_deg, levels=np.arange(-24, 28, 6),
+                  colors=&quot;#ffffff&quot;, linewidths=0.7, linestyles=&quot;--&quot;, transform=pc, zorder=2)
+ax2.clabel(cs2, fmt=&quot;%+.0f°&quot;, fontsize=6.8, inline=True)
+step = 4
+ax2.quiver(glon_lcc[::step, ::step], glat_lcc[::step, ::step],
+           u_lcc_geo.values[::step, ::step], v_lcc_geo.values[::step, ::step],
+           color=&quot;#111827&quot;, scale=850, width=0.0032, transform=pc, zorder=3)
+ax2.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+ax2.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+ax2.spines[&quot;geo&quot;].set_linewidth(0.65)
+ax2.set_title(&quot;(c) Lambert Conformal Winds &amp; Rotation Angle α (dashed)&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
+cax2 = splot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.06, width=0.035)
+cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;horizontal&quot;)
+cb2.set_label(&quot;Wind Speed |V| (m s⁻¹)&quot;, fontsize=7.8)
+cb2.ax.tick_params(labelsize=7.2)
+
+# (d) Sparse Weight I/O Size &amp; Exact Parity Comparison (despined)
+ax3 = fig.add_subplot(gs[1, 1])
+fmt_names = list(sizes_kb.keys())
+fmt_sizes = [sizes_kb[k] for k in fmt_names]
+fmt_cols = [&quot;#0f766e&quot;, &quot;#2563eb&quot;, &quot;#7c3aed&quot;]
+y_pos = np.arange(len(fmt_names))
+bars_io = ax3.barh(y_pos, fmt_sizes, color=fmt_cols, height=0.48, edgecolor=&quot;#333333&quot;, linewidth=0.6)
+for b, name, sz in zip(bars_io, fmt_names, fmt_sizes):
+    ax3.text(sz + max(fmt_sizes) * 0.02, b.get_y() + b.get_height() / 2.0,
+             f&quot;{sz:.0f} KiB  (err {errs_io[name]:.1e})&quot;, va=&quot;center&quot;, ha=&quot;left&quot;, fontsize=8.0, fontweight=&quot;bold&quot;)
+ax3.set_yticks(y_pos)
+ax3.set_yticklabels(fmt_names, fontsize=8.4)
+ax3.set_xlim(0, max(fmt_sizes) * 1.48)
+ax3.set_xlabel(&quot;On-Disk Weight File Size (KiB, O320 → LL2.0 Conservative)&quot;, fontsize=8.3)
+ax3.set_title(&quot;(d) Reusable Regridder Weight Persistence &amp; Roundtrip Parity&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
+ax3.spines[&quot;top&quot;].set_visible(False)
+ax3.spines[&quot;right&quot;].set_visible(False)
+ax3.grid(axis=&quot;x&quot;, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
+
+fig.suptitle(&quot;FullPos v0.4.1 — Conservative Budgets, 3D Vector Transport &amp; Sparse Weight Interoperability&quot;,
+             fontsize=11.8, fontweight=&quot;bold&quot;, y=0.98)
+fig.savefig(FIG_DIR / &quot;tut03_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.close(fig)
+print(&quot;Saved figure: tut03_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved figure: tut03_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut03_hero.png" alt="tut03_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/03_conservative_vectors_and_weights.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

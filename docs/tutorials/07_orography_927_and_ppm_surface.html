@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>07 · OpenIFS 927 Changed-Orography, Conservative PPM &amp; Surface Diagnostics — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/07_orography_927_and_ppm_surface.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="07 / OROGRAPHY" data-anchor-label-zh="07 / OROGRAPHY">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">07 / OROGRAPHY</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>07 · OpenIFS 927 Changed-Orography, Conservative PPM &amp; Surface Diagnostics</h1>
+<p>This tutorial demonstrates three core vertical-physics pipelines on 137-level ERA5 fields:</p>
+<ol><li><strong>OpenIFS <code>927</code> Changed-Orography Remapping (<code>remap_model_levels_3d</code>)</strong>: Regridding <code>(t, u, v, q, sp)</code> across differing source (<code>PORO1</code>) and smoothed target (<code>PORO2</code>) orographies with <code>FPPS</code> surface-pressure adjustment and <code>APACHE</code> <code>LESCALE</code> boundary-layer adaptation.</li><li><strong>Conservative Pressure-Thickness Remapping (<code>vertical_conservative_remap</code>)</strong>: 1st-order piecewise-constant vs. 2nd/3rd-order Piecewise Parabolic Method (PPM) achieving machine-precision column mass conservation.</li><li><strong>Thermodynamic &amp; Surface Utilities</strong>: <code>ctvtot</code>, <code>gpept</code>, <code>gpiet</code>, <code>cap_saturation_humidity</code>, <code>correct_surface_orography</code>, <code>diagnose_surface_achmt</code>, <code>clip_physical_fields</code>, and <code>modify_precipitation_field</code>.</li></ol>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import warnings
+from pathlib import Path
+
+warnings.filterwarnings(&quot;ignore&quot;)
+os.environ.setdefault(&quot;PYTHONDONTWRITEBYTECODE&quot;, &quot;1&quot;)
+
+import cmaps
+import matplotlib.pyplot as plt
+import numpy as np
+import xarray as xr
+from scipy.ndimage import gaussian_filter
+from skyborn.plot import add_equal_axes
+
+from fullpos import (
+    cap_saturation_humidity,
+    clip_physical_fields,
+    correct_surface_orography,
+    ctvtot,
+    diagnose_surface_achmt,
+    gpept,
+    gpiet,
+    modify_precipitation_field,
+    regrid_values,
+    remap_model_levels_3d,
+    vertical_conservative_remap,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(&quot;../assets/figures&quot;)
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def despine_axes(ax):
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.75)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.75)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+
+def save_figure(fig, filename: str, dpi: int = 150):
+    out = FIG_DIR / filename
+    fig.savefig(out, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    return out
+
+
+npz_path = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if npz_path.is_file():
+    with np.load(npz_path) as d:
+        ak = d[&quot;ak&quot;].astype(np.float64)
+        bk = d[&quot;bk&quot;].astype(np.float64)
+        lats96 = d[&quot;f96_lats&quot;].astype(np.float64)
+        lons96 = d[&quot;f96_lons&quot;].astype(np.float64)
+        t96 = d[&quot;t_f96&quot;][0].astype(np.float64)
+        u96 = d[&quot;u_f96&quot;][0].astype(np.float64)
+        v96 = d[&quot;v_f96&quot;][0].astype(np.float64)
+        q96 = d[&quot;q_f96&quot;][0].astype(np.float64)
+        sp96 = d[&quot;sp_f96&quot;][0].astype(np.float64)
+        z96 = d[&quot;z_sfc_f96&quot;].astype(np.float64)
+        lsm96 = d[&quot;lsm_f96&quot;].astype(np.float64)
+        sst96 = d[&quot;sst_f96&quot;][0].astype(np.float64)
+    print(&quot;Loaded ERA5 F96 137L sample (2025-01-02T00Z)&quot;)
+else:
+    nlev = 137
+    eta = np.linspace(0.0, 1.0, nlev + 1)
+    ak = 1000.0 * (1.0 - eta) * eta * 20.0
+    bk = np.maximum(0.0, (eta - 0.15) / 0.85) ** 1.6
+    bk[0], bk[-1] = 0.0, 1.0
+    lats96 = np.linspace(89.28, -89.28, 192)
+    lons96 = np.linspace(0.0, 360.0, 384, endpoint=False)
+    lon2d, lat2d = np.meshgrid(lons96, lats96)
+    h_topo = 4600.0 * np.exp(-((lat2d - 32.0) / 8.0) ** 2 - ((lon2d - 90.0) / 14.0) ** 2)
+    z96 = 9.80665 * h_topo
+    sp96 = 101325.0 * np.exp(-h_topo / 8000.0)
+    lsm96 = (h_topo &gt; 50.0).astype(np.float64)
+    sst96 = 298.0 - 25.0 * np.sin(np.deg2rad(lat2d)) ** 2
+    p3d = ak[:-1, None, None] + bk[:-1, None, None] * sp96[None, :, :]
+    t96 = 215.0 + 75.0 * (p3d / 101325.0) ** 0.286 * np.cos(np.deg2rad(lat2d))[None, :, :]
+    u96 = 32.0 * np.exp(-((lat2d[None, :, :] - 30.0) / 10.0) ** 2) * np.exp(-((p3d - 25000.0) / 18000.0) ** 2)
+    v96 = 4.0 * np.sin(np.deg2rad(lon2d * 4.0))[None, :, :] * np.ones_like(p3d)
+    q96 = 0.012 * (p3d / 101325.0) ** 2.5 * np.exp(-np.abs(lat2d)[None, :, :] / 25.0)
+    print(&quot;Generated synthetic F96 137L fallback&quot;)</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 F96 137L sample (2025-01-02T00Z)</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. OpenIFS <code>927</code> Changed-Orography Remapping &amp; Conservative PPM</h2>
+<p>We build a smoothed target orography (<code>PORO2 != PORO1</code>) on <code>LL1.5</code> (<code>1.5° × 1.5°</code>) and remap <code>(t, u, v, q)</code> from <code>F96</code> 137L to a coarser 68-level hybrid coordinate using <code>remap_model_levels_3d(..., lescale=True, sp_correction_method=&quot;fpps&quot;)</code>. Next, we run <code>vertical_conservative_remap</code> (both 1st-order piecewise-constant and 2nd/3rd-order <code>conservative_ppm</code>) on <code>q</code> and verify column mass conservation.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">ds96 = xr.Dataset(
+    {
+        &quot;t&quot;: ((&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), t96),
+        &quot;u&quot;: ((&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), u96),
+        &quot;v&quot;: ((&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), v96),
+        &quot;q&quot;: ((&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), q96),
+    },
+    coords={&quot;hybrid&quot;: np.arange(1, 138), &quot;latitude&quot;: lats96, &quot;longitude&quot;: lons96},
+)
+sp96_da = xr.DataArray(sp96, dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;latitude&quot;: lats96, &quot;longitude&quot;: lons96})
+z96_da = xr.DataArray(z96, dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;latitude&quot;: lats96, &quot;longitude&quot;: lons96})
+
+# Smoothed target orography on LL1.5 (PORO2 != PORO1)
+z_ll_unsmoothed = regrid_values(z96, source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;)
+z_ll_smooth = gaussian_filter(z_ll_unsmoothed, sigma=2.8)
+ak_68, bk_68 = ak[::2].copy(), bk[::2].copy()
+ak_68[-1], bk_68[-1] = ak[-1], bk[-1]
+
+out_927 = remap_model_levels_3d(
+    ds96,
+    source_grid=&quot;F96&quot;,
+    target_grid=&quot;LL1.5&quot;,
+    hybrid_coefficients=(ak, bk),
+    target_hybrid_coefficients=(ak_68, bk_68),
+    surface_pressure=sp96_da,
+    source_orography=z96_da,
+    target_orography=z_ll_smooth,
+    lescale=True,
+    sp_correction_method=&quot;fpps&quot;,
+)
+out_927_nolescale = remap_model_levels_3d(
+    ds96,
+    source_grid=&quot;F96&quot;,
+    target_grid=&quot;LL1.5&quot;,
+    hybrid_coefficients=(ak, bk),
+    target_hybrid_coefficients=(ak_68, bk_68),
+    surface_pressure=sp96_da,
+    source_orography=z96_da,
+    target_orography=z_ll_smooth,
+    lescale=False,
+    sp_correction_method=&quot;fpps&quot;,
+)
+print(&quot;927 remap output shape:&quot;, out_927[&quot;t&quot;].shape)
+
+# Conservative vertical remapping: 137L -&gt; 68L (1st-order vs PPM)
+q_nonneg = xr.DataArray(
+    np.maximum(q96, 0.0),
+    dims=(&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;),
+    coords={&quot;hybrid&quot;: np.arange(1, 138), &quot;latitude&quot;: lats96, &quot;longitude&quot;: lons96},
+)
+q_pwc = vertical_conservative_remap(
+    q_nonneg,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp96_da,
+    target_hybrid_coefficients=(ak_68, bk_68),
+    method=&quot;conservative&quot;,
+    positive_definite=True,
+)
+q_ppm = vertical_conservative_remap(
+    q_nonneg,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp96_da,
+    target_hybrid_coefficients=(ak_68, bk_68),
+    method=&quot;conservative_ppm&quot;,
+    positive_definite=True,
+)
+
+# Column mass integral check: sum(q * dp)
+dp_src = np.diff(ak[:, None, None] + bk[:, None, None] * sp96[None, :, :], axis=0)
+dp_tgt = np.diff(ak_68[:, None, None] + bk_68[:, None, None] * sp96[None, :, :], axis=0)
+mass_src = np.sum(q_nonneg.values * dp_src, axis=0)
+mass_pwc = np.sum(q_pwc.values * dp_tgt, axis=0)
+mass_ppm = np.sum(q_ppm.values * dp_tgt, axis=0)
+rel_err_pwc = float(np.max(np.abs(mass_pwc - mass_src) / np.maximum(mass_src, 1e-6)))
+rel_err_ppm = float(np.max(np.abs(mass_ppm - mass_src) / np.maximum(mass_src, 1e-6)))
+print(f&quot;Column mass relative error — PWC: {rel_err_pwc:.2e} | PPM: {rel_err_ppm:.2e}&quot;)</code></pre>
+  <pre class="nb-out"><code>927 remap output shape: (68, 120, 240)
+Column mass relative error — PWC: 1.15e-15 | PPM: 1.15e-15</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Thermodynamic &amp; Surface Post-Processing Utilities</h2>
+<p>Here we exercise all remaining surface and thermodynamic kernels:</p>
+<ul><li><code>ctvtot</code>: $T \leftrightarrow T_v$ round-trip check</li><li><code>gpept</code> &amp; <code>gpiet</code>: equivalent potential temperature ($\theta_e$) and isobaric equivalent temperature ($T_{ie}$)</li><li><code>cap_saturation_humidity</code>: <code>FPSATURCAP</code> saturation clipping</li><li><code>correct_surface_orography</code>: <code>CORPHY</code> hydrostatic pressure, lapse-rate $T_{2\mathrm{m}}$, and RH-preserving $q_{2\mathrm{m}}$ adjustment</li><li><code>diagnose_surface_achmt</code>: <code>FPACHMT</code> Monin–Obukhov 2 m / 10 m screen diagnostics</li><li><code>clip_physical_fields</code> &amp; <code>modify_precipitation_field</code>: OpenIFS physical bounds &amp; <code>FPMODPREC</code> wet/dry boundary pre-modification</li></ul>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># Thermodynamic conversions along 30N
+lat_i = int(np.argmin(np.abs(lats96 - 30.0)))
+t_col = t96[:, lat_i, :].T  # (nlon, nlev)
+q_col = q96[:, lat_i, :].T
+sp_col = sp96[lat_i, :]
+
+tv_col = ctvtot(t_col, q_col, to_virtual=True)
+t_rt = ctvtot(tv_col, q_col, to_virtual=False)
+print(f&quot;ctvtot round-trip max |dT|: {float(np.max(np.abs(t_rt - t_col))):.2e} K&quot;)
+
+theta_e = gpept(t_col, surface_pressure=sp_col, hybrid_coefficients=(ak, bk))
+t_ie = gpiet(t_col, q_col, surface_pressure=sp_col, hybrid_coefficients=(ak, bk))
+q_capped = cap_saturation_humidity(
+    t_col, q_col * 1.15, surface_pressure=sp_col, hybrid_coefficients=(ak, bk)
+)
+print(
+    f&quot;gpept mean={theta_e.mean():.2f} K | gpiet mean={t_ie.mean():.2f} K | &quot;
+    f&quot;cap_saturation_humidity clipped pts={(q_capped &lt; q_col * 1.15).sum()}&quot;
+)
+
+# Surface orography correction (CORPHY) on LL1.5
+sp_ll = regrid_values(sp96, source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;)
+t_low_ll = regrid_values(t96[-1], source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;)
+q_low_ll = regrid_values(q96[-1], source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;)
+u_low_ll = regrid_values(u96[-1], source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;)
+v_low_ll = regrid_values(v96[-1], source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;)
+lsm_ll = regrid_values(lsm96, source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;)
+sst_ll = np.where(np.isfinite(regrid_values(sst96, source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;)),
+                  regrid_values(sst96, source_grid=&quot;F96&quot;, target_grid=&quot;LL1.5&quot;), t_low_ll)
+
+# ACHMT screen-level 2m &amp; 10m diagnostics
+achmt = diagnose_surface_achmt(
+    t_low_ll,
+    q_low_ll,
+    u_low_ll,
+    v_low_ll,
+    ts=sst_ll,
+    qs=q_low_ll,
+    z0m=np.where(lsm_ll &gt; 0.5, 0.25, 0.001),
+    z0h=np.where(lsm_ll &gt; 0.5, 0.025, 0.0005),
+    p_surf=sp_ll,
+)
+cor_surf = correct_surface_orography(
+    z_ll_unsmoothed,
+    z_ll_smooth,
+    sp=sp_ll,
+    t2m=achmt[&quot;t2m&quot;],
+    q2m=achmt[&quot;q2m&quot;],
+)
+print(
+    f&quot;ACHMT mean wind10m={achmt[&#x27;wind_speed_10m&#x27;].mean():.2f} m/s | &quot;
+    f&quot;CORPHY max |dsp|={np.max(np.abs(cor_surf[&#x27;sp&#x27;] - sp_ll)) / 100.0:.2f} hPa&quot;
+)
+
+# Physical clipping &amp; FPMODPREC precipitation pre-modification
+clipped = clip_physical_fields(
+    {&quot;q&quot;: q_low_ll - 1e-4, &quot;rh&quot;: achmt[&quot;rh2m&quot;] * 1.05, &quot;lsm&quot;: lsm_ll},
+    lsm=lsm_ll,
+)
+precip_raw = np.maximum(0.0, q96[-25] * 250.0 - 0.35)
+precip_mod = modify_precipitation_field(precip_raw, source_grid=&quot;F96&quot;)
+print(
+    f&quot;clip_physical_fields min(q)={clipped[&#x27;q&#x27;].min():.2e} | &quot;
+    f&quot;FPMODPREC dry-&gt;neg boundary pts={(precip_mod &lt; 0.0).sum()}&quot;
+)</code></pre>
+  <pre class="nb-out"><code>ctvtot round-trip max |dT|: 1.14e-13 K
+gpept mean=230803.06 K | gpiet mean=735.11 K | cap_saturation_humidity clipped pts=2266
+ACHMT mean wind10m=5.94 m/s | CORPHY max |dsp|=289.03 hPa
+clip_physical_fields min(q)=0.00e+00 | FPMODPREC dry-&gt;neg boundary pts=4361</code></pre>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># Build 4-panel tut07_hero.png
+lats_ll = out_927[&quot;latitude&quot;].values
+lons_ll = out_927[&quot;longitude&quot;].values
+lon_m = (lons_ll &gt;= 65.0) &amp; (lons_ll &lt;= 125.0)
+lat_m = (lats_ll &gt;= 15.0) &amp; (lats_ll &lt;= 50.0)
+dz_m = (z_ll_smooth - z_ll_unsmoothed)[np.ix_(lat_m, lon_m)] / 9.80665
+dsp_hpa = (cor_surf[&quot;sp&quot;] - sp_ll)[np.ix_(lat_m, lon_m)] / 100.0
+
+fig, axes = plt.subplots(2, 2, figsize=(13.8, 8.8), gridspec_kw={&quot;hspace&quot;: 0.34, &quot;wspace&quot;: 0.45})
+
+# (a) Changed orography PORO2 - PORO1 &amp; delta_sp
+ax = axes[0, 0]
+cf0 = ax.contourf(lons_ll[lon_m], lats_ll[lat_m], dz_m, levels=np.linspace(-1000, 1000, 21), cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
+cs0 = ax.contour(lons_ll[lon_m], lats_ll[lat_m], dsp_hpa, levels=[-60, 60], colors=&quot;#222222&quot;, linewidths=0.8)
+ax.clabel(cs0, fmt=&quot;%+d hPa&quot;, fontsize=7.5)
+ax.set_title(&quot;(a) 927 Changed Orography ($\\Delta z$, m) &amp; $\\Delta p_s$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
+ax.set_ylabel(&quot;Latitude (°N)&quot;, fontsize=9.0)
+despine_axes(ax)
+cb0 = fig.colorbar(cf0, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.02, width=0.022))
+cb0.set_label(&quot;$\\Delta z$ (m)&quot;, fontsize=8.5)
+
+# (b) 927 LESCALE boundary-layer T adaptation along 30N
+ax = axes[0, 1]
+lat_i_ll = int(np.argmin(np.abs(lats_ll - 30.0)))
+t_927_sl = out_927[&quot;t&quot;].isel(latitude=lat_i_ll).values[:, lon_m]
+t_927_nol = out_927_nolescale[&quot;t&quot;].isel(latitude=lat_i_ll).values[:, lon_m]
+dt_927 = t_927_sl - t_927_nol
+cf1 = ax.contourf(lons_ll[lon_m], np.arange(1, t_927_sl.shape[0] + 1), dt_927, levels=np.linspace(-2.5, 2.5, 21), cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
+ax.set_ylim(t_927_sl.shape[0], 1)
+ax.set_title(&quot;(b) 927 APACHE LESCALE ($T_{\\mathrm{LESCALE}} - T_{\\mathrm{raw}}$, 30°N)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
+ax.set_ylabel(&quot;Target Model Level (68L)&quot;, fontsize=9.0)
+despine_axes(ax)
+cb1 = fig.colorbar(cf1, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.02, width=0.022))
+cb1.set_label(&quot;$\\Delta T$ (K)&quot;, fontsize=8.5)
+
+# (c) Conservative PPM vs 1st-Order PWC profile over Plateau
+ax = axes[1, 0]
+col_tp = int(np.argmin(np.abs(lons96 - 90.0)))
+p_mid_137 = 0.5 * (ak[:-1] + ak[1:] + (bk[:-1] + bk[1:]) * sp96[lat_i, col_tp]) / 100.0
+p_mid_68 = 0.5 * (ak_68[:-1] + ak_68[1:] + (bk_68[:-1] + bk_68[1:]) * sp96[lat_i, col_tp]) / 100.0
+ax.plot(q_nonneg.values[:, lat_i, col_tp] * 1e3, p_mid_137, color=&quot;#111111&quot;, lw=1.8, label=&quot;ERA5 137L Source&quot;)
+ax.plot(q_pwc.values[:, lat_i, col_tp] * 1e3, p_mid_68, color=&quot;#d9480f&quot;, lw=1.3, ls=&quot;--&quot;, label=&quot;1st-Order PWC&quot;)
+ax.plot(q_ppm.values[:, lat_i, col_tp] * 1e3, p_mid_68, color=&quot;#1659c4&quot;, lw=1.5, ls=&quot;-.&quot;, label=&quot;2nd/3rd-Order PPM&quot;)
+ax.set_ylim(580, 100)
+ax.set_title(f&quot;(c) Conservative Remap (PPM Err={rel_err_ppm:.1e})&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
+ax.set_xlabel(&quot;Specific Humidity $q$ (g kg$^{-1}$)&quot;, fontsize=9.0)
+ax.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.0)
+ax.legend(loc=&quot;upper right&quot;, frameon=True, fontsize=8.0)
+despine_axes(ax)
+
+# (d) Moist thermodynamic diagnostics (gpept, gpiet, ctvtot) along 30N
+ax = axes[1, 1]
+lon_m96 = (lons96 &gt;= 65.0) &amp; (lons96 &lt;= 125.0)
+ax.plot(lons96[lon_m96], theta_e[lon_m96, -1], color=&quot;#0d9488&quot;, lw=1.8, label=&quot;$\\theta_e$ (gpept)&quot;)
+ax.plot(lons96[lon_m96], t_ie[lon_m96, -1], color=&quot;#1659c4&quot;, lw=1.8, label=&quot;$T_{ie}$ (gpiet)&quot;)
+ax.plot(lons96[lon_m96], tv_col[lon_m96, -1], color=&quot;#d9480f&quot;, lw=1.5, ls=&quot;--&quot;, label=&quot;$T_v$ (ctvtot)&quot;)
+ax.set_title(&quot;(d) Lowest-Level Moist Thermodynamics Along 30°N&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
+ax.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.0)
+ax.set_ylabel(&quot;Temperature (K)&quot;, fontsize=9.0)
+ax.legend(loc=&quot;upper left&quot;, frameon=True, fontsize=8.0)
+despine_axes(ax)
+
+save_figure(fig, &quot;tut07_hero.png&quot;, dpi=150)
+plt.show()</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut07_hero.png" alt="tut07_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/07_orography_927_and_ppm_surface.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

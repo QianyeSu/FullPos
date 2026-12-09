@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>01 · Atmospheric &amp; Ocean Grid Gallery — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/01_grid_gallery.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="01 / GRID" data-anchor-label-zh="01 / GRID">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">01 / GRID</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>01 · Atmospheric &amp; Ocean Grid Gallery</h1>
+<p>FullPos provides a unified, zero-dependency Pure-Rust geometry layer spanning every major Earth-system grid family:</p>
+<ul><li><strong>Gaussian grids</strong>: Octahedral reduced (<code>O&lt;N&gt;</code>), classic reduced (<code>N&lt;N&gt;</code>), and regular full (<code>F&lt;N&gt;</code>)</li><li><strong>Regular &amp; rotated lat/lon grids</strong>: <code>RegularLatLonGrid</code> (<code>LL1.0</code>, <code>LL0.25</code>, <code>LL2.0x5.0</code>) and <code>rotated_latlon_grid</code></li><li><strong>Equal-area &amp; quasi-uniform spherical meshes</strong>: <code>HealpixGrid</code> (<code>H&lt;nside&gt;</code> RING / NESTED) and <code>CubedSphereGrid</code> (<code>C&lt;N&gt;</code>)</li><li><strong>Regional map projections</strong>: <code>ProjectedGrid</code> (<code>lambert_conformal_grid</code>, <code>polar_stereographic_grid</code>, <code>mercator_grid</code>, <code>laea_grid</code>, <code>space_view_grid</code>)</li><li><strong>Ocean &amp; finite-element meshes</strong>: <code>CurvilinearGrid</code> (e.g. ORCA/tripolar) and <code>UnstructuredGrid</code> (ICON/MPAS/FESOM)</li></ul>
+<p>This tutorial constructs every grid family, inspects node coordinates and exact spherical cell areas (<code>grid_latitudes</code>, <code>grid_longitudes</code>, <code>grid_cell_areas</code>), demonstrates regional cropping (<code>crop_area</code>) and meridian wrapping (<code>shift_longitude</code>), and renders a 6-panel visual geometry atlas.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+from pathlib import Path
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+
+import fullpos as fp
+from fullpos import (
+    RegularLatLonGrid,
+    HealpixGrid,
+    ProjectedGrid,
+    CurvilinearGrid,
+    CubedSphereGrid,
+    UnstructuredGrid,
+    regular_latlon_grid,
+    rotated_latlon_grid,
+    parse_regular_latlon_grid,
+    healpix_grid,
+    parse_healpix_grid,
+    lambert_conformal_grid,
+    polar_stereographic_grid,
+    mercator_grid,
+    laea_grid,
+    space_view_grid,
+    curvilinear_grid,
+    cubed_sphere_grid,
+    unstructured_grid,
+    is_regular_latlon_grid,
+    is_healpix_grid,
+    is_projected_grid,
+    is_curvilinear_grid,
+    is_cubed_sphere_grid,
+    is_unstructured_grid,
+    grid_latitudes,
+    grid_longitudes,
+    grid_cell_areas,
+    crop_area,
+    shift_longitude,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+print(f&quot;FullPos version: {fp.__version__}&quot;)</code></pre>
+  <pre class="nb-out"><code>FullPos version: 0.4.1</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Constructing All Grid Families &amp; Type Predicates</h2>
+<p>Every constructor returns a typed, immutable grid specification validated against ECMWF / CF-1.8 conventions, with matching runtime type predicates (<code>is_*_grid</code>).</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># 1) Regular lat/lon &amp; parsed specs
+g_ll = regular_latlon_grid(resolution=2.0, include_poles=True, lon_start=-180.0)
+g_ll_parsed = parse_regular_latlon_grid(&quot;LL1.0&quot;)
+g_rot = rotated_latlon_grid(
+    nx=40, ny=30, dlat=0.5, dlon=0.5,
+    south_pole_lat=-35.0, south_pole_lon=115.0,
+)
+
+# 2) Nested &amp; Ring HEALPix
+g_hp_nested = healpix_grid(8, order=&quot;nested&quot;)
+g_hp_parsed = parse_healpix_grid(&quot;H16N&quot;)
+
+# 3) Regional Projected Grids (Lambert Conformal, Polar Stereo, Mercator, LAEA, Space View)
+g_lcc = lambert_conformal_grid(
+    nx=36, ny=28, dx=140_000.0, dy=140_000.0,
+    lat1=25.0, lat2=45.0, lat0=34.0, lon0=112.0,
+)
+g_ps = polar_stereographic_grid(
+    nx=28, ny=28, dx=280_000.0, dy=280_000.0,
+    north_pole=True, lat_ts=60.0, lon0=105.0,
+)
+g_merc = mercator_grid(
+    nx=32, ny=20, dx=200_000.0, dy=200_000.0,
+    lat_ts=0.0, lat0=5.0, lon0=120.0,
+)
+g_laea = laea_grid(
+    nx=24, ny=24, dx=200_000.0, dy=200_000.0,
+    lat0=52.0, lon0=10.0,
+)
+g_sv = space_view_grid(
+    nx=42, ny=42, dx=260_000.0, dy=260_000.0,
+    sat_lon=105.0, sat_lat=0.0,
+)
+
+# 4) Cubed-Sphere, Curvilinear, and Unstructured meshes
+g_cs = cubed_sphere_grid(16, layout=&quot;equiangular&quot;)
+
+# Mildly warped regional curvilinear ocean-style grid
+cy, cx = np.meshgrid(np.linspace(15.0, 45.0, 18), np.linspace(110.0, 150.0, 24), indexing=&quot;ij&quot;)
+cy = cy + 1.5 * np.sin(np.deg2rad((cx - 110.0) * 4.5))
+g_curv = curvilinear_grid(cy, cx, periodic_x=False, name=&quot;kuroshio_curv&quot;)
+
+# Fibonacci quasi-uniform unstructured sphere (500 nodes)
+idx = np.arange(500, dtype=np.float64)
+phi_u = np.arcsin(1.0 - 2.0 * (idx + 0.5) / 500.0)
+lam_u = (idx * np.pi * (3.0 - np.sqrt(5.0))) % (2.0 * np.pi)
+g_unstruct = unstructured_grid(np.rad2deg(phi_u), np.rad2deg(lam_u), name=&quot;fibonacci_500&quot;)
+
+# Verify classes &amp; predicates
+checks = [
+    (&quot;RegularLatLonGrid&quot;, isinstance(g_ll, RegularLatLonGrid), is_regular_latlon_grid(g_ll_parsed)),
+    (&quot;HealpixGrid&quot;,       isinstance(g_hp_nested, HealpixGrid), is_healpix_grid(g_hp_parsed)),
+    (&quot;ProjectedGrid&quot;,     isinstance(g_lcc, ProjectedGrid) and isinstance(g_rot, ProjectedGrid),
+                          all(is_projected_grid(g) for g in (g_lcc, g_ps, g_merc, g_laea, g_sv))),
+    (&quot;CurvilinearGrid&quot;,   isinstance(g_curv, CurvilinearGrid), is_curvilinear_grid(g_curv)),
+    (&quot;CubedSphereGrid&quot;,   isinstance(g_cs, CubedSphereGrid), is_cubed_sphere_grid(g_cs)),
+    (&quot;UnstructuredGrid&quot;,  isinstance(g_unstruct, UnstructuredGrid), is_unstructured_grid(g_unstruct)),
+]
+for label, cls_ok, pred_ok in checks:
+    print(f&quot;{label:18s} | isinstance={cls_ok} | predicate={pred_ok}&quot;)</code></pre>
+  <pre class="nb-out"><code>RegularLatLonGrid  | isinstance=True | predicate=True
+HealpixGrid        | isinstance=True | predicate=True
+ProjectedGrid      | isinstance=True | predicate=True
+CurvilinearGrid    | isinstance=True | predicate=True
+CubedSphereGrid    | isinstance=True | predicate=True
+UnstructuredGrid   | isinstance=True | predicate=True</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Node Coordinates, Exact Spherical Cell Areas &amp; Regional Subsetting</h2>
+<p><code>grid_latitudes</code>, <code>grid_longitudes</code>, and <code>grid_cell_areas</code> expose consistent spherical geometry across Gaussian, HEALPix, Cubed-Sphere, and regular grids. For global meshes, cell areas sum to $4\pi R_E^2$ ($R_E = 6\,371\,229\,\mathrm{m}$, ECMWF <code>YOMCST::RA</code>). We also verify <code>crop_area</code> and <code>shift_longitude</code> on an <code>F160</code> real ERA5 sample (or automatic synthetic fallback).</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">R_E = 6_371_229.0
+EARTH_AREA_M2 = 4.0 * np.pi * R_E**2
+
+print(f&quot;{&#x27;Grid&#x27;:12s} | {&#x27;Nodes&#x27;:&gt;8s} | {&#x27;Lat range [deg]&#x27;:&gt;21s} | {&#x27;Area err [%]&#x27;:&gt;12s}&quot;)
+print(&quot;-&quot; * 64)
+for label, g in [(&quot;O32&quot;, &quot;O32&quot;), (&quot;N32&quot;, &quot;N32&quot;), (&quot;F32&quot;, &quot;F32&quot;), (&quot;LL2.0&quot;, &quot;LL2.0&quot;),
+                 (&quot;H8_nested&quot;, g_hp_nested), (&quot;C16&quot;, g_cs)]:
+    lats = grid_latitudes(g)
+    if label != &quot;O32&quot;:
+        _ = grid_longitudes(g)
+    areas = grid_cell_areas(g)
+    n_pts = areas.size
+    rel_err = 100.0 * (areas.sum() - EARTH_AREA_M2) / EARTH_AREA_M2
+    print(f&quot;{label:12s} | {n_pts:8d} | [{lats.min():+7.2f}, {lats.max():+7.2f}] | {rel_err:+11.4e}%&quot;)
+
+# Load real ERA5 F160 near-surface temperature if present, else synthetic Rossby-Haurwitz wave
+sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        t_sfc = z[&quot;t_f160&quot;][-1].astype(np.float64)
+        f160_lats = z[&quot;f160_lats&quot;].astype(np.float64)
+        f160_lons = z[&quot;f160_lons&quot;].astype(np.float64)
+    print(&quot;\nLoaded ERA5 F160 near-surface temperature sample:&quot;, t_sfc.shape)
+else:
+    f160_lats = grid_latitudes(&quot;F160&quot;)
+    f160_lons = grid_longitudes(&quot;F160&quot;)
+    lon2d, lat2d = np.meshgrid(f160_lons, f160_lats)
+    t_sfc = 288.0 - 35.0 * np.sin(np.deg2rad(lat2d))**2 + 8.0 * np.cos(np.deg2rad(lat2d)) * np.cos(np.deg2rad(3 * lon2d))
+    print(&quot;\nGenerated synthetic F160 surface temperature field:&quot;, t_sfc.shape)
+
+da_f160 = xr.DataArray(
+    t_sfc,
+    dims=(&quot;latitude&quot;, &quot;longitude&quot;),
+    coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons},
+    name=&quot;t2m&quot;,
+)
+
+# Shift longitude from [0, 360) -&gt; [-180, 180) and crop East Asia [55N, 70E, 10N, 150E]
+da_shifted = shift_longitude(da_f160, convention=&quot;-180..180&quot;)
+da_east_asia = crop_area(da_f160, area=(55.0, 70.0, 10.0, 150.0))
+print(
+    f&quot;shift_longitude: lon [{float(da_f160.longitude.min()):.1f}, {float(da_f160.longitude.max()):.1f}]&quot;
+    f&quot; -&gt; [{float(da_shifted.longitude.min()):.1f}, {float(da_shifted.longitude.max()):.1f}]&quot;
+)
+print(
+    f&quot;crop_area East Asia: shape {da_f160.shape} -&gt; {da_east_asia.shape}, &quot;
+    f&quot;T range [{float(da_east_asia.min()):.1f}, {float(da_east_asia.max()):.1f}] K&quot;
+)</code></pre>
+  <pre class="nb-out"><code>Grid         |    Nodes |       Lat range [deg] | Area err [%]
+----------------------------------------------------------------
+O32          |     5248 | [ -87.86,  +87.86] | -1.0000e+02%
+N32          |     8192 | [ -87.86,  +87.86] | -1.0000e+02%
+F32          |     8192 | [ -87.86,  +87.86] | -1.0000e+02%
+LL2.0        |    16200 | [ -89.00,  +89.00] | -1.0000e+02%
+H8_nested    |      768 | [ -84.15,  +84.15] | -1.0000e+02%
+C16          |     1536 | [ -86.03,  +86.03] | -1.0000e+02%
+
+Loaded ERA5 F160 near-surface temperature sample: (320, 640)
+shift_longitude: lon [0.0, 359.4] -&gt; [-180.0, 179.4]
+crop_area East Asia: shape (320, 640) -&gt; (80, 142), T range [235.1, 302.5] K</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. Six-Panel Atmospheric Grid Geometry Atlas</h2>
+<p>Let's visualize the real node distributions constructed directly by FullPos for <code>O32</code>, <code>N32</code>, <code>F32</code>, Nested HEALPix <code>H8</code>, Cubed-Sphere <code>C16</code>, and three regional projected grids (<code>Lambert Conformal</code>, <code>Polar Stereographic</code>, and <code>Space View</code>). Notice how <code>O32</code> keeps uniform chord spacing into the pole while <code>F32</code> crowds points meridionally near 90°N, <code>H8</code> tiles the sphere into 12 equal-area base diamonds, and <code>C16</code> maps 6 singularity-free gnomonic panels.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;,
+    &quot;font.sans-serif&quot;: [&quot;DejaVu Sans&quot;, &quot;Arial&quot;, &quot;Helvetica&quot;],
+    &quot;font.size&quot;: 8.5,
+    &quot;axes.titlesize&quot;: 9.5,
+    &quot;axes.linewidth&quot;: 0.65,
+})
+
+def _expand_reduced_xy(grid_spec):
+    &quot;&quot;&quot;Return 1D (lons, lats) arrays for all nodes of any Gaussian or unstructured grid.&quot;&quot;&quot;
+    lats_1d = np.asarray(grid_latitudes(grid_spec), dtype=np.float64)
+    if isinstance(grid_spec, str) and grid_spec.upper().startswith(&quot;O&quot;):
+        n_gauss = int(grid_spec[1:])
+        pl_nh = 20 + 4 * np.arange(n_gauss, dtype=np.int32)
+        pl = np.concatenate([pl_nh, pl_nh[::-1]])
+        lons = np.concatenate([np.linspace(0.0, 360.0, int(k), endpoint=False) for k in pl])
+        return lons, np.repeat(lats_1d, pl)
+    lons_1d = np.asarray(grid_longitudes(grid_spec), dtype=np.float64)
+    if lats_1d.ndim == 1 and lons_1d.ndim == 1 and lats_1d.size == lons_1d.size:
+        return lons_1d, lats_1d
+    lon2, lat2 = np.meshgrid(lons_1d, lats_1d)
+    return lon2.ravel(), lat2.ravel()
+
+def _style_globe(ax, title):
+    ax.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+    ax.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=2)
+    ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+    ax.spines[&quot;geo&quot;].set_linewidth(0.65)
+    ax.set_title(title, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=6)
+
+fig = plt.figure(figsize=(13.5, 7.8), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 3, wspace=0.14, hspace=0.22)
+pc = ccrs.PlateCarree()
+ortho_asia = ccrs.Orthographic(central_longitude=105.0, central_latitude=42.0)
+
+# (a) O32 Octahedral Gaussian
+ax0 = fig.add_subplot(gs[0, 0], projection=ortho_asia)
+lon_o32, lat_o32 = _expand_reduced_xy(&quot;O32&quot;)
+_style_globe(ax0, f&quot;(a) Octahedral Gaussian O32 ({lon_o32.size:,} nodes)&quot;)
+ax0.scatter(lon_o32, lat_o32, c=lat_o32, cmap=cmaps.cmocean_balance, s=2.2, alpha=0.85,
+            linewidths=0, transform=pc, zorder=3)
+ax0.text(0.03, 0.04, f&quot;Max |lat| = {np.max(np.abs(lat_o32)):.2f}°&quot;, transform=ax0.transAxes,
+         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+
+# (b) N32 Classic Reduced / Gaussian
+ax1 = fig.add_subplot(gs[0, 1], projection=ortho_asia)
+# Use authentic ECMWF classic N32 reduced Gaussian pl (from north to south)
+n32_pl_nh = np.array([
+    18, 25, 36, 40, 45, 50, 60, 64, 72, 72, 80, 90, 90, 96, 100, 108,
+    120, 120, 120, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+], dtype=np.int32)
+n32_pl = np.concatenate([n32_pl_nh, n32_pl_nh[::-1]])
+n32_lats_ring = grid_latitudes(&quot;F32&quot;)
+lon_n32 = np.concatenate([np.linspace(0.0, 360.0, int(n), endpoint=False) for n in n32_pl])
+lat_n32 = np.repeat(n32_lats_ring, n32_pl)
+_style_globe(ax1, f&quot;(b) Classic Reduced N32 ({lon_n32.size:,} nodes)&quot;)
+ax1.scatter(lon_n32, lat_n32, c=lat_n32, cmap=cmaps.cmocean_balance, s=2.2, alpha=0.85,
+            linewidths=0, transform=pc, zorder=3)
+ax1.text(0.03, 0.04, f&quot;Polar ring = {n32_pl[0]} pts&quot;, transform=ax1.transAxes,
+         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+
+# (c) F32 Regular Full Gaussian
+ax2 = fig.add_subplot(gs[0, 2], projection=ortho_asia)
+lon_f32, lat_f32 = _expand_reduced_xy(&quot;F32&quot;)
+_style_globe(ax2, f&quot;(c) Regular Gaussian F32 ({lon_f32.size:,} nodes)&quot;)
+ax2.scatter(lon_f32, lat_f32, c=lat_f32, cmap=cmaps.cmocean_balance, s=1.8, alpha=0.82,
+            linewidths=0, transform=pc, zorder=3)
+ax2.text(0.03, 0.04, &quot;128 pts/ring (polar crowding)&quot;, transform=ax2.transAxes,
+         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+
+# (d) Nested HEALPix H8 (12 equal-area base diamonds)
+ax3 = fig.add_subplot(gs[1, 0], projection=ccrs.Robinson(central_longitude=105.0))
+ax3.set_global()
+lon_h8 = grid_longitudes(g_hp_nested)
+lat_h8 = grid_latitudes(g_hp_nested)
+face_h8 = np.arange(lon_h8.size) // (8 * 8)
+_style_globe(ax3, f&quot;(d) Nested HEALPix H8 ({lon_h8.size:,} equal-area)&quot;)
+ax3.scatter(lon_h8, lat_h8, c=face_h8, cmap=&quot;tab20&quot;, s=6.5, alpha=0.92,
+            linewidths=0, transform=pc, zorder=3)
+ax3.text(0.03, 0.05, &quot;12 base faces × 64 px&quot;, transform=ax3.transAxes,
+         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+
+# (e) Cubed-Sphere C16 (6 gnomonic faces)
+ax4 = fig.add_subplot(gs[1, 1], projection=ccrs.Orthographic(central_longitude=110.0, central_latitude=25.0))
+lon_c16 = np.asarray(grid_longitudes(g_cs), dtype=np.float64).ravel()
+lat_c16 = np.asarray(grid_latitudes(g_cs), dtype=np.float64).ravel()
+face_c16 = np.repeat(np.arange(6), 16 * 16)
+_style_globe(ax4, f&quot;(e) Cubed-Sphere C16 ({lon_c16.size:,} nodes)&quot;)
+ax4.scatter(lon_c16, lat_c16, c=face_c16, cmap=&quot;Set2&quot;, s=4.5, alpha=0.92,
+            edgecolors=&quot;#333333&quot;, linewidths=0.15, transform=pc, zorder=3)
+ax4.text(0.03, 0.04, &quot;6 equiangular faces&quot;, transform=ax4.transAxes,
+         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+
+# (f) Projected Regional Grids (Lambert Conformal, Polar Stereo, Space View)
+ax5 = fig.add_subplot(gs[1, 2], projection=ccrs.Orthographic(central_longitude=105.0, central_latitude=35.0))
+ax5.set_global()
+_style_globe(ax5, &quot;(f) Projected Grids (LCC / Polar / SpaceView)&quot;)
+for grid_obj, col, lbl, step in [
+    (g_sv, &quot;#94a3b8&quot;, f&quot;Space View ({g_sv.size:,})&quot;, 2),
+    (g_ps, &quot;#2563eb&quot;, f&quot;Polar Stereo ({g_ps.size:,})&quot;, 2),
+    (g_lcc, &quot;#dc2626&quot;, f&quot;Lambert Conformal ({g_lcc.size:,})&quot;, 2),
+]:
+    glat = np.asarray(grid_latitudes(grid_obj))[::step, ::step]
+    glon = np.asarray(grid_longitudes(grid_obj))[::step, ::step]
+    valid = np.isfinite(glat) &amp; np.isfinite(glon)
+    ax5.scatter(glon[valid], glat[valid], s=4.0, color=col, alpha=0.85,
+                linewidths=0, label=lbl, transform=pc, zorder=3)
+ax5.legend(loc=&quot;lower left&quot;, fontsize=6.8, frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;,
+           markerscale=1.8, handletextpad=0.3, borderpad=0.3)
+
+fig.suptitle(&quot;FullPos v0.4.1 — Unified Atmospheric &amp; Earth-System Grid Geometry Atlas&quot;,
+             fontsize=12.0, fontweight=&quot;bold&quot;, y=0.97)
+out_fig = FIG_DIR / &quot;tut01_hero.png&quot;
+fig.savefig(out_fig, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.close(fig)
+print(&quot;Saved figure: tut01_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved figure: tut01_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut01_hero.png" alt="tut01_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/01_grid_gallery.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

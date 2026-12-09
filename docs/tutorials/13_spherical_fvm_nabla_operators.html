@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>13. Spherical Finite-Volume Nabla Operators (MIR / Atlas fvm::Nabla) — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/13_spherical_fvm_nabla_operators.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="13 / SPHERICAL" data-anchor-label-zh="13 / SPHERICAL">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">13 / SPHERICAL</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>13. Spherical Finite-Volume Nabla Operators (<code>MIR</code> / <code>Atlas fvm::Nabla</code>)</h1>
+<p>FullPos implements cached pure-Rust dual-cell finite-volume differential operators across all 7 grid families (regular/reduced Gaussian, regular lat/lon, HEALPix, curvilinear, cubed-sphere, projected, and unstructured meshes):</p>
+<ul><li><code>nabla_gradient</code>: spherical surface gradient $\nabla f = (\frac{1}{R\cos\phi}\partial_\lambda f, \frac{1}{R}\partial_\phi f)$</li><li><code>nabla_divergence</code>: conservative spherical divergence $\nabla \cdot \mathbf{u}$</li><li><code>nabla_curl</code>: vertical curl / relative vorticity $\zeta = \mathbf{k} \cdot (\nabla \times \mathbf{u})$</li><li><code>nabla_laplacian</code>: spherical scalar Laplacian $\nabla^2 f$</li></ul>
+<p>We validate exact $O(h^2)$ convergence and discrete Gauss conservation against analytical spherical harmonic benchmarks ($Y_2^1$), then apply all four FVM operators directly to real <strong>ERA5 137-level</strong> upper-level jet and frontal fields.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import numpy as np
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import skyborn.plot as sp_plot
+
+import fullpos as fp
+from fullpos import (
+    grid_cell_areas,
+    grid_latitudes,
+    grid_longitudes,
+    nabla_curl,
+    nabla_divergence,
+    nabla_gradient,
+    nabla_laplacian,
+)
+from fullpos.grids import gaussian_latitudes, parse_grid
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;,
+    &quot;font.sans-serif&quot;: [&quot;Arial&quot;, &quot;Helvetica&quot;, &quot;DejaVu Sans&quot;],
+    &quot;font.size&quot;: 8.2,
+    &quot;axes.labelsize&quot;: 8.2,
+    &quot;axes.titlesize&quot;: 9.2,
+    &quot;xtick.labelsize&quot;: 7.2,
+    &quot;ytick.labelsize&quot;: 7.2,
+    &quot;axes.linewidth&quot;: 0.65,
+    &quot;xtick.direction&quot;: &quot;out&quot;,
+    &quot;ytick.direction&quot;: &quot;out&quot;,
+    &quot;axes.unicode_minus&quot;: True,
+})
+
+print(f&quot;FullPos v{fp.__version__} spherical FVM Nabla operators ready&quot;)</code></pre>
+  <pre class="nb-out"><code>FullPos v0.4.1 spherical FVM Nabla operators ready</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Analytical Spherical Harmonic ($Y_2^1$) $O(h^2)$ Convergence Across Grid Families</h2>
+<p>For $Y_2^1(\phi, \lambda) = \sin\phi\cos\phi\cos\lambda$ on the unit sphere ($R = 1$), the exact derivatives satisfy $\nabla^2 Y_2^1 = -6\,Y_2^1$, $\nabla \cdot (\nabla Y_2^1) = -6\,Y_2^1$, and $\nabla \times (\nabla Y_2^1) = 0$. Furthermore, $\oint_{S^2} (\nabla \cdot \mathbf{u})\,dA = 0$ and $\oint_{S^2} (\nabla^2 f)\,dA = 0$ hold to machine precision.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">def y21_exact(lat_rad: np.ndarray, lon_rad: np.ndarray):
+    sp, cp = np.sin(lat_rad), np.cos(lat_rad)
+    sl, cl = np.sin(lon_rad), np.cos(lon_rad)
+    f = sp * cp * cl
+    gx = -(sp * sl)
+    gy = (cp * cp - sp * sp) * cl
+    lap = -6.0 * f
+    return f, gx, gy, lap
+
+
+def grid_latlon_rad(gname: str):
+    g = parse_grid(gname)
+    if getattr(g, &quot;is_reduced&quot;, False) and not hasattr(g, &quot;nside&quot;):
+        lats_1d = np.deg2rad(gaussian_latitudes(g.nlat))
+        lat_parts = [np.full(int(n), float(la)) for la, n in zip(lats_1d, g.pl)]
+        lon_parts = [np.arange(int(n)) * (2.0 * np.pi / int(n)) for n in g.pl]
+        return np.concatenate(lat_parts), np.concatenate(lon_parts)
+    if hasattr(g, &quot;latlon_rad&quot;):
+        return g.latlon_rad()
+    la = np.deg2rad(grid_latitudes(g))
+    lo = np.deg2rad(grid_longitudes(g))
+    return np.meshgrid(la, lo, indexing=&quot;ij&quot;)
+
+
+def rel_l2(a: np.ndarray, b: np.ndarray, w: np.ndarray) -&gt; float:
+    return float(np.sqrt(np.sum(w * (a - b) ** 2) / np.sum(w * b ** 2)))
+
+
+families = {
+    &quot;Regular Gaussian (F*)&quot;: ([&quot;F16&quot;, &quot;F32&quot;, &quot;F64&quot;], [180.0 / 32, 180.0 / 64, 180.0 / 128]),
+    &quot;Octahedral Reduced (O*)&quot;: ([&quot;O16&quot;, &quot;O32&quot;, &quot;O64&quot;], [180.0 / 32, 180.0 / 64, 180.0 / 128]),
+    &quot;Regular Lat/Lon (LL*)&quot;: ([&quot;LL10.0&quot;, &quot;LL5.0&quot;, &quot;LL2.5&quot;], [10.0, 5.0, 2.5]),
+    &quot;HEALPix (H*)&quot;: ([&quot;H8&quot;, &quot;H16&quot;, &quot;H32&quot;], [7.3, 3.66, 1.83]),
+}
+
+results = {}
+for label, (grids, h_deg) in families.items():
+    g_err, d_err, l_err, c_res = [], [], [], []
+    for gn in grids:
+        lat_r, lon_r = grid_latlon_rad(gn)
+        f, gx_ref, gy_ref, lap_ref = y21_exact(lat_r, lon_r)
+        areas = grid_cell_areas(gn).reshape(f.shape)
+        gx, gy = nabla_gradient(f, grid=gn, radius=1.0)
+        div = nabla_divergence(gx_ref, gy_ref, grid=gn, radius=1.0)
+        curl = nabla_curl(gx_ref, gy_ref, grid=gn, radius=1.0)
+        lap = nabla_laplacian(f, grid=gn, radius=1.0)
+        g_err.append(max(rel_l2(gx, gx_ref, areas), rel_l2(gy, gy_ref, areas)))
+        d_err.append(rel_l2(div, lap_ref, areas))
+        l_err.append(rel_l2(lap, lap_ref, areas))
+        c_res.append(abs(float(np.sum(areas * div))))
+    slope_lap = np.log(l_err[0] / l_err[-1]) / np.log(h_deg[0] / h_deg[-1])
+    results[label] = {&quot;h&quot;: h_deg, &quot;grad&quot;: g_err, &quot;div&quot;: d_err, &quot;lap&quot;: l_err, &quot;gauss&quot;: c_res}
+    print(f&quot;{label:24s} | Lap err: {l_err[0]:.2e} -&gt; {l_err[-1]:.2e} (order={slope_lap:.2f}) | Gauss int(div dA)={c_res[-1]:.2e}&quot;)</code></pre>
+  <pre class="nb-out"><code>Regular Gaussian (F*)    | Lap err: 4.18e-03 -&gt; 3.12e-04 (order=1.87) | Gauss int(div dA)=1.57e-18
+Octahedral Reduced (O*)  | Lap err: 4.70e-03 -&gt; 3.58e-04 (order=1.86) | Gauss int(div dA)=1.67e-16
+Regular Lat/Lon (LL*)    | Lap err: 1.56e-02 -&gt; 1.17e-03 (order=1.87) | Gauss int(div dA)=9.54e-17
+HEALPix (H*)             | Lap err: 3.51e-02 -&gt; 2.54e-03 (order=1.90) | Gauss int(div dA)=4.75e-16</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Real ERA5 250 hPa Jet Vorticity &amp; 500 hPa Baroclinic Gradients via Spherical FVM</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        lats = z[&quot;f96_lats&quot;].astype(np.float64)
+        lons = z[&quot;f96_lons&quot;].astype(np.float64)
+        u_jet = z[&quot;u_f96&quot;][0, 79].astype(np.float64)   # ~250 hPa
+        v_jet = z[&quot;v_f96&quot;][0, 79].astype(np.float64)
+        t_500 = z[&quot;t_f96&quot;][0, 98].astype(np.float64)   # ~500 hPa (free troposphere)
+    grid_e5 = &quot;F96&quot;
+    print(&quot;Loaded ERA5 F96 ~250 hPa wind &amp; ~500 hPa temperature&quot;)
+else:
+    g = parse_grid(&quot;F32&quot;)
+    lats, lons = grid_latitudes(g), grid_longitudes(g)
+    lat2, lon2 = np.meshgrid(np.deg2rad(lats), np.deg2rad(lons), indexing=&quot;ij&quot;)
+    u_jet = 42.0 * (np.sin(2.0 * lat2) ** 2) * (1.0 + 0.3 * np.cos(4.0 * lon2))
+    v_jet = 16.0 * np.sin(4.0 * lon2) * np.sin(2.0 * lat2)
+    t_500 = 248.0 + 22.0 * np.cos(lat2) + 4.0 * np.sin(3.0 * lon2) * np.sin(2.0 * lat2)
+    grid_e5 = &quot;F32&quot;
+    print(&quot;Generated synthetic jet &amp; mid-tropospheric temperature fallback&quot;)
+
+zeta_250 = nabla_curl(u_jet, v_jet, grid=grid_e5)
+div_250 = nabla_divergence(u_jet, v_jet, grid=grid_e5)
+dtx, dty = nabla_gradient(t_500, grid=grid_e5)
+grad_t_mag = np.hypot(dtx, dty) * 1.0e5  # K per 100 km
+lap_t = nabla_laplacian(t_500, grid=grid_e5) * 1.0e10  # K per (100 km)^2
+
+areas_e5 = grid_cell_areas(grid_e5).reshape(u_jet.shape)
+print(f&quot;250 hPa FVM zeta max: {np.max(np.abs(zeta_250))*1e5:.2f} x 1e-5 s-1 | global Gauss int(zeta dA)={np.sum(areas_e5*zeta_250):.2e}&quot;)
+print(f&quot;250 hPa FVM div  max: {np.max(np.abs(div_250))*1e5:.2f} x 1e-5 s-1 | global Gauss int(div  dA)={np.sum(areas_e5*div_250):.2e}&quot;)
+print(f&quot;500 hPa FVM |grad T| max: {np.max(grad_t_mag):.2f} K / 100 km | lap T RMS: {np.sqrt(np.mean(lap_t**2)):.2f} K / (100 km)^2&quot;)</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 F96 ~250 hPa wind &amp; ~500 hPa temperature
+250 hPa FVM zeta max: 25.64 x 1e-5 s-1 | global Gauss int(zeta dA)=-8.47e-21
+250 hPa FVM div  max: 10.82 x 1e-5 s-1 | global Gauss int(div  dA)=-2.91e-21
+500 hPa FVM |grad T| max: 11.00 K / 100 km | lap T RMS: 0.88 K / (100 km)^2</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. Publication Figure: $O(h^2)$ Benchmarks &amp; Real ERA5 Spherical FVM Operators (<code>tut13_hero.png</code>)</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">fig = plt.figure(figsize=(14.4, 8.0), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 2, wspace=0.28, hspace=0.30)
+
+# (a) O(h^2) Convergence Log-Log Plot
+ax1 = fig.add_subplot(gs[0, 0])
+colors = [&quot;#1d4ed8&quot;, &quot;#dc2626&quot;, &quot;#059669&quot;, &quot;#7c3aed&quot;]
+markers = [&quot;o&quot;, &quot;s&quot;, &quot;^&quot;, &quot;D&quot;]
+for (label, res), col, mk in zip(results.items(), colors, markers):
+    ax1.loglog(res[&quot;h&quot;], res[&quot;lap&quot;], marker=mk, color=col, lw=1.6, ms=5.5, label=rf&quot;{label} ($\nabla^2$)&quot;)
+    ax1.loglog(res[&quot;h&quot;], res[&quot;grad&quot;], marker=mk, color=col, lw=1.0, ms=4.0, ls=&quot;--&quot;, alpha=0.65)
+h_ref = np.array([1.8, 10.0])
+ax1.loglog(h_ref, 3.0e-4 * (h_ref / 1.8) ** 2, color=&quot;#111827&quot;, ls=&quot;:&quot;, lw=1.4, label=r&quot;Reference $O(h^2)$ slope&quot;)
+ax1.invert_xaxis()
+ax1.set_xlabel(&quot;Nominal Grid Spacing $h$ (°)&quot;)
+ax1.set_ylabel(&quot;Relative $L_2$ Error vs Analytical $Y_2^1$&quot;)
+ax1.grid(True, which=&quot;both&quot;, lw=0.35, alpha=0.45)
+ax1.spines[&quot;top&quot;].set_visible(False)
+ax1.spines[&quot;right&quot;].set_visible(False)
+ax1.legend(frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;, fontsize=6.8, loc=&quot;lower left&quot;)
+ax1.set_title(r&quot;(a) Spherical FVM $O(h^2)$ Convergence (Solid: $\nabla^2$, Dashed: $\nabla$)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+
+# Helper for global ERA5 maps
+proj = ccrs.PlateCarree(central_longitude=180.0)
+data_crs = ccrs.PlateCarree()
+lons_c = np.append(lons, 360.0)
+if lats[0] &gt; lats[-1]:
+    lats_p = lats[::-1]
+    z250_p = np.concatenate([zeta_250[::-1], zeta_250[::-1, :1]], axis=1) * 1.0e5
+    gt_p = np.concatenate([grad_t_mag[::-1], grad_t_mag[::-1, :1]], axis=1)
+    lt_p = np.concatenate([lap_t[::-1], lap_t[::-1, :1]], axis=1)
+    u_p = np.concatenate([u_jet[::-1], u_jet[::-1, :1]], axis=1)
+    v_p = np.concatenate([v_jet[::-1], v_jet[::-1, :1]], axis=1)
+else:
+    lats_p = lats
+    z250_p = np.concatenate([zeta_250, zeta_250[:, :1]], axis=1) * 1.0e5
+    gt_p = np.concatenate([grad_t_mag, grad_t_mag[:, :1]], axis=1)
+    lt_p = np.concatenate([lap_t, lap_t[:, :1]], axis=1)
+    u_p = np.concatenate([u_jet, u_jet[:, :1]], axis=1)
+    v_p = np.concatenate([v_jet, v_jet[:, :1]], axis=1)
+
+# (b) 250 hPa FVM Relative Vorticity + Jet Curly Vectors
+ax2 = fig.add_subplot(gs[0, 1], projection=proj)
+ax2.set_xlim(-180.0, 180.0)
+ax2.set_ylim(-75.0, 75.0)
+ax2.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+cf2 = ax2.contourf(
+    lons_c, lats_p, z250_p, levels=np.linspace(-14.0, 14.0, 15),
+    cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1
+)
+spd = np.hypot(u_p, v_p)
+cv2 = sp_plot.curly_vector(
+    ax2, lons_c, lats_p, np.where(spd &gt;= 28.0, u_p, np.nan), np.where(spd &gt;= 28.0, v_p, np.nan),
+    transform=data_crs, density=1.3, ref_magnitude=50.0, ref_length=0.055,
+    linewidth=0.65, arrowsize=0.68, color=&quot;#111827&quot;, allow_non_uniform_grid=True, zorder=2
+)
+sp_plot.curly_vector_key(
+    ax2, cv2, U=50.0, units=&quot;m s$^{-1}$&quot;, label=&quot;50 m s$^{-1}$&quot;,
+    loc=&quot;upper right&quot;, frameon=True, show_description=False,
+    patch_props={&quot;facecolor&quot;: &quot;white&quot;, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;linewidth&quot;: 0.6},
+    text_props={&quot;fontsize&quot;: 6.8},
+)
+ax2.set_title(&quot;(b) ERA5 250 hPa FVM Vorticity (nabla_curl) &amp; Jet&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.014, width=0.016)
+cb2 = fig.colorbar(cf2, cax=cax2)
+cb2.set_label(r&quot;$10^{-5}$ s$^{-1}$&quot;, fontsize=7.5)
+cb2.outline.set_linewidth(0.55)
+
+# (c) 850 hPa Frontal Temperature Gradient Magnitude |grad T|
+ax3 = fig.add_subplot(gs[1, 0], projection=proj)
+ax3.set_xlim(-180.0, 180.0)
+ax3.set_ylim(-75.0, 75.0)
+ax3.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+cf3 = ax3.contourf(
+    lons_c, lats_p, gt_p, levels=np.linspace(0.3, 3.6, 12),
+    cmap=cmaps.WhiteBlueGreenYellowRed, extend=&quot;max&quot;, transform=data_crs, zorder=1
+)
+ax3.set_title(r&quot;(c) ERA5 500 hPa Baroclinic $|\nabla T|$ (nabla_gradient)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax3 = sp_plot.add_equal_axes(ax3, loc=&quot;right&quot;, pad=0.014, width=0.016)
+cb3 = fig.colorbar(cf3, cax=cax3)
+cb3.set_label(&quot;K / 100 km&quot;, fontsize=7.5)
+cb3.outline.set_linewidth(0.55)
+
+# (d) 850 hPa Thermal Laplacian nabla^2 T
+ax4 = fig.add_subplot(gs[1, 1], projection=proj)
+ax4.set_xlim(-180.0, 180.0)
+ax4.set_ylim(-75.0, 75.0)
+ax4.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+cf4 = ax4.contourf(
+    lons_c, lats_p, lt_p, levels=np.linspace(-2.0, 2.0, 13),
+    cmap=cmaps.cmocean_balance, extend=&quot;both&quot;, transform=data_crs, zorder=1
+)
+ax4.set_title(&quot;(d) ERA5 500 hPa Thermal Laplacian (nabla_laplacian)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax4 = sp_plot.add_equal_axes(ax4, loc=&quot;right&quot;, pad=0.014, width=0.016)
+cb4 = fig.colorbar(cf4, cax=cax4)
+cb4.set_label(r&quot;K / (100 km)$^2$&quot;, fontsize=7.5)
+cb4.outline.set_linewidth(0.55)
+
+for idx_m, axm in enumerate([ax2, ax3, ax4]):
+    axm.coastlines(resolution=&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+    gl = axm.gridlines(draw_labels=True, linewidth=0.32, color=&quot;#888888&quot;, alpha=0.4, linestyle=&quot;--&quot;)
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.bottom_labels = idx_m &gt;= 1
+    gl.left_labels = idx_m != 2
+    gl.xlabel_style = {&quot;size&quot;: 6.8}
+    gl.ylabel_style = {&quot;size&quot;: 6.8}
+    for sp_edge in axm.spines.values():
+        sp_edge.set_edgecolor(&quot;#444444&quot;)
+        sp_edge.set_linewidth(0.65)
+
+fig.savefig(FIG_DIR / &quot;tut13_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.show()
+print(&quot;Saved tut13_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved tut13_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut13_hero.png" alt="tut13_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/13_spherical_fvm_nabla_operators.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

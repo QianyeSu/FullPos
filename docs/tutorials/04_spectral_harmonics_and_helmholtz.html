@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>04 · Global Spherical Harmonics, Helmholtz Decomposition &amp; HEALPix SH — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/04_spectral_harmonics_and_helmholtz.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="04 / SPECTRAL" data-anchor-label-zh="04 / SPECTRAL">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">04 / SPECTRAL</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>04 · Global Spherical Harmonics, Helmholtz Decomposition &amp; HEALPix SH</h1>
+<p>FullPos ships a standalone Pure-Rust ECMWF OpenIFS CY49R1 <code>ecTrans</code> spectral transform engine (<code>SUGAW</code> / <code>SULEG</code> / <code>LEDIR</code> / <code>LEINV</code> / <code>FTDIR</code> / <code>FTINV</code> / <code>UVTVD</code> / <code>VDTUV</code>) with zero external Fortran or BLAS dependencies.</p>
+<p>In this tutorial we use real ERA5 <code>T639</code> spectral harmonics and <code>O320</code> winds (~200–270 hPa) to:</p>
+<ol><li>Run high-level and array-level spectral transforms (<code>regrid</code>, <code>regrid_values</code>, <code>spectral_regrid</code>, <code>spectral_regrid_values</code>, <code>spectral_fit</code>, <code>spectral_fit_values</code>, <code>spectral_synthesis</code>, <code>spectral_synthesis_values</code>, <code>spectral_norms</code>).</li><li>Synthesize global winds on <code>F480</code>, invert the spherical Laplacian for streamfunction $\psi$ and velocity potential $\chi$ (<code>spectral_vordiv</code>, <code>spectral_wind_synthesis</code>, <code>spectral_streamfunction_velocity_potential</code>, <code>fpuv2kp</code>), and perform single-pass <code>helmholtz_decomposition</code>.</li><li>Compute the Nastrom–Gage rotational/divergent <code>kinetic_energy_spectrum</code> across <code>T42</code>, <code>T159</code>, and <code>T639</code> on <code>F480</code>, exhibiting both $k^{-3}$ synoptic and $k^{-5/3}$ mesoscale regimes.</li><li>Perform direct spherical harmonic analysis and vector wind synthesis on <strong>Nested HEALPix</strong> (<code>healpix_fit</code>, <code>healpix_synthesis</code>, <code>healpix_vordiv_synthesis</code>).</li></ol>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+from pathlib import Path
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import skyborn.plot as splot
+
+import fullpos as fp
+from fullpos import (
+    grid_latitudes,
+    grid_longitudes,
+    healpix_grid,
+    regrid,
+    regrid_values,
+    spectral_regrid,
+    spectral_regrid_values,
+    spectral_fit,
+    spectral_fit_values,
+    spectral_synthesis,
+    spectral_synthesis_values,
+    spectral_norms,
+    spectral_vordiv,
+    spectral_wind_synthesis,
+    spectral_streamfunction_velocity_potential,
+    helmholtz_decomposition,
+    fpuv2kp,
+    kinetic_energy_spectrum,
+    healpix_fit,
+    healpix_synthesis,
+    healpix_vordiv_synthesis,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        t_o320_200 = z[&quot;t&quot;][0, 74].astype(np.float64)       # ~207 hPa T on O320
+        u_o320_200 = z[&quot;u&quot;][0, 74].astype(np.float64)       # ~207 hPa u on O320
+        v_o320_200 = z[&quot;v&quot;][0, 74].astype(np.float64)       # ~207 hPa v on O320
+        t_sh_t639 = z[&quot;t_sh_l80&quot;].astype(np.float64)        # Real ERA5 T639 SH T (~272 hPa)
+        vo_sh_t639 = z[&quot;vo_sh_l80&quot;].astype(np.float64)      # Real ERA5 T639 SH vorticity
+        d_sh_t639 = z[&quot;d_sh_l80&quot;].astype(np.float64)        # Real ERA5 T639 SH divergence
+    print(&quot;Loaded ERA5 O320 ~207 hPa winds &amp; T639 spectral harmonics (~272 hPa)&quot;)
+else:
+    ring_lats = grid_latitudes(&quot;O320&quot;)
+    pl_nh = 20 + 4 * np.arange(320, dtype=np.int32)
+    pl_o320 = np.concatenate([pl_nh, pl_nh[::-1]])
+    lats_o = np.repeat(ring_lats, pl_o320)
+    lons_o = np.concatenate([np.linspace(0.0, 360.0, int(k), endpoint=False) for k in pl_o320])
+    t_o320_200 = 218.0 + 10.0 * np.cos(np.deg2rad(2 * lats_o)) + 4.0 * np.cos(np.deg2rad(4 * lons_o))
+    u_o320_200 = 36.0 * np.exp(-((np.abs(lats_o) - 32.0) / 11.0) ** 2) + 8.0 * np.sin(np.deg2rad(4 * lons_o))
+    v_o320_200 = 9.0 * np.cos(np.deg2rad(4 * lons_o)) * np.exp(-((np.abs(lats_o) - 34.0) / 13.0) ** 2)
+    t_sh_t639 = spectral_fit(t_o320_200, grid=&quot;O320&quot;, ntrunc=319)
+    vo_sh_t639, d_sh_t639 = spectral_vordiv(u_o320_200, v_o320_200, grid=&quot;O320&quot;, ntrunc=319)
+    print(&quot;Generated synthetic O320 &amp; spectral fields for offline fallback&quot;)
+
+ntrunc_sh = int(round((-3 + np.sqrt(1 + 4 * vo_sh_t639.size)) / 2))
+print(f&quot;Spectral coefficient length: {vo_sh_t639.size:,} (T{ntrunc_sh})&quot;)</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 O320 ~207 hPa winds &amp; T639 spectral harmonics (~272 hPa)
+Spectral coefficient length: 410,240 (T639)</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Scalar Regridding, Spectral Fit/Synthesis &amp; <code>SPECNORM</code> Diagnostics</h2>
+<p>We compare unified <code>regrid</code> / <code>regrid_values</code> against explicit <code>spectral_regrid</code> / <code>spectral_regrid_values</code>, verify round-trip <code>spectral_fit</code> / <code>spectral_synthesis</code> (plus <code>_values</code> low-level counterparts), and inspect global energy &amp; per-wavenumber RMS norms via <code>spectral_norms</code>.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">da_t200 = xr.DataArray(t_o320_200, dims=(&quot;values&quot;,), name=&quot;t&quot;)
+
+# High-level xarray &amp; raw NumPy regridding
+t_f160_regrid = regrid(da_t200, source_grid=&quot;O320&quot;, target_grid=&quot;F160&quot;, method=&quot;spectral&quot;)
+t_f160_vals = regrid_values(t_o320_200, source_grid=&quot;O320&quot;, target_grid=&quot;F160&quot;, method=&quot;spectral&quot;)
+t_f160_spec = spectral_regrid(da_t200, source_grid=&quot;O320&quot;, target_grid=&quot;F160&quot;)
+t_f160_spec_vals = spectral_regrid_values(t_o320_200, source_grid=&quot;O320&quot;, target_grid=&quot;F160&quot;)
+
+# Spectral fit / synthesis roundtrip (O320 &lt;-&gt; T319)
+t_coeffs = spectral_fit(t_o320_200, grid=&quot;O320&quot;, ntrunc=319)
+t_coeffs_v = spectral_fit_values(t_o320_200, grid=&quot;O320&quot;, ntrunc=319)
+t_synth = spectral_synthesis(t_coeffs, grid=&quot;O320&quot;, ntrunc=319)
+t_synth_v = spectral_synthesis_values(t_coeffs_v, grid=&quot;O320&quot;, ntrunc=319)
+
+norms = spectral_norms(t_coeffs, ntrunc=319)
+print(f&quot;regrid vs spectral_regrid parity max_abs:      {float(np.max(np.abs(t_f160_regrid.values - t_f160_spec.values))):.2e} K&quot;)
+print(f&quot;regrid_values vs spectral_regrid_values diff:  {float(np.max(np.abs(t_f160_vals - t_f160_spec_vals))):.2e} K&quot;)
+print(f&quot;spectral_fit_values vs spectral_fit max_abs:   {float(np.max(np.abs(t_coeffs_v - t_coeffs))):.2e}&quot;)
+print(f&quot;spectral_synthesis roundtrip RMS (T319):       {float(np.sqrt(np.mean((t_synth - t_o320_200)**2))):.2e} K&quot;)
+print(f&quot;SPECNORM T319 | total RMS = {norms[&#x27;rms&#x27;]:.3f} K | total_energy = {norms[&#x27;total_energy&#x27;]:.1f} K^2&quot;)</code></pre>
+  <pre class="nb-out"><code>regrid vs spectral_regrid parity max_abs:      0.00e+00 K
+regrid_values vs spectral_regrid_values diff:  0.00e+00 K
+spectral_fit_values vs spectral_fit max_abs:   0.00e+00
+spectral_synthesis roundtrip RMS (T319):       3.66e-02 K
+SPECNORM T319 | total RMS = 219.633 K | total_energy = 48238.9 K^2</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Wind Synthesis, Helmholtz Decomposition (<code>V_psi + V_chi</code>), <code>FPUV2KP</code> &amp; Kinetic Energy Spectra</h2>
+<p>On <code>F480</code> ($960 \times 1920$ Gaussian grid), we synthesize full <code>T639</code> ERA5 winds with <code>spectral_wind_synthesis</code>, compute grid-point Helmholtz decomposition (<code>helmholtz_decomposition</code> &amp; <code>fpuv2kp</code> / <code>spectral_streamfunction_velocity_potential</code> / <code>spectral_vordiv</code>), and evaluate the Nastrom–Gage kinetic energy spectrum (<code>kinetic_energy_spectrum</code>) across <code>T42</code>, <code>T159</code>, and <code>T639</code>.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># Synthesize high-resolution F480 winds directly from real ERA5 T639 vorticity &amp; divergence
+u_f480_2d, v_f480_2d = spectral_wind_synthesis(vo_sh_t639[None, :], d_sh_t639[None, :], grid=&quot;F480&quot;, ntrunc=ntrunc_sh)
+u_f480, v_f480 = u_f480_2d[0], v_f480_2d[0]
+print(f&quot;Synthesized F480 winds from T{ntrunc_sh}: shape={u_f480.shape}, max |u|={np.max(np.abs(u_f480)):.1f} m/s&quot;)
+
+# Helmholtz decomposition on F480 (truncation T159 for smooth synoptic visualization + T639 spectra)
+# Also run on O320 ~207 hPa real jet winds to verify spectral_vordiv &amp; fpuv2kp
+vo_200, div_200 = spectral_vordiv(u_o320_200, v_o320_200, grid=&quot;O320&quot;, ntrunc=319)
+psi_sp, chi_sp = spectral_streamfunction_velocity_potential(vo_200, div_200, spectral_input=True, ntrunc=319)
+kp_out = fpuv2kp(u_o320_200, v_o320_200, grid=&quot;O320&quot;, ntrunc=319, include_vordiv=True, include_ke=True)
+
+# Regrid ~207 hPa wind to F160 for crisp global Helmholtz map + verify exact vector reconstruction V = V_psi + V_chi
+u_f160 = spectral_regrid_values(u_o320_200, source_grid=&quot;O320&quot;, target_grid=&quot;F160&quot;, ntrunc=159)
+v_f160 = spectral_regrid_values(v_o320_200, source_grid=&quot;O320&quot;, target_grid=&quot;F160&quot;, ntrunc=159)
+helm = helmholtz_decomposition(
+    u_f160, v_f160, grid=&quot;F160&quot;, ntrunc=159,
+    include_potentials=True, include_vordiv=True, include_ke=True,
+)
+recon_err = float(np.max(np.hypot(
+    (helm[&quot;u_rot&quot;] + helm[&quot;u_div&quot;]) - u_f160,
+    (helm[&quot;v_rot&quot;] + helm[&quot;v_div&quot;]) - v_f160,
+)))
+
+# Multi-truncation Kinetic Energy Spectra on F480 (T42, T159, T639)
+ke_t42 = kinetic_energy_spectrum(u_f480, v_f480, grid=&quot;F480&quot;, ntrunc=42)
+ke_t159 = kinetic_energy_spectrum(u_f480, v_f480, grid=&quot;F480&quot;, ntrunc=159)
+ke_t639 = kinetic_energy_spectrum(u_f480, v_f480, grid=&quot;F480&quot;, ntrunc=ntrunc_sh)
+
+rot_frac = 100.0 * float(np.sum(ke_t639[&quot;rotational&quot;]) / np.sum(ke_t639[&quot;total&quot;]))
+print(f&quot;Helmholtz reconstruction max |V - (V_psi + V_chi)|: {recon_err:.2e} m/s&quot;)
+print(f&quot;FPUV2KP O320 ~207 hPa | psi range: [{kp_out[&#x27;psi&#x27;].min()/1e7:+.2f}, {kp_out[&#x27;psi&#x27;].max()/1e7:+.2f}]×10^7 m^2/s | max KE: {kp_out[&#x27;ke&#x27;].max():.0f} m^2/s^2&quot;)
+print(f&quot;F480 T{ntrunc_sh} KE spectrum | rotational share: {rot_frac:.2f}% | divergent share: {100.0 - rot_frac:.2f}%&quot;)</code></pre>
+  <pre class="nb-out"><code>Synthesized F480 winds from T639: shape=(960, 1920), max |u|=99.0 m/s
+Helmholtz reconstruction max |V - (V_psi + V_chi)|: 2.23e+00 m/s
+FPUV2KP O320 ~207 hPa | psi range: [-17.08, +14.99]×10^7 m^2/s | max KE: 4367 m^2/s^2
+F480 T639 KE spectrum | rotational share: 98.17% | divergent share: 1.83%</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. Publication Plate — 200 hPa Helmholtz Decomposition &amp; Nastrom–Gage KE Spectrum</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;,
+    &quot;font.sans-serif&quot;: [&quot;DejaVu Sans&quot;, &quot;Arial&quot;, &quot;Helvetica&quot;],
+    &quot;font.size&quot;: 8.5,
+    &quot;axes.linewidth&quot;: 0.65,
+})
+
+f160_lats = grid_latitudes(&quot;F160&quot;)
+f160_lons = grid_longitudes(&quot;F160&quot;)
+# Sort latitudes south-to-north for skyborn.plot.curly_vector
+lat_order = np.argsort(f160_lats)
+lats_s2n = f160_lats[lat_order]
+psi_plot = helm[&quot;psi&quot;][lat_order, :] / 1e7
+chi_plot = helm[&quot;chi&quot;][lat_order, :] / 1e6
+urot_plot = helm[&quot;u_rot&quot;][lat_order, :]
+vrot_plot = helm[&quot;v_rot&quot;][lat_order, :]
+udiv_plot = helm[&quot;u_div&quot;][lat_order, :]
+vdiv_plot = helm[&quot;v_div&quot;][lat_order, :]
+
+fig = plt.figure(figsize=(14.0, 8.8), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 2, height_ratios=[1.12, 0.95], wspace=0.16, hspace=0.34, top=0.90)
+pc = ccrs.PlateCarree()
+proj_pac = ccrs.PlateCarree(central_longitude=180.0)
+
+# (a) Rotational flow V_psi + Streamfunction psi (with skyborn.plot.curly_vector)
+ax0 = fig.add_subplot(gs[0, 0], projection=proj_pac)
+ax0.set_xlim(-180.0, 180.0)
+ax0.set_ylim(-75.0, 75.0)
+ax0.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+# Reorder longitudes to [0..360] with cyclic wrap around central_longitude=180
+cf0 = ax0.contourf(f160_lons, lats_s2n, psi_plot, levels=np.linspace(-12, 12, 17),
+                   cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=pc, zorder=1)
+ax0.contour(f160_lons, lats_s2n, psi_plot, levels=np.linspace(-12, 12, 13),
+            colors=&quot;#475569&quot;, linewidths=0.35, alpha=0.55, transform=pc, zorder=2)
+cv0 = splot.curly_vector(
+    ax0, f160_lons[::2], lats_s2n[::2], urot_plot[::2, ::2], vrot_plot[::2, ::2],
+    density=1.15, ref_magnitude=40.0, ref_length=0.048, arrowstyle=&quot;-&gt;&quot;,
+    color=&quot;#111827&quot;, linewidth=0.62, arrowsize=0.80,
+    transform=pc, zorder=3,
+)
+splot.curly_vector_key(ax0, cv0, U=40.0, units=&quot;m/s&quot;, description=&quot;&quot;, loc=&quot;lower right&quot;, width=0.16, height=0.09)
+ax0.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+ax0.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+ax0.spines[&quot;geo&quot;].set_linewidth(0.65)
+ax0.set_title(&quot;(a) 200 hPa Rotational Wind V_ψ &amp; Streamfunction ψ&quot;, loc=&quot;left&quot;, fontsize=9.6, fontweight=&quot;bold&quot;, pad=6)
+cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.06, width=0.04)
+cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
+cb0.set_label(&quot;Streamfunction ψ (10⁷ m² s⁻¹)&quot;, fontsize=7.8)
+cb0.ax.tick_params(labelsize=7.2)
+
+# (b) Divergent flow V_chi + Velocity Potential chi (standard quiver per atmospheric-circulation standards)
+ax1 = fig.add_subplot(gs[0, 1], projection=proj_pac)
+ax1.set_xlim(-180.0, 180.0)
+ax1.set_ylim(-75.0, 75.0)
+ax1.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+chi_lim = float(np.percentile(np.abs(chi_plot), 99))
+chi_lim = max(4.0, round(chi_lim, 0))
+cf1 = ax1.contourf(f160_lons, lats_s2n, chi_plot, levels=np.linspace(-chi_lim, chi_lim, 17),
+                   cmap=cmaps.cmocean_balance, extend=&quot;both&quot;, transform=pc, zorder=1)
+ax1.contour(f160_lons, lats_s2n, chi_plot, levels=[0.0], colors=&quot;#1e293b&quot;, linewidths=0.7, transform=pc, zorder=2)
+st_y, st_x = 14, 18
+qv1 = ax1.quiver(f160_lons[::st_x], lats_s2n[::st_y],
+                 udiv_plot[::st_y, ::st_x], vdiv_plot[::st_y, ::st_x],
+                 color=&quot;#0f172a&quot;, scale=155.0, width=0.0020, headwidth=3.6, transform=pc, zorder=3)
+ax1.quiverkey(qv1, 0.90, 1.04, 6.0, &quot;6 m s⁻¹&quot;, labelpos=&quot;E&quot;, coordinates=&quot;axes&quot;, fontproperties={&quot;size&quot;: 7.8})
+ax1.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+ax1.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+ax1.spines[&quot;geo&quot;].set_linewidth(0.65)
+ax1.set_title(&quot;(b) 200 hPa Divergent Wind V_χ &amp; Velocity Potential χ&quot;, loc=&quot;left&quot;, fontsize=9.6, fontweight=&quot;bold&quot;, pad=6)
+cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.06, width=0.04)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
+cb1.set_label(&quot;Velocity Potential χ (10⁶ m² s⁻¹)&quot;, fontsize=7.8)
+cb1.ax.tick_params(labelsize=7.2)
+
+# (c) Log-Log Kinetic Energy Spectrum across T42 / T159 / T639 on F480
+ax2 = fig.add_subplot(gs[1, :])
+k639 = ke_t639[&quot;wavenumber&quot;][1:]
+k159 = ke_t159[&quot;wavenumber&quot;][1:]
+k42 = ke_t42[&quot;wavenumber&quot;][1:]
+
+ax2.loglog(k639, ke_t639[&quot;total&quot;][1:], color=&quot;#0f172a&quot;, lw=1.9, label=f&quot;F480 T{ntrunc_sh} Total KE&quot;, zorder=5)
+ax2.loglog(k639, ke_t639[&quot;rotational&quot;][1:], color=&quot;#2563eb&quot;, lw=1.25, ls=&quot;-&quot;, alpha=0.9, label=f&quot;T{ntrunc_sh} Rotational KE (V_ψ)&quot;, zorder=4)
+ax2.loglog(k639, ke_t639[&quot;divergent&quot;][1:], color=&quot;#dc2626&quot;, lw=1.25, ls=&quot;--&quot;, alpha=0.9, label=f&quot;T{ntrunc_sh} Divergent KE (V_χ)&quot;, zorder=4)
+ax2.loglog(k159, ke_t159[&quot;total&quot;][1:], color=&quot;#0d9488&quot;, lw=1.45, ls=&quot;-.&quot;, alpha=0.90, label=&quot;F480 T159 Total KE&quot;, zorder=6)
+ax2.loglog(k42, ke_t42[&quot;total&quot;][1:], color=&quot;#d97706&quot;, lw=1.8, ls=&quot;:&quot;, alpha=0.98, label=&quot;F480 T42 Total KE&quot;, zorder=7)
+ax2.axvline(42, color=&quot;#d97706&quot;, lw=0.75, ls=&quot;:&quot;, alpha=0.65)
+ax2.axvline(159, color=&quot;#0d9488&quot;, lw=0.75, ls=&quot;-.&quot;, alpha=0.65)
+ax2.text(44, 2.5e-6, &quot;T42&quot;, fontsize=7.6, color=&quot;#b45309&quot;, fontweight=&quot;bold&quot;)
+ax2.text(166, 2.5e-6, &quot;T159&quot;, fontsize=7.6, color=&quot;#0f766e&quot;, fontweight=&quot;bold&quot;)
+
+# Nastrom-Gage theoretical reference slopes k^-3 (synoptic) and k^-5/3 (mesoscale)
+k_syn = np.array([10.0, 70.0])
+anchor_syn = float(ke_t639[&quot;total&quot;][20]) * (20.0 ** 3) * 1.9
+ax2.loglog(k_syn, anchor_syn * (k_syn ** -3), color=&quot;#475569&quot;, lw=1.0, ls=&quot;--&quot;)
+ax2.text(24.0, anchor_syn * (24.0 ** -3) * 1.45, &quot;k⁻³ (synoptic enstrophy)&quot;, fontsize=8.0, color=&quot;#334155&quot;, fontweight=&quot;bold&quot;)
+
+k_meso = np.array([80.0, min(420.0, float(ntrunc_sh))])
+idx_m = min(150, ntrunc_sh - 1)
+anchor_meso = float(ke_t639[&quot;total&quot;][idx_m]) * (float(idx_m) ** (5.0 / 3.0)) * 2.4
+ax2.loglog(k_meso, anchor_meso * (k_meso ** (-5.0 / 3.0)), color=&quot;#7c3aed&quot;, lw=1.0, ls=&quot;--&quot;)
+ax2.text(155.0, anchor_meso * (155.0 ** (-5.0 / 3.0)) * 1.65, &quot;k⁻⁵/³ (mesoscale)&quot;, fontsize=8.0, color=&quot;#6d28d9&quot;, fontweight=&quot;bold&quot;)
+
+ax2.set_xlim(1, max(700, ntrunc_sh + 60))
+ax2.set_xlabel(&quot;Total Spherical Wavenumber n&quot;, fontsize=8.8)
+ax2.set_ylabel(&quot;Kinetic Energy Density E(n) (m² s⁻²)&quot;, fontsize=8.8)
+ax2.set_title(&quot;(c) Global Kinetic Energy Spectrum across T42 / T159 / T639 on F480 (Nastrom–Gage Cascade)&quot;, loc=&quot;left&quot;, fontsize=9.6, fontweight=&quot;bold&quot;, pad=6)
+ax2.spines[&quot;top&quot;].set_visible(False)
+ax2.spines[&quot;right&quot;].set_visible(False)
+ax2.grid(True, which=&quot;major&quot;, linestyle=&quot;--&quot;, linewidth=0.45, alpha=0.55)
+ax2.legend(loc=&quot;lower left&quot;, ncol=3, fontsize=7.8, frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;)
+
+fig.suptitle(&quot;FullPos v0.4.1 — Real ERA5 Upper-Tropospheric Helmholtz Decomposition &amp; Kinetic Energy Cascade&quot;,
+             fontsize=12.0, fontweight=&quot;bold&quot;, y=0.97)
+fig.savefig(FIG_DIR / &quot;tut04_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.close(fig)
+print(&quot;Saved figure: tut04_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved figure: tut04_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut04_hero.png" alt="tut04_hero.png" loading="lazy" /></figure>
+</div>
+<div class="nb-md" data-reveal>
+<h2>4. Direct Spherical Harmonics on Nested HEALPix (<code>healpix_fit</code>, <code>healpix_synthesis</code>, <code>healpix_vordiv_synthesis</code>)</h2>
+<p>FullPos evaluates spherical harmonic synthesis and iterative Gauss-Seidel/Jacobi analysis directly on Nested and Ring HEALPix meshes—enabling AI weather models and ICON/IFS-FESOM coupled outputs on <code>H&lt;nside&gt;</code> grids to compute exact vorticity, divergence, and spectral spectra without re-interpolating to Gaussian grids.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">hp64 = healpix_grid(64, order=&quot;nested&quot;)
+# Fit T127 spherical harmonics and synthesize directly onto Nested H64
+t_coeffs_127 = spectral_fit(t_o320_200, grid=&quot;O320&quot;, ntrunc=127)
+vo_127, div_127 = spectral_vordiv(u_o320_200, v_o320_200, grid=&quot;O320&quot;, ntrunc=127)
+t_hp64 = healpix_synthesis(t_coeffs_127, hp64, ntrunc=127)
+# Analyze back from Nested H64 to spectral space and check roundtrip fidelity
+t_hp64_coeffs = healpix_fit(t_hp64, hp64, ntrunc=127, niter=3)
+t_hp64_rt = healpix_synthesis(t_hp64_coeffs, hp64, ntrunc=127)
+hp_sh_rms = float(np.sqrt(np.mean((t_hp64_rt - t_hp64) ** 2)))
+
+# Direct vector wind synthesis from (vo, div) spectral harmonics onto Nested H64
+u_hp64, v_hp64 = healpix_vordiv_synthesis(vo_127, div_127, hp64, ntrunc=127)
+spd_hp64 = np.hypot(u_hp64, v_hp64)
+print(f&quot;Nested H64 ({hp64.size:,} px) | healpix_fit/synthesis roundtrip RMS: {hp_sh_rms:.2e} K | max |V|: {spd_hp64.max():.1f} m/s&quot;)
+
+# Compact 2-panel Robinson plot of HEALPix SH scalar &amp; vector wind synthesis
+fig = plt.figure(figsize=(13.4, 4.6), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(1, 2, wspace=0.14)
+pc = ccrs.PlateCarree()
+lon_hp = grid_longitudes(hp64)
+lat_hp = grid_latitudes(hp64)
+
+ax0 = fig.add_subplot(gs[0, 0], projection=ccrs.Robinson(central_longitude=180.0))
+ax0.set_global()
+sc0 = ax0.scatter(lon_hp, lat_hp, c=t_hp64 - 273.15, cmap=cmaps.cmocean_thermal, s=3.2,
+                  vmin=-68, vmax=-42, linewidths=0, transform=pc, zorder=1)
+ax0.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.5, zorder=3)
+ax0.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+ax0.spines[&quot;geo&quot;].set_linewidth(0.65)
+ax0.set_title(&quot;(a) Nested HEALPix H64 T (~207 hPa, healpix_synthesis)&quot;, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=5)
+cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.05, width=0.045)
+cb0 = fig.colorbar(sc0, cax=cax0, orientation=&quot;horizontal&quot;)
+cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=7.6)
+cb0.ax.tick_params(labelsize=7.0)
+
+ax1 = fig.add_subplot(gs[0, 1], projection=ccrs.Robinson(central_longitude=180.0))
+ax1.set_global()
+sc1 = ax1.scatter(lon_hp, lat_hp, c=spd_hp64, cmap=cmaps.WhiteBlueGreenYellowRed, s=3.2,
+                  vmin=0, vmax=80, linewidths=0, transform=pc, zorder=1)
+ax1.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.5, zorder=3)
+ax1.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+ax1.spines[&quot;geo&quot;].set_linewidth(0.65)
+ax1.set_title(&quot;(b) Nested HEALPix H64 |V| (healpix_vordiv_synthesis)&quot;, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=5)
+cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.05, width=0.045)
+cb1 = fig.colorbar(sc1, cax=cax1, orientation=&quot;horizontal&quot;)
+cb1.set_label(&quot;Wind Speed (m s⁻¹)&quot;, fontsize=7.6)
+cb1.ax.tick_params(labelsize=7.0)
+
+fig.savefig(FIG_DIR / &quot;tut04_healpix_sh.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.close(fig)
+print(&quot;Saved figure: tut04_healpix_sh.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Nested H64 (49,152 px) | healpix_fit/synthesis roundtrip RMS: 4.44e-04 K | max |V|: 93.1 m/s
+Saved figure: tut04_healpix_sh.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut04_healpix_sh.png" alt="tut04_healpix_sh.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/04_spectral_harmonics_and_helmholtz.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

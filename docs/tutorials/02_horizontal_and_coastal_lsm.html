@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>02 · Horizontal Interpolation, Unstructured Meshes &amp; Coastal Land-Sea Masking — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/02_horizontal_and_coastal_lsm.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="02 / HORIZONTAL" data-anchor-label-zh="02 / HORIZONTAL">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">02 / HORIZONTAL</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>02 · Horizontal Interpolation, Unstructured Meshes &amp; Coastal Land-Sea Masking</h1>
+<p>FullPos implements the complete OpenIFS CY49R1 horizontal interpolation suite in Pure Rust (<code>SUHOW1</code>/<code>SUHOW2</code>/<code>SUHOX1</code> + <code>FPINT4</code>/<code>FPINT12</code>/<code>FPINT4X</code>/<code>FPNEAR</code>/<code>FPAVG</code>), alongside 16-point bicubic quasi-monotonic (<code>cubic_qm</code>), 2D WENO (<code>weno</code>), across-pole <code>slextpol</code> virtual rows, nested/ring HEALPix interpolation, spherical KD-tree (<code>knn_interpolate</code>, <code>voronoi_interpolate</code>), and finite-element (<code>fe_interpolate</code>) remapping.</p>
+<p>In this tutorial we remap real ERA5 <code>O320</code> fields to <code>F480</code> and <code>LL0.25</code>, inspect monotonicity &amp; sharp frontal gradients, demonstrate <strong>zero land-bleed</strong> coastal SST interpolation (<code>masked_surface_interpolate</code>, <code>land_sea_mask_to_grid</code>, and low-level <code>fpint4x_kernel</code> / <code>horizontal_masked_regular_kernel</code>), and compare unstructured &amp; grid-box statistics operators.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+from pathlib import Path
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import skyborn.plot as splot
+
+import fullpos as fp
+from fullpos import (
+    grid_latitudes,
+    grid_longitudes,
+    healpix_grid,
+    unstructured_grid,
+    horizontal_interpolate,
+    bilinear_interpolate,
+    quadratic12_interpolate,
+    nearest_interpolate,
+    average_interpolate,
+    knn_interpolate,
+    voronoi_interpolate,
+    fe_interpolate,
+    fe_longest_diagonal,
+    healpix_interpolate,
+    healpix_reorder,
+    restructure_interpolate,
+    gridbox_statistics,
+    fpint4x_kernel,
+    horizontal_masked_regular_kernel,
+    horizontal_masked_regular_kernel_batch,
+    land_sea_mask_to_grid,
+    masked_surface_interpolate,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        t_o320 = z[&quot;t&quot;][0, 136].astype(np.float64)     # ~1012 hPa near-surface T [K]
+        q_o320 = z[&quot;q&quot;][0, 118].astype(np.float64)     # ~911 hPa specific humidity [kg/kg]
+        sst_o320 = z[&quot;sst&quot;][0].astype(np.float64)      # Sea surface temperature [K] (NaN on land)
+        lsm_f160 = z[&quot;lsm_f160&quot;].astype(np.float64)    # 2D Land-sea mask [0=sea, 1=land] on F160
+        f160_lats = z[&quot;f160_lats&quot;].astype(np.float64)
+        f160_lons = z[&quot;f160_lons&quot;].astype(np.float64)
+    print(&quot;Loaded ERA5 O320 137L sample (t_l136, q_l118, sst) &amp; F160 2D land-sea mask&quot;)
+else:
+    ring_lats = grid_latitudes(&quot;O320&quot;)
+    pl_nh = 20 + 4 * np.arange(320, dtype=np.int32)
+    pl_o320 = np.concatenate([pl_nh, pl_nh[::-1]])
+    lats_o = np.repeat(ring_lats, pl_o320)
+    lons_o = np.concatenate([np.linspace(0.0, 360.0, int(k), endpoint=False) for k in pl_o320])
+    t_o320 = 292.0 - 38.0 * np.sin(np.deg2rad(lats_o))**2 + 6.0 * np.cos(np.deg2rad(3 * lons_o))
+    q_o320 = np.clip(0.016 * np.exp(-((lats_o / 28.0) ** 2)) * (1.0 + 0.3 * np.sin(np.deg2rad(2 * lons_o))), 0.0, 0.025)
+    f160_lats = grid_latitudes(&quot;F160&quot;)
+    f160_lons = grid_longitudes(&quot;F160&quot;)
+    lon2, lat2 = np.meshgrid(f160_lons, f160_lats)
+    lsm_f160 = ((lat2 &gt; 15.0) &amp; (lon2 &gt; 70.0) &amp; (lon2 &lt; 122.0)).astype(np.float64)
+    lsm_o_tmp = ((lats_o &gt; 15.0) &amp; (lons_o &gt; 70.0) &amp; (lons_o &lt; 122.0))
+    sst_o320 = np.where(~lsm_o_tmp, t_o320 + 1.2, np.nan)
+    print(&quot;Generated synthetic O320 fields for offline fallback&quot;)
+
+print(f&quot;O320 size: {t_o320.size:,} | q range: [{q_o320.min():.3e}, {q_o320.max():.3e}] kg/kg | F160 sea frac: {(lsm_f160 &lt; 0.5).mean():.3f}&quot;)</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 O320 137L sample (t_l136, q_l118, sst) &amp; F160 2D land-sea mask
+O320 size: 421,120 | q range: [1.975e-05, 1.811e-02] kg/kg | F160 sea frac: 0.664</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. High-Order Horizontal Interpolation (<code>O320 -&gt; F480</code> &amp; <code>LL0.25</code>)</h2>
+<p>We compare OpenIFS <code>bilinear_interpolate</code>, 12-point <code>quadratic12_interpolate</code> (both raw and <code>shape_preserving=True</code> with <code>polar_mode=&quot;slextpol&quot;</code>), 2D WENO (<code>horizontal_interpolate(..., method=&quot;weno&quot;)</code>), <code>nearest_interpolate</code>, <code>average_interpolate</code>, and <code>gridbox_statistics</code>.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">da_t = xr.DataArray(t_o320, dims=(&quot;values&quot;,), name=&quot;t&quot;)
+da_q = xr.DataArray(q_o320, dims=(&quot;values&quot;,), name=&quot;q&quot;)
+da_sst = xr.DataArray(sst_o320, dims=(&quot;values&quot;,), name=&quot;sst&quot;)
+da_lsm = xr.DataArray(
+    lsm_f160, dims=(&quot;latitude&quot;, &quot;longitude&quot;),
+    coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}, name=&quot;lsm&quot;,
+)
+
+# O320 -&gt; F480 bilinear &amp; nearest
+t_f480_bil = bilinear_interpolate(da_t, source_grid=&quot;O320&quot;, target_grid=&quot;F480&quot;)
+t_f480_near = nearest_interpolate(da_t, source_grid=&quot;O320&quot;, target_grid=&quot;F480&quot;)
+
+# O320 -&gt; LL0.25 comparing bilinear, raw quad12, monotonic quad12 + slextpol, WENO, average
+t_ll_bil = bilinear_interpolate(da_t, source_grid=&quot;O320&quot;, target_grid=&quot;LL0.25&quot;)
+t_ll_weno = horizontal_interpolate(da_t, source_grid=&quot;O320&quot;, target_grid=&quot;LL0.25&quot;, method=&quot;weno&quot;, polar_mode=&quot;slextpol&quot;)
+t_ll_avg = average_interpolate(da_t, source_grid=&quot;O320&quot;, target_grid=&quot;LL1.0&quot;)
+
+q_ll_q12_raw = quadratic12_interpolate(da_q, source_grid=&quot;O320&quot;, target_grid=&quot;LL0.25&quot;, shape_preserving=False)
+q_ll_q12_mono = quadratic12_interpolate(da_q, source_grid=&quot;O320&quot;, target_grid=&quot;LL0.25&quot;, shape_preserving=True, polar_mode=&quot;slextpol&quot;)
+
+# Grid-box statistics (O320 -&gt; LL2.0 coarse box aggregation)
+t_box_mean = gridbox_statistics(da_t, source_grid=&quot;O320&quot;, target_grid=&quot;LL2.0&quot;, stat=&quot;mean&quot;)
+t_box_p90 = gridbox_statistics(da_t, source_grid=&quot;O320&quot;, target_grid=&quot;LL2.0&quot;, stat=&quot;quantile&quot;, quantile=0.90)
+
+neg_raw = int((q_ll_q12_raw.values &lt; 0.0).sum())
+neg_mono = int((q_ll_q12_mono.values &lt; 0.0).sum())
+print(f&quot;F480 bilinear shape: {t_f480_bil.shape}, nearest diff RMS: {float(np.sqrt(np.mean((t_f480_bil - t_f480_near)**2))):.3f} K&quot;)
+print(f&quot;LL0.25 q &lt; 0 undershoots | raw quad12: {neg_raw} | monotonic quad12 + slextpol: {neg_mono}&quot;)
+print(f&quot;LL0.25 WENO - Bilinear max |diff|: {float(np.max(np.abs(t_ll_weno - t_ll_bil))):.3f} K&quot;)
+print(f&quot;LL2.0 gridbox_statistics: mean={float(t_box_mean.mean()):.2f} K, p90 mean={float(t_box_p90.mean()):.2f} K, LL1.0 avg={float(t_ll_avg.mean()):.2f} K&quot;)</code></pre>
+  <pre class="nb-out"><code>F480 bilinear shape: (960, 1920), nearest diff RMS: 1.894 K
+LL0.25 q &lt; 0 undershoots | raw quad12: 10 | monotonic quad12 + slextpol: 0
+LL0.25 WENO - Bilinear max |diff|: 2.374 K
+LL2.0 gridbox_statistics: mean=277.88 K, p90 mean=279.17 K, LL1.0 avg=277.84 K</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Coastal Land-Sea Masking &amp; Low-Level <code>FPINT4X</code> Kernels</h2>
+<p>When interpolating ocean-only variables such as SST across sharp coastlines (e.g. East Asia &amp; the Maritime Continent), unmasked stencils bleed land fill values into coastal pixels. <code>masked_surface_interpolate</code> + <code>land_sea_mask_to_grid</code> invoke OpenIFS <code>SUHOWLSM</code> / <code>FPINT4X</code> validity-pattern dispatch natively in Rust. We also exercise the low-level <code>fpint4x_kernel</code>, <code>horizontal_masked_regular_kernel</code>, and <code>horizontal_masked_regular_kernel_batch</code> entry points.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># High-level coastal sea-only SST interpolation (O320 -&gt; LL0.25)
+sea_mask_ll = land_sea_mask_to_grid(da_lsm, target_grid=&quot;LL0.25&quot;, kind=&quot;sea&quot;, sea_threshold=0.5)
+sst_ll_coastal = masked_surface_interpolate(
+    da_sst,
+    land_sea_mask=da_lsm,
+    source_grid=&quot;O320&quot;,
+    target_grid=&quot;LL0.25&quot;,
+    kind=&quot;sea&quot;,
+    method=&quot;bilinear&quot;,
+    fallback_radius=2,
+)
+
+# Verify zero land bleed: every land cell (sea_mask_ll == False) must remain NaN
+land_pts = ~sea_mask_ll.values.astype(bool)
+land_bleed_count = int(np.isfinite(sst_ll_coastal.values[land_pts]).sum())
+sea_valid_pct = 100.0 * float(np.isfinite(sst_ll_coastal.values[~land_pts]).mean())
+print(f&quot;Coastal SST LL0.25 | land_bleed={land_bleed_count} | sea coverage={sea_valid_pct:.2f}%&quot;)
+
+# Low-level masked kernel &amp; batch kernel on a compact global regular grid
+src_lats_k = np.linspace(85.0, -85.0, 18)
+src_lons_k = np.linspace(0.0, 360.0, 36, endpoint=False)
+lon_k, lat_k = np.meshgrid(src_lons_k, src_lats_k)
+fld_k = 298.0 - 0.35 * np.abs(lat_k) + 2.0 * np.cos(np.deg2rad(lon_k))
+mask_k = (lon_k &gt; 119.0) | (lat_k &lt; 15.0)  # ocean mask
+tgt_lats_k = np.linspace(35.0, 15.0, 11)
+tgt_lons_k = np.linspace(110.0, 140.0, 16)
+tlon2, tlat2 = np.meshgrid(tgt_lons_k, tgt_lats_k)
+
+k_single = horizontal_masked_regular_kernel(
+    fld_k, source_lats=src_lats_k, source_lons=src_lons_k,
+    target_lats=tlat2.ravel(), target_lons=tlon2.ravel(),
+    method=&quot;bilinear&quot;, source_mask=mask_k, fallback_radius=1,
+)
+k_batch = horizontal_masked_regular_kernel_batch(
+    np.stack([fld_k, fld_k + 2.0], axis=0),
+    source_lats=src_lats_k, source_lons=src_lons_k,
+    target_lats=tlat2.ravel(), target_lons=tlon2.ravel(),
+    method=&quot;bilinear&quot;, source_mask=mask_k, fallback_radius=1,
+)
+
+# Low-level OpenIFS FPINT4X validity-pattern stencil dispatch
+pundef = 1.0e20
+pbuf = np.array([295.0, pundef, 297.0, 296.0, 298.0, 299.0], dtype=np.float64)
+kl0 = np.asfortranarray(np.array([[0, 0, 3]], dtype=np.int32))
+kpsl = np.arange(1, 17, dtype=np.int32)
+pwxx = np.asfortranarray(np.zeros((1, 4, 16), dtype=np.float64))
+pwxx[0, :, 13] = [0.5, 0.0, 0.25, 0.25]
+fp4x_out = fpint4x_kernel(pbuf, kl0=kl0, pwxx=pwxx, kpsl=kpsl, ldmask=np.array([0], dtype=np.int32), pundef=pundef)
+print(f&quot;horizontal_masked_regular_kernel batch parity max_abs: {float(np.nanmax(np.abs(k_batch[0] - k_single))):.2e}&quot;)
+print(f&quot;fpint4x_kernel validity pattern 14 result: {float(fp4x_out[0, 0]):.2f} K (expected 296.00 K)&quot;)</code></pre>
+  <pre class="nb-out"><code>Coastal SST LL0.25 | land_bleed=0 | sea coverage=100.00%
+horizontal_masked_regular_kernel batch parity max_abs: 0.00e+00
+fpint4x_kernel validity pattern 14 result: 296.00 K (expected 296.00 K)</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. HEALPix Interpolation/Reordering &amp; Unstructured / Finite-Element Meshes</h2>
+<p>FullPos directly interpolates between Gaussian, Nested/Ring HEALPix (<code>healpix_interpolate</code>, <code>healpix_reorder</code>), restructured coordinate streams (<code>restructure_interpolate</code>), spherical KD-tree meshes (<code>knn_interpolate</code>, <code>voronoi_interpolate</code>), and triangulated finite-element meshes (<code>fe_interpolate</code>, <code>fe_longest_diagonal</code>).</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># HEALPix interpolation (O320 -&gt; H64 nested) + NESTED &lt;-&gt; RING reordering
+hp_nest = healpix_grid(64, order=&quot;nested&quot;)
+t_hp_nest = healpix_interpolate(da_t, source_grid=&quot;O320&quot;, target_grid=hp_nest, method=&quot;bilinear&quot;)
+t_hp_ring = healpix_reorder(t_hp_nest, nside=64, from_order=&quot;nested&quot;, to_order=&quot;ring&quot;)
+t_hp_back = healpix_reorder(t_hp_ring, nside=64, from_order=&quot;ring&quot;, to_order=&quot;nested&quot;)
+hp_rt_err = float(np.max(np.abs(t_hp_back.values - t_hp_nest.values)))
+
+# Restructure O320 -&gt; O320 (exact coordinate permutation / restructuring check on compact H16)
+hp16_ring = healpix_grid(16, order=&quot;ring&quot;)
+hp16_nest = healpix_grid(16, order=&quot;nested&quot;)
+t_h16_ring = healpix_interpolate(da_t, source_grid=&quot;O320&quot;, target_grid=hp16_ring, method=&quot;bilinear&quot;)
+t_h16_restr = restructure_interpolate(t_h16_ring, source_grid=hp16_ring, target_grid=hp16_nest)
+
+# Unstructured mesh (regional East Asia triangulated grid) -&gt; SphereKdTree KNN, Voronoi &amp; Finite-Element
+ulats_1d = np.linspace(15.0, 50.0, 18)
+ulons_1d = np.linspace(95.0, 145.0, 24)
+ulon2, ulat2 = np.meshgrid(ulons_1d, ulats_1d)
+ny_u, nx_u = ulat2.shape
+tris = []
+for j in range(ny_u - 1):
+    for i in range(nx_u - 1):
+        v00 = j * nx_u + i
+        v01 = v00 + 1
+        v10 = v00 + nx_u
+        v11 = v10 + 1
+        tris.append([v00, v01, v11])
+        tris.append([v00, v11, v10])
+tris = np.asarray(tris, dtype=np.int32)
+tri_mesh = unstructured_grid(ulat2.ravel(), ulon2.ravel(), triangles=tris, name=&quot;ea_tri&quot;)
+
+# Sample true ERA5 field onto mesh vertices, then interpolate to fine target points
+mesh_vals = bilinear_interpolate(
+    da_t, source_grid=&quot;O320&quot;,
+    target_lats=ulat2.ravel(), target_lons=ulon2.ravel(),
+)
+eval_lats = np.linspace(18.0, 47.0, 20)
+eval_lons = np.linspace(98.0, 142.0, 26)
+elon2, elat2 = np.meshgrid(eval_lons, eval_lats)
+truth_eval = bilinear_interpolate(da_t, source_grid=&quot;O320&quot;, target_lats=elat2.ravel(), target_lons=elon2.ravel()).values
+
+out_knn = knn_interpolate(mesh_vals, source_grid=tri_mesh, target_lats=elat2.ravel(), target_lons=elon2.ravel(), k=4)
+out_vor = voronoi_interpolate(mesh_vals, source_grid=tri_mesh, target_lats=elat2.ravel(), target_lons=elon2.ravel())
+out_fe = fe_interpolate(mesh_vals, source_grid=tri_mesh, target_lats=elat2.ravel(), target_lons=elon2.ravel())
+max_diag_km = fe_longest_diagonal(tri_mesh) / 1000.0
+
+rmse_knn = float(np.sqrt(np.nanmean((out_knn.values - truth_eval) ** 2)))
+rmse_vor = float(np.sqrt(np.nanmean((out_vor.values - truth_eval) ** 2)))
+rmse_fe = float(np.sqrt(np.nanmean((out_fe.values - truth_eval) ** 2)))
+
+print(f&quot;HEALPix H64 NESTED&lt;-&gt;RING roundtrip max_abs: {hp_rt_err:.2e} K&quot;)
+print(f&quot;restructure_interpolate H16 ring-&gt;nested finite: {int(np.isfinite(t_h16_restr.values).sum())}/{t_h16_restr.size}&quot;)
+print(f&quot;Unstructured EA mesh ({tri_mesh.size} nodes, {len(tris)} tris, max diag {max_diag_km:.1f} km):&quot;)
+print(f&quot;  RMSE vs O320 | KNN(k=4): {rmse_knn:.3f} K | Voronoi: {rmse_vor:.3f} K | FE linear: {rmse_fe:.3f} K&quot;)</code></pre>
+  <pre class="nb-out"><code>HEALPix H64 NESTED&lt;-&gt;RING roundtrip max_abs: 0.00e+00 K
+restructure_interpolate H16 ring-&gt;nested finite: 3072/3072
+Unstructured EA mesh (432 nodes, 782 tris, max diag 326.2 km):
+  RMSE vs O320 | KNN(k=4): 1.797 K | Voronoi: 2.192 K | FE linear: 1.781 K</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>4. Visual Comparison Over East Asia &amp; the Maritime Continent</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">fig = plt.figure(figsize=(14.4, 10.2), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 3, wspace=0.22, hspace=0.62, top=0.91)
+pc = ccrs.PlateCarree()
+extent_ea = [90.0, 155.0, -5.0, 55.0]
+
+def _setup_ea_map(ax, title, show_left=True):
+    ax.set_extent(extent_ea, crs=pc)
+    ax.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.6, zorder=4)
+    ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+    ax.spines[&quot;geo&quot;].set_linewidth(0.65)
+    ax.set_title(title, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=5)
+    gl = ax.gridlines(draw_labels=True, linewidth=0.35, color=&quot;#888888&quot;, alpha=0.45, linestyle=&quot;--&quot;)
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.left_labels = show_left
+    gl.xlabel_style = {&quot;size&quot;: 7.2}
+    gl.ylabel_style = {&quot;size&quot;: 7.2}
+
+# Slice East Asia sub-windows for crisp rendering
+def _slice_ea(da):
+    return da.sel(latitude=slice(58, -8), longitude=slice(88, 158))
+
+t_ea_bil = _slice_ea(t_f480_bil) - 273.15
+q_ea_mono = _slice_ea(q_ll_q12_mono) * 1e3
+diff_weno = _slice_ea(t_ll_weno - t_ll_bil)
+sst_ea = _slice_ea(sst_ll_coastal) - 273.15
+
+# (a) Bilinear T on F480
+ax0 = fig.add_subplot(gs[0, 0], projection=pc)
+_setup_ea_map(ax0, &quot;(a) Bilinear Near-Surface T (O320 → F480)&quot;, show_left=True)
+cf0 = ax0.pcolormesh(t_ea_bil.longitude, t_ea_bil.latitude, t_ea_bil.values,
+                     cmap=cmaps.cmocean_thermal, vmin=-20, vmax=32, shading=&quot;auto&quot;, transform=pc)
+cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
+cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
+cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=7.5)
+cb0.ax.tick_params(labelsize=7)
+
+# (b) Monotonic Quad12 + SLEXTPOL Specific Humidity on LL0.25
+ax1 = fig.add_subplot(gs[0, 1], projection=pc)
+_setup_ea_map(ax1, &quot;(b) Monotonic Quad12 q (~911 hPa, LL0.25)&quot;, show_left=False)
+cf1 = ax1.pcolormesh(q_ea_mono.longitude, q_ea_mono.latitude, q_ea_mono.values,
+                     cmap=cmaps.WhiteBlueGreenYellowRed, vmin=0, vmax=18, shading=&quot;auto&quot;, transform=pc)
+cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
+cb1.set_label(&quot;Specific Humidity (g kg⁻¹)&quot;, fontsize=7.5)
+cb1.ax.tick_params(labelsize=7)
+
+# (c) WENO minus Bilinear difference
+ax2 = fig.add_subplot(gs[0, 2], projection=pc)
+_setup_ea_map(ax2, &quot;(c) 2D WENO minus Bilinear T (LL0.25)&quot;, show_left=False)
+cf2 = ax2.pcolormesh(diff_weno.longitude, diff_weno.latitude, diff_weno.values,
+                     cmap=cmaps.BlueWhiteOrangeRed, vmin=-1.0, vmax=1.0, shading=&quot;auto&quot;, transform=pc)
+cax2 = splot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
+cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;horizontal&quot;)
+cb2.set_label(&quot;ΔT (K)&quot;, fontsize=7.5)
+cb2.ax.tick_params(labelsize=7)
+
+# (d) Coastal Masked SST (Zero Land Bleed)
+ax3 = fig.add_subplot(gs[1, 0], projection=pc)
+ax3.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=3)
+_setup_ea_map(ax3, &quot;(d) Coastal Masked SST (FPINT4X, 0 Bleed)&quot;, show_left=True)
+cf3 = ax3.pcolormesh(sst_ea.longitude, sst_ea.latitude, sst_ea.values,
+                     cmap=cmaps.cmocean_thermal, vmin=0, vmax=31, shading=&quot;auto&quot;, transform=pc, zorder=1)
+cax3 = splot.add_equal_axes(ax3, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
+cb3 = fig.colorbar(cf3, cax=cax3, orientation=&quot;horizontal&quot;)
+cb3.set_label(&quot;SST (°C)&quot;, fontsize=7.5)
+cb3.ax.tick_params(labelsize=7)
+
+# (e) Nested HEALPix H64 remap over East Asia
+ax4 = fig.add_subplot(gs[1, 1], projection=pc)
+_setup_ea_map(ax4, &quot;(e) Nested HEALPix H64 Remap (O320 → H64)&quot;, show_left=False)
+lon_hp = grid_longitudes(hp_nest)
+lat_hp = grid_latitudes(hp_nest)
+sel_hp = (lon_hp &gt;= 88) &amp; (lon_hp &lt;= 158) &amp; (lat_hp &gt;= -8) &amp; (lat_hp &lt;= 58)
+sc4 = ax4.scatter(lon_hp[sel_hp], lat_hp[sel_hp], c=t_hp_nest.values[sel_hp] - 273.15,
+                  cmap=cmaps.cmocean_thermal, vmin=-20, vmax=32, s=14.0, linewidths=0, transform=pc, zorder=2)
+cax4 = splot.add_equal_axes(ax4, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
+cb4 = fig.colorbar(sc4, cax=cax4, orientation=&quot;horizontal&quot;)
+cb4.set_label(&quot;Temperature (°C)&quot;, fontsize=7.5)
+cb4.ax.tick_params(labelsize=7)
+
+# (f) Unstructured Mesh Method Comparison (despined non-map panel)
+ax5 = fig.add_subplot(gs[1, 2])
+methods_lbl = [&quot;FE Linear&quot;, &quot;SphereKdTree\nKNN (k=4)&quot;, &quot;Voronoi\nCell Avg&quot;]
+rmses = [rmse_fe, rmse_knn, rmse_vor]
+colors_bar = [&quot;#0f766e&quot;, &quot;#2563eb&quot;, &quot;#d97706&quot;]
+bars = ax5.bar(methods_lbl, rmses, color=colors_bar, width=0.52, edgecolor=&quot;#333333&quot;, linewidth=0.6)
+for b, val in zip(bars, rmses):
+    ax5.text(b.get_x() + b.get_width() / 2.0, val + max(rmses) * 0.03, f&quot;{val:.2f} K&quot;,
+             ha=&quot;center&quot;, va=&quot;bottom&quot;, fontsize=8.2, fontweight=&quot;bold&quot;)
+ax5.set_ylim(0, max(rmses) * 1.25)
+ax5.set_ylabel(&quot;RMSE vs ERA5 O320 (K)&quot;, fontsize=8.5)
+ax5.set_title(&quot;(f) Unstructured Mesh RMSE (East Asia)&quot;, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=5)
+ax5.spines[&quot;top&quot;].set_visible(False)
+ax5.spines[&quot;right&quot;].set_visible(False)
+ax5.grid(axis=&quot;y&quot;, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
+ax5.tick_params(labelsize=8.0)
+
+fig.suptitle(&quot;FullPos v0.4.1 — Real ERA5 O320 Horizontal Interpolation, Coastal Masking &amp; Mesh Remapping&quot;,
+             fontsize=11.8, fontweight=&quot;bold&quot;, y=0.98)
+fig.savefig(FIG_DIR / &quot;tut02_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.close(fig)
+print(&quot;Saved figure: tut02_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved figure: tut02_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut02_hero.png" alt="tut02_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/02_horizontal_and_coastal_lsm.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>10. Meridional Overturning, Atmospheric Rivers &amp; Column Budgets — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/10_overturning_msf_and_ivt.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="10 / OVERTURNING" data-anchor-label-zh="10 / OVERTURNING">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">10 / OVERTURNING</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>10. Meridional Overturning, Atmospheric Rivers &amp; Column Budgets</h1>
+<p>This tutorial demonstrates FullPos's native Rust vertical integration and overturning diagnostics on real <strong>ERA5 137-level hybrid-sigma</strong> reanalysis fields:</p>
+<ul><li><strong>Meridional &amp; zonal overturning</strong>: <code>mass_streamfunction</code> (Hadley and Walker cells on any FullPos grid)</li><li><strong>Moisture &amp; energy transport</strong>: <code>diagnose_tcwv</code>, <code>diagnose_ivt</code>, <code>diagnose_column_energy</code></li><li><strong>Column integrals &amp; cumulative profiles</strong>: <code>column_integral</code>, <code>column_cumsum</code></li><li><strong>Vertical velocity diagnostics</strong>: <code>vertical_velocity</code> (continuity equation $\omega, w, \dot{\sigma}$) and <code>diagnose_vertical_velocity</code> (<code>PPVVEL</code> pressure interpolation &amp; hydrostatic $\omega \leftrightarrow w$)</li></ul>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import skyborn.plot as sp_plot
+
+import fullpos as fp
+from fullpos import (
+    column_cumsum,
+    column_integral,
+    diagnose_column_energy,
+    diagnose_ivt,
+    diagnose_tcwv,
+    diagnose_vertical_velocity,
+    mass_streamfunction,
+    vertical_velocity,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;,
+    &quot;font.sans-serif&quot;: [&quot;Arial&quot;, &quot;Helvetica&quot;, &quot;DejaVu Sans&quot;],
+    &quot;font.size&quot;: 8.5,
+    &quot;axes.labelsize&quot;: 8.5,
+    &quot;axes.titlesize&quot;: 9.5,
+    &quot;xtick.labelsize&quot;: 7.5,
+    &quot;ytick.labelsize&quot;: 7.5,
+    &quot;axes.linewidth&quot;: 0.65,
+    &quot;xtick.direction&quot;: &quot;out&quot;,
+    &quot;ytick.direction&quot;: &quot;out&quot;,
+    &quot;axes.unicode_minus&quot;: True,
+})
+
+print(f&quot;FullPos v{fp.__version__} ready&quot;)</code></pre>
+  <pre class="nb-out"><code>FullPos v0.4.1 ready</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Load Real ERA5 137-Level Reanalysis (with Synthetic Fallback)</h2>
+<p>We load the 4-timestep (<code>00–18Z</code>, 2025-01-02) ERA5 137-level hybrid-sigma bundle on the regular Gaussian <code>F96</code> grid (<code>192 x 384</code>). If the sample archive is absent, a physically consistent synthetic 137-level atmosphere is generated automatically.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        ak = z[&quot;ak&quot;].astype(np.float64)
+        bk = z[&quot;bk&quot;].astype(np.float64)
+        lats = z[&quot;f96_lats&quot;].astype(np.float64)
+        lons = z[&quot;f96_lons&quot;].astype(np.float64)
+        t_all = z[&quot;t_f96&quot;].astype(np.float64)
+        u_all = z[&quot;u_f96&quot;].astype(np.float64)
+        v_all = z[&quot;v_f96&quot;].astype(np.float64)
+        q_all = np.maximum(z[&quot;q_f96&quot;].astype(np.float64), 0.0)
+        d_all = z[&quot;d_f96&quot;].astype(np.float64)
+        omega_all = z[&quot;omega_f96&quot;].astype(np.float64)
+        sp_all = z[&quot;sp_f96&quot;].astype(np.float64)
+        z_sfc = z[&quot;z_sfc_f96&quot;].astype(np.float64)
+    grid_name = &quot;F96&quot;
+    print(&quot;Loaded ERA5 137L F96 sample (4 timesteps, 2025-01-02 00-18Z)&quot;)
+else:
+    nlev = 40
+    eta = np.linspace(0.0, 1.0, nlev + 1)
+    bk = np.where(eta &lt;= 0.2, 0.0, ((eta - 0.2) / 0.8) ** 1.5)
+    bk[0], bk[-1] = 0.0, 1.0
+    ak = np.maximum(100_000.0 * (eta - bk), 0.0)
+    ak[0], ak[-1] = 0.0, 0.0
+    g = fp.grids.parse_grid(&quot;F32&quot;)
+    lats = fp.grid_latitudes(g)
+    lons = fp.grid_longitudes(g)
+    lat2, lon2 = np.meshgrid(np.deg2rad(lats), np.deg2rad(lons), indexing=&quot;ij&quot;)
+    sp0 = 101_325.0 - 1500.0 * np.cos(2.0 * lat2)
+    z_sfc = np.maximum(0.0, (101_325.0 - sp0) * 8.0)
+    sig = 0.5 * (eta[:-1] + eta[1:])[:, None, None]
+    t0 = 215.0 + 75.0 * sig * np.cos(lat2)[None, :, :]
+    q0 = 0.016 * (sig ** 3) * (np.cos(lat2)[None, :, :] ** 2)
+    v0 = 3.0 * np.sin(2.0 * lat2)[None, :, :] * (2.0 * sig - 1.0)
+    u0 = 25.0 * np.sin(2.0 * lat2)[None, :, :] ** 2 * (1.0 - sig)
+    d0 = -1.5e-5 * np.cos(2.0 * lat2)[None, :, :] * (2.0 * sig - 1.0)
+    om0 = -0.05 * np.cos(2.0 * lat2)[None, :, :] * np.sin(np.pi * sig)
+    t_all, u_all, v_all, q_all, d_all, omega_all = [a[None] for a in (t0, u0, v0, q0, d0, om0)]
+    sp_all = sp0[None]
+    grid_name = &quot;F32&quot;
+    print(&quot;Generated synthetic hybrid-level atmospheric fallback&quot;)
+
+# Daily mean (for clean boreal-winter Hadley cell) and 00Z snapshot (for synoptic ARs)
+v_day = v_all.mean(axis=0)
+u_day = u_all.mean(axis=0)
+sp_day = sp_all.mean(axis=0)
+t0, u0, v0, q0, d0, om0, sp0 = (
+    t_all[0], u_all[0], v_all[0], q_all[0], d_all[0], omega_all[0], sp_all[0]
+)
+print(f&quot;Grid: {grid_name}, vertical levels: {t0.shape[0]}, horizontal shape: {sp0.shape}&quot;)</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 137L F96 sample (4 timesteps, 2025-01-02 00-18Z)
+Grid: F96, vertical levels: 137, horizontal shape: (192, 384)</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Meridional Hadley &amp; Zonal Walker Mass Streamfunctions</h2>
+<p>The meridional overturning mass streamfunction is defined on pressure surfaces by</p>
+<p>$$\Psi(\phi, p) = \frac{2\pi R_E \cos\phi}{g} \int_{0}^{p} [v](\phi, p')\,dp'$$</p>
+<p>where <code>mass_streamfunction</code> integrates natively from hybrid levels onto target isobaric levels with exact terrain masking (<code>below_surface=&quot;mask&quot;</code>). We also compute the equatorial Walker cell (<code>axis=&quot;zonal&quot;</code>, <code>10°S–10°N</code>).</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">target_p_hpa = np.array([
+    50.0, 70.0, 100.0, 150.0, 200.0, 250.0, 300.0, 350.0, 400.0,
+    450.0, 500.0, 550.0, 600.0, 650.0, 700.0, 750.0, 800.0, 850.0,
+    900.0, 925.0, 950.0, 975.0, 1000.0,
+], dtype=np.float64)
+target_p_pa = target_p_hpa * 100.0
+
+psi_hadley, lat_axis = mass_streamfunction(
+    v_day,
+    grid=grid_name,
+    axis=&quot;meridional&quot;,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp_day,
+    target_pressures=target_p_pa,
+    below_surface=&quot;mask&quot;,
+    vertical_axis=0,
+)
+
+psi_walker, lon_axis = mass_streamfunction(
+    u_day,
+    grid=grid_name,
+    axis=&quot;zonal&quot;,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp_day,
+    target_pressures=target_p_pa,
+    lat_min=-10.0,
+    lat_max=10.0,
+    below_surface=&quot;mask&quot;,
+    vertical_axis=0,
+)
+
+psi_h_1e10 = psi_hadley / 1.0e10
+psi_w_1e10 = psi_walker / 1.0e10
+print(f&quot;Hadley MSF shape: {psi_hadley.shape}, range: [{np.nanmin(psi_h_1e10):.2f}, {np.nanmax(psi_h_1e10):.2f}] x 1e10 kg s-1&quot;)
+print(f&quot;Walker MSF shape: {psi_walker.shape}, range: [{np.nanmin(psi_w_1e10):.2f}, {np.nanmax(psi_w_1e10):.2f}] x 1e10 kg s-1&quot;)</code></pre>
+  <pre class="nb-out"><code>Hadley MSF shape: (23, 192), range: [-24.57, 35.11] x 1e10 kg s-1
+Walker MSF shape: (23, 384), range: [-13.48, 17.87] x 1e10 kg s-1</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. Moisture Transport (<code>diagnose_tcwv</code>, <code>diagnose_ivt</code>), Column Energy &amp; Cumulative Integrals</h2>
+<p>Next we compute column-integrated water vapor (<code>diagnose_tcwv</code>), integrated vapor transport (<code>diagnose_ivt</code>), dry/moist static and kinetic column energy (<code>diagnose_column_energy</code>), and verify exact closure between <code>column_integral</code> and <code>column_cumsum</code>.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">tcwv = diagnose_tcwv(
+    q0, hybrid_coefficients=(ak, bk), surface_pressure=sp0, axis=0
+)
+uq, vq, ivt = diagnose_ivt(
+    q0, u0, v0, hybrid_coefficients=(ak, bk), surface_pressure=sp0, axis=0
+)
+dse, mse, ke = diagnose_column_energy(
+    t0,
+    specific_humidity=q0,
+    u=u0,
+    v=v0,
+    orography_geopotential=z_sfc,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp0,
+    axis=0,
+)
+
+# Verify column_integral and column_cumsum endpoints match diagnose_tcwv to machine precision
+tcwv_ci = column_integral(
+    q0, hybrid_coefficients=(ak, bk), surface_pressure=sp0, axis=0
+)
+tcwv_cs = column_cumsum(
+    q0,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp0,
+    axis=0,
+    direction=&quot;top_down&quot;,
+    level_location=&quot;half&quot;,
+)
+max_err_ci = float(np.max(np.abs(tcwv_ci - tcwv)))
+max_err_cs = float(np.max(np.abs(tcwv_cs[-1] - tcwv)))
+
+print(f&quot;TCWV max: {np.nanmax(tcwv):.2f} kg m-2 | IVT max: {np.nanmax(ivt):.1f} kg m-1 s-1&quot;)
+print(f&quot;Column Energy means: DSE={np.nanmean(dse)/1e9:.3f} GJ m-2, MSE={np.nanmean(mse)/1e9:.3f} GJ m-2, KE={np.nanmean(ke)/1e6:.3f} MJ m-2&quot;)
+print(f&quot;Parity check: |column_integral - tcwv|={max_err_ci:.2e}, |column_cumsum[-1] - tcwv|={max_err_cs:.2e}&quot;)</code></pre>
+  <pre class="nb-out"><code>TCWV max: 71.07 kg m-2 | IVT max: 1654.0 kg m-1 s-1
+Column Energy means: DSE=3.188 GJ m-2, MSE=3.232 GJ m-2, KE=1.708 MJ m-2
+Parity check: |column_integral - tcwv|=0.00e+00, |column_cumsum[-1] - tcwv|=0.00e+00</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>4. Continuity Vertical Velocity (<code>vertical_velocity</code>) &amp; <code>PPVVEL</code> Interpolation (<code>diagnose_vertical_velocity</code>)</h2>
+<p><code>vertical_velocity</code> integrates the OpenIFS <code>GPCTY</code> continuity equation natively on hybrid levels to obtain $\omega$, $w$, and $\dot{\sigma}$, while <code>diagnose_vertical_velocity</code> performs <code>PPVVEL</code> pressure interpolation and hydrostatic $\omega \leftrightarrow w$ conversion.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">omega_cont = vertical_velocity(
+    d0,
+    u=u0,
+    v=v0,
+    grid=grid_name,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp0,
+    axis=0,
+    output=&quot;omega&quot;,
+    level_location=&quot;full&quot;,
+)
+w_cont = vertical_velocity(
+    d0,
+    u=u0,
+    v=v0,
+    grid=grid_name,
+    temperature=t0,
+    specific_humidity=q0,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp0,
+    axis=0,
+    output=&quot;w&quot;,
+    level_location=&quot;full&quot;,
+)
+
+# Wrap 00Z omega/t/q in xarray.DataArray for diagnose_vertical_velocity (PPVVEL)
+hyb_idx = np.arange(1, t0.shape[0] + 1, dtype=np.int32)
+coords_3d = {&quot;hybrid&quot;: hyb_idx, &quot;latitude&quot;: lats, &quot;longitude&quot;: lons}
+coords_2d = {&quot;latitude&quot;: lats, &quot;longitude&quot;: lons}
+om_da = xr.DataArray(om0, dims=(&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords=coords_3d, name=&quot;w&quot;)
+t_da = xr.DataArray(t0, dims=(&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords=coords_3d, name=&quot;t&quot;)
+q_da = xr.DataArray(q0, dims=(&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords=coords_3d, name=&quot;q&quot;)
+sp_da = xr.DataArray(sp0, dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords=coords_2d, name=&quot;sp&quot;)
+
+om_500 = diagnose_vertical_velocity(
+    om_da,
+    levels=[50000.0, 70000.0, 85000.0],
+    surface_pressure=sp_da,
+    hybrid_coefficients=(ak, bk),
+)
+w_500 = diagnose_vertical_velocity(
+    om_da,
+    levels=[50000.0, 70000.0, 85000.0],
+    temperature=t_da,
+    specific_humidity=q_da,
+    surface_pressure=sp_da,
+    hybrid_coefficients=(ak, bk),
+    output=&quot;w&quot;,
+)
+
+print(f&quot;Continuity omega RMS: {np.sqrt(np.nanmean(omega_cont**2)):.4f} Pa s-1 | w RMS: {np.sqrt(np.nanmean(w_cont**2)):.4f} m s-1&quot;)
+print(f&quot;PPVVEL 500 hPa omega range: [{float(om_500.sel(pressure=50000.0).min()):.3f}, {float(om_500.sel(pressure=50000.0).max()):.3f}] Pa s-1&quot;)
+print(f&quot;PPVVEL 500 hPa w range:     [{float(w_500.sel(pressure=50000.0).min()):.3f}, {float(w_500.sel(pressure=50000.0).max()):.3f}] m s-1&quot;)</code></pre>
+  <pre class="nb-out"><code>Continuity omega RMS: 0.0870 Pa s-1 | w RMS: 0.0258 m s-1
+PPVVEL 500 hPa omega range: [-2.284, 1.106] Pa s-1
+PPVVEL 500 hPa w range:     [-0.165, 0.352] m s-1</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>5. Publication Figure: Hadley Overturning (<code>arrow_contour</code>) &amp; Global Atmospheric Rivers (<code>curly_vector</code>)</h2>
+<p>Using <code>skyborn.plot.arrow_contour</code> to render overturning circulation sense directly on the <code>(lat, p)</code> Hadley cross-section and <code>skyborn.plot.curly_vector</code> + <code>curly_vector_key</code> + <code>add_equal_axes</code> for the global TCWV/IVT atmospheric-river map.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [6] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">from scipy.ndimage import gaussian_filter
+
+fig = plt.figure(figsize=(13.6, 4.9), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(1, 2, width_ratios=[1.0, 1.48], wspace=0.22)
+
+# --- Panel (a): Hadley Meridional Mass Streamfunction ---
+ax1 = fig.add_subplot(gs[0, 0])
+lat_mask = (lat_axis &gt;= -60.0) &amp; (lat_axis &lt;= 60.0)
+lat_sub = lat_axis[lat_mask]
+psi_sub = psi_h_1e10[:, lat_mask]
+# Ensure monotonic increasing latitude for clean contouring
+if lat_sub[0] &gt; lat_sub[-1]:
+    lat_sub = lat_sub[::-1]
+    psi_sub = psi_sub[:, ::-1]
+
+vmax_psi = 18.0
+clevs = np.linspace(-vmax_psi, vmax_psi, 19)
+cf1 = ax1.contourf(
+    lat_sub,
+    target_p_hpa,
+    psi_sub,
+    levels=clevs,
+    cmap=cmaps.BlueWhiteOrangeRed,
+    extend=&quot;both&quot;,
+)
+psi_smooth = gaussian_filter(np.nan_to_num(psi_sub, nan=0.0), sigma=(0.9, 1.2))
+psi_smooth = np.where(np.isfinite(psi_sub), psi_smooth, np.nan)
+sp_plot.arrow_contour(
+    ax1,
+    lat_sub,
+    target_p_hpa,
+    psi_smooth,
+    levels=[-14, -10, -6, -3],
+    colors=&quot;#1d3557&quot;,
+    linewidths=0.85,
+    linestyles=&quot;--&quot;,
+    positive_direction=&quot;clockwise&quot;,
+    arrow_style=&quot;swept&quot;,
+    arrow_size=0.65,
+    arrow_count=1,
+)
+sp_plot.arrow_contour(
+    ax1,
+    lat_sub,
+    target_p_hpa,
+    psi_smooth,
+    levels=[3, 6, 10, 14],
+    colors=&quot;#7f1d1d&quot;,
+    linewidths=0.85,
+    linestyles=&quot;-&quot;,
+    positive_direction=&quot;clockwise&quot;,
+    arrow_style=&quot;swept&quot;,
+    arrow_size=0.65,
+    arrow_count=1,
+)
+ax1.axhline(0.0, color=&quot;none&quot;)
+ax1.axvline(0.0, color=&quot;#555555&quot;, lw=0.6, ls=&quot;:&quot;, alpha=0.8)
+ax1.set_ylim(1000.0, 50.0)
+ax1.set_xlim(-60.0, 60.0)
+ax1.set_yticks([1000.0, 800.0, 600.0, 400.0, 200.0, 50.0])
+ax1.set_yticklabels([&quot;1000&quot;, &quot;800&quot;, &quot;600&quot;, &quot;400&quot;, &quot;200&quot;, &quot;50&quot;])
+ax1.yaxis.set_minor_locator(mticker.FixedLocator([900.0, 700.0, 500.0, 300.0, 100.0]))
+ax1.set_xticks([-60, -30, 0, 30, 60])
+ax1.set_xticklabels([&quot;60°S&quot;, &quot;30°S&quot;, &quot;EQ&quot;, &quot;30°N&quot;, &quot;60°N&quot;])
+ax1.set_ylabel(&quot;Pressure (hPa)&quot;)
+ax1.set_xlabel(&quot;Latitude&quot;)
+ax1.spines[&quot;top&quot;].set_visible(False)
+ax1.spines[&quot;right&quot;].set_visible(False)
+ax1.set_title(&quot;(a) ERA5 137L Hadley Mass Streamfunction&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=8)
+
+cax1 = sp_plot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.14, width=0.042)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
+cb1.set_ticks([-18, -12, -6, 0, 6, 12, 18])
+cb1.set_label(r&quot;$\Psi$ ($10^{10}$ kg s$^{-1}$)&quot;, fontsize=8)
+cb1.outline.set_linewidth(0.55)
+
+# --- Panel (b): Global TCWV &amp; IVT Atmospheric Rivers ---
+proj = ccrs.PlateCarree(central_longitude=180.0)
+data_crs = ccrs.PlateCarree()
+ax2 = fig.add_subplot(gs[0, 1], projection=proj)
+ax2.set_xlim(-180.0, 180.0)
+ax2.set_ylim(-70.0, 75.0)
+ax2.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+
+# Wrap cyclic longitude cleanly for PlateCarree(central_longitude=180)
+lons_cyc = np.append(lons, 360.0)
+tcwv_cyc = np.concatenate([tcwv, tcwv[:, :1]], axis=1)
+uq_cyc = np.concatenate([uq, uq[:, :1]], axis=1)
+vq_cyc = np.concatenate([vq, vq[:, :1]], axis=1)
+ivt_cyc = np.concatenate([ivt, ivt[:, :1]], axis=1)
+
+# Sort latitude ascending for curly_vector
+if lats[0] &gt; lats[-1]:
+    lats_asc = lats[::-1]
+    tcwv_cyc = tcwv_cyc[::-1, :]
+    uq_cyc = uq_cyc[::-1, :]
+    vq_cyc = vq_cyc[::-1, :]
+    ivt_cyc = ivt_cyc[::-1, :]
+else:
+    lats_asc = lats
+
+cf2 = ax2.contourf(
+    lons_cyc,
+    lats_asc,
+    tcwv_cyc,
+    levels=np.linspace(5.0, 65.0, 13),
+    cmap=cmaps.WhiteBlueGreenYellowRed,
+    extend=&quot;max&quot;,
+    transform=data_crs,
+    zorder=1,
+)
+# Highlight atmospheric-river cores (IVT &gt;= 250 kg m-1 s-1) with curly vectors
+mask_ar = ivt_cyc &gt;= 180.0
+uq_plot = np.where(mask_ar, uq_cyc, np.nan)
+vq_plot = np.where(mask_ar, vq_cyc, np.nan)
+cv = sp_plot.curly_vector(
+    ax2,
+    lons_cyc,
+    lats_asc,
+    uq_plot,
+    vq_plot,
+    transform=data_crs,
+    density=1.6,
+    ref_magnitude=500.0,
+    ref_length=0.055,
+    linewidth=0.72,
+    arrowsize=0.75,
+    color=&quot;#1e293b&quot;,
+    allow_non_uniform_grid=True,
+    zorder=3,
+)
+sp_plot.curly_vector_key(
+    ax2,
+    cv,
+    U=500.0,
+    units=&quot;kg m$^{-1}$ s$^{-1}$&quot;,
+    label=&quot;500 kg m$^{-1}$ s$^{-1}$&quot;,
+    loc=&quot;upper right&quot;,
+    frameon=True,
+    show_description=False,
+    patch_props={&quot;facecolor&quot;: &quot;white&quot;, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;linewidth&quot;: 0.6},
+    text_props={&quot;fontsize&quot;: 7.0},
+)
+ax2.coastlines(resolution=&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+gl = ax2.gridlines(draw_labels=True, linewidth=0.35, color=&quot;#888888&quot;, alpha=0.45, linestyle=&quot;--&quot;)
+gl.top_labels = False
+gl.right_labels = False
+gl.xlabel_style = {&quot;size&quot;: 7.2}
+gl.ylabel_style = {&quot;size&quot;: 7.2}
+for sp_edge in ax2.spines.values():
+    sp_edge.set_edgecolor(&quot;#444444&quot;)
+    sp_edge.set_linewidth(0.65)
+ax2.set_title(&quot;(b) Global TCWV &amp; IVT Atmospheric Rivers (IVT ≥ 180)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=8)
+
+cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.14, width=0.042)
+cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;horizontal&quot;)
+cb2.set_ticks([5, 15, 25, 35, 45, 55, 65])
+cb2.set_label(r&quot;TCWV (kg m$^{-2}$)&quot;, fontsize=8)
+cb2.outline.set_linewidth(0.55)
+
+fig.savefig(FIG_DIR / &quot;tut10_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.show()
+print(&quot;Saved tut10_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved tut10_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut10_hero.png" alt="tut10_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/10_overturning_msf_and_ivt.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

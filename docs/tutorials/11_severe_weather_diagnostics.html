@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>11. Synoptic &amp; Severe Weather Diagnostics (ERA5 137L) — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/11_severe_weather_diagnostics.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="11 / SEVERE" data-anchor-label-zh="11 / SEVERE">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">11 / SEVERE</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>11. Synoptic &amp; Severe Weather Diagnostics (ERA5 137L)</h1>
+<p>FullPos implements the complete OpenIFS CY49R1 meteorological diagnostic suite in cache-tiled Rust kernels with configurable v0.4.1 threshold objects:</p>
+<ul><li><strong>Synoptic &amp; thermodynamic fields</strong>: <code>diagnose_msl</code>, <code>diagnose_seapre</code>, <code>diagnose_geopotential</code>, <code>diagnose_relative_humidity</code>, <code>diagnose_wet_bulb_potential_temperature</code>, <code>diagnose_potential_vorticity</code></li><li><strong>Convection &amp; helicity</strong>: <code>diagnose_cape_cin</code> (+ <code>CapeBounds</code>), <code>diagnose_srh</code></li><li><strong>Tropopause &amp; aviation / winter weather</strong>: <code>diagnose_tropopause</code> (+ <code>TropopauseConfig</code>), <code>diagnose_cloud_base</code>, <code>diagnose_freezing_level</code>, <code>diagnose_precipitation_type</code> (+ <code>PtypeThresholds</code>), <code>diagnose_wind_gust</code></li></ul>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import skyborn.plot as sp_plot
+
+import fullpos as fp
+from fullpos import (
+    CapeBounds,
+    PtypeThresholds,
+    TropopauseConfig,
+    diagnose_cape_cin,
+    diagnose_cloud_base,
+    diagnose_freezing_level,
+    diagnose_geopotential,
+    diagnose_msl,
+    diagnose_potential_vorticity,
+    diagnose_precipitation_type,
+    diagnose_relative_humidity,
+    diagnose_seapre,
+    diagnose_srh,
+    diagnose_tropopause,
+    diagnose_wet_bulb_potential_temperature,
+    diagnose_wind_gust,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;,
+    &quot;font.sans-serif&quot;: [&quot;Arial&quot;, &quot;Helvetica&quot;, &quot;DejaVu Sans&quot;],
+    &quot;font.size&quot;: 8.2,
+    &quot;axes.labelsize&quot;: 8.2,
+    &quot;axes.titlesize&quot;: 9.2,
+    &quot;xtick.labelsize&quot;: 7.2,
+    &quot;ytick.labelsize&quot;: 7.2,
+    &quot;axes.linewidth&quot;: 0.65,
+    &quot;axes.unicode_minus&quot;: True,
+})
+
+print(f&quot;FullPos v{fp.__version__} severe-weather diagnostics ready&quot;)</code></pre>
+  <pre class="nb-out"><code>FullPos v0.4.1 severe-weather diagnostics ready</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Load ERA5 137-Level <code>F96</code> Snapshot &amp; Assemble <code>xarray.DataArray</code> Inputs</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        ak = z[&quot;ak&quot;].astype(np.float64)
+        bk = z[&quot;bk&quot;].astype(np.float64)
+        lats = z[&quot;f96_lats&quot;].astype(np.float64)
+        lons = z[&quot;f96_lons&quot;].astype(np.float64)
+        t_np = z[&quot;t_f96&quot;][0].astype(np.float64)
+        u_np = z[&quot;u_f96&quot;][0].astype(np.float64)
+        v_np = z[&quot;v_f96&quot;][0].astype(np.float64)
+        q_np = np.maximum(z[&quot;q_f96&quot;][0].astype(np.float64), 0.0)
+        sp_np = z[&quot;sp_f96&quot;][0].astype(np.float64)
+        z_sfc_np = z[&quot;z_sfc_f96&quot;].astype(np.float64)
+    grid_name = &quot;F96&quot;
+    print(&quot;Loaded ERA5 137L F96 snapshot (2025-01-02 00Z)&quot;)
+else:
+    nlev = 40
+    eta = np.linspace(0.0, 1.0, nlev + 1)
+    bk = np.where(eta &lt;= 0.2, 0.0, ((eta - 0.2) / 0.8) ** 1.5)
+    bk[0], bk[-1] = 0.0, 1.0
+    ak = np.maximum(100_000.0 * (eta - bk), 0.0)
+    ak[0], ak[-1] = 0.0, 0.0
+    g = fp.grids.parse_grid(&quot;F32&quot;)
+    lats = fp.grid_latitudes(g)
+    lons = fp.grid_longitudes(g)
+    lat2, lon2 = np.meshgrid(np.deg2rad(lats), np.deg2rad(lons), indexing=&quot;ij&quot;)
+    sp_np = 101_325.0 - 2000.0 * np.sin(2.0 * lat2) * np.cos(lon2)
+    z_sfc_np = np.maximum(0.0, (101_325.0 - sp_np) * 6.0)
+    sig = 0.5 * (eta[:-1] + eta[1:])[:, None, None]
+    t_np = np.where(sig &gt; 0.22, 216.0 + 82.0 * (sig - 0.22) * (0.5 + 0.5 * np.cos(lat2)[None]), 216.0 + 10.0 * (0.22 - sig))
+    q_np = 0.018 * (sig ** 3) * (np.cos(lat2)[None] ** 2)
+    u_np = 35.0 * (np.sin(2.0 * lat2)[None] ** 2) * (1.0 - sig) + 4.0
+    v_np = 12.0 * np.cos(lat2)[None] * np.sin(2.0 * lon2)[None] * (sig - 0.4)
+    grid_name = &quot;F32&quot;
+    print(&quot;Generated synthetic hybrid-level atmosphere fallback&quot;)
+
+nlev = t_np.shape[0]
+hyb = np.arange(1, nlev + 1, dtype=np.int32)
+coords_3d = {&quot;hybrid&quot;: hyb, &quot;latitude&quot;: lats, &quot;longitude&quot;: lons}
+coords_2d = {&quot;latitude&quot;: lats, &quot;longitude&quot;: lons}
+t_da = xr.DataArray(t_np, dims=(&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords=coords_3d, name=&quot;t&quot;)
+q_da = xr.DataArray(q_np, dims=(&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords=coords_3d, name=&quot;q&quot;)
+u_da = xr.DataArray(u_np, dims=(&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords=coords_3d, name=&quot;u&quot;)
+v_da = xr.DataArray(v_np, dims=(&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords=coords_3d, name=&quot;v&quot;)
+sp_da = xr.DataArray(sp_np, dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords=coords_2d, name=&quot;sp&quot;)
+orog_da = xr.DataArray(z_sfc_np, dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords=coords_2d, name=&quot;z&quot;)
+
+# Standard-atmosphere hybrid level index lookup via OpenIFS SEAPRE
+probe_p = np.array([20000.0, 50000.0, 85000.0, 95000.0], dtype=np.float64)
+seapre_idx = diagnose_seapre(probe_p, hybrid_coefficients=(ak, bk))
+print(&quot;SEAPRE standard levels for [200, 500, 850, 950] hPa:&quot;, seapre_idx.tolist())</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 137L F96 snapshot (2025-01-02 00Z)
+SEAPRE standard levels for [200, 500, 850, 950] hPa: [75, 96, 115, 126]</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Synoptic Fields: MSLP, Geopotential, RH, $\theta_w$, and Ertel PV</h2>
+<p>We compute mean sea-level pressure (<code>diagnose_msl</code>), 500 hPa geopotential height (<code>diagnose_geopotential</code>), hybrid relative humidity (<code>diagnose_relative_humidity</code>), wet-bulb potential temperature (<code>diagnose_wet_bulb_potential_temperature</code>), and OpenIFS <code>GPPVO</code> Ertel potential vorticity (<code>diagnose_potential_vorticity</code>).</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">msl_da = diagnose_msl(
+    sp_da,
+    orography_geopotential=orog_da,
+    temperature=t_da,
+    hybrid_coefficients=(ak, bk),
+)
+z_pl = diagnose_geopotential(
+    t_da,
+    levels=[50000.0, 85000.0],
+    surface_pressure=sp_da,
+    orography_geopotential=orog_da,
+    specific_humidity=q_da,
+    hybrid_coefficients=(ak, bk),
+    height=True,
+)
+rh_da = diagnose_relative_humidity(
+    t_da,
+    q_da,
+    surface_pressure=sp_da,
+    hybrid_coefficients=(ak, bk),
+    percent=True,
+)
+thw_da = diagnose_wet_bulb_potential_temperature(
+    t_da,
+    q_da,
+    surface_pressure=sp_da,
+    hybrid_coefficients=(ak, bk),
+)
+pv_out = diagnose_potential_vorticity(
+    u=u_da,
+    v=v_da,
+    temperature=t_da,
+    surface_pressure=sp_da,
+    specific_humidity=q_da,
+    hybrid_coefficients=(ak, bk),
+    source_grid=grid_name,
+)
+
+print(f&quot;MSLP range: [{float(msl_da.min())/100:.1f}, {float(msl_da.max())/100:.1f}] hPa&quot;)
+print(f&quot;500 hPa height range: [{float(z_pl.sel(pressure=50000.0).min()):.0f}, {float(z_pl.sel(pressure=50000.0).max()):.0f}] m&quot;)
+print(f&quot;RH range: [{float(rh_da.min()):.1f}%, {float(rh_da.max()):.1f}%] | theta_w sfc mean: {float(thw_da.isel(hybrid=-1).mean()):.2f} K&quot;)
+print(f&quot;Ertel PV shape: {pv_out.potential_vorticity.shape}, max |PV|: {float(np.nanmax(np.abs(pv_out.potential_vorticity.values)))*1e6:.1f} PVU&quot;)</code></pre>
+  <pre class="nb-out"><code>MSLP range: [854.3, 1277.9] hPa
+500 hPa height range: [4079, 7828] m
+RH range: [0.0%, 100.0%] | theta_w sfc mean: 278.05 K
+Ertel PV shape: (137, 192, 384), max |PV|: 3047506.6 PVU</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. Convective Instability, Helicity, Tropopause &amp; Winter/Aviation Weather</h2>
+<p>Using the v0.4.1 open-governance parameter dataclasses (<code>CapeBounds</code>, <code>TropopauseConfig</code>, <code>PtypeThresholds</code>), we diagnose MUCAPE/CIN, 0–3 km Bunkers right-mover SRH, WMO thermal tropopause, 0 °C freezing level, cloud base / ceiling, WMO 4.201 precipitation type, and 10 m wind gust.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">cape_bounds = CapeBounds(t_min=160.0, t_max=340.0, q_min=1.0e-7, q_max=0.05)
+cape_ds = diagnose_cape_cin(
+    t_da,
+    q_da,
+    surface_pressure=sp_da,
+    hybrid_coefficients=(ak, bk),
+    parcel=&quot;most_unstable&quot;,
+    bounds=cape_bounds,
+)
+srh_ds = diagnose_srh(
+    u_da,
+    v_da,
+    orography_geopotential=orog_da,
+    temperature=t_da,
+    specific_humidity=q_da,
+    surface_pressure=sp_da,
+    hybrid_coefficients=(ak, bk),
+    top_height=3000.0,
+    storm_motion=&quot;bunkers_right&quot;,
+)
+trop_cfg = TropopauseConfig(wmo_lapse_rate=0.002, wmo_p_min_pa=5000.0, wmo_p_max_pa=50000.0)
+trop_ds = diagnose_tropopause(
+    t_da,
+    surface_pressure=sp_da,
+    orography_geopotential=orog_da,
+    hybrid_coefficients=(ak, bk),
+    method=&quot;wmo&quot;,
+    config=trop_cfg,
+)
+
+# Aviation &amp; winter weather diagnostics
+z_sfc_m = z_sfc_np / 9.80665
+fz_out = diagnose_freezing_level(
+    t_np,
+    ak=ak,
+    bk=bk,
+    surface_pressure=sp_np,
+    specific_humidity=q_np,
+    z_sfc=z_sfc_m,
+    crossing_mode=&quot;highest&quot;,
+    subfreezing_mode=&quot;surface&quot;,
+    axis=0,
+)
+# Cloud-cover proxy from RH &gt; 80% for cloud-base &amp; BKN ceiling demonstration
+cc_proxy = np.clip((rh_da.values - 75.0) / 25.0, 0.0, 1.0)
+cb_out = diagnose_cloud_base(
+    cc_proxy,
+    ak=ak,
+    bk=bk,
+    surface_pressure=sp_np,
+    temperature=t_np,
+    specific_humidity=q_np,
+    z_sfc=z_sfc_m,
+    lcl_fallback=True,
+    axis=0,
+)
+ptype_thr = PtypeThresholds(t_melt=273.15, pa_complete_melt=15.0)
+ptype_arr = diagnose_precipitation_type(
+    t_np,
+    ak=ak,
+    bk=bk,
+    surface_pressure=sp_np,
+    specific_humidity=q_np,
+    use_wet_bulb=True,
+    thresholds=ptype_thr,
+    axis=0,
+)
+# Lowest model level + 850/950 hPa shear levels from SEAPRE indices for FPGUST wind gust
+k850, k950 = int(seapre_idx[2]) - 1, int(seapre_idx[3]) - 1
+gust_arr = diagnose_wind_gust(
+    u_np[-1],
+    v_np[-1],
+    u850=u_np[k850],
+    v850=v_np[k850],
+    u950=u_np[k950],
+    v950=v_np[k950],
+    convective_precip=np.where(cape_ds[&quot;cape&quot;].values &gt; 250.0, 1.0e-3, 0.0),
+)
+
+vals, cnts = np.unique(ptype_arr, return_counts=True)
+print(f&quot;MUCAPE max: {float(cape_ds[&#x27;cape&#x27;].max()):.0f} J kg-1 | 0-3 km SRH 99th pct: {float(np.nanpercentile(srh_ds[&#x27;srh&#x27;].values, 99)):.0f} m2 s-2&quot;)
+print(f&quot;WMO Tropopause P range: [{float(trop_ds[&#x27;pressure&#x27;].min())/100:.0f}, {float(trop_ds[&#x27;pressure&#x27;].max())/100:.0f}] hPa&quot;)
+print(f&quot;Freezing level max: {float(np.nanmax(fz_out[&#x27;height&#x27;]))/1000:.2f} km | Cloud base median: {float(np.nanmedian(cb_out[&#x27;cloud_base&#x27;])):.0f} m&quot;)
+print(f&quot;Wind gust max: {float(np.nanmax(gust_arr)):.1f} m s-1 | WMO Ptype codes: {dict(zip(vals.tolist(), cnts.tolist()))}&quot;)</code></pre>
+  <pre class="nb-out"><code>MUCAPE max: 5840 J kg-1 | 0-3 km SRH 99th pct: 375 m2 s-2
+WMO Tropopause P range: [54, 487] hPa
+Freezing level max: 56.05 km | Cloud base median: 160 m
+Wind gust max: 36.7 m s-1 | WMO Ptype codes: {1: 41346, 3: 206, 5: 28391, 6: 2385, 7: 1385, 8: 15}</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>4. Four-Panel Synoptic &amp; Severe Weather Atlas (<code>tut11_hero.png</code>)</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">from scipy.ndimage import gaussian_filter
+
+proj = ccrs.PlateCarree(central_longitude=180.0)
+data_crs = ccrs.PlateCarree()
+lons_cyc = np.append(lons, 360.0)
+
+
+def _wrap(arr2d: np.ndarray) -&gt; np.ndarray:
+    return np.concatenate([arr2d, arr2d[:, :1]], axis=1)
+
+
+fig, axes = plt.subplots(
+    2, 2, figsize=(14.4, 8.2), subplot_kw={&quot;projection&quot;: proj}, facecolor=&quot;white&quot;
+)
+fig.subplots_adjust(wspace=0.24, hspace=0.26)
+
+for ax in axes.ravel():
+    ax.set_xlim(-180.0, 180.0)
+    ax.set_ylim(-75.0, 75.0)
+    ax.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+
+# (a) 500 hPa Geopotential Height + synoptic MSLP contours
+ax = axes[0, 0]
+z500_dam = _wrap(z_pl.sel(pressure=50000.0).values / 10.0)
+msl_hpa = _wrap(gaussian_filter(msl_da.values / 100.0, sigma=1.1))
+cf_a = ax.contourf(
+    lons_cyc, lats, z500_dam, levels=np.arange(496, 596, 6),
+    cmap=cmaps.cmocean_thermal, extend=&quot;both&quot;, transform=data_crs, zorder=1
+)
+ax.contour(
+    lons_cyc, lats, msl_hpa, levels=np.arange(964, 1044, 8),
+    colors=&quot;#1f2937&quot;, linewidths=0.50, alpha=0.82, transform=data_crs, zorder=2
+)
+ax.set_title(&quot;(a) 500 hPa Height (dam) &amp; MSLP (hPa)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax = sp_plot.add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.016)
+cb = fig.colorbar(cf_a, cax=cax)
+cb.set_label(&quot;dam&quot;, fontsize=7.5)
+cb.outline.set_linewidth(0.55)
+
+# (b) MUCAPE + SRH contours
+ax = axes[0, 1]
+cape_w = _wrap(cape_ds[&quot;cape&quot;].values)
+srh_w = _wrap(srh_ds[&quot;srh&quot;].values)
+cf_b = ax.contourf(
+    lons_cyc, lats, cape_w, levels=[50, 200, 500, 1000, 1500, 2000, 2500, 3000],
+    cmap=cmaps.WhiteBlueGreenYellowRed, extend=&quot;max&quot;, transform=data_crs, zorder=1
+)
+ax.contour(
+    lons_cyc, lats, np.abs(srh_w), levels=[150, 300],
+    colors=&quot;#0f172a&quot;, linewidths=0.52, alpha=0.72, transform=data_crs, zorder=2
+)
+ax.set_title(&quot;(b) MUCAPE (J kg$^{-1}$) &amp; |0–3 km SRH| Contours&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax = sp_plot.add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.016)
+cb = fig.colorbar(cf_b, cax=cax)
+cb.set_label(r&quot;J kg$^{-1}$&quot;, fontsize=7.5)
+cb.outline.set_linewidth(0.55)
+
+# (c) WMO Thermal Tropopause Pressure
+ax = axes[1, 0]
+trop_hpa = _wrap(trop_ds[&quot;pressure&quot;].values / 100.0)
+cf_c = ax.contourf(
+    lons_cyc, lats, trop_hpa, levels=np.arange(80, 380, 25),
+    cmap=cmaps.cmocean_deep, extend=&quot;both&quot;, transform=data_crs, zorder=1
+)
+ax.set_title(&quot;(c) WMO Thermal Tropopause Pressure (hPa)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax = sp_plot.add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.016)
+cb = fig.colorbar(cf_c, cax=cax)
+cb.set_label(&quot;hPa&quot;, fontsize=7.5)
+cb.outline.set_linewidth(0.55)
+
+# (d) 0 C Freezing Level Height AGL + Snow / Freezing-Rain Boundary (Ptype &gt;= 3)
+ax = axes[1, 1]
+fz_km = _wrap(fz_out[&quot;height_above_orography&quot;] / 1000.0)
+pt_w = _wrap(ptype_arr.astype(np.float64))
+cf_d = ax.contourf(
+    lons_cyc, lats, fz_km, levels=np.linspace(0.0, 5.5, 12),
+    cmap=cmaps.cmocean_haline, extend=&quot;max&quot;, transform=data_crs, zorder=1
+)
+ax.contour(
+    lons_cyc, lats, (pt_w &gt;= 3.0).astype(np.float64), levels=[0.5],
+    colors=&quot;#dc2626&quot;, linewidths=0.95, transform=data_crs, zorder=3
+)
+ax.set_title(&quot;(d) 0 °C Freezing Level (km AGL) &amp; Frozen Ptype Line&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax = sp_plot.add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.016)
+cb = fig.colorbar(cf_d, cax=cax)
+cb.set_label(&quot;km AGL&quot;, fontsize=7.5)
+cb.outline.set_linewidth(0.55)
+
+for idx_ax, ax in enumerate(axes.ravel()):
+    ax.coastlines(resolution=&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+    gl = ax.gridlines(draw_labels=True, linewidth=0.32, color=&quot;#888888&quot;, alpha=0.4, linestyle=&quot;--&quot;)
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.bottom_labels = idx_ax &gt;= 2
+    gl.left_labels = (idx_ax % 2) == 0
+    gl.xlabel_style = {&quot;size&quot;: 6.8}
+    gl.ylabel_style = {&quot;size&quot;: 6.8}
+    for sp_edge in ax.spines.values():
+        sp_edge.set_edgecolor(&quot;#444444&quot;)
+        sp_edge.set_linewidth(0.65)
+
+fig.savefig(FIG_DIR / &quot;tut11_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.show()
+print(&quot;Saved tut11_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved tut11_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut11_hero.png" alt="tut11_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/11_severe_weather_diagnostics.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

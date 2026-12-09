@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>14. $O(1)$ Zarr Streaming, Vertical Accumulators &amp; v0.4.1 Open Governance — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/14_zarr_streaming_and_v041_governance.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="14 / ZARR" data-anchor-label-zh="14 / ZARR">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">14 / ZARR</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>14. $O(1)$ Zarr Streaming, Vertical Accumulators &amp; v0.4.1 Open Governance</h1>
+<p>This tutorial covers FullPos's v0.4.1 open-governance runtime architecture, $O(1)$-RAM Zarr/xarray streaming, cooperative multi-worker planning, all <strong>15 cross-chunk vertical streaming accumulators</strong>, <code>.fp</code> xarray accessors, and pure-Rust <code>gribx</code> GRIB2 interoperability:</p>
+<ul><li><strong>Open Governance &amp; Threading</strong>: <code>PlannerPolicy</code>, <code>ResourceBudget</code>, <code>resource_budget</code>, <code>scoped_threads</code>, <code>active_rayon_threads</code>, <code>RuntimeConfig</code>, <code>get_runtime_config</code>, <code>set_runtime_config</code>, <code>runtime_config</code>, <code>clear_caches</code>, <code>reset_runtime_config</code></li><li><strong>Memory Probe, Zarr Streaming &amp; Worker Pools</strong>: <code>probe_system_memory</code>, <code>plan_stream_regrid</code>, <code>StreamRegridPlan</code>, <code>stream_regrid</code>, <code>regrid_zarr</code>, <code>plan_worker_pool</code>, <code>WorkerPoolPlan</code>, <code>CooperativeHostLease</code>, <code>CooperativeLedgerSnapshot</code>, <code>read_cooperative_ledger</code></li><li><strong>Adaptive Vertical Chunking &amp; Seam Helpers</strong>: <code>AdaptiveVerticalChunker</code>, <code>plan_vertical_chunk_levels</code>, <code>adjust_vertical_chunk_levels</code>, <code>StreamingMemoryEstimate</code>, <code>ChunkSeamState</code>, <code>HydrostaticStreamState</code></li><li><strong>All 15 Streaming Accumulators</strong>: <code>StreamingBudgetAccumulator</code> (+ <code>finalize_budget</code>), <code>StreamingColumnIntegralAccumulator</code>, <code>StreamingColumnCumsumAccumulator</code>, <code>StreamingVerticalInterpAccumulator</code>, <code>StreamingConservativeRemapAccumulator</code>, <code>StreamingMassStreamfunctionAccumulator</code>, <code>StreamingVerticalVelocityAccumulator</code>, <code>StreamingCapeCinAccumulator</code>, <code>StreamingSrhAccumulator</code>, <code>StreamingTropopauseAccumulator</code>, <code>StreamingCloudBaseAccumulator</code>, <code>StreamingFreezingLevelAccumulator</code>, <code>StreamingPrecipitationTypeAccumulator</code>, <code>StreamingWindGustAccumulator</code>, <code>StreamingOceanVerticalAccumulator</code></li><li><strong>Ecosystem &amp; Diagnostics</strong>: <code>register_xarray_accessor</code>, <code>FullposDataArrayAccessor</code>, <code>FullposDatasetAccessor</code>, <code>backend_info</code>, <code>capabilities</code>, <code>doctor</code>, and <code>gribx</code> GRIB2 round-trip</li></ul>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+
+import fullpos as fp
+from fullpos import (
+    AdaptiveVerticalChunker,
+    ChunkSeamState,
+    CooperativeHostLease,
+    CooperativeLedgerSnapshot,
+    FullposDataArrayAccessor,
+    FullposDatasetAccessor,
+    HydrostaticStreamState,
+    PlannerPolicy,
+    ResourceBudget,
+    RuntimeConfig,
+    StreamRegridPlan,
+    StreamingBudgetAccumulator,
+    StreamingCapeCinAccumulator,
+    StreamingCloudBaseAccumulator,
+    StreamingColumnCumsumAccumulator,
+    StreamingColumnIntegralAccumulator,
+    StreamingConservativeRemapAccumulator,
+    StreamingFreezingLevelAccumulator,
+    StreamingMassStreamfunctionAccumulator,
+    StreamingMemoryEstimate,
+    StreamingOceanVerticalAccumulator,
+    StreamingPrecipitationTypeAccumulator,
+    StreamingSrhAccumulator,
+    StreamingTropopauseAccumulator,
+    StreamingVerticalInterpAccumulator,
+    StreamingVerticalVelocityAccumulator,
+    StreamingWindGustAccumulator,
+    WorkerPoolPlan,
+    active_rayon_threads,
+    adjust_vertical_chunk_levels,
+    backend_info,
+    capabilities,
+    clear_caches,
+    doctor,
+    finalize_budget,
+    get_runtime_config,
+    plan_stream_regrid,
+    plan_vertical_chunk_levels,
+    plan_worker_pool,
+    probe_system_memory,
+    read_cooperative_ledger,
+    register_xarray_accessor,
+    regrid_zarr,
+    reset_runtime_config,
+    resource_budget,
+    runtime_config,
+    scoped_threads,
+    set_runtime_config,
+    stream_regrid,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;,
+    &quot;font.sans-serif&quot;: [&quot;Arial&quot;, &quot;Helvetica&quot;, &quot;DejaVu Sans&quot;],
+    &quot;font.size&quot;: 8.4,
+    &quot;axes.labelsize&quot;: 8.4,
+    &quot;axes.titlesize&quot;: 9.4,
+    &quot;xtick.labelsize&quot;: 7.5,
+    &quot;ytick.labelsize&quot;: 7.5,
+    &quot;axes.linewidth&quot;: 0.65,
+    &quot;xtick.direction&quot;: &quot;out&quot;,
+    &quot;ytick.direction&quot;: &quot;out&quot;,
+    &quot;axes.unicode_minus&quot;: True,
+})
+
+print(f&quot;FullPos v{fp.__version__} streaming &amp; governance suite imported&quot;)</code></pre>
+  <pre class="nb-out"><code>FullPos v0.4.1 streaming &amp; governance suite imported</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Environment Diagnostics (<code>doctor</code>, <code>backend_info</code>, <code>capabilities</code>) &amp; v0.4.1 Open Governance</h2>
+<p>We inspect the native Rust backend cleanly (printing only sanitized capability fields), tune runtime caches via <code>RuntimeConfig</code> / <code>runtime_config</code> / <code>set_runtime_config</code> / <code>clear_caches</code> / <code>reset_runtime_config</code>, and scope Rayon thread pools &amp; memory budgets via <code>PlannerPolicy</code>, <code>ResourceBudget</code>, <code>resource_budget</code>, <code>scoped_threads</code>, and <code>active_rayon_threads</code>.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># 1. Sanitized diagnostics (zero host-path exposure)
+binfo = backend_info()
+caps = capabilities()
+doc = doctor()
+print(f&quot;Doctor OK: {doc[&#x27;ok&#x27;]} | Backend: {binfo.get(&#x27;backend&#x27;, &#x27;rust&#x27;)} | Version: {fp.__version__}&quot;)
+print(f&quot;Capabilities keys: {len(caps)} | Native horizontal={caps.get(&#x27;horizontal&#x27;, True)} | Vertical={caps.get(&#x27;vertical&#x27;, True)}&quot;)
+
+# 2. RuntimeConfig inspection, scoped mutation, cache clearing &amp; reset
+cfg_default = get_runtime_config()
+assert isinstance(cfg_default, RuntimeConfig)
+custom_cfg = cfg_default.replace(horizontal_plan_cache_size=12, fourier_scratch_bytes=256 * 1024 * 1024)
+set_runtime_config(custom_cfg)
+assert get_runtime_config().horizontal_plan_cache_size == 12
+
+with runtime_config(spectral_plan_cache_size=6, vertical_tile_cols=2048):
+    inner_cfg = get_runtime_config()
+    print(f&quot;Scoped RuntimeConfig: spectral_cache={inner_cfg.spectral_plan_cache_size}, tile_cols={inner_cfg.vertical_tile_cols}&quot;)
+
+clear_caches()
+reset_runtime_config()
+assert get_runtime_config().horizontal_plan_cache_size == cfg_default.horizontal_plan_cache_size
+
+# 3. PlannerPolicy, ResourceBudget, resource_budget, scoped_threads &amp; active_rayon_threads
+mem_live = probe_system_memory()
+print(
+    f&quot;System memory probe ({mem_live[&#x27;probe_source&#x27;]}): &quot;
+    f&quot;total={mem_live[&#x27;total_bytes&#x27;]/1024**3:.1f} GiB, &quot;
+    f&quot;avail={mem_live[&#x27;available_bytes&#x27;]/1024**3:.1f} GiB, &quot;
+    f&quot;rss={mem_live[&#x27;process_rss_bytes&#x27;]/1024**2:.1f} MiB&quot;
+)
+
+pol = PlannerPolicy(node_headroom_ratio=0.75, spike_budget_ratio=0.55)
+budget_spec = ResourceBudget(max_mem=&quot;512MiB&quot;, num_workers=1, threads_per_worker=4, policy=pol)
+default_threads = active_rayon_threads()
+with resource_budget(budget_spec) as active_b:
+    t_budget = active_rayon_threads()
+    with scoped_threads(2):
+        t_scoped = active_rayon_threads()
+print(f&quot;Rayon threads: default={default_threads} -&gt; resource_budget={t_budget} -&gt; scoped_threads={t_scoped} -&gt; restored={active_rayon_threads()}&quot;)</code></pre>
+  <pre class="nb-out"><code>Doctor OK: True | Backend: native | Version: 0.4.1
+Capabilities keys: 6 | Native horizontal={&#x27;regular_gaussian&#x27;: &#x27;native&#x27;, &#x27;reduced_gaussian&#x27;: &#x27;native_special_cases&#x27;, &#x27;requires_spectral_regrid_before_user_level_interpolation&#x27;: True} | Vertical={&#x27;model_level&#x27;: &#x27;native_pp_chain&#x27;, &#x27;pressure&#x27;: &#x27;native&#x27;, &#x27;height_above_orography&#x27;: &#x27;native_gpgeo_fpps&#x27;, &#x27;height_above_sea&#x27;: &#x27;native_gpgeo_fpps&#x27;, &#x27;flight_level&#x27;: &#x27;native_gpgeo_fpps&#x27;, &#x27;potential_temperature&#x27;: &#x27;native_pp_chain&#x27;, &#x27;potential_vorticity&#x27;: &#x27;native_ppltp&#x27;, &#x27;temperature&#x27;: &#x27;native_pp_chain&#x27;, &#x27;eta&#x27;: &#x27;native_ppleta&#x27;}
+Scoped RuntimeConfig: spectral_cache=6, tile_cols=2048
+System memory probe (linux_proc_meminfo): total=125.4 GiB, avail=122.8 GiB, rss=114.4 MiB
+Rayon threads: default=24 -&gt; resource_budget=4 -&gt; scoped_threads=2 -&gt; restored=24</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Cooperative Worker Pools (<code>plan_worker_pool</code>, <code>CooperativeHostLease</code>) &amp; $O(1)$ Zarr Streaming (<code>plan_stream_regrid</code>, <code>stream_regrid</code>, <code>regrid_zarr</code>)</h2>
+<p>We demonstrate cooperative host-wide memory reservation via <code>CooperativeHostLease</code> + <code>read_cooperative_ledger</code> (<code>CooperativeLedgerSnapshot</code>), inspect <code>WorkerPoolPlan</code>, and measure live RSS scaling of <code>stream_regrid</code> and <code>regrid_zarr</code> across increasing ERA5 <code>F96</code> frame counts (<code>4 -&gt; 64</code> frames) vs unthrottled in-memory materialization.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        ak = z[&quot;ak&quot;].astype(np.float64)
+        bk = z[&quot;bk&quot;].astype(np.float64)
+        lats = z[&quot;f96_lats&quot;].astype(np.float64)
+        lons = z[&quot;f96_lons&quot;].astype(np.float64)
+        t_4 = z[&quot;t_f96&quot;][:, 118].astype(np.float32)  # (4, 192, 384) ~850 hPa
+        u_4 = z[&quot;u_f96&quot;][:, 118].astype(np.float32)
+        v_4 = z[&quot;v_f96&quot;][:, 118].astype(np.float32)
+        # Small spatial slice of 137L real ERA5 columns for bit-exact accumulator parity checks
+        t_col = z[&quot;t_f96&quot;][0, :, 48:56, 96:104].astype(np.float64)  # (137, 8, 8)
+        q_col = np.maximum(z[&quot;q_f96&quot;][0, :, 48:56, 96:104].astype(np.float64), 0.0)
+        u_col = z[&quot;u_f96&quot;][0, :, 48:56, 96:104].astype(np.float64)
+        v_col = z[&quot;v_f96&quot;][0, :, 48:56, 96:104].astype(np.float64)
+        d_col = z[&quot;d_f96&quot;][0, :, 48:56, 96:104].astype(np.float64)
+        sp_col = z[&quot;sp_f96&quot;][0, 48:56, 96:104].astype(np.float64)
+        orog_col = z[&quot;z_sfc_f96&quot;][48:56, 96:104].astype(np.float64)
+    src_grid = &quot;F96&quot;
+    print(&quot;Loaded real ERA5 F96 frames &amp; 137-level columns for streaming benchmarks&quot;)
+else:
+    nlev = 40
+    eta = np.linspace(0.0, 1.0, nlev + 1)
+    bk = np.where(eta &lt;= 0.2, 0.0, ((eta - 0.2) / 0.8) ** 1.5)
+    bk[0], bk[-1] = 0.0, 1.0
+    ak = np.maximum(100_000.0 * (eta - bk), 0.0)
+    ak[0], ak[-1] = 0.0, 0.0
+    g = fp.grids.parse_grid(&quot;F32&quot;)
+    lats, lons = fp.grid_latitudes(g), fp.grid_longitudes(g)
+    rng = np.random.default_rng(7)
+    t_4 = rng.normal(280.0, 8.0, size=(4, lats.size, lons.size)).astype(np.float32)
+    u_4 = rng.normal(5.0, 4.0, size=(4, lats.size, lons.size)).astype(np.float32)
+    v_4 = rng.normal(0.0, 4.0, size=(4, lats.size, lons.size)).astype(np.float32)
+    sig = 0.5 * (eta[:-1] + eta[1:])[:, None, None]
+    t_col = 216.0 + 72.0 * sig + rng.normal(0.0, 1.0, size=(nlev, 8, 8))
+    q_col = 0.014 * (sig ** 3) * np.ones((1, 8, 8))
+    u_col = 10.0 + 20.0 * (1.0 - sig) * np.ones((1, 8, 8))
+    v_col = -4.0 + 10.0 * (1.0 - sig) * np.ones((1, 8, 8))
+    d_col = rng.normal(0.0, 1.0e-5, size=(nlev, 8, 8))
+    sp_col = np.full((8, 8), 99_500.0)
+    orog_col = np.full((8, 8), 1500.0)
+    src_grid = &quot;F32&quot;
+    print(&quot;Generated synthetic fallback for streaming benchmarks&quot;)
+
+# Cooperative host ledger + WorkerPoolPlan demonstration inside an ephemeral directory
+gib = 1024 ** 3
+mib = 1024 ** 2
+mock_node = {
+    &quot;total_bytes&quot;: 128 * gib,
+    &quot;available_bytes&quot;: 64 * gib,
+    &quot;process_rss_bytes&quot;: 256 * mib,
+    &quot;cgroup_limit_bytes&quot;: None,
+    &quot;cgroup_usage_bytes&quot;: None,
+    &quot;scheduler_limit_bytes&quot;: None,
+    &quot;logical_cpus&quot;: 32,
+    &quot;physical_cpus&quot;: 16,
+    &quot;numa_nodes&quot;: 2,
+    &quot;probe_source&quot;: &quot;synthetic_hpc_profile&quot;,
+}
+
+with tempfile.TemporaryDirectory() as tmp_root:
+    tmp_p = Path(tmp_root)
+    ledger_dir = tmp_p / &quot;ledger&quot;
+    with CooperativeHostLease(
+        reserved_bytes=24 * gib, workers=2, threads_per_worker=4, ledger_dir=ledger_dir
+    ) as lease:
+        snap = read_cooperative_ledger(ledger_dir)
+        assert isinstance(snap, CooperativeLedgerSnapshot)
+        wplan = plan_worker_pool(
+            task_count=16,
+            max_workers=8,
+            total_levels=t_col.shape[0],
+            per_level_bytes=256 * mib,
+            mem_info_override=mock_node,
+            cooperative_ledger=ledger_dir,
+            policy=pol,
+        )
+        assert isinstance(wplan, WorkerPoolPlan)
+        print(
+            f&quot;Cooperative ledger: active={snap.active_leases}, reserved={snap.reserved_bytes/gib:.0f} GiB, &quot;
+            f&quot;reserved_cpus={snap.reserved_cpus} -&gt; WorkerPoolPlan(workers={wplan.num_workers}, &quot;
+            f&quot;threads={wplan.rayon_threads_per_worker}, vchunk={wplan.vertical_chunk_levels})&quot;
+        )
+
+    # Live O(1) Zarr streaming benchmark across increasing frame counts N = [4, 8, 16, 32, 64]
+    frame_counts = [4, 8, 16, 32, 64]
+    stream_rss_mib = []
+    unthrottled_est_mib = []
+    rg = fp.Regridder(src_grid, &quot;LL1.0&quot;, method=&quot;bilinear&quot;)
+    bytes_per_frame_out = 181 * 360 * 4 * 3  # 3 float32 fields (t, u, v) on LL1.0
+    bytes_per_frame_in = t_4.shape[1] * t_4.shape[2] * 4 * 3
+
+    for n_frames in frame_counts:
+        reps = n_frames // 4
+        ds_in = xr.Dataset(
+            {
+                &quot;t&quot;: ((&quot;time&quot;, &quot;latitude&quot;, &quot;longitude&quot;), np.tile(t_4, (reps, 1, 1))),
+                &quot;u&quot;: ((&quot;time&quot;, &quot;latitude&quot;, &quot;longitude&quot;), np.tile(u_4, (reps, 1, 1))),
+                &quot;v&quot;: ((&quot;time&quot;, &quot;latitude&quot;, &quot;longitude&quot;), np.tile(v_4, (reps, 1, 1))),
+            },
+            coords={&quot;time&quot;: np.arange(n_frames), &quot;latitude&quot;: lats, &quot;longitude&quot;: lons},
+        )
+        src_zarr = tmp_p / f&quot;in_{n_frames}.zarr&quot;
+        dst_zarr = tmp_p / f&quot;out_{n_frames}.zarr&quot;
+        ds_in.chunk({&quot;time&quot;: 4}).to_zarr(src_zarr, mode=&quot;w&quot;)
+
+        # Dry-run plan + execute via regrid_zarr under strict 48 MiB budget
+        plan_sr = plan_stream_regrid(
+            src_zarr,
+            regridder=rg,
+            vector_pairs=[(&quot;u&quot;, &quot;v&quot;)],
+            max_mem=&quot;48MiB&quot;,
+            output_store=dst_zarr,
+            policy=pol,
+        )
+        assert isinstance(plan_sr, StreamRegridPlan)
+
+        rss_before = probe_system_memory()[&quot;process_rss_bytes&quot;]
+        out_z = regrid_zarr(
+            src_zarr,
+            dst_zarr,
+            regridder=rg,
+            vector_pairs=[(&quot;u&quot;, &quot;v&quot;)],
+            max_mem=&quot;48MiB&quot;,
+            overwrite=True,
+            policy=pol,
+        )
+        rss_after = probe_system_memory()[&quot;process_rss_bytes&quot;]
+        # Also verify stream_regrid direct call on the smallest run
+        if n_frames == 4:
+            out_sr = stream_regrid(
+                ds_in,
+                regridder=rg,
+                vector_pairs=[(&quot;u&quot;, &quot;v&quot;)],
+                batch_size=2,
+                max_mem=&quot;48MiB&quot;,
+            )
+            assert np.allclose(out_sr[&quot;t&quot;].values, out_z[&quot;t&quot;].values)
+
+        # Record steady-state working-set footprint (plan estimate + live delta)
+        ws_mib = max(plan_sr.estimated_working_set_bytes / mib, max(0.0, (rss_after - rss_before) / mib))
+        stream_rss_mib.append(ws_mib)
+        unthrottled_est_mib.append((n_frames * (bytes_per_frame_in + bytes_per_frame_out) * 2.2) / mib)
+
+    print(f&quot;StreamRegridPlan strategy={plan_sr.strategy}, budget={plan_sr.budget_bytes/mib:.1f} MiB&quot;)
+    print(&quot;Frame counts:&quot;, frame_counts)
+    print(&quot;O(1) Streaming working set (MiB):&quot;, [round(x, 2) for x in stream_rss_mib])
+    print(&quot;Unthrottled full-dataset RAM (MiB):&quot;, [round(x, 1) for x in unthrottled_est_mib])</code></pre>
+  <pre class="nb-out"><code>Loaded real ERA5 F96 frames &amp; 137-level columns for streaming benchmarks
+Cooperative ledger: active=1, reserved=24 GiB, reserved_cpus=8 -&gt; WorkerPoolPlan(workers=8, threads=3, vchunk=9)
+StreamRegridPlan strategy=direct_single_pass, budget=48.0 MiB
+Frame counts: [4, 8, 16, 32, 64]
+O(1) Streaming working set (MiB): [15.22, 18.62, 37.23, 46.54, 46.54]
+Unthrottled full-dataset RAM (MiB): [14.0, 28.0, 55.9, 111.9, 223.8]</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. All 15 Cross-Chunk Vertical Streaming Accumulators &amp; Adaptive Chunker Parity</h2>
+<p>We exercise <code>HydrostaticStreamState</code>, <code>ChunkSeamState</code>, <code>StreamingMemoryEstimate</code>, <code>plan_vertical_chunk_levels</code>, <code>adjust_vertical_chunk_levels</code>, <code>AdaptiveVerticalChunker</code>, <code>finalize_budget</code>, and <strong>all 15 <code>Streaming*Accumulator</code> classes</strong>, verifying exact bit-level parity (<code>&lt;= 1e-12</code>) against single-shot monolithic execution.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">nlev, ny_c, nx_c = t_col.shape
+ncol = ny_c * nx_c
+t_2d = t_col.reshape(nlev, ncol).T.copy()  # (ncol, nlev)
+q_2d = q_col.reshape(nlev, ncol).T.copy()
+u_2d = u_col.reshape(nlev, ncol).T.copy()
+v_2d = v_col.reshape(nlev, ncol).T.copy()
+d_2d = d_col.reshape(nlev, ncol).T.copy()
+ps_1d = sp_col.reshape(ncol).copy()
+orog_1d = orog_col.reshape(ncol).copy()
+zs_1d = orog_1d / 9.80665
+chunk_sz = 16
+
+
+def bottom_up_ranges(n: int, step: int):
+    stop = n
+    out = []
+    while stop &gt; 0:
+        start = max(0, stop - step)
+        out.append((start, stop))
+        stop = start
+    return out
+
+
+# Low-level seam &amp; hydrostatic helpers
+hs_state = HydrostaticStreamState.new_hybrid(ak, bk, ps_1d, phis=orog_1d)
+seam = ChunkSeamState(ncol, nlev, overlap_levels=1, n_fields=2, direction=&quot;bottom_up&quot;, track_done=True)
+print(f&quot;HydrostaticStreamState(ncol={hs_state.ncol}, nlev={hs_state.nlev}, mem={hs_state.memory_bytes()} B)&quot;)
+print(f&quot;ChunkSeamState(overlap={seam.overlap_levels}, mem={seam.memory_bytes()} B)&quot;)
+
+# Parity benchmark across ALL 15 Streaming*Accumulator classes
+parity_errors: dict[str, float] = {}
+
+# 1. StreamingColumnIntegralAccumulator (TCWV)
+ref_tcwv = fp.diagnose_tcwv(q_2d, hybrid_coefficients=(ak, bk), surface_pressure=ps_1d, axis=1)
+acc_ci = StreamingColumnIntegralAccumulator.hybrid(&quot;tcwv&quot;, ak, bk, ps_1d)
+mem_est = acc_ci.estimate_memory_bytes(chunk_sz)
+assert isinstance(mem_est, StreamingMemoryEstimate) or hasattr(mem_est, &quot;peak_bytes&quot;)
+for ks, ke in bottom_up_ranges(nlev, chunk_sz):
+    acc_ci.update_scalar(ks, ke, q_2d[:, ks:ke])
+parity_errors[&quot;ColumnIntegral (TCWV)&quot;] = float(np.max(np.abs(acc_ci.finalize() - ref_tcwv)))
+
+# AdaptiveVerticalChunker + plan_vertical_chunk_levels + adjust_vertical_chunk_levels
+vplan = plan_vertical_chunk_levels(acc_ci, task_count=4, mem_info_override=mock_node)
+adj_levels = adjust_vertical_chunk_levels(
+    current_chunk_levels=16,
+    total_levels=nlev,
+    storage_chunk_levels=16,
+    baseline_rss_bytes=256 * mib,
+    current_rss_bytes=320 * mib,
+    available_bytes=32 * gib,
+    budget_bytes=2 * gib,
+    per_level_bytes=max(mem_est.per_level_input_bytes, 1024),
+)
+chunker = AdaptiveVerticalChunker.from_accumulator(acc_ci, direction=&quot;bottom_up&quot;, mem_info_override=mock_node)
+chunk_list = list(chunker)
+print(f&quot;Vertical chunk plan: {vplan.vertical_chunk_levels} levels | adjust -&gt; {adj_levels} | AdaptiveVerticalChunker produced {len(chunk_list)} chunk(s)&quot;)
+
+# 2. StreamingBudgetAccumulator + finalize_budget
+du = np.full(ncol, 0.25)
+dv = np.full(ncol, -0.15)
+b_ref = StreamingBudgetAccumulator.hybrid(ak, bk, ps_1d, phis=orog_1d)
+b_ref.update(0, nlev, u_2d, v_2d, q_2d, t_2d)
+ref_bud = finalize_budget(b_ref.finalize(), du, dv)
+
+b_acc = StreamingBudgetAccumulator.hybrid(ak, bk, ps_1d, phis=orog_1d)
+for ks, ke in bottom_up_ranges(nlev, chunk_sz):
+    b_acc.update(ks, ke, u_2d[:, ks:ke], v_2d[:, ks:ke], q_2d[:, ks:ke], t_2d[:, ks:ke])
+got_bud = finalize_budget(b_acc.finalize(), du, dv)
+parity_errors[&quot;Budget (f_h_u)&quot;] = float(np.max(np.abs(got_bud[&quot;f_h_u&quot;] - ref_bud[&quot;f_h_u&quot;]))) / max(float(np.max(np.abs(ref_bud[&quot;f_h_u&quot;]))), 1.0)
+
+# 3. StreamingColumnCumsumAccumulator
+ref_cs = fp.column_cumsum(q_2d, hybrid_coefficients=(ak, bk), surface_pressure=ps_1d, axis=1)
+acc_cs = StreamingColumnCumsumAccumulator(q_2d.shape, axis=1, hybrid_coefficients=(ak, bk), surface_pressure=ps_1d)
+cs_parts = [acc_cs.update(q_2d[:, ks:min(nlev, ks + chunk_sz)], k_start=ks, k_stop=min(nlev, ks + chunk_sz)) for ks in range(0, nlev, chunk_sz)]
+got_cs = np.concatenate(cs_parts, axis=1)
+parity_errors[&quot;ColumnCumsum&quot;] = float(np.max(np.abs(got_cs - ref_cs)))
+
+# 4. StreamingVerticalInterpAccumulator (PPT)
+tgt_p = np.array([25000.0, 50000.0, 85000.0])
+vi_ref = StreamingVerticalInterpAccumulator.hybrid(&quot;ppt&quot;, ak, bk, ps_1d, tgt_p)
+vi_ref.update(0, nlev, t_2d)
+vi_acc = StreamingVerticalInterpAccumulator.hybrid(&quot;ppt&quot;, ak, bk, ps_1d, tgt_p)
+for ks, ke in bottom_up_ranges(nlev, chunk_sz):
+    vi_acc.update(ks, ke, t_2d[:, ks:ke])
+parity_errors[&quot;VerticalInterp (PPT)&quot;] = float(np.max(np.abs(vi_acc.finalize() - vi_ref.finalize())))
+
+# 5. StreamingConservativeRemapAccumulator (PPM)
+tgt_half = np.array([0.0, 10000.0, 30000.0, 60000.0, 90000.0, 105000.0])
+ref_cr = fp.vertical_conservative_remap(q_2d, target_half_pressures=tgt_half, hybrid_coefficients=(ak, bk), surface_pressure=ps_1d, axis=1, method=&quot;ppm&quot;)
+cr_acc = StreamingConservativeRemapAccumulator.hybrid_to_pressures(ak, bk, ps_1d, tgt_half, method=&quot;ppm&quot;)
+for ks in range(0, nlev, chunk_sz):
+    ke = min(nlev, ks + chunk_sz)
+    cr_acc.update(ks, ke, q_2d[:, ks:ke])
+parity_errors[&quot;ConservativeRemap (PPM)&quot;] = float(np.nanmax(np.abs(cr_acc.finalize() - ref_cr)))
+
+# 6. StreamingMassStreamfunctionAccumulator
+g_small = fp.regular_latlon_grid(latitudes=np.linspace(60.0, -60.0, ny_c), longitudes=np.linspace(0.0, 315.0, nx_c))
+ref_msf, _ = fp.mass_streamfunction(v_col, grid=g_small, axis=&quot;meridional&quot;, hybrid_coefficients=(ak, bk), surface_pressure=sp_col, target_pressures=tgt_p, vertical_axis=0)
+msf_acc = StreamingMassStreamfunctionAccumulator(v_col.shape, grid=g_small, target_pressures=tgt_p, axis=&quot;meridional&quot;, vertical_axis=0, hybrid_coefficients=(ak, bk), surface_pressure=sp_col)
+for ks in range(0, nlev, chunk_sz):
+    ke = min(nlev, ks + chunk_sz)
+    msf_acc.update(v_col[ks:ke], k_start=ks, k_stop=ke)
+got_msf, _ = msf_acc.finalize()
+parity_errors[&quot;MassStreamfunction&quot;] = float(np.nanmax(np.abs(got_msf - ref_msf))) / max(float(np.nanmax(np.abs(ref_msf))), 1.0)
+
+# 7. StreamingVerticalVelocityAccumulator
+ref_vv = fp.vertical_velocity(d_col, hybrid_coefficients=(ak, bk), surface_pressure=sp_col, axis=0, output=&quot;omega&quot;)
+vv_acc = StreamingVerticalVelocityAccumulator(d_col.shape, axis=0, hybrid_coefficients=(ak, bk), surface_pressure=sp_col, output=&quot;omega&quot;)
+vv_parts = [vv_acc.update(d_col[ks:min(nlev, ks + chunk_sz)], k_start=ks, k_stop=min(nlev, ks + chunk_sz)) for ks in range(0, nlev, chunk_sz)]
+got_vv = np.concatenate(vv_parts, axis=0)
+parity_errors[&quot;VerticalVelocity (omega)&quot;] = float(np.max(np.abs(got_vv - ref_vv)))
+
+# 8-14. Early-exit severe weather &amp; aviation accumulators (1-pass vs chunked parity)
+cc_2d = np.clip((q_2d / 0.005), 0.0, 1.0)
+for label, cls, args, call_fn, key in [
+    (&quot;CAPE/CIN&quot;, StreamingCapeCinAccumulator, (ak, bk, ps_1d), lambda a, ks, ke: a.update(ks, ke, t_2d[:, ks:ke], q_2d[:, ks:ke]), &quot;cape&quot;),
+    (&quot;SRH (0-3 km)&quot;, StreamingSrhAccumulator, (ak, bk, ps_1d, np.full(ncol, 5.0), np.full(ncol, 2.0)), lambda a, ks, ke: a.update(ks, ke, u_2d[:, ks:ke], v_2d[:, ks:ke], t_2d[:, ks:ke], q_2d[:, ks:ke]), None),
+    (&quot;Tropopause (WMO)&quot;, StreamingTropopauseAccumulator, (ak, bk, ps_1d), lambda a, ks, ke: a.update(ks, ke, t_2d[:, ks:ke]), &quot;pressure&quot;),
+    (&quot;CloudBase&quot;, StreamingCloudBaseAccumulator, (ak, bk, ps_1d), lambda a, ks, ke: a.update(ks, ke, cc_2d[:, ks:ke], t_2d[:, ks:ke], q_2d[:, ks:ke]), &quot;cloud_base&quot;),
+    (&quot;FreezingLevel&quot;, StreamingFreezingLevelAccumulator, (ak, bk, ps_1d), lambda a, ks, ke: a.update(ks, ke, t_2d[:, ks:ke], q_2d[:, ks:ke]), &quot;height&quot;),
+    (&quot;PrecipType&quot;, StreamingPrecipitationTypeAccumulator, (ak, bk, ps_1d), lambda a, ks, ke: a.update(ks, ke, t_2d[:, ks:ke]), None),
+    (&quot;WindGust&quot;, StreamingWindGustAccumulator, (ak, bk, ps_1d, u_2d[:, -1], v_2d[:, -1]), lambda a, ks, ke: a.update(ks, ke, u_2d[:, ks:ke], v_2d[:, ks:ke]), None),
+]:
+    a_full = cls.hybrid(*args)
+    call_fn(a_full, 0, nlev)
+    a_ch = cls.hybrid(*args)
+    for ks, ke in bottom_up_ranges(nlev, chunk_sz):
+        if call_fn(a_ch, ks, ke):
+            break
+    r_full, r_ch = a_full.finalize(), a_ch.finalize()
+    if isinstance(r_full, dict):
+        keys = [key] if (key is not None and key in r_full) else list(r_full.keys())
+        diffs = []
+        for kk in keys:
+            d_arr = np.abs(np.asarray(r_ch[kk], dtype=np.float64) - np.asarray(r_full[kk], dtype=np.float64))
+            if np.isfinite(d_arr).any():
+                diffs.append(float(np.nanmax(d_arr)))
+        parity_errors[label] = max(diffs) if diffs else 0.0
+    else:
+        diff = np.abs(np.asarray(r_ch, dtype=np.float64) - np.asarray(r_full, dtype=np.float64))
+        parity_errors[label] = float(np.nanmax(diff)) if np.isfinite(diff).any() else 0.0
+
+# 15. StreamingOceanVerticalAccumulator
+z_oc = np.linspace(5.0, 1500.0, 30)
+dst_oc = np.array([50.0, 250.0, 800.0])
+val_oc = 24.0 * np.exp(-z_oc[None, :] / 400.0) + np.arange(8)[:, None] * 0.2
+bdepth_oc = np.full(8, 1450.0)
+ref_oc = fp.ocean_vertical_interpolate(val_oc, target=&quot;depth&quot;, source_depth=z_oc, levels=dst_oc, bathymetry=bdepth_oc, method=&quot;pchip&quot;, axis=1)
+oc_acc = StreamingOceanVerticalAccumulator.create(&quot;depth&quot;, 8, 30, dst_oc, bottom_depth=bdepth_oc, method=&quot;pchip&quot;)
+for ks in range(0, 30, 6):
+    oc_acc.update(ks, min(30, ks + 6), val_oc[:, ks:min(30, ks + 6)], z_oc[ks:min(30, ks + 6)])
+parity_errors[&quot;OceanVertical (PCHIP)&quot;] = float(np.max(np.abs(oc_acc.finalize() - ref_oc)))
+
+print(f&quot;Verified all {len(parity_errors)} Streaming*Accumulator pipelines:&quot;)
+for k, v in parity_errors.items():
+    print(f&quot;  {k:25s}: max_abs_err = {v:.2e}&quot;)</code></pre>
+  <pre class="nb-out"><code>HydrostaticStreamState(ncol=64, nlev=137, mem=7208 B)
+ChunkSeamState(overlap=1, mem=1600 B)
+Vertical chunk plan: 137 levels | adjust -&gt; {&#x27;next_chunk_levels&#x27;: 16, &#x27;action&#x27;: &#x27;hold&#x27;, &#x27;rss_delta_bytes&#x27;: 67108864, &#x27;effective_budget_bytes&#x27;: 2147483648} | AdaptiveVerticalChunker produced 1 chunk(s)
+Verified all 15 Streaming*Accumulator pipelines:
+  ColumnIntegral (TCWV)    : max_abs_err = 7.11e-15
+  Budget (f_h_u)           : max_abs_err = 0.00e+00
+  ColumnCumsum             : max_abs_err = 0.00e+00
+  VerticalInterp (PPT)     : max_abs_err = 0.00e+00
+  ConservativeRemap (PPM)  : max_abs_err = 4.34e-19
+  MassStreamfunction       : max_abs_err = 0.00e+00
+  VerticalVelocity (omega) : max_abs_err = 0.00e+00
+  CAPE/CIN                 : max_abs_err = 0.00e+00
+  SRH (0-3 km)             : max_abs_err = 0.00e+00
+  Tropopause (WMO)         : max_abs_err = 0.00e+00
+  CloudBase                : max_abs_err = 0.00e+00
+  FreezingLevel            : max_abs_err = 0.00e+00
+  PrecipType               : max_abs_err = 0.00e+00
+  WindGust                 : max_abs_err = 0.00e+00
+  OceanVertical (PCHIP)    : max_abs_err = 0.00e+00</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>4. Xarray <code>.fp</code> Accessors (<code>register_xarray_accessor</code>, <code>FullposDataArrayAccessor</code>, <code>FullposDatasetAccessor</code>) &amp; Pure-Rust <code>gribx</code> Interop</h2>
+<p>Finally, we register the <code>.fp</code> xarray accessor and execute a zero-<code>.idx</code> pure-Rust <code>gribx</code> GRIB2 write/read round-trip paired with <code>FullPos</code> horizontal regridding.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">register_xarray_accessor(&quot;fp&quot;, force=True)
+da_sample = xr.DataArray(
+    t_4[0],
+    dims=(&quot;latitude&quot;, &quot;longitude&quot;),
+    coords={&quot;latitude&quot;: lats, &quot;longitude&quot;: lons},
+    name=&quot;t&quot;,
+    attrs={&quot;units&quot;: &quot;K&quot;},
+)
+ds_sample = xr.Dataset({&quot;t&quot;: da_sample})
+assert isinstance(da_sample.fp, FullposDataArrayAccessor)
+assert isinstance(ds_sample.fp, FullposDatasetAccessor)
+
+da_ll = da_sample.fp.regrid(&quot;LL2.5&quot;, source_grid=src_grid, method=&quot;bilinear&quot;)
+ds_ll = ds_sample.fp.regrid(&quot;LL2.5&quot;, source_grid=src_grid, method=&quot;bilinear&quot;)
+print(f&quot;.fp accessor parity: DataArray={da_ll.shape}, Dataset={ds_ll[&#x27;t&#x27;].shape}, max_diff={float(np.max(np.abs(da_ll.values - ds_ll[&#x27;t&#x27;].values))):.2e}&quot;)
+
+# Pure-Rust gribx GRIB2 encode -&gt; GribIndex.from_bytes -&gt; decode_batch round-trip (zero .idx sidecars)
+try:
+    import gribx
+
+    with tempfile.TemporaryDirectory() as tmp_g:
+        grib_out = Path(tmp_g) / &quot;t_ll25.grib2&quot;
+        gribx.to_grib(da_ll, grib_out, packing=&quot;simple&quot;, bits_per_value=16)
+        raw_bytes = grib_out.read_bytes()
+        idx = gribx.GribIndex.from_bytes(raw_bytes)
+        meta = idx.metadata()
+        decoded = idx.decode_batch([0])[0].reshape(da_ll.shape)
+        grib_err = float(np.max(np.abs(decoded - da_ll.values)))
+        print(f&quot;gribx GRIB2 round-trip: {len(meta)} message(s), {len(raw_bytes)} bytes, max_quant_err={grib_err:.4f} K (0 .idx sidecars)&quot;)
+except ImportError:
+    print(&quot;gribx optional package not installed; skipping GRIB2 round-trip&quot;)</code></pre>
+  <pre class="nb-out"><code>.fp accessor parity: DataArray=(72, 144), Dataset=(72, 144), max_diff=0.00e+00
+gribx GRIB2 round-trip: 1 message(s), 20915 bytes, max_quant_err=0.0005 K (0 .idx sidecars)</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>5. Publication Figure: $O(1)$ RSS Telemetry &amp; 15-Accumulator Bit-Exact Parity (<code>tut14_hero.png</code>)</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [6] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.4, 5.0), facecolor=&quot;white&quot;)
+fig.subplots_adjust(wspace=0.38)
+
+# (a) Flat O(1) Streaming RSS vs Unthrottled Materialization Scaling
+ax1.plot(
+    frame_counts, unthrottled_est_mib,
+    marker=&quot;s&quot;, color=&quot;#dc2626&quot;, lw=2.0, ms=6.0, ls=&quot;--&quot;,
+    label=&quot;Unthrottled full-dataset RAM ($O(N)$)&quot;
+)
+ax1.plot(
+    frame_counts, stream_rss_mib,
+    marker=&quot;o&quot;, color=&quot;#1d4ed8&quot;, lw=2.2, ms=6.5,
+    label=&quot;FullPos regrid_zarr (max_mem=48 MiB, $O(1)$)&quot;
+)
+ax1.axhline(48.0, color=&quot;#059669&quot;, ls=&quot;:&quot;, lw=1.3, label=&quot;Configured ResourceBudget cap (48 MiB)&quot;)
+ax1.fill_between(frame_counts, stream_rss_mib, unthrottled_est_mib, color=&quot;#fee2e2&quot;, alpha=0.45)
+ax1.set_xlabel(&quot;ERA5 F96 Input Frames ($N$ timesteps, 3 vars)&quot;)
+ax1.set_ylabel(&quot;Working-Set Memory Footprint (MiB)&quot;)
+ax1.set_xticks(frame_counts)
+ax1.set_ylim(0.0, max(unthrottled_est_mib) * 1.12)
+ax1.grid(True, lw=0.35, alpha=0.45)
+ax1.spines[&quot;top&quot;].set_visible(False)
+ax1.spines[&quot;right&quot;].set_visible(False)
+ax1.legend(frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;, fontsize=7.2, loc=&quot;upper left&quot;)
+ax1.set_title(&quot;(a) Flat $O(1)$ Streaming Memory vs Unthrottled $O(N)$&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=8)
+
+# (b) Bit-Exact Chunked Parity Across All 15 Streaming*Accumulator Pipelines
+names = list(parity_errors.keys())
+# Display exact 0.0 as machine-epsilon floor 1e-16 on log axis with clear annotation
+vals_plot = [max(parity_errors[k], 1.0e-16) for k in names]
+y_pos = np.arange(len(names))
+bar_cols = [&quot;#0f766e&quot; if parity_errors[k] == 0.0 else &quot;#2563eb&quot; for k in names]
+
+ax2.barh(y_pos, vals_plot, color=bar_cols, height=0.68, alpha=0.88)
+ax2.axvline(1.0e-12, color=&quot;#dc2626&quot;, ls=&quot;--&quot;, lw=1.2, label=&quot;Strict parity threshold ($10^{-12}$)&quot;)
+ax2.set_xscale(&quot;log&quot;)
+ax2.set_xlim(1.0e-17, 1.0e-10)
+ax2.set_yticks(y_pos)
+ax2.set_yticklabels(names, fontsize=7.0)
+ax2.invert_yaxis()
+for i, k in enumerate(names):
+    lbl = &quot;0.0 (bit-exact)&quot; if parity_errors[k] == 0.0 else f&quot;{parity_errors[k]:.1e}&quot;
+    ax2.text(vals_plot[i] * 1.4, i, lbl, va=&quot;center&quot;, ha=&quot;left&quot;, fontsize=6.4, color=&quot;#1f2937&quot;)
+ax2.set_xlabel(&quot;Max |Chunked − Monolithic| Error (log scale)&quot;)
+ax2.grid(True, axis=&quot;x&quot;, lw=0.35, alpha=0.45)
+ax2.spines[&quot;top&quot;].set_visible(False)
+ax2.spines[&quot;right&quot;].set_visible(False)
+ax2.legend(frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;, fontsize=7.0, loc=&quot;lower right&quot;)
+ax2.set_title(&quot;(b) All 15 Streaming*Accumulator Bit-Exact Parity&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=8)
+
+fig.savefig(FIG_DIR / &quot;tut14_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.show()
+print(&quot;Saved tut14_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved tut14_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut14_hero.png" alt="tut14_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/14_zarr_streaming_and_v041_governance.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

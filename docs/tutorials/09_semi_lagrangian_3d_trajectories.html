@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>09 · 3D Semi-Lagrangian Air-Parcel Trajectories &amp; Scheme Comparison — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/09_semi_lagrangian_3d_trajectories.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="09 / SEMI" data-anchor-label-zh="09 / SEMI">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">09 / SEMI</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>09 · 3D Semi-Lagrangian Air-Parcel Trajectories &amp; Scheme Comparison</h1>
+<p>This tutorial showcases <strong><code>sample_trajectories</code></strong> across 4-timestep 137-level ERA5 fields (<code>00Z</code>, <code>06Z</code>, <code>12Z</code>, <code>18Z</code> on 2025-01-02):</p>
+<ol><li><strong>Forward 850 hPa Subtropical Moist Inflow Ensemble</strong>: 12 air parcels released in the East Asian / Western Pacific moist inflow (<code>850 hPa</code>) and integrated forward over 18 hours with kinematic 3D advection <code>(u, v, omega)</code>.</li><li><strong>Backward 300 hPa Jet-Streak Ensemble</strong>: 12 parcels initialized in the North Pacific jet streak (<code>300 hPa</code>, <code>18Z</code>) and traced backward to <code>00Z</code>.</li><li><strong>4D Vectorized Trajectory Sampling &amp; Scheme Comparison</strong>: sampling <code>(t, u, v, q)</code> across the <code>(n_traj, n_time)</code> trajectory array in a single <code>sample_trajectories</code> call and comparing <code>linear</code>, <code>cubic</code>, <code>cubic_qm</code>, <code>vspcqm</code>, and <code>weno</code> monotonicity along moist filaments.</li></ol>
+<p><strong>Symbol covered in this notebook:</strong></p>
+<ul><li><code>sample_trajectories</code></li></ul>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import warnings
+from pathlib import Path
+
+warnings.filterwarnings(&quot;ignore&quot;)
+os.environ.setdefault(&quot;PYTHONDONTWRITEBYTECODE&quot;, &quot;1&quot;)
+
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import matplotlib.pyplot as plt
+import numpy as np
+import xarray as xr
+from skyborn.plot import add_equal_axes, curly_vector, curly_vector_key
+
+from fullpos import sample_trajectories, vertical_interpolate
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(&quot;../assets/figures&quot;)
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def style_map_axes(ax, *, land_color=&quot;#f0efe9&quot;, coast_color=&quot;#3b3b3b&quot;, coast_lw=0.55):
+    ax.add_feature(cfeature.LAND, facecolor=land_color, edgecolor=&quot;none&quot;, zorder=1)
+    ax.coastlines(resolution=&quot;110m&quot;, linewidth=coast_lw, color=coast_color, zorder=4)
+    for spine in ax.spines.values():
+        spine.set_linewidth(0.65)
+        spine.set_edgecolor(&quot;#444444&quot;)
+    gl = ax.gridlines(draw_labels=False, linewidth=0.35, color=&quot;#999999&quot;, alpha=0.45, linestyle=&quot;--&quot;)
+    gl.top_labels = False
+    gl.right_labels = False
+
+
+def despine_axes(ax):
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.75)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.75)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+
+def save_figure(fig, filename: str, dpi: int = 150):
+    out = FIG_DIR / filename
+    fig.savefig(out, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    return out
+
+
+npz_path = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if npz_path.is_file():
+    with np.load(npz_path) as d:
+        ak = d[&quot;ak&quot;].astype(np.float64)
+        bk = d[&quot;bk&quot;].astype(np.float64)
+        lats96 = d[&quot;f96_lats&quot;].astype(np.float64)
+        lons96 = d[&quot;f96_lons&quot;].astype(np.float64)
+        t_4d = d[&quot;t_f96&quot;]
+        u_4d = d[&quot;u_f96&quot;]
+        v_4d = d[&quot;v_f96&quot;]
+        q_4d = d[&quot;q_f96&quot;]
+        w_4d = d[&quot;omega_f96&quot;]
+        sp_4d = d[&quot;sp_f96&quot;]
+    print(&quot;Loaded ERA5 4-timestep (00/06/12/18Z) F96 137L sample&quot;)
+else:
+    nlev = 137
+    eta = np.linspace(0.0, 1.0, nlev + 1)
+    ak = 1000.0 * (1.0 - eta) * eta * 20.0
+    bk = np.maximum(0.0, (eta - 0.15) / 0.85) ** 1.6
+    bk[0], bk[-1] = 0.0, 1.0
+    lats96 = np.linspace(89.28, -89.28, 192)
+    lons96 = np.linspace(0.0, 360.0, 384, endpoint=False)
+    lon2d, lat2d = np.meshgrid(lons96, lats96)
+    sp_base = (101325.0 - 3000.0 * np.exp(-((lat2d - 32.0) / 10.0) ** 2)).astype(np.float32)
+    sp_4d = np.broadcast_to(sp_base[None, :, :], (4, 192, 384)).copy()
+    p3d = ak[:-1, None, None] + bk[:-1, None, None] * sp_base[None, :, :]
+    t_4d = np.empty((4, nlev, 192, 384), dtype=np.float32)
+    u_4d = np.empty_like(t_4d)
+    v_4d = np.empty_like(t_4d)
+    q_4d = np.empty_like(t_4d)
+    w_4d = np.empty_like(t_4d)
+    for ti in range(4):
+        phase = ti * 0.25
+        t_4d[ti] = 215.0 + 75.0 * (p3d / 101325.0) ** 0.286 * np.cos(np.deg2rad(lat2d))[None, :, :]
+        u_4d[ti] = (10.0 + 38.0 * np.exp(-((lat2d[None, :, :] - 35.0) / 10.0) ** 2) * np.exp(-((p3d - 28000.0) / 18000.0) ** 2))
+        v_4d[ti] = 8.0 * np.sin(np.deg2rad(lon2d * 3.0 - phase * 30.0))[None, :, :] * np.ones_like(p3d)
+        q_4d[ti] = 0.014 * (p3d / 101325.0) ** 2.4 * np.exp(-np.abs(lat2d)[None, :, :] / 24.0)
+        w_4d[ti] = -0.25 * np.sin(np.deg2rad(lon2d * 3.0 - phase * 30.0))[None, :, :] * np.sin(np.pi * p3d / 101325.0)
+    print(&quot;Generated synthetic 4-timestep 137L fallback&quot;)
+
+ds_4d = xr.Dataset(
+    {
+        &quot;t&quot;: ((&quot;time&quot;, &quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), t_4d),
+        &quot;u&quot;: ((&quot;time&quot;, &quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), u_4d),
+        &quot;v&quot;: ((&quot;time&quot;, &quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), v_4d),
+        &quot;q&quot;: ((&quot;time&quot;, &quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), q_4d),
+        &quot;omega&quot;: ((&quot;time&quot;, &quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), w_4d),
+    },
+    coords={&quot;time&quot;: np.arange(4), &quot;hybrid&quot;: np.arange(1, 138), &quot;latitude&quot;: lats96, &quot;longitude&quot;: lons96},
+)
+sp_4d_da = xr.DataArray(sp_4d, dims=(&quot;time&quot;, &quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;time&quot;: np.arange(4), &quot;latitude&quot;: lats96, &quot;longitude&quot;: lons96})</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 4-timestep (00/06/12/18Z) F96 137L sample</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Kinematic 3D Forward &amp; Backward Trajectory Integration</h2>
+<p>Using <code>sample_trajectories</code> to evaluate 3D wind <code>(u, v, omega)</code> at each 2-hour Heun substep (linearly interpolating between the 6-hourly ERA5 snapshots <code>00Z</code>, <code>06Z</code>, <code>12Z</code>, <code>18Z</code>), we advect:</p>
+<ul><li><strong>12 forward parcels</strong> released at <code>850 hPa</code> (<code>20°N–30°N</code>, <code>112°E–130°E</code>)</li><li><strong>12 backward parcels</strong> released at <code>300 hPa</code> (<code>32°N–42°N</code>, <code>135°E–155°E</code>)</li></ul>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">R_EARTH = 6371000.0
+
+
+def advect_ensemble(lat0, lon0, p0_pa, *, forward=True, n_substeps=9, dt_total=18 * 3600.0):
+    dt = (dt_total / n_substeps) * (1.0 if forward else -1.0)
+    n_traj = lat0.size
+    lat_hist = np.empty((n_traj, n_substeps + 1), dtype=np.float64)
+    lon_hist = np.empty((n_traj, n_substeps + 1), dtype=np.float64)
+    p_hist = np.empty((n_traj, n_substeps + 1), dtype=np.float64)
+
+    lat_c, lon_c, p_c = lat0.copy(), lon0.copy(), p0_pa.copy()
+    lat_hist[:, 0], lon_hist[:, 0], p_hist[:, 0] = lat_c, lon_c, p_c
+
+    def _wind_at(t_hour, la, lo, pr):
+        t_idx = np.clip(t_hour / 6.0, 0.0, 3.0)
+        i0 = min(int(np.floor(t_idx)), 2)
+        w = t_idx - i0
+        s0 = sample_trajectories(
+            ds_4d.isel(time=i0)[[&quot;u&quot;, &quot;v&quot;, &quot;omega&quot;]], la, lo, pr,
+            source_grid=&quot;F96&quot;, hybrid_coefficients=(ak, bk), surface_pressure=sp_4d_da.isel(time=i0),
+            method=&quot;cubic_qm&quot;, log_p=True,
+        )
+        s1 = sample_trajectories(
+            ds_4d.isel(time=i0 + 1)[[&quot;u&quot;, &quot;v&quot;, &quot;omega&quot;]], la, lo, pr,
+            source_grid=&quot;F96&quot;, hybrid_coefficients=(ak, bk), surface_pressure=sp_4d_da.isel(time=i0 + 1),
+            method=&quot;cubic_qm&quot;, log_p=True,
+        )
+        u_i = (1.0 - w) * s0[&quot;u&quot;].values + w * s1[&quot;u&quot;].values
+        v_i = (1.0 - w) * s0[&quot;v&quot;].values + w * s1[&quot;v&quot;].values
+        om_i = (1.0 - w) * s0[&quot;omega&quot;].values + w * s1[&quot;omega&quot;].values
+        return u_i, v_i, om_i
+
+    for step in range(n_substeps):
+        t_hr = (step * dt / 3600.0) if forward else (18.0 + step * dt / 3600.0)
+        u1, v1, om1 = _wind_at(t_hr, lat_c, lon_c, p_c)
+        dlat1 = np.rad2deg(v1 * dt / R_EARTH)
+        dlon1 = np.rad2deg(u1 * dt / (R_EARTH * np.cos(np.deg2rad(np.clip(lat_c, -85.0, 85.0)))))
+        lat_p = np.clip(lat_c + dlat1, -88.0, 88.0)
+        lon_p = (lon_c + dlon1) % 360.0
+        p_p = np.clip(p_c + om1 * dt, 5000.0, 101000.0)
+
+        u2, v2, om2 = _wind_at(t_hr + dt / 3600.0, lat_p, lon_p, p_p)
+        dlat2 = np.rad2deg(v2 * dt / R_EARTH)
+        dlon2 = np.rad2deg(u2 * dt / (R_EARTH * np.cos(np.deg2rad(np.clip(lat_p, -85.0, 85.0)))))
+        lat_c = np.clip(lat_c + 0.5 * (dlat1 + dlat2), -88.0, 88.0)
+        lon_c = (lon_c + 0.5 * (dlon1 + dlon2)) % 360.0
+        p_c = np.clip(p_c + 0.5 * (om1 + om2) * dt, 5000.0, 101000.0)
+        lat_hist[:, step + 1], lon_hist[:, step + 1], p_hist[:, step + 1] = lat_c, lon_c, p_c
+
+    return lat_hist, lon_hist, p_hist
+
+
+# 12 forward 850 hPa moist inflow parcels + 12 backward 300 hPa jet parcels
+la_inflow, lo_inflow = np.meshgrid(np.linspace(21.0, 29.0, 3), np.linspace(114.0, 128.0, 4))
+fwd_lat, fwd_lon, fwd_p = advect_ensemble(la_inflow.ravel(), lo_inflow.ravel(), np.full(12, 85000.0), forward=True)
+
+la_jet, lo_jet = np.meshgrid(np.linspace(33.0, 41.0, 3), np.linspace(142.0, 158.0, 4))
+bwd_lat, bwd_lon, bwd_p = advect_ensemble(la_jet.ravel(), lo_jet.ravel(), np.full(12, 30000.0), forward=False)
+# Reorder backward trajectories chronologically (00Z -&gt; 18Z)
+bwd_lat, bwd_lon, bwd_p = bwd_lat[:, ::-1], bwd_lon[:, ::-1], bwd_p[:, ::-1]
+
+# Sample 4D ERA5 fields along the 4 synchronized synoptic times (indices 0, 3, 6, 9 = 00Z, 06Z, 12Z, 18Z)
+syn_idx = [0, 3, 6, 9]
+fwd_4d = sample_trajectories(
+    ds_4d[[&quot;t&quot;, &quot;q&quot;, &quot;u&quot;, &quot;v&quot;]],
+    fwd_lat[:, syn_idx],
+    fwd_lon[:, syn_idx],
+    fwd_p[:, syn_idx],
+    source_grid=&quot;F96&quot;,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp_4d_da,
+    method=&quot;vspcqm&quot;,
+    log_p=True,
+    time_axis=1,
+)
+bwd_4d = sample_trajectories(
+    ds_4d[[&quot;t&quot;, &quot;q&quot;, &quot;u&quot;, &quot;v&quot;]],
+    bwd_lat[:, syn_idx],
+    bwd_lon[:, syn_idx],
+    bwd_p[:, syn_idx],
+    source_grid=&quot;F96&quot;,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp_4d_da,
+    method=&quot;vspcqm&quot;,
+    log_p=True,
+    time_axis=1,
+)
+# Potential temperature theta = T * (100000 / p) ** 0.285714
+fwd_theta = fwd_4d[&quot;t&quot;].values * (100000.0 / fwd_p[:, syn_idx]) ** (2.0 / 7.0)
+bwd_theta = bwd_4d[&quot;t&quot;].values * (100000.0 / bwd_p[:, syn_idx]) ** (2.0 / 7.0)
+print(
+    f&quot;4D trajectory sampling complete — forward mean dtheta: {float((fwd_theta[:, -1] - fwd_theta[:, 0]).mean()):+.2f} K | &quot;
+    f&quot;backward jet mean dtheta: {float((bwd_theta[:, -1] - bwd_theta[:, 0]).mean()):+.2f} K&quot;
+)</code></pre>
+  <pre class="nb-out"><code>4D trajectory sampling complete — forward mean dtheta: +1.28 K | backward jet mean dtheta: +5.19 K</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. SL3D Scheme Monotonicity &amp; Quasi-Monotone Check</h2>
+<p>Along the 12 forward moist-inflow trajectories, we compare <code>sample_trajectories</code> across all five OpenIFS schemes (<code>linear</code>, <code>cubic</code>, <code>cubic_qm</code>, <code>vspcqm</code>, and <code>weno</code>), verifying non-negative specific humidity ($q \ge 0$) and quasi-monotone overshoot suppression.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">scheme_q = {}
+for m in (&quot;linear&quot;, &quot;cubic&quot;, &quot;cubic_qm&quot;, &quot;vspcqm&quot;, &quot;weno&quot;):
+    res = sample_trajectories(
+        ds_4d[&quot;q&quot;],
+        fwd_lat[:, syn_idx],
+        fwd_lon[:, syn_idx],
+        fwd_p[:, syn_idx],
+        source_grid=&quot;F96&quot;,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp_4d_da,
+        method=m,
+        log_p=True,
+        time_axis=1,
+    )
+    scheme_q[m] = res.values * 1000.0
+    print(f&quot;  scheme={m:8s}: min(q)={scheme_q[m].min():.4f} g/kg, max(q)={scheme_q[m].max():.4f} g/kg&quot;)
+
+# 500 hPa wind at 12Z for Cartopy background
+w500 = vertical_interpolate(
+    ds_4d.isel(time=2)[[&quot;t&quot;, &quot;u&quot;, &quot;v&quot;]],
+    target=&quot;pressure&quot;,
+    levels=[50000.0],
+    variables=[&quot;t&quot;, &quot;u&quot;, &quot;v&quot;],
+    surface_pressure=sp_4d_da.isel(time=2),
+    hybrid_coefficients=(ak, bk),
+).isel(pressure=0)</code></pre>
+  <pre class="nb-out"><code>  scheme=linear  : min(q)=0.9506 g/kg, max(q)=12.8446 g/kg
+  scheme=cubic   : min(q)=0.6848 g/kg, max(q)=12.8677 g/kg
+  scheme=cubic_qm: min(q)=0.6848 g/kg, max(q)=12.8677 g/kg
+  scheme=vspcqm  : min(q)=0.6787 g/kg, max(q)=12.8691 g/kg
+  scheme=weno    : min(q)=0.6815 g/kg, max(q)=12.8687 g/kg</code></pre>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># Build 3-panel tut09_hero.png in Skyborn style
+fig = plt.figure(figsize=(13.2, 9.0))
+gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1.0], hspace=0.33, wspace=0.28)
+
+# (a) Cartopy map with 500 hPa wind + curly_vector + 3D trajectories colored by pressure
+ax_map = fig.add_subplot(gs[0, :], projection=ccrs.PlateCarree())
+ax_map.set_extent([82, 178, 12, 52], crs=ccrs.PlateCarree())
+style_map_axes(ax_map)
+
+w500_sub = w500.sortby(&quot;latitude&quot;).sel(latitude=slice(10, 56), longitude=slice(80, 182))
+spd500 = np.hypot(w500_sub[&quot;u&quot;].values, w500_sub[&quot;v&quot;].values)
+cf_m = ax_map.contourf(
+    w500_sub[&quot;longitude&quot;].values, w500_sub[&quot;latitude&quot;].values, spd500,
+    levels=np.linspace(5, 65, 13), cmap=cmaps.MPL_YlGnBu, extend=&quot;max&quot;,
+    transform=ccrs.PlateCarree(), alpha=0.72, zorder=2,
+)
+cv = curly_vector(
+    ax_map, w500_sub[&quot;longitude&quot;].values, w500_sub[&quot;latitude&quot;].values,
+    w500_sub[&quot;u&quot;].values, w500_sub[&quot;v&quot;].values,
+    transform=ccrs.PlateCarree(), density=0.80, linewidth=0.82, color=&quot;#222222&quot;,
+    arrowstyle=&quot;-&gt;&quot;, arrowsize=1.08, integration_direction=&quot;both&quot;, zorder=3,
+)
+curly_vector_key(ax_map, cv, U=35.0, units=&quot;m/s&quot;, loc=&quot;lower right&quot;, width=0.14, height=0.075)
+
+p_norm = plt.Normalize(vmin=200.0, vmax=950.0)
+traj_cmap = cmaps.NCV_jet
+for i in range(fwd_lat.shape[0]):
+    ax_map.plot(fwd_lon[i], fwd_lat[i], color=&quot;#111111&quot;, lw=1.8, alpha=0.55, transform=ccrs.PlateCarree(), zorder=5)
+    sc_t = ax_map.scatter(fwd_lon[i], fwd_lat[i], c=fwd_p[i] / 100.0, cmap=traj_cmap, norm=p_norm, s=16, transform=ccrs.PlateCarree(), zorder=6)
+    ax_map.plot(fwd_lon[i, 0], fwd_lat[i, 0], marker=&quot;o&quot;, ms=4.5, color=&quot;#1659c4&quot;, markeredgecolor=&quot;white&quot;, transform=ccrs.PlateCarree(), zorder=7)
+for i in range(bwd_lat.shape[0]):
+    ax_map.plot(bwd_lon[i], bwd_lat[i], color=&quot;#111111&quot;, lw=1.8, ls=&quot;--&quot;, alpha=0.55, transform=ccrs.PlateCarree(), zorder=5)
+    ax_map.scatter(bwd_lon[i], bwd_lat[i], c=bwd_p[i] / 100.0, cmap=traj_cmap, norm=p_norm, s=16, transform=ccrs.PlateCarree(), zorder=6)
+    ax_map.plot(bwd_lon[i, -1], bwd_lat[i, -1], marker=&quot;^&quot;, ms=5.0, color=&quot;#d9480f&quot;, markeredgecolor=&quot;white&quot;, transform=ccrs.PlateCarree(), zorder=7)
+
+ax_map.set_title(&quot;(a) 3D Semi-Lagrangian Ensembles (Forward 850 hPa Circles · Backward 300 hPa Triangles)&quot;, loc=&quot;left&quot;, fontsize=10.5, fontweight=&quot;bold&quot;, pad=8)
+cb_p = fig.colorbar(sc_t, cax=add_equal_axes(ax_map, loc=&quot;right&quot;, pad=0.015, width=0.018))
+cb_p.set_label(&quot;Parcel Pressure Altitude (hPa)&quot;, fontsize=9.0)
+cb_p.ax.invert_yaxis()
+
+# (b) Lagrangian time evolution of p(t) &amp; theta(t)
+hours = np.array([0, 6, 12, 18])
+ax_ev = fig.add_subplot(gs[1, 0])
+for i in range(fwd_p.shape[0]):
+    ax_ev.plot(hours, fwd_p[i, syn_idx] / 100.0, color=&quot;#1659c4&quot;, alpha=0.45, lw=1.1)
+    ax_ev.plot(hours, bwd_p[i, syn_idx] / 100.0, color=&quot;#d9480f&quot;, alpha=0.45, lw=1.1, ls=&quot;--&quot;)
+ax_ev.plot(hours, fwd_p[:, syn_idx].mean(axis=0) / 100.0, color=&quot;#1659c4&quot;, lw=2.4, marker=&quot;o&quot;, label=&quot;850 hPa Inflow Mean $p$&quot;)
+ax_ev.plot(hours, bwd_p[:, syn_idx].mean(axis=0) / 100.0, color=&quot;#d9480f&quot;, lw=2.4, ls=&quot;--&quot;, marker=&quot;^&quot;, label=&quot;300 hPa Jet Mean $p$&quot;)
+ax_ev.set_ylim(950, 200)
+ax_ev.set_xticks(hours)
+ax_ev.set_xticklabels([&quot;00Z&quot;, &quot;06Z&quot;, &quot;12Z&quot;, &quot;18Z&quot;])
+ax_ev.set_title(&quot;(b) Lagrangian Pressure Evolution $p(t)$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
+ax_ev.set_xlabel(&quot;UTC Time (2025-01-02)&quot;, fontsize=9.0)
+ax_ev.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.0)
+ax_ev.legend(loc=&quot;center right&quot;, frameon=True, fontsize=8.0)
+despine_axes(ax_ev)
+
+# (c) Moisture difference vs linear (SL3D scheme comparison)
+ax_sc = fig.add_subplot(gs[1, 1])
+styles = {
+    &quot;cubic&quot;: (&quot;#d9480f&quot;, &quot;--&quot;, 1.7),
+    &quot;cubic_qm&quot;: (&quot;#1659c4&quot;, &quot;-&quot;, 2.1),
+    &quot;vspcqm&quot;: (&quot;#0d9488&quot;, &quot;-.&quot;, 2.0),
+    &quot;weno&quot;: (&quot;#111111&quot;, &quot;:&quot;, 1.6),
+}
+ref_lin = scheme_q[&quot;linear&quot;].mean(axis=0)
+for m, (col, ls, lw) in styles.items():
+    dq_mg = (scheme_q[m].mean(axis=0) - ref_lin) * 1000.0
+    ax_sc.plot(hours, dq_mg, color=col, ls=ls, lw=lw, marker=&quot;o&quot;, ms=4.0, label=m)
+ax_sc.axhline(0.0, color=&quot;#888888&quot;, lw=0.8, ls=&quot;--&quot;)
+ax_sc.set_xticks(hours)
+ax_sc.set_xticklabels([&quot;00Z&quot;, &quot;06Z&quot;, &quot;12Z&quot;, &quot;18Z&quot;])
+ax_sc.set_title(&quot;(c) Higher-Order SL3D vs. Linear $\\Delta q(t)$ (sample_trajectories)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
+ax_sc.set_xlabel(&quot;UTC Time (2025-01-02)&quot;, fontsize=9.0)
+ax_sc.set_ylabel(&quot;$\\Delta q = q_{\\mathrm{scheme}} - q_{\\mathrm{linear}}$ (mg kg$^{-1}$)&quot;, fontsize=9.0)
+ax_sc.legend(loc=&quot;best&quot;, frameon=True, ncol=2, fontsize=8.0)
+despine_axes(ax_sc)
+
+save_figure(fig, &quot;tut09_hero.png&quot;, dpi=150)
+plt.show()</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut09_hero.png" alt="tut09_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/09_semi_lagrangian_3d_trajectories.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

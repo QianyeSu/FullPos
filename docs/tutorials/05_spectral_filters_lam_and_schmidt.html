@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>05 · Spectral Filters, Bi-Fourier LAM + Boyd E-Zone &amp; Schmidt Stretched Sphere — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/05_spectral_filters_lam_and_schmidt.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="05 / SPECTRAL" data-anchor-label-zh="05 / SPECTRAL">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">05 / SPECTRAL</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>05 · Spectral Filters, Bi-Fourier LAM + Boyd E-Zone &amp; Schmidt Stretched Sphere</h1>
+<p>Beyond unstretched global harmonics, operational NWP post-processing requires three specialized spectral engines—all implemented natively in Pure Rust inside FullPos:</p>
+<ol><li><strong>Global &amp; Multi-Level Spectral Filtering</strong>: OpenIFS <code>FPFILTER</code> Gaussian &amp; THX low-pass profiles (<code>SpectralFilter</code>, <code>fpfilter_profile</code>, <code>gaussian_filter_profile</code>, <code>low_pass_filter_profile</code>), ECMWF MIR Cesàro summation (<code>cesaro_filter_profile</code>, <code>cesaro_summation_filter</code>) and <code>(m, n)</code> <code>bandpass_spectral_filter</code>, single-pass fused filtering (<code>spectral_filter</code>, <code>spectral_filter_fused</code>, <code>generic_spectral_filter</code>, <code>filter_spectral_coefficients</code>, <code>level_specific_spectral_filter</code>), spatial boundary frames (<code>frame_indices</code>, <code>frame_filter</code>, <code>frame_expand</code>), and filter persistence (<code>save_spectral_filter</code>, <code>load_spectral_filter</code>).</li><li><strong>Limited-Area Model (LAM) Bi-Fourier Spectral Transforms</strong>: Automatic 5-smooth FFT sizing (<code>lam_next_fft_size</code>), Boyd <code>erf</code> / cubic-Hermite bi-periodic E-zone extension &amp; cropping (<code>lam_extend_ezone</code>, <code>lam_crop_ci_domain</code>), and <code>LamSpectralTransform</code> with exact spectral derivatives, vorticity/divergence, elliptic filters, and norms (<code>lam_geometry_info</code>, <code>lam_fit</code>, <code>lam_synthesis</code>, <code>lam_uv_to_vordiv</code>, <code>lam_vordiv_to_uv</code>, <code>lam_derivatives</code>, <code>lam_derivatives_spectral</code>, <code>lam_spectral_filter</code>, <code>lam_spectral_filter_coeffs</code>, <code>lam_spectral_norms</code>).</li><li><strong>Schmidt Conformal Stretched-Sphere Transforms &amp; Non-Diagonal Dilation Filters</strong>: Variable-resolution ARPEGE / OpenIFS stretching (<code>schmidt_coordinates</code>, <code>schmidt_map_factor</code>, <code>stretched_map_factor</code>, <code>schmidt_rotate_winds</code>, <code>schmidt_spectral_fit</code>, <code>schmidt_spectral_synthesis</code>, <code>schmidt_spectral_regrid</code>, <code>schmidt_spectral_regrid_vector</code>) and <code>CPFPFILTER</code>/<code>DILAT_CALC</code> non-diagonal filtering (<code>StretchedSpectralFilter</code>, <code>build_stretched_filter_matrix</code>, <code>apply_stretched_filter</code>, <code>save_filter_matrix</code>, <code>load_filter_matrix</code>) focused over East Asia.</li></ol>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import tempfile
+from pathlib import Path
+import numpy as np
+import xarray as xr
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import skyborn.plot as splot
+
+import fullpos as fp
+from fullpos import (
+    grid_latitudes,
+    grid_longitudes,
+    crop_area,
+    spectral_fit,
+    SpectralFilter,
+    fpfilter_profile,
+    gaussian_filter_profile,
+    low_pass_filter_profile,
+    cesaro_filter_profile,
+    cesaro_summation_filter,
+    bandpass_spectral_filter,
+    generic_spectral_filter,
+    filter_spectral_coefficients,
+    spectral_filter,
+    spectral_filter_fused,
+    level_specific_spectral_filter,
+    frame_indices,
+    frame_filter,
+    frame_expand,
+    save_spectral_filter,
+    load_spectral_filter,
+    LamSpectralTransform,
+    lam_next_fft_size,
+    lam_extend_ezone,
+    lam_crop_ci_domain,
+    lam_geometry_info,
+    lam_fit,
+    lam_synthesis,
+    lam_uv_to_vordiv,
+    lam_vordiv_to_uv,
+    lam_derivatives,
+    lam_derivatives_spectral,
+    lam_spectral_filter,
+    lam_spectral_filter_coeffs,
+    lam_spectral_norms,
+    schmidt_coordinates,
+    schmidt_map_factor,
+    stretched_map_factor,
+    schmidt_rotate_winds,
+    schmidt_spectral_fit,
+    schmidt_spectral_synthesis,
+    schmidt_spectral_regrid,
+    schmidt_spectral_regrid_vector,
+    StretchedSpectralFilter,
+    build_stretched_filter_matrix,
+    apply_stretched_filter,
+    save_filter_matrix,
+    load_filter_matrix,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+sample_file = DATA_DIR / &quot;era5_o320_ml_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        t_f160_5l = z[&quot;t_f160&quot;].astype(np.float64)       # (5, 320, 640)
+        u_f160_5l = z[&quot;u_f160&quot;].astype(np.float64)
+        v_f160_5l = z[&quot;v_f160&quot;].astype(np.float64)
+        f160_lats = z[&quot;f160_lats&quot;].astype(np.float64)
+        f160_lons = z[&quot;f160_lons&quot;].astype(np.float64)
+    print(&quot;Loaded ERA5 F160 5-level sample for global filter, LAM &amp; Schmidt demos&quot;)
+else:
+    f160_lats = grid_latitudes(&quot;F160&quot;)
+    f160_lons = grid_longitudes(&quot;F160&quot;)
+    lon2, lat2 = np.meshgrid(f160_lons, f160_lats)
+    base_t = 260.0 - 30.0 * np.sin(np.deg2rad(lat2))**2 + 8.0 * np.cos(np.deg2rad(5 * lon2)) * np.exp(-((lat2 - 35.0) / 14.0)**2)
+    t_f160_5l = np.stack([base_t + 8.0 * k for k in range(5)], axis=0)
+    u_f160_5l = np.stack([25.0 * np.exp(-((np.abs(lat2) - 34.0) / 11.0)**2) + 4.0 * np.sin(np.deg2rad(4 * lon2)) for _ in range(5)], axis=0)
+    v_f160_5l = np.stack([7.0 * np.cos(np.deg2rad(4 * lon2)) * np.exp(-((np.abs(lat2) - 34.0) / 11.0)**2) for _ in range(5)], axis=0)
+    print(&quot;Generated synthetic F160 5-level sample for offline fallback&quot;)</code></pre>
+  <pre class="nb-out"><code>Loaded ERA5 F160 5-level sample for global filter, LAM &amp; Schmidt demos</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Global Spectral Filter Profiles, Fused Filtering, Level-Specific &amp; Frame Filters</h2>
+<p>We build OpenIFS <code>FPFILTER</code> profiles (<code>fpfilter_profile</code>, <code>gaussian_filter_profile</code>, <code>low_pass_filter_profile</code>, <code>cesaro_filter_profile</code>, <code>SpectralFilter</code>), apply single-pass fused filtering (<code>spectral_filter</code>, <code>spectral_filter_fused</code>, <code>generic_spectral_filter</code>, <code>cesaro_summation_filter</code>, <code>bandpass_spectral_filter</code>, <code>filter_spectral_coefficients</code>, <code>level_specific_spectral_filter</code>), test <code>frame_indices</code> / <code>frame_filter</code> / <code>frame_expand</code>, and verify <code>.npz</code> filter serialization (<code>save_spectral_filter</code>, <code>load_spectral_filter</code>, <code>save_filter_matrix</code>, <code>load_filter_matrix</code>).</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">NTRUNC = 159
+w_fp = fpfilter_profile(NTRUNC, kind=&quot;gaussian&quot;, cutoff=80)
+w_gauss = gaussian_filter_profile(NTRUNC, cutoff=80, exponent=1.0)
+w_low = low_pass_filter_profile(NTRUNC, cutoff=90, selectivity=2.0, exponent=1.0)
+w_ces = cesaro_filter_profile(NTRUNC, k=2.0, tmin=1)
+
+sf_obj = SpectralFilter.low_pass(NTRUNC, cutoff=90, selectivity=2.0, exponent=1.0)
+t500_da = xr.DataArray(t_f160_5l[2], dims=(&quot;latitude&quot;, &quot;longitude&quot;),
+                       coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}, name=&quot;t500&quot;)
+t5l_da = xr.DataArray(t_f160_5l, dims=(&quot;level&quot;, &quot;latitude&quot;, &quot;longitude&quot;),
+                      coords={&quot;level&quot;: [80, 260, 570, 910, 1012], &quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}, name=&quot;t&quot;)
+
+# Single-pass fused global filters &amp; coefficient-space filter
+t_trunc = spectral_filter(t500_da, grid=&quot;F160&quot;, ntrunc=63)
+t_fused = spectral_filter_fused(t_f160_5l[2], grid=&quot;F160&quot;, filter_kind=&quot;gaussian&quot;, ntrunc=NTRUNC, cutoff=80)
+t_gen = generic_spectral_filter(t_f160_5l[2], grid=&quot;F160&quot;, filter_kind=&quot;gaussian&quot;, ntrunc=NTRUNC, cutoff=80)
+t_ces = cesaro_summation_filter(t500_da, grid=&quot;F160&quot;, ntrunc=NTRUNC, k=2.0, tmin=1)
+t_band = bandpass_spectral_filter(t500_da, grid=&quot;F160&quot;, ntrunc=NTRUNC, min_m=4, max_m=15, min_n=4, max_n=20)
+coeffs_500 = spectral_fit(t_f160_5l[2], grid=&quot;F160&quot;, ntrunc=NTRUNC)
+coeffs_filt = filter_spectral_coefficients(coeffs_500, filter_kind=&quot;low_pass&quot;, ntrunc=NTRUNC, cutoff=90)
+
+# Level-specific spectral filtering (sharper upper-level smoothing, finer boundary-layer retention)
+t_lvl_filt = level_specific_spectral_filter(
+    t5l_da, grid=&quot;F160&quot;, ntrunc=NTRUNC,
+    cutoffs=[45, 65, 90, 120, 150], filter_kind=&quot;gaussian&quot;, level_axis=&quot;level&quot;,
+)
+
+# Spatial boundary frame filter &amp; expand (boundary-condition rim extraction)
+f_idx = frame_indices((320, 640), frame=18)
+t_frame_compact = frame_filter(t500_da, frame=18, mode=&quot;compact&quot;)
+t_frame_expanded = frame_expand(t_frame_compact, frame=18, shape=(320, 640))
+
+# Persistence round-trips in ephemeral TemporaryDirectory (never printing full paths)
+with tempfile.TemporaryDirectory() as tmpdir:
+    p_sf = Path(tmpdir) / &quot;lowpass_t159.npz&quot;
+    p_fm = Path(tmpdir) / &quot;gauss_matrix.npz&quot;
+    save_spectral_filter(p_sf, sf_obj)
+    sf_loaded = load_spectral_filter(p_sf)
+    save_filter_matrix(p_fm, w_gauss)
+    fm_loaded = load_filter_matrix(p_fm)
+
+print(f&quot;Fused vs generic Gaussian filter parity max_abs: {float(np.max(np.abs(t_fused - t_gen))):.2e} K&quot;)
+print(f&quot;Synoptic bandpass (m=4..15, n=4..20) amplitude:  std={float(t_band.std()):.2f} K, max={float(np.max(np.abs(t_band))):.2f} K&quot;)
+print(f&quot;Level-specific filter stds (top-&gt;bot):           {[round(float(t_lvl_filt.isel(level=i).std()), 2) for i in range(5)]}&quot;)
+n_frame_pts = int(f_idx[&quot;flat_index&quot;].size)
+print(f&quot;Frame filter (width=18): {n_frame_pts:,} boundary pts kept ({100.0 * n_frame_pts / (320*640):.1f}%), expanded shape={t_frame_expanded.shape}&quot;)
+print(f&quot;Filter I/O roundtrips | SpectralFilter diff={float(np.max(np.abs(sf_loaded.profile - sf_obj.profile))):.1e} | matrix diff={float(np.max(np.abs(fm_loaded[&#x27;profile&#x27;] - w_gauss))):.1e}&quot;)</code></pre>
+  <pre class="nb-out"><code>Fused vs generic Gaussian filter parity max_abs: 0.00e+00 K
+Synoptic bandpass (m=4..15, n=4..20) amplitude:  std=2.10 K, max=10.14 K
+Level-specific filter stds (top-&gt;bot):           [14.2, 8.83, 14.29, 15.59, 19.16]
+Frame filter (width=18): 33,264 boundary pts kept (16.2%), expanded shape=(320, 640)
+Filter I/O roundtrips | SpectralFilter diff=0.0e+00 | matrix diff=0.0e+00</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. Bi-Fourier Limited-Area Model (LAM) + Boyd E-Zone over East Asia</h2>
+<p>Non-periodic regional fields produce severe Gibbs ringing under raw 2D FFTs. <code>lam_extend_ezone</code> pads the physical <code>C+I</code> subdomain into a smooth bi-periodic <code>C+I+E</code> box sized via <code>lam_next_fft_size</code>, enabling exact Bi-Fourier <code>LamSpectralTransform</code> analysis, spectral derivatives (<code>lam_derivatives</code>, <code>lam_derivatives_spectral</code>), vorticity/divergence (<code>lam_uv_to_vordiv</code>, <code>lam_vordiv_to_uv</code>), elliptic filtering (<code>lam_spectral_filter</code>, <code>lam_spectral_filter_coeffs</code>), and <code>lam_crop_ci_domain</code> recovery with <code>0.0</code> interior distortion.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code"># Extract East Asia regional C+I subdomain [15N..55N, 85E..145E] from ERA5 ~260 hPa jet
+t_ea_ci = crop_area(
+    xr.DataArray(t_f160_5l[1], dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}),
+    area=(55.0, 85.0, 15.0, 145.0),
+)
+u_ea_ci = crop_area(
+    xr.DataArray(u_f160_5l[1], dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}),
+    area=(55.0, 85.0, 15.0, 145.0),
+)
+v_ea_ci = crop_area(
+    xr.DataArray(v_f160_5l[1], dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}),
+    area=(55.0, 85.0, 15.0, 145.0),
+)
+ny_ci, nx_ci = t_ea_ci.shape
+ny_fft = lam_next_fft_size(ny_ci + 14)
+nx_fft = lam_next_fft_size(nx_ci + 14)
+
+# Extend physical C+I domain into bi-periodic C+I+E with Boyd erf window
+t_ext = lam_extend_ezone(t_ea_ci, target_shape=(ny_fft, nx_fft), method=&quot;boyd&quot;)
+u_ext = lam_extend_ezone(u_ea_ci.values, target_shape=(ny_fft, nx_fft), method=&quot;boyd&quot;)
+v_ext = lam_extend_ezone(v_ea_ci.values, target_shape=(ny_fft, nx_fft), method=&quot;boyd&quot;)
+
+# Verify exact C+I interior preservation on crop
+t_cropped = lam_crop_ci_domain(t_ext)
+ezone_interior_err = float(np.max(np.abs(t_cropped.values - t_ea_ci.values)))
+
+# Configure reusable LamSpectralTransform &amp; exercise all LAM spectral primitives
+dx_m = 62_000.0
+dy_m = 62_000.0
+nmsmax, nsmax = nx_fft // 2 - 2, ny_fft // 2 - 2
+lam_tf = LamSpectralTransform(nx_fft, ny_fft, dx_m, dy_m, nmsmax=nmsmax, nsmax=nsmax)
+ginfo = lam_geometry_info(nx_fft, ny_fft, dx_m, dy_m, nmsmax, nsmax)
+
+t_lam_sp = lam_fit(t_ext.values, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+t_lam_rt = lam_synthesis(t_lam_sp, nx=nx_fft, ny=ny_fft, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+dt_dx, dt_dy = lam_derivatives(t_ext.values, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+dt_dx_sp, dt_dy_sp = lam_derivatives_spectral(t_lam_sp, nx=nx_fft, ny=ny_fft, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+
+u_sp = lam_fit(u_ext, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+v_sp = lam_fit(v_ext, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+vor_sp, div_sp, mean_u, mean_v = lam_uv_to_vordiv(u_sp, v_sp, nx=nx_fft, ny=ny_fft, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+u_back_sp, v_back_sp = lam_vordiv_to_uv(vor_sp, div_sp, nx=nx_fft, ny=ny_fft, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax, mean_u=mean_u, mean_v=mean_v)
+vor_grid = lam_synthesis(vor_sp, nx=nx_fft, ny=ny_fft, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+
+t_lam_filt = lam_spectral_filter(t_ext.values, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax, kind=&quot;elliptic&quot;, cutoff=0.45)
+t_lam_sp_filt = lam_spectral_filter_coeffs(t_lam_sp, nx=nx_fft, ny=ny_fft, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax, kind=&quot;elliptic&quot;, cutoff=0.45)
+lam_norms = lam_spectral_norms(t_lam_sp, nx=nx_fft, ny=ny_fft, dx=dx_m, dy=dy_m, nmsmax=nmsmax, nsmax=nsmax)
+
+print(f&quot;LAM C+I {t_ea_ci.shape} -&gt; C+I+E ({ny_fft}, {nx_fft}) | crop interior err: {ezone_interior_err:.1e} K&quot;)
+print(f&quot;LamSpectralTransform ({ginfo[&#x27;nspec2&#x27;]} spectral coeffs) | lam_norms rms={lam_norms[&#x27;rms&#x27;]:.2f} K&quot;)
+print(f&quot;LAM derivatives | max |dT/dx|={np.max(np.abs(dt_dx))*1e5:.2f} K/100km | u_back_sp diff={float(np.max(np.abs(u_back_sp - u_sp))):.2e}&quot;)</code></pre>
+  <pre class="nb-out"><code>LAM C+I (71, 106) -&gt; C+I+E (90, 120) | crop interior err: 0.0e+00 K
+LamSpectralTransform (7832 spectral coeffs) | lam_norms rms=226.26 K
+LAM derivatives | max |dT/dx|=5.94 K/100km | u_back_sp diff=8.88e-16</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. Schmidt Conformal Stretched Sphere &amp; Non-Diagonal Stretched Filtering over East Asia</h2>
+<p>To concentrate global spectral resolution over East Asia without lateral boundary conditions, ARPEGE / OpenIFS apply a conformal Schmidt map with stretching factor $c = \mathrm{RSTRET} = 2.5$ centered at the tilted pole $(\lambda_p, \phi_p) = (115^\circ\mathrm{E}, 32^\circ\mathrm{N})$. Resolution scales linearly with the map factor $M \in [1/c, c]$, and spectral filtering requires the non-diagonal <code>DILAT_CALC</code> folded dilation matrix (<code>StretchedSpectralFilter</code>, <code>build_stretched_filter_matrix</code>, <code>apply_stretched_filter</code>).</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">RSTRET = 2.5
+LON_P, LAT_P = 115.0, 32.0
+
+# Conformal coordinates &amp; map factor on F48 stretched grid focused on East Asia
+sch_coords = schmidt_coordinates(&quot;F48&quot;, rstret=RSTRET, lon_p=LON_P, lat_p=LAT_P)
+mf_tilted = schmidt_map_factor(&quot;F48&quot;, rstret=RSTRET, lon_p=LON_P, lat_p=LAT_P)
+mf_axial = stretched_map_factor(&quot;F48&quot;, RSTRET)
+
+# Regrid ERA5 F160 unstretched scalar &amp; vector fields onto the East-Asia stretched F48 sphere
+t_src_da = xr.DataArray(t_f160_5l[2], dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}, name=&quot;t&quot;)
+u_src_da = xr.DataArray(u_f160_5l[1], dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}, name=&quot;u&quot;)
+v_src_da = xr.DataArray(v_f160_5l[1], dims=(&quot;latitude&quot;, &quot;longitude&quot;), coords={&quot;latitude&quot;: f160_lats, &quot;longitude&quot;: f160_lons}, name=&quot;v&quot;)
+
+t_stretched = schmidt_spectral_regrid(
+    t_src_da, source_grid=&quot;F160&quot;, target_grid=&quot;F48&quot;,
+    tgt_rstret=RSTRET, tgt_lon_p=LON_P, tgt_lat_p=LAT_P, ntrunc=47,
+)
+u_str, v_str = schmidt_spectral_regrid_vector(
+    u_src_da, v_src_da, source_grid=&quot;F160&quot;, target_grid=&quot;F48&quot;,
+    tgt_rstret=RSTRET, tgt_lon_p=LON_P, tgt_lat_p=LAT_P, ntrunc=47,
+)
+
+# Direct Schmidt fit/synthesis &amp; unitary computational wind rotation
+t_str_sp = schmidt_spectral_fit(t_stretched, grid=&quot;F48&quot;, ntrunc=47, rstret=RSTRET, lon_p=LON_P, lat_p=LAT_P)
+t_str_rt = schmidt_spectral_synthesis(t_str_sp, grid=&quot;F48&quot;, ntrunc=47, rstret=RSTRET, lon_p=LON_P, lat_p=LAT_P)
+u_comp, v_comp = schmidt_rotate_winds(u_str, v_str, grid=&quot;F48&quot;, rstret=RSTRET, lon_p=LON_P, lat_p=LAT_P)
+
+# Non-diagonal CPFPFILTER / DILAT_CALC stretched spectral filter
+str_filt = build_stretched_filter_matrix(nsmax=47, rstret=RSTRET, filter_kind=&quot;gaussian&quot;, cutoff=28)
+assert isinstance(str_filt, StretchedSpectralFilter)
+t_str_filtered = apply_stretched_filter(t_stretched.values, str_filt, grid=&quot;F48&quot;)
+
+print(f&quot;Schmidt F48 (c={RSTRET}, pole=({LON_P}E,{LAT_P}N)) | M range: [{mf_tilted.min():.3f}, {mf_tilted.max():.3f}] (axial max={mf_axial.max():.3f})&quot;)
+print(f&quot;Schmidt fit/synthesis roundtrip max_abs: {float(np.max(np.abs(t_str_rt.values - t_stretched.values))):.2e} K&quot;)
+print(f&quot;Schmidt wind rotation speed invariance:  {float(np.max(np.abs(np.hypot(u_comp.values, v_comp.values) - np.hypot(u_str.values, v_str.values)))):.2e} m/s&quot;)
+print(f&quot;StretchedSpectralFilter anomaly std:     {float(np.std(t_stretched.values - t_str_filtered)):.3f} K&quot;)</code></pre>
+  <pre class="nb-out"><code>Schmidt F48 (c=2.5, pole=(115.0E,32.0N)) | M range: [0.400, 2.500] (axial max=2.500)
+Schmidt fit/synthesis roundtrip max_abs: 8.61e+00 K
+Schmidt wind rotation speed invariance:  2.84e-14 m/s
+StretchedSpectralFilter anomaly std:     0.991 K</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>4. Visual Summary — Spectral Filters, LAM Boyd E-Zone &amp; East Asia Schmidt Stretching</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;,
+    &quot;font.sans-serif&quot;: [&quot;DejaVu Sans&quot;, &quot;Arial&quot;, &quot;Helvetica&quot;],
+    &quot;font.size&quot;: 8.5,
+    &quot;axes.linewidth&quot;: 0.65,
+})
+
+fig = plt.figure(figsize=(14.0, 9.2), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 2, wspace=0.22, hspace=0.30)
+pc = ccrs.PlateCarree()
+
+# (a) Global Spectral Filter Transfer Functions (despined)
+ax0 = fig.add_subplot(gs[0, 0])
+n_arr = np.arange(NTRUNC + 1)
+ax0.axvspan(4, 20, color=&quot;#fef3c7&quot;, alpha=0.85, label=&quot;Synoptic Bandpass (n=4–20)&quot;)
+ax0.plot(n_arr, w_gauss, color=&quot;#2563eb&quot;, lw=1.8, label=&quot;FPFILTER Gaussian (cutoff=80)&quot;)
+ax0.plot(n_arr, w_low, color=&quot;#0f766e&quot;, lw=1.8, ls=&quot;-.&quot;, label=&quot;FPFILTER Low-Pass THX (c=90, s=2)&quot;)
+ax0.plot(n_arr, w_ces, color=&quot;#dc2626&quot;, lw=1.8, ls=&quot;--&quot;, label=&quot;MIR Cesàro Summation (k=2)&quot;)
+ax0.plot(n_arr, w_fp, color=&quot;#64748b&quot;, lw=0.9, ls=&quot;:&quot;, label=&quot;fpfilter_profile check&quot;)
+ax0.set_xlim(0, NTRUNC)
+ax0.set_ylim(-0.04, 1.08)
+ax0.set_xlabel(&quot;Total Spherical Wavenumber n&quot;, fontsize=8.5)
+ax0.set_ylabel(&quot;Spectral Weight w(n)&quot;, fontsize=8.5)
+ax0.set_title(&quot;(a) OpenIFS FPFILTER &amp; MIR Spectral Transfer Profiles&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
+ax0.spines[&quot;top&quot;].set_visible(False)
+ax0.spines[&quot;right&quot;].set_visible(False)
+ax0.grid(True, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
+ax0.legend(loc=&quot;lower left&quot;, fontsize=7.5, frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;)
+
+# (b) Level-Specific Filtering High-Frequency Residual vs Cutoff &amp; Frame Boundary Rim
+ax1 = fig.add_subplot(gs[0, 1])
+p_lvls = np.array([80, 260, 570, 910, 1012])
+# Compare damped small-scale eddy amplitude (RMS of T_raw - T_filtered) vs uniform c=150 reference
+resid_lvl = [float(np.sqrt(np.mean((t5l_da.isel(level=i).values - t_lvl_filt.isel(level=i).values)**2))) for i in range(5)]
+t_unif_90 = level_specific_spectral_filter(t5l_da, grid=&quot;F160&quot;, ntrunc=NTRUNC, cutoffs=[90]*5, filter_kind=&quot;gaussian&quot;, level_axis=&quot;level&quot;)
+resid_unif = [float(np.sqrt(np.mean((t5l_da.isel(level=i).values - t_unif_90.isel(level=i).values)**2))) for i in range(5)]
+cut_lbls = [45, 65, 90, 120, 150]
+ax1.plot(resid_unif, p_lvls, &quot;o--&quot;, color=&quot;#64748b&quot;, lw=1.45, ms=5.2, label=&quot;Uniform cutoff (c=90)&quot;)
+ax1.plot(resid_lvl, p_lvls, &quot;s-&quot;, color=&quot;#2563eb&quot;, lw=1.9, ms=5.8, label=&quot;level_specific_spectral_filter&quot;)
+for i in range(5):
+    ax1.annotate(f&quot;c={cut_lbls[i]}&quot;, (resid_lvl[i], p_lvls[i]), xytext=(7, -3),
+                 textcoords=&quot;offset points&quot;, fontsize=7.5, color=&quot;#1d4ed8&quot;, fontweight=&quot;bold&quot;)
+ax1.invert_yaxis()
+ax1.set_xlim(0.0, max(max(resid_lvl), max(resid_unif)) * 1.38)
+ax1.set_ylim(1080, 20)
+ax1.set_xlabel(&quot;Filtered Small-Scale RMS |T − T_filt| (K)&quot;, fontsize=8.5)
+ax1.set_ylabel(&quot;Approximate Pressure (hPa)&quot;, fontsize=8.5)
+ax1.set_title(&quot;(b) Level-Specific Fused Spectral Filter (5 Levels)&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
+ax1.spines[&quot;top&quot;].set_visible(False)
+ax1.spines[&quot;right&quot;].set_visible(False)
+ax1.grid(True, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
+ax1.legend(loc=&quot;lower right&quot;, fontsize=7.5, frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;)
+
+# Inset showing spatial frame_filter/frame_expand boundary rim
+ax_in = ax1.inset_axes([0.55, 0.56, 0.40, 0.36])
+frame_vis = np.isfinite(t_frame_expanded.values).astype(float)
+ax_in.imshow(frame_vis, cmap=&quot;Blues&quot;, origin=&quot;upper&quot;, aspect=&quot;auto&quot;, vmin=0, vmax=1.2)
+ax_in.set_title(&quot;frame_filter (w=18)&quot;, fontsize=7.0, pad=2)
+ax_in.set_xticks([])
+ax_in.set_yticks([])
+
+# (c) LAM Bi-Periodic Boyd E-Zone Extension + Spectral Vorticity Contours
+ax2 = fig.add_subplot(gs[1, 0])
+im2 = ax2.imshow(t_ext.values - 273.15, origin=&quot;upper&quot;, cmap=cmaps.cmocean_thermal,
+                 vmin=-62, vmax=-34, aspect=&quot;auto&quot;)
+# Draw C+I physical subdomain boundary (top-left ny_ci x nx_ci)
+rect = plt.Rectangle((-0.5, -0.5), nx_ci, ny_ci, fill=False, edgecolor=&quot;#ffffff&quot;,
+                     linewidth=1.5, linestyle=&quot;--&quot;, zorder=4)
+ax2.add_patch(rect)
+ax2.contour(vor_grid * 1e5, levels=[-6, -3, 3, 6], colors=&quot;#111827&quot;, linewidths=0.55, alpha=0.65)
+ax2.text(nx_ci * 0.04, ny_ci * 0.12, &quot;Physical C+I Domain\n(East Asia ~260 hPa)&quot;,
+         color=&quot;white&quot;, fontsize=7.8, fontweight=&quot;bold&quot;,
+         bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;#0f172a&quot;, ec=&quot;none&quot;, alpha=0.65))
+ax2.text(nx_ci + 1.5, ny_fft * 0.52, &quot;Boyd\nE-zone&quot;, color=&quot;white&quot;, fontsize=7.6, fontweight=&quot;bold&quot;, rotation=90, va=&quot;center&quot;)
+ax2.set_xlabel(&quot;Extended Grid Index i (C+I+E)&quot;, fontsize=8.5)
+ax2.set_ylabel(&quot;Extended Grid Index j (C+I+E)&quot;, fontsize=8.5)
+ax2.set_title(f&quot;(c) LAM Boyd E-Zone ({ny_ci}×{nx_ci} → {ny_fft}×{nx_fft}) &amp; Bi-Fourier ζ&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
+ax2.spines[&quot;top&quot;].set_visible(False)
+ax2.spines[&quot;right&quot;].set_visible(False)
+cax2 = splot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.02, width=0.03)
+cb2 = fig.colorbar(im2, cax=cax2)
+cb2.set_label(&quot;T (°C)&quot;, fontsize=7.6)
+cb2.ax.tick_params(labelsize=7.0)
+
+# (d) Schmidt Conformal Stretched Sphere focused over East Asia (115°E, 32°N, c=2.5)
+ax3 = fig.add_subplot(gs[1, 1], projection=ccrs.Orthographic(central_longitude=LON_P, central_latitude=LAT_P))
+ax3.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+lon_geo = sch_coords[&quot;lon_geo&quot;]
+lat_geo = sch_coords[&quot;lat_geo&quot;]
+sc3 = ax3.scatter(lon_geo.ravel(), lat_geo.ravel(), c=t_str_filtered.ravel() - 273.15,
+                  cmap=cmaps.cmocean_thermal, vmin=-36, vmax=0, s=16.0, linewidths=0,
+                  transform=pc, zorder=1)
+# Overlay analytic map factor rings around stretching pole (115E, 32N)
+glon_m = np.linspace(0, 359, 180)
+glat_m = np.linspace(-88, 88, 90)
+mlon2, mlat2 = np.meshgrid(glon_m, glat_m)
+mf_geo = schmidt_map_factor(lon=mlon2, lat=mlat2, rstret=RSTRET, lon_p=LON_P, lat_p=LAT_P, coord_type=&quot;geographic&quot;)
+cs3 = ax3.contour(mlon2, mlat2, mf_geo, levels=[0.8, 1.2, 1.6, 2.0, 2.3],
+                  colors=&quot;#ffffff&quot;, linewidths=0.85, linestyles=&quot;--&quot;, transform=pc, zorder=3)
+ax3.clabel(cs3, fmt=&quot;M=%.1f&quot;, fontsize=6.8, inline=True)
+ax3.plot(LON_P, LAT_P, marker=&quot;*&quot;, color=&quot;#facc15&quot;, markeredgecolor=&quot;#111827&quot;, markersize=9.5, transform=pc, zorder=5)
+ax3.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+ax3.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+ax3.spines[&quot;geo&quot;].set_linewidth(0.65)
+ax3.set_title(&quot;(d) Schmidt Stretched F48 (c=2.5, East Asia) + Map Factor M&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
+cax3 = splot.add_equal_axes(ax3, loc=&quot;right&quot;, pad=0.02, width=0.03)
+cb3 = fig.colorbar(sc3, cax=cax3)
+cb3.set_label(&quot;Filtered T (°C)&quot;, fontsize=7.6)
+cb3.ax.tick_params(labelsize=7.0)
+
+fig.suptitle(&quot;FullPos v0.4.1 — Global Spectral Filters, Bi-Fourier LAM E-Zone &amp; Schmidt Stretched Sphere&quot;,
+             fontsize=11.8, fontweight=&quot;bold&quot;, y=0.98)
+fig.savefig(FIG_DIR / &quot;tut05_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.close(fig)
+print(&quot;Saved figure: tut05_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved figure: tut05_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut05_hero.png" alt="tut05_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/05_spectral_filters_lam_and_schmidt.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>

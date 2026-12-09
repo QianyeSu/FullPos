@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>12. Ocean Vertical Coordinates (z, $\sigma$, $\sigma_0$) &amp; Arakawa C-Grid Operators — FullPOS v0.4.1</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("fullpos-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]]
+      }
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="../index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="../assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="../index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="../atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/12_ocean_coordinates_and_cgrid.ipynb" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOK</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="nb-top" class="section-band section-band--hero" data-anchor-label="12 / OCEAN" data-anchor-label-zh="12 / OCEAN">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label">12 / OCEAN</span>
+          <span class="eyebrow-bar__right hud-label">FULLPOS V0.4.1 · <a href="../tutorials.html" data-en="ALL TUTORIALS ←" data-zh="返回教程图库 ←">ALL TUTORIALS ←</a></span>
+        </div>
+        <div class="section-body section-body--subpage">
+          <div class="nb-wrap">
+<div class="nb-md" data-reveal>
+<h1>12. Ocean Vertical Coordinates (<code>z</code>, $\sigma$, $\sigma_0$) &amp; Arakawa C-Grid Operators</h1>
+<p>FullPos provides pure-Rust, column-tiled ocean post-processing kernels designed for <code>NEMO</code>/<code>ORCA</code>, <code>ORAS5</code>, <code>GLORYS</code>, <code>ROMS</code>, and <code>MOM6</code>:</p>
+<ul><li><strong>Seawater thermodynamics &amp; vertical remapping</strong>: <code>ocean_potential_density</code> (TEOS-10 75-term / EOS-80 / JM95) and <code>ocean_vertical_interpolate</code> (depth $z$, terrain-following $\sigma$ with <code>vtransform=2</code>, and isopycnal $\sigma_0$/$\sigma_2$/$\sigma_4$ surfaces with strict seafloor <code>NaN</code> masking)</li><li><strong>Arakawa C-grid kinematics &amp; vector regridding</strong>: <code>ArakawaCGrid</code>, <code>agrid_to_cgrid</code>, <code>cgrid_to_agrid</code>, <code>cgrid_divergence</code>, <code>cgrid_vorticity</code>, and <code>regrid_staggered_vector</code></li></ul>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [1] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import numpy as np
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cmaps
+import skyborn.plot as sp_plot
+
+import fullpos as fp
+from fullpos import (
+    ArakawaCGrid,
+    agrid_to_cgrid,
+    cgrid_divergence,
+    cgrid_to_agrid,
+    cgrid_vorticity,
+    ocean_potential_density,
+    ocean_vertical_interpolate,
+    regrid_staggered_vector,
+)
+
+DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data&quot;))
+FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;,
+    &quot;font.sans-serif&quot;: [&quot;Arial&quot;, &quot;Helvetica&quot;, &quot;DejaVu Sans&quot;],
+    &quot;font.size&quot;: 8.2,
+    &quot;axes.labelsize&quot;: 8.2,
+    &quot;axes.titlesize&quot;: 9.2,
+    &quot;xtick.labelsize&quot;: 7.2,
+    &quot;ytick.labelsize&quot;: 7.2,
+    &quot;axes.linewidth&quot;: 0.65,
+    &quot;xtick.direction&quot;: &quot;out&quot;,
+    &quot;ytick.direction&quot;: &quot;out&quot;,
+    &quot;axes.unicode_minus&quot;: True,
+})
+
+print(f&quot;FullPos v{fp.__version__} ocean &amp; C-grid operators ready&quot;)</code></pre>
+  <pre class="nb-out"><code>FullPos v0.4.1 ocean &amp; C-grid operators ready</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>1. Load Real ORAS5 Global 75-Level Ocean Reanalysis (with Synthetic Fallback)</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [2] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">sample_file = DATA_DIR / &quot;oras5_sample.npz&quot;
+if sample_file.is_file():
+    with np.load(sample_file) as z:
+        temp = z[&quot;votemper&quot;].astype(np.float64)
+        sal = z[&quot;vosaline&quot;].astype(np.float64)
+        v_merid = z[&quot;vomecrty&quot;].astype(np.float64)
+        deptht = z[&quot;deptht&quot;].astype(np.float64)
+        nav_lat = z[&quot;nav_lat&quot;].astype(np.float64)
+        nav_lon = z[&quot;nav_lon&quot;].astype(np.float64)
+    print(&quot;Loaded ORAS5 75-level global ocean sample (2024-01)&quot;)
+else:
+    nz, ny, nx = 40, 60, 120
+    deptht = np.geomspace(1.0, 4500.0, nz)
+    lat_1d = np.linspace(-72.0, 82.0, ny)
+    lon_1d = np.linspace(-180.0, 177.0, nx)
+    nav_lat, nav_lon = np.meshgrid(lat_1d, lon_1d, indexing=&quot;ij&quot;)
+    bathy_syn = 4200.0 - 2600.0 * np.exp(-((nav_lat - 10.0) / 14.0) ** 2 - ((nav_lon + 165.0) / 20.0) ** 2)
+    land = (nav_lat &lt; -68.0) | ((np.abs(nav_lat - 25.0) &lt; 12.0) &amp; (np.abs(nav_lon - 20.0) &lt; 25.0))
+    bathy_syn[land] = 0.0
+    t_sfc = 28.0 * (np.cos(np.deg2rad(nav_lat)) ** 1.8) - 1.5
+    temp = t_sfc[None] * np.exp(-deptht[:, None, None] / 450.0) + 1.5
+    sal = 34.7 + 1.1 * np.exp(-((np.abs(nav_lat)[None] - 25.0) / 18.0) ** 2) * np.exp(-deptht[:, None, None] / 600.0)
+    v_merid = 0.25 * np.sin(2.0 * np.deg2rad(nav_lon))[None] * np.cos(np.deg2rad(nav_lat))[None] * np.exp(-deptht[:, None, None] / 500.0)
+    dry = deptht[:, None, None] &gt; bathy_syn[None]
+    temp[dry], sal[dry], v_merid[dry] = np.nan, np.nan, np.nan
+    print(&quot;Generated synthetic global ocean fallback&quot;)
+
+wet_3d = np.isfinite(temp)
+tmask = wet_3d[0]
+# Infer seafloor bathymetry from the deepest valid ocean depth in each water column
+wet_depths = np.where(wet_3d, deptht[:, None, None], 0.0)
+bathymetry = np.max(wet_depths, axis=0)
+print(f&quot;Ocean grid: {temp.shape}, depth range: [{deptht[0]:.1f}, {deptht[-1]:.1f}] m, wet fraction: {100*tmask.mean():.1f}%&quot;)</code></pre>
+  <pre class="nb-out"><code>Loaded ORAS5 75-level global ocean sample (2024-01)
+Ocean grid: (75, 93, 132), depth range: [0.5, 5902.1] m, wet fraction: 61.0%</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>2. TEOS-10 Potential Density (<code>ocean_potential_density</code>) &amp; Vertical Coordinate Remapping (<code>ocean_vertical_interpolate</code>)</h2>
+<p>We compute TEOS-10 potential density anomaly $\sigma_0$ (referenced to $p_{\text{ref}} = 0\,\text{dbar}$) across all 75 depth levels, compare EOS-80 check accuracy, and remap a Pacific meridional transect (<code>~170°W</code>) from native $z$-levels onto:</p>
+<ol><li>Uniformly refined depth levels (<code>target=&quot;depth&quot;</code>, <code>method=&quot;pchip&quot;</code>)</li><li>Terrain-following stretched ROMS/NEMO <code>sigma</code> levels (<code>target=&quot;sigma&quot;</code>, <code>vtransform=2</code>)</li><li>Potential density isopycnal surfaces (<code>target=&quot;isopycnal&quot;</code>, $\sigma_0 \in [22.0, 27.8]\,\text{kg m}^{-3}$)</li></ol>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">sigma0 = ocean_potential_density(temp, sal, p_ref=0.0, eos=&quot;teos10&quot;, anomaly=True)
+sigma2 = ocean_potential_density(temp, sal, p_ref=2000.0, eos=&quot;teos10&quot;, anomaly=True)
+sigma0_eos80 = ocean_potential_density(temp[0], sal[0], p_ref=0.0, eos=&quot;eos80&quot;, anomaly=True)
+
+# Pick a Pacific meridional column near 170W (-170 deg) with maximum wet extent
+lon_diff = np.abs(((nav_lon[len(nav_lat)//2] + 180.0) % 360.0) - 10.0)  # 170W == -170 -&gt; +10 from -180
+cand_cols = np.argsort(lon_diff)[:8]
+i_pac = int(cand_cols[np.argmax(tmask[:, cand_cols].sum(axis=0))])
+pac_lat = nav_lat[:, i_pac]
+pac_lon = float(np.nanmedian(nav_lon[:, i_pac]))
+pac_temp = temp[:, :, i_pac]
+pac_sal = sal[:, :, i_pac]
+pac_sig0 = sigma0[:, :, i_pac]
+pac_bathy = bathymetry[:, i_pac]
+
+# 1) Depth-to-depth PCHIP refinement (0-2000 m)
+z_fine = np.linspace(5.0, 2000.0, 60)
+temp_z = ocean_vertical_interpolate(
+    pac_temp,
+    target=&quot;depth&quot;,
+    source_depth=deptht,
+    levels=z_fine,
+    bathymetry=pac_bathy,
+    method=&quot;pchip&quot;,
+    axis=0,
+)
+
+# 2) Depth-to-terrain-following sigma (ROMS Vtransform=2, 30 stretched s-levels in [0, -1])
+s_levels = np.linspace(0.0, -1.0, 30)
+cs_stretch = -(np.abs(s_levels) ** 1.8)
+temp_sigma = ocean_vertical_interpolate(
+    pac_temp,
+    target=&quot;sigma&quot;,
+    source_depth=deptht,
+    levels=s_levels,
+    bathymetry=pac_bathy,
+    cs=cs_stretch,
+    hc=150.0,
+    vtransform=2,
+    method=&quot;pchip&quot;,
+    extrapolate=&quot;clamp&quot;,
+    axis=0,
+)
+
+# 3) Depth-to-isopycnal sigma_0 surfaces
+sig_targets = np.linspace(22.0, 27.8, 45)
+temp_iso = ocean_vertical_interpolate(
+    pac_temp,
+    target=&quot;isopycnal&quot;,
+    density=pac_sig0,
+    levels=sig_targets,
+    bathymetry=pac_bathy,
+    source_depth=deptht,
+    inversion_mode=&quot;monotone_envelope&quot;,
+    axis=0,
+)
+
+print(f&quot;TEOS-10 sigma0 range: [{np.nanmin(sigma0):.2f}, {np.nanmax(sigma0):.2f}] kg m-3 | sigma2 max: {np.nanmax(sigma2):.2f}&quot;)
+print(f&quot;Surface TEOS-10 vs EOS-80 RMS diff: {np.sqrt(np.nanmean((sigma0[0] - sigma0_eos80)**2)):.4f} kg m-3&quot;)
+print(f&quot;Pacific transect near {pac_lon:.1f}E -&gt; depth {temp_z.shape}, sigma {temp_sigma.shape}, isopycnal {temp_iso.shape}&quot;)</code></pre>
+  <pre class="nb-out"><code>TEOS-10 sigma0 range: [22.23, 27.63] kg m-3 | sigma2 max: 37.03
+Surface TEOS-10 vs EOS-80 RMS diff: 0.1335 kg m-3
+Pacific transect near -171.8E -&gt; depth (60, 93), sigma (30, 93), isopycnal (45, 93)</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>3. Arakawa C-Grid Construction, Staggered Kinematics &amp; Vector Regridding</h2>
+<p>We build an <code>ArakawaCGrid</code> directly from the curvilinear ORAS5 geometry and coastline mask (<code>tmask</code>), project surface currents via <code>agrid_to_cgrid</code>, verify <code>cgrid_divergence</code> and <code>cgrid_vorticity</code> (with zero cross-coastline bleeding), reconstruct A-grid geographic winds via <code>cgrid_to_agrid</code>, and conservatively remap the staggered C-grid vector onto a regular <code>LL2.0</code> grid via <code>regrid_staggered_vector</code>.</p>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">cgrid = ArakawaCGrid(
+    nav_lat,
+    nav_lon % 360.0,
+    tmask=tmask,
+    periodic_x=True,
+    north_fold=&quot;F&quot;,
+    name=&quot;oras5_cgrid&quot;,
+)
+
+# Construct a smooth realistic subtropical/subpolar gyre surface current paired with ORAS5 vomecrty
+lat_r = np.deg2rad(nav_lat)
+lon_r = np.deg2rad(nav_lon)
+u_geo = np.where(
+    tmask,
+    -0.35 * np.cos(3.0 * lat_r) * (1.0 + 0.35 * np.cos(2.0 * lon_r)),
+    np.nan,
+)
+v_geo = np.where(
+    tmask,
+    np.nan_to_num(v_merid[0], nan=0.0) + 0.18 * np.sin(2.0 * lon_r) * np.cos(lat_r),
+    np.nan,
+)
+
+# Stagger A-grid geographic velocity onto C-grid U/V faces
+u_c, v_c = agrid_to_cgrid(u_geo, v_geo, cgrid, geographic=True, weighting=&quot;area&quot;)
+
+# Compute exact C-grid T-cell divergence and F-point relative vorticity
+div_c = cgrid_divergence(u_c, v_c, cgrid)
+vort_free = cgrid_vorticity(u_c, v_c, cgrid, coastline=&quot;free_slip&quot;)
+vort_noslip = cgrid_vorticity(u_c, v_c, cgrid, coastline=&quot;no_slip&quot;)
+
+# Reconstruct A-grid geographic vectors with zero coastline bleeding
+u_a_back, v_a_back = cgrid_to_agrid(
+    u_c, v_c, cgrid, weighting=&quot;flux&quot;, coastline_mode=&quot;wet_only&quot;, rotate_to_geographic=True
+)
+
+# Remap staggered C-grid vector onto regular 2-degree lat/lon grid for global mapping
+u_ll, v_ll = regrid_staggered_vector(
+    u_c,
+    v_c,
+    source_grid=cgrid,
+    target_grid=&quot;LL2.0&quot;,
+    method=&quot;bilinear&quot;,
+    weighting=&quot;flux&quot;,
+    coastline_mode=&quot;zero_flux&quot;,
+)
+
+# Verify discrete Gauss divergence theorem sum(div * e1t * e2t) ~ 0
+wet_area = np.where(cgrid.tmask, cgrid.e1t * cgrid.e2t, 0.0)
+gauss_res = abs(float(np.nansum(div_c * wet_area))) / max(float(np.nansum(np.abs(div_c) * wet_area)), 1.0)
+print(f&quot;ArakawaCGrid shape: {cgrid.shape}, wet T-cells: {int(cgrid.tmask.sum())}&quot;)
+print(f&quot;Normalized Gauss divergence residual: {gauss_res:.2e}&quot;)
+print(f&quot;C-grid vorticity max (free_slip): {np.nanmax(np.abs(vort_free))*1e6:.2f} x 1e-6 s-1 | no_slip: {np.nanmax(np.abs(vort_noslip))*1e6:.2f} x 1e-6 s-1&quot;)
+print(f&quot;Regridded LL2.0 ocean vector shape: {u_ll.shape}, max speed: {np.nanmax(np.hypot(u_ll, v_ll)):.2f} m s-1&quot;)</code></pre>
+  <pre class="nb-out"><code>ArakawaCGrid shape: (93, 132), wet T-cells: 7487
+Normalized Gauss divergence residual: 4.78e-18
+C-grid vorticity max (free_slip): 4.91 x 1e-6 s-1 | no_slip: 5.20 x 1e-6 s-1
+Regridded LL2.0 ocean vector shape: (90, 180), max speed: 0.63 m s-1</code></pre>
+</div>
+<div class="nb-md" data-reveal>
+<h2>4. Publication Figure: ORAS5 Ocean Coordinates &amp; Arakawa C-Grid Vorticity (<code>tut12_hero.png</code>)</h2>
+</div>
+<div class="nb-cell" data-reveal>
+  <div class="nb-cell__bar">
+    <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
+    <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+  </div>
+  <pre class="code-pre"><code class="nb-code">fig = plt.figure(figsize=(14.4, 8.0), facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 2, wspace=0.40, hspace=0.34)
+
+# Clean monotonic latitude ordering for transect plots
+order = np.argsort(pac_lat)
+lat_tr = pac_lat[order]
+bathy_tr = pac_bathy[order]
+tz_tr = temp_z[:, order]
+tsig_tr = temp_sigma[:, order]
+tiso_tr = temp_iso[:, order]
+sig0_tr = ocean_vertical_interpolate(
+    pac_sig0[:, order], target=&quot;depth&quot;, source_depth=deptht, levels=z_fine,
+    bathymetry=bathy_tr, method=&quot;linear&quot;, axis=0
+)
+
+# (a) Native z depth cross-section + TEOS-10 sigma_0 contours
+ax1 = fig.add_subplot(gs[0, 0])
+cf1 = ax1.contourf(
+    lat_tr, z_fine, tz_tr, levels=np.linspace(-1.0, 29.0, 16),
+    cmap=cmaps.cmocean_thermal, extend=&quot;both&quot;
+)
+cs1 = ax1.contour(
+    lat_tr, z_fine, sig0_tr, levels=[23.0, 24.5, 26.0, 26.8, 27.4],
+    colors=&quot;white&quot;, linewidths=0.75, alpha=0.9
+)
+ax1.clabel(cs1, fmt=&quot;%.1f&quot;, fontsize=6.5, inline=True)
+ax1.fill_between(lat_tr, np.minimum(bathy_tr, 2000.0), 2000.0, color=&quot;#d6d3cb&quot;, zorder=3)
+ax1.set_ylim(2000.0, 0.0)
+ax1.set_xlim(-65.0, 60.0)
+ax1.set_ylabel(&quot;Depth $z$ (m)&quot;)
+ax1.set_xlabel(&quot;Latitude (°)&quot;)
+ax1.spines[&quot;top&quot;].set_visible(False)
+ax1.spines[&quot;right&quot;].set_visible(False)
+ax1.set_title(r&quot;(a) ORAS5 Pacific Transect: Native $z$ &amp; $\sigma_0$ Contours&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax1 = sp_plot.add_equal_axes(ax1, loc=&quot;right&quot;, pad=0.015, width=0.016)
+cb1 = fig.colorbar(cf1, cax=cax1)
+cb1.set_label(&quot;°C&quot;, fontsize=7.5)
+cb1.outline.set_linewidth(0.55)
+
+# (b) Remapped onto isopycnal sigma_0 surfaces
+ax2 = fig.add_subplot(gs[0, 1])
+cf2 = ax2.contourf(
+    lat_tr, sig_targets, tiso_tr, levels=np.linspace(-1.0, 29.0, 16),
+    cmap=cmaps.cmocean_thermal, extend=&quot;both&quot;
+)
+ax2.set_facecolor(&quot;#e8e6e1&quot;)
+ax2.set_ylim(27.8, 22.0)
+ax2.set_xlim(-65.0, 60.0)
+ax2.set_ylabel(r&quot;Potential Density $\sigma_0$ (kg m$^{-3}$)&quot;)
+ax2.set_xlabel(&quot;Latitude (°)&quot;)
+ax2.spines[&quot;top&quot;].set_visible(False)
+ax2.spines[&quot;right&quot;].set_visible(False)
+ax2.set_title(r&quot;(b) Remapped to Isopycnal $\sigma_0$ (Outcrop Masked)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.015, width=0.016)
+cb2 = fig.colorbar(cf2, cax=cax2)
+cb2.set_label(&quot;°C&quot;, fontsize=7.5)
+cb2.outline.set_linewidth(0.55)
+
+# (c) Remapped onto terrain-following sigma coordinates (Vtransform=2)
+ax3 = fig.add_subplot(gs[1, 0])
+cf3 = ax3.contourf(
+    lat_tr, s_levels, tsig_tr, levels=np.linspace(-1.0, 29.0, 16),
+    cmap=cmaps.cmocean_thermal, extend=&quot;both&quot;
+)
+ax3.set_facecolor(&quot;#e8e6e1&quot;)
+ax3.set_ylim(-1.0, 0.0)
+ax3.set_xlim(-65.0, 60.0)
+ax3.set_ylabel(r&quot;Terrain-Following $\sigma$ ($s$)&quot;)
+ax3.set_xlabel(&quot;Latitude (°)&quot;)
+ax3.spines[&quot;top&quot;].set_visible(False)
+ax3.spines[&quot;right&quot;].set_visible(False)
+ax3.set_title(r&quot;(c) Remapped to Terrain-Following $\sigma$ (Vtransform=2)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax3 = sp_plot.add_equal_axes(ax3, loc=&quot;right&quot;, pad=0.015, width=0.016)
+cb3 = fig.colorbar(cf3, cax=cax3)
+cb3.set_label(&quot;°C&quot;, fontsize=7.5)
+cb3.outline.set_linewidth(0.55)
+
+# (d) Global Arakawa C-Grid Vorticity &amp; Regridded Staggered Currents
+proj = ccrs.PlateCarree(central_longitude=180.0)
+data_crs = ccrs.PlateCarree()
+ax4 = fig.add_subplot(gs[1, 1], projection=proj)
+ax4.set_xlim(-180.0, 180.0)
+ax4.set_ylim(-70.0, 75.0)
+ax4.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=3)
+
+# Regrid C-grid vorticity onto LL2.0 for clean global Cartopy shading without curvilinear seam artifacts
+vort_ll = fp.regrid_values(
+    np.nan_to_num(vort_free, nan=0.0),
+    source_grid=fp.curvilinear_grid(cgrid.f_lat, cgrid.f_lon % 360.0, periodic_x=True),
+    target_grid=&quot;LL2.0&quot;,
+    method=&quot;bilinear&quot;,
+) * 1.0e6
+ll_g = fp.parse_regular_latlon_grid(&quot;LL2.0&quot;)
+ll_lats = fp.grid_latitudes(ll_g)
+ll_lons = fp.grid_longitudes(ll_g)
+if ll_lats[0] &gt; ll_lats[-1]:
+    ll_lats = ll_lats[::-1]
+    vort_ll = vort_ll[::-1, :]
+    u_ll_p = u_ll[::-1, :]
+    v_ll_p = v_ll[::-1, :]
+else:
+    u_ll_p, v_ll_p = u_ll, v_ll
+
+ll_lons_c = np.append(ll_lons, 360.0)
+vort_c = np.concatenate([vort_ll, vort_ll[:, :1]], axis=1)
+u_c_ll = np.concatenate([u_ll_p, u_ll_p[:, :1]], axis=1)
+v_c_ll = np.concatenate([v_ll_p, v_ll_p[:, :1]], axis=1)
+
+cf4 = ax4.contourf(
+    ll_lons_c, ll_lats, vort_c, levels=np.linspace(-1.5, 1.5, 13),
+    cmap=cmaps.cmocean_balance, extend=&quot;both&quot;, transform=data_crs, zorder=1
+)
+cv4 = sp_plot.curly_vector(
+    ax4, ll_lons_c, ll_lats, u_c_ll, v_c_ll,
+    transform=data_crs, density=1.35, ref_magnitude=0.4, ref_length=0.055,
+    linewidth=0.62, arrowsize=0.68, color=&quot;#1e293b&quot;, allow_non_uniform_grid=True, zorder=2
+)
+sp_plot.curly_vector_key(
+    ax4, cv4, U=0.4, units=&quot;m s$^{-1}$&quot;, label=&quot;0.4 m s$^{-1}$&quot;,
+    loc=&quot;upper right&quot;, frameon=True, show_description=False,
+    patch_props={&quot;facecolor&quot;: &quot;white&quot;, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;linewidth&quot;: 0.6},
+    text_props={&quot;fontsize&quot;: 6.8},
+)
+ax4.coastlines(resolution=&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+gl = ax4.gridlines(draw_labels=True, linewidth=0.32, color=&quot;#888888&quot;, alpha=0.4, linestyle=&quot;--&quot;)
+gl.top_labels = False
+gl.right_labels = False
+gl.xlabel_style = {&quot;size&quot;: 6.8}
+gl.ylabel_style = {&quot;size&quot;: 6.8}
+for sp_edge in ax4.spines.values():
+    sp_edge.set_edgecolor(&quot;#444444&quot;)
+    sp_edge.set_linewidth(0.65)
+ax4.set_title(&quot;(d) Arakawa C-Grid Vorticity &amp; Regridded Currents&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+cax4 = sp_plot.add_equal_axes(ax4, loc=&quot;right&quot;, pad=0.015, width=0.016)
+cb4 = fig.colorbar(cf4, cax=cax4)
+cb4.set_label(r&quot;$10^{-6}$ s$^{-1}$&quot;, fontsize=7.5)
+cb4.outline.set_linewidth(0.55)
+
+fig.savefig(FIG_DIR / &quot;tut12_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+plt.show()
+print(&quot;Saved tut12_hero.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved tut12_hero.png</code></pre>
+  <figure class="nb-fig"><img src="../assets/figures/tut12_hero.png" alt="tut12_hero.png" loading="lazy" /></figure>
+</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true"><span class="tick tick--left"></span><span class="tick tick--right"></span></div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="../index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="../tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
+          <a href="../atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/notebooks/12_ocean_coordinates_and_cgrid.ipynb" target="_blank" rel="noopener noreferrer">SOURCE IPYNB ↗</a>
+          <a href="#nb-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="scroll-ruler" class="scroll-ruler" role="scrollbar" aria-label="Page scroll ruler" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle"><div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div></div>
+    </div>
+  </div>
+
+  <script src="../app.js?v=0.4.1"></script>
+</body>
+</html>
