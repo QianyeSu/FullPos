@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FullPOS — Pure-Rust ECMWF OpenIFS CY49R1 Post-Processing Engine</title>
+  <meta name="description" content="Standalone Pure-Rust ECMWF OpenIFS CY49R1 FULLPOS, ecTrans &amp; MIR engine for Python: spectral harmonics, terrain-following eta-to-pressure, Gaussian, and HEALPix grids." />
+  <link rel="icon" type="image/svg+xml" href="assets/fullpos-logo.svg?v=0.4.1" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('fullpos-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+
+  <!-- Sticky 48px Liquid-Glass Topbar -->
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="#fullpos" class="brand-cell" aria-label="FullPOS home">
+          <img src="assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="#fullpos" class="nav-link hud-label is-active" data-section="fullpos" data-i18n="nav.fullpos">FULLPOS</a>
+          <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
+          <a href="#benchmarks" class="nav-link hud-label" data-section="benchmarks" data-i18n="nav.benchmarks">BENCHMARKS</a>
+          <a href="#code" class="nav-link hud-label" data-section="code" data-i18n="nav.code">CODE</a>
+          <a href="#domains" class="nav-link hud-label" data-section="domains" data-i18n="nav.domains">DOMAINS</a>
+          <a href="#get-it" class="nav-link hud-label" data-section="get-it" data-i18n="nav.getit">GET IT</a>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="atlas.html">
+          <span data-i18n="nav.atlas">ATLAS</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos" target="_blank" rel="noopener noreferrer">
+          <span>GITHUB</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 01 / FULLPOS -->
+    <section id="fullpos" class="section-band section-band--hero" data-anchor-label="FULLPOS">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.fullpos">01 / FULLPOS</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.fullposMeta">PURE RUST · OPENIFS CY49R1 · V0.4.1</span>
+        </div>
+
+        <div class="section-body section-body--hero">
+          <img id="hero-banner" class="hero-banner" src="assets/fullpos-banner.svg?v=0.4.1" alt="FullPOS spectral, eta-to-pressure, and HEALPix post-processing engine" />
+
+          <h1 class="display-title display-title--hero" data-i18n="hero.title">
+            Atmospheric post-processing, <span class="accent">compiled to Rust.</span>
+          </h1>
+
+          <p class="hero-sub" data-i18n="hero.sub">
+            Standalone OpenIFS CY49R1 FULLPOS, ecTrans spectral transforms, and MIR horizontal/conservative remapping in one ~4.6–6.5 MiB Python wheel. Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.
+          </p>
+
+          <div class="hero-actions">
+            <a href="#get-it" class="invert-block invert-block--primary hud-label" data-i18n="hero.ctaInstall">PIP INSTALL FULLPOS</a>
+            <a href="atlas.html" class="invert-block hud-label" data-i18n="hero.ctaAtlas">ARCHITECTURE ATLAS ↗</a>
+            <a href="https://github.com/QianyeSu/FullPos" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">VIEW ON GITHUB ↗</a>
+          </div>
+
+          <p class="hero-meta hud-label" data-i18n="hero.meta">APACHE-2.0 · 30 BINARY WHEELS · PYTHON 3.10–3.15 · LINUX · MACOS · WINDOWS</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02 / HIGHLIGHTS -->
+    <section id="highlights" class="section-band" data-anchor-label="HIGHLIGHTS">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.highlights">02 / HIGHLIGHTS</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.highlightsMeta">ZERO FORTRAN · BIT-EXACT PARITY</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="hl.title">Model physics, <span class="accent">zero C glue.</span></h2>
+            <p class="section-lead" data-i18n="hl.lead">Five pure-Rust crates engineered to replace gfortran/ecTrans/FIAT chains with deterministic speed.</p>
+          </div>
+
+          <div class="hairline-grid">
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">01</span>
+              <h3 class="cell-title" data-i18n="hl.c1Title">Standalone Binary Wheel</h3>
+              <p class="cell-desc" data-i18n="hl.c1Desc">Single ~4.6–6.5 MiB extension (fullpos._fullpos_rs) across 30 wheels (Linux x86_64/aarch64, macOS arm64/x86_64, Windows) with zero Fortran, C, OpenBLAS, or MPI runtime dependencies.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">02</span>
+              <h3 class="cell-title" data-i18n="hl.c2Title">Spectral T<sub>L</sub> &amp; HEALPix SH</h3>
+              <p class="cell-desc" data-i18n="hl.c2Desc">faer DGEMM Legendre quadrature + realfft transforms up to explicit ntrunc (T639 on F480), Helmholtz decomposition, Cesaro/KE spectra, HEALPix SH, LAM Boyd E-zone, and Schmidt stretched transforms.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">03</span>
+              <h3 class="cell-title" data-i18n="hl.c3Title">MIR Horizontal &amp; Conservative</h3>
+              <p class="cell-desc" data-i18n="hl.c3Desc">SUHOW/FPINT/WENO/LSM surface masking, 1st/2nd-order &amp; FCT/CAAS positive-definite conservative remapping, SphereKdTree KNN/Voronoi, FiniteElement, NablaFilter FVM, Arakawa-C, Cubed-Sphere, and .fpw mmap weights.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">04</span>
+              <h3 class="cell-title" data-i18n="hl.c4Title">APACHE / LESCALE &amp; Calculus</h3>
+              <p class="cell-desc" data-i18n="hl.c4Desc">Exact OpenIFS CY49R1 moist GPRCP vertical interpolation (P, θ, H, PV), OpenIFS 927 PORO1!=PORO2, PPM conservative vertical remap, SL3D trajectories, CAPE/CIN/SRH/MSLP/tropopause, prefix-free column_cumsum, native 7-grid mass_streamfunction, and vertical_velocity.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">05</span>
+              <h3 class="cell-title" data-i18n="hl.c5Title">v0.4.1 Open Governance</h3>
+              <p class="cell-desc" data-i18n="hl.c5Desc">Tune PlannerPolicy headroom (0.70), low-RAM clamping, RSS governor hysteresis, RuntimeConfig LRU/tile caps, ThermodynamicConstants.top_pressure, TropopauseConfig, CapeBounds, and FE Newton tolerances without recompiling wheels.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">06</span>
+              <h3 class="cell-title" data-i18n="hl.c6Title">O(1) Streaming &amp; gribx I/O</h3>
+              <p class="cell-desc" data-i18n="hl.c6Desc">Zarr v3 / Icechunk chunk-aligned stream_regrid (~395 MiB flat RSS), cross-chunk StreamingBudgetAccumulator (17 moments), co-sized ProcessPoolExecutor plans, PEP 561 .pyi + .fp xarray accessor, and seamless gribx>=0.5.0 GRIB I/O.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 / BENCHMARKS -->
+    <section id="benchmarks" class="section-band" data-anchor-label="BENCHMARKS">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.benchmarks">03 / BENCHMARKS</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.benchmarksMeta">1979-01 ERA5 137L · 28 THREADS · VMHWM</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="bench.title">Up to 95.7× faster. <span class="accent">−94.8% RSS.</span></h2>
+            <p class="section-lead" data-i18n="bench.lead">Measured on real 1979-01 ERA5 137-level data (T639 / N320 542,080 cols → F480 / 37P) on a 40-core Linux HPC compute node.</p>
+          </div>
+
+          <div class="kpi-strip">
+            <div class="kpi-cell">
+              <span class="hud-label" data-i18n="kpi.k1Label">HORIZ MONO WARM</span>
+              <div class="kpi-val">69.9×</div>
+              <div class="kpi-sub" data-i18n="kpi.k1Sub">N320→F480 137L (27.09s → 0.388s)</div>
+            </div>
+            <div class="kpi-cell">
+              <span class="hud-label" data-i18n="kpi.k2Label">VERT APACHE F64</span>
+              <div class="kpi-val">62.3×</div>
+              <div class="kpi-sub" data-i18n="kpi.k2Sub">u,v,q 0.0 bit-exact vs Fortran</div>
+            </div>
+            <div class="kpi-cell">
+              <span class="hud-label" data-i18n="kpi.k3Label">PEAK RSS SAVING</span>
+              <div class="kpi-val">−94.8%</div>
+              <div class="kpi-sub" data-i18n="kpi.k3Sub">32.1 GiB → 1.68 GiB native f32</div>
+            </div>
+            <div class="kpi-cell">
+              <span class="hud-label" data-i18n="kpi.k4Label">GOLDEN ORACLE AUDIT</span>
+              <div class="kpi-val">375 / 0</div>
+              <div class="kpi-sub" data-i18n="kpi.k4Sub">0 unexpected float64 outliers</div>
+            </div>
+          </div>
+
+          <figure class="plate-frame">
+            <img id="bench-plate" src="assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time, peak memory, and parity" />
+          </figure>
+
+          <figure class="plate-frame" style="margin-top: 20px;">
+            <img id="pipeline-plate" src="assets/pipeline-and-kernels.svg" alt="FullPos end-to-end ERA5 137L pipeline throughput, Phase 5 zero-loss kernels, and verification gates" />
+          </figure>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="hud-label" data-i18n="btab.workload">Workload (Real 1979-01 ERA5 137L)</th>
+                  <th class="num hud-label" data-i18n="btab.fortran">Fortran / Base</th>
+                  <th class="num hud-label" data-i18n="btab.rust">Pure-Rust FullPos</th>
+                  <th class="num hud-label" data-i18n="btab.speedup">Speedup / RSS</th>
+                  <th class="hud-label" data-i18n="btab.parity">Parity</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>horiz_q_mono_f64</code> (N320→F480, 137L)</td>
+                  <td class="num">27.09 s warm / 6,953.5 MiB</td>
+                  <td class="num val-strong">0.388 s / 2,631.0 MiB</td>
+                  <td class="num val-teal">69.9× (−62.2%)</td>
+                  <td><code>max_abs = 7.04e-16</code></td>
+                </tr>
+                <tr>
+                  <td><code>spec_vordiv_f64</code> (T639→F480, 137L u,v)</td>
+                  <td class="num">24.42 s / 14,128.8 MiB</td>
+                  <td class="num val-strong">1.660 s / 5,645.1 MiB</td>
+                  <td class="num val-teal">14.7× (−60.0%)</td>
+                  <td><code>norm_rel &lt;= 5.47e-12</code></td>
+                </tr>
+                <tr>
+                  <td><code>vert_apache_f64</code> (542,080×137L→37P)</td>
+                  <td class="num">49.53 s / 30,827.0 MiB</td>
+                  <td class="num val-strong">0.795 s / 3,116.7 MiB</td>
+                  <td class="num val-teal">62.3× (−89.9%)</td>
+                  <td><code>u,v,q: 0.0 bit-exact</code></td>
+                </tr>
+                <tr>
+                  <td><code>vert_apache_f32</code> (native f32, 137L→37P)</td>
+                  <td class="num">50.70 s / 32,113.2 MiB</td>
+                  <td class="num val-strong">0.835 s / 1,677.6 MiB</td>
+                  <td class="num val-teal">60.7× (−94.8%)</td>
+                  <td><code>norm_rel &lt;= 4.84e-8</code></td>
+                </tr>
+                <tr>
+                  <td><code>vert_targets_f64</code> (P / θ / H / PV, 137L)</td>
+                  <td class="num">85.53 s / 13,879.3 MiB</td>
+                  <td class="num val-strong">1.609 s / 3,682.0 MiB</td>
+                  <td class="num val-teal">53.2× (PV 293×)</td>
+                  <td><code>p_q,u,v,H,PV: 0.0</code></td>
+                </tr>
+                <tr>
+                  <td><code>stream_regrid</code> (Zarr v3 O320→F480)</td>
+                  <td class="num">—</td>
+                  <td class="num val-strong">2.05 s / 395.2–395.6 MiB</td>
+                  <td class="num val-teal">O(1) 32→128 frames</td>
+                  <td><code>−75.8% vs unthrottled</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 / CODE -->
+    <section id="code" class="section-band" data-anchor-label="CODE">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.code">04 / CODE</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.codeMeta">SPECTRAL · HORIZONTAL · VERTICAL · STREAMING</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="code.title">Clean Python <span class="accent">workflows.</span></h2>
+            <p class="section-lead" data-i18n="code.lead">High-level xarray accessors, zero-copy NumPy kernels, and adaptive Zarr v3 streaming.</p>
+          </div>
+
+          <div class="code-shell">
+            <div class="code-tabs-bar">
+              <div class="code-tabs" role="tablist" aria-label="Code examples">
+                <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="spectral" data-i18n="tab.spectral">Spectral &amp; HEALPix</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="horizontal" data-i18n="tab.horizontal">Horizontal &amp; LSM</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="vertical" data-i18n="tab.vertical">Vertical &amp; Weather</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="msf" data-i18n="tab.msf">MSF &amp; Continuity</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="streaming" data-i18n="tab.streaming">Streaming &amp; v0.4.1</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="gribx" data-i18n="tab.gribx">gribx I/O</button>
+              </div>
+              <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+            </div>
+
+            <pre class="code-pre"><code id="code-display"></code></pre>
+            <div id="code-foot" class="code-foot"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 05 / DOMAINS & ATLAS -->
+    <section id="domains" class="section-band" data-anchor-label="DOMAINS">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.domains">05 / DOMAINS &amp; ATLAS</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.domainsMeta">5 RUST CRATES · OPENIFS + MIR + OCEAN</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="dom.title">Five crates, <span class="accent">one wheel.</span></h2>
+            <p class="section-lead" data-i18n="dom.lead">Modular pure-Rust architecture spanning OpenIFS CY49R1, ECMWF MIR 1.30.2, HEALPix, and coupled ocean coordinates.</p>
+          </div>
+
+          <figure class="plate-frame">
+            <img id="cap-plate" src="assets/capabilities.svg" alt="FullPos CY49R1 capabilities across horizontal, spectral, vertical, and grid domains" />
+          </figure>
+
+          <div class="split-grid" style="margin-top: 24px;">
+            <div class="split-panel">
+              <h3 class="split-panel__head hud-label" data-i18n="dom.crateHead">RUST WORKSPACE &amp; PYTHON LAYER</h3>
+              <div class="spec-list">
+                <div class="spec-row">
+                  <span class="spec-row__key">fullpos-core</span>
+                  <span class="spec-row__val">YOMCST/YOMSTA constants, FullposFloat (f32/f64), GaussianGridSpec, PlannerPolicy, RuntimeConfig, OS/HPC planner</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">fullpos-horizontal</span>
+                  <span class="spec-row__val">SUHOW/FPINT/WENO/LSM, 1st/2nd/FCT conservative, SphereKdTree KNN/Voronoi, FiniteElement, Nabla FVM, Arakawa-C, Cubed-Sphere, .fpw mmap, ESMF/SCRIP</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">fullpos-spectral</span>
+                  <span class="spec-row__val">SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched, explicit ntrunc</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">fullpos-vertical</span>
+                  <span class="spec-row__val">GPHPRE/GPGEO/GPRCP, APACHE/LESCALE (927 PORO1!=PORO2), PPM conservative, SL3D trajectories, ocean z/sigma/isopycnal, CAPE/SRH, MSF/vvel, open constants</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">fullpos-py &amp; Python</span>
+                  <span class="spec-row__val">Single GIL-free PyO3 module (fullpos._fullpos_rs), PEP 561 .pyi stubs (py.typed), .fp xarray accessor, Zarr v3 / Icechunk streaming</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="split-panel">
+              <h3 class="split-panel__head hud-label" data-i18n="dom.guideHead">DOMAIN GUIDES &amp; REPORTS</h3>
+              <div class="spec-list">
+                <div class="spec-row">
+                  <span class="spec-row__key">Interactive Atlas</span>
+                  <span class="spec-row__val"><a href="atlas.html">docs/atlas.html — God's-Eye Architecture &amp; Feature Map ↗</a></span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">Validation Audit</span>
+                  <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/VALIDATION.md" target="_blank" rel="noopener noreferrer">VALIDATION.md — 375 Oracle Checks &amp; ERA5 Tables ↗</a></span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">Horizontal &amp; Spectral</span>
+                  <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/docs/horizontal.rst" target="_blank" rel="noopener noreferrer">horizontal.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/spectral.rst" target="_blank" rel="noopener noreferrer">spectral.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/filtering.rst" target="_blank" rel="noopener noreferrer">filtering.rst</a></span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">Vertical &amp; Ocean</span>
+                  <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/docs/vertical.rst" target="_blank" rel="noopener noreferrer">vertical.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/ocean.rst" target="_blank" rel="noopener noreferrer">ocean.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/operators.rst" target="_blank" rel="noopener noreferrer">operators.rst</a></span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">xarray, GRIB &amp; Agent</span>
+                  <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/docs/xarray.rst" target="_blank" rel="noopener noreferrer">xarray.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/grib.rst" target="_blank" rel="noopener noreferrer">grib.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/llms.txt" target="_blank" rel="noopener noreferrer">llms.txt</a></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="atlas-banner">
+            <div>
+              <span class="hud-label" data-i18n="dom.atlasEyebrow">INTERACTIVE ARCHITECTURE ATLAS</span>
+              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="dom.atlasTitle">Explore every FullPos kernel vs OpenIFS CY49R1 &amp; MIR 1.30.2</h3>
+              <p class="cell-desc" data-i18n="dom.atlasDesc">Inspect all implemented algorithms, cross-crate dependencies, and module coverage inside the interactive Architecture Atlas.</p>
+            </div>
+            <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="dom.atlasBtn">OPEN ARCHITECTURE ATLAS ↗</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 06 / GET FULLPOS -->
+    <section id="get-it" class="section-band" data-anchor-label="GET IT">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.getit">06 / GET FULLPOS</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.getitMeta">PYPI · 30 WHEELS · APACHE-2.0</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="get.title">Install <span class="accent">in seconds.</span></h2>
+            <p class="section-lead" data-i18n="get.lead">Zero compilers or C libraries required. 30 prebuilt wheels for Linux, macOS, and Windows.</p>
+          </div>
+
+          <div class="split-grid">
+            <div class="split-panel">
+              <h3 class="split-panel__head hud-label" data-i18n="get.pkgHead">PYTHON PACKAGE</h3>
+              <div class="install-box">
+                <code id="install-cmd" class="install-cmd">pip install fullpos</code>
+                <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
+              </div>
+              <p class="cell-desc" data-i18n="get.extraDesc">
+                Optional extras: <code>pip install &quot;fullpos[io]&quot;</code> (netCDF4 + h5netcdf) and companion pure-Rust GRIB I/O <code>pip install &quot;gribx&gt;=0.5.0&quot;</code>.
+              </p>
+            </div>
+
+            <div class="split-panel">
+              <h3 class="split-panel__head hud-label" data-i18n="get.resHead">RESOURCES</h3>
+              <p class="cell-desc" data-i18n="get.resDesc">
+                Browse the interactive Architecture Atlas, changelog, benchmark audit reports, and release wheels on GitHub &amp; PyPI.
+              </p>
+              <div class="get-links">
+                <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
+                <a href="https://github.com/QianyeSu/FullPos" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
+                <a href="https://pypi.org/project/fullpos/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">PYPI V0.4.1 ↗</a>
+                <a href="https://github.com/QianyeSu/FullPos/blob/main/CHANGELOG.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">CHANGELOG ↗</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Architectural Footer -->
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true">
+        <span class="tick tick--left"></span>
+        <span class="tick tick--right"></span>
+      </div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/VALIDATION.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.val">VALIDATION</a>
+          <a href="https://github.com/QianyeSu/FullPos" target="_blank" rel="noopener noreferrer">GITHUB</a>
+          <a href="https://github.com/QianyeSu/FullPos/issues" target="_blank" rel="noopener noreferrer" data-i18n="foot.issues">ISSUES</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div
+    id="scroll-ruler"
+    class="scroll-ruler"
+    role="scrollbar"
+    aria-label="Page scroll ruler"
+    aria-orientation="vertical"
+    aria-valuemin="0"
+    aria-valuemax="100"
+    aria-valuenow="0"
+    tabindex="0"
+  >
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle">
+        <div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js?v=0.4.1"></script>
+</body>
+</html>

@@ -1,24 +1,21 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fullpos-wordmark-dark.svg" />
-    <img src="docs/assets/fullpos-wordmark.svg" alt="FULLPOS" height="30" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/fullpos-banner-dark.svg" />
+    <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/fullpos-banner.svg" alt="FullPOS — Pure-Rust ECMWF OpenIFS CY49R1 spectral, terrain-following eta-to-pressure, and HEALPix post-processing engine" width="580" />
   </picture>
 </p>
 
 <p align="center">
-  <img src="docs/assets/fullpos-logo.svg" alt="FullPos atmospheric harmonic emblem" width="112" height="112" />
-</p>
-
-<h1 align="center">FullPos</h1>
-
-<p align="center">
   <strong>Standalone Pure-Rust ECMWF OpenIFS CY49R1 <code>FULLPOS</code>, <code>ecTrans</code> &amp; <code>MIR</code> engine for Python.</strong><br />
-  <sub>Single ~4.6–6.5 MiB compiled extension (<code>fullpos._fullpos_rs</code>, CI ceiling &le; 8 MiB) — zero Fortran, C, FIAT, <code>ecTrans</code>, OpenBLAS, or MPI runtime dependencies.</sub>
+  <sub>Spectral spherical harmonics (<code>T<sub>L</sub></code>), terrain-following <code>η</code> vertical post-processing, regular Gaussian &amp; nested HEALPix grids in a single ~4.6–6.5 MiB extension (<code>fullpos._fullpos_rs</code>, CI ceiling &le; 8 MiB) — zero Fortran, C, FIAT, <code>ecTrans</code>, OpenBLAS, or MPI runtime dependencies.</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/QianyeSu/FullPos/actions/workflows/ci.yml"><img src="https://github.com/QianyeSu/FullPos/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://pypi.org/project/fullpos/"><img src="https://img.shields.io/pypi/v/fullpos?style=flat-square&color=1D4ED8" alt="PyPI version" /></a>
+  <a href="https://github.com/QianyeSu/FullPos/actions/workflows/ci.yml"><img src="https://github.com/QianyeSu/FullPos/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/QianyeSu/FullPos/actions/workflows/security.yml"><img src="https://github.com/QianyeSu/FullPos/actions/workflows/security.yml/badge.svg" alt="Security Audit" /></a>
+  <a href="https://github.com/QianyeSu/FullPos/actions/workflows/build-wheels.yml"><img src="https://github.com/QianyeSu/FullPos/actions/workflows/build-wheels.yml/badge.svg" alt="Build Wheels" /></a>
+  <a href="https://fullpos.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/docs-Read_the_Docs-0D4F8B?style=flat-square" alt="Documentation on Read the Docs" /></a>
   <a href="https://pypi.org/project/fullpos/"><img src="https://img.shields.io/pypi/pyversions/fullpos?style=flat-square&color=0EA5E9" alt="Python versions" /></a>
   <a href="https://pypi.org/project/fullpos/#files"><img src="https://img.shields.io/badge/wheels-30_binary_wheels-0284C7?style=flat-square" alt="30 binary wheels" /></a>
   <img src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-111827?style=flat-square" alt="Linux · macOS · Windows" />
@@ -27,8 +24,10 @@
 </p>
 
 <p align="center">
+  <a href="https://fullpos.readthedocs.io/en/latest/">Documentation</a> ·
+  <a href="https://fullpos.readthedocs.io/en/latest/atlas.html">Architecture Atlas</a> ·
   <a href="#why-fullpos">Why FullPos</a> ·
-  <a href="#architecture">Architecture</a> ·
+  <a href="#whats-new-in-v041">v0.4.1 Highlights</a> ·
   <a href="#verified-performance-memory--parity">Benchmarks</a> ·
   <a href="#capabilities">Capabilities</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -41,40 +40,31 @@
 <a id="why-fullpos"></a>
 ## Why FullPos
 
-- **Standalone ~4.6–6.5 MiB Binary Wheel**: Prebuilt for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI dependencies.
+- **Standalone ~4.6–6.5 MiB Binary Wheel**: Prebuilt **30** binary wheels for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI runtime dependencies.
 - **Authentic OpenIFS CY49R1 Numerics**: Direct Pure-Rust port verified across **375** golden and unmodified `gfortran` oracle checks (`0` outliers, `0.0` bit-exact to `<= 2.7e-13` rel in `float64`), resolving 5 legacy C/Fortran wrapper bugs (`RA = 6,371,229 m`, `RKAPPA = 2/7`, `APACHE` moist `GPRCP`, `SLEXTPOL` North Pole clamping, zero-initialized masked columns).
 - **Up to 95.7× Faster &amp; −94.8% Peak Memory**: Zero-copy NumPy borrowing, GIL release (`detach_scoped` + `scoped_threads`), adaptive `rayon` multithreading, `faer` DGEMM Legendre transforms, `realfft` per-ring FFTs, rolling L2 zonal caches, and cache-resident column tiling.
+- **Unified Grid &amp; Coordinate Ecosystem**: Spectral spherical harmonics (up to explicit transform limit `T_L` + Schmidt stretched / LAM E-zone), Gaussian grids (`F`/`N`/`O`), nested **HEALPix** (`quadtree` + SH), ORCA / Cubed-Sphere / LAEA / geostationary projections, xarray `.fp` accessor, Zarr v3 / Icechunk `O(1)` streaming, and companion [`gribx>=0.5.0`](https://github.com/skyborn-org/gribx) I/O.
 - **Native `float32` &amp; `float64` End-to-End**: Full `f64` internal Legendre quadrature and thermodynamic recurrences with native `f32` I/O buffers (`~1e-8` relative accuracy at ~50% peak RSS).
 
 ---
 
-<a id="architecture"></a>
-## Architecture
+<a id="whats-new-in-v041"></a>
+## What's New in `v0.4.1`
 
-```mermaid
-flowchart LR
-    PY["Python API (xarray / NumPy / gribx)"] --> RS["fullpos._fullpos_rs (PyO3, GIL-free)"]
-    RS --> H["fullpos-horizontal (SUHOW, FPINT, WENO, Masks, Projections)"]
-    RS --> S["fullpos-spectral (SUGAW/SULEG, faer DGEMM, realfft, FPFILTER, FPUV2KP)"]
-    RS --> V["fullpos-vertical (APACHE/LESCALE, PP-chain, CAPE/CIN, SRH, PPTHPW)"]
-    H --> C["fullpos-core (CY49R1 YOMCST/YOMSTA, FullposFloat, GaussianGridSpec)"]
-    S --> C
-    V --> C
-```
+- **Zero-Recompile Runtime Governance**:
+  - `PlannerPolicy`: immutable policy controlling dynamic OS/cgroup/Slurm/PBS headroom (`0.70`), low-RAM host clamping (`32 GiB`), worker min budget (`64 MiB`), live RSS governor backoff/growth hysteresis, and shared-storage sizing — with zero-config `None` / `"auto"` defaults.
+  - `RuntimeConfig`: process-wide &amp; context-managed `runtime_config()` control (plus `FULLPOS_*` env vars) over internal plan/thread-pool LRU capacities, FCT/tile/scratch limits, and numerical geometry tolerances.
+- **Open Physical &amp; Diagnostic Parameters**:
+  - `ThermodynamicConstants(..., top_pressure=0.1)`, `TropopauseConfig(lapse_rate=...)`, `CapeBounds`, `PtypeThresholds`, `storm_deviation`, `von_karman`, and finite-element Newton tolerances (`epsilon`, `max_epsilon_attempts`, `quad_newton_max_iters`) — keeping zero-config default hot paths bit-identical (`[-1.93%, +0.67%]` vs prior release).
 
-```text
-rust/
-  fullpos-core/        OpenIFS CY49R1 YOMCST/YOMSTA constants, FullposFloat (f32/f64), grids, adaptive RAM & worker-pool planner
-  fullpos-horizontal/  SUHOW/FPINT/WENO/LSM, 1st/2nd/FCT conservative, GridBoxStats, KNN/Voronoi/FE, Nabla, Arakawa-C, 3D vector, Cubed-Sphere, area/frame, .fpw mmap, ESMF/SCRIP
-  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched, explicit ntrunc
-  fullpos-vertical/    GPHPRE/GPGEO/GPRCP, APACHE/LESCALE (incl. 927 PORO1!=PORO2), PPM conservative, SL3D trajectories, ocean z/sigma/isopycnal, CAPE/SRH/weather, column calculus/MSF/vvel, cross-chunk streaming accumulators, open ThermodynamicConstants
-  fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (GIL-free native exports)
-src/fullpos/
-  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor, Zarr streaming & worker-pool planner)
-  _fullpos_rs.pyi      PEP 561 static type stubs (py.typed)
-  _ectrans.py          Thin shim forwarding spectral & horizontal kernels to fullpos._fullpos_rs
-  _vertical_native.py  Thin shim forwarding vertical kernels to fullpos._fullpos_rs
-tools/archive/         Archived Meson/C/Fortran glue (differential oracle only; excluded from wheels)
+```python
+from fullpos import PlannerPolicy, ThermodynamicConstants, plan_stream_regrid, runtime_config
+
+policy = PlannerPolicy(headroom_fraction=0.75, low_ram_ceiling_bytes=16 * 1024**3)
+plan = plan_stream_regrid("era5_o320.zarr", target_grid="F480", max_mem="auto", policy=policy)
+
+with runtime_config(plan_cache_capacity=64):
+    thermo = ThermodynamicConstants(g=9.81, top_pressure=0.1)
 ```
 
 ---
@@ -84,19 +74,28 @@ tools/archive/         Archived Meson/C/Fortran glue (differential oracle only; 
 
 Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N320` 542,080 columns → `F480` / 37 pressure levels) on a 40-core `x86_64` Linux HPC compute node (`glibc 2.17`, `RAYON_NUM_THREADS=28`, `OMP_NUM_THREADS=28`, fresh subprocesses, kernel `VmHWM`). Full raw numerical tables are archived in [`VALIDATION.md`](VALIDATION.md).
 
+| Benchmark Workload (Real 1979-01 ERA5 137L) | Fortran / Baseline | Pure-Rust `fullpos` | Speedup / Memory | Parity vs Fortran |
+| :--- | ---: | ---: | ---: | :--- |
+| `horiz_q_mono_f64` (`N320 → F480`, 137L) | `27.09 s` warm / `6,953.5 MiB` | **`0.388 s`** / **`2,631.0 MiB`** | **`69.9×`** (`−62.2%` RSS) | `max_abs = 7.04e-16` |
+| `vert_apache_f64` (`542,080 × 137L → 37P`) | `49.53 s` / `30,827.0 MiB` | **`0.795 s`** / **`3,116.7 MiB`** | **`62.3×`** (`−89.9%` RSS) | `u,v,q`: **`0.0` bit-exact** |
+| `vert_apache_f32` (`542,080 × 137L → 37P`) | `50.70 s` / `32,113.2 MiB` | **`0.835 s`** / **`1,677.6 MiB`** | **`60.7×`** (**`−94.8%`** RSS) | `norm_rel <= 4.84e-8` |
+| `vert_targets_f64` (`P / θ / H / PV`, 137L) | `85.53 s` / `13,879.3 MiB` | **`1.609 s`** / **`3,682.0 MiB`** | **`53.2×`** (`H` **`96×`**, `PV` **`293×`**) | `p_q,u,v,hao,has,pv`: **`0.0`** |
+| Zarr v3 Out-of-Core Streaming (`O320 → F480`) | `—` | **`2.05 s`** / **`395.2–395.6 MiB`** | `O(1)` across 32→128 frames | `−75.8%` vs unthrottled |
+| Golden &amp; `gfortran` Differential Suite | `—` | **375 / 375 PASS** | **`0`** unexpected `f64` outliers | `0.0` to `<= 2.7e-13` rel |
+
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks.svg" />
-    <img src="docs/assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time, peak memory, and parity" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/benchmarks-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/benchmarks.svg" />
+    <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time, peak memory, and parity" width="100%" />
   </picture>
 </p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pipeline-and-kernels-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/pipeline-and-kernels.svg" />
-    <img src="docs/assets/pipeline-and-kernels.svg" alt="FullPos end-to-end ERA5 137L pipeline throughput, Phase 5 zero-loss kernels, and verification gates" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/pipeline-and-kernels-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/pipeline-and-kernels.svg" />
+    <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/pipeline-and-kernels.svg" alt="FullPos end-to-end ERA5 137L pipeline throughput, Phase 5 zero-loss kernels, and verification gates" width="100%" />
   </picture>
 </p>
 
@@ -107,11 +106,42 @@ Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capabilities-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/capabilities.svg" />
-    <img src="docs/assets/capabilities.svg" alt="FullPos CY49R1 capabilities across horizontal, spectral, vertical, and grid domains" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/capabilities-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/capabilities.svg" />
+    <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/capabilities.svg" alt="FullPos CY49R1 capabilities across horizontal, spectral, vertical, and grid domains" width="100%" />
   </picture>
 </p>
+
+---
+
+<a id="architecture"></a>
+## Architecture
+
+```mermaid
+flowchart LR
+    PY["Python API (xarray / NumPy / Zarr / gribx)"] --> RS["fullpos._fullpos_rs (PyO3, GIL-free)"]
+    RS --> H["fullpos-horizontal (SUHOW, FPINT, WENO, Masks, MIR, HEALPix, Projections)"]
+    RS --> S["fullpos-spectral (SUGAW/SULEG, faer DGEMM, realfft, FPFILTER, HEALPix SH)"]
+    RS --> V["fullpos-vertical (APACHE/LESCALE, PP-chain, CAPE/CIN, SRH, MSF, PPTHPW)"]
+    H --> C["fullpos-core (CY49R1 YOMCST/YOMSTA, PlannerPolicy, RuntimeConfig, Grids)"]
+    S --> C
+    V --> C
+```
+
+```text
+rust/
+  fullpos-core/        OpenIFS CY49R1 YOMCST/YOMSTA constants, FullposFloat (f32/f64), grids, PlannerPolicy & worker-pool planner
+  fullpos-horizontal/  SUHOW/FPINT/WENO/LSM, 1st/2nd/FCT conservative, GridBoxStats, KNN/Voronoi/FE, Nabla, Arakawa-C, Cubed-Sphere, .fpw mmap, ESMF/SCRIP
+  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched, explicit ntrunc
+  fullpos-vertical/    GPHPRE/GPGEO/GPRCP, APACHE/LESCALE (incl. 927 PORO1!=PORO2), PPM conservative, SL3D, ocean z/sigma/isopycnal, CAPE/SRH, MSF/vvel, open constants
+  fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (GIL-free native exports)
+src/fullpos/
+  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor, Zarr streaming & planners)
+  _fullpos_rs.pyi      PEP 561 static type stubs (py.typed)
+  _ectrans.py          Thin shim forwarding spectral & horizontal kernels to fullpos._fullpos_rs
+  _vertical_native.py  Thin shim forwarding vertical kernels to fullpos._fullpos_rs
+tools/archive/         Archived Meson/C/Fortran glue (differential oracle only; excluded from wheels)
+```
 
 ---
 
@@ -131,7 +161,7 @@ pip install "fullpos[io]"     # netCDF4 + h5netcdf
 pip install "gribx>=0.5.0"    # pure-Rust GRIB1/GRIB2 reader & writer (optional companion)
 ```
 
-Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores). For multi-process pools and low-RAM (`<= 32 GiB`) personal machines, use `plan_worker_pool(...)` / `plan_vertical_chunk_levels(...)` to prevent RSS duplication, swap, and thread oversubscription.
+Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores). For multi-process pools and low-RAM (`<= 32 GiB`) personal machines, use `plan_worker_pool(...)` / `plan_vertical_chunk_levels(...)` with optional `PlannerPolicy` to prevent RSS duplication, swap, and thread oversubscription.
 
 ### 1. Spectral Regridding &amp; Wind Synthesis
 
@@ -255,7 +285,6 @@ from fullpos import (
     StreamingBudgetAccumulator,
     plan_stream_regrid,
     plan_vertical_chunk_levels,
-    plan_worker_pool,
 )
 
 # Cross-chunk vertical streaming (zero 3D temp buffers) + co-sized zero-swap worker pool
@@ -271,7 +300,7 @@ plan = plan_stream_regrid("era5_o320.zarr", target_grid="LL0.25", max_mem="auto"
 ds_out = plan.execute()
 ```
 
-### 6. Spectral Filtering &amp; Helmholtz Decomposition
+### 6. Spectral Filtering, HEALPix SH &amp; Helmholtz Decomposition
 
 ```python
 from fullpos import helmholtz_decomposition, spectral_filter, spectral_filter_fused
@@ -336,7 +365,7 @@ PYTHONDONTWRITEBYTECODE=1 python -B -m pytest --noconftest -p no:cacheprovider -
 
 ### Documentation &amp; Validation Reports
 
-- **AI Agent &amp; Architecture Guides**: [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/atlas.html`](docs/atlas.html)
+- **Web Portal &amp; Architecture Atlas**: [Read the Docs](https://fullpos.readthedocs.io/en/latest/) · [Interactive Atlas](https://fullpos.readthedocs.io/en/latest/atlas.html) · [`CHANGELOG.md`](CHANGELOG.md) · [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt)
 - **Validation &amp; Parity Audit**: [`VALIDATION.md`](VALIDATION.md)
 - **Domain Guides**: [`docs/horizontal.rst`](docs/horizontal.rst) · [`docs/spectral.rst`](docs/spectral.rst) · [`docs/filtering.rst`](docs/filtering.rst) · [`docs/vertical.rst`](docs/vertical.rst) · [`docs/xarray.rst`](docs/xarray.rst) · [`docs/grib.rst`](docs/grib.rst) · [`docs/implementation_status.rst`](docs/implementation_status.rst)
 
