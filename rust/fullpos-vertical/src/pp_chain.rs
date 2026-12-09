@@ -1448,28 +1448,6 @@ pub(crate) fn ppt_col_with_tc<C: ThermoConstSource>(
     );
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn ppt_col(
-    tables: &PpColTables,
-    brackets: &[PpBracketPoint],
-    target_p: &[f64],
-    target_lnp: &[f64],
-    ldextr: bool,
-    porog: f64,
-    ptstar: f64,
-    pt0: f64,
-    pr0: &[f64],
-    ptf: &[f64],
-    out: &mut [f64],
-    ztf_buf: &mut [f64],
-    zr0_buf: &mut [f64],
-) {
-    ppt_col_f64(
-        tables, brackets, target_p, target_lnp, ldextr, porog, ptstar, pt0, pr0, ptf, out, ztf_buf,
-        zr0_buf, RD, RG,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn ppt_col_blend_masked_f64(
