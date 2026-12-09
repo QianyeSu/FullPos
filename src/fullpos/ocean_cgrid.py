@@ -941,12 +941,20 @@ def _flatten_leading_no_copy(
     n_outer: int,
     tail_shape: tuple[int, ...],
 ) -> tuple[np.ndarray, bool]:
-    view = arr.view()
+    target = (n_outer, *tail_shape)
+    if arr.flags.c_contiguous:
+        return arr.reshape(target), True
     try:
-        view.shape = (n_outer, *tail_shape)
-        return view, True
-    except AttributeError:
+        return np.reshape(arr, target, copy=False), True
+    except ValueError:
         return arr, False
+    except TypeError:
+        view = arr.view()
+        try:
+            view.shape = target
+            return view, True
+        except AttributeError:
+            return arr, False
 
 
 def _slice_cgrid_slab(

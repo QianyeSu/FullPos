@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 from types import SimpleNamespace
 from typing import Any
 
@@ -639,8 +640,6 @@ def test_native_conservative_remap_streaming_parity(method: str, dtype: Any) -> 
 @pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
 def test_native_diagnostics_pv_msl_rh_slabbed_parity() -> None:
     ds, ak, bk, sp, orog = _build_atmosphere_ds(nt=2, nlev=16, nlat=8, nlon=16, dtype=np.float64, with_grid_attrs=True)
-    lnsp_lazy = np.log(sp).chunk({"time": 1})
-    lnsp_lazy.name = "lnsp"
 
     # 1. diagnose_potential_vorticity parity (monolithic vs chunks vs tight max_mem)
     pv_ref = fp.diagnose_potential_vorticity(
@@ -657,16 +656,28 @@ def test_native_diagnostics_pv_msl_rh_slabbed_parity() -> None:
     np.testing.assert_allclose(pv_b.potential_vorticity.values, pv_ref.potential_vorticity.values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(pv_b.potential_temperature.values, pv_ref.potential_temperature.values, rtol=1e-12, atol=1e-12)
 
-    # 2. diagnose_msl parity with lazy lnsp and 3D hybrid temperature
+    # 2. diagnose_msl parity with lnsp (always eager slabbing + optional lazy dask) and 3D hybrid temperature
     msl_ref = fp.diagnose_msl(sp, orography_geopotential=orog, temperature=ds["t"], hybrid_coefficients=(ak, bk))
-    msl_lazy = fp.diagnose_msl(
-        lnsp_lazy,
-        orography_geopotential=orog.chunk({"time": 1}),
-        temperature=ds["t"].chunk({"time": 1, "hybrid": 4}),
+    lnsp_eager = np.log(sp)
+    lnsp_eager.name = "lnsp"
+    msl_ch = fp.diagnose_msl(
+        lnsp_eager,
+        orography_geopotential=orog,
+        temperature=ds["t"],
         hybrid_coefficients=(ak, bk),
         chunks={"time": 1},
     )
-    np.testing.assert_allclose(msl_lazy.values, msl_ref.values, rtol=1e-10, atol=1e-6)
+    np.testing.assert_allclose(msl_ch.values, msl_ref.values, rtol=1e-10, atol=1e-6)
+    if importlib.util.find_spec("dask") is not None:
+        lnsp_lazy = lnsp_eager.chunk({"time": 1})
+        msl_lazy = fp.diagnose_msl(
+            lnsp_lazy,
+            orography_geopotential=orog.chunk({"time": 1}),
+            temperature=ds["t"].chunk({"time": 1, "hybrid": 4}),
+            hybrid_coefficients=(ak, bk),
+            chunks={"time": 1},
+        )
+        np.testing.assert_allclose(msl_lazy.values, msl_ref.values, rtol=1e-10, atol=1e-6)
 
     # 3. diagnose_relative_humidity parity under tight max_mem & vertical chunks
     rh_ref = fp.diagnose_relative_humidity(ds["t"], ds["q"], surface_pressure=sp, hybrid_coefficients=(ak, bk))
