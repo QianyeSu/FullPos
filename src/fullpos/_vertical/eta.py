@@ -10,6 +10,7 @@ from ..metadata import append_history
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._stream_dispatch import dispatch_scalar_interp, dispatch_wind_pair_interp
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -56,6 +57,7 @@ def interpolate_to_eta(
     hybrid_coefficients=None,
     constants: ThermodynamicConstantsLike = None,
     keep_attrs: bool = True,
+    auto_stream: bool | None = None,
 ):
     """Interpolate fields to FULLPOS eta/model-level indexes.
 
@@ -89,6 +91,7 @@ def interpolate_to_eta(
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
                 constants=tc,
+                auto_stream=auto_stream,
             )
             outputs["u"] = u_out
             outputs["v"] = v_out
@@ -104,6 +107,7 @@ def interpolate_to_eta(
                 keep_attrs=keep_attrs,
                 tp_cache=tp_cache,
                 constants=tc,
+                auto_stream=auto_stream,
             )
         out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
@@ -122,6 +126,7 @@ def interpolate_to_eta(
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
         constants=tc,
+        auto_stream=auto_stream,
     )
 
 
@@ -216,6 +221,7 @@ def _interpolate_data_array(
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
     constants: Any = None,
+    auto_stream: bool | None = None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native eta pressure kernel."""
     _vertical_native = _get_vertical_native()
@@ -231,6 +237,8 @@ def _interpolate_data_array(
         tp_cache=tp_cache,
         native_constants=constants if is_temp else None,
         history_constants=constants,
+        auto_stream=auto_stream,
+        is_temp=is_temp,
     )
 
 
@@ -243,6 +251,7 @@ def _interpolate_wind_pair(
     keep_attrs: bool,
     tp_cache: _TargetPressureCache | None = None,
     constants: Any = None,
+    auto_stream: bool | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native eta PPUV kernel."""
     _vertical_native = _get_vertical_native()
@@ -252,45 +261,38 @@ def _interpolate_wind_pair(
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("eta" if dim == hybrid_dim else str(dim) for dim in u.dims)
-    out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
-    selections = list(_leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=chunks))
-    single_chunk = len(selections) == 1
-    u_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
-    v_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
-    for selection in selections:
-        u_block = u.isel(selection) if selection else u
-        v_block = v.isel(selection) if selection else v
-        ps_block = _surface_block(request.surface_pressure, selection)
-        ps_flat = _flatten_surface_columns(ps_block)
-        target_pressures = (
-            tp_cache.get_or_compute(
-                selection,
-                lambda psb=ps_block, psf=ps_flat: _eta_target_pressures(
+
+    def _get_tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
+        if tp_cache is not None:
+            return tp_cache.get_or_compute(
+                sel,
+                lambda psb=ps_b, psf=ps_f: _eta_target_pressures(
                     request=request, ps_block=psb, ps_flat=psf
                 ),
             )
-            if tp_cache is not None
-            else _eta_target_pressures(request=request, ps_block=ps_block, ps_flat=ps_flat)
-        )
-        u_native, v_native = _vertical_native.column_pressure_ppuv(
-            _flatten_hybrid_columns(u_block, hybrid_dim),
-            _flatten_hybrid_columns(v_block, hybrid_dim),
+        return _eta_target_pressures(request=request, ps_block=ps_b, ps_flat=ps_f)
+
+    u_values, v_values = dispatch_wind_pair_interp(
+        u,
+        v,
+        hybrid_dim=hybrid_dim,
+        ak=request.ak,
+        bk=request.bk,
+        surface_pressure=request.surface_pressure,
+        nout=request.levels.size,
+        monolithic_fn=lambda u_b, v_b, ps_b, sel, ps_f, dt: _vertical_native.column_pressure_ppuv(
+            _flatten_hybrid_columns(u_b, hybrid_dim, dtype=dt),
+            _flatten_hybrid_columns(v_b, hybrid_dim, dtype=dt),
             request.ak,
             request.bk,
-            ps_flat,
-            target_pressures,
-        )
-        u_unflat = _unflatten_eta_output_columns(u_native, u_block, hybrid_dim, request.levels.size)
-        v_unflat = _unflatten_eta_output_columns(v_native, v_block, hybrid_dim, request.levels.size)
-        if single_chunk:
-            u_values = u_unflat
-            v_values = v_unflat
-        else:
-            assert u_values is not None and v_values is not None
-            target = _output_selection(selection, u, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-            u_values[target] = u_unflat
-            v_values[target] = v_unflat
-    assert u_values is not None and v_values is not None
+            ps_f,
+            _get_tp(sel, ps_b, ps_f),
+        ),
+        target_pressures_fn=_get_tp,
+        chunks=chunks,
+        auto_stream=auto_stream,
+        operator_name="eta_ppuv",
+    )
     return (
         _wrap_eta_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs, constants=constants),
         _wrap_eta_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs, constants=constants),
@@ -307,53 +309,49 @@ def _apply_native_scalar_kernel(
     tp_cache: _TargetPressureCache | None = None,
     native_constants: Any = None,
     history_constants: Any = None,
+    auto_stream: bool | None = None,
+    is_temp: bool | None = None,
 ) -> xr.DataArray:
-    """Apply a native scalar eta kernel block-by-block."""
+    """Apply a native scalar eta kernel block-by-block or via vertical streaming."""
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("eta" if dim == hybrid_dim else str(dim) for dim in obj.dims)
-    out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
-    selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=chunks))
-    single_chunk = len(selections) == 1
-    out_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
-    for selection in selections:
-        block = obj.isel(selection) if selection else obj
-        ps_block = _surface_block(request.surface_pressure, selection)
-        ps_flat = _flatten_surface_columns(ps_block)
-        target_pressures = (
-            tp_cache.get_or_compute(
-                selection,
-                lambda psb=ps_block, psf=ps_flat: _eta_target_pressures(
+    eff_temp = is_temp if is_temp is not None else (
+        native_constants is not None or kernel is _get_vertical_native().column_pressure_ppt
+    )
+    mode = "ppt" if eff_temp else "ppq"
+
+    def _get_tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
+        if tp_cache is not None:
+            return tp_cache.get_or_compute(
+                sel,
+                lambda psb=ps_b, psf=ps_f: _eta_target_pressures(
                     request=request, ps_block=psb, ps_flat=psf
                 ),
             )
-            if tp_cache is not None
-            else _eta_target_pressures(request=request, ps_block=ps_block, ps_flat=ps_flat)
-        )
+        return _eta_target_pressures(request=request, ps_block=ps_b, ps_flat=ps_f)
+
+    def _mono(block, ps_b, sel, ps_f, dt):
+        tp = _get_tp(sel, ps_b, ps_f)
+        flat = _flatten_hybrid_columns(block, hybrid_dim, dtype=dt)
         if native_constants is not None:
-            native = kernel(
-                _flatten_hybrid_columns(block, hybrid_dim),
-                request.ak,
-                request.bk,
-                ps_flat,
-                target_pressures,
-                constants=native_constants,
-            )
-        else:
-            native = kernel(
-                _flatten_hybrid_columns(block, hybrid_dim),
-                request.ak,
-                request.bk,
-                ps_flat,
-                target_pressures,
-            )
-        unflat = _unflatten_eta_output_columns(native, block, hybrid_dim, request.levels.size)
-        if single_chunk:
-            out_values = unflat
-        else:
-            assert out_values is not None
-            target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-            out_values[target] = unflat
-    assert out_values is not None
+            return kernel(flat, request.ak, request.bk, ps_f, tp, constants=native_constants)
+        return kernel(flat, request.ak, request.bk, ps_f, tp)
+
+    out_values = dispatch_scalar_interp(
+        obj,
+        hybrid_dim=hybrid_dim,
+        ak=request.ak,
+        bk=request.bk,
+        surface_pressure=request.surface_pressure,
+        nout=request.levels.size,
+        mode=mode,
+        monolithic_fn=_mono,
+        target_pressures_fn=_get_tp,
+        chunks=chunks,
+        auto_stream=auto_stream,
+        constants=history_constants if history_constants is not None else native_constants,
+        operator_name=f"eta_{mode}",
+    )
     return _wrap_eta_output(
         obj,
         out_values,

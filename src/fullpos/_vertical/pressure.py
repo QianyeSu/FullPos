@@ -24,6 +24,11 @@ from ._hybrid import (
     _normalize_surface_pressure,
     _select_hybrid_coefficients_for_levels,
 )
+from ._stream_dispatch import (
+    dispatch_scalar_interp,
+    dispatch_wind_pair_interp,
+    parse_chunks_arg,
+)
 from .common import build_vertical_coords
 from .constants import (
     ThermodynamicConstantsLike,
@@ -67,7 +72,13 @@ class _TargetPressureCache:
         if cached is not None:
             return cached
         arr = compute_fn()
-        if self._nbytes + arr.nbytes <= _TP_CACHE_MAX_BYTES:
+        per_worker_budget = _resolve_per_worker_budget_bytes(get_active_resource_budget())
+        max_bytes = (
+            min(_TP_CACHE_MAX_BYTES, max(0, per_worker_budget // 4))
+            if per_worker_budget is not None
+            else _TP_CACHE_MAX_BYTES
+        )
+        if self._nbytes + arr.nbytes <= max_bytes:
             self._entries[key] = arr
             self._nbytes += arr.nbytes
         return arr
@@ -104,6 +115,7 @@ def interpolate_to_pressure(
     pdpblc: float = 0.0,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    auto_stream: bool | None = None,
 ):
     """Interpolate hybrid model-level fields to pressure levels with FULLPOS.
 
@@ -258,6 +270,7 @@ def interpolate_to_pressure(
                 request=request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
+                auto_stream=auto_stream,
             )
             outputs["u"] = u_out
             outputs["v"] = v_out
@@ -294,6 +307,7 @@ def interpolate_to_pressure(
                         hybrid_coefficients=(request.ak, request.bk),
                         height=(name == "gh"),
                         chunks=chunks,
+                        auto_stream=auto_stream,
                         keep_attrs=keep_attrs,
                         constants=tc,
                     ).rename(name)
@@ -320,6 +334,7 @@ def interpolate_to_pressure(
                             bk=request.bk,
                             hybrid_dim=request.hybrid_dim,
                             chunks=chunks,
+                            auto_stream=auto_stream,
                             keep_attrs=keep_attrs,
                             constants=tc,
                         )
@@ -331,6 +346,7 @@ def interpolate_to_pressure(
                             kernel=_vertical_native.pressure_ppq,
                             constants=None,
                             history_constants=tc,
+                            auto_stream=auto_stream,
                         )
                     outputs[name] = _finalize_derived_rh_output(
                         rh_interp_cache,
@@ -346,6 +362,7 @@ def interpolate_to_pressure(
                 variable_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                auto_stream=auto_stream,
             )
         out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
         if keep_attrs:
@@ -368,6 +385,7 @@ def interpolate_to_pressure(
         variable_name=str(values.name or ""),
         keep_attrs=keep_attrs,
         constants=tc,
+        auto_stream=auto_stream,
     )
 
 
@@ -460,10 +478,11 @@ def _interpolate_pressure_coupled(
         request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims
     )
 
+    _, lead_chunks = parse_chunks_arg(chunks, hybrid_dim)
     effective_chunks = _auto_chunks_for_pressure(
         t,
         hybrid_dim=hybrid_dim,
-        chunks=chunks,
+        chunks=lead_chunks,
         bk0=float(request.bk[0]),
     )
     selections = list(
@@ -679,6 +698,7 @@ def _interpolate_data_array(
     variable_name: str,
     keep_attrs: bool,
     constants=None,
+    auto_stream: bool | None = None,
 ) -> xr.DataArray:
     """Dispatch one scalar field to the native pressure PPT/PPQ kernel."""
     _vertical_native = _get_vertical_native()
@@ -693,6 +713,8 @@ def _interpolate_data_array(
         kernel=kernel,
         constants=constants if is_temp else None,
         history_constants=constants,
+        auto_stream=auto_stream,
+        is_temp=is_temp,
     )
 
 
@@ -703,6 +725,7 @@ def _interpolate_wind_pair(
     request: PressureRequest,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
+    auto_stream: bool | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch one wind pair to the native pressure PPUV kernel."""
     _vertical_native = _get_vertical_native()
@@ -712,40 +735,28 @@ def _interpolate_wind_pair(
     _validate_same_coords(u, v)
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in u.dims)
-    out_shape = tuple(request.levels.size if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
-    effective_chunks = _auto_chunks_for_pressure(
+    u_values, v_values = dispatch_wind_pair_interp(
         u,
+        v,
         hybrid_dim=hybrid_dim,
-        chunks=chunks,
-        bk0=float(request.bk[0]),
-    )
-    selections = list(_leading_chunk_selections(u, hybrid_dim=hybrid_dim, chunks=effective_chunks))
-    single_chunk = len(selections) == 1
-    u_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
-    v_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
-    for selection in selections:
-        u_block = u.isel(selection) if selection else u
-        v_block = v.isel(selection) if selection else v
-        ps_block = _surface_block(request.surface_pressure, selection)
-        u_native, v_native = _vertical_native.pressure_ppuv(
-            _flatten_hybrid_columns(u_block, hybrid_dim),
-            _flatten_hybrid_columns(v_block, hybrid_dim),
+        ak=request.ak,
+        bk=request.bk,
+        surface_pressure=request.surface_pressure,
+        nout=request.levels.size,
+        monolithic_fn=lambda u_b, v_b, _ps_b, _sel, ps_flat, dt: _vertical_native.pressure_ppuv(
+            _flatten_hybrid_columns(u_b, hybrid_dim, dtype=dt),
+            _flatten_hybrid_columns(v_b, hybrid_dim, dtype=dt),
             request.ak,
             request.bk,
-            _flatten_surface_columns(ps_block),
+            ps_flat,
             request.levels,
-        )
-        u_unflat = _unflatten_output_columns(u_native, u_block, hybrid_dim, request.levels.size)
-        v_unflat = _unflatten_output_columns(v_native, v_block, hybrid_dim, request.levels.size)
-        if single_chunk:
-            u_values = u_unflat
-            v_values = v_unflat
-        else:
-            assert u_values is not None and v_values is not None
-            target = _output_selection(selection, u, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-            u_values[target] = u_unflat
-            v_values[target] = v_unflat
-    assert u_values is not None and v_values is not None
+        ),
+        target_pressures_fn=lambda _sel, _ps_b, _ps_f: request.levels,
+        chunks=chunks,
+        auto_stream=auto_stream,
+        bk0=float(request.bk[0]),
+        operator_name="pressure_ppuv",
+    )
     return (
         _wrap_pressure_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs),
         _wrap_pressure_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs),
@@ -761,48 +772,39 @@ def _apply_native_scalar_kernel(
     kernel,
     constants=None,
     history_constants=None,
+    auto_stream: bool | None = None,
+    is_temp: bool | None = None,
 ) -> xr.DataArray:
-    """Apply one native scalar pressure kernel over leading-dimension blocks."""
+    """Apply one native scalar pressure kernel over leading-dimension or vertical slabs."""
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in obj.dims)
-    out_shape = tuple(request.levels.size if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
-    effective_chunks = _auto_chunks_for_pressure(
+    eff_temp = is_temp if is_temp is not None else (
+        constants is not None or kernel is _get_vertical_native().pressure_ppt
+    )
+    mode = "ppt" if eff_temp else "ppq"
+
+    def _mono(block, _ps_b, _sel, ps_flat, dt):
+        flat = _flatten_hybrid_columns(block, hybrid_dim, dtype=dt)
+        if constants is not None:
+            return kernel(flat, request.ak, request.bk, ps_flat, request.levels, constants=constants)
+        return kernel(flat, request.ak, request.bk, ps_flat, request.levels)
+
+    out_values = dispatch_scalar_interp(
         obj,
         hybrid_dim=hybrid_dim,
+        ak=request.ak,
+        bk=request.bk,
+        surface_pressure=request.surface_pressure,
+        nout=request.levels.size,
+        mode=mode,
+        monolithic_fn=_mono,
+        target_pressures_fn=lambda _sel, _ps_b, _ps_f: request.levels,
         chunks=chunks,
+        auto_stream=auto_stream,
+        constants=history_constants if history_constants is not None else constants,
         bk0=float(request.bk[0]),
+        operator_name=f"pressure_{mode}",
     )
-    selections = list(_leading_chunk_selections(obj, hybrid_dim=hybrid_dim, chunks=effective_chunks))
-    single_chunk = len(selections) == 1
-    out_values = None if single_chunk else np.empty(out_shape, dtype=np.float64)
-    for selection in selections:
-        block = obj.isel(selection) if selection else obj
-        ps_block = _surface_block(request.surface_pressure, selection)
-        if constants is not None:
-            native = kernel(
-                _flatten_hybrid_columns(block, hybrid_dim),
-                request.ak,
-                request.bk,
-                _flatten_surface_columns(ps_block),
-                request.levels,
-                constants=constants,
-            )
-        else:
-            native = kernel(
-                _flatten_hybrid_columns(block, hybrid_dim),
-                request.ak,
-                request.bk,
-                _flatten_surface_columns(ps_block),
-                request.levels,
-            )
-        unflat = _unflatten_output_columns(native, block, hybrid_dim, request.levels.size)
-        if single_chunk:
-            out_values = unflat
-        else:
-            assert out_values is not None
-            target = _output_selection(selection, obj, hybrid_dim=hybrid_dim, nlevels=request.levels.size)
-            out_values[target] = unflat
-    assert out_values is not None
     return _wrap_pressure_output(
         obj,
         out_values,
@@ -1194,12 +1196,18 @@ def _validate_pressure_data_array(
     """Check that one array exposes a supported hybrid dimension for FULLPOS."""
     hybrid_dim = _find_hybrid_dim(obj)
     if chunks is not None:
-        unknown = set(chunks) - set(obj.dims)
-        if unknown:
-            raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
-        for dim, size in chunks.items():
-            if int(size) <= 0:
+        if isinstance(chunks, bool):
+            raise ValueError("chunks must be a mapping or positive integer, not bool")
+        if isinstance(chunks, int):
+            if int(chunks) <= 0:
                 raise ValueError("chunk sizes must be positive")
+        else:
+            unknown = set(chunks) - set(obj.dims)
+            if unknown:
+                raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
+            for size in chunks.values():
+                if isinstance(size, bool) or int(size) <= 0:
+                    raise ValueError("chunk sizes must be positive")
     if hybrid_dim is None:
         label = "data array" if variable_name is None else f"variable {variable_name!r}"
         raise ValueError(f"{label} does not have a supported hybrid/model-level dimension")

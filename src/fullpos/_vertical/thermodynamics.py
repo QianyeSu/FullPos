@@ -5,10 +5,22 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray
 from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
+from .column_integral import (
+    _auto_lead_chunks_for_budget,
+    _budget_ctx,
+    _has_lazy_vertical_chunks,
+    _iter_contiguous_col_slices,
+    _prod,
+    _resolve_col_batch_size,
+    _resolve_vertical_streaming_plan,
+    _run_early_exit_hybrid_stream,
+    _view_da_strided_3d,
+)
 from .config import (
     CapeBounds,
     TropopauseConfig,
@@ -143,11 +155,16 @@ def _resolve_vertical_axis_and_pressure(
     pressure: xr.DataArray | np.ndarray | None,
     surface_pressure: xr.DataArray | None,
     hybrid_coefficients,
-    chunks: dict[str, int] | None,
+    chunks: dict[str, int] | int | None,
     fn_name: str,
 ):
     """Resolve vertical coordinate mode: explicit pressure (1D/ND), hybrid (ak, bk, ps), or pressure coord."""
-    if chunks is not None:
+    if isinstance(chunks, bool):
+        raise ValueError("chunks must be an int or mapping")
+    if isinstance(chunks, int):
+        if int(chunks) <= 0:
+            raise ValueError("chunk sizes must be positive")
+    elif chunks is not None:
         unknown = set(chunks) - set(reference.dims)
         if unknown:
             raise ValueError(f"chunks contains dimensions not present in input: {sorted(unknown)}")
@@ -272,7 +289,10 @@ def diagnose_tropopause(
     coriolis: xr.DataArray | None = None,
     pv_threshold: float = 2.0e-6,
     source_grid: str | GaussianGrid | None = None,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     config: TropopauseConfig | Mapping[str, Any] | str | None = None,
@@ -297,20 +317,21 @@ def diagnose_tropopause(
         raise TypeError("temperature must be an xarray.DataArray")
     norm_method = method.strip().lower()
     if norm_method in {"pv", "dynamical"}:
-        return _diagnose_pv_tropopause(
-            temperature,
-            surface_pressure=surface_pressure,
-            specific_humidity=specific_humidity,
-            orography_geopotential=orography_geopotential,
-            hybrid_coefficients=hybrid_coefficients,
-            potential_vorticity=potential_vorticity,
-            coriolis=coriolis,
-            pv_threshold=pv_threshold,
-            source_grid=source_grid,
-            chunks=chunks,
-            keep_attrs=keep_attrs,
-            constants=tc,
-        )
+        with _budget_ctx(max_mem), scoped_threads(num_threads):
+            return _diagnose_pv_tropopause(
+                temperature,
+                surface_pressure=surface_pressure,
+                specific_humidity=specific_humidity,
+                orography_geopotential=orography_geopotential,
+                hybrid_coefficients=hybrid_coefficients,
+                potential_vorticity=potential_vorticity,
+                coriolis=coriolis,
+                pv_threshold=pv_threshold,
+                source_grid=source_grid,
+                chunks=chunks if isinstance(chunks, dict) else None,
+                keep_attrs=keep_attrs,
+                constants=tc,
+            )
 
     mode_map = {"troplev": 0, "simmons": 0, "humidity": 1, "wmo": 2}
     if norm_method not in mode_map:
@@ -353,94 +374,160 @@ def diagnose_tropopause(
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
     surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(temperature, vert_dim)
 
-    selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
-    single_chunk = len(selections) == 1
-    want_geop = orog is not None or geopotential is not None
-    if single_chunk:
-        lvl_out = p_out = t_out = z_out = None
-    else:
-        lvl_out = np.empty(surf_shape, dtype=np.int32)
-        p_out = np.empty(surf_shape, dtype=out_dtype)
-        t_out = np.empty(surf_shape, dtype=out_dtype)
-        z_out = np.empty(surf_shape, dtype=out_dtype) if want_geop else None
-
-    fn = _native_vertical_fn("diagnose_tropopause_pressure")
-    for selection in selections:
-        t_block = temperature.isel(selection) if selection else temperature
-        q_block = (
-            specific_humidity.isel(selection)
-            if (specific_humidity is not None and selection)
-            else specific_humidity
+    with _budget_ctx(max_mem), scoped_threads(num_threads):
+        should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+            _resolve_vertical_streaming_plan(
+                temperature,
+                vdim=vert_dim,
+                chunks=chunks,
+                auto_stream=auto_stream,
+                n_3d_fields=1 + int(specific_humidity is not None),
+                name="diagnose_tropopause",
+            )
         )
-        t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
-        q_flat = None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
-        block_surf_shape = tuple(t_block.sizes[d] for d in surf_dims)
-
-        if coord_mode == "hybrid":
-            assert ps is not None
-            ps_block = _surface_block(ps, selection)
-            orog_block = None if orog is None else _surface_block(orog, selection)
-            lvls, pr, tp, gp = fn(
-                t_flat,
-                None,
-                ak,
-                bk,
-                _flatten_surface_columns(ps_block),
-                q_flat,
-                None if orog_block is None else _flatten_surface_columns(orog_block),
-                None,
-                mode,
-                constants=tc,
-                config=cfg_dict,
+        use_streaming_acc = (
+            coord_mode == "hybrid"
+            and norm_method == "wmo"
+            and orog is None
+            and (
+                auto_stream is True
+                or v_chunk_explicit is not None
+                or _has_lazy_vertical_chunks(temperature, vert_dim)
             )
-        else:
-            p_arg = (
-                p_resolved
-                if coord_mode == "pressure_1d"
-                else _flatten_vertical_columns_typed(
-                    p_resolved.isel(selection) if selection else p_resolved,
-                    vert_dim,
-                    np.dtype(np.float64),
-                )
+        )
+        if not use_streaming_acc:
+            lead_chunks = _auto_lead_chunks_for_budget(
+                temperature,
+                vdim=vert_dim,
+                n_3d_fields=1 + int(specific_humidity is not None) + int(geopotential is not None),
+                name="diagnose_tropopause",
+                explicit_chunks=lead_chunks,
             )
-            g_block = (
-                geopotential.isel(selection)
-                if (geopotential is not None and selection)
-                else geopotential
-            )
-            g_flat = (
-                None
-                if g_block is None
-                else _flatten_vertical_columns_typed(g_block, vert_dim, np.dtype(np.float64))
-            )
-            lvls, pr, tp, gp = fn(
-                t_flat,
-                p_arg,
-                None,
-                None,
-                None,
-                q_flat,
-                None,
-                g_flat,
-                mode,
-                constants=tc,
-                config=cfg_dict,
-            )
-
-        lvl_b = np.asarray(lvls, dtype=np.int32).reshape(block_surf_shape)
-        p_b = np.asarray(pr, dtype=out_dtype).reshape(block_surf_shape)
-        t_b = np.asarray(tp, dtype=out_dtype).reshape(block_surf_shape)
-        z_b = np.asarray(gp, dtype=out_dtype).reshape(block_surf_shape) if (want_geop and gp is not None) else None
+        selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=lead_chunks))
+        single_chunk = len(selections) == 1
+        want_geop = orog is not None or geopotential is not None
         if single_chunk:
-            lvl_out, p_out, t_out, z_out = lvl_b, p_b, t_b, z_b
+            lvl_out = p_out = t_out = z_out = None
         else:
-            assert lvl_out is not None and p_out is not None and t_out is not None
-            idx = _surface_chunk_idx(selection, surf_dims)
-            lvl_out[idx] = lvl_b
-            p_out[idx] = p_b
-            t_out[idx] = t_b
-            if z_out is not None and z_b is not None:
-                z_out[idx] = z_b
+            lvl_out = np.empty(surf_shape, dtype=np.int32)
+            p_out = np.empty(surf_shape, dtype=out_dtype)
+            t_out = np.empty(surf_shape, dtype=out_dtype)
+            z_out = np.empty(surf_shape, dtype=out_dtype) if want_geop else None
+
+        fn = _native_vertical_fn("diagnose_tropopause_pressure")
+        for selection in selections:
+            t_block = temperature.isel(selection) if selection else temperature
+            block_surf_shape = tuple(t_block.sizes[d] for d in surf_dims)
+
+            if use_streaming_acc:
+                from .streaming import StreamingTropopauseAccumulator
+
+                assert ps is not None
+                ps_block = _surface_block(ps, selection)
+                p_min_pa = float(cfg_dict["wmo_p_min_pa"]) if cfg_dict else 5000.0
+                p_max_pa = float(cfg_dict["wmo_p_max_pa"]) if cfg_dict else 50000.0
+                lapse_rate = float(cfg_dict["wmo_lapse_rate"]) if cfg_dict else 0.002
+                acc = StreamingTropopauseAccumulator.hybrid(
+                    ak,
+                    bk,
+                    _flatten_surface_columns(ps_block),
+                    p_min_pa=p_min_pa,
+                    p_max_pa=p_max_pa,
+                    constants=tc,
+                    input_itemsize=out_dtype.itemsize,
+                    lapse_rate=lapse_rate,
+                )
+                def _fetch_tropo(ks: int, ke: int, _tb: Any = t_block) -> tuple[Any, ...]:
+                    return (
+                        _view_da_strided_3d(_tb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
+                    )
+
+                res = _run_early_exit_hybrid_stream(
+                    acc,
+                    nlev=int(t_block.sizes[vert_dim]),
+                    direction="bottom_up",
+                    explicit_chunk_levels=v_chunk_explicit,
+                    storage_chunk_levels=storage_chunk_levels,
+                    fetch_fn=_fetch_tropo,
+                )
+                lvl_b = np.asarray(res["level_index"], dtype=np.int32).reshape(block_surf_shape)
+                p_b = np.asarray(res["pressure"], dtype=out_dtype).reshape(block_surf_shape)
+                t_b = np.asarray(res["temperature"], dtype=out_dtype).reshape(block_surf_shape)
+                z_b = None
+            else:
+                q_block = (
+                    specific_humidity.isel(selection)
+                    if (specific_humidity is not None and selection)
+                    else specific_humidity
+                )
+                t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+                q_flat = None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+                if coord_mode == "hybrid":
+                    assert ps is not None
+                    ps_block = _surface_block(ps, selection)
+                    orog_block = None if orog is None else _surface_block(orog, selection)
+                    lvls, pr, tp, gp = fn(
+                        t_flat,
+                        None,
+                        ak,
+                        bk,
+                        _flatten_surface_columns(ps_block),
+                        q_flat,
+                        None if orog_block is None else _flatten_surface_columns(orog_block),
+                        None,
+                        mode,
+                        constants=tc,
+                        config=cfg_dict,
+                    )
+                else:
+                    p_arg = (
+                        p_resolved
+                        if coord_mode == "pressure_1d"
+                        else _flatten_vertical_columns_typed(
+                            p_resolved.isel(selection) if selection else p_resolved,
+                            vert_dim,
+                            np.dtype(np.float64),
+                        )
+                    )
+                    g_block = (
+                        geopotential.isel(selection)
+                        if (geopotential is not None and selection)
+                        else geopotential
+                    )
+                    g_flat = (
+                        None
+                        if g_block is None
+                        else _flatten_vertical_columns_typed(g_block, vert_dim, np.dtype(np.float64))
+                    )
+                    lvls, pr, tp, gp = fn(
+                        t_flat,
+                        p_arg,
+                        None,
+                        None,
+                        None,
+                        q_flat,
+                        None,
+                        g_flat,
+                        mode,
+                        constants=tc,
+                        config=cfg_dict,
+                    )
+
+                lvl_b = np.asarray(lvls, dtype=np.int32).reshape(block_surf_shape)
+                p_b = np.asarray(pr, dtype=out_dtype).reshape(block_surf_shape)
+                t_b = np.asarray(tp, dtype=out_dtype).reshape(block_surf_shape)
+                z_b = np.asarray(gp, dtype=out_dtype).reshape(block_surf_shape) if (want_geop and gp is not None) else None
+
+            if single_chunk:
+                lvl_out, p_out, t_out, z_out = lvl_b, p_b, t_b, z_b
+            else:
+                assert lvl_out is not None and p_out is not None and t_out is not None
+                idx = _surface_chunk_idx(selection, surf_dims)
+                lvl_out[idx] = lvl_b
+                p_out[idx] = p_b
+                t_out[idx] = t_b
+                if z_out is not None and z_b is not None:
+                    z_out[idx] = z_b
 
     native_path = "WMO_TROPOPAUSE" if mode == 2 else "TROPLEV"
     data_vars: dict[str, xr.DataArray] = {
@@ -906,6 +993,8 @@ def diagnose_wet_bulb_potential_temperature(
     lneige: bool = True,
     nbiter: int = 5,
     chunks: dict[str, int] | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
@@ -948,69 +1037,78 @@ def diagnose_wet_bulb_potential_temperature(
         and (qi is None or qi.dtype == np.float32)
     )
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
-    selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
-    single_chunk = len(selections) == 1
-    out_vals = None if single_chunk else np.empty(temperature.shape, dtype=out_dtype)
-    fn = _native_vertical_fn("diagnose_wet_bulb_potential_temperature")
-
-    for selection in selections:
-        t_block = temperature.isel(selection) if selection else temperature
-        q_block = specific_humidity.isel(selection) if selection else specific_humidity
-        ql_block = ql.isel(selection) if (ql is not None and selection) else ql
-        qi_block = qi.isel(selection) if (qi is not None and selection) else qi
-        t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
-        q_flat = _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
-        ql_flat = None if ql_block is None else _flatten_vertical_columns_typed(ql_block, vert_dim, out_dtype)
-        qi_flat = None if qi_block is None else _flatten_vertical_columns_typed(qi_block, vert_dim, out_dtype)
-
-        if coord_mode == "hybrid":
-            assert ps is not None
-            ps_block = _surface_block(ps, selection)
-            native = fn(
-                t_flat,
-                q_flat,
-                None,
-                ak,
-                bk,
-                _flatten_surface_columns(ps_block),
-                ql_flat,
-                qi_flat,
-                bool(lneige),
-                int(nbiter),
-                constants=tc,
-            )
-        else:
-            p_arg = (
-                p_resolved
-                if coord_mode == "pressure_1d"
-                else _flatten_vertical_columns_typed(
-                    p_resolved.isel(selection) if selection else p_resolved,
-                    vert_dim,
-                    np.dtype(np.float64),
-                )
-            )
-            native = fn(
-                t_flat,
-                q_flat,
-                p_arg,
-                None,
-                None,
-                None,
-                ql_flat,
-                qi_flat,
-                bool(lneige),
-                int(nbiter),
-                constants=tc,
-            )
-        unflat = _unflatten_vertical_columns_typed(
-            native, t_block, vert_dim, vert_dim, temperature.sizes[vert_dim], out_dtype
+    with _budget_ctx(max_mem), scoped_threads(num_threads):
+        eff_chunks = _auto_lead_chunks_for_budget(
+            temperature,
+            vdim=vert_dim,
+            n_3d_fields=2 + int(ql is not None) + int(qi is not None),
+            include_output_3d=True,
+            name="diagnose_wet_bulb_potential_temperature",
+            explicit_chunks=chunks,
         )
-        if single_chunk:
-            out_vals = unflat
-        else:
-            assert out_vals is not None
-            target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=temperature.sizes[vert_dim])
-            out_vals[target] = unflat
+        selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=eff_chunks))
+        single_chunk = len(selections) == 1
+        out_vals = None if single_chunk else np.empty(temperature.shape, dtype=out_dtype)
+        fn = _native_vertical_fn("diagnose_wet_bulb_potential_temperature")
+
+        for selection in selections:
+            t_block = temperature.isel(selection) if selection else temperature
+            q_block = specific_humidity.isel(selection) if selection else specific_humidity
+            ql_block = ql.isel(selection) if (ql is not None and selection) else ql
+            qi_block = qi.isel(selection) if (qi is not None and selection) else qi
+            t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+            q_flat = _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+            ql_flat = None if ql_block is None else _flatten_vertical_columns_typed(ql_block, vert_dim, out_dtype)
+            qi_flat = None if qi_block is None else _flatten_vertical_columns_typed(qi_block, vert_dim, out_dtype)
+
+            if coord_mode == "hybrid":
+                assert ps is not None
+                ps_block = _surface_block(ps, selection)
+                native = fn(
+                    t_flat,
+                    q_flat,
+                    None,
+                    ak,
+                    bk,
+                    _flatten_surface_columns(ps_block),
+                    ql_flat,
+                    qi_flat,
+                    bool(lneige),
+                    int(nbiter),
+                    constants=tc,
+                )
+            else:
+                p_arg = (
+                    p_resolved
+                    if coord_mode == "pressure_1d"
+                    else _flatten_vertical_columns_typed(
+                        p_resolved.isel(selection) if selection else p_resolved,
+                        vert_dim,
+                        np.dtype(np.float64),
+                    )
+                )
+                native = fn(
+                    t_flat,
+                    q_flat,
+                    p_arg,
+                    None,
+                    None,
+                    None,
+                    ql_flat,
+                    qi_flat,
+                    bool(lneige),
+                    int(nbiter),
+                    constants=tc,
+                )
+            unflat = _unflatten_vertical_columns_typed(
+                native, t_block, vert_dim, vert_dim, temperature.sizes[vert_dim], out_dtype
+            )
+            if single_chunk:
+                out_vals = unflat
+            else:
+                assert out_vals is not None
+                target = _output_selection(selection, temperature, hybrid_dim=vert_dim, nlevels=temperature.sizes[vert_dim])
+                out_vals[target] = unflat
 
     coords = {
         d: temperature.coords[d].values
@@ -1075,7 +1173,10 @@ def diagnose_cape_cin(
     t_cls: xr.DataArray | None = None,
     p_cls: xr.DataArray | None = None,
     rh_cls: xr.DataArray | None = None,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     bounds: CapeBounds | Mapping[str, Any] | str | None = None,
@@ -1142,142 +1243,208 @@ def diagnose_cape_cin(
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
     surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(temperature, vert_dim)
 
-    selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
-    single_chunk = len(selections) == 1
-    want_mlcape = resolved_type == 6
-    if single_chunk:
-        cape_out = cin_out = lcl_lvl = lfc_lvl = el_lvl = lcl_p = lfc_p = el_p = tcvs_out = mlcape_out = None
-    else:
-        cape_out = np.empty(surf_shape, dtype=out_dtype)
-        cin_out = np.empty(surf_shape, dtype=out_dtype)
-        lcl_lvl = np.empty(surf_shape, dtype=np.int32)
-        lfc_lvl = np.empty(surf_shape, dtype=np.int32)
-        el_lvl = np.empty(surf_shape, dtype=np.int32)
-        lcl_p = np.empty(surf_shape, dtype=out_dtype)
-        lfc_p = np.empty(surf_shape, dtype=out_dtype)
-        el_p = np.empty(surf_shape, dtype=out_dtype)
-        tcvs_out = np.empty(surf_shape, dtype=out_dtype) if has_cls else None
-        mlcape_out = np.empty(surf_shape, dtype=out_dtype) if want_mlcape else None
-
-    fn = _native_vertical_fn("diagnose_cape_cin")
-    for selection in selections:
-        t_block = temperature.isel(selection) if selection else temperature
-        q_block = specific_humidity.isel(selection) if selection else specific_humidity
-        t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
-        q_flat = _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
-        block_surf_shape = tuple(t_block.sizes[d] for d in surf_dims)
-
-        tc_flat = None if t_cls_al is None else _flatten_surface_columns(_surface_block(t_cls_al, selection))
-        pc_flat = None if p_cls_al is None else _flatten_surface_columns(_surface_block(p_cls_al, selection))
-        rc_flat = None if rh_cls_al is None else _flatten_surface_columns(_surface_block(rh_cls_al, selection))
-
-        if coord_mode == "hybrid":
-            assert ps is not None
-            ps_block = _surface_block(ps, selection)
-            res = fn(
-                t_flat,
-                q_flat,
-                None,
-                ak,
-                bk,
-                _flatten_surface_columns(ps_block),
-                resolved_type,
-                resolved_ldmul,
-                float(entrainment),
-                float(mixed_layer_depth),
-                int(ncapeiter),
-                int(ntcvim),
-                float(gcapepsd),
-                ncapepsd,
-                bool(ladae),
-                float(gcapemin),
-                float(gcinmax),
-                float(gmiscinv),
-                bool(lneige),
-                tc_flat,
-                pc_flat,
-                rc_flat,
-                None,
-                constants=tc,
-                bounds=bounds_dict,
+    with _budget_ctx(max_mem), scoped_threads(num_threads):
+        _, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+            _resolve_vertical_streaming_plan(
+                temperature,
+                vdim=vert_dim,
+                chunks=chunks,
+                auto_stream=auto_stream,
+                n_3d_fields=2,
+                name="diagnose_cape_cin",
             )
-        else:
-            p_arg = (
-                p_resolved
-                if coord_mode == "pressure_1d"
-                else _flatten_vertical_columns_typed(
-                    p_resolved.isel(selection) if selection else p_resolved,
-                    vert_dim,
-                    np.dtype(np.float64),
-                )
+        )
+        use_streaming_acc = (
+            coord_mode == "hybrid"
+            and resolved_type == 1
+            and not has_cls
+            and float(entrainment) == 0.0
+            and bounds_dict is None
+            and auto_stream is True
+        )
+        if not use_streaming_acc:
+            lead_chunks = _auto_lead_chunks_for_budget(
+                temperature,
+                vdim=vert_dim,
+                n_3d_fields=2,
+                name="diagnose_cape_cin",
+                explicit_chunks=lead_chunks,
             )
-            res = fn(
-                t_flat,
-                q_flat,
-                p_arg,
-                None,
-                None,
-                None,
-                resolved_type,
-                resolved_ldmul,
-                float(entrainment),
-                float(mixed_layer_depth),
-                int(ncapeiter),
-                int(ntcvim),
-                float(gcapepsd),
-                ncapepsd,
-                bool(ladae),
-                float(gcapemin),
-                float(gcinmax),
-                float(gmiscinv),
-                bool(lneige),
-                tc_flat,
-                pc_flat,
-                rc_flat,
-                None,
-                constants=tc,
-                bounds=bounds_dict,
-            )
-
-        cape_b = np.asarray(res[0], dtype=out_dtype).reshape(block_surf_shape)
-        cin_b = np.asarray(res[1], dtype=out_dtype).reshape(block_surf_shape)
-        lcl_lvl_b = np.asarray(res[2], dtype=np.int32).reshape(block_surf_shape)
-        lfc_lvl_b = np.asarray(res[3], dtype=np.int32).reshape(block_surf_shape)
-        el_lvl_b = np.asarray(res[4], dtype=np.int32).reshape(block_surf_shape)
-        lcl_p_b = np.asarray(res[5], dtype=out_dtype).reshape(block_surf_shape)
-        lfc_p_b = np.asarray(res[6], dtype=out_dtype).reshape(block_surf_shape)
-        el_p_b = np.asarray(res[7], dtype=out_dtype).reshape(block_surf_shape)
-        tcvs_b = np.asarray(res[8], dtype=out_dtype).reshape(block_surf_shape) if has_cls else None
-        mlcape_b = np.asarray(res[9], dtype=out_dtype).reshape(block_surf_shape) if want_mlcape else None
+        selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=lead_chunks))
+        single_chunk = len(selections) == 1
+        want_mlcape = resolved_type == 6
         if single_chunk:
-            cape_out, cin_out = cape_b, cin_b
-            lcl_lvl, lfc_lvl, el_lvl = lcl_lvl_b, lfc_lvl_b, el_lvl_b
-            lcl_p, lfc_p, el_p = lcl_p_b, lfc_p_b, el_p_b
-            tcvs_out, mlcape_out = tcvs_b, mlcape_b
+            cape_out = cin_out = lcl_lvl = lfc_lvl = el_lvl = lcl_p = lfc_p = el_p = tcvs_out = mlcape_out = None
         else:
-            assert (
-                cape_out is not None
-                and cin_out is not None
-                and lcl_lvl is not None
-                and lfc_lvl is not None
-                and el_lvl is not None
-                and lcl_p is not None
-                and lfc_p is not None
-                and el_p is not None
-            )
-            idx = _surface_chunk_idx(selection, surf_dims)
-            cape_out[idx] = cape_b
-            cin_out[idx] = cin_b
-            lcl_lvl[idx] = lcl_lvl_b
-            lfc_lvl[idx] = lfc_lvl_b
-            el_lvl[idx] = el_lvl_b
-            lcl_p[idx] = lcl_p_b
-            lfc_p[idx] = lfc_p_b
-            el_p[idx] = el_p_b
-            if tcvs_out is not None and tcvs_b is not None:
-                tcvs_out[idx] = tcvs_b
-            if mlcape_out is not None and mlcape_b is not None:
-                mlcape_out[idx] = mlcape_b
+            cape_out = np.empty(surf_shape, dtype=out_dtype)
+            cin_out = np.empty(surf_shape, dtype=out_dtype)
+            lcl_lvl = np.empty(surf_shape, dtype=np.int32)
+            lfc_lvl = np.empty(surf_shape, dtype=np.int32)
+            el_lvl = np.empty(surf_shape, dtype=np.int32)
+            lcl_p = np.empty(surf_shape, dtype=out_dtype)
+            lfc_p = np.empty(surf_shape, dtype=out_dtype)
+            el_p = np.empty(surf_shape, dtype=out_dtype)
+            tcvs_out = np.empty(surf_shape, dtype=out_dtype) if has_cls else None
+            mlcape_out = np.empty(surf_shape, dtype=out_dtype) if want_mlcape else None
+
+        fn = _native_vertical_fn("diagnose_cape_cin")
+        for selection in selections:
+            t_block = temperature.isel(selection) if selection else temperature
+            q_block = specific_humidity.isel(selection) if selection else specific_humidity
+            block_surf_shape = tuple(t_block.sizes[d] for d in surf_dims)
+
+            if use_streaming_acc:
+                from .streaming import StreamingCapeCinAccumulator
+
+                assert ps is not None
+                ps_block = _surface_block(ps, selection)
+                acc = StreamingCapeCinAccumulator.hybrid(
+                    ak,
+                    bk,
+                    _flatten_surface_columns(ps_block),
+                    top_pressure_pa=10000.0,
+                    constants=tc,
+                    input_itemsize=out_dtype.itemsize,
+                )
+                def _fetch_cape(ks: int, ke: int, _tb: Any = t_block, _qb: Any = q_block) -> tuple[Any, ...]:
+                    return (
+                        _view_da_strided_3d(_tb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
+                        _view_da_strided_3d(_qb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
+                    )
+
+                s_res = _run_early_exit_hybrid_stream(
+                    acc,
+                    nlev=int(t_block.sizes[vert_dim]),
+                    direction="bottom_up",
+                    explicit_chunk_levels=v_chunk_explicit,
+                    storage_chunk_levels=storage_chunk_levels,
+                    fetch_fn=_fetch_cape,
+                )
+                cape_b = np.asarray(s_res["cape"], dtype=out_dtype).reshape(block_surf_shape)
+                cin_b = np.asarray(s_res["cin"], dtype=out_dtype).reshape(block_surf_shape)
+                lcl_lvl_b = np.full(block_surf_shape, -1, dtype=np.int32)
+                lfc_lvl_b = np.full(block_surf_shape, -1, dtype=np.int32)
+                el_lvl_b = np.full(block_surf_shape, -1, dtype=np.int32)
+                lcl_p_b = np.asarray(s_res["lcl_pressure"], dtype=out_dtype).reshape(block_surf_shape)
+                lfc_p_b = np.asarray(s_res["lfc_pressure"], dtype=out_dtype).reshape(block_surf_shape)
+                el_p_b = np.asarray(s_res["el_pressure"], dtype=out_dtype).reshape(block_surf_shape)
+                tcvs_b = None
+                mlcape_b = None
+            else:
+                t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+                q_flat = _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+                tc_flat = None if t_cls_al is None else _flatten_surface_columns(_surface_block(t_cls_al, selection))
+                pc_flat = None if p_cls_al is None else _flatten_surface_columns(_surface_block(p_cls_al, selection))
+                rc_flat = None if rh_cls_al is None else _flatten_surface_columns(_surface_block(rh_cls_al, selection))
+
+                if coord_mode == "hybrid":
+                    assert ps is not None
+                    ps_block = _surface_block(ps, selection)
+                    res = fn(
+                        t_flat,
+                        q_flat,
+                        None,
+                        ak,
+                        bk,
+                        _flatten_surface_columns(ps_block),
+                        resolved_type,
+                        resolved_ldmul,
+                        float(entrainment),
+                        float(mixed_layer_depth),
+                        int(ncapeiter),
+                        int(ntcvim),
+                        float(gcapepsd),
+                        ncapepsd,
+                        bool(ladae),
+                        float(gcapemin),
+                        float(gcinmax),
+                        float(gmiscinv),
+                        bool(lneige),
+                        tc_flat,
+                        pc_flat,
+                        rc_flat,
+                        None,
+                        constants=tc,
+                        bounds=bounds_dict,
+                    )
+                else:
+                    p_arg = (
+                        p_resolved
+                        if coord_mode == "pressure_1d"
+                        else _flatten_vertical_columns_typed(
+                            p_resolved.isel(selection) if selection else p_resolved,
+                            vert_dim,
+                            np.dtype(np.float64),
+                        )
+                    )
+                    res = fn(
+                        t_flat,
+                        q_flat,
+                        p_arg,
+                        None,
+                        None,
+                        None,
+                        resolved_type,
+                        resolved_ldmul,
+                        float(entrainment),
+                        float(mixed_layer_depth),
+                        int(ncapeiter),
+                        int(ntcvim),
+                        float(gcapepsd),
+                        ncapepsd,
+                        bool(ladae),
+                        float(gcapemin),
+                        float(gcinmax),
+                        float(gmiscinv),
+                        bool(lneige),
+                        tc_flat,
+                        pc_flat,
+                        rc_flat,
+                        None,
+                        constants=tc,
+                        bounds=bounds_dict,
+                    )
+
+                cape_b = np.asarray(res[0], dtype=out_dtype).reshape(block_surf_shape)
+                cin_b = np.asarray(res[1], dtype=out_dtype).reshape(block_surf_shape)
+                lcl_lvl_b = np.asarray(res[2], dtype=np.int32).reshape(block_surf_shape)
+                lfc_lvl_b = np.asarray(res[3], dtype=np.int32).reshape(block_surf_shape)
+                el_lvl_b = np.asarray(res[4], dtype=np.int32).reshape(block_surf_shape)
+                lcl_p_b = np.asarray(res[5], dtype=out_dtype).reshape(block_surf_shape)
+                lfc_p_b = np.asarray(res[6], dtype=out_dtype).reshape(block_surf_shape)
+                el_p_b = np.asarray(res[7], dtype=out_dtype).reshape(block_surf_shape)
+                tcvs_b = np.asarray(res[8], dtype=out_dtype).reshape(block_surf_shape) if has_cls else None
+                mlcape_b = np.asarray(res[9], dtype=out_dtype).reshape(block_surf_shape) if want_mlcape else None
+
+            if single_chunk:
+                cape_out, cin_out = cape_b, cin_b
+                lcl_lvl, lfc_lvl, el_lvl = lcl_lvl_b, lfc_lvl_b, el_lvl_b
+                lcl_p, lfc_p, el_p = lcl_p_b, lfc_p_b, el_p_b
+                tcvs_out, mlcape_out = tcvs_b, mlcape_b
+            else:
+                assert (
+                    cape_out is not None
+                    and cin_out is not None
+                    and lcl_lvl is not None
+                    and lfc_lvl is not None
+                    and el_lvl is not None
+                    and lcl_p is not None
+                    and lfc_p is not None
+                    and el_p is not None
+                )
+                idx = _surface_chunk_idx(selection, surf_dims)
+                cape_out[idx] = cape_b
+                cin_out[idx] = cin_b
+                lcl_lvl[idx] = lcl_lvl_b
+                lfc_lvl[idx] = lfc_lvl_b
+                el_lvl[idx] = el_lvl_b
+                lcl_p[idx] = lcl_p_b
+                lfc_p[idx] = lfc_p_b
+                el_p[idx] = el_p_b
+                if tcvs_out is not None and tcvs_b is not None:
+                    tcvs_out[idx] = tcvs_b
+                if mlcape_out is not None and mlcape_b is not None:
+                    mlcape_out[idx] = mlcape_b
 
     data_vars: dict[str, xr.DataArray] = {
         "cape": xr.DataArray(cape_out, dims=surf_dims, coords=surf_coords, attrs={"units": "J kg**-1", "long_name": "convective available potential energy", "vertical_native_path": "FPCICA/FPCINCAPE"}),
@@ -1329,7 +1496,10 @@ def diagnose_srh(
     storm_motion_height: float = 6000.0,
     storm_u: xr.DataArray | float | None = None,
     storm_v: xr.DataArray | float | None = None,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
+    auto_stream: bool | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     storm_deviation: float = 7.5,
@@ -1355,7 +1525,12 @@ def diagnose_srh(
     else:
         resolved_motion = storm_motion.strip().lower()
 
-    if chunks is not None:
+    if isinstance(chunks, bool):
+        raise ValueError("chunks must be an int or mapping")
+    if isinstance(chunks, int):
+        if int(chunks) <= 0:
+            raise ValueError("chunk sizes must be positive")
+    elif chunks is not None:
         unknown = set(chunks) - set(u.dims)
         if unknown:
             raise ValueError(f"chunks contains dimensions not present in u: {sorted(unknown)}")
@@ -1428,96 +1603,166 @@ def diagnose_srh(
         and (specific_humidity is None or specific_humidity.dtype == np.float32)
     )
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
-    selections = list(_leading_chunk_selections(u, hybrid_dim=vert_dim, chunks=chunks))
-    single_chunk = len(selections) == 1
-    if single_chunk:
-        srh_out = su_out = sv_out = None
-    else:
-        srh_out = np.empty(surf_shape, dtype=out_dtype)
-        su_out = np.empty(surf_shape, dtype=out_dtype)
-        sv_out = np.empty(surf_shape, dtype=out_dtype)
-
-    fn = _native_vertical_fn("diagnose_srh")
-    for selection in selections:
-        u_block = u.isel(selection) if selection else u
-        v_block = v.isel(selection) if selection else v
-        orog_block = _surface_block(orog, selection)
-        su_block = None if su_da is None else _surface_block(su_da, selection)
-        sv_block = None if sv_da is None else _surface_block(sv_da, selection)
-        block_surf_shape = tuple(u_block.sizes[d] for d in surf_dims)
-
-        u_flat = _flatten_vertical_columns_typed(u_block, vert_dim, out_dtype)
-        v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
-        orog_flat = _flatten_surface_columns(orog_block)
-        su_flat = None if su_block is None else _flatten_surface_columns(su_block)
-        sv_flat = None if sv_block is None else _flatten_surface_columns(sv_block)
-
-        if not use_geop:
-            assert temperature is not None and ps is not None
-            t_block = temperature.isel(selection) if selection else temperature
-            q_block = (
-                specific_humidity.isel(selection)
-                if (specific_humidity is not None and selection)
-                else specific_humidity
+    with _budget_ctx(max_mem), scoped_threads(num_threads):
+        should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+            _resolve_vertical_streaming_plan(
+                u,
+                vdim=vert_dim,
+                chunks=chunks,
+                auto_stream=auto_stream,
+                n_3d_fields=3 + int(specific_humidity is not None),
+                name="diagnose_srh",
             )
-            ps_block = _surface_block(ps, selection)
-            srh_r, su_r, sv_r = fn(
-                u_flat,
-                v_flat,
-                orog_flat,
-                _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype),
-                None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype),
-                ak,
-                bk,
-                _flatten_surface_columns(ps_block),
-                None,
-                None,
-                None,
-                float(top_height),
-                resolved_motion,
-                float(storm_motion_height),
-                su_flat,
-                sv_flat,
-                constants=tc,
-                storm_deviation=float(storm_deviation),
+        )
+        use_streaming_acc = not use_geop and resolved_motion == "explicit" and should_stream
+        if not use_streaming_acc:
+            lead_chunks = _auto_lead_chunks_for_budget(
+                u,
+                vdim=vert_dim,
+                n_3d_fields=3 + int(specific_humidity is not None) + int(geopotential is not None),
+                name="diagnose_srh",
+                explicit_chunks=lead_chunks,
             )
-        else:
-            assert geopotential is not None
-            g_block = geopotential.isel(selection) if selection else geopotential
-            p_block = pressure.isel(selection) if (pressure is not None and selection) else pressure
-            dp_block = delp_neg.isel(selection) if (delp_neg is not None and selection) else delp_neg
-            srh_r, su_r, sv_r = fn(
-                u_flat,
-                v_flat,
-                orog_flat,
-                None,
-                None,
-                None,
-                None,
-                None,
-                _flatten_vertical_columns_typed(g_block, vert_dim, np.dtype(np.float64)),
-                None if p_block is None else _flatten_vertical_columns_typed(p_block, vert_dim, np.dtype(np.float64)),
-                None if dp_block is None else _flatten_vertical_columns_typed(dp_block, vert_dim, np.dtype(np.float64)),
-                float(top_height),
-                resolved_motion,
-                float(storm_motion_height),
-                su_flat,
-                sv_flat,
-                constants=tc,
-                storm_deviation=float(storm_deviation),
-            )
-
-        srh_b = np.asarray(srh_r, dtype=out_dtype).reshape(block_surf_shape)
-        su_b = np.asarray(su_r, dtype=out_dtype).reshape(block_surf_shape)
-        sv_b = np.asarray(sv_r, dtype=out_dtype).reshape(block_surf_shape)
+        selections = list(_leading_chunk_selections(u, hybrid_dim=vert_dim, chunks=lead_chunks))
+        single_chunk = len(selections) == 1
         if single_chunk:
-            srh_out, su_out, sv_out = srh_b, su_b, sv_b
+            srh_out = su_out = sv_out = None
         else:
-            assert srh_out is not None and su_out is not None and sv_out is not None
-            idx = _surface_chunk_idx(selection, surf_dims)
-            srh_out[idx] = srh_b
-            su_out[idx] = su_b
-            sv_out[idx] = sv_b
+            srh_out = np.empty(surf_shape, dtype=out_dtype)
+            su_out = np.empty(surf_shape, dtype=out_dtype)
+            sv_out = np.empty(surf_shape, dtype=out_dtype)
+
+        fn = _native_vertical_fn("diagnose_srh")
+        for selection in selections:
+            u_block = u.isel(selection) if selection else u
+            v_block = v.isel(selection) if selection else v
+            orog_block = _surface_block(orog, selection)
+            su_block = None if su_da is None else _surface_block(su_da, selection)
+            sv_block = None if sv_da is None else _surface_block(sv_da, selection)
+            block_surf_shape = tuple(u_block.sizes[d] for d in surf_dims)
+
+            orog_flat = _flatten_surface_columns(orog_block)
+            su_flat = None if su_block is None else _flatten_surface_columns(su_block)
+            sv_flat = None if sv_block is None else _flatten_surface_columns(sv_block)
+
+            if use_streaming_acc:
+                from .streaming import StreamingSrhAccumulator
+
+                assert temperature is not None and ps is not None
+                t_block = temperature.isel(selection) if selection else temperature
+                q_block = (
+                    specific_humidity.isel(selection)
+                    if (specific_humidity is not None and selection)
+                    else specific_humidity
+                )
+                ps_block = _surface_block(ps, selection)
+                acc = StreamingSrhAccumulator.hybrid(
+                    ak,
+                    bk,
+                    _flatten_surface_columns(ps_block),
+                    su_flat,
+                    sv_flat,
+                    orog=orog_flat,
+                    top_height_m=float(top_height),
+                    constants=tc,
+                    input_itemsize=out_dtype.itemsize,
+                )
+                def _fetch_srh(
+                    ks: int,
+                    ke: int,
+                    _ub: Any = u_block,
+                    _vb: Any = v_block,
+                    _tb: Any = t_block,
+                    _qb: Any = q_block,
+                ) -> tuple[Any, ...]:
+                    return (
+                        _view_da_strided_3d(_ub.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
+                        _view_da_strided_3d(_vb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
+                        _view_da_strided_3d(_tb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
+                        None if _qb is None else _view_da_strided_3d(_qb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
+                    )
+
+                s_res = _run_early_exit_hybrid_stream(
+                    acc,
+                    nlev=int(u_block.sizes[vert_dim]),
+                    direction="bottom_up",
+                    explicit_chunk_levels=v_chunk_explicit,
+                    storage_chunk_levels=storage_chunk_levels,
+                    fetch_fn=_fetch_srh,
+                )
+                srh_b = np.asarray(s_res["srh"], dtype=out_dtype).reshape(block_surf_shape)
+                su_b = np.asarray(s_res["storm_u"], dtype=out_dtype).reshape(block_surf_shape)
+                sv_b = np.asarray(s_res["storm_v"], dtype=out_dtype).reshape(block_surf_shape)
+            else:
+                u_flat = _flatten_vertical_columns_typed(u_block, vert_dim, out_dtype)
+                v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
+                if not use_geop:
+                    assert temperature is not None and ps is not None
+                    t_block = temperature.isel(selection) if selection else temperature
+                    q_block = (
+                        specific_humidity.isel(selection)
+                        if (specific_humidity is not None and selection)
+                        else specific_humidity
+                    )
+                    ps_block = _surface_block(ps, selection)
+                    srh_r, su_r, sv_r = fn(
+                        u_flat,
+                        v_flat,
+                        orog_flat,
+                        _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype),
+                        None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype),
+                        ak,
+                        bk,
+                        _flatten_surface_columns(ps_block),
+                        None,
+                        None,
+                        None,
+                        float(top_height),
+                        resolved_motion,
+                        float(storm_motion_height),
+                        su_flat,
+                        sv_flat,
+                        constants=tc,
+                        storm_deviation=float(storm_deviation),
+                    )
+                else:
+                    assert geopotential is not None
+                    g_block = geopotential.isel(selection) if selection else geopotential
+                    p_block = pressure.isel(selection) if (pressure is not None and selection) else pressure
+                    dp_block = delp_neg.isel(selection) if (delp_neg is not None and selection) else delp_neg
+                    srh_r, su_r, sv_r = fn(
+                        u_flat,
+                        v_flat,
+                        orog_flat,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        _flatten_vertical_columns_typed(g_block, vert_dim, np.dtype(np.float64)),
+                        None if p_block is None else _flatten_vertical_columns_typed(p_block, vert_dim, np.dtype(np.float64)),
+                        None if dp_block is None else _flatten_vertical_columns_typed(dp_block, vert_dim, np.dtype(np.float64)),
+                        float(top_height),
+                        resolved_motion,
+                        float(storm_motion_height),
+                        su_flat,
+                        sv_flat,
+                        constants=tc,
+                        storm_deviation=float(storm_deviation),
+                    )
+
+                srh_b = np.asarray(srh_r, dtype=out_dtype).reshape(block_surf_shape)
+                su_b = np.asarray(su_r, dtype=out_dtype).reshape(block_surf_shape)
+                sv_b = np.asarray(sv_r, dtype=out_dtype).reshape(block_surf_shape)
+
+            if single_chunk:
+                srh_out, su_out, sv_out = srh_b, su_b, sv_b
+            else:
+                assert srh_out is not None and su_out is not None and sv_out is not None
+                idx = _surface_chunk_idx(selection, surf_dims)
+                srh_out[idx] = srh_b
+                su_out[idx] = su_b
+                sv_out[idx] = sv_b
 
     native_path = "FPSTRMM/FPSRH" if resolved_motion in {"fpstrmm", "mean", "openifs"} else f"FPSRH({resolved_motion})"
     data_vars = {
@@ -1567,6 +1812,145 @@ def _ensure_c_typed(arr: np.ndarray, target_dtype: np.dtype) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=target_dtype)
 
 
+def _run_xr_per_col_thermo(
+    primary: xr.DataArray,
+    *,
+    fields: tuple[xr.DataArray | None, ...],
+    mode: str,
+    vert_dim: str,
+    p_spec,
+    ak,
+    bk,
+    ps,
+    out_dtype: np.dtype,
+    chunks: dict[str, int] | int | None,
+    op_name: str,
+    fn,
+    call_fn,
+) -> xr.DataArray | np.ndarray:
+    """Execute a per-column xarray thermo kernel across budget-bounded leading slabs."""
+    n_fields = sum(f is not None for f in fields) + 1
+    explicit_map = chunks if isinstance(chunks, Mapping) else None
+    eff_chunks = _auto_lead_chunks_for_budget(
+        primary,
+        vdim=vert_dim,
+        n_3d_fields=n_fields,
+        include_output_3d=True,
+        name=op_name,
+        explicit_chunks=explicit_map,
+    )
+    selections = list(_leading_chunk_selections(primary, hybrid_dim=vert_dim, chunks=eff_chunks))
+    single_chunk = len(selections) == 1
+    out = None if single_chunk else np.empty(primary.shape, dtype=out_dtype)
+    for selection in selections:
+        p_b = primary.isel(selection) if selection else primary
+        flats = [
+            None if f is None else _flatten_vertical_columns_typed(f.isel(selection) if selection else f, vert_dim, out_dtype)
+            for f in fields
+        ]
+        t_flat = _flatten_vertical_columns_typed(p_b, vert_dim, out_dtype)
+        if mode == "hybrid":
+            ps_b = _surface_block(ps, selection)
+            res = call_fn(fn, t_flat, flats, mode, ak, bk, _flatten_surface_columns(ps_b), None)
+        elif mode == "pressure_1d":
+            res = call_fn(fn, t_flat, flats, mode, None, None, None, p_spec)
+        else:
+            p_blk = p_spec.isel(selection) if selection else p_spec
+            res = call_fn(
+                fn,
+                t_flat,
+                flats,
+                mode,
+                None,
+                None,
+                None,
+                _flatten_vertical_columns_typed(p_blk, vert_dim, np.dtype(np.float64)),
+            )
+        unflat = _unflatten_vertical_columns_typed(
+            res, p_b, vert_dim, vert_dim, p_b.sizes[vert_dim], out_dtype
+        )
+        if single_chunk:
+            out = unflat
+        else:
+            assert out is not None
+            out[
+                _output_selection(
+                    selection,
+                    primary,
+                    hybrid_dim=vert_dim,
+                    nlevels=primary.sizes[vert_dim],
+                )
+            ] = unflat
+    assert out is not None
+    return out
+
+
+def _run_np_per_col_thermo(
+    primary: np.ndarray,
+    *,
+    fields: tuple[np.ndarray | None, ...],
+    out_dtype: np.dtype,
+    pressure,
+    surface_pressure,
+    hybrid_coefficients,
+    op_name: str,
+    hyb_fn_name: str,
+    pres_fn_name: str,
+    call_fn,
+) -> np.ndarray:
+    """Execute a per-column NumPy thermo kernel with ``ResourceBudget`` column batching."""
+    lead_shape, nlev = primary.shape[:-1], primary.shape[-1]
+    ncol = _prod(lead_shape)
+    n_fields = 1 + sum(f is not None for f in fields) + 1
+    batch_cols = _resolve_col_batch_size(
+        ncol,
+        nlev,
+        out_dtype.itemsize,
+        name=op_name,
+        n_fields=n_fields,
+    )
+    if pressure is not None:
+        p_arr = np.asarray(pressure, dtype=np.float64)
+        is_p_1d = p_arr.ndim == 1
+        fn = _native_vertical_fn(pres_fn_name)
+        ak_1d = bk_1d = ps_1d = None
+    else:
+        if hybrid_coefficients is None or surface_pressure is None:
+            raise ValueError(f"{op_name} requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
+        ak, bk = hybrid_coefficients
+        ak_1d = np.ascontiguousarray(ak, dtype=np.float64)
+        bk_1d = np.ascontiguousarray(bk, dtype=np.float64)
+        ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
+        p_arr = None
+        is_p_1d = False
+        fn = _native_vertical_fn(hyb_fn_name)
+
+    if batch_cols >= ncol:
+        t_2d = _ensure_c_typed(primary, out_dtype).reshape((-1, nlev))
+        f_2ds = [None if f is None else _ensure_c_typed(f, out_dtype).reshape((-1, nlev)) for f in fields]
+        p_in = None if p_arr is None else (np.ascontiguousarray(p_arr) if is_p_1d else np.ascontiguousarray(p_arr).reshape((-1, nlev)))
+        res = call_fn(fn, t_2d, f_2ds, p_in, ak_1d, bk_1d, ps_1d)
+        return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
+
+    out = np.empty(primary.shape, dtype=out_dtype)
+    for nd_sl, c0, c1 in _iter_contiguous_col_slices(lead_shape, batch_cols):
+        sl_full = nd_sl + (slice(None),)
+        t_2d = _ensure_c_typed(primary[sl_full], out_dtype).reshape((-1, nlev))
+        f_2ds = [
+            None if f is None else _ensure_c_typed(f[sl_full], out_dtype).reshape((-1, nlev))
+            for f in fields
+        ]
+        p_in = (
+            None
+            if p_arr is None
+            else (np.ascontiguousarray(p_arr) if is_p_1d else np.ascontiguousarray(p_arr[sl_full]).reshape((-1, nlev)))
+        )
+        ps_sl = None if ps_1d is None else ps_1d[c0:c1]
+        res = call_fn(fn, t_2d, f_2ds, p_in, ak_1d, bk_1d, ps_sl)
+        out[sl_full] = np.asarray(res, dtype=out_dtype).reshape(primary[sl_full].shape)
+    return out
+
+
 def cap_saturation_humidity(
     temperature,
     specific_humidity,
@@ -1575,6 +1959,8 @@ def cap_saturation_humidity(
     surface_pressure=None,
     hybrid_coefficients=None,
     chunks: dict[str, int] | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ):
@@ -1601,40 +1987,29 @@ def cap_saturation_humidity(
             if temperature.dtype == np.float32 and specific_humidity.dtype == np.float32
             else np.dtype(np.float64)
         )
-        selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
-        single_chunk = len(selections) == 1
-        out = None if single_chunk else np.empty(temperature.shape, dtype=out_dtype)
         fn = _native_vertical_fn(
             "cap_saturation_humidity_hybrid" if mode == "hybrid" else "cap_saturation_humidity"
         )
-        for selection in selections:
-            t_b = temperature.isel(selection) if selection else temperature
-            q_b = specific_humidity.isel(selection) if selection else specific_humidity
-            t_flat = _flatten_vertical_columns_typed(t_b, vert_dim, out_dtype)
-            q_flat = _flatten_vertical_columns_typed(q_b, vert_dim, out_dtype)
-            if mode == "hybrid":
-                ps_b = _surface_block(ps, selection)
-                res = fn(t_flat, q_flat, ak, bk, _flatten_surface_columns(ps_b), constants=tc)
-            elif mode == "pressure_1d":
-                res = fn(t_flat, q_flat, p_spec, constants=tc)
-            else:
-                p_b = p_spec.isel(selection) if selection else p_spec
-                res = fn(t_flat, q_flat, _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)), constants=tc)
-            unflat = _unflatten_vertical_columns_typed(
-                res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
+        with _budget_ctx(max_mem), scoped_threads(num_threads):
+            out = _run_xr_per_col_thermo(
+                temperature,
+                fields=(specific_humidity,),
+                mode=mode,
+                vert_dim=vert_dim,
+                p_spec=p_spec,
+                ak=ak,
+                bk=bk,
+                ps=ps,
+                out_dtype=out_dtype,
+                chunks=chunks,
+                op_name="cap_saturation_humidity",
+                fn=fn,
+                call_fn=lambda _fn, t_f, f_fs, _m, _ak, _bk, _ps, _p: (
+                    _fn(t_f, f_fs[0], _ak, _bk, _ps, constants=tc)
+                    if _m == "hybrid"
+                    else _fn(t_f, f_fs[0], _p, constants=tc)
+                ),
             )
-            if single_chunk:
-                out = unflat
-            else:
-                assert out is not None
-                out[
-                    _output_selection(
-                        selection,
-                        temperature,
-                        hybrid_dim=vert_dim,
-                        nlevels=temperature.sizes[vert_dim],
-                    )
-                ] = unflat
         attrs = dict(specific_humidity.attrs) if keep_attrs else {}
         attrs["vertical_native_path"] = "FPSATURCAP"
         if keep_attrs:
@@ -1648,27 +2023,23 @@ def cap_saturation_humidity(
     if t_arr.ndim < 2:
         raise ValueError("cap_saturation_humidity expects at least 2D arrays (..., nlev)")
     out_dtype = np.dtype(np.float32) if (t_arr.dtype == np.float32 and q_arr.dtype == np.float32) else np.dtype(np.float64)
-    lead_shape, nlev = t_arr.shape[:-1], t_arr.shape[-1]
-    t_2d = _ensure_c_typed(t_arr, out_dtype).reshape((-1, nlev))
-    q_2d = _ensure_c_typed(q_arr, out_dtype).reshape((-1, nlev))
-    if pressure is not None:
-        p_arr = np.asarray(pressure, dtype=np.float64)
-        p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
-        res = _native_vertical_fn("cap_saturation_humidity")(t_2d, q_2d, p_in, constants=tc)
-    else:
-        if hybrid_coefficients is None or surface_pressure is None:
-            raise ValueError("cap_saturation_humidity requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
-        ak, bk = hybrid_coefficients
-        ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
-        res = _native_vertical_fn("cap_saturation_humidity_hybrid")(
-            t_2d,
-            q_2d,
-            np.ascontiguousarray(ak, dtype=np.float64),
-            np.ascontiguousarray(bk, dtype=np.float64),
-            ps_1d,
-            constants=tc,
+    with _budget_ctx(max_mem), scoped_threads(num_threads):
+        return _run_np_per_col_thermo(
+            t_arr,
+            fields=(q_arr,),
+            out_dtype=out_dtype,
+            pressure=pressure,
+            surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients,
+            op_name="cap_saturation_humidity",
+            hyb_fn_name="cap_saturation_humidity_hybrid",
+            pres_fn_name="cap_saturation_humidity",
+            call_fn=lambda _fn, t_2d, f_2ds, p_in, ak_1d, bk_1d, ps_1d: (
+                _fn(t_2d, f_2ds[0], p_in, constants=tc)
+                if p_in is not None
+                else _fn(t_2d, f_2ds[0], ak_1d, bk_1d, ps_1d, constants=tc)
+            ),
         )
-    return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
 
 
 def pressure_pp2dint(
@@ -1825,6 +2196,8 @@ def gpept(
     hybrid_coefficients=None,
     lneige: bool = True,
     chunks: dict[str, int] | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ):
@@ -1850,49 +2223,32 @@ def gpept(
             theta.dtype if hasattr(theta, "dtype") else np.asarray(theta).dtype
         ) == np.float32
         out_dtype = np.dtype(np.float32) if (temperature.dtype == np.float32 and theta_is_f32) else np.dtype(np.float64)
-        selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
-        single_chunk = len(selections) == 1
-        out = None if single_chunk else np.empty(temperature.shape, dtype=out_dtype)
         fn = _native_vertical_fn("gpept_hybrid" if mode == "hybrid" else "gpept")
         theta_da = (
             None
             if theta is None
             else (theta if isinstance(theta, xr.DataArray) else xr.DataArray(theta, dims=temperature.dims, coords=temperature.coords))
         )
-        for selection in selections:
-            t_b = temperature.isel(selection) if selection else temperature
-            th_b = None if theta_da is None else (theta_da.isel(selection) if selection else theta_da)
-            t_flat = _flatten_vertical_columns_typed(t_b, vert_dim, out_dtype)
-            th_flat = None if th_b is None else _flatten_vertical_columns_typed(th_b, vert_dim, out_dtype)
-            if mode == "hybrid":
-                ps_b = _surface_block(ps, selection)
-                res = fn(t_flat, ak, bk, _flatten_surface_columns(ps_b), theta=th_flat, lneige=bool(lneige), constants=tc)
-            elif mode == "pressure_1d":
-                res = fn(t_flat, p_spec, theta=th_flat, lneige=bool(lneige), constants=tc)
-            else:
-                p_b = p_spec.isel(selection) if selection else p_spec
-                res = fn(
-                    t_flat,
-                    _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)),
-                    theta=th_flat,
-                    lneige=bool(lneige),
-                    constants=tc,
-                )
-            unflat = _unflatten_vertical_columns_typed(
-                res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
+        with _budget_ctx(max_mem), scoped_threads(num_threads):
+            out = _run_xr_per_col_thermo(
+                temperature,
+                fields=(theta_da,),
+                mode=mode,
+                vert_dim=vert_dim,
+                p_spec=p_spec,
+                ak=ak,
+                bk=bk,
+                ps=ps,
+                out_dtype=out_dtype,
+                chunks=chunks,
+                op_name="gpept",
+                fn=fn,
+                call_fn=lambda _fn, t_f, f_fs, _m, _ak, _bk, _ps, _p: (
+                    _fn(t_f, _ak, _bk, _ps, theta=f_fs[0], lneige=bool(lneige), constants=tc)
+                    if _m == "hybrid"
+                    else _fn(t_f, _p, theta=f_fs[0], lneige=bool(lneige), constants=tc)
+                ),
             )
-            if single_chunk:
-                out = unflat
-            else:
-                assert out is not None
-                out[
-                    _output_selection(
-                        selection,
-                        temperature,
-                        hybrid_dim=vert_dim,
-                        nlevels=temperature.sizes[vert_dim],
-                    )
-                ] = unflat
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs.update({"units": "K", "long_name": "equivalent potential temperature", "vertical_native_path": "GPEPT"})
         if keep_attrs:
@@ -1908,28 +2264,23 @@ def gpept(
         if t_arr.dtype == np.float32 and (th_arr is None or th_arr.dtype == np.float32)
         else np.dtype(np.float64)
     )
-    lead_shape, nlev = t_arr.shape[:-1], t_arr.shape[-1]
-    t_2d = _ensure_c_typed(t_arr, out_dtype).reshape((-1, nlev))
-    th_2d = None if th_arr is None else _ensure_c_typed(th_arr, out_dtype).reshape((-1, nlev))
-    if pressure is not None:
-        p_arr = np.asarray(pressure, dtype=np.float64)
-        p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
-        res = _native_vertical_fn("gpept")(t_2d, p_in, theta=th_2d, lneige=bool(lneige), constants=tc)
-    else:
-        if hybrid_coefficients is None or surface_pressure is None:
-            raise ValueError("gpept requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
-        ak, bk = hybrid_coefficients
-        ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
-        res = _native_vertical_fn("gpept_hybrid")(
-            t_2d,
-            np.ascontiguousarray(ak, dtype=np.float64),
-            np.ascontiguousarray(bk, dtype=np.float64),
-            ps_1d,
-            theta=th_2d,
-            lneige=bool(lneige),
-            constants=tc,
+    with _budget_ctx(max_mem), scoped_threads(num_threads):
+        return _run_np_per_col_thermo(
+            t_arr,
+            fields=(th_arr,),
+            out_dtype=out_dtype,
+            pressure=pressure,
+            surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients,
+            op_name="gpept",
+            hyb_fn_name="gpept_hybrid",
+            pres_fn_name="gpept",
+            call_fn=lambda _fn, t_2d, f_2ds, p_in, ak_1d, bk_1d, ps_1d: (
+                _fn(t_2d, p_in, theta=f_2ds[0], lneige=bool(lneige), constants=tc)
+                if p_in is not None
+                else _fn(t_2d, ak_1d, bk_1d, ps_1d, theta=f_2ds[0], lneige=bool(lneige), constants=tc)
+            ),
         )
-    return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
 
 
 def gpiet(
@@ -1942,6 +2293,8 @@ def gpiet(
     hybrid_coefficients=None,
     lneige: bool = True,
     chunks: dict[str, int] | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ):
@@ -1972,52 +2325,32 @@ def gpiet(
             if (temperature.dtype == np.float32 and specific_humidity.dtype == np.float32 and cp_is_f32)
             else np.dtype(np.float64)
         )
-        selections = list(_leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=chunks))
-        single_chunk = len(selections) == 1
-        out = None if single_chunk else np.empty(temperature.shape, dtype=out_dtype)
         fn = _native_vertical_fn("gpiet_hybrid" if mode == "hybrid" else "gpiet")
         cp_da = (
             None
             if cp is None
             else (cp if isinstance(cp, xr.DataArray) else xr.DataArray(cp, dims=temperature.dims, coords=temperature.coords))
         )
-        for selection in selections:
-            t_b = temperature.isel(selection) if selection else temperature
-            q_b = specific_humidity.isel(selection) if selection else specific_humidity
-            cp_b = None if cp_da is None else (cp_da.isel(selection) if selection else cp_da)
-            t_flat = _flatten_vertical_columns_typed(t_b, vert_dim, out_dtype)
-            q_flat = _flatten_vertical_columns_typed(q_b, vert_dim, out_dtype)
-            cp_flat = None if cp_b is None else _flatten_vertical_columns_typed(cp_b, vert_dim, out_dtype)
-            if mode == "hybrid":
-                ps_b = _surface_block(ps, selection)
-                res = fn(t_flat, q_flat, ak, bk, _flatten_surface_columns(ps_b), cp=cp_flat, lneige=bool(lneige), constants=tc)
-            elif mode == "pressure_1d":
-                res = fn(t_flat, q_flat, p_spec, cp=cp_flat, lneige=bool(lneige), constants=tc)
-            else:
-                p_b = p_spec.isel(selection) if selection else p_spec
-                res = fn(
-                    t_flat,
-                    q_flat,
-                    _flatten_vertical_columns_typed(p_b, vert_dim, np.dtype(np.float64)),
-                    cp=cp_flat,
-                    lneige=bool(lneige),
-                    constants=tc,
-                )
-            unflat = _unflatten_vertical_columns_typed(
-                res, t_b, vert_dim, vert_dim, t_b.sizes[vert_dim], out_dtype
+        with _budget_ctx(max_mem), scoped_threads(num_threads):
+            out = _run_xr_per_col_thermo(
+                temperature,
+                fields=(specific_humidity, cp_da),
+                mode=mode,
+                vert_dim=vert_dim,
+                p_spec=p_spec,
+                ak=ak,
+                bk=bk,
+                ps=ps,
+                out_dtype=out_dtype,
+                chunks=chunks,
+                op_name="gpiet",
+                fn=fn,
+                call_fn=lambda _fn, t_f, f_fs, _m, _ak, _bk, _ps, _p: (
+                    _fn(t_f, f_fs[0], _ak, _bk, _ps, cp=f_fs[1], lneige=bool(lneige), constants=tc)
+                    if _m == "hybrid"
+                    else _fn(t_f, f_fs[0], _p, cp=f_fs[1], lneige=bool(lneige), constants=tc)
+                ),
             )
-            if single_chunk:
-                out = unflat
-            else:
-                assert out is not None
-                out[
-                    _output_selection(
-                        selection,
-                        temperature,
-                        hybrid_dim=vert_dim,
-                        nlevels=temperature.sizes[vert_dim],
-                    )
-                ] = unflat
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs.update({"units": "K", "long_name": "isobaric equivalent temperature", "vertical_native_path": "GPIET"})
         if keep_attrs:
@@ -2036,30 +2369,23 @@ def gpiet(
         if t_arr.dtype == np.float32 and q_arr.dtype == np.float32 and (cp_arr is None or cp_arr.dtype == np.float32)
         else np.dtype(np.float64)
     )
-    lead_shape, nlev = t_arr.shape[:-1], t_arr.shape[-1]
-    t_2d = _ensure_c_typed(t_arr, out_dtype).reshape((-1, nlev))
-    q_2d = _ensure_c_typed(q_arr, out_dtype).reshape((-1, nlev))
-    cp_2d = None if cp_arr is None else _ensure_c_typed(cp_arr, out_dtype).reshape((-1, nlev))
-    if pressure is not None:
-        p_arr = np.asarray(pressure, dtype=np.float64)
-        p_in = np.ascontiguousarray(p_arr) if p_arr.ndim == 1 else np.ascontiguousarray(p_arr).reshape((-1, nlev))
-        res = _native_vertical_fn("gpiet")(t_2d, q_2d, p_in, cp=cp_2d, lneige=bool(lneige), constants=tc)
-    else:
-        if hybrid_coefficients is None or surface_pressure is None:
-            raise ValueError("gpiet requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
-        ak, bk = hybrid_coefficients
-        ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
-        res = _native_vertical_fn("gpiet_hybrid")(
-            t_2d,
-            q_2d,
-            np.ascontiguousarray(ak, dtype=np.float64),
-            np.ascontiguousarray(bk, dtype=np.float64),
-            ps_1d,
-            cp=cp_2d,
-            lneige=bool(lneige),
-            constants=tc,
+    with _budget_ctx(max_mem), scoped_threads(num_threads):
+        return _run_np_per_col_thermo(
+            t_arr,
+            fields=(q_arr, cp_arr),
+            out_dtype=out_dtype,
+            pressure=pressure,
+            surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients,
+            op_name="gpiet",
+            hyb_fn_name="gpiet_hybrid",
+            pres_fn_name="gpiet",
+            call_fn=lambda _fn, t_2d, f_2ds, p_in, ak_1d, bk_1d, ps_1d: (
+                _fn(t_2d, f_2ds[0], p_in, cp=f_2ds[1], lneige=bool(lneige), constants=tc)
+                if p_in is not None
+                else _fn(t_2d, f_2ds[0], ak_1d, bk_1d, ps_1d, cp=f_2ds[1], lneige=bool(lneige), constants=tc)
+            ),
         )
-    return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nlev,))
 
 
 def ctvtot(
@@ -2067,6 +2393,9 @@ def ctvtot(
     specific_humidity,
     *,
     to_virtual: bool = True,
+    chunks: dict[str, int] | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ):
@@ -2084,9 +2413,29 @@ def ctvtot(
             if temperature.dtype == np.float32 and specific_humidity.dtype == np.float32
             else np.dtype(np.float64)
         )
-        t_c = _ensure_c_typed(np.asarray(temperature.values), out_dtype)
-        q_c = _ensure_c_typed(np.asarray(specific_humidity.values), out_dtype)
-        res = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+        with _budget_ctx(max_mem), scoped_threads(num_threads):
+            eff_chunks = _auto_lead_chunks_for_budget(
+                temperature,
+                vdim=None,
+                n_3d_fields=2,
+                include_output_3d=True,
+                name="ctvtot",
+                explicit_chunks=chunks if isinstance(chunks, Mapping) else None,
+            )
+            selections = list(_leading_chunk_selections(temperature, hybrid_dim="__none__", chunks=eff_chunks))
+            single_chunk = len(selections) == 1
+            res = None if single_chunk else np.empty(temperature.shape, dtype=out_dtype)
+            for selection in selections:
+                t_b = temperature.isel(selection) if selection else temperature
+                q_b = specific_humidity.isel(selection) if selection else specific_humidity
+                t_c = _ensure_c_typed(np.asarray(t_b.values), out_dtype)
+                q_c = _ensure_c_typed(np.asarray(q_b.values), out_dtype)
+                r_b = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+                if single_chunk:
+                    res = r_b
+                else:
+                    assert res is not None
+                    res[tuple(selection.get(d, slice(None)) for d in temperature.dims)] = r_b
         attrs = dict(temperature.attrs) if keep_attrs else {}
         attrs["vertical_native_path"] = "CTVTOT"
         if keep_attrs:
@@ -2096,11 +2445,28 @@ def ctvtot(
 
     t_arr = np.asarray(temperature)
     q_arr = np.asarray(specific_humidity)
+    if t_arr.shape != q_arr.shape:
+        raise ValueError(f"specific_humidity shape {q_arr.shape} must match temperature shape {t_arr.shape}")
     out_dtype = (
         np.dtype(np.float32)
         if t_arr.dtype == np.float32 and q_arr.dtype == np.float32
         else np.dtype(np.float64)
     )
-    t_c = _ensure_c_typed(t_arr, out_dtype)
-    q_c = _ensure_c_typed(q_arr, out_dtype)
-    return np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+    with _budget_ctx(max_mem), scoped_threads(num_threads):
+        batch_elems = _resolve_col_batch_size(
+            max(1, int(t_arr.size)),
+            1,
+            out_dtype.itemsize,
+            name="ctvtot",
+            n_fields=3,
+        )
+        if batch_elems >= max(1, int(t_arr.size)):
+            t_c = _ensure_c_typed(t_arr, out_dtype)
+            q_c = _ensure_c_typed(q_arr, out_dtype)
+            return np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+        out = np.empty(t_arr.shape, dtype=out_dtype)
+        for nd_sl, _, _ in _iter_contiguous_col_slices(t_arr.shape, batch_elems):
+            t_c = _ensure_c_typed(t_arr[nd_sl], out_dtype)
+            q_c = _ensure_c_typed(q_arr[nd_sl], out_dtype)
+            out[nd_sl] = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+        return out

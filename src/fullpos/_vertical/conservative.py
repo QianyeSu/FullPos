@@ -6,7 +6,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._resource_budget import scoped_threads
+from .._resource_budget import (
+    _DEFAULT_PLANNER_POLICY,
+    _resolve_per_worker_budget_bytes,
+    get_active_resource_budget,
+    resolve_planner_policy_dict,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
@@ -15,6 +22,16 @@ from ._hybrid import (
     _is_lnsp_dataarray,
     _parse_hybrid_coeffs,
     _select_hybrid_subset,
+)
+from ._stream_dispatch import (
+    VerticalStreamPlan,
+    build_vertical_operator_profile,
+    estimate_vertical_interp_memory,
+    extract_chunk_strided,
+    iter_vertical_ranges,
+    parse_chunks_arg,
+    resolve_interp_streaming_plan,
+    unflatten_strided_output,
 )
 from .common import build_vertical_coords
 
@@ -230,6 +247,152 @@ def _prepare_numpy_half_pressures(
     return view_3d, int(n_if - 1)
 
 
+def _stream_conservative_block(
+    *,
+    outer_shape: tuple[int, ...],
+    inner_shape: tuple[int, ...],
+    nlev: int,
+    nout: int,
+    out_dtype: np.dtype,
+    canonical_method: str,
+    out_of_bounds: str,
+    positive_definite: bool,
+    src_mode: str,
+    ak_src: np.ndarray | None,
+    bk_src: np.ndarray | None,
+    ps_s_flat: np.ndarray | None,
+    p_src_1d: bool,
+    p_s_in: Any,
+    tgt_mode: str,
+    ak_tgt: np.ndarray | None,
+    bk_tgt: np.ndarray | None,
+    ps_t_flat: np.ndarray | None,
+    p_tgt_1d: bool,
+    p_t_in: Any,
+    chunk_reader,
+    plan: VerticalStreamPlan,
+) -> np.ndarray:
+    """Stream one horizontal block top-down into ``StreamingConservativeRemapAccumulator``."""
+    from .streaming import StreamingConservativeRemapAccumulator
+
+    n_outer = _prod(outer_shape)
+    n_inner = _prod(inner_shape)
+    ncol = n_outer * n_inner
+    acc_method = "pwc" if canonical_method == "conservative" else "ppm"
+
+    if tgt_mode == "hybrid":
+        assert ak_tgt is not None and bk_tgt is not None
+        eff_ps_t = ps_s_flat if ps_t_flat is None else ps_t_flat
+        assert eff_ps_t is not None
+        tgt_p_half = np.ascontiguousarray(
+            ak_tgt[None, :] + eff_ps_t[:, None] * bk_tgt[None, :],
+            dtype=np.float64,
+        )
+    elif p_tgt_1d:
+        tgt_p_half = np.ascontiguousarray(p_t_in, dtype=np.float64)
+    else:
+        tgt_p_half = np.ascontiguousarray(
+            np.moveaxis(np.asarray(p_t_in, dtype=np.float64), 1, -1),
+            dtype=np.float64,
+        ).reshape((ncol, nout + 1))
+
+    if src_mode == "hybrid":
+        assert ak_src is not None and bk_src is not None and ps_s_flat is not None
+        acc = StreamingConservativeRemapAccumulator.hybrid_to_pressures(
+            ak_src,
+            bk_src,
+            ps_s_flat,
+            tgt_p_half,
+            method=acc_method,
+            out_of_bounds=out_of_bounds,
+            positive_definite=positive_definite,
+            input_itemsize=out_dtype.itemsize,
+        )
+    else:
+        src_1d = np.ascontiguousarray(p_s_in, dtype=np.float64) if p_src_1d else None
+        acc = StreamingConservativeRemapAccumulator.pressures(
+            ncol,
+            nlev,
+            tgt_p_half,
+            src_p_half_1d=src_1d,
+            method=acc_method,
+            out_of_bounds=out_of_bounds,
+            positive_definite=positive_definite,
+            input_itemsize=out_dtype.itemsize,
+        )
+
+    for ks, ke in iter_vertical_ranges(acc, nlev=nlev, direction="top_down", plan=plan):
+        val_chunk, p_src_chunk = chunk_reader(ks, ke)
+        acc.update(ks, ke, val_chunk, src_p_half=p_src_chunk)
+    native = acc.finalize(consume=True)
+    return unflatten_strided_output(native, outer_shape, inner_shape, nout, out_dtype)
+
+
+def _resolve_numpy_remap_stream_plan(
+    *,
+    nlev: int,
+    ncol: int,
+    nout: int,
+    itemsize: int,
+    n_fields: int,
+    chunks: Any,
+    auto_stream: bool | None,
+) -> VerticalStreamPlan:
+    v_chunk_explicit, _ = parse_chunks_arg(chunks, None)
+    budget = get_active_resource_budget()
+    policy_obj, _ = resolve_planner_policy_dict(None, budget)
+    eff_policy = policy_obj if policy_obj is not None else _DEFAULT_PLANNER_POLICY
+    per_worker_budget = _resolve_per_worker_budget_bytes(budget)
+
+    op = build_vertical_operator_profile(
+        name="conservative_remap",
+        ncol=ncol,
+        nlev=nlev,
+        nout=nout,
+        itemsize=itemsize,
+        n_input_fields=n_fields,
+        n_output_fields=1,
+        has_seam=True,
+    )
+    planned_k = resolve_slab_chunk_size(
+        nlev,
+        ncol,
+        itemsize,
+        n_active_fields=n_fields,
+        chunk_size="auto",
+        budget=budget,
+        operator=op,
+    )
+    if auto_stream is False or nlev <= 1:
+        should_stream = False
+    elif auto_stream is True:
+        should_stream = True
+    else:
+        should_stream = bool(
+            (v_chunk_explicit is not None and v_chunk_explicit < nlev) or (planned_k < nlev)
+        )
+        if not should_stream and per_worker_budget is not None:
+            est = estimate_vertical_interp_memory(
+                ncol=ncol,
+                nlev=nlev,
+                nout=nout,
+                chunk_levels=nlev,
+                itemsize=itemsize,
+                n_input_fields=n_fields,
+            )
+            threshold = max(1, int(per_worker_budget * float(eff_policy.high_watermark_ratio)))
+            if est["peak_bytes"] > threshold:
+                should_stream = True
+    eff_v = v_chunk_explicit if v_chunk_explicit is not None else (planned_k if planned_k < nlev else None)
+    return VerticalStreamPlan(
+        should_stream=should_stream,
+        v_chunk_levels=eff_v,
+        lead_chunks=None,
+        storage_chunk_levels=None,
+        planned_chunk_levels=planned_k,
+    )
+
+
 def _remap_numpy(
     values: np.ndarray,
     *,
@@ -244,6 +407,8 @@ def _remap_numpy(
     out_of_bounds: str,
     positive_definite: bool,
     axis: int,
+    chunks: Any = None,
+    auto_stream: bool | None = None,
 ) -> np.ndarray:
     arr = np.asarray(values)
     if arr.ndim == 0:
@@ -289,6 +454,21 @@ def _remap_numpy(
                     target_surface_pressure, other_shape, ncol, "target_surface_pressure"
                 )
             )
+            nout = int(ak_tgt.size - 1)
+            plan = _resolve_numpy_remap_stream_plan(
+                nlev=nlev, ncol=ncol, nout=nout, itemsize=work_dtype.itemsize,
+                n_fields=1, chunks=chunks, auto_stream=auto_stream,
+            )
+            if plan.should_stream:
+                return _stream_conservative_block(
+                    outer_shape=outer_shape, inner_shape=inner_shape, nlev=nlev, nout=nout,
+                    out_dtype=work_dtype, canonical_method=canonical_method, out_of_bounds=out_of_bounds,
+                    positive_definite=positive_definite, src_mode="hybrid", ak_src=ak_src, bk_src=bk_src,
+                    ps_s_flat=ps_src, p_src_1d=False, p_s_in=None, tgt_mode="hybrid",
+                    ak_tgt=ak_tgt, bk_tgt=bk_tgt, ps_t_flat=ps_tgt, p_tgt_1d=False, p_t_in=None,
+                    chunk_reader=lambda ks, ke: (vals_3d[:, ks:ke, :], None),
+                    plan=plan,
+                )
             fn = _native_remap_fn("vertical_conservative_remap_hybrid")
             out_3d = fn(
                 vals_3d,
@@ -302,7 +482,6 @@ def _remap_numpy(
                 out_of_bounds,
                 positive_definite,
             )
-            nout = int(ak_tgt.size - 1)
             return _reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout)
         p_tgt, nout = _prepare_numpy_half_pressures(
             target_half_pressures,
@@ -312,6 +491,20 @@ def _remap_numpy(
             expected_n=None,
             name="target_half_pressures",
         )
+        plan = _resolve_numpy_remap_stream_plan(
+            nlev=nlev, ncol=ncol, nout=nout, itemsize=work_dtype.itemsize,
+            n_fields=1, chunks=chunks, auto_stream=auto_stream,
+        )
+        if plan.should_stream:
+            return _stream_conservative_block(
+                outer_shape=outer_shape, inner_shape=inner_shape, nlev=nlev, nout=nout,
+                out_dtype=work_dtype, canonical_method=canonical_method, out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite, src_mode="hybrid", ak_src=ak_src, bk_src=bk_src,
+                ps_s_flat=ps_src, p_src_1d=False, p_s_in=None, tgt_mode="pressures",
+                ak_tgt=None, bk_tgt=None, ps_t_flat=None, p_tgt_1d=(p_tgt.ndim == 1), p_t_in=p_tgt,
+                chunk_reader=lambda ks, ke: (vals_3d[:, ks:ke, :], None),
+                plan=plan,
+            )
         fn = _native_remap_fn("vertical_conservative_remap_hybrid_to_pressures")
         out_3d = fn(
             vals_3d,
@@ -333,6 +526,7 @@ def _remap_numpy(
         expected_n=nlev + 1,
         name="source_half_pressures",
     )
+    p_src_is_1d = p_src.ndim == 1
     if target_hybrid_coefficients is not None:
         ps_for_tgt = target_surface_pressure if target_surface_pressure is not None else surface_pressure
         if ps_for_tgt is None:
@@ -341,6 +535,24 @@ def _remap_numpy(
             )
         ak_tgt, bk_tgt = _parse_hybrid_coeffs(target_hybrid_coefficients)
         ps_tgt = _prepare_numpy_surface_pressure(ps_for_tgt, other_shape, ncol, "target_surface_pressure")
+        nout = int(ak_tgt.size - 1)
+        plan = _resolve_numpy_remap_stream_plan(
+            nlev=nlev, ncol=ncol, nout=nout, itemsize=work_dtype.itemsize,
+            n_fields=1 if p_src_is_1d else 2, chunks=chunks, auto_stream=auto_stream,
+        )
+        if plan.should_stream:
+            return _stream_conservative_block(
+                outer_shape=outer_shape, inner_shape=inner_shape, nlev=nlev, nout=nout,
+                out_dtype=work_dtype, canonical_method=canonical_method, out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite, src_mode="pressures", ak_src=None, bk_src=None,
+                ps_s_flat=None, p_src_1d=p_src_is_1d, p_s_in=p_src, tgt_mode="hybrid",
+                ak_tgt=ak_tgt, bk_tgt=bk_tgt, ps_t_flat=ps_tgt, p_tgt_1d=False, p_t_in=None,
+                chunk_reader=lambda ks, ke: (
+                    vals_3d[:, ks:ke, :],
+                    None if p_src_is_1d else p_src[:, ks : ke + 1, :],
+                ),
+                plan=plan,
+            )
         fn = _native_remap_fn("vertical_conservative_remap_pressures_to_hybrid")
         out_3d = fn(
             vals_3d,
@@ -352,7 +564,6 @@ def _remap_numpy(
             out_of_bounds,
             positive_definite,
         )
-        nout = int(ak_tgt.size - 1)
         return _reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout)
     p_tgt, nout = _prepare_numpy_half_pressures(
         target_half_pressures,
@@ -362,6 +573,23 @@ def _remap_numpy(
         expected_n=None,
         name="target_half_pressures",
     )
+    plan = _resolve_numpy_remap_stream_plan(
+        nlev=nlev, ncol=ncol, nout=nout, itemsize=work_dtype.itemsize,
+        n_fields=1 if p_src_is_1d else 2, chunks=chunks, auto_stream=auto_stream,
+    )
+    if plan.should_stream:
+        return _stream_conservative_block(
+            outer_shape=outer_shape, inner_shape=inner_shape, nlev=nlev, nout=nout,
+            out_dtype=work_dtype, canonical_method=canonical_method, out_of_bounds=out_of_bounds,
+            positive_definite=positive_definite, src_mode="pressures", ak_src=None, bk_src=None,
+            ps_s_flat=None, p_src_1d=p_src_is_1d, p_s_in=p_src, tgt_mode="pressures",
+            ak_tgt=None, bk_tgt=None, ps_t_flat=None, p_tgt_1d=(p_tgt.ndim == 1), p_t_in=p_tgt,
+            chunk_reader=lambda ks, ke: (
+                vals_3d[:, ks:ke, :],
+                None if p_src_is_1d else p_src[:, ks : ke + 1, :],
+            ),
+            plan=plan,
+        )
     fn = _native_remap_fn("vertical_conservative_remap_pressures")
     out_3d = fn(
         vals_3d,
@@ -609,28 +837,124 @@ def _remap_dataarray(
     canonical_method: str,
     out_of_bounds: str,
     positive_definite: bool,
-    chunks: dict[str, int] | None,
+    chunks: dict[str, int] | int | None,
     keep_attrs: bool,
     xr_mod,
+    auto_stream: bool | None = None,
 ) -> xr.DataArray:
+    if isinstance(chunks, dict):
+        unknown = set(chunks) - set(obj.dims)
+        if unknown:
+            raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
     out_dtype = np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
     out_dims = tuple(target_dim if d == vertical_dim else str(d) for d in obj.dims)
     out_shape = tuple(nout if d == vertical_dim else obj.sizes[d] for d in obj.dims)
-    selections = list(_leading_chunk_selections(obj, vertical_dim=vertical_dim, chunks=chunks))
+    plan = resolve_interp_streaming_plan(
+        obj,
+        vdim=vertical_dim,
+        chunks=chunks,
+        auto_stream=auto_stream,
+        n_fields=1 if (src_mode == "hybrid" or p_src_1d) else 2,
+        n_output_fields=1,
+        nout=nout,
+        extra_arrays=(p_src_obj,) if (src_mode == "pressures" and not p_src_1d) else (),
+        operator_name="conservative_remap",
+    )
+    selections = list(_leading_chunk_selections(obj, vertical_dim=vertical_dim, chunks=plan.lead_chunks))
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
 
-    if src_mode == "hybrid" and tgt_mode == "hybrid":
-        fn = _native_remap_fn("vertical_conservative_remap_hybrid")
-    elif src_mode == "hybrid" and tgt_mode == "pressures":
-        fn = _native_remap_fn("vertical_conservative_remap_hybrid_to_pressures")
-    elif src_mode == "pressures" and tgt_mode == "hybrid":
-        fn = _native_remap_fn("vertical_conservative_remap_pressures_to_hybrid")
-    else:
-        fn = _native_remap_fn("vertical_conservative_remap_pressures")
+    fn: Any = None
+    if not plan.should_stream:
+        if src_mode == "hybrid" and tgt_mode == "hybrid":
+            fn = _native_remap_fn("vertical_conservative_remap_hybrid")
+        elif src_mode == "hybrid" and tgt_mode == "pressures":
+            fn = _native_remap_fn("vertical_conservative_remap_hybrid_to_pressures")
+        elif src_mode == "pressures" and tgt_mode == "hybrid":
+            fn = _native_remap_fn("vertical_conservative_remap_pressures_to_hybrid")
+        else:
+            fn = _native_remap_fn("vertical_conservative_remap_pressures")
 
+    nlev = int(obj.sizes[vertical_dim])
+    v_axis = obj.dims.index(vertical_dim)
     for selection in selections:
         block = obj.isel(selection) if selection else obj
+        outer_shape = block.shape[:v_axis]
+        inner_shape = block.shape[v_axis + 1 :]
+
+        if plan.should_stream:
+            ps_s_flat = (
+                _flatten_da_surface(_slice_aligned(ps_src, selection))
+                if (src_mode == "hybrid" and ps_src is not None)
+                else None
+            )
+            ps_t_flat = (
+                None
+                if ps_tgt is None
+                else _flatten_da_surface(_slice_aligned(ps_tgt, selection))
+            )
+            p_s_blk = None
+            p_s_dtype: np.dtype[Any] = np.dtype(np.float64)
+            if src_mode == "pressures" and not p_src_1d:
+                assert p_src_vdim is not None
+                p_s_blk = _slice_aligned(p_src_obj, selection)
+                p_s_dtype = np.dtype(np.float32) if p_s_blk.dtype == np.float32 else np.dtype(np.float64)
+            if tgt_mode == "pressures" and not p_tgt_1d:
+                assert p_tgt_vdim is not None
+                p_t_blk = _slice_aligned(p_tgt_obj, selection)
+                p_t_in, _, _ = _view_da_strided_3d(p_t_blk, p_tgt_vdim, np.dtype(np.float64))
+            else:
+                p_t_in = p_tgt_obj
+
+            def _read_xr_chunk(
+                ks: int,
+                ke: int,
+                blk=block,
+                ps_b=p_s_blk,
+                ps_dt=p_s_dtype,
+            ) -> tuple[np.ndarray, np.ndarray | None]:
+                sub_v = extract_chunk_strided(blk.isel({vertical_dim: slice(ks, ke)}), vertical_dim, out_dtype)
+                if ps_b is None:
+                    return sub_v, None
+                assert p_src_vdim is not None
+                sub_p = extract_chunk_strided(ps_b.isel({p_src_vdim: slice(ks, ke + 1)}), p_src_vdim, ps_dt)
+                return sub_v, sub_p
+
+            unflat = _stream_conservative_block(
+                outer_shape=outer_shape,
+                inner_shape=inner_shape,
+                nlev=nlev,
+                nout=nout,
+                out_dtype=out_dtype,
+                canonical_method=canonical_method,
+                out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite,
+                src_mode=src_mode,
+                ak_src=ak_src,
+                bk_src=bk_src,
+                ps_s_flat=ps_s_flat,
+                p_src_1d=p_src_1d,
+                p_s_in=p_src_obj if p_src_1d else None,
+                tgt_mode=tgt_mode,
+                ak_tgt=ak_tgt,
+                bk_tgt=bk_tgt,
+                ps_t_flat=ps_t_flat,
+                p_tgt_1d=p_tgt_1d,
+                p_t_in=p_t_in,
+                chunk_reader=_read_xr_chunk,
+                plan=plan,
+            )
+            if single_chunk:
+                out_values = unflat
+            else:
+                assert out_values is not None
+                idx = tuple(
+                    slice(0, nout) if d == vertical_dim else selection.get(d, slice(None))
+                    for d in obj.dims
+                )
+                out_values[idx] = unflat
+            continue
+
         vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
 
         if src_mode == "hybrid":
@@ -679,8 +1003,10 @@ def _remap_dataarray(
             else:
                 assert p_src_vdim is not None
                 p_s_blk = _slice_aligned(p_src_obj, selection)
-                p_s_dtype = np.dtype(np.float32) if p_s_blk.dtype == np.float32 else np.dtype(np.float64)
-                p_s_in, _, _ = _view_da_strided_3d(p_s_blk, p_src_vdim, p_s_dtype)
+                p_s_dtype_mono: np.dtype[Any] = (
+                    np.dtype(np.float32) if p_s_blk.dtype == np.float32 else np.dtype(np.float64)
+                )
+                p_s_in, _, _ = _view_da_strided_3d(p_s_blk, p_src_vdim, p_s_dtype_mono)
             if tgt_mode == "hybrid":
                 assert ak_tgt is not None and bk_tgt is not None and ps_tgt is not None
                 ps_t_flat = _flatten_da_surface(_slice_aligned(ps_tgt, selection))
@@ -758,8 +1084,9 @@ def _remap_xarray(
     vertical_dim: str | None,
     target_dim: str | None,
     variables,
-    chunks: dict[str, int] | None,
+    chunks: dict[str, int] | int | None,
     keep_attrs: bool,
+    auto_stream: bool | None = None,
 ):
     xr_mod = import_xarray()
     is_ds = is_dataset(values)
@@ -931,6 +1258,7 @@ def _remap_xarray(
             chunks=chunks,
             keep_attrs=keep_attrs,
             xr_mod=xr_mod,
+            auto_stream=auto_stream,
         )
 
     outputs: dict[str, xr.DataArray] = {}
@@ -988,6 +1316,7 @@ def _remap_xarray(
             chunks=chunks,
             keep_attrs=keep_attrs,
             xr_mod=xr_mod,
+            auto_stream=auto_stream,
         )
 
     out_ds = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
@@ -1025,9 +1354,10 @@ def vertical_conservative_remap(
     vertical_dim: str | None = None,
     target_dim: str | None = None,
     variables=None,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    auto_stream: bool | None = None,
 ):
     """Conservatively remap atmospheric vertical profiles by pressure thickness.
 
@@ -1117,6 +1447,7 @@ def vertical_conservative_remap(
                 variables=variables,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
+                auto_stream=auto_stream,
             )
 
         return _remap_numpy(
@@ -1132,6 +1463,8 @@ def vertical_conservative_remap(
             out_of_bounds=oob,
             positive_definite=pos_def,
             axis=axis,
+            chunks=chunks,
+            auto_stream=auto_stream,
         )
 
 
