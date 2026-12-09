@@ -25,9 +25,9 @@ use rayon::prelude::*;
 
 use crate::conservative::{
     for_each_ring_pixel_fij, global_conservative_cache, grid_cell_areas, hp_fij_to_nest,
-    hp_fij_to_ring, hp_nest_to_fij, sep_cell_valid_val, ConservativeGrid, ConservativeKernel,
-    ConservativePlan, ConservativePlanScratch, LonOverlapTable, LonTableKind, QuadtreeMode,
-    SepLatTargetRow,
+    hp_fij_to_ring, hp_nest_to_fij, sep_cell_valid_val, target_tile_size, ConservativeGrid,
+    ConservativeKernel, ConservativePlan, ConservativePlanScratch, LonOverlapTable, LonTableKind,
+    QuadtreeMode, SepLatTargetRow,
 };
 use crate::conservative_2nd::{
     allow_outer_batch_parallel, remap_field_with_scratch, MassWeightDpInput, MassWeightPlan,
@@ -40,7 +40,6 @@ use crate::plan::{
 use crate::vector::ZeroAllocFloat;
 
 const CONSERVATIVE_STRIP_ROWS: usize = 16;
-const TARGET_TILE_SIZE: usize = 4_096;
 const ONES_64: [f64; 64] = [1.0; 64];
 
 struct SubtileScratch {
@@ -481,10 +480,11 @@ fn caas_clip_and_measure(
     };
 
     let stats = if par && should_parallelize(n) {
+        let tile = target_tile_size();
         values
-            .par_chunks_mut(TARGET_TILE_SIZE)
+            .par_chunks_mut(tile)
             .enumerate()
-            .map(|(c_idx, chunk)| reduce_slice(c_idx * TARGET_TILE_SIZE, chunk))
+            .map(|(c_idx, chunk)| reduce_slice(c_idx * tile, chunk))
             .reduce(ClipStats::default, ClipStats::merge)
     } else {
         reduce_slice(0, values)
@@ -641,10 +641,11 @@ fn caas_apply_dir_pass(
         st
     };
     if par && should_parallelize(n) {
+        let tile = target_tile_size();
         values
-            .par_chunks_mut(TARGET_TILE_SIZE)
+            .par_chunks_mut(tile)
             .enumerate()
-            .map(|(c_idx, chunk)| run_chunk(c_idx * TARGET_TILE_SIZE, chunk))
+            .map(|(c_idx, chunk)| run_chunk(c_idx * tile, chunk))
             .reduce(PassStats::default, PassStats::merge)
     } else {
         run_chunk(0, values)
@@ -674,10 +675,11 @@ fn set_active_to_bound(
         }
     };
     if par && should_parallelize(n) {
+        let tile = target_tile_size();
         values
-            .par_chunks_mut(TARGET_TILE_SIZE)
+            .par_chunks_mut(tile)
             .enumerate()
-            .for_each(|(c_idx, chunk)| run_chunk(c_idx * TARGET_TILE_SIZE, chunk));
+            .for_each(|(c_idx, chunk)| run_chunk(c_idx * tile, chunk));
     } else {
         run_chunk(0, values);
     }
@@ -828,10 +830,11 @@ fn any_active_out_of_bounds(
         false
     };
     if par && should_parallelize(values.len()) {
+        let tile = target_tile_size();
         values
-            .par_chunks(TARGET_TILE_SIZE)
+            .par_chunks(tile)
             .enumerate()
-            .any(|(c_idx, chunk)| check_chunk(c_idx * TARGET_TILE_SIZE, chunk))
+            .any(|(c_idx, chunk)| check_chunk(c_idx * tile, chunk))
     } else {
         check_chunk(0, values)
     }
@@ -931,10 +934,11 @@ fn fct_limit_in_place(
     };
 
     let sums = if par && should_parallelize(n) {
-        f_lo.par_chunks(TARGET_TILE_SIZE)
-            .zip(f_hi.par_chunks(TARGET_TILE_SIZE))
+        let tile = target_tile_size();
+        f_lo.par_chunks(tile)
+            .zip(f_hi.par_chunks(tile))
             .enumerate()
-            .map(|(c_idx, (lo_c, hi_c))| reduce_flux(c_idx * TARGET_TILE_SIZE, lo_c, hi_c))
+            .map(|(c_idx, (lo_c, hi_c))| reduce_flux(c_idx * tile, lo_c, hi_c))
             .reduce(FctFluxSums::default, FctFluxSums::merge)
     } else {
         reduce_flux(0, f_lo, f_hi)
@@ -1056,10 +1060,11 @@ fn fct_limit_in_place(
     };
 
     let post = if par && should_parallelize(n) {
-        f_lo.par_chunks(TARGET_TILE_SIZE)
-            .zip(f_hi.par_chunks_mut(TARGET_TILE_SIZE))
+        let tile = target_tile_size();
+        f_lo.par_chunks(tile)
+            .zip(f_hi.par_chunks_mut(tile))
             .enumerate()
-            .map(|(c_idx, (lo_c, hi_c))| apply_flux(c_idx * TARGET_TILE_SIZE, lo_c, hi_c))
+            .map(|(c_idx, (lo_c, hi_c))| apply_flux(c_idx * tile, lo_c, hi_c))
             .reduce(FctApplyStats::default, FctApplyStats::merge)
     } else {
         apply_flux(0, f_lo, f_hi)
@@ -1328,11 +1333,12 @@ fn run_pair_tiles(
     run_chunk: PairChunkFn<'_>,
 ) {
     if do_par {
+        let tile = target_tile_size();
         lo_out
-            .par_chunks_mut(TARGET_TILE_SIZE)
-            .zip(hi_out.par_chunks_mut(TARGET_TILE_SIZE))
+            .par_chunks_mut(tile)
+            .zip(hi_out.par_chunks_mut(tile))
             .enumerate()
-            .for_each(|(c_idx, (lc, hc))| run_chunk(c_idx * TARGET_TILE_SIZE, lc, hc));
+            .for_each(|(c_idx, (lc, hc))| run_chunk(c_idx * tile, lc, hc));
     } else {
         run_chunk(0, lo_out, hi_out);
     }
@@ -1882,17 +1888,18 @@ fn compute_global_extrema(
         (mn, mx)
     };
     let (mn, mx) = if par && should_parallelize(src.len()) {
+        let tile = target_tile_size();
         match src_mask {
             Some(mask) => src
-                .par_chunks(TARGET_TILE_SIZE)
-                .zip(mask.par_chunks(TARGET_TILE_SIZE))
+                .par_chunks(tile)
+                .zip(mask.par_chunks(tile))
                 .map(|(sc, mc)| reduce_chunk(sc, Some(mc)))
                 .reduce(
                     || (f64::INFINITY, f64::NEG_INFINITY),
                     |(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)),
                 ),
             None => src
-                .par_chunks(TARGET_TILE_SIZE)
+                .par_chunks(tile)
                 .map(|sc| reduce_chunk(sc, None))
                 .reduce(
                     || (f64::INFINITY, f64::NEG_INFINITY),
@@ -2216,8 +2223,9 @@ impl<'a> FloatSliceIn<'a> {
         match self {
             Self::F64(s) => {
                 if do_par {
-                    dst.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(s.par_chunks(TARGET_TILE_SIZE))
+                    let tile = target_tile_size();
+                    dst.par_chunks_mut(tile)
+                        .zip(s.par_chunks(tile))
                         .for_each(|(dc, sc)| dc.copy_from_slice(sc));
                 } else {
                     dst.copy_from_slice(s);
@@ -2225,8 +2233,9 @@ impl<'a> FloatSliceIn<'a> {
             }
             Self::F32(s) => {
                 if do_par {
-                    dst.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(s.par_chunks(TARGET_TILE_SIZE))
+                    let tile = target_tile_size();
+                    dst.par_chunks_mut(tile)
+                        .zip(s.par_chunks(tile))
                         .for_each(|(dc, sc)| {
                             for (d, &v) in dc.iter_mut().zip(sc.iter()) {
                                 *d = v as f64;
@@ -2291,8 +2300,9 @@ impl<'a> FloatSliceOut<'a> {
         match self {
             Self::F64(out) => {
                 if par && should_parallelize(out.len()) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(src.par_chunks(TARGET_TILE_SIZE))
+                    let tile = target_tile_size();
+                    out.par_chunks_mut(tile)
+                        .zip(src.par_chunks(tile))
                         .for_each(|(oc, ic)| oc.copy_from_slice(ic));
                 } else {
                     out.copy_from_slice(src);
@@ -2300,8 +2310,9 @@ impl<'a> FloatSliceOut<'a> {
             }
             Self::F32(out) => {
                 if par && should_parallelize(out.len()) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(src.par_chunks(TARGET_TILE_SIZE))
+                    let tile = target_tile_size();
+                    out.par_chunks_mut(tile)
+                        .zip(src.par_chunks(tile))
                         .for_each(|(oc, ic)| {
                             for (o, &v) in oc.iter_mut().zip(ic.iter()) {
                                 *o = v as f32;
@@ -2851,15 +2862,14 @@ fn run_mass_weighted_fct_core(
         };
 
     let m_tgt_total = if par_inner && should_parallelize(n_tgt) {
+        let tile = target_tile_size();
         q_hi_work
-            .par_chunks_mut(TARGET_TILE_SIZE)
-            .zip(scratch.w_eff.par_chunks_mut(TARGET_TILE_SIZE))
-            .zip(scratch.m_hi.par_chunks(TARGET_TILE_SIZE))
-            .zip(scratch.dp_hi.par_chunks(TARGET_TILE_SIZE))
+            .par_chunks_mut(tile)
+            .zip(scratch.w_eff.par_chunks_mut(tile))
+            .zip(scratch.m_hi.par_chunks(tile))
+            .zip(scratch.dp_hi.par_chunks(tile))
             .enumerate()
-            .map(|(c_idx, (((qh, wf), mh), dh))| {
-                divide_chunk(c_idx * TARGET_TILE_SIZE, qh, wf, mh, dh)
-            })
+            .map(|(c_idx, (((qh, wf), mh), dh))| divide_chunk(c_idx * tile, qh, wf, mh, dh))
             .reduce(NeumaierSum::default, NeumaierSum::merge)
             .finish()
     } else {
@@ -2926,12 +2936,13 @@ fn run_mass_weighted_fct_core(
                     }
                 };
                 if par_inner && should_parallelize(n_tgt) {
+                    let tile = target_tile_size();
                     scratch
                         .q_lo
-                        .par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(scratch.m_lo.par_chunks(TARGET_TILE_SIZE))
-                        .zip(scratch.dp_lo.par_chunks(TARGET_TILE_SIZE))
-                        .zip(q_hi_work.par_chunks(TARGET_TILE_SIZE))
+                        .par_chunks_mut(tile)
+                        .zip(scratch.m_lo.par_chunks(tile))
+                        .zip(scratch.dp_lo.par_chunks(tile))
+                        .zip(q_hi_work.par_chunks(tile))
                         .for_each(|(((ql, ml), dl), qh)| div_lo(ql, ml, dl, qh));
                 } else {
                     div_lo(&mut scratch.q_lo, &scratch.m_lo, &scratch.dp_lo, q_hi_work);
@@ -3211,14 +3222,15 @@ fn process_mass_weighted_fct_field(
     };
 
     if par_inner && should_parallelize(n_src) {
+        let tile = target_tile_size();
         scratch
             .q_src_f64
-            .par_chunks_mut(TARGET_TILE_SIZE)
-            .zip(scratch.dp_src_f64.par_chunks_mut(TARGET_TILE_SIZE))
-            .zip(scratch.m_src_f64.par_chunks_mut(TARGET_TILE_SIZE))
+            .par_chunks_mut(tile)
+            .zip(scratch.dp_src_f64.par_chunks_mut(tile))
+            .zip(scratch.m_src_f64.par_chunks_mut(tile))
             .enumerate()
             .for_each(|(c_idx, ((qc, dc), mc))| {
-                let off = c_idx * TARGET_TILE_SIZE;
+                let off = c_idx * tile;
                 let end = off + qc.len();
                 fill_mw_pair_chunk(
                     qc,

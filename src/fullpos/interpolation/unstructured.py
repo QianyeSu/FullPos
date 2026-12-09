@@ -31,7 +31,14 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._resource_budget import _validate_chunk_size_arg
+from .._xarray_compat import (
+    import_xarray,
+    is_dataarray,
+    is_dask_array,
+    is_dask_xarray,
+    is_dataset,
+)
 from ..grids import (
     CubedSphereGrid,
     CurvilinearGrid,
@@ -65,8 +72,13 @@ from ._grid_utils import (
 )
 from ._policy import normalize_nonlinear_policy
 from .conservative import (
-    _ensure_contiguous_typed,
+    ChunkSizeSpec,
+    _apply_dask_da_named_chunks,
+    _execute_da_chunks_or_slabs,
     _load_native_fn,
+    _run_horiz_dask_array,
+    _run_horiz_slabbed_moved,
+    _slice_box_mask,
 )
 
 
@@ -541,11 +553,43 @@ def _execute_array_or_da(
     method_label: str,
     keep_attrs: bool,
     kernel_call,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     pre_hdims: tuple[tuple[str, ...], list[str]] | None = None,
 ):
+    _validate_chunk_size_arg(chunk_size, 1)
     src_shape: tuple[int, ...] = src["shape"]  # type: ignore[assignment]
     tgt_shape: tuple[int, ...] = tgt["shape"]  # type: ignore[assignment]
     n_src: int = src["npoints"]  # type: ignore[assignment]
+
+    def _run_unstructured_moved(
+        moved: np.ndarray,
+        leading_shape: tuple[int, ...],
+        eff_src_shape: tuple[int, ...],
+        mask_arg: np.ndarray | None,
+    ) -> np.ndarray:
+        work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+        out_arr = _run_horiz_slabbed_moved(
+            moved,
+            leading_shape=leading_shape,
+            horiz_shape=eff_src_shape,
+            tgt_shape=tgt_shape,
+            work_dtype=work_dtype,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            operator_name=method_label,
+            mask_arg=mask_arg,
+            rust_self_chunked=True,
+            run_slab=lambda flat_s, m_s: _mask_target_disk(
+                np.asarray(kernel_call(flat_s, m_s)).reshape(
+                    (() if flat_s.ndim == 1 else (flat_s.shape[0],)) + tgt_shape
+                ),
+                () if flat_s.ndim == 1 else (flat_s.shape[0],),
+                tgt,
+            ),
+        )
+        return out_arr
 
     if is_dataarray(values):
         if pre_hdims is not None:
@@ -561,25 +605,70 @@ def _execute_array_or_da(
         target_dims = (*leading_dims, *hdims)
         transposed = values if values.dims == target_dims else values.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
-        arr, _ = _ensure_contiguous_typed(np.asarray(transposed.values))
-        flat = arr.reshape((n_src,)) if not leading_shape else arr.reshape((-1, n_src))
-        mask_arg = _prepare_src_mask(
-            raw_mask,
-            src_shape=eff_src_shape,
-            leading_shape=leading_shape,
-            n_src=n_src,
-            da_dims=tuple(str(d) for d in values.dims),
-            leading_dims=leading_dims,
-            hdims=hdims,
-        )
-        if leading_shape and 0 in leading_shape:
-            out_arr = np.empty(leading_shape + tgt_shape, dtype=arr.dtype)
+
+        if is_dask_xarray(transposed):
+            if is_dask_xarray(raw_mask) or is_dask_array(raw_mask):
+                raise ValueError("Dask-backed src_mask is not supported; pass NumPy/eager mask")
+            mask_arg = _prepare_src_mask(
+                raw_mask,
+                src_shape=eff_src_shape,
+                leading_shape=leading_shape,
+                n_src=n_src,
+                da_dims=tuple(str(d) for d in values.dims),
+                leading_dims=leading_dims,
+                hdims=hdims,
+            )
+            aligned = _apply_dask_da_named_chunks(transposed, leading_dims, hdims, chunks)
+            aux_lead: tuple[Any, ...] = (
+                (mask_arg.reshape((*leading_shape, *eff_src_shape)),)
+                if (mask_arg is not None and mask_arg.ndim >= 2)
+                else ()
+            )
+
+            def _dask_unstr_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+                blk_lead = blk.shape[: blk.ndim - len(hdims)]
+                blk_mask = (
+                    aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
+                    if aux_blks
+                    else mask_arg
+                )
+                return _run_unstructured_moved(blk, blk_lead, eff_src_shape, blk_mask)
+
+            out_arr = _run_horiz_dask_array(
+                aligned.data,
+                horiz_shape=eff_src_shape,
+                tgt_shape=tgt_shape,
+                axis=-1,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+                aux_leading_arrays=aux_lead,
+                run_block=_dask_unstr_block,
+            )
         else:
-            out_raw = kernel_call(flat, mask_arg)
-            out_arr = _mask_target_disk(
-                np.asarray(out_raw).reshape(leading_shape + tgt_shape),
-                leading_shape,
-                tgt,
+            mask_arg = _prepare_src_mask(
+                raw_mask,
+                src_shape=eff_src_shape,
+                leading_shape=leading_shape,
+                n_src=n_src,
+                da_dims=tuple(str(d) for d in values.dims),
+                leading_dims=leading_dims,
+                hdims=hdims,
+            )
+            out_arr = _execute_da_chunks_or_slabs(
+                transposed,
+                leading_dims=leading_dims,
+                hdims=hdims,
+                tgt_shape=tgt_shape,
+                chunks=chunks,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+                operator_name=method_label,
+                run_eager_slab=lambda sub_data, sub_lead, lead_slice: _run_unstructured_moved(
+                    sub_data,
+                    sub_lead,
+                    eff_src_shape,
+                    _slice_box_mask(mask_arg, leading_shape, lead_slice, n_src),
+                ),
             )
         return _wrap_da_output(
             out_arr,
@@ -591,11 +680,31 @@ def _execute_array_or_da(
             keep_attrs=keep_attrs,
         )
 
+    if is_dask_array(values):
+        eff_src_shape = _resolve_input_horiz_shape(values.shape, src_shape, src["grid"], axis)
+        mask_arg = _prepare_src_mask(
+            raw_mask,
+            src_shape=eff_src_shape,
+            leading_shape=(),
+            n_src=n_src,
+            axis=axis,
+        )
+        return _run_horiz_dask_array(
+            values,
+            horiz_shape=eff_src_shape,
+            tgt_shape=tgt_shape,
+            axis=axis,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
+            run_block=lambda blk: _run_unstructured_moved(
+                blk, blk.shape[: blk.ndim - len(eff_src_shape)], eff_src_shape, mask_arg
+            ),
+        )
+
     arr = np.asarray(values)
     eff_src_shape = _resolve_input_horiz_shape(arr.shape, src_shape, src["grid"], axis)
     moved, leading_shape, orig_axes = _move_horiz_to_end(arr, eff_src_shape, axis)
-    moved_c, _ = _ensure_contiguous_typed(moved)
-    flat = moved_c.reshape((n_src,)) if not leading_shape else moved_c.reshape((-1, n_src))
     mask_arg = _prepare_src_mask(
         raw_mask,
         src_shape=eff_src_shape,
@@ -603,15 +712,7 @@ def _execute_array_or_da(
         n_src=n_src,
         axis=axis,
     )
-    if leading_shape and 0 in leading_shape:
-        result = np.empty(leading_shape + tgt_shape, dtype=moved_c.dtype)
-        return _restore_horiz_axes(result, tgt_shape, orig_axes, len(eff_src_shape))
-    out_raw = kernel_call(flat, mask_arg)
-    result = _mask_target_disk(
-        np.asarray(out_raw).reshape(leading_shape + tgt_shape),
-        leading_shape,
-        tgt,
-    )
+    result = _run_unstructured_moved(moved, leading_shape, eff_src_shape, mask_arg)
     return _restore_horiz_axes(result, tgt_shape, orig_axes, len(eff_src_shape))
 
 
@@ -642,6 +743,9 @@ def knn_interpolate(
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -675,6 +779,9 @@ def knn_interpolate(
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -708,6 +815,9 @@ def knn_interpolate(
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -740,6 +850,9 @@ def knn_interpolate(
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
@@ -758,6 +871,7 @@ def knn_interpolate(
     """
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
+    _validate_chunk_size_arg(chunk_size, 1)
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = _resolve_unstructured_policy(
         missing_mode=missing_mode,
@@ -822,6 +936,9 @@ def knn_interpolate(
             axis=axis,
             method_label=method_label,
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
             pre_hdims=pre_hdims,
             kernel_call=_knn_kernel,
         )
@@ -861,6 +978,9 @@ def restructure_interpolate(
     source_mask: Any = None,
     fill_value: float = float("nan"),
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -882,6 +1002,9 @@ def restructure_interpolate(
     source_mask: Any = None,
     fill_value: float = float("nan"),
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -903,6 +1026,9 @@ def restructure_interpolate(
     source_mask: Any = None,
     fill_value: float = float("nan"),
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -923,6 +1049,9 @@ def restructure_interpolate(
     source_mask=None,
     fill_value: float = float("nan"),
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
@@ -935,6 +1064,7 @@ def restructure_interpolate(
     """
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
+    _validate_chunk_size_arg(chunk_size, 1)
     raw_mask = src_mask if src_mask is not None else source_mask
 
     tgt = _resolve_target_geometry(
@@ -964,6 +1094,9 @@ def restructure_interpolate(
             axis=axis,
             method_label="restructure",
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
             pre_hdims=pre_hdims,
             kernel_call=_restructure_kernel,
         )
@@ -1014,6 +1147,9 @@ def voronoi_interpolate(
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -1046,6 +1182,9 @@ def voronoi_interpolate(
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -1078,6 +1217,9 @@ def voronoi_interpolate(
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -1109,6 +1251,9 @@ def voronoi_interpolate(
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
@@ -1127,6 +1272,7 @@ def voronoi_interpolate(
         raise ValueError("pass either src_mask or source_mask, not both")
     if src_areas is not None and src_weights is not None:
         raise ValueError("pass either src_areas or src_weights, not both")
+    _validate_chunk_size_arg(chunk_size, 1)
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,
@@ -1220,6 +1366,9 @@ def voronoi_interpolate(
             axis=axis,
             method_label=method_label,
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
             pre_hdims=pre_hdims,
             kernel_call=_voronoi_kernel,
         )
@@ -1421,6 +1570,9 @@ def fe_interpolate(
     max_epsilon_attempts: int | None = None,
     quad_newton_max_iters: int | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -1460,6 +1612,9 @@ def fe_interpolate(
     max_epsilon_attempts: int | None = None,
     quad_newton_max_iters: int | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -1499,6 +1654,9 @@ def fe_interpolate(
     max_epsilon_attempts: int | None = None,
     quad_newton_max_iters: int | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -1537,6 +1695,9 @@ def fe_interpolate(
     max_epsilon_attempts: int | None = None,
     quad_newton_max_iters: int | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
@@ -1550,6 +1711,7 @@ def fe_interpolate(
     """
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
+    _validate_chunk_size_arg(chunk_size, 1)
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = _resolve_unstructured_policy(
         missing_mode=missing_mode,
@@ -1595,6 +1757,9 @@ def fe_interpolate(
             axis=axis,
             method_label="fe",
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
             pre_hdims=pre_hdims,
             kernel_call=lambda flat, mask_arg: fn(
                 flat,
@@ -1708,6 +1873,9 @@ def dispatch_unstructured_method(
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
@@ -1723,6 +1891,9 @@ def dispatch_unstructured_method(
         target_lats=target_lats,
         target_lons=target_lons,
         axis=axis,
+        chunk_size=chunk_size,
+        chunks=chunks,
+        num_threads=num_threads,
         keep_attrs=keep_attrs,
         variables=variables,
         skip_non_horizontal=skip_non_horizontal,

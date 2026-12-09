@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 
 use fullpos_core::{
-    FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result, PAR_WORK_THRESHOLD,
+    runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
+    PAR_WORK_THRESHOLD,
 };
 
 use crate::conservative::{
-    for_each_ring_pixel_fij, hp_fij_to_ring, hp_nest_to_fij, ConservativeKernel, ConservativePlan,
-    LonOverlapTable, LonTableKind, QuadtreeMode,
+    for_each_ring_pixel_fij, hp_fij_to_ring, hp_nest_to_fij, target_tile_size, ConservativeKernel,
+    ConservativePlan, LonOverlapTable, LonTableKind, QuadtreeMode,
 };
 use crate::fe::{FePlan, EMPTY_VERTEX};
 use crate::healpix::{HealpixPlan, HealpixPlanKernel};
@@ -28,8 +29,6 @@ use crate::plan::{
 };
 use crate::suhow::{InterpolationMethod, MonotonicMode};
 use crate::voronoi::VoronoiPlan;
-
-const TARGET_TILE_SIZE: usize = 4_096;
 
 /// Extracted Compressed Sparse Row (CSR) weight matrix of shape `(n_tgt, n_src)`.
 ///
@@ -741,9 +740,10 @@ impl ConservativePlan {
                             }
                             (HealpixOrder::Ring, HealpixOrder::Ring) => {
                                 let mut row_cols = vec![0_u32; n_children];
+                                let mut ring_children = Vec::new();
                                 for j_ring in 0..tgt.nrings {
                                     let nt = tgt.ring_nlon(j_ring);
-                                    let mut ring_children: Vec<Vec<u32>> = vec![Vec::new(); nt];
+                                    ring_children.resize(nt * n_children, 0_u32);
                                     for_each_ring_pixel_fij(*tgt, j_ring, |k_lon, f, tx, ty| {
                                         let sx0 = tx << lr;
                                         let sy0 = ty << lr;
@@ -756,10 +756,12 @@ impl ConservativePlan {
                                             }
                                         }
                                         row_cols.sort_unstable();
-                                        ring_children[k_lon] = row_cols.clone();
+                                        let dst_off = k_lon * n_children;
+                                        ring_children[dst_off..dst_off + n_children]
+                                            .copy_from_slice(&row_cols);
                                     });
-                                    for ch in ring_children {
-                                        col_idx.extend_from_slice(&ch);
+                                    for ch in ring_children.chunks_exact(n_children) {
+                                        col_idx.extend_from_slice(ch);
                                         row_ptr.push(col_idx.len() as u64);
                                     }
                                 }
@@ -866,15 +868,15 @@ impl ConservativePlan {
                             }
                             return;
                         }
-                        let cols_iter: Vec<usize> = if row.tgt_lon_reversed {
-                            (0..nt).rev().collect()
-                        } else {
-                            (0..nt).collect()
-                        };
                         if row.overlaps.len() == 1 {
                             let &(_, s_off, _, _, tab_idx) = &row.overlaps[0];
                             let table = &lon_tables[tab_idx as usize];
-                            for ct in cols_iter {
+                            for step in 0..nt {
+                                let ct = if row.tgt_lon_reversed {
+                                    nt - 1 - step
+                                } else {
+                                    step
+                                };
                                 row_buf.clear();
                                 let cov = lon_table_cov_frac(table, ct);
                                 if cov > 0.0 {
@@ -888,7 +890,12 @@ impl ConservativePlan {
                                 row_ptr.push(col_idx.len() as u64);
                             }
                         } else {
-                            for ct in cols_iter {
+                            for step in 0..nt {
+                                let ct = if row.tgt_lon_reversed {
+                                    nt - 1 - step
+                                } else {
+                                    step
+                                };
                                 row_buf.clear();
                                 let den = if row.all_tables_full_cov {
                                     row.dz_cov
@@ -1292,7 +1299,8 @@ fn eval_csr_field<T: FullposFloat>(
 ) {
     let n_tgt = out.len();
     if parallelize_inner && should_parallelize(n_tgt) {
-        out.par_chunks_mut(TARGET_TILE_SIZE)
+        let tile = target_tile_size();
+        out.par_chunks_mut(tile)
             .enumerate()
             .for_each(|(c_idx, chunk)| {
                 eval_csr_field_range(
@@ -1302,7 +1310,7 @@ fn eval_csr_field<T: FullposFloat>(
                     nnz_u64,
                     src,
                     mask,
-                    c_idx * TARGET_TILE_SIZE,
+                    c_idx * tile,
                     chunk,
                     mode,
                     oob,
@@ -1515,6 +1523,63 @@ pub fn apply_csr_batch<T: FullposFloat>(
     src_mask: Option<&[bool]>,
     missing_mode: MissingValueMode,
 ) -> Result<Vec<T>> {
+    apply_csr_slabs_core(
+        row_ptr,
+        col_idx,
+        weights,
+        n_src,
+        values,
+        nfields,
+        src_mask,
+        missing_mode,
+        None,
+    )
+}
+
+/// Apply a precomputed CSR weight matrix in bounded field slabs of at most `slab_fields` fields
+/// per tile wave, capping temporary tile-pointer scratch and keeping active field slices L2/L3-resident.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_csr_slabs<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+    slab_fields: usize,
+) -> Result<Vec<T>> {
+    if slab_fields == 0 {
+        return Err(FullposError::InvalidArgument(
+            "slab_fields must be >= 1".to_string(),
+        ));
+    }
+    apply_csr_slabs_core(
+        row_ptr,
+        col_idx,
+        weights,
+        n_src,
+        values,
+        nfields,
+        src_mask,
+        missing_mode,
+        Some(slab_fields),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_csr_slabs_core<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+    slab_fields_override: Option<usize>,
+) -> Result<Vec<T>> {
     if row_ptr.is_empty() {
         return Err(FullposError::InvalidArgument(
             "row_ptr must have length >= 1".to_string(),
@@ -1546,62 +1611,112 @@ pub fn apply_csr_batch<T: FullposFloat>(
     let oob = AtomicBool::new(false);
     let bad_rp = AtomicBool::new(false);
     let nan = T::from_f64(f64::NAN);
+    let tile_size = target_tile_size();
 
-    // Target-row-tiled SpMM fast path: reads `(row_ptr, col_idx, weights)` once in L2-resident
-    // `TARGET_TILE_SIZE` tiles and register-blocks `8/4/2/1` fields simultaneously, eliminating
-    // both `nfields`-fold CSR DRAM re-reads and the serial `row_ptr` monotonicity pre-scan.
+    // Target-row-tiled SpMM fast path: streams in bounded field slabs and bounded waves of
+    // `tile_size` target rows with a single reusable flat slice buffer (zero `Vec<Vec<...>>`).
     if nfields >= 2 && src_mask.is_none() && missing_mode != MissingValueMode::Heaviest {
-        let n_tiles = n_tgt.div_ceil(TARGET_TILE_SIZE);
-        let mut tiles: Vec<(usize, usize, Vec<&mut [T]>)> = Vec::with_capacity(n_tiles);
-        let mut rem_rows: Vec<&mut [T]> = out.chunks_exact_mut(n_tgt).collect();
-        for t0 in (0..n_tgt).step_by(TARGET_TILE_SIZE) {
-            let tile_len = (n_tgt - t0).min(TARGET_TILE_SIZE);
-            let mut tile_outs = Vec::with_capacity(nfields);
-            for row in rem_rows.iter_mut() {
-                let slice = core::mem::take(row);
-                let (head, tail) = slice.split_at_mut(tile_len);
-                *row = tail;
-                tile_outs.push(head);
+        let eff_slab_fields = match slab_fields_override {
+            Some(s) => s.min(nfields).max(1),
+            None => {
+                let max_fields = runtime_config::max_fields_per_chunk().max(1);
+                let field_bytes = n_src
+                    .saturating_add(n_tgt)
+                    .saturating_mul(core::mem::size_of::<T>())
+                    .max(1);
+                let budget_fields =
+                    (runtime_config::horizontal_cache_max_bytes() / field_bytes).max(1);
+                max_fields.min(budget_fields).min(nfields).max(1)
             }
-            tiles.push((t0, tile_len, tile_outs));
-        }
-        if should_parallelize(out_len) {
-            tiles
-                .into_par_iter()
-                .for_each(|(t0, tile_len, mut tile_outs)| {
-                    eval_csr_tile_all_fields(
-                        row_ptr,
-                        col_idx,
-                        weights,
-                        nnz_u64,
-                        t0,
-                        tile_len,
-                        values,
-                        n_src,
-                        &mut tile_outs,
-                        missing_mode,
-                        nan,
-                        &oob,
-                        &bad_rp,
-                    );
-                });
-        } else {
-            for (t0, tile_len, mut tile_outs) in tiles {
-                eval_csr_tile_all_fields(
+        };
+        let wave_tiles = (rayon::current_num_threads() * 8).clamp(8, 256);
+        let mut tile_slices: Vec<&mut [T]> = Vec::new();
+        let mut tile_meta: Vec<(usize, usize)> = Vec::new();
+
+        for (out_slab, val_slab) in out
+            .chunks_mut(eff_slab_fields * n_tgt)
+            .zip(values.chunks(eff_slab_fields * n_src))
+        {
+            let nf = out_slab.len() / n_tgt;
+            if nf == 1 {
+                eval_csr_field(
                     row_ptr,
                     col_idx,
                     weights,
                     nnz_u64,
-                    t0,
-                    tile_len,
-                    values,
-                    n_src,
-                    &mut tile_outs,
+                    val_slab,
+                    None,
+                    out_slab,
                     missing_mode,
-                    nan,
+                    true,
                     &oob,
                     &bad_rp,
                 );
+                continue;
+            }
+            let mut rem_rows: Vec<&mut [T]> = out_slab.chunks_exact_mut(n_tgt).collect();
+            let mut t0 = 0_usize;
+            while t0 < n_tgt {
+                tile_slices.clear();
+                tile_meta.clear();
+                let mut wave_rows = 0_usize;
+                for _ in 0..wave_tiles {
+                    if t0 >= n_tgt {
+                        break;
+                    }
+                    let tile_len = (n_tgt - t0).min(tile_size);
+                    for row in rem_rows.iter_mut() {
+                        let slice = core::mem::take(row);
+                        let (head, tail) = slice.split_at_mut(tile_len);
+                        *row = tail;
+                        tile_slices.push(head);
+                    }
+                    tile_meta.push((t0, tile_len));
+                    t0 += tile_len;
+                    wave_rows += tile_len;
+                }
+                if should_parallelize(wave_rows.saturating_mul(nf)) && tile_meta.len() > 1 {
+                    tile_slices
+                        .par_chunks_exact_mut(nf)
+                        .zip(tile_meta.par_iter())
+                        .for_each(|(tile_outs, &(row_start, tile_len))| {
+                            eval_csr_tile_all_fields(
+                                row_ptr,
+                                col_idx,
+                                weights,
+                                nnz_u64,
+                                row_start,
+                                tile_len,
+                                val_slab,
+                                n_src,
+                                tile_outs,
+                                missing_mode,
+                                nan,
+                                &oob,
+                                &bad_rp,
+                            );
+                        });
+                } else {
+                    for (tile_outs, &(row_start, tile_len)) in
+                        tile_slices.chunks_exact_mut(nf).zip(tile_meta.iter())
+                    {
+                        eval_csr_tile_all_fields(
+                            row_ptr,
+                            col_idx,
+                            weights,
+                            nnz_u64,
+                            row_start,
+                            tile_len,
+                            val_slab,
+                            n_src,
+                            tile_outs,
+                            missing_mode,
+                            nan,
+                            &oob,
+                            &bad_rp,
+                        );
+                    }
+                }
             }
         }
     } else {
@@ -2386,5 +2501,103 @@ mod tests {
         )
         .unwrap();
         assert!(masked[0].is_nan());
+    }
+
+    #[test]
+    fn apply_csr_slabs_and_runtime_config_parity() {
+        let _rw = crate::plan::RUNTIME_CONFIG_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = runtime_config::snapshot();
+        struct Guard(runtime_config::RuntimeConfig);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = runtime_config::set_runtime_config(self.0);
+            }
+        }
+        let _guard = Guard(prev);
+
+        let n_src = 40_usize;
+        let n_tgt = 32_usize;
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        let mut col_idx = Vec::with_capacity(n_tgt * 2);
+        let mut weights = Vec::with_capacity(n_tgt * 2);
+        row_ptr.push(0_u64);
+        for t in 0..n_tgt {
+            let c0 = (t % n_src) as u32;
+            let c1 = ((t + 3) % n_src) as u32;
+            if c0 < c1 {
+                col_idx.push(c0);
+                col_idx.push(c1);
+                weights.push(0.4);
+                weights.push(0.6);
+            } else {
+                col_idx.push(c1);
+                col_idx.push(c0);
+                weights.push(0.6);
+                weights.push(0.4);
+            }
+            row_ptr.push(col_idx.len() as u64);
+        }
+
+        let nfields = 11_usize;
+        let vals: Vec<f64> = (0..nfields * n_src)
+            .map(|i| ((i as f64) * 0.17).sin() + 1.0)
+            .collect();
+        let baseline = apply_csr_batch(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &vals,
+            nfields,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+
+        let slabbed = apply_csr_slabs(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &vals,
+            nfields,
+            None,
+            MissingValueMode::MissingIfAny,
+            3,
+        )
+        .unwrap();
+        assert_eq!(baseline, slabbed);
+
+        let mut cfg = prev;
+        cfg.horizontal_target_tile_size = 5;
+        cfg.max_fields_per_chunk = 2;
+        cfg.horizontal_cache_max_bytes = 512;
+        runtime_config::set_runtime_config(cfg).unwrap();
+        let bounded = apply_csr_batch(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &vals,
+            nfields,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        assert_eq!(baseline, bounded);
+        assert!(apply_csr_slabs(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &vals,
+            nfields,
+            None,
+            MissingValueMode::MissingIfAny,
+            0,
+        )
+        .is_err());
     }
 }

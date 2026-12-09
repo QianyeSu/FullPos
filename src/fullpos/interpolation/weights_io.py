@@ -17,6 +17,14 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from .._grid_utils import _horizontal_shape
+from .._resource_budget import (
+    DataFootprint,
+    OperatorCostProfile,
+    ResourceBudget,
+    get_active_resource_budget,
+    plan_dynamic_batch_size,
+    scoped_threads,
+)
 from .._xarray_compat import import_xarray, is_dataset
 from ..grids import (
     CurvilinearGrid,
@@ -121,8 +129,9 @@ def _coerce_int_index_array(
     *,
     name: str,
     allow_bool: bool = False,
+    values: np.ndarray | None = None,
 ) -> np.ndarray:
-    arr = np.asarray(var.values)
+    arr = np.asarray(var.values if values is None else values)
     if np.issubdtype(arr.dtype, np.integer):
         return arr
     if allow_bool and np.issubdtype(arr.dtype, np.bool_):
@@ -446,6 +455,212 @@ def _infer_grid_from_weights_ds(
     )
 
 
+_COO_STREAM_UNIT_LINKS = 16_384
+
+
+def _resolve_coo_stream_chunk_links(
+    n_links: int,
+    n_tgt: int,
+    *,
+    budget: ResourceBudget | None = None,
+    link_chunk_size: int | None = None,
+) -> int:
+    if n_links <= 0:
+        return 1
+    if link_chunk_size is not None:
+        val = int(link_chunk_size)
+        if val <= 0:
+            raise ValueError(f"link_chunk_size must be positive, got {link_chunk_size!r}")
+        return min(n_links, val)
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    n_units = (n_links + _COO_STREAM_UNIT_LINKS - 1) // _COO_STREAM_UNIT_LINKS
+    op = OperatorCostProfile(
+        name="sparse_weights_io",
+        fixed_table_bytes=max(0, int(n_tgt) * 8),
+        scratch_bytes_per_unit=_COO_STREAM_UNIT_LINKS * 24,
+        output_state_bytes=0,
+        optimal_min_batch=1,
+        optimal_max_batch=max(1, min(n_units, 128)),
+        batch_axis_kind="point",
+    )
+    k_units = plan_dynamic_batch_size(
+        DataFootprint(
+            n_units=max(1, n_units),
+            cols_per_unit=_COO_STREAM_UNIT_LINKS,
+            itemsize=24,
+            n_active_fields=1,
+        ),
+        operator=op,
+        chunk_size="auto",
+        budget=eff_budget,
+    )
+    return max(1, min(n_links, k_units * _COO_STREAM_UNIT_LINKS))
+
+
+def _extract_scrip_weights_1d(w_slice: Any) -> np.ndarray:
+    w_raw = np.asarray(w_slice, dtype=np.float64)
+    if w_raw.ndim == 2:
+        if w_raw.shape[1] != 1:
+            raise ValueError(
+                f"SCRIP remap_matrix with num_wgts={w_raw.shape[1]} != 1 is not supported "
+                "as a scalar CSR weight matrix"
+            )
+        return np.ascontiguousarray(w_raw[:, 0], dtype=np.float64)
+    if w_raw.ndim == 1:
+        return np.ascontiguousarray(w_raw, dtype=np.float64)
+    raise ValueError(
+        f"SCRIP remap_matrix must be 1D or 2D (num_links, 1), got shape {w_raw.shape}"
+    )
+
+
+def _canonicalize_csr_rows(
+    row_ptr: np.ndarray,
+    col_idx: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    total_nnz = int(col_idx.size)
+    if total_nnz <= 1:
+        return row_ptr, col_idx, weights
+    diffs_ok = col_idx[:-1] < col_idx[1:]
+    bounds = row_ptr[1:-1]
+    valid_bounds = bounds[(bounds > 0) & (bounds < total_nnz)]
+    if valid_bounds.size > 0:
+        diffs_ok[valid_bounds - 1] = True
+    if bool(np.all(diffs_ok)):
+        return row_ptr, col_idx, weights
+
+    n_tgt = int(row_ptr.size) - 1
+    new_counts = np.empty(n_tgt, dtype=np.uint64)
+    has_dups = False
+    for t in range(n_tgt):
+        s = int(row_ptr[t])
+        e = int(row_ptr[t + 1])
+        cnt = e - s
+        if cnt <= 1:
+            new_counts[t] = cnt
+            continue
+        c_row = col_idx[s:e]
+        w_row = weights[s:e]
+        if bool(np.any(c_row[:-1] >= c_row[1:])):
+            order = np.argsort(c_row, kind="mergesort")
+            c_sorted = c_row[order]
+            w_sorted = w_row[order]
+            uniq_mask = np.empty(cnt, dtype=bool)
+            uniq_mask[0] = True
+            np.not_equal(c_sorted[1:], c_sorted[:-1], out=uniq_mask[1:])
+            if bool(np.all(uniq_mask)):
+                c_row[:] = c_sorted
+                w_row[:] = w_sorted
+                new_counts[t] = cnt
+            else:
+                has_dups = True
+                uniq_idx = np.flatnonzero(uniq_mask)
+                c_merged = c_sorted[uniq_idx]
+                w_merged = np.add.reduceat(w_sorted, uniq_idx)
+                u_cnt = int(c_merged.size)
+                c_row[:u_cnt] = c_merged
+                w_row[:u_cnt] = w_merged
+                new_counts[t] = u_cnt
+        else:
+            new_counts[t] = cnt
+
+    if not has_dups:
+        return row_ptr, col_idx, weights
+
+    new_total = int(new_counts.sum())
+    out_ci = np.empty(new_total, dtype=np.uint32)
+    out_w = np.empty(new_total, dtype=np.float64)
+    new_rp = np.empty(n_tgt + 1, dtype=np.uint64)
+    new_rp[0] = 0
+    write = 0
+    for t in range(n_tgt):
+        s = int(row_ptr[t])
+        cnt = int(new_counts[t])
+        if cnt > 0:
+            out_ci[write : write + cnt] = col_idx[s : s + cnt]
+            out_w[write : write + cnt] = weights[s : s + cnt]
+        write += cnt
+        new_rp[t + 1] = write
+    return new_rp, out_ci, out_w
+
+
+def _stream_coo_1based_to_csr(
+    row_var: Any,
+    col_var: Any,
+    w_var: Any,
+    *,
+    fmt: str,
+    row_var_name: str,
+    col_var_name: str,
+    n_links: int,
+    n_tgt: int,
+    n_src: int,
+    chunk_links: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    row_counts = np.zeros(n_tgt, dtype=np.int64)
+    for s in range(0, n_links, chunk_links):
+        e = min(n_links, s + chunk_links)
+        r_chunk = _coerce_int_index_array(row_var, name=row_var_name, values=row_var[s:e].values)
+        r_i64 = r_chunk.astype(np.int64, copy=False)
+        if r_i64.size > 0 and (int(np.min(r_i64)) < 1 or int(np.max(r_i64)) > n_tgt):
+            raise ValueError(
+                f"1-based target row index in {row_var_name!r} out of range [1, {n_tgt}]"
+            )
+        row_counts += np.bincount(r_i64 - 1, minlength=n_tgt)
+        del r_chunk, r_i64
+
+    row_ptr = np.empty(n_tgt + 1, dtype=np.uint64)
+    row_ptr[0] = 0
+    np.cumsum(row_counts, out=row_ptr[1:])
+    del row_counts
+    total_nnz = int(row_ptr[-1])
+    if total_nnz == 0:
+        return row_ptr, np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.float64)
+
+    col_idx = np.empty(total_nnz, dtype=np.uint32)
+    weights = np.empty(total_nnz, dtype=np.float64)
+    write_pos = row_ptr[:-1].astype(np.int64, copy=True)
+
+    for s in range(0, n_links, chunk_links):
+        e = min(n_links, s + chunk_links)
+        r0 = (
+            _coerce_int_index_array(row_var, name=row_var_name, values=row_var[s:e].values)
+            .astype(np.int64, copy=False)
+            - 1
+        )
+        c_i64 = _coerce_int_index_array(
+            col_var, name=col_var_name, values=col_var[s:e].values
+        ).astype(np.int64, copy=False)
+        if c_i64.size > 0 and (int(np.min(c_i64)) < 1 or int(np.max(c_i64)) > n_src):
+            raise ValueError(
+                f"1-based source col index in {col_var_name!r} out of range [1, {n_src}]"
+            )
+        c0 = (c_i64 - 1).astype(np.uint32, copy=False)
+        w0 = (
+            np.ascontiguousarray(w_var[s:e].values, dtype=np.float64)
+            if fmt == "esmf"
+            else _extract_scrip_weights_1d(w_var[s:e].values)
+        )
+        if r0.size > 1 and bool(np.any(r0[:-1] > r0[1:])):
+            order = np.argsort(r0, kind="mergesort")
+            r0 = r0[order]
+            c0 = c0[order]
+            w0 = w0[order]
+        counts_c = np.bincount(r0, minlength=n_tgt)
+        starts_c = np.empty_like(counts_c)
+        starts_c[0] = 0
+        if n_tgt > 1:
+            np.cumsum(counts_c[:-1], out=starts_c[1:])
+        dst_pos = write_pos[r0] + (np.arange(r0.size, dtype=np.int64) - starts_c[r0])
+        col_idx[dst_pos] = c0
+        weights[dst_pos] = w0
+        write_pos += counts_c
+        del r0, c_i64, c0, w0, counts_c, starts_c, dst_pos
+
+    del write_pos
+    return _canonicalize_csr_rows(row_ptr, col_idx, weights)
+
+
 def _build_regridder_from_sparse_ds(
     source: str | os.PathLike[str] | xr.Dataset,
     *,
@@ -453,8 +668,10 @@ def _build_regridder_from_sparse_ds(
     target_grid=None,
     nonlinear: str | None = None,
     missing_policy: str | None = None,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     method: str | None = None,
+    budget: ResourceBudget | None = None,
+    link_chunk_size: int | None = None,
 ) -> Any:
     from .regridder import Regridder
 
@@ -482,6 +699,15 @@ def _build_regridder_from_sparse_ds(
             if row_var.ndim != 1 or col_var.ndim != 1:
                 raise ValueError(
                     f"SCRIP ('dst_address', 'src_address') must be 1D, got {row_var.shape}, {col_var.shape}"
+                )
+            if w_var.ndim == 2 and w_var.shape[1] != 1:
+                raise ValueError(
+                    f"SCRIP remap_matrix with num_wgts={w_var.shape[1]} != 1 is not supported "
+                    "as a scalar CSR weight matrix"
+                )
+            if w_var.ndim not in (1, 2):
+                raise ValueError(
+                    f"SCRIP remap_matrix must be 1D or 2D (num_links, 1), got shape {w_var.shape}"
                 )
             row_var_name, col_var_name = "dst_address", "src_address"
             src_dim_name, tgt_dim_name = "src_grid_size", "dst_grid_size"
@@ -523,32 +749,43 @@ def _build_regridder_from_sparse_ds(
             attr_candidates=tgt_attr_cands,
         )
 
-        # Convert 1-based COO -> 0-based CSR first and drop temporary COO buffers
-        # before loading coordinate and auxiliary arrays to keep peak RSS minimal.
-        row_1 = _coerce_int_index_array(row_var, name=row_var_name)
-        col_1 = _coerce_int_index_array(col_var, name=col_var_name)
-        if fmt == "esmf":
-            w_1d = np.asarray(w_var.values)
-        else:
-            w_raw = np.asarray(w_var.values)
-            if w_raw.ndim == 2:
-                if w_raw.shape[1] != 1:
-                    raise ValueError(
-                        f"SCRIP remap_matrix with num_wgts={w_raw.shape[1]} != 1 is not supported "
-                        "as a scalar CSR weight matrix"
-                    )
-                w_1d = np.ascontiguousarray(w_raw[:, 0])
-            elif w_raw.ndim == 1:
-                w_1d = w_raw
-            else:
-                raise ValueError(
-                    f"SCRIP remap_matrix must be 1D or 2D (num_links, 1), got shape {w_raw.shape}"
+        n_links = int(row_var.size)
+        if int(col_var.size) != n_links or int(w_var.shape[0]) != n_links:
+            raise ValueError(
+                f"sparse weight link lengths do not match: row={n_links}, col={col_var.size}, w={w_var.shape[0]}"
+            )
+        eff_link_chunk = _resolve_coo_stream_chunk_links(
+            n_links,
+            n_tgt,
+            budget=budget,
+            link_chunk_size=link_chunk_size,
+        )
+        with scoped_threads(budget.num_threads if budget is not None else None):
+            if n_links > 0 and eff_link_chunk < n_links:
+                row_ptr, col_idx, weights = _stream_coo_1based_to_csr(
+                    row_var,
+                    col_var,
+                    w_var,
+                    fmt=fmt,
+                    row_var_name=row_var_name,
+                    col_var_name=col_var_name,
+                    n_links=n_links,
+                    n_tgt=n_tgt,
+                    n_src=n_src,
+                    chunk_links=eff_link_chunk,
                 )
-            del w_raw
+            else:
+                # Single-shot native Rust COO -> CSR for small/unconstrained files.
+                row_1 = _coerce_int_index_array(row_var, name=row_var_name)
+                col_1 = _coerce_int_index_array(col_var, name=col_var_name)
+                w_1d = (
+                    np.asarray(w_var.values)
+                    if fmt == "esmf"
+                    else _extract_scrip_weights_1d(w_var.values)
+                )
+                row_ptr, col_idx, weights, _ = coo_fn(row_1, col_1, w_1d, n_tgt, n_src)
+                del row_1, col_1, w_1d
         del row_var, col_var, w_var
-
-        row_ptr, col_idx, weights, _ = coo_fn(row_1, col_1, w_1d, n_tgt, n_src)
-        del row_1, col_1, w_1d
 
         aux = _extract_aux_metadata(ds, n_src=n_src, n_tgt=n_tgt)
         if parsed_src is None:
@@ -820,8 +1057,10 @@ def load_esmf_weights(
     target_grid=None,
     nonlinear: str | None = None,
     missing_policy: str | None = None,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     method: str | None = None,
+    budget: ResourceBudget | None = None,
+    link_chunk_size: int | None = None,
 ) -> Any:
     """Load a :class:`~fullpos.Regridder` from an ESMF or SCRIP/CDO weight file or Dataset."""
     return _build_regridder_from_sparse_ds(
@@ -832,6 +1071,8 @@ def load_esmf_weights(
         missing_policy=missing_policy,
         chunk_size=chunk_size,
         method=method,
+        budget=budget,
+        link_chunk_size=link_chunk_size,
     )
 
 
@@ -842,8 +1083,10 @@ def load_scrip_weights(
     target_grid=None,
     nonlinear: str | None = None,
     missing_policy: str | None = None,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     method: str | None = None,
+    budget: ResourceBudget | None = None,
+    link_chunk_size: int | None = None,
 ) -> Any:
     """Load a :class:`~fullpos.Regridder` from a SCRIP/CDO or ESMF weight file or Dataset."""
     return _build_regridder_from_sparse_ds(
@@ -854,6 +1097,8 @@ def load_scrip_weights(
         missing_policy=missing_policy,
         chunk_size=chunk_size,
         method=method,
+        budget=budget,
+        link_chunk_size=link_chunk_size,
     )
 
 

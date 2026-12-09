@@ -50,7 +50,15 @@ pub const MIR_351_TOL_RAD: f64 = 2.0e-6 * (PI / 180.0);
 const CONSERVATIVE_STRIP_ROWS: usize = 16;
 
 /// Target point tile size for parallel `HealpixQuadtree` / `SparseCsr` single-field execution.
-const TARGET_TILE_SIZE: usize = 4_096;
+#[inline]
+pub(crate) fn target_tile_size() -> usize {
+    runtime_config::horizontal_target_tile_size().max(1)
+}
+
+#[inline]
+pub(crate) fn csr_slab_budget_bytes() -> usize {
+    (runtime_config::horizontal_cache_max_bytes() / 8).clamp(64 * 1024, 64 * 1024 * 1024)
+}
 
 /// Grid specification accepted by first-order area-weighted conservative regridding.
 #[derive(Debug, Clone)]
@@ -2129,12 +2137,16 @@ pub(crate) fn finalize_csr_weights(
 /// per-pixel `sqrt()`/`asin()` calls.
 /// Emits `(hp_user, ring_user, area)` when `hp_is_target` is `true`, else `(ring_user, hp_user, area)`,
 /// avoiding any secondary triplet-swap copy during plan construction.
-fn compute_healpix_ring_overlaps(
+fn eval_hp_ring_overlaps_for_rings<F>(
     hp: HealpixGridSpec,
     ring_grid: &RingGridDesc,
     hp_is_target: bool,
-) -> Vec<(u32, u32, f64)> {
-    let np = hp.npoints;
+    ring_range: core::ops::Range<usize>,
+    target_row_range: Option<(usize, usize)>,
+    mut emit_chunks: F,
+) where
+    F: FnMut(Vec<Vec<(u32, u32, f64)>>),
+{
     let ns = hp.nside;
     let ns_f = ns as f64;
     let two_over_3n2 = 2.0 / (3.0 * ns_f * ns_f);
@@ -2144,7 +2156,6 @@ fn compute_healpix_ring_overlaps(
     let is_nested = hp.order == HealpixOrder::Nested;
     let k_shift = ns.trailing_zeros();
 
-    // Precompute `r`/`m` band boundaries once per target latitude row (hoists all `sqrt` out of inner loop).
     let ring_bands: Vec<RingBandR> = (0..ring_grid.nlat)
         .map(|r| RingBandR::from_z_band(ring_grid.z_lo[r], ring_grid.z_hi[r], ns_f))
         .collect();
@@ -2161,8 +2172,6 @@ fn compute_healpix_ring_overlaps(
                 continue;
             }
 
-            // `ring_grid.z_hi` / `z_lo` are strictly descending north-to-south:
-            // Find first row `r` with `z_lo[r] < y_max` (skip rows wholly north of `y_max`)
             let r_start = ring_grid.z_lo.partition_point(|&zl| zl >= y_max);
             let hp_user = if is_nested {
                 hp_fij_to_nest(face, ix, iy, k_shift) as u32
@@ -2187,13 +2196,29 @@ fn compute_healpix_ring_overlaps(
                 let n_col = ring_grid.nloen[r];
                 let row_off = ring_grid.user_row_offsets[r];
 
+                let push_entry =
+                    |hp_u: u32, ring_u: u32, area: f64, out: &mut Vec<(u32, u32, f64)>| {
+                        let (t_u, s_u) = if hp_is_target {
+                            (hp_u, ring_u)
+                        } else {
+                            (ring_u, hp_u)
+                        };
+                        if let Some((t_lo, t_hi)) = target_row_range {
+                            let tu = t_u as usize;
+                            if tu < t_lo || tu >= t_hi {
+                                return;
+                            }
+                            out.push(((tu - t_lo) as u32, s_u, area));
+                        } else {
+                            out.push((t_u, s_u, area));
+                        }
+                    };
+
                 match &ring_grid.lon_spec {
                     RingLonSpec::UniformPeriodic { lon0_rad } => {
                         let dlon = TWO_PI / (n_col as f64);
                         let inv_dlon = 1.0 / dlon;
                         let area_tol = 1.0e-15 * hp_pix_area.min(dz * dlon);
-                        // Exact overlapping integer column range covering `(x_min, x_max)` in O(1):
-                        // cell `ci` spans `[lon0 + (ci - 0.5)*dlon, lon0 + (ci + 0.5)*dlon]`.
                         let c_lo =
                             ((x_min - *lon0_rad) * inv_dlon + 0.5 - 1.0e-12).floor() as isize;
                         let c_hi =
@@ -2209,11 +2234,7 @@ fn compute_healpix_ring_overlaps(
                             if area > area_tol {
                                 let c_mod = ci.rem_euclid(n_col as isize) as usize;
                                 let ring_user = (row_off + c_mod) as u32;
-                                if hp_is_target {
-                                    out.push((hp_user, ring_user, area));
-                                } else {
-                                    out.push((ring_user, hp_user, area));
-                                }
+                                push_entry(hp_user, ring_user, area, out);
                             }
                         }
                     }
@@ -2222,7 +2243,6 @@ fn compute_healpix_ring_overlaps(
                         lon_reversed,
                         ..
                     } => {
-                        // Exact periodic shift range `k * 2π` overlapping `(x_min, x_max)`
                         let dom_w0 = edges_rad[0];
                         let dom_e0 = edges_rad[n_col];
                         let k_lo = ((x_min - dom_e0) / TWO_PI).floor() as isize;
@@ -2248,11 +2268,7 @@ fn compute_healpix_ring_overlaps(
                                 if area > area_tol {
                                     let c_user = if *lon_reversed { n_col - 1 - c } else { c };
                                     let ring_user = (row_off + c_user) as u32;
-                                    if hp_is_target {
-                                        out.push((hp_user, ring_user, area));
-                                    } else {
-                                        out.push((ring_user, hp_user, area));
-                                    }
+                                    push_entry(hp_user, ring_user, area, out);
                                 }
                             }
                         }
@@ -2262,8 +2278,10 @@ fn compute_healpix_ring_overlaps(
         }
     };
 
-    if should_parallelize(np) {
-        let chunks: Vec<Vec<(u32, u32, f64)>> = (0..hp.nrings)
+    let n_rings_work = ring_range.end.saturating_sub(ring_range.start);
+    let est_work: usize = ring_range.clone().map(|j| hp.ring_nlon(j)).sum();
+    if should_parallelize(est_work) && n_rings_work > 1 {
+        let chunks: Vec<Vec<(u32, u32, f64)>> = ring_range
             .into_par_iter()
             .map(|j| {
                 let n = hp.ring_nlon(j);
@@ -2272,19 +2290,204 @@ fn compute_healpix_ring_overlaps(
                 local
             })
             .collect();
-        let total: usize = chunks.iter().map(Vec::len).sum();
-        let mut all = Vec::with_capacity(total);
-        for mut c in chunks {
-            all.append(&mut c);
-        }
-        all
+        emit_chunks(chunks);
     } else {
-        let mut all = Vec::with_capacity(np * 4);
-        for j in 0..hp.nrings {
+        let mut all = Vec::with_capacity(est_work.min(65_536) * 4);
+        for j in ring_range {
             eval_ring(j, &mut all);
         }
-        all
+        emit_chunks(vec![all]);
     }
+}
+
+pub(crate) fn append_csr_slab(
+    dst_row_ptr: &mut Vec<usize>,
+    dst_col_idx: &mut Vec<u32>,
+    dst_weights: &mut Vec<f64>,
+    slab_rp: &[usize],
+    slab_ci: Vec<u32>,
+    slab_w: Vec<f64>,
+) {
+    let base_nnz = dst_col_idx.len();
+    for &rp in &slab_rp[1..] {
+        dst_row_ptr.push(base_nnz + rp);
+    }
+    dst_col_idx.extend_from_slice(&slab_ci);
+    dst_weights.extend_from_slice(&slab_w);
+}
+
+fn build_healpix_ring_csr(
+    hp: HealpixGridSpec,
+    ring_grid: &RingGridDesc,
+    hp_is_target: bool,
+) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
+    let n_tgt = if hp_is_target {
+        hp.npoints
+    } else {
+        ring_grid.npoints
+    };
+    let budget_bytes = csr_slab_budget_bytes();
+    // ~4 triplets/cell * 16 bytes = 64 bytes/row conservatively.
+    let max_rows_per_slab = (budget_bytes / 64).max(256);
+
+    if n_tgt <= max_rows_per_slab {
+        let mut out: Option<(Vec<usize>, Vec<u32>, Vec<f64>)> = None;
+        eval_hp_ring_overlaps_for_rings(
+            hp,
+            ring_grid,
+            hp_is_target,
+            0..hp.nrings,
+            None,
+            |chunks| {
+                out = Some(chunks_to_csr(n_tgt, chunks));
+            },
+        );
+        return out.unwrap_or_else(|| (vec![0; n_tgt + 1], Vec::new(), Vec::new()));
+    }
+
+    if hp_is_target && hp.order == HealpixOrder::Ring {
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        row_ptr.push(0);
+        let mut col_idx = Vec::new();
+        let mut weights = Vec::new();
+        let mut j0 = 0_usize;
+        while j0 < hp.nrings {
+            let off0 = hp.ring_offset(j0);
+            let mut j1 = j0 + 1;
+            let mut wave_pts = hp.ring_nlon(j0);
+            while j1 < hp.nrings && wave_pts < max_rows_per_slab {
+                wave_pts += hp.ring_nlon(j1);
+                j1 += 1;
+            }
+            eval_hp_ring_overlaps_for_rings(
+                hp,
+                ring_grid,
+                true,
+                j0..j1,
+                Some((off0, off0 + wave_pts)),
+                |chunks| {
+                    let (rp, ci, w) = chunks_to_csr(wave_pts, chunks);
+                    append_csr_slab(&mut row_ptr, &mut col_idx, &mut weights, &rp, ci, w);
+                },
+            );
+            j0 = j1;
+        }
+        return (row_ptr, col_idx, weights);
+    }
+
+    if !hp_is_target && ring_grid.nlat > 1 {
+        let ascending =
+            ring_grid.user_row_offsets[0] <= ring_grid.user_row_offsets[ring_grid.nlat - 1];
+        let order: Vec<usize> = if ascending {
+            (0..ring_grid.nlat).collect()
+        } else {
+            (0..ring_grid.nlat).rev().collect()
+        };
+        let hp_z_bounds: Vec<(f64, f64)> = (0..hp.nrings)
+            .map(|j| {
+                let mut zmin = f64::INFINITY;
+                let mut zmax = f64::NEG_INFINITY;
+                let n_pix = hp.ring_nlon(j);
+                for k in 0..n_pix {
+                    let (f, ix, iy) = healpix_ring_j_k_to_fij(hp, j, k);
+                    let p = HealpixAnalyticPixel::from_fij(hp.nside, f, ix, iy);
+                    zmin = zmin.min(p.y_min);
+                    zmax = zmax.max(p.y_max);
+                }
+                (zmin, zmax)
+            })
+            .collect();
+
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        row_ptr.push(0);
+        let mut col_idx = Vec::new();
+        let mut weights = Vec::new();
+        let mut idx = 0_usize;
+        while idx < order.len() {
+            let r_first = order[idx];
+            let base_row = ring_grid.user_row_offsets[r_first];
+            let mut slab_pts = ring_grid.nloen[r_first];
+            let mut z_lo = ring_grid.z_lo[r_first];
+            let mut z_hi = ring_grid.z_hi[r_first];
+            let mut end_idx = idx + 1;
+            while end_idx < order.len() && slab_pts < max_rows_per_slab {
+                let r_cur = order[end_idx];
+                slab_pts += ring_grid.nloen[r_cur];
+                z_lo = z_lo.min(ring_grid.z_lo[r_cur]);
+                z_hi = z_hi.max(ring_grid.z_hi[r_cur]);
+                end_idx += 1;
+            }
+            let j_lo = hp_z_bounds
+                .iter()
+                .position(|&(ymin, ymax)| ymax > z_lo && ymin < z_hi)
+                .unwrap_or(hp.nrings);
+            let j_hi = hp_z_bounds
+                .iter()
+                .rposition(|&(ymin, ymax)| ymax > z_lo && ymin < z_hi)
+                .map_or(j_lo, |p| p + 1);
+            if j_lo < j_hi {
+                eval_hp_ring_overlaps_for_rings(
+                    hp,
+                    ring_grid,
+                    false,
+                    j_lo..j_hi,
+                    Some((base_row, base_row + slab_pts)),
+                    |chunks| {
+                        let (rp, ci, w) = chunks_to_csr(slab_pts, chunks);
+                        append_csr_slab(&mut row_ptr, &mut col_idx, &mut weights, &rp, ci, w);
+                    },
+                );
+            } else {
+                let empty_rp = vec![0_usize; slab_pts + 1];
+                append_csr_slab(
+                    &mut row_ptr,
+                    &mut col_idx,
+                    &mut weights,
+                    &empty_rp,
+                    Vec::new(),
+                    Vec::new(),
+                );
+            }
+            idx = end_idx;
+        }
+        return (row_ptr, col_idx, weights);
+    }
+
+    // Fallback: Nested HEALPix target exceeding slab budget -> target-row range slabs
+    let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+    row_ptr.push(0);
+    let mut col_idx = Vec::new();
+    let mut weights = Vec::new();
+    for t0 in (0..n_tgt).step_by(max_rows_per_slab) {
+        let slab_pts = (n_tgt - t0).min(max_rows_per_slab);
+        eval_hp_ring_overlaps_for_rings(
+            hp,
+            ring_grid,
+            hp_is_target,
+            0..hp.nrings,
+            Some((t0, t0 + slab_pts)),
+            |chunks| {
+                let (rp, ci, w) = chunks_to_csr(slab_pts, chunks);
+                append_csr_slab(&mut row_ptr, &mut col_idx, &mut weights, &rp, ci, w);
+            },
+        );
+    }
+    (row_ptr, col_idx, weights)
+}
+
+#[cfg(test)]
+fn compute_healpix_ring_overlaps(
+    hp: HealpixGridSpec,
+    ring_grid: &RingGridDesc,
+    hp_is_target: bool,
+) -> Vec<(u32, u32, f64)> {
+    let mut all = Vec::new();
+    eval_hp_ring_overlaps_for_rings(hp, ring_grid, hp_is_target, 0..hp.nrings, None, |chunks| {
+        for c in chunks {
+            all.extend(c);
+        }
+    });
+    all
 }
 
 /// Test-only diagnostic returning `(max_rel_hp_err, max_rel_ring_err)` of raw pre-Sinkhorn
@@ -2471,26 +2674,90 @@ fn build_general_hp_to_hp_csr(
         local
     };
 
-    let triplets = if should_parallelize(src_hp.npoints) {
-        let chunks: Vec<Vec<(u32, u32, f64)>> = (0..src_hp.nrings)
-            .into_par_iter()
-            .map(eval_src_ring)
+    let budget_bytes = csr_slab_budget_bytes();
+    let max_rows_per_slab = (budget_bytes / 64).max(256);
+    let (row_ptr, col_idx, mut weights) = if tgt_np <= max_rows_per_slab {
+        let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(src_hp.npoints) {
+            (0..src_hp.nrings)
+                .into_par_iter()
+                .map(eval_src_ring)
+                .collect()
+        } else {
+            (0..src_hp.nrings).map(eval_src_ring).collect()
+        };
+        chunks_to_csr(tgt_np, chunks)
+    } else if !tgt_nested {
+        // Target Ring order: process target rings in z-slabs, visiting only overlapping source rings.
+        let src_z_bounds: Vec<(f64, f64)> = (0..src_hp.nrings)
+            .map(|js| {
+                let s0 = src_hp.ring_offset(js);
+                let sn = src_hp.ring_nlon(js);
+                let mut zmin = f64::INFINITY;
+                let mut zmax = f64::NEG_INFINITY;
+                for s_rpix in s0..s0 + sn {
+                    let (p, np) = healpix_convex_pieces_ring(src_hp, s_rpix);
+                    for pc in &p[..np as usize] {
+                        let (_, _, c, d) = pc.bbox();
+                        zmin = zmin.min(c);
+                        zmax = zmax.max(d);
+                    }
+                }
+                (zmin, zmax)
+            })
             .collect();
-        let total: usize = chunks.iter().map(Vec::len).sum();
-        let mut all = Vec::with_capacity(total);
-        for mut c in chunks {
-            all.append(&mut c);
+        let mut rp = Vec::with_capacity(tgt_np + 1);
+        rp.push(0);
+        let mut ci = Vec::new();
+        let mut ws = Vec::new();
+        let mut jt0 = 0_usize;
+        while jt0 < tgt_nrings {
+            let off0 = tgt_hp.ring_offset(jt0);
+            let mut jt1 = jt0 + 1;
+            let mut slab_pts = tgt_hp.ring_nlon(jt0);
+            while jt1 < tgt_nrings && slab_pts < max_rows_per_slab {
+                slab_pts += tgt_hp.ring_nlon(jt1);
+                jt1 += 1;
+            }
+            let z_lo = ring_z_min[jt0..jt1]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let z_hi = ring_z_max[jt0..jt1]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let active_js: Vec<usize> = (0..src_hp.nrings)
+                .filter(|&js| src_z_bounds[js].1 > z_lo && src_z_bounds[js].0 < z_hi)
+                .collect();
+            let filter_map = |js: usize| -> Vec<(u32, u32, f64)> {
+                let mut v = eval_src_ring(js);
+                v.retain(|&(t, _, _)| (t as usize) >= off0 && (t as usize) < off0 + slab_pts);
+                for entry in &mut v {
+                    entry.0 -= off0 as u32;
+                }
+                v
+            };
+            let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(active_js.len() * 8) {
+                active_js.into_par_iter().map(filter_map).collect()
+            } else {
+                active_js.into_iter().map(filter_map).collect()
+            };
+            let (srp, sci, sw) = chunks_to_csr(slab_pts, chunks);
+            append_csr_slab(&mut rp, &mut ci, &mut ws, &srp, sci, sw);
+            jt0 = jt1;
         }
-        all
+        (rp, ci, ws)
     } else {
-        let mut all = Vec::with_capacity(src_hp.npoints * 4);
-        for js in 0..src_hp.nrings {
-            all.extend(eval_src_ring(js));
-        }
-        all
+        let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(src_hp.npoints) {
+            (0..src_hp.nrings)
+                .into_par_iter()
+                .map(eval_src_ring)
+                .collect()
+        } else {
+            (0..src_hp.nrings).map(eval_src_ring).collect()
+        };
+        chunks_to_csr(tgt_np, chunks)
     };
-
-    let (row_ptr, col_idx, mut weights) = triplets_to_csr(tgt_np, triplets);
     finalize_csr_weights(
         src_hp.npoints,
         tgt_np,
@@ -2504,41 +2771,219 @@ fn build_general_hp_to_hp_csr(
     (row_ptr, col_idx, weights)
 }
 
-/// Convert unsorted `(tgt_idx, src_idx, area)` triplets into canonical sorted CSR, summing duplicates,
-/// consuming and freeing the temporary triplet buffer immediately upon completion.
-pub(crate) fn triplets_to_csr(
-    n_tgt: usize,
-    mut triplets: Vec<(u32, u32, f64)>,
-) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
-    if should_parallelize(triplets.len()) {
-        triplets.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    } else {
-        triplets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+#[inline]
+fn sort_dedup_row_slices(cols: &mut [u32], weights: &mut [f64]) -> usize {
+    let len = cols.len();
+    if len == 0 {
+        return 0;
     }
-    let mut row_ptr = vec![0_usize; n_tgt + 1];
-    let mut col_idx = Vec::with_capacity(triplets.len());
-    let mut weights = Vec::with_capacity(triplets.len());
-
-    let mut cur_t = 0_usize;
-    for &(t_u32, s_u32, area) in triplets.iter() {
-        let t = t_u32 as usize;
-        if t >= n_tgt || area <= 0.0 {
+    if len == 1 {
+        return usize::from(weights[0] > 0.0);
+    }
+    if len <= 32 {
+        for i in 1..len {
+            let key_c = cols[i];
+            let key_w = weights[i];
+            let mut j = i;
+            while j > 0 && cols[j - 1] > key_c {
+                cols[j] = cols[j - 1];
+                weights[j] = weights[j - 1];
+                j -= 1;
+            }
+            cols[j] = key_c;
+            weights[j] = key_w;
+        }
+    } else {
+        let mut tmp: Vec<(u32, f64)> = cols.iter().copied().zip(weights.iter().copied()).collect();
+        tmp.sort_unstable_by_key(|a| a.0);
+        for (i, (c, w)) in tmp.into_iter().enumerate() {
+            cols[i] = c;
+            weights[i] = w;
+        }
+    }
+    let mut write = 0_usize;
+    for i in 0..len {
+        let c = cols[i];
+        let w = weights[i];
+        if w <= 0.0 {
             continue;
         }
-        while cur_t < t {
-            cur_t += 1;
-            row_ptr[cur_t] = col_idx.len();
-        }
-        if col_idx.len() > row_ptr[t] && *col_idx.last().unwrap() == s_u32 {
-            *weights.last_mut().unwrap() += area;
+        if write > 0 && cols[write - 1] == c {
+            weights[write - 1] += w;
         } else {
-            col_idx.push(s_u32);
-            weights.push(area);
+            cols[write] = c;
+            weights[write] = w;
+            write += 1;
         }
     }
-    while cur_t < n_tgt {
-        cur_t += 1;
-        row_ptr[cur_t] = col_idx.len();
+    write
+}
+
+/// Build canonical sorted, duplicate-coalesced CSR directly in target-row tiles without
+/// materializing a global `(tgt, src, area)` triplet vector.
+pub(crate) fn build_row_tiled_csr<F>(n_tgt: usize, eval_row: F) -> (Vec<usize>, Vec<u32>, Vec<f64>)
+where
+    F: Fn(usize, &mut Vec<(u32, f64)>) + Sync,
+{
+    if n_tgt == 0 {
+        return (vec![0], Vec::new(), Vec::new());
+    }
+    let tile_rows = target_tile_size().clamp(64, 4096);
+    let max_wave_rows = (csr_slab_budget_bytes() / 256).max(tile_rows).min(n_tgt);
+    let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+    row_ptr.push(0_usize);
+    let mut col_idx = Vec::new();
+    let mut weights = Vec::new();
+
+    struct TileCsr {
+        counts: Vec<u32>,
+        cols: Vec<u32>,
+        ws: Vec<f64>,
+    }
+
+    for w0 in (0..n_tgt).step_by(max_wave_rows) {
+        let w1 = (w0 + max_wave_rows).min(n_tgt);
+        let wave_len = w1 - w0;
+        if should_parallelize(wave_len) {
+            let sub_rows =
+                (wave_len / (rayon::current_num_threads() * 4).max(1)).clamp(64, tile_rows);
+            let n_sub = wave_len.div_ceil(sub_rows);
+            let tiles: Vec<TileCsr> = (0..n_sub)
+                .into_par_iter()
+                .map(|ti| {
+                    let s0 = w0 + ti * sub_rows;
+                    let s1 = (s0 + sub_rows).min(w1);
+                    let len = s1 - s0;
+                    let mut counts = Vec::with_capacity(len);
+                    let mut cols = Vec::with_capacity(len * 4);
+                    let mut ws = Vec::with_capacity(len * 4);
+                    let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(16);
+                    for t in s0..s1 {
+                        row_buf.clear();
+                        eval_row(t, &mut row_buf);
+                        row_buf.sort_unstable_by_key(|a| a.0);
+                        let mut uniq = 0_usize;
+                        for &(c, w) in &row_buf {
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            if uniq > 0 && cols[cols.len() - 1] == c {
+                                *ws.last_mut().unwrap() += w;
+                            } else {
+                                cols.push(c);
+                                ws.push(w);
+                                uniq += 1;
+                            }
+                        }
+                        counts.push(uniq as u32);
+                    }
+                    TileCsr { counts, cols, ws }
+                })
+                .collect();
+            for tile in tiles {
+                for cnt in tile.counts {
+                    let next = row_ptr.last().copied().unwrap() + cnt as usize;
+                    row_ptr.push(next);
+                }
+                col_idx.extend_from_slice(&tile.cols);
+                weights.extend_from_slice(&tile.ws);
+            }
+        } else {
+            let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(16);
+            for t in w0..w1 {
+                row_buf.clear();
+                eval_row(t, &mut row_buf);
+                row_buf.sort_unstable_by_key(|a| a.0);
+                let base_len = col_idx.len();
+                for &(c, w) in &row_buf {
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    if col_idx.len() > base_len && *col_idx.last().unwrap() == c {
+                        *weights.last_mut().unwrap() += w;
+                    } else {
+                        col_idx.push(c);
+                        weights.push(w);
+                    }
+                }
+                row_ptr.push(col_idx.len());
+            }
+        }
+    }
+    (row_ptr, col_idx, weights)
+}
+
+/// Two-pass counting CSR assembly directly from worker triplet chunks without concatenating
+/// into a secondary global `Vec<(u32, u32, f64)>` buffer.
+pub(crate) fn chunks_to_csr(
+    n_tgt: usize,
+    mut chunks: Vec<Vec<(u32, u32, f64)>>,
+) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
+    let mut row_ptr = vec![0_usize; n_tgt + 1];
+    for chunk in &chunks {
+        for &(t_u32, _, area) in chunk {
+            let t = t_u32 as usize;
+            if t < n_tgt && area > 0.0 {
+                row_ptr[t + 1] += 1;
+            }
+        }
+    }
+    for t in 0..n_tgt {
+        row_ptr[t + 1] += row_ptr[t];
+    }
+    let total_nnz = row_ptr[n_tgt];
+    if total_nnz == 0 {
+        return (row_ptr, Vec::new(), Vec::new());
+    }
+
+    let mut write_pos = row_ptr[..n_tgt].to_vec();
+    let mut col_idx = vec![0_u32; total_nnz];
+    let mut weights = vec![0.0_f64; total_nnz];
+    for chunk in chunks.drain(..) {
+        for (t_u32, s_u32, area) in chunk {
+            let t = t_u32 as usize;
+            if t < n_tgt && area > 0.0 {
+                let pos = write_pos[t];
+                write_pos[t] = pos + 1;
+                col_idx[pos] = s_u32;
+                weights[pos] = area;
+            }
+        }
+    }
+    drop(write_pos);
+    drop(chunks);
+
+    let mut new_counts = vec![0_u32; n_tgt];
+    let mut any_shrunk = false;
+    for t in 0..n_tgt {
+        let s = row_ptr[t];
+        let e = row_ptr[t + 1];
+        let u = sort_dedup_row_slices(&mut col_idx[s..e], &mut weights[s..e]);
+        new_counts[t] = u as u32;
+        if u != e - s {
+            any_shrunk = true;
+        }
+    }
+
+    if any_shrunk {
+        let mut write = 0_usize;
+        let mut prev_start = 0_usize;
+        for t in 0..n_tgt {
+            let next_start = row_ptr[t + 1];
+            let cnt = new_counts[t] as usize;
+            if write != prev_start && cnt > 0 {
+                col_idx.copy_within(prev_start..prev_start + cnt, write);
+                weights.copy_within(prev_start..prev_start + cnt, write);
+            }
+            row_ptr[t] = write;
+            write += cnt;
+            prev_start = next_start;
+        }
+        row_ptr[n_tgt] = write;
+        col_idx.truncate(write);
+        weights.truncate(write);
+        col_idx.shrink_to_fit();
+        weights.shrink_to_fit();
     }
     (row_ptr, col_idx, weights)
 }
@@ -3225,9 +3670,10 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 | (HealpixOrder::Nested, HealpixOrder::Nested, Some(mask)) => {
                     let nan = T::from_f64(f64::NAN);
                     if par {
-                        out.par_chunks_mut(TARGET_TILE_SIZE)
-                            .zip(src.par_chunks(TARGET_TILE_SIZE))
-                            .zip(mask.par_chunks(TARGET_TILE_SIZE))
+                        let tile = target_tile_size();
+                        out.par_chunks_mut(tile)
+                            .zip(src.par_chunks(tile))
+                            .zip(mask.par_chunks(tile))
                             .for_each(|((o_c, s_c), m_c)| {
                                 for ((o, &s), &m) in o_c.iter_mut().zip(s_c).zip(m_c) {
                                     *o = if m { s } else { nan };
@@ -3241,14 +3687,15 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 }
                 (HealpixOrder::Ring, HealpixOrder::Nested, None) => {
                     if par {
-                        out.par_chunks_mut(TARGET_TILE_SIZE).enumerate().for_each(
-                            |(c_idx, chunk)| {
-                                let base = c_idx * TARGET_TILE_SIZE;
+                        let tile = target_tile_size();
+                        out.par_chunks_mut(tile)
+                            .enumerate()
+                            .for_each(|(c_idx, chunk)| {
+                                let base = c_idx * tile;
                                 for (k, dst) in chunk.iter_mut().enumerate() {
                                     *dst = src[s_hp.nest_to_ring(base + k)];
                                 }
-                            },
-                        );
+                            });
                     } else {
                         for (t_nest, dst) in out.iter_mut().enumerate() {
                             *dst = src[s_hp.nest_to_ring(t_nest)];
@@ -3258,15 +3705,16 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 (HealpixOrder::Ring, HealpixOrder::Nested, Some(mask)) => {
                     let nan = T::from_f64(f64::NAN);
                     if par {
-                        out.par_chunks_mut(TARGET_TILE_SIZE).enumerate().for_each(
-                            |(c_idx, chunk)| {
-                                let base = c_idx * TARGET_TILE_SIZE;
+                        let tile = target_tile_size();
+                        out.par_chunks_mut(tile)
+                            .enumerate()
+                            .for_each(|(c_idx, chunk)| {
+                                let base = c_idx * tile;
                                 for (k, dst) in chunk.iter_mut().enumerate() {
                                     let s_idx = s_hp.nest_to_ring(base + k);
                                     *dst = if mask[s_idx] { src[s_idx] } else { nan };
                                 }
-                            },
-                        );
+                            });
                     } else {
                         for (t_nest, dst) in out.iter_mut().enumerate() {
                             let s_idx = s_hp.nest_to_ring(t_nest);
@@ -3452,8 +3900,9 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
             match (s_hp.order, t_hp.order, src_mask) {
                 (HealpixOrder::Nested, HealpixOrder::Nested, None) => {
                     if par {
-                        let s_tile = TARGET_TILE_SIZE * n_children;
-                        out.par_chunks_mut(TARGET_TILE_SIZE)
+                        let tile = target_tile_size();
+                        let s_tile = tile * n_children;
+                        out.par_chunks_mut(tile)
                             .zip(src.par_chunks(s_tile))
                             .for_each(|(o_c, s_c)| {
                                 for (dst, ch) in o_c.iter_mut().zip(s_c.chunks_exact(n_children)) {
@@ -3468,8 +3917,9 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 }
                 (HealpixOrder::Nested, HealpixOrder::Nested, Some(mask)) => {
                     if par {
-                        let s_tile = TARGET_TILE_SIZE * n_children;
-                        out.par_chunks_mut(TARGET_TILE_SIZE)
+                        let tile = target_tile_size();
+                        let s_tile = tile * n_children;
+                        out.par_chunks_mut(tile)
                             .zip(src.par_chunks(s_tile))
                             .zip(mask.par_chunks(s_tile))
                             .for_each(|((o_c, s_c), m_c)| {
@@ -3531,15 +3981,16 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 (HealpixOrder::Ring, HealpixOrder::Nested, None) => {
                     let t_k = t_hp.nside.trailing_zeros();
                     if par {
-                        out.par_chunks_mut(TARGET_TILE_SIZE).enumerate().for_each(
-                            |(c_idx, chunk)| {
-                                let base = c_idx * TARGET_TILE_SIZE;
+                        let tile = target_tile_size();
+                        out.par_chunks_mut(tile)
+                            .enumerate()
+                            .for_each(|(c_idx, chunk)| {
+                                let base = c_idx * tile;
                                 for (k, dst) in chunk.iter_mut().enumerate() {
                                     let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
                                     *dst = mean_ring_block_unmasked(f, tx, ty);
                                 }
-                            },
-                        );
+                            });
                     } else {
                         for (p_nest, dst) in out.iter_mut().enumerate() {
                             let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
@@ -3550,15 +4001,16 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 (HealpixOrder::Ring, HealpixOrder::Nested, Some(mask)) => {
                     let t_k = t_hp.nside.trailing_zeros();
                     if par {
-                        out.par_chunks_mut(TARGET_TILE_SIZE).enumerate().for_each(
-                            |(c_idx, chunk)| {
-                                let base = c_idx * TARGET_TILE_SIZE;
+                        let tile = target_tile_size();
+                        out.par_chunks_mut(tile)
+                            .enumerate()
+                            .for_each(|(c_idx, chunk)| {
+                                let base = c_idx * tile;
                                 for (k, dst) in chunk.iter_mut().enumerate() {
                                     let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
                                     *dst = mean_ring_block_masked(mask, f, tx, ty);
                                 }
-                            },
-                        );
+                            });
                     } else {
                         for (p_nest, dst) in out.iter_mut().enumerate() {
                             let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
@@ -3582,9 +4034,10 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
             match (s_hp.order, t_hp.order, src_mask) {
                 (HealpixOrder::Nested, HealpixOrder::Nested, None) => {
                     if par {
-                        let o_tile = TARGET_TILE_SIZE * n_children;
+                        let tile = target_tile_size();
+                        let o_tile = tile * n_children;
                         out.par_chunks_mut(o_tile)
-                            .zip(src.par_chunks(TARGET_TILE_SIZE))
+                            .zip(src.par_chunks(tile))
                             .for_each(|(o_c, s_c)| {
                                 for (ch, &v) in o_c.chunks_exact_mut(n_children).zip(s_c.iter()) {
                                     ch.fill(v);
@@ -3598,10 +4051,11 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 }
                 (HealpixOrder::Nested, HealpixOrder::Nested, Some(mask)) => {
                     if par {
-                        let o_tile = TARGET_TILE_SIZE * n_children;
+                        let tile = target_tile_size();
+                        let o_tile = tile * n_children;
                         out.par_chunks_mut(o_tile)
-                            .zip(src.par_chunks(TARGET_TILE_SIZE))
-                            .zip(mask.par_chunks(TARGET_TILE_SIZE))
+                            .zip(src.par_chunks(tile))
+                            .zip(mask.par_chunks(tile))
                             .for_each(|((o_c, s_c), m_c)| {
                                 for ((ch, &v), &m) in o_c
                                     .chunks_exact_mut(n_children)
@@ -3656,11 +4110,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 }
                 (HealpixOrder::Ring, HealpixOrder::Nested, None) => {
                     if par {
-                        let o_tile = TARGET_TILE_SIZE * n_children;
+                        let tile = target_tile_size();
+                        let o_tile = tile * n_children;
                         out.par_chunks_mut(o_tile)
                             .enumerate()
                             .for_each(|(c_idx, o_c)| {
-                                let base_p = c_idx * TARGET_TILE_SIZE;
+                                let base_p = c_idx * tile;
                                 for (k, ch) in o_c.chunks_exact_mut(n_children).enumerate() {
                                     ch.fill(src[s_hp.nest_to_ring(base_p + k)]);
                                 }
@@ -3673,11 +4128,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 }
                 (HealpixOrder::Ring, HealpixOrder::Nested, Some(mask)) => {
                     if par {
-                        let o_tile = TARGET_TILE_SIZE * n_children;
+                        let tile = target_tile_size();
+                        let o_tile = tile * n_children;
                         out.par_chunks_mut(o_tile)
                             .enumerate()
                             .for_each(|(c_idx, o_c)| {
-                                let base_p = c_idx * TARGET_TILE_SIZE;
+                                let base_p = c_idx * tile;
                                 for (k, ch) in o_c.chunks_exact_mut(n_children).enumerate() {
                                     let s_idx = s_hp.nest_to_ring(base_p + k);
                                     ch.fill(if mask[s_idx] { src[s_idx] } else { nan });
@@ -3841,8 +4297,7 @@ impl ConservativePlan {
             // General Path C: HEALPix -> LatLonRings
             (ConservativeGrid::Healpix(s_hp), tgt_other) => {
                 let t_desc = RingGridDesc::from_conservative_grid(tgt_other)?;
-                let triplets = compute_healpix_ring_overlaps(*s_hp, &t_desc, false);
-                let (row_ptr, col_idx, mut weights) = triplets_to_csr(t_desc.npoints, triplets);
+                let (row_ptr, col_idx, mut weights) = build_healpix_ring_csr(*s_hp, &t_desc, false);
                 let a_tgt = t_desc.cell_areas_user_order();
                 finalize_csr_weights(
                     s_hp.npoints,
@@ -3863,8 +4318,7 @@ impl ConservativePlan {
             // General Path C: LatLonRings -> HEALPix
             (src_other, ConservativeGrid::Healpix(t_hp)) => {
                 let s_desc = RingGridDesc::from_conservative_grid(src_other)?;
-                let triplets = compute_healpix_ring_overlaps(*t_hp, &s_desc, true);
-                let (row_ptr, col_idx, mut weights) = triplets_to_csr(t_hp.npoints, triplets);
+                let (row_ptr, col_idx, mut weights) = build_healpix_ring_csr(*t_hp, &s_desc, true);
                 let a_src = s_desc.cell_areas_user_order();
                 finalize_csr_weights(
                     s_desc.npoints,
@@ -4159,9 +4613,10 @@ impl ConservativePlan {
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_tgt) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
+                    let tile = target_tile_size();
+                    out.par_chunks_mut(tile)
                         .enumerate()
-                        .for_each(|(c_idx, chunk)| eval_fast(c_idx * TARGET_TILE_SIZE, chunk));
+                        .for_each(|(c_idx, chunk)| eval_fast(c_idx * tile, chunk));
                 } else {
                     eval_fast(0, out);
                 }
@@ -4535,10 +4990,11 @@ fn eval_healpix_coarsen_heaviest<T: FullposFloat>(
     match (s_hp.order, t_hp.order) {
         (HealpixOrder::Nested, HealpixOrder::Nested) => {
             if par {
-                out.par_chunks_mut(TARGET_TILE_SIZE)
+                let tile = target_tile_size();
+                out.par_chunks_mut(tile)
                     .enumerate()
                     .for_each(|(c_idx, chunk)| {
-                        let base = c_idx * TARGET_TILE_SIZE;
+                        let base = c_idx * tile;
                         for (k, dst) in chunk.iter_mut().enumerate() {
                             *dst = pick_slice((base + k) << shift);
                         }
@@ -4568,10 +5024,11 @@ fn eval_healpix_coarsen_heaviest<T: FullposFloat>(
         (HealpixOrder::Ring, HealpixOrder::Nested) => {
             let t_k = t_hp.nside.trailing_zeros();
             if par {
-                out.par_chunks_mut(TARGET_TILE_SIZE)
+                let tile = target_tile_size();
+                out.par_chunks_mut(tile)
                     .enumerate()
                     .for_each(|(c_idx, chunk)| {
-                        let base = c_idx * TARGET_TILE_SIZE;
+                        let base = c_idx * tile;
                         for (k, dst) in chunk.iter_mut().enumerate() {
                             let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
                             *dst = pick_ring_block(f, tx, ty);
@@ -4614,9 +5071,10 @@ fn eval_sparse_csr_slow<T: FullposFloat>(
         );
     };
     if parallelize_inner && should_parallelize(n_tgt) {
-        out.par_chunks_mut(TARGET_TILE_SIZE)
+        let tile = target_tile_size();
+        out.par_chunks_mut(tile)
             .enumerate()
-            .for_each(|(c_idx, chunk)| eval_range(c_idx * TARGET_TILE_SIZE, chunk));
+            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
     } else {
         eval_range(0, out);
     }
@@ -4706,4 +5164,82 @@ pub fn apply_conservative_single_with_mode<T: FullposFloat>(
 ) -> Result<Vec<T>> {
     let plan = global_conservative_cache().get_or_build(src, tgt)?;
     plan.apply_single_with_mode(values, src_mask, missing_mode)
+}
+
+#[cfg(test)]
+mod csr_assembly_tests {
+    use super::*;
+
+    #[test]
+    fn row_tiled_and_chunks_csr_coalesce_and_slab_parity() {
+        let _rw = crate::plan::RUNTIME_CONFIG_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = runtime_config::snapshot();
+        struct Guard(runtime_config::RuntimeConfig);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = runtime_config::set_runtime_config(self.0);
+            }
+        }
+        let _guard = Guard(prev);
+
+        let chunks = vec![
+            vec![
+                (2_u32, 3_u32, 0.25),
+                (0_u32, 1_u32, 0.5),
+                (2_u32, 1_u32, 0.25),
+            ],
+            vec![
+                (2_u32, 3_u32, 0.5),
+                (99_u32, 0_u32, 1.0),
+                (0_u32, 1_u32, -1.0),
+            ],
+        ];
+        let (rp, ci, w) = chunks_to_csr(4, chunks);
+        assert_eq!(rp, vec![0, 1, 1, 3, 3]);
+        assert_eq!(ci, vec![1, 1, 3]);
+        assert!((w[0] - 0.5).abs() < 1e-15);
+        assert!((w[1] - 0.25).abs() < 1e-15);
+        assert!((w[2] - 0.75).abs() < 1e-15);
+
+        let (rp_rt, ci_rt, w_rt) = build_row_tiled_csr(4, |t, out| match t {
+            0 => out.push((1, 0.5)),
+            2 => {
+                out.push((3, 0.25));
+                out.push((1, 0.25));
+                out.push((3, 0.5));
+            }
+            _ => {}
+        });
+        assert_eq!(rp, rp_rt);
+        assert_eq!(ci, ci_rt);
+        assert_eq!(w, w_rt);
+
+        let hp = HealpixGridSpec::new(8, HealpixOrder::Ring).unwrap();
+        let ring = ConservativeGrid::RegularLatLon {
+            lats_rad: (0..18)
+                .map(|i| (-85.0 + 10.0 * i as f64).to_radians())
+                .collect(),
+            lons_rad: (0..36)
+                .map(|j| (5.0 + 10.0 * j as f64).to_radians())
+                .collect(),
+            lat_bounds_rad: None,
+            lon_bounds_rad: None,
+        };
+        let baseline = ConservativePlan::build(&ConservativeGrid::Healpix(hp), &ring).unwrap();
+
+        let mut cfg = prev;
+        cfg.horizontal_cache_max_bytes = 512 * 1024;
+        cfg.horizontal_target_tile_size = 64;
+        runtime_config::set_runtime_config(cfg).unwrap();
+        let slabbed = ConservativePlan::build(&ConservativeGrid::Healpix(hp), &ring).unwrap();
+
+        let src: Vec<f64> = (0..hp.npoints).map(|i| ((i as f64) * 0.1).cos()).collect();
+        let out_b = baseline.apply_single(&src, None).unwrap();
+        let out_s = slabbed.apply_single(&src, None).unwrap();
+        for (a, b) in out_b.iter().zip(out_s.iter()) {
+            assert!((a - b).abs() <= 1.0e-14, "mismatch {a} vs {b}");
+        }
+    }
 }

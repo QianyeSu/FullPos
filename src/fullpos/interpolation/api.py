@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, overload
 import numpy as np
 
 from .._grid_utils import _grid_name
-from .._resource_budget import scoped_threads
+from .._resource_budget import _validate_chunk_size_arg, scoped_threads
 from .._types import GridLike
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
@@ -39,10 +39,9 @@ from ._grid_utils import (
     _copy_skipped_non_horiz_vars,
 )
 from ._policy import resolve_optional_nonlinear_policy
-from .conservative import conservative_interpolate, healpix_interpolate
+from .conservative import ChunkSizeSpec, conservative_interpolate, healpix_interpolate
 from .horizontal import horizontal_interpolate
 from .regridder import (
-    DEFAULT_CHUNK_SIZE,
     Regridder,
     _has_horizontal_dims_for_grid,
     _is_dask_array,
@@ -174,7 +173,7 @@ def regrid(
     variables: Any = None,
     missing_value: Any = None,
     ntrunc: int | None = None,
-    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     missing_policy: str = "error",
     nonlinear: str | None = None,
@@ -196,7 +195,7 @@ def regrid(
     variables: Any = None,
     missing_value: Any = None,
     ntrunc: int | None = None,
-    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     missing_policy: str = "error",
     nonlinear: str | None = None,
@@ -218,7 +217,7 @@ def regrid(
     variables: Any = None,
     missing_value: Any = None,
     ntrunc: int | None = None,
-    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     missing_policy: str = "error",
     nonlinear: str | None = None,
@@ -239,7 +238,7 @@ def regrid(
     variables: Any = None,
     missing_value: Any = None,
     ntrunc: int | None = None,
-    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     missing_policy: str = "error",
     nonlinear: str | None = None,
@@ -289,6 +288,7 @@ def regrid(
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
+    _validate_chunk_size_arg(chunk_size, 1)
     with scoped_threads(num_threads):
         return _regrid_impl(
             obj,
@@ -324,6 +324,9 @@ def _try_dispatch_unstructured_or_conservative(
     caller: str,
     is_xarray_mode: bool,
     axis: Any = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -343,9 +346,12 @@ def _try_dispatch_unstructured_or_conservative(
                 source_grid=source_grid,
                 target_grid=target_grid,
                 missing_policy=policy,
+                chunk_size=chunk_size,
+                chunks=chunks,
                 keep_attrs=keep_attrs,
                 variables=variables,
                 skip_non_horizontal=skip_non_horizontal,
+                num_threads=num_threads,
                 **cons_kw,
             )
         return conservative_interpolate(
@@ -354,6 +360,8 @@ def _try_dispatch_unstructured_or_conservative(
             target_grid=target_grid,
             missing_policy=policy,
             axis=axis,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
             **cons_kw,
         )
 
@@ -374,9 +382,12 @@ def _try_dispatch_unstructured_or_conservative(
             method=eff_method,
             source_grid=source_grid,
             target_grid=target_grid,
+            chunk_size=chunk_size,
+            chunks=chunks,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
             **eff_kwargs,
         )
     return dispatch_unstructured_method(
@@ -385,6 +396,8 @@ def _try_dispatch_unstructured_or_conservative(
         source_grid=source_grid,
         target_grid=target_grid,
         axis=axis,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
         **eff_kwargs,
     )
 
@@ -395,7 +408,8 @@ def _regrid_dataset_with_cache(
     source_grid: Any,
     target_grid: Any,
     ntrunc: int | None,
-    chunk_size: int | None,
+    chunk_size: ChunkSizeSpec,
+    chunks: dict[str, int] | None = None,
     missing_policy: str,
     nonlinear: str | None,
     method: str,
@@ -473,9 +487,18 @@ def _regrid_dataset_with_cache(
                 f"source grid {variable_source_grid!r}"
             )
         try:
-            out[name] = regridder.regrid_data_array(
-                da, keep_attrs=keep_attrs, num_threads=num_threads
-            )
+            if chunks is not None:
+                out[name] = regridder.apply_chunked(
+                    da,
+                    chunks=chunks,
+                    keep_attrs=keep_attrs,
+                    chunk_size=chunk_size,
+                    num_threads=num_threads,
+                )
+            else:
+                out[name] = regridder.regrid_data_array(
+                    da, keep_attrs=keep_attrs, num_threads=num_threads
+                )
         except Exception as exc:
             raise type(exc)(
                 f"failed to regrid variable {name!r} "
@@ -510,7 +533,7 @@ def _regrid_impl(
     variables: Any = None,
     missing_value: Any = None,
     ntrunc: int | None = None,
-    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     missing_policy: str = "error",
     nonlinear: str | None = None,
@@ -547,6 +570,9 @@ def _regrid_impl(
         nonlinear=nonlinear,
         caller="regrid",
         is_xarray_mode=True,
+        chunk_size=chunk_size,
+        chunks=chunks,
+        num_threads=num_threads,
         keep_attrs=keep_attrs,
         variables=variables,
         skip_non_horizontal=skip_non_horizontal,
@@ -579,9 +605,12 @@ def _regrid_impl(
             method=hp_method,
             polar_mode=polar_mode,
             missing_policy=policy,
+            chunk_size=chunk_size,
+            chunks=chunks,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
         )
     if (
         is_projected_grid(target_grid)
@@ -611,9 +640,11 @@ def _regrid_impl(
             else (missing_value if missing_value is not None else float("nan")),
             missing_policy=policy,
             variables=variables,
+            chunk_size=chunk_size,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
             **horiz_pass_kwargs,
         )
     regular_ll = _parse_regular_latlon_target(target_grid)
@@ -633,6 +664,7 @@ def _regrid_impl(
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
         )
     ll_source = _detect_regular_latlon_source(obj, source_grid)
     if ll_source is not None:
@@ -650,9 +682,11 @@ def _regrid_impl(
             variables=variables,
             missing_value=missing_value,
             missing_policy=policy,
+            chunk_size=chunk_size,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
         )
     if (
         normalized_top
@@ -695,9 +729,11 @@ def _regrid_impl(
             missing_value=missing_value,
             missing_policy=policy,
             variables=variables,
+            chunk_size=chunk_size,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
             **horiz_pass_kwargs,
         )
     if method not in {"linear", "spectral", "masked"}:
@@ -715,6 +751,14 @@ def _regrid_impl(
             method=method,
             missing_value=missing_value,
         )
+        if chunks is not None:
+            return regridder.apply_chunked(
+                obj,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+            )
         return regridder.regrid_data_array(
             obj, keep_attrs=keep_attrs, num_threads=num_threads
         )
@@ -726,6 +770,7 @@ def _regrid_impl(
             target_grid=target_grid,
             ntrunc=ntrunc,
             chunk_size=chunk_size,
+            chunks=chunks,
             missing_policy=missing_policy,
             nonlinear=nonlinear,
             method=method,
@@ -746,7 +791,7 @@ def regrid_values(
     target_grid,
     ntrunc=None,
     axis=-1,
-    chunk_size=DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     missing_policy="error",
     nonlinear: str | None = None,
     method="linear",
@@ -762,6 +807,7 @@ def regrid_values(
     F/LL or curvilinear 2D grids. Leading dimensions are treated as independent
     fields and processed in chunks.
     """
+    _validate_chunk_size_arg(chunk_size, 1)
     with scoped_threads(num_threads):
         return _regrid_values_impl(
             values,
@@ -787,7 +833,7 @@ def _regrid_values_impl(
     target_grid,
     ntrunc=None,
     axis=-1,
-    chunk_size=DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     missing_policy="error",
     nonlinear: str | None = None,
     method="linear",
@@ -820,6 +866,8 @@ def _regrid_values_impl(
         caller="regrid_values",
         is_xarray_mode=False,
         axis=axis,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
         method_kwargs=method_kwargs,
     )
     if early is not _UNSET:
@@ -847,6 +895,8 @@ def _regrid_values_impl(
             polar_mode=polar_mode,
             missing_policy=policy,
             axis=axis,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
         )
     if (
         is_projected_grid(target_grid)
@@ -871,10 +921,12 @@ def _regrid_values_impl(
             method=horiz_method,
             polar_mode=polar_mode,
             axis=axis,
+            chunk_size=chunk_size,
             missing_value=missing_value
             if normalized != "masked"
             else (missing_value if missing_value is not None else float("nan")),
             missing_policy=policy,
+            num_threads=num_threads,
             **horiz_pass_kwargs,
         )
     if is_regular_latlon_grid(source_grid) or is_regular_latlon_grid(target_grid):
@@ -914,8 +966,10 @@ def _regrid_values_impl(
             method=horiz_method,
             polar_mode=polar_mode,
             axis=axis,
+            chunk_size=chunk_size,
             missing_value=missing_value,
             missing_policy=policy,
+            num_threads=num_threads,
             **horiz_pass_kwargs,
         )
     if normalized in {
@@ -955,8 +1009,10 @@ def _regrid_values_impl(
             method=method,
             polar_mode=polar_mode,
             axis=axis,
+            chunk_size=chunk_size,
             missing_value=missing_value,
             missing_policy=policy,
+            num_threads=num_threads,
             **horiz_pass_kwargs,
         )
     if method not in {"linear", "spectral", "masked"}:
@@ -998,7 +1054,7 @@ def spectral_regrid(
     variables: Any = None,
     missing_value: Any = None,
     ntrunc: int | None = None,
-    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     keep_attrs: bool = True,
@@ -1016,7 +1072,7 @@ def spectral_regrid(
     variables: Any = None,
     missing_value: Any = None,
     ntrunc: int | None = None,
-    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     keep_attrs: bool = True,
@@ -1033,7 +1089,7 @@ def spectral_regrid(
     variables: Any = None,
     missing_value: Any = None,
     ntrunc: int | None = None,
-    chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     keep_attrs: bool = True,
@@ -1078,7 +1134,7 @@ def spectral_regrid_values(
     target_grid,
     ntrunc=None,
     axis=-1,
-    chunk_size=DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     missing_policy="error",
     missing_value=None,
     num_threads: int | None = None,
@@ -1134,9 +1190,11 @@ def _regrid_from_regular_latlon(
     variables,
     missing_value,
     missing_policy: str | None = None,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None,
     keep_attrs: bool,
     skip_non_horizontal: bool,
+    num_threads: int | None = None,
 ):
     normalized = str(method).lower().replace("-", "_")
     if normalized == "spectral":
@@ -1164,9 +1222,11 @@ def _regrid_from_regular_latlon(
             missing_value=missing_value,
             missing_policy=missing_policy,
             variables=variables,
+            chunk_size=chunk_size,
             chunks=chunks,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
         )
         if keep_attrs:
             out.attrs["fullpos_regrid_method"] = "masked"
@@ -1181,9 +1241,11 @@ def _regrid_from_regular_latlon(
         missing_value=missing_value,
         missing_policy=missing_policy,
         variables=variables,
+        chunk_size=chunk_size,
         chunks=chunks,
         keep_attrs=keep_attrs,
         skip_non_horizontal=skip_non_horizontal,
+        num_threads=num_threads,
     )
 
 
@@ -1197,12 +1259,13 @@ def _regrid_regular_latlon(
     variables,
     missing_value=None,
     ntrunc=None,
-    chunk_size=DEFAULT_CHUNK_SIZE,
+    chunk_size: ChunkSizeSpec = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
 ):
     normalized = str(method).lower().replace("-", "_")
     if normalized == "spectral":
@@ -1262,6 +1325,7 @@ def _regrid_regular_latlon(
             missing_policy="ignore" if missing_policy == "ignore" else "error",
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
+            num_threads=num_threads,
         )
 
     out = horizontal_interpolate(
@@ -1274,9 +1338,11 @@ def _regrid_regular_latlon(
         missing_value=missing_value if not is_masked else (missing_value if missing_value is not None else float("nan")),
         missing_policy=policy,
         variables=variables,
+        chunk_size=chunk_size,
         chunks=chunks,
         keep_attrs=keep_attrs,
         skip_non_horizontal=skip_non_horizontal,
+        num_threads=num_threads,
     )
     finalized = _finalize_regular_latlon_output(
         out,
@@ -1304,6 +1370,7 @@ def _promote_source_if_regular_ll_needs_polar_coverage(
     missing_policy: str,
     keep_attrs: bool,
     skip_non_horizontal: bool,
+    num_threads: int | None = None,
 ):
     if source_grid is None or is_regular_latlon_grid(source_grid):
         return obj, source_grid
@@ -1335,6 +1402,7 @@ def _promote_source_if_regular_ll_needs_polar_coverage(
         missing_policy=missing_policy,
         keep_attrs=keep_attrs,
         skip_non_horizontal=skip_non_horizontal,
+        num_threads=num_threads,
     )
     return promoted, promoted_grid
 
@@ -1509,6 +1577,7 @@ def _regrid_dask_xarray(
                         missing_policy="ignore" if missing_policy == "ignore" else "error",
                         keep_attrs=keep_attrs,
                         skip_non_horizontal=skip_non_horizontal,
+                        num_threads=num_threads,
                     )
         regridder = Regridder.from_dataarray(
             eff_obj,
@@ -1523,8 +1592,12 @@ def _regrid_dask_xarray(
             missing_value=missing_value,
             **method_kwargs,
         )
-        return regridder.regrid_data_array(
-            eff_obj, keep_attrs=keep_attrs, num_threads=num_threads
+        return regridder.apply_chunked(
+            eff_obj,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
         )
 
     if is_dataset(obj):
@@ -1534,6 +1607,7 @@ def _regrid_dask_xarray(
             target_grid=target_grid,
             ntrunc=ntrunc,
             chunk_size=chunk_size,
+            chunks=chunks,
             missing_policy=missing_policy,
             nonlinear=nonlinear,
             method=method,

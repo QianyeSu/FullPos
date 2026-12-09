@@ -16,7 +16,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, overload
+import math
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -24,12 +25,19 @@ if TYPE_CHECKING:
     import xarray as xr
 
 from ._grid_utils import (
+    _chunk_slices,
     _grid_name,
     _move_horizontal_to_end_inv_perm,
     _referenced_grid_mapping_names,
     is_grid_mapping_coord,
 )
-from ._xarray_compat import import_xarray, is_dataarray, is_dataset
+from ._resource_budget import (
+    OperatorCostProfile,
+    ResourceBudget,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
+from ._xarray_compat import import_xarray, is_dask_array, is_dask_xarray, is_dataarray, is_dataset
 from .grids import (
     CurvilinearGrid,
     GaussianGrid,
@@ -1048,6 +1056,271 @@ def _spatial_dims_for_spec(spec: dict[str, Any]) -> tuple[str, ...]:
     return (spec["dim"],)
 
 
+def _spec_spatial_shape(spec: dict[str, Any], arr_shape: tuple[int, ...] | None = None) -> tuple[int, ...]:
+    kind = spec["kind"]
+    if kind == "ambiguous_1d":
+        exp_2d = (int(spec["lats_1d"].size), int(spec["lons_1d"].size))
+        if arr_shape is not None and len(arr_shape) >= 2 and arr_shape[-2:] == exp_2d:
+            return exp_2d
+        return (int(spec["lats_1d"].size),)
+    if kind in {"regular_ll", "regular_gg"}:
+        return (int(spec["lats_1d"].size), int(spec["lons_1d"].size))
+    if kind == "reduced_gg":
+        return (int(spec["pl"].sum()),)
+    if kind == "healpix":
+        nside = int(spec["nside"])
+        return (12 * nside * nside,)
+    if kind == "unstructured":
+        return (int(spec["lats_1d"].size),)
+    lats_2d = spec["lats_2d"]
+    return (int(lats_2d.shape[0]), int(lats_2d.shape[1]))
+
+
+def _crop_out_spatial_shape(out_spec: dict[str, Any]) -> tuple[int, ...]:
+    out_kind = out_spec["kind"]
+    if out_kind in {"regular_ll", "regular_gg"}:
+        return (int(out_spec["lats"].size), int(out_spec["lons"].size))
+    if out_kind in {"projected", "curvilinear"}:
+        return (int(out_spec["lats"].shape[0]), int(out_spec["lats"].shape[1]))
+    return (int(out_spec["lats"].size),)
+
+
+def _crop_block_with_plan(
+    block: np.ndarray,
+    area_tuple: tuple[float, float, float, float],
+    spec: dict[str, Any],
+    out_spec: dict[str, Any],
+    *,
+    mode: str,
+    mask_outside: bool,
+) -> np.ndarray:
+    out_kind = out_spec["kind"]
+    if out_kind in {"regular_ll", "regular_gg", "reduced_gg"}:
+        out_arr, _ = _crop_numpy_core(
+            block,
+            area_tuple,
+            spec,
+            mode=mode,
+            mask_outside=mask_outside,
+            axis=None,
+            need_coords=False,
+        )
+        return out_arr
+    if out_kind == "unstructured" and "indices" in out_spec:
+        gather_fn = _load_native_fn("gather_indexed_1d")
+        npts_in = int(out_spec["npts_in"])
+        work = _wrap_array_ready(block)
+        spatial_ndim = len(_spec_spatial_shape(spec, block.shape))
+        if spatial_ndim == 2:
+            work = work.reshape(work.shape[:-2] + (npts_in,))
+        return gather_fn(work, npts_in, out_spec["indices"])
+    if out_kind in {"projected", "curvilinear"} and "row_start" in out_spec:
+        gather_2d = _load_native_fn("gather_2d_bbox")
+        work = _wrap_array_ready(block)
+        return gather_2d(
+            work,
+            out_spec["ny"],
+            out_spec["nx"],
+            out_spec["row_start"],
+            out_spec["row_end"],
+            out_spec["col_runs"],
+            out_spec["inside_mask"] if mask_outside else None,
+            bool(mask_outside),
+        )
+    out_arr, _ = _crop_numpy_core(
+        block,
+        area_tuple,
+        spec,
+        mode=mode,
+        mask_outside=mask_outside,
+        axis=None,
+        need_coords=False,
+    )
+    return out_arr
+
+
+def _area_dask_move_to_end(
+    darr: Any,
+    spatial_shape: tuple[int, ...],
+    axis: int | tuple[int, int] | None,
+) -> tuple[Any, tuple[int, ...], tuple[int, ...] | None]:
+    import dask.array as dask_da
+
+    horiz_ndim = len(spatial_shape)
+    if axis is None:
+        axes_norm = tuple(range(darr.ndim - horiz_ndim, darr.ndim))
+    else:
+        axes_seq = (axis,) if isinstance(axis, int) else tuple(axis)
+        if len(axes_seq) == 1 and horiz_ndim == 2:
+            ax0 = int(axes_seq[0]) + darr.ndim if int(axes_seq[0]) < 0 else int(axes_seq[0])
+            axes_norm = (ax0, ax0 + 1) if ax0 + 1 < darr.ndim else (ax0 - 1, ax0)
+        else:
+            axes_norm = tuple(int(a) + darr.ndim if int(a) < 0 else int(a) for a in axes_seq)
+    if tuple(darr.shape[a] for a in axes_norm) != spatial_shape:
+        raise ValueError(
+            f"horizontal slice shape {tuple(darr.shape[a] for a in axes_norm)} "
+            f"does not match expected {spatial_shape}"
+        )
+    lead_axes = tuple(i for i in range(darr.ndim) if i not in axes_norm)
+    perm = lead_axes + axes_norm
+    if perm == tuple(range(darr.ndim)):
+        return darr, darr.shape[: len(lead_axes)], None
+    moved = dask_da.transpose(darr, perm)
+    inv_perm = tuple(int(v) for v in np.argsort(perm))
+    return moved, moved.shape[: len(lead_axes)], inv_perm
+
+
+def _crop_array_with_budget(
+    arr: Any,
+    area_tuple: tuple[float, float, float, float],
+    spec: dict[str, Any],
+    *,
+    mode: str,
+    mask_outside: bool,
+    axis: int | tuple[int, int] | None,
+    need_coords: bool,
+    need_indices: bool = False,
+    cached_plan: dict[str, Any] | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    spatial_shape = _spec_spatial_shape(spec, arr.shape)
+    spatial_ndim = len(spatial_shape)
+
+    if is_dask_array(arr):
+        import dask.array as dask_da
+
+        moved, lead_shape, inv_perm = _area_dask_move_to_end(arr, spatial_shape, axis)
+        rechunk_spec = {moved.ndim - spatial_ndim + i: -1 for i in range(spatial_ndim)}
+        d_ready = moved.rechunk(rechunk_spec)
+        if cached_plan is None:
+            dummy = np.empty((0, *spatial_shape), dtype=np.dtype(d_ready.dtype))
+            _, out_spec = _crop_numpy_core(
+                dummy,
+                area_tuple,
+                spec,
+                mode=mode,
+                mask_outside=mask_outside,
+                axis=None,
+                need_coords=True,
+                need_indices=need_indices,
+            )
+        else:
+            out_spec = cached_plan
+        out_spatial = _crop_out_spatial_shape(out_spec)
+        lead_chunks = d_ready.chunks[: len(lead_shape)]
+        out_chunks = lead_chunks + tuple((int(s),) for s in out_spatial)
+        drop_axis = tuple(range(len(lead_shape), d_ready.ndim))
+        new_axis = tuple(range(len(lead_shape), len(lead_shape) + len(out_spatial)))
+
+        def _blk_crop(block: np.ndarray) -> np.ndarray:
+            return _crop_block_with_plan(
+                block,
+                area_tuple,
+                spec,
+                out_spec,
+                mode=mode,
+                mask_outside=mask_outside,
+            )
+
+        out_d = dask_da.map_blocks(
+            _blk_crop,
+            d_ready,
+            dtype=np.dtype(d_ready.dtype),
+            chunks=out_chunks,
+            drop_axis=drop_axis,
+            new_axis=new_axis,
+        )
+        if inv_perm is not None:
+            if len(out_spatial) == spatial_ndim:
+                out_d = dask_da.transpose(out_d, inv_perm)
+            elif axis is not None:
+                axes_seq = (axis,) if isinstance(axis, int) else tuple(axis)
+                pos = min(int(a) + arr.ndim if int(a) < 0 else int(a) for a in axes_seq)
+                out_d = dask_da.moveaxis(out_d, -1, pos)
+        return out_d, out_spec
+
+    arr_np = np.asarray(arr)
+    eff_axis = -1 if axis is None else axis
+    if arr_np.ndim > spatial_ndim and eff_axis == -1:
+        lead_shape = arr_np.shape[:-spatial_ndim]
+        n_fields = math.prod(lead_shape)
+        if n_fields > 1:
+            cols = max(1, math.prod(spatial_shape))
+            op = OperatorCostProfile(
+                name="crop_area",
+                fixed_table_bytes=cols * 16,
+                scratch_bytes_per_unit=cols * arr_np.dtype.itemsize * 2,
+                output_state_bytes=0,
+                optimal_min_batch=16,
+                optimal_max_batch=64,
+                batch_axis_kind="level",
+            )
+            slab_k = resolve_slab_chunk_size(
+                n_fields,
+                cols,
+                arr_np.dtype.itemsize,
+                chunk_size=chunk_size,
+                budget=budget,
+                operator=op,
+            )
+            if slab_k < n_fields:
+                flat = arr_np.reshape((n_fields, *spatial_shape))
+                out_arr: np.ndarray | None = None
+                out_spec_res: dict[str, Any] | None = cached_plan
+                with scoped_threads(budget.num_threads if budget is not None else None):
+                    for s, e in _chunk_slices(n_fields, slab_k):
+                        if out_spec_res is None:
+                            part, out_spec_res = _crop_numpy_core(
+                                flat[s:e],
+                                area_tuple,
+                                spec,
+                                mode=mode,
+                                mask_outside=mask_outside,
+                                axis=None,
+                                need_coords=need_coords,
+                                need_indices=need_indices,
+                            )
+                        else:
+                            part = _crop_block_with_plan(
+                                flat[s:e],
+                                area_tuple,
+                                spec,
+                                out_spec_res,
+                                mode=mode,
+                                mask_outside=mask_outside,
+                            )
+                        if out_arr is None:
+                            out_arr = np.empty((n_fields, *part.shape[1:]), dtype=part.dtype)
+                        out_arr[s:e] = part
+                assert out_arr is not None and out_spec_res is not None
+                return out_arr.reshape(lead_shape + out_arr.shape[1:]), out_spec_res
+
+    with scoped_threads(budget.num_threads if budget is not None else None):
+        if cached_plan is not None:
+            return (
+                _crop_block_with_plan(
+                    arr_np,
+                    area_tuple,
+                    spec,
+                    cached_plan,
+                    mode=mode,
+                    mask_outside=mask_outside,
+                ),
+                cached_plan,
+            )
+        return _crop_numpy_core(
+            arr_np,
+            area_tuple,
+            spec,
+            mode=mode,
+            mask_outside=mask_outside,
+            axis=axis,
+            need_coords=need_coords,
+            need_indices=need_indices,
+        )
+
+
 def _crop_da_raw(
     da,
     area_tuple: tuple[float, float, float, float],
@@ -1056,58 +1329,29 @@ def _crop_da_raw(
     mode: str,
     mask_outside: bool,
     cached_plan: dict[str, Any] | None = None,
-) -> tuple[np.ndarray, tuple[str, ...], dict[str, Any]]:
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+) -> tuple[Any, tuple[str, ...], dict[str, Any]]:
     xr = import_xarray()
     orig_dims = tuple(da.dims)
     spatial_dims = _spatial_dims_for_spec(spec)
     lead_dims = tuple(d for d in orig_dims if d not in spatial_dims)
     ordered_dims = lead_dims + spatial_dims
     da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
-    raw_vals = np.asarray(da_ord.data)
+    raw_vals: Any = da_ord.data if is_dask_xarray(da_ord) else np.asarray(da_ord.data)
 
-    if cached_plan is None:
-        out_arr, out_spec = _crop_numpy_core(
-            raw_vals,
-            area_tuple,
-            spec,
-            mode=mode,
-            mask_outside=mask_outside,
-            axis=None,
-            need_coords=True,
-        )
-    else:
-        out_spec = cached_plan
-        out_kind = out_spec["kind"]
-        if out_kind in {"regular_ll", "regular_gg", "reduced_gg"}:
-            out_arr, _ = _crop_numpy_core(
-                raw_vals,
-                area_tuple,
-                spec,
-                mode=mode,
-                mask_outside=mask_outside,
-                axis=None,
-                need_coords=False,
-            )
-        elif out_kind == "unstructured":
-            gather_fn = _load_native_fn("gather_indexed_1d")
-            npts_in = out_spec["npts_in"]
-            work = _wrap_array_ready(raw_vals)
-            if len(spatial_dims) == 2:
-                work = work.reshape(work.shape[:-2] + (npts_in,))
-            out_arr = gather_fn(work, npts_in, out_spec["indices"])
-        else:
-            gather_2d = _load_native_fn("gather_2d_bbox")
-            work = _wrap_array_ready(raw_vals)
-            out_arr = gather_2d(
-                work,
-                out_spec["ny"],
-                out_spec["nx"],
-                out_spec["row_start"],
-                out_spec["row_end"],
-                out_spec["col_runs"],
-                out_spec["inside_mask"] if mask_outside else None,
-                bool(mask_outside),
-            )
+    out_arr, out_spec = _crop_array_with_budget(
+        raw_vals,
+        area_tuple,
+        spec,
+        mode=mode,
+        mask_outside=mask_outside,
+        axis=None,
+        need_coords=(cached_plan is None),
+        cached_plan=cached_plan,
+        chunk_size=chunk_size,
+        budget=budget,
+    )
 
     out_kind = out_spec["kind"]
     xr_spatial = out_spec.get("_xr_spatial")
@@ -1183,7 +1427,13 @@ def _crop_da_raw(
             out_dims = lead_dims + (pdim,)
 
     if out_dims != restore_dims:
-        out_arr = np.transpose(out_arr, [out_dims.index(d) for d in restore_dims])
+        perm = [out_dims.index(d) for d in restore_dims]
+        if is_dask_array(out_arr):
+            import dask.array as dask_da
+
+            out_arr = dask_da.transpose(out_arr, perm)
+        else:
+            out_arr = np.transpose(out_arr, perm)
     return out_arr, restore_dims, out_spec
 
 
@@ -1196,6 +1446,8 @@ def _crop_dataarray_with_spec(
     mask_outside: bool,
     keep_attrs: bool,
     cached_plan: dict[str, Any] | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> tuple[xr.DataArray, dict[str, Any]]:
     xr = import_xarray()
     kind = spec["kind"]
@@ -1207,6 +1459,8 @@ def _crop_dataarray_with_spec(
         mode=mode,
         mask_outside=mask_outside,
         cached_plan=cached_plan,
+        chunk_size=chunk_size,
+        budget=budget,
     )
 
     out_kind = out_spec["kind"]
@@ -1276,6 +1530,8 @@ def crop_area(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> xr.DataArray: ...
 
 
@@ -1299,6 +1555,8 @@ def crop_area(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> xr.Dataset: ...
 
 
@@ -1322,6 +1580,8 @@ def crop_area(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> Any: ...
 
 
@@ -1345,6 +1605,8 @@ def crop_area(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> Any: ...
 
 
@@ -1367,6 +1629,8 @@ def crop_area(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ):
     """Crop a field, ``xarray.DataArray``, or ``xarray.Dataset`` to an ECMWF MIR
     ``area = (north, west, south, east)`` geographic bounding box.
@@ -1469,6 +1733,8 @@ def crop_area(
             mode=eff_mode,
             mask_outside=mask_outside,
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            budget=budget,
         )
         return out_da
 
@@ -1544,6 +1810,8 @@ def crop_area(
                 mode=eff_mode,
                 mask_outside=mask_outside,
                 cached_plan=cached_plan,
+                chunk_size=chunk_size,
+                budget=budget,
             )
             if var_grid_patch is None:
                 out_kind = cached_plan["kind"]
@@ -1627,12 +1895,12 @@ def crop_area(
         )
         return xr_mod.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
-    arr = np.asarray(obj)
+    arr = obj if is_dask_array(obj) else np.asarray(obj)
     spec = _describe_grid_for_numpy(
         grid=eff_grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x
     )
     need_coords = bool(return_coords or return_grid)
-    out_arr, out_spec = _crop_numpy_core(
+    out_arr, out_spec = _crop_array_with_budget(
         arr,
         area_tuple,
         spec,
@@ -1640,6 +1908,8 @@ def crop_area(
         mask_outside=mask_outside,
         axis=axis,
         need_coords=need_coords,
+        chunk_size=chunk_size,
+        budget=budget,
     )
     if return_coords:
         return out_arr, out_spec["lats"], out_spec["lons"]
@@ -1758,6 +2028,118 @@ def _shift_numpy_core(
     return arr.copy(), out_lons, target_west, kind
 
 
+def _shift_array_with_budget(
+    arr: Any,
+    spec: dict[str, Any],
+    *,
+    convention: str | None,
+    west: float | None,
+    shift: float | None,
+    axis: int | tuple[int, int] | None,
+    compute_coords: bool,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+) -> tuple[Any, np.ndarray | None, float, str]:
+    spatial_shape = _spec_spatial_shape(spec, arr.shape)
+    spatial_ndim = len(spatial_shape)
+
+    if is_dask_array(arr):
+        import dask.array as dask_da
+
+        moved, lead_shape, inv_perm = _area_dask_move_to_end(arr, spatial_shape, axis)
+        rechunk_spec = {moved.ndim - spatial_ndim + i: -1 for i in range(spatial_ndim)}
+        d_ready = moved.rechunk(rechunk_spec)
+        dummy = np.empty((0, *spatial_shape), dtype=np.dtype(d_ready.dtype))
+        _, out_lons, target_west, out_kind = _shift_numpy_core(
+            dummy,
+            spec,
+            convention=convention,
+            west=west,
+            shift=shift,
+            axis=None,
+            compute_coords=compute_coords,
+        )
+
+        def _blk_shift(block: np.ndarray) -> np.ndarray:
+            out_b, _, _, _ = _shift_numpy_core(
+                block,
+                spec,
+                convention=convention,
+                west=west,
+                shift=shift,
+                axis=None,
+                compute_coords=False,
+            )
+            return out_b
+
+        out_d = dask_da.map_blocks(
+            _blk_shift,
+            d_ready,
+            dtype=np.dtype(d_ready.dtype),
+            chunks=d_ready.chunks,
+        )
+        if inv_perm is not None:
+            out_d = dask_da.transpose(out_d, inv_perm)
+        return out_d, out_lons, target_west, out_kind
+
+    arr_np = np.asarray(arr)
+    eff_axis = -1 if axis is None else axis
+    if arr_np.ndim > spatial_ndim and eff_axis == -1:
+        lead_shape = arr_np.shape[:-spatial_ndim]
+        n_fields = math.prod(lead_shape)
+        if n_fields > 1:
+            cols = max(1, math.prod(spatial_shape))
+            op = OperatorCostProfile(
+                name="shift_longitude",
+                fixed_table_bytes=cols * 8,
+                scratch_bytes_per_unit=cols * arr_np.dtype.itemsize * 2,
+                output_state_bytes=0,
+                optimal_min_batch=16,
+                optimal_max_batch=64,
+                batch_axis_kind="level",
+            )
+            slab_k = resolve_slab_chunk_size(
+                n_fields,
+                cols,
+                arr_np.dtype.itemsize,
+                chunk_size=chunk_size,
+                budget=budget,
+                operator=op,
+            )
+            if slab_k < n_fields:
+                flat = arr_np.reshape((n_fields, *spatial_shape))
+                out_arr = np.empty_like(flat)
+                slab_out_lons: np.ndarray | None = None
+                target_west = 0.0
+                out_kind = spec["kind"]
+                with scoped_threads(budget.num_threads if budget is not None else None):
+                    for s, e in _chunk_slices(n_fields, slab_k):
+                        part, slab_lons, target_west, out_kind = _shift_numpy_core(
+                            flat[s:e],
+                            spec,
+                            convention=convention,
+                            west=west,
+                            shift=shift,
+                            axis=None,
+                            compute_coords=(compute_coords and slab_out_lons is None),
+                        )
+                        if slab_out_lons is None and slab_lons is not None:
+                            slab_out_lons = slab_lons
+                        out_arr[s:e] = part
+                return out_arr.reshape(lead_shape + spatial_shape), slab_out_lons, target_west, out_kind
+
+    with scoped_threads(budget.num_threads if budget is not None else None):
+        return _shift_numpy_core(
+            arr_np,
+            spec,
+            convention=convention,
+            west=west,
+            shift=shift,
+            axis=axis,
+            compute_coords=compute_coords,
+        )
+
+
 def _shift_da_raw(
     da,
     spec: dict[str, Any],
@@ -1766,16 +2148,18 @@ def _shift_da_raw(
     west: float | None,
     shift: float | None,
     cached_lons: np.ndarray | None = None,
-) -> tuple[np.ndarray, tuple[str, ...], np.ndarray | None, float, str, tuple[str, ...]]:
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+) -> tuple[Any, tuple[str, ...], np.ndarray | None, float, str, tuple[str, ...]]:
     orig_dims = tuple(da.dims)
     spatial_dims = _spatial_dims_for_spec(spec)
     lead_dims = tuple(d for d in orig_dims if d not in spatial_dims)
     ordered_dims = lead_dims + spatial_dims
     da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
-    raw_vals = np.asarray(da_ord.data)
+    raw_vals: Any = da_ord.data if is_dask_xarray(da_ord) else np.asarray(da_ord.data)
 
     need_coords = cached_lons is None
-    out_arr, out_lons_new, target_west, out_kind = _shift_numpy_core(
+    out_arr, out_lons_new, target_west, out_kind = _shift_array_with_budget(
         raw_vals,
         spec,
         convention=convention,
@@ -1783,6 +2167,8 @@ def _shift_da_raw(
         shift=shift,
         axis=None,
         compute_coords=need_coords,
+        chunk_size=chunk_size,
+        budget=budget,
     )
     out_lons = out_lons_new if out_lons_new is not None else cached_lons
     if out_lons is None and out_kind == "reduced_gg" and not spec.get("is_global", True):
@@ -1792,7 +2178,13 @@ def _shift_da_raw(
                 np.asarray(lon_c.values, dtype=np.float64), target_west
             )
     if ordered_dims != orig_dims:
-        out_arr = np.transpose(out_arr, [ordered_dims.index(d) for d in orig_dims])
+        perm = [ordered_dims.index(d) for d in orig_dims]
+        if is_dask_array(out_arr):
+            import dask.array as dask_da
+
+            out_arr = dask_da.transpose(out_arr, perm)
+        else:
+            out_arr = np.transpose(out_arr, perm)
     return out_arr, orig_dims, out_lons, target_west, out_kind, spatial_dims
 
 
@@ -1839,6 +2231,8 @@ def _shift_dataarray_with_spec(
     keep_attrs: bool,
     cached_lons: np.ndarray | None = None,
     cached_west: float | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> tuple[xr.DataArray, np.ndarray | None, float, str]:
     xr = import_xarray()
     out_arr, orig_dims, out_lons, target_west, out_kind, spatial_dims = _shift_da_raw(
@@ -1848,6 +2242,8 @@ def _shift_dataarray_with_spec(
         west=west,
         shift=shift,
         cached_lons=cached_lons,
+        chunk_size=chunk_size,
+        budget=budget,
     )
     new_coords = dict(da.coords)
     new_coords.update(
@@ -1900,6 +2296,8 @@ def shift_longitude(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> xr.DataArray: ...
 
 
@@ -1923,6 +2321,8 @@ def shift_longitude(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> xr.Dataset: ...
 
 
@@ -1946,6 +2346,8 @@ def shift_longitude(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> Any: ...
 
 
@@ -1969,6 +2371,8 @@ def shift_longitude(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> Any: ...
 
 
@@ -1991,6 +2395,8 @@ def shift_longitude(
     keep_attrs: bool = True,
     return_coords: bool = False,
     return_grid: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ):
     """Shift / wrap longitude coordinates and data arrays (``[0, 360) <-> [-180, 180)``
     or arbitrary western boundary ``west`` / ``shift`` offset).
@@ -2092,6 +2498,8 @@ def shift_longitude(
             west=west,
             shift=shift,
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            budget=budget,
         )
         return out_da
 
@@ -2167,6 +2575,8 @@ def shift_longitude(
                     west=west,
                     shift=shift,
                     cached_lons=cached_lons,
+                    chunk_size=chunk_size,
+                    budget=budget,
                 )
             )
             if cached_lons is None:
@@ -2227,12 +2637,12 @@ def shift_longitude(
         )
         return xr_mod.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
-    arr = np.asarray(obj)
+    arr = obj if is_dask_array(obj) else np.asarray(obj)
     spec = _describe_grid_for_numpy(
         grid=eff_grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x
     )
     need_coords = bool(return_coords or return_grid)
-    out_arr, out_lons, target_west, out_kind = _shift_numpy_core(
+    out_arr, out_lons, target_west, out_kind = _shift_array_with_budget(
         arr,
         spec,
         convention=convention,
@@ -2240,6 +2650,8 @@ def shift_longitude(
         shift=shift,
         axis=axis,
         compute_coords=need_coords,
+        chunk_size=chunk_size,
+        budget=budget,
     )
     if return_coords:
         return out_arr, out_lons

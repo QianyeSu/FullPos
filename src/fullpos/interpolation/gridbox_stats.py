@@ -8,10 +8,18 @@ import numpy as np
 
 from .._grid_utils import (
     _referenced_grid_mapping_names,
+    _resolve_input_horiz_shape,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._resource_budget import _validate_chunk_size_arg
+from .._xarray_compat import (
+    import_xarray,
+    is_dataarray,
+    is_dask_array,
+    is_dask_xarray,
+    is_dataset,
+)
 from ..grids import parse_grid
 from ..metadata import update_target_grid_attrs
 from ._grid_utils import (
@@ -28,9 +36,14 @@ from ._grid_utils import (
 )
 from ._policy import normalize_nonlinear_policy
 from .conservative import (
-    _ensure_contiguous_typed,
+    ChunkSizeSpec,
+    _apply_dask_da_named_chunks,
+    _execute_da_chunks_or_slabs,
     _load_native_fn,
     _resolve_source_for_obj,
+    _run_horiz_dask_array,
+    _run_horiz_slabbed_moved,
+    _slice_box_mask,
     _wrap_da_target,
     grid_to_conservative_spec,
 )
@@ -116,6 +129,9 @@ def gridbox_statistics(
     missing_policy: MissingValuePolicy | str | None = None,
     nonlinear: MissingValuePolicy | str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -137,6 +153,9 @@ def gridbox_statistics(
     missing_policy: MissingValuePolicy | str | None = None,
     nonlinear: MissingValuePolicy | str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -158,6 +177,9 @@ def gridbox_statistics(
     missing_policy: MissingValuePolicy | str | None = None,
     nonlinear: MissingValuePolicy | str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -178,6 +200,9 @@ def gridbox_statistics(
     missing_policy: MissingValuePolicy | str | None = None,
     nonlinear: MissingValuePolicy | str | None = None,
     axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -201,6 +226,7 @@ def gridbox_statistics(
         raise ValueError("target_grid is required")
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
+    _validate_chunk_size_arg(chunk_size, 1)
     norm_stat, resolved_q, method_label = _normalize_gridbox_stat_and_quantile(stat, quantile)
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
@@ -213,20 +239,90 @@ def gridbox_statistics(
     tgt_shape = _grid_horiz_shape(tgt_parsed)
     native_fn = _load_native_fn("gridbox_statistics_batch")
 
+    def _run_gb_moved(
+        moved: np.ndarray,
+        leading_shape: tuple[int, ...],
+        src_shape: tuple[int, ...],
+        src_spec: dict[str, object],
+        mask_arg: np.ndarray | None,
+    ) -> np.ndarray:
+        work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+        return _run_horiz_slabbed_moved(
+            moved,
+            leading_shape=leading_shape,
+            horiz_shape=src_shape,
+            tgt_shape=tgt_shape,
+            work_dtype=work_dtype,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            operator_name=method_label,
+            mask_arg=mask_arg,
+            rust_self_chunked=True,
+            run_slab=lambda flat_s, m_s: native_fn(
+                flat_s,
+                src_spec,
+                tgt_spec,
+                stat=norm_stat,
+                quantile=resolved_q,
+                weighted_quantile=bool(weighted_quantile),
+                disambiguate_max=bool(disambiguate_max),
+                src_mask=m_s,
+                missing_mode=policy,
+            ),
+        )
+
     def _run_da_arrays(
         da: xr.DataArray,
         src_parsed,
         src_spec: dict[str, object],
         hdims: tuple[str, ...],
         leading_dims: list[str],
-    ) -> tuple[np.ndarray, tuple[int, ...]]:
+    ) -> tuple[Any, tuple[int, ...]]:
         src_shape = _grid_horiz_shape(src_parsed)
         target_dims = (*leading_dims, *hdims)
         transposed = da if da.dims == target_dims else da.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
-        arr, _ = _ensure_contiguous_typed(np.asarray(transposed.values))
         n_src = _grid_size(src_parsed)
-        flat = arr.reshape((n_src,)) if not leading_shape else arr.reshape((-1, n_src))
+        if is_dask_xarray(transposed):
+            if is_dask_xarray(raw_mask) or is_dask_array(raw_mask):
+                raise ValueError("Dask-backed src_mask is not supported; pass NumPy/eager mask")
+            mask_arg = _prepare_conservative_mask(
+                raw_mask,
+                src_shape=src_shape,
+                leading_shape=leading_shape,
+                n_src=n_src,
+                da_dims=tuple(str(d) for d in da.dims),
+                leading_dims=leading_dims,
+                hdims=hdims,
+            )
+            aligned = _apply_dask_da_named_chunks(transposed, leading_dims, hdims, chunks)
+            aux_lead: tuple[Any, ...] = (
+                (mask_arg.reshape((*leading_shape, *src_shape)),)
+                if (mask_arg is not None and mask_arg.ndim >= 2)
+                else ()
+            )
+
+            def _dask_gb_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+                blk_lead = blk.shape[: blk.ndim - len(hdims)]
+                blk_mask = (
+                    aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
+                    if aux_blks
+                    else mask_arg
+                )
+                return _run_gb_moved(blk, blk_lead, src_shape, src_spec, blk_mask)
+
+            out_dask = _run_horiz_dask_array(
+                aligned.data,
+                horiz_shape=src_shape,
+                tgt_shape=tgt_shape,
+                axis=-1,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+                aux_leading_arrays=aux_lead,
+                run_block=_dask_gb_block,
+            )
+            return out_dask, leading_shape
+
         mask_arg = _prepare_conservative_mask(
             raw_mask,
             src_shape=src_shape,
@@ -236,20 +332,24 @@ def gridbox_statistics(
             leading_dims=leading_dims,
             hdims=hdims,
         )
-        out_raw = np.asarray(
-            native_fn(
-                flat,
+        out_arr = _execute_da_chunks_or_slabs(
+            transposed,
+            leading_dims=leading_dims,
+            hdims=hdims,
+            tgt_shape=tgt_shape,
+            chunks=chunks,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            operator_name=method_label,
+            run_eager_slab=lambda sub_data, sub_lead, lead_slice: _run_gb_moved(
+                sub_data,
+                sub_lead,
+                src_shape,
                 src_spec,
-                tgt_spec,
-                stat=norm_stat,
-                quantile=resolved_q,
-                weighted_quantile=bool(weighted_quantile),
-                disambiguate_max=bool(disambiguate_max),
-                src_mask=mask_arg,
-                missing_mode=policy,
-            )
+                _slice_box_mask(mask_arg, leading_shape, lead_slice, n_src),
+            ),
         )
-        return out_raw.reshape(leading_shape + tgt_shape), leading_shape
+        return out_arr, leading_shape
 
     if is_dataset(values):
         xr = import_xarray()
@@ -354,12 +454,29 @@ def gridbox_statistics(
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
     src_spec = grid_to_conservative_spec(src_parsed)
-    src_shape = _grid_horiz_shape(src_parsed)
+    src_horiz_shape = _grid_horiz_shape(src_parsed)
     n_src = _grid_size(src_parsed)
+    if is_dask_array(values):
+        src_shape = _resolve_input_horiz_shape(values.shape, src_horiz_shape, src_parsed, axis)
+        mask_arg = _prepare_conservative_mask(
+            raw_mask, src_shape=src_shape, leading_shape=(), n_src=n_src, axis=axis
+        )
+        return _run_horiz_dask_array(
+            values,
+            horiz_shape=src_shape,
+            tgt_shape=tgt_shape,
+            axis=axis,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
+            run_block=lambda blk: _run_gb_moved(
+                blk, blk.shape[: blk.ndim - len(src_shape)], src_shape, src_spec, mask_arg
+            ),
+        )
+
     arr = np.asarray(values)
+    src_shape = _resolve_input_horiz_shape(arr.shape, src_horiz_shape, src_parsed, axis)
     moved, leading_shape, orig_axes = _move_horiz_to_end(arr, src_shape, axis)
-    moved_c, _ = _ensure_contiguous_typed(moved)
-    flat = moved_c.reshape((n_src,)) if not leading_shape else moved_c.reshape((-1, n_src))
     mask_arg = _prepare_conservative_mask(
         raw_mask,
         src_shape=src_shape,
@@ -367,20 +484,7 @@ def gridbox_statistics(
         n_src=n_src,
         axis=axis,
     )
-    out_raw = np.asarray(
-        native_fn(
-            flat,
-            src_spec,
-            tgt_spec,
-            stat=norm_stat,
-            quantile=resolved_q,
-            weighted_quantile=bool(weighted_quantile),
-            disambiguate_max=bool(disambiguate_max),
-            src_mask=mask_arg,
-            missing_mode=policy,
-        )
-    )
-    result = out_raw.reshape(leading_shape + tgt_shape)
+    result = _run_gb_moved(moved, leading_shape, src_shape, src_spec, mask_arg)
     return _restore_horiz_axes(result, tgt_shape, orig_axes, len(src_shape))
 
 
