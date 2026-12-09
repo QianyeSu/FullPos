@@ -622,6 +622,29 @@ impl LamSpectralPlan {
             .saturating_mul(core::mem::size_of::<Complex64>());
         core::mem::size_of::<Self>() + geom_bytes + fft_bytes
     }
+
+    /// Approximate intermediate Fourier/column scratch bytes per field for this plan.
+    fn fourier_bytes_per_field(&self) -> usize {
+        let g = &self.geometry;
+        let col_bytes = (g.nmsmax + 1)
+            .saturating_mul(g.ny)
+            .max(1)
+            .saturating_mul(core::mem::size_of::<Complex64>());
+        let row_bytes =
+            g.nx.saturating_mul(core::mem::size_of::<f64>())
+                .saturating_add((g.nx / 2 + 1).saturating_mul(core::mem::size_of::<Complex64>()));
+        col_bytes.saturating_add(row_bytes).max(1)
+    }
+
+    /// Choose a bounded field chunk size keeping intermediate scratch within
+    /// `fourier_scratch_bytes()` and `max_fields_per_chunk()`.
+    pub(crate) fn choose_field_chunk(&self, nfld: usize, factor: usize) -> usize {
+        let per_unit = self.fourier_bytes_per_field().saturating_mul(factor.max(1));
+        let max_by_mem =
+            (fullpos_core::runtime_config::fourier_scratch_bytes() / per_unit.max(1)).max(1);
+        let cap = fullpos_core::runtime_config::max_fields_per_chunk().max(1);
+        nfld.min(max_by_mem.min(cap)).max(1)
+    }
 }
 
 impl fmt::Debug for LamSpectralPlan {
@@ -1291,28 +1314,42 @@ impl LamSpectralPlan {
         }
 
         let use_par = should_parallelize(nfields.saturating_mul(npts));
-        if use_par && nfields > 1 {
-            values
-                .par_chunks_exact(npts)
-                .zip(out_spec.par_chunks_exact_mut(nspec2))
-                .try_for_each_init(LamFieldScratch::default, |scratch, (src, dst)| {
+        let chunk = self.choose_field_chunk(nfields, 1);
+        let mut seq_scratch = if !use_par {
+            Some(LamFieldScratch::default())
+        } else {
+            None
+        };
+        let mut f0 = 0_usize;
+        while f0 < nfields {
+            let f1 = (f0 + chunk).min(nfields);
+            let cnt = f1 - f0;
+            let src_chunk = &values[f0 * npts..f1 * npts];
+            let dst_chunk = &mut out_spec[f0 * nspec2..f1 * nspec2];
+            if use_par && cnt > 1 {
+                src_chunk
+                    .par_chunks_exact(npts)
+                    .zip(dst_chunk.par_chunks_exact_mut(nspec2))
+                    .try_for_each_init(LamFieldScratch::default, |scratch, (src, dst)| {
+                        self.forward_grid_to_cols(src, scratch)?;
+                        self.pack_cols_to_spec(scratch, dst);
+                        Ok(())
+                    })?;
+            } else if use_par && cnt == 1 {
+                self.fit_single_parallel(src_chunk, dst_chunk)?;
+            } else {
+                let scratch = seq_scratch.get_or_insert_with(LamFieldScratch::default);
+                for (src, dst) in src_chunk
+                    .chunks_exact(npts)
+                    .zip(dst_chunk.chunks_exact_mut(nspec2))
+                {
                     self.forward_grid_to_cols(src, scratch)?;
                     self.pack_cols_to_spec(scratch, dst);
-                    Ok(())
-                })
-        } else if use_par && nfields == 1 {
-            self.fit_single_parallel(values, out_spec)
-        } else {
-            let mut scratch = LamFieldScratch::default();
-            for (src, dst) in values
-                .chunks_exact(npts)
-                .zip(out_spec.chunks_exact_mut(nspec2))
-            {
-                self.forward_grid_to_cols(src, &mut scratch)?;
-                self.pack_cols_to_spec(&scratch, dst);
+                }
             }
-            Ok(())
+            f0 = f1;
         }
+        Ok(())
     }
 
     /// Allocating wrapper around [`Self::fit_into`] returning `(nfields, nspec2)` spectra.
@@ -1356,25 +1393,39 @@ impl LamSpectralPlan {
         }
 
         let use_par = should_parallelize(nfields.saturating_mul(npts));
-        if use_par && nfields > 1 {
-            coeffs
-                .par_chunks_exact(nspec2)
-                .zip(out_grid.par_chunks_exact_mut(npts))
-                .try_for_each_init(LamFieldScratch::default, |scratch, (src, dst)| {
-                    self.inverse_spec_to_grid(src, scratch, dst)
-                })
-        } else if use_par && nfields == 1 {
-            self.synthesis_single_parallel(coeffs, out_grid)
+        let chunk = self.choose_field_chunk(nfields, 1);
+        let mut seq_scratch = if !use_par {
+            Some(LamFieldScratch::default())
         } else {
-            let mut scratch = LamFieldScratch::default();
-            for (src, dst) in coeffs
-                .chunks_exact(nspec2)
-                .zip(out_grid.chunks_exact_mut(npts))
-            {
-                self.inverse_spec_to_grid(src, &mut scratch, dst)?;
+            None
+        };
+        let mut f0 = 0_usize;
+        while f0 < nfields {
+            let f1 = (f0 + chunk).min(nfields);
+            let cnt = f1 - f0;
+            let src_chunk = &coeffs[f0 * nspec2..f1 * nspec2];
+            let dst_chunk = &mut out_grid[f0 * npts..f1 * npts];
+            if use_par && cnt > 1 {
+                src_chunk
+                    .par_chunks_exact(nspec2)
+                    .zip(dst_chunk.par_chunks_exact_mut(npts))
+                    .try_for_each_init(LamFieldScratch::default, |scratch, (src, dst)| {
+                        self.inverse_spec_to_grid(src, scratch, dst)
+                    })?;
+            } else if use_par && cnt == 1 {
+                self.synthesis_single_parallel(src_chunk, dst_chunk)?;
+            } else {
+                let scratch = seq_scratch.get_or_insert_with(LamFieldScratch::default);
+                for (src, dst) in src_chunk
+                    .chunks_exact(nspec2)
+                    .zip(dst_chunk.chunks_exact_mut(npts))
+                {
+                    self.inverse_spec_to_grid(src, scratch, dst)?;
+                }
             }
-            Ok(())
+            f0 = f1;
         }
+        Ok(())
     }
 
     /// Allocating wrapper around [`Self::synthesis_into`] returning `(nfields, ny * nx)`.
@@ -1442,18 +1493,29 @@ impl LamSpectralPlan {
             }
         };
 
-        if should_parallelize(nfields.saturating_mul(nspec2)) && nfields > 1 {
-            coeffs
-                .par_chunks_exact(nspec2)
-                .zip(out_dx.par_chunks_exact_mut(nspec2))
-                .zip(out_dy.par_chunks_exact_mut(nspec2))
-                .for_each(apply);
-        } else {
-            coeffs
-                .chunks_exact(nspec2)
-                .zip(out_dx.chunks_exact_mut(nspec2))
-                .zip(out_dy.chunks_exact_mut(nspec2))
-                .for_each(apply);
+        let use_par = should_parallelize(nfields.saturating_mul(nspec2));
+        let chunk = self.choose_field_chunk(nfields, 1);
+        let mut f0 = 0_usize;
+        while f0 < nfields {
+            let f1 = (f0 + chunk).min(nfields);
+            let cnt = f1 - f0;
+            let src_chunk = &coeffs[f0 * nspec2..f1 * nspec2];
+            let dx_chunk = &mut out_dx[f0 * nspec2..f1 * nspec2];
+            let dy_chunk = &mut out_dy[f0 * nspec2..f1 * nspec2];
+            if use_par && cnt > 1 {
+                src_chunk
+                    .par_chunks_exact(nspec2)
+                    .zip(dx_chunk.par_chunks_exact_mut(nspec2))
+                    .zip(dy_chunk.par_chunks_exact_mut(nspec2))
+                    .for_each(apply);
+            } else {
+                src_chunk
+                    .chunks_exact(nspec2)
+                    .zip(dx_chunk.chunks_exact_mut(nspec2))
+                    .zip(dy_chunk.chunks_exact_mut(nspec2))
+                    .for_each(apply);
+            }
+            f0 = f1;
         }
         Ok(())
     }
@@ -1554,72 +1616,100 @@ impl LamSpectralPlan {
         };
 
         let use_par = should_parallelize(nfields.saturating_mul(npts));
-        if use_par && nfields > 1 {
-            values
-                .par_chunks_exact(npts)
-                .zip(out_dx.par_chunks_exact_mut(npts))
-                .zip(out_dy.par_chunks_exact_mut(npts))
-                .try_for_each_init(
-                    LamFieldScratch::default,
-                    |scratch, ((src, dx_dst), dy_dst)| process_field(scratch, src, dx_dst, dy_dst),
-                )
-        } else if use_par && nfields == 1 {
-            let base_cols = self.forward_single_parallel_to_cols(values)?;
-            let ny = g.ny;
-            let nm1 = g.nmsmax + 1;
-            let ny_even = ny % 2 == 0;
-            let inv_nxy = 1.0_f64 / ((g.nx * ny) as f64);
-
-            let build_deriv_cols = |is_x: bool| -> Vec<Complex64> {
-                let mut d_cols = vec![Complex64::new(0.0_f64, 0.0_f64); nm1 * ny];
-                d_cols
-                    .par_chunks_exact_mut(ny)
-                    .enumerate()
-                    .for_each(|(m, dst_col)| {
-                        let src_col = &base_cols[m * ny..(m + 1) * ny];
-                        let start = g.m_offsets[m];
-                        let end = start + g.m_counts[m];
-                        let self_conj = g.is_self_conjugate_m(m);
-                        for idx in start..end {
-                            let y_bin = g.mode_y_bin[idx];
-                            let k = if is_x { g.mode_kx[idx] } else { g.mode_ky[idx] };
-                            let c = src_col[y_bin];
-                            let re = c.re * inv_nxy;
-                            let im = if g.mode_is_real[idx] {
-                                0.0_f64
-                            } else {
-                                c.im * inv_nxy
-                            };
-                            let val = if g.mode_is_real[idx] {
-                                Complex64::new(-k * im, 0.0_f64)
-                            } else {
-                                Complex64::new(-k * im, k * re)
-                            };
-                            dst_col[y_bin] = val;
-                            if self_conj && y_bin > 0 && !(ny_even && y_bin * 2 == ny) {
-                                dst_col[ny - y_bin] = val.conj();
-                            }
-                        }
-                    });
-                d_cols
-            };
-
-            let mut dx_cols = build_deriv_cols(true);
-            self.inverse_cols_single_parallel(&mut dx_cols, out_dx)?;
-            drop(dx_cols);
-            let mut dy_cols = build_deriv_cols(false);
-            self.inverse_cols_single_parallel(&mut dy_cols, out_dy)
+        let chunk = self.choose_field_chunk(nfields, 2);
+        let mut seq_scratch = if !use_par {
+            Some(LamFieldScratch::default())
         } else {
-            let mut scratch = LamFieldScratch::default();
-            for ((src, dx_dst), dy_dst) in values
-                .chunks_exact(npts)
-                .zip(out_dx.chunks_exact_mut(npts))
-                .zip(out_dy.chunks_exact_mut(npts))
-            {
-                process_field(&mut scratch, src, dx_dst, dy_dst)?;
+            None
+        };
+        let mut f0 = 0_usize;
+        while f0 < nfields {
+            let f1 = (f0 + chunk).min(nfields);
+            let cnt = f1 - f0;
+            let src_chunk = &values[f0 * npts..f1 * npts];
+            let dx_chunk = &mut out_dx[f0 * npts..f1 * npts];
+            let dy_chunk = &mut out_dy[f0 * npts..f1 * npts];
+            if use_par && cnt > 1 {
+                src_chunk
+                    .par_chunks_exact(npts)
+                    .zip(dx_chunk.par_chunks_exact_mut(npts))
+                    .zip(dy_chunk.par_chunks_exact_mut(npts))
+                    .try_for_each_init(
+                        LamFieldScratch::default,
+                        |scratch, ((src, dx_dst), dy_dst)| {
+                            process_field(scratch, src, dx_dst, dy_dst)
+                        },
+                    )?;
+            } else if use_par && cnt == 1 {
+                self.derivatives_grid_single_parallel(src_chunk, dx_chunk, dy_chunk)?;
+            } else {
+                let scratch = seq_scratch.get_or_insert_with(LamFieldScratch::default);
+                for ((src, dx_dst), dy_dst) in src_chunk
+                    .chunks_exact(npts)
+                    .zip(dx_chunk.chunks_exact_mut(npts))
+                    .zip(dy_chunk.chunks_exact_mut(npts))
+                {
+                    process_field(scratch, src, dx_dst, dy_dst)?;
+                }
             }
-            Ok(())
+            f0 = f1;
         }
+        Ok(())
+    }
+
+    /// Single-field parallel horizontal grid derivatives `(values -> dx, dy)`.
+    fn derivatives_grid_single_parallel<T: FullposFloat>(
+        &self,
+        values: &[T],
+        out_dx: &mut [T],
+        out_dy: &mut [T],
+    ) -> Result<()> {
+        let g = &self.geometry;
+        let base_cols = self.forward_single_parallel_to_cols(values)?;
+        let ny = g.ny;
+        let nm1 = g.nmsmax + 1;
+        let ny_even = ny % 2 == 0;
+        let inv_nxy = 1.0_f64 / ((g.nx * ny) as f64);
+
+        let build_deriv_cols = |is_x: bool| -> Vec<Complex64> {
+            let mut d_cols = vec![Complex64::new(0.0_f64, 0.0_f64); nm1 * ny];
+            d_cols
+                .par_chunks_exact_mut(ny)
+                .enumerate()
+                .for_each(|(m, dst_col)| {
+                    let src_col = &base_cols[m * ny..(m + 1) * ny];
+                    let start = g.m_offsets[m];
+                    let end = start + g.m_counts[m];
+                    let self_conj = g.is_self_conjugate_m(m);
+                    for idx in start..end {
+                        let y_bin = g.mode_y_bin[idx];
+                        let k = if is_x { g.mode_kx[idx] } else { g.mode_ky[idx] };
+                        let c = src_col[y_bin];
+                        let re = c.re * inv_nxy;
+                        let im = if g.mode_is_real[idx] {
+                            0.0_f64
+                        } else {
+                            c.im * inv_nxy
+                        };
+                        let val = if g.mode_is_real[idx] {
+                            Complex64::new(-k * im, 0.0_f64)
+                        } else {
+                            Complex64::new(-k * im, k * re)
+                        };
+                        dst_col[y_bin] = val;
+                        if self_conj && y_bin > 0 && !(ny_even && y_bin * 2 == ny) {
+                            dst_col[ny - y_bin] = val.conj();
+                        }
+                    }
+                });
+            d_cols
+        };
+
+        let mut dx_cols = build_deriv_cols(true);
+        self.inverse_cols_single_parallel(&mut dx_cols, out_dx)?;
+        drop(dx_cols);
+        let mut dy_cols = build_deriv_cols(false);
+        self.inverse_cols_single_parallel(&mut dy_cols, out_dy)
     }
 
     /// Convert spectral winds `(u_spec, v_spec)` `(nfields, nspec2)` to spectral
@@ -1706,32 +1796,46 @@ impl LamSpectralPlan {
                 }
             };
 
-        if should_parallelize(nfields.saturating_mul(nspec2)) && nfields > 1 {
-            u_spec
-                .par_chunks_exact(nspec2)
-                .zip(v_spec.par_chunks_exact(nspec2))
-                .zip(
-                    out_vor
-                        .par_chunks_exact_mut(nspec2)
-                        .zip(out_div.par_chunks_exact_mut(nspec2)),
-                )
-                .zip(out_mean_u.par_iter_mut().zip(out_mean_v.par_iter_mut()))
-                .for_each(|(((u_s, v_s), (vor_s, div_s)), (mu, mv))| {
-                    apply_one(u_s, v_s, vor_s, div_s, mu, mv);
-                });
-        } else {
-            u_spec
-                .chunks_exact(nspec2)
-                .zip(v_spec.chunks_exact(nspec2))
-                .zip(
-                    out_vor
-                        .chunks_exact_mut(nspec2)
-                        .zip(out_div.chunks_exact_mut(nspec2)),
-                )
-                .zip(out_mean_u.iter_mut().zip(out_mean_v.iter_mut()))
-                .for_each(|(((u_s, v_s), (vor_s, div_s)), (mu, mv))| {
-                    apply_one(u_s, v_s, vor_s, div_s, mu, mv);
-                });
+        let use_par = should_parallelize(nfields.saturating_mul(nspec2));
+        let chunk = self.choose_field_chunk(nfields, 1);
+        let mut f0 = 0_usize;
+        while f0 < nfields {
+            let f1 = (f0 + chunk).min(nfields);
+            let cnt = f1 - f0;
+            let u_chunk = &u_spec[f0 * nspec2..f1 * nspec2];
+            let v_chunk = &v_spec[f0 * nspec2..f1 * nspec2];
+            let vor_chunk = &mut out_vor[f0 * nspec2..f1 * nspec2];
+            let div_chunk = &mut out_div[f0 * nspec2..f1 * nspec2];
+            let mu_chunk = &mut out_mean_u[f0..f1];
+            let mv_chunk = &mut out_mean_v[f0..f1];
+            if use_par && cnt > 1 {
+                u_chunk
+                    .par_chunks_exact(nspec2)
+                    .zip(v_chunk.par_chunks_exact(nspec2))
+                    .zip(
+                        vor_chunk
+                            .par_chunks_exact_mut(nspec2)
+                            .zip(div_chunk.par_chunks_exact_mut(nspec2)),
+                    )
+                    .zip(mu_chunk.par_iter_mut().zip(mv_chunk.par_iter_mut()))
+                    .for_each(|(((u_s, v_s), (vor_s, div_s)), (mu, mv))| {
+                        apply_one(u_s, v_s, vor_s, div_s, mu, mv);
+                    });
+            } else {
+                u_chunk
+                    .chunks_exact(nspec2)
+                    .zip(v_chunk.chunks_exact(nspec2))
+                    .zip(
+                        vor_chunk
+                            .chunks_exact_mut(nspec2)
+                            .zip(div_chunk.chunks_exact_mut(nspec2)),
+                    )
+                    .zip(mu_chunk.iter_mut().zip(mv_chunk.iter_mut()))
+                    .for_each(|(((u_s, v_s), (vor_s, div_s)), (mu, mv))| {
+                        apply_one(u_s, v_s, vor_s, div_s, mu, mv);
+                    });
+            }
+            f0 = f1;
         }
         Ok(())
     }
@@ -1845,32 +1949,44 @@ impl LamSpectralPlan {
             }
         };
 
-        if should_parallelize(nfields.saturating_mul(nspec2)) && nfields > 1 {
-            vor_spec
-                .par_chunks_exact(nspec2)
-                .zip(div_spec.par_chunks_exact(nspec2))
-                .zip(
-                    out_u
-                        .par_chunks_exact_mut(nspec2)
-                        .zip(out_v.par_chunks_exact_mut(nspec2)),
-                )
-                .enumerate()
-                .for_each(|(f, ((vor_s, div_s), (u_s, v_s)))| {
-                    apply_one(f, vor_s, div_s, u_s, v_s);
-                });
-        } else {
-            vor_spec
-                .chunks_exact(nspec2)
-                .zip(div_spec.chunks_exact(nspec2))
-                .zip(
-                    out_u
-                        .chunks_exact_mut(nspec2)
-                        .zip(out_v.chunks_exact_mut(nspec2)),
-                )
-                .enumerate()
-                .for_each(|(f, ((vor_s, div_s), (u_s, v_s)))| {
-                    apply_one(f, vor_s, div_s, u_s, v_s);
-                });
+        let use_par = should_parallelize(nfields.saturating_mul(nspec2));
+        let chunk = self.choose_field_chunk(nfields, 1);
+        let mut f0 = 0_usize;
+        while f0 < nfields {
+            let f1 = (f0 + chunk).min(nfields);
+            let cnt = f1 - f0;
+            let vor_chunk = &vor_spec[f0 * nspec2..f1 * nspec2];
+            let div_chunk = &div_spec[f0 * nspec2..f1 * nspec2];
+            let u_chunk = &mut out_u[f0 * nspec2..f1 * nspec2];
+            let v_chunk = &mut out_v[f0 * nspec2..f1 * nspec2];
+            if use_par && cnt > 1 {
+                vor_chunk
+                    .par_chunks_exact(nspec2)
+                    .zip(div_chunk.par_chunks_exact(nspec2))
+                    .zip(
+                        u_chunk
+                            .par_chunks_exact_mut(nspec2)
+                            .zip(v_chunk.par_chunks_exact_mut(nspec2)),
+                    )
+                    .enumerate()
+                    .for_each(|(f, ((vor_s, div_s), (u_s, v_s)))| {
+                        apply_one(f0 + f, vor_s, div_s, u_s, v_s);
+                    });
+            } else {
+                vor_chunk
+                    .chunks_exact(nspec2)
+                    .zip(div_chunk.chunks_exact(nspec2))
+                    .zip(
+                        u_chunk
+                            .chunks_exact_mut(nspec2)
+                            .zip(v_chunk.chunks_exact_mut(nspec2)),
+                    )
+                    .enumerate()
+                    .for_each(|(f, ((vor_s, div_s), (u_s, v_s)))| {
+                        apply_one(f0 + f, vor_s, div_s, u_s, v_s);
+                    });
+            }
+            f0 = f1;
         }
         Ok(())
     }
@@ -1908,16 +2024,26 @@ impl LamSpectralPlan {
             }
         };
 
-        if should_parallelize(nfields.saturating_mul(nspec2)) && nfields > 1 {
-            coeffs
-                .par_chunks_exact(nspec2)
-                .zip(out_spec.par_chunks_exact_mut(nspec2))
-                .for_each(apply);
-        } else {
-            coeffs
-                .chunks_exact(nspec2)
-                .zip(out_spec.chunks_exact_mut(nspec2))
-                .for_each(apply);
+        let use_par = should_parallelize(nfields.saturating_mul(nspec2));
+        let chunk = self.choose_field_chunk(nfields, 1);
+        let mut f0 = 0_usize;
+        while f0 < nfields {
+            let f1 = (f0 + chunk).min(nfields);
+            let cnt = f1 - f0;
+            let src_chunk = &coeffs[f0 * nspec2..f1 * nspec2];
+            let dst_chunk = &mut out_spec[f0 * nspec2..f1 * nspec2];
+            if use_par && cnt > 1 {
+                src_chunk
+                    .par_chunks_exact(nspec2)
+                    .zip(dst_chunk.par_chunks_exact_mut(nspec2))
+                    .for_each(apply);
+            } else {
+                src_chunk
+                    .chunks_exact(nspec2)
+                    .zip(dst_chunk.chunks_exact_mut(nspec2))
+                    .for_each(apply);
+            }
+            f0 = f1;
         }
         Ok(())
     }
@@ -1969,36 +2095,61 @@ impl LamSpectralPlan {
         };
 
         let use_par = should_parallelize(nfields.saturating_mul(npts));
-        if use_par && nfields > 1 {
-            values
-                .par_chunks_exact(npts)
-                .zip(out_grid.par_chunks_exact_mut(npts))
-                .try_for_each_init(LamFieldScratch::default, |scratch, (src, dst)| {
-                    filter_one(scratch, src, dst)
-                })
-        } else if use_par && nfields == 1 {
-            let mut col_buf = self.forward_single_parallel_to_cols(values)?;
-            let ny = g.ny;
-            let inv_nxy = 1.0_f64 / ((g.nx * ny) as f64);
-            col_buf
-                .par_chunks_exact_mut(ny)
-                .enumerate()
-                .for_each(|(m, col)| {
-                    let start = g.m_offsets[m];
-                    let end = start + g.m_counts[m];
-                    Self::filter_col_in_place(g, m, col, &weights[start..end], inv_nxy);
-                });
-            self.inverse_cols_single_parallel(&mut col_buf, out_grid)
+        let chunk = self.choose_field_chunk(nfields, 1);
+        let mut seq_scratch = if !use_par {
+            Some(LamFieldScratch::default())
         } else {
-            let mut scratch = LamFieldScratch::default();
-            for (src, dst) in values
-                .chunks_exact(npts)
-                .zip(out_grid.chunks_exact_mut(npts))
-            {
-                filter_one(&mut scratch, src, dst)?;
+            None
+        };
+        let mut f0 = 0_usize;
+        while f0 < nfields {
+            let f1 = (f0 + chunk).min(nfields);
+            let cnt = f1 - f0;
+            let src_chunk = &values[f0 * npts..f1 * npts];
+            let dst_chunk = &mut out_grid[f0 * npts..f1 * npts];
+            if use_par && cnt > 1 {
+                src_chunk
+                    .par_chunks_exact(npts)
+                    .zip(dst_chunk.par_chunks_exact_mut(npts))
+                    .try_for_each_init(LamFieldScratch::default, |scratch, (src, dst)| {
+                        filter_one(scratch, src, dst)
+                    })?;
+            } else if use_par && cnt == 1 {
+                self.filter_grid_single_parallel(src_chunk, &weights, dst_chunk)?;
+            } else {
+                let scratch = seq_scratch.get_or_insert_with(LamFieldScratch::default);
+                for (src, dst) in src_chunk
+                    .chunks_exact(npts)
+                    .zip(dst_chunk.chunks_exact_mut(npts))
+                {
+                    filter_one(scratch, src, dst)?;
+                }
             }
-            Ok(())
+            f0 = f1;
         }
+        Ok(())
+    }
+
+    /// Single-field parallel fused grid-space LAM spectral filter.
+    fn filter_grid_single_parallel<T: FullposFloat>(
+        &self,
+        values: &[T],
+        weights: &[f64],
+        out_grid: &mut [T],
+    ) -> Result<()> {
+        let g = &self.geometry;
+        let mut col_buf = self.forward_single_parallel_to_cols(values)?;
+        let ny = g.ny;
+        let inv_nxy = 1.0_f64 / ((g.nx * ny) as f64);
+        col_buf
+            .par_chunks_exact_mut(ny)
+            .enumerate()
+            .for_each(|(m, col)| {
+                let start = g.m_offsets[m];
+                let end = start + g.m_counts[m];
+                Self::filter_col_in_place(g, m, col, &weights[start..end], inv_nxy);
+            });
+        self.inverse_cols_single_parallel(&mut col_buf, out_grid)
     }
 }
 
@@ -2321,24 +2472,36 @@ pub fn lam_spectral_norms<T: FullposFloat>(
         (energy.max(0.0_f64).sqrt(), energy, mean, max_amp2.sqrt())
     };
 
-    let stats: Vec<(f64, f64, f64, f64)> = if nfields > 1
+    let use_par = nfields > 1
         && nfields.saturating_mul(nspec2) >= PAR_WORK_THRESHOLD
-        && rayon::current_num_threads() > 1
-    {
-        coeffs.par_chunks_exact(nspec2).map(compute_field).collect()
-    } else {
-        coeffs.chunks_exact(nspec2).map(compute_field).collect()
-    };
+        && rayon::current_num_threads() > 1;
+    let per_field = nspec2.max(1).saturating_mul(core::mem::size_of::<f64>());
+    let max_by_mem =
+        (fullpos_core::runtime_config::fourier_scratch_bytes() / per_field.max(1)).max(1);
+    let cap = fullpos_core::runtime_config::max_fields_per_chunk().max(1);
+    let chunk = nfields.min(max_by_mem.min(cap)).max(1);
 
     let mut rms = Vec::with_capacity(nfields);
     let mut total_energy = Vec::with_capacity(nfields);
     let mut mean = Vec::with_capacity(nfields);
     let mut max_amp = Vec::with_capacity(nfields);
-    for (r, e, m, ma) in stats {
-        rms.push(r);
-        total_energy.push(e);
-        mean.push(m);
-        max_amp.push(ma);
+    let mut f0 = 0_usize;
+    while f0 < nfields {
+        let f1 = (f0 + chunk).min(nfields);
+        let cnt = f1 - f0;
+        let sub = &coeffs[f0 * nspec2..f1 * nspec2];
+        let stats: Vec<(f64, f64, f64, f64)> = if use_par && cnt > 1 {
+            sub.par_chunks_exact(nspec2).map(compute_field).collect()
+        } else {
+            sub.chunks_exact(nspec2).map(compute_field).collect()
+        };
+        for (r, e, m, ma) in stats {
+            rms.push(r);
+            total_energy.push(e);
+            mean.push(m);
+            max_amp.push(ma);
+        }
+        f0 = f1;
     }
     Ok(LamSpectralNorms {
         nfields,
@@ -2805,5 +2968,74 @@ mod tests {
             assert!(max_abs_diff(&sb, &ref_spec_batch) < 1e-14, "tile={tile}");
             assert!(max_abs_diff(&gb, &ref_gp_batch) < 1e-14, "tile={tile}");
         }
+    }
+
+    #[test]
+    fn lam_choose_field_chunk_respects_runtime_config_and_batch_parity() {
+        let (nx, ny) = (24_usize, 20_usize);
+        let (nmsmax, nsmax) = (8_usize, 6_usize);
+        let plan = LamSpectralPlan::build(nx, ny, 2500.0, 2500.0, nmsmax, nsmax).unwrap();
+        let per_field = plan.fourier_bytes_per_field();
+
+        crate::with_runtime_config(
+            |cfg| {
+                cfg.max_fields_per_chunk = 3;
+                cfg.fourier_scratch_bytes = per_field * 64;
+            },
+            || {
+                assert_eq!(plan.choose_field_chunk(20, 1), 3);
+            },
+        );
+
+        crate::with_runtime_config(
+            |cfg| {
+                cfg.max_fields_per_chunk = 32;
+                cfg.fourier_scratch_bytes = per_field * 4;
+            },
+            || {
+                assert_eq!(plan.choose_field_chunk(20, 1), 4);
+                assert_eq!(plan.choose_field_chunk(20, 2), 2);
+            },
+        );
+
+        let nfld = 9_usize;
+        let npts = nx * ny;
+        let grid_in: Vec<f64> = (0..nfld * npts)
+            .map(|i| ((i as f64) * 0.11).sin() + 0.3 * ((i as f64) * 0.19).cos())
+            .collect();
+        let (ref_spec, ref_gp, ref_dx, ref_dy) = crate::with_runtime_config(
+            |cfg| {
+                cfg.max_fields_per_chunk = 32;
+                cfg.fourier_scratch_bytes = 256 * 1024 * 1024;
+            },
+            || {
+                let s = plan.fit(&grid_in, nfld).unwrap();
+                let g = plan.synthesis(&s, nfld).unwrap();
+                let mut dx = vec![0.0_f64; nfld * npts];
+                let mut dy = vec![0.0_f64; nfld * npts];
+                plan.derivatives_grid_into(&grid_in, nfld, &mut dx, &mut dy)
+                    .unwrap();
+                (s, g, dx, dy)
+            },
+        );
+        let (chk_spec, chk_gp, chk_dx, chk_dy) = crate::with_runtime_config(
+            |cfg| {
+                cfg.max_fields_per_chunk = 2;
+                cfg.fourier_scratch_bytes = per_field;
+            },
+            || {
+                let s = plan.fit(&grid_in, nfld).unwrap();
+                let g = plan.synthesis(&s, nfld).unwrap();
+                let mut dx = vec![0.0_f64; nfld * npts];
+                let mut dy = vec![0.0_f64; nfld * npts];
+                plan.derivatives_grid_into(&grid_in, nfld, &mut dx, &mut dy)
+                    .unwrap();
+                (s, g, dx, dy)
+            },
+        );
+        assert!(max_abs_diff(&ref_spec, &chk_spec) < 1e-13);
+        assert!(max_abs_diff(&ref_gp, &chk_gp) < 1e-13);
+        assert!(max_abs_diff(&ref_dx, &chk_dx) < 1e-13);
+        assert!(max_abs_diff(&ref_dy, &chk_dy) < 1e-13);
     }
 }

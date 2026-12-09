@@ -22,8 +22,9 @@ Conventions & contracts:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import math
+import os
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -34,7 +35,13 @@ from ._grid_utils import (
     _move_horizontal_to_end,
     _native_pl,
 )
-from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from ._resource_budget import (
+    OperatorCostProfile,
+    _validate_chunk_size_arg,
+    get_active_resource_budget,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from ._spectral_common import (
     _default_fit_ntrunc,
     _default_ntrunc,
@@ -42,6 +49,7 @@ from ._spectral_common import (
     _has_nonfinite as _has_nonfinite,
     _infer_ntrunc_from_nspec2,
     _max_gaussian_ntrunc as _max_gaussian_ntrunc,
+    _normalize_missing_policy,
     _nspec2_from_ntrunc,
     _validate_grid_batch,
 )
@@ -211,6 +219,196 @@ def _spectral_operator_cost_profile(
     )
 
 
+def _spectral_coeffs_cost_profile(
+    ntrunc: int,
+    itemsize: int,
+    *,
+    name: str,
+    n_active_fields: int = 1,
+) -> OperatorCostProfile:
+    """Build an :class:`OperatorCostProfile` for pure spectral-coefficient kernels."""
+    nspec2 = _nspec2_from_ntrunc(ntrunc)
+    return OperatorCostProfile(
+        name=name,
+        fixed_table_bytes=max(1, (int(ntrunc) + 1) * 8),
+        scratch_bytes_per_unit=max(1, nspec2 * max(1, int(itemsize)) * max(1, int(n_active_fields))),
+        output_state_bytes=0,
+        optimal_min_batch=16,
+        optimal_max_batch=64,
+        batch_axis_kind="level",
+    )
+
+
+def _lam_operator_cost_profile(
+    nx: int,
+    ny: int,
+    nmsmax: int,
+    nsmax: int,
+    itemsize: int,
+    *,
+    name: str,
+    n_active_fields: int = 1,
+    cols_per_unit: int | None = None,
+) -> OperatorCostProfile:
+    """Build an :class:`OperatorCostProfile` for 2D biperiodic LAM spectral operators."""
+    n_modes_est = max(1, (int(nmsmax) + 1) * (int(nsmax) + 1))
+    fixed_table_bytes = n_modes_est * 32 + (int(nx) + int(ny)) * 32
+    unit_cols = (int(ny) * int(nx)) if cols_per_unit is None else max(1, int(cols_per_unit))
+    scratch = max(1, (unit_cols + n_modes_est * 2) * max(1, int(itemsize)) * max(1, int(n_active_fields)))
+    return OperatorCostProfile(
+        name=name,
+        fixed_table_bytes=fixed_table_bytes,
+        scratch_bytes_per_unit=scratch,
+        output_state_bytes=0,
+        optimal_min_batch=16,
+        optimal_max_batch=64,
+        batch_axis_kind="level",
+    )
+
+
+def _healpix_operator_cost_profile(
+    nside: int,
+    ntrunc: int,
+    itemsize: int,
+    *,
+    name: str,
+    n_active_fields: int = 1,
+) -> OperatorCostProfile:
+    """Build an :class:`OperatorCostProfile` for HEALPix spherical harmonic transforms."""
+    n_s = max(1, int(nside))
+    nspec2 = _nspec2_from_ntrunc(ntrunc)
+    fixed_table_bytes = max(1, n_s * nspec2 * 4 + (4 * n_s) * 64)
+    scratch = max(1, 4 * n_s * (int(ntrunc) + 1) * 16 * max(1, int(n_active_fields)))
+    return OperatorCostProfile(
+        name=name,
+        fixed_table_bytes=fixed_table_bytes,
+        scratch_bytes_per_unit=scratch,
+        output_state_bytes=0,
+        optimal_min_batch=16,
+        optimal_max_batch=64,
+        batch_axis_kind="level",
+    )
+
+
+def _slice_batch_contiguous(
+    moved: np.ndarray,
+    leading_shape: tuple[int, ...],
+    start: int,
+    stop: int,
+    work_dtype: np.dtype[Any],
+    *,
+    flatten_tail: bool = True,
+) -> np.ndarray:
+    """Extract a C-contiguous ``work_dtype`` slab ``[start:stop]`` without full-array copies."""
+    tail_shape = moved.shape[len(leading_shape) :]
+    if not leading_shape:
+        slab = _ensure_work_contiguous(moved, work_dtype)
+        return slab.reshape((1, -1)) if flatten_tail else slab
+    if moved.flags.c_contiguous and moved.dtype == work_dtype:
+        view_shape = (-1, math.prod(tail_shape)) if flatten_tail else (-1, *tail_shape)
+        return moved.reshape(view_shape)[start:stop]
+    if len(leading_shape) == 1:
+        sub = moved[start:stop]
+    else:
+        sub = moved[np.unravel_index(np.arange(start, stop), leading_shape)]
+    slab = _ensure_work_contiguous(sub, work_dtype)
+    return slab.reshape((stop - start, math.prod(tail_shape))) if flatten_tail else slab
+
+
+def _has_explicit_slab_override() -> bool:
+    budget = get_active_resource_budget()
+    if budget is not None and any(
+        getattr(budget, attr, None) is not None
+        for attr in ("max_mem", "slab_target_bytes", "slab_max_levels", "policy")
+    ):
+        return True
+    return any(
+        bool(os.environ.get(var, "").strip())
+        for var in ("FULLPOS_MAX_MEM_BYTES", "FULLPOS_SLAB_TARGET_BYTES", "FULLPOS_SLAB_LEVELS")
+    )
+
+
+def _is_work_contiguous(*arrays: np.ndarray, work_dtype: np.dtype[Any]) -> bool:
+    return all(arr.flags.c_contiguous and arr.dtype == work_dtype for arr in arrays)
+
+
+def _run_slabbed_batch(
+    nfield: int,
+    cols_per_unit: int,
+    itemsize: int,
+    *,
+    n_active_fields: int,
+    chunk_size: int | Literal["auto"] | None,
+    operator: OperatorCostProfile | None,
+    num_threads: int | None,
+    run_chunk: Callable[[int, int], Any],
+    dict_shared_keys: frozenset[str] = frozenset(),
+    rust_self_chunked: bool = False,
+    inputs_contiguous: bool = False,
+) -> Any:
+    """Execute a batched kernel monolithically for ``nfield <= 1`` or slabbed along leading axis."""
+    if nfield <= 1:
+        _validate_chunk_size_arg(chunk_size, max(1, nfield))
+        with scoped_threads(num_threads):
+            return run_chunk(0, nfield)
+
+    eff_chunk_size = resolve_slab_chunk_size(
+        nfield,
+        max(1, int(cols_per_unit)),
+        max(1, int(itemsize)),
+        n_active_fields=max(1, int(n_active_fields)),
+        chunk_size=chunk_size,
+        operator=operator,
+    )
+    is_auto = isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"
+    if (
+        rust_self_chunked
+        and inputs_contiguous
+        and is_auto
+        and not _has_explicit_slab_override()
+    ):
+        with scoped_threads(num_threads):
+            return run_chunk(0, nfield)
+
+    slices = list(_chunk_slices(nfield, eff_chunk_size))
+    with scoped_threads(num_threads):
+        if len(slices) == 1:
+            return run_chunk(slices[0][0], slices[0][1])
+
+        merged: Any = None
+        for start, stop in slices:
+            res = run_chunk(start, stop)
+            if isinstance(res, dict):
+                if merged is None:
+                    merged = {}
+                for key, val in res.items():
+                    if key in dict_shared_keys:
+                        if key not in merged:
+                            merged[key] = np.asarray(val)
+                        continue
+                    arr_v = np.asarray(val)
+                    buf = merged.get(key)
+                    if buf is None:
+                        buf = np.empty((nfield,) + arr_v.shape[1:], dtype=arr_v.dtype)
+                        merged[key] = buf
+                    buf[start:stop] = arr_v
+            elif isinstance(res, tuple):
+                if merged is None:
+                    merged = [
+                        np.empty((nfield,) + np.asarray(item).shape[1:], dtype=np.asarray(item).dtype)
+                        for item in res
+                    ]
+                for idx, item in enumerate(res):
+                    merged[idx][start:stop] = np.asarray(item)
+            else:
+                arr_v = np.asarray(res)
+                if merged is None:
+                    merged = np.empty((nfield,) + arr_v.shape[1:], dtype=arr_v.dtype)
+                merged[start:stop] = arr_v
+            del res
+        return tuple(merged) if isinstance(merged, list) else merged
+
+
 def _prepare_spectral_slab_buffer(
     out: np.ndarray | None,
     *,
@@ -364,13 +562,110 @@ def _invoke_ectrans_vordiv(
     return out[:n_chunk], out[n_chunk:]
 
 
+def _invoke_ectrans_regrid(
+    _ectrans: Any,
+    chunk: np.ndarray,
+    src_pl: np.ndarray,
+    tgt_pl: np.ndarray,
+    ntrunc: int,
+    work_dtype: np.dtype[Any],
+) -> np.ndarray:
+    """Run one native spectral regrid chunk returning a 2D ``float32`` array."""
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    chunk_c = _ensure_work_contiguous(chunk, work_dtype)
+    try:
+        native = _ectrans.regrid(chunk_c, src_pl, tgt_pl, int(ntrunc))
+    except Exception as exc:
+        _NATIVE_FAILURE = exc
+        _NATIVE_LAST_OK = False
+        raise FullposBackendError(
+            "native FULLPOS/ECTRANS backend failed during spectral regridding"
+        ) from exc
+    _NATIVE_FAILURE = None
+    _NATIVE_LAST_OK = True
+    out_arr = np.asarray(native, dtype=np.float32)
+    if out_arr.ndim > 2:
+        out_arr = out_arr.reshape((out_arr.shape[0], -1))
+    return out_arr
+
+
+def _invoke_ectrans_fit(
+    _ectrans: Any,
+    chunk: np.ndarray,
+    pl: np.ndarray,
+    ntrunc: int,
+    work_dtype: np.dtype[Any],
+) -> np.ndarray:
+    """Run one native spectral forward fit chunk."""
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    chunk_c = _ensure_work_contiguous(chunk, work_dtype)
+    try:
+        out_chunk = _ectrans.fit(chunk_c, pl, int(ntrunc))
+    except Exception as exc:
+        _NATIVE_FAILURE = exc
+        _NATIVE_LAST_OK = False
+        raise FullposBackendError(
+            "native FULLPOS/ECTRANS backend failed during spectral fitting"
+        ) from exc
+    _NATIVE_FAILURE = None
+    _NATIVE_LAST_OK = True
+    return np.asarray(out_chunk, dtype=work_dtype)
+
+
+def _spectral_regrid_core(
+    arr: np.ndarray,
+    *,
+    source_grid: GaussianGrid,
+    target_grid: GaussianGrid,
+    ntrunc: int | None,
+    chunk_size: int | Literal["auto"] | None,
+    missing_policy: str,
+    num_threads: int | None,
+) -> np.ndarray:
+    resolved_ntrunc = _default_ntrunc(source_grid, target_grid, ntrunc)
+    _validate_batch(arr, source_grid, missing_policy=missing_policy)
+    _ectrans = _import_native_backend()
+    src_pl = _native_pl(source_grid)
+    tgt_pl = _native_pl(target_grid)
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    op_profile = _spectral_operator_cost_profile(
+        _ectrans,
+        target_grid,
+        tgt_pl,
+        resolved_ntrunc,
+        name="spectral_regrid",
+        n_active_fields=1,
+    )
+    return _run_slabbed_batch(
+        arr.shape[0],
+        max(source_grid.size, target_grid.size),
+        work_dtype.itemsize,
+        n_active_fields=1,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(arr, work_dtype=work_dtype),
+        run_chunk=lambda start, stop: _invoke_ectrans_regrid(
+            _ectrans,
+            arr[start:stop],
+            src_pl,
+            tgt_pl,
+            resolved_ntrunc,
+            work_dtype,
+        ),
+    )
+
+
 def spectral_regrid_batch(
     values: np.ndarray,
     *,
     source_grid: GaussianGrid,
     target_grid: GaussianGrid,
     ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
+    num_threads: int | None = None,
 ) -> np.ndarray:
     """Regrid a ``(nfield, npoints)`` batch via global spectral fit and synthesis.
 
@@ -390,9 +685,13 @@ def spectral_regrid_batch(
         ``min(max_gauss(source_grid), max_gauss(target_grid))`` where
         ``max_gauss(g) = min(g.nlat - 1, max_nlon // 2 - 1)`` (e.g., ``T639`` on
         ``F480``).
+    chunk_size:
+        Max fields per slab (``"auto"``, positive int, or ``None`` for monolithic).
     missing_policy:
         ``"error"`` rejects NaN/Inf inputs (spectral transforms require global
         finite fields); ``"ignore"`` bypasses the pre-check.
+    num_threads:
+        Optional Rayon thread-pool override for this call.
 
     Returns
     -------
@@ -403,31 +702,16 @@ def spectral_regrid_batch(
     """
     source_grid = _ensure_grid(source_grid)
     target_grid = _ensure_grid(target_grid)
-    ntrunc = _default_ntrunc(source_grid, target_grid, ntrunc)
-    _validate_batch(values, source_grid, missing_policy=missing_policy)
-    _ectrans = _import_native_backend()
-
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
     arr = np.asarray(values)
-    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
-    arr_c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
-    try:
-        out = _ectrans.regrid(
-            arr_c,
-            _native_pl(source_grid),
-            _native_pl(target_grid),
-            int(ntrunc),
-        )
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during spectral regridding"
-        ) from exc
-
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
-    out = np.asarray(out, dtype=np.float32)
+    out = _spectral_regrid_core(
+        arr,
+        source_grid=source_grid,
+        target_grid=target_grid,
+        ntrunc=ntrunc,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        num_threads=num_threads,
+    )
     if target_grid.is_reduced:
         return out
     return out.reshape((arr.shape[0], target_grid.nlat, target_grid.work_nlon))
@@ -439,8 +723,9 @@ def spectral_regrid_chunks(
     source_grid: GaussianGrid,
     target_grid: GaussianGrid,
     ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
+    num_threads: int | None = None,
 ) -> np.ndarray:
     """Chunk a ``(nfield, npoints)`` batch along axis 0 for bounded-memory spectral regridding.
 
@@ -456,78 +741,87 @@ def spectral_regrid_chunks(
 
     source_grid = _ensure_grid(source_grid)
     target_grid = _ensure_grid(target_grid)
-    resolved_ntrunc = _default_ntrunc(source_grid, target_grid, ntrunc)
-    _validate_batch(arr, source_grid, missing_policy=missing_policy)
-    _ectrans = _import_native_backend()
-    src_pl = _native_pl(source_grid)
-    tgt_pl = _native_pl(target_grid)
-    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
+    return _spectral_regrid_core(
+        arr,
+        source_grid=source_grid,
+        target_grid=target_grid,
+        ntrunc=ntrunc,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        num_threads=num_threads,
+    )
 
+
+def _validate_finite_field_array(
+    arr: np.ndarray,
+    *,
+    missing_policy: str,
+    context: str,
+    hint: str = "",
+) -> None:
+    policy = _normalize_missing_policy(missing_policy)
+    if policy == "error" and _has_nonfinite(arr):
+        missing_count = int(arr.size - np.isfinite(arr).sum())
+        suffix = f" {hint}" if hint else ""
+        raise ValueError(
+            f"{context} requires finite input; "
+            f"found {missing_count} non-finite value(s) out of {arr.size}.{suffix} "
+            "Pass missing_policy='ignore' only to preserve NaN-propagating behavior."
+        )
+
+
+def _spectral_fit_core(
+    moved: np.ndarray,
+    leading_shape: tuple[int, ...],
+    *,
+    source_grid: GaussianGrid,
+    ntrunc: int | None,
+    chunk_size: int | Literal["auto"] | None,
+    missing_policy: str,
+    num_threads: int | None,
+) -> np.ndarray:
+    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+    nfield = math.prod(leading_shape) if leading_shape else 1
+    if nfield == 0:
+        raise ValueError("cannot fit an empty field batch")
+    _validate_finite_field_array(
+        moved,
+        missing_policy=missing_policy,
+        context="spectral regridding",
+        hint=(
+            " Fields with GRIB bitmap or missing values, for example SST over land, "
+            "need masked surface interpolation instead of global spectral interpolation."
+        ),
+    )
+    _ectrans = _import_native_backend()
+    pl = _native_pl(source_grid)
+    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
     op_profile = _spectral_operator_cost_profile(
         _ectrans,
-        target_grid,
-        tgt_pl,
+        source_grid,
+        pl,
         resolved_ntrunc,
-        name="spectral_regrid",
+        name="spectral_fit",
         n_active_fields=1,
     )
-    eff_chunk_size = resolve_slab_chunk_size(
-        arr.shape[0],
-        max(source_grid.size, target_grid.size),
-        np.dtype(work_dtype).itemsize,
+    return _run_slabbed_batch(
+        nfield,
+        source_grid.size,
+        work_dtype.itemsize,
         n_active_fields=1,
         chunk_size=chunk_size,
         operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(moved, work_dtype=work_dtype),
+        run_chunk=lambda start, stop: _invoke_ectrans_fit(
+            _ectrans,
+            _slice_batch_contiguous(moved, leading_shape, start, stop, work_dtype),
+            pl,
+            resolved_ntrunc,
+            work_dtype,
+        ),
     )
-
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
-    slices = list(_chunk_slices(arr.shape[0], eff_chunk_size))
-    if len(slices) == 1:
-        start, stop = slices[0]
-        chunk = arr[start:stop]
-        chunk_c = (
-            chunk
-            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
-            else np.ascontiguousarray(chunk, dtype=work_dtype)
-        )
-        try:
-            native = _ectrans.regrid(chunk_c, src_pl, tgt_pl, int(resolved_ntrunc))
-        except Exception as exc:
-            _NATIVE_FAILURE = exc
-            _NATIVE_LAST_OK = False
-            raise FullposBackendError(
-                "native FULLPOS/ECTRANS backend failed during spectral regridding"
-            ) from exc
-        _NATIVE_FAILURE = None
-        _NATIVE_LAST_OK = True
-        out_arr = np.asarray(native, dtype=np.float32)
-        if out_arr.ndim > 2:
-            out_arr = out_arr.reshape((out_arr.shape[0], -1))
-        return out_arr
-
-    out = np.empty((arr.shape[0], target_grid.size), dtype=np.float32)
-    for start, stop in slices:
-        chunk = arr[start:stop]
-        chunk_c = (
-            chunk
-            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
-            else np.ascontiguousarray(chunk, dtype=work_dtype)
-        )
-        try:
-            native = _ectrans.regrid(chunk_c, src_pl, tgt_pl, int(resolved_ntrunc))
-        except Exception as exc:
-            _NATIVE_FAILURE = exc
-            _NATIVE_LAST_OK = False
-            raise FullposBackendError(
-                "native FULLPOS/ECTRANS backend failed during spectral regridding"
-            ) from exc
-        _NATIVE_FAILURE = None
-        _NATIVE_LAST_OK = True
-        out_chunk = np.asarray(native, dtype=np.float32)
-        if out_chunk.ndim > 2:
-            out_chunk = out_chunk.reshape((out_chunk.shape[0], -1))
-        out[start:stop] = out_chunk
-    return out
 
 
 def spectral_fit(
@@ -536,7 +830,7 @@ def spectral_fit(
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
     axis: int | tuple[int, ...] = -1,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     num_threads: int | None = None,
 ) -> np.ndarray:
@@ -552,24 +846,20 @@ def spectral_fit(
     (e.g., ``T639`` on ``F480``). Native ``float32``/``float64`` precision is
     preserved and Rayon concurrency may be scoped via ``num_threads``.
     """
-    with scoped_threads(num_threads):
-        source_grid = _ensure_grid(grid)
-        ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-        arr = np.asarray(values)
-        expected_shape = _horizontal_shape(source_grid)
-        moved, leading_shape, _ = _move_horizontal_to_end(arr, expected_shape, axis)
-        if not moved.flags.c_contiguous:
-            work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
-            moved = np.ascontiguousarray(moved, dtype=work_dtype)
-        flat = moved.reshape((-1, source_grid.size))
-        coeffs = spectral_fit_chunks(
-            flat,
-            grid=source_grid,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            missing_policy=missing_policy,
-        )
-        return coeffs.reshape(leading_shape + (coeffs.shape[-1],))
+    source_grid = _ensure_grid(grid)
+    arr = np.asarray(values)
+    expected_shape = _horizontal_shape(source_grid)
+    moved, leading_shape, _ = _move_horizontal_to_end(arr, expected_shape, axis)
+    coeffs = _spectral_fit_core(
+        moved,
+        leading_shape,
+        source_grid=source_grid,
+        ntrunc=ntrunc,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        num_threads=num_threads,
+    )
+    return coeffs.reshape(leading_shape + (coeffs.shape[-1],))
 
 
 def spectral_synthesis(
@@ -828,8 +1118,9 @@ def spectral_fit_chunks(
     *,
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
+    num_threads: int | None = None,
 ) -> np.ndarray:
     """Fit a flattened ``(nfield, npoints)`` batch in bounded ``chunk_size`` slices.
 
@@ -841,57 +1132,17 @@ def spectral_fit_chunks(
     arr = np.asarray(values)
     if arr.ndim != 2:
         raise ValueError("chunked values must have shape (nfield, npoints)")
-    if arr.shape[0] == 0:
-        raise ValueError("cannot fit an empty field batch")
-
-    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-    _validate_batch(arr, source_grid, missing_policy=missing_policy)
-    _ectrans = _import_native_backend()
-    pl = _native_pl(source_grid)
-    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
-
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
-    slices = list(_chunk_slices(arr.shape[0], chunk_size))
-    if len(slices) == 1:
-        start, stop = slices[0]
-        chunk = arr[start:stop]
-        chunk_c = (
-            chunk
-            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
-            else np.ascontiguousarray(chunk, dtype=work_dtype)
-        )
-        try:
-            out_chunk = _ectrans.fit(chunk_c, pl, int(resolved_ntrunc))
-        except Exception as exc:
-            _NATIVE_FAILURE = exc
-            _NATIVE_LAST_OK = False
-            raise FullposBackendError(
-                "native FULLPOS/ECTRANS backend failed during spectral fitting"
-            ) from exc
-        _NATIVE_FAILURE = None
-        _NATIVE_LAST_OK = True
-        return np.asarray(out_chunk, dtype=work_dtype)
-
-    out = np.empty((arr.shape[0], _nspec2_from_ntrunc(resolved_ntrunc)), dtype=work_dtype)
-    for start, stop in slices:
-        chunk = arr[start:stop]
-        chunk_c = (
-            chunk
-            if (chunk.dtype == work_dtype and chunk.flags.c_contiguous)
-            else np.ascontiguousarray(chunk, dtype=work_dtype)
-        )
-        try:
-            out_chunk = _ectrans.fit(chunk_c, pl, int(resolved_ntrunc))
-        except Exception as exc:
-            _NATIVE_FAILURE = exc
-            _NATIVE_LAST_OK = False
-            raise FullposBackendError(
-                "native FULLPOS/ECTRANS backend failed during spectral fitting"
-            ) from exc
-        _NATIVE_FAILURE = None
-        _NATIVE_LAST_OK = True
-        out[start:stop] = np.asarray(out_chunk, dtype=work_dtype)
-    return out
+    if arr.shape[1] != source_grid.size:
+        raise ValueError(f"batch fields have {arr.shape[1]} points, expected {source_grid.size}")
+    return _spectral_fit_core(
+        arr,
+        (arr.shape[0],),
+        source_grid=source_grid,
+        ntrunc=ntrunc,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        num_threads=num_threads,
+    )
 
 
 def spectral_synthesis_chunks(
@@ -1425,7 +1676,7 @@ def _prepare_wind_pair(
     grid: GaussianGrid,
     axis: int | tuple[int, ...],
     missing_policy: str,
-) -> tuple[np.ndarray, np.ndarray, tuple[int, ...], tuple[int, ...] | None, np.dtype]:
+) -> tuple[np.ndarray, np.ndarray, tuple[int, ...], tuple[int, ...] | None, np.dtype[Any]]:
     u_arr = np.asarray(u)
     v_arr = np.asarray(v)
     if u_arr.shape != v_arr.shape:
@@ -1438,17 +1689,123 @@ def _prepare_wind_pair(
         if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
         else np.dtype(np.float64)
     )
-    if not u_moved.flags.c_contiguous:
-        u_moved = np.ascontiguousarray(u_moved, dtype=work_dtype)
-    if not v_moved.flags.c_contiguous:
-        v_moved = np.ascontiguousarray(v_moved, dtype=work_dtype)
-    u_flat = u_moved.reshape((-1, grid.size))
-    v_flat = v_moved.reshape((-1, grid.size))
     if u_moved.size == 0:
         raise ValueError("cannot process an empty wind batch")
-    _validate_batch(u_flat, grid, missing_policy=missing_policy)
-    _validate_batch(v_flat, grid, missing_policy=missing_policy)
-    return u_flat, v_flat, leading_shape, inv_perm, work_dtype
+    _validate_finite_field_array(
+        u_moved,
+        missing_policy=missing_policy,
+        context="spectral regridding",
+    )
+    _validate_finite_field_array(
+        v_moved,
+        missing_policy=missing_policy,
+        context="spectral regridding",
+    )
+    return u_moved, v_moved, leading_shape, inv_perm, work_dtype
+
+
+def _run_wind_pair_kernel(
+    u: np.ndarray,
+    v: np.ndarray,
+    *,
+    grid: str | GaussianGrid,
+    ntrunc: int | None,
+    axis: int | tuple[int, ...],
+    chunk_size: int | Literal["auto"] | None,
+    missing_policy: str,
+    gm: np.ndarray | None,
+    rstret: float | None,
+    num_threads: int | None,
+    op_name: str,
+    n_active_fields: int,
+    kernel_fn: Callable[[Any, np.ndarray, np.ndarray, np.ndarray, int, np.ndarray | None, float | None, np.dtype[Any]], Any],
+    dict_shared_keys: frozenset[str] = frozenset(),
+) -> tuple[Any, tuple[int, ...], tuple[int, ...] | None, GaussianGrid, int, np.dtype[Any]]:
+    source_grid = _ensure_grid(grid)
+    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
+    u_moved, v_moved, leading_shape, inv_perm, work_dtype = _prepare_wind_pair(
+        u, v, grid=source_grid, axis=axis, missing_policy=missing_policy
+    )
+    gm_arg = _prepare_gm_arg(gm, source_grid)
+    pl = _native_pl(source_grid)
+    _ectrans = _import_native_backend()
+    backend = _import_helmholtz_backend()
+    nfield = math.prod(leading_shape) if leading_shape else 1
+    op_profile = _spectral_operator_cost_profile(
+        _ectrans,
+        source_grid,
+        pl,
+        resolved_ntrunc,
+        name=op_name,
+        n_active_fields=n_active_fields,
+    )
+    rstret_arg = None if rstret is None else float(rstret)
+    result = _run_slabbed_batch(
+        nfield,
+        source_grid.size,
+        work_dtype.itemsize,
+        n_active_fields=n_active_fields,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        dict_shared_keys=dict_shared_keys,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(u_moved, v_moved, work_dtype=work_dtype),
+        run_chunk=lambda start, stop: kernel_fn(
+            backend,
+            _slice_batch_contiguous(u_moved, leading_shape, start, stop, work_dtype),
+            _slice_batch_contiguous(v_moved, leading_shape, start, stop, work_dtype),
+            pl,
+            int(resolved_ntrunc),
+            gm_arg,
+            rstret_arg,
+            work_dtype,
+        ),
+    )
+    return result, leading_shape, inv_perm, source_grid, resolved_ntrunc, work_dtype
+
+
+def _prepare_spectral_pair(
+    u_or_vor: np.ndarray,
+    v_or_div: np.ndarray,
+    *,
+    ntrunc: int | None,
+    axis: int | tuple[int, ...],
+) -> tuple[np.ndarray, np.ndarray, int, tuple[int, ...], int, int, np.dtype[Any]]:
+    vor_arr = np.asarray(u_or_vor)
+    div_arr = np.asarray(v_or_div)
+    if vor_arr.ndim == 0 or vor_arr.shape != div_arr.shape:
+        raise ValueError("spectral vorticity and divergence must have identical non-scalar shapes")
+    if isinstance(axis, tuple):
+        raise ValueError("spectral axis must be an integer")
+    coeff_axis = int(axis) + vor_arr.ndim if int(axis) < 0 else int(axis)
+    if coeff_axis < 0 or coeff_axis >= vor_arr.ndim:
+        raise ValueError("axis is out of bounds")
+    nspec2 = vor_arr.shape[coeff_axis]
+    resolved_ntrunc = _default_coefficient_ntrunc(ntrunc, nspec2)
+    work_dtype = (
+        np.dtype(np.float32)
+        if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    vor_moved = vor_arr if coeff_axis == vor_arr.ndim - 1 else np.moveaxis(vor_arr, coeff_axis, -1)
+    div_moved = div_arr if coeff_axis == div_arr.ndim - 1 else np.moveaxis(div_arr, coeff_axis, -1)
+    leading_shape = vor_moved.shape[:-1]
+    return vor_moved, div_moved, coeff_axis, leading_shape, nspec2, resolved_ntrunc, work_dtype
+
+
+def _restore_wind_dict_shapes(
+    merged_bufs: dict[str, np.ndarray],
+    target_shape: tuple[int, ...],
+    inv_perm: tuple[int, ...] | None,
+) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    for key, merged in merged_bufs.items():
+        reshaped = merged.reshape(target_shape)
+        if inv_perm is not None:
+            reshaped = np.transpose(reshaped, inv_perm)
+        out[key] = reshaped
+    return out
 
 
 def stretched_map_factor(grid: str | GaussianGrid, rstret: float) -> np.ndarray:
@@ -1472,7 +1829,7 @@ def spectral_vordiv(
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
     axis: int | tuple[int, ...] = -1,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     gm: np.ndarray | None = None,
     rstret: float | None = None,
@@ -1492,71 +1849,26 @@ def spectral_vordiv(
     (``F*``) and reduced (``O*``/``N*``) Gaussian grids, and native
     ``float32``/``float64`` precision.
     """
-    with scoped_threads(num_threads):
-        source_grid = _ensure_grid(grid)
-        resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-        u_flat, v_flat, leading_shape, _inv_perm, work_dtype = _prepare_wind_pair(
-            u, v, grid=source_grid, axis=axis, missing_policy=missing_policy
-        )
-        gm_arg = _prepare_gm_arg(gm, source_grid)
-        pl = _native_pl(source_grid)
-        backend = _import_helmholtz_backend()
-
-        slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
-        if len(slices) == 1:
-            start, stop = slices[0]
-            u_slice = u_flat[start:stop]
-            v_slice = v_flat[start:stop]
-            u_c = (
-                u_slice
-                if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-                else np.ascontiguousarray(u_slice, dtype=work_dtype)
-            )
-            v_c = (
-                v_slice
-                if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-                else np.ascontiguousarray(v_slice, dtype=work_dtype)
-            )
-            vor_c, div_c = backend.uv_to_vordiv(
-                u_c,
-                v_c,
-                pl,
-                int(resolved_ntrunc),
-                gm=gm_arg,
-                rstret=None if rstret is None else float(rstret),
-            )
-            vor_all = np.asarray(vor_c, dtype=work_dtype)
-            div_all = np.asarray(div_c, dtype=work_dtype)
-        else:
-            nspec2 = _nspec2_from_ntrunc(resolved_ntrunc)
-            vor_all = np.empty((u_flat.shape[0], nspec2), dtype=work_dtype)
-            div_all = np.empty((u_flat.shape[0], nspec2), dtype=work_dtype)
-            for start, stop in slices:
-                u_slice = u_flat[start:stop]
-                v_slice = v_flat[start:stop]
-                u_c = (
-                    u_slice
-                    if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-                    else np.ascontiguousarray(u_slice, dtype=work_dtype)
-                )
-                v_c = (
-                    v_slice
-                    if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-                    else np.ascontiguousarray(v_slice, dtype=work_dtype)
-                )
-                vor_c, div_c = backend.uv_to_vordiv(
-                    u_c,
-                    v_c,
-                    pl,
-                    int(resolved_ntrunc),
-                    gm=gm_arg,
-                    rstret=None if rstret is None else float(rstret),
-                )
-                vor_all[start:stop] = np.asarray(vor_c, dtype=work_dtype)
-                div_all[start:stop] = np.asarray(div_c, dtype=work_dtype)
-
-        out_shape = leading_shape + (vor_all.shape[-1],)
-        return vor_all.reshape(out_shape), div_all.reshape(out_shape)
+    (vor_all, div_all), leading_shape, _inv_perm, _grid, _trunc, _dtype = _run_wind_pair_kernel(
+        u,
+        v,
+        grid=grid,
+        ntrunc=ntrunc,
+        axis=axis,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        gm=gm,
+        rstret=rstret,
+        num_threads=num_threads,
+        op_name="spectral_vordiv",
+        n_active_fields=2,
+        kernel_fn=lambda backend, u_c, v_c, pl, trunc, gm_arg, r_arg, w_dt: tuple(
+            np.asarray(arr, dtype=w_dt)
+            for arr in backend.uv_to_vordiv(u_c, v_c, pl, trunc, gm=gm_arg, rstret=r_arg)
+        ),
+    )
+    out_shape = leading_shape + (vor_all.shape[-1],)
+    return vor_all.reshape(out_shape), div_all.reshape(out_shape)
 
 
 def spectral_streamfunction_velocity_potential(
@@ -1566,7 +1878,7 @@ def spectral_streamfunction_velocity_potential(
     grid: str | GaussianGrid | None = None,
     ntrunc: int | None = None,
     axis: int | tuple[int, ...] = -1,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     gm: np.ndarray | None = None,
     rstret: float | None = None,
@@ -1589,129 +1901,67 @@ def spectral_streamfunction_velocity_potential(
     """
     backend = _import_helmholtz_backend()
     if spectral_input or grid is None:
-        vor_arr = np.asarray(u_or_vor)
-        div_arr = np.asarray(v_or_div)
-        if vor_arr.ndim == 0 or vor_arr.shape != div_arr.shape:
-            raise ValueError("spectral vorticity and divergence must have identical non-scalar shapes")
-        if isinstance(axis, tuple):
-            raise ValueError("spectral axis must be an integer")
-        coeff_axis = int(axis) + vor_arr.ndim if int(axis) < 0 else int(axis)
-        if coeff_axis < 0 or coeff_axis >= vor_arr.ndim:
-            raise ValueError("axis is out of bounds")
-        nspec2 = vor_arr.shape[coeff_axis]
-        resolved_ntrunc = _default_coefficient_ntrunc(ntrunc, nspec2)
-        work_dtype = (
-            np.dtype(np.float32)
-            if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32)
-            else np.dtype(np.float64)
+        vor_moved, div_moved, coeff_axis, leading_shape, nspec2, resolved_ntrunc, work_dtype = (
+            _prepare_spectral_pair(u_or_vor, v_or_div, ntrunc=ntrunc, axis=axis)
         )
-        if coeff_axis == vor_arr.ndim - 1 and vor_arr.ndim <= 2:
-            vor_c = (
-                vor_arr
-                if (vor_arr.dtype == work_dtype and vor_arr.flags.c_contiguous)
-                else np.ascontiguousarray(vor_arr, dtype=work_dtype)
-            )
-            div_c = (
-                div_arr
-                if (div_arr.dtype == work_dtype and div_arr.flags.c_contiguous)
-                else np.ascontiguousarray(div_arr, dtype=work_dtype)
-            )
-            with scoped_threads(num_threads):
-                psi_out, chi_out = backend.fpuv2kp_spectral(vor_c, div_c, int(resolved_ntrunc))
-            if psi_out.dtype != work_dtype:
-                psi_out = np.asarray(psi_out, dtype=work_dtype)
-            if chi_out.dtype != work_dtype:
-                chi_out = np.asarray(chi_out, dtype=work_dtype)
-            return psi_out, chi_out
-
-        vor_moved = vor_arr if coeff_axis == vor_arr.ndim - 1 else np.moveaxis(vor_arr, coeff_axis, -1)
-        div_moved = div_arr if coeff_axis == div_arr.ndim - 1 else np.moveaxis(div_arr, coeff_axis, -1)
-        leading_shape = vor_moved.shape[:-1]
-        vor_c = (
-            vor_moved
-            if (vor_moved.dtype == work_dtype and vor_moved.flags.c_contiguous)
-            else np.ascontiguousarray(vor_moved, dtype=work_dtype)
-        ).reshape((-1, nspec2))
-        div_c = (
-            div_moved
-            if (div_moved.dtype == work_dtype and div_moved.flags.c_contiguous)
-            else np.ascontiguousarray(div_moved, dtype=work_dtype)
-        ).reshape((-1, nspec2))
-        with scoped_threads(num_threads):
-            psi_flat, chi_flat = backend.fpuv2kp_spectral(vor_c, div_c, int(resolved_ntrunc))
+        nfield = math.prod(leading_shape) if leading_shape else 1
+        op_profile = _spectral_coeffs_cost_profile(
+            resolved_ntrunc,
+            work_dtype.itemsize,
+            name="fpuv2kp_spectral",
+            n_active_fields=4,
+        )
+        psi_flat, chi_flat = _run_slabbed_batch(
+            nfield,
+            nspec2,
+            work_dtype.itemsize,
+            n_active_fields=4,
+            chunk_size=chunk_size,
+            operator=op_profile,
+            num_threads=num_threads,
+            rust_self_chunked=True,
+            inputs_contiguous=_is_work_contiguous(vor_moved, div_moved, work_dtype=work_dtype),
+            run_chunk=lambda start, stop: tuple(
+                np.asarray(arr, dtype=work_dtype)
+                for arr in backend.fpuv2kp_spectral(
+                    _slice_batch_contiguous(
+                        vor_moved, leading_shape, start, stop, work_dtype, flatten_tail=bool(leading_shape)
+                    ),
+                    _slice_batch_contiguous(
+                        div_moved, leading_shape, start, stop, work_dtype, flatten_tail=bool(leading_shape)
+                    ),
+                    int(resolved_ntrunc),
+                )
+            ),
+        )
         out_shape = leading_shape + (nspec2,)
-        psi_out = (
-            psi_flat if psi_flat.dtype == work_dtype else np.asarray(psi_flat, dtype=work_dtype)
-        ).reshape(out_shape)
-        chi_out = (
-            chi_flat if chi_flat.dtype == work_dtype else np.asarray(chi_flat, dtype=work_dtype)
-        ).reshape(out_shape)
-        if coeff_axis == vor_arr.ndim - 1:
+        psi_out = psi_flat.reshape(out_shape)
+        chi_out = chi_flat.reshape(out_shape)
+        if coeff_axis == vor_moved.ndim - 1:
             return psi_out, chi_out
         return np.moveaxis(psi_out, -1, coeff_axis), np.moveaxis(chi_out, -1, coeff_axis)
 
-    source_grid = _ensure_grid(grid)
-    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-    u_flat, v_flat, leading_shape, inv_perm, work_dtype = _prepare_wind_pair(
-        u_or_vor, v_or_div, grid=source_grid, axis=axis, missing_policy=missing_policy
+    (psi_all, chi_all), leading_shape, inv_perm, source_grid, _trunc, _dtype = _run_wind_pair_kernel(
+        u_or_vor,
+        v_or_div,
+        grid=grid,
+        ntrunc=ntrunc,
+        axis=axis,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        gm=gm,
+        rstret=rstret,
+        num_threads=num_threads,
+        op_name="spectral_streamfunction_velocity_potential",
+        n_active_fields=4,
+        kernel_fn=lambda b_mod, u_c, v_c, pl, trunc, gm_arg, r_arg, w_dt: tuple(
+            np.asarray(arr, dtype=w_dt)
+            for arr in b_mod.streamfunction_velocity_potential(
+                u_c, v_c, pl, trunc, gm=gm_arg, rstret=r_arg
+            )
+        ),
     )
-    gm_arg = _prepare_gm_arg(gm, source_grid)
-    pl = _native_pl(source_grid)
     expected_shape = _horizontal_shape(source_grid)
-
-    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
-    with scoped_threads(num_threads):
-        if len(slices) == 1:
-            start, stop = slices[0]
-            u_slice = u_flat[start:stop]
-            v_slice = v_flat[start:stop]
-            u_c = (
-                u_slice
-                if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-                else np.ascontiguousarray(u_slice, dtype=work_dtype)
-            )
-            v_c = (
-                v_slice
-                if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-                else np.ascontiguousarray(v_slice, dtype=work_dtype)
-            )
-            psi_c, chi_c = backend.streamfunction_velocity_potential(
-                u_c,
-                v_c,
-                pl,
-                int(resolved_ntrunc),
-                gm=gm_arg,
-                rstret=None if rstret is None else float(rstret),
-            )
-            psi_all = np.asarray(psi_c, dtype=work_dtype)
-            chi_all = np.asarray(chi_c, dtype=work_dtype)
-        else:
-            psi_all = np.empty((u_flat.shape[0], source_grid.size), dtype=work_dtype)
-            chi_all = np.empty((u_flat.shape[0], source_grid.size), dtype=work_dtype)
-            for start, stop in slices:
-                u_slice = u_flat[start:stop]
-                v_slice = v_flat[start:stop]
-                u_c = (
-                    u_slice
-                    if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-                    else np.ascontiguousarray(u_slice, dtype=work_dtype)
-                )
-                v_c = (
-                    v_slice
-                    if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-                    else np.ascontiguousarray(v_slice, dtype=work_dtype)
-                )
-                psi_c, chi_c = backend.streamfunction_velocity_potential(
-                    u_c,
-                    v_c,
-                    pl,
-                    int(resolved_ntrunc),
-                    gm=gm_arg,
-                    rstret=None if rstret is None else float(rstret),
-                )
-                psi_all[start:stop] = np.asarray(psi_c, dtype=work_dtype)
-                chi_all[start:stop] = np.asarray(chi_c, dtype=work_dtype)
-
     psi_res = psi_all.reshape(leading_shape + expected_shape)
     chi_res = chi_all.reshape(leading_shape + expected_shape)
     if inv_perm is not None:
@@ -1730,7 +1980,7 @@ def helmholtz_decomposition(
     include_vordiv: bool = False,
     include_ke: bool = False,
     axis: int | tuple[int, ...] = -1,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     gm: np.ndarray | None = None,
     rstret: float | None = None,
@@ -1751,64 +2001,40 @@ def helmholtz_decomposition(
     band-limited fields. Optional ``gm`` / ``rstret`` applies Schmidt map-factor
     scaling on stretched spheres.
     """
-    source_grid = _ensure_grid(grid)
-    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-    u_flat, v_flat, leading_shape, inv_perm, work_dtype = _prepare_wind_pair(
-        u, v, grid=source_grid, axis=axis, missing_policy=missing_policy
-    )
-    gm_arg = _prepare_gm_arg(gm, source_grid)
-    pl = _native_pl(source_grid)
-    expected_shape = _horizontal_shape(source_grid)
-    backend = _import_helmholtz_backend()
-
-    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
-    single_chunk = len(slices) == 1
-    merged_bufs: dict[str, np.ndarray] = {}
-    with scoped_threads(num_threads):
-        for start, stop in slices:
-            u_slice = u_flat[start:stop]
-            v_slice = v_flat[start:stop]
-            u_c = (
-                u_slice
-                if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-                else np.ascontiguousarray(u_slice, dtype=work_dtype)
-            )
-            v_c = (
-                v_slice
-                if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-                else np.ascontiguousarray(v_slice, dtype=work_dtype)
-            )
-            raw = backend.helmholtz_decomposition(
+    n_out = 4 + (2 if include_potentials else 0) + (2 if include_vordiv else 0) + (1 if include_ke else 0)
+    merged_bufs, leading_shape, inv_perm, source_grid, _trunc, _dtype = _run_wind_pair_kernel(
+        u,
+        v,
+        grid=grid,
+        ntrunc=ntrunc,
+        axis=axis,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        gm=gm,
+        rstret=rstret,
+        num_threads=num_threads,
+        op_name="helmholtz_decomposition",
+        n_active_fields=2 + n_out,
+        kernel_fn=lambda backend, u_c, v_c, pl, trunc, gm_arg, r_arg, w_dt: {
+            k: np.asarray(arr_c, dtype=w_dt)
+            for k, arr_c in backend.helmholtz_decomposition(
                 u_c,
                 v_c,
                 pl,
-                int(resolved_ntrunc),
+                trunc,
                 include_potentials=bool(include_potentials),
                 include_vordiv=bool(include_vordiv),
                 include_ke=bool(include_ke),
                 gm=gm_arg,
-                rstret=None if rstret is None else float(rstret),
-            )
-            if single_chunk:
-                for key, arr_c in raw.items():
-                    merged_bufs[key] = np.asarray(arr_c, dtype=work_dtype)
-            else:
-                for key, arr_c in raw.items():
-                    arr_typed = np.asarray(arr_c, dtype=work_dtype)
-                    buf = merged_bufs.get(key)
-                    if buf is None:
-                        buf = np.empty((u_flat.shape[0],) + arr_typed.shape[1:], dtype=work_dtype)
-                        merged_bufs[key] = buf
-                    buf[start:stop] = arr_typed
-
-    out: dict[str, np.ndarray] = {}
-    target_shape = leading_shape + expected_shape
-    for key, merged in merged_bufs.items():
-        reshaped = merged.reshape(target_shape)
-        if inv_perm is not None:
-            reshaped = np.transpose(reshaped, inv_perm)
-        out[key] = reshaped
-    return out
+                rstret=r_arg,
+            ).items()
+        },
+    )
+    return _restore_wind_dict_shapes(
+        merged_bufs,
+        leading_shape + _horizontal_shape(source_grid),
+        inv_perm,
+    )
 
 
 def fpuv2kp(
@@ -1820,7 +2046,7 @@ def fpuv2kp(
     include_vordiv: bool = True,
     include_ke: bool = True,
     axis: int | tuple[int, ...] = -1,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     gm: np.ndarray | None = None,
     rstret: float | None = None,
@@ -1842,68 +2068,45 @@ def fpuv2kp(
             grid=None,
             ntrunc=ntrunc,
             axis=axis,
+            chunk_size=chunk_size,
             spectral_input=True,
             num_threads=num_threads,
         )
         return {"psi": psi_s, "chi": chi_s}
 
-    source_grid = _ensure_grid(grid)
-    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-    u_flat, v_flat, leading_shape, inv_perm, work_dtype = _prepare_wind_pair(
-        u_or_vor, v_or_div, grid=source_grid, axis=axis, missing_policy=missing_policy
-    )
-    gm_arg = _prepare_gm_arg(gm, source_grid)
-    pl = _native_pl(source_grid)
-    expected_shape = _horizontal_shape(source_grid)
-    backend = _import_helmholtz_backend()
-
-    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
-    single_chunk = len(slices) == 1
-    merged_bufs: dict[str, np.ndarray] = {}
-    with scoped_threads(num_threads):
-        for start, stop in slices:
-            u_slice = u_flat[start:stop]
-            v_slice = v_flat[start:stop]
-            u_c = (
-                u_slice
-                if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-                else np.ascontiguousarray(u_slice, dtype=work_dtype)
-            )
-            v_c = (
-                v_slice
-                if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-                else np.ascontiguousarray(v_slice, dtype=work_dtype)
-            )
-            raw = backend.fpuv2kp_grid(
+    n_out = 2 + (2 if include_vordiv else 0) + (1 if include_ke else 0)
+    merged_bufs, leading_shape, inv_perm, source_grid, _trunc, _dtype = _run_wind_pair_kernel(
+        u_or_vor,
+        v_or_div,
+        grid=grid,
+        ntrunc=ntrunc,
+        axis=axis,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        gm=gm,
+        rstret=rstret,
+        num_threads=num_threads,
+        op_name="fpuv2kp",
+        n_active_fields=2 + n_out,
+        kernel_fn=lambda backend, u_c, v_c, pl, trunc, gm_arg, r_arg, w_dt: {
+            k: np.asarray(arr_c, dtype=w_dt)
+            for k, arr_c in backend.fpuv2kp_grid(
                 u_c,
                 v_c,
                 pl,
-                int(resolved_ntrunc),
+                trunc,
                 include_vordiv=bool(include_vordiv),
                 include_ke=bool(include_ke),
                 gm=gm_arg,
-                rstret=None if rstret is None else float(rstret),
-            )
-            if single_chunk:
-                for key, arr_c in raw.items():
-                    merged_bufs[key] = np.asarray(arr_c, dtype=work_dtype)
-            else:
-                for key, arr_c in raw.items():
-                    arr_typed = np.asarray(arr_c, dtype=work_dtype)
-                    buf = merged_bufs.get(key)
-                    if buf is None:
-                        buf = np.empty((u_flat.shape[0],) + arr_typed.shape[1:], dtype=work_dtype)
-                        merged_bufs[key] = buf
-                    buf[start:stop] = arr_typed
-
-    out: dict[str, np.ndarray] = {}
-    target_shape = leading_shape + expected_shape
-    for key, merged in merged_bufs.items():
-        reshaped = merged.reshape(target_shape)
-        if inv_perm is not None:
-            reshaped = np.transpose(reshaped, inv_perm)
-        out[key] = reshaped
-    return out
+                rstret=r_arg,
+            ).items()
+        },
+    )
+    return _restore_wind_dict_shapes(
+        merged_bufs,
+        leading_shape + _horizontal_shape(source_grid),
+        inv_perm,
+    )
 
 
 def spectral_norms(
@@ -1913,6 +2116,7 @@ def spectral_norms(
     axis: int = -1,
     metric: np.ndarray | None = None,
     zero_below_eps: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> dict[str, np.ndarray | float]:
     """Compute exact OpenIFS ``SPECNORM`` / ``FPSPNORMS`` total and per-wavenumber norms.
@@ -1938,14 +2142,11 @@ def spectral_norms(
 
     moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
     leading_shape = moved.shape[:-1]
-    work_dtype = np.float32 if moved.dtype == np.float32 else np.float64
+    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
 
     if arr.ndim == 1:
-        moved_c = (
-            moved
-            if (moved.dtype == work_dtype and moved.flags.c_contiguous)
-            else np.ascontiguousarray(moved, dtype=work_dtype)
-        )
+        _validate_chunk_size_arg(chunk_size, 1)
+        moved_c = _ensure_work_contiguous(moved, work_dtype)
         with scoped_threads(num_threads):
             raw = backend.spectral_norms(
                 moved_c,
@@ -1961,31 +2162,40 @@ def spectral_norms(
             "energy_by_m": np.asarray(raw["energy_by_m"], dtype=np.float64),
         }
 
-    flat = (
-        moved
-        if (moved.dtype == work_dtype and moved.flags.c_contiguous)
-        else np.ascontiguousarray(moved, dtype=work_dtype)
-    ).reshape((-1, nspec2))
-    with scoped_threads(num_threads):
-        raw = backend.spectral_norms(
-            flat,
-            int(resolved_ntrunc),
-            metric=metric_arg,
-            zero_below_eps=bool(zero_below_eps),
-        )
+    nfield = math.prod(leading_shape) if leading_shape else 1
+    op_profile = _spectral_coeffs_cost_profile(
+        resolved_ntrunc,
+        work_dtype.itemsize,
+        name="spectral_norms",
+        n_active_fields=1,
+    )
+    raw_merged = _run_slabbed_batch(
+        nfield,
+        nspec2,
+        work_dtype.itemsize,
+        n_active_fields=1,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(moved, work_dtype=work_dtype),
+        run_chunk=lambda start, stop: {
+            k: np.asarray(v, dtype=np.float64)
+            for k, v in backend.spectral_norms(
+                _slice_batch_contiguous(moved, leading_shape, start, stop, work_dtype),
+                int(resolved_ntrunc),
+                metric=metric_arg,
+                zero_below_eps=bool(zero_below_eps),
+            ).items()
+        },
+    )
     stride = resolved_ntrunc + 1
     return {
-        "rms": np.asarray(raw["rms"], dtype=np.float64).reshape(leading_shape),
-        "total_energy": np.asarray(raw["total_energy"], dtype=np.float64).reshape(leading_shape),
-        "energy_by_n": np.asarray(raw["energy_by_n"], dtype=np.float64).reshape(
-            leading_shape + (stride,)
-        ),
-        "rms_by_n": np.asarray(raw["rms_by_n"], dtype=np.float64).reshape(
-            leading_shape + (stride,)
-        ),
-        "energy_by_m": np.asarray(raw["energy_by_m"], dtype=np.float64).reshape(
-            leading_shape + (stride,)
-        ),
+        "rms": raw_merged["rms"].reshape(leading_shape),
+        "total_energy": raw_merged["total_energy"].reshape(leading_shape),
+        "energy_by_n": raw_merged["energy_by_n"].reshape(leading_shape + (stride,)),
+        "rms_by_n": raw_merged["rms_by_n"].reshape(leading_shape + (stride,)),
+        "energy_by_m": raw_merged["energy_by_m"].reshape(leading_shape + (stride,)),
     }
 
 
@@ -1997,7 +2207,7 @@ def kinetic_energy_spectrum(
     ntrunc: int | None = None,
     spectral_input: bool = False,
     axis: int | tuple[int, ...] = -1,
-    chunk_size: int | None = 64,
+    chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     gm: np.ndarray | None = None,
     rstret: float | None = None,
@@ -2025,162 +2235,83 @@ def kinetic_energy_spectrum(
     """
     backend = _import_helmholtz_backend()
     if spectral_input or grid is None:
-        vor_arr = np.asarray(u_or_vor)
-        div_arr = np.asarray(v_or_div)
-        if vor_arr.ndim == 0 or vor_arr.shape != div_arr.shape:
-            raise ValueError(
-                "spectral vorticity and divergence must have identical non-scalar shapes"
-            )
-        if isinstance(axis, tuple):
-            raise ValueError("spectral axis must be an integer")
-        coeff_axis = int(axis) + vor_arr.ndim if int(axis) < 0 else int(axis)
-        if coeff_axis < 0 or coeff_axis >= vor_arr.ndim:
-            raise ValueError("axis is out of bounds")
-        nspec2 = vor_arr.shape[coeff_axis]
-        resolved_ntrunc = _default_coefficient_ntrunc(ntrunc, nspec2)
-        work_dtype = (
-            np.dtype(np.float32)
-            if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32)
-            else np.dtype(np.float64)
+        vor_moved, div_moved, _coeff_axis, leading_shape, nspec2, resolved_ntrunc, work_dtype = (
+            _prepare_spectral_pair(u_or_vor, v_or_div, ntrunc=ntrunc, axis=axis)
         )
-        if coeff_axis == vor_arr.ndim - 1 and vor_arr.ndim <= 2:
-            vor_c = (
-                vor_arr
-                if (vor_arr.dtype == work_dtype and vor_arr.flags.c_contiguous)
-                else np.ascontiguousarray(vor_arr, dtype=work_dtype)
-            )
-            div_c = (
-                div_arr
-                if (div_arr.dtype == work_dtype and div_arr.flags.c_contiguous)
-                else np.ascontiguousarray(div_arr, dtype=work_dtype)
-            )
-            with scoped_threads(num_threads):
-                raw = backend.kinetic_energy_spectrum_spectral(vor_c, div_c, int(resolved_ntrunc))
-            return {
-                "wavenumber": np.asarray(raw["wavenumber"], dtype=np.int64),
-                "total": np.asarray(raw["total"], dtype=np.float64),
-                "rotational": np.asarray(raw["rotational"], dtype=np.float64),
-                "divergent": np.asarray(raw["divergent"], dtype=np.float64),
-            }
-
-        vor_moved = vor_arr if coeff_axis == vor_arr.ndim - 1 else np.moveaxis(vor_arr, coeff_axis, -1)
-        div_moved = div_arr if coeff_axis == div_arr.ndim - 1 else np.moveaxis(div_arr, coeff_axis, -1)
-        leading_shape = vor_moved.shape[:-1]
-        vor_c = (
-            vor_moved
-            if (vor_moved.dtype == work_dtype and vor_moved.flags.c_contiguous)
-            else np.ascontiguousarray(vor_moved, dtype=work_dtype)
-        ).reshape((-1, nspec2))
-        div_c = (
-            div_moved
-            if (div_moved.dtype == work_dtype and div_moved.flags.c_contiguous)
-            else np.ascontiguousarray(div_moved, dtype=work_dtype)
-        ).reshape((-1, nspec2))
-        with scoped_threads(num_threads):
-            raw = backend.kinetic_energy_spectrum_spectral(vor_c, div_c, int(resolved_ntrunc))
+        nfield = math.prod(leading_shape) if leading_shape else 1
+        op_profile = _spectral_coeffs_cost_profile(
+            resolved_ntrunc,
+            work_dtype.itemsize,
+            name="kinetic_energy_spectrum_spectral",
+            n_active_fields=2,
+        )
+        raw_merged = _run_slabbed_batch(
+            nfield,
+            nspec2,
+            work_dtype.itemsize,
+            n_active_fields=2,
+            chunk_size=chunk_size,
+            operator=op_profile,
+            num_threads=num_threads,
+            dict_shared_keys=frozenset({"wavenumber"}),
+            rust_self_chunked=True,
+            inputs_contiguous=_is_work_contiguous(vor_moved, div_moved, work_dtype=work_dtype),
+            run_chunk=lambda start, stop: {
+                k: np.asarray(v, dtype=np.int64 if k == "wavenumber" else np.float64)
+                for k, v in backend.kinetic_energy_spectrum_spectral(
+                    _slice_batch_contiguous(
+                        vor_moved, leading_shape, start, stop, work_dtype, flatten_tail=bool(leading_shape)
+                    ),
+                    _slice_batch_contiguous(
+                        div_moved, leading_shape, start, stop, work_dtype, flatten_tail=bool(leading_shape)
+                    ),
+                    int(resolved_ntrunc),
+                ).items()
+            },
+        )
         stride = resolved_ntrunc + 1
         out_shape = leading_shape + (stride,)
         return {
-            "wavenumber": np.asarray(raw["wavenumber"], dtype=np.int64),
-            "total": np.asarray(raw["total"], dtype=np.float64).reshape(out_shape),
-            "rotational": np.asarray(raw["rotational"], dtype=np.float64).reshape(out_shape),
-            "divergent": np.asarray(raw["divergent"], dtype=np.float64).reshape(out_shape),
+            "wavenumber": raw_merged["wavenumber"],
+            "total": raw_merged["total"].reshape(out_shape),
+            "rotational": raw_merged["rotational"].reshape(out_shape),
+            "divergent": raw_merged["divergent"].reshape(out_shape),
         }
 
-    source_grid = _ensure_grid(grid)
-    resolved_ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
-    u_flat, v_flat, leading_shape, _inv_perm, work_dtype = _prepare_wind_pair(
-        u_or_vor, v_or_div, grid=source_grid, axis=axis, missing_policy=missing_policy
+    raw_merged, leading_shape, _inv_perm, _grid, resolved_ntrunc, _dtype = _run_wind_pair_kernel(
+        u_or_vor,
+        v_or_div,
+        grid=grid,
+        ntrunc=ntrunc,
+        axis=axis,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        gm=gm,
+        rstret=rstret,
+        num_threads=num_threads,
+        op_name="kinetic_energy_spectrum",
+        n_active_fields=2,
+        dict_shared_keys=frozenset({"wavenumber"}),
+        kernel_fn=lambda b_mod, u_c, v_c, pl, trunc, gm_arg, r_arg, _w_dt: {
+            k: np.asarray(v, dtype=np.int64 if k == "wavenumber" else np.float64)
+            for k, v in b_mod.kinetic_energy_spectrum_grid(
+                u_c, v_c, pl, trunc, gm=gm_arg, rstret=r_arg
+            ).items()
+        },
     )
-    gm_arg = _prepare_gm_arg(gm, source_grid)
-    pl = _native_pl(source_grid)
     stride = resolved_ntrunc + 1
     out_shape = leading_shape + (stride,)
-
-    slices = list(_chunk_slices(u_flat.shape[0], chunk_size))
-    if len(slices) == 1:
-        start, stop = slices[0]
-        u_slice = u_flat[start:stop]
-        v_slice = v_flat[start:stop]
-        u_c = (
-            u_slice
-            if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-            else np.ascontiguousarray(u_slice, dtype=work_dtype)
-        )
-        v_c = (
-            v_slice
-            if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-            else np.ascontiguousarray(v_slice, dtype=work_dtype)
-        )
-        with scoped_threads(num_threads):
-            raw = backend.kinetic_energy_spectrum_grid(
-                u_c,
-                v_c,
-                pl,
-                int(resolved_ntrunc),
-                gm=gm_arg,
-                rstret=None if rstret is None else float(rstret),
-            )
-        return {
-            "wavenumber": np.asarray(raw["wavenumber"], dtype=np.int64),
-            "total": np.asarray(raw["total"], dtype=np.float64).reshape(out_shape),
-            "rotational": np.asarray(raw["rotational"], dtype=np.float64).reshape(out_shape),
-            "divergent": np.asarray(raw["divergent"], dtype=np.float64).reshape(out_shape),
-        }
-
-    nfield = u_flat.shape[0]
-    tot_all = np.empty((nfield, stride), dtype=np.float64)
-    rot_all = np.empty((nfield, stride), dtype=np.float64)
-    div_all = np.empty((nfield, stride), dtype=np.float64)
-    wavenumbers: np.ndarray | None = None
-    with scoped_threads(num_threads):
-        for start, stop in slices:
-            u_slice = u_flat[start:stop]
-            v_slice = v_flat[start:stop]
-            u_c = (
-                u_slice
-                if (u_slice.dtype == work_dtype and u_slice.flags.c_contiguous)
-                else np.ascontiguousarray(u_slice, dtype=work_dtype)
-            )
-            v_c = (
-                v_slice
-                if (v_slice.dtype == work_dtype and v_slice.flags.c_contiguous)
-                else np.ascontiguousarray(v_slice, dtype=work_dtype)
-            )
-            raw = backend.kinetic_energy_spectrum_grid(
-                u_c,
-                v_c,
-                pl,
-                int(resolved_ntrunc),
-                gm=gm_arg,
-                rstret=None if rstret is None else float(rstret),
-            )
-            if wavenumbers is None:
-                wavenumbers = np.asarray(raw["wavenumber"], dtype=np.int64)
-            tot_all[start:stop] = np.asarray(raw["total"], dtype=np.float64)
-            rot_all[start:stop] = np.asarray(raw["rotational"], dtype=np.float64)
-            div_all[start:stop] = np.asarray(raw["divergent"], dtype=np.float64)
-
     return {
-        "wavenumber": (
-            np.arange(stride, dtype=np.int64) if wavenumbers is None else wavenumbers
-        ),
-        "total": tot_all.reshape(out_shape),
-        "rotational": rot_all.reshape(out_shape),
-        "divergent": div_all.reshape(out_shape),
+        "wavenumber": raw_merged["wavenumber"],
+        "total": raw_merged["total"].reshape(out_shape),
+        "rotational": raw_merged["rotational"].reshape(out_shape),
+        "divergent": raw_merged["divergent"].reshape(out_shape),
     }
 
 
 # ---------------------------------------------------------------------------
 # Biperiodic 2D LAM (etrans) & HEALPix Spherical Harmonic API
 # ---------------------------------------------------------------------------
-
-
-def _ensure_c_spectral(arr: np.ndarray) -> tuple[np.ndarray, np.dtype]:
-    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    if arr.dtype == work_dtype and arr.flags.c_contiguous:
-        return arr, work_dtype
-    return np.ascontiguousarray(arr, dtype=work_dtype), work_dtype
 
 
 def lam_geometry_info(
@@ -2202,6 +2333,69 @@ def lam_geometry_info(
     return dict(backend.lam_geometry_info(int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)))
 
 
+def _run_lam_batch(
+    arr: np.ndarray,
+    *,
+    min_ndim: int,
+    tail_ndim: int,
+    nx: int,
+    ny: int,
+    nmsmax: int,
+    nsmax: int,
+    cols_per_unit: int,
+    n_active_fields: int,
+    out_tail_shape: tuple[int, ...],
+    chunk_size: int | Literal["auto"] | None,
+    num_threads: int | None,
+    op_name: str,
+    err_msg: str,
+    kernel_fn: Callable[[Any, np.ndarray, np.dtype[Any]], Any],
+) -> Any:
+    if arr.ndim < min_ndim:
+        raise ValueError(err_msg)
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    lead_shape = arr.shape[:-tail_ndim]
+    nfield = math.prod(lead_shape) if lead_shape else 1
+    backend = _import_helmholtz_backend()
+    op_profile = _lam_operator_cost_profile(
+        nx,
+        ny,
+        nmsmax,
+        nsmax,
+        work_dtype.itemsize,
+        name=op_name,
+        n_active_fields=n_active_fields,
+        cols_per_unit=cols_per_unit,
+    )
+    res = _run_slabbed_batch(
+        nfield,
+        cols_per_unit,
+        work_dtype.itemsize,
+        n_active_fields=n_active_fields,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(arr, work_dtype=work_dtype),
+        run_chunk=lambda start, stop: kernel_fn(
+            backend,
+            _slice_batch_contiguous(
+                arr, lead_shape, start, stop, work_dtype, flatten_tail=False
+            ),
+            work_dtype,
+        ),
+    )
+    if not lead_shape:
+        return res
+    if isinstance(res, dict):
+        return {k: np.asarray(v, dtype=np.float64).reshape(lead_shape) for k, v in res.items()}
+    if isinstance(res, tuple):
+        return tuple(np.asarray(item, dtype=work_dtype).reshape(lead_shape + out_tail_shape) for item in res)
+    arr_out = np.asarray(res, dtype=work_dtype)
+    resolved_tail = out_tail_shape if out_tail_shape else (arr_out.shape[-1],)
+    return arr_out.reshape(lead_shape + resolved_tail)
+
+
 def lam_fit(
     values: np.ndarray,
     *,
@@ -2209,6 +2403,7 @@ def lam_fit(
     dy: float,
     nmsmax: int,
     nsmax: int,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Forward 2D biperiodic LAM spectral transform (``EDIR_TRANS``): ``(..., ny, nx) -> (..., nspec2)``.
@@ -2220,19 +2415,28 @@ def lam_fit(
     ``nsmax <= ny // 2``. Preserves native ``float32``/``float64`` precision.
     """
     arr = np.asarray(values)
-    if arr.ndim < 2:
-        raise ValueError("lam_fit expects at least 2D array (..., ny, nx)")
-    arr_c, work_dtype = _ensure_c_spectral(arr)
-    lead_shape = arr_c.shape[:-2]
-    ny, nx = arr_c.shape[-2], arr_c.shape[-1]
-    backend = _import_helmholtz_backend()
-    inp = arr_c if not lead_shape else arr_c.reshape((-1, ny, nx))
-    with scoped_threads(num_threads):
-        out = np.asarray(
+    ny = arr.shape[-2] if arr.ndim >= 2 else 1
+    nx = arr.shape[-1] if arr.ndim >= 2 else 1
+    return _run_lam_batch(
+        arr,
+        min_ndim=2,
+        tail_ndim=2,
+        nx=nx,
+        ny=ny,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        cols_per_unit=ny * nx,
+        n_active_fields=2,
+        out_tail_shape=(),
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        op_name="lam_fit",
+        err_msg="lam_fit expects at least 2D array (..., ny, nx)",
+        kernel_fn=lambda backend, inp, w_dt: np.asarray(
             backend.lam_fit(inp, float(dx), float(dy), int(nmsmax), int(nsmax)),
-            dtype=work_dtype,
-        )
-    return out if not lead_shape else out.reshape(lead_shape + (out.shape[-1],))
+            dtype=w_dt,
+        ),
+    )
 
 
 def lam_synthesis(
@@ -2244,6 +2448,7 @@ def lam_synthesis(
     dy: float,
     nmsmax: int,
     nsmax: int,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Inverse 2D biperiodic LAM spectral transform (``EINV_TRANS``): ``(..., nspec2) -> (..., ny, nx)``.
@@ -2254,18 +2459,27 @@ def lam_synthesis(
     elliptic-band-limited fields.
     """
     arr = np.asarray(coefficients)
-    if arr.ndim < 1:
-        raise ValueError("lam_synthesis expects at least 1D array (..., nspec2)")
-    arr_c, work_dtype = _ensure_c_spectral(arr)
-    lead_shape, nspec2 = arr_c.shape[:-1], arr_c.shape[-1]
-    backend = _import_helmholtz_backend()
-    inp = arr_c if not lead_shape else arr_c.reshape((-1, nspec2))
-    with scoped_threads(num_threads):
-        out = np.asarray(
+    nspec2 = arr.shape[-1] if arr.ndim >= 1 else 1
+    return _run_lam_batch(
+        arr,
+        min_ndim=1,
+        tail_ndim=1,
+        nx=nx,
+        ny=ny,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        cols_per_unit=max(int(ny) * int(nx), int(nspec2)),
+        n_active_fields=2,
+        out_tail_shape=(int(ny), int(nx)),
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        op_name="lam_synthesis",
+        err_msg="lam_synthesis expects at least 1D array (..., nspec2)",
+        kernel_fn=lambda backend, inp, w_dt: np.asarray(
             backend.lam_synthesis(inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)),
-            dtype=work_dtype,
-        )
-    return out if not lead_shape else out.reshape(lead_shape + (int(ny), int(nx)))
+            dtype=w_dt,
+        ),
+    )
 
 
 def lam_derivatives(
@@ -2275,6 +2489,7 @@ def lam_derivatives(
     dy: float,
     nmsmax: int,
     nsmax: int,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute grid-space 2D LAM spectral derivatives ``(df/dx, df/dy)`` (``ESPNSDE`` + E-W).
@@ -2286,21 +2501,28 @@ def lam_derivatives(
     with identical shape and ``float32``/``float64`` precision.
     """
     arr = np.asarray(values)
-    if arr.ndim < 2:
-        raise ValueError("lam_derivatives expects at least 2D array (..., ny, nx)")
-    arr_c, work_dtype = _ensure_c_spectral(arr)
-    lead_shape = arr_c.shape[:-2]
-    ny, nx = arr_c.shape[-2], arr_c.shape[-1]
-    backend = _import_helmholtz_backend()
-    inp = arr_c if not lead_shape else arr_c.reshape((-1, ny, nx))
-    with scoped_threads(num_threads):
-        df_dx, df_dy = backend.lam_derivatives(inp, float(dx), float(dy), int(nmsmax), int(nsmax))
-    out_dx = np.asarray(df_dx, dtype=work_dtype)
-    out_dy = np.asarray(df_dy, dtype=work_dtype)
-    if lead_shape:
-        out_dx = out_dx.reshape(lead_shape + (ny, nx))
-        out_dy = out_dy.reshape(lead_shape + (ny, nx))
-    return out_dx, out_dy
+    ny = arr.shape[-2] if arr.ndim >= 2 else 1
+    nx = arr.shape[-1] if arr.ndim >= 2 else 1
+    return _run_lam_batch(
+        arr,
+        min_ndim=2,
+        tail_ndim=2,
+        nx=nx,
+        ny=ny,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        cols_per_unit=ny * nx,
+        n_active_fields=3,
+        out_tail_shape=(ny, nx),
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        op_name="lam_derivatives",
+        err_msg="lam_derivatives expects at least 2D array (..., ny, nx)",
+        kernel_fn=lambda backend, inp, w_dt: tuple(
+            np.asarray(item, dtype=w_dt)
+            for item in backend.lam_derivatives(inp, float(dx), float(dy), int(nmsmax), int(nsmax))
+        ),
+    )
 
 
 def lam_derivatives_spectral(
@@ -2312,6 +2534,7 @@ def lam_derivatives_spectral(
     dy: float,
     nmsmax: int,
     nsmax: int,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute spectral-space 2D LAM derivatives ``(d/dx, d/dy)`` on ``(..., nspec2)`` spectra.
@@ -2321,22 +2544,29 @@ def lam_derivatives_spectral(
     :func:`lam_fit` for ``nspec2`` layout.
     """
     arr = np.asarray(coefficients)
-    if arr.ndim < 1:
-        raise ValueError("lam_derivatives_spectral expects at least 1D array (..., nspec2)")
-    arr_c, work_dtype = _ensure_c_spectral(arr)
-    lead_shape, nspec2 = arr_c.shape[:-1], arr_c.shape[-1]
-    backend = _import_helmholtz_backend()
-    inp = arr_c if not lead_shape else arr_c.reshape((-1, nspec2))
-    with scoped_threads(num_threads):
-        df_dx, df_dy = backend.lam_derivatives_spectral(
-            inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
-        )
-    out_dx = np.asarray(df_dx, dtype=work_dtype)
-    out_dy = np.asarray(df_dy, dtype=work_dtype)
-    if lead_shape:
-        out_dx = out_dx.reshape(lead_shape + (nspec2,))
-        out_dy = out_dy.reshape(lead_shape + (nspec2,))
-    return out_dx, out_dy
+    nspec2 = arr.shape[-1] if arr.ndim >= 1 else 1
+    return _run_lam_batch(
+        arr,
+        min_ndim=1,
+        tail_ndim=1,
+        nx=nx,
+        ny=ny,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        cols_per_unit=nspec2,
+        n_active_fields=3,
+        out_tail_shape=(nspec2,),
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        op_name="lam_derivatives_spectral",
+        err_msg="lam_derivatives_spectral expects at least 1D array (..., nspec2)",
+        kernel_fn=lambda backend, inp, w_dt: tuple(
+            np.asarray(item, dtype=w_dt)
+            for item in backend.lam_derivatives_spectral(
+                inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
+            )
+        ),
+    )
 
 
 def lam_uv_to_vordiv(
@@ -2349,6 +2579,7 @@ def lam_uv_to_vordiv(
     dy: float,
     nmsmax: int,
     nsmax: int,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, float | np.ndarray]:
     """Convert spectral LAM winds ``(u_spec, v_spec)`` to ``(vor, div, mean_u, mean_v)`` (``EUVTVD``).
@@ -2363,26 +2594,62 @@ def lam_uv_to_vordiv(
     v_arr = np.asarray(v_spec)
     if u_arr.shape != v_arr.shape or u_arr.ndim < 1:
         raise ValueError("u_spec and v_spec must have identical >=1D shapes (..., nspec2)")
-    work_dtype = np.dtype(np.float32) if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32) else np.dtype(np.float64)
-    u_c = u_arr if (u_arr.dtype == work_dtype and u_arr.flags.c_contiguous) else np.ascontiguousarray(u_arr, dtype=work_dtype)
-    v_c = v_arr if (v_arr.dtype == work_dtype and v_arr.flags.c_contiguous) else np.ascontiguousarray(v_arr, dtype=work_dtype)
-    lead_shape, nspec2 = u_c.shape[:-1], u_c.shape[-1]
+    work_dtype = (
+        np.dtype(np.float32)
+        if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    lead_shape, nspec2 = u_arr.shape[:-1], u_arr.shape[-1]
+    nfield = math.prod(lead_shape) if lead_shape else 1
     backend = _import_helmholtz_backend()
-    u_in = u_c if not lead_shape else u_c.reshape((-1, nspec2))
-    v_in = v_c if not lead_shape else v_c.reshape((-1, nspec2))
-    with scoped_threads(num_threads):
+    op_profile = _lam_operator_cost_profile(
+        nx,
+        ny,
+        nmsmax,
+        nsmax,
+        work_dtype.itemsize,
+        name="lam_uv_to_vordiv",
+        n_active_fields=4,
+        cols_per_unit=nspec2,
+    )
+
+    def _run_chunk(start: int, stop: int) -> tuple[Any, Any, Any, Any]:
+        u_in = _slice_batch_contiguous(u_arr, lead_shape, start, stop, work_dtype, flatten_tail=False)
+        v_in = _slice_batch_contiguous(v_arr, lead_shape, start, stop, work_dtype, flatten_tail=False)
         vor, div, mean_u, mean_v = backend.lam_uv_to_vordiv(
             u_in, v_in, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
         )
-    vor_out = np.asarray(vor, dtype=work_dtype)
-    div_out = np.asarray(div, dtype=work_dtype)
+        vor_out = np.asarray(vor, dtype=work_dtype)
+        div_out = np.asarray(div, dtype=work_dtype)
+        if not lead_shape:
+            return vor_out, div_out, float(mean_u), float(mean_v)
+        return (
+            vor_out,
+            div_out,
+            np.asarray(mean_u, dtype=np.float64),
+            np.asarray(mean_v, dtype=np.float64),
+        )
+
+    res = _run_slabbed_batch(
+        nfield,
+        nspec2,
+        work_dtype.itemsize,
+        n_active_fields=4,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(u_arr, v_arr, work_dtype=work_dtype),
+        run_chunk=_run_chunk,
+    )
     if not lead_shape:
-        return vor_out, div_out, float(mean_u), float(mean_v)
+        return res
+    vor_all, div_all, mu_all, mv_all = res
     return (
-        vor_out.reshape(lead_shape + (nspec2,)),
-        div_out.reshape(lead_shape + (nspec2,)),
-        np.asarray(mean_u, dtype=np.float64).reshape(lead_shape),
-        np.asarray(mean_v, dtype=np.float64).reshape(lead_shape),
+        vor_all.reshape(lead_shape + (nspec2,)),
+        div_all.reshape(lead_shape + (nspec2,)),
+        mu_all.reshape(lead_shape),
+        mv_all.reshape(lead_shape),
     )
 
 
@@ -2398,6 +2665,7 @@ def lam_vordiv_to_uv(
     nsmax: int,
     mean_u=None,
     mean_v=None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Invert spectral LAM ``(vor_spec, div_spec)`` to ``(u_spec, v_spec)`` (``EVDTUV``).
@@ -2411,30 +2679,68 @@ def lam_vordiv_to_uv(
     div_arr = np.asarray(div_spec)
     if vor_arr.shape != div_arr.shape or vor_arr.ndim < 1:
         raise ValueError("vor_spec and div_spec must have identical >=1D shapes (..., nspec2)")
-    work_dtype = np.dtype(np.float32) if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32) else np.dtype(np.float64)
-    vor_c = vor_arr if (vor_arr.dtype == work_dtype and vor_arr.flags.c_contiguous) else np.ascontiguousarray(vor_arr, dtype=work_dtype)
-    div_c = div_arr if (div_arr.dtype == work_dtype and div_arr.flags.c_contiguous) else np.ascontiguousarray(div_arr, dtype=work_dtype)
-    lead_shape, nspec2 = vor_c.shape[:-1], vor_c.shape[-1]
+    work_dtype = (
+        np.dtype(np.float32)
+        if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
+    lead_shape, nspec2 = vor_arr.shape[:-1], vor_arr.shape[-1]
+    nfield = math.prod(lead_shape) if lead_shape else 1
     backend = _import_helmholtz_backend()
-    vor_in = vor_c if not lead_shape else vor_c.reshape((-1, nspec2))
-    div_in = div_c if not lead_shape else div_c.reshape((-1, nspec2))
-    mu_arg = None if mean_u is None else (float(mean_u) if not lead_shape else np.ascontiguousarray(mean_u, dtype=np.float64).reshape(-1))
-    mv_arg = None if mean_v is None else (float(mean_v) if not lead_shape else np.ascontiguousarray(mean_v, dtype=np.float64).reshape(-1))
-    with scoped_threads(num_threads):
-        u_out, v_out = backend.lam_vordiv_to_uv(
-            vor_in,
-            div_in,
-            int(nx),
-            int(ny),
-            float(dx),
-            float(dy),
-            int(nmsmax),
-            int(nsmax),
-            mean_u=mu_arg,
-            mean_v=mv_arg,
-        )
-    u_res = np.asarray(u_out, dtype=work_dtype)
-    v_res = np.asarray(v_out, dtype=work_dtype)
+    op_profile = _lam_operator_cost_profile(
+        nx,
+        ny,
+        nmsmax,
+        nsmax,
+        work_dtype.itemsize,
+        name="lam_vordiv_to_uv",
+        n_active_fields=4,
+        cols_per_unit=nspec2,
+    )
+
+    def _prep_mean_vec(m_val: Any) -> float | np.ndarray | None:
+        if m_val is None:
+            return None
+        if not lead_shape or np.ndim(m_val) == 0:
+            return float(m_val)
+        return np.ascontiguousarray(m_val, dtype=np.float64).reshape(-1)
+
+    mu_prepped = _prep_mean_vec(mean_u)
+    mv_prepped = _prep_mean_vec(mean_v)
+
+    def _slice_mean(m_prep: float | np.ndarray | None, start: int, stop: int) -> float | np.ndarray | None:
+        if m_prep is None or isinstance(m_prep, float):
+            return m_prep
+        if m_prep.size != nfield:
+            return m_prep
+        return m_prep[start:stop]
+
+    u_res, v_res = _run_slabbed_batch(
+        nfield,
+        nspec2,
+        work_dtype.itemsize,
+        n_active_fields=4,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(vor_arr, div_arr, work_dtype=work_dtype),
+        run_chunk=lambda start, stop: tuple(
+            np.asarray(item, dtype=work_dtype)
+            for item in backend.lam_vordiv_to_uv(
+                _slice_batch_contiguous(vor_arr, lead_shape, start, stop, work_dtype, flatten_tail=False),
+                _slice_batch_contiguous(div_arr, lead_shape, start, stop, work_dtype, flatten_tail=False),
+                int(nx),
+                int(ny),
+                float(dx),
+                float(dy),
+                int(nmsmax),
+                int(nsmax),
+                mean_u=_slice_mean(mu_prepped, start, stop),
+                mean_v=_slice_mean(mv_prepped, start, stop),
+            )
+        ),
+    )
     if lead_shape:
         u_res = u_res.reshape(lead_shape + (nspec2,))
         v_res = v_res.reshape(lead_shape + (nspec2,))
@@ -2454,6 +2760,7 @@ def lam_spectral_filter(
     order: float = 4.0,
     strength: float = 36.0,
     weights: np.ndarray | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Apply a fused grid-space 2D LAM spectral filter to ``(..., ny, nx)`` fields.
@@ -2466,15 +2773,24 @@ def lam_spectral_filter(
     and ``"custom"`` (explicit real weights of length ``n_modes``).
     """
     arr = np.asarray(values)
-    if arr.ndim < 2:
-        raise ValueError("lam_spectral_filter expects at least 2D array (..., ny, nx)")
-    arr_c, work_dtype = _ensure_c_spectral(arr)
-    lead_shape = arr_c.shape[:-2]
-    ny, nx = arr_c.shape[-2], arr_c.shape[-1]
-    backend = _import_helmholtz_backend()
-    inp = arr_c if not lead_shape else arr_c.reshape((-1, ny, nx))
-    with scoped_threads(num_threads):
-        out = np.asarray(
+    ny = arr.shape[-2] if arr.ndim >= 2 else 1
+    nx = arr.shape[-1] if arr.ndim >= 2 else 1
+    return _run_lam_batch(
+        arr,
+        min_ndim=2,
+        tail_ndim=2,
+        nx=nx,
+        ny=ny,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        cols_per_unit=ny * nx,
+        n_active_fields=2,
+        out_tail_shape=(ny, nx),
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        op_name="lam_spectral_filter",
+        err_msg="lam_spectral_filter expects at least 2D array (..., ny, nx)",
+        kernel_fn=lambda backend, inp, w_dt: np.asarray(
             backend.lam_spectral_filter(
                 inp,
                 float(dx),
@@ -2488,9 +2804,9 @@ def lam_spectral_filter(
                 strength=float(strength),
                 weights=weights,
             ),
-            dtype=work_dtype,
-        )
-    return out if not lead_shape else out.reshape(lead_shape + (ny, nx))
+            dtype=w_dt,
+        ),
+    )
 
 
 def lam_spectral_filter_coeffs(
@@ -2508,6 +2824,7 @@ def lam_spectral_filter_coeffs(
     order: float = 4.0,
     strength: float = 36.0,
     weights: np.ndarray | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Apply a 2D LAM filter directly to ``(..., nspec2)`` elliptic spectral coefficients.
@@ -2516,14 +2833,23 @@ def lam_spectral_filter_coeffs(
     :func:`lam_spectral_filter` without an FFT round-trip.
     """
     arr = np.asarray(coefficients)
-    if arr.ndim < 1:
-        raise ValueError("lam_spectral_filter_coeffs expects at least 1D array (..., nspec2)")
-    arr_c, work_dtype = _ensure_c_spectral(arr)
-    lead_shape, nspec2 = arr_c.shape[:-1], arr_c.shape[-1]
-    backend = _import_helmholtz_backend()
-    inp = arr_c if not lead_shape else arr_c.reshape((-1, nspec2))
-    with scoped_threads(num_threads):
-        out = np.asarray(
+    nspec2 = arr.shape[-1] if arr.ndim >= 1 else 1
+    return _run_lam_batch(
+        arr,
+        min_ndim=1,
+        tail_ndim=1,
+        nx=nx,
+        ny=ny,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        cols_per_unit=nspec2,
+        n_active_fields=2,
+        out_tail_shape=(nspec2,),
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        op_name="lam_spectral_filter_coeffs",
+        err_msg="lam_spectral_filter_coeffs expects at least 1D array (..., nspec2)",
+        kernel_fn=lambda backend, inp, w_dt: np.asarray(
             backend.lam_spectral_filter_coeffs(
                 inp,
                 int(nx),
@@ -2539,9 +2865,9 @@ def lam_spectral_filter_coeffs(
                 strength=float(strength),
                 weights=weights,
             ),
-            dtype=work_dtype,
-        )
-    return out if not lead_shape else out.reshape(lead_shape + (nspec2,))
+            dtype=w_dt,
+        ),
+    )
 
 
 def lam_spectral_norms(
@@ -2553,6 +2879,7 @@ def lam_spectral_norms(
     dy: float,
     nmsmax: int,
     nsmax: int,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> dict[str, float | np.ndarray]:
     """Compute exact Parseval L2 norms for ``(..., nspec2)`` biperiodic LAM spectra.
@@ -2563,17 +2890,30 @@ def lam_spectral_norms(
     L2 RMS of the synthesized biperiodic field.
     """
     arr = np.asarray(coefficients)
-    if arr.ndim < 1:
-        raise ValueError("lam_spectral_norms expects at least 1D array (..., nspec2)")
-    arr_c, _ = _ensure_c_spectral(arr)
-    lead_shape, nspec2 = arr_c.shape[:-1], arr_c.shape[-1]
-    backend = _import_helmholtz_backend()
-    inp = arr_c if not lead_shape else arr_c.reshape((-1, nspec2))
-    with scoped_threads(num_threads):
-        raw = backend.lam_spectral_norms(inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax))
+    nspec2 = arr.shape[-1] if arr.ndim >= 1 else 1
+    lead_shape = arr.shape[:-1] if arr.ndim >= 1 else ()
+    res = _run_lam_batch(
+        arr,
+        min_ndim=1,
+        tail_ndim=1,
+        nx=nx,
+        ny=ny,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        cols_per_unit=nspec2,
+        n_active_fields=1,
+        out_tail_shape=(),
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        op_name="lam_spectral_norms",
+        err_msg="lam_spectral_norms expects at least 1D array (..., nspec2)",
+        kernel_fn=lambda backend, inp, _w_dt: backend.lam_spectral_norms(
+            inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
+        ),
+    )
     if not lead_shape:
-        return {k: float(v) for k, v in raw.items()}
-    return {k: np.asarray(v, dtype=np.float64).reshape(lead_shape) for k, v in raw.items()}
+        return {k: float(v) for k, v in res.items()}
+    return res
 
 
 class LamSpectralTransform:
@@ -2679,7 +3019,13 @@ class LamSpectralTransform:
     def n_modes(self) -> int:
         return int(self.geometry["n_modes"])
 
-    def fit(self, values: np.ndarray, *, num_threads: int | None = None) -> np.ndarray:
+    def fit(
+        self,
+        values: np.ndarray,
+        *,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
+    ) -> np.ndarray:
         """Forward 2D biperiodic LAM transform (``EDIR_TRANS``): ``(..., ny, nx) -> (..., nspec2)``.
 
         Supports 2D ``(ny, nx)`` or batched ``(nfield, ny, nx)`` arrays while preserving
@@ -2691,10 +3037,17 @@ class LamSpectralTransform:
             dy=self.dy,
             nmsmax=self.nmsmax,
             nsmax=self.nsmax,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
-    def synthesis(self, coefficients: np.ndarray, *, num_threads: int | None = None) -> np.ndarray:
+    def synthesis(
+        self,
+        coefficients: np.ndarray,
+        *,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
+    ) -> np.ndarray:
         """Inverse 2D biperiodic LAM transform (``EINV_TRANS``): ``(..., nspec2) -> (..., ny, nx)``.
 
         Accepts 1D ``(nspec2,)`` or batched 2D ``(nfield, nspec2)`` spectra; see :func:`lam_synthesis`.
@@ -2707,10 +3060,17 @@ class LamSpectralTransform:
             dy=self.dy,
             nmsmax=self.nmsmax,
             nsmax=self.nsmax,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
-    def derivatives(self, values: np.ndarray, *, num_threads: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    def derivatives(
+        self,
+        values: np.ndarray,
+        *,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Compute grid-space horizontal derivatives ``(df/dx, df/dy)`` of shape ``(..., ny, nx)``.
 
         Fuses forward FFT, spectral ``i*k_x`` / ``i*k_y`` differentiation, and inverse FFT
@@ -2722,11 +3082,16 @@ class LamSpectralTransform:
             dy=self.dy,
             nmsmax=self.nmsmax,
             nsmax=self.nsmax,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
     def derivatives_spectral(
-        self, coefficients: np.ndarray, *, num_threads: int | None = None
+        self,
+        coefficients: np.ndarray,
+        *,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Differentiate ``(..., nspec2)`` spectra in-place via ``i*k_x`` and ``i*k_y``.
 
@@ -2741,11 +3106,17 @@ class LamSpectralTransform:
             dy=self.dy,
             nmsmax=self.nmsmax,
             nsmax=self.nsmax,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
     def uv_to_vordiv(
-        self, u_spec: np.ndarray, v_spec: np.ndarray, *, num_threads: int | None = None
+        self,
+        u_spec: np.ndarray,
+        v_spec: np.ndarray,
+        *,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, float | np.ndarray]:
         """Convert spectral winds ``(u_spec, v_spec)`` to ``(vor_spec, div_spec, mean_u, mean_v)`` (``EUVTVD``).
 
@@ -2764,6 +3135,7 @@ class LamSpectralTransform:
             dy=self.dy,
             nmsmax=self.nmsmax,
             nsmax=self.nsmax,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
@@ -2774,6 +3146,7 @@ class LamSpectralTransform:
         *,
         mean_u=None,
         mean_v=None,
+        chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Invert spectral ``(vor_spec, div_spec)`` plus optional ``(mean_u, mean_v)`` to ``(u_spec, v_spec)`` (``EVDTUV``).
@@ -2794,6 +3167,7 @@ class LamSpectralTransform:
             nsmax=self.nsmax,
             mean_u=mean_u,
             mean_v=mean_v,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
@@ -2807,6 +3181,7 @@ class LamSpectralTransform:
         order: float = 4.0,
         strength: float = 36.0,
         weights: np.ndarray | None = None,
+        chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
     ) -> np.ndarray:
         """Apply fused grid-space elliptic spectral filtering on ``(..., ny, nx)`` fields.
@@ -2826,6 +3201,7 @@ class LamSpectralTransform:
             order=order,
             strength=strength,
             weights=weights,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
@@ -2839,6 +3215,7 @@ class LamSpectralTransform:
         order: float = 4.0,
         strength: float = 36.0,
         weights: np.ndarray | None = None,
+        chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
     ) -> np.ndarray:
         """Filter ``(..., nspec2)`` spectral coefficients directly without FFT round-trip.
@@ -2860,11 +3237,16 @@ class LamSpectralTransform:
             order=order,
             strength=strength,
             weights=weights,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
     def norms(
-        self, coefficients: np.ndarray, *, num_threads: int | None = None
+        self,
+        coefficients: np.ndarray,
+        *,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
     ) -> dict[str, float | np.ndarray]:
         """Compute Parseval L2 RMS, total energy, domain mean, and max amplitude on ``(..., nspec2)`` spectra.
 
@@ -2879,6 +3261,7 @@ class LamSpectralTransform:
             dy=self.dy,
             nmsmax=self.nmsmax,
             nsmax=self.nsmax,
+            chunk_size=chunk_size,
             num_threads=num_threads,
         )
 
@@ -2889,6 +3272,8 @@ class LamSpectralTransform:
         method: str | None = None,
         boyd_scale: float | None = None,
         dims: tuple[str, str] | None = None,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
     ):
         """Extend a ``C+I`` NumPy/Dask/xarray field to ``self.ext_shape`` ``(ny, nx)``.
 
@@ -2905,6 +3290,8 @@ class LamSpectralTransform:
             boyd_scale=self.boyd_scale if boyd_scale is None else boyd_scale,
             fft_friendly=False,
             dims=dims,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
         )
 
     def crop_ci(
@@ -2914,6 +3301,8 @@ class LamSpectralTransform:
         *,
         offset: tuple[int, int] = (0, 0),
         dims: tuple[str, str] | None = None,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
     ):
         """Crop a ``C+I+E`` field back to ``ci_shape`` (defaulting to ``self.ci_shape``).
 
@@ -2926,7 +3315,102 @@ class LamSpectralTransform:
             ci_shape=self.ci_shape if ci_shape is None else ci_shape,
             offset=offset,
             dims=dims,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
         )
+
+    def _rechunk_dask_ci(
+        self,
+        darr: Any,
+        *,
+        chunk_size: int | Literal["auto"] | None,
+        op_name: str,
+        n_active_fields: int,
+    ) -> tuple[Any, np.dtype[Any]]:
+        work_dtype = np.dtype(np.float32) if darr.dtype == np.float32 else np.dtype(np.float64)
+        rechunk_spec: dict[int, int] = {}
+        if len(darr.chunks[-2]) > 1:
+            rechunk_spec[darr.ndim - 2] = -1
+        if len(darr.chunks[-1]) > 1:
+            rechunk_spec[darr.ndim - 1] = -1
+        lead_0 = int(darr.shape[0]) if darr.ndim >= 3 else 1
+        if darr.ndim >= 3 and lead_0 > 1:
+            op_profile = _lam_operator_cost_profile(
+                self.nx,
+                self.ny,
+                self.nmsmax,
+                self.nsmax,
+                work_dtype.itemsize,
+                name=op_name,
+                n_active_fields=n_active_fields,
+                cols_per_unit=self.ny * self.nx,
+            )
+            eff_k = resolve_slab_chunk_size(
+                lead_0,
+                max(1, self.ny * self.nx),
+                work_dtype.itemsize,
+                n_active_fields=n_active_fields,
+                chunk_size=chunk_size,
+                operator=op_profile,
+            )
+            if chunk_size is not None and eff_k < max(darr.chunks[0]):
+                rechunk_spec[0] = eff_k
+        else:
+            _validate_chunk_size_arg(chunk_size, max(1, lead_0))
+        d_in = darr.rechunk(rechunk_spec) if rechunk_spec else darr
+        return d_in, work_dtype
+
+    def _run_ci_numpy_slabbed(
+        self,
+        arrays: tuple[np.ndarray, ...],
+        *,
+        chunk_size: int | Literal["auto"] | None,
+        num_threads: int | None,
+        op_name: str,
+        n_active_fields: int,
+        slab_fn: Callable[[tuple[np.ndarray, ...]], Any],
+    ) -> Any:
+        lead_shape = arrays[0].shape[:-2]
+        ny_in, nx_in = int(arrays[0].shape[-2]), int(arrays[0].shape[-1])
+        nfield = math.prod(lead_shape) if lead_shape else 1
+        work_dtype = (
+            np.dtype(np.float32)
+            if all(a.dtype == np.float32 for a in arrays)
+            else np.dtype(np.float64)
+        )
+        op_profile = _lam_operator_cost_profile(
+            self.nx,
+            self.ny,
+            self.nmsmax,
+            self.nsmax,
+            work_dtype.itemsize,
+            name=op_name,
+            n_active_fields=n_active_fields,
+            cols_per_unit=self.ny * self.nx,
+        )
+        res = _run_slabbed_batch(
+            nfield,
+            self.ny * self.nx,
+            work_dtype.itemsize,
+            n_active_fields=n_active_fields,
+            chunk_size=chunk_size,
+            operator=op_profile,
+            num_threads=num_threads,
+            run_chunk=lambda start, stop: slab_fn(
+                tuple(
+                    _slice_batch_contiguous(
+                        a, lead_shape, start, stop, work_dtype, flatten_tail=False
+                    )
+                    for a in arrays
+                )
+            ),
+        )
+        if not lead_shape:
+            return res
+        out_shape = lead_shape + (ny_in, nx_in)
+        if isinstance(res, tuple):
+            return tuple(np.asarray(item, dtype=work_dtype).reshape(out_shape) for item in res)
+        return np.asarray(res, dtype=work_dtype).reshape(out_shape)
 
     def filter_ci(
         self,
@@ -2941,12 +3425,13 @@ class LamSpectralTransform:
         method: str | None = None,
         boyd_scale: float | None = None,
         dims: tuple[str, str] | None = None,
+        chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
     ):
         """Filter a non-periodic regional ``C+I`` field via ``extend_ezone -> filter -> crop_ci``.
 
-        Supports NumPy arrays ``(..., ny_ci, nx_ci)``, lazy Dask arrays (rechunking
-        only the final two spatial axes), and ``xarray.DataArray`` (preserving
+        Supports NumPy arrays ``(..., ny_ci, nx_ci)``, lazy Dask arrays (honoring
+        planner leading-chunk sizing), and ``xarray.DataArray`` (preserving
         dimension order, coordinates, and appending CF ``history``).
         """
         from ._xarray_compat import import_xarray, is_dataarray
@@ -2974,6 +3459,7 @@ class LamSpectralTransform:
                 weights=weights,
                 method=use_method,
                 boyd_scale=use_scale,
+                chunk_size=chunk_size,
                 num_threads=num_threads,
             )
             attrs = append_history(
@@ -2994,8 +3480,9 @@ class LamSpectralTransform:
 
             if values.ndim < 2:
                 raise ValueError("filter_ci expects at least a 2D array (..., ny, nx)")
-            d_in = values.rechunk({values.ndim - 2: -1, values.ndim - 1: -1})
-            out_dtype = np.dtype(np.float32) if d_in.dtype == np.float32 else np.dtype(np.float64)
+            d_in, out_dtype = self._rechunk_dask_ci(
+                values, chunk_size=chunk_size, op_name="lam_filter_ci", n_active_fields=3
+            )
 
             def _filter_ci_blk(blk: np.ndarray) -> np.ndarray:
                 return self.filter_ci(
@@ -3008,6 +3495,7 @@ class LamSpectralTransform:
                     weights=weights,
                     method=use_method,
                     boyd_scale=use_scale,
+                    chunk_size=chunk_size,
                     num_threads=num_threads,
                 )
 
@@ -3023,24 +3511,37 @@ class LamSpectralTransform:
         if arr.ndim < 2:
             raise ValueError("filter_ci expects at least a 2D array (..., ny, nx)")
         ny_in, nx_in = int(arr.shape[-2]), int(arr.shape[-1])
-        ext = lam_extend_ezone(
-            arr,
-            target_shape=(self.ny, self.nx),
-            method=use_method,
-            boyd_scale=use_scale,
-            fft_friendly=False,
-        )
-        filt_ext = self.filter(
-            ext,
-            kind=kind,
-            cutoff=cutoff,
-            exponent=exponent,
-            order=order,
-            strength=strength,
-            weights=weights,
+
+        def _slab_filter_ci(slabs: tuple[np.ndarray, ...]) -> np.ndarray:
+            ext = lam_extend_ezone(
+                slabs[0],
+                target_shape=(self.ny, self.nx),
+                method=use_method,
+                boyd_scale=use_scale,
+                fft_friendly=False,
+                chunk_size=None,
+            )
+            filt_ext = self.filter(
+                ext,
+                kind=kind,
+                cutoff=cutoff,
+                exponent=exponent,
+                order=order,
+                strength=strength,
+                weights=weights,
+                chunk_size=None,
+            )
+            del ext
+            return lam_crop_ci_domain(filt_ext, (ny_in, nx_in), chunk_size=None)
+
+        return self._run_ci_numpy_slabbed(
+            (arr,),
+            chunk_size=chunk_size,
             num_threads=num_threads,
+            op_name="lam_filter_ci",
+            n_active_fields=3,
+            slab_fn=_slab_filter_ci,
         )
-        return lam_crop_ci_domain(filt_ext, (ny_in, nx_in))
 
     def derivatives_ci(
         self,
@@ -3049,12 +3550,14 @@ class LamSpectralTransform:
         method: str | None = None,
         boyd_scale: float | None = None,
         dims: tuple[str, str] | None = None,
+        chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
     ):
         """Compute regional ``C+I`` spectral derivatives via ``extend_ezone -> derivatives -> crop_ci``.
 
-        Supports NumPy, lazy Dask, and ``xarray.DataArray`` inputs using the same
-        E-zone and coordinate-preservation contract as :meth:`filter_ci`.
+        Supports NumPy, lazy Dask (honoring planner leading-chunk sizing), and
+        ``xarray.DataArray`` inputs using the same E-zone and coordinate-preservation
+        contract as :meth:`filter_ci`.
         """
         from ._xarray_compat import import_xarray, is_dataarray
         from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
@@ -3075,6 +3578,7 @@ class LamSpectralTransform:
                 da_ord.data,
                 method=use_method,
                 boyd_scale=use_scale,
+                chunk_size=chunk_size,
                 num_threads=num_threads,
             )
             attrs = append_history(
@@ -3105,14 +3609,16 @@ class LamSpectralTransform:
 
             if values.ndim < 2:
                 raise ValueError("derivatives_ci expects at least a 2D array (..., ny, nx)")
-            d_in = values.rechunk({values.ndim - 2: -1, values.ndim - 1: -1})
-            out_dtype = np.dtype(np.float32) if d_in.dtype == np.float32 else np.dtype(np.float64)
+            d_in, out_dtype = self._rechunk_dask_ci(
+                values, chunk_size=chunk_size, op_name="lam_derivatives_ci", n_active_fields=4
+            )
 
             def _deriv_ci_blk(blk: np.ndarray) -> np.ndarray:
                 dx_b, dy_b = self.derivatives_ci(
                     np.asarray(blk),
                     method=use_method,
                     boyd_scale=use_scale,
+                    chunk_size=chunk_size,
                     num_threads=num_threads,
                 )
                 return np.stack([dx_b, dy_b], axis=0)
@@ -3131,17 +3637,30 @@ class LamSpectralTransform:
         if arr.ndim < 2:
             raise ValueError("derivatives_ci expects at least a 2D array (..., ny, nx)")
         ny_in, nx_in = int(arr.shape[-2]), int(arr.shape[-1])
-        ext = lam_extend_ezone(
-            arr,
-            target_shape=(self.ny, self.nx),
-            method=use_method,
-            boyd_scale=use_scale,
-            fft_friendly=False,
-        )
-        df_dx_ext, df_dy_ext = self.derivatives(ext, num_threads=num_threads)
-        return (
-            lam_crop_ci_domain(df_dx_ext, (ny_in, nx_in)),
-            lam_crop_ci_domain(df_dy_ext, (ny_in, nx_in)),
+
+        def _slab_deriv_ci(slabs: tuple[np.ndarray, ...]) -> tuple[np.ndarray, np.ndarray]:
+            ext = lam_extend_ezone(
+                slabs[0],
+                target_shape=(self.ny, self.nx),
+                method=use_method,
+                boyd_scale=use_scale,
+                fft_friendly=False,
+                chunk_size=None,
+            )
+            df_dx_ext, df_dy_ext = self.derivatives(ext, chunk_size=None)
+            del ext
+            return (
+                lam_crop_ci_domain(df_dx_ext, (ny_in, nx_in), chunk_size=None),
+                lam_crop_ci_domain(df_dy_ext, (ny_in, nx_in), chunk_size=None),
+            )
+
+        return self._run_ci_numpy_slabbed(
+            (arr,),
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            op_name="lam_derivatives_ci",
+            n_active_fields=4,
+            slab_fn=_slab_deriv_ci,
         )
 
     def vordiv_ci(
@@ -3152,13 +3671,16 @@ class LamSpectralTransform:
         method: str | None = None,
         boyd_scale: float | None = None,
         dims: tuple[str, str] | None = None,
+        chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
     ):
         """Compute regional ``C+I`` vorticity and divergence via ``extend_ezone -> EUVTVD -> synthesis -> crop_ci``.
 
-        Returns ``(vorticity, divergence)`` on the physical ``C+I`` domain using
-        positive-cyclonic Cartesian vorticity; for ``xarray.DataArray`` inputs,
-        sets CF ``units="s-1"`` and ``standard_name`` attributes alongside ``history``.
+        Streams along vertical slabs (sized via :func:`resolve_slab_chunk_size` and
+        :class:`OperatorCostProfile`) to bound simultaneous intermediate E-zone and
+        spectral buffers. Returns ``(vorticity, divergence)`` on the physical ``C+I``
+        domain using positive-cyclonic Cartesian vorticity; for ``xarray.DataArray``
+        inputs, sets CF ``units="s-1"`` and ``standard_name`` attributes alongside ``history``.
         """
         from ._xarray_compat import import_xarray, is_dataarray
         from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
@@ -3184,6 +3706,7 @@ class LamSpectralTransform:
                 v_ord.data,
                 method=use_method,
                 boyd_scale=use_scale,
+                chunk_size=chunk_size,
                 num_threads=num_threads,
             )
             base_attrs = append_history(
@@ -3216,12 +3739,13 @@ class LamSpectralTransform:
             v_d_in = v if is_dask_array(v) else dask_da.from_array(np.asarray(v))
             if u_d_in.ndim < 2 or u_d_in.shape != v_d_in.shape:
                 raise ValueError("vordiv_ci expects u and v with identical >=2D shapes (..., ny, nx)")
-            h_spec = {u_d_in.ndim - 2: -1, u_d_in.ndim - 1: -1}
-            u_d = u_d_in.rechunk(h_spec)
+            u_d, u_dt = self._rechunk_dask_ci(
+                u_d_in, chunk_size=chunk_size, op_name="lam_vordiv_ci", n_active_fields=8
+            )
             v_d = v_d_in.rechunk(u_d.chunks)
             out_dtype = (
                 np.dtype(np.float32)
-                if (u_d.dtype == np.float32 and v_d.dtype == np.float32)
+                if (u_dt == np.float32 and v_d.dtype == np.float32)
                 else np.dtype(np.float64)
             )
 
@@ -3231,6 +3755,7 @@ class LamSpectralTransform:
                     np.asarray(vb),
                     method=use_method,
                     boyd_scale=use_scale,
+                    chunk_size=chunk_size,
                     num_threads=num_threads,
                 )
                 return np.stack([vor_b, div_b], axis=0)
@@ -3251,28 +3776,46 @@ class LamSpectralTransform:
         if u_arr.ndim < 2 or u_arr.shape != v_arr.shape:
             raise ValueError("vordiv_ci expects u and v with identical >=2D shapes (..., ny, nx)")
         ny_in, nx_in = int(u_arr.shape[-2]), int(u_arr.shape[-1])
-        u_ext = lam_extend_ezone(
-            u_arr,
-            target_shape=(self.ny, self.nx),
-            method=use_method,
-            boyd_scale=use_scale,
-            fft_friendly=False,
-        )
-        v_ext = lam_extend_ezone(
-            v_arr,
-            target_shape=(self.ny, self.nx),
-            method=use_method,
-            boyd_scale=use_scale,
-            fft_friendly=False,
-        )
-        vor_spec, div_spec, _, _ = self.uv_to_vordiv(
-            self.fit(u_ext, num_threads=num_threads),
-            self.fit(v_ext, num_threads=num_threads),
+
+        def _slab_vordiv_ci(slabs: tuple[np.ndarray, ...]) -> tuple[np.ndarray, np.ndarray]:
+            u_ext = lam_extend_ezone(
+                slabs[0],
+                target_shape=(self.ny, self.nx),
+                method=use_method,
+                boyd_scale=use_scale,
+                fft_friendly=False,
+                chunk_size=None,
+            )
+            v_ext = lam_extend_ezone(
+                slabs[1],
+                target_shape=(self.ny, self.nx),
+                method=use_method,
+                boyd_scale=use_scale,
+                fft_friendly=False,
+                chunk_size=None,
+            )
+            u_spec = self.fit(u_ext, chunk_size=None)
+            v_spec = self.fit(v_ext, chunk_size=None)
+            del u_ext, v_ext
+            vor_spec, div_spec, _, _ = self.uv_to_vordiv(u_spec, v_spec, chunk_size=None)
+            del u_spec, v_spec
+            vor_ext = self.synthesis(vor_spec, chunk_size=None)
+            del vor_spec
+            vor_ci = lam_crop_ci_domain(vor_ext, (ny_in, nx_in), chunk_size=None)
+            del vor_ext
+            div_ext = self.synthesis(div_spec, chunk_size=None)
+            del div_spec
+            div_ci = lam_crop_ci_domain(div_ext, (ny_in, nx_in), chunk_size=None)
+            del div_ext
+            return vor_ci, div_ci
+
+        return self._run_ci_numpy_slabbed(
+            (u_arr, v_arr),
+            chunk_size=chunk_size,
             num_threads=num_threads,
-        )
-        return (
-            lam_crop_ci_domain(self.synthesis(vor_spec, num_threads=num_threads), (ny_in, nx_in)),
-            lam_crop_ci_domain(self.synthesis(div_spec, num_threads=num_threads), (ny_in, nx_in)),
+            op_name="lam_vordiv_ci",
+            n_active_fields=8,
+            slab_fn=_slab_vordiv_ci,
         )
 
 
@@ -3288,6 +3831,7 @@ def healpix_synthesis(
     *,
     ntrunc: int | None = None,
     axis: int = -1,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Synthesize scalar spherical harmonic coefficients onto a HEALPix grid (``H<N>`` / ``HN<N>``).
@@ -3306,16 +3850,36 @@ def healpix_synthesis(
     if ax < 0 or ax >= arr.ndim:
         raise ValueError("axis is out of bounds")
     moved = np.moveaxis(arr, ax, -1) if ax != arr.ndim - 1 else arr
-    moved_c, work_dtype = _ensure_c_spectral(moved)
-    lead_shape, nspec2 = moved_c.shape[:-1], moved_c.shape[-1]
+    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+    lead_shape, nspec2 = moved.shape[:-1], moved.shape[-1]
     trunc = _default_coefficient_ntrunc(ntrunc, nspec2)
+    nfield = math.prod(lead_shape) if lead_shape else 1
     backend = _import_helmholtz_backend()
-    inp = moved_c if not lead_shape else moved_c.reshape((-1, nspec2))
-    with scoped_threads(num_threads):
-        out = np.asarray(
-            backend.healpix_synthesis(inp, hp.nside, int(trunc), order=hp.order),
+    op_profile = _healpix_operator_cost_profile(
+        hp.nside, trunc, work_dtype.itemsize, name="healpix_synthesis", n_active_fields=1
+    )
+    out = _run_slabbed_batch(
+        nfield,
+        hp.npoints,
+        work_dtype.itemsize,
+        n_active_fields=1,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(moved, work_dtype=work_dtype),
+        run_chunk=lambda start, stop: np.asarray(
+            backend.healpix_synthesis(
+                _slice_batch_contiguous(
+                    moved, lead_shape, start, stop, work_dtype, flatten_tail=bool(lead_shape)
+                ),
+                hp.nside,
+                int(trunc),
+                order=hp.order,
+            ),
             dtype=work_dtype,
-        )
+        ),
+    )
     reshaped = out if not lead_shape else out.reshape(lead_shape + (hp.npoints,))
     return np.moveaxis(reshaped, -1, ax) if ax != arr.ndim - 1 else reshaped
 
@@ -3327,6 +3891,7 @@ def healpix_vordiv_synthesis(
     *,
     ntrunc: int | None = None,
     axis: int = -1,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Synthesize horizontal winds ``(u, v)`` on a HEALPix grid from spectral ``(vorticity, divergence)``.
@@ -3350,21 +3915,46 @@ def healpix_vordiv_synthesis(
         if vor_m.dtype == np.float32 and div_m.dtype == np.float32
         else np.dtype(np.float64)
     )
-    vor_c = vor_m if (vor_m.dtype == work_dtype and vor_m.flags.c_contiguous) else np.ascontiguousarray(vor_m, dtype=work_dtype)
-    div_c = div_m if (div_m.dtype == work_dtype and div_m.flags.c_contiguous) else np.ascontiguousarray(div_m, dtype=work_dtype)
-    lead_shape, nspec2 = vor_c.shape[:-1], vor_c.shape[-1]
+    lead_shape, nspec2 = vor_m.shape[:-1], vor_m.shape[-1]
     trunc = _default_coefficient_ntrunc(ntrunc, nspec2)
-    nfld = 1 if not lead_shape else int(np.prod(lead_shape))
+    nfield = 1 if not lead_shape else math.prod(lead_shape)
     backend = _import_helmholtz_backend()
-    vor_in = vor_c if not lead_shape else vor_c.reshape((nfld, nspec2))
-    div_in = div_c if not lead_shape else div_c.reshape((nfld, nspec2))
-    with scoped_threads(num_threads):
+    op_profile = _healpix_operator_cost_profile(
+        hp.nside, trunc, work_dtype.itemsize, name="healpix_vordiv_synthesis", n_active_fields=2
+    )
+
+    def _run_hp_uv(start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+        k = stop - start
         uv = np.asarray(
-            backend.healpix_vordiv_synthesis(vor_in, div_in, hp.nside, int(trunc), order=hp.order),
+            backend.healpix_vordiv_synthesis(
+                _slice_batch_contiguous(
+                    vor_m, lead_shape, start, stop, work_dtype, flatten_tail=bool(lead_shape)
+                ),
+                _slice_batch_contiguous(
+                    div_m, lead_shape, start, stop, work_dtype, flatten_tail=bool(lead_shape)
+                ),
+                hp.nside,
+                int(trunc),
+                order=hp.order,
+            ),
             dtype=work_dtype,
         )
-    u = uv[:nfld].reshape(lead_shape + (hp.npoints,))
-    v = uv[nfld:].reshape(lead_shape + (hp.npoints,))
+        return uv[:k], uv[k:]
+
+    u_flat, v_flat = _run_slabbed_batch(
+        nfield,
+        hp.npoints,
+        work_dtype.itemsize,
+        n_active_fields=2,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(vor_m, div_m, work_dtype=work_dtype),
+        run_chunk=_run_hp_uv,
+    )
+    u = u_flat.reshape(lead_shape + (hp.npoints,))
+    v = v_flat.reshape(lead_shape + (hp.npoints,))
     if ax != vor_arr.ndim - 1:
         u = np.moveaxis(u, -1, ax)
         v = np.moveaxis(v, -1, ax)
@@ -3378,6 +3968,7 @@ def healpix_fit(
     ntrunc: int | None = None,
     niter: int | None = None,
     axis: int = -1,
+    chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Analyze a HEALPix scalar field (``H<N>`` / ``HN<N>``) to ECTRANS spectral coefficients.
@@ -3395,24 +3986,40 @@ def healpix_fit(
     if ax < 0 or ax >= arr.ndim:
         raise ValueError("axis is out of bounds")
     moved = np.moveaxis(arr, ax, -1) if ax != arr.ndim - 1 else arr
-    moved_c, work_dtype = _ensure_c_spectral(moved)
-    lead_shape, npix = moved_c.shape[:-1], moved_c.shape[-1]
+    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+    lead_shape, npix = moved.shape[:-1], moved.shape[-1]
     if npix != hp.npoints:
         raise ValueError(f"values axis length {npix} does not match {hp.name} npix {hp.npoints}")
     trunc = 2 * hp.nside if ntrunc is None else int(ntrunc)
+    nfield = math.prod(lead_shape) if lead_shape else 1
     backend = _import_helmholtz_backend()
-    inp = moved_c if not lead_shape else moved_c.reshape((-1, npix))
-    with scoped_threads(num_threads):
-        out = np.asarray(
+    op_profile = _healpix_operator_cost_profile(
+        hp.nside, trunc, work_dtype.itemsize, name="healpix_fit", n_active_fields=1
+    )
+    niter_arg = None if niter is None else int(niter)
+    out = _run_slabbed_batch(
+        nfield,
+        hp.npoints,
+        work_dtype.itemsize,
+        n_active_fields=1,
+        chunk_size=chunk_size,
+        operator=op_profile,
+        num_threads=num_threads,
+        rust_self_chunked=True,
+        inputs_contiguous=_is_work_contiguous(moved, work_dtype=work_dtype),
+        run_chunk=lambda start, stop: np.asarray(
             backend.healpix_fit(
-                inp,
+                _slice_batch_contiguous(
+                    moved, lead_shape, start, stop, work_dtype, flatten_tail=bool(lead_shape)
+                ),
                 hp.nside,
                 trunc,
                 order=hp.order,
-                niter=None if niter is None else int(niter),
+                niter=niter_arg,
             ),
             dtype=work_dtype,
-        )
+        ),
+    )
     reshaped = out if not lead_shape else out.reshape(lead_shape + (out.shape[-1],))
     return np.moveaxis(reshaped, -1, ax) if ax != arr.ndim - 1 else reshaped
 

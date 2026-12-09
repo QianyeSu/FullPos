@@ -11,7 +11,7 @@ all 4 regional map projections in :class:`~fullpos.grids.ProjectedGrid`, and 2D
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     import xarray as xr
 
 from .._grid_utils import (
+    _chunk_slices,
     _leading_coords,
     _move_horizontal_to_end_inv_perm,
     _native_pl,
@@ -27,7 +28,8 @@ from .._grid_utils import (
     _referenced_grid_mapping_names,
     is_grid_mapping_coord,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..grids import (
     CurvilinearGrid,
     GaussianGrid,
@@ -422,11 +424,150 @@ def frame_indices(
     return out
 
 
+def _frame_count_2d(ny: int, nx: int, frame: int) -> int:
+    two_f = 2 * frame
+    if two_f >= ny or two_f >= nx:
+        return ny * nx
+    return ny * nx - (ny - two_f) * (nx - two_f)
+
+
+def _frame_count_reduced(pl_arr: np.ndarray, frame: int) -> int:
+    nlat = int(pl_arr.size)
+    two_f = 2 * frame
+    if two_f >= nlat:
+        return int(pl_arr.sum())
+    top = int(pl_arr[:frame].sum())
+    bot = int(pl_arr[nlat - frame :].sum())
+    mid = int(np.minimum(pl_arr[frame : nlat - frame], two_f).sum())
+    return top + mid + bot
+
+
+def _transpose_array_or_dask(arr: Any, perm: tuple[int, ...], *, contiguous_np: bool = False) -> Any:
+    if is_dask_array(arr):
+        import dask.array as dask_da
+
+        return dask_da.transpose(arr, perm)
+    out = np.transpose(arr, perm)
+    return np.ascontiguousarray(out) if contiguous_np else out
+
+
+def _moveaxis_array_or_dask(arr: Any, src: int, dst: int) -> Any:
+    if is_dask_array(arr):
+        import dask.array as dask_da
+
+        return dask_da.moveaxis(arr, src, dst)
+    return np.moveaxis(arr, src, dst)
+
+
+def _run_frame_op(
+    data: Any,
+    *,
+    n_tail: int,
+    out_spatial_shape: tuple[int, ...],
+    native_fn: Any,
+    op_name: str,
+    fixed_table_bytes: int,
+    chunk_size: int | Literal["auto"] | None,
+    num_threads: int | None,
+) -> Any:
+    """Execute a frame mask/extract/expand kernel with budget-aware slabbing and Dask safety."""
+    lead_shape = tuple(int(s) for s in data.shape[: data.ndim - n_tail])
+    in_spatial_shape = tuple(int(s) for s in data.shape[data.ndim - n_tail :])
+    in_cols = int(np.prod(in_spatial_shape)) if in_spatial_shape else 1
+    out_cols = int(np.prod(out_spatial_shape)) if out_spatial_shape else 1
+    nfields = 1 if not lead_shape else int(np.prod(lead_shape))
+    work_dtype = np.dtype(np.float32) if np.dtype(data.dtype) == np.float32 else np.dtype(np.float64)
+
+    op_profile = OperatorCostProfile(
+        name=op_name,
+        fixed_table_bytes=max(0, int(fixed_table_bytes)),
+        scratch_bytes_per_unit=0,
+        output_state_bytes=0,
+        optimal_min_batch=16,
+        optimal_max_batch=64,
+        batch_axis_kind="level",
+    )
+    eff_chunk_size = resolve_slab_chunk_size(
+        max(1, nfields),
+        max(in_cols, out_cols),
+        work_dtype.itemsize,
+        n_active_fields=2,
+        chunk_size=chunk_size,
+        operator=op_profile,
+    )
+    if nfields <= 1:
+        eff_chunk_size = max(1, nfields)
+
+    def _exec_np(arr_np: np.ndarray, arr_lead: tuple[int, ...]) -> np.ndarray:
+        arr_nfields = 1 if not arr_lead else int(np.prod(arr_lead))
+        if arr_lead and 0 in arr_lead:
+            return np.empty(arr_lead + out_spatial_shape, dtype=work_dtype)
+        slab_k = arr_nfields if arr_nfields <= 1 else min(arr_nfields, eff_chunk_size)
+        with scoped_threads(num_threads):
+            if arr_nfields <= slab_k:
+                arr_c = (
+                    arr_np
+                    if (arr_np.dtype == work_dtype and arr_np.flags.c_contiguous)
+                    else np.ascontiguousarray(arr_np, dtype=work_dtype)
+                )
+                return np.asarray(native_fn(arr_c), dtype=work_dtype)
+            out = np.empty(arr_lead + out_spatial_shape, dtype=work_dtype)
+            out_flat = out.reshape((arr_nfields, *out_spatial_shape))
+            if len(arr_lead) == 1:
+                for start, stop in _chunk_slices(arr_nfields, slab_k):
+                    slab = arr_np[start:stop]
+                    slab_c = (
+                        slab
+                        if (slab.dtype == work_dtype and slab.flags.c_contiguous)
+                        else np.ascontiguousarray(slab, dtype=work_dtype)
+                    )
+                    out_flat[start:stop] = np.asarray(native_fn(slab_c), dtype=work_dtype)
+            elif arr_np.flags.c_contiguous:
+                in_flat = arr_np.reshape((arr_nfields, *in_spatial_shape))
+                for start, stop in _chunk_slices(arr_nfields, slab_k):
+                    slab = in_flat[start:stop]
+                    slab_c = slab if slab.dtype == work_dtype else np.ascontiguousarray(slab, dtype=work_dtype)
+                    out_flat[start:stop] = np.asarray(native_fn(slab_c), dtype=work_dtype)
+            else:
+                for start, stop in _chunk_slices(arr_nfields, slab_k):
+                    cnt = stop - start
+                    buf = np.empty((cnt, *in_spatial_shape), dtype=work_dtype)
+                    for idx_i, flat_idx in enumerate(range(start, stop)):
+                        buf[idx_i] = arr_np[np.unravel_index(flat_idx, arr_lead)]
+                    out_flat[start:stop] = np.asarray(native_fn(buf), dtype=work_dtype)
+            return out
+
+    if is_dask_array(data):
+        import dask.array as dask_da
+
+        rechunk_spec = {i: -1 for i in range(data.ndim - n_tail, data.ndim)}
+        d_in = data.rechunk(rechunk_spec)
+        d_lead_ndim = d_in.ndim - n_tail
+        out_chunks = (*d_in.chunks[:d_lead_ndim], *((c,) for c in out_spatial_shape))
+
+        def _block(blk: np.ndarray) -> np.ndarray:
+            b_arr = np.asarray(blk)
+            return _exec_np(b_arr, b_arr.shape[:d_lead_ndim])
+
+        map_kwargs: dict[str, Any] = {
+            "chunks": out_chunks,
+            "dtype": work_dtype,
+            "meta": np.empty((), dtype=work_dtype),
+        }
+        if n_tail == 2 and len(out_spatial_shape) == 1:
+            map_kwargs["drop_axis"] = d_in.ndim - 1
+        elif n_tail == 1 and len(out_spatial_shape) == 2:
+            map_kwargs["new_axis"] = d_in.ndim
+        return dask_da.map_blocks(_block, d_in, **map_kwargs)
+
+    return _exec_np(np.asarray(data), lead_shape)
+
+
 def _mask_da_attrs(
     attrs: Mapping[str, Any],
     *,
     frame: int,
-    out_data: np.ndarray,
+    out_data: Any,
     keep_attrs: bool,
     known_has_nan: bool | None = None,
 ) -> dict[str, Any]:
@@ -436,12 +577,14 @@ def _mask_da_attrs(
         out["fullpos_frame_mode"] = "mask"
         if "GRIB_bitmapPresent" in out or "GRIB_numberOfMissing" in out:
             if known_has_nan is not None:
-                has_nan = known_has_nan
-            elif np.issubdtype(out_data.dtype, np.floating):
-                has_nan = bool(np.isnan(out_data).any())
-            else:
-                has_nan = False
-            out["GRIB_bitmapPresent"] = 1 if has_nan else 0
+                out["GRIB_bitmapPresent"] = 1 if known_has_nan else 0
+            elif not is_dask_array(out_data):
+                has_nan = (
+                    bool(np.isnan(out_data).any())
+                    if np.issubdtype(out_data.dtype, np.floating)
+                    else False
+                )
+                out["GRIB_bitmapPresent"] = 1 if has_nan else 0
             out.pop("GRIB_numberOfMissing", None)
     return append_history(out, f"fullpos frame_filter frame={frame} mode=mask")
 
@@ -503,12 +646,14 @@ def _frame_filter_da_core(
     grid: Any,
     dims: tuple[str, str] | None,
     keep_attrs: bool,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
     compact_cache: dict[
         tuple[Any, ...],
         tuple[Any, Any, Any, dict[str, Any]],
     ]
     | None = None,
-) -> tuple[tuple[str, ...], np.ndarray, dict[str, Any], dict[str, Any] | None]:
+) -> tuple[tuple[str, ...], Any, dict[str, Any], dict[str, Any] | None]:
     xr = import_xarray()
     grid_obj = _infer_grid_for_obj(da, grid)
     is_reduced = isinstance(grid_obj, GaussianGrid) and grid_obj.is_reduced
@@ -520,11 +665,22 @@ def _frame_filter_da_core(
         lead_dims = [d for d in orig_dims if d != pdim]
         ordered_dims = (*lead_dims, pdim)
         da_ord = da if orig_dims == ordered_dims else da.transpose(*ordered_dims)
-        arr = np.asarray(da_ord.data)
+        arr = da_ord.data if is_dask_array(da_ord.data) else np.asarray(da_ord.data)
         pl_arr = _native_pl(grid_obj).astype(np.int64)
 
         if mode == "mask":
-            raw_out = _load_native_fn("frame_mask_reduced")(arr, pl_arr, frame, fill_value=fill_value)
+            raw_out = _run_frame_op(
+                arr,
+                n_tail=1,
+                out_spatial_shape=(grid_obj.size,),
+                native_fn=lambda a: _load_native_fn("frame_mask_reduced")(
+                    a, pl_arr, frame, fill_value=fill_value
+                ),
+                op_name="frame_mask_reduced",
+                fixed_table_bytes=pl_arr.nbytes,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+            )
             nlat = int(pl_arr.size)
             known_nan = (
                 True
@@ -544,11 +700,20 @@ def _frame_filter_da_core(
             )
             if orig_dims != ordered_dims:
                 perm = tuple(ordered_dims.index(d) for d in orig_dims)
-                raw_out = np.ascontiguousarray(np.transpose(raw_out, perm))
+                raw_out = _transpose_array_or_dask(raw_out, perm, contiguous_np=True)
             return orig_dims, raw_out, out_attrs, None
 
-        raw_out = _load_native_fn("frame_extract_reduced")(arr, pl_arr, frame)
-        n_frame = int(raw_out.shape[-1])
+        n_frame = _frame_count_reduced(pl_arr, frame)
+        raw_out = _run_frame_op(
+            arr,
+            n_tail=1,
+            out_spatial_shape=(n_frame,),
+            native_fn=lambda a: _load_native_fn("frame_extract_reduced")(a, pl_arr, frame),
+            op_name="frame_extract_reduced",
+            fixed_table_bytes=pl_arr.nbytes,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
         out_pdim = pdim if pdim in _PREFERRED_1D_DIMS else "values"
         cache_key = ("reduced", tuple(int(v) for v in pl_arr), pdim, out_pdim)
         lat_ref, lon_ref = _da_latlon_refs(da_ord)
@@ -596,10 +761,19 @@ def _frame_filter_da_core(
     da_ord = da if orig_dims == ordered_dims else da.transpose(*ordered_dims)
     ny = int(da_ord.sizes[y_dim])
     nx = int(da_ord.sizes[x_dim])
-    arr = np.asarray(da_ord.data)
+    arr = da_ord.data if is_dask_array(da_ord.data) else np.asarray(da_ord.data)
 
     if mode == "mask":
-        raw_out = _load_native_fn("frame_mask_2d")(arr, frame, fill_value=fill_value)
+        raw_out = _run_frame_op(
+            arr,
+            n_tail=2,
+            out_spatial_shape=(ny, nx),
+            native_fn=lambda a: _load_native_fn("frame_mask_2d")(a, frame, fill_value=fill_value),
+            op_name="frame_mask_2d",
+            fixed_table_bytes=0,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
         known_nan = True if (np.isnan(fill_value) and 2 * frame < ny and 2 * frame < nx) else None
         out_attrs = _mask_da_attrs(
             da.attrs,
@@ -610,11 +784,20 @@ def _frame_filter_da_core(
         )
         if orig_dims != ordered_dims:
             perm = tuple(ordered_dims.index(d) for d in orig_dims)
-            raw_out = np.ascontiguousarray(np.transpose(raw_out, perm))
+            raw_out = _transpose_array_or_dask(raw_out, perm, contiguous_np=True)
         return orig_dims, raw_out, out_attrs, None
 
-    raw_out = _load_native_fn("frame_extract_2d")(arr, frame)
-    n_frame = int(raw_out.shape[-1])
+    n_frame = _frame_count_2d(ny, nx, frame)
+    raw_out = _run_frame_op(
+        arr,
+        n_tail=2,
+        out_spatial_shape=(n_frame,),
+        native_fn=lambda a: _load_native_fn("frame_extract_2d")(a, frame),
+        op_name="frame_extract_2d",
+        fixed_table_bytes=0,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+    )
     cache_key_2d = ("2d", ny, nx, y_dim, x_dim)
     lat_ref, lon_ref = _da_latlon_refs(da_ord)
     cached = compact_cache.get(cache_key_2d) if compact_cache is not None else None
@@ -664,6 +847,8 @@ def _frame_filter_dataarray(
     grid: Any,
     dims: tuple[str, str] | None,
     keep_attrs: bool,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> xr.DataArray:
     xr = import_xarray()
     out_dims, raw_out, out_attrs, compact_coord_vars = _frame_filter_da_core(
@@ -674,6 +859,8 @@ def _frame_filter_dataarray(
         grid=grid,
         dims=dims,
         keep_attrs=keep_attrs,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
     )
     if compact_coord_vars is None:
         coords = {k: getattr(c, "variable", c) for k, c in da.coords.items()}
@@ -706,6 +893,8 @@ def _frame_filter_dataset(
     keep_attrs: bool,
     variables: Sequence[str] | None,
     skip_non_horizontal: bool,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> xr.Dataset:
     xr_mod = import_xarray()
     base_grid = _infer_grid_for_obj(ds, grid)
@@ -735,6 +924,8 @@ def _frame_filter_dataset(
             grid=var_grid,
             dims=dims,
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
             compact_cache=compact_cache,
         )
         data_vars[name] = xr_mod.Variable(out_dims, raw_out, out_attrs)
@@ -804,6 +995,8 @@ def frame_filter(
     keep_attrs: bool = True,
     variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> xr.DataArray: ...
 
 
@@ -821,6 +1014,8 @@ def frame_filter(
     keep_attrs: bool = True,
     variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> xr.Dataset: ...
 
 
@@ -838,6 +1033,8 @@ def frame_filter(
     keep_attrs: bool = True,
     variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> np.ndarray[Any, Any] | tuple[np.ndarray[Any, Any], np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
 
 
@@ -854,6 +1051,8 @@ def frame_filter(
     keep_attrs: bool = True,
     variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray] | xr.DataArray | xr.Dataset:
     """Apply ECMWF ``MIR`` ``FrameFilter`` perimeter ring extraction or interior masking.
 
@@ -920,6 +1119,8 @@ def frame_filter(
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
         )
 
     if is_dataarray(obj):
@@ -933,10 +1134,12 @@ def frame_filter(
             grid=grid,
             dims=dims,
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
         )
 
     grid_obj = _resolve_grid_obj(grid)
-    arr = np.asarray(obj)
+    arr: Any = obj if is_dask_array(obj) else np.asarray(obj)
 
     if isinstance(grid_obj, GaussianGrid) and grid_obj.is_reduced:
         if arr.ndim < 1:
@@ -954,13 +1157,34 @@ def frame_filter(
             raise ValueError(
                 f"array axis {norm_ax} has length {arr.shape[norm_ax]}, expected {grid_obj.name} size {grid_obj.size}"
             )
-        moved = arr if norm_ax == arr.ndim - 1 else np.moveaxis(arr, norm_ax, -1)
+        moved = arr if norm_ax == arr.ndim - 1 else _moveaxis_array_or_dask(arr, norm_ax, -1)
         pl_arr = _native_pl(grid_obj).astype(np.int64)
         if canon_mode == "mask":
-            raw_out = _load_native_fn("frame_mask_reduced")(moved, pl_arr, f, fill_value=fill)
-            out = raw_out if norm_ax == arr.ndim - 1 else np.moveaxis(raw_out, -1, norm_ax)
+            raw_out = _run_frame_op(
+                moved,
+                n_tail=1,
+                out_spatial_shape=(grid_obj.size,),
+                native_fn=lambda a: _load_native_fn("frame_mask_reduced")(
+                    a, pl_arr, f, fill_value=fill
+                ),
+                op_name="frame_mask_reduced",
+                fixed_table_bytes=pl_arr.nbytes,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+            )
+            out = raw_out if norm_ax == arr.ndim - 1 else _moveaxis_array_or_dask(raw_out, -1, norm_ax)
         else:
-            out = _load_native_fn("frame_extract_reduced")(moved, pl_arr, f)
+            n_frame = _frame_count_reduced(pl_arr, f)
+            out = _run_frame_op(
+                moved,
+                n_tail=1,
+                out_spatial_shape=(n_frame,),
+                native_fn=lambda a: _load_native_fn("frame_extract_reduced")(a, pl_arr, f),
+                op_name="frame_extract_reduced",
+                fixed_table_bytes=pl_arr.nbytes,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+            )
         if not return_coords:
             return out
         if canon_mode == "mask":
@@ -968,7 +1192,7 @@ def frame_filter(
         idx = frame_indices(grid_obj, f, return_latlon=True)
         return out, idx["latitude"], idx["longitude"]
 
-    # 2D structured NumPy input
+    # 2D structured NumPy/Dask input
     if arr.ndim < 2:
         raise ValueError(f"frame_filter expects at least a 2D array (..., ny, nx), got {arr.ndim}D")
     expected_shape = _grid_2d_shape(grid_obj)
@@ -986,11 +1210,31 @@ def frame_filter(
         expected_shape = (int(arr.shape[norm_axes[0]]), int(arr.shape[norm_axes[1]]))
 
     moved, _, inv_perm = _move_horizontal_to_end_inv_perm(arr, expected_shape, axes)
+    ny, nx = expected_shape
     if canon_mode == "mask":
-        raw_out = _load_native_fn("frame_mask_2d")(moved, f, fill_value=fill)
-        out = raw_out if inv_perm is None else np.transpose(raw_out, inv_perm)
+        raw_out = _run_frame_op(
+            moved,
+            n_tail=2,
+            out_spatial_shape=(ny, nx),
+            native_fn=lambda a: _load_native_fn("frame_mask_2d")(a, f, fill_value=fill),
+            op_name="frame_mask_2d",
+            fixed_table_bytes=0,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
+        out = raw_out if inv_perm is None else _transpose_array_or_dask(raw_out, inv_perm)
     else:
-        out = _load_native_fn("frame_extract_2d")(moved, f)
+        n_frame = _frame_count_2d(ny, nx, f)
+        out = _run_frame_op(
+            moved,
+            n_tail=2,
+            out_spatial_shape=(n_frame,),
+            native_fn=lambda a: _load_native_fn("frame_extract_2d")(a, f),
+            op_name="frame_extract_2d",
+            fixed_table_bytes=0,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
 
     if not return_coords:
         return out
@@ -1088,6 +1332,8 @@ def _frame_expand_dataarray(
     fill_value: float,
     dims: tuple[str, str] | None,
     keep_attrs: bool,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> xr.DataArray:
     xr = import_xarray()
     f = _parse_frame(da.attrs["fullpos_frame_width"] if frame is None and "fullpos_frame_width" in da.attrs else frame)
@@ -1129,22 +1375,34 @@ def _frame_expand_dataarray(
     lead_dims = [d for d in da_dims if d != pdim]
     ordered_dims = (*lead_dims, pdim)
     da_ord = da if da_dims == ordered_dims else da.transpose(*ordered_dims)
-    arr = np.asarray(da_ord.data)
+    arr = da_ord.data if is_dask_array(da_ord.data) else np.asarray(da_ord.data)
 
     lead_coords = _leading_coords(da_ord, lead_dims, drop_grid_mapping=True)
     base_attrs = {k: v for k, v in da.attrs.items() if k not in _FRAME_ATTR_KEYS} if keep_attrs else {}
 
     if eff_pl is not None:
-        raw_out = _load_native_fn("frame_expand_reduced")(arr, eff_pl, f, fill_value=fill_value)
+        npoints = int(eff_pl.sum())
+        raw_out = _run_frame_op(
+            arr,
+            n_tail=1,
+            out_spatial_shape=(npoints,),
+            native_fn=lambda a: _load_native_fn("frame_expand_reduced")(
+                a, eff_pl, f, fill_value=fill_value
+            ),
+            op_name="frame_expand_reduced",
+            fixed_table_bytes=eff_pl.nbytes,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
         out_pdim = pdim if pdim in _PREFERRED_1D_DIMS else "values"
         if grid_obj is not None:
             coords = _build_full_coords_from_grid(grid_obj, lead_coords=lead_coords, dims=(out_pdim,))
             attrs = update_target_grid_attrs(base_attrs, grid_obj) if keep_attrs else {}
         else:
             coords = dict(lead_coords)
-            coords[out_pdim] = np.arange(int(eff_pl.sum()), dtype=np.int64)
+            coords[out_pdim] = np.arange(npoints, dtype=np.int64)
             attrs = clear_grid_grib_attrs(base_attrs) if keep_attrs else {}
-        attrs = append_history(attrs, f"fullpos frame_expand frame={f} npoints={int(eff_pl.sum())}")
+        attrs = append_history(attrs, f"fullpos frame_expand frame={f} npoints={npoints}")
         return xr.DataArray(
             raw_out,
             dims=(*lead_dims, out_pdim),
@@ -1155,7 +1413,18 @@ def _frame_expand_dataarray(
 
     assert eff_shape is not None
     ny, nx = eff_shape
-    raw_out = _load_native_fn("frame_expand_2d")(arr, ny, nx, f, fill_value=fill_value)
+    raw_out = _run_frame_op(
+        arr,
+        n_tail=1,
+        out_spatial_shape=(ny, nx),
+        native_fn=lambda a: _load_native_fn("frame_expand_2d")(
+            a, ny, nx, f, fill_value=fill_value
+        ),
+        op_name="frame_expand_2d",
+        fixed_table_bytes=0,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+    )
 
     if dims is not None:
         if len(dims) != 2 or dims[0] == dims[1]:
@@ -1200,6 +1469,8 @@ def frame_expand(
     keep_attrs: bool = True,
     variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> xr.DataArray: ...
 
 
@@ -1216,6 +1487,8 @@ def frame_expand(
     keep_attrs: bool = True,
     variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> xr.Dataset: ...
 
 
@@ -1232,6 +1505,8 @@ def frame_expand(
     keep_attrs: bool = True,
     variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1247,6 +1522,8 @@ def frame_expand(
     keep_attrs: bool = True,
     variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> np.ndarray | xr.DataArray | xr.Dataset:
     """Expand compact 1D boundary-ring values ``(..., n_frame)`` back into a full grid domain.
 
@@ -1287,6 +1564,8 @@ def frame_expand(
                         fill_value=fill,
                         dims=dims,
                         keep_attrs=keep_attrs,
+                        chunk_size=chunk_size,
+                        num_threads=num_threads,
                     )
                 elif skip_non_horizontal:
                     out_vars[name_s] = da
@@ -1303,6 +1582,8 @@ def frame_expand(
                     fill_value=fill,
                     dims=dims,
                     keep_attrs=keep_attrs,
+                    chunk_size=chunk_size,
+                    num_threads=num_threads,
                 )
 
         ds_attrs = (
@@ -1323,13 +1604,15 @@ def frame_expand(
             fill_value=fill,
             dims=dims,
             keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
         )
 
     f = _parse_frame(frame)
     if sum(x is not None for x in (grid, shape, pl)) != 1:
         raise ValueError("NumPy frame_expand requires exactly one of grid, shape, or pl")
 
-    arr = np.asarray(obj)
+    arr = obj if is_dask_array(obj) else np.asarray(obj)
     if arr.ndim < 1:
         raise ValueError(f"frame_expand expects at least a 1D array (..., n_frame), got {arr.ndim}D")
 
@@ -1337,19 +1620,62 @@ def frame_expand(
         grid_obj = _resolve_grid_obj(grid)
         if isinstance(grid_obj, GaussianGrid) and grid_obj.is_reduced:
             pl_arr = _native_pl(grid_obj).astype(np.int64)
-            return _load_native_fn("frame_expand_reduced")(arr, pl_arr, f, fill_value=fill)
+            return _run_frame_op(
+                arr,
+                n_tail=1,
+                out_spatial_shape=(int(pl_arr.sum()),),
+                native_fn=lambda a: _load_native_fn("frame_expand_reduced")(
+                    a, pl_arr, f, fill_value=fill
+                ),
+                op_name="frame_expand_reduced",
+                fixed_table_bytes=pl_arr.nbytes,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+            )
         s2d = _grid_2d_shape(grid_obj)
         assert s2d is not None
-        return _load_native_fn("frame_expand_2d")(arr, s2d[0], s2d[1], f, fill_value=fill)
+        return _run_frame_op(
+            arr,
+            n_tail=1,
+            out_spatial_shape=s2d,
+            native_fn=lambda a: _load_native_fn("frame_expand_2d")(
+                a, s2d[0], s2d[1], f, fill_value=fill
+            ),
+            op_name="frame_expand_2d",
+            fixed_table_bytes=0,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
 
     if pl is not None:
         pl_arr = _coerce_pl_1d(pl)
-        return _load_native_fn("frame_expand_reduced")(arr, pl_arr, f, fill_value=fill)
+        return _run_frame_op(
+            arr,
+            n_tail=1,
+            out_spatial_shape=(int(pl_arr.sum()),),
+            native_fn=lambda a: _load_native_fn("frame_expand_reduced")(
+                a, pl_arr, f, fill_value=fill
+            ),
+            op_name="frame_expand_reduced",
+            fixed_table_bytes=pl_arr.nbytes,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
 
     assert shape is not None
     if len(shape) != 2 or int(shape[0]) <= 0 or int(shape[1]) <= 0:
         raise ValueError(f"shape must be a pair of positive integers (ny, nx), got {shape!r}")
-    return _load_native_fn("frame_expand_2d")(arr, int(shape[0]), int(shape[1]), f, fill_value=fill)
+    ny_s, nx_s = int(shape[0]), int(shape[1])
+    return _run_frame_op(
+        arr,
+        n_tail=1,
+        out_spatial_shape=(ny_s, nx_s),
+        native_fn=lambda a: _load_native_fn("frame_expand_2d")(a, ny_s, nx_s, f, fill_value=fill),
+        op_name="frame_expand_2d",
+        fixed_table_bytes=0,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+    )
 
 
 __all__ = [

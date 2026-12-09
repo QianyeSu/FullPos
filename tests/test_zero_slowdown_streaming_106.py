@@ -88,6 +88,9 @@ def test_lazy_exports_issue_106() -> None:
 
 
 def test_spectral_operator_cost_profile_wiring_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    coeffs = _make_scalar_coeffs("F8", 5, dtype=np.float64)
+    vor, div = _make_vordiv_coeffs("O8", 5, dtype=np.float64)
+
     seen_ops: list[OperatorCostProfile | None] = []
     orig_resolve = spectral_mod.resolve_slab_chunk_size
 
@@ -96,9 +99,6 @@ def test_spectral_operator_cost_profile_wiring_and_fallback(monkeypatch: pytest.
         return orig_resolve(*args, **kwargs)
 
     monkeypatch.setattr(spectral_mod, "resolve_slab_chunk_size", _spy_resolve)
-
-    coeffs = _make_scalar_coeffs("F8", 5, dtype=np.float64)
-    vor, div = _make_vordiv_coeffs("O8", 5, dtype=np.float64)
 
     _ = spectral_synthesis(coeffs, grid="F8", chunk_size="auto")
     _ = list(iter_spectral_synthesis_slabs(coeffs, grid="F8", chunk_size="auto"))
