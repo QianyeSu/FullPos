@@ -20,9 +20,12 @@ use fullpos_core::constants::{RATM, RHYDR0, RTT};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::fast_math::saturation_vapor_pressure_scaled;
 pub(crate) use crate::pp_chain::should_parallelize;
+use crate::pp_chain::{FloatOutBuf, FloatOutSlice, FloatSlice};
 
 /// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
 ///
@@ -950,12 +953,8 @@ pub(crate) fn gprcp_point_with<C: ThermoConstSource>(q: f64, tc: C) -> (f64, f64
     tc.gprcp_point(q)
 }
 
-fn gprcp_impl<C: ThermoConstSource>(
-    q: &[f64],
-    ncol: usize,
-    nlev: usize,
-    tc: C,
-) -> Result<MoistThermoProfile> {
+#[inline(never)]
+fn gprcp_impl(q: &[f64], ncol: usize, nlev: usize, tc: CustomThermo) -> Result<MoistThermoProfile> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(
             "gprcp requires non-empty (ncol, nlev) dimensions".to_string(),
@@ -973,24 +972,23 @@ fn gprcp_impl<C: ThermoConstSource>(
     let mut cp = vec![0.0_f64; total];
     let mut kappa = vec![0.0_f64; total];
 
-    if should_parallelize(total) {
-        r.par_iter_mut()
-            .zip(cp.par_iter_mut())
-            .zip(kappa.par_iter_mut())
-            .zip(q.par_iter())
-            .for_each(|(((r_out, cp_out), kap_out), &qv)| {
-                let (rv, cpv, kv) = tc.gprcp_point(qv);
-                *r_out = rv;
-                *cp_out = cpv;
-                *kap_out = kv;
-            });
-    } else {
-        for i in 0..total {
-            let (rv, cpv, kv) = tc.gprcp_point(q[i]);
-            r[i] = rv;
-            cp[i] = cpv;
-            kappa[i] = kv;
+    let run_chunk = |q_s: &[f64], r_s: &mut [f64], cp_s: &mut [f64], k_s: &mut [f64]| {
+        for i in 0..q_s.len() {
+            let (rv, cpv, kv) = tc.gprcp_point(q_s[i]);
+            r_s[i] = rv;
+            cp_s[i] = cpv;
+            k_s[i] = kv;
         }
+    };
+
+    if should_parallelize(total) {
+        r.par_chunks_mut(4096)
+            .zip(cp.par_chunks_mut(4096))
+            .zip(kappa.par_chunks_mut(4096))
+            .zip(q.par_chunks(4096))
+            .for_each(|(((r_s, cp_s), k_s), q_s)| run_chunk(q_s, r_s, cp_s, k_s));
+    } else {
+        run_chunk(q, &mut r, &mut cp, &mut kappa);
     }
 
     Ok(MoistThermoProfile { r, cp, kappa })
@@ -998,7 +996,7 @@ fn gprcp_impl<C: ThermoConstSource>(
 
 /// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` from specific humidity (`GPRCP`, CY49R1).
 pub fn gprcp(q: &[f64], ncol: usize, nlev: usize) -> Result<MoistThermoProfile> {
-    gprcp_impl(q, ncol, nlev, DefaultThermo)
+    gprcp_impl(q, ncol, nlev, resolve_custom_thermo(None)?)
 }
 
 /// Compute moist-air `R`, `Cp`, and `kappa = R / Cp` with custom [`ThermodynamicConstants`].
@@ -1008,19 +1006,39 @@ pub fn gprcp_with_constants(
     nlev: usize,
     constants: &ThermodynamicConstants,
 ) -> Result<MoistThermoProfile> {
-    if constants.is_default() {
-        gprcp_impl(q, ncol, nlev, DefaultThermo)
-    } else {
-        gprcp_impl(q, ncol, nlev, constants.into_custom()?)
+    gprcp_impl(q, ncol, nlev, constants.into_effective_custom()?)
+}
+
+#[inline(never)]
+fn run_gprcp_kappa_chunk(
+    q: FloatSlice<'_>,
+    start: usize,
+    mut out_chunk: FloatOutSlice<'_>,
+    tc: CustomThermo,
+) {
+    let len = out_chunk.len();
+    let mut q_buf = [0.0_f64; 256];
+    let mut out_buf = [0.0_f64; 256];
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(256);
+        let q_s = q.read_f64(start + off..start + off + n, &mut q_buf);
+        for i in 0..n {
+            let (_, _, kv) = tc.gprcp_point(q_s[i]);
+            out_buf[i] = kv;
+        }
+        out_chunk.write_f64(off..off + n, &out_buf[..n]);
+        off += n;
     }
 }
 
-fn gprcp_kappa_impl<T: FullposFloat, C: ThermoConstSource>(
-    q: &[T],
+#[inline(never)]
+fn gprcp_kappa_impl(
+    q: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
-    tc: C,
-) -> Result<Vec<T>> {
+    tc: CustomThermo,
+) -> Result<FloatOutBuf> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(
             "gprcp_kappa requires non-empty (ncol, nlev) dimensions".to_string(),
@@ -1034,24 +1052,24 @@ fn gprcp_kappa_impl<T: FullposFloat, C: ThermoConstSource>(
         ));
     }
 
-    let mut out = vec![T::ZERO; total];
-    if should_parallelize(total) {
-        out.par_iter_mut().zip(q.par_iter()).for_each(|(dst, &qv)| {
-            let (_, _, kv) = tc.gprcp_point(qv.to_f64());
-            *dst = T::from_f64(kv);
-        });
-    } else {
-        for i in 0..total {
-            let (_, _, kv) = tc.gprcp_point(q[i].to_f64());
-            out[i] = T::from_f64(kv);
-        }
-    }
+    let mut out = FloatOutBuf::zeros(total, q.is_f32());
+    let par = should_parallelize(total);
+    out.for_each_chunk_mut(4096, par, |chunk_idx, chunk| {
+        run_gprcp_kappa_chunk(q, chunk_idx * 4096, chunk, tc);
+        Ok(())
+    })?;
     Ok(out)
 }
 
 /// Compute `kappa = R / Cp` directly from specific humidity `q` `(ncol, nlev)` via CY49R1 `GPRCP`.
 pub fn gprcp_kappa<T: FullposFloat>(q: &[T], ncol: usize, nlev: usize) -> Result<Vec<T>> {
-    gprcp_kappa_impl(q, ncol, nlev, DefaultThermo)
+    gprcp_kappa_impl(
+        FloatSlice::from_slice(q),
+        ncol,
+        nlev,
+        resolve_custom_thermo(None)?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Compute `kappa = R / Cp` with custom [`ThermodynamicConstants`].
@@ -1061,20 +1079,47 @@ pub fn gprcp_kappa_with_constants<T: FullposFloat>(
     nlev: usize,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        gprcp_kappa_impl(q, ncol, nlev, DefaultThermo)
-    } else {
-        gprcp_kappa_impl(q, ncol, nlev, constants.into_custom()?)
-    }
+    gprcp_kappa_impl(
+        FloatSlice::from_slice(q),
+        ncol,
+        nlev,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
-fn gptet_impl<C: ThermoConstSource>(
+#[inline(never)]
+fn run_gptet_chunk(
+    temperature: &[f64],
+    presf: &[f64],
+    kappa: Option<&[f64]>,
+    start: usize,
+    out: &mut [f64],
+    zusratm: f64,
+    rkappa: f64,
+) -> Result<()> {
+    for i in 0..out.len() {
+        let g_idx = start + i;
+        let p = presf[g_idx];
+        if p <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gptet: non-positive full-level pressure {p}"
+            )));
+        }
+        let k = kappa.map_or(rkappa, |kap| kap[g_idx]);
+        out[i] = temperature[g_idx] * (p * zusratm).powf(-k);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gptet_impl(
     temperature: &[f64],
     presf: &[f64],
     kappa: Option<&[f64]>,
     ncol: usize,
     nlev: usize,
-    tc: C,
+    tc: CustomThermo,
 ) -> Result<Vec<f64>> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(
@@ -1102,50 +1147,22 @@ fn gptet_impl<C: ThermoConstSource>(
     let mut theta = vec![0.0_f64; total];
 
     if should_parallelize(total) {
-        match kappa {
-            Some(kap) => {
-                theta
-                    .par_iter_mut()
-                    .zip(temperature.par_iter())
-                    .zip(presf.par_iter())
-                    .zip(kap.par_iter())
-                    .try_for_each(|(((th, &t), &p), &k)| -> Result<()> {
-                        if p <= 0.0 {
-                            return Err(FullposError::NumericalError(format!(
-                                "gptet: non-positive full-level pressure {p}"
-                            )));
-                        }
-                        *th = t * (p * zusratm).powf(-k);
-                        Ok(())
-                    })?;
-            }
-            None => {
-                theta
-                    .par_iter_mut()
-                    .zip(temperature.par_iter())
-                    .zip(presf.par_iter())
-                    .try_for_each(|((th, &t), &p)| -> Result<()> {
-                        if p <= 0.0 {
-                            return Err(FullposError::NumericalError(format!(
-                                "gptet: non-positive full-level pressure {p}"
-                            )));
-                        }
-                        *th = t * (p * zusratm).powf(-rkappa);
-                        Ok(())
-                    })?;
-            }
-        }
+        theta
+            .par_chunks_mut(4096)
+            .enumerate()
+            .try_for_each(|(idx, chunk)| {
+                run_gptet_chunk(
+                    temperature,
+                    presf,
+                    kappa,
+                    idx * 4096,
+                    chunk,
+                    zusratm,
+                    rkappa,
+                )
+            })?;
     } else {
-        for i in 0..total {
-            let p = presf[i];
-            if p <= 0.0 {
-                return Err(FullposError::NumericalError(format!(
-                    "gptet: non-positive full-level pressure {p}"
-                )));
-            }
-            let k = kappa.map_or(rkappa, |kap| kap[i]);
-            theta[i] = temperature[i] * (p * zusratm).powf(-k);
-        }
+        run_gptet_chunk(temperature, presf, kappa, 0, &mut theta, zusratm, rkappa)?;
     }
 
     Ok(theta)
@@ -1160,7 +1177,14 @@ pub fn gptet(
     ncol: usize,
     nlev: usize,
 ) -> Result<Vec<f64>> {
-    gptet_impl(temperature, presf, kappa, ncol, nlev, DefaultThermo)
+    gptet_impl(
+        temperature,
+        presf,
+        kappa,
+        ncol,
+        nlev,
+        resolve_custom_thermo(None)?,
+    )
 }
 
 /// Compute potential temperature `theta` with custom [`ThermodynamicConstants`].
@@ -1172,18 +1196,14 @@ pub fn gptet_with_constants(
     nlev: usize,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
-        gptet_impl(temperature, presf, kappa, ncol, nlev, DefaultThermo)
-    } else {
-        gptet_impl(
-            temperature,
-            presf,
-            kappa,
-            ncol,
-            nlev,
-            constants.into_custom()?,
-        )
-    }
+    gptet_impl(
+        temperature,
+        presf,
+        kappa,
+        ncol,
+        nlev,
+        constants.into_effective_custom()?,
+    )
 }
 
 /// Diagnose Ertel potential vorticity and moist-air potential temperature (`GPPVO`, CY49R1).
@@ -1291,25 +1311,26 @@ pub fn gppvo_with_gradients<T: FullposFloat>(
     coriolis: &[f64],
     include_theta_gradients: bool,
 ) -> Result<PotentialVorticityDiagnostics<T>> {
-    gppvo_with_gradients_impl(
+    gppvo_with_gradients_erased(
         ncol,
         nlev,
-        u,
-        v,
-        temperature,
-        vorticity,
-        tm,
-        tl,
-        spm,
-        spl,
-        kappa,
+        FloatSlice::from_slice(u),
+        FloatSlice::from_slice(v),
+        FloatSlice::from_slice(temperature),
+        FloatSlice::from_slice(vorticity),
+        FloatSlice::from_slice(tm),
+        FloatSlice::from_slice(tl),
+        FloatSlice::from_slice(spm),
+        FloatSlice::from_slice(spl),
+        FloatSlice::from_slice(kappa),
         ak,
         bk,
         ps,
         coriolis,
         include_theta_gradients,
-        DefaultThermo,
+        resolve_custom_thermo(None)?,
     )
+    .map(GppvoOutBufs::into_diagnostics)
 }
 
 /// Diagnose Ertel potential vorticity and moist-air potential temperature with custom
@@ -1334,69 +1355,309 @@ pub fn gppvo_with_gradients_and_constants<T: FullposFloat>(
     include_theta_gradients: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<PotentialVorticityDiagnostics<T>> {
-    if constants.is_default() {
-        gppvo_with_gradients_impl(
-            ncol,
-            nlev,
-            u,
-            v,
-            temperature,
-            vorticity,
-            tm,
-            tl,
-            spm,
-            spl,
-            kappa,
-            ak,
-            bk,
-            ps,
-            coriolis,
-            include_theta_gradients,
-            DefaultThermo,
-        )
-    } else {
-        gppvo_with_gradients_impl(
-            ncol,
-            nlev,
-            u,
-            v,
-            temperature,
-            vorticity,
-            tm,
-            tl,
-            spm,
-            spl,
-            kappa,
-            ak,
-            bk,
-            ps,
-            coriolis,
-            include_theta_gradients,
-            constants.into_custom()?,
-        )
+    gppvo_with_gradients_erased(
+        ncol,
+        nlev,
+        FloatSlice::from_slice(u),
+        FloatSlice::from_slice(v),
+        FloatSlice::from_slice(temperature),
+        FloatSlice::from_slice(vorticity),
+        FloatSlice::from_slice(tm),
+        FloatSlice::from_slice(tl),
+        FloatSlice::from_slice(spm),
+        FloatSlice::from_slice(spl),
+        FloatSlice::from_slice(kappa),
+        ak,
+        bk,
+        ps,
+        coriolis,
+        include_theta_gradients,
+        constants.into_effective_custom()?,
+    )
+    .map(GppvoOutBufs::into_diagnostics)
+}
+
+struct GppvoOutBufs {
+    pv: FloatOutBuf,
+    theta: FloatOutBuf,
+    theta_l: Option<FloatOutBuf>,
+    theta_m: Option<FloatOutBuf>,
+}
+
+impl GppvoOutBufs {
+    fn into_diagnostics<T: FullposFloat>(self) -> PotentialVorticityDiagnostics<T> {
+        PotentialVorticityDiagnostics {
+            pv: self.pv.into_vec(),
+            theta: self.theta.into_vec(),
+            theta_l: self.theta_l.map(FloatOutBuf::into_vec),
+            theta_m: self.theta_m.map(FloatOutBuf::into_vec),
+        }
+    }
+}
+
+fn for_each_gppvo_chunk_mut(
+    pv: &mut FloatOutBuf,
+    theta: &mut FloatOutBuf,
+    theta_l: &mut Option<FloatOutBuf>,
+    theta_m: &mut Option<FloatOutBuf>,
+    chunk_elems: usize,
+    par: bool,
+    f: impl Fn(
+            usize,
+            FloatOutSlice<'_>,
+            FloatOutSlice<'_>,
+            Option<FloatOutSlice<'_>>,
+            Option<FloatOutSlice<'_>>,
+        ) -> Result<()>
+        + Sync,
+) -> Result<()> {
+    if !par {
+        return f(
+            0,
+            pv.as_mut_slice(),
+            theta.as_mut_slice(),
+            theta_l.as_mut().map(FloatOutBuf::as_mut_slice),
+            theta_m.as_mut().map(FloatOutBuf::as_mut_slice),
+        );
+    }
+    match (pv, theta, theta_l, theta_m) {
+        (
+            FloatOutBuf::F32(pv_v),
+            FloatOutBuf::F32(th_v),
+            Some(FloatOutBuf::F32(tl_v)),
+            Some(FloatOutBuf::F32(tm_v)),
+        ) => pv_v
+            .par_chunks_mut(chunk_elems)
+            .zip(th_v.par_chunks_mut(chunk_elems))
+            .zip(tl_v.par_chunks_mut(chunk_elems))
+            .zip(tm_v.par_chunks_mut(chunk_elems))
+            .enumerate()
+            .try_for_each(|(idx, (((pv_c, th_c), tl_c), tm_c))| {
+                f(
+                    idx,
+                    FloatOutSlice::F32(pv_c),
+                    FloatOutSlice::F32(th_c),
+                    Some(FloatOutSlice::F32(tl_c)),
+                    Some(FloatOutSlice::F32(tm_c)),
+                )
+            }),
+        (FloatOutBuf::F32(pv_v), FloatOutBuf::F32(th_v), None, None) => pv_v
+            .par_chunks_mut(chunk_elems)
+            .zip(th_v.par_chunks_mut(chunk_elems))
+            .enumerate()
+            .try_for_each(|(idx, (pv_c, th_c))| {
+                f(
+                    idx,
+                    FloatOutSlice::F32(pv_c),
+                    FloatOutSlice::F32(th_c),
+                    None,
+                    None,
+                )
+            }),
+        (
+            FloatOutBuf::F64(pv_v),
+            FloatOutBuf::F64(th_v),
+            Some(FloatOutBuf::F64(tl_v)),
+            Some(FloatOutBuf::F64(tm_v)),
+        ) => pv_v
+            .par_chunks_mut(chunk_elems)
+            .zip(th_v.par_chunks_mut(chunk_elems))
+            .zip(tl_v.par_chunks_mut(chunk_elems))
+            .zip(tm_v.par_chunks_mut(chunk_elems))
+            .enumerate()
+            .try_for_each(|(idx, (((pv_c, th_c), tl_c), tm_c))| {
+                f(
+                    idx,
+                    FloatOutSlice::F64(pv_c),
+                    FloatOutSlice::F64(th_c),
+                    Some(FloatOutSlice::F64(tl_c)),
+                    Some(FloatOutSlice::F64(tm_c)),
+                )
+            }),
+        (FloatOutBuf::F64(pv_v), FloatOutBuf::F64(th_v), None, None) => pv_v
+            .par_chunks_mut(chunk_elems)
+            .zip(th_v.par_chunks_mut(chunk_elems))
+            .enumerate()
+            .try_for_each(|(idx, (pv_c, th_c))| {
+                f(
+                    idx,
+                    FloatOutSlice::F64(pv_c),
+                    FloatOutSlice::F64(th_c),
+                    None,
+                    None,
+                )
+            }),
+        _ => unreachable!("mismatched GppvoOutBufs variants"),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gppvo_with_gradients_impl<T: FullposFloat, C: ThermoConstSource>(
+#[inline(never)]
+fn run_gppvo_tile(
+    nlev: usize,
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
+    temperature: FloatSlice<'_>,
+    vorticity: FloatSlice<'_>,
+    tm: FloatSlice<'_>,
+    tl: FloatSlice<'_>,
+    spm: FloatSlice<'_>,
+    spl: FloatSlice<'_>,
+    kappa: FloatSlice<'_>,
+    ak: &[f64],
+    bk: &[f64],
+    zvbf: &[f64],
+    ps: &[f64],
+    coriolis: &[f64],
+    rg: f64,
+    zusratm: f64,
+    zgs2: f64,
+    col_start: usize,
+    mut pv_chunk: FloatOutSlice<'_>,
+    mut th_chunk: FloatOutSlice<'_>,
+    mut th_l_chunk: Option<FloatOutSlice<'_>>,
+    mut th_m_chunk: Option<FloatOutSlice<'_>>,
+) -> Result<()> {
+    let tile_cols = pv_chunk.len() / nlev;
+    let is_f32 = u.is_f32();
+    let scratch_len = if is_f32 { nlev } else { 0 };
+    let mut presh = vec![0.0_f64; nlev + 1];
+    let mut rdelp = vec![0.0_f64; nlev];
+    let mut theta_f64 = vec![0.0_f64; nlev];
+    let mut ztetal = vec![0.0_f64; nlev];
+    let mut ztetam = vec![0.0_f64; nlev];
+    let mut pv_f64 = vec![0.0_f64; nlev];
+
+    let mut u_buf = vec![0.0_f64; scratch_len];
+    let mut v_buf = vec![0.0_f64; scratch_len];
+    let mut t_buf = vec![0.0_f64; scratch_len];
+    let mut vort_buf = vec![0.0_f64; scratch_len];
+    let mut tm_buf = vec![0.0_f64; scratch_len];
+    let mut tl_buf = vec![0.0_f64; scratch_len];
+    let mut kap_buf = vec![0.0_f64; scratch_len];
+
+    for local_j in 0..tile_cols {
+        let j = col_start + local_j;
+        let base = j * nlev;
+        let local_r = local_j * nlev..(local_j + 1) * nlev;
+        let ps_j = ps[j];
+        let cor_j = coriolis[j];
+        let spm_j = spm.get_f64(j);
+        let spl_j = spl.get_f64(j);
+
+        // Build half-level and full-level pressures + 1/|delp| (matching fullpos_diagnose_potential_vorticity_c).
+        for k in 0..=nlev {
+            let p = ak[k] + bk[k] * ps_j;
+            if p < 0.0 || (k > 0 && p <= 0.0) {
+                return Err(FullposError::NumericalError(format!(
+                    "gppvo: invalid half-level pressure {p} at col {j}, half-level {k}"
+                )));
+            }
+            presh[k] = p;
+        }
+
+        let t_col = temperature.read_f64(base..base + nlev, &mut t_buf);
+        let kap_col = kappa.read_f64(base..base + nlev, &mut kap_buf);
+        let tm_col = tm.read_f64(base..base + nlev, &mut tm_buf);
+        let tl_col = tl.read_f64(base..base + nlev, &mut tl_buf);
+
+        for k in 0..nlev {
+            let pf = 0.5 * (presh[k] + presh[k + 1]);
+            if pf <= 0.0 {
+                return Err(FullposError::NumericalError(format!(
+                    "gppvo: non-positive full-level pressure {pf} at col {j}, level {k}"
+                )));
+            }
+            let dp = (presh[k + 1] - presh[k]).abs();
+            if dp == 0.0 {
+                return Err(FullposError::NumericalError(format!(
+                    "gppvo: zero pressure thickness at col {j}, level {k}"
+                )));
+            }
+            rdelp[k] = 1.0 / dp;
+
+            let tk = t_col[k];
+            let kapk = kap_col[k];
+            let tmk = tm_col[k];
+            let tlk = tl_col[k];
+
+            let zpresm = zvbf[k] * spm_j;
+            let zpresl = zvbf[k] * spl_j;
+            let zuspt = 1.0 / tk;
+            let zkspres = kapk / pf;
+            let th = tk * (pf * zusratm).powf(-kapk);
+            let th_m = th * (tmk * zuspt - zkspres * zpresm);
+            let th_l = th * (tlk * zuspt - zkspres * zpresl);
+
+            theta_f64[k] = th;
+            ztetam[k] = th_m;
+            ztetal[k] = th_l;
+        }
+        th_chunk.write_f64(local_r.clone(), &theta_f64);
+        if let Some(ref mut out_l) = th_l_chunk {
+            out_l.write_f64(local_r.clone(), &ztetal);
+        }
+        if let Some(ref mut out_m) = th_m_chunk {
+            out_m.write_f64(local_r.clone(), &ztetam);
+        }
+
+        let u_col = u.read_f64(base..base + nlev, &mut u_buf);
+        let v_col = v.read_f64(base..base + nlev, &mut v_buf);
+        let vort_col = vorticity.read_f64(base..base + nlev, &mut vort_buf);
+
+        // Vertical gradients and PV assembly (gppvo.F90 lines 232-268).
+        for k in 0..nlev {
+            let (zuz, zvz, ztetaz) = if k == 0 {
+                let zgsdpt = rg * rdelp[0];
+                (
+                    (u_col[1] - u_col[0]) * zgsdpt,
+                    (v_col[1] - v_col[0]) * zgsdpt,
+                    (theta_f64[1] - theta_f64[0]) * zgsdpt,
+                )
+            } else if k == nlev - 1 {
+                let zgsdpb = rg * rdelp[nlev - 1];
+                (
+                    (u_col[nlev - 1] - u_col[nlev - 2]) * zgsdpb,
+                    (v_col[nlev - 1] - v_col[nlev - 2]) * zgsdpb,
+                    (theta_f64[nlev - 1] - theta_f64[nlev - 2]) * zgsdpb,
+                )
+            } else {
+                let zgs2dp = zgs2 * rdelp[k];
+                (
+                    (u_col[k + 1] - u_col[k - 1]) * zgs2dp,
+                    (v_col[k + 1] - v_col[k - 1]) * zgs2dp,
+                    (theta_f64[k + 1] - theta_f64[k - 1]) * zgs2dp,
+                )
+            };
+
+            pv_f64[k] = -(vort_col[k] + cor_j) * ztetaz + zvz * ztetal[k] - zuz * ztetam[k];
+        }
+        pv_chunk.write_f64(local_r, &pv_f64);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn gppvo_with_gradients_erased(
     ncol: usize,
     nlev: usize,
-    u: &[T],
-    v: &[T],
-    temperature: &[T],
-    vorticity: &[T],
-    tm: &[T],
-    tl: &[T],
-    spm: &[T],
-    spl: &[T],
-    kappa: &[T],
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
+    temperature: FloatSlice<'_>,
+    vorticity: FloatSlice<'_>,
+    tm: FloatSlice<'_>,
+    tl: FloatSlice<'_>,
+    spm: FloatSlice<'_>,
+    spl: FloatSlice<'_>,
+    kappa: FloatSlice<'_>,
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
     coriolis: &[f64],
     include_theta_gradients: bool,
-    tc: C,
-) -> Result<PotentialVorticityDiagnostics<T>> {
+    tc: CustomThermo,
+) -> Result<GppvoOutBufs> {
     if ncol == 0 || nlev <= 1 {
         return Err(FullposError::InvalidArgument(format!(
             "gppvo requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev})"
@@ -1446,188 +1707,67 @@ fn gppvo_with_gradients_impl<T: FullposFloat, C: ThermoConstSource>(
         zvbf[k] = 0.5 * (bk[k] + bk[k + 1]);
     }
 
-    let mut pv_out = vec![T::ZERO; total];
-    let mut theta_out = vec![T::ZERO; total];
+    let is_f32 = u.is_f32();
+    let mut pv_out = FloatOutBuf::zeros(total, is_f32);
+    let mut theta_out = FloatOutBuf::zeros(total, is_f32);
     let mut theta_l_out = if include_theta_gradients {
-        vec![T::ZERO; total]
+        Some(FloatOutBuf::zeros(total, is_f32))
     } else {
-        Vec::new()
+        None
     };
     let mut theta_m_out = if include_theta_gradients {
-        vec![T::ZERO; total]
+        Some(FloatOutBuf::zeros(total, is_f32))
     } else {
-        Vec::new()
+        None
     };
 
     let rg = tc.g();
     let zusratm = 1.0 / RATM;
     let zgs2 = rg * 0.5;
     let tile_cols_size: usize = 256;
+    let par = should_parallelize(total);
 
-    let run_tile = |col_start: usize,
-                    pv_chunk: &mut [T],
-                    th_chunk: &mut [T],
-                    mut th_l_chunk: Option<&mut [T]>,
-                    mut th_m_chunk: Option<&mut [T]>|
-     -> Result<()> {
-        let tile_cols = pv_chunk.len() / nlev;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut rdelp = vec![0.0_f64; nlev];
-        let mut theta_f64 = vec![0.0_f64; nlev];
-        let mut ztetal = vec![0.0_f64; nlev];
-        let mut ztetam = vec![0.0_f64; nlev];
+    for_each_gppvo_chunk_mut(
+        &mut pv_out,
+        &mut theta_out,
+        &mut theta_l_out,
+        &mut theta_m_out,
+        tile_cols_size * nlev,
+        par,
+        |tile_idx, pv_c, th_c, th_l_c, th_m_c| {
+            run_gppvo_tile(
+                nlev,
+                u,
+                v,
+                temperature,
+                vorticity,
+                tm,
+                tl,
+                spm,
+                spl,
+                kappa,
+                ak,
+                bk,
+                &zvbf,
+                ps,
+                coriolis,
+                rg,
+                zusratm,
+                zgs2,
+                tile_idx * tile_cols_size,
+                pv_c,
+                th_c,
+                th_l_c,
+                th_m_c,
+            )
+        },
+    )?;
 
-        for local_j in 0..tile_cols {
-            let j = col_start + local_j;
-            let base = j * nlev;
-            let local_r = local_j * nlev..(local_j + 1) * nlev;
-            let ps_j = ps[j];
-            let cor_j = coriolis[j];
-            let spm_j = spm[j].to_f64();
-            let spl_j = spl[j].to_f64();
-
-            // Build half-level and full-level pressures + 1/|delp| (matching fullpos_diagnose_potential_vorticity_c).
-            for k in 0..=nlev {
-                let p = ak[k] + bk[k] * ps_j;
-                if p < 0.0 || (k > 0 && p <= 0.0) {
-                    return Err(FullposError::NumericalError(format!(
-                        "gppvo: invalid half-level pressure {p} at col {j}, half-level {k}"
-                    )));
-                }
-                presh[k] = p;
-            }
-
-            let pv_col = &mut pv_chunk[local_r.clone()];
-            let th_col = &mut th_chunk[local_r.clone()];
-            let mut th_l_col = th_l_chunk.as_deref_mut().map(|s| &mut s[local_r.clone()]);
-            let mut th_m_col = th_m_chunk.as_deref_mut().map(|s| &mut s[local_r.clone()]);
-
-            for k in 0..nlev {
-                let pf = 0.5 * (presh[k] + presh[k + 1]);
-                if pf <= 0.0 {
-                    return Err(FullposError::NumericalError(format!(
-                        "gppvo: non-positive full-level pressure {pf} at col {j}, level {k}"
-                    )));
-                }
-                let dp = (presh[k + 1] - presh[k]).abs();
-                if dp == 0.0 {
-                    return Err(FullposError::NumericalError(format!(
-                        "gppvo: zero pressure thickness at col {j}, level {k}"
-                    )));
-                }
-                rdelp[k] = 1.0 / dp;
-
-                let idx = base + k;
-                let tk = temperature[idx].to_f64();
-                let kapk = kappa[idx].to_f64();
-                let tmk = tm[idx].to_f64();
-                let tlk = tl[idx].to_f64();
-
-                let zpresm = zvbf[k] * spm_j;
-                let zpresl = zvbf[k] * spl_j;
-                let zuspt = 1.0 / tk;
-                let zkspres = kapk / pf;
-                let th = tk * (pf * zusratm).powf(-kapk);
-                let th_m = th * (tmk * zuspt - zkspres * zpresm);
-                let th_l = th * (tlk * zuspt - zkspres * zpresl);
-
-                theta_f64[k] = th;
-                ztetam[k] = th_m;
-                ztetal[k] = th_l;
-                th_col[k] = T::from_f64(th);
-                if let Some(ref mut out_l) = th_l_col {
-                    out_l[k] = T::from_f64(th_l);
-                }
-                if let Some(ref mut out_m) = th_m_col {
-                    out_m[k] = T::from_f64(th_m);
-                }
-            }
-
-            // Vertical gradients and PV assembly (gppvo.F90 lines 232-268).
-            for k in 0..nlev {
-                let (zuz, zvz, ztetaz) = if k == 0 {
-                    let zgsdpt = rg * rdelp[0];
-                    (
-                        (u[base + 1].to_f64() - u[base].to_f64()) * zgsdpt,
-                        (v[base + 1].to_f64() - v[base].to_f64()) * zgsdpt,
-                        (theta_f64[1] - theta_f64[0]) * zgsdpt,
-                    )
-                } else if k == nlev - 1 {
-                    let zgsdpb = rg * rdelp[nlev - 1];
-                    (
-                        (u[base + nlev - 1].to_f64() - u[base + nlev - 2].to_f64()) * zgsdpb,
-                        (v[base + nlev - 1].to_f64() - v[base + nlev - 2].to_f64()) * zgsdpb,
-                        (theta_f64[nlev - 1] - theta_f64[nlev - 2]) * zgsdpb,
-                    )
-                } else {
-                    let zgs2dp = zgs2 * rdelp[k];
-                    (
-                        (u[base + k + 1].to_f64() - u[base + k - 1].to_f64()) * zgs2dp,
-                        (v[base + k + 1].to_f64() - v[base + k - 1].to_f64()) * zgs2dp,
-                        (theta_f64[k + 1] - theta_f64[k - 1]) * zgs2dp,
-                    )
-                };
-
-                let pv_val = -(vorticity[base + k].to_f64() + cor_j) * ztetaz + zvz * ztetal[k]
-                    - zuz * ztetam[k];
-                pv_col[k] = T::from_f64(pv_val);
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(total) {
-        let chunk_elems = tile_cols_size * nlev;
-        if include_theta_gradients {
-            pv_out
-                .par_chunks_mut(chunk_elems)
-                .zip(theta_out.par_chunks_mut(chunk_elems))
-                .zip(theta_l_out.par_chunks_mut(chunk_elems))
-                .zip(theta_m_out.par_chunks_mut(chunk_elems))
-                .enumerate()
-                .try_for_each(|(tile_idx, (((pv_c, th_c), th_l_c), th_m_c))| {
-                    run_tile(
-                        tile_idx * tile_cols_size,
-                        pv_c,
-                        th_c,
-                        Some(th_l_c),
-                        Some(th_m_c),
-                    )
-                })?;
-        } else {
-            pv_out
-                .par_chunks_mut(chunk_elems)
-                .zip(theta_out.par_chunks_mut(chunk_elems))
-                .enumerate()
-                .try_for_each(|(tile_idx, (pv_c, th_c))| {
-                    run_tile(tile_idx * tile_cols_size, pv_c, th_c, None, None)
-                })?;
-        }
-    } else if include_theta_gradients {
-        run_tile(
-            0,
-            &mut pv_out,
-            &mut theta_out,
-            Some(&mut theta_l_out),
-            Some(&mut theta_m_out),
-        )?;
-    } else {
-        run_tile(0, &mut pv_out, &mut theta_out, None, None)?;
-    }
-
-    Ok(PotentialVorticityDiagnostics {
+    Ok(GppvoOutBufs {
         pv: pv_out,
         theta: theta_out,
-        theta_l: if include_theta_gradients {
-            Some(theta_l_out)
-        } else {
-            None
-        },
-        theta_m: if include_theta_gradients {
-            Some(theta_m_out)
-        } else {
-            None
-        },
+        theta_l: theta_l_out,
+        theta_m: theta_m_out,
     })
 }
 
@@ -1717,9 +1857,8 @@ pub fn diagnose_potential_vorticity_with_constants<T: FullposFloat>(
 // OpenIFS CY49R1 Relative Humidity (`GPRH`, `gprh.F90` + `fcttre.func.h`)
 // ---------------------------------------------------------------------------
 
-#[inline(always)]
-fn foealfa_impl<C: ThermoConstSource>(temperature: f64, tc: C) -> f64 {
-    let rtwat = tc.t_ref();
+#[inline]
+fn foealfa_with_tref(temperature: f64, rtwat: f64) -> f64 {
     let rtice = rtwat - 23.0;
     let x = (temperature.clamp(rtice, rtwat) - rtice) * RTWAT_RTICE_R;
     (x * x).min(1.0)
@@ -1728,25 +1867,13 @@ fn foealfa_impl<C: ThermoConstSource>(temperature: f64, tc: C) -> f64 {
 /// ECMWF liquid-phase fraction `FOEALFA(T)` (`fcttre.func.h`, `RTWAT = RTT`, `RTICE = RTT - 23 K`).
 #[inline]
 pub fn foealfa(temperature: f64) -> f64 {
-    foealfa_impl(temperature, DefaultThermo)
+    foealfa_with_tref(temperature, RTT)
 }
 
 /// ECMWF liquid-phase fraction `FOEALFA(T)` with custom [`ThermodynamicConstants`].
 #[inline]
 pub fn foealfa_with_constants(temperature: f64, constants: &ThermodynamicConstants) -> f64 {
-    let rtwat = constants.t_ref;
-    let rtice = rtwat - 23.0;
-    let x = (temperature.clamp(rtice, rtwat) - rtice) * RTWAT_RTICE_R;
-    (x * x).min(1.0)
-}
-
-#[inline(always)]
-fn saturation_vapor_pressure_impl<C: ThermoConstSource>(
-    temperature: f64,
-    water_only: bool,
-    tc: C,
-) -> f64 {
-    saturation_vapor_pressure_scaled(temperature, tc.t_ref(), ES_TRIPLE_POINT, water_only)
+    foealfa_with_tref(temperature, constants.t_ref)
 }
 
 /// ECMWF saturation vapor pressure `e_s(T)` [Pa] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).
@@ -1755,7 +1882,7 @@ fn saturation_vapor_pressure_impl<C: ThermoConstSource>(
 /// - `water_only = true`: WMO liquid-water-only (`FOEEWMO`, `LDWMORH = .TRUE.`).
 #[inline]
 pub fn saturation_vapor_pressure(temperature: f64, water_only: bool) -> f64 {
-    saturation_vapor_pressure_impl(temperature, water_only, DefaultThermo)
+    saturation_vapor_pressure_scaled(temperature, RTT, ES_TRIPLE_POINT, water_only)
 }
 
 /// ECMWF saturation vapor pressure `e_s(T)` [Pa] with custom [`ThermodynamicConstants`].
@@ -1769,8 +1896,9 @@ pub fn saturation_vapor_pressure_with_constants(
 }
 
 /// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure [Pa].
-#[inline(always)]
-pub(crate) fn gprh_point_with<C: ThermoConstSource>(
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gprh_point_with(
     temperature: f64,
     specific_humidity: f64,
     pressure: f64,
@@ -1778,9 +1906,9 @@ pub(crate) fn gprh_point_with<C: ThermoConstSource>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: C,
+    tc: CustomThermo,
 ) -> (f64, f64) {
-    let es = saturation_vapor_pressure_impl(temperature, water_only, tc);
+    let es = saturation_vapor_pressure_scaled(temperature, tc.t_ref(), ES_TRIPLE_POINT, water_only);
     let retv = tc.retv();
     let zrh =
         (pressure * specific_humidity * (retv + 1.0)) / ((1.0 + retv * specific_humidity) * es);
@@ -1807,7 +1935,7 @@ pub(crate) fn gprh_point(
         clip,
         rh_min,
         rh_max,
-        DefaultThermo,
+        resolve_custom_thermo(None).unwrap(),
     )
 }
 
@@ -1832,8 +1960,8 @@ pub fn gprh<T: FullposFloat>(
     rh_max: f64,
 ) -> Result<Vec<T>> {
     gprh_impl(
-        temperature,
-        specific_humidity,
+        FloatSlice::from_slice(temperature),
+        FloatSlice::from_slice(specific_humidity),
         pressure,
         ncol,
         nlev,
@@ -1842,8 +1970,9 @@ pub fn gprh<T: FullposFloat>(
         clip,
         rh_min,
         rh_max,
-        DefaultThermo,
+        resolve_custom_thermo(None)?,
     )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Compute relative humidity `(ncol, nlev)` with custom [`ThermodynamicConstants`].
@@ -1861,41 +1990,70 @@ pub fn gprh_with_constants<T: FullposFloat>(
     rh_max: f64,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        gprh_impl(
-            temperature,
-            specific_humidity,
-            pressure,
-            ncol,
-            nlev,
-            pressure_is_1d,
-            water_only,
-            clip,
-            rh_min,
-            rh_max,
-            DefaultThermo,
-        )
-    } else {
-        gprh_impl(
-            temperature,
-            specific_humidity,
-            pressure,
-            ncol,
-            nlev,
-            pressure_is_1d,
-            water_only,
-            clip,
-            rh_min,
-            rh_max,
-            constants.into_custom()?,
-        )
+    gprh_impl(
+        FloatSlice::from_slice(temperature),
+        FloatSlice::from_slice(specific_humidity),
+        pressure,
+        ncol,
+        nlev,
+        pressure_is_1d,
+        water_only,
+        clip,
+        rh_min,
+        rh_max,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_gprh_tile(
+    temperature: FloatSlice<'_>,
+    specific_humidity: FloatSlice<'_>,
+    pressure: &[f64],
+    nlev: usize,
+    pressure_is_1d: bool,
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+    tc: CustomThermo,
+    col_start: usize,
+    mut out_chunk: FloatOutSlice<'_>,
+) {
+    let tile_cols = out_chunk.len() / nlev;
+    let is_f32 = temperature.is_f32();
+    let scratch_len = if is_f32 { nlev } else { 0 };
+    let mut t_buf = vec![0.0_f64; scratch_len];
+    let mut q_buf = vec![0.0_f64; scratch_len];
+    let mut out_col = vec![0.0_f64; nlev];
+
+    for local_j in 0..tile_cols {
+        let j = col_start + local_j;
+        let base = j * nlev;
+        let t_col = temperature.read_f64(base..base + nlev, &mut t_buf);
+        let q_col = specific_humidity.read_f64(base..base + nlev, &mut q_buf);
+        let p_col: &[f64] = if pressure_is_1d {
+            pressure
+        } else {
+            &pressure[base..base + nlev]
+        };
+        for k in 0..nlev {
+            let (rh, _) = gprh_point_with(
+                t_col[k], q_col[k], p_col[k], water_only, clip, rh_min, rh_max, tc,
+            );
+            out_col[k] = rh;
+        }
+        out_chunk.write_f64(local_j * nlev..(local_j + 1) * nlev, &out_col);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gprh_impl<T: FullposFloat, C: ThermoConstSource>(
-    temperature: &[T],
-    specific_humidity: &[T],
+#[inline(never)]
+fn gprh_impl(
+    temperature: FloatSlice<'_>,
+    specific_humidity: FloatSlice<'_>,
     pressure: &[f64],
     ncol: usize,
     nlev: usize,
@@ -1904,8 +2062,8 @@ fn gprh_impl<T: FullposFloat, C: ThermoConstSource>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: C,
-) -> Result<Vec<T>> {
+    tc: CustomThermo,
+) -> Result<FloatOutBuf> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
             "gprh requires non-empty (ncol, nlev) dimensions, got ({ncol}, {nlev})"
@@ -1938,53 +2096,26 @@ fn gprh_impl<T: FullposFloat, C: ThermoConstSource>(
         }
     }
 
-    let mut out = vec![T::ZERO; total];
-    let run_tile = |col_start: usize, out_chunk: &mut [T]| {
-        let tile_cols = out_chunk.len() / nlev;
-        for local_j in 0..tile_cols {
-            let j = col_start + local_j;
-            let base = j * nlev;
-            let dst = &mut out_chunk[local_j * nlev..(local_j + 1) * nlev];
-            if pressure_is_1d {
-                for k in 0..nlev {
-                    let (rh, _) = gprh_point_with(
-                        temperature[base + k].to_f64(),
-                        specific_humidity[base + k].to_f64(),
-                        pressure[k],
-                        water_only,
-                        clip,
-                        rh_min,
-                        rh_max,
-                        tc,
-                    );
-                    dst[k] = T::from_f64(rh);
-                }
-            } else {
-                for k in 0..nlev {
-                    let (rh, _) = gprh_point_with(
-                        temperature[base + k].to_f64(),
-                        specific_humidity[base + k].to_f64(),
-                        pressure[base + k],
-                        water_only,
-                        clip,
-                        rh_min,
-                        rh_max,
-                        tc,
-                    );
-                    dst[k] = T::from_f64(rh);
-                }
-            }
-        }
-    };
-
-    if should_parallelize(total) {
-        let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
-        out.par_chunks_mut(rh_tile * nlev)
-            .enumerate()
-            .for_each(|(tile_idx, chunk)| run_tile(tile_idx * rh_tile, chunk));
-    } else {
-        run_tile(0, &mut out);
-    }
+    let mut out = FloatOutBuf::zeros(total, temperature.is_f32());
+    let par = should_parallelize(total);
+    let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
+    out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
+        run_gprh_tile(
+            temperature,
+            specific_humidity,
+            pressure,
+            nlev,
+            pressure_is_1d,
+            water_only,
+            clip,
+            rh_min,
+            rh_max,
+            tc,
+            tile_idx * rh_tile,
+            chunk,
+        );
+        Ok(())
+    })?;
 
     Ok(out)
 }
@@ -2006,8 +2137,8 @@ pub fn gprh_hybrid<T: FullposFloat>(
     rh_max: f64,
 ) -> Result<Vec<T>> {
     gprh_hybrid_impl(
-        temperature,
-        specific_humidity,
+        FloatSlice::from_slice(temperature),
+        FloatSlice::from_slice(specific_humidity),
         ncol,
         nlev,
         ak,
@@ -2017,8 +2148,9 @@ pub fn gprh_hybrid<T: FullposFloat>(
         clip,
         rh_min,
         rh_max,
-        DefaultThermo,
+        resolve_custom_thermo(None)?,
     )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Compute model-level relative humidity `(ncol, nlev)` with custom [`ThermodynamicConstants`].
@@ -2037,43 +2169,79 @@ pub fn gprh_hybrid_with_constants<T: FullposFloat>(
     rh_max: f64,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        gprh_hybrid_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            water_only,
-            clip,
-            rh_min,
-            rh_max,
-            DefaultThermo,
-        )
-    } else {
-        gprh_hybrid_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            water_only,
-            clip,
-            rh_min,
-            rh_max,
-            constants.into_custom()?,
-        )
-    }
+    gprh_hybrid_impl(
+        FloatSlice::from_slice(temperature),
+        FloatSlice::from_slice(specific_humidity),
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        water_only,
+        clip,
+        rh_min,
+        rh_max,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gprh_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
-    temperature: &[T],
-    specific_humidity: &[T],
+#[inline(never)]
+fn run_gprh_hybrid_tile(
+    temperature: FloatSlice<'_>,
+    specific_humidity: FloatSlice<'_>,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    water_only: bool,
+    clip: bool,
+    rh_min: f64,
+    rh_max: f64,
+    tc: CustomThermo,
+    col_start: usize,
+    mut out_chunk: FloatOutSlice<'_>,
+) -> Result<()> {
+    let tile_cols = out_chunk.len() / nlev;
+    let is_f32 = temperature.is_f32();
+    let scratch_len = if is_f32 { nlev } else { 0 };
+    let mut presh = vec![0.0_f64; nlev + 1];
+    let mut t_buf = vec![0.0_f64; scratch_len];
+    let mut q_buf = vec![0.0_f64; scratch_len];
+    let mut out_col = vec![0.0_f64; nlev];
+
+    for local_j in 0..tile_cols {
+        let j = col_start + local_j;
+        let ps_j = ps[j];
+        for k in 0..nlev {
+            presh[k] = ak[k] + bk[k] * ps_j;
+        }
+        presh[nlev] = ps_j;
+        let base = j * nlev;
+        let t_col = temperature.read_f64(base..base + nlev, &mut t_buf);
+        let q_col = specific_humidity.read_f64(base..base + nlev, &mut q_buf);
+        for k in 0..nlev {
+            let pf = 0.5 * (presh[k] + presh[k + 1]);
+            if !pf.is_finite() || pf <= 0.0 {
+                return Err(FullposError::NumericalError(format!(
+                    "gprh_hybrid: non-positive full-level pressure {pf} at col {j}, level {k}"
+                )));
+            }
+            let (rh, _) =
+                gprh_point_with(t_col[k], q_col[k], pf, water_only, clip, rh_min, rh_max, tc);
+            out_col[k] = rh;
+        }
+        out_chunk.write_f64(local_j * nlev..(local_j + 1) * nlev, &out_col);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn gprh_hybrid_impl(
+    temperature: FloatSlice<'_>,
+    specific_humidity: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     ak: &[f64],
@@ -2083,8 +2251,8 @@ fn gprh_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: C,
-) -> Result<Vec<T>> {
+    tc: CustomThermo,
+) -> Result<FloatOutBuf> {
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
             "gprh_hybrid requires non-empty (ncol, nlev) dimensions, got ({ncol}, {nlev})"
@@ -2123,50 +2291,26 @@ fn gprh_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
         }
     }
 
-    let mut out = vec![T::ZERO; total];
-    let run_tile = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
-        let tile_cols = out_chunk.len() / nlev;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        for local_j in 0..tile_cols {
-            let j = col_start + local_j;
-            let ps_j = ps[j];
-            for k in 0..nlev {
-                presh[k] = ak[k] + bk[k] * ps_j;
-            }
-            presh[nlev] = ps_j;
-            let base = j * nlev;
-            let dst = &mut out_chunk[local_j * nlev..(local_j + 1) * nlev];
-            for k in 0..nlev {
-                let pf = 0.5 * (presh[k] + presh[k + 1]);
-                if !pf.is_finite() || pf <= 0.0 {
-                    return Err(FullposError::NumericalError(format!(
-                        "gprh_hybrid: non-positive full-level pressure {pf} at col {j}, level {k}"
-                    )));
-                }
-                let (rh, _) = gprh_point_with(
-                    temperature[base + k].to_f64(),
-                    specific_humidity[base + k].to_f64(),
-                    pf,
-                    water_only,
-                    clip,
-                    rh_min,
-                    rh_max,
-                    tc,
-                );
-                dst[k] = T::from_f64(rh);
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(total) {
-        let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
-        out.par_chunks_mut(rh_tile * nlev)
-            .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * rh_tile, chunk))?;
-    } else {
-        run_tile(0, &mut out)?;
-    }
+    let mut out = FloatOutBuf::zeros(total, temperature.is_f32());
+    let par = should_parallelize(total);
+    let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
+    out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
+        run_gprh_hybrid_tile(
+            temperature,
+            specific_humidity,
+            nlev,
+            ak,
+            bk,
+            ps,
+            water_only,
+            clip,
+            rh_min,
+            rh_max,
+            tc,
+            tile_idx * rh_tile,
+            chunk,
+        )
+    })?;
 
     Ok(out)
 }

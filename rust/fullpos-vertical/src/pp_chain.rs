@@ -20,13 +20,14 @@
 use fullpos_core::constants::{
     RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPABOV, RPMEPO,
     RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2,
-    RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP, VP00,
+    RTSTRA, RTSUR, RTT, RTTROP, RV, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP,
+    VP00,
 };
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use crate::fast_math::{fast_exp_f64, fast_ln_f64, saturation_vapor_pressure_scaled};
 use crate::hydrostatic::{
@@ -35,13 +36,218 @@ use crate::hydrostatic::{
 };
 use crate::targets::is_identity_hybrid_grid;
 
+/// Type-erased read-only float slice (`f32` or `f64`) at kernel boundaries so Rayon tile kernels
+/// compile once for `f64` instead of monomorphizing across `T = f32 / f64`.
+#[derive(Clone, Copy)]
+pub(crate) enum FloatSlice<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> FloatSlice<'a> {
+    #[inline]
+    pub(crate) fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f32>(), slice.len()) };
+            Self::F32(s)
+        } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f64>(), slice.len()) };
+            Self::F64(s)
+        } else {
+            unreachable!("FullposFloat is only implemented for f32 and f64")
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_f32(self) -> bool {
+        matches!(self, Self::F32(_))
+    }
+
+    #[inline]
+    pub(crate) fn get_f64(self, idx: usize) -> f64 {
+        match self {
+            Self::F32(s) => f64::from(s[idx]),
+            Self::F64(s) => s[idx],
+        }
+    }
+
+    /// Borrow `&[f64]` zero-copy when `F64`, or widen `range` into `scratch[..len]` when `F32`.
+    #[inline]
+    pub(crate) fn read_f64<'s>(
+        self,
+        range: std::ops::Range<usize>,
+        scratch: &'s mut [f64],
+    ) -> &'s [f64]
+    where
+        'a: 's,
+    {
+        match self {
+            Self::F64(s) => &s[range],
+            Self::F32(s) => {
+                let src = &s[range];
+                let dst = &mut scratch[..src.len()];
+                for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                    *d = f64::from(v);
+                }
+                dst
+            }
+        }
+    }
+
+    pub(crate) fn to_out_buf(self) -> FloatOutBuf {
+        match self {
+            Self::F32(s) => FloatOutBuf::F32(s.to_vec()),
+            Self::F64(s) => FloatOutBuf::F64(s.to_vec()),
+        }
+    }
+}
+
+pub(crate) enum FloatOutBuf {
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+}
+
+pub(crate) enum FloatOutSlice<'a> {
+    F32(&'a mut [f32]),
+    F64(&'a mut [f64]),
+}
+
+impl FloatOutBuf {
+    pub(crate) fn zeros(len: usize, is_f32: bool) -> Self {
+        if is_f32 {
+            Self::F32(vec![0.0_f32; len])
+        } else {
+            Self::F64(vec![0.0_f64; len])
+        }
+    }
+
+    pub(crate) fn into_vec<T: FullposFloat>(self) -> Vec<T> {
+        let mut out = Vec::<T>::new();
+        let out_any: &mut dyn std::any::Any = &mut out;
+        match self {
+            Self::F32(v) => {
+                *out_any.downcast_mut::<Vec<f32>>().unwrap() = v;
+            }
+            Self::F64(v) => {
+                *out_any.downcast_mut::<Vec<f64>>().unwrap() = v;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> FloatOutSlice<'_> {
+        match self {
+            Self::F32(v) => FloatOutSlice::F32(v.as_mut_slice()),
+            Self::F64(v) => FloatOutSlice::F64(v.as_mut_slice()),
+        }
+    }
+
+    pub(crate) fn for_each_chunk_mut(
+        &mut self,
+        chunk_elems: usize,
+        par: bool,
+        f: impl Fn(usize, FloatOutSlice<'_>) -> Result<()> + Sync,
+    ) -> Result<()> {
+        match self {
+            Self::F32(v) => {
+                if par {
+                    v.par_chunks_mut(chunk_elems)
+                        .enumerate()
+                        .try_for_each(|(idx, c)| f(idx, FloatOutSlice::F32(c)))
+                } else {
+                    f(0, FloatOutSlice::F32(v))
+                }
+            }
+            Self::F64(v) => {
+                if par {
+                    v.par_chunks_mut(chunk_elems)
+                        .enumerate()
+                        .try_for_each(|(idx, c)| f(idx, FloatOutSlice::F64(c)))
+                } else {
+                    f(0, FloatOutSlice::F64(v))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn for_each_pair_chunk_mut(
+        u: &mut Self,
+        v: &mut Self,
+        chunk_elems: usize,
+        par: bool,
+        f: impl Fn(usize, FloatOutSlice<'_>, FloatOutSlice<'_>) -> Result<()> + Sync,
+    ) -> Result<()> {
+        match (u, v) {
+            (Self::F32(uo), Self::F32(vo)) => {
+                if par {
+                    uo.par_chunks_mut(chunk_elems)
+                        .zip(vo.par_chunks_mut(chunk_elems))
+                        .enumerate()
+                        .try_for_each(|(idx, (uc, vc))| {
+                            f(idx, FloatOutSlice::F32(uc), FloatOutSlice::F32(vc))
+                        })
+                } else {
+                    f(0, FloatOutSlice::F32(uo), FloatOutSlice::F32(vo))
+                }
+            }
+            (Self::F64(uo), Self::F64(vo)) => {
+                if par {
+                    uo.par_chunks_mut(chunk_elems)
+                        .zip(vo.par_chunks_mut(chunk_elems))
+                        .enumerate()
+                        .try_for_each(|(idx, (uc, vc))| {
+                            f(idx, FloatOutSlice::F64(uc), FloatOutSlice::F64(vc))
+                        })
+                } else {
+                    f(0, FloatOutSlice::F64(uo), FloatOutSlice::F64(vo))
+                }
+            }
+            _ => unreachable!("mismatched FloatOutBuf variants"),
+        }
+    }
+}
+
+impl FloatOutSlice<'_> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_f64(&mut self, range: std::ops::Range<usize>, src: &[f64]) {
+        match self {
+            Self::F64(d) => d[range].copy_from_slice(src),
+            Self::F32(d) => {
+                for (dst, &val) in d[range].iter_mut().zip(src.iter()) {
+                    *dst = val as f32;
+                }
+            }
+        }
+    }
+}
+
 /// Authentic ECMWF OpenIFS CY49R1 `YOETHF` / `fcttre.func.h` `FOEEWM(T)`:
 /// `R2ES * (FOEALFA(T) * exp(R3LES*(T-RTT)/(T-R4LES)) + (1 - FOEALFA(T)) * exp(R3IES*(T-RTT)/(T-R4IES)))`
 /// where `R2ES = 611.21 * RD / RV` (`suethf.F90`, matching `fpsaturcap.F90` & `gprh.F90`).
 ///
 /// Short-circuits unused liquid/ice `exp()` outside the mixed-phase band `(RTT - 23 K, RTT)` with
 /// `0.0` ULP loss, and uses inlineable `<= 1 ULP` [`fast_exp_f64`].
-#[inline(always)]
+#[inline]
 pub(crate) fn foeewm_cy49r1_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
     saturation_vapor_pressure_scaled(t, tc.t_ref(), tc.r2es(), false)
 }
@@ -49,7 +255,7 @@ pub(crate) fn foeewm_cy49r1_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn foeewm_cy49r1(t: f64) -> f64 {
-    foeewm_cy49r1_with_tc(t, DefaultThermo)
+    saturation_vapor_pressure_scaled(t, RTT, 611.21 * RD / RV, false)
 }
 
 /// Return `true` when `work_items` exceeds [`PAR_WORK_THRESHOLD`] and Rayon has >1 worker thread.
@@ -723,7 +929,7 @@ const PPSTA_LN_ZP: [f64; 9] = [
     -2.302_585_092_994_045_5, // ln(RPABOV = 0.1)
 ];
 
-#[inline(always)]
+#[inline]
 fn ppsta_layer_index(p: f64, zp: &[f64; 9]) -> usize {
     if p >= zp[1] {
         0
@@ -747,16 +953,9 @@ fn ppsta_layer_index(p: f64, zp: &[f64; 9]) -> usize {
 }
 
 #[inline]
-fn ppsta_eval_table_with_tc<C: ThermoConstSource>(
-    p: f64,
-    lnp: f64,
-    zp: &[f64; 9],
-    tc: C,
-) -> (f64, f64) {
+fn ppsta_eval_table(p: f64, lnp: f64, zp: &[f64; 9], rd: f64, rg: f64) -> (f64, f64) {
     let ipr = ppsta_layer_index(p, zp);
-
-    let rg = tc.g();
-    let zrog = tc.rd() / rg;
+    let zrog = rd / rg;
     let dtdz = PPSTA_ZDTDZ[ipr];
     let (zstz, pstt) = if dtdz != 0.0 {
         let zstz =
@@ -771,7 +970,7 @@ fn ppsta_eval_table_with_tc<C: ThermoConstSource>(
 }
 
 /// Fast standard-atmosphere temperature `T_std(p)` using [`fast_exp_f64`] (avoids `libm::pow`).
-#[inline(always)]
+#[inline]
 pub(crate) fn ppsta_t_fast_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, thermo: C) -> f64 {
     let ipr = ppsta_layer_index(p, &PPSTA_ZP);
     let dtdz = PPSTA_ZDTDZ[ipr];
@@ -785,13 +984,15 @@ pub(crate) fn ppsta_t_fast_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, therm
 
 #[inline]
 pub(crate) fn ppsta_point_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, tc: C) -> (f64, f64) {
-    ppsta_eval_table_with_tc(p, lnp, &PPSTA_ZP, tc)
+    ppsta_eval_table(p, lnp, &PPSTA_ZP, tc.rd(), tc.g())
 }
 
 #[inline]
 pub(crate) fn ppsta_icao_zp_with_tc<C: ThermoConstSource>(tc: C) -> [f64; 9] {
-    let rd = tc.rd();
-    let rg = tc.g();
+    ppsta_icao_zp(tc.rd(), tc.g())
+}
+
+fn ppsta_icao_zp(rd: f64, rg: f64) -> [f64; 9] {
     if rd == RD && rg == RG {
         return PPSTA_ICAO_ZP;
     }
@@ -819,7 +1020,7 @@ pub(crate) fn ppsta_icao_point_with_tc<C: ThermoConstSource>(
     zp: &[f64; 9],
     tc: C,
 ) -> (f64, f64) {
-    ppsta_eval_table_with_tc(p, lnp, zp, tc)
+    ppsta_eval_table(p, lnp, zp, tc.rd(), tc.g())
 }
 
 /// Standard-atmosphere temperature profile helper (`PPSTA`, returning `PSTT` [K]).
@@ -839,7 +1040,7 @@ pub fn ppsta_with_constants(
 
 /// Standard-atmosphere temperature (`PSTT` [K]) and geopotential (`PSTFI` [m2 s-2]) (`PPSTA`).
 pub fn ppsta_full(pressures: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
-    ppsta_full_impl(pressures, DefaultThermo)
+    ppsta_full_impl(pressures, resolve_custom_thermo(None)?)
 }
 
 /// Standard-atmosphere temperature and geopotential with custom [`ThermodynamicConstants`].
@@ -847,14 +1048,12 @@ pub fn ppsta_full_with_constants(
     pressures: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
-    if constants.is_default() {
-        ppsta_full_impl(pressures, DefaultThermo)
-    } else {
-        ppsta_full_impl(pressures, constants.into_custom()?)
-    }
+    ppsta_full_impl(pressures, constants.into_effective_custom()?)
 }
 
-fn ppsta_full_impl<C: ThermoConstSource>(pressures: &[f64], tc: C) -> Result<(Vec<f64>, Vec<f64>)> {
+fn ppsta_full_impl(pressures: &[f64], tc: CustomThermo) -> Result<(Vec<f64>, Vec<f64>)> {
+    let rd = tc.rd();
+    let rg = tc.g();
     let mut temps = vec![0.0_f64; pressures.len()];
     let mut geops = vec![0.0_f64; pressures.len()];
     for (i, &p) in pressures.iter().enumerate() {
@@ -863,7 +1062,7 @@ fn ppsta_full_impl<C: ThermoConstSource>(pressures: &[f64], tc: C) -> Result<(Ve
                 "ppsta: pressure must be positive and finite, got {p}"
             )));
         }
-        let (t, phi) = ppsta_point_with_tc(p, p.ln(), tc);
+        let (t, phi) = ppsta_eval_table(p, p.ln(), &PPSTA_ZP, rd, rg);
         temps[i] = t;
         geops[i] = phi;
     }
@@ -1109,7 +1308,7 @@ pub(crate) fn ppuv_col_blend_masked(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn ppt_eval_point_with_tc<C: ThermoConstSource>(
+fn ppt_eval_point_f64(
     tables: &PpColTables,
     b: PpBracketPoint,
     p: f64,
@@ -1122,10 +1321,11 @@ fn ppt_eval_point_with_tc<C: ThermoConstSource>(
     ln_pbot: f64,
     ztf_buf: &[f64],
     zr0_buf: &[f64],
-    tc: C,
+    rd: f64,
+    rg: f64,
 ) -> f64 {
     if !b.ldbelo {
-        let (st_t_target, _) = ppsta_point_with_tc(p, lnp, tc);
+        let (st_t_target, _) = ppsta_eval_table(p, lnp, &PPSTA_ZP, rd, rg);
         let zrp = ppintp_point(tables, b, 2, p, zr0_buf);
         let ibl = b.klevb_full;
         let ln_ibl = tables.ln_presf[ibl];
@@ -1140,7 +1340,7 @@ fn ppt_eval_point_with_tc<C: ThermoConstSource>(
             let zgam = (ln_iab + ln_ibl - 2.0 * ln_h_iab) / denom;
             df * (zxx + 3.0 * zgam * zxx * (zxx - 1.0))
         };
-        st_t_target * tc.rd() / zrp + ztf_buf[ibl] + quad_term
+        st_t_target * rd / zrp + ztf_buf[ibl] + quad_term
     } else if !b.ldbels {
         let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
         ptstar + zxx * (ptf_bot - ptstar)
@@ -1152,9 +1352,9 @@ fn ppt_eval_point_with_tc<C: ThermoConstSource>(
     }
 }
 
-/// Single-column `PPT` (`ppt.F90`, `LOLDPP = false`, `LNOTS_T = false`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ppt_col_with_tc<C: ThermoConstSource>(
+#[inline(never)]
+fn ppt_col_f64(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_p: &[f64],
@@ -1168,13 +1368,13 @@ pub(crate) fn ppt_col_with_tc<C: ThermoConstSource>(
     out: &mut [f64],
     ztf_buf: &mut [f64],
     zr0_buf: &mut [f64],
-    tc: C,
+    rd: f64,
+    rg: f64,
 ) {
-    let rd = tc.rd();
-    let rg = tc.g();
     let nlev = tables.nlev;
     for k in 1..=nlev {
-        let (st_t, _) = ppsta_point_with_tc(tables.presf_ext[k], tables.ln_presf[k], tc);
+        let (st_t, _) =
+            ppsta_eval_table(tables.presf_ext[k], tables.ln_presf[k], &PPSTA_ZP, rd, rg);
         ztf_buf[k] = ptf[k - 1] - st_t * rd / pr0[k - 1];
         zr0_buf[k] = pr0[k - 1];
     }
@@ -1203,15 +1403,17 @@ pub(crate) fn ppt_col_with_tc<C: ThermoConstSource>(
         .zip(target_p.iter().zip(target_lnp.iter()))
         .enumerate()
     {
-        out[lev] = ppt_eval_point_with_tc(
+        out[lev] = ppt_eval_point_f64(
             tables, b, p, lnp, ldextr, zalpha, ptstar, ptf_bot, ln_psurf, ln_pbot, ztf_buf,
-            zr0_buf, tc,
+            zr0_buf, rd, rg,
         );
     }
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn ppt_col(
+/// Single-column `PPT` (`ppt.F90`, `LOLDPP = false`, `LNOTS_T = false`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppt_col_with_tc<C: ThermoConstSource>(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_p: &[f64],
@@ -1225,8 +1427,9 @@ pub(crate) fn ppt_col(
     out: &mut [f64],
     ztf_buf: &mut [f64],
     zr0_buf: &mut [f64],
+    tc: C,
 ) {
-    ppt_col_with_tc(
+    ppt_col_f64(
         tables,
         brackets,
         target_p,
@@ -1240,13 +1443,14 @@ pub(crate) fn ppt_col(
         out,
         ztf_buf,
         zr0_buf,
-        DefaultThermo,
+        tc.rd(),
+        tc.g(),
     );
 }
 
-/// Active-level `PPT` evaluating `ppsta_point` only on `k_src_start..nlev` and blending into `t_out` where `w < 1.0`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ppt_col_blend_masked_with_tc<C: ThermoConstSource>(
+#[inline(never)]
+fn ppt_col_blend_masked_f64(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_p: &[f64],
@@ -1263,15 +1467,15 @@ pub(crate) fn ppt_col_blend_masked_with_tc<C: ThermoConstSource>(
     t_out: &mut [f64],
     ztf_buf: &mut [f64],
     zr0_buf: &mut [f64],
-    tc: C,
+    rd: f64,
+    rg: f64,
 ) {
-    let rd = tc.rd();
-    let rg = tc.g();
     let nlev = tables.nlev;
     let k0 = k_src_start.min(nlev - 1);
     if any_non_below {
         for k in (k0 + 1)..=nlev {
-            let (st_t, _) = ppsta_point_with_tc(tables.presf_ext[k], tables.ln_presf[k], tc);
+            let (st_t, _) =
+                ppsta_eval_table(tables.presf_ext[k], tables.ln_presf[k], &PPSTA_ZP, rd, rg);
             ztf_buf[k] = ptf[k - 1] - st_t * rd / pr0[k - 1];
             zr0_buf[k] = pr0[k - 1];
         }
@@ -1300,7 +1504,7 @@ pub(crate) fn ppt_col_blend_masked_with_tc<C: ThermoConstSource>(
     for lev in 0..target_p.len() {
         let w = zwalfaf[lev];
         if w < 1.0 {
-            let val = ppt_eval_point_with_tc(
+            let val = ppt_eval_point_f64(
                 tables,
                 brackets[lev],
                 target_p[lev],
@@ -1313,11 +1517,56 @@ pub(crate) fn ppt_col_blend_masked_with_tc<C: ThermoConstSource>(
                 ln_pbot,
                 ztf_buf,
                 zr0_buf,
-                tc,
+                rd,
+                rg,
             );
             t_out[lev] = w * t_out[lev] + (1.0 - w) * val;
         }
     }
+}
+
+/// Active-level `PPT` evaluating `ppsta_point` only on `k_src_start..nlev` and blending into `t_out` where `w < 1.0`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppt_col_blend_masked_with_tc<C: ThermoConstSource>(
+    tables: &PpColTables,
+    brackets: &[PpBracketPoint],
+    target_p: &[f64],
+    target_lnp: &[f64],
+    zwalfaf: &[f64],
+    k_src_start: usize,
+    any_non_below: bool,
+    ldextr: bool,
+    porog: f64,
+    ptstar: f64,
+    pt0: f64,
+    pr0: &[f64],
+    ptf: &[f64],
+    t_out: &mut [f64],
+    ztf_buf: &mut [f64],
+    zr0_buf: &mut [f64],
+    tc: C,
+) {
+    ppt_col_blend_masked_f64(
+        tables,
+        brackets,
+        target_p,
+        target_lnp,
+        zwalfaf,
+        k_src_start,
+        any_non_below,
+        ldextr,
+        porog,
+        ptstar,
+        pt0,
+        pr0,
+        ptf,
+        t_out,
+        ztf_buf,
+        zr0_buf,
+        tc.rd(),
+        tc.g(),
+    );
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
@@ -1339,7 +1588,7 @@ pub(crate) fn ppt_col_blend_masked(
     ztf_buf: &mut [f64],
     zr0_buf: &mut [f64],
 ) {
-    ppt_col_blend_masked_with_tc(
+    ppt_col_blend_masked_f64(
         tables,
         brackets,
         target_p,
@@ -1356,13 +1605,15 @@ pub(crate) fn ppt_col_blend_masked(
         t_out,
         ztf_buf,
         zr0_buf,
-        DefaultThermo,
+        RD,
+        RG,
     );
 }
 
-/// Single-column `PPT_OLD` (`ppt_old.F90`) with generic thermodynamic constants.
+/// Single-column `PPT_OLD` (`ppt_old.F90`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ppt_old_col_with_tc<C: ThermoConstSource>(
+#[inline(never)]
+fn ppt_old_col(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_p: &[f64],
@@ -1373,10 +1624,9 @@ pub(crate) fn ppt_old_col_with_tc<C: ThermoConstSource>(
     ptf: &[f64],
     out: &mut [f64],
     zptf_buf: &mut [f64],
-    tc: C,
+    rd: f64,
+    rg: f64,
 ) {
-    let rd = tc.rd();
-    let rg = tc.g();
     let nlev = tables.nlev;
     zptf_buf[0] = ptf[0];
     zptf_buf[1..=nlev].copy_from_slice(&ptf[..nlev]);
@@ -1415,18 +1665,16 @@ pub(crate) fn ppt_old_col_with_tc<C: ThermoConstSource>(
     }
 }
 
-/// Single-point OpenIFS `PPPMER` mean sea-level pressure reduction (`pppmer.F90`).
 #[inline]
-pub(crate) fn pppmer_point_with_tc<C: ThermoConstSource>(
+fn pppmer_point_f64(
     prpress: f64,
     porog: f64,
     ptstar: f64,
     pt0: f64,
     ldqnh: bool,
-    tc: C,
+    rd: f64,
+    rg: f64,
 ) -> f64 {
-    let rd = tc.rd();
-    let rg = tc.g();
     let ztx = 290.5;
     let zty = 255.0;
     let zdtdzsg = -RDTDZ1 / rg;
@@ -1466,10 +1714,23 @@ pub(crate) fn pppmer_point_with_tc<C: ThermoConstSource>(
     }
 }
 
+/// Single-point OpenIFS `PPPMER` mean sea-level pressure reduction (`pppmer.F90`).
+#[inline]
+pub(crate) fn pppmer_point_with_tc<C: ThermoConstSource>(
+    prpress: f64,
+    porog: f64,
+    ptstar: f64,
+    pt0: f64,
+    ldqnh: bool,
+    tc: C,
+) -> f64 {
+    pppmer_point_f64(prpress, porog, ptstar, pt0, ldqnh, tc.rd(), tc.g())
+}
+
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn pppmer_point(prpress: f64, porog: f64, ptstar: f64, pt0: f64, ldqnh: bool) -> f64 {
-    pppmer_point_with_tc(prpress, porog, ptstar, pt0, ldqnh, DefaultThermo)
+    pppmer_point_f64(prpress, porog, ptstar, pt0, ldqnh, RD, RG)
 }
 
 // ---------------------------------------------------------------------------
@@ -1672,7 +1933,7 @@ pub fn ppt(
         brackets,
         temperature,
         target_pressures,
-        DefaultThermo,
+        resolve_custom_thermo(None)?,
     )
 }
 
@@ -1684,38 +1945,30 @@ pub fn ppt_with_constants(
     target_pressures: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
-        ppt_impl(
-            state,
-            brackets,
-            temperature,
-            target_pressures,
-            DefaultThermo,
-        )
-    } else {
-        ppt_impl(
-            state,
-            brackets,
-            temperature,
-            target_pressures,
-            constants.into_custom()?,
-        )
-    }
+    ppt_impl(
+        state,
+        brackets,
+        temperature,
+        target_pressures,
+        constants.into_effective_custom()?,
+    )
 }
 
-fn ppt_impl<C: ThermoConstSource>(
+fn ppt_impl(
     state: &PpInitState,
     brackets: &PpLevelBrackets,
     temperature: &[f64],
     target_pressures: &[f64],
-    tc: C,
+    tc: CustomThermo,
 ) -> Result<Vec<f64>> {
     validate_pp_inputs(state, brackets, temperature, target_pressures)?;
+    let rd = tc.rd();
+    let rg = tc.g();
     let ncol = state.ncol;
     let nlev = state.nlev;
     let nout = brackets.nout;
     let mut out = vec![0.0_f64; ncol * nout];
-    let pr0 = vec![tc.rd(); nlev];
+    let pr0 = vec![rd; nlev];
     let mut ztf_buf = vec![0.0_f64; nlev + 1];
     let mut zr0_buf = vec![0.0_f64; nlev + 1];
     let mut lnp_col = vec![0.0_f64; nout];
@@ -1742,7 +1995,7 @@ fn ppt_impl<C: ThermoConstSource>(
                 ldbels: brackets.ldbels[base + lev],
             });
         }
-        ppt_col_with_tc(
+        ppt_col_f64(
             &tables,
             &b_col,
             &target_pressures[base..base + nout],
@@ -1756,7 +2009,8 @@ fn ppt_impl<C: ThermoConstSource>(
             &mut out[base..base + nout],
             &mut ztf_buf,
             &mut zr0_buf,
-            tc,
+            rd,
+            rg,
         );
     }
     Ok(out)
@@ -1774,7 +2028,7 @@ pub fn ppt_old(
         brackets,
         temperature,
         target_pressures,
-        DefaultThermo,
+        resolve_custom_thermo(None)?,
     )
 }
 
@@ -1786,33 +2040,25 @@ pub fn ppt_old_with_constants(
     target_pressures: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
-        ppt_old_impl(
-            state,
-            brackets,
-            temperature,
-            target_pressures,
-            DefaultThermo,
-        )
-    } else {
-        ppt_old_impl(
-            state,
-            brackets,
-            temperature,
-            target_pressures,
-            constants.into_custom()?,
-        )
-    }
+    ppt_old_impl(
+        state,
+        brackets,
+        temperature,
+        target_pressures,
+        constants.into_effective_custom()?,
+    )
 }
 
-fn ppt_old_impl<C: ThermoConstSource>(
+fn ppt_old_impl(
     state: &PpInitState,
     brackets: &PpLevelBrackets,
     temperature: &[f64],
     target_pressures: &[f64],
-    tc: C,
+    tc: CustomThermo,
 ) -> Result<Vec<f64>> {
     validate_pp_inputs(state, brackets, temperature, target_pressures)?;
+    let rd = tc.rd();
+    let rg = tc.g();
     let ncol = state.ncol;
     let nlev = state.nlev;
     let nout = brackets.nout;
@@ -1840,7 +2086,7 @@ fn ppt_old_impl<C: ThermoConstSource>(
                 ldbels: brackets.ldbels[base + lev],
             });
         }
-        ppt_old_col_with_tc(
+        ppt_old_col(
             &tables,
             &b_col,
             &target_pressures[base..base + nout],
@@ -1851,7 +2097,8 @@ fn ppt_old_impl<C: ThermoConstSource>(
             tcol,
             &mut out[base..base + nout],
             &mut zptf_buf,
-            tc,
+            rd,
+            rg,
         );
     }
     Ok(out)
@@ -1861,16 +2108,15 @@ fn ppt_old_impl<C: ThermoConstSource>(
 /// linear upward extrapolation above the top full model level (`IBL = MAX(2, KLEVB)`) and
 /// constant bottom full-level clamp below the lowest full level (`LDBELO`).
 ///
-/// Operates directly on typed column slices with zero intermediate `col_vals`/`col_out` copies.
 /// `slct == 2` interpolates linearly in `P`; `slct == 4` interpolates linearly in `ln(P)`.
 #[inline]
-pub(crate) fn pp2dint_col<T: FullposFloat>(
+pub(crate) fn pp2dint_col(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_coord: &[f64],
-    v_slice: &[T],
+    v_slice: &[f64],
     slct: usize,
-    out: &mut [T],
+    out: &mut [f64],
 ) {
     let nlev = tables.nlev;
     let bot = v_slice[nlev - 1];
@@ -1880,18 +2126,163 @@ pub(crate) fn pp2dint_col<T: FullposFloat>(
         } else {
             let ibl = b.klevb_full.max(2);
             let iab = ibl - 1;
-            let f_bl = v_slice[ibl - 1].to_f64();
-            let f_ab = v_slice[iab - 1].to_f64();
+            let f_bl = v_slice[ibl - 1];
+            let f_ab = v_slice[iab - 1];
             let df = f_bl - f_ab;
             let dx = coord - tables.prxp(ibl, slct);
-            let val = if df == 0.0 || dx == 0.0 {
+            out[lev] = if df == 0.0 || dx == 0.0 {
                 f_bl
             } else {
                 f_bl + df * dx * tables.prxpd(iab, slct)
             };
-            out[lev] = T::from_f64(val);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_pp2dint_chunk(
+    values: FloatSlice<'_>,
+    ncol_offset: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    prefix: &HybridTopPrefix,
+    targets: &[f64],
+    coord_1d: Option<&[f64]>,
+    log_pressure: bool,
+    slct: usize,
+    mut out_chunk: FloatOutSlice<'_>,
+) {
+    let tile_cols = out_chunk.len() / nout;
+    let mut presh = vec![0.0_f64; nlev + 1];
+    let mut presf = vec![0.0_f64; nlev];
+    let mut tables = PpColTables::new(nlev);
+    let mut brackets = Vec::with_capacity(nout);
+    let mut lnp_col = if coord_1d.is_none() && log_pressure {
+        vec![0.0_f64; nout]
+    } else {
+        Vec::new()
+    };
+    let mut v_buf = if values.is_f32() {
+        vec![0.0_f64; nlev]
+    } else {
+        Vec::new()
+    };
+    let mut col_out = vec![0.0_f64; nout];
+
+    for local_j in 0..tile_cols {
+        let j = ncol_offset + local_j;
+        compute_pp_pressures_col_with_prefix(ak, bk, ps[j], prefix, &mut presh, &mut presf);
+        if log_pressure {
+            tables.fill_ln_p_full_with_prefix(&presh, &presf, prefix);
+        } else {
+            tables.fill_linear_p_with_prefix(&presh, &presf, prefix);
+        }
+        brackets.clear();
+        let coord_slice: &[f64] = if let Some(c1d) = coord_1d {
+            for &p in targets {
+                brackets.push(ppflev_point(&presh, &presf, p));
+            }
+            c1d
+        } else {
+            let t_slice = &targets[j * nout..(j + 1) * nout];
+            if log_pressure {
+                for (k, &p) in t_slice.iter().enumerate() {
+                    lnp_col[k] = fast_ln_f64(p);
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                lnp_col.as_slice()
+            } else {
+                for &p in t_slice {
+                    brackets.push(ppflev_point(&presh, &presf, p));
+                }
+                t_slice
+            }
+        };
+        let v_col = values.read_f64(j * nlev..(j + 1) * nlev, &mut v_buf);
+        pp2dint_col(&tables, &brackets, coord_slice, v_col, slct, &mut col_out);
+        out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_pp2dint_tiled(
+    values: FloatSlice<'_>,
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: &[f64],
+    targets_are_1d: bool,
+    log_pressure: bool,
+    ctx: &str,
+) -> Result<FloatOutBuf> {
+    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
+    if nlev < 2 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{ctx} requires at least 2 model levels, got {nlev}"
+        )));
+    }
+    if values.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("values length {} ({ncol}x{nlev})", ncol * nlev),
+            values.len().to_string(),
+        ));
+    }
+    let expected_tgt = if targets_are_1d { nout } else { ncol * nout };
+    if targets.len() != expected_tgt {
+        return Err(FullposError::dim_mismatch(
+            format!("targets length {expected_tgt} ({ncol}x{nout})"),
+            targets.len().to_string(),
+        ));
+    }
+    let p_label = if targets_are_1d {
+        format!("{ctx}: level pressure must be positive and finite, got")
+    } else {
+        format!("{ctx}: target pressure must be positive and finite, got")
+    };
+    validate_positive_levels(targets, &p_label)?;
+
+    let slct = if log_pressure { 4 } else { 2 };
+    let lnp_1d: Vec<f64> = if targets_are_1d && log_pressure {
+        targets.iter().map(|&p| p.ln()).collect()
+    } else {
+        Vec::new()
+    };
+    let coord_1d: Option<&[f64]> = if targets_are_1d {
+        Some(if log_pressure { &lnp_1d } else { targets })
+    } else {
+        None
+    };
+    let prefix = HybridTopPrefix::build_pp(ak, bk);
+    let mut out = FloatOutBuf::zeros(ncol * nout, values.is_f32());
+    let par = should_parallelize(ncol * nlev.max(nout));
+    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+    out.for_each_chunk_mut(tile_cols * nout, par, |tile_idx, chunk| {
+        run_pp2dint_chunk(
+            values,
+            tile_idx * tile_cols,
+            nlev,
+            nout,
+            ak,
+            bk,
+            ps,
+            &prefix,
+            targets,
+            coord_1d,
+            log_pressure,
+            slct,
+            chunk,
+        );
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// 256-column tiled Rayon OpenIFS CY49R1 `PP2DINT` interpolation of `values` `(ncol, nlev)` to
@@ -1910,84 +2301,20 @@ pub fn pressure_pp2dint<T: FullposFloat>(
     levels: &[f64],
     log_pressure: bool,
 ) -> Result<Vec<T>> {
-    let nout = levels.len();
-    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
-    if nlev < 2 {
-        return Err(FullposError::InvalidArgument(format!(
-            "pressure_pp2dint requires at least 2 model levels, got {nlev}"
-        )));
-    }
-    if values.len() != ncol * nlev {
-        return Err(FullposError::dim_mismatch(
-            format!("values length {} ({ncol}x{nlev})", ncol * nlev),
-            values.len().to_string(),
-        ));
-    }
-    for &p in levels {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "pressure_pp2dint: level pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
-
-    let slct = if log_pressure { 4 } else { 2 };
-    let lnp_levels: Vec<f64> = if log_pressure {
-        levels.iter().map(|&p| p.ln()).collect()
-    } else {
-        Vec::new()
-    };
-    let target_coord: &[f64] = if log_pressure { &lnp_levels } else { levels };
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-
-    let mut out = vec![T::ZERO; ncol * nout];
-    let make_scratch = || {
-        (
-            vec![0.0_f64; nlev + 1],
-            vec![0.0_f64; nlev],
-            PpColTables::new(nlev),
-            Vec::with_capacity(nout),
-        )
-    };
-    let run_tile = |(presh, presf, tables, brackets): &mut (
-        Vec<f64>,
-        Vec<f64>,
-        PpColTables,
-        Vec<PpBracketPoint>,
-    ),
-                    col_start: usize,
-                    out_chunk: &mut [T]| {
-        let tile_cols = out_chunk.len() / nout;
-        for local_j in 0..tile_cols {
-            let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, presh, presf);
-            if log_pressure {
-                tables.fill_ln_p_full_with_prefix(presh, presf, &prefix);
-            } else {
-                tables.fill_linear_p_with_prefix(presh, presf, &prefix);
-            }
-            brackets.clear();
-            for &p in levels {
-                brackets.push(ppflev_point(presh, presf, p));
-            }
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            pp2dint_col(tables, brackets, target_coord, v_slice, slct, dst);
-        }
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .for_each_init(make_scratch, |scratch, (tile_idx, chunk)| {
-                run_tile(scratch, tile_idx * tile_cols, chunk)
-            });
-    } else {
-        let mut scratch = make_scratch();
-        run_tile(&mut scratch, 0, &mut out);
-    }
-    Ok(out)
+    run_pp2dint_tiled(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        levels.len(),
+        ak,
+        bk,
+        ps,
+        levels,
+        true,
+        log_pressure,
+        "pressure_pp2dint",
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// 256-column tiled Rayon OpenIFS CY49R1 `PP2DINT` interpolation of `values` `(ncol, nlev)` to
@@ -2005,99 +2332,20 @@ pub fn column_pressure_pp2dint<T: FullposFloat>(
     targets: &[f64],
     log_pressure: bool,
 ) -> Result<Vec<T>> {
-    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
-    if nlev < 2 {
-        return Err(FullposError::InvalidArgument(format!(
-            "column_pressure_pp2dint requires at least 2 model levels, got {nlev}"
-        )));
-    }
-    if values.len() != ncol * nlev {
-        return Err(FullposError::dim_mismatch(
-            format!("values length {} ({ncol}x{nlev})", ncol * nlev),
-            values.len().to_string(),
-        ));
-    }
-    if targets.len() != ncol * nout {
-        return Err(FullposError::dim_mismatch(
-            format!("targets length {} ({ncol}x{nout})", ncol * nout),
-            targets.len().to_string(),
-        ));
-    }
-    for &p in targets {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "column_pressure_pp2dint: target pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
-
-    let slct = if log_pressure { 4 } else { 2 };
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
-
-    let mut out = vec![T::ZERO; ncol * nout];
-    let make_scratch = || {
-        (
-            vec![0.0_f64; nlev + 1],
-            vec![0.0_f64; nlev],
-            PpColTables::new(nlev),
-            Vec::with_capacity(nout),
-            if log_pressure {
-                vec![0.0_f64; nout]
-            } else {
-                Vec::new()
-            },
-        )
-    };
-    let run_tile = |(presh, presf, tables, brackets, lnp_col): &mut (
-        Vec<f64>,
-        Vec<f64>,
-        PpColTables,
-        Vec<PpBracketPoint>,
-        Vec<f64>,
-    ),
-                    col_start: usize,
-                    out_chunk: &mut [T]| {
-        let tile_cols = out_chunk.len() / nout;
-        for local_j in 0..tile_cols {
-            let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, presh, presf);
-            if log_pressure {
-                tables.fill_ln_p_full_with_prefix(presh, presf, &prefix);
-            } else {
-                tables.fill_linear_p_with_prefix(presh, presf, &prefix);
-            }
-            let t_slice = &targets[j * nout..(j + 1) * nout];
-            brackets.clear();
-            let coord_slice: &[f64] = if log_pressure {
-                for (k, &p) in t_slice.iter().enumerate() {
-                    lnp_col[k] = fast_ln_f64(p);
-                    brackets.push(ppflev_point(presh, presf, p));
-                }
-                lnp_col.as_slice()
-            } else {
-                for &p in t_slice {
-                    brackets.push(ppflev_point(presh, presf, p));
-                }
-                t_slice
-            };
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            pp2dint_col(tables, brackets, coord_slice, v_slice, slct, dst);
-        }
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .for_each_init(make_scratch, |scratch, (tile_idx, chunk)| {
-                run_tile(scratch, tile_idx * tile_cols, chunk)
-            });
-    } else {
-        let mut scratch = make_scratch();
-        run_tile(&mut scratch, 0, &mut out);
-    }
-    Ok(out)
+    run_pp2dint_tiled(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        targets,
+        false,
+        log_pressure,
+        "column_pressure_pp2dint",
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// 2D vertical interpolation helper (`PP2DINT`: linear extrapolation at top, surface clamp at bottom).
@@ -2159,7 +2407,7 @@ pub fn ppgeop(
         phi_full,
         temperature,
         target_pressures,
-        DefaultThermo,
+        resolve_custom_thermo(None)?,
     )
 }
 
@@ -2172,34 +2420,23 @@ pub fn ppgeop_with_constants(
     target_pressures: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
-        ppgeop_impl(
-            state,
-            brackets,
-            phi_full,
-            temperature,
-            target_pressures,
-            DefaultThermo,
-        )
-    } else {
-        ppgeop_impl(
-            state,
-            brackets,
-            phi_full,
-            temperature,
-            target_pressures,
-            constants.into_custom()?,
-        )
-    }
+    ppgeop_impl(
+        state,
+        brackets,
+        phi_full,
+        temperature,
+        target_pressures,
+        constants.into_effective_custom()?,
+    )
 }
 
-fn ppgeop_impl<C: ThermoConstSource>(
+fn ppgeop_impl(
     state: &PpInitState,
     brackets: &PpLevelBrackets,
     phi_full: &[f64],
     temperature: &[f64],
     target_pressures: &[f64],
-    tc: C,
+    tc: CustomThermo,
 ) -> Result<Vec<f64>> {
     validate_pp_inputs(state, brackets, temperature, target_pressures)?;
     if phi_full.len() != temperature.len() {
@@ -2209,6 +2446,7 @@ fn ppgeop_impl<C: ThermoConstSource>(
         ));
     }
     let rd = tc.rd();
+    let rg = tc.g();
     let ncol = state.ncol;
     let nlev = state.nlev;
     let nlev_h = nlev + 1;
@@ -2224,7 +2462,7 @@ fn ppgeop_impl<C: ThermoConstSource>(
     let mut lnp_col = vec![0.0_f64; nout];
     let mut b_col = Vec::with_capacity(nout);
     let r0 = vec![rd; nlev];
-    let icao_zp = ppsta_icao_zp_with_tc(tc);
+    let icao_zp = ppsta_icao_zp(rd, rg);
 
     for j in 0..ncol {
         let tables = col_tables_from_state(state, j);
@@ -2269,7 +2507,7 @@ fn ppgeop_impl<C: ThermoConstSource>(
             });
         }
 
-        ppgeop_col_with_tc(
+        ppgeop_col_f64(
             &tables,
             &b_col,
             &target_pressures[base..base + nout],
@@ -2286,7 +2524,8 @@ fn ppgeop_impl<C: ThermoConstSource>(
             &mut zfldf,
             &mut zsttf,
             &icao_zp,
-            tc,
+            rd,
+            rg,
         );
     }
     Ok(out)
@@ -2294,7 +2533,7 @@ fn ppgeop_impl<C: ThermoConstSource>(
 
 /// Mean sea-level pressure reduction (`PPPMER`, `pppmer.F90`).
 pub fn pppmer(ps: &[f64], orog: &[f64], t_star: &[f64], t0: &[f64]) -> Result<Vec<f64>> {
-    pppmer_impl(ps, orog, t_star, t0, DefaultThermo)
+    pppmer_impl(ps, orog, t_star, t0, resolve_custom_thermo(None)?)
 }
 
 /// Mean sea-level pressure reduction (`PPPMER`) with custom [`ThermodynamicConstants`].
@@ -2305,20 +2544,18 @@ pub fn pppmer_with_constants(
     t0: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
-        pppmer_impl(ps, orog, t_star, t0, DefaultThermo)
-    } else {
-        pppmer_impl(ps, orog, t_star, t0, constants.into_custom()?)
-    }
+    pppmer_impl(ps, orog, t_star, t0, constants.into_effective_custom()?)
 }
 
-fn pppmer_impl<C: ThermoConstSource>(
+fn pppmer_impl(
     ps: &[f64],
     orog: &[f64],
     t_star: &[f64],
     t0: &[f64],
-    tc: C,
+    tc: CustomThermo,
 ) -> Result<Vec<f64>> {
+    let rd = tc.rd();
+    let rg = tc.g();
     let ncol = ps.len();
     if orog.len() != ncol || t_star.len() != ncol || t0.len() != ncol {
         return Err(FullposError::dim_mismatch(
@@ -2328,7 +2565,7 @@ fn pppmer_impl<C: ThermoConstSource>(
     }
     let mut out = vec![0.0_f64; ncol];
     for j in 0..ncol {
-        out[j] = pppmer_point_with_tc(ps[j], orog[j], t_star[j], t0[j], false, tc);
+        out[j] = pppmer_point_f64(ps[j], orog[j], t_star[j], t0[j], false, rd, rg);
     }
     Ok(out)
 }
@@ -2395,174 +2632,73 @@ pub(crate) fn validate_batch_common(
     Ok(())
 }
 
-trait PpTargetSource: Sync {
-    const MAX_CHUNK_COLS: usize;
-    #[inline(always)]
-    fn precomputed_lnp(&self) -> Option<&[f64]> {
-        None
-    }
-    fn fill_p_col<'a>(
-        &'a self,
-        j: usize,
-        ps_j: f64,
-        nout: usize,
-        p_buf: &'a mut [f64],
-    ) -> Result<&'a [f64]>;
+#[derive(Clone, Copy)]
+enum PpTargetKind<'a> {
+    Uniform { levels: &'a [f64], lnp: &'a [f64] },
+    Column(&'a [f64]),
+    Hybrid { ak: &'a [f64], bk: &'a [f64] },
 }
 
-struct UniformTargets<'a> {
-    levels: &'a [f64],
-    lnp: &'a [f64],
-}
-
-impl PpTargetSource for UniformTargets<'_> {
-    const MAX_CHUNK_COLS: usize = 1024;
-    #[inline(always)]
-    fn precomputed_lnp(&self) -> Option<&[f64]> {
-        Some(self.lnp)
+impl<'a> PpTargetKind<'a> {
+    #[inline]
+    fn max_chunk_cols(self) -> usize {
+        match self {
+            Self::Hybrid { .. } => 512,
+            _ => 1024,
+        }
     }
-    #[inline(always)]
-    fn fill_p_col<'a>(
-        &'a self,
-        _j: usize,
-        _ps_j: f64,
-        _nout: usize,
-        _p_buf: &'a mut [f64],
-    ) -> Result<&'a [f64]> {
-        Ok(self.levels)
+
+    #[inline]
+    fn precomputed_lnp(self) -> Option<&'a [f64]> {
+        match self {
+            Self::Uniform { lnp, .. } => Some(lnp),
+            _ => None,
+        }
     }
-}
 
-struct ColumnTargets<'a>(&'a [f64]);
-
-impl PpTargetSource for ColumnTargets<'_> {
-    const MAX_CHUNK_COLS: usize = 1024;
-    #[inline(always)]
-    fn fill_p_col<'a>(
-        &'a self,
-        j: usize,
-        _ps_j: f64,
-        nout: usize,
-        _p_buf: &'a mut [f64],
-    ) -> Result<&'a [f64]> {
-        Ok(&self.0[j * nout..(j + 1) * nout])
+    #[inline]
+    fn fill_p_col<'b>(&self, j: usize, ps_j: f64, p_buf: &'b mut [f64]) -> Result<&'b [f64]>
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::Uniform { levels, .. } => Ok(levels),
+            Self::Column(targets) => {
+                let nout = p_buf.len();
+                Ok(&targets[j * nout..(j + 1) * nout])
+            }
+            Self::Hybrid { ak, bk } => {
+                fill_hybrid_target_pressures_col(ps_j, ak, bk, p_buf, j)?;
+                Ok(p_buf)
+            }
+        }
     }
 }
 
-struct HybridTargets<'a> {
-    ak: &'a [f64],
-    bk: &'a [f64],
+#[derive(Clone, Copy)]
+enum PpScalarOpKind {
+    Ppq,
+    Ppt(CustomThermo),
 }
 
-impl PpTargetSource for HybridTargets<'_> {
-    const MAX_CHUNK_COLS: usize = 512;
-    #[inline(always)]
-    fn fill_p_col<'a>(
-        &'a self,
-        j: usize,
-        ps_j: f64,
-        _nout: usize,
-        p_buf: &'a mut [f64],
-    ) -> Result<&'a [f64]> {
-        fill_hybrid_target_pressures_col(ps_j, self.ak, self.bk, p_buf, j)?;
-        Ok(p_buf)
+impl PpScalarOpKind {
+    #[inline]
+    fn need_lnp(self) -> bool {
+        matches!(self, Self::Ppt(_))
     }
-}
 
-trait PpScalarOp: Sync {
-    const NEED_LNP: bool;
+    #[inline]
     fn fill_tables(
-        &self,
-        tables: &mut PpColTables,
-        presh: &[f64],
-        presf: &[f64],
-        prefix: &HybridTopPrefix,
-    );
-    fn init_pr0(&self, nlev: usize) -> Vec<f64>;
-    #[allow(clippy::too_many_arguments)]
-    fn eval_col(
-        &self,
-        tables: &PpColTables,
-        brackets: &[PpBracketPoint],
-        p_slice: &[f64],
-        lnp_slice: &[f64],
-        pr0: &[f64],
-        col_vals: &[f64],
-        col_out: &mut [f64],
-        buf1: &mut [f64],
-        buf2: &mut [f64],
-    );
-}
-
-struct PpqOp;
-
-impl PpScalarOp for PpqOp {
-    const NEED_LNP: bool = false;
-    #[inline(always)]
-    fn fill_tables(
-        &self,
+        self,
         tables: &mut PpColTables,
         presh: &[f64],
         presf: &[f64],
         prefix: &HybridTopPrefix,
     ) {
-        tables.fill_linear_p_with_prefix(presh, presf, prefix);
-    }
-    fn init_pr0(&self, _nlev: usize) -> Vec<f64> {
-        Vec::new()
-    }
-    #[inline(always)]
-    fn eval_col(
-        &self,
-        tables: &PpColTables,
-        brackets: &[PpBracketPoint],
-        p_slice: &[f64],
-        _lnp_slice: &[f64],
-        _pr0: &[f64],
-        col_vals: &[f64],
-        col_out: &mut [f64],
-        buf1: &mut [f64],
-        _buf2: &mut [f64],
-    ) {
-        ppq_col(tables, brackets, p_slice, col_vals, col_out, buf1);
-    }
-}
-
-struct PptOp<C>(C);
-
-impl<C: ThermoConstSource> PpScalarOp for PptOp<C> {
-    const NEED_LNP: bool = true;
-    #[inline(always)]
-    fn fill_tables(
-        &self,
-        tables: &mut PpColTables,
-        presh: &[f64],
-        presf: &[f64],
-        prefix: &HybridTopPrefix,
-    ) {
-        tables.fill_for_ppt_with_prefix(presh, presf, prefix);
-    }
-    fn init_pr0(&self, nlev: usize) -> Vec<f64> {
-        vec![self.0.rd(); nlev]
-    }
-    #[inline(always)]
-    fn eval_col(
-        &self,
-        tables: &PpColTables,
-        brackets: &[PpBracketPoint],
-        p_slice: &[f64],
-        lnp_slice: &[f64],
-        pr0: &[f64],
-        col_vals: &[f64],
-        col_out: &mut [f64],
-        buf1: &mut [f64],
-        buf2: &mut [f64],
-    ) {
-        let tstar = col_vals[col_vals.len() - 1];
-        ppt_col_with_tc(
-            tables, brackets, p_slice, lnp_slice, true, 0.0, tstar, tstar, pr0, col_vals, col_out,
-            buf1, buf2, self.0,
-        );
+        match self {
+            Self::Ppq => tables.fill_linear_p_with_prefix(presh, presf, prefix),
+            Self::Ppt(_) => tables.fill_for_ppt_with_prefix(presh, presf, prefix),
+        }
     }
 }
 
@@ -2587,192 +2723,272 @@ fn validate_positive_levels_with_ln(levels: &[f64], ctx: &str) -> Result<Vec<f64
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_pp_tiled_scalar<T: FullposFloat, Src: PpTargetSource, Op: PpScalarOp>(
-    values: &[T],
+#[inline(never)]
+fn run_pp_scalar_chunk(
+    values: FloatSlice<'_>,
+    col_start: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    prefix: &HybridTopPrefix,
+    target: PpTargetKind<'_>,
+    op: PpScalarOpKind,
+    mut out_chunk: FloatOutSlice<'_>,
+) -> Result<()> {
+    let chunk_cols = out_chunk.len() / nout;
+    let mut presh = vec![0.0_f64; nlev + 1];
+    let mut presf = vec![0.0_f64; nlev];
+    let mut tables = PpColTables::new(nlev);
+    let mut p_buf = vec![0.0_f64; nout];
+    let mut lnp_buf = if target.precomputed_lnp().is_none() && op.need_lnp() {
+        vec![0.0_f64; nout]
+    } else {
+        Vec::new()
+    };
+    let mut brackets = Vec::with_capacity(nout);
+    let mut col_vals = if values.is_f32() {
+        vec![0.0_f64; nlev]
+    } else {
+        Vec::new()
+    };
+    let mut col_out = vec![0.0_f64; nout];
+    let mut buf1 = vec![0.0_f64; nlev + 1];
+    let mut buf2 = if matches!(op, PpScalarOpKind::Ppt(_)) {
+        vec![0.0_f64; nlev + 1]
+    } else {
+        Vec::new()
+    };
+    let pr0 = match op {
+        PpScalarOpKind::Ppt(tc) => vec![tc.rd(); nlev],
+        PpScalarOpKind::Ppq => Vec::new(),
+    };
+
+    for local_j in 0..chunk_cols {
+        let j = col_start + local_j;
+        let p_slice = target.fill_p_col(j, ps[j], &mut p_buf)?;
+        compute_pp_pressures_col_with_prefix(ak, bk, ps[j], prefix, &mut presh, &mut presf);
+        op.fill_tables(&mut tables, &presh, &presf, prefix);
+        brackets.clear();
+        let lnp_slice: &[f64] = if let Some(pre) = target.precomputed_lnp() {
+            for &p in p_slice {
+                brackets.push(ppflev_point(&presh, &presf, p));
+            }
+            pre
+        } else if op.need_lnp() {
+            let lnp_out = &mut lnp_buf[..p_slice.len()];
+            for (lnp_dst, &p) in lnp_out.iter_mut().zip(p_slice.iter()) {
+                *lnp_dst = p.ln();
+                brackets.push(ppflev_point(&presh, &presf, p));
+            }
+            lnp_out
+        } else {
+            for &p in p_slice {
+                brackets.push(ppflev_point(&presh, &presf, p));
+            }
+            &[]
+        };
+        let v_col = values.read_f64(j * nlev..(j + 1) * nlev, &mut col_vals);
+        match op {
+            PpScalarOpKind::Ppq => {
+                ppq_col(&tables, &brackets, p_slice, v_col, &mut col_out, &mut buf1);
+            }
+            PpScalarOpKind::Ppt(tc) => {
+                let tstar = v_col[nlev - 1];
+                ppt_col_f64(
+                    &tables,
+                    &brackets,
+                    p_slice,
+                    lnp_slice,
+                    true,
+                    0.0,
+                    tstar,
+                    tstar,
+                    &pr0,
+                    v_col,
+                    &mut col_out,
+                    &mut buf1,
+                    &mut buf2,
+                    tc.rd(),
+                    tc.g(),
+                );
+            }
+        }
+        out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_pp_tiled_scalar(
+    values: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     nout: usize,
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    src: &Src,
-    op: &Op,
-) -> Result<Vec<T>> {
+    target: PpTargetKind<'_>,
+    op: PpScalarOpKind,
+) -> Result<FloatOutBuf> {
     let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let mut out = vec![T::ZERO; ncol * nout];
-    let run_chunk = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
-        let chunk_cols = out_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut p_buf = vec![0.0_f64; nout];
-        let mut lnp_buf = vec![0.0_f64; nout];
-        let mut brackets = Vec::with_capacity(nout);
-        let mut col_vals = vec![0.0_f64; nlev];
-        let mut col_out = vec![0.0_f64; nout];
-        let mut buf1 = vec![0.0_f64; nlev + 1];
-        let mut buf2 = vec![0.0_f64; nlev + 1];
-        let pr0 = op.init_pr0(nlev);
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            let p_slice = src.fill_p_col(j, ps[j], nout, &mut p_buf)?;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            op.fill_tables(&mut tables, &presh, &presf, &prefix);
-            brackets.clear();
-            let lnp_slice: &[f64] = if let Some(pre) = src.precomputed_lnp() {
-                for &p in p_slice {
-                    brackets.push(ppflev_point(&presh, &presf, p));
-                }
-                pre
-            } else if Op::NEED_LNP {
-                let lnp_out = &mut lnp_buf[..p_slice.len()];
-                for (lnp_dst, &p) in lnp_out.iter_mut().zip(p_slice.iter()) {
-                    *lnp_dst = p.ln();
-                    brackets.push(ppflev_point(&presh, &presf, p));
-                }
-                lnp_out
-            } else {
-                for &p in p_slice {
-                    brackets.push(ppflev_point(&presh, &presf, p));
-                }
-                &[]
-            };
-            let v_slice = &values[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                col_vals[k] = v_slice[k].to_f64();
-            }
-            op.eval_col(
-                &tables,
-                &brackets,
-                p_slice,
-                lnp_slice,
-                &pr0,
-                &col_vals,
-                &mut col_out,
-                &mut buf1,
-                &mut buf2,
-            );
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                dst[k] = T::from_f64(col_out[k]);
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, Src::MAX_CHUNK_COLS);
-        out.par_chunks_mut(cols_per_chunk * nout)
-            .enumerate()
-            .try_for_each(|(chunk_idx, chunk)| run_chunk(chunk_idx * cols_per_chunk, chunk))?;
-    } else {
-        run_chunk(0, &mut out)?;
-    }
+    let mut out = FloatOutBuf::zeros(ncol * nout, values.is_f32());
+    let par = should_parallelize(ncol * nlev.max(nout));
+    let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, target.max_chunk_cols());
+    out.for_each_chunk_mut(cols_per_chunk * nout, par, |chunk_idx, chunk| {
+        run_pp_scalar_chunk(
+            values,
+            chunk_idx * cols_per_chunk,
+            nlev,
+            nout,
+            ak,
+            bk,
+            ps,
+            &prefix,
+            target,
+            op,
+            chunk,
+        )
+    })?;
     Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_pp_tiled_uv<T: FullposFloat, Src: PpTargetSource>(
-    u: &[T],
-    v: &[T],
+#[inline(never)]
+fn run_pp_uv_chunk(
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
+    col_start: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    prefix: &HybridTopPrefix,
+    target: PpTargetKind<'_>,
+    mut u_chunk: FloatOutSlice<'_>,
+    mut v_chunk: FloatOutSlice<'_>,
+) -> Result<()> {
+    let chunk_cols = u_chunk.len() / nout;
+    let mut presh = vec![0.0_f64; nlev + 1];
+    let mut presf = vec![0.0_f64; nlev];
+    let mut tables = PpColTables::new(nlev);
+    let mut p_buf = vec![0.0_f64; nout];
+    let mut lnp_buf = if target.precomputed_lnp().is_none() {
+        vec![0.0_f64; nout]
+    } else {
+        Vec::new()
+    };
+    let mut brackets = Vec::with_capacity(nout);
+    let mut u_col = if u.is_f32() {
+        vec![0.0_f64; nlev]
+    } else {
+        Vec::new()
+    };
+    let mut v_col = if v.is_f32() {
+        vec![0.0_f64; nlev]
+    } else {
+        Vec::new()
+    };
+    let mut uo_col = vec![0.0_f64; nout];
+    let mut vo_col = vec![0.0_f64; nout];
+    let mut zuf_buf = vec![0.0_f64; nlev + 1];
+    let mut zvf_buf = vec![0.0_f64; nlev + 1];
+
+    for local_j in 0..chunk_cols {
+        let j = col_start + local_j;
+        let p_slice = target.fill_p_col(j, ps[j], &mut p_buf)?;
+        compute_pp_pressures_col_with_prefix(ak, bk, ps[j], prefix, &mut presh, &mut presf);
+        tables.fill_ln_p_full_with_prefix(&presh, &presf, prefix);
+        brackets.clear();
+        let lnp_slice: &[f64] = if let Some(pre) = target.precomputed_lnp() {
+            for &p in p_slice {
+                brackets.push(ppflev_point(&presh, &presf, p));
+            }
+            pre
+        } else {
+            let lnp_out = &mut lnp_buf[..p_slice.len()];
+            for (lnp_dst, &p) in lnp_out.iter_mut().zip(p_slice.iter()) {
+                *lnp_dst = p.ln();
+                brackets.push(ppflev_point(&presh, &presf, p));
+            }
+            lnp_out
+        };
+        let u_s = u.read_f64(j * nlev..(j + 1) * nlev, &mut u_col);
+        let v_s = v.read_f64(j * nlev..(j + 1) * nlev, &mut v_col);
+        ppuv_col(
+            &tables,
+            &brackets,
+            lnp_slice,
+            u_s,
+            v_s,
+            &mut uo_col,
+            &mut vo_col,
+            &mut zuf_buf,
+            &mut zvf_buf,
+        );
+        let dst_range = local_j * nout..(local_j + 1) * nout;
+        u_chunk.write_f64(dst_range.clone(), &uo_col);
+        v_chunk.write_f64(dst_range, &vo_col);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_pp_tiled_uv(
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     nout: usize,
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    src: &Src,
-) -> Result<(Vec<T>, Vec<T>)> {
+    target: PpTargetKind<'_>,
+) -> Result<(FloatOutBuf, FloatOutBuf)> {
     let prefix = HybridTopPrefix::build_pp(ak, bk);
-    let mut u_out = vec![T::ZERO; ncol * nout];
-    let mut v_out = vec![T::ZERO; ncol * nout];
-
-    let run_chunk = |col_start: usize, u_chunk: &mut [T], v_chunk: &mut [T]| -> Result<()> {
-        let chunk_cols = u_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-        let mut p_buf = vec![0.0_f64; nout];
-        let mut lnp_buf = vec![0.0_f64; nout];
-        let mut brackets = Vec::with_capacity(nout);
-        let mut u_col = vec![0.0_f64; nlev];
-        let mut v_col = vec![0.0_f64; nlev];
-        let mut uo_col = vec![0.0_f64; nout];
-        let mut vo_col = vec![0.0_f64; nout];
-        let mut zuf_buf = vec![0.0_f64; nlev + 1];
-        let mut zvf_buf = vec![0.0_f64; nlev + 1];
-
-        for local_j in 0..chunk_cols {
-            let j = col_start + local_j;
-            let p_slice = src.fill_p_col(j, ps[j], nout, &mut p_buf)?;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            tables.fill_ln_p_full_with_prefix(&presh, &presf, &prefix);
-            brackets.clear();
-            let lnp_slice: &[f64] = if let Some(pre) = src.precomputed_lnp() {
-                for &p in p_slice {
-                    brackets.push(ppflev_point(&presh, &presf, p));
-                }
-                pre
-            } else {
-                let lnp_out = &mut lnp_buf[..p_slice.len()];
-                for (lnp_dst, &p) in lnp_out.iter_mut().zip(p_slice.iter()) {
-                    *lnp_dst = p.ln();
-                    brackets.push(ppflev_point(&presh, &presf, p));
-                }
-                lnp_out
-            };
-            let u_s = &u[j * nlev..(j + 1) * nlev];
-            let v_s = &v[j * nlev..(j + 1) * nlev];
-            for k in 0..nlev {
-                u_col[k] = u_s[k].to_f64();
-                v_col[k] = v_s[k].to_f64();
-            }
-            ppuv_col(
-                &tables,
-                &brackets,
-                lnp_slice,
-                &u_col,
-                &v_col,
-                &mut uo_col,
-                &mut vo_col,
-                &mut zuf_buf,
-                &mut zvf_buf,
-            );
-            let udst = &mut u_chunk[local_j * nout..(local_j + 1) * nout];
-            let vdst = &mut v_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                udst[k] = T::from_f64(uo_col[k]);
-                vdst[k] = T::from_f64(vo_col[k]);
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, Src::MAX_CHUNK_COLS);
-        u_out
-            .par_chunks_mut(cols_per_chunk * nout)
-            .zip(v_out.par_chunks_mut(cols_per_chunk * nout))
-            .enumerate()
-            .try_for_each(|(chunk_idx, (uc, vc))| run_chunk(chunk_idx * cols_per_chunk, uc, vc))?;
-    } else {
-        run_chunk(0, &mut u_out, &mut v_out)?;
-    }
-
+    let mut u_out = FloatOutBuf::zeros(ncol * nout, u.is_f32());
+    let mut v_out = FloatOutBuf::zeros(ncol * nout, v.is_f32());
+    let par = should_parallelize(ncol * nlev.max(nout));
+    let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, target.max_chunk_cols());
+    FloatOutBuf::for_each_pair_chunk_mut(
+        &mut u_out,
+        &mut v_out,
+        cols_per_chunk * nout,
+        par,
+        |chunk_idx, uc, vc| {
+            run_pp_uv_chunk(
+                u,
+                v,
+                chunk_idx * cols_per_chunk,
+                nlev,
+                nout,
+                ak,
+                bk,
+                ps,
+                &prefix,
+                target,
+                uc,
+                vc,
+            )
+        },
+    )?;
     Ok((u_out, v_out))
 }
 
-/// Interpolate scalar fields `(ncol, nlev)` to 1D constant pressure levels using `PPQ`.
-pub fn pressure_ppq<T: FullposFloat>(
-    values: &[T],
+#[inline(never)]
+fn pressure_ppq_erased(
+    values: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
     levels: &[f64],
-) -> Result<Vec<T>> {
+) -> Result<FloatOutBuf> {
     let nout = levels.len();
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
@@ -2793,9 +3009,31 @@ pub fn pressure_ppq<T: FullposFloat>(
         ak,
         bk,
         ps,
-        &UniformTargets { levels, lnp: &[] },
-        &PpqOp,
+        PpTargetKind::Uniform { levels, lnp: &[] },
+        PpScalarOpKind::Ppq,
     )
+}
+
+/// Interpolate scalar fields `(ncol, nlev)` to 1D constant pressure levels using `PPQ`.
+pub fn pressure_ppq<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
+) -> Result<Vec<T>> {
+    pressure_ppq_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        levels,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to 1D constant pressure levels using `PPT`.
@@ -2808,7 +3046,17 @@ pub fn pressure_ppt<T: FullposFloat>(
     ps: &[f64],
     levels: &[f64],
 ) -> Result<Vec<T>> {
-    pressure_ppt_impl(values, ncol, nlev, ak, bk, ps, levels, DefaultThermo)
+    pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        levels,
+        resolve_custom_thermo(None)?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to 1D constant pressure levels using `PPT` with custom
@@ -2824,33 +3072,31 @@ pub fn pressure_ppt_with_constants<T: FullposFloat>(
     levels: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        pressure_ppt_impl(values, ncol, nlev, ak, bk, ps, levels, DefaultThermo)
-    } else {
-        pressure_ppt_impl(
-            values,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            levels,
-            constants.into_custom()?,
-        )
-    }
+    pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        levels,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
-    values: &[T],
+#[inline(never)]
+fn pressure_ppt_erased(
+    values: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
     levels: &[f64],
-    tc: C,
-) -> Result<Vec<T>> {
+    tc: CustomThermo,
+) -> Result<FloatOutBuf> {
     let nout = levels.len();
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
@@ -2871,26 +3117,26 @@ fn pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
         ak,
         bk,
         ps,
-        &UniformTargets {
+        PpTargetKind::Uniform {
             levels,
             lnp: &lnp_levels,
         },
-        &PptOp(tc),
+        PpScalarOpKind::Ppt(tc),
     )
 }
 
-/// Interpolate `(u, v)` winds `(ncol, nlev)` to 1D constant pressure levels using `PPUV`.
 #[allow(clippy::too_many_arguments)]
-pub fn pressure_ppuv<T: FullposFloat>(
-    u: &[T],
-    v: &[T],
+#[inline(never)]
+fn pressure_ppuv_erased(
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
     levels: &[f64],
-) -> Result<(Vec<T>, Vec<T>)> {
+) -> Result<(FloatOutBuf, FloatOutBuf)> {
     let nout = levels.len();
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if u.len() != ncol * nlev || v.len() != ncol * nlev {
@@ -2912,17 +3158,42 @@ pub fn pressure_ppuv<T: FullposFloat>(
         ak,
         bk,
         ps,
-        &UniformTargets {
+        PpTargetKind::Uniform {
             levels,
             lnp: &lnp_levels,
         },
     )
 }
 
-/// Interpolate scalar fields `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPQ`.
+/// Interpolate `(u, v)` winds `(ncol, nlev)` to 1D constant pressure levels using `PPUV`.
 #[allow(clippy::too_many_arguments)]
-pub fn column_pressure_ppq<T: FullposFloat>(
-    values: &[T],
+pub fn pressure_ppuv<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
+) -> Result<(Vec<T>, Vec<T>)> {
+    let (uo, vo) = pressure_ppuv_erased(
+        FloatSlice::from_slice(u),
+        FloatSlice::from_slice(v),
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        levels,
+    )?;
+    Ok((uo.into_vec(), vo.into_vec()))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn column_pressure_ppq_erased(
+    values: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     nout: usize,
@@ -2930,7 +3201,7 @@ pub fn column_pressure_ppq<T: FullposFloat>(
     bk: &[f64],
     ps: &[f64],
     targets: &[f64],
-) -> Result<Vec<T>> {
+) -> Result<FloatOutBuf> {
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
         return Err(FullposError::dim_mismatch(
@@ -2956,9 +3227,34 @@ pub fn column_pressure_ppq<T: FullposFloat>(
         ak,
         bk,
         ps,
-        &ColumnTargets(targets),
-        &PpqOp,
+        PpTargetKind::Column(targets),
+        PpScalarOpKind::Ppq,
     )
+}
+
+/// Interpolate scalar fields `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPQ`.
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppq<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: &[f64],
+) -> Result<Vec<T>> {
+    column_pressure_ppq_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        targets,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPT`.
@@ -2973,7 +3269,18 @@ pub fn column_pressure_ppt<T: FullposFloat>(
     ps: &[f64],
     targets: &[f64],
 ) -> Result<Vec<T>> {
-    column_pressure_ppt_impl(values, ncol, nlev, nout, ak, bk, ps, targets, DefaultThermo)
+    column_pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        targets,
+        resolve_custom_thermo(None)?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to 2D per-column target pressures `(ncol, nout)` using
@@ -2990,26 +3297,24 @@ pub fn column_pressure_ppt_with_constants<T: FullposFloat>(
     targets: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        column_pressure_ppt_impl(values, ncol, nlev, nout, ak, bk, ps, targets, DefaultThermo)
-    } else {
-        column_pressure_ppt_impl(
-            values,
-            ncol,
-            nlev,
-            nout,
-            ak,
-            bk,
-            ps,
-            targets,
-            constants.into_custom()?,
-        )
-    }
+    column_pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        targets,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn column_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
-    values: &[T],
+#[inline(never)]
+fn column_pressure_ppt_erased(
+    values: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     nout: usize,
@@ -3017,8 +3322,8 @@ fn column_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
     bk: &[f64],
     ps: &[f64],
     targets: &[f64],
-    tc: C,
-) -> Result<Vec<T>> {
+    tc: CustomThermo,
+) -> Result<FloatOutBuf> {
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
         return Err(FullposError::dim_mismatch(
@@ -3044,16 +3349,16 @@ fn column_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
         ak,
         bk,
         ps,
-        &ColumnTargets(targets),
-        &PptOp(tc),
+        PpTargetKind::Column(targets),
+        PpScalarOpKind::Ppt(tc),
     )
 }
 
-/// Interpolate `(u, v)` winds `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPUV`.
 #[allow(clippy::too_many_arguments)]
-pub fn column_pressure_ppuv<T: FullposFloat>(
-    u: &[T],
-    v: &[T],
+#[inline(never)]
+fn column_pressure_ppuv_erased(
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     nout: usize,
@@ -3061,7 +3366,7 @@ pub fn column_pressure_ppuv<T: FullposFloat>(
     bk: &[f64],
     ps: &[f64],
     targets: &[f64],
-) -> Result<(Vec<T>, Vec<T>)> {
+) -> Result<(FloatOutBuf, FloatOutBuf)> {
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if u.len() != ncol * nlev || v.len() != ncol * nlev {
         return Err(FullposError::dim_mismatch(
@@ -3079,10 +3384,47 @@ pub fn column_pressure_ppuv<T: FullposFloat>(
         targets,
         "column_pressure_ppuv: target pressure must be positive and finite, got",
     )?;
-    run_pp_tiled_uv(u, v, ncol, nlev, nout, ak, bk, ps, &ColumnTargets(targets))
+    run_pp_tiled_uv(
+        u,
+        v,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        PpTargetKind::Column(targets),
+    )
 }
 
-#[inline(always)]
+/// Interpolate `(u, v)` winds `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPUV`.
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppuv<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: &[f64],
+) -> Result<(Vec<T>, Vec<T>)> {
+    let (uo, vo) = column_pressure_ppuv_erased(
+        FloatSlice::from_slice(u),
+        FloatSlice::from_slice(v),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        targets,
+    )?;
+    Ok((uo.into_vec(), vo.into_vec()))
+}
+
+#[inline]
 fn fill_hybrid_target_pressures_col(
     ps_j: f64,
     target_ak: &[f64],
@@ -3128,6 +3470,46 @@ fn validate_hybrid_target_pressures(
     Ok(nout)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn hybrid_pressure_ppq_erased(
+    values: FloatSlice<'_>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    target_ak: &[f64],
+    target_bk: &[f64],
+) -> Result<FloatOutBuf> {
+    let nout = validate_hybrid_ab(target_ak, target_bk, 1)?;
+    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
+    if values.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("values length {} ({ncol}x{nlev})", ncol * nlev),
+            values.len().to_string(),
+        ));
+    }
+    if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
+        validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
+        return Ok(values.to_out_buf());
+    }
+    run_pp_tiled_scalar(
+        values,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        PpTargetKind::Hybrid {
+            ak: target_ak,
+            bk: target_bk,
+        },
+        PpScalarOpKind::Ppq,
+    )
+}
+
 /// Interpolate scalar fields `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` using `PPQ`.
 ///
 /// Uses the OpenIFS `CDCONF='M'` identity-copy fast path when source and target hybrid
@@ -3144,32 +3526,17 @@ pub fn hybrid_pressure_ppq<T: FullposFloat>(
     target_ak: &[f64],
     target_bk: &[f64],
 ) -> Result<Vec<T>> {
-    let nout = validate_hybrid_ab(target_ak, target_bk, 1)?;
-    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
-    if values.len() != ncol * nlev {
-        return Err(FullposError::dim_mismatch(
-            format!("values length {} ({ncol}x{nlev})", ncol * nlev),
-            values.len().to_string(),
-        ));
-    }
-    if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
-        validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
-        return Ok(values.to_vec());
-    }
-    run_pp_tiled_scalar(
-        values,
+    hybrid_pressure_ppq_erased(
+        FloatSlice::from_slice(values),
         ncol,
         nlev,
-        nout,
         ak,
         bk,
         ps,
-        &HybridTargets {
-            ak: target_ak,
-            bk: target_bk,
-        },
-        &PpqOp,
+        target_ak,
+        target_bk,
     )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` using `PPT`.
@@ -3187,8 +3554,8 @@ pub fn hybrid_pressure_ppt<T: FullposFloat>(
     target_ak: &[f64],
     target_bk: &[f64],
 ) -> Result<Vec<T>> {
-    hybrid_pressure_ppt_impl(
-        values,
+    hybrid_pressure_ppt_erased(
+        FloatSlice::from_slice(values),
         ncol,
         nlev,
         ak,
@@ -3196,8 +3563,9 @@ pub fn hybrid_pressure_ppt<T: FullposFloat>(
         ps,
         target_ak,
         target_bk,
-        DefaultThermo,
+        resolve_custom_thermo(None)?,
     )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` using
@@ -3214,36 +3582,24 @@ pub fn hybrid_pressure_ppt_with_constants<T: FullposFloat>(
     target_bk: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        hybrid_pressure_ppt_impl(
-            values,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            target_ak,
-            target_bk,
-            DefaultThermo,
-        )
-    } else {
-        hybrid_pressure_ppt_impl(
-            values,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            target_ak,
-            target_bk,
-            constants.into_custom()?,
-        )
-    }
+    hybrid_pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        target_ak,
+        target_bk,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hybrid_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
-    values: &[T],
+#[inline(never)]
+fn hybrid_pressure_ppt_erased(
+    values: FloatSlice<'_>,
     ncol: usize,
     nlev: usize,
     ak: &[f64],
@@ -3251,8 +3607,8 @@ fn hybrid_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
     ps: &[f64],
     target_ak: &[f64],
     target_bk: &[f64],
-    tc: C,
-) -> Result<Vec<T>> {
+    tc: CustomThermo,
+) -> Result<FloatOutBuf> {
     let nout = validate_hybrid_ab(target_ak, target_bk, 1)?;
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
@@ -3263,7 +3619,7 @@ fn hybrid_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
     }
     if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
         validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
-        return Ok(values.to_vec());
+        return Ok(values.to_out_buf());
     }
     run_pp_tiled_scalar(
         values,
@@ -3273,11 +3629,52 @@ fn hybrid_pressure_ppt_impl<T: FullposFloat, C: ThermoConstSource>(
         ak,
         bk,
         ps,
-        &HybridTargets {
+        PpTargetKind::Hybrid {
             ak: target_ak,
             bk: target_bk,
         },
-        &PptOp(tc),
+        PpScalarOpKind::Ppt(tc),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn hybrid_pressure_ppuv_erased(
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    target_ak: &[f64],
+    target_bk: &[f64],
+) -> Result<(FloatOutBuf, FloatOutBuf)> {
+    let nout = validate_hybrid_ab(target_ak, target_bk, 1)?;
+    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
+    if u.len() != ncol * nlev || v.len() != ncol * nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("u and v length {} ({ncol}x{nlev})", ncol * nlev),
+            format!("({}, {})", u.len(), v.len()),
+        ));
+    }
+    if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
+        validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
+        return Ok((u.to_out_buf(), v.to_out_buf()));
+    }
+    run_pp_tiled_uv(
+        u,
+        v,
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        PpTargetKind::Hybrid {
+            ak: target_ak,
+            bk: target_bk,
+        },
     )
 }
 
@@ -3297,37 +3694,39 @@ pub fn hybrid_pressure_ppuv<T: FullposFloat>(
     target_ak: &[f64],
     target_bk: &[f64],
 ) -> Result<(Vec<T>, Vec<T>)> {
-    let nout = validate_hybrid_ab(target_ak, target_bk, 1)?;
-    validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
-    if u.len() != ncol * nlev || v.len() != ncol * nlev {
-        return Err(FullposError::dim_mismatch(
-            format!("u and v length {} ({ncol}x{nlev})", ncol * nlev),
-            format!("({}, {})", u.len(), v.len()),
-        ));
-    }
-    if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
-        validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
-        return Ok((u.to_vec(), v.to_vec()));
-    }
-    run_pp_tiled_uv(
-        u,
-        v,
+    let (uo, vo) = hybrid_pressure_ppuv_erased(
+        FloatSlice::from_slice(u),
+        FloatSlice::from_slice(v),
         ncol,
         nlev,
-        nout,
         ak,
         bk,
         ps,
-        &HybridTargets {
-            ak: target_ak,
-            bk: target_bk,
-        },
-    )
+        target_ak,
+        target_bk,
+    )?;
+    Ok((uo.into_vec(), vo.into_vec()))
 }
 
 // ---------------------------------------------------------------------------
 // OpenIFS CY49R1 POS Classic Diagnostics: `CTSTAR`, `PPGEOP` tiled batch, `PPPMER` tiled batch
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn ctstar_point_f64(
+    t_bot: f64,
+    pres_surf: f64,
+    pres_bot: f64,
+    orog: f64,
+    rd: f64,
+    rg: f64,
+) -> (f64, f64) {
+    let zdtdzsg = -RDTDZ1 / rg;
+    let zalpha = zdtdzsg * rd;
+    let ptstar = t_bot * (1.0 + zalpha * (pres_surf / pres_bot - 1.0));
+    let pt0 = ptstar + zdtdzsg * orog;
+    (ptstar, pt0)
+}
 
 /// Compute OpenIFS CY49R1 surface extrapolation temperature `PTSTAR` and standard sea-level
 /// temperature `PT0` from the lowest model level (`ctstar.F90:93-98`).
@@ -3339,11 +3738,7 @@ pub(crate) fn ctstar_point_with_tc<C: ThermoConstSource>(
     orog: f64,
     tc: C,
 ) -> (f64, f64) {
-    let zdtdzsg = -RDTDZ1 / tc.g();
-    let zalpha = zdtdzsg * tc.rd();
-    let ptstar = t_bot * (1.0 + zalpha * (pres_surf / pres_bot - 1.0));
-    let pt0 = ptstar + zdtdzsg * orog;
-    (ptstar, pt0)
+    ctstar_point_f64(t_bot, pres_surf, pres_bot, orog, tc.rd(), tc.g())
 }
 
 /// Compute `(ptstar, pt0)` at one column using default CY49R1 thermodynamic constants.
@@ -3352,7 +3747,7 @@ pub(crate) fn ctstar_point_with_tc<C: ThermoConstSource>(
 /// and `pt0 = ptstar - (RDTDZ1 / g) * orog` reduces it to mean sea level.
 #[inline]
 pub fn ctstar_point(t_bot: f64, pres_surf: f64, pres_bot: f64, orog: f64) -> (f64, f64) {
-    ctstar_point_with_tc(t_bot, pres_surf, pres_bot, orog, DefaultThermo)
+    ctstar_point_f64(t_bot, pres_surf, pres_bot, orog, RD, RG)
 }
 
 /// Compute `(ptstar, pt0)` at one column with caller-supplied [`ThermodynamicConstants`].
@@ -3364,28 +3759,21 @@ pub fn ctstar_point_with_constants(
     orog: f64,
     constants: &ThermodynamicConstants,
 ) -> Result<(f64, f64)> {
-    if constants.is_default() {
-        Ok(ctstar_point_with_tc(
-            t_bot,
-            pres_surf,
-            pres_bot,
-            orog,
-            DefaultThermo,
-        ))
-    } else {
-        Ok(ctstar_point_with_tc(
-            t_bot,
-            pres_surf,
-            pres_bot,
-            orog,
-            constants.into_custom()?,
-        ))
-    }
+    let tc = constants.into_effective_custom()?;
+    Ok(ctstar_point_f64(
+        t_bot,
+        pres_surf,
+        pres_bot,
+        orog,
+        tc.rd(),
+        tc.g(),
+    ))
 }
 
 /// Zero-allocation single-column OpenIFS CY49R1 `PPGEOP` (`ppgeop.F90`, `LOLDPP = false`, `LDEXTR = true`).
 #[allow(clippy::too_many_arguments)]
-fn ppgeop_col_with_tc<C: ThermoConstSource>(
+#[inline(never)]
+fn ppgeop_col_f64(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_p: &[f64],
@@ -3402,15 +3790,19 @@ fn ppgeop_col_with_tc<C: ThermoConstSource>(
     zfldf: &mut [f64],
     zsttf: &mut [f64],
     icao_zp: &[f64; 9],
-    tc: C,
+    rd: f64,
+    rg: f64,
 ) {
-    let rd = tc.rd();
-    let rg = tc.g();
     let nlev = tables.nlev;
     // 1.1 Moist temperature departures from continuous ICAO standard atmosphere (ppgeop.F90:179-184)
     for k in 0..nlev {
-        let (st_t, _) =
-            ppsta_icao_point_with_tc(tables.presf_ext[k + 1], tables.ln_presf[k + 1], icao_zp, tc);
+        let (st_t, _) = ppsta_eval_table(
+            tables.presf_ext[k + 1],
+            tables.ln_presf[k + 1],
+            icao_zp,
+            rd,
+            rg,
+        );
         zt_dep[k] = ptf[k] - st_t * rd / pr0[k];
     }
     // Hydrostatic integration of geopotential departure from surface ZFLDH(KFLEV) = 0 (ppgeop.F90:186-191)
@@ -3421,8 +3813,7 @@ fn ppgeop_col_with_tc<C: ThermoConstSource>(
     zsttf[0] = zsttf[1];
 
     // 1.5 ICAO surface geopotential (ppgeop.F90:292-293)
-    let (_, zstzh) =
-        ppsta_icao_point_with_tc(tables.presh[nlev], tables.ln_presh[nlev], icao_zp, tc);
+    let (_, zstzh) = ppsta_eval_table(tables.presh[nlev], tables.ln_presh[nlev], icao_zp, rd, rg);
 
     // 1.6 Downward extrapolation coefficients (ppgeop.F90:306-327)
     let ztx = 290.5;
@@ -3480,17 +3871,161 @@ fn ppgeop_col_with_tc<C: ThermoConstSource>(
                 let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
                 zxx * zfldf[nlev - 1]
             };
-            let (_, zstzp) = ppsta_icao_point_with_tc(p, lnp, icao_zp, tc);
+            let (_, zstzp) = ppsta_eval_table(p, lnp, icao_zp, rd, rg);
             out[lev] = orog - zstzh + zstzp + dep;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_ppgeop_tile(
+    temperature: FloatSlice<'_>,
+    specific_humidity: Option<FloatSlice<'_>>,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    targets: &[f64],
+    targets_are_1d: bool,
+    lnp_1d: &[f64],
+    vdelb: &[f64],
+    vc: &[f64],
+    has_zero_top: bool,
+    top_pressure: f64,
+    prefix: &HybridTopPrefix,
+    tc: CustomThermo,
+    inv_rg: f64,
+    icao_zp: &[f64; 9],
+    col_start: usize,
+    mut out_chunk: FloatOutSlice<'_>,
+) -> Result<()> {
+    let rd = tc.rd();
+    let rg = tc.g();
+    let tile_cols = out_chunk.len() / nout;
+    let mut presh = vec![0.0_f64; nlev + 1];
+    let mut presf = vec![0.0_f64; nlev];
+    let mut delp = vec![0.0_f64; nlev];
+    let mut rdelp = vec![0.0_f64; nlev];
+    let mut lnpr = vec![0.0_f64; nlev];
+    let mut alph = vec![0.0_f64; nlev];
+    let mut rtgr = vec![0.0_f64; nlev];
+    let mut tables = PpColTables::new(nlev);
+
+    let mut t_buf = if temperature.is_f32() {
+        vec![0.0_f64; nlev]
+    } else {
+        Vec::new()
+    };
+    let mut q_buf = if specific_humidity.is_some_and(FloatSlice::is_f32) {
+        vec![0.0_f64; nlev]
+    } else {
+        Vec::new()
+    };
+    let mut pr0 = vec![rd; nlev];
+    let mut zt_dep = vec![0.0_f64; nlev];
+    let mut zfldh = vec![0.0_f64; nlev + 1];
+    let mut zfldf = vec![0.0_f64; nlev];
+    let mut zsttf = vec![0.0_f64; nlev + 1];
+
+    let mut brackets = Vec::with_capacity(nout);
+    let mut lnp_col = if targets_are_1d {
+        Vec::new()
+    } else {
+        vec![0.0_f64; nout]
+    };
+    let mut col_out = vec![0.0_f64; nout];
+
+    for local_j in 0..tile_cols {
+        let j = col_start + local_j;
+        let ps_j = ps[j];
+        let orog_j = orography_geopotential[j];
+
+        gphpre_col_with_prefix(
+            ak,
+            bk,
+            vdelb,
+            vc,
+            ps_j,
+            has_zero_top,
+            top_pressure,
+            true,
+            prefix,
+            &mut presh,
+            &mut presf,
+            &mut delp,
+            &mut rdelp,
+            &mut lnpr,
+            &mut alph,
+            &mut rtgr,
+        )?;
+        tables.fill_from_gphpre_with_prefix(&presh, &presf, &lnpr, prefix, false);
+
+        let base = j * nlev;
+        let t_col = temperature.read_f64(base..base + nlev, &mut t_buf);
+        if let Some(q) = specific_humidity {
+            let q_col = q.read_f64(base..base + nlev, &mut q_buf);
+            for k in 0..nlev {
+                pr0[k] = tc.r_moist(q_col[k]);
+            }
+        }
+
+        let (ptstar, _) = ctstar_point_f64(t_col[nlev - 1], ps_j, presf[nlev - 1], orog_j, rd, rg);
+
+        let (tgt_p, tgt_lnp): (&[f64], &[f64]) = if targets_are_1d {
+            (targets, lnp_1d)
+        } else {
+            let tp = &targets[j * nout..(j + 1) * nout];
+            for (k, &p) in tp.iter().enumerate() {
+                lnp_col[k] = p.ln();
+            }
+            (tp, &lnp_col)
+        };
+
+        brackets.clear();
+        for &p in tgt_p {
+            brackets.push(ppflev_point(&presh, &presf, p));
+        }
+
+        ppgeop_col_f64(
+            &tables,
+            &brackets,
+            tgt_p,
+            tgt_lnp,
+            orog_j,
+            ptstar,
+            &pr0,
+            &lnpr,
+            &alph,
+            t_col,
+            &mut col_out,
+            &mut zt_dep,
+            &mut zfldh,
+            &mut zfldf,
+            &mut zsttf,
+            icao_zp,
+            rd,
+            rg,
+        );
+
+        if inv_rg != 1.0 {
+            for val in &mut col_out {
+                *val *= inv_rg;
+            }
+        }
+        out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
+    }
+    Ok(())
+}
+
 /// Shared cache-resident 256-column tiled `PPGEOP` engine for constant or per-column target pressures.
 #[allow(clippy::too_many_arguments)]
-fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
-    temperature: &[T],
-    specific_humidity: Option<&[T]>,
+#[inline(never)]
+fn ppgeop_tiled_impl(
+    temperature: FloatSlice<'_>,
+    specific_humidity: Option<FloatSlice<'_>>,
     ncol: usize,
     nlev: usize,
     nout: usize,
@@ -3501,8 +4036,8 @@ fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
     targets: &[f64],
     targets_are_1d: bool,
     return_height: bool,
-    tc: C,
-) -> Result<Vec<T>> {
+    tc: CustomThermo,
+) -> Result<FloatOutBuf> {
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     let total_in = ncol * nlev;
     if temperature.len() != total_in {
@@ -3567,127 +4102,37 @@ fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
     } else {
         Vec::new()
     };
-    let rd = tc.rd();
     let inv_rg = if return_height { 1.0 / tc.g() } else { 1.0 };
-    let icao_zp = ppsta_icao_zp_with_tc(tc);
+    let icao_zp = ppsta_icao_zp(tc.rd(), tc.g());
 
-    let mut out = vec![T::ZERO; ncol * nout];
-    let run_tile = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
-        let tile_cols = out_chunk.len() / nout;
-        let mut presh = vec![0.0_f64; nlev + 1];
-        let mut presf = vec![0.0_f64; nlev];
-        let mut delp = vec![0.0_f64; nlev];
-        let mut rdelp = vec![0.0_f64; nlev];
-        let mut lnpr = vec![0.0_f64; nlev];
-        let mut alph = vec![0.0_f64; nlev];
-        let mut rtgr = vec![0.0_f64; nlev];
-        let mut tables = PpColTables::new(nlev);
-
-        let mut t_col = vec![0.0_f64; nlev];
-        let mut pr0 = vec![rd; nlev];
-        let mut zt_dep = vec![0.0_f64; nlev];
-        let mut zfldh = vec![0.0_f64; nlev + 1];
-        let mut zfldf = vec![0.0_f64; nlev];
-        let mut zsttf = vec![0.0_f64; nlev + 1];
-
-        let mut brackets = Vec::with_capacity(nout);
-        let mut lnp_col = if targets_are_1d {
-            Vec::new()
-        } else {
-            vec![0.0_f64; nout]
-        };
-        let mut col_out = vec![0.0_f64; nout];
-
-        for local_j in 0..tile_cols {
-            let j = col_start + local_j;
-            let ps_j = ps[j];
-            let orog_j = orography_geopotential[j];
-
-            gphpre_col_with_prefix(
-                ak,
-                bk,
-                &vdelb,
-                &vc,
-                ps_j,
-                has_zero_top,
-                top_pressure,
-                true,
-                &prefix,
-                &mut presh,
-                &mut presf,
-                &mut delp,
-                &mut rdelp,
-                &mut lnpr,
-                &mut alph,
-                &mut rtgr,
-            )?;
-            tables.fill_from_gphpre_with_prefix(&presh, &presf, &lnpr, &prefix, false);
-
-            let base = j * nlev;
-            for k in 0..nlev {
-                t_col[k] = temperature[base + k].to_f64();
-            }
-            if let Some(q) = specific_humidity {
-                for k in 0..nlev {
-                    pr0[k] = tc.r_moist(q[base + k].to_f64());
-                }
-            }
-
-            let (ptstar, _) =
-                ctstar_point_with_tc(t_col[nlev - 1], ps_j, presf[nlev - 1], orog_j, tc);
-
-            let (tgt_p, tgt_lnp): (&[f64], &[f64]) = if targets_are_1d {
-                (targets, &lnp_1d)
-            } else {
-                let tp = &targets[j * nout..(j + 1) * nout];
-                for (k, &p) in tp.iter().enumerate() {
-                    lnp_col[k] = p.ln();
-                }
-                (tp, &lnp_col)
-            };
-
-            brackets.clear();
-            for &p in tgt_p {
-                brackets.push(ppflev_point(&presh, &presf, p));
-            }
-
-            ppgeop_col_with_tc(
-                &tables,
-                &brackets,
-                tgt_p,
-                tgt_lnp,
-                orog_j,
-                ptstar,
-                &pr0,
-                &lnpr,
-                &alph,
-                &t_col,
-                &mut col_out,
-                &mut zt_dep,
-                &mut zfldh,
-                &mut zfldf,
-                &mut zsttf,
-                &icao_zp,
-                tc,
-            );
-
-            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            for k in 0..nout {
-                dst[k] = T::from_f64(col_out[k] * inv_rg);
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk))?;
-    } else {
-        run_tile(0, &mut out)?;
-    }
-
+    let mut out = FloatOutBuf::zeros(ncol * nout, temperature.is_f32());
+    let par = should_parallelize(ncol * nlev.max(nout));
+    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+    out.for_each_chunk_mut(tile_cols * nout, par, |tile_idx, chunk| {
+        run_ppgeop_tile(
+            temperature,
+            specific_humidity,
+            nlev,
+            nout,
+            ak,
+            bk,
+            ps,
+            orography_geopotential,
+            targets,
+            targets_are_1d,
+            &lnp_1d,
+            &vdelb,
+            &vc,
+            has_zero_top,
+            top_pressure,
+            &prefix,
+            tc,
+            inv_rg,
+            &icao_zp,
+            tile_idx * tile_cols,
+            chunk,
+        )
+    })?;
     Ok(out)
 }
 
@@ -3707,19 +4152,22 @@ pub fn pressure_ppgeop<T: FullposFloat>(
     levels: &[f64],
     return_height: bool,
 ) -> Result<Vec<T>> {
-    pressure_ppgeop_with_constants(
-        temperature,
-        specific_humidity,
+    ppgeop_tiled_impl(
+        FloatSlice::from_slice(temperature),
+        specific_humidity.map(FloatSlice::from_slice),
         ncol,
         nlev,
+        levels.len(),
         ak,
         bk,
         ps,
         orography_geopotential,
         levels,
+        true,
         return_height,
-        &ThermodynamicConstants::default(),
+        resolve_custom_thermo(None)?,
     )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Diagnose geopotential `z` [m2 s-2] or `gh` [m] on constant pressure levels with custom
@@ -3738,39 +4186,22 @@ pub fn pressure_ppgeop_with_constants<T: FullposFloat>(
     return_height: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if use_default_thermo(Some(constants)) {
-        ppgeop_tiled_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            levels.len(),
-            ak,
-            bk,
-            ps,
-            orography_geopotential,
-            levels,
-            true,
-            return_height,
-            DefaultThermo,
-        )
-    } else {
-        ppgeop_tiled_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            levels.len(),
-            ak,
-            bk,
-            ps,
-            orography_geopotential,
-            levels,
-            true,
-            return_height,
-            constants.into_effective_custom()?,
-        )
-    }
+    ppgeop_tiled_impl(
+        FloatSlice::from_slice(temperature),
+        specific_humidity.map(FloatSlice::from_slice),
+        ncol,
+        nlev,
+        levels.len(),
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        true,
+        return_height,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh = z / RG` [m] when
@@ -3790,9 +4221,9 @@ pub fn column_pressure_ppgeop<T: FullposFloat>(
     targets: &[f64],
     return_height: bool,
 ) -> Result<Vec<T>> {
-    column_pressure_ppgeop_with_constants(
-        temperature,
-        specific_humidity,
+    ppgeop_tiled_impl(
+        FloatSlice::from_slice(temperature),
+        specific_humidity.map(FloatSlice::from_slice),
         ncol,
         nlev,
         nout,
@@ -3801,9 +4232,11 @@ pub fn column_pressure_ppgeop<T: FullposFloat>(
         ps,
         orography_geopotential,
         targets,
+        false,
         return_height,
-        &ThermodynamicConstants::default(),
+        resolve_custom_thermo(None)?,
     )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Diagnose geopotential `z` [m2 s-2] or `gh` [m] on per-column target pressures with custom
@@ -3823,39 +4256,22 @@ pub fn column_pressure_ppgeop_with_constants<T: FullposFloat>(
     return_height: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if use_default_thermo(Some(constants)) {
-        ppgeop_tiled_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            nout,
-            ak,
-            bk,
-            ps,
-            orography_geopotential,
-            targets,
-            false,
-            return_height,
-            DefaultThermo,
-        )
-    } else {
-        ppgeop_tiled_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            nout,
-            ak,
-            bk,
-            ps,
-            orography_geopotential,
-            targets,
-            false,
-            return_height,
-            constants.into_effective_custom()?,
-        )
-    }
+    ppgeop_tiled_impl(
+        FloatSlice::from_slice(temperature),
+        specific_humidity.map(FloatSlice::from_slice),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        targets,
+        false,
+        return_height,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] via OpenIFS CY49R1 `CTSTAR` + `PPPMER`
@@ -3874,14 +4290,15 @@ pub fn pppmer_batch<T: FullposFloat>(
     qnh: bool,
 ) -> Result<Vec<T>> {
     pppmer_batch_impl(
-        ps,
-        orography_geopotential,
-        t_star,
-        t0,
+        FloatSlice::from_slice(ps),
+        FloatSlice::from_slice(orography_geopotential),
+        FloatSlice::from_slice(t_star),
+        t0.map(FloatSlice::from_slice),
         bottom_level_pressure,
         qnh,
-        DefaultThermo,
+        resolve_custom_thermo(None)?,
     )
+    .map(FloatOutBuf::into_vec)
 }
 
 /// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] with custom [`ThermodynamicConstants`].
@@ -3894,38 +4311,104 @@ pub fn pppmer_batch_with_constants<T: FullposFloat>(
     qnh: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        pppmer_batch_impl(
-            ps,
-            orography_geopotential,
-            t_star,
-            t0,
-            bottom_level_pressure,
-            qnh,
-            DefaultThermo,
-        )
-    } else {
-        pppmer_batch_impl(
-            ps,
-            orography_geopotential,
-            t_star,
-            t0,
-            bottom_level_pressure,
-            qnh,
-            constants.into_custom()?,
-        )
-    }
+    pppmer_batch_impl(
+        FloatSlice::from_slice(ps),
+        FloatSlice::from_slice(orography_geopotential),
+        FloatSlice::from_slice(t_star),
+        t0.map(FloatSlice::from_slice),
+        bottom_level_pressure,
+        qnh,
+        constants.into_effective_custom()?,
+    )
+    .map(FloatOutBuf::into_vec)
 }
 
-fn pppmer_batch_impl<T: FullposFloat, C: ThermoConstSource>(
-    ps: &[T],
-    orography_geopotential: &[T],
-    t_star: &[T],
-    t0: Option<&[T]>,
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_pppmer_tile(
+    ps: FloatSlice<'_>,
+    orography_geopotential: FloatSlice<'_>,
+    t_star: FloatSlice<'_>,
+    t0: Option<FloatSlice<'_>>,
     bottom_level_pressure: Option<&[f64]>,
     qnh: bool,
-    tc: C,
-) -> Result<Vec<T>> {
+    rd: f64,
+    rg: f64,
+    col_start: usize,
+    mut out_chunk: FloatOutSlice<'_>,
+) -> Result<()> {
+    let zdtdzsg = -RDTDZ1 / rg;
+    let total = out_chunk.len();
+    let mut ps_buf = [0.0_f64; 256];
+    let mut orog_buf = [0.0_f64; 256];
+    let mut ts_buf = [0.0_f64; 256];
+    let mut t0_buf = [0.0_f64; 256];
+    let mut out_buf = [0.0_f64; 256];
+
+    let mut off = 0;
+    while off < total {
+        let n = (total - off).min(256);
+        let g_start = col_start + off;
+        let g_end = g_start + n;
+        let ps_s = ps.read_f64(g_start..g_end, &mut ps_buf);
+        let orog_s = orography_geopotential.read_f64(g_start..g_end, &mut orog_buf);
+        let ts_s = t_star.read_f64(g_start..g_end, &mut ts_buf);
+        let t0_s = t0.map(|a| a.read_f64(g_start..g_end, &mut t0_buf));
+
+        for i in 0..n {
+            let j = g_start + i;
+            let ps_j = ps_s[i];
+            let orog_j = orog_s[i];
+            let ts_in = ts_s[i];
+            if !ps_j.is_finite() || ps_j <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "diagnose_msl: surface pressure must be positive and finite at col {j}, got {ps_j}"
+                )));
+            }
+            if !orog_j.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "diagnose_msl: orography_geopotential must be finite at col {j}, got {orog_j}"
+                )));
+            }
+            if !ts_in.is_finite() || ts_in <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "diagnose_msl: temperature must be positive and finite at col {j}, got {ts_in}"
+                )));
+            }
+
+            let (eff_tstar, eff_t0) = if let Some(pbot_s) = bottom_level_pressure {
+                let pbot = pbot_s[j];
+                if !pbot.is_finite() || pbot <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "diagnose_msl: bottom_level_pressure must be positive and finite at col {j}, got {pbot}"
+                    )));
+                }
+                let (ct_ts, ct_t0) = ctstar_point_f64(ts_in, ps_j, pbot, orog_j, rd, rg);
+                let final_t0 = t0_s.map_or(ct_t0, |a| a[i]);
+                (ct_ts, final_t0)
+            } else {
+                let final_t0 = t0_s.map_or(ts_in + zdtdzsg * orog_j, |a| a[i]);
+                (ts_in, final_t0)
+            };
+
+            out_buf[i] = pppmer_point_f64(ps_j, orog_j, eff_tstar, eff_t0, qnh, rd, rg);
+        }
+        out_chunk.write_f64(off..off + n, &out_buf[..n]);
+        off += n;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn pppmer_batch_impl(
+    ps: FloatSlice<'_>,
+    orography_geopotential: FloatSlice<'_>,
+    t_star: FloatSlice<'_>,
+    t0: Option<FloatSlice<'_>>,
+    bottom_level_pressure: Option<&[f64]>,
+    qnh: bool,
+    tc: CustomThermo,
+) -> Result<FloatOutBuf> {
     let ncol = ps.len();
     if ncol == 0 {
         return Err(FullposError::InvalidArgument(
@@ -3955,60 +4438,25 @@ fn pppmer_batch_impl<T: FullposFloat, C: ThermoConstSource>(
         }
     }
 
-    let zdtdzsg = -RDTDZ1 / tc.g();
-    let mut out = vec![T::ZERO; ncol];
-
-    let run_tile = |col_start: usize, out_chunk: &mut [T]| -> Result<()> {
-        for (local_j, dst) in out_chunk.iter_mut().enumerate() {
-            let j = col_start + local_j;
-            let ps_j = ps[j].to_f64();
-            let orog_j = orography_geopotential[j].to_f64();
-            let ts_in = t_star[j].to_f64();
-            if !ps_j.is_finite() || ps_j <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "diagnose_msl: surface pressure must be positive and finite at col {j}, got {ps_j}"
-                )));
-            }
-            if !orog_j.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "diagnose_msl: orography_geopotential must be finite at col {j}, got {orog_j}"
-                )));
-            }
-            if !ts_in.is_finite() || ts_in <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "diagnose_msl: temperature must be positive and finite at col {j}, got {ts_in}"
-                )));
-            }
-
-            let (eff_tstar, eff_t0) = if let Some(pbot_s) = bottom_level_pressure {
-                let pbot = pbot_s[j];
-                if !pbot.is_finite() || pbot <= 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "diagnose_msl: bottom_level_pressure must be positive and finite at col {j}, got {pbot}"
-                    )));
-                }
-                let (ct_ts, ct_t0) = ctstar_point_with_tc(ts_in, ps_j, pbot, orog_j, tc);
-                let final_t0 = t0.map_or(ct_t0, |a| a[j].to_f64());
-                (ct_ts, final_t0)
-            } else {
-                let final_t0 = t0.map_or(ts_in + zdtdzsg * orog_j, |a| a[j].to_f64());
-                (ts_in, final_t0)
-            };
-
-            let msl = pppmer_point_with_tc(ps_j, orog_j, eff_tstar, eff_t0, qnh, tc);
-            *dst = T::from_f64(msl);
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol) {
-        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        out.par_chunks_mut(tile_cols)
-            .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk))?;
-    } else {
-        run_tile(0, &mut out)?;
-    }
+    let rd = tc.rd();
+    let rg = tc.g();
+    let mut out = FloatOutBuf::zeros(ncol, ps.is_f32());
+    let par = should_parallelize(ncol);
+    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+    out.for_each_chunk_mut(tile_cols, par, |tile_idx, chunk| {
+        run_pppmer_tile(
+            ps,
+            orography_geopotential,
+            t_star,
+            t0,
+            bottom_level_pressure,
+            qnh,
+            rd,
+            rg,
+            tile_idx * tile_cols,
+            chunk,
+        )
+    })?;
 
     Ok(out)
 }
@@ -4056,6 +4504,7 @@ pub fn diagnose_msl_with_constants<T: FullposFloat>(
 #[cfg(test)]
 mod tier1_parity_tests {
     use super::*;
+    use crate::constants::DefaultThermo;
     use crate::hydrostatic::{
         compute_pp_pressures_col, gphpre_col, gphpre_pressures_col_with_prefix,
     };
