@@ -207,6 +207,7 @@ _OBJECT_EXPORTS = {
     "nabla_laplacian": ("fullpos.operators", "nabla_laplacian"),
     "nearest_interpolate": ("fullpos.interpolation", "nearest_interpolate"),
     "ocean_potential_density": ("fullpos.ocean", "ocean_potential_density"),
+    "ocean_sigma_to_depth": ("fullpos.ocean", "ocean_sigma_to_depth"),
     "ocean_vertical_interpolate": ("fullpos.ocean", "ocean_vertical_interpolate"),
     "parse_healpix_grid": ("fullpos.grids", "parse_healpix_grid"),
     "parse_regular_latlon_grid": ("fullpos.grids", "parse_regular_latlon_grid"),
@@ -482,6 +483,7 @@ if TYPE_CHECKING:
     )
     from .ocean import (
         ocean_potential_density as ocean_potential_density,
+        ocean_sigma_to_depth as ocean_sigma_to_depth,
         ocean_vertical_interpolate as ocean_vertical_interpolate,
     )
     from .ocean_cgrid import (

@@ -23,6 +23,11 @@ from typing import IO, Any
 
 import numpy as np
 
+from .._resource_budget import (
+    OperatorCostProfile,
+    get_active_resource_budget,
+    resolve_slab_chunk_size,
+)
 from ..grids import (
     CubedSphereGrid,
     CurvilinearGrid,
@@ -47,6 +52,86 @@ _ALIGN = 64
 # + 32s (arrays_sha256) + 40s (reserved) = 192 bytes.
 _HEADER_STRUCT = struct.Struct("<8sIIQQQQQQQQQ32s32s40s")
 _HEADER_PREFIX_END = 88  # bytes 0..88 covered by header_meta_sha256
+_DEFAULT_FPW_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
+_MIN_FPW_STREAM_CHUNK_BYTES = 4096
+
+
+def _resolve_fpw_stream_chunk_bytes(
+    total_payload_bytes: int,
+    *,
+    chunk_bytes: int | None = None,
+    budget: Any = None,
+) -> int:
+    if chunk_bytes is not None:
+        val = int(chunk_bytes)
+        if val <= 0:
+            raise ValueError(f"chunk_bytes must be positive, got {chunk_bytes!r}")
+        return max(_MIN_FPW_STREAM_CHUNK_BYTES, val)
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    op = OperatorCostProfile(
+        name="fpw_weights_io",
+        fixed_table_bytes=0,
+        scratch_bytes_per_unit=1,
+        output_state_bytes=0,
+        optimal_min_batch=_MIN_FPW_STREAM_CHUNK_BYTES,
+        optimal_max_batch=16 * 1024 * 1024,
+        batch_axis_kind="point",
+    )
+    if eff_budget is None:
+        return min(max(1, total_payload_bytes), _DEFAULT_FPW_STREAM_CHUNK_BYTES)
+    resolved = resolve_slab_chunk_size(
+        max(1, total_payload_bytes),
+        1,
+        1,
+        chunk_size="auto",
+        budget=eff_budget,
+        operator=op,
+    )
+    return max(_MIN_FPW_STREAM_CHUNK_BYTES, min(resolved, _DEFAULT_FPW_STREAM_CHUNK_BYTES))
+
+
+def _update_hash_chunked(hasher: Any, mv: memoryview, chunk_bytes: int) -> None:
+    n = len(mv)
+    for off in range(0, n, chunk_bytes):
+        hasher.update(mv[off : min(n, off + chunk_bytes)])
+
+
+def _write_mv_chunked(f: IO[bytes], mv: memoryview, chunk_bytes: int) -> None:
+    n = len(mv)
+    for off in range(0, n, chunk_bytes):
+        f.write(mv[off : min(n, off + chunk_bytes)])
+
+
+def _stream_read_and_hash(
+    f: IO[bytes],
+    out_arr: np.ndarray,
+    *,
+    pad_bytes: int,
+    chunk_bytes: int,
+    hasher: Any | None,
+    src_path: Path,
+) -> None:
+    mv = memoryview(out_arr).cast("B")
+    total = len(mv)
+    off = 0
+    while off < total:
+        end = min(total, off + chunk_bytes)
+        nread = f.readinto(mv[off:end])  # type: ignore[attr-defined]
+        if not nread:
+            raise ValueError(f"truncated .fpw array payload in {src_path}")
+        if hasher is not None:
+            hasher.update(mv[off : off + nread])
+        off += nread
+    if pad_bytes > 0:
+        rem = pad_bytes
+        while rem > 0:
+            step = min(rem, chunk_bytes)
+            pad_chunk = f.read(step)
+            if len(pad_chunk) != step:
+                raise ValueError(f"truncated .fpw alignment padding in {src_path}")
+            if hasher is not None:
+                hasher.update(pad_chunk)
+            rem -= step
 
 
 def _align64(offset: int) -> int:
@@ -464,6 +549,8 @@ def write_fpw(
     fullpos_version: str,
     weight_metadata: dict[str, Any] | None = None,
     flags: int = FPW_FLAG_CSR,
+    chunk_bytes: int | None = None,
+    budget: Any = None,
 ) -> Path:
     """Atomically write CSR or 12-point stencil weights to a 64-byte-aligned ``.fpw`` file.
 
@@ -543,17 +630,22 @@ def write_fpw(
     assert len(header_prefix) == _HEADER_PREFIX_END
     header_meta_sha = hashlib.sha256(header_prefix + meta_bytes_pre).digest()
 
+    eff_chunk_bytes = _resolve_fpw_stream_chunk_bytes(
+        total_file_size - row_ptr_offset,
+        chunk_bytes=chunk_bytes,
+        budget=budget,
+    )
     arr_hasher = hashlib.sha256()
     rp_mv = memoryview(rp).cast("B")
     ci_mv = memoryview(ci).cast("B")
     ws_mv = memoryview(ws).cast("B")
-    arr_hasher.update(rp_mv)
+    _update_hash_chunked(arr_hasher, rp_mv, eff_chunk_bytes)
     if pad2_bytes > 0:
         arr_hasher.update(b"\x00" * pad2_bytes)
-    arr_hasher.update(ci_mv)
+    _update_hash_chunked(arr_hasher, ci_mv, eff_chunk_bytes)
     if pad3_bytes > 0:
         arr_hasher.update(b"\x00" * pad3_bytes)
-    arr_hasher.update(ws_mv)
+    _update_hash_chunked(arr_hasher, ws_mv, eff_chunk_bytes)
     if pad4_bytes > 0:
         arr_hasher.update(b"\x00" * pad4_bytes)
     arrays_sha = arr_hasher.digest()
@@ -585,13 +677,13 @@ def write_fpw(
             pad1 = row_ptr_offset - (meta_offset + meta_len)
             if pad1 > 0:
                 f.write(b"\x00" * pad1)
-            f.write(rp_mv)
+            _write_mv_chunked(f, rp_mv, eff_chunk_bytes)
             if pad2_bytes > 0:
                 f.write(b"\x00" * pad2_bytes)
-            f.write(ci_mv)
+            _write_mv_chunked(f, ci_mv, eff_chunk_bytes)
             if pad3_bytes > 0:
                 f.write(b"\x00" * pad3_bytes)
-            f.write(ws_mv)
+            _write_mv_chunked(f, ws_mv, eff_chunk_bytes)
             if pad4_bytes > 0:
                 f.write(b"\x00" * pad4_bytes)
             f.flush()
@@ -611,6 +703,8 @@ def read_fpw(
     *,
     mmap_mode: bool = True,
     verify_checksum: bool = True,
+    chunk_bytes: int | None = None,
+    budget: Any = None,
 ) -> LoadedFpwWeights:
     """Load and validate a ``.fpw`` weight file, returning read-only ``mmap`` views when enabled.
 
@@ -720,31 +814,59 @@ def read_fpw(
         if _grid_geometry_hash(target_grid) != meta.get("target_geometry_hash"):
             raise ValueError(f"target grid geometry hash mismatch in {src_path}")
 
+        eff_chunk_bytes = _resolve_fpw_stream_chunk_bytes(
+            total_file_size - row_ptr_offset,
+            chunk_bytes=chunk_bytes,
+            budget=budget,
+        )
         if mmap_mode:
             mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             if verify_checksum:
+                arr_hasher = hashlib.sha256()
                 with memoryview(mm) as mv:
-                    with mv[row_ptr_offset:total_file_size] as payload_mv:
-                        if hashlib.sha256(payload_mv).digest() != arrays_sha:
-                            raise ValueError(f"corrupt .fpw array payload checksum in {src_path}")
+                    for off in range(row_ptr_offset, total_file_size, eff_chunk_bytes):
+                        end = min(total_file_size, off + eff_chunk_bytes)
+                        arr_hasher.update(mv[off:end])
+                if arr_hasher.digest() != arrays_sha:
+                    raise ValueError(f"corrupt .fpw array payload checksum in {src_path}")
             row_ptr = np.frombuffer(mm, dtype=np.uint64, count=n_tgt + 1, offset=row_ptr_offset)
             col_idx = np.frombuffer(mm, dtype=np.uint32, count=nnz, offset=col_idx_offset)
             weights = np.frombuffer(mm, dtype=np.float64, count=nnz, offset=weights_offset)
         else:
-            payload_len = total_file_size - row_ptr_offset
             f.seek(row_ptr_offset)
-            payload_raw = f.read(payload_len)
-            if len(payload_raw) != payload_len:
-                raise ValueError(f"truncated .fpw array payload in {src_path}")
-            if verify_checksum:
-                if hashlib.sha256(payload_raw).digest() != arrays_sha:
-                    raise ValueError(f"corrupt .fpw array payload checksum in {src_path}")
-            rp_rel = 0
-            ci_rel = col_idx_offset - row_ptr_offset
-            ws_rel = weights_offset - row_ptr_offset
-            row_ptr = np.frombuffer(payload_raw, dtype=np.uint64, count=n_tgt + 1, offset=rp_rel).copy()
-            col_idx = np.frombuffer(payload_raw, dtype=np.uint32, count=nnz, offset=ci_rel).copy()
-            weights = np.frombuffer(payload_raw, dtype=np.float64, count=nnz, offset=ws_rel).copy()
+            read_hasher: Any = hashlib.sha256() if verify_checksum else None
+            pad2_bytes = col_idx_offset - (row_ptr_offset + row_ptr_bytes)
+            pad3_bytes = weights_offset - (col_idx_offset + col_idx_bytes)
+            pad4_bytes = total_file_size - (weights_offset + weights_bytes)
+            row_ptr = np.empty(n_tgt + 1, dtype=np.uint64)
+            col_idx = np.empty(nnz, dtype=np.uint32)
+            weights = np.empty(nnz, dtype=np.float64)
+            _stream_read_and_hash(
+                f,
+                row_ptr,
+                pad_bytes=pad2_bytes,
+                chunk_bytes=eff_chunk_bytes,
+                hasher=read_hasher,
+                src_path=src_path,
+            )
+            _stream_read_and_hash(
+                f,
+                col_idx,
+                pad_bytes=pad3_bytes,
+                chunk_bytes=eff_chunk_bytes,
+                hasher=read_hasher,
+                src_path=src_path,
+            )
+            _stream_read_and_hash(
+                f,
+                weights,
+                pad_bytes=pad4_bytes,
+                chunk_bytes=eff_chunk_bytes,
+                hasher=read_hasher,
+                src_path=src_path,
+            )
+            if read_hasher is not None and read_hasher.digest() != arrays_sha:
+                raise ValueError(f"corrupt .fpw array payload checksum in {src_path}")
             f.close()
             f = None
 

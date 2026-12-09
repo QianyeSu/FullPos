@@ -1,11 +1,19 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, overload
+import contextlib
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
-from ._grid_utils import _grid_name
-from ._xarray_compat import import_xarray, is_xarray
+from ._grid_utils import _chunk_slices, _grid_name
+from ._resource_budget import (
+    OperatorCostProfile,
+    ResourceBudget,
+    resolve_slab_chunk_size,
+    resource_budget,
+    scoped_threads,
+)
+from ._xarray_compat import import_xarray, is_dask_xarray, is_xarray
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -38,6 +46,8 @@ def masked_surface_interpolate(
     nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> xr.DataArray: ...
 
 
@@ -58,6 +68,8 @@ def masked_surface_interpolate(
     nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> xr.Dataset: ...
 
 
@@ -78,6 +90,8 @@ def masked_surface_interpolate(
     nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -97,6 +111,8 @@ def masked_surface_interpolate(
     nonlinear: str | None = None,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> np.ndarray[Any, Any] | xr.DataArray | xr.Dataset:
     """Interpolate a masked surface field (e.g. SST) on the native Pure-Rust OpenIFS engine.
 
@@ -118,29 +134,49 @@ def masked_surface_interpolate(
         target_grid=source_grid,
         sea_threshold=sea_threshold,
         kind=kind,
+        chunk_size=chunk_size,
+        budget=budget,
     )
     target_mask = land_sea_mask_to_grid(
         land_sea_mask,
         target_grid=target_grid,
         sea_threshold=sea_threshold,
         kind=kind,
+        chunk_size=chunk_size,
+        budget=budget,
     )
     eff_fallback = max(2, int(average_radius) + 1) if fallback_radius is None else int(fallback_radius)
-    out = horizontal_interpolate(
-        field,
-        source_grid=source_grid,
-        target_grid=target_grid,
-        method=method,
-        shape_preserving=shape_preserving,
-        average_radius=average_radius,
-        fallback_radius=eff_fallback,
-        missing_policy=missing_policy,
-        nonlinear=nonlinear,
-        source_mask=source_mask,
-        target_mask=target_mask,
-        chunks=chunks,
-        keep_attrs=keep_attrs,
+    ctx = (
+        resource_budget(
+            max_mem=budget.max_mem,
+            num_workers=budget.num_workers,
+            num_threads=budget.threads_per_worker,
+            policy=budget.policy,
+            slab_min_chunk_bytes=budget.slab_min_chunk_bytes,
+            slab_target_bytes=budget.slab_target_bytes,
+            slab_budget_fraction=budget.slab_budget_fraction,
+            slab_min_levels=budget.slab_min_levels,
+            slab_max_levels=budget.slab_max_levels,
+        )
+        if budget is not None
+        else contextlib.nullcontext()
     )
+    with ctx:
+        out = horizontal_interpolate(
+            field,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=method,
+            shape_preserving=shape_preserving,
+            average_radius=average_radius,
+            fallback_radius=eff_fallback,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            source_mask=source_mask,
+            target_mask=target_mask,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+        )
     if is_xarray(out):
         out.attrs.update(
             {
@@ -159,6 +195,8 @@ def land_sea_mask_to_grid(
     target_grid: str | GaussianGrid | RegularLatLonGrid,
     sea_threshold: float = 0.5,
     kind: str = "sea",
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> xr.DataArray:
     """Sample a regular latitude/longitude land-sea mask to a Gaussian or regular LL grid.
 
@@ -178,6 +216,9 @@ def land_sea_mask_to_grid(
     kind:
         ``"sea"`` returns sea points, and ``"land"`` returns land points.
     """
+    normalized = str(kind).lower()
+    if normalized not in {"sea", "land"}:
+        raise ValueError("kind must be 'sea' or 'land'")
     grid = (
         target_grid
         if isinstance(target_grid, (GaussianGrid, RegularLatLonGrid))
@@ -186,19 +227,16 @@ def land_sea_mask_to_grid(
     if not isinstance(grid, (GaussianGrid, RegularLatLonGrid)):
         raise ValueError(f"land_sea_mask_to_grid requires a Gaussian or RegularLatLon grid, got {grid!r}")
     (target_lats, target_lons), dims, coords = _target_points(grid)
-    values = _sample_regular_ll_nearest(
+    mask = _sample_regular_ll_nearest_mask(
         lsm,
         target_lats,
         target_lons,
         separable=(len(dims) == 2),
+        sea_threshold=float(sea_threshold),
+        is_sea=(normalized == "sea"),
+        chunk_size=chunk_size,
+        budget=budget,
     )
-    normalized = str(kind).lower()
-    if normalized == "sea":
-        mask = values < float(sea_threshold)
-    elif normalized == "land":
-        mask = values >= float(sea_threshold)
-    else:
-        raise ValueError("kind must be 'sea' or 'land'")
     xr = import_xarray()
     return xr.DataArray(mask, dims=dims, coords=coords, name=f"{normalized}_mask")
 
@@ -226,31 +264,101 @@ def _target_points(grid: GaussianGrid | RegularLatLonGrid):
     return (lats, lons), ("latitude", "longitude"), coords
 
 
-def _sample_regular_ll_nearest(
+def _sample_regular_ll_nearest_mask(
     lsm: xr.DataArray,
     target_lats: np.ndarray,
     target_lons: np.ndarray,
     *,
     separable: bool = False,
+    sea_threshold: float = 0.5,
+    is_sea: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
 ) -> np.ndarray:
     if "latitude" not in lsm.dims or "longitude" not in lsm.dims:
         raise ValueError("lsm must have latitude and longitude dimensions")
     source = lsm if lsm.dims == ("latitude", "longitude") else lsm.transpose("latitude", "longitude")
+    if source.ndim != 2:
+        raise ValueError("lsm must be a 2D DataArray")
     src_lats = np.asarray(source["latitude"].values, dtype=np.float64)
     src_lons = np.asarray(source["longitude"].values, dtype=np.float64)
-    values = np.asarray(source.values, dtype=np.float64)
-    if values.ndim != 2:
-        raise ValueError("lsm must be a 2D DataArray")
+    src_is_dask = is_dask_xarray(source)
+    values_data: Any = source.data if src_is_dask else np.asarray(source.values)
+    itemsize = max(1, int(np.dtype(source.dtype).itemsize))
 
-    if separable:
-        lat_idx = _nearest_lat_indices(src_lats, np.asarray(target_lats, dtype=np.float64))
-        lon_idx = _nearest_periodic_lon_indices(src_lons, np.asarray(target_lons, dtype=np.float64))
-        return values[np.ix_(lat_idx, lon_idx)]
+    with scoped_threads(budget.num_threads if budget is not None else None):
+        if separable:
+            t_lats = np.asarray(target_lats, dtype=np.float64)
+            t_lons = np.asarray(target_lons, dtype=np.float64)
+            lat_idx = _nearest_lat_indices(src_lats, t_lats)
+            lon_idx = _nearest_periodic_lon_indices(src_lons, t_lons)
+            n_rows = int(lat_idx.size)
+            n_cols = int(lon_idx.size)
+            op = OperatorCostProfile(
+                name="land_sea_mask_to_grid",
+                fixed_table_bytes=int(source.size) * itemsize,
+                scratch_bytes_per_unit=max(1, n_cols * 8),
+                output_state_bytes=n_rows * n_cols,
+                optimal_min_batch=16,
+                optimal_max_batch=256,
+                batch_axis_kind="level",
+            )
+            slab_k = resolve_slab_chunk_size(
+                max(1, n_rows),
+                max(1, n_cols),
+                itemsize,
+                chunk_size=chunk_size,
+                budget=budget,
+                operator=op,
+            )
+            if not src_is_dask and slab_k >= n_rows:
+                sampled = values_data[np.ix_(lat_idx, lon_idx)]
+                return (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+            mask = np.empty((n_rows, n_cols), dtype=bool)
+            for s, e in _chunk_slices(n_rows, slab_k):
+                sub = values_data[lat_idx[s:e], :]
+                if src_is_dask:
+                    sub = np.asarray(sub.compute())
+                sampled = sub[:, lon_idx]
+                mask[s:e] = (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+            return mask
 
-    lat_idx = _nearest_lat_indices(src_lats, np.asarray(target_lats, dtype=np.float64).reshape(-1))
-    lon_idx = _nearest_periodic_lon_indices(src_lons, np.asarray(target_lons, dtype=np.float64).reshape(-1))
-    sampled = values[lat_idx, lon_idx]
-    return sampled.reshape(np.asarray(target_lats).shape)
+        t_lats = np.asarray(target_lats, dtype=np.float64)
+        t_lons = np.asarray(target_lons, dtype=np.float64)
+        lat_idx = _nearest_lat_indices(src_lats, t_lats.reshape(-1))
+        lon_idx = _nearest_periodic_lon_indices(src_lons, t_lons.reshape(-1))
+        n_pts = int(lat_idx.size)
+        unit_pts = 16_384
+        n_units = max(1, (n_pts + unit_pts - 1) // unit_pts)
+        op = OperatorCostProfile(
+            name="land_sea_mask_to_grid",
+            fixed_table_bytes=int(source.size) * itemsize,
+            scratch_bytes_per_unit=unit_pts * 8,
+            output_state_bytes=n_pts,
+            optimal_min_batch=1,
+            optimal_max_batch=max(1, min(n_units, 128)),
+            batch_axis_kind="point",
+        )
+        slab_units = resolve_slab_chunk_size(
+            n_units,
+            unit_pts,
+            itemsize,
+            chunk_size=chunk_size,
+            budget=budget,
+            operator=op,
+        )
+        slab_pts = max(1, slab_units * unit_pts)
+        if not src_is_dask and slab_pts >= n_pts:
+            sampled = values_data[lat_idx, lon_idx]
+            mask = (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+            return mask.reshape(t_lats.shape)
+        if src_is_dask:
+            values_data = np.asarray(values_data.compute())
+        flat_mask = np.empty(n_pts, dtype=bool)
+        for s, e in _chunk_slices(n_pts, slab_pts):
+            sampled = values_data[lat_idx[s:e], lon_idx[s:e]]
+            flat_mask[s:e] = (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+        return flat_mask.reshape(t_lats.shape)
 
 
 def _nearest_lat_indices(source_lats: np.ndarray, target_lats: np.ndarray) -> np.ndarray:

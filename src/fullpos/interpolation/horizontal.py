@@ -11,8 +11,16 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._resource_budget import _validate_chunk_size_arg
 from .._types import GridLike
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import (
+    import_xarray,
+    is_dataarray,
+    is_dask_array,
+    is_dask_xarray,
+    is_dataset,
+    is_xarray,
+)
 from ..grids import (
     CubedSphereGrid,
     CurvilinearGrid,
@@ -50,7 +58,15 @@ from ._grid_utils import (
     _normalize_axis,
 )
 from ._policy import resolve_optional_nonlinear_policy
-from .conservative import conservative_interpolate, healpix_interpolate
+from .conservative import (
+    ChunkSizeSpec,
+    _apply_dask_da_named_chunks,
+    _execute_da_chunks_or_slabs,
+    _run_horiz_dask_array,
+    _run_horiz_slabbed_moved,
+    conservative_interpolate,
+    healpix_interpolate,
+)
 from .unstructured import dispatch_unstructured_method, is_unstructured_method
 from .kernels import (
     _horizontal_halo_kernel_batch_prepared,
@@ -108,7 +124,9 @@ def horizontal_interpolate(
     fallback_radius: int = 0,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -138,7 +156,9 @@ def horizontal_interpolate(
     fallback_radius: int = 0,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -168,7 +188,9 @@ def horizontal_interpolate(
     fallback_radius: int = 0,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -197,7 +219,9 @@ def horizontal_interpolate(
     fallback_radius: int = 0,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
+    chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
@@ -226,6 +250,7 @@ def horizontal_interpolate(
     100% backward compatibility with default legacy polar guards). ``"cubic_qm"`` and ``"weno"`` always use
     full across-pole ``SLEXTPOL`` virtual rows.
     """
+    _validate_chunk_size_arg(chunk_size, 1)
     norm_method_early = str(method).strip().lower().replace("-", "_")
     policy = resolve_optional_nonlinear_policy(
         nonlinear=nonlinear,
@@ -250,6 +275,9 @@ def horizontal_interpolate(
             target_lons=target_lons,
             source_mask=source_mask,
             axis=-1 if axis is None else axis,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
@@ -277,6 +305,9 @@ def horizontal_interpolate(
                 target_lons=target_lons,
                 source_mask=source_mask,
                 axis=-1 if axis is None else axis,
+                chunk_size=chunk_size,
+                chunks=chunks,
+                num_threads=num_threads,
                 keep_attrs=keep_attrs,
                 variables=variables,
                 skip_non_horizontal=skip_non_horizontal,
@@ -300,6 +331,9 @@ def horizontal_interpolate(
                 target_lons=target_lons,
                 source_mask=source_mask,
                 axis=-1 if axis is None else axis,
+                chunk_size=chunk_size,
+                chunks=chunks,
+                num_threads=num_threads,
                 keep_attrs=keep_attrs,
                 variables=variables,
                 skip_non_horizontal=skip_non_horizontal,
@@ -328,6 +362,9 @@ def horizontal_interpolate(
             source_mask=source_mask,
             missing_policy=policy,
             axis=-1 if axis is None else axis,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
@@ -350,6 +387,9 @@ def horizontal_interpolate(
             polar_mode=polar_mode,
             missing_policy=policy,
             axis=-1 if axis is None else axis,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
@@ -383,7 +423,9 @@ def horizontal_interpolate(
             method=method,
             source_grid=source_grid,
             source_pl=source_pl,
+            chunk_size=chunk_size,
             chunks=chunks,
+            num_threads=num_threads,
             keep_attrs=keep_attrs,
             average_radius=average_radius,
             fallback_radius=int(fallback_radius),
@@ -403,7 +445,9 @@ def horizontal_interpolate(
             method=method,
             source_grid=source_grid,
             source_pl=source_pl,
+            chunk_size=chunk_size,
             chunks=chunks,
+            num_threads=num_threads,
             keep_attrs=keep_attrs,
             average_radius=average_radius,
             fallback_radius=int(fallback_radius),
@@ -424,6 +468,8 @@ def horizontal_interpolate(
         shape_preserving=shape_preserving,
         polar_mode=polar_mode,
         axis=axis,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
         average_radius=average_radius,
         fallback_radius=int(fallback_radius),
         source_mask=source_mask,
@@ -666,57 +712,30 @@ def _apply_regular_orient(
     return arr
 
 
-def _horizontal_interpolate_numpy(
-    values,
+def _build_horizontal_slab_runner(
     *,
-    source_grid,
-    source_pl,
+    src_lats: np.ndarray | None,
+    src_lons: np.ndarray | None,
+    nloen: np.ndarray | None,
+    source_shape: tuple[int, ...],
     resolved_target: dict,
     method: str,
     shape_preserving: bool,
     polar_mode: str,
-    axis: int | tuple[int, int] | None,
     average_radius: int,
     fallback_radius: int,
-    source_mask,
-    target_mask,
-    missing_value,
-    missing_mode: str | None = None,
-) -> np.ndarray:
-    arr = np.asarray(values)
-    nloen = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
-    source_shape, src_lats, src_lons = _resolve_numpy_source_geometry(
-        source_pl=nloen,
-        source_grid=source_grid,
-        values=arr,
-    )
+    source_mask: Any,
+    target_mask: Any,
+    tgt_mask_arr: np.ndarray | None,
+    missing_value: Any,
+    missing_mode: str | None,
+    source_grid: Any,
+    attrs: Any,
+    out_dtype: np.dtype[Any],
+):
+    """Build a shared slab-level kernel runner for regular/reduced/masked horizontal interpolation."""
     tgt_shape = resolved_target["shape"]
-    tgt_mask_arr = _extract_target_mask_array(target_mask, tgt_shape)
-    disk_mask = resolved_target.get("disk_mask")
-    if disk_mask is not None:
-        tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
-    moved, leading_shape, original_axes = _move_source_to_end(
-        arr,
-        source_shape,
-        axis,
-    )
-    out_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    if not moved.flags.c_contiguous:
-        moved = np.ascontiguousarray(moved, dtype=out_dtype)
-    flat: np.ndarray = moved.reshape((-1, int(np.prod(source_shape))))
-    if flat.shape[0] == 0:
-        empty = np.empty(leading_shape + tgt_shape, dtype=out_dtype)
-        if original_axes is None:
-            return empty
-        return _move_horizontal_from_end(empty, tgt_shape, original_axes, len(source_shape))
-    flat_mask = _prepare_numpy_source_mask(
-        source_mask,
-        values=arr,
-        source_shape=source_shape,
-        axis=axis,
-        flat_count=flat.shape[0],
-    )
-    use_masked = _should_use_masked_engine(
+    use_masked_base = _should_use_masked_engine(
         method=method,
         source_mask=source_mask,
         target_mask=target_mask,
@@ -725,9 +744,8 @@ def _horizontal_interpolate_numpy(
         missing_mode=missing_mode,
         source_grid=source_grid,
         src_lats=src_lats,
+        attrs=attrs,
     )
-    if not use_masked and missing_mode is not None and not np.isfinite(flat).all():
-        use_masked = True
     eff_missing_mode = missing_mode or "renormalize"
     normalized_method = _normalize_method(method)
     mono = bool(shape_preserving or _method_implies_shape_preserving(method))
@@ -735,25 +753,33 @@ def _horizontal_interpolate_numpy(
     kernel = _select_horizontal_kernel(method)
     batch_kernel = _select_horizontal_batch_kernel(method)
 
-    use_prepared_masked = (
-        use_masked
-        and horizontal_masked_regular_kernel is _ORIG_MASKED_SINGLE
-        and horizontal_masked_regular_kernel_batch is _ORIG_MASKED_BATCH
-    )
     use_prepared_regular = (
-        not use_masked
-        and normalized_method not in {"nearest", "average"}
+        normalized_method not in {"nearest", "average"}
         and kernel is _ORIG_REGULAR_SINGLE
         and batch_kernel is _ORIG_REGULAR_BATCH
     )
     use_prepared_halo = (
-        not use_masked
-        and normalized_method in {"nearest", "average"}
+        normalized_method in {"nearest", "average"}
         and kernel is _ORIG_HALO_SINGLE
         and batch_kernel is _ORIG_HALO_BATCH
     )
+    use_prepared_masked = (
+        horizontal_masked_regular_kernel is _ORIG_MASKED_SINGLE
+        and horizontal_masked_regular_kernel_batch is _ORIG_MASKED_BATCH
+    )
+    can_use_prepared = (
+        use_prepared_masked if use_masked_base else (use_prepared_regular or use_prepared_halo)
+    )
+    if (
+        not use_masked_base
+        and missing_mode is not None
+        and not use_prepared_masked
+        and can_use_prepared
+    ):
+        can_use_prepared = True
 
-    if use_prepared_masked or use_prepared_regular or use_prepared_halo:
+    prepared_meta = None
+    if can_use_prepared or (not use_masked_base and missing_mode is not None and use_prepared_masked):
         flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
             _prepare_source_for_prepared_kernels(
                 src_lats=src_lats, src_lons=src_lons, nloen=nloen
@@ -768,142 +794,243 @@ def _horizontal_interpolate_numpy(
             if tgt_mask_arr is None
             else np.ascontiguousarray(tgt_mask_arr.reshape(-1), dtype=bool)
         )
-        fields_c: np.ndarray
-        mask_c: np.ndarray | None
-        if nloen is None and (flip_lat or flip_lon or drop_seam):
-            reg = _apply_regular_orient(
-                flat.reshape((flat.shape[0],) + source_shape), flip_lat, flip_lon, drop_seam
-            )
-            fields_c = np.ascontiguousarray(reg, dtype=out_dtype).reshape((flat.shape[0], nsrc_n))
-            if flat_mask is not None:
-                if flat_mask.ndim == 1:
-                    mreg = _apply_regular_orient(
-                        flat_mask.reshape(source_shape), flip_lat, flip_lon, drop_seam
-                    )
-                    mask_c = np.ascontiguousarray(mreg, dtype=bool).reshape(-1)
-                else:
-                    mreg = _apply_regular_orient(
-                        flat_mask.reshape((flat_mask.shape[0],) + source_shape),
-                        flip_lat,
-                        flip_lon,
-                        drop_seam,
-                    )
-                    mask_c = np.ascontiguousarray(mreg, dtype=bool).reshape((flat_mask.shape[0], nsrc_n))
-            else:
-                mask_c = None
-        else:
-            fields_c = (
-                flat
-                if (flat.dtype == out_dtype and flat.flags.c_contiguous)
-                else np.ascontiguousarray(flat, dtype=out_dtype)
-            )
-            mask_c = None if flat_mask is None else np.ascontiguousarray(flat_mask, dtype=bool)
+        if use_prepared_halo and kslw <= 0:
+            raise ValueError("average_radius must be positive for nearest/average interpolation")
+        prepared_meta = (
+            flip_lat,
+            flip_lon,
+            drop_seam,
+            src_lats_rad,
+            nloen_i32,
+            nsrc_n,
+            flat_tgt_lats_rad,
+            flat_tgt_lons_rad,
+            flat_tgt_mask,
+        )
 
-        if use_prepared_masked:
-            norm_m = _normalize_any_method(normalized_method)
-            if fields_c.shape[0] == 1:
-                sm1 = None if mask_c is None else (mask_c if mask_c.ndim == 1 else mask_c[0])
-                out = _horizontal_masked_regular_kernel_single_prepared(
-                    fields_c[0],
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m,
-                    monotonic=mono,
-                    kslwide=kslw,
-                    flat_src_mask=sm1,
-                    flat_tgt_mask=flat_tgt_mask,
-                    missing_value=missing_value,
-                    fallback_radius=fallback_radius,
-                    fill_value=float("nan"),
-                    missing_mode=eff_missing_mode,
-                ).reshape((1,) + tgt_shape)
-            else:
-                out = _horizontal_masked_regular_kernel_batch_prepared(
-                    fields_c,
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m,
-                    monotonic=mono,
-                    kslwide=kslw,
-                    flat_src_mask=mask_c,
-                    flat_tgt_mask=flat_tgt_mask,
-                    missing_value=missing_value,
-                    fallback_radius=fallback_radius,
-                    fill_value=float("nan"),
-                    missing_mode=eff_missing_mode,
+    tgt_deg_cache: tuple[np.ndarray, np.ndarray] | None = None
+
+    def _run_slab(flat_slab: np.ndarray, mask_slab: np.ndarray | None) -> np.ndarray:
+        nonlocal tgt_deg_cache
+        is_single = flat_slab.ndim == 1
+        n_rows = 1 if is_single else flat_slab.shape[0]
+        use_masked = use_masked_base
+        if not use_masked and missing_mode is not None and not np.isfinite(flat_slab).all():
+            use_masked = True
+
+        use_prep = (
+            (use_prepared_masked if use_masked else (use_prepared_regular or use_prepared_halo))
+            and prepared_meta is not None
+        )
+        if use_prep:
+            assert prepared_meta is not None
+            (
+                flip_lat,
+                flip_lon,
+                drop_seam,
+                src_lats_rad,
+                nloen_i32,
+                nsrc_n,
+                flat_tgt_lats_rad,
+                flat_tgt_lons_rad,
+                flat_tgt_mask,
+            ) = prepared_meta
+            if nloen is None and (flip_lat or flip_lon or drop_seam):
+                arr_nd = (
+                    flat_slab.reshape(source_shape)
+                    if is_single
+                    else flat_slab.reshape((n_rows,) + source_shape)
                 )
-        elif use_prepared_regular:
-            norm_m = _normalize_regular_method(normalized_method)
-            norm_p = _normalize_polar_mode(polar_mode)
-            if fields_c.shape[0] == 1:
-                out = _horizontal_regular_kernel_single_prepared(
-                    fields_c[0],
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m,
-                    monotonic=mono,
-                    normalized_polar=norm_p,
-                ).reshape((1,) + tgt_shape)
-            else:
-                out = _horizontal_regular_kernel_batch_prepared(
-                    fields_c,
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m,
-                    monotonic=mono,
-                    normalized_polar=norm_p,
-                )
-        else:
-            norm_m = _normalize_halo_method(normalized_method)
-            radius = int(average_radius)
-            if radius <= 0:
-                raise ValueError("average_radius must be positive for nearest/average interpolation")
-            if fields_c.shape[0] == 1:
-                out = _horizontal_halo_kernel_single_prepared(
-                    fields_c[0],
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m,
-                    kslwide=radius,
-                ).reshape((1,) + tgt_shape)
-            else:
-                out = _horizontal_halo_kernel_batch_prepared(
-                    fields_c,
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m,
-                    kslwide=radius,
-                )
-    else:
-        tgt_lats, tgt_lons = _target_deg_arrays(resolved_target)
-        if use_masked:
-            if flat.shape[0] == 1:
-                field_in = flat[0] if nloen is not None else flat[0].reshape(source_shape)
-                if flat_mask is None:
-                    mask_in = None
-                elif flat_mask.ndim == 1:
-                    mask_in = flat_mask if nloen is not None else flat_mask.reshape(source_shape)
+                reg = _apply_regular_orient(arr_nd, flip_lat, flip_lon, drop_seam)
+                fields_c = np.ascontiguousarray(reg, dtype=out_dtype)
+                fields_c = fields_c.reshape(-1) if is_single else fields_c.reshape((n_rows, nsrc_n))
+                if mask_slab is not None:
+                    m_nd = (
+                        mask_slab.reshape(source_shape)
+                        if mask_slab.ndim == 1
+                        else mask_slab.reshape((mask_slab.shape[0],) + source_shape)
+                    )
+                    mreg = _apply_regular_orient(m_nd, flip_lat, flip_lon, drop_seam)
+                    mask_c_arr = np.ascontiguousarray(mreg, dtype=bool)
+                    mask_c = (
+                        mask_c_arr.reshape(-1)
+                        if mask_slab.ndim == 1
+                        else mask_c_arr.reshape((mask_slab.shape[0], nsrc_n))
+                    )
                 else:
-                    mask_in = flat_mask[0] if nloen is not None else flat_mask[0].reshape(source_shape)
-                out = horizontal_masked_regular_kernel(
+                    mask_c = None
+            else:
+                fields_c = (
+                    flat_slab
+                    if (flat_slab.dtype == out_dtype and flat_slab.flags.c_contiguous)
+                    else np.ascontiguousarray(flat_slab, dtype=out_dtype)
+                )
+                mask_c = None if mask_slab is None else np.ascontiguousarray(mask_slab, dtype=bool)
+
+            if use_masked:
+                norm_m = _normalize_any_method(normalized_method)
+                if n_rows == 1:
+                    f1 = fields_c if is_single else fields_c[0]
+                    sm1 = None if mask_c is None else (mask_c if mask_c.ndim == 1 else mask_c[0])
+                    out = _horizontal_masked_regular_kernel_single_prepared(
+                        f1,
+                        nloen_i32,
+                        src_lats_rad,
+                        flat_tgt_lats_rad,
+                        flat_tgt_lons_rad,
+                        tgt_shape,
+                        normalized_method=norm_m,
+                        monotonic=mono,
+                        kslwide=kslw,
+                        flat_src_mask=sm1,
+                        flat_tgt_mask=flat_tgt_mask,
+                        missing_value=missing_value,
+                        fallback_radius=fallback_radius,
+                        fill_value=float("nan"),
+                        missing_mode=eff_missing_mode,
+                    )
+                    if not is_single:
+                        out = out.reshape((1,) + tgt_shape)
+                else:
+                    out = _horizontal_masked_regular_kernel_batch_prepared(
+                        fields_c,
+                        nloen_i32,
+                        src_lats_rad,
+                        flat_tgt_lats_rad,
+                        flat_tgt_lons_rad,
+                        tgt_shape,
+                        normalized_method=norm_m,
+                        monotonic=mono,
+                        kslwide=kslw,
+                        flat_src_mask=mask_c,
+                        flat_tgt_mask=flat_tgt_mask,
+                        missing_value=missing_value,
+                        fallback_radius=fallback_radius,
+                        fill_value=float("nan"),
+                        missing_mode=eff_missing_mode,
+                    )
+            elif use_prepared_regular:
+                norm_m = _normalize_regular_method(normalized_method)
+                norm_p = _normalize_polar_mode(polar_mode)
+                if n_rows == 1:
+                    f1 = fields_c if is_single else fields_c[0]
+                    out = _horizontal_regular_kernel_single_prepared(
+                        f1,
+                        nloen_i32,
+                        src_lats_rad,
+                        flat_tgt_lats_rad,
+                        flat_tgt_lons_rad,
+                        tgt_shape,
+                        normalized_method=norm_m,
+                        monotonic=mono,
+                        normalized_polar=norm_p,
+                    )
+                    if not is_single:
+                        out = out.reshape((1,) + tgt_shape)
+                else:
+                    out = _horizontal_regular_kernel_batch_prepared(
+                        fields_c,
+                        nloen_i32,
+                        src_lats_rad,
+                        flat_tgt_lats_rad,
+                        flat_tgt_lons_rad,
+                        tgt_shape,
+                        normalized_method=norm_m,
+                        monotonic=mono,
+                        normalized_polar=norm_p,
+                    )
+            else:
+                norm_m = _normalize_halo_method(normalized_method)
+                if n_rows == 1:
+                    f1 = fields_c if is_single else fields_c[0]
+                    out = _horizontal_halo_kernel_single_prepared(
+                        f1,
+                        nloen_i32,
+                        src_lats_rad,
+                        flat_tgt_lats_rad,
+                        flat_tgt_lons_rad,
+                        tgt_shape,
+                        normalized_method=norm_m,
+                        kslwide=kslw,
+                    )
+                    if not is_single:
+                        out = out.reshape((1,) + tgt_shape)
+                else:
+                    out = _horizontal_halo_kernel_batch_prepared(
+                        fields_c,
+                        nloen_i32,
+                        src_lats_rad,
+                        flat_tgt_lats_rad,
+                        flat_tgt_lons_rad,
+                        tgt_shape,
+                        normalized_method=norm_m,
+                        kslwide=kslw,
+                    )
+        else:
+            if tgt_deg_cache is None:
+                tgt_deg_cache = _target_deg_arrays(resolved_target)
+            tgt_lats, tgt_lons = tgt_deg_cache
+            if use_masked:
+                if n_rows == 1:
+                    f1 = flat_slab if is_single else flat_slab[0]
+                    field_in = f1 if nloen is not None else f1.reshape(source_shape)
+                    if mask_slab is None:
+                        mask_in = None
+                    elif mask_slab.ndim == 1:
+                        mask_in = mask_slab if nloen is not None else mask_slab.reshape(source_shape)
+                    else:
+                        m1 = mask_slab[0]
+                        mask_in = m1 if nloen is not None else m1.reshape(source_shape)
+                    out = horizontal_masked_regular_kernel(
+                        field_in,
+                        source_lats=src_lats,
+                        source_lons=src_lons,
+                        source_pl=nloen,
+                        target_lats=tgt_lats,
+                        target_lons=tgt_lons,
+                        method=normalized_method,
+                        monotonic=mono,
+                        kslwide=kslw,
+                        source_mask=mask_in,
+                        target_mask=tgt_mask_arr,
+                        missing_value=missing_value,
+                        fallback_radius=fallback_radius,
+                        missing_mode=eff_missing_mode,
+                    )
+                    if not is_single:
+                        out = out.reshape((1,) + tgt_shape)
+                else:
+                    batch_in = flat_slab if nloen is not None else flat_slab.reshape((n_rows,) + source_shape)
+                    if mask_slab is None:
+                        mask_in = None
+                    elif mask_slab.ndim == 1:
+                        mask_in = mask_slab if nloen is not None else mask_slab.reshape(source_shape)
+                    else:
+                        mask_in = (
+                            mask_slab
+                            if nloen is not None
+                            else mask_slab.reshape((mask_slab.shape[0],) + source_shape)
+                        )
+                    out = horizontal_masked_regular_kernel_batch(
+                        batch_in,
+                        source_lats=src_lats,
+                        source_lons=src_lons,
+                        source_pl=nloen,
+                        target_lats=tgt_lats,
+                        target_lons=tgt_lons,
+                        method=normalized_method,
+                        monotonic=mono,
+                        kslwide=kslw,
+                        source_mask=mask_in,
+                        target_mask=tgt_mask_arr,
+                        missing_value=missing_value,
+                        fallback_radius=fallback_radius,
+                        missing_mode=eff_missing_mode,
+                    )
+            elif n_rows == 1:
+                f1 = flat_slab if is_single else flat_slab[0]
+                field_in = f1 if nloen is not None else f1.reshape(source_shape)
+                out = kernel(
                     field_in,
                     source_lats=src_lats,
                     source_lons=src_lons,
@@ -911,27 +1038,14 @@ def _horizontal_interpolate_numpy(
                     target_lats=tgt_lats,
                     target_lons=tgt_lons,
                     method=normalized_method,
-                    monotonic=mono,
-                    kslwide=kslw,
-                    source_mask=mask_in,
-                    target_mask=tgt_mask_arr,
-                    missing_value=missing_value,
-                    fallback_radius=fallback_radius,
-                    missing_mode=eff_missing_mode,
-                ).reshape((1,) + tgt_shape)
+                    **_regular_kwargs(method, shape_preserving, polar_mode),
+                    **_halo_kwargs(method, average_radius),
+                )
+                if not is_single:
+                    out = out.reshape((1,) + tgt_shape)
             else:
-                batch_in = flat if nloen is not None else flat.reshape((flat.shape[0],) + source_shape)
-                if flat_mask is None:
-                    mask_in = None
-                elif flat_mask.ndim == 1:
-                    mask_in = flat_mask if nloen is not None else flat_mask.reshape(source_shape)
-                else:
-                    mask_in = (
-                        flat_mask
-                        if nloen is not None
-                        else flat_mask.reshape((flat_mask.shape[0],) + source_shape)
-                    )
-                out = horizontal_masked_regular_kernel_batch(
+                batch_in = flat_slab if nloen is not None else flat_slab.reshape((n_rows,) + source_shape)
+                out = batch_kernel(
                     batch_in,
                     source_lats=src_lats,
                     source_lons=src_lons,
@@ -939,45 +1053,134 @@ def _horizontal_interpolate_numpy(
                     target_lats=tgt_lats,
                     target_lons=tgt_lons,
                     method=normalized_method,
-                    monotonic=mono,
-                    kslwide=kslw,
-                    source_mask=mask_in,
-                    target_mask=tgt_mask_arr,
-                    missing_value=missing_value,
-                    fallback_radius=fallback_radius,
-                    missing_mode=eff_missing_mode,
+                    **_regular_kwargs(method, shape_preserving, polar_mode),
+                    **_halo_kwargs(method, average_radius),
                 )
-        elif flat.shape[0] == 1:
-            field_in = flat[0] if nloen is not None else flat[0].reshape(source_shape)
-            out = kernel(
-                field_in,
-                source_lats=src_lats,
-                source_lons=src_lons,
-                source_pl=nloen,
-                target_lats=tgt_lats,
-                target_lons=tgt_lons,
-                method=normalized_method,
-                **_regular_kwargs(method, shape_preserving, polar_mode),
-                **_halo_kwargs(method, average_radius),
-            ).reshape((1,) + tgt_shape)
-        else:
-            batch_in = flat if nloen is not None else flat.reshape((flat.shape[0],) + source_shape)
-            out = batch_kernel(
-                batch_in,
-                source_lats=src_lats,
-                source_lons=src_lons,
-                source_pl=nloen,
-                target_lats=tgt_lats,
-                target_lons=tgt_lons,
-                method=normalized_method,
-                **_regular_kwargs(method, shape_preserving, polar_mode),
-                **_halo_kwargs(method, average_radius),
-            )
-    if not use_masked and tgt_mask_arr is not None:
-        out = np.where(tgt_mask_arr.reshape((1,) + tgt_shape), out, out_dtype.type(np.nan))
-    if out.dtype != out_dtype:
-        out = np.asarray(out, dtype=out_dtype)
-    result = out.reshape(leading_shape + tgt_shape)
+
+        if not use_masked and tgt_mask_arr is not None:
+            mask_b = tgt_mask_arr if is_single else tgt_mask_arr.reshape((1,) + tgt_shape)
+            out = np.where(mask_b, out, out_dtype.type(np.nan))
+        if out.dtype != out_dtype:
+            out = np.asarray(out, dtype=out_dtype)
+        return out
+
+    return _run_slab
+
+
+def _horizontal_interpolate_numpy(
+    values,
+    *,
+    source_grid,
+    source_pl,
+    resolved_target: dict,
+    method: str,
+    shape_preserving: bool,
+    polar_mode: str,
+    axis: int | tuple[int, int] | None,
+    chunk_size: ChunkSizeSpec,
+    num_threads: int | None,
+    average_radius: int,
+    fallback_radius: int,
+    source_mask,
+    target_mask,
+    missing_value,
+    missing_mode: str | None = None,
+) -> Any:
+    is_dask = is_dask_array(values)
+    nloen = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
+    source_shape, src_lats, src_lons = _resolve_numpy_source_geometry(
+        source_pl=nloen,
+        source_grid=source_grid,
+        values=values,
+    )
+    tgt_shape = resolved_target["shape"]
+    tgt_mask_arr = _extract_target_mask_array(target_mask, tgt_shape)
+    disk_mask = resolved_target.get("disk_mask")
+    if disk_mask is not None:
+        tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
+    val_dtype = np.dtype(values.dtype) if is_dask else np.asarray(values).dtype
+    out_dtype = np.dtype(np.float32) if val_dtype == np.float32 else np.dtype(np.float64)
+    run_slab = _build_horizontal_slab_runner(
+        src_lats=src_lats,
+        src_lons=src_lons,
+        nloen=nloen,
+        source_shape=source_shape,
+        resolved_target=resolved_target,
+        method=method,
+        shape_preserving=shape_preserving,
+        polar_mode=polar_mode,
+        average_radius=average_radius,
+        fallback_radius=fallback_radius,
+        source_mask=source_mask,
+        target_mask=target_mask,
+        tgt_mask_arr=tgt_mask_arr,
+        missing_value=missing_value,
+        missing_mode=missing_mode,
+        source_grid=source_grid,
+        attrs=None,
+        out_dtype=out_dtype,
+    )
+
+    if is_dask:
+        if is_dask_xarray(source_mask) or is_dask_array(source_mask):
+            raise ValueError("Dask-backed source_mask is not supported; pass NumPy mask")
+        static_mask = _prepare_numpy_source_mask(
+            source_mask,
+            values_shape=values.shape,
+            source_shape=source_shape,
+            axis=axis,
+            flat_count=1,
+        )
+        if static_mask is not None and static_mask.ndim >= 2:
+            raise ValueError("Dask horizontal_interpolate requires spatial source_mask")
+        return _run_horiz_dask_array(
+            values,
+            horiz_shape=source_shape,
+            tgt_shape=tgt_shape,
+            axis=-1 if axis is None else axis,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            out_dtype_override=out_dtype,
+            run_block=lambda blk: _run_horiz_slabbed_moved(
+                blk,
+                leading_shape=blk.shape[: blk.ndim - len(source_shape)],
+                horiz_shape=source_shape,
+                tgt_shape=tgt_shape,
+                work_dtype=out_dtype,
+                out_dtype=out_dtype,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+                operator_name=f"horizontal_{method}",
+                mask_arg=static_mask,
+                rust_self_chunked=True,
+                run_slab=run_slab,
+            ),
+        )
+
+    arr = np.asarray(values)
+    moved, leading_shape, original_axes = _move_source_to_end(arr, source_shape, axis)
+    flat_count = 1 if not leading_shape else int(np.prod(leading_shape))
+    flat_mask = _prepare_numpy_source_mask(
+        source_mask,
+        values_shape=arr.shape,
+        source_shape=source_shape,
+        axis=axis,
+        flat_count=flat_count,
+    )
+    result = _run_horiz_slabbed_moved(
+        moved,
+        leading_shape=leading_shape,
+        horiz_shape=source_shape,
+        tgt_shape=tgt_shape,
+        work_dtype=out_dtype,
+        out_dtype=out_dtype,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        operator_name=f"horizontal_{method}",
+        mask_arg=flat_mask,
+        rust_self_chunked=True,
+        run_slab=run_slab,
+    )
     if original_axes is None:
         return result
     return _move_horizontal_from_end(result, tgt_shape, original_axes, len(source_shape))
@@ -990,7 +1193,9 @@ def _horizontal_interpolate_data_array(
     method: str,
     source_grid: GridLike | None,
     source_pl,
+    chunk_size: ChunkSizeSpec,
     chunks: dict[str, int] | None,
+    num_threads: int | None,
     keep_attrs: bool,
     average_radius: int = 1,
     fallback_radius: int = 0,
@@ -1017,412 +1222,131 @@ def _horizontal_interpolate_data_array(
     src_lats = source["lats"]
     src_lons = source["lons"]
     nloen = source["pl"]
+    source_shape = tuple(int(transposed.sizes[d]) for d in source["dims"])
     target_grid = resolved_target["grid"]
     tgt_shape = resolved_target["shape"]
     tgt_mask_arr = _extract_target_mask_array(target_mask, tgt_shape)
     disk_mask = resolved_target.get("disk_mask")
     if disk_mask is not None:
         tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
-    leading_chunks = _resolve_named_chunks(transposed, leading_dims, chunks)
     prepared_mask = _prepare_xarray_source_mask(source_mask, transposed, source, leading_dims)
-    out_shape = transposed.shape[: len(leading_dims)] + tgt_shape
     out_dtype = np.dtype(np.float32) if transposed.dtype == np.float32 else np.dtype(np.float64)
-    use_masked = _should_use_masked_engine(
+    run_slab = _build_horizontal_slab_runner(
+        src_lats=src_lats,
+        src_lons=src_lons,
+        nloen=nloen,
+        source_shape=source_shape,
+        resolved_target=resolved_target,
         method=method,
+        shape_preserving=shape_preserving,
+        polar_mode=polar_mode,
+        average_radius=average_radius,
+        fallback_radius=fallback_radius,
         source_mask=source_mask,
         target_mask=target_mask,
+        tgt_mask_arr=tgt_mask_arr,
         missing_value=missing_value,
-        fallback_radius=fallback_radius,
         missing_mode=missing_mode,
         source_grid=source_grid,
-        src_lats=src_lats,
         attrs=obj.attrs,
+        out_dtype=out_dtype,
     )
-    data_arr = np.asarray(transposed.values)
-    if not use_masked and missing_mode is not None and not np.isfinite(data_arr).all():
-        use_masked = True
-    eff_missing_mode = missing_mode or "renormalize"
-    normalized_method = _normalize_method(method)
-    mono = bool(shape_preserving or _method_implies_shape_preserving(method))
-    kslw = int(average_radius) if normalized_method in {"nearest", "average"} else 1
-    kernel = _select_horizontal_kernel(method)
-    batch_kernel = _select_horizontal_batch_kernel(method)
 
-    use_prepared_masked = (
-        use_masked
-        and horizontal_masked_regular_kernel is _ORIG_MASKED_SINGLE
-        and horizontal_masked_regular_kernel_batch is _ORIG_MASKED_BATCH
-    )
-    use_prepared_regular = (
-        not use_masked
-        and normalized_method not in {"nearest", "average"}
-        and kernel is _ORIG_REGULAR_SINGLE
-        and batch_kernel is _ORIG_REGULAR_BATCH
-    )
-    use_prepared_halo = (
-        not use_masked
-        and normalized_method in {"nearest", "average"}
-        and kernel is _ORIG_HALO_SINGLE
-        and batch_kernel is _ORIG_HALO_BATCH
-    )
-    use_prepared = use_prepared_masked or use_prepared_regular or use_prepared_halo
-
-    if use_prepared:
-        flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
-            _prepare_source_for_prepared_kernels(
-                src_lats=src_lats, src_lons=src_lons, nloen=nloen
+    if is_dask_xarray(transposed):
+        if is_dask_xarray(source_mask) or is_dask_array(source_mask):
+            raise ValueError("Dask-backed source_mask is not supported; pass NumPy/eager mask")
+        aligned = _apply_dask_da_named_chunks(transposed, leading_dims, tuple(source["dims"]), chunks)
+        static_mask = (
+            None
+            if prepared_mask is None
+            else (
+                np.asarray(prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask, dtype=bool)
+                if prepared_mask.ndim == len(source["dims"])
+                else None
             )
         )
-        nextafter_lon = normalized_method in {"nearest", "average"}
-        flat_tgt_lats_rad, flat_tgt_lons_rad = _target_rad_arrays(
-            resolved_target, lon0=lon0, nextafter_lon=nextafter_lon
+        if prepared_mask is not None and static_mask is None:
+            raise ValueError("Dask horizontal_interpolate requires spatial source_mask")
+        out_values: Any = _run_horiz_dask_array(
+            aligned.data,
+            horiz_shape=source_shape,
+            tgt_shape=tgt_shape,
+            axis=-1,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            out_dtype_override=out_dtype,
+            run_block=lambda blk: _run_horiz_slabbed_moved(
+                blk,
+                leading_shape=blk.shape[: blk.ndim - len(source_shape)],
+                horiz_shape=source_shape,
+                tgt_shape=tgt_shape,
+                work_dtype=out_dtype,
+                out_dtype=out_dtype,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+                operator_name=f"horizontal_{method}",
+                mask_arg=static_mask,
+                rust_self_chunked=True,
+                run_slab=run_slab,
+            ),
         )
-        flat_tgt_mask = (
-            None
-            if tgt_mask_arr is None
-            else np.ascontiguousarray(tgt_mask_arr.reshape(-1), dtype=bool)
+    else:
+        leading_shape_full = transposed.shape[: len(leading_dims)]
+
+        def _run_eager_box(
+            sub_data: np.ndarray,
+            sub_lead: tuple[int, ...],
+            lead_slice: tuple[slice, ...] | None,
+        ) -> np.ndarray:
+            if prepared_mask is None:
+                box_mask = None
+            elif not sub_lead:
+                box_mask = np.asarray(
+                    prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask,
+                    dtype=bool,
+                ).reshape((-1,))
+            else:
+                eff_slice = (
+                    lead_slice
+                    if lead_slice is not None
+                    else tuple(slice(0, s) for s in leading_shape_full)
+                )
+                flat_shape_box = (int(np.prod(sub_lead)),) + source_shape
+                bm = _mask_for_xarray_block_native(prepared_mask, eff_slice, flat_shape_box)
+                n_src_pts = int(np.prod(source_shape))
+                if bm is None:
+                    box_mask = None
+                elif bm.shape == source_shape:
+                    box_mask = bm.reshape((n_src_pts,))
+                else:
+                    box_mask = bm.reshape((flat_shape_box[0], n_src_pts))
+            return _run_horiz_slabbed_moved(
+                sub_data,
+                leading_shape=sub_lead,
+                horiz_shape=source_shape,
+                tgt_shape=tgt_shape,
+                work_dtype=out_dtype,
+                out_dtype=out_dtype,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+                operator_name=f"horizontal_{method}",
+                mask_arg=box_mask,
+                rust_self_chunked=True,
+                run_slab=run_slab,
+            )
+
+        out_values = _execute_da_chunks_or_slabs(
+            transposed,
+            leading_dims=leading_dims,
+            hdims=tuple(source["dims"]),
+            tgt_shape=tgt_shape,
+            chunks=chunks,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            operator_name=f"horizontal_{method}",
+            run_eager_slab=_run_eager_box,
+            out_dtype_override=out_dtype,
         )
-        norm_m_masked = _normalize_any_method(normalized_method) if use_prepared_masked else ""
-        norm_m_reg = _normalize_regular_method(normalized_method) if use_prepared_regular else ""
-        norm_p_reg = _normalize_polar_mode(polar_mode) if use_prepared_regular else ""
-        norm_m_halo = _normalize_halo_method(normalized_method) if use_prepared_halo else ""
-        if use_prepared_halo and kslw <= 0:
-            raise ValueError("average_radius must be positive for nearest/average interpolation")
-        tgt_lats_deg = None
-        tgt_lons_deg = None
-    else:
-        tgt_lats_deg, tgt_lons_deg = _target_deg_arrays(resolved_target)
-
-    if not leading_dims:
-        if use_prepared:
-            if nloen is None and (flip_lat or flip_lon or drop_seam):
-                field_c = np.ascontiguousarray(
-                    _apply_regular_orient(data_arr, flip_lat, flip_lon, drop_seam),
-                    dtype=out_dtype,
-                ).reshape(-1)
-            else:
-                field_c = (
-                    data_arr.reshape(-1)
-                    if (data_arr.dtype == out_dtype and data_arr.flags.c_contiguous)
-                    else np.ascontiguousarray(data_arr, dtype=out_dtype).reshape(-1)
-                )
-            if use_prepared_masked:
-                src_mask_arr = (
-                    None
-                    if prepared_mask is None
-                    else np.asarray(
-                        prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask,
-                        dtype=bool,
-                    )
-                )
-                if src_mask_arr is not None:
-                    if nloen is None and (flip_lat or flip_lon or drop_seam):
-                        src_mask_arr = _apply_regular_orient(
-                            src_mask_arr, flip_lat, flip_lon, drop_seam
-                        )
-                    src_mask_arr = np.ascontiguousarray(src_mask_arr, dtype=bool).reshape(-1)
-                out_values = _horizontal_masked_regular_kernel_single_prepared(
-                    field_c,
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m_masked,
-                    monotonic=mono,
-                    kslwide=kslw,
-                    flat_src_mask=src_mask_arr,
-                    flat_tgt_mask=flat_tgt_mask,
-                    missing_value=missing_value,
-                    fallback_radius=fallback_radius,
-                    fill_value=float("nan"),
-                    missing_mode=eff_missing_mode,
-                )
-            elif use_prepared_regular:
-                out_values = _horizontal_regular_kernel_single_prepared(
-                    field_c,
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m_reg,
-                    monotonic=mono,
-                    normalized_polar=norm_p_reg,
-                )
-                if tgt_mask_arr is not None:
-                    out_values = np.where(tgt_mask_arr, out_values, out_dtype.type(np.nan))
-            else:
-                out_values = _horizontal_halo_kernel_single_prepared(
-                    field_c,
-                    nloen_i32,
-                    src_lats_rad,
-                    flat_tgt_lats_rad,
-                    flat_tgt_lons_rad,
-                    tgt_shape,
-                    normalized_method=norm_m_halo,
-                    kslwide=kslw,
-                )
-                if tgt_mask_arr is not None:
-                    out_values = np.where(tgt_mask_arr, out_values, out_dtype.type(np.nan))
-        else:
-            field = _native_source_field(data_arr, nloen)
-            if use_masked:
-                src_mask_arr = (
-                    None
-                    if prepared_mask is None
-                    else np.asarray(
-                        prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask,
-                        dtype=bool,
-                    )
-                )
-                if src_mask_arr is not None and nloen is not None:
-                    src_mask_arr = src_mask_arr.reshape(int(nloen.sum()))
-                out_values = horizontal_masked_regular_kernel(
-                    field,
-                    source_lats=src_lats,
-                    source_lons=src_lons,
-                    source_pl=nloen,
-                    target_lats=tgt_lats_deg,
-                    target_lons=tgt_lons_deg,
-                    method=normalized_method,
-                    monotonic=mono,
-                    kslwide=kslw,
-                    source_mask=src_mask_arr,
-                    target_mask=tgt_mask_arr,
-                    missing_value=missing_value,
-                    fallback_radius=fallback_radius,
-                    missing_mode=eff_missing_mode,
-                )
-            else:
-                out_values = kernel(
-                    field,
-                    source_lats=src_lats,
-                    source_lons=src_lons,
-                    source_pl=nloen,
-                    target_lats=tgt_lats_deg,
-                    target_lons=tgt_lons_deg,
-                    method=normalized_method,
-                    **_regular_kwargs(method, shape_preserving, polar_mode),
-                    **_halo_kwargs(method, average_radius),
-                )
-                if tgt_mask_arr is not None:
-                    out_values = np.where(tgt_mask_arr, out_values, out_dtype.type(np.nan))
-    else:
-        leading_shape = transposed.shape[: len(leading_dims)]
-        chunk_sizes = leading_chunks or tuple(transposed.sizes[dim] for dim in leading_dims)
-        slices = list(_iter_leading_slices(leading_shape, chunk_sizes))
-        single_chunk = len(slices) == 1
-        out_buf: np.ndarray | None = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
-        packed_size = int(nloen.sum()) if nloen is not None else 0
-        n_hdims = len(source["dims"])
-        trailing_slices = (slice(None),) * n_hdims
-        tgt_slices = (slice(None),) * len(tgt_shape)
-        for leading_slice in slices:
-            block = data_arr[leading_slice + trailing_slices]
-            if nloen is not None:
-                flat = block.reshape((-1, packed_size))
-            else:
-                flat = block.reshape((-1, src_lats.size, src_lons.size))
-            block_mask = _mask_for_xarray_block_native(prepared_mask, leading_slice, flat.shape)
-            if use_prepared:
-                if nloen is None and (flip_lat or flip_lon or drop_seam):
-                    fields_c = np.ascontiguousarray(
-                        _apply_regular_orient(flat, flip_lat, flip_lon, drop_seam),
-                        dtype=out_dtype,
-                    ).reshape((flat.shape[0], nsrc_n))
-                    if block_mask is not None:
-                        mask_c = np.ascontiguousarray(
-                            _apply_regular_orient(block_mask, flip_lat, flip_lon, drop_seam),
-                            dtype=bool,
-                        )
-                        mask_c = (
-                            mask_c.reshape(-1)
-                            if mask_c.ndim == 2
-                            else mask_c.reshape((mask_c.shape[0], nsrc_n))
-                        )
-                    else:
-                        mask_c = None
-                else:
-                    fields_c = (
-                        flat.reshape((flat.shape[0], nsrc_n))
-                        if (flat.dtype == out_dtype and flat.flags.c_contiguous)
-                        else np.ascontiguousarray(flat, dtype=out_dtype).reshape((flat.shape[0], nsrc_n))
-                    )
-                    if block_mask is None:
-                        mask_c = None
-                    elif nloen is None:
-                        mask_c = np.ascontiguousarray(block_mask, dtype=bool)
-                        mask_c = (
-                            mask_c.reshape(-1)
-                            if mask_c.ndim == 2
-                            else mask_c.reshape((mask_c.shape[0], nsrc_n))
-                        )
-                    else:
-                        mask_c = np.ascontiguousarray(block_mask, dtype=bool)
-
-                if use_prepared_masked:
-                    if fields_c.shape[0] == 1:
-                        sm1 = None if mask_c is None else (mask_c if mask_c.ndim == 1 else mask_c[0])
-                        block_out = _horizontal_masked_regular_kernel_single_prepared(
-                            fields_c[0],
-                            nloen_i32,
-                            src_lats_rad,
-                            flat_tgt_lats_rad,
-                            flat_tgt_lons_rad,
-                            tgt_shape,
-                            normalized_method=norm_m_masked,
-                            monotonic=mono,
-                            kslwide=kslw,
-                            flat_src_mask=sm1,
-                            flat_tgt_mask=flat_tgt_mask,
-                            missing_value=missing_value,
-                            fallback_radius=fallback_radius,
-                            fill_value=float("nan"),
-                            missing_mode=eff_missing_mode,
-                        ).reshape((1,) + tgt_shape)
-                    else:
-                        block_out = _horizontal_masked_regular_kernel_batch_prepared(
-                            fields_c,
-                            nloen_i32,
-                            src_lats_rad,
-                            flat_tgt_lats_rad,
-                            flat_tgt_lons_rad,
-                            tgt_shape,
-                            normalized_method=norm_m_masked,
-                            monotonic=mono,
-                            kslwide=kslw,
-                            flat_src_mask=mask_c,
-                            flat_tgt_mask=flat_tgt_mask,
-                            missing_value=missing_value,
-                            fallback_radius=fallback_radius,
-                            fill_value=float("nan"),
-                            missing_mode=eff_missing_mode,
-                        )
-                elif use_prepared_regular:
-                    if fields_c.shape[0] == 1:
-                        block_out = _horizontal_regular_kernel_single_prepared(
-                            fields_c[0],
-                            nloen_i32,
-                            src_lats_rad,
-                            flat_tgt_lats_rad,
-                            flat_tgt_lons_rad,
-                            tgt_shape,
-                            normalized_method=norm_m_reg,
-                            monotonic=mono,
-                            normalized_polar=norm_p_reg,
-                        ).reshape((1,) + tgt_shape)
-                    else:
-                        block_out = _horizontal_regular_kernel_batch_prepared(
-                            fields_c,
-                            nloen_i32,
-                            src_lats_rad,
-                            flat_tgt_lats_rad,
-                            flat_tgt_lons_rad,
-                            tgt_shape,
-                            normalized_method=norm_m_reg,
-                            monotonic=mono,
-                            normalized_polar=norm_p_reg,
-                        )
-                else:
-                    if fields_c.shape[0] == 1:
-                        block_out = _horizontal_halo_kernel_single_prepared(
-                            fields_c[0],
-                            nloen_i32,
-                            src_lats_rad,
-                            flat_tgt_lats_rad,
-                            flat_tgt_lons_rad,
-                            tgt_shape,
-                            normalized_method=norm_m_halo,
-                            kslwide=kslw,
-                        ).reshape((1,) + tgt_shape)
-                    else:
-                        block_out = _horizontal_halo_kernel_batch_prepared(
-                            fields_c,
-                            nloen_i32,
-                            src_lats_rad,
-                            flat_tgt_lats_rad,
-                            flat_tgt_lons_rad,
-                            tgt_shape,
-                            normalized_method=norm_m_halo,
-                            kslwide=kslw,
-                        )
-            elif use_masked:
-                if flat.shape[0] == 1:
-                    single_mask = (
-                        None
-                        if block_mask is None
-                        else (block_mask if block_mask.ndim == flat.ndim - 1 else block_mask[0])
-                    )
-                    block_out = horizontal_masked_regular_kernel(
-                        flat[0],
-                        source_lats=src_lats,
-                        source_lons=src_lons,
-                        source_pl=nloen,
-                        target_lats=tgt_lats_deg,
-                        target_lons=tgt_lons_deg,
-                        method=normalized_method,
-                        monotonic=mono,
-                        kslwide=kslw,
-                        source_mask=single_mask,
-                        target_mask=tgt_mask_arr,
-                        missing_value=missing_value,
-                        fallback_radius=fallback_radius,
-                        missing_mode=eff_missing_mode,
-                    ).reshape((1,) + tgt_shape)
-                else:
-                    block_out = horizontal_masked_regular_kernel_batch(
-                        flat,
-                        source_lats=src_lats,
-                        source_lons=src_lons,
-                        source_pl=nloen,
-                        target_lats=tgt_lats_deg,
-                        target_lons=tgt_lons_deg,
-                        method=normalized_method,
-                        monotonic=mono,
-                        kslwide=kslw,
-                        source_mask=block_mask,
-                        target_mask=tgt_mask_arr,
-                        missing_value=missing_value,
-                        fallback_radius=fallback_radius,
-                        missing_mode=eff_missing_mode,
-                    )
-            elif flat.shape[0] == 1:
-                block_out = kernel(
-                    flat[0],
-                    source_lats=src_lats,
-                    source_lons=src_lons,
-                    source_pl=nloen,
-                    target_lats=tgt_lats_deg,
-                    target_lons=tgt_lons_deg,
-                    method=normalized_method,
-                    **_regular_kwargs(method, shape_preserving, polar_mode),
-                    **_halo_kwargs(method, average_radius),
-                ).reshape((1,) + tgt_shape)
-            else:
-                block_out = batch_kernel(
-                    flat,
-                    source_lats=src_lats,
-                    source_lons=src_lons,
-                    source_pl=nloen,
-                    target_lats=tgt_lats_deg,
-                    target_lons=tgt_lons_deg,
-                    method=normalized_method,
-                    **_regular_kwargs(method, shape_preserving, polar_mode),
-                    **_halo_kwargs(method, average_radius),
-                )
-            if not use_masked and tgt_mask_arr is not None:
-                block_out = np.where(
-                    tgt_mask_arr.reshape((1,) + tgt_shape), block_out, out_dtype.type(np.nan)
-                )
-            reshaped = block_out.reshape(block.shape[:-n_hdims] + tgt_shape)
-            if single_chunk:
-                out_buf = reshaped
-            else:
-                assert out_buf is not None
-                out_buf[leading_slice + tgt_slices] = reshaped
-        assert out_buf is not None
-        out_values = out_buf
 
     target_dims, coords = _target_dims_and_coords(
         obj,
@@ -1450,7 +1374,9 @@ def _horizontal_interpolate_dataset(
     method: str,
     source_grid: GridLike | None,
     source_pl,
+    chunk_size: ChunkSizeSpec,
     chunks: dict[str, int] | None,
+    num_threads: int | None,
     keep_attrs: bool,
     average_radius: int,
     fallback_radius: int,
@@ -1483,7 +1409,9 @@ def _horizontal_interpolate_dataset(
             method=method,
             source_grid=source_grid,
             source_pl=source_pl,
+            chunk_size=chunk_size,
             chunks=chunks,
+            num_threads=num_threads,
             keep_attrs=keep_attrs,
             average_radius=average_radius,
             fallback_radius=fallback_radius,
@@ -1687,7 +1615,7 @@ def _resolve_pundef(missing_value) -> float:
 def _prepare_numpy_source_mask(
     source_mask,
     *,
-    values: np.ndarray,
+    values_shape: tuple[int, ...],
     source_shape: tuple[int, ...],
     axis,
     flat_count: int,
@@ -1697,7 +1625,7 @@ def _prepare_numpy_source_mask(
     mask = np.asarray(source_mask, dtype=bool)
     if mask.shape == source_shape:
         return mask.reshape((int(np.prod(source_shape)),))
-    if mask.shape == values.shape:
+    if mask.shape == values_shape:
         moved, _, _ = _move_source_to_end(mask, source_shape, axis)
         return moved.reshape((flat_count, int(np.prod(source_shape))))
     raise ValueError(
@@ -1885,13 +1813,19 @@ def _validate_horizontal_request(
     if chunks is not None:
         raise TypeError("chunks is only supported for xarray inputs with named dimensions")
     resolved_pl = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
-    arr = np.asarray(values)
+    if is_dask_array(values):
+        arr_ndim = values.ndim
+        arr_shape = tuple(int(d) for d in values.shape)
+    else:
+        arr = np.asarray(values)
+        arr_ndim = arr.ndim
+        arr_shape = tuple(int(d) for d in arr.shape)
     if resolved_pl is not None:
-        axes = _normalize_axis(axis, arr.ndim, 1)
-        if tuple(arr.shape[a] for a in axes) != (int(resolved_pl.sum()),):
+        axes = _normalize_axis(axis, arr_ndim, 1)
+        if tuple(arr_shape[a] for a in axes) != (int(resolved_pl.sum()),):
             raise ValueError(
                 f"packed horizontal shape must be {(int(resolved_pl.sum()),)}, "
-                f"got {tuple(arr.shape[a] for a in axes)}"
+                f"got {tuple(arr_shape[a] for a in axes)}"
             )
         return None
     if source_grid is not None:
@@ -1903,11 +1837,11 @@ def _validate_horizontal_request(
         if not isinstance(parsed, (GaussianGrid, RegularLatLonGrid)):
             raise ValueError(f"unsupported source grid for NumPy regular horizontal interpolation: {parsed!r}")
         expected = (parsed.nlat, parsed.work_nlon)
-        axes = _normalize_axis(axis, arr.ndim, 2)
-        if tuple(arr.shape[a] for a in axes) != expected:
+        axes = _normalize_axis(axis, arr_ndim, 2)
+        if tuple(arr_shape[a] for a in axes) != expected:
             raise ValueError(
                 f"regular horizontal shape must be {expected}, "
-                f"got {tuple(arr.shape[a] for a in axes)}"
+                f"got {tuple(arr_shape[a] for a in axes)}"
             )
         return None
     raise ValueError(
@@ -2251,51 +2185,182 @@ def _native_source_field(values: np.ndarray, source_pl: np.ndarray | None) -> np
     return arr.reshape(int(source_pl.sum()))
 
 
-def rotate_vector_field(u, v, cos_alpha, sin_alpha, *, inverse: bool = False):
+def _rotate_field_tuple(
+    fields: tuple[Any, ...],
+    cos_alpha: Any,
+    sin_alpha: Any,
+    *,
+    kernel,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+) -> tuple[Any, ...]:
+    from .._resource_budget import scoped_threads
+    from .conservative import _resolve_horiz_slab_size
+
+    _validate_chunk_size_arg(chunk_size, 1)
+    is_xr = all(is_dataarray(f) for f in fields)
+    c_arr = np.asarray(cos_alpha.data if is_dataarray(cos_alpha) else cos_alpha)
+    s_arr = np.asarray(sin_alpha.data if is_dataarray(sin_alpha) else sin_alpha)
+    has_dask = any(is_dask_xarray(f) or is_dask_array(f) for f in fields)
+
+    def _wrap_out(raw_outs: tuple[Any, ...]) -> tuple[Any, ...]:
+        if not is_xr:
+            return raw_outs
+        xr = import_xarray()
+        return tuple(
+            xr.DataArray(r, dims=f.dims, coords=f.coords, name=f.name, attrs=dict(f.attrs))
+            for r, f in zip(raw_outs, fields)
+        )
+
+    if has_dask:
+        import dask.array as da
+
+        raws = [f.data if is_dataarray(f) else f for f in fields]
+        ref = raws[0]
+        if is_xr and chunks:
+            first_da = fields[0]
+            rechunk_named = {k: v for k, v in chunks.items() if k in first_da.dims}
+            if rechunk_named:
+                raws = [
+                    fields[i].chunk(rechunk_named).data if is_dataarray(fields[i]) else raws[i]
+                    for i in range(len(fields))
+                ]
+                ref = raws[0]
+        dask_inputs = [
+            r if is_dask_array(r) else da.from_array(np.asarray(r), chunks=ref.chunks)
+            for r in raws
+        ]
+        stacked = da.stack(dask_inputs, axis=0).rechunk({0: -1})
+        out_dtype = np.dtype(np.float32) if np.dtype(ref.dtype) == np.float32 else np.dtype(np.float64)
+
+        def _rot_block(blk: np.ndarray) -> np.ndarray:
+            with scoped_threads(num_threads):
+                res = kernel(*(blk[i] for i in range(len(fields))), c_arr, s_arr, inverse=inverse)
+                return np.stack([np.asarray(x, dtype=out_dtype) for x in res], axis=0)
+
+        mapped = da.map_blocks(
+            _rot_block,
+            stacked,
+            dtype=out_dtype,
+            chunks=stacked.chunks,
+            meta=np.empty((), dtype=out_dtype),
+        )
+        return _wrap_out(tuple(mapped[i] for i in range(len(fields))))
+
+    arrs = [np.asarray(f.data if is_dataarray(f) else f) for f in fields]
+    ref_arr = arrs[0]
+    horiz_ndim = c_arr.ndim
+    if ref_arr.ndim > horiz_ndim and ref_arr.shape[0] > 1:
+        n_outer = int(ref_arr.shape[0])
+        tail_pts = max(1, int(np.prod(ref_arr.shape[1:])))
+        work_dtype = np.dtype(np.float32) if ref_arr.dtype == np.float32 else np.dtype(np.float64)
+        inputs_contig = all(a.flags.c_contiguous and a.dtype == work_dtype for a in arrs)
+        eff_k = _resolve_horiz_slab_size(
+            n_outer,
+            n_src=tail_pts,
+            n_tgt=tail_pts,
+            itemsize=work_dtype.itemsize,
+            chunk_size=chunk_size,
+            operator_name="rotate_field",
+            n_active_fields=len(arrs),
+            inputs_contiguous=inputs_contig,
+            rust_self_chunked=True,
+        )
+        if eff_k < n_outer:
+            with scoped_threads(num_threads):
+                outs: list[np.ndarray] | None = None
+                for start in range(0, n_outer, eff_k):
+                    stop = min(n_outer, start + eff_k)
+                    res = kernel(*(a[start:stop] for a in arrs), c_arr, s_arr, inverse=inverse)
+                    if outs is None:
+                        outs = [np.empty(ref_arr.shape, dtype=np.asarray(r).dtype) for r in res]
+                    for idx, r in enumerate(res):
+                        outs[idx][start:stop] = r
+                assert outs is not None
+                return _wrap_out(tuple(outs))
+
+    with scoped_threads(num_threads):
+        return _wrap_out(tuple(kernel(*arrs, c_arr, s_arr, inverse=inverse)))
+
+
+def rotate_vector_field(
+    u,
+    v,
+    cos_alpha,
+    sin_alpha,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+):
     """Rotate horizontal vector components ``(u, v)`` via OpenIFS ``FPGEO``/``FPTENSOR``.
 
-    Accepts NumPy arrays or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
+    Accepts NumPy arrays, Dask arrays, or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
     """
-    is_xr = is_dataarray(u) and is_dataarray(v)
-    u_arr = u.values if is_dataarray(u) else np.asarray(u)
-    v_arr = v.values if is_dataarray(v) else np.asarray(v)
-    c_arr = cos_alpha.values if is_dataarray(cos_alpha) else np.asarray(cos_alpha)
-    s_arr = sin_alpha.values if is_dataarray(sin_alpha) else np.asarray(sin_alpha)
-    u_rot, v_rot = rotate_vector_field_kernel(u_arr, v_arr, c_arr, s_arr, inverse=inverse)
-    if is_xr:
-        xr = import_xarray()
-        return (
-            xr.DataArray(u_rot, dims=u.dims, coords=u.coords, name=u.name, attrs=dict(u.attrs)),
-            xr.DataArray(v_rot, dims=v.dims, coords=v.coords, name=v.name, attrs=dict(v.attrs)),
-        )
-    return u_rot, v_rot
+    return _rotate_field_tuple(
+        (u, v),
+        cos_alpha,
+        sin_alpha,
+        kernel=rotate_vector_field_kernel,
+        inverse=inverse,
+        chunk_size=chunk_size,
+        chunks=chunks,
+        num_threads=num_threads,
+    )
 
 
-def rotate_tensor_field(t11, t12, t22, cos_alpha, sin_alpha, *, inverse: bool = False):
+def rotate_tensor_field(
+    t11,
+    t12,
+    t22,
+    cos_alpha,
+    sin_alpha,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+):
     """Rotate symmetric 2nd-order horizontal tensor ``(t11, t12, t22)`` via OpenIFS ``FPTENSOR``.
 
-    Accepts NumPy arrays or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
+    Accepts NumPy arrays, Dask arrays, or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
     """
-    is_xr = is_dataarray(t11) and is_dataarray(t12) and is_dataarray(t22)
-    a11 = t11.values if is_dataarray(t11) else np.asarray(t11)
-    a12 = t12.values if is_dataarray(t12) else np.asarray(t12)
-    a22 = t22.values if is_dataarray(t22) else np.asarray(t22)
-    c_arr = cos_alpha.values if is_dataarray(cos_alpha) else np.asarray(cos_alpha)
-    s_arr = sin_alpha.values if is_dataarray(sin_alpha) else np.asarray(sin_alpha)
-    r11, r12, r22 = rotate_tensor_field_kernel(a11, a12, a22, c_arr, s_arr, inverse=inverse)
-    if is_xr:
-        xr = import_xarray()
-        return (
-            xr.DataArray(r11, dims=t11.dims, coords=t11.coords, name=t11.name, attrs=dict(t11.attrs)),
-            xr.DataArray(r12, dims=t12.dims, coords=t12.coords, name=t12.name, attrs=dict(t12.attrs)),
-            xr.DataArray(r22, dims=t22.dims, coords=t22.coords, name=t22.name, attrs=dict(t22.attrs)),
-        )
-    return r11, r12, r22
+    return _rotate_field_tuple(
+        (t11, t12, t22),
+        cos_alpha,
+        sin_alpha,
+        kernel=rotate_tensor_field_kernel,
+        inverse=inverse,
+        chunk_size=chunk_size,
+        chunks=chunks,
+        num_threads=num_threads,
+    )
 
 
-def rotate_winds_to_grid(u, v, target_grid: ProjectedGrid, *, inverse: bool = False):
+def rotate_winds_to_grid(
+    u,
+    v,
+    target_grid: ProjectedGrid,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+):
     """Rotate geographic winds ``(u, v)`` into (or back from) a regional :class:`ProjectedGrid` basis."""
     if not is_projected_grid(target_grid):
         raise TypeError("target_grid must be a ProjectedGrid")
     cos_alpha, sin_alpha = target_grid.rotation_angles()
-    return rotate_vector_field(u, v, cos_alpha, sin_alpha, inverse=inverse)
+    return rotate_vector_field(
+        u,
+        v,
+        cos_alpha,
+        sin_alpha,
+        inverse=inverse,
+        chunk_size=chunk_size,
+        chunks=chunks,
+        num_threads=num_threads,
+    )
