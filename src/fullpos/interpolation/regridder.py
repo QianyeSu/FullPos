@@ -9,9 +9,11 @@ regridding, sparse CSR weight export/import (``.fpw``, ESMF, SCRIP), and lazy
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import math
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -28,7 +30,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._resource_budget import scoped_threads
+from .._resource_budget import resolve_slab_chunk_size, scoped_threads
 from .._xarray_compat import (
     import_xarray,
     is_dataarray,
@@ -59,7 +61,7 @@ from ..metadata import (
     resolve_target_grid,
     update_target_grid_attrs,
 )
-from ..spectral import spectral_regrid_chunks
+from ..spectral import _slab_ranges, spectral_regrid_chunks
 from ..surface import masked_regrid_data_array, masked_regrid_values
 from ._grid_utils import (
     _copy_non_horiz_coords,
@@ -81,6 +83,8 @@ if TYPE_CHECKING:
 DEFAULT_CHUNK_SIZE = 64
 _USE_INSTANCE_CHUNK_SIZE = object()
 
+ChunkSizeSpec = int | Literal["auto"] | None
+
 _LINEAR_VORONOI_STATS = frozenset({None, "mean", "weighted_mean"})
 
 
@@ -88,7 +92,7 @@ def _dask_regrid_block(
     block: np.ndarray,
     *,
     regridder: Regridder,
-    chunk_size: int | None,
+    chunk_size: ChunkSizeSpec,
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Execute one concrete chunk inside ``dask.array.map_blocks``."""
@@ -112,7 +116,7 @@ def _dask_regrid_vector_block(
     rotate_from_grid: bool,
     rotate_to_grid: bool,
     src_mask: np.ndarray | None,
-    chunk_size: int | None,
+    chunk_size: ChunkSizeSpec,
     num_threads: int | None = None,
 ) -> np.ndarray:
     """Execute one stacked ``(2, ..., *source_shape)`` vector chunk inside ``map_blocks``."""
@@ -161,7 +165,7 @@ class Regridder:
         target_grid,
         *,
         ntrunc: int | None = None,
-        chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec = "auto",
         missing_policy: str = "error",
         nonlinear: str | None = None,
         method: str = "linear",
@@ -267,7 +271,7 @@ class Regridder:
         target_grid,
         source_grid=None,
         ntrunc: int | None = None,
-        chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec = "auto",
         missing_policy: str = "error",
         nonlinear: str | None = None,
         method: str = "linear",
@@ -301,7 +305,7 @@ class Regridder:
         target_grid,
         source_grid=None,
         ntrunc: int | None = None,
-        chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec = "auto",
         missing_policy: str = "error",
         nonlinear: str | None = None,
         method: str = "linear",
@@ -332,7 +336,7 @@ class Regridder:
         verify_checksum: bool = True,
         missing_policy: str | None = None,
         nonlinear: str | None = None,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
     ) -> Regridder:
         """Load a precomputed CSR or 12-point monotonic stencil :class:`Regridder` from ``.fpw``.
 
@@ -347,7 +351,7 @@ class Regridder:
         obj.target_grid = loaded.target_grid
         obj.ntrunc = None
         obj.chunk_size = (
-            DEFAULT_CHUNK_SIZE if chunk_size is _USE_INSTANCE_CHUNK_SIZE else chunk_size  # type: ignore[assignment]
+            "auto" if chunk_size is _USE_INSTANCE_CHUNK_SIZE else chunk_size  # type: ignore[assignment]
         )
         obj.method = loaded.method
         obj.polar_mode = loaded.polar_mode
@@ -384,7 +388,7 @@ class Regridder:
         target_grid=None,
         nonlinear: str | None = None,
         missing_policy: str | None = None,
-        chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec = "auto",
         method: str | None = None,
     ) -> Regridder:
         """Load a precomputed CSR :class:`Regridder` from an ESMF (or SCRIP/CDO) NetCDF file or Dataset, preserving auxiliary ``area_*``/``frac_*``/``mask_*`` metadata."""
@@ -396,7 +400,7 @@ class Regridder:
             target_grid=target_grid,
             nonlinear=nonlinear,
             missing_policy=missing_policy,
-            chunk_size=chunk_size,
+            chunk_size=chunk_size,  # type: ignore[arg-type]
             method=method,
         )
 
@@ -409,7 +413,7 @@ class Regridder:
         target_grid=None,
         nonlinear: str | None = None,
         missing_policy: str | None = None,
-        chunk_size: int | None = DEFAULT_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec = "auto",
         method: str | None = None,
     ) -> Regridder:
         """Load a precomputed CSR :class:`Regridder` from a SCRIP/CDO (or ESMF) NetCDF file or Dataset, preserving auxiliary ``area_*``/``frac_*``/``mask_*`` metadata."""
@@ -421,7 +425,7 @@ class Regridder:
             target_grid=target_grid,
             nonlinear=nonlinear,
             missing_policy=missing_policy,
-            chunk_size=chunk_size,
+            chunk_size=chunk_size,  # type: ignore[arg-type]
             method=method,
         )
 
@@ -766,7 +770,7 @@ class Regridder:
         values,
         *,
         axis: int | tuple[int, ...] = -1,
-        chunk_size: int | None = None,
+        chunk_size: ChunkSizeSpec = None,
         num_threads: int | None = None,
     ):
         import dask.array as da
@@ -823,7 +827,7 @@ class Regridder:
         values,
         *,
         axis: int | tuple[int, ...] = -1,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ):
         """Regrid NumPy or lazy Dask array values along ``axis`` using the configured plan.
@@ -859,6 +863,15 @@ class Regridder:
                     return _move_horizontal_from_end(
                         empty_res, self.target_shape, moved_back_probe, len(self.source_shape)
                     )
+                nlev_probe = math.prod(leading_probe)
+            else:
+                nlev_probe = 1
+            itemsize_probe = 4 if arr_probe.dtype == np.float32 else 8
+            concrete_chunk_size = self._resolve_concrete_chunk_size(
+                resolved_chunk_size,
+                nlev=nlev_probe,
+                itemsize=itemsize_probe,
+            )
 
             if self._fpw is not None:
                 return self._regrid_csr_numpy(values, axis=axis)
@@ -873,7 +886,7 @@ class Regridder:
                     source_grid=self.source_grid,
                     target_grid=self.target_grid,
                     axis=axis,
-                    chunk_size=resolved_chunk_size,
+                    chunk_size=concrete_chunk_size,
                     missing_value=self.missing_value,
                     nonlinear=self.nonlinear,
                 )
@@ -883,7 +896,7 @@ class Regridder:
                 and isinstance(self.source_grid, GaussianGrid)
                 and isinstance(self.target_grid, GaussianGrid)
             ):
-                arr = np.asarray(values)
+                arr = arr_probe
                 expected_shape = _horizontal_shape(self.source_grid)
                 horizontal_ndim = len(expected_shape)
                 arr, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
@@ -896,7 +909,7 @@ class Regridder:
                     source_grid=self.source_grid,
                     target_grid=self.target_grid,
                     ntrunc=self.ntrunc,
-                    chunk_size=resolved_chunk_size,
+                    chunk_size=concrete_chunk_size,
                     missing_policy=self.missing_policy,
                 )
                 target_shape = _horizontal_shape(self.target_grid)
@@ -913,7 +926,7 @@ class Regridder:
                 target_grid=self.target_grid,
                 ntrunc=self.ntrunc,
                 axis=axis,
-                chunk_size=resolved_chunk_size,
+                chunk_size=concrete_chunk_size,
                 missing_policy=self.missing_policy,
                 nonlinear=self.nonlinear,
                 method=self.method,
@@ -927,7 +940,7 @@ class Regridder:
         obj: xr.DataArray,
         *,
         keep_attrs: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> xr.DataArray:
         """Regrid an ``xarray.DataArray`` while preserving Dask laziness, non-horizontal coords, and GRIB/CF attrs.
@@ -939,6 +952,17 @@ class Regridder:
         with scoped_threads(num_threads):
             resolved_chunk_size = self._resolve_chunk_size(chunk_size)
             is_dask = _is_dask_xarray(obj)
+            hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
+            leading_shape = tuple(int(obj.sizes[d]) for d in leading_dims)
+            concrete_chunk_size = (
+                resolved_chunk_size
+                if is_dask
+                else self._resolve_concrete_chunk_size(
+                    resolved_chunk_size,
+                    nlev=math.prod(leading_shape) if leading_shape else 1,
+                    itemsize=4 if np.dtype(obj.dtype) == np.float32 else 8,
+                )
+            )
 
             if (
                 not is_dask
@@ -947,11 +971,12 @@ class Regridder:
                 and isinstance(self.source_grid, GaussianGrid)
                 and isinstance(self.target_grid, GaussianGrid)
             ):
+                assert not isinstance(concrete_chunk_size, str)
                 return masked_regrid_data_array(
                     obj,
                     source_grid=self.source_grid,
                     target_grid=self.target_grid,
-                    chunk_size=resolved_chunk_size,
+                    chunk_size=concrete_chunk_size,
                     missing_value=self.missing_value,
                     keep_attrs=keep_attrs,
                     nonlinear=self.nonlinear,
@@ -966,17 +991,17 @@ class Regridder:
             ):
                 from .xarray import regrid_data_array
 
+                assert not isinstance(concrete_chunk_size, str)
                 return regrid_data_array(
                     obj,
                     source_grid=self.source_grid,
                     target_grid=self.target_grid,
                     ntrunc=self.ntrunc,
-                    chunk_size=resolved_chunk_size,
+                    chunk_size=concrete_chunk_size,
                     missing_policy=self.missing_policy,
                     keep_attrs=keep_attrs,
                 )
 
-            hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
             target_order = (*leading_dims, *hdims)
             transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
             data_in = transposed.data if is_dask else np.asarray(transposed.values)
@@ -984,7 +1009,7 @@ class Regridder:
                 data_out = self.regrid_values(
                     data_in,
                     axis=-1,
-                    chunk_size=resolved_chunk_size,
+                    chunk_size=concrete_chunk_size,
                     num_threads=num_threads,
                 )
             else:
@@ -1002,7 +1027,7 @@ class Regridder:
             attrs = self._build_scalar_da_attrs(
                 obj.attrs,
                 keep_attrs=keep_attrs,
-                chunk_size=resolved_chunk_size,
+                chunk_size=concrete_chunk_size,
             )
             return xr.DataArray(
                 data_out,
@@ -1017,7 +1042,7 @@ class Regridder:
         src_attrs,
         *,
         keep_attrs: bool,
-        chunk_size: int | None,
+        chunk_size: ChunkSizeSpec,
     ) -> dict[str, Any]:
         if not keep_attrs:
             return {}
@@ -1068,7 +1093,7 @@ class Regridder:
         variables=None,
         keep_attrs: bool = True,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> xr.Dataset:
         """Regrid an ``xarray.Dataset`` across gridded variables, preserving non-horizontal coords and attrs.
@@ -1135,7 +1160,7 @@ class Regridder:
         keep_attrs: bool = True,
         variables: Any = None,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> xr.DataArray: ...
 
@@ -1148,7 +1173,7 @@ class Regridder:
         keep_attrs: bool = True,
         variables: Any = None,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> xr.Dataset: ...
 
@@ -1161,7 +1186,7 @@ class Regridder:
         keep_attrs: bool = True,
         variables: Any = None,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> np.ndarray: ...
 
@@ -1173,7 +1198,7 @@ class Regridder:
         keep_attrs: bool = True,
         variables: Any = None,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> Any:
         """Regrid an ``xarray.DataArray``, ``xarray.Dataset``, NumPy array, or Dask array (alias target for :meth:`__call__`)."""
@@ -1206,7 +1231,7 @@ class Regridder:
         keep_attrs: bool = True,
         variables: Any = None,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> xr.DataArray: ...
 
@@ -1219,7 +1244,7 @@ class Regridder:
         keep_attrs: bool = True,
         variables: Any = None,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> xr.Dataset: ...
 
@@ -1232,7 +1257,7 @@ class Regridder:
         keep_attrs: bool = True,
         variables: Any = None,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> np.ndarray: ...
 
@@ -1244,7 +1269,7 @@ class Regridder:
         keep_attrs: bool = True,
         variables: Any = None,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ) -> Any:
         """Callable shortcut dispatching to :meth:`regrid_data_array`, :meth:`regrid_dataset`, or :meth:`regrid_values`."""
@@ -1263,7 +1288,7 @@ class Regridder:
         values,
         *,
         axis: int | tuple[int, ...] = -1,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ):
         """Alias for :meth:`regrid_values`."""
@@ -1369,7 +1394,7 @@ class Regridder:
         rotate_to_grid: bool = False,
         src_mask=None,
         axis: int | tuple[int, ...] = -1,
-        chunk_size: int | None = None,
+        chunk_size: ChunkSizeSpec = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         from .vector import _load_vector_fn, _rotate_flat_pair
 
@@ -1510,7 +1535,7 @@ class Regridder:
         rotate_to_grid: bool = False,
         src_mask=None,
         axis: int | tuple[int, ...] = -1,
-        chunk_size: int | None = None,
+        chunk_size: ChunkSizeSpec = None,
         num_threads: int | None = None,
     ):
         import dask.array as da
@@ -1595,10 +1620,11 @@ class Regridder:
         rotate_to_grid: bool = False,
         src_mask=None,
         axis: int | tuple[int, ...] = -1,
-        chunk_size: int | None = None,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ):
         with scoped_threads(num_threads):
+            resolved_chunk_size = self._resolve_chunk_size(chunk_size)
             if _is_dask_array(u) or _is_dask_array(v):
                 import dask.array as da
 
@@ -1611,7 +1637,7 @@ class Regridder:
                     rotate_to_grid=rotate_to_grid,
                     src_mask=src_mask,
                     axis=axis,
-                    chunk_size=chunk_size,
+                    chunk_size=resolved_chunk_size,
                     num_threads=num_threads,
                 )
             return self._apply_vector_numpy(
@@ -1621,7 +1647,7 @@ class Regridder:
                 rotate_to_grid=rotate_to_grid,
                 src_mask=src_mask,
                 axis=axis,
-                chunk_size=chunk_size,
+                chunk_size=resolved_chunk_size,
             )
 
     def apply_vector(
@@ -1637,7 +1663,7 @@ class Regridder:
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         skip_non_horizontal: bool = True,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ):
         """Regrid horizontal vector wind fields ``(u, v)`` in 3D spherical Cartesian space.
@@ -1818,7 +1844,11 @@ class Regridder:
                 leading_shape,
                 chunks=chunks,
                 batch_size=batch_size,
-                default_batch=self.chunk_size or DEFAULT_CHUNK_SIZE,
+                default_batch=(
+                    self.chunk_size
+                    if isinstance(self.chunk_size, int) and self.chunk_size > 0
+                    else DEFAULT_CHUNK_SIZE
+                ),
             )
             for d, csz in zip(leading_dims, eff_sizes):
                 if chunks is not None or d == leading_dims[0] or csz < obj.sizes[d]:
@@ -1834,7 +1864,7 @@ class Regridder:
         chunks=None,
         batch_size: int | None = None,
         keep_attrs: bool = True,
-        chunk_size: int | None = None,
+        chunk_size: ChunkSizeSpec = None,
     ) -> xr.DataArray:
         from .zarr_io import _iter_dim_slices, _resolve_outer_chunk_sizes
 
@@ -1843,7 +1873,12 @@ class Regridder:
             return self.regrid_data_array(obj, keep_attrs=keep_attrs, chunk_size=chunk_size)
 
         leading_shape = tuple(int(obj.sizes[d]) for d in leading_dims)
-        default_batch = chunk_size if isinstance(chunk_size, int) and chunk_size > 0 else DEFAULT_CHUNK_SIZE
+        concrete_cs = self._resolve_concrete_chunk_size(
+            chunk_size,
+            nlev=math.prod(leading_shape),
+            itemsize=4 if np.dtype(obj.dtype) == np.float32 else 8,
+        )
+        default_batch = concrete_cs if isinstance(concrete_cs, int) and concrete_cs > 0 else DEFAULT_CHUNK_SIZE
         outer_chunks = _resolve_outer_chunk_sizes(
             tuple(leading_dims),
             leading_shape,
@@ -1860,7 +1895,7 @@ class Regridder:
             chunk_out = self.regrid_values(
                 np.asarray(sub.values),
                 axis=-1,
-                chunk_size=chunk_size,
+                chunk_size=concrete_cs,
             )
             if out_arr is None:
                 out_arr = np.empty(leading_shape + self.target_shape, dtype=chunk_out.dtype)
@@ -1871,7 +1906,7 @@ class Regridder:
         out_dims = tuple(leading_dims) + self.target_dims
         coords = _leading_coords(obj, leading_dims)
         coords.update(self.target_coords)
-        attrs = self._build_scalar_da_attrs(obj.attrs, keep_attrs=keep_attrs, chunk_size=chunk_size)
+        attrs = self._build_scalar_da_attrs(obj.attrs, keep_attrs=keep_attrs, chunk_size=concrete_cs)
         return xr.DataArray(out_arr, dims=out_dims, coords=coords, name=obj.name, attrs=attrs)
 
     def _apply_vector_da_chunked_eager(
@@ -1885,7 +1920,7 @@ class Regridder:
         rotate_to_grid: bool = False,
         src_mask=None,
         keep_attrs: bool = True,
-        chunk_size: int | None = None,
+        chunk_size: ChunkSizeSpec = None,
     ) -> tuple[xr.DataArray, xr.DataArray]:
         from .zarr_io import _iter_dim_slices, _resolve_outer_chunk_sizes
 
@@ -1930,7 +1965,16 @@ class Regridder:
                 mask_is_leading = True
 
         leading_shape = tuple(int(u_t.sizes[d]) for d in leading_dims)
-        default_batch = chunk_size if isinstance(chunk_size, int) and chunk_size > 0 else DEFAULT_CHUNK_SIZE
+        vec_itemsize = (
+            4 if (np.dtype(u_t.dtype) == np.float32 and np.dtype(v_t.dtype) == np.float32) else 8
+        )
+        concrete_cs = self._resolve_concrete_chunk_size(
+            chunk_size,
+            nlev=math.prod(leading_shape),
+            itemsize=vec_itemsize,
+            n_active_fields=2,
+        )
+        default_batch = concrete_cs if isinstance(concrete_cs, int) and concrete_cs > 0 else DEFAULT_CHUNK_SIZE
         outer_chunks = _resolve_outer_chunk_sizes(
             tuple(leading_dims),
             leading_shape,
@@ -1953,7 +1997,7 @@ class Regridder:
                 rotate_to_grid=rotate_to_grid,
                 src_mask=sub_mask,
                 axis=-1,
-                chunk_size=chunk_size,
+                chunk_size=concrete_cs,
             )
             if u_out_arr is None:
                 u_out_arr = np.empty(leading_shape + self.target_shape, dtype=uc.dtype)
@@ -2015,7 +2059,7 @@ class Regridder:
         rotate_from_grid: bool = False,
         rotate_to_grid: bool = False,
         src_mask=None,
-        chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ):
         """Regrid arrays, DataArrays, or Datasets in chunk-aligned outer batches.
@@ -2246,6 +2290,16 @@ class Regridder:
                 )
 
             leading_axes = tuple(i for i in range(arr.ndim) if i not in _resolve_horizontal_axes(arr, expected_shape, axis))
+            concrete_numpy_cs = self._resolve_concrete_chunk_size(
+                resolved_chunk_size,
+                nlev=math.prod(leading_shape),
+                itemsize=4 if arr.dtype == np.float32 else 8,
+            )
+            numpy_default_batch = (
+                concrete_numpy_cs
+                if isinstance(concrete_numpy_cs, int) and concrete_numpy_cs > 0
+                else DEFAULT_CHUNK_SIZE
+            )
             outer_chunks_in = chunks
             if isinstance(chunks, tuple):
                 if len(chunks) == arr.ndim:
@@ -2270,14 +2324,14 @@ class Regridder:
                 leading_shape,
                 chunks=outer_chunks_in,
                 batch_size=batch_size,
-                default_batch=default_batch,
+                default_batch=numpy_default_batch,
             )
             out_arr: np.ndarray | None = None
             for slice_tuple in _iter_dim_slices(leading_shape, outer_chunk_sizes):
                 chunk_out = self.regrid_values(
                     moved[slice_tuple],
                     axis=-1,
-                    chunk_size=resolved_chunk_size,
+                    chunk_size=concrete_numpy_cs,
                 )
                 if out_arr is None:
                     out_arr = np.empty(leading_shape + self.target_shape, dtype=chunk_out.dtype)
@@ -2288,10 +2342,106 @@ class Regridder:
                 return out_arr
             return _move_horizontal_from_end(out_arr, self.target_shape, moved_back, horizontal_ndim)
 
-    def _resolve_chunk_size(self, chunk_size: int | None | object) -> int | None:
+    def iter_regrid_slabs(
+        self,
+        obj: Any,
+        *,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
+        bottom_up: bool = False,
+        num_threads: int | None = None,
+    ) -> Iterator[tuple[int, int, np.ndarray]]:
+        """Yield ``(k_start, k_stop, slab)`` regridded slices without full 3D materialization.
+
+        Moves horizontal dimension(s) to the end and iterates contiguous slabs along
+        the leading outer dimension (supporting NumPy arrays, Dask arrays, and
+        ``xarray.DataArray`` objects). When ``bottom_up=True``, ``k_stop`` descends
+        from ``nlev`` down to ``0`` for direct chaining into
+        :class:`~fullpos.StreamingVerticalInterpAccumulator` or
+        :class:`~fullpos.StreamingColumnIntegralAccumulator`.
+        """
+        if is_dataarray(obj):
+            hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
+            target_order = (*leading_dims, *hdims)
+            transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
+            moved = transposed.data if _is_dask_xarray(transposed) else np.asarray(transposed.values)
+            leading_shape = tuple(int(transposed.sizes[d]) for d in leading_dims)
+        else:
+            arr = obj if _is_dask_array(obj) else np.asarray(obj)
+            expected_shape = _resolve_input_horiz_shape(arr.shape, self.source_shape, self.source_grid, axis)
+            axes = _resolve_horizontal_axes(arr, expected_shape, axis)
+            leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
+            perm = leading_axes + axes
+            if perm == tuple(range(arr.ndim)):
+                moved = arr
+            elif _is_dask_array(arr):
+                moved = arr.transpose(perm)
+            else:
+                moved = np.transpose(arr, perm)
+            leading_shape = tuple(int(moved.shape[i]) for i in range(len(leading_axes)))
+
+        itemsize = 4 if np.dtype(moved.dtype) == np.float32 else 8
+        eff_spec = self._resolve_chunk_size(chunk_size)
+        if leading_shape and 0 in leading_shape:
+            self._resolve_concrete_chunk_size(eff_spec, nlev=1, itemsize=itemsize)
+            return iter(())
+
+        nlev = leading_shape[0] if leading_shape else 1
+        inner_leading = leading_shape[1:]
+        inner_planes = math.prod(inner_leading) if inner_leading else 1
+        ncol_per_slab_level = inner_planes * max(
+            int(np.prod(self.source_shape)),
+            int(np.prod(self.target_shape)),
+        )
+        eff_chunk_size = resolve_slab_chunk_size(
+            nlev,
+            ncol_per_slab_level,
+            itemsize,
+            n_active_fields=1,
+            chunk_size=eff_spec,
+        )
+        ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
+        inner_cs: ChunkSizeSpec = None if len(leading_shape) <= 1 else eff_spec
+
+        def _iter() -> Iterator[tuple[int, int, np.ndarray]]:
+            for k_start, k_stop in ranges:
+                sub: Any = moved[k_start:k_stop] if leading_shape else moved
+                if _is_dask_array(sub):
+                    sub = np.asarray(sub.compute())
+                slab = self.regrid_values(
+                    sub,
+                    axis=-1,
+                    chunk_size=inner_cs,
+                    num_threads=num_threads,
+                )
+                yield k_start, k_stop, np.asarray(slab)
+
+        return _iter()
+
+    def _resolve_chunk_size(self, chunk_size: ChunkSizeSpec | object) -> ChunkSizeSpec:
         if chunk_size is _USE_INSTANCE_CHUNK_SIZE:
             return self.chunk_size
         return chunk_size  # type: ignore[return-value]
+
+    def _resolve_concrete_chunk_size(
+        self,
+        chunk_size: ChunkSizeSpec | object,
+        *,
+        nlev: int,
+        itemsize: int,
+        n_active_fields: int = 1,
+    ) -> int | None:
+        spec = self._resolve_chunk_size(chunk_size)
+        if spec is None:
+            return None
+        ncol = max(int(np.prod(self.source_shape)), int(np.prod(self.target_shape)))
+        return resolve_slab_chunk_size(
+            max(1, int(nlev)),
+            ncol,
+            max(1, int(itemsize)),
+            n_active_fields=n_active_fields,
+            chunk_size=spec,
+        )
 
 
 def save_weights(regridder: Regridder, path: str | os.PathLike[str]) -> Path:

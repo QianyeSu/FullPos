@@ -6,9 +6,9 @@ import contextvars
 import numbers
 import os
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 import math
-from typing import Any
+from typing import Any, Literal
 
 from ._runtime_config import parse_memory_size_bytes
 
@@ -50,6 +50,7 @@ _PLANNER_RATIO_FIELDS: tuple[str, ...] = (
     "spike_budget_ratio",
     "batch_coalesce_ratio",
     "vertical_grow_ratio",
+    "slab_budget_fraction",
 )
 _PLANNER_BYTES_FIELDS: frozenset[str] = frozenset(
     {
@@ -60,12 +61,88 @@ _PLANNER_BYTES_FIELDS: frozenset[str] = frozenset(
         "knee_cap_per_cpu_bytes",
         "knee_cap_min_bytes",
         "knee_cap_max_bytes",
+        "slab_min_chunk_bytes",
+        "slab_target_bytes",
     }
+)
+_PLANNER_INT_FIELDS: frozenset[str] = frozenset(
+    {
+        "slab_min_levels",
+        "slab_max_levels",
+    }
+)
+_RUST_PLANNER_POLICY_FIELDS: tuple[str, ...] = (
+    "node_headroom_ratio",
+    "auto_budget_ratio",
+    "high_watermark_ratio",
+    "spike_multiplier",
+    "spike_budget_ratio",
+    "batch_coalesce_ratio",
+    "vertical_grow_ratio",
+    "low_ram_ceiling_bytes",
+    "ultra_low_ram_ceiling_bytes",
+    "worker_min_budget_bytes",
+    "knee_cap_bytes",
+    "knee_cap_per_cpu_bytes",
+    "knee_cap_min_bytes",
+    "knee_cap_max_bytes",
 )
 _PLANNER_POLICY_ALIASES: dict[str, str] = {
     "spike_ratio": "spike_budget_ratio",
     "grow_ratio": "vertical_grow_ratio",
 }
+
+
+def _parse_slab_bytes(value: Any, name: str) -> int:
+    if isinstance(value, str):
+        return parse_memory_size_bytes(value, name=name)
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"{name} must be an integer or size string, got {value!r}")
+    out = int(value)
+    if out <= 0:
+        raise ValueError(f"{name} must be >= 1, got {value!r}")
+    return out
+
+
+def _parse_slab_ratio(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a real number, got {value!r}")
+    r = float(value)
+    if not math.isfinite(r) or r <= 0.0 or r > 1.0:
+        raise ValueError(f"{name} must lie in (0.0, 1.0], got {r}")
+    return r
+
+
+def _parse_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral) or int(value) <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return int(value)
+
+
+def _read_env_memory_bytes(env_name: str) -> int | None:
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    return parse_memory_size_bytes(trimmed, name=env_name)
+
+
+def _read_env_positive_int(env_name: str) -> int | None:
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    try:
+        parsed = int(trimmed)
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be a positive integer, got {trimmed!r}") from exc
+    if parsed <= 0:
+        raise ValueError(f"{env_name} must be a positive integer, got {trimmed!r}")
+    return parsed
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +163,11 @@ class PlannerPolicy:
     knee_cap_per_cpu_bytes: int = 8 * 1024**2
     knee_cap_min_bytes: int = 64 * 1024**2
     knee_cap_max_bytes: int = 256 * 1024**2
+    slab_min_chunk_bytes: int = 256 * 1024 * 1024
+    slab_target_bytes: int = 256 * 1024 * 1024
+    slab_budget_fraction: float = 0.25
+    slab_min_levels: int = 4
+    slab_max_levels: int = 64
 
     def __post_init__(self) -> None:
         for name in _PLANNER_RATIO_FIELDS:
@@ -111,6 +193,10 @@ class PlannerPolicy:
             "knee_cap_per_cpu_bytes",
             "knee_cap_min_bytes",
             "knee_cap_max_bytes",
+            "slab_min_chunk_bytes",
+            "slab_target_bytes",
+            "slab_min_levels",
+            "slab_max_levels",
         ):
             bval = getattr(self, name)
             if isinstance(bval, bool) or not isinstance(bval, numbers.Integral):
@@ -142,10 +228,20 @@ class PlannerPolicy:
             raise ValueError(
                 f"PlannerPolicy.knee_cap_max_bytes ({self.knee_cap_max_bytes}) must be >= knee_cap_min_bytes ({self.knee_cap_min_bytes})"
             )
+        if self.slab_min_chunk_bytes <= 0:
+            raise ValueError("PlannerPolicy.slab_min_chunk_bytes must be >= 1")
+        if self.slab_target_bytes <= 0:
+            raise ValueError("PlannerPolicy.slab_target_bytes must be >= 1")
+        if self.slab_min_levels <= 0:
+            raise ValueError("PlannerPolicy.slab_min_levels must be >= 1")
+        if self.slab_max_levels < self.slab_min_levels:
+            raise ValueError(
+                f"PlannerPolicy.slab_max_levels ({self.slab_max_levels}) must be >= slab_min_levels ({self.slab_min_levels})"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a plain dictionary representation matching ``fullpos_core::planner::PlannerPolicy``."""
-        return asdict(self)
+        return {name: getattr(self, name) for name in _RUST_PLANNER_POLICY_FIELDS}
 
 
 _DEFAULT_PLANNER_POLICY = PlannerPolicy()
@@ -181,6 +277,8 @@ def coerce_planner_policy(
                     raise ValueError(f"PlannerPolicy.{key} must be an integer or size string, got {raw_val!r}")
                 else:
                     resolved[key] = int(raw_val)
+            elif key in _PLANNER_INT_FIELDS:
+                resolved[key] = _parse_positive_int(raw_val, f"PlannerPolicy.{key}")
             else:
                 if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Real):
                     raise ValueError(f"PlannerPolicy.{key} must be a real number, got {raw_val!r}")
@@ -207,6 +305,51 @@ class ResourceBudget:
     vertical_chunk_levels: int | None = None
     cooperative_ledger: bool | str | os.PathLike[str] | Any | None = None
     policy: PlannerPolicy | None = None
+    slab_min_chunk_bytes: int | None = None
+    slab_target_bytes: int | None = None
+    slab_budget_fraction: float | None = None
+    slab_min_levels: int | None = None
+    slab_max_levels: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.slab_min_chunk_bytes is not None:
+            object.__setattr__(
+                self,
+                "slab_min_chunk_bytes",
+                _parse_slab_bytes(self.slab_min_chunk_bytes, "ResourceBudget.slab_min_chunk_bytes"),
+            )
+        if self.slab_target_bytes is not None:
+            object.__setattr__(
+                self,
+                "slab_target_bytes",
+                _parse_slab_bytes(self.slab_target_bytes, "ResourceBudget.slab_target_bytes"),
+            )
+        if self.slab_budget_fraction is not None:
+            object.__setattr__(
+                self,
+                "slab_budget_fraction",
+                _parse_slab_ratio(self.slab_budget_fraction, "ResourceBudget.slab_budget_fraction"),
+            )
+        if self.slab_min_levels is not None:
+            object.__setattr__(
+                self,
+                "slab_min_levels",
+                _parse_positive_int(self.slab_min_levels, "ResourceBudget.slab_min_levels"),
+            )
+        if self.slab_max_levels is not None:
+            object.__setattr__(
+                self,
+                "slab_max_levels",
+                _parse_positive_int(self.slab_max_levels, "ResourceBudget.slab_max_levels"),
+            )
+        if (
+            self.slab_min_levels is not None
+            and self.slab_max_levels is not None
+            and self.slab_max_levels < self.slab_min_levels
+        ):
+            raise ValueError(
+                f"ResourceBudget.slab_max_levels ({self.slab_max_levels}) must be >= slab_min_levels ({self.slab_min_levels})"
+            )
 
     @property
     def max_threads(self) -> int | None:
@@ -284,6 +427,11 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
             "vertical_chunk_levels": obj.vertical_chunk_levels,
             "cooperative_ledger": obj.cooperative_ledger,
             "policy": obj.policy,
+            "slab_min_chunk_bytes": obj.slab_min_chunk_bytes,
+            "slab_target_bytes": obj.slab_target_bytes,
+            "slab_budget_fraction": obj.slab_budget_fraction,
+            "slab_min_levels": obj.slab_min_levels,
+            "slab_max_levels": obj.slab_max_levels,
         }
     getter = obj.get if isinstance(obj, Mapping) else lambda k: getattr(obj, k, None)
     out: dict[str, Any] = {}
@@ -311,10 +459,18 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
         "storage_chunk_levels",
         "prefetch_buffers",
         "vertical_chunk_levels",
+        "slab_min_levels",
+        "slab_max_levels",
     ):
         val = getter(key)
         if val is not None:
             out[key] = int(val)
+    for bkey_mem in ("slab_min_chunk_bytes", "slab_target_bytes"):
+        mval = getter(bkey_mem)
+        if mval is not None:
+            out[bkey_mem] = _parse_slab_bytes(mval, bkey_mem)
+    if getter("slab_budget_fraction") is not None:
+        out["slab_budget_fraction"] = _parse_slab_ratio(getter("slab_budget_fraction"), "slab_budget_fraction")
     for bkey in ("clamp_low_ram", "prefer_physical_cores"):
         bval = getter(bkey)
         if bval is not None:
@@ -355,6 +511,11 @@ class resource_budget:
         vertical_chunk_levels: int | None = None,
         cooperative_ledger: bool | str | os.PathLike[str] | Any | None = None,
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+        slab_min_chunk_bytes: int | str | None = None,
+        slab_target_bytes: int | str | None = None,
+        slab_budget_fraction: float | None = None,
+        slab_min_levels: int | None = None,
+        slab_max_levels: int | None = None,
     ) -> None:
         parent = get_active_resource_budget()
         base: dict[str, Any] = _extract_from_plan_or_mapping(parent)
@@ -381,6 +542,31 @@ class resource_budget:
             "vertical_chunk_levels": int(vertical_chunk_levels) if vertical_chunk_levels is not None else None,
             "cooperative_ledger": cooperative_ledger,
             "policy": coerce_planner_policy(policy) if policy is not None else None,
+            "slab_min_chunk_bytes": (
+                _parse_slab_bytes(slab_min_chunk_bytes, "slab_min_chunk_bytes")
+                if slab_min_chunk_bytes is not None
+                else None
+            ),
+            "slab_target_bytes": (
+                _parse_slab_bytes(slab_target_bytes, "slab_target_bytes")
+                if slab_target_bytes is not None
+                else None
+            ),
+            "slab_budget_fraction": (
+                _parse_slab_ratio(slab_budget_fraction, "slab_budget_fraction")
+                if slab_budget_fraction is not None
+                else None
+            ),
+            "slab_min_levels": (
+                _parse_positive_int(slab_min_levels, "slab_min_levels")
+                if slab_min_levels is not None
+                else None
+            ),
+            "slab_max_levels": (
+                _parse_positive_int(slab_max_levels, "slab_max_levels")
+                if slab_max_levels is not None
+                else None
+            ),
         }
         for k, v in explicit.items():
             if v is not None:
@@ -403,6 +589,11 @@ class resource_budget:
             vertical_chunk_levels=base.get("vertical_chunk_levels"),
             cooperative_ledger=base.get("cooperative_ledger"),
             policy=base.get("policy"),
+            slab_min_chunk_bytes=base.get("slab_min_chunk_bytes"),
+            slab_target_bytes=base.get("slab_target_bytes"),
+            slab_budget_fraction=base.get("slab_budget_fraction"),
+            slab_min_levels=base.get("slab_min_levels"),
+            slab_max_levels=base.get("slab_max_levels"),
         )
         self._token: contextvars.Token[ResourceBudget | None] | None = None
         self._has_prev_rust_threads = False
@@ -514,6 +705,167 @@ class scoped_threads:
                 self._budget_token = None
 
 
+def _probe_available_bytes() -> int:
+    from . import _fullpos_rs
+
+    return int(_fullpos_rs.probe_system_memory()["available_bytes"])
+
+
+def _resolve_per_worker_budget_bytes(eff_budget: ResourceBudget | None) -> int | None:
+    raw_max_mem: Any = None
+    if eff_budget is not None and eff_budget.max_mem is not None:
+        raw_max_mem = eff_budget.max_mem
+    else:
+        env_raw = os.environ.get("FULLPOS_MAX_MEM_BYTES", "").strip()
+        if env_raw:
+            raw_max_mem = env_raw
+    if raw_max_mem is None:
+        return None
+    if isinstance(raw_max_mem, bool):
+        raise ValueError(
+            f"max_mem must be 'auto', positive bytes, fraction, or size string, got {raw_max_mem!r}"
+        )
+    if isinstance(raw_max_mem, str):
+        trimmed = raw_max_mem.strip()
+        if not trimmed:
+            raise ValueError("max_mem string must not be empty")
+        if trimmed.lower() == "auto":
+            return None
+        total_bytes = parse_memory_size_bytes(trimmed, name="max_mem")
+    elif isinstance(raw_max_mem, numbers.Integral):
+        total_bytes = int(raw_max_mem)
+        if total_bytes <= 0:
+            raise ValueError(f"max_mem must be positive, got {raw_max_mem!r}")
+    elif isinstance(raw_max_mem, numbers.Real):
+        fval = float(raw_max_mem)
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise ValueError(f"max_mem must be finite and positive, got {raw_max_mem!r}")
+        if fval <= 1.0:
+            avail = _probe_available_bytes()
+            total_bytes = max(1, int(avail * fval))
+        else:
+            total_bytes = max(1, int(fval))
+    else:
+        raise TypeError(f"unsupported max_mem type: {type(raw_max_mem).__name__}")
+    nw = (
+        max(1, int(eff_budget.num_workers))
+        if eff_budget is not None and eff_budget.num_workers is not None
+        else 1
+    )
+    return max(1, total_bytes // nw)
+
+
+def _resolve_slab_knob(
+    attr: str,
+    explicit_policy: PlannerPolicy | None,
+    eff_budget: ResourceBudget | None,
+    env_value: Any,
+) -> Any:
+    """Resolve one slab-chunking knob with ``policy > budget > budget.policy > env > default``."""
+    if explicit_policy is not None:
+        return getattr(explicit_policy, attr)
+    if eff_budget is not None:
+        bval = getattr(eff_budget, attr, None)
+        if bval is not None:
+            return bval
+        if eff_budget.policy is not None:
+            return getattr(eff_budget.policy, attr)
+    if env_value is not None:
+        return env_value
+    return getattr(_DEFAULT_PLANNER_POLICY, attr)
+
+
+def resolve_slab_chunk_size(
+    nlev: int,
+    ncol: int,
+    itemsize: int,
+    *,
+    n_active_fields: int = 1,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> int:
+    """Resolve effective vertical slab chunk depth ``K`` from array footprint and active budget.
+
+    Precedence:
+    ``explicit int chunk_size > None (monolithic nlev) > active resource_budget / PlannerPolicy > env vars > runtime defaults``.
+    """
+    eff_nlev = max(1, int(nlev))
+
+    if chunk_size is None:
+        return eff_nlev
+    if isinstance(chunk_size, bool):
+        raise ValueError(
+            f"chunk_size must be a positive integer, 'auto', or None; got {chunk_size!r}"
+        )
+    if isinstance(chunk_size, numbers.Integral):
+        explicit_k = int(chunk_size)
+        if explicit_k <= 0:
+            raise ValueError(
+                f"chunk_size must be a positive integer, 'auto', or None; got {chunk_size!r}"
+            )
+        return explicit_k
+    if not (isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"):
+        raise ValueError(
+            f"chunk_size must be a positive integer, 'auto', or None; got {chunk_size!r}"
+        )
+
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    explicit_policy = coerce_planner_policy(policy)
+    budget_policy = eff_budget.policy if eff_budget is not None else None
+
+    eff_min_chunk_bytes = int(
+        _resolve_slab_knob(
+            "slab_min_chunk_bytes",
+            explicit_policy,
+            eff_budget,
+            _read_env_memory_bytes("FULLPOS_MIN_CHUNK_BYTES"),
+        )
+    )
+    bytes_per_level = max(1, int(ncol)) * max(1, int(itemsize)) * max(1, int(n_active_fields))
+    total_bytes = eff_nlev * bytes_per_level
+    if total_bytes <= eff_min_chunk_bytes:
+        return eff_nlev
+
+    has_budget_levels = eff_budget is not None and (
+        eff_budget.slab_min_levels is not None or eff_budget.slab_max_levels is not None
+    )
+    if explicit_policy is None and not has_budget_levels and budget_policy is None:
+        fixed_env_levels = _read_env_positive_int("FULLPOS_SLAB_LEVELS")
+        if fixed_env_levels is not None:
+            return max(1, min(eff_nlev, fixed_env_levels))
+
+    eff_min_levels = int(_resolve_slab_knob("slab_min_levels", explicit_policy, eff_budget, None))
+    eff_max_levels = int(_resolve_slab_knob("slab_max_levels", explicit_policy, eff_budget, None))
+    if eff_max_levels < eff_min_levels:
+        raise ValueError(
+            f"slab_max_levels ({eff_max_levels}) must be >= slab_min_levels ({eff_min_levels})"
+        )
+
+    eff_target_bytes = int(
+        _resolve_slab_knob(
+            "slab_target_bytes",
+            explicit_policy,
+            eff_budget,
+            _read_env_memory_bytes("FULLPOS_SLAB_TARGET_BYTES"),
+        )
+    )
+    eff_budget_fraction = float(
+        _resolve_slab_knob("slab_budget_fraction", explicit_policy, eff_budget, None)
+    )
+
+    per_worker_budget = _resolve_per_worker_budget_bytes(eff_budget)
+    if per_worker_budget is not None:
+        eff_target = min(eff_target_bytes, int(per_worker_budget * eff_budget_fraction))
+    else:
+        eff_target = eff_target_bytes
+
+    raw_k = eff_target // bytes_per_level
+    k_pow2 = (1 << (raw_k.bit_length() - 1)) if raw_k >= 1 else 1
+    clamped = min(eff_max_levels, max(eff_min_levels, k_pow2))
+    return max(1, min(eff_nlev, clamped))
+
+
 __all__ = [
     "PlannerPolicy",
     "ResourceBudget",
@@ -523,6 +875,7 @@ __all__ = [
     "get_active_resource_budget",
     "resolve_budget_value",
     "resolve_planner_policy_dict",
+    "resolve_slab_chunk_size",
     "resource_budget",
     "scoped_threads",
     "unwrap_memory_estimate",
