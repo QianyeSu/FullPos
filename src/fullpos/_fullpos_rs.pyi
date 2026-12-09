@@ -504,6 +504,27 @@ def horizontal_regular_kernel_batch_field_major(
     monotonic: Any | None = None,
     polar_mode: str = "legacy",
 ) -> NDArray[Any]: ...
+def horizontal_regular_kernel_batch_field_major_into(
+    values: Any,
+    nloen: Any,
+    source_lats: Any,
+    target_lats: Any,
+    target_lons: Any,
+    out: Any,
+    method: str = "bilinear",
+    monotonic: Any | None = None,
+    polar_mode: str = "legacy",
+) -> NDArray[Any]: ...
+def horizontal_plan_footprint_bytes(
+    n_src: int,
+    n_tgt: int,
+    method: str = "bilinear",
+    *,
+    n_slat: int | None = None,
+    n_unique_rings: int | None = None,
+    n_tlat: int | None = None,
+    n_tlon: int | None = None,
+) -> int: ...
 def horizontal_halo_kernel(
     values: Any,
     nloen: Any,
@@ -993,6 +1014,16 @@ def csr_apply_batch(
     col_idx: Any,
     weights: Any,
     n_src: int,
+    src_mask: Any | None = None,
+    missing_mode: str = "missing_if_heaviest",
+) -> NDArray[Any]: ...
+def csr_apply_batch_into(
+    values: Any,
+    row_ptr: Any,
+    col_idx: Any,
+    weights: Any,
+    n_src: int,
+    out: Any,
     src_mask: Any | None = None,
     missing_mode: str = "missing_if_heaviest",
 ) -> NDArray[Any]: ...
@@ -1598,8 +1629,18 @@ def sl3d_interpolate_hybrid(
 # --- spectral.rs ---
 def fit(values: Any, pl: Any, trunc: int) -> NDArray[Any]: ...
 def synthesis(coefficients: Any, pl: Any, trunc: int) -> NDArray[Any]: ...
+def synthesis_into(coefficients: Any, pl: Any, trunc: int, out: Any) -> NDArray[Any]: ...
 def regrid(values: Any, source_pl: Any, target_pl: Any, trunc: int) -> NDArray[Any]: ...
 def vordiv_synthesis(vorticity: Any, divergence: Any, pl: Any, trunc: int) -> NDArray[Any]: ...
+def vordiv_synthesis_into(
+    vorticity: Any,
+    divergence: Any,
+    pl: Any,
+    trunc: int,
+    u_out: Any,
+    v_out: Any,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def spectral_plan_footprint_bytes(pl: Any, trunc: int) -> int: ...
 def vector_scalar_diagnostics(
     u: Any,
     v: Any,

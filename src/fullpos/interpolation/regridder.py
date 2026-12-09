@@ -9,7 +9,7 @@ regridding, sparse CSR weight export/import (``.fpw``, ESMF, SCRIP), and lazy
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import math
 import os
 from pathlib import Path
@@ -30,7 +30,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._resource_budget import resolve_slab_chunk_size, scoped_threads
+from .._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
 from .._xarray_compat import (
     import_xarray,
     is_dataarray,
@@ -219,6 +219,7 @@ class Regridder:
             tuple[bool, bool],
             tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None],
         ] = {}
+        self._regular_into_geom: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, int, str] | None = None
 
         is_spectral = (
             self.method == "linear"
@@ -696,6 +697,101 @@ class Regridder:
             engine=engine,
         )
 
+    def operator_cost_profile(
+        self,
+        itemsize: int,
+        n_active_fields: int = 1,
+    ) -> OperatorCostProfile:
+        """Build an :class:`OperatorCostProfile` for this regridder's plan/CSR tables."""
+        eff_itemsize = max(1, int(itemsize))
+        eff_fields = max(1, int(n_active_fields))
+        n_src = getattr(self.source_grid, "size", int(math.prod(self.source_shape)))
+        n_tgt = getattr(self.target_grid, "size", int(math.prod(self.target_shape)))
+        if self._fpw is not None:
+            fixed_table_bytes = int(
+                self._fpw.row_ptr.nbytes + self._fpw.col_idx.nbytes + self._fpw.weights.nbytes
+            )
+            op_name = f"regridder_fpw_{self.method}"
+        elif (
+            self.method == "linear"
+            and isinstance(self.source_grid, GaussianGrid)
+            and isinstance(self.target_grid, GaussianGrid)
+        ):
+            from .._grid_utils import _native_pl
+            from ..spectral import (
+                _analytic_spectral_plan_footprint_bytes,
+                _default_ntrunc,
+                _import_native_backend,
+                _resolve_spectral_native_fn,
+            )
+
+            resolved_ntrunc = _default_ntrunc(self.source_grid, self.target_grid, self.ntrunc)
+            try:
+                _ectrans = _import_native_backend()
+                probe_fn = _resolve_spectral_native_fn(_ectrans, "spectral_plan_footprint_bytes")
+            except Exception:
+                probe_fn = None
+            src_pl = _native_pl(self.source_grid)
+            tgt_pl = _native_pl(self.target_grid)
+            if probe_fn is not None:
+                try:
+                    fixed_table_bytes = int(probe_fn(src_pl, int(resolved_ntrunc))) + int(
+                        probe_fn(tgt_pl, int(resolved_ntrunc))
+                    )
+                except Exception:
+                    fixed_table_bytes = _analytic_spectral_plan_footprint_bytes(
+                        src_pl, int(resolved_ntrunc)
+                    ) + _analytic_spectral_plan_footprint_bytes(tgt_pl, int(resolved_ntrunc))
+            else:
+                fixed_table_bytes = _analytic_spectral_plan_footprint_bytes(
+                    src_pl, int(resolved_ntrunc)
+                ) + _analytic_spectral_plan_footprint_bytes(tgt_pl, int(resolved_ntrunc))
+            op_name = "regridder_spectral"
+        else:
+            op_name = f"regridder_{self.method}"
+            n_slat = getattr(self.source_grid, "nlat", None)
+            horiz_src_pl = getattr(self.source_grid, "pl", None)
+            if horiz_src_pl is not None:
+                n_unique_rings: int | None = len(set(int(x) for x in horiz_src_pl))
+            elif isinstance(self.source_grid, RegularLatLonGrid):
+                n_unique_rings = 1
+            else:
+                n_unique_rings = None
+            n_tlat = int(self.target_shape[0]) if len(self.target_shape) == 2 else None
+            n_tlon = int(self.target_shape[1]) if len(self.target_shape) == 2 else None
+            fixed_table_bytes_opt: int | None = None
+            try:
+                probe_fn = _load_rs_fn("horizontal_plan_footprint_bytes")
+                fixed_table_bytes_opt = int(
+                    probe_fn(
+                        int(n_src),
+                        int(n_tgt),
+                        self.method,
+                        n_slat=int(n_slat) if n_slat is not None else None,
+                        n_unique_rings=n_unique_rings,
+                        n_tlat=n_tlat,
+                        n_tlon=n_tlon,
+                    )
+                )
+            except Exception:
+                fixed_table_bytes_opt = None
+            if fixed_table_bytes_opt is None:
+                # Analytic fallback when native extension is absent in Python-only tests.
+                fixed_table_bytes = max(int(n_tgt) * 48, int(n_src) * 8)
+            else:
+                fixed_table_bytes = fixed_table_bytes_opt
+
+        scratch_per_unit = min(int(n_src), int(n_tgt)) * eff_itemsize * eff_fields
+        return OperatorCostProfile(
+            name=op_name,
+            fixed_table_bytes=max(0, int(fixed_table_bytes)),
+            scratch_bytes_per_unit=max(0, int(scratch_per_unit)),
+            output_state_bytes=0,
+            optimal_min_batch=16,
+            optimal_max_batch=64,
+            batch_axis_kind="level",
+        )
+
     def _effective_csr_missing_mode(self) -> str:
         if self.nonlinear is not None:
             return normalize_nonlinear_policy(self.nonlinear)
@@ -764,6 +860,146 @@ class Regridder:
         if moved_back is None:
             return result
         return _move_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
+
+    def _get_regular_into_geom(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, int, str] | None:
+        """Lazily prepare native coordinates for zero-alloc ``horizontal_regular_kernel_batch_field_major_into``."""
+        cached = getattr(self, "_regular_into_geom", None)
+        if cached is not None:
+            return cached
+        if (
+            self._fpw is not None
+            or self.method not in {"bilinear", "quadratic12", "cubic_qm", "weno"}
+            or not isinstance(self.source_grid, GaussianGrid)
+            or isinstance(self.target_grid, (HealpixGrid, CubedSphereGrid))
+            or self.nonlinear is not None
+            or self.missing_policy != "error"
+            or self.missing_value is not None
+            or any(
+                k in self.method_kwargs
+                for k in ("src_mask", "source_mask", "target_mask", "fallback_radius")
+            )
+        ):
+            return None
+        nloen_i32 = _native_pl_i32(self.source_grid)
+        src_lats_rad = np.ascontiguousarray(
+            np.deg2rad(_gaussian_latitudes_ecmwf_ro(self.source_grid.nlat)),
+            dtype=np.float64,
+        )
+        tgt_lats_rad, tgt_lons_rad = _target_latlon_rad_1d(self.target_grid)
+        mono = int(bool(self.method_kwargs.get("shape_preserving", False)))
+        geom = (
+            nloen_i32,
+            src_lats_rad,
+            np.ascontiguousarray(tgt_lats_rad, dtype=np.float64),
+            np.ascontiguousarray(tgt_lons_rad, dtype=np.float64),
+            self.method,
+            mono,
+            self.polar_mode,
+        )
+        self._regular_into_geom = geom
+        return geom
+
+    def _regrid_output_dtype(self, input_dtype: np.dtype[Any]) -> np.dtype[Any]:
+        if (
+            self._fpw is None
+            and self.method == "linear"
+            and isinstance(self.source_grid, GaussianGrid)
+            and isinstance(self.target_grid, GaussianGrid)
+        ):
+            return np.dtype(np.float32)
+        return np.dtype(np.float32) if np.dtype(input_dtype) == np.float32 else np.dtype(np.float64)
+
+    def _regrid_into(
+        self,
+        values: np.ndarray,
+        *,
+        out: np.ndarray,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
+    ) -> np.ndarray:
+        """Regrid ``values`` directly into caller-provided C-contiguous ``out`` when supported."""
+        with scoped_threads(num_threads):
+            arr = np.asarray(values)
+            expected_shape = _resolve_input_horiz_shape(
+                arr.shape, self.source_shape, self.source_grid, axis
+            )
+            arr_moved, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
+            work_dtype = np.float32 if arr_moved.dtype == np.float32 else np.float64
+            out_dtype = self._regrid_output_dtype(arr_moved.dtype)
+            if not arr_moved.flags.c_contiguous or arr_moved.dtype != work_dtype:
+                arr_moved = np.ascontiguousarray(arr_moved, dtype=work_dtype)
+            target_shape = self.target_shape
+            expected_out_shape = leading_shape + target_shape
+            if out.shape != expected_out_shape:
+                raise ValueError(f"out must have shape {expected_out_shape}, got {out.shape}")
+            if out.dtype != out_dtype or not out.flags.c_contiguous or not out.flags.writeable:
+                raise ValueError("out must be a C-contiguous writable array matching output dtype")
+            if leading_shape and 0 in leading_shape:
+                return out
+
+            if self._fpw is not None and not self._fpw.is_stencil_monotonic and moved_back is None:
+                n_src = self._fpw.n_src
+                raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
+                mask_arg = _prepare_horiz_aux_or_mask(
+                    raw_mask,
+                    expected_shape=expected_shape,
+                    npoints=n_src,
+                    name="src_mask",
+                    dtype=bool,
+                )
+                flat = arr_moved.reshape((n_src,)) if not leading_shape else arr_moved.reshape((-1, n_src))
+                try:
+                    csr_into_fn = _load_rs_fn("csr_apply_batch_into")
+                except (ImportError, AttributeError):
+                    csr_into_fn = None
+                if csr_into_fn is not None:
+                    csr_into_fn(
+                        flat,
+                        self._fpw.row_ptr,
+                        self._fpw.col_idx,
+                        self._fpw.weights,
+                        n_src,
+                        out,
+                        src_mask=mask_arg,
+                        missing_mode=self._effective_csr_missing_mode(),
+                    )
+                    return out
+
+            if moved_back is None:
+                reg_geom = self._get_regular_into_geom()
+                if reg_geom is not None:
+                    try:
+                        reg_into_fn = _load_rs_fn("horizontal_regular_kernel_batch_field_major_into")
+                    except (ImportError, AttributeError):
+                        reg_into_fn = None
+                    if reg_into_fn is not None:
+                        nloen_i32, src_lats_rad, tgt_lats_rad, tgt_lons_rad, method_s, mono, polar = reg_geom
+                        n_src = int(math.prod(expected_shape))
+                        flat = arr_moved.reshape((-1, n_src))
+                        reg_into_fn(
+                            flat,
+                            nloen_i32,
+                            src_lats_rad,
+                            tgt_lats_rad,
+                            tgt_lons_rad,
+                            out,
+                            method=method_s,
+                            monotonic=mono,
+                            polar_mode=polar,
+                        )
+                        return out
+
+            res = self.regrid_values(
+                arr_moved if moved_back is None else arr,
+                axis=-1 if moved_back is None else axis,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+            )
+            out[...] = np.asarray(res, dtype=out_dtype).reshape(out.shape)
+            return out
 
     def _regrid_dask_values(
         self,
@@ -2342,6 +2578,42 @@ class Regridder:
                 return out_arr
             return _move_horizontal_from_end(out_arr, self.target_shape, moved_back, horizontal_ndim)
 
+    def _normalize_regrid_slab_source(
+        self,
+        obj: Any,
+        *,
+        axis: int | tuple[int, ...],
+    ) -> tuple[Any, tuple[int, ...], tuple[int, ...], tuple[int, ...] | None]:
+        """Move horizontal dimension(s) of ``obj`` to the trailing axes."""
+        if is_dataarray(obj):
+            hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
+            target_order = (*leading_dims, *hdims)
+            transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
+            moved = transposed.data if _is_dask_xarray(transposed) else np.asarray(transposed.values)
+            leading_shape = tuple(int(transposed.sizes[d]) for d in leading_dims)
+            expected_shape = tuple(int(transposed.sizes[d]) for d in hdims)
+            moved_back = (
+                tuple(obj.get_axis_num(d) for d in hdims) if obj.dims != target_order else None
+            )
+            return moved, leading_shape, expected_shape, moved_back
+        arr = obj if _is_dask_array(obj) else np.asarray(obj)
+        expected_shape = _resolve_input_horiz_shape(arr.shape, self.source_shape, self.source_grid, axis)
+        axes = _resolve_horizontal_axes(arr, expected_shape, axis)
+        leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
+        perm = leading_axes + axes
+        moved_back_arr: tuple[int, ...] | None
+        if perm == tuple(range(arr.ndim)):
+            moved = arr
+            moved_back_arr = None
+        elif _is_dask_array(arr):
+            moved = arr.transpose(perm)
+            moved_back_arr = axes
+        else:
+            moved = np.transpose(arr, perm)
+            moved_back_arr = axes
+        leading_shape = tuple(int(moved.shape[i]) for i in range(len(leading_axes)))
+        return moved, leading_shape, expected_shape, moved_back_arr
+
     def iter_regrid_slabs(
         self,
         obj: Any,
@@ -2349,6 +2621,8 @@ class Regridder:
         axis: int | tuple[int, ...] = -1,
         chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         bottom_up: bool = False,
+        reuse_buffer: bool = False,
+        out: np.ndarray | None = None,
         num_threads: int | None = None,
     ) -> Iterator[tuple[int, int, np.ndarray]]:
         """Yield ``(k_start, k_stop, slab)`` regridded slices without full 3D materialization.
@@ -2358,29 +2632,15 @@ class Regridder:
         ``xarray.DataArray`` objects). When ``bottom_up=True``, ``k_stop`` descends
         from ``nlev`` down to ``0`` for direct chaining into
         :class:`~fullpos.StreamingVerticalInterpAccumulator` or
-        :class:`~fullpos.StreamingColumnIntegralAccumulator`.
+        :class:`~fullpos.StreamingColumnIntegralAccumulator`. When ``reuse_buffer=True``
+        (or ``out`` is supplied), a single slab workspace is allocated once and
+        reused across iterations via ``*_into`` kernels or in-place writes.
         """
-        if is_dataarray(obj):
-            hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
-            target_order = (*leading_dims, *hdims)
-            transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
-            moved = transposed.data if _is_dask_xarray(transposed) else np.asarray(transposed.values)
-            leading_shape = tuple(int(transposed.sizes[d]) for d in leading_dims)
-        else:
-            arr = obj if _is_dask_array(obj) else np.asarray(obj)
-            expected_shape = _resolve_input_horiz_shape(arr.shape, self.source_shape, self.source_grid, axis)
-            axes = _resolve_horizontal_axes(arr, expected_shape, axis)
-            leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-            perm = leading_axes + axes
-            if perm == tuple(range(arr.ndim)):
-                moved = arr
-            elif _is_dask_array(arr):
-                moved = arr.transpose(perm)
-            else:
-                moved = np.transpose(arr, perm)
-            leading_shape = tuple(int(moved.shape[i]) for i in range(len(leading_axes)))
+        moved, leading_shape, _, _ = self._normalize_regrid_slab_source(obj, axis=axis)
 
-        itemsize = 4 if np.dtype(moved.dtype) == np.float32 else 8
+        work_dtype = np.dtype(np.float32) if np.dtype(moved.dtype) == np.float32 else np.dtype(np.float64)
+        out_dtype = self._regrid_output_dtype(work_dtype)
+        itemsize = work_dtype.itemsize
         eff_spec = self._resolve_chunk_size(chunk_size)
         if leading_shape and 0 in leading_shape:
             self._resolve_concrete_chunk_size(eff_spec, nlev=1, itemsize=itemsize)
@@ -2393,28 +2653,364 @@ class Regridder:
             int(np.prod(self.source_shape)),
             int(np.prod(self.target_shape)),
         )
+        op_profile = self.operator_cost_profile(itemsize, n_active_fields=inner_planes)
         eff_chunk_size = resolve_slab_chunk_size(
             nlev,
             ncol_per_slab_level,
             itemsize,
             n_active_fields=1,
             chunk_size=eff_spec,
+            operator=op_profile,
         )
         ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
         inner_cs: ChunkSizeSpec = None if len(leading_shape) <= 1 else eff_spec
+        use_buf = bool(reuse_buffer or out is not None)
+        max_k = max((k1 - k0 for k0, k1 in ranges), default=1)
+        expected_buf_shape = (
+            (max_k, *inner_leading, *self.target_shape) if leading_shape else self.target_shape
+        )
+        shared_buf: np.ndarray | None = None
+        if use_buf:
+            if out is None:
+                shared_buf = np.empty(expected_buf_shape, dtype=out_dtype)
+            else:
+                if not isinstance(out, np.ndarray):
+                    raise ValueError(f"out must be a numpy.ndarray, got {type(out).__name__}")
+                if out.dtype != out_dtype or not out.flags.c_contiguous or not out.flags.writeable:
+                    raise ValueError("out must be a C-contiguous writable array matching output dtype")
+                if leading_shape:
+                    if out.ndim != len(expected_buf_shape) or out.shape[0] < max_k or out.shape[1:] != expected_buf_shape[1:]:
+                        raise ValueError(f"out must have shape (>= {max_k}, *{expected_buf_shape[1:]}), got {out.shape}")
+                elif out.shape != self.target_shape:
+                    raise ValueError(f"out must have shape {self.target_shape}, got {out.shape}")
+                shared_buf = out
 
         def _iter() -> Iterator[tuple[int, int, np.ndarray]]:
             for k_start, k_stop in ranges:
                 sub: Any = moved[k_start:k_stop] if leading_shape else moved
                 if _is_dask_array(sub):
                     sub = np.asarray(sub.compute())
-                slab = self.regrid_values(
-                    sub,
-                    axis=-1,
-                    chunk_size=inner_cs,
+                if shared_buf is not None:
+                    slab_buf = shared_buf[: k_stop - k_start] if leading_shape else shared_buf
+                    self._regrid_into(
+                        sub,
+                        out=slab_buf,
+                        axis=-1,
+                        chunk_size=inner_cs,
+                        num_threads=num_threads,
+                    )
+                    yield k_start, k_stop, slab_buf
+                else:
+                    slab = self.regrid_values(
+                        sub,
+                        axis=-1,
+                        chunk_size=inner_cs,
+                        num_threads=num_threads,
+                    )
+                    yield k_start, k_stop, np.asarray(slab)
+
+        return _iter()
+
+    def _prepare_multi_field_inputs(
+        self,
+        fields: Sequence[Any],
+        *,
+        axis: int | tuple[int, ...],
+    ) -> tuple[list[Any], tuple[int, ...], tuple[int, ...], tuple[int, ...] | None, np.dtype[Any]]:
+        fields_seq = tuple(fields)
+        if not fields_seq:
+            raise ValueError("fields must not be empty")
+        moved_list: list[Any] = []
+        ref_leading: tuple[int, ...] | None = None
+        ref_expected: tuple[int, ...] | None = None
+        ref_moved_back: tuple[int, ...] | None = None
+        for idx, fld in enumerate(fields_seq):
+            moved, leading_shape, expected_shape, moved_back = self._normalize_regrid_slab_source(
+                fld, axis=axis
+            )
+            if idx == 0:
+                ref_leading = leading_shape
+                ref_expected = expected_shape
+                ref_moved_back = moved_back
+            else:
+                if leading_shape != ref_leading:
+                    raise ValueError(
+                        f"all fields must have identical non-horizontal shapes; "
+                        f"field 0 has {ref_leading}, field {idx} has {leading_shape}"
+                    )
+                if expected_shape != ref_expected or moved_back != ref_moved_back:
+                    raise ValueError(
+                        "all fields must share identical horizontal layout and axis ordering"
+                    )
+            moved_list.append(moved)
+        assert ref_leading is not None and ref_expected is not None
+        all_f32 = all(np.dtype(m.dtype) == np.float32 for m in moved_list)
+        work_dtype = np.dtype(np.float32) if all_f32 else np.dtype(np.float64)
+        return moved_list, ref_leading, ref_expected, ref_moved_back, work_dtype
+
+    def regrid_fields_batch(
+        self,
+        fields: Sequence[Any],
+        *,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
+        num_threads: int | None = None,
+    ) -> tuple[np.ndarray, ...]:
+        """Regrid multiple identically shaped fields in ONE packed plan/CSR sweep per slab.
+
+        Stacks ``fields`` (e.g., ``[u, v, q]``) along the batch axis so CSR weight
+        tables or horizontal regular/spectral plans are swept once instead of
+        ``len(fields)`` separate times, returning ``tuple[np.ndarray, ...]`` with
+        matching shapes and original axis order.
+        """
+        with scoped_threads(num_threads):
+            moved_list, leading_shape, expected_shape, moved_back, work_dtype = (
+                self._prepare_multi_field_inputs(fields, axis=axis)
+            )
+            n_fields = len(moved_list)
+            horiz_ndim = len(expected_shape)
+
+            def _restore(arr_out: np.ndarray) -> np.ndarray:
+                if moved_back is None:
+                    return arr_out
+                return _move_horizontal_from_end(arr_out, self.target_shape, moved_back, horiz_ndim)
+
+            out_dtype = self._regrid_output_dtype(work_dtype)
+            if leading_shape and 0 in leading_shape:
+                return tuple(
+                    _restore(np.empty(leading_shape + self.target_shape, dtype=out_dtype))
+                    for _ in range(n_fields)
+                )
+
+            if any(_is_dask_array(m) for m in moved_list):
+                import dask.array as da
+
+                dask_inputs = [
+                    m if _is_dask_array(m) else da.from_array(m, chunks=m.shape) for m in moved_list
+                ]
+                stacked_da = da.stack(dask_inputs, axis=0)
+                resolved_cs = self._resolve_chunk_size(chunk_size)
+                out_da = self._regrid_dask_values(
+                    stacked_da,
+                    axis=tuple(range(stacked_da.ndim - horiz_ndim, stacked_da.ndim)),
+                    chunk_size=resolved_cs,
                     num_threads=num_threads,
                 )
-                yield k_start, k_stop, np.asarray(slab)
+                return tuple(_restore(out_da[i]) for i in range(n_fields))
+
+            use_direct_per_field = self._fpw is None and self._get_regular_into_geom() is not None
+            nlev = leading_shape[0] if leading_shape else 1
+            eff_chunk_size = self._resolve_concrete_chunk_size(
+                chunk_size,
+                nlev=nlev,
+                itemsize=work_dtype.itemsize,
+                n_active_fields=n_fields,
+            )
+            if eff_chunk_size is None or eff_chunk_size >= nlev or not leading_shape:
+                out_stacked = np.empty(
+                    (n_fields, *leading_shape, *self.target_shape), dtype=out_dtype
+                )
+                if use_direct_per_field:
+                    for idx, m in enumerate(moved_list):
+                        self._regrid_into(
+                            m,
+                            out=out_stacked[idx],
+                            axis=-1,
+                            chunk_size=None,
+                            num_threads=num_threads,
+                        )
+                else:
+                    in_stacked = np.empty(
+                        (n_fields, *leading_shape, *expected_shape), dtype=work_dtype
+                    )
+                    for idx, m in enumerate(moved_list):
+                        in_stacked[idx] = m
+                    self._regrid_into(
+                        in_stacked,
+                        out=out_stacked,
+                        axis=-1,
+                        chunk_size=None,
+                        num_threads=num_threads,
+                    )
+                return tuple(_restore(out_stacked[i]) for i in range(n_fields))
+
+            outs = [
+                np.empty(leading_shape + self.target_shape, dtype=out_dtype)
+                for _ in range(n_fields)
+            ]
+            for k_start, k_stop, slabs in self.iter_regrid_fields_slabs(
+                moved_list,
+                axis=-1,
+                chunk_size=eff_chunk_size,
+                bottom_up=False,
+                reuse_buffer=True,
+                num_threads=num_threads,
+            ):
+                for idx in range(n_fields):
+                    outs[idx][k_start:k_stop] = slabs[idx]
+            return tuple(_restore(arr_out) for arr_out in outs)
+
+    def iter_regrid_fields_slabs(
+        self,
+        fields: Sequence[Any],
+        *,
+        axis: int | tuple[int, ...] = -1,
+        chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
+        bottom_up: bool = False,
+        reuse_buffer: bool = False,
+        num_threads: int | None = None,
+    ) -> Iterator[tuple[int, int, tuple[np.ndarray, ...]]]:
+        """Yield ``(k_start, k_stop, (slab_0, slab_1, ...))`` for stacked multi-field regridding.
+
+        Stacks ``(n_fields * slab_k, ...)`` per slab into one ``*_into`` / ``regrid_values``
+        sweep, cutting CSR/plan table traversals from ``len(fields)`` to ``1``.
+        """
+        moved_list, leading_shape, expected_shape, _, work_dtype = (
+            self._prepare_multi_field_inputs(fields, axis=axis)
+        )
+        n_fields = len(moved_list)
+        itemsize = work_dtype.itemsize
+        eff_spec = self._resolve_chunk_size(chunk_size)
+        if leading_shape and 0 in leading_shape:
+            self._resolve_concrete_chunk_size(
+                eff_spec, nlev=1, itemsize=itemsize, n_active_fields=n_fields
+            )
+            return iter(())
+
+        nlev = leading_shape[0] if leading_shape else 1
+        inner_leading = leading_shape[1:]
+        inner_planes = math.prod(inner_leading) if inner_leading else 1
+        ncol_per_slab_level = inner_planes * max(
+            int(np.prod(self.source_shape)),
+            int(np.prod(self.target_shape)),
+        )
+        op_profile = self.operator_cost_profile(itemsize, n_active_fields=n_fields)
+        eff_chunk_size = resolve_slab_chunk_size(
+            nlev,
+            ncol_per_slab_level,
+            itemsize,
+            n_active_fields=n_fields,
+            chunk_size=eff_spec,
+            operator=op_profile,
+        )
+        ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
+        max_k = max((k1 - k0 for k0, k1 in ranges), default=1)
+        use_direct_per_field = self._fpw is None and self._get_regular_into_geom() is not None
+        out_dtype = self._regrid_output_dtype(work_dtype)
+
+        if use_direct_per_field:
+            direct_out_buf: np.ndarray | None = None
+            if reuse_buffer:
+                direct_out_shape = (
+                    (n_fields, max_k, *inner_leading, *self.target_shape)
+                    if leading_shape
+                    else (n_fields, *self.target_shape)
+                )
+                direct_out_buf = np.empty(direct_out_shape, dtype=out_dtype)
+
+            def _iter_direct() -> Iterator[tuple[int, int, tuple[np.ndarray, ...]]]:
+                for k_start, k_stop in ranges:
+                    actual_k = k_stop - k_start
+                    if direct_out_buf is not None:
+                        slabs: list[np.ndarray] = []
+                        for idx, moved in enumerate(moved_list):
+                            sub_m: Any = moved[k_start:k_stop] if leading_shape else moved
+                            if _is_dask_array(sub_m):
+                                sub_m = np.asarray(sub_m.compute())
+                            out_slice = (
+                                direct_out_buf[idx, :actual_k]
+                                if leading_shape
+                                else direct_out_buf[idx]
+                            )
+                            self._regrid_into(
+                                sub_m,
+                                out=out_slice,
+                                axis=-1,
+                                chunk_size=None,
+                                num_threads=num_threads,
+                            )
+                            slabs.append(out_slice)
+                        yield k_start, k_stop, tuple(slabs)
+                    else:
+                        fresh_slabs: list[np.ndarray] = []
+                        for moved in moved_list:
+                            sub_m = moved[k_start:k_stop] if leading_shape else moved
+                            if _is_dask_array(sub_m):
+                                sub_m = np.asarray(sub_m.compute())
+                            fresh_slabs.append(
+                                np.asarray(
+                                    self.regrid_values(
+                                        sub_m,
+                                        axis=-1,
+                                        chunk_size=None,
+                                        num_threads=num_threads,
+                                    )
+                                )
+                            )
+                        yield k_start, k_stop, tuple(fresh_slabs)
+
+            return _iter_direct()
+
+        in_buf_shape = (
+            (n_fields * max_k, *inner_leading, *expected_shape)
+            if leading_shape
+            else (n_fields, *expected_shape)
+        )
+        in_buf = np.empty(in_buf_shape, dtype=work_dtype)
+        out_buf: np.ndarray | None = None
+        if reuse_buffer:
+            out_buf_shape = (
+                (n_fields * max_k, *inner_leading, *self.target_shape)
+                if leading_shape
+                else (n_fields, *self.target_shape)
+            )
+            out_buf = np.empty(out_buf_shape, dtype=out_dtype)
+
+        def _iter() -> Iterator[tuple[int, int, tuple[np.ndarray, ...]]]:
+            for k_start, k_stop in ranges:
+                actual_k = k_stop - k_start
+                n_rows = n_fields * actual_k
+                in_view = in_buf[:n_rows]
+                in_reshaped = (
+                    in_view.reshape((n_fields, actual_k, *inner_leading, *expected_shape))
+                    if leading_shape
+                    else in_view
+                )
+                for idx, moved in enumerate(moved_list):
+                    sub_m: Any = moved[k_start:k_stop] if leading_shape else moved
+                    if _is_dask_array(sub_m):
+                        sub_m = np.asarray(sub_m.compute())
+                    in_reshaped[idx] = sub_m
+
+                if out_buf is not None:
+                    out_view = out_buf[:n_rows]
+                    self._regrid_into(
+                        in_view,
+                        out=out_view,
+                        axis=-1,
+                        chunk_size=None,
+                        num_threads=num_threads,
+                    )
+                    out_reshaped = (
+                        out_view.reshape((n_fields, actual_k, *inner_leading, *self.target_shape))
+                        if leading_shape
+                        else out_view
+                    )
+                else:
+                    out_fresh = self.regrid_values(
+                        in_view,
+                        axis=-1,
+                        chunk_size=None,
+                        num_threads=num_threads,
+                    )
+                    out_reshaped = (
+                        np.asarray(out_fresh).reshape(
+                            (n_fields, actual_k, *inner_leading, *self.target_shape)
+                        )
+                        if leading_shape
+                        else np.asarray(out_fresh)
+                    )
+                yield k_start, k_stop, tuple(out_reshaped[idx] for idx in range(n_fields))
 
         return _iter()
 
@@ -2435,12 +3031,14 @@ class Regridder:
         if spec is None:
             return None
         ncol = max(int(np.prod(self.source_shape)), int(np.prod(self.target_shape)))
+        op_profile = self.operator_cost_profile(max(1, int(itemsize)), n_active_fields=n_active_fields)
         return resolve_slab_chunk_size(
             max(1, int(nlev)),
             ncol,
             max(1, int(itemsize)),
             n_active_fields=n_active_fields,
             chunk_size=spec,
+            operator=op_profile,
         )
 
 

@@ -83,6 +83,32 @@ fn extract_1d_or_2d<'py, T: Element + FullposFloat>(
     Ok((buf, ndim, nfld, cols))
 }
 
+/// Borrow a C-contiguous, writable, unaliased dynamic NumPy array of `T` with exact element count.
+fn borrow_mut_c_array<'py, T: Element>(
+    out: &Bound<'py, PyAny>,
+    dtype_name: &str,
+    name: &str,
+    expected_len: usize,
+) -> PyResult<numpy::PyReadwriteArrayDyn<'py, T>> {
+    let arr = out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        PyValueError::new_err(format!("{name} must be a {dtype_name} NumPy ndarray"))
+    })?;
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{name} buffer must be C-contiguous"
+        )));
+    }
+    let len = arr.len();
+    if len != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "{name} has {len} elements, expected {expected_len}"
+        )));
+    }
+    arr.try_readwrite().map_err(|e| {
+        PyValueError::new_err(format!("{name} buffer must be writable and unaliased: {e}"))
+    })
+}
+
 /// Allocate a 1D or 2D C-contiguous output NumPy array and run `f(&mut [T])` with the GIL released.
 fn run_into_1d_or_2d<'py, T, F>(
     py: Python<'py>,
@@ -215,6 +241,59 @@ fn synthesis<'py>(
         synthesis_typed::<f32>(py, coefficients, grid, trunc, "float32")
     } else {
         synthesis_typed::<f64>(py, coefficients, grid, trunc, "float64")
+    }
+}
+
+fn synthesis_into_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    trunc: usize,
+    out: &Bound<'py, PyAny>,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (arr, _ndim, nfld, input_coeffs) = extract_1d_or_2d::<T>(
+        py,
+        coefficients,
+        dtype_name,
+        "coefficients must be 1D or 2D with shape (nfield, nspec2); pl must be a 1D array",
+    )?;
+    let expected_nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if input_coeffs != expected_nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "coefficients has {input_coeffs} values per field, truncation T{trunc} expects {expected_nspec2}"
+        )));
+    }
+    let expected_out_len = nfld
+        .checked_mul(grid.npoints)
+        .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
+    let mut out_rw = borrow_mut_c_array::<T>(out, dtype_name, "out", expected_out_len)?;
+    let out_slice = out_rw
+        .as_slice_mut()
+        .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
+        .map_err(error_to_py)?;
+    let in_slice = arr.as_slice();
+    detach_scoped(py, || plan.synthesis_into(in_slice, nfld, out_slice)).map_err(error_to_py)?;
+    Ok(out.clone())
+}
+
+/// Zero-allocation scalar spectral synthesis directly into a caller-provided C-contiguous `out` buffer.
+#[pyfunction]
+#[pyo3(signature = (coefficients, pl, trunc, out))]
+fn synthesis_into<'py>(
+    py: Python<'py>,
+    coefficients: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    out: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, coefficients) {
+        synthesis_into_typed::<f32>(py, coefficients, grid, trunc, out, "float32")
+    } else {
+        synthesis_into_typed::<f64>(py, coefficients, grid, trunc, out, "float64")
     }
 }
 
@@ -353,6 +432,223 @@ fn vordiv_synthesis<'py>(
     } else {
         vordiv_synthesis_typed::<f64>(py, vorticity, divergence, grid, trunc, "float64")
     }
+}
+
+fn vordiv_synthesis_into_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    trunc: usize,
+    u_out: &Bound<'py, PyAny>,
+    v_out: &Bound<'py, PyAny>,
+    dtype_name: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let (vor_arr, vor_ndim, nvordiv, vor_coeffs) = extract_1d_or_2d::<T>(
+        py,
+        vorticity,
+        dtype_name,
+        "vorticity/divergence must be 1D or 2D arrays; pl must be a 1D array",
+    )?;
+    let (div_arr, div_ndim, div_nfld, div_coeffs) = extract_1d_or_2d::<T>(
+        py,
+        divergence,
+        dtype_name,
+        "vorticity/divergence must be 1D or 2D arrays; pl must be a 1D array",
+    )?;
+    if vor_ndim != div_ndim || nvordiv != div_nfld || vor_coeffs != div_coeffs {
+        return Err(PyValueError::new_err(
+            "divergence must have the same shape as vorticity",
+        ));
+    }
+    if nvordiv == 0 {
+        return Err(PyValueError::new_err(
+            "at least one vorticity/divergence field is required",
+        ));
+    }
+    let expected_nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
+    if vor_coeffs != expected_nspec2 {
+        return Err(PyValueError::new_err(format!(
+            "vorticity/divergence have {vor_coeffs} values per field, truncation T{trunc} expects {expected_nspec2}"
+        )));
+    }
+    let npoints = grid.npoints;
+    let expected_out_len = nvordiv
+        .checked_mul(npoints)
+        .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
+
+    let mut u_rw = borrow_mut_c_array::<T>(u_out, dtype_name, "u_out", expected_out_len)?;
+    let mut v_rw = borrow_mut_c_array::<T>(v_out, dtype_name, "v_out", expected_out_len)?;
+    if u_rw.shape() != v_rw.shape() {
+        return Err(PyValueError::new_err(
+            "u_out and v_out must have matching shapes",
+        ));
+    }
+    let u_slice = u_rw
+        .as_slice_mut()
+        .map_err(|e| PyValueError::new_err(format!("u_out buffer error: {e}")))?;
+    let v_slice = v_rw
+        .as_slice_mut()
+        .map_err(|e| PyValueError::new_err(format!("v_out buffer error: {e}")))?;
+
+    let plan = detach_scoped(py, || global_spectral_cache().get_or_build(grid, trunc))
+        .map_err(error_to_py)?;
+    let vor_slice = vor_arr.as_slice();
+    let div_slice = div_arr.as_slice();
+
+    detach_scoped(py, || {
+        // Bound temporary interleaved (u, v) scratch to <= 72 MiB while keeping batched DGEMM.
+        let pair_bytes = 2_usize
+            .saturating_mul(npoints)
+            .saturating_mul(std::mem::size_of::<T>())
+            .max(1);
+        let max_pairs = (72 * 1024 * 1024 / pair_bytes).clamp(1, nvordiv);
+        let mut scratch_uv = vec![T::ZERO; 2 * max_pairs * npoints];
+        let mut p0 = 0_usize;
+        while p0 < nvordiv {
+            let cnt = (nvordiv - p0).min(max_pairs);
+            let spec_start = p0 * expected_nspec2;
+            let spec_end = (p0 + cnt) * expected_nspec2;
+            let gp_start = p0 * npoints;
+            let gp_end = (p0 + cnt) * npoints;
+            let uv_buf = &mut scratch_uv[..2 * cnt * npoints];
+            plan.vordiv_synthesis_into(
+                &vor_slice[spec_start..spec_end],
+                &div_slice[spec_start..spec_end],
+                cnt,
+                uv_buf,
+            )?;
+            let (u_part, v_part) = uv_buf.split_at(cnt * npoints);
+            u_slice[gp_start..gp_end].copy_from_slice(u_part);
+            v_slice[gp_start..gp_end].copy_from_slice(v_part);
+            p0 += cnt;
+        }
+        Ok(())
+    })
+    .map_err(error_to_py)?;
+
+    Ok((u_out.clone(), v_out.clone()))
+}
+
+/// Zero-allocation spectral `(vorticity, divergence)` -> `(u_out, v_out)` wind synthesis
+/// writing directly into caller-provided C-contiguous buffers.
+#[pyfunction]
+#[pyo3(signature = (vorticity, divergence, pl, trunc, u_out, v_out))]
+fn vordiv_synthesis_into<'py>(
+    py: Python<'py>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: i64,
+    u_out: &Bound<'py, PyAny>,
+    v_out: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    if is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence) {
+        vordiv_synthesis_into_typed::<f32>(
+            py, vorticity, divergence, grid, trunc, u_out, v_out, "float32",
+        )
+    } else {
+        vordiv_synthesis_into_typed::<f64>(
+            py, vorticity, divergence, grid, trunc, u_out, v_out, "float64",
+        )
+    }
+}
+
+/// Analytically estimate the heap byte footprint of a [`SpectralPlan`] for `(pl, trunc)`
+/// (Legendre `sym_blocks`/`asym_blocks` + geometry + quadrature + FFT tables) without
+/// building or caching the plan.
+#[pyfunction]
+#[pyo3(signature = (pl, trunc))]
+fn spectral_plan_footprint_bytes(
+    py: Python<'_>,
+    pl: &Bound<'_, PyAny>,
+    trunc: i64,
+) -> PyResult<usize> {
+    let trunc = parse_trunc(trunc)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    grid.validate_spectral_truncation(trunc)
+        .map_err(error_to_py)?;
+
+    let ndgl = grid.nlat;
+    let ndgnh = ndgl / 2;
+    let nsmax = trunc;
+    let nsmaxlin = ndgl.saturating_sub(1);
+
+    let mut nmen_nh = vec![0_usize; ndgnh];
+    if nsmax >= nsmaxlin || !grid.is_reduced {
+        for (jgl, slot) in nmen_nh.iter_mut().enumerate() {
+            *slot = nsmax.min(grid.nloen[jgl].saturating_sub(1) / 2);
+        }
+    } else if ndgnh > 0 {
+        let is_quadratic = nsmax >= (ndgl * 2) / 3 - 1;
+        let q_factor = if is_quadratic {
+            ((3 * (nsmaxlin - nsmax)) / ndgl) as f64
+        } else {
+            1.0_f64
+        };
+        let denom_z = (4 * ndgl + 2) as f64;
+        let denom_corr = 8.0_f64 * (ndgl as f64) * (ndgl as f64);
+        let eval_row = |jgl: usize| -> usize {
+            let z = ((4 * (jgl + 1) - 1) as f64) * core::f64::consts::PI / denom_z;
+            let colat = z + 1.0_f64 / (z.tan() * denom_corr);
+            let sin_c = colat.sin();
+            let r1mu2 = sin_c * sin_c;
+            if is_quadratic {
+                (((grid.nloen[jgl] - 1) as f64) / (2.0_f64 + q_factor * r1mu2)) as usize
+            } else {
+                let raw = (((grid.nloen[jgl] - 1) as f64) / (2.0_f64 + r1mu2)) as isize - 1;
+                raw.max(0) as usize
+            }
+        };
+        nmen_nh[0] = nsmax.min(eval_row(0));
+        for jgl in 1..ndgnh {
+            nmen_nh[jgl] = nsmax.min(nmen_nh[jgl - 1].max(eval_row(jgl)));
+        }
+    }
+
+    let mut freq = vec![0_usize; nsmax + 1];
+    for &n in &nmen_nh {
+        freq[n.min(nsmax)] += 1;
+    }
+    let mut active = 0_usize;
+    let mut legendre_elems = 0_usize;
+    for m in (0..=nsmax).rev() {
+        active += freq[m];
+        let cols_ext = nsmax - m + 2;
+        legendre_elems = legendre_elems.saturating_add(active.saturating_mul(cols_ext));
+    }
+
+    let usize_bytes = std::mem::size_of::<usize>();
+    let f64_bytes = std::mem::size_of::<f64>();
+
+    let legendre_bytes = legendre_elems
+        .saturating_mul(f64_bytes)
+        .saturating_add(ndgnh.saturating_mul(f64_bytes))
+        .saturating_add((nsmax + 1).saturating_mul(usize_bytes));
+
+    let repsnm_len = (nsmax + 1).saturating_mul(nsmax + 6) / 2;
+    let geometry_bytes = (ndgl.saturating_mul(3) + ndgnh + (nsmax + 1).saturating_mul(5))
+        .saturating_mul(usize_bytes)
+        .saturating_add((ndgl + 2 * (nsmax + 3) + repsnm_len).saturating_mul(f64_bytes));
+
+    let quadrature_bytes = 8_usize.saturating_mul(ndgl).saturating_mul(f64_bytes);
+
+    let mut unique_lengths = grid.nloen;
+    unique_lengths.sort_unstable();
+    unique_lengths.dedup();
+    let unique_sum: usize = unique_lengths.iter().copied().sum();
+    let fft_bytes = unique_lengths
+        .len()
+        .saturating_mul(usize_bytes)
+        .saturating_add(ndgl.saturating_mul(32))
+        .saturating_add(unique_sum.saturating_mul(32));
+
+    Ok(legendre_bytes
+        .saturating_add(geometry_bytes)
+        .saturating_add(quadrature_bytes)
+        .saturating_add(fft_bytes))
 }
 
 fn vector_scalar_diagnostics_typed<'py, T: Element + FullposFloat>(
@@ -3014,8 +3310,11 @@ fn healpix_fit<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit, m)?)?;
     m.add_function(wrap_pyfunction!(synthesis, m)?)?;
+    m.add_function(wrap_pyfunction!(synthesis_into, m)?)?;
     m.add_function(wrap_pyfunction!(regrid, m)?)?;
     m.add_function(wrap_pyfunction!(vordiv_synthesis, m)?)?;
+    m.add_function(wrap_pyfunction!(vordiv_synthesis_into, m)?)?;
+    m.add_function(wrap_pyfunction!(spectral_plan_footprint_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(vector_scalar_diagnostics, m)?)?;
     m.add_function(wrap_pyfunction!(gaussian_latitudes_ecmwf, m)?)?;
     m.add_function(wrap_pyfunction!(spectral_filter_fused, m)?)?;

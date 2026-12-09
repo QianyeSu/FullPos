@@ -34,7 +34,7 @@ from ._grid_utils import (
     _move_horizontal_to_end,
     _native_pl,
 )
-from ._resource_budget import resolve_slab_chunk_size, scoped_threads
+from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
 from ._spectral_common import (
     _default_fit_ntrunc,
     _default_ntrunc,
@@ -90,6 +90,225 @@ def _ensure_work_contiguous(arr: np.ndarray, work_dtype: np.dtype[Any]) -> np.nd
     if arr.dtype == work_dtype and arr.flags.c_contiguous:
         return arr
     return np.ascontiguousarray(arr, dtype=work_dtype)
+
+
+def _resolve_spectral_native_fn(_ectrans: Any, name: str) -> Any | None:
+    """Resolve an optional native spectral entry point from ``_ectrans`` or ``_fullpos_rs``."""
+    fn = getattr(_ectrans, name, None)
+    if fn is not None:
+        return fn
+    if getattr(_ectrans, "__name__", None) == "fullpos._ectrans":
+        try:
+            from . import _fullpos_rs
+        except Exception:
+            return None
+        return getattr(_fullpos_rs, name, None)
+    return None
+
+
+def _analytic_spectral_plan_footprint_bytes(pl: np.ndarray, ntrunc: int) -> int:
+    """Analytic fallback estimating ``SpectralPlan`` bytes when native probe is unavailable."""
+    nloen = [max(0, int(x)) for x in np.asarray(pl, dtype=np.int64).tolist()]
+    ndgl = len(nloen)
+    ndgnh = ndgl // 2
+    nsmax = max(0, int(ntrunc))
+    nsmaxlin = max(0, ndgl - 1)
+    is_reduced = len(set(nloen)) > 1
+    nmen_nh = [0] * ndgnh
+    if nsmax >= nsmaxlin or not is_reduced:
+        for jgl in range(ndgnh):
+            nmen_nh[jgl] = min(nsmax, max(0, nloen[jgl] - 1) // 2)
+    elif ndgnh > 0:
+        is_quadratic = nsmax >= (ndgl * 2) // 3 - 1
+        q_factor = float((3 * (nsmaxlin - nsmax)) // ndgl) if is_quadratic else 1.0
+        denom_z = float(4 * ndgl + 2)
+        denom_corr = 8.0 * float(ndgl) * float(ndgl)
+
+        def _eval_row(jgl: int) -> int:
+            z = float(4 * (jgl + 1) - 1) * math.pi / denom_z
+            colat = z + 1.0 / (math.tan(z) * denom_corr)
+            sin_c = math.sin(colat)
+            r1mu2 = sin_c * sin_c
+            if is_quadratic:
+                return int(float(max(0, nloen[jgl] - 1)) / (2.0 + q_factor * r1mu2))
+            return max(0, int(float(max(0, nloen[jgl] - 1)) / (2.0 + r1mu2)) - 1)
+
+        nmen_nh[0] = min(nsmax, _eval_row(0))
+        for jgl in range(1, ndgnh):
+            nmen_nh[jgl] = min(nsmax, max(nmen_nh[jgl - 1], _eval_row(jgl)))
+
+    freq = [0] * (nsmax + 1)
+    for n in nmen_nh:
+        freq[min(n, nsmax)] += 1
+    active = 0
+    legendre_elems = 0
+    for m in range(nsmax, -1, -1):
+        active += freq[m]
+        legendre_elems += active * (nsmax - m + 2)
+    legendre_bytes = legendre_elems * 8 + ndgnh * 8 + (nsmax + 1) * 8
+    repsnm_len = ((nsmax + 1) * (nsmax + 6)) // 2
+    geometry_bytes = (ndgl * 3 + ndgnh + (nsmax + 1) * 5) * 8 + (
+        ndgl + 2 * (nsmax + 3) + repsnm_len
+    ) * 8
+    quadrature_bytes = 8 * ndgl * 8
+    uniq = sorted(set(nloen))
+    fft_bytes = len(uniq) * 8 + ndgl * 32 + sum(uniq) * 32
+    return int(legendre_bytes + geometry_bytes + quadrature_bytes + fft_bytes)
+
+
+def _spectral_operator_cost_profile(
+    _ectrans: Any,
+    target_grid: GaussianGrid,
+    pl: np.ndarray,
+    ntrunc: int,
+    *,
+    name: str,
+    n_active_fields: int = 1,
+    inner_planes: int = 1,
+) -> OperatorCostProfile:
+    """Build an :class:`OperatorCostProfile` for spectral synthesis / transform planning."""
+    probe_fn = _resolve_spectral_native_fn(_ectrans, "spectral_plan_footprint_bytes")
+    fixed_table_bytes: int | None = None
+    if probe_fn is not None:
+        try:
+            fixed_table_bytes = int(probe_fn(pl, int(ntrunc)))
+        except Exception:
+            fixed_table_bytes = None
+    if fixed_table_bytes is None:
+        fixed_table_bytes = _analytic_spectral_plan_footprint_bytes(pl, int(ntrunc))
+
+    try:
+        from ._runtime_config import get_runtime_config
+
+        cfg_fourier = int(
+            getattr(get_runtime_config(), "fourier_scratch_bytes", 256 * 1024 * 1024)
+        )
+    except Exception:
+        cfg_fourier = 256 * 1024 * 1024
+
+    per_level_fourier = (
+        max(1, int(target_grid.nlat))
+        * 16
+        * max(1, int(n_active_fields))
+        * max(1, int(inner_planes))
+    )
+    fourier_scratch_per_level = min(per_level_fourier, max(1, cfg_fourier // 64))
+    est_fourier_cap = min(
+        cfg_fourier,
+        max(1, int(target_grid.nlat))
+        * max(1, int(ntrunc) + 1)
+        * 16
+        * max(1, int(n_active_fields)),
+    )
+    return OperatorCostProfile(
+        name=name,
+        fixed_table_bytes=max(0, int(fixed_table_bytes)),
+        scratch_bytes_per_unit=int(fourier_scratch_per_level),
+        output_state_bytes=int(est_fourier_cap),
+        optimal_min_batch=16,
+        optimal_max_batch=64,
+        batch_axis_kind="level",
+    )
+
+
+def _prepare_spectral_slab_buffer(
+    out: np.ndarray | None,
+    *,
+    max_k: int,
+    inner_leading: tuple[int, ...],
+    target_shape: tuple[int, ...],
+    npoints: int,
+    work_dtype: np.dtype[Any],
+    is_scalar_1d: bool,
+    name: str = "out",
+) -> np.ndarray:
+    """Validate or allocate a single reusable C-contiguous slab output buffer."""
+    expected_shape = target_shape if is_scalar_1d else (max_k, *inner_leading, *target_shape)
+    if out is None:
+        return np.empty(expected_shape, dtype=work_dtype)
+    if not isinstance(out, np.ndarray):
+        raise ValueError(f"{name} must be a numpy.ndarray, got {type(out).__name__}")
+    if out.dtype != work_dtype:
+        raise ValueError(f"{name} must have dtype {work_dtype}, got {out.dtype}")
+    if not out.flags.c_contiguous:
+        raise ValueError(f"{name} must be C-contiguous")
+    if not out.flags.writeable:
+        raise ValueError(f"{name} must be writable")
+    if is_scalar_1d:
+        if out.shape != target_shape and out.shape != (npoints,):
+            raise ValueError(f"{name} must have shape {target_shape} or ({npoints},), got {out.shape}")
+        return out
+    inner_planes = math.prod(inner_leading) if inner_leading else 1
+    expected_flat_cols = inner_planes * npoints
+    valid_shaped = out.ndim == len(expected_shape) and out.shape[0] >= max_k and out.shape[1:] == expected_shape[1:]
+    valid_flat = out.ndim == 2 and out.shape[0] >= max_k and out.shape[1] == expected_flat_cols
+    if not (valid_shaped or valid_flat):
+        raise ValueError(
+            f"{name} must have shape (>= {max_k}, *{expected_shape[1:]}) or (>= {max_k}, {expected_flat_cols}), got {out.shape}"
+        )
+    return out
+
+
+def _invoke_ectrans_synthesis_into(
+    _ectrans: Any,
+    chunk: np.ndarray,
+    pl: np.ndarray,
+    ntrunc: int,
+    work_dtype: np.dtype[Any],
+    out_buf: np.ndarray,
+) -> np.ndarray:
+    """Run native scalar synthesis directly into ``out_buf`` with safe fallback."""
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    into_fn = _resolve_spectral_native_fn(_ectrans, "synthesis_into")
+    if into_fn is None:
+        out_chunk = _invoke_ectrans_synthesis(_ectrans, chunk, pl, ntrunc, work_dtype)
+        out_buf[...] = out_chunk.reshape(out_buf.shape)
+        return out_buf
+    chunk_c = _ensure_work_contiguous(chunk, work_dtype)
+    try:
+        into_fn(chunk_c, pl, int(ntrunc), out_buf)
+    except Exception as exc:
+        _NATIVE_FAILURE = exc
+        _NATIVE_LAST_OK = False
+        raise FullposBackendError(
+            "native FULLPOS/ECTRANS backend failed during spectral synthesis"
+        ) from exc
+    _NATIVE_FAILURE = None
+    _NATIVE_LAST_OK = True
+    return out_buf
+
+
+def _invoke_ectrans_vordiv_into(
+    _ectrans: Any,
+    vor_chunk: np.ndarray,
+    div_chunk: np.ndarray,
+    pl: np.ndarray,
+    ntrunc: int,
+    work_dtype: np.dtype[Any],
+    u_buf: np.ndarray,
+    v_buf: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run native vorticity/divergence wind synthesis directly into ``(u_buf, v_buf)``."""
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    into_fn = _resolve_spectral_native_fn(_ectrans, "vordiv_synthesis_into")
+    if into_fn is None:
+        u_chunk, v_chunk = _invoke_ectrans_vordiv(_ectrans, vor_chunk, div_chunk, pl, ntrunc, work_dtype)
+        u_buf[...] = u_chunk.reshape(u_buf.shape)
+        v_buf[...] = v_chunk.reshape(v_buf.shape)
+        return u_buf, v_buf
+    vor_c = _ensure_work_contiguous(vor_chunk, work_dtype)
+    div_c = _ensure_work_contiguous(div_chunk, work_dtype)
+    try:
+        into_fn(vor_c, div_c, pl, int(ntrunc), u_buf, v_buf)
+    except Exception as exc:
+        _NATIVE_FAILURE = exc
+        _NATIVE_LAST_OK = False
+        raise FullposBackendError(
+            "native FULLPOS/ECTRANS backend failed during wind synthesis"
+        ) from exc
+    _NATIVE_FAILURE = None
+    _NATIVE_LAST_OK = True
+    return u_buf, v_buf
 
 
 def _invoke_ectrans_synthesis(
@@ -244,12 +463,21 @@ def spectral_regrid_chunks(
     tgt_pl = _native_pl(target_grid)
     work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
 
+    op_profile = _spectral_operator_cost_profile(
+        _ectrans,
+        target_grid,
+        tgt_pl,
+        resolved_ntrunc,
+        name="spectral_regrid",
+        n_active_fields=1,
+    )
     eff_chunk_size = resolve_slab_chunk_size(
         arr.shape[0],
         max(source_grid.size, target_grid.size),
         np.dtype(work_dtype).itemsize,
         n_active_fields=1,
         chunk_size=chunk_size,
+        operator=op_profile,
     )
 
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
@@ -549,12 +777,21 @@ def spectral_wind_synthesis(
             np.float32 if (vor.dtype == np.float32 and div.dtype == np.float32) else np.float64
         )
         nfield = vor.shape[0]
+        op_profile = _spectral_operator_cost_profile(
+            _ectrans,
+            target_grid,
+            pl,
+            resolved_ntrunc,
+            name="spectral_wind_synthesis",
+            n_active_fields=2,
+        )
         eff_chunk_size = resolve_slab_chunk_size(
             nfield,
             target_grid.size,
             work_dtype.itemsize,
             n_active_fields=2,
             chunk_size=chunk_size,
+            operator=op_profile,
         )
         slices = list(_chunk_slices(nfield, eff_chunk_size))
         if len(slices) == 1:
@@ -681,12 +918,21 @@ def spectral_synthesis_chunks(
     _ectrans = _import_native_backend()
     pl = _native_pl(target_grid)
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    op_profile = _spectral_operator_cost_profile(
+        _ectrans,
+        target_grid,
+        pl,
+        resolved_ntrunc,
+        name="spectral_synthesis",
+        n_active_fields=1,
+    )
     eff_chunk_size = resolve_slab_chunk_size(
         arr.shape[0],
         target_grid.size,
         work_dtype.itemsize,
         n_active_fields=1,
         chunk_size=chunk_size,
+        operator=op_profile,
     )
 
     slices = list(_chunk_slices(arr.shape[0], eff_chunk_size))
@@ -720,6 +966,8 @@ def iter_spectral_synthesis_slabs(
     axis: int = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     bottom_up: bool = False,
+    reuse_buffer: bool = False,
+    out: np.ndarray | None = None,
     num_threads: int | None = None,
 ) -> Iterator[tuple[int, int, np.ndarray]]:
     """Yield ``(k_start, k_stop, slab)`` grid-point slices without materializing full 3D grids.
@@ -727,6 +975,8 @@ def iter_spectral_synthesis_slabs(
     Slabs are yielded along the leading outer dimension (after moving ``axis`` to
     the end). When ``bottom_up=True``, ``k_stop`` descends from ``nlev`` down to
     ``0`` for direct streaming into :class:`~fullpos.StreamingVerticalInterpAccumulator`.
+    When ``reuse_buffer=True`` (or ``out`` is provided), a single slab workspace is
+    allocated once before iteration and overwritten in place via ``synthesis_into``.
     """
     target_grid = _ensure_grid(grid)
     arr = np.asarray(coefficients)
@@ -741,34 +991,75 @@ def iter_spectral_synthesis_slabs(
     target_shape = _horizontal_shape(target_grid)
     nlev = leading_shape[0] if leading_shape else 1
     inner_leading = leading_shape[1:]
-    ncol_per_slab_level = (math.prod(inner_leading) if inner_leading else 1) * target_grid.size
+    inner_planes = math.prod(inner_leading) if inner_leading else 1
+    ncol_per_slab_level = inner_planes * target_grid.size
+    op_profile = _spectral_operator_cost_profile(
+        _ectrans,
+        target_grid,
+        pl,
+        resolved_ntrunc,
+        name="iter_spectral_synthesis_slabs",
+        n_active_fields=1,
+        inner_planes=inner_planes,
+    )
     eff_chunk_size = resolve_slab_chunk_size(
         nlev,
         ncol_per_slab_level,
         work_dtype.itemsize,
         n_active_fields=1,
         chunk_size=chunk_size,
+        operator=op_profile,
     )
     ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
+    use_buf = bool(reuse_buffer or out is not None)
+    max_k = max((k_stop - k_start for k_start, k_stop in ranges), default=1)
+    shared_buf = (
+        _prepare_spectral_slab_buffer(
+            out,
+            max_k=max_k,
+            inner_leading=inner_leading,
+            target_shape=target_shape,
+            npoints=target_grid.size,
+            work_dtype=work_dtype,
+            is_scalar_1d=not leading_shape,
+            name="out",
+        )
+        if use_buf
+        else None
+    )
 
     def _iter() -> Iterator[tuple[int, int, np.ndarray]]:
         for k_start, k_stop in ranges:
             chunk = moved[k_start:k_stop] if leading_shape else moved[None, :]
             flat_chunk = chunk.reshape((-1, coeff_count))
-            with scoped_threads(num_threads):
-                out_chunk = _invoke_ectrans_synthesis(
-                    _ectrans,
-                    flat_chunk,
-                    pl,
-                    resolved_ntrunc,
-                    work_dtype,
-                )
             slab_shape = (
                 (k_stop - k_start, *inner_leading, *target_shape)
                 if leading_shape
                 else target_shape
             )
-            yield k_start, k_stop, out_chunk.reshape(slab_shape)
+            if shared_buf is not None:
+                slab_raw = shared_buf if not leading_shape else shared_buf[: k_stop - k_start]
+                slab_view = slab_raw if slab_raw.shape == slab_shape else slab_raw.reshape(slab_shape)
+                with scoped_threads(num_threads):
+                    _invoke_ectrans_synthesis_into(
+                        _ectrans,
+                        flat_chunk,
+                        pl,
+                        resolved_ntrunc,
+                        work_dtype,
+                        slab_view,
+                    )
+                yield k_start, k_stop, slab_view
+            else:
+                with scoped_threads(num_threads):
+                    out_chunk = _invoke_ectrans_synthesis(
+                        _ectrans,
+                        flat_chunk,
+                        pl,
+                        resolved_ntrunc,
+                        work_dtype,
+                    )
+                yield k_start, k_stop, out_chunk.reshape(slab_shape)
 
     return _iter()
 
@@ -782,13 +1073,17 @@ def iter_spectral_wind_synthesis_slabs(
     axis: int = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     bottom_up: bool = False,
+    reuse_buffer: bool = False,
+    out: tuple[np.ndarray, np.ndarray] | np.ndarray | None = None,
     num_threads: int | None = None,
 ) -> Iterator[tuple[int, int, np.ndarray, np.ndarray]]:
     """Yield ``(k_start, k_stop, u_slab, v_slab)`` wind slices without full 3D allocation.
 
     Accepts ``vorticity`` and ``divergence`` of identical shape with spectral
     coefficients along ``axis``. When ``bottom_up=True``, ``k_stop`` descends from
-    ``nlev`` down to ``0``.
+    ``nlev`` down to ``0``. When ``reuse_buffer=True`` (or ``out`` is provided),
+    a pair of slab buffers is allocated once before iteration and overwritten in
+    place via ``vordiv_synthesis_into``.
     """
     target_grid = _ensure_grid(grid)
     vor = np.asarray(vorticity)
@@ -809,35 +1104,105 @@ def iter_spectral_wind_synthesis_slabs(
     target_shape = _horizontal_shape(target_grid)
     nlev = leading_shape[0] if leading_shape else 1
     inner_leading = leading_shape[1:]
-    ncol_per_slab_level = (math.prod(inner_leading) if inner_leading else 1) * target_grid.size
+    inner_planes = math.prod(inner_leading) if inner_leading else 1
+    ncol_per_slab_level = inner_planes * target_grid.size
+    op_profile = _spectral_operator_cost_profile(
+        _ectrans,
+        target_grid,
+        pl,
+        resolved_ntrunc,
+        name="iter_spectral_wind_synthesis_slabs",
+        n_active_fields=2,
+        inner_planes=inner_planes,
+    )
     eff_chunk_size = resolve_slab_chunk_size(
         nlev,
         ncol_per_slab_level,
         work_dtype.itemsize,
         n_active_fields=2,
         chunk_size=chunk_size,
+        operator=op_profile,
     )
     ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
+    use_buf = bool(reuse_buffer or out is not None)
+    max_k = max((k_stop - k_start for k_start, k_stop in ranges), default=1)
+    u_out_arg: np.ndarray | None = None
+    v_out_arg: np.ndarray | None = None
+    if out is not None:
+        if isinstance(out, tuple) and len(out) == 2:
+            u_out_arg, v_out_arg = out
+        elif isinstance(out, np.ndarray) and out.ndim >= 2 and out.shape[0] == 2:
+            u_out_arg, v_out_arg = out[0], out[1]
+        else:
+            raise ValueError(
+                "out for iter_spectral_wind_synthesis_slabs must be a (u_out, v_out) 2-tuple or array with leading axis 2"
+            )
+    u_buf = (
+        _prepare_spectral_slab_buffer(
+            u_out_arg,
+            max_k=max_k,
+            inner_leading=inner_leading,
+            target_shape=target_shape,
+            npoints=target_grid.size,
+            work_dtype=work_dtype,
+            is_scalar_1d=not leading_shape,
+            name="u_out",
+        )
+        if use_buf
+        else None
+    )
+    v_buf = (
+        _prepare_spectral_slab_buffer(
+            v_out_arg,
+            max_k=max_k,
+            inner_leading=inner_leading,
+            target_shape=target_shape,
+            npoints=target_grid.size,
+            work_dtype=work_dtype,
+            is_scalar_1d=not leading_shape,
+            name="v_out",
+        )
+        if use_buf
+        else None
+    )
 
     def _iter() -> Iterator[tuple[int, int, np.ndarray, np.ndarray]]:
         for k_start, k_stop in ranges:
             vor_chunk = vor_moved[k_start:k_stop] if leading_shape else vor_moved[None, :]
             div_chunk = div_moved[k_start:k_stop] if leading_shape else div_moved[None, :]
-            with scoped_threads(num_threads):
-                u_chunk, v_chunk = _invoke_ectrans_vordiv(
-                    _ectrans,
-                    vor_chunk.reshape((-1, coeff_count)),
-                    div_chunk.reshape((-1, coeff_count)),
-                    pl,
-                    resolved_ntrunc,
-                    work_dtype,
-                )
             slab_shape = (
                 (k_stop - k_start, *inner_leading, *target_shape)
                 if leading_shape
                 else target_shape
             )
-            yield k_start, k_stop, u_chunk.reshape(slab_shape), v_chunk.reshape(slab_shape)
+            if u_buf is not None and v_buf is not None:
+                u_raw = u_buf if not leading_shape else u_buf[: k_stop - k_start]
+                v_raw = v_buf if not leading_shape else v_buf[: k_stop - k_start]
+                u_view = u_raw if u_raw.shape == slab_shape else u_raw.reshape(slab_shape)
+                v_view = v_raw if v_raw.shape == slab_shape else v_raw.reshape(slab_shape)
+                with scoped_threads(num_threads):
+                    _invoke_ectrans_vordiv_into(
+                        _ectrans,
+                        vor_chunk.reshape((-1, coeff_count)),
+                        div_chunk.reshape((-1, coeff_count)),
+                        pl,
+                        resolved_ntrunc,
+                        work_dtype,
+                        u_view,
+                        v_view,
+                    )
+                yield k_start, k_stop, u_view, v_view
+            else:
+                with scoped_threads(num_threads):
+                    u_chunk, v_chunk = _invoke_ectrans_vordiv(
+                        _ectrans,
+                        vor_chunk.reshape((-1, coeff_count)),
+                        div_chunk.reshape((-1, coeff_count)),
+                        pl,
+                        resolved_ntrunc,
+                        work_dtype,
+                    )
+                yield k_start, k_stop, u_chunk.reshape(slab_shape), v_chunk.reshape(slab_shape)
 
     return _iter()
 
